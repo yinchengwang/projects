@@ -57,6 +57,7 @@ GATES_PASS_PROJECTS = {
     "llama.cpp": "待阶段 0B 扩展后入 wiki-rag",
     "ollama": "待阶段 0B 扩展后入 wiki-rag",
     "tgi": "待阶段 0B 扩展后入 wiki-rag",
+    "triton-server": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
