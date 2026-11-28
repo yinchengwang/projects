@@ -55,6 +55,7 @@ GATES_PASS_PROJECTS = {
     "sglang": "待阶段 0B 扩展后入 wiki-rag",
     "lmdeploy": "待阶段 0B 扩展后入 wiki-rag",
     "llama.cpp": "待阶段 0B 扩展后入 wiki-rag",
+    "ollama": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
