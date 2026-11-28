@@ -359,7 +359,7 @@ summarizing all relevant information in the input data appropriate for the respo
 ## 参考
 
 - [graphrag 源码仓库](https://github.com/microsoft/graphrag)
-- [graphrag 文档：基础检索](https://microsoft.github.io/graphrag/query/basic_search/)
+- [graphrag 文档：基础检索](https://microsoft.github.io/graphrag/query/overview/)
 - [graphrag 论文（Edge et al., 2024）中的基线对比](https://arxiv.org/abs/2404.16130)
 - [向量检索综述（Karpukhin et al., 2020）](https://arxiv.org/abs/2004.04906)
 

@@ -300,7 +300,7 @@ impl Default for ReviewDecision {
 - [open-interpreter 源码：protocol/src/approvals.rs](https://github.com/OpenInterpreter/open-interpreter/blob/main/codex-rs/protocol/src/approvals.rs)
 - [open-interpreter 文档：沙箱与审批](https://www.openinterpreter.com/docs/terminal/sandbox)
 - [serde 文档：`transparent` 与 `other`](https://serde.rs/enum-representations.html)
-- [OWASP：LLM 应用中的过度代理](https://genai.owasp.org/llmrisk/llm062024-excessive-agency/)
+- [OWASP：LLM 应用中的过度代理](https://genai.owasp.org/llm-top-10/)
 
 ## 与主核 / AI 的关系
 

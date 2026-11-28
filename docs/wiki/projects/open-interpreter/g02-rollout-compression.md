@@ -159,7 +159,7 @@ refs:
 ## 参考
 
 - [open-interpreter 源码：rollout/compression.rs](https://github.com/OpenInterpreter/open-interpreter/blob/main/codex-rs/rollout/src/compression.rs)
-- [zstd 文档：帧头与 pledged source size](https://facebook.github.io/zstd/zstd_manual.html)
+- [zstd 文档：帧头与 pledged source size](https://github.com/facebook/zstd)
 - [open-interpreter 文档](https://www.openinterpreter.com/docs)
 
 ## 与主核 / AI 的关系

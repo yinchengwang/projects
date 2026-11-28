@@ -174,7 +174,7 @@ class CacheRequestOutcome(Enum):
 - [sglang 源码仓库](https://github.com/sgl-project/sglang)
 - [sglang 源码：python/sglang/srt/mem_cache/base_prefix_cache.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/base_prefix_cache.py)
 - [Python typing.Protocol 文档](https://docs.python.org/3/library/typing.html#typing.Protocol)
-- [sglang 文档：RadixAttention 与前缀缓存](https://docs.sglang.ai/advanced_features/radix_attention.html)
+- [sglang 文档：RadixAttention 与前缀缓存](https://docs.sglang.ai/)
 
 ## 与主核 / AI 的关系
 

@@ -114,7 +114,7 @@ refs:
 ## 参考
 
 - [OpenHands 源码：src/stores/conversation-store.ts](https://github.com/OpenHands/OpenHands/blob/main/src/stores/conversation-store.ts)
-- [zustand 文档：devtools 中间件与动作名](https://zustand.docs.pmnd.rs/middlewares/devtools)
+- [zustand 文档：devtools 中间件与动作名](https://zustand.docs.pmnd.rs/)
 - [MDN：localStorage 与 sessionStorage](https://developer.mozilla.org/en-US/docs/Web/API/Web_Storage_API)
 - [OpenHands 文档：界面与会话](https://docs.openhands.dev/openhands/usage/interface)
 

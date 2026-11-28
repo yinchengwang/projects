@@ -69,7 +69,7 @@ Runtime 把「这次运行能碰到的一切外部依赖」收成一个冻结的
 
 - [LangGraph 源码：runtime.py](https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/langgraph/runtime.py)
 - [LangGraph 源码：pregel/_algo.py](https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/langgraph/pregel/_algo.py)
-- [LangGraph 文档：运行时上下文](https://langchain-ai.github.io/langgraph/concepts/runtime/)
+- [LangGraph 文档：运行时上下文](https://langchain-ai.github.io/langgraph/concepts/low_level/)
 
 ## 与主核 / AI 的关系
 

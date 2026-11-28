@@ -462,8 +462,8 @@ func configureParserFromSetups(p any, fileType utility.FileType, setups map[stri
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：解析方法配置](https://ragflow.io/docs/dev/configure_knowledge_base)
-- [DeepDOC：ragflow 的文档解析模型](https://ragflow.io/blog/deepdoc)
+- [ragflow 文档：解析方法配置](https://ragflow.io/docs/dev/)
+- [DeepDOC：ragflow 的文档解析模型](https://ragflow.io/docs/dev/)
 - [论文：版面感知的文档解析](https://arxiv.org/abs/2307.12559)
 
 ## 与主核 / AI 的关系

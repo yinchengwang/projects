@@ -426,7 +426,7 @@ if len(args.DatasetIDs) == 0 && len(r.defaults.DatasetIDs) != 0 {
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
 - [ragflow 源码：agent/tool/registry.go](https://github.com/infiniflow/ragflow/blob/main/internal/agent/tool/registry.go)
 - [ragflow 源码：agent/tool/retrieval.go](https://github.com/infiniflow/ragflow/blob/main/internal/agent/tool/retrieval.go)
-- [eino 文档：工具组件](https://www.cloudwego.io/docs/eino/core_modules/components/tool/)
+- [eino 文档：工具组件](https://www.cloudwego.io/docs/eino/core_modules/components/)
 
 ## 与主核 / AI 的关系
 

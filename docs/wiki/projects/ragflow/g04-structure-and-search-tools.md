@@ -282,7 +282,7 @@ if args.Keywords != "" {
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
 - [ragflow 源码：agentic_rag/tool_navigate_structure.go](https://github.com/infiniflow/ragflow/blob/main/internal/agentic_rag/tool_navigate_structure.go)
 - [ragflow 源码：agent/tool/agentic_search.go](https://github.com/infiniflow/ragflow/blob/main/internal/agent/tool/agentic_search.go)
-- [eino 文档：工具组件](https://www.cloudwego.io/docs/eino/core_modules/components/tool/)
+- [eino 文档：工具组件](https://www.cloudwego.io/docs/eino/core_modules/components/)
 
 ## 与主核 / AI 的关系
 

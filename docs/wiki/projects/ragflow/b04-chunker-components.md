@@ -588,7 +588,7 @@ func joinGroupText(g []lineRecord) string {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：分块方法](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：分块方法](https://ragflow.io/docs/dev/)
 - [论文：检索单元粒度对 RAG 的影响](https://arxiv.org/abs/2402.19473)
 - [论文：基于标题层级的文档切分](https://aclanthology.org/2021.findings-acl.213/)
 

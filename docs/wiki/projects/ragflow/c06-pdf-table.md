@@ -552,7 +552,7 @@ for i := range cells {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：表格与结构化输出](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：表格与结构化输出](https://ragflow.io/docs/dev/)
 - [论文：表格结构识别（TSR）综述](https://arxiv.org/abs/2110.00061)
 - [HTML 标准：表格模型与 tfoot 位置](https://html.spec.whatwg.org/multipage/tables.html)
 

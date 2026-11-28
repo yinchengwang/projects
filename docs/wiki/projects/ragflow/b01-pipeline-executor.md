@@ -430,7 +430,7 @@ eventTaskTypes := mergeTaskTypes(oldCompiledTaskTypes, compiledTaskTypes(chunks)
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：文档解析与分块](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：文档解析与分块](https://ragflow.io/docs/dev/)
 - [论文：双阶段提交与分布式事务的替代方案](https://dl.acm.org/doi/10.1145/58448.58477)
 - [论文：幂等写入与至少一次语义](https://arxiv.org/abs/2104.00480)
 

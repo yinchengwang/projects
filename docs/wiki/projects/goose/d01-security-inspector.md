@@ -76,7 +76,7 @@ is_malicious && should_ask_user  ->  RequireApproval(提示文案)
 - [goose 源码：security/security_inspector.rs](https://github.com/aaif-goose/goose/blob/main/crates/goose/src/security/security_inspector.rs)
 - [goose 文档：安全](https://block.github.io/goose/docs/guides/security/)
 - [goose 源码：tool_inspection.rs](https://github.com/aaif-goose/goose/blob/main/crates/goose/src/tool_inspection.rs)
-- [OWASP：LLM 应用中的过度代理](https://genai.owasp.org/llmrisk/llm062024-excessive-agency/)
+- [OWASP：LLM 应用中的过度代理](https://genai.owasp.org/llm-top-10/)
 
 ## 与主核 / AI 的关系
 

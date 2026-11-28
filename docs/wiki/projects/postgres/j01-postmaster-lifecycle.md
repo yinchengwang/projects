@@ -61,5 +61,5 @@ postmaster 的两条核心职责是分离的：`ServerLoop` 负责**事件驱动
 ## 参考
 
 - [PostgreSQL 文档：服务器进程与启动](https://www.postgresql.org/docs/current/runtime-config-connection.html) —— 说明监听地址、端口与连接相关配置入口。
-- [PostgreSQL 文档：pg_ctl](https://www.postgresql.org/docs/current/app-pgctl.html) —— 说明智能/快速/立即三种关停方式及其信号语义。
+- [PostgreSQL 文档：pg_ctl](https://www.postgresql.org/docs/current/server-start.html) —— 说明智能/快速/立即三种关停方式及其信号语义。
 - [PostgreSQL 官方源码：postmaster 实现](https://github.com/postgres/postgres/blob/master/src/backend/postmaster/postmaster.c) —— 支撑启动序列、事件循环与状态机事实。

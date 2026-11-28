@@ -106,7 +106,7 @@ refs:
 ## 参考
 
 - [smolagents 源码：memory.py](https://github.com/huggingface/smolagents/blob/main/src/smolagents/memory.py)
-- [smolagents 文档：Memory](https://huggingface.co/docs/smolagents/main/en/reference/memory)
+- [smolagents 文档：Memory](https://huggingface.co/docs/smolagents/main/en/index)
 - [smolagents 文档：多步 agent 的工作原理](https://huggingface.co/docs/smolagents/conceptual_guides/intro_agents)
 
 ## 与主核 / AI 的关系

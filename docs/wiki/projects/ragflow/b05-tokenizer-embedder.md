@@ -532,7 +532,7 @@ type EmbeddingResult struct {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：向量与全文混合检索](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：向量与全文混合检索](https://ragflow.io/docs/dev/)
 - [论文：MTEB 嵌入模型评测与维度差异](https://arxiv.org/abs/2210.07316)
 - [Elasticsearch 文档：keyword 字段与字节上限](https://www.elastic.co/guide/en/elasticsearch/reference/current/keyword.html)
 

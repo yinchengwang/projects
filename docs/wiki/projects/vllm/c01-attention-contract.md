@@ -137,7 +137,7 @@ vllm 的解法是**把差异全部挤进「能力声明」**，把共性留在�
 
 `forward_mha`（预填充，MHA 风格）与 `forward_mqa`（解码，MQA 风格）是两个不同的前向接口，只有后者是 `@abstractmethod`。所以**MLA 后端可以不实现预填充的 MHA 路径**，此时由 `supports_dense_mha_prefill` 表达「我没有这条路，请全部走 MQA」——注释说明 sparse 实现若没有 dense 预填充路径，就对所有请求走 top-k MQA。
 
-**`_q_scale` 等九个尺度字段定义在 `AttentionLayer` 这个 Protocol 上。**
+**`_q_scale` 等八个尺度字段定义在 `AttentionLayer` 这个 Protocol 上。**
 
 Protocol 而不是 ABC，意味着它是**结构化契约**：任何有这些属性和 `forward` 的对象都能被传到实现层。这是为了让量化尺度的存放方式不被基类固定——FP8 KV cache 需要 scale，普通精度不需要。
 

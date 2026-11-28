@@ -386,7 +386,7 @@ error_messages.append(ChatMessage.from_tool(tool_result=str(error), origin=tool_
 ## 参考
 
 - [haystack 源码：components/agents/tool_calling.py](https://github.com/deepset-ai/haystack/blob/main/haystack/components/agents/tool_calling.py)
-- [haystack 文档：工具](https://docs.haystack.deepset.ai/docs/tools)
+- [haystack 文档：工具](https://docs.haystack.deepset.ai/docs/agents)
 - [OpenTelemetry GenAI 语义约定：execute tool span](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-agent-spans.md)
 
 ## 与主核 / AI 的关系

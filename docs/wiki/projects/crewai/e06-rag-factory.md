@@ -79,7 +79,7 @@ refs:
 
 - [CrewAI 源码：rag/factory.py](https://github.com/crewAIInc/crewAI/blob/main/lib/crewai/src/crewai/rag/factory.py)
 - [CrewAI 源码：rag/config/utils.py（配置与懒初始化）](https://github.com/crewAIInc/crewAI/blob/main/lib/crewai/src/crewai/rag/config/utils.py)
-- [Chroma 文档：持久化客户端](https://docs.trychroma.com/docs/run-chroma/persistent-client)
+- [Chroma 文档：持久化客户端](https://docs.trychroma.com/docs/overview/getting-started)
 
 ## 与主核 / AI 的关系
 

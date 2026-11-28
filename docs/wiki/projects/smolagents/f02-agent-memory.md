@@ -100,7 +100,7 @@ refs:
 
 - [smolagents 源码：memory.py](https://github.com/huggingface/smolagents/blob/main/src/smolagents/memory.py)
 - [smolagents 源码：monitoring.py](https://github.com/huggingface/smolagents/blob/main/src/smolagents/monitoring.py)
-- [smolagents 文档：Memory](https://huggingface.co/docs/smolagents/main/en/reference/memory)
+- [smolagents 文档：Memory](https://huggingface.co/docs/smolagents/main/en/index)
 
 ## 与主核 / AI 的关系
 

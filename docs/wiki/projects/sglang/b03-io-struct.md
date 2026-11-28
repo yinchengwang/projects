@@ -107,7 +107,7 @@ class BaseBatchReq(msgspec.Struct, tag=True, kw_only=True, array_like=True):
 
 - [sglang 源码仓库](https://github.com/sgl-project/sglang)
 - [sglang 源码：python/sglang/srt/managers/io_struct.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/io_struct.py)
-- [msgspec 官方文档](https://jcristharif.com/msgspec/)
+- [msgspec 官方文档](https://github.com/msgspec/msgspec)
 - [sglang 文档：多进程架构](https://docs.sglang.ai/advanced_features/server_arguments.html)
 
 ## 与主核 / AI 的关系

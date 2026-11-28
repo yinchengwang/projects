@@ -189,7 +189,7 @@ pub struct PermissionCheckResult {
 - [goose 源码：permission/permission_judge.rs](https://github.com/aaif-goose/goose/blob/main/crates/goose/src/permission/permission_judge.rs)
 - [goose 文档：权限模式](https://block.github.io/goose/docs/guides/goose-permissions)
 - [MCP 规范：工具注解（readOnlyHint）](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
-- [OWASP：LLM 应用中的过度代理](https://genai.owasp.org/llmrisk/llm062024-excessive-agency/)
+- [OWASP：LLM 应用中的过度代理](https://genai.owasp.org/llm-top-10/)
 
 ## 与主核 / AI 的关系
 

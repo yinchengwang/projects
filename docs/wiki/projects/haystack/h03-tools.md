@@ -385,7 +385,7 @@ except Exception as e:
 
 - [haystack 源码：tools/tool.py](https://github.com/deepset-ai/haystack/blob/main/haystack/tools/tool.py)
 - [haystack 源码：tools/from_function.py](https://github.com/deepset-ai/haystack/blob/main/haystack/tools/from_function.py)
-- [haystack 文档：工具](https://docs.haystack.deepset.ai/docs/tools)
+- [haystack 文档：工具](https://docs.haystack.deepset.ai/docs/agents)
 
 ## 与主核 / AI 的关系
 

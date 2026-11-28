@@ -709,7 +709,7 @@ return result
 - [lightrag 源码：operate.py](https://github.com/HKUDS/LightRAG/blob/main/lightrag/operate.py)
 - [lightrag 论文：Graph-based RAG 与 gleaning 策略](https://arxiv.org/abs/2410.05779)
 - [Python 文档：asyncio.wait 与 FIRST_EXCEPTION](https://docs.python.org/3/library/asyncio-task.html#asyncio.wait)
-- [OWASP：原型污染](https://owasp.org/www-community/vulnerabilities/Prototype_pollution)
+- [OWASP：原型污染](https://cheatsheetseries.owasp.org/cheatsheets/Prototype_Pollution_Prevention_Cheat_Sheet.html)
 
 ## 与主核 / AI 的关系
 

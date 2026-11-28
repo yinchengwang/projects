@@ -53,7 +53,7 @@ io_uring 后端先探测内核/liburing 能否以用户提供内存初始化 rin
 
 - [PostgreSQL 18 官方文档：异步 I/O 配置](https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-IO-METHOD)
 - [PostgreSQL 18 官方文档：AIO 相关配置参数](https://www.postgresql.org/docs/18/runtime-config-resource.html)
-- [Linux 内核文档：io_uring](https://docs.kernel.org/io_uring/index.html)
+- [Linux 内核文档：io_uring](https://man7.org/linux/man-pages/man7/io_uring.7.html)
 - [PostgreSQL 源码：AIO 子系统说明](https://github.com/postgres/postgres/blob/master/src/backend/storage/aio/README.md)
 
 ## 与主核 / AI 的关系

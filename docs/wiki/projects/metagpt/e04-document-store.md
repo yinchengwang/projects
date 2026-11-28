@@ -75,7 +75,7 @@ refs:
 
 - [MetaGPT 源码：document_store/base_store.py](https://github.com/geekan/MetaGPT/blob/main/metagpt/document_store/base_store.py)
 - [MetaGPT 源码：document_store/faiss_store.py](https://github.com/geekan/MetaGPT/blob/main/metagpt/document_store/faiss_store.py)
-- [LlamaIndex 文档：StorageContext 与持久化布局](https://docs.llamaindex.ai/en/stable/module_guides/storing/stores/)
+- [LlamaIndex 文档：StorageContext 与持久化布局](https://docs.llamaindex.ai/en/stable/module_guides/storing/)
 
 ## 与主核 / AI 的关系
 

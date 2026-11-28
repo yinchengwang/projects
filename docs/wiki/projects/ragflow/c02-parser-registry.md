@@ -572,7 +572,7 @@ if p.RemoveTOC {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：解析方法与支持的格式](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：解析方法与支持的格式](https://ragflow.io/docs/dev/)
 - [Go 文档：init 函数与包级初始化顺序](https://go.dev/ref/spec#Package_initialization)
 - [论文：文档格式识别与 magic bytes](https://www.rfc-editor.org/rfc/rfc6838)
 

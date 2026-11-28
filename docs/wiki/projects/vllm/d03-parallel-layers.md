@@ -118,9 +118,20 @@ shard_size_mapping = {
 
 这支持了「V 的头维度与 Q/K 不同」的模型（DeepSeek 系 MLA 前的结构就是这样）。注意 `_get_shard_offset_mapping` 里 v 的偏移是 `(num_heads + num_kv_heads) * head_size`，而 v 的大小用 `v_head_size`——**偏移只累加 q 与 k 的 `head_size`，因为 v 是最后一段，它自己的维度不影响自己的起点**。
 
-**`num_kv_head_replicas` 这个字段存在，但在这个类里只赋值不使用。**
+**`num_kv_head_replicas` 只被权重加载消费，不出现在前向里。**
 
-它表达「KV 头在多少个 rank 之间被复制」。真正消费它的是加载逻辑（在基类与 `_load_fused_module_from_checkpoint` 里），本类只负责算出来。**这是一个「算在这里、用在那里」的字段**，读代码时若只在 `forward` 里找它会找不到。
+它表达「KV 头在多少个 rank 之间被复制」。用在两处加载逻辑，而用法差异很关键：v2 路径把它作为 `num_heads` 传给 `param.load_qkv_weight(...)`；v1 路径则用它算 `shard_rank`：
+
+```python
+if loaded_shard_id == "q":
+    shard_rank = self.tp_rank
+else:
+    shard_rank = self.tp_rank // self.num_kv_head_replicas
+```
+
+**q 用原始 rank、k/v 要除以复制数** —— 因为 k/v 在多个 rank 上是同一份数据，只有「第几个副本组」才决定该取哪一段。**这个除法是复制策略落地的唯一位置**：漏掉它，每个副本都会去读自己那一份不存在的分片。
+
+**这是一个「算在构造函数、用只在加载路径」的字段**，读代码时若只在 `forward` 里找它会找不到。
 
 **`_load_fused_module_from_checkpoint` 处理「checkpoint 里已经是融合 QKV」的情形。**
 
@@ -229,22 +240,26 @@ param[loaded_weight.shape[0]:].data.fill_(0)
 
 **尾部就是填充区**。清零是必须的——否则填充区留着未初始化内存，虽然理论上不会被查到（掩码会挡），但一旦偏移算错就会变成垃圾值输出。
 
-**`ParallelLMHead` 是 `VocabParallelEmbedding` 的子类，差别在于它不做归约。**
-
-它继承了全部切分与加载逻辑，只改前向（`forward` 直接返回本地 logits，不 all-reduce）并新增 `tie_weights`。
-
-构造期有一处针对量化方法的能力检查：
+**`ParallelLMHead` 是 `VocabParallelEmbedding` 的子类，但它把 `forward` 做成了禁止调用。**
 
 ```python
-is_embedding_layer = not isinstance(self, ParallelLMHead)
-quant_method_implements_embedding = method_has_implemented_embedding(type(quant_method))
-if is_embedding_layer and not quant_method_implements_embedding:
-    raise NotImplementedError(...)
+def forward(self, input_):
+    del input_
+    raise RuntimeError("LMHead's weights should be used in the sampler.")
 ```
 
-**同一个基类被两种用途使用：查表（需要 `embedding` 方法）与产出 logits（只需要 `apply`）。** 所以检查要按子类区分——注释说得很清楚：「If we are making an embedding layer, then our quantization linear method must implement the embedding operation. If we are another layer type like ParallelLMHead, this is not important.」
+**这是刻意的防御。** LM head 的参数只由采样器通过 `LogitsProcessor` 使用（见 d02 的 `compute_logits`），从不走前向查表。若有人误把它当前向层用，会立刻得到明确的错误而不是一个形状正确但语义错误的结果。
 
-`tie_weights` 在 d02 里已经被调用（`lm_head.tie_weights(model.embed_tokens)`），这里提供实现。**绑定之后两者共享同一份参数，所以嵌入层为「末卡也要建」的那个条件（d02）在这里闭合。**
+**「继承但不继承用法」是这个设计最值得记的一点**：它复用了基类的全部切分与加载逻辑（因为这些逻辑与「查表还是出 logits」无关），却显式拒绝了基类的前向行为。
+
+它新增的 `tie_weights` 在 d02 里已经被调用（`lm_head.tie_weights(model.embed_tokens)`），实现是转发给量化方法：
+
+```python
+def tie_weights(self, embed_tokens: VocabParallelEmbedding):
+    return self.quant_method.tie_weights(self, embed_tokens)
+```
+
+**转发给 `quant_method` 而不是直接赋值参数**，因为量化方法可能有自己的参数布局（如打包后的权重）。**绑定之后两者共享同一份参数，所以嵌入层为「末卡也要建」的那个条件（d02）在这里闭合。**
 
 **`get_rope` 用一个七元组做缓存键，且键在分支之前算好。**
 

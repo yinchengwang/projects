@@ -164,7 +164,7 @@ MCP 解决的问题很具体：**让一个模型客户端（宿主程序）能�
 
 - [mcp-python-sdk 源码仓库](https://github.com/modelcontextprotocol/python-sdk)
 - [MCP 规范](https://modelcontextprotocol.io/specification/2025-06-18)
-- [MCP 文档：Python SDK](https://modelcontextprotocol.io/docs/sdk/python)
+- [MCP 文档：Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 - [MCP 规范：传输](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 
 ## 与主核 / AI 的关系

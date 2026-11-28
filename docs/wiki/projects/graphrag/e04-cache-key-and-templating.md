@@ -303,7 +303,7 @@ if not self._templates_dir.exists() or not self._templates_dir.is_dir():
 - [graphrag 源码仓库](https://github.com/microsoft/graphrag)
 - [Jinja2 文档：Undefined 类型](https://jinja.palletsprojects.com/en/stable/api/#undefined-types)
 - [graphrag 源码：create_cache_key.py](https://github.com/microsoft/graphrag/blob/main/packages/graphrag-llm/graphrag_llm/cache/create_cache_key.py)
-- [LiteLLM 文档：缓存](https://docs.litellm.ai/docs/completion/caching)
+- [LiteLLM 文档：缓存](https://docs.litellm.ai/docs/proxy/caching)
 
 ## 与主核 / AI 的关系
 

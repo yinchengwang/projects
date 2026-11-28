@@ -73,7 +73,7 @@ refs:
 
 - [AutoGen 源码：_code_executor_agent.py](https://github.com/microsoft/autogen/blob/main/python/packages/autogen-agentchat/src/autogen_agentchat/agents/_code_executor_agent.py)
 - [AutoGen 文档：Code Executor Agent](https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/tutorial/agents.html#code-executor-agent)
-- [AutoGen 文档：代码执行器](https://microsoft.github.io/autogen/stable/user-guide/core-user-guide/components/code-executors.html)
+- [AutoGen 文档：代码执行器](https://microsoft.github.io/autogen/stable/index.html)
 
 ## 与主核 / AI 的关系
 

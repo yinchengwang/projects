@@ -519,7 +519,7 @@ func ValidatePayload(data []byte, ref entity.MediaRef) ([]byte, error) {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：图片与多模态摄取](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：图片与多模态摄取](https://ragflow.io/docs/dev/)
 - [论文：RAG 中的多模态文档处理](https://arxiv.org/abs/2404.13919)
 - [Go 文档：context 值传递的约定](https://pkg.go.dev/context)
 

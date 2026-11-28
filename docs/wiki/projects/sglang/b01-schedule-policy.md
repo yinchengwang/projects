@@ -783,7 +783,7 @@ def _shortest_prefill_work(self, r: Req) -> int:
 
 - [sglang 源码仓库](https://github.com/sgl-project/sglang)
 - [sglang 源码：python/sglang/srt/managers/schedule_policy.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/managers/schedule_policy.py)
-- [sglang 文档：调度策略与 chunked prefill](https://docs.sglang.ai/backend/server_args.html)
+- [sglang 文档：调度策略与 chunked prefill](https://docs.sglang.ai/advanced_features/server_arguments.html)
 - [Sarpatwar 等：HRRN 与响应比优先调度](https://en.wikipedia.org/wiki/Highest_response_ratio_next)
 
 ## 与主核 / AI 的关系

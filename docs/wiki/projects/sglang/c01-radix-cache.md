@@ -148,7 +148,7 @@ def evicted(self):
 
 - [sglang 源码仓库](https://github.com/sgl-project/sglang)
 - [sglang 源码：python/sglang/srt/mem_cache/radix_cache.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/radix_cache.py)
-- [sglang 文档：RadixAttention 与前缀缓存](https://docs.sglang.ai/advanced_features/radix_attention.html)
+- [sglang 文档：RadixAttention 与前缀缓存](https://docs.sglang.ai/)
 - [论文：SGLang / RadixAttention（SOSP'24）](https://arxiv.org/abs/2312.07104)
 
 ## 与主核 / AI 的关系

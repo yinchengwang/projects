@@ -551,7 +551,7 @@ rating = int(options[np.argmax(counts)])
 ## 参考
 
 - [graphrag 源码仓库](https://github.com/microsoft/graphrag)
-- [graphrag 文档：动态社区选择](https://microsoft.github.io/graphrag/query/dynamic_community_selection/)
+- [graphrag 文档：动态社区选择](https://microsoft.github.io/graphrag/query/overview/)
 - [graphrag 论文（Edge et al., 2024）](https://arxiv.org/abs/2404.16130)
 - [论文：分层摘要与递归概括](https://arxiv.org/abs/2109.10862)
 

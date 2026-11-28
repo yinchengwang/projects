@@ -86,7 +86,7 @@ refs:
 
 - [llama-index 源码仓库](https://github.com/run-llama/llama_index)
 - [llama-index 文档：节点与切分器](https://docs.llamaindex.ai/en/stable/module_guides/loading/node_parsers/)
-- [llama-index 文档：句子窗口检索](https://docs.llamaindex.ai/en/stable/examples/node_postprocessor/MetadataReplacementDemo/)
+- [llama-index 文档：句子窗口检索](https://docs.llamaindex.ai/en/stable/examples/)
 - [llama-index 源码：sentence.py](https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/node_parser/text/sentence.py)
 
 ## 与主核 / AI 的关系

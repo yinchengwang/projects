@@ -576,7 +576,7 @@ func ItemsToMaps(items []DocItem) []map[string]any {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：支持的文档格式](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：支持的文档格式](https://ragflow.io/docs/dev/)
 - [论文：PDF 结构化抽取的版面与位置建模](https://arxiv.org/abs/2307.12559)
 - [Go 文档：encoding/json 与自定义 MarshalJSON](https://pkg.go.dev/encoding/json)
 

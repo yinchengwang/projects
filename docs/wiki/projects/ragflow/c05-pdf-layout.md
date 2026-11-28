@@ -512,7 +512,7 @@ if j == 0 && s.LayoutType == pdf.LayoutTypeTable && len(pageNumbers) > 1 {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow DeepDOC 介绍](https://ragflow.io/blog/deepdoc)
+- [ragflow DeepDOC 介绍](https://ragflow.io/docs/dev/)
 - [论文：PDF 多栏版面的阅读顺序重建](https://arxiv.org/abs/2103.10045)
 - [PDF 规范：坐标系统与页面几何](https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf)
 

@@ -574,7 +574,7 @@ FilterMinLength int
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：分块方法](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：分块方法](https://ragflow.io/docs/dev/)
 - [论文：固定窗口与重叠对检索质量的影响](https://arxiv.org/abs/2402.19473)
 - [Unicode 文档：字素簇与码点](https://www.unicode.org/reports/tr29/)
 

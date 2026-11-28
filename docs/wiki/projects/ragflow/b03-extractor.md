@@ -552,9 +552,9 @@ func (c *ExtractorComponent) Outputs() map[string]string {
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：自动关键词与问题](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：自动关键词与问题](https://ragflow.io/docs/dev/)
 - [论文：TF-IDF 与倒排索引检索](https://nlp.stanford.edu/IR-book/)
-- [Elasticsearch 文档：点号在字段名中的含义](https://www.elastic.co/guide/en/elasticsearch/reference/current/field-names.html)
+- [Elasticsearch 文档：点号在字段名中的含义](https://www.elastic.co/guide/en/elasticsearch/reference/current/mapping.html)
 
 ## 与主核 / AI 的关系
 

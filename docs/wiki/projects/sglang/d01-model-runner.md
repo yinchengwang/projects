@@ -214,7 +214,7 @@ def sampling_observer(self, observer):
 - [sglang 源码仓库](https://github.com/sgl-project/sglang)
 - [sglang 源码：python/sglang/srt/model_executor/model_runner.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_executor/model_runner.py)
 - [sglang 源码：python/sglang/srt/model_executor/forward_batch_info.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_executor/forward_batch_info.py)
-- [sglang 文档：核心架构与执行流程](https://docs.sglang.ai/backend/server_arguments.html)
+- [sglang 文档：核心架构与执行流程](https://docs.sglang.ai/advanced_features/server_arguments.html)
 
 ## 与主核 / AI 的关系
 

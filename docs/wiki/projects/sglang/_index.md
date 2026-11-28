@@ -99,7 +99,7 @@ sglang 与 vllm 解决同一个问题——**「怎么让 GPU 每一毫秒都在
 ## 参考
 
 - [sglang 源码仓库](https://github.com/sgl-project/sglang)
-- [sglang 文档：RadixAttention 与前缀缓存](https://docs.sglang.ai/advanced_features/radix_attention.html)
+- [sglang 文档：RadixAttention 与前缀缓存](https://docs.sglang.ai/)
 - [sglang 文档：服务端参数](https://docs.sglang.ai/advanced_features/server_arguments.html)
 - [论文：SGLang / RadixAttention（SOSP'24）](https://arxiv.org/abs/2312.07104)
 

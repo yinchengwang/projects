@@ -405,7 +405,7 @@ else:
 - [llama-index 源码：base/base_auto_retriever.py](https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/base/base_auto_retriever.py)
 - [llama-index 源码：base/base_selector.py](https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/base/base_selector.py)
 - [llama-index 文档：路由器与选择器](https://docs.llamaindex.ai/en/stable/module_guides/querying/router/)
-- [llama-index 文档：向量索引自动检索](https://docs.llamaindex.ai/en/stable/examples/query_engine/vectorindex_auto_retriever/)
+- [llama-index 文档：向量索引自动检索](https://docs.llamaindex.ai/en/stable/examples/)
 
 ## 与主核 / AI 的关系
 

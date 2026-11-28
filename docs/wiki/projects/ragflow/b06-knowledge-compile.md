@@ -721,7 +721,7 @@ return idxMap[pos], end, true
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：RAPTOR 与知识编译](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：RAPTOR 与知识编译](https://ragflow.io/docs/dev/)
 - [论文：RAPTOR——递归摘要树](https://arxiv.org/abs/2401.18059)
 - [论文：ISC——用逐字引文约束 LLM 输出](https://arxiv.org/abs/2402.14445)
 

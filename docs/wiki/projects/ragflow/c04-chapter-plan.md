@@ -546,7 +546,7 @@ func filterAndSortOutlines(outlines []doctype.Outline, totalPages int) []doctype
 ## 参考
 
 - [ragflow 源码仓库](https://github.com/infiniflow/ragflow)
-- [ragflow 文档：大文档的章节切分](https://ragflow.io/docs/dev/configure_knowledge_base)
+- [ragflow 文档：大文档的章节切分](https://ragflow.io/docs/dev/)
 - [PDF 规范：文档大纲（Document Outline）](https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf)
 - [论文：长文档 OCR 的分段并行](https://arxiv.org/abs/2304.02797)
 
