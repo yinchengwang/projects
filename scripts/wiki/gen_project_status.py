@@ -53,6 +53,7 @@ GATES_PASS_PROJECTS = {
     "dify": "待阶段 0B 扩展后入 wiki-rag",
     "vllm": "待阶段 0B 扩展后入 wiki-rag",
     "sglang": "待阶段 0B 扩展后入 wiki-rag",
+    "lmdeploy": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
