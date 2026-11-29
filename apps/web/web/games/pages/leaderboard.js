@@ -8,20 +8,13 @@
 
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
-
-/** 可选的游戏（与游戏中心的入口一致） */
-const GAMES = [
-  { key: "snake", label: "贪吃蛇" },
-  { key: "game2048", label: "2048" },
-  { key: "sudoku", label: "数独" },
-  { key: "match3", label: "消消乐" }
-]
+const common = require("./common.js")
 
 const PAGE = {
   data: {
     title: "排行榜",
     game: "snake",
-    games: GAMES,
+    games: common.GAMES,
     scores: [],
     stats: {},
     loading: false
@@ -45,15 +38,18 @@ const PAGE = {
     })
 
     const rows = (state.scores || []).map(function (s, i) {
-      const rank = i + 1
+      const rank = rankOf(state.scores, i)
       return ui.el("div", { class: "game-rank-row" + (rank === 1 ? " is-top" : "") }, [
         ui.el("span", { class: "game-rank-no", text: String(rank) }),
         ui.el("span", { class: "game-rank-score", text: String(s.score) }),
-        ui.el("span", { class: "game-rank-meta", text: formatTime(s.playedAt) + (s.level ? " · 等级 " + s.level : "") })
+        ui.el("span", { class: "game-rank-meta", text: common.formatTime(s.playedAt) + (s.level ? " · 等级 " + s.level : "") })
       ])
     })
 
     const stats = state.stats || {}
+    // 「我的名次」用服务端的 stats.rank：它的口径是「比我最高分还高的条数 + 1」，
+    // 正是并列共名的竞赛名次，与上面榜单按分数算出的名次一致（同一个口径）。
+    // 榜单只显示前 20 名，服务端这个数则算的是整张表，所以名次来源不同、含义相同。
     const footer = ui.el("div", { class: "game-rank-foot" }, [
       ui.el("span", { text: "最高 " + (stats.best || 0) + " 分" }),
       ui.el("span", { text: "第 " + (stats.rank || 1) + " 名" }),
@@ -67,9 +63,11 @@ const PAGE = {
       ui.panel({
         title: (state.games || []).filter(function (g) { return g.key === state.game })
           .map(function (g) { return g.label })[0] || "成绩",
-        children: [rows.length
-          ? ui.el("div", { class: "game-rank-list" }, rows)
-          : ui.empty("还没有成绩", "去玩一局，这里就有记录了")]
+        children: [state.loading && !rows.length
+          ? ui.empty("读表中…", "马上就好")
+          : (rows.length
+            ? ui.el("div", { class: "game-rank-list" }, rows)
+            : ui.empty("还没有成绩", "去玩一局，这里就有记录了"))]
       }),
       ui.el("div", { class: "game-rank-foot-wrap" }, [footer])
     ])
@@ -105,15 +103,29 @@ const PAGE = {
 }
 
 /**
- * 时间戳转可读串。
- * @param {number} ts
- * @returns {string}
+ * 算第 i 行的名次（并列同名次）。
+ *
+ * 服务端 getScores 不返回 rank 字段（toScore 里没有），
+ * 所以名次只能由前端按分数算。
+ * 口径：名次 = 分数严格高于本行的人数 + 1 —— 同分并列同号，下一档跳号。
+ * 例：[300, 300, 200] → [1, 1, 3]。
+ * 这个口径与服务端 getStats.rank（严格高于我的条数 + 1）一致，
+ * 所以榜单名次与页脚「我的名次」是同一把尺子。
+ *
+ * @param {Array<object>} scores 已按分数倒序排列的榜单
+ * @param {number} i 当前行的下标
+ * @returns {number}
  */
-function formatTime (ts) {
-  if (!ts) return ""
-  const d = new Date(ts)
-  const pad = function (n) { return n < 10 ? "0" + n : String(n) }
-  return (d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes())
+function rankOf (scores, i) {
+  const self = Number(scores[i] && scores[i].score) || 0
+  let above = 0
+  for (let k = 0; k < scores.length; k++) {
+    if (k === i) continue
+    if ((Number(scores[k] && scores[k].score) || 0) > self) above++
+  }
+  return above + 1
 }
+
+if (typeof global !== "undefined" && typeof global.__GAMES_PAGE__ === "function") global.__GAMES_PAGE__(PAGE)
 
 module.exports = PAGE

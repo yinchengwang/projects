@@ -7,19 +7,13 @@
 
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
-
-const GAMES = [
-  { key: "snake", label: "贪吃蛇" },
-  { key: "game2048", label: "2048" },
-  { key: "sudoku", label: "数独" },
-  { key: "match3", label: "消消乐" }
-]
+const common = require("./common.js")
 
 const PAGE = {
   data: {
     title: "历史记录",
     game: "",
-    games: GAMES,
+    games: common.GAMES,
     history: [],
     loading: false
   },
@@ -44,14 +38,11 @@ const PAGE = {
     })
 
     const rows = (state.history || []).map(function (h) {
-      const d = new Date(h.playedAt)
-      const pad = function (n) { return n < 10 ? "0" + n : String(n) }
-      const when = (d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes())
       return ui.el("div", { class: "game-hist-row" }, [
-        ui.el("span", { class: "game-hist-when", text: when }),
-        ui.el("span", { class: "game-hist-game", text: h.game }),
+        ui.el("span", { class: "game-hist-when", text: common.formatTime(h.playedAt) }),
+        ui.el("span", { class: "game-hist-game", text: common.gameLabel(h.game) }),
         ui.el("span", { class: "game-hist-score", text: String(h.score) }),
-        ui.el("span", { class: "game-hist-meta", text: "用时 " + formatDuration(h.durationMs) })
+        ui.el("span", { class: "game-hist-meta", text: "用时 " + common.formatDuration(h.durationMs) })
       ])
     })
 
@@ -60,9 +51,11 @@ const PAGE = {
       ui.el("div", { class: "game-toolbar" }, [picker]),
       ui.panel({
         title: "每一局",
-        children: [rows.length
-          ? ui.el("div", { class: "game-hist-list" }, rows)
-          : ui.empty("还没有记录", "玩一局就有了")]
+        children: [state.loading && !rows.length
+          ? ui.empty("读表中…", "马上就好")
+          : (rows.length
+            ? ui.el("div", { class: "game-hist-list" }, rows)
+            : ui.empty("还没有记录", "玩一局就有了"))]
       })
     ])
   },
@@ -95,19 +88,6 @@ const PAGE = {
   }
 }
 
-/**
- * 毫秒转 时:分:秒。
- * @param {number} ms
- * @returns {string}
- */
-function formatDuration (ms) {
-  const total = Math.floor((Number(ms) || 0) / 1000)
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const s = total % 60
-  const pad = function (n) { return n < 10 ? "0" + n : String(n) }
-  if (h > 0) return h + ":" + pad(m) + ":" + pad(s)
-  return m + ":" + pad(s)
-}
+if (typeof global !== "undefined" && typeof global.__GAMES_PAGE__ === "function") global.__GAMES_PAGE__(PAGE)
 
 module.exports = PAGE

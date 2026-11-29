@@ -18,6 +18,9 @@
    *
    * ui.js / platform.js 也在其中：页面与 vibrate.js 都用 require() 取它们，
    * 而 cjs-loader 的同步 require 只认已载入缓存的模块。
+   *
+   * games/pages/common.js 同样在列：排行榜页与历史记录页 require("./common.js")，
+   * 漏掉它会在浏览器里抛「同步 require 拿到未加载的模块」。
    */
   const PRELOAD = [
     "/shared/ui.js",
@@ -30,7 +33,8 @@
     "/shared/games/match3.js",
     "/shared/games/achievements.js",
     "/shared/games/share.js",
-    "/shared/games/api.js"
+    "/shared/games/api.js",
+    "/games/pages/common.js"
   ]
 
   /** 模块内路径 → 页面文件路径（URL 路径） */

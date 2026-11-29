@@ -32,7 +32,9 @@ const PAGES = [
   "pages/snake",
   "pages/game2048",
   "pages/sudoku",
-  "pages/match3"
+  "pages/match3",
+  "pages/leaderboard",
+  "pages/history"
 ]
 
 /** 加载页面模块并取回页面配置 */
@@ -67,11 +69,31 @@ function createPage (route) {
   return inst
 }
 
+/**
+ * 递归收集指定 class 的节点的文本。
+ *
+ * 比在整页 textContent 里找子串准 —— 分数「200」里也有数字 2，
+ * 只有点名次节点才能断言「第 2 名」到底在不在。
+ * @param {object} node
+ * @param {string} cls
+ * @returns {Array<string>}
+ */
+function textsOfClass (node, cls) {
+  const out = []
+  const walk = function (n) {
+    if (!n) return
+    if (n.className === cls) out.push(n.textContent)
+    ;(n.children || []).forEach(walk)
+  }
+  walk(node)
+  return out
+}
+
 test.beforeEach(function () {
   stub.reset()
 })
 
-test("5 个页面模块都能加载且形状正确", function () {
+test("7 个页面模块都能加载且形状正确", function () {
   PAGES.forEach(function (route) {
     const page = loadPage(route)
     assert.strictEqual(typeof page.render, "function", route + " 应有 render()")
@@ -213,4 +235,105 @@ test("消消乐章节列表 6 章，第 1 章默认解锁", function () {
   assert.strictEqual(page.state.chapters.length, 6)
   assert.strictEqual(page.state.chapters[0].unlocked, true)
   page.onUnmount()
+})
+
+test("排行榜页渲染出分数、时间与等级", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [{ id: 1, score: 300, playedAt: new Date(2026, 0, 5, 9, 8).getTime(), level: 3 }],
+    stats: { best: 300, plays: 5, avg: 120, rank: 1 }
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("300") >= 0, "应显示分数：" + text.slice(0, 200))
+  assert.ok(text.indexOf("1-05 09:08") >= 0, "应显示格式化时间：" + text.slice(0, 200))
+  assert.ok(text.indexOf("等级 3") >= 0, "应显示等级：" + text.slice(0, 200))
+  assert.ok(text.indexOf("第 1 名") >= 0, "应显示我的名次：" + text.slice(0, 200))
+})
+
+test("排行榜页并列分数显示并列名次 1、1、3", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [
+      { id: 1, score: 300 },
+      { id: 2, score: 300 },
+      { id: 3, score: 200 }
+    ]
+  })
+  const node = page.render(page.state)
+  // 同分同号，下一档跳号：1、1、3（不是 1、2、3）
+  assert.deepStrictEqual(textsOfClass(node, "game-rank-no"), ["1", "1", "3"])
+})
+
+test("排行榜页名次按分数严格高于自己计数", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [
+      { id: 1, score: 400 },
+      { id: 2, score: 350 },
+      { id: 3, score: 300 },
+      { id: 4, score: 300 },
+      { id: 5, score: 300 }
+    ]
+  })
+  const node = page.render(page.state)
+  // 300 分三行并列第 3 名
+  assert.deepStrictEqual(textsOfClass(node, "game-rank-no"), ["1", "2", "3", "3", "3"])
+})
+
+test("排行榜页空态时给出提示", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, { scores: [], stats: {} })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("还没有成绩") >= 0, "应有空态提示：" + text.slice(0, 200))
+})
+
+test("排行榜页读表中显示加载提示", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, { scores: [], stats: {}, loading: true })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("读表中") >= 0, "应有加载提示：" + text.slice(0, 200))
+})
+
+test("历史页渲染出时间、中文游戏名、分数与用时", function () {
+  const page = loadPage("pages/history")
+  page.state = Object.assign({}, page.data, {
+    history: [{
+      id: 1,
+      game: "game2048",
+      score: 50,
+      playedAt: new Date(2026, 0, 5, 9, 8).getTime(),
+      durationMs: 65000
+    }]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("1-05 09:08") >= 0, "应显示格式化时间：" + text.slice(0, 200))
+  assert.ok(text.indexOf("2048") >= 0, "应显示中文游戏名而非原始 key：" + text.slice(0, 200))
+  assert.ok(text.indexOf("game2048") < 0, "不应出现原始 key：" + text.slice(0, 200))
+  assert.ok(text.indexOf("50") >= 0, "应显示分数：" + text.slice(0, 200))
+  assert.ok(text.indexOf("用时 1:05") >= 0, "应显示用时：" + text.slice(0, 200))
+})
+
+test("历史页用时超过一小时走 时:分:秒 分支", function () {
+  const page = loadPage("pages/history")
+  page.state = Object.assign({}, page.data, {
+    history: [{ id: 1, game: "snake", score: 10, playedAt: 1, durationMs: 3725000 }]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("用时 1:02:05") >= 0, "应显示 时:分:秒：" + text.slice(0, 200))
+})
+
+test("历史页缺 playedAt 时不出现 NaN", function () {
+  const page = loadPage("pages/history")
+  page.state = Object.assign({}, page.data, {
+    history: [{ id: 1, game: "snake", score: 10, playedAt: undefined, durationMs: 1000 }]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("NaN") < 0, "缺 playedAt 不应出现 NaN：" + text.slice(0, 200))
+})
+
+test("历史页空态时给出提示", function () {
+  const page = loadPage("pages/history")
+  page.state = Object.assign({}, page.data, { history: [] })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("还没有记录") >= 0, "应有空态提示：" + text.slice(0, 200))
 })

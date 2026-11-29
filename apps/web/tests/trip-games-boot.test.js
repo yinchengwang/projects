@@ -91,6 +91,50 @@ function makeNode (tag) {
 }
 
 /**
+ * 沙箱里的假接口数据。
+ *
+ * 排行榜页与历史记录页的 refresh() 会真的 fetch /api/games/...，
+ * 沙箱里没有真服务端，所以这里造一份固定数据，
+ * 让「有数据的分支」也能被跑到 —— 页面模块加载时不会触发 refresh，
+ * 只有显式调 refresh() 才会走到 require("shared/games/api.js") 那条路。
+ */
+const API_RESPONSES = {
+  "/api/games/scores": {
+    ok: true,
+    scores: [
+      { id: 1, game: "snake", score: 300, level: 3, durationMs: 65000, playedAt: 1767586080000 },
+      { id: 2, game: "snake", score: 300, level: 2, durationMs: 61000, playedAt: 1767586000000 },
+      { id: 3, game: "snake", score: 200, level: 1, durationMs: 55000, playedAt: 1767585900000 }
+    ]
+  },
+  "/api/games/scores/stats": {
+    ok: true,
+    stats: { game: "snake", best: 300, plays: 3, avg: 266, rank: 1 }
+  },
+  "/api/games/history": {
+    ok: true,
+    history: [
+      { id: 1, game: "snake", score: 300, level: 3, durationMs: 65000, playedAt: 1767586080000 },
+      { id: 2, game: "game2048", score: 128, level: 2, durationMs: 3725000, playedAt: 1767585900000 }
+    ]
+  }
+}
+
+/**
+ * 判断 URL 是不是沙箱要伪造的接口路径。
+ * @param {string} url
+ * @returns {object|null} 对应的响应体，null 表示不是接口路径
+ */
+function apiResponseFor (url) {
+  const clean = String(url).split("?")[0]
+  const keys = Object.keys(API_RESPONSES)
+  for (let i = 0; i < keys.length; i++) {
+    if (clean === keys[i]) return API_RESPONSES[keys[i]]
+  }
+  return null
+}
+
+/**
  * 造浏览器沙箱并执行模块入口。
  * @param {string} module "trip" 或 "games"
  * @param {string} pathname 初始地址
@@ -155,6 +199,18 @@ function bootModule (module, pathname) {
     encodeURIComponent: encodeURIComponent,
     decodeURIComponent: decodeURIComponent,
     fetch: function (url) {
+      // 接口路径走假数据：/api/games/... 在磁盘上没有对应文件，
+      // 不特判的话必然 404，页面的「有数据」分支永远跑不到。
+      const apiBody = apiResponseFor(url)
+      if (apiBody) {
+        const body = JSON.stringify(apiBody)
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          text: function () { return Promise.resolve(body) },
+          json: function () { return Promise.resolve(JSON.parse(body)) }
+        })
+      }
       const abs = toDisk(url)
       if (!fs.existsSync(abs)) {
         return Promise.resolve({ ok: false, status: 404, text: function () { return Promise.resolve("") } })
@@ -246,5 +302,76 @@ test("games：7 个页面模块都能经 cjs-loader 加载并渲染", function (
         })
       })
     }, Promise.resolve())
+  })
+})
+
+/**
+ * 给页面实例补上 setData（与 browser.js 的 attach 一致）。
+ * @param {object} page
+ */
+function attachSetData (page) {
+  page.setData = function (patch) {
+    Object.keys(patch || {}).forEach(function (key) {
+      page.state[key] = patch[key]
+    })
+  }
+}
+
+test("games：排行榜页 refresh 后真的拉到数据（守住 PRELOAD 里的 api.js）", function () {
+  const { sandbox } = bootModule("games", "/games/pages/index")
+  return new Promise(function (resolve) { setTimeout(resolve, 500) }).then(function () {
+    return sandbox.CJS.load("/games/pages/leaderboard.js").then(function (page) {
+      page.state = Object.assign({}, page.data)
+      attachSetData(page)
+      // refresh 内部 require("shared/games/api.js")：
+      // 若 PRELOAD 漏了它，浏览器侧的同步 require 会抛「同步 require 拿到未加载的模块」
+      return page.refresh().then(function () {
+        assert.strictEqual(page.state.scores.length, 3, "应拉到 3 条成绩")
+        assert.strictEqual(page.state.scores[0].score, 300)
+        assert.strictEqual(page.state.stats.best, 300)
+        assert.strictEqual(page.state.loading, false, "拉完后不该还在 loading")
+        const text = page.render(page.state).textContent
+        assert.ok(text.indexOf("300") >= 0, "应渲染出分数：" + text.slice(0, 200))
+        assert.ok(text.indexOf("游戏数据") < 0, "不应有报错文案")
+      })
+    })
+  })
+})
+
+test("games：历史页 refresh 后真的拉到数据（守住 PRELOAD 里的 api.js）", function () {
+  const { sandbox } = bootModule("games", "/games/pages/index")
+  return new Promise(function (resolve) { setTimeout(resolve, 500) }).then(function () {
+    return sandbox.CJS.load("/games/pages/history.js").then(function (page) {
+      page.state = Object.assign({}, page.data)
+      attachSetData(page)
+      return page.refresh().then(function () {
+        assert.strictEqual(page.state.history.length, 2, "应拉到 2 条历史")
+        assert.strictEqual(page.state.history[0].score, 300)
+        assert.strictEqual(page.state.loading, false, "拉完后不该还在 loading")
+        const text = page.render(page.state).textContent
+        assert.ok(text.indexOf("300") >= 0, "应渲染出分数：" + text.slice(0, 200))
+        assert.ok(text.indexOf("2048") >= 0, "应渲染出中文游戏名：" + text.slice(0, 200))
+      })
+    })
+  })
+})
+
+test("games：排行榜页刷新失败时不炸页且 loading 归位", function () {
+  const { sandbox } = bootModule("games", "/games/pages/index")
+  return new Promise(function (resolve) { setTimeout(resolve, 500) }).then(function () {
+    return sandbox.CJS.load("/games/pages/leaderboard.js").then(function (page) {
+      page.state = Object.assign({}, page.data)
+      attachSetData(page)
+      // 把 fetch 换成必失败的版本，走 catch 分支
+      sandbox.fetch = function () {
+        return Promise.resolve({ ok: false, status: 500, text: function () { return Promise.resolve("") } })
+      }
+      return page.refresh().then(function () {
+        assert.strictEqual(page.state.loading, false, "失败后 loading 应归位")
+        assert.strictEqual(page.state.scores.length, 0)
+        const text = page.render(page.state).textContent
+        assert.ok(text.indexOf("NaN") < 0, "失败态不应出现 NaN：" + text.slice(0, 200))
+      })
+    })
   })
 })
