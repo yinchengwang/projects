@@ -77,6 +77,11 @@ function openDb (dbPath) {
    * @returns {object}
    */
   function toScore (row) {
+    // detail 列存了非法 JSON 时回退 null，避免整个查询抛异常
+    let detail = null
+    if (row.detail) {
+      try { detail = JSON.parse(row.detail) } catch (e) { detail = null }
+    }
     return {
       id: row.id,
       game: row.game,
@@ -85,7 +90,7 @@ function openDb (dbPath) {
       durationMs: row.duration_ms,
       steps: row.steps,
       hints: row.hints,
-      detail: row.detail ? JSON.parse(row.detail) : null,
+      detail: detail,
       playedAt: row.played_at
     }
   }
@@ -178,13 +183,21 @@ function openDb (dbPath) {
       const where = []
       const params = []
       if (o.game) { where.push("game = ?"); params.push(String(o.game)) }
-      if (o.from) { where.push("played_at >= ?"); params.push(Number(o.from)) }
-      if (o.to) { where.push("played_at <= ?"); params.push(Number(o.to)) }
+      // 显式判断，避免 from/to 为 0 时被当成「未传」而静默忽略
+      if (o.from !== undefined && o.from !== null) {
+        where.push("played_at >= ?")
+        params.push(Number(o.from))
+      }
+      if (o.to !== undefined && o.to !== null) {
+        where.push("played_at <= ?")
+        params.push(Number(o.to))
+      }
       const sql = "SELECT * FROM scores" +
         (where.length ? " WHERE " + where.join(" AND ") : "") +
         " ORDER BY played_at DESC LIMIT ?"
       params.push(lim)
-      const rows = db.prepare(sql).all.apply(db.prepare(sql), params)
+      const stmt = db.prepare(sql)
+      const rows = stmt.all.apply(stmt, params)
       return rows.map(toScore)
     },
 
