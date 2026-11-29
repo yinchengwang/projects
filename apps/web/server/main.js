@@ -42,14 +42,35 @@ function loadDotEnv (file) {
   return loaded
 }
 
+/**
+ * 决定数据库文件路径。
+ *
+ * 抽成纯函数是为了能直接测「决策对不对」—— 之前这段逻辑只写在
+ * main() 里，测试只能把源码抄一遍再断言抄对了的副本，对 main.js
+ * 零覆盖。
+ *
+ * 优先级：
+ *   1. env.GAMES_DB_PATH —— 启动器（launch.js）注入的安装目录路径
+ *   2. 开发期默认路径 apps/web/data/games.db
+ *
+ * **不修改传入的 env** —— 调用方自己决定要不要把结果写回 process.env。
+ *
+ * @param {object} [env] 环境变量对象；不传则取 process.env
+ * @returns {string} 数据库文件绝对路径
+ */
+function resolveDbPath (env) {
+  const e = env || process.env
+  const fromEnv = e.GAMES_DB_PATH
+  if (fromEnv) return String(fromEnv)
+  const { defaultDbPath } = require("./games-db.js")
+  return defaultDbPath()
+}
+
 function main () {
   loadDotEnv()
   const port = Number(process.env.PORT || 5173)
   // 数据库目录：安装后指向安装目录，开发时在 apps/web/data/
-  if (!process.env.GAMES_DB_PATH) {
-    const { defaultDbPath } = require("./games-db.js")
-    process.env.GAMES_DB_PATH = defaultDbPath()
-  }
+  process.env.GAMES_DB_PATH = resolveDbPath(process.env)
   const app = createApp()
   app.listen(port).then(function (p) {
     console.log("应用已启动：http://127.0.0.1:" + p)
@@ -68,4 +89,4 @@ if (require.main === module) {
   main()
 }
 
-module.exports = { main: main, loadDotEnv: loadDotEnv }
+module.exports = { main: main, loadDotEnv: loadDotEnv, resolveDbPath: resolveDbPath }

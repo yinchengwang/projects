@@ -138,14 +138,34 @@ Section "Uninstall"
   ; 数据库**故意保留** —— 里面是用户的成绩与排行榜，删了就没了，
   ; 装回来还能接着看。
   ;
-  ; **绝不能删 games.db-wal**：SQLite 开着 WAL 模式，最近提交的数据
+  ; **三个文件一个都不删**：games.db、games.db-wal、games.db-shm。
+  ;
+  ; 为什么连 games.db-shm 也不删：
+  ; -shm 是 WAL 模式的 wal-index（进程间共享内存索引）。卸载时
+  ; launch.js --stop 用的是 process.kill()（Windows 上是 TerminateProcess），
+  ; 那是**硬杀** —— 没有 db.close()、没有 checkpoint，所以 -shm 必然残留。
+  ; 而 launch.js 发完 kill 就返回，并不等服务进程真正退出，
+  ; 卸载器执行到这里时服务**可能还活着并持有 -shm**。
+  ; 在它仍被打开时删共享内存文件是危险动作。
+  ;
+  ; 而且 SQLite 官方说 wal-index 的 backing file 在最后一个连接断开时
+  ; 会被删掉 —— 也就是说**服务真死了之后 SQLite 自己会收拾 -shm**，
+  ; 我们手动删是零收益。留着它也无害：下次开库时 SQLite 会校验并
+  ; 按需重建 wal-index。
+  ;
+  ; 为什么 games.db-wal 绝对不能删：SQLite 开着 WAL 模式，最近提交的数据
   ; （包括建表语句）还留在 -wal 里没落盘到 games.db —— 实测强杀服务后
   ; games.db 只有 4096 字节（纯文件头），表和行全在 -wal 里。
   ; 删掉 -wal = 把用户成绩直接删掉。
-  ; -shm 是共享内存索引，服务停了就没用了，删掉无妨。
-  Delete "$INSTDIR\games.db-shm"
+  ;
+  ; 结论：三个文件一起留着，重装时 SQLite 全部自洽。
 
-  ; 只删空目录：games.db 还在时目录非空，RMDir 会失败（留着正是想要的）
+  ; 这条**必然失败**，是刻意保留安装目录的手段。
+  ; 卸载后 $INSTDIR 里只剩数据库那三个文件，目录非空，
+  ; 而 NSIS 的 RMDir（不带 /r）只调 RemoveDirectory()，
+  ; 非空目录删不掉 —— 它 100% 失败，不是「有时能删」。
+  ; 失败是静默的（脚本里没有 IfErrors），所以这里只是留个目录壳，
+  ; 壳里装着用户的成绩。要动目录里的东西请看上面的注释。
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"

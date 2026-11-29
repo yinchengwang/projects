@@ -157,6 +157,25 @@ function notify (text) {
 }
 
 /**
+ * 组出服务进程的环境变量。
+ *
+ * 抽成纯函数是为了能直接测「注入的 GAMES_DB_PATH 对不对」——
+ * 之前只能对 launch.js 的源码做字符串匹配，改个写法就漏。
+ *
+ * @param {number} port 服务端口
+ * @param {object} [base] 基础环境变量，默认 process.env
+ * @returns {object} 完整的环境变量
+ */
+function buildServerEnv (port, base) {
+  const b = base || process.env
+  return Object.assign({}, b, {
+    PORT: String(port),
+    AI_TIMER_ROOT: AI_TIMER_DIR,
+    GAMES_DB_PATH: path.join(HOME, "games.db")
+  })
+}
+
+/**
  * 启动服务。
  * @returns {Promise<number>} 端口
  */
@@ -173,11 +192,7 @@ async function startServer () {
 
   const child = spawn(nodeExe, [entry], {
     cwd: APP_DIR,
-    env: Object.assign({}, process.env, {
-      PORT: String(port),
-      AI_TIMER_ROOT: AI_TIMER_DIR,
-      GAMES_DB_PATH: path.join(HOME, "games.db")
-    }),
+    env: buildServerEnv(port),
     detached: true,
     stdio: "ignore",
     windowsHide: true
@@ -243,4 +258,10 @@ if (require.main === module) {
   })
 }
 
-module.exports = { stopServer: stopServer, ping: ping, RUNTIME: RUNTIME }
+module.exports = {
+  stopServer: stopServer,
+  ping: ping,
+  RUNTIME: RUNTIME,
+  buildServerEnv: buildServerEnv,
+  HOME: HOME
+}
