@@ -398,7 +398,9 @@ const PAGE = {
       // level 记难度编号（0 简单 / 1 中等 / 2 困难）——
       // 难度系数（1 / 1.5 / 2）只是计分用的倍率，不是「等级」，
       // 写进 level 会让排行榜显示成「等级 1.5」，用户看不懂。
-      // 系数另存到 detail.difficultyFactor，便于审计。
+      // 系数另存到 detail.difficultyFactor，只作审计留痕：
+      // 页面不消费它（level 列的老数据是系数语义，真实难度无法从它反推，
+      // 详见 pages/common.js 里 SUDOKU_AMBIGUOUS_LEVEL 的说明）。
       level: difficulty,
       // 用掉的提示次数写进 hints，可审计
       hints: usedHints,

@@ -330,6 +330,23 @@ test("三消成绩带关卡号（level 字段）", async function () {
 
 // ==================== 成绩字段完整性 ====================
 
+test("数独每条成绩都带 detail.difficultyFactor（难度系数）", async function () {
+  // 新记录一定能靠 difficultyFactor 认出来 —— 但老记录没有这个字段，
+  // 所以渲染端不能只靠它判新旧（level === 1 仍是歧义值）。
+  // 这条用例守住「写入端每次都带 difficultyFactor」，
+  // 保证它继续能当审计留痕用。
+  const simple = await playSudoku(1, 3)
+  const medium = await playSudoku(4, 3)
+  const hard = await playSudoku(7, 3)
+  assert.strictEqual(simple.detail.difficultyFactor, 1)
+  assert.strictEqual(medium.detail.difficultyFactor, 1.5)
+  assert.strictEqual(hard.detail.difficultyFactor, 2)
+  // 三个难度各自都写进 detail（不只是系数）
+  assert.strictEqual(simple.detail.difficulty, 0)
+  assert.strictEqual(medium.detail.difficulty, 1)
+  assert.strictEqual(hard.detail.difficulty, 2)
+})
+
 test("4 个游戏的成绩都带 level 字段（不再是 NULL）", async function () {
   const snake = createPage("pages/snake")
   const snakeApi = fakeApi()

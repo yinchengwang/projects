@@ -12,6 +12,7 @@ dom.install()
 
 const PAGE = require("../web/games/pages/leaderboard.js")
 const HISTORY_PAGE = require("../web/games/pages/history.js")
+const common = require("../web/games/pages/common.js")
 
 /** 假 api */
 function fakeApi (payload) {
@@ -153,4 +154,44 @@ test("历史页刷新后拿到数据", async function () {
   page.api = fakeApi({ history: [{ id: 1, score: 50, playedAt: 1 }] })
   await page.refresh()
   assert.strictEqual(page.state.history.length, 1)
+})
+
+// ==================== level 文案（common.levelSuffix） ====================
+
+test("levelSuffix：数独 level 1 是歧义值，返回空串", function () {
+  // 新语义下 1 = 中等，旧语义下 1 = 简单系数 —— 无法区分，宁可少显示
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 1 }), "")
+})
+
+test("levelSuffix：数独老数据（系数语义）不硬编难度名", function () {
+  // 1.5 在两种语义下都不是合法索引 → 空串
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 1.5 }), "")
+  // 越界值同样空串
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 7 }), "")
+  // 2 两种语义都是困难 → 可以显示
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 2 }), " · 难度 困难")
+  // 0 只可能来自新语义（简单）
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 0 }), " · 难度 简单")
+})
+
+test("levelSuffix：数独新数据（索引语义）显示对应难度名", function () {
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 0 }), " · 难度 简单")
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 2 }), " · 难度 困难")
+  // 歧义值 1 不显示
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: 1 }), "")
+})
+
+test("levelSuffix：贪吃蛇 / 2048 的 level 是噪音，不显示", function () {
+  assert.strictEqual(common.levelSuffix({ game: "snake", level: 1 }), "")
+  assert.strictEqual(common.levelSuffix({ game: "game2048", level: 1 }), "")
+})
+
+test("levelSuffix：三消显示关卡号", function () {
+  assert.strictEqual(common.levelSuffix({ game: "match3", level: 3 }), " · 第 3 关")
+})
+
+test("levelSuffix：缺 level 或缺整条记录时返回空串", function () {
+  assert.strictEqual(common.levelSuffix({ game: "sudoku" }), "")
+  assert.strictEqual(common.levelSuffix({ game: "sudoku", level: null }), "")
+  assert.strictEqual(common.levelSuffix(null), "")
 })

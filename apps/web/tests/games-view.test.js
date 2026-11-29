@@ -483,7 +483,8 @@ test("排行榜页的 level 文案按游戏区分，不出现无意义的「等�
     scores: [
       { id: 1, game: "snake", score: 300, level: 1 },
       { id: 2, game: "game2048", score: 200, level: 1 },
-      { id: 3, game: "sudoku", score: 100, level: 1 },
+      // 数独用 level 2（困难）—— level 1 是新旧语义含义相反的歧义值，不显示
+      { id: 3, game: "sudoku", score: 100, level: 2 },
       { id: 4, game: "match3", score: 50, level: 3 }
     ]
   })
@@ -491,7 +492,7 @@ test("排行榜页的 level 文案按游戏区分，不出现无意义的「等�
   // 贪吃蛇 / 2048 的 level 恒为 1，是噪音，整句不显示
   assert.ok(text.indexOf("等级") < 0, "不应出现「等级」字样：" + text.slice(0, 200))
   // 数独的 level 是难度索引 → 显示难度名，不显示倍率
-  assert.ok(text.indexOf("难度 中等") >= 0, "数独应显示难度名：" + text.slice(0, 200))
+  assert.ok(text.indexOf("难度 困难") >= 0, "数独应显示难度名：" + text.slice(0, 200))
   assert.ok(text.indexOf("等级 1") < 0, "数独不该显示「等级 1」：" + text.slice(0, 200))
   assert.ok(text.indexOf("1.5") < 0, "难度倍率不该出现在榜上：" + text.slice(0, 200))
   // 三消显示关卡号
@@ -506,6 +507,52 @@ test("排行榜页数独难度索引越界时不硬编一个名字", function ()
   const text = page.render(page.state).textContent
   assert.ok(text.indexOf("难度") < 0, "越界难度不该硬编名字：" + text.slice(0, 200))
   assert.ok(text.indexOf("undefined") < 0, "不该出现 undefined：" + text.slice(0, 200))
+})
+
+test("数独 level = 1 是歧义值，不显示难度（宁可少显示也不要显示错）", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    // 老记录（系数语义）：level 1 = 简单系数
+    scores: [{ id: 1, game: "sudoku", score: 100, level: 1 }]
+  })
+  const text = page.render(page.state).textContent
+  // 新语义下 1 是「中等」，旧语义下 1 是「简单」—— 无法区分，一律不显示
+  assert.ok(text.indexOf("难度") < 0, "歧义值不该显示难度文案：" + text.slice(0, 200))
+  assert.ok(text.indexOf("中等") < 0, "老简单局不该显示成「难度 中等」：" + text.slice(0, 200))
+  assert.ok(text.indexOf("undefined") < 0, "不该出现 undefined：" + text.slice(0, 200))
+})
+
+test("数独老数据（难度系数语义）不显示难度文案", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [
+      { id: 1, game: "sudoku", score: 100, level: 1 },   // 老：简单系数
+      { id: 2, game: "sudoku", score: 150, level: 1.5 }, // 老：中等系数
+      { id: 3, game: "sudoku", score: 200, level: 2 }     // 老：困难系数（含义一致，可显示）
+    ]
+  })
+  const text = page.render(page.state).textContent
+  // 1 与 1.5 都无法可靠解读 → 不显示
+  assert.ok(text.indexOf("难度 中等") < 0, "歧义值不该显示「难度 中等」：" + text.slice(0, 200))
+  assert.ok(text.indexOf("难度 简单") < 0, "不该显示「难度 简单」：" + text.slice(0, 200))
+  // 2 在新旧两种语义下都是困难 → 可以显示
+  assert.ok(text.indexOf("难度 困难") >= 0, "level 2 应显示「难度 困难」：" + text.slice(0, 200))
+})
+
+test("数独新数据（难度索引语义）显示对应的难度名", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [
+      { id: 1, game: "sudoku", score: 100, level: 0 }, // 新：简单
+      { id: 2, game: "sudoku", score: 150, level: 1 }, // 新：中等（歧义值 → 不显示）
+      { id: 3, game: "sudoku", score: 200, level: 2 }  // 新：困难
+    ]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("难度 简单") >= 0, "level 0 应显示「难度 简单」：" + text.slice(0, 200))
+  assert.ok(text.indexOf("难度 困难") >= 0, "level 2 应显示「难度 困难」：" + text.slice(0, 200))
+  // level 1 是歧义值 —— 新语义是「中等」，老语义是「简单」，无法区分 → 不显示
+  assert.ok(text.indexOf("难度 中等") < 0, "歧义值不该显示「难度 中等」：" + text.slice(0, 200))
 })
 
 test("排行榜页并列分数显示并列名次 1、1、3", function () {
@@ -621,4 +668,28 @@ test("历史页空态时给出提示", function () {
   page.state = Object.assign({}, page.data, { history: [] })
   const text = page.render(page.state).textContent
   assert.ok(text.indexOf("还没有记录") >= 0, "应有空态提示：" + text.slice(0, 200))
+})
+
+test("历史页也显示关卡 / 难度文案（与排行榜页信息量一致）", function () {
+  const page = loadPage("pages/history")
+  page.state = Object.assign({}, page.data, {
+    history: [
+      { id: 1, game: "match3", score: 3000, playedAt: 1, durationMs: 1000, level: 3 },
+      // 数独 level 2（困难）—— level 1 是歧义值，不显示
+      { id: 2, game: "sudoku", score: 200, playedAt: 1, durationMs: 1000, level: 2 }
+    ]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("第 3 关") >= 0, "历史页应显示关卡号：" + text.slice(0, 200))
+  assert.ok(text.indexOf("难度 困难") >= 0, "历史页应显示难度名：" + text.slice(0, 200))
+})
+
+test("历史页数独歧义值不显示难度文案（宁可少显示也不要显示错）", function () {
+  const page = loadPage("pages/history")
+  page.state = Object.assign({}, page.data, {
+    history: [{ id: 1, game: "sudoku", score: 100, playedAt: 1, durationMs: 1000, level: 1 }]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("难度") < 0, "歧义值不该显示难度文案：" + text.slice(0, 200))
+  assert.ok(text.indexOf("中等") < 0, "老简单局不该显示成「难度 中等」：" + text.slice(0, 200))
 })

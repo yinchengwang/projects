@@ -80,10 +80,33 @@ const LEVEL_LABELS = {
 }
 
 /**
+ * 数独 level 的歧义值。
+ *
+ * 数独的 level 列在开发窗口里换过一次语义：
+ * 旧语义写难度系数（简单 1 / 中等 1.5 / 困难 2），
+ * 新语义写难度索引（0 简单 / 1 中等 / 2 困难）。
+ *
+ * 只有 1 在两种语义下都合法 —— 而含义相反：
+ * 新语义下 1 是「中等」，旧语义下 1 是「简单」。
+ * 同一个值两种含义，**无法区分**：
+ * 新记录才带 detail.difficultyFactor（难度系数），
+ * 但老记录根本没有这个字段，也没有别的字段能反推系数
+ * （detail.difficulty 只在 detail 整体存在时才有意义，老行常常整个 detail 都没有），
+ * 所以只能一刀切：一律不显示。
+ *
+ * 0 只可能来自新语义（旧语义没有 0），2 两种语义都是「困难」——
+ * 这两个值可以放心显示。
+ */
+const SUDOKU_AMBIGUOUS_LEVEL = 1
+
+/**
  * 把一条成绩的 level 渲染成一句人能看懂的话。
  *
  * 渲染不出来时返回空串 —— 调用方直接拼在文案后面，
  * 空串就等于这句话不存在，不会留下「· 」这种半截标点。
+ *
+ * 数独的难度文案（detail.difficultyFactor）只在这里做审计留痕，
+ * 页面不消费它 —— 真实难度无法从 level 列反推（见 SUDOKU_AMBIGUOUS_LEVEL）。
  *
  * @param {object} s 一条成绩（要有 game 与 level）
  * @returns {string} 形如「 · 难度 中等」「 · 第 3 关」
@@ -95,6 +118,9 @@ function levelSuffix (s) {
   const conf = LEVEL_LABELS[s.game]
   if (!conf) return ""
   if (conf.values) {
+    // 歧义值（新旧两种语义含义相反）：不显示，
+    // 宁可少显示也不要显示错 —— 「难度 中等」写在老简单局上就是错文案
+    if (Number(level) === SUDOKU_AMBIGUOUS_LEVEL) return ""
     const name = conf.values[Number(level)]
     // 难度索引越界（老数据里存过系数 1 / 1.5 / 2）时不硬编一个名字
     if (!name) return ""
