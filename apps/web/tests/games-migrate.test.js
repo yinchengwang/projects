@@ -15,6 +15,7 @@ const {
   MIGRATION_VERSION,
   MIGRATION_DONE_PREFIX
 } = require("../shared/games/migrate.js")
+const { scoreMigrationItemKey } = require("../shared/games/constants.js")
 
 /** 造一个假 storage */
 function fakeStorage (data) {
@@ -543,6 +544,26 @@ test("迁移写入的成绩带条目标识（服务端靠它去重）", async fu
   const sudoku = api.calls.scores.filter(function (s) { return s.game === "sudoku" })[0]
   assert.ok(sudoku, "sudoku 最高分应该被迁")
   assert.strictEqual(sudoku.detail.itemKey, "score:sudoku")
+})
+
+test("客户端写的条目标识与服务端反推老行时拼的是同一个字符串", async function () {
+  // 服务端给「detail 里没有 itemKey 的老迁移行」补标识时，
+  // 用的是 score:<游戏名>。客户端新写的标识必须与它逐字相同，
+  // 否则老行补不出标识，新迁移也命中不了老行 → 重复行永远清不掉。
+  const st = fakeStorage({
+    games_snake: JSON.stringify({ bestScore: 320 }),
+    games_sudoku: JSON.stringify({ bestScore: 100 })
+  })
+  const api = fakeApi()
+  await migrateFromLocalStorage(api, st)
+
+  const written = api.calls.scores.map(function (s) { return s.detail.itemKey })
+  assert.ok(written.indexOf(scoreMigrationItemKey("snake")) !== -1,
+    "snake 的标识应与服务端反推的一致，实际：" + written.join(","))
+  assert.ok(written.indexOf(scoreMigrationItemKey("sudoku")) !== -1,
+    "sudoku 的标识应与服务端反推的一致，实际：" + written.join(","))
+  // 与服务端反推规则逐字对齐
+  assert.strictEqual(scoreMigrationItemKey("snake"), "score:snake")
 })
 
 test("条目标识用章节在源数据里的序号（改章节 id 不影响去重）", async function () {

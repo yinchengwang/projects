@@ -23,7 +23,8 @@ const {
   MIGRATED_FROM,
   MIGRATION_ITEM_KEY,
   isAllowedMetaKey,
-  isValidMigrationItemKey
+  isValidMigrationItemKey,
+  scoreMigrationItemKey
 } = require("../shared/games/constants.js")
 
 /** 建表语句 */
@@ -68,6 +69,21 @@ function defaultDbPath () {
 }
 
 /**
+ * 判断 detail 是不是「老版本迁移写的行」。
+ *
+ * 老版本的迁移只往 scores 表写「某游戏的最高分」这一类成绩，
+ * detail 里只有 { migrated: true, from: "localStorage" }，没有条目标识。
+ *
+ * @param {object} detail detail 对象（可能是 undefined）
+ * @returns {boolean} 是不是老版本迁移写的行
+ */
+function isLegacyMigratedRow (detail) {
+  if (!detail || typeof detail !== "object") return false
+  if (detail.migrated !== true) return false
+  return detail.from === MIGRATED_FROM
+}
+
+/**
  * 从 detail 里取出迁移条目标识。
  *
  * 只有同时满足三个条件才算「迁移成绩」：
@@ -95,19 +111,21 @@ function migrationItemKey (detail) {
  *
  * 幂等：可以反复调用。
  *
- * 三步，顺序不能换：
+ * 四步，顺序不能换：
  * 1. 加列（已存在会抛「duplicate column name」，忽略即可）；
- * 2. **回填** —— 把已有行 detail 里的条目标识写进新列。
- *    老库里已经有迁移写进去的成绩（detail 里带 itemKey），
- *    不回填的话它们不会被去重，历史重复行也合并不掉；
- * 3. 合并历史重复行 + 加唯一索引。
- *    加唯一索引之前必须先合并 —— 库里若已存在同 (game, migrated_item) 的两行，
- *    CREATE UNIQUE INDEX 会直接失败。
- *    合并规则：同一个 (game, migrated_item) 只留 id 最小的那一行（最早写入的），
- *    其余删掉 —— 这样用户的最高分值不会被后来的重复行改写。
+ * 2. **合并历史重复行 + 回填** —— 把 detail 里的条目标识（老行按 score:<游戏名> 反推）
+ *    写进新列，并把同 (game, 条目标识) 的多行归并成一行（分数取最高）。
+ *    先合并后回填：合并完同一标识就只剩一行，回填时不会再撞唯一约束。
+ * 3. 加唯一索引 —— 库里若还有同 (game, 条目标识) 的两行，
+ *    CREATE UNIQUE INDEX 会失败；失败只记警告（退化成「没有去重」）。
  *
- * 只处理「迁移来的行」（detail 里带 migrated 标记与条目标识），
+ * 只处理「迁移来的行」（detail 里带 migrated 标记），
  * 正常游戏写入的行不受影响 —— 每一局都是独立的一局，不能去重。
+ *
+ * **这一步的任何一步都不允许把异常抛给调用方**：
+ * 开库失败意味着整个游戏模块起不来，代价远大于「成绩重复」。
+ * 每一步都单独 try/catch，失败只记警告并继续（退化成「没有去重」，
+ * 数据还在，只是可能重复）。
  *
  * @param {object} db DatabaseSync 句柄
  */
@@ -119,30 +137,226 @@ function applyMigrationDedupSchema (db) {
     // 列已存在：忽略
   }
 
-  // 回填：把已有行 detail 里的条目标识写进新列。
-  // 用 JS 解析 detail 而不是 SQL 的 json_extract —— 非法 JSON 的行不能拖垮整步。
+  // 归并重复行 + 回填标识 + 建唯一索引 —— 三步各自独立，
+  // 任意一步失败都不能影响后面的步骤，更不能抛给调用方
+  try { mergeDuplicateMigratedRows(db) } catch (e) { warnSchemaStep("合并历史重复迁移行", e) }
+  try { backfillMigratedItem(db) } catch (e) { warnSchemaStep("回填迁移条目标识", e) }
+  try { createMigratedItemUniqueIndex(db) } catch (e) { warnSchemaStep("建立迁移条目标识唯一索引", e) }
+}
+
+/**
+ * 记一条 schema 迁移的警告。
+ *
+ * 用 console.warn 而不是抛异常 —— 开库流程不能因为历史数据的脏而整个失败。
+ *
+ * @param {string} step 步骤名
+ * @param {Error} err 异常
+ */
+function warnSchemaStep (step, err) {
+  const msg = err && err.message ? err.message : String(err)
+  console.warn("[games-db] schema 迁移步骤失败：" + step + " —— " + msg + "（已跳过，不影响开库）")
+}
+
+/**
+ * 推导一行成绩的「迁移条目标识」。
+ *
+ * 三种来源：
+ * 1. 行里已经填了 migrated_item 列 → 直接用（上一轮迁移回填好的）；
+ * 2. detail 里带 itemKey 的迁移行 → 用 detail 里的 itemKey；
+ * 3. detail 里有迁移标记但**没有** itemKey 的老行 → 按 score:<游戏名> 反推。
+ *    老版本的迁移只往 scores 表写「某游戏的最高分」，游戏名就是 scores.game，
+ *    所以反推是唯一的、不会猜错；反推出来的标识与新版客户端写的完全一致，
+ *    老行因此能被后续的新迁移命中去重。
+ *
+ * 正常游戏写入的行没有迁移标记 → 返回 null（不参与去重）。
+ *
+ * @param {object} row scores 行
+ * @returns {string|null} 条目标识
+ */
+function deriveMigratedItem (row) {
+  const col = row.migrated_item
+  if (typeof col === "string" && col !== "" && isValidMigrationItemKey(col)) return col
+  if (!row.detail) return null
+  let detail = null
+  try { detail = JSON.parse(row.detail) } catch (e) { return null }
+  if (!isLegacyMigratedRow(detail)) return null
+  const itemKey = migrationItemKey(detail)
+  if (itemKey) return itemKey
+  // 老行（没有 itemKey）：按 score:<游戏名> 反推
+  const guess = scoreMigrationItemKey(row.game)
+  if (!isValidMigrationItemKey(guess)) return null
+  return guess
+}
+
+/**
+ * 合并历史重复行 + 回填「迁移条目标识」列。
+ *
+ * 两件事在**同一趟 JS 扫描**里做完，顺序是「先合并、后回填」：
+ * 先按推导出的条目标识把重复行归并掉，剩下的行才各自回填标识 ——
+ * 这样回填时同一 (game, 标识) 不会再有两行，不会撞唯一约束。
+ *
+ * **合并规则：分数取最高（MAX），不是取最早写入的那一行。**
+ * 用户的历史成绩里分数最高的那条才是用户在意的东西，
+ * 之前的实现「只留 id 最小的那行」会把高分行删掉 —— 与 upsert 的
+ * score = MAX(...) 策略直接矛盾。这里改成「先聚合再写」：
+ *
+ * - score       = MAX(score)           —— 保住用户最高分（最重要）
+ * - played_at   = MIN(played_at)        —— 与 upsert 的 MIN 一致
+ * - level       = 分数最高那行的；最高分那行没有就退而取任意非空值
+ * - duration_ms = 分数最高那行的（列 NOT NULL，取不到就用 0）
+ * - steps       = 任意非空值（一行有、另一行没有时取有的那个，不丢互补信息）
+ * - hints       = 同上
+ * - detail      = 分数最高那行的（它最能代表这条最高分的细节）
+ *
+ * 保留行的 id 取**组内最小 id**：id 是外部可见的（接口返回里带 id），
+ * 留住最小 id 等于「老 id 继续有效」，和「只留最早那条」的旧行为一致，
+ * 不会让用户手里的历史 id 突然失效。
+ *
+ * @param {object} db DatabaseSync 句柄
+ */
+function mergeDuplicateMigratedRows (db) {
   const rows = db.prepare(
-    "SELECT id, detail FROM scores WHERE detail IS NOT NULL AND detail <> '' " +
-    "AND (migrated_item IS NULL OR migrated_item = '')"
+    "SELECT id, game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item " +
+    "FROM scores WHERE detail IS NOT NULL AND detail <> ''"
   ).all()
-  const update = db.prepare("UPDATE scores SET migrated_item = ? WHERE id = ?")
+
+  // 按 (游戏, 条目标识) 分组
+  const groups = {}
+  const order = []
   rows.forEach(function (row) {
-    let detail = null
-    try { detail = JSON.parse(row.detail) } catch (e) { return }
-    const itemKey = migrationItemKey(detail)
+    const itemKey = deriveMigratedItem(row)
     if (!itemKey) return
-    update.run(itemKey, row.id)
+    const gk = row.game + "::" + itemKey
+    if (!groups[gk]) { groups[gk] = { game: row.game, itemKey: itemKey, rows: [] }; order.push(gk) }
+    groups[gk].rows.push(row)
   })
 
-  // 合并历史重复行（先删多余的，再建唯一索引）。
-  // 注意 WHERE 条件：只删「自己是迁移行」且「同组里不是最早那条」的行。
-  // 不能用 `id NOT IN (SELECT MIN(id) ...)` —— 那个子查询只返回迁移行，
-  // 所有正常行都不在里面，会被一起删掉。
-  db.exec(
-    "DELETE FROM scores WHERE migrated_item IS NOT NULL AND migrated_item <> '' " +
-    "AND id NOT IN (SELECT MIN(id) FROM scores " +
-    "WHERE migrated_item IS NOT NULL AND migrated_item <> '' GROUP BY game, migrated_item)"
+  const update = db.prepare(
+    "UPDATE scores SET score = ?, level = ?, duration_ms = ?, steps = ?, hints = ?, " +
+    "detail = ?, played_at = ?, migrated_item = ? WHERE id = ?"
   )
+  const del = db.prepare("DELETE FROM scores WHERE id = ?")
+
+  order.forEach(function (gk) {
+    const g = groups[gk]
+    const list = g.rows
+    if (list.length === 1) {
+      // 只有一行：把推导出的标识回填进去（原来可能是空的）
+      const row = list[0]
+      if (row.migrated_item === g.itemKey) return
+      try {
+        update.run(
+          Number(row.score), row.level, row.duration_ms, row.steps, row.hints,
+          row.detail, Number(row.played_at), g.itemKey, row.id
+        )
+      } catch (e) {
+        // 撞唯一约束（索引已存在且这个标识已被别的行占了）→ 跳过，不影响其余行
+      }
+      return
+    }
+
+    // 分数最高的那一行（并列时取 id 最小的，保证结果稳定）
+    let best = list[0]
+    list.forEach(function (r) {
+      if (Number(r.score) > Number(best.score)) best = r
+    })
+
+    // 最早的时间（与 upsert 的 MIN 一致）
+    let earliest = list[0]
+    list.forEach(function (r) {
+      if (Number(r.played_at) < Number(earliest.played_at)) earliest = r
+    })
+
+    // 互补字段：优先取分数最高那行的，没有就取任意一行的非空值
+    const pickNotNull = function (field) {
+      if (best[field] !== null && best[field] !== undefined) return best[field]
+      for (const r of list) {
+        if (r[field] !== null && r[field] !== undefined) return r[field]
+      }
+      return null
+    }
+
+    const keepId = Number(list[0].id)
+    const merged = {
+      score: Math.max.apply(null, list.map(function (r) { return Number(r.score) || 0 })),
+      level: pickNotNull("level"),
+      duration_ms: best.duration_ms === null || best.duration_ms === undefined
+        ? 0
+        : Number(best.duration_ms),
+      steps: pickNotNull("steps"),
+      hints: pickNotNull("hints"),
+      detail: best.detail === null || best.detail === undefined ? earliest.detail : best.detail,
+      played_at: Number(earliest.played_at)
+    }
+
+    // 先把保留行改成聚合后的值，再删掉其余行 —— 顺序反了会丢数据
+    update.run(
+      merged.score,
+      merged.level,
+      merged.duration_ms,
+      merged.steps,
+      merged.hints,
+      merged.detail,
+      merged.played_at,
+      g.itemKey,
+      keepId
+    )
+    list.forEach(function (r) {
+      if (Number(r.id) === keepId) return
+      del.run(r.id)
+    })
+  })
+}
+
+/**
+ * 回填「迁移条目标识」列。
+ *
+ * mergeDuplicateMigratedRows 已经把该填的都填了；这里是兜底 ——
+ * 处理「detail 为空但行里已经有 migrated_item 列」这种奇怪行，
+ * 以及合并步骤因撞约束而跳过的行。
+ *
+ * 回填必须**撞不到唯一约束**：
+ * 唯一索引可能已经存在（库开过一次），此时若目标标识已被别的行占用，
+ * 直接 UPDATE 就会撞约束抛异常。所以先看目标值是否已被占用：
+ * 已被占用的行不写（留给合并步骤处理）。
+ *
+ * @param {object} db DatabaseSync 句柄
+ */
+function backfillMigratedItem (db) {
+  const rows = db.prepare(
+    "SELECT id, game, detail, migrated_item FROM scores " +
+    "WHERE (migrated_item IS NULL OR migrated_item = '') AND detail IS NOT NULL AND detail <> ''"
+  ).all()
+  if (!rows.length) return
+  const update = db.prepare("UPDATE scores SET migrated_item = ? WHERE id = ?")
+  const existing = db.prepare(
+    "SELECT id FROM scores WHERE game = ? AND migrated_item = ? AND id <> ? " +
+    "AND migrated_item IS NOT NULL AND migrated_item <> ''"
+  )
+
+  rows.forEach(function (row) {
+    const itemKey = deriveMigratedItem(row)
+    if (!itemKey) return
+    // 目标标识已被别的行占用 → 不写（否则撞唯一约束）
+    const hit = existing.get(row.game, itemKey, row.id)
+    if (hit) return
+    try {
+      update.run(itemKey, row.id)
+    } catch (e) {
+      // 撞约束（索引已存在且刚被别的行占了）→ 跳过这一行，不影响其余行
+    }
+  })
+}
+
+/**
+ * 建「迁移条目标识」唯一索引。
+ *
+ * 失败（库里还有没合并干净的重复行）只记警告并继续 ——
+ * 没有唯一索引只是「可能重复」，总比整个游戏模块起不来强。
+ *
+ * @param {object} db DatabaseSync 句柄
+ */
+function createMigratedItemUniqueIndex (db) {
   db.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_migrated_item " +
     "ON scores(game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> ''"
@@ -160,9 +374,12 @@ function openDb (dbPath) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
 
   const db = new DatabaseSync(file)
-  db.exec("PRAGMA journal_mode = WAL")
-  db.exec("PRAGMA foreign_keys = ON")
+  // PRAGMA 失败只影响性能/外键，不影响功能 —— 记警告继续，不让开库整体失败
+  try { db.exec("PRAGMA journal_mode = WAL") } catch (e) { warnSchemaStep("设置 WAL 日志模式", e) }
+  try { db.exec("PRAGMA foreign_keys = ON") } catch (e) { warnSchemaStep("开启外键约束", e) }
+  // 建表失败必须抛：没有表的话每个接口都会 500，不如早点失败
   db.exec(SCHEMA)
+  // schema 迁移失败不许抛：历史数据再脏也不该让整个游戏模块起不来
   applyMigrationDedupSchema(db)
 
   /**

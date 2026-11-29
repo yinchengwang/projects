@@ -8,6 +8,7 @@ const assert = require("node:assert")
 const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
+const { DatabaseSync } = require("node:sqlite")
 
 const { createApp } = require("../server/app.js")
 const { openDb } = require("../server/games-db.js")
@@ -596,4 +597,76 @@ test("正常写入的成绩不走去重（两次写入就是两局）", async fu
     const list = await req(s.base, "GET", "/api/games/scores?game=snake")
     assert.strictEqual(list.body.scores.length, 2, "正常成绩不能被去重")
   } finally { await stopServer(s) }
+})
+
+test("老库里同一条迁移记录分数不同时，开库后接口层返回的是最高分", async function () {
+  // 复审 Critical 1 的接口层表现：合并历史重复行不能把用户的高分抹掉
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gameapi-legacy-"))
+  const file = path.join(dir, "test.db")
+  const raw = new DatabaseSync(file)
+  raw.exec(
+    "CREATE TABLE scores (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, game TEXT NOT NULL, score INTEGER NOT NULL, " +
+    "level INTEGER, duration_ms INTEGER NOT NULL DEFAULT 0, steps INTEGER, hints INTEGER, " +
+    "detail TEXT, played_at INTEGER NOT NULL)"
+  )
+  const detail = JSON.stringify({ migrated: true, from: "localStorage", itemKey: "score:snake" })
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  ins.run("snake", 100, null, 0, null, null, detail, 1000)
+  ins.run("snake", 320, null, 0, null, null, detail, 2000)
+  raw.close()
+
+  const db = openDb(file)
+  const app = createApp({ gamesDb: db })
+  const port = await app.listen(0)
+  const base = "http://127.0.0.1:" + port
+  try {
+    const list = await req(base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.status, 200)
+    assert.strictEqual(list.body.scores.length, 1, "重复的迁移行要合并成一条")
+    assert.strictEqual(list.body.scores[0].score, 320, "接口层也必须返回最高分")
+    const stats = await req(base, "GET", "/api/games/scores/stats?game=snake")
+    assert.strictEqual(stats.body.stats.best, 320)
+    assert.strictEqual(stats.body.stats.plays, 1)
+  } finally {
+    app.server.closeAllConnections()
+    await app.close()
+  }
+})
+
+test("库里有未回填的重复迁移行时，开库不会让游戏接口 500", async function () {
+  // 复审 Critical 2 的接口层表现：二次开库撞唯一约束 → 整个游戏模块 500
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gameapi-reopen-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  // 模拟外部工具插进来的未回填行
+  const raw = new DatabaseSync(file)
+  const detail = JSON.stringify({ migrated: true, from: "localStorage", itemKey: "score:snake" })
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  ins.run("snake", 100, null, 0, null, null, detail, 1000, null)
+  ins.run("snake", 320, null, 0, null, null, detail, 2000, null)
+  raw.close()
+
+  // 这一步不能抛 —— 抛了应用起不来
+  const db = openDb(file)
+  const app = createApp({ gamesDb: db })
+  const port = await app.listen(0)
+  const base = "http://127.0.0.1:" + port
+  try {
+    const list = await req(base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.status, 200, "游戏接口不能 500")
+    assert.strictEqual(list.body.scores.length, 1)
+    assert.strictEqual(list.body.scores[0].score, 320, "并且保留最高分")
+  } finally {
+    app.server.closeAllConnections()
+    await app.close()
+  }
 })

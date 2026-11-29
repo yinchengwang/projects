@@ -75,7 +75,8 @@ const {
   MIGRATION_DONE_PREFIX,
   MIGRATION_VERSION,
   MIGRATED_FROM,
-  MIGRATION_ITEM_KEY
+  MIGRATION_ITEM_KEY,
+  scoreMigrationItemKey
 } = require("./constants.js")
 
 /** 老存储键 */
@@ -345,7 +346,8 @@ function buildPlan (legacy, api, result) {
     const best = Number(data.bestScore)
     if (best === 0) return
     // 条目标识：游戏名是稳定特征（用户改不了），用它做服务端去重的键
-    const itemKey = "score:" + game
+    // （用共享常量拼，服务端反推老行时拼的是同一个字符串）
+    const itemKey = scoreMigrationItemKey(game)
     if (!Number.isFinite(best) || best < 0) {
       push(LEGACY_KEYS[game], itemKey, function () { return Promise.resolve() }, true)
       return

@@ -426,3 +426,260 @@ test("库里有历史重复迁移行时，开库会合并它们并加唯一约�
     )
   } finally { db.close() }
 })
+
+/* ------------------------------------------------------------
+ * 以下是「schema 迁移不能丢用户最高分、开库不能抛」的用例
+ * ---------------------------------------------------------- */
+
+/**
+ * 造一个「加约束之前的老库」文件。
+ *
+ * 只有 scores 表，没有 migrated_item 列 —— 模拟本项目加去重列之前的库。
+ *
+ * @param {Array<object>} rows 要插入的行（字段与 scores 表对齐）
+ * @returns {string} 库文件路径
+ */
+function makeLegacyDb (rows) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-legacy-"))
+  const file = path.join(dir, "test.db")
+  const raw = new DatabaseSync(file)
+  raw.exec(
+    "CREATE TABLE scores (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, game TEXT NOT NULL, score INTEGER NOT NULL, " +
+    "level INTEGER, duration_ms INTEGER NOT NULL DEFAULT 0, steps INTEGER, hints INTEGER, " +
+    "detail TEXT, played_at INTEGER NOT NULL)"
+  )
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  rows.forEach(function (r) {
+    ins.run(
+      r.game, r.score, r.level === undefined ? null : r.level,
+      r.durationMs === undefined ? 0 : r.durationMs,
+      r.steps === undefined ? null : r.steps,
+      r.hints === undefined ? null : r.hints,
+      r.detail === undefined ? null : r.detail,
+      r.playedAt === undefined ? 1000 : r.playedAt
+    )
+  })
+  raw.close()
+  return file
+}
+
+test("合并历史重复行时保留最高分（不能把用户的高分删掉）", function () {
+  // Critical 1：老库里同一条迁移记录有两行，分数不同 —— 合并后必须留下高的那条
+  const file = makeLegacyDb([
+    { game: "snake", score: 100, detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 1000 },
+    { game: "snake", score: 320, detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 2000 }
+  ])
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "重复的迁移行要合并成一条")
+    assert.strictEqual(list[0].score, 320, "必须保留最高分 —— 用户的成绩不能被合并抹掉")
+    assert.strictEqual(db.getStats("snake").best, 320, "最高分统计也要是 320")
+    assert.strictEqual(db.getStats("snake").plays, 1, "局数不能翻倍")
+  } finally { db.close() }
+})
+
+test("合并历史重复行时最高分与最早时间可以来自不同的行", function () {
+  // 高分行是最早写入的，最早时间却来自另一行 —— 两条规则不能打架
+  const file = makeLegacyDb([
+    { game: "snake", score: 320, detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 5000 },
+    { game: "snake", score: 100, detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 1000 }
+  ])
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1)
+    assert.strictEqual(list[0].score, 320, "分数取最高")
+    assert.strictEqual(list[0].playedAt, 1000, "时间取最早（与 upsert 的 MIN 一致）")
+  } finally { db.close() }
+})
+
+test("合并历史重复行时互补字段不会被丢掉", function () {
+  // 一行有 steps、另一行有 hints —— 合并后两个字段都要保住
+  const file = makeLegacyDb([
+    {
+      game: "snake", score: 320, steps: 42, hints: null,
+      detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 1000
+    },
+    {
+      game: "snake", score: 100, steps: null, hints: 7,
+      detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 2000
+    }
+  ])
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1)
+    assert.strictEqual(list[0].score, 320)
+    assert.strictEqual(list[0].steps, 42, "steps 不能被丢掉")
+    assert.strictEqual(list[0].hints, 7, "hints 不能被丢掉")
+  } finally { db.close() }
+})
+
+test("合并历史重复行时保留行的 id 是组内最小 id", function () {
+  const file = makeLegacyDb([
+    { game: "snake", score: 320, detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 1000 },
+    { game: "snake", score: 100, detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 2000 }
+  ])
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1)
+    assert.strictEqual(list[0].id, 1, "保留行的 id 应是组内最小 id（老 id 继续有效）")
+  } finally { db.close() }
+})
+
+test("唯一索引已存在且库里有未回填行时，二次开库不抛异常", function () {
+  // Critical 2：库开过一次（索引已建），之后又冒出未回填的重复行
+  // → 二次 openDb 不能抛 UNIQUE constraint failed
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-reopen-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  // 模拟「外部工具 / 旧版代码 / 手工修库」插进来的未回填行
+  const raw = new DatabaseSync(file)
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  const detail = JSON.stringify(migratedDetail("score:snake"))
+  ins.run("snake", 100, null, 0, null, null, detail, 1000, null)
+  ins.run("snake", 320, null, 0, null, null, detail, 2000, null)
+  raw.close()
+
+  // 这一步不能抛 —— 抛了整个游戏模块就起不来
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "重复行仍要被合并掉")
+    assert.strictEqual(list[0].score, 320, "并且保留最高分")
+  } finally { db.close() }
+})
+
+test("唯一索引建不出来时只记警告，openDb 仍能成功（退化成没有去重）", function () {
+  // 造一个「唯一索引建不出来」的库：
+  // 两行同 (game, migrated_item)，但 detail 为空 —— 合并步骤看不到它们，
+  // 于是 CREATE UNIQUE INDEX 必然失败。
+  // 期望：只记警告、开库照常成功 —— 退化成「没有去重」，
+  // 远好过整个游戏模块起不来。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-degrade-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec("DROP INDEX IF EXISTS idx_scores_migrated_item")
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  ins.run("snake", 100, null, 0, null, null, null, 1000, "score:snake")
+  ins.run("snake", 320, null, 0, null, null, null, 2000, "score:snake")
+  raw.close()
+
+  const warns = []
+  const origWarn = console.warn
+  console.warn = function (msg) { warns.push(String(msg)) }
+  let db = null
+  try {
+    db = openDb(file)
+  } finally {
+    console.warn = origWarn
+  }
+  try {
+    assert.ok(db, "openDb 不能抛异常 —— 整个游戏模块会起不来")
+    assert.ok(warns.length > 0, "应该有警告 —— 让问题看得见")
+    assert.ok(warns.join(" ").indexOf("schema 迁移步骤失败") !== -1,
+      "警告里要说明是哪一步失败了")
+    // 退化成「没有去重」，但服务照常可用
+    assert.strictEqual(db.getScores("snake", 20).length, 2)
+  } finally { db.close() }
+})
+
+test("老库里有无 itemKey 的重复迁移行时，开库后按 score:<游戏名> 反推合并", function () {
+  // Important 1：上一轮实现之前写进去的老迁移行，detail 里没有 itemKey
+  const file = makeLegacyDb([
+    { game: "snake", score: 100, detail: JSON.stringify({ migrated: true, from: MIGRATED_FROM }), playedAt: 1000 },
+    { game: "snake", score: 320, detail: JSON.stringify({ migrated: true, from: MIGRATED_FROM }), playedAt: 2000 }
+  ])
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "老迁移行也要合并掉")
+    assert.strictEqual(list[0].score, 320, "并且保留最高分")
+    assert.strictEqual(db.getStats("snake").plays, 1, "局数不能翻倍")
+  } finally { db.close() }
+})
+
+test("老迁移行反推出的标识与新代码写的一致 —— 新迁移能命中去重", function () {
+  // 反推出来的 itemKey 必须是 score:<游戏名>，与 migrate.js 写的完全一致
+  const file = makeLegacyDb([
+    { game: "snake", score: 320, detail: JSON.stringify({ migrated: true, from: MIGRATED_FROM }), playedAt: 1000 }
+  ])
+  const db = openDb(file)
+  try {
+    // 新版客户端再迁一次同一条 → 应该命中同一条行，不插出第二行
+    db.insertScore({ game: "snake", score: 320, detail: migratedDetail("score:snake") })
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "新迁移必须命中老行（标识要对得上）")
+    assert.strictEqual(list[0].score, 320)
+  } finally { db.close() }
+})
+
+test("老迁移行不会被误当成最高分之外的其它条目合并", function () {
+  // 不同游戏的行各自是一条，互不影响
+  const file = makeLegacyDb([
+    { game: "snake", score: 320, detail: JSON.stringify({ migrated: true, from: MIGRATED_FROM }), playedAt: 1000 },
+    { game: "sudoku", score: 100, detail: JSON.stringify({ migrated: true, from: MIGRATED_FROM }), playedAt: 1000 }
+  ])
+  const db = openDb(file)
+  try {
+    assert.strictEqual(db.getScores("snake", 20).length, 1)
+    assert.strictEqual(db.getScores("sudoku", 20).length, 1)
+    assert.strictEqual(db.getScores("snake", 20)[0].score, 320)
+    assert.strictEqual(db.getScores("sudoku", 20)[0].score, 100)
+  } finally { db.close() }
+})
+
+test("带迁移标记但没有 itemKey 的行，合并后仍参与去重", function () {
+  // 反推的标识写进列里 → 后续的 upsert 才撞得到唯一索引
+  const file = makeLegacyDb([
+    { game: "snake", score: 320, detail: JSON.stringify({ migrated: true, from: MIGRATED_FROM }), playedAt: 1000 }
+  ])
+  const db = openDb(file)
+  try {
+    db.insertScore({ game: "snake", score: 320, detail: migratedDetail("score:snake") })
+    db.insertScore({ game: "snake", score: 320, detail: migratedDetail("score:snake") })
+    assert.strictEqual(db.getScores("snake", 20).length, 1,
+      "反推的标识必须写进列里，否则新代码不会去重它")
+  } finally { db.close() }
+})
+
+test("正常成绩（没有迁移标记）不会被老行反推逻辑卷进来", function () {
+  const file = makeLegacyDb([
+    { game: "snake", score: 100, detail: null, playedAt: 1000 },
+    { game: "snake", score: 200, detail: null, playedAt: 2000 }
+  ])
+  const db = openDb(file)
+  try {
+    assert.strictEqual(db.getScores("snake", 20).length, 2, "正常成绩不能被合并")
+  } finally { db.close() }
+})
+
+test("非法 JSON 的 detail 行不会拖垮开库", function () {
+  const file = makeLegacyDb([
+    { game: "snake", score: 100, detail: "{这不是JSON", playedAt: 1000 },
+    { game: "snake", score: 320, detail: JSON.stringify(migratedDetail("score:snake")), playedAt: 2000 }
+  ])
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 2, "坏 detail 的行不能被吞掉，也不能拖垮开库")
+    assert.strictEqual(db.getScores("snake", 20)[1].detail, null)
+  } finally { db.close() }
+})

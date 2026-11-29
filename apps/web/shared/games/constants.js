@@ -70,6 +70,24 @@ function isAllowedMetaKey (key) {
 }
 
 /**
+ * 最高分条目标识的前缀 —— 形如 score:snake。
+ *
+ * 老版本的迁移只写得出「某游戏的最高分」这一类成绩，
+ * 所以老行（detail 里有迁移标记但没有 itemKey）可以按这个前缀反推标识。
+ */
+const MIGRATION_SCORE_ITEM_PREFIX = "score:"
+
+/**
+ * 按游戏名拼出最高分的条目标识。
+ *
+ * @param {string} game 游戏名
+ * @returns {string} 形如 score:snake
+ */
+function scoreMigrationItemKey (game) {
+  return MIGRATION_SCORE_ITEM_PREFIX + String(game || "")
+}
+
+/**
  * 判断一个条目标识是否可以拿去当服务端去重的键。
  *
  * 规则：
@@ -95,8 +113,10 @@ module.exports = {
   MIGRATED_FROM: MIGRATED_FROM,
   MIGRATION_ITEM_KEY: MIGRATION_ITEM_KEY,
   MIGRATION_ITEM_KEY_MAX_LENGTH: MIGRATION_ITEM_KEY_MAX_LENGTH,
+  MIGRATION_SCORE_ITEM_PREFIX: MIGRATION_SCORE_ITEM_PREFIX,
   META_KEY_ALLOW_LIST: META_KEY_ALLOW_LIST,
   META_VALUE_MAX_LENGTH: META_VALUE_MAX_LENGTH,
   isAllowedMetaKey: isAllowedMetaKey,
-  isValidMigrationItemKey: isValidMigrationItemKey
+  isValidMigrationItemKey: isValidMigrationItemKey,
+  scoreMigrationItemKey: scoreMigrationItemKey
 }
