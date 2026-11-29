@@ -11,6 +11,7 @@ const path = require("node:path")
 const { DatabaseSync } = require("node:sqlite")
 
 const { openDb, defaultDbPath, MIGRATION_FLAG } = require("../server/games-db.js")
+const { MIGRATED_FROM, MIGRATION_ITEM_KEY } = require("../shared/games/constants.js")
 
 /** 每个用例一个临时库 */
 function tempDb () {
@@ -259,4 +260,169 @@ test("getHistory 的 from/to 过滤真的生效", function () {
     assert.ok(narrow.length <= 1)
     assert.ok(narrow.every(function (x) { return x.playedAt === lo }))
   } finally { t.db.close() }
+})
+
+/* ------------------------------------------------------------
+ * 以下是「服务端按条目标识去重」的用例
+ * ---------------------------------------------------------- */
+
+/**
+ * 造一条迁移成绩的 detail。
+ * @param {string} itemKey 条目标识
+ * @returns {object}
+ */
+function migratedDetail (itemKey) {
+  const detail = { migrated: true, from: MIGRATED_FROM }
+  detail[MIGRATION_ITEM_KEY] = itemKey
+  return detail
+}
+
+test("同一份迁移记录写两次，库里只有一条", function () {
+  // Critical 2 的服务端兜底：直接往服务端写两条一样的迁移记录 → 只有一条
+  const t = tempDb()
+  try {
+    const rec = {
+      game: "snake",
+      score: 320,
+      durationMs: 0,
+      detail: migratedDetail("score:snake")
+    }
+    t.db.insertScore(rec)
+    t.db.insertScore(rec)
+    t.db.insertScore(rec)
+
+    const list = t.db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "同一条迁移记录只能入库一次")
+    assert.strictEqual(list[0].score, 320)
+    // 局数不能翻倍
+    assert.strictEqual(t.db.getStats("snake").plays, 1, "plays 不能翻倍")
+  } finally { t.db.close() }
+})
+
+test("不同条目标识的迁移记录各存一条", function () {
+  const t = tempDb()
+  try {
+    t.db.insertScore({ game: "snake", score: 320, detail: migratedDetail("score:snake") })
+    t.db.insertScore({ game: "sudoku", score: 100, detail: migratedDetail("score:sudoku") })
+    assert.strictEqual(t.db.getScores("snake", 20).length, 1)
+    assert.strictEqual(t.db.getScores("sudoku", 20).length, 1)
+  } finally { t.db.close() }
+})
+
+test("正常游戏写入的成绩不去重（每一局都是独立的一局）", function () {
+  const t = tempDb()
+  try {
+    // 没有 migrated 标记 → 走裸 INSERT
+    t.db.insertScore({ game: "snake", score: 100, durationMs: 1000 })
+    t.db.insertScore({ game: "snake", score: 100, durationMs: 1000 })
+    t.db.insertScore({ game: "snake", score: 100, durationMs: 1000 })
+    assert.strictEqual(t.db.getScores("snake", 20).length, 3,
+      "正常写入不能被去重 —— 那是用户真实打的三局")
+    assert.strictEqual(t.db.getStats("snake").plays, 3)
+  } finally { t.db.close() }
+})
+
+test("迁移去重不影响带 detail 但没有迁移标记的正常成绩", function () {
+  const t = tempDb()
+  try {
+    t.db.insertScore({ game: "snake", score: 100, detail: { level: 3 } })
+    t.db.insertScore({ game: "snake", score: 200, detail: { level: 3 } })
+    assert.strictEqual(t.db.getScores("snake", 20).length, 2)
+  } finally { t.db.close() }
+})
+
+test("迁移条目标识非法时按普通成绩处理（不参与去重）", function () {
+  const t = tempDb()
+  try {
+    // itemKey 不是字符串
+    t.db.insertScore({ game: "snake", score: 1, detail: { migrated: true, from: MIGRATED_FROM, itemKey: 123 } })
+    // itemKey 超长
+    t.db.insertScore({
+      game: "snake", score: 2,
+      detail: { migrated: true, from: MIGRATED_FROM, itemKey: "x".repeat(500) }
+    })
+    // itemKey 含非法字符
+    t.db.insertScore({
+      game: "snake", score: 3,
+      detail: { migrated: true, from: MIGRATED_FROM, itemKey: "a b'c" }
+    })
+    assert.strictEqual(t.db.getScores("snake", 20).length, 3,
+      "非法标识不该被当成迁移成绩去重")
+  } finally { t.db.close() }
+})
+
+test("迁移成绩重复写时分数取较大值（不让用户分数被旧值覆盖）", function () {
+  const t = tempDb()
+  try {
+    t.db.insertScore({ game: "snake", score: 100, detail: migratedDetail("score:snake") })
+    t.db.insertScore({ game: "snake", score: 320, detail: migratedDetail("score:snake") })
+    const list = t.db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1)
+    assert.strictEqual(list[0].score, 320, "重复写不能把用户分数改小")
+  } finally { t.db.close() }
+})
+
+test("迁移成绩重复写时保留最早的时间戳", function () {
+  const t = tempDb()
+  try {
+    t.db.insertScore({ game: "snake", score: 100, detail: migratedDetail("score:snake") })
+    const first = t.db.getScores("snake", 20)[0].playedAt
+    t.db.insertScore({ game: "snake", score: 100, detail: migratedDetail("score:snake") })
+    const list = t.db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1)
+    assert.strictEqual(list[0].playedAt, first, "时间戳不该被后来的写入顶掉")
+  } finally { t.db.close() }
+})
+
+test("库里有历史重复迁移行时，开库会合并它们并加唯一约束", function () {
+  // 模拟「加约束之前就已经有重复行」的旧库
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-dup-"))
+  const file = path.join(dir, "test.db")
+  const raw = new DatabaseSync(file)
+  raw.exec(
+    "CREATE TABLE scores (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, game TEXT NOT NULL, score INTEGER NOT NULL, " +
+    "level INTEGER, duration_ms INTEGER NOT NULL DEFAULT 0, steps INTEGER, hints INTEGER, " +
+    "detail TEXT, played_at INTEGER NOT NULL)"
+  )
+  // 三条同一条迁移记录（模拟重复入库的历史数据）
+  const detail = JSON.stringify(migratedDetail("score:snake"))
+  raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run("snake", 320, null, 0, null, null, detail, 1000)
+  raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run("snake", 320, null, 0, null, null, detail, 2000)
+  raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run("snake", 320, null, 0, null, null, detail, 3000)
+  // 一条正常成绩（不能被合并掉）
+  raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  ).run("snake", 50, null, 0, null, null, null, 1000)
+  raw.close()
+
+  // 开库：应自动加列、合并重复、加唯一索引
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    const migrated = list.filter(function (x) { return x.detail && x.detail[MIGRATION_ITEM_KEY] })
+    assert.strictEqual(migrated.length, 1, "重复的迁移行要合并成一条")
+    assert.strictEqual(migrated[0].playedAt, 1000, "保留最早的那一条")
+    assert.strictEqual(list.length, 2, "正常成绩不能被合并掉")
+
+    // 唯一索引已生效：再写一次同一条不会插出第二行
+    db.insertScore({ game: "snake", score: 320, detail: migratedDetail("score:snake") })
+    assert.strictEqual(
+      db.getScores("snake", 20).filter(function (x) {
+        return x.detail && x.detail[MIGRATION_ITEM_KEY]
+      }).length,
+      1,
+      "唯一索引要生效"
+    )
+  } finally { db.close() }
 })

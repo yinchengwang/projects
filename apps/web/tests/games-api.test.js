@@ -544,3 +544,56 @@ test("懒加载开库失败时接口返回 500，服务本身照常起得来", a
     else process.env.GAMES_DB_PATH = oldPath
   }
 })
+
+/* ------------------------------------------------------------
+ * 以下是「服务端按条目标识去重」的接口层用例
+ * ---------------------------------------------------------- */
+
+test("写两条一样的迁移成绩，接口层库里只有一条", async function () {
+  const s = await startServer()
+  try {
+    const rec = {
+      game: "snake",
+      score: 320,
+      durationMs: 0,
+      detail: { migrated: true, from: "localStorage", itemKey: "score:snake" }
+    }
+    const a = await req(s.base, "POST", "/api/games/scores", rec)
+    const b = await req(s.base, "POST", "/api/games/scores", rec)
+    assert.strictEqual(a.status, 200)
+    assert.strictEqual(b.status, 200)
+
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores.length, 1, "同一条迁移记录只能入库一次")
+    const stats = await req(s.base, "GET", "/api/games/scores/stats?game=snake")
+    assert.strictEqual(stats.body.stats.plays, 1, "局数不能翻倍")
+  } finally { await stopServer(s) }
+})
+
+test("第二次写同一条迁移成绩时返回 deduped:true", async function () {
+  const s = await startServer()
+  try {
+    const rec = {
+      game: "snake",
+      score: 320,
+      durationMs: 0,
+      detail: { migrated: true, from: "localStorage", itemKey: "score:snake" }
+    }
+    const a = await req(s.base, "POST", "/api/games/scores", rec)
+    const b = await req(s.base, "POST", "/api/games/scores", rec)
+    assert.strictEqual(a.body.deduped, false, "第一次是插入，不是去重")
+    assert.strictEqual(b.body.deduped, true, "第二次命中已有行，要报 deduped")
+    assert.strictEqual(a.body.id, b.body.id, "两次写的是同一行")
+  } finally { await stopServer(s) }
+})
+
+test("正常写入的成绩不走去重（两次写入就是两局）", async function () {
+  const s = await startServer()
+  try {
+    await req(s.base, "POST", "/api/games/scores", { game: "snake", score: 100, durationMs: 1000 })
+    const r = await req(s.base, "POST", "/api/games/scores", { game: "snake", score: 100, durationMs: 1000 })
+    assert.strictEqual(r.body.deduped, false)
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores.length, 2, "正常成绩不能被去重")
+  } finally { await stopServer(s) }
+})

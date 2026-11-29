@@ -20,7 +20,10 @@ const { HttpError } = require("./router.js")
 const {
   MIGRATION_FLAG,
   META_VALUE_MAX_LENGTH,
-  isAllowedMetaKey
+  MIGRATED_FROM,
+  MIGRATION_ITEM_KEY,
+  isAllowedMetaKey,
+  isValidMigrationItemKey
 } = require("../shared/games/constants.js")
 
 /** 建表语句 */
@@ -65,6 +68,88 @@ function defaultDbPath () {
 }
 
 /**
+ * 从 detail 里取出迁移条目标识。
+ *
+ * 只有同时满足三个条件才算「迁移成绩」：
+ * 1. detail 里有 migrated 标记且值为 from:"localStorage"；
+ * 2. detail 里有条目标识字段（itemKey）；
+ * 3. 条目标识通过了合法性校验（非空、长度合规、字符集受限）。
+ *
+ * 正常游戏写入的成绩没有这些字段 → 返回 null → 走裸 INSERT，不参与去重。
+ *
+ * @param {object} detail detail 对象（可能是 undefined）
+ * @returns {string|null} 条目标识，不是迁移成绩时返回 null
+ */
+function migrationItemKey (detail) {
+  if (!detail || typeof detail !== "object") return null
+  if (detail.migrated !== true) return null
+  if (detail.from !== MIGRATED_FROM) return null
+  const itemKey = detail[MIGRATION_ITEM_KEY]
+  if (typeof itemKey !== "string") return null
+  if (!isValidMigrationItemKey(itemKey)) return null
+  return itemKey
+}
+
+/**
+ * 给 scores 表加上「迁移条目标识」列与唯一索引。
+ *
+ * 幂等：可以反复调用。
+ *
+ * 三步，顺序不能换：
+ * 1. 加列（已存在会抛「duplicate column name」，忽略即可）；
+ * 2. **回填** —— 把已有行 detail 里的条目标识写进新列。
+ *    老库里已经有迁移写进去的成绩（detail 里带 itemKey），
+ *    不回填的话它们不会被去重，历史重复行也合并不掉；
+ * 3. 合并历史重复行 + 加唯一索引。
+ *    加唯一索引之前必须先合并 —— 库里若已存在同 (game, migrated_item) 的两行，
+ *    CREATE UNIQUE INDEX 会直接失败。
+ *    合并规则：同一个 (game, migrated_item) 只留 id 最小的那一行（最早写入的），
+ *    其余删掉 —— 这样用户的最高分值不会被后来的重复行改写。
+ *
+ * 只处理「迁移来的行」（detail 里带 migrated 标记与条目标识），
+ * 正常游戏写入的行不受影响 —— 每一局都是独立的一局，不能去重。
+ *
+ * @param {object} db DatabaseSync 句柄
+ */
+function applyMigrationDedupSchema (db) {
+  // 列不存在时才 ALTER —— 已存在会抛「duplicate column name」，忽略即可
+  try {
+    db.exec("ALTER TABLE scores ADD COLUMN migrated_item TEXT")
+  } catch (e) {
+    // 列已存在：忽略
+  }
+
+  // 回填：把已有行 detail 里的条目标识写进新列。
+  // 用 JS 解析 detail 而不是 SQL 的 json_extract —— 非法 JSON 的行不能拖垮整步。
+  const rows = db.prepare(
+    "SELECT id, detail FROM scores WHERE detail IS NOT NULL AND detail <> '' " +
+    "AND (migrated_item IS NULL OR migrated_item = '')"
+  ).all()
+  const update = db.prepare("UPDATE scores SET migrated_item = ? WHERE id = ?")
+  rows.forEach(function (row) {
+    let detail = null
+    try { detail = JSON.parse(row.detail) } catch (e) { return }
+    const itemKey = migrationItemKey(detail)
+    if (!itemKey) return
+    update.run(itemKey, row.id)
+  })
+
+  // 合并历史重复行（先删多余的，再建唯一索引）。
+  // 注意 WHERE 条件：只删「自己是迁移行」且「同组里不是最早那条」的行。
+  // 不能用 `id NOT IN (SELECT MIN(id) ...)` —— 那个子查询只返回迁移行，
+  // 所有正常行都不在里面，会被一起删掉。
+  db.exec(
+    "DELETE FROM scores WHERE migrated_item IS NOT NULL AND migrated_item <> '' " +
+    "AND id NOT IN (SELECT MIN(id) FROM scores " +
+    "WHERE migrated_item IS NOT NULL AND migrated_item <> '' GROUP BY game, migrated_item)"
+  )
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_migrated_item " +
+    "ON scores(game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> ''"
+  )
+}
+
+/**
  * 打开数据库（文件不存在则建）。
  * @param {string} [dbPath]
  * @returns {object} 带各查询方法的句柄
@@ -78,6 +163,7 @@ function openDb (dbPath) {
   db.exec("PRAGMA journal_mode = WAL")
   db.exec("PRAGMA foreign_keys = ON")
   db.exec(SCHEMA)
+  applyMigrationDedupSchema(db)
 
   /**
    * 把数据库行转成对外对象。
@@ -108,29 +194,89 @@ function openDb (dbPath) {
 
     /**
      * 写入一局成绩。
+     *
+     * 迁移来的成绩（detail 带 migrated 标记与条目标识）走**幂等 upsert**：
+     * 同一条老数据重复写入时不会产生第二条记录 —— 库里只有一条。
+     * 正常游戏写入的成绩不受影响（每一局都是独立的一局，照旧裸 INSERT）。
+     *
      * @param {object} rec
-     * @returns {{id:number, score:number, rank:number, isBest:boolean}}
+     * @returns {{id:number, score:number, rank:number, isBest:boolean, deduped:boolean}}
      */
     insertScore: function (rec) {
       const r = rec || {}
       const game = String(r.game || "")
       const score = Math.max(0, Math.round(Number(r.score) || 0))
       const now = Date.now()
-      const info = db.prepare(
-        "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-      ).run(
-        game,
-        score,
-        r.level === undefined || r.level === null ? null : Number(r.level),
-        Math.max(0, Math.round(Number(r.durationMs) || 0)),
-        r.steps === undefined || r.steps === null ? null : Number(r.steps),
-        r.hints === undefined || r.hints === null ? null : Number(r.hints),
-        r.detail ? JSON.stringify(r.detail) : null,
-        now
-      )
+      const detail = r.detail ? JSON.stringify(r.detail) : null
+      const migratedItem = migrationItemKey(r.detail)
+      let id = 0
+      let deduped = false
 
-      const id = Number(info.lastInsertRowid)
+      if (migratedItem) {
+        // 迁移成绩：按 (game, 条目标识) 幂等 upsert。
+        // 重复写同一条 → 更新那一行（分数取较大的那个，不让用户分数被旧值覆盖），
+        // 而不是插出第二条（重复行会让排行榜出现重复成绩、局数翻倍）。
+        //
+        // 注意：冲突目标必须带上与唯一索引**完全一致**的 WHERE 条件 ——
+        // 索引是部分索引（partial index），少了 WHERE 会报
+        // "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"。
+        //
+        // 先查一次是否已存在：既能拿到那一行的 id，
+        // 也能判断这次到底是「插入」还是「命中已有行」。
+        // （不能靠 lastInsertRowid 判断 —— upsert 走 DO UPDATE 时它返回的是
+        //  上一次 INSERT 的 rowid，是个陈旧值。）
+        const existing = db.prepare(
+          "SELECT id FROM scores WHERE game = ? AND migrated_item = ?"
+        ).get(game, migratedItem)
+        deduped = !!existing
+        db.prepare(
+          "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> '' " +
+          "DO UPDATE SET " +
+          "score = MAX(scores.score, excluded.score), " +
+          "level = COALESCE(excluded.level, scores.level), " +
+          "duration_ms = excluded.duration_ms, " +
+          "steps = COALESCE(excluded.steps, scores.steps), " +
+          "hints = COALESCE(excluded.hints, scores.hints), " +
+          "detail = excluded.detail, " +
+          "played_at = MIN(scores.played_at, excluded.played_at)"
+        ).run(
+          game,
+          score,
+          r.level === undefined || r.level === null ? null : Number(r.level),
+          Math.max(0, Math.round(Number(r.durationMs) || 0)),
+          r.steps === undefined || r.steps === null ? null : Number(r.steps),
+          r.hints === undefined || r.hints === null ? null : Number(r.hints),
+          detail,
+          now,
+          migratedItem
+        )
+        if (existing) {
+          id = Number(existing.id)
+        } else {
+          const row = db.prepare(
+            "SELECT id FROM scores WHERE game = ? AND migrated_item = ?"
+          ).get(game, migratedItem)
+          id = row ? Number(row.id) : 0
+        }
+      } else {
+        const info = db.prepare(
+          "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        ).run(
+          game,
+          score,
+          r.level === undefined || r.level === null ? null : Number(r.level),
+          Math.max(0, Math.round(Number(r.durationMs) || 0)),
+          r.steps === undefined || r.steps === null ? null : Number(r.steps),
+          r.hints === undefined || r.hints === null ? null : Number(r.hints),
+          detail,
+          now
+        )
+        id = Number(info.lastInsertRowid)
+      }
+
       const bestRow = db.prepare("SELECT MAX(score) AS best FROM scores WHERE game = ?").get(game)
       const best = bestRow && bestRow.best !== null ? Number(bestRow.best) : 0
       const better = db.prepare(
@@ -138,7 +284,7 @@ function openDb (dbPath) {
       ).get(game, score)
       const rank = (better ? Number(better.n) : 0) + 1
 
-      return { id: id, score: score, rank: rank, isBest: score >= best }
+      return { id: id, score: score, rank: rank, isBest: score >= best, deduped: deduped }
     },
 
     /**
@@ -405,7 +551,7 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
       }
       const r = getDb().insertScore(rec)
       sendJson(res, 200, {
-        ok: true, id: r.id, rank: r.rank, isBest: r.isBest, score: r.score
+        ok: true, id: r.id, rank: r.rank, isBest: r.isBest, score: r.score, deduped: !!r.deduped
       })
     }).catch(function (err) {
       if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }

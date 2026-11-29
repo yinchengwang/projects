@@ -104,12 +104,22 @@ const api = {
 
   /**
    * 写一局成绩。
+   *
+   * detail 里带迁移标记与条目标识的成绩，服务端会做幂等去重
+   * （同一条老数据重复写入不会产生第二条记录）。
+   *
    * @param {object} rec
-   * @returns {Promise<{id:number, rank:number, isBest:boolean, score:number}>}
+   * @returns {Promise<{id:number, rank:number, isBest:boolean, score:number, deduped:boolean}>}
    */
   saveScore: function (rec) {
     return post("/api/games/scores", rec).then(function (d) {
-      return { id: d.id, rank: d.rank, isBest: d.isBest, score: d.score }
+      return {
+        id: d.id,
+        rank: d.rank,
+        isBest: d.isBest,
+        score: d.score,
+        deduped: !!d.deduped
+      }
     })
   },
 

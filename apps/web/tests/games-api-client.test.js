@@ -51,6 +51,34 @@ test("saveScore 发 POST 且带 JSON 体", async function () {
   assert.strictEqual(r.rank, 1)
 })
 
+test("saveScore 拆出 deduped 标记（服务端去重时为 true）", async function () {
+  fakeFetch({ ok: true, id: 7, rank: 1, isBest: true, score: 300, deduped: true })
+  const api = require("../shared/games/api.js")
+  const r = await api.saveScore({ game: "tetris", score: 300, durationMs: 1000 })
+  assert.strictEqual(r.deduped, true, "deduped 要能被客户端看到")
+})
+
+test("saveScore 没带 deduped 字段时返回 false（不能是 undefined）", async function () {
+  fakeFetch({ ok: true, id: 7, rank: 1, isBest: true, score: 300 })
+  const api = require("../shared/games/api.js")
+  const r = await api.saveScore({ game: "tetris", score: 300, durationMs: 1000 })
+  assert.strictEqual(r.deduped, false)
+})
+
+test("saveScore 原样带上 detail 里的条目标识", async function () {
+  const calls = fakeFetch({ ok: true, id: 7, rank: 1, isBest: true, score: 300 })
+  const api = require("../shared/games/api.js")
+  await api.saveScore({
+    game: "snake",
+    score: 320,
+    durationMs: 0,
+    detail: { migrated: true, from: "localStorage", itemKey: "score:snake" }
+  })
+  const body = JSON.parse(calls[0].opts.body)
+  assert.strictEqual(body.detail.itemKey, "score:snake", "条目标识要原样传给服务端")
+  assert.strictEqual(body.detail.migrated, true)
+})
+
 test("getOverview 拆出 overview", async function () {
   fakeFetch({ ok: true, overview: { snake: { best: 10 } } })
   const api = require("../shared/games/api.js")

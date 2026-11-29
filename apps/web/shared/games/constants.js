@@ -22,6 +22,24 @@ const MIGRATION_DONE_PREFIX = MIGRATION_FLAG + ".done:"
 const MIGRATION_VERSION = "v1"
 
 /**
+ * 迁移来源标记 —— 写进成绩的 detail 里，表示「这条是从老 localStorage 迁来的」。
+ *
+ * 服务端靠它区分「迁移来的成绩」与「正常游戏写入的成绩」：
+ * 只有迁移来的成绩才参与去重，正常写入的每一局都是独立的一局，不能去重。
+ */
+const MIGRATED_FROM = "localStorage"
+
+/**
+ * 迁移条目标识在 detail 里的字段名。
+ *
+ * 服务端按 (game, 这个标识) 做唯一约束，实现「同一条老数据只入一次库」。
+ */
+const MIGRATION_ITEM_KEY = "itemKey"
+
+/** 迁移条目标识的最大长度（字符数）—— 防止超长标识把库撑爆 */
+const MIGRATION_ITEM_KEY_MAX_LENGTH = 200
+
+/**
  * meta 接口允许写的键名。
  *
  * 只放行迁移标记本身和它的「已迁条目」前缀 ——
@@ -51,11 +69,34 @@ function isAllowedMetaKey (key) {
   return k.length > MIGRATION_DONE_PREFIX.length
 }
 
+/**
+ * 判断一个条目标识是否可以拿去当服务端去重的键。
+ *
+ * 规则：
+ * - 非空字符串
+ * - 长度不超过 MIGRATION_ITEM_KEY_MAX_LENGTH
+ * - 只允许字母数字与 `-` `_` `:` `.` —— 这些字符足够表达
+ *   「游戏名 + 条目类型 + 稳定特征」，且不会引入 SQL 通配语义
+ *
+ * @param {string} itemKey
+ * @returns {boolean}
+ */
+function isValidMigrationItemKey (itemKey) {
+  const k = String(itemKey || "")
+  if (!k) return false
+  if (k.length > MIGRATION_ITEM_KEY_MAX_LENGTH) return false
+  return /^[A-Za-z0-9._:-]+$/.test(k)
+}
+
 module.exports = {
   MIGRATION_FLAG: MIGRATION_FLAG,
   MIGRATION_DONE_PREFIX: MIGRATION_DONE_PREFIX,
   MIGRATION_VERSION: MIGRATION_VERSION,
+  MIGRATED_FROM: MIGRATED_FROM,
+  MIGRATION_ITEM_KEY: MIGRATION_ITEM_KEY,
+  MIGRATION_ITEM_KEY_MAX_LENGTH: MIGRATION_ITEM_KEY_MAX_LENGTH,
   META_KEY_ALLOW_LIST: META_KEY_ALLOW_LIST,
   META_VALUE_MAX_LENGTH: META_VALUE_MAX_LENGTH,
-  isAllowedMetaKey: isAllowedMetaKey
+  isAllowedMetaKey: isAllowedMetaKey,
+  isValidMigrationItemKey: isValidMigrationItemKey
 }
