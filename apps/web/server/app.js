@@ -47,15 +47,62 @@ function sendJson (res, status, body, extraHeaders) {
 }
 
 /**
+ * 关闭数据库句柄。
+ *
+ * 重复关闭要当成成功 —— 调用方（测试）可能自己先关过一次，
+ * node:sqlite 对已关闭的库再 close() 会抛 ERR_INVALID_STATE。
+ *
+ * @param {object} db 数据库句柄
+ */
+function closeDbQuietly (db) {
+  if (!db || typeof db.close !== "function") return
+  try {
+    db.close()
+  } catch (e) {
+    // 已关闭等情况忽略 —— close() 不该因为库的状态把整个关服流程打断
+  }
+}
+
+/**
  * 创建 HTTP 服务。
  * @param {{routes?: Array, webRoot?: string, mounts?: Array<{prefix: string, dir: string}>,
- *          sharedDir?: string}} opts
+ *          sharedDir?: string, gamesDb?: object}} opts
  * @returns {{server: object, listen: Function, close: Function}}
  */
 function createApp (opts) {
   const options = opts || {}
-  // 游戏数据库：外部传入优先（测试用临时库），否则按默认路径开
-  const gamesDb = options.gamesDb || openDb()
+  // 游戏数据库：外部传入优先（测试用临时库）。
+  // 没传时不立刻开库 —— 懒加载：第一次真正用到游戏接口时才 openDb()。
+  // 否则每次 createApp() 都会建目录、开 WAL、连库，
+  // 而绝大多数调用方（其它模块的测试）根本不碰游戏接口。
+  const externalDb = options.gamesDb || null
+  let lazyDb = null
+  let lazyFailed = false
+
+  /**
+   * 懒加载数据库句柄。
+   * 开库失败（文件被锁、目录不可写等）时抛错 → 接口层转成 500，
+   * 而不是让整个服务起不来。
+   * @returns {object}
+   */
+  const getGamesDb = function () {
+    if (externalDb) return externalDb
+    if (lazyDb) return lazyDb
+    if (lazyFailed) throw new Error("游戏数据库不可用")
+    try {
+      lazyDb = openDb()
+    } catch (e) {
+      lazyFailed = true
+      throw e
+    }
+    return lazyDb
+  }
+  /**
+   * 传给路由层的 db 来源。
+   * 外部传了句柄就直接用句柄；否则传 provider（懒加载）。
+   */
+  const gamesDbSource = externalDb || getGamesDb
+
   const router = createRouter()
   const webRoot = options.webRoot || WEB_DIR
   const routes = options.routes || []
@@ -214,7 +261,8 @@ function createApp (opts) {
   registerAiTimerRoutes(router, sendJson)
 
   // 游戏模块的 9 个接口（成绩 / 统计 / 历史 / 进度 / 成就 / 汇总）。
-  registerGamesRoutes(router, sendJson, gamesDb)
+  // 传 provider 时是懒加载 —— 只有真被访问到才开库。
+  registerGamesRoutes(router, sendJson, gamesDbSource)
 
   const server = http.createServer(function (req, res) {
     const rawUrl = req.url || "/"
@@ -256,7 +304,16 @@ function createApp (opts) {
 
   return {
     server: server,
-    gamesDb: gamesDb,
+    /** 游戏数据库句柄。懒加载模式下是 getter —— 访问它才会真正开库。 */
+    get gamesDb () {
+      if (externalDb) return externalDb
+      return lazyDb
+    },
+    /** 拿到游戏数据库句柄（懒加载；没开过库时返回 null） */
+    getGamesDb: function () {
+      if (externalDb) return externalDb
+      return lazyDb
+    },
     listen: function (port) {
       return new Promise(function (resolve, reject) {
         server.listen(port, "127.0.0.1", function () { resolve(server.address().port) })
@@ -264,7 +321,17 @@ function createApp (opts) {
       })
     },
     close: function () {
-      return new Promise(function (resolve) { server.close(function () { resolve() }) })
+      return new Promise(function (resolve) {
+        server.close(function () { resolve() })
+      }).then(function () {
+        // 关掉游戏数据库 —— 不关的话 WAL 没 checkpoint，
+        // 进程退出后会留下 -wal / -shm 残留文件。
+        // 外部传入的句柄也一并关掉：调用方可能自己已经关过，
+        // closeDbQuietly 会吞掉「已关闭」的异常。
+        closeDbQuietly(externalDb)
+        closeDbQuietly(lazyDb)
+        lazyDb = null
+      })
     }
   }
 }

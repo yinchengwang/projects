@@ -35,10 +35,13 @@ function readJsonBody (req, limitBytes) {
     }
 
     req.on("data", function (chunk) {
+      // 超限后不再累积数据，也不 destroy 连接 ——
+      // destroy 会把 socket 拆掉，400 响应就送不到客户端（客户端只看到 fetch failed）。
+      // 让请求流自然结束，响应才能正常写完。
+      if (settled) return
       size += chunk.length
       if (size > limit) {
         fail("请求体过大（上限 " + limit + " 字节）")
-        req.destroy()
         return
       }
       chunks.push(chunk)

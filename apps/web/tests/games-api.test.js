@@ -23,16 +23,56 @@ function startServer () {
 }
 
 /**
+ * 起一个用假 db 句柄的服务（模拟数据库抛异常）。
+ * @param {object} fakeDb 假 db：方法被调用时抛普通 Error
+ * @returns {Promise<object>}
+ */
+function startServerWithFakeDb (fakeDb) {
+  const app = createApp({ gamesDb: fakeDb })
+  return app.listen(0).then(function (port) {
+    return { base: "http://127.0.0.1:" + port, app: app }
+  })
+}
+
+/**
+ * 造一个「调用即抛错」的假 db。
+ * @returns {object}
+ */
+function makeThrowingDb () {
+  const boom = function () { throw new Error("模拟数据库故障") }
+  return {
+    insertScore: boom,
+    getScores: boom,
+    getStats: boom,
+    getHistory: boom,
+    getProgress: boom,
+    setProgress: boom,
+    getAchievements: boom,
+    unlockAchievement: boom,
+    getOverview: boom,
+    getMeta: boom,
+    setMeta: boom,
+    close: function () {}
+  }
+}
+
+/**
  * 关掉临时服务。
  *
  * fetch 走的是 keep-alive 连接，server.close() 会等连接结束才回调，
  * 所以先 closeAllConnections() 断开残留连接，测试进程才能退出。
+ *
+ * app.close() 也会关掉 gamesDb —— 这里是幂等的收尾，
+ * 重复 close 不会抛「already closed」。
  * @param {object} s startServer 的返回值
  * @returns {Promise<void>}
  */
 function stopServer (s) {
   s.app.server.closeAllConnections()
-  return s.app.close().then(function () { s.db.close() })
+  return s.app.close().then(function () {
+    // app.close() 已经关过库了，这里再关一次只是兜底 —— 要吞掉 already closed
+    try { s.db.close() } catch (e) { /* 已关闭 */ }
+  })
 }
 
 /** 发一个 JSON 请求 */
@@ -135,4 +175,253 @@ test("缺 game 字段返回 400", async function () {
     const r = await req(s.base, "POST", "/api/games/scores", { score: 100 })
     assert.strictEqual(r.status, 400)
   } finally { await stopServer(s) }
+})
+
+/* ------------------------------------------------------------
+ * 以下是错误路径与边界用例
+ * ---------------------------------------------------------- */
+
+test("排行榜缺 game 参数返回 400", async function () {
+  const s = await startServer()
+  try {
+    const r = await req(s.base, "GET", "/api/games/scores")
+    assert.strictEqual(r.status, 400)
+    assert.strictEqual(r.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("统计接口缺 game 参数返回 400", async function () {
+  const s = await startServer()
+  try {
+    const r = await req(s.base, "GET", "/api/games/scores/stats")
+    assert.strictEqual(r.status, 400)
+    assert.strictEqual(r.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("进度接口缺 game 参数返回 400", async function () {
+  const s = await startServer()
+  try {
+    const r = await req(s.base, "GET", "/api/games/progress")
+    assert.strictEqual(r.status, 400)
+    assert.strictEqual(r.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("写进度缺 key 字段返回 400", async function () {
+  const s = await startServer()
+  try {
+    const r = await req(s.base, "POST", "/api/games/progress", { game: "sudoku" })
+    assert.strictEqual(r.status, 400)
+    assert.strictEqual(r.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("解锁成就缺 id 字段返回 400", async function () {
+  const s = await startServer()
+  try {
+    const r = await req(s.base, "POST", "/api/games/achievements", { game: "snake" })
+    assert.strictEqual(r.status, 400)
+    assert.strictEqual(r.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("数据库抛异常时三个写接口都返回 500", async function () {
+  const s = await startServerWithFakeDb(makeThrowingDb())
+  try {
+    const a = await req(s.base, "POST", "/api/games/scores", { game: "snake", score: 100 })
+    assert.strictEqual(a.status, 500)
+    assert.strictEqual(a.body.ok, false)
+
+    const b = await req(s.base, "POST", "/api/games/progress", { game: "snake", key: "k", value: 1 })
+    assert.strictEqual(b.status, 500)
+    assert.strictEqual(b.body.ok, false)
+
+    const c = await req(s.base, "POST", "/api/games/achievements", { id: "x" })
+    assert.strictEqual(c.status, 500)
+    assert.strictEqual(c.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("历史接口支持 from / to / limit 过滤", async function () {
+  const s = await startServer()
+  try {
+    // 直接写库，构造可控的 played_at
+    const now = Date.now()
+    s.db.insertScore({ game: "snake", score: 10, durationMs: 1 })
+    s.db.insertScore({ game: "snake", score: 20, durationMs: 1 })
+    s.db.insertScore({ game: "tetris", score: 30, durationMs: 1 })
+
+    // limit 截断
+    const lim = await req(s.base, "GET", "/api/games/history?limit=2")
+    assert.strictEqual(lim.status, 200)
+    assert.strictEqual(lim.body.history.length, 2)
+
+    // game 过滤
+    const byGame = await req(s.base, "GET", "/api/games/history?game=snake")
+    assert.strictEqual(byGame.body.history.length, 2)
+    assert.ok(byGame.body.history.every(function (h) { return h.game === "snake" }))
+
+    // from 过滤：只保留 played_at >= from 的
+    const future = await req(s.base, "GET", "/api/games/history?from=" + (now + 60000))
+    assert.strictEqual(future.body.history.length, 0)
+
+    // to 过滤：只保留 played_at <= to 的
+    const past = await req(s.base, "GET", "/api/games/history?to=" + (now - 60000))
+    assert.strictEqual(past.body.history.length, 0)
+
+    // from + to 同时给出 —— 落在区间内的才返回
+    const inRange = await req(s.base, "GET",
+      "/api/games/history?from=" + (now - 60000) + "&to=" + (now + 60000))
+    assert.strictEqual(inRange.body.history.length, 3)
+
+    // from 在 to 之后 —— 空区间
+    const empty = await req(s.base, "GET",
+      "/api/games/history?from=" + (now + 60000) + "&to=" + (now - 60000))
+    assert.strictEqual(empty.body.history.length, 0)
+  } finally { await stopServer(s) }
+})
+
+test("score 非数字返回 400，不写入任何记录", async function () {
+  const s = await startServer()
+  try {
+    const bad = await req(s.base, "POST", "/api/games/scores", { game: "snake", score: "abc" })
+    assert.strictEqual(bad.status, 400)
+    assert.strictEqual(bad.body.ok, false)
+
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores.length, 0)
+  } finally { await stopServer(s) }
+})
+
+test("score 缺失、null、NaN、Infinity 都返回 400", async function () {
+  const s = await startServer()
+  try {
+    const cases = [
+      { game: "snake" },
+      { game: "snake", score: null },
+      { game: "snake", score: "NaN" },
+      { game: "snake", score: "Infinity" },
+      { game: "snake", score: {} },
+      { game: "snake", score: [] }
+    ]
+    for (const c of cases) {
+      const r = await req(s.base, "POST", "/api/games/scores", c)
+      assert.strictEqual(r.status, 400, "score=" + JSON.stringify(c.score) + " 应当 400")
+    }
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores.length, 0)
+  } finally { await stopServer(s) }
+})
+
+test("score 为负数返回 400", async function () {
+  const s = await startServer()
+  try {
+    const r = await req(s.base, "POST", "/api/games/scores", { game: "snake", score: -1 })
+    assert.strictEqual(r.status, 400)
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores.length, 0)
+  } finally { await stopServer(s) }
+})
+
+test("score 支持数字字符串，且能正常入库", async function () {
+  const s = await startServer()
+  try {
+    const r = await req(s.base, "POST", "/api/games/scores", { game: "snake", score: "250" })
+    assert.strictEqual(r.status, 200)
+    assert.strictEqual(r.body.score, 250)
+  } finally { await stopServer(s) }
+})
+
+test("durationMs 非法返回 400，缺失按 0 处理", async function () {
+  const s = await startServer()
+  try {
+    const bad = await req(s.base, "POST", "/api/games/scores", {
+      game: "snake", score: 10, durationMs: "abc"
+    })
+    assert.strictEqual(bad.status, 400)
+
+    const ok = await req(s.base, "POST", "/api/games/scores", { game: "snake", score: 10 })
+    assert.strictEqual(ok.status, 200)
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores[0].durationMs, 0)
+  } finally { await stopServer(s) }
+})
+
+test("请求体超限时返回 400，客户端能收到响应", async function () {
+  const s = await startServer()
+  try {
+    // 200KB 远超 64KB 上限
+    const big = JSON.stringify({ game: "snake", score: 1, detail: "x".repeat(200 * 1024) })
+    const r = await fetch(s.base + "/api/games/scores", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: big
+    })
+    // 关键：不是 fetch failed，而是真的收到 400
+    assert.strictEqual(r.status, 400)
+    const j = await r.json()
+    assert.strictEqual(j.ok, false)
+    // 超限的请求不该写进库里
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores.length, 0)
+  } finally { await stopServer(s) }
+})
+
+test("createApp 无参调用不建库，第一次访问游戏接口才开库", async function () {
+  const app = createApp()
+  try {
+    // 构造后还没开库
+    assert.strictEqual(app.gamesDb, null)
+    assert.strictEqual(app.getGamesDb(), null)
+  } finally {
+    app.server.closeAllConnections()
+    await app.close()
+  }
+})
+
+test("createApp 传入 gamesDb 时用它，且 close() 幂等不抛 already closed", async function () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gameapi-"))
+  const db = openDb(path.join(dir, "test.db"))
+  const app = createApp({ gamesDb: db })
+  const port = await app.listen(0)
+  const base = "http://127.0.0.1:" + port
+  try {
+    const r = await req(base, "POST", "/api/games/scores", { game: "snake", score: 7 })
+    assert.strictEqual(r.status, 200)
+  } finally {
+    app.server.closeAllConnections()
+    await app.close()
+  }
+  // app.close() 已经把 db 关了 —— 再操作这个库应当失败（说明确实关掉了）
+  assert.throws(function () { db.prepare("SELECT 1") })
+  // 再次 app.close() 不该抛「already closed」
+  await assert.doesNotReject(app.close())
+})
+
+test("懒加载开库失败时接口返回 500，服务本身照常起得来", async function () {
+  // 把默认库路径指到一个「是目录」的位置 —— DatabaseSync 打开它必然失败
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gameapi-"))
+  const badPath = path.join(dir, "not-a-db")
+  fs.mkdirSync(badPath)
+  const oldPath = process.env.GAMES_DB_PATH
+  process.env.GAMES_DB_PATH = badPath
+  const app = createApp()
+  try {
+    // 服务能起得来（没在构造期就崩）
+    const port = await app.listen(0)
+    const base = "http://127.0.0.1:" + port
+    const r = await req(base, "GET", "/api/games/overview")
+    assert.strictEqual(r.status, 500)
+    // 错误响应带 error 字段（具体文案不重要）
+    assert.ok(typeof r.body.error === "string" && r.body.error.length > 0)
+    // 别的接口照常工作 —— 服务没被拖垮
+    const h = await fetch(base + "/api/health")
+    assert.strictEqual(h.status, 200)
+  } finally {
+    app.server.closeAllConnections()
+    await app.close()
+    if (oldPath === undefined) delete process.env.GAMES_DB_PATH
+    else process.env.GAMES_DB_PATH = oldPath
+  }
 })

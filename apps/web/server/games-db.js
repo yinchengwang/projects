@@ -303,9 +303,26 @@ function openDb (dbPath) {
   }
 }
 
-/** 注册 9 个游戏接口 */
-function registerGamesRoutes (router, sendJson, db) {
+/** 注册 9 个游戏接口
+ *
+ * @param {object} router 路由表
+ * @param {Function} sendJson 发 JSON 响应
+ * @param {object|Function} dbOrProvider 数据库句柄，或返回句柄的函数
+ *   （传函数实现懒加载：第一次真正用到游戏接口时才开库）
+ */
+function registerGamesRoutes (router, sendJson, dbOrProvider) {
   const { readJsonBody } = require("./body.js")
+
+  /**
+   * 拿到数据库句柄。
+   * 传函数时由它负责懒加载（可能抛错 → 接口 500）；
+   * 传句柄时直接用。
+   * @returns {object}
+   */
+  function getDb () {
+    if (typeof dbOrProvider === "function") return dbOrProvider()
+    return dbOrProvider
+  }
 
   function needGame (body) {
     const game = String(body.game || "").trim()
@@ -313,17 +330,47 @@ function registerGamesRoutes (router, sendJson, db) {
     return game
   }
 
+  /**
+   * 校验「必须是非负有限数」的字段。
+   *
+   * 规则（写接口的对外契约）：
+   * - 允许数字，或能转成数字的字符串（如 "250"）
+   * - 缺失时按 0 处理（未提供不算错）
+   * - 转不成数字、NaN、Infinity、负数 → 400
+   *
+   * 负数直接拒绝而不是夹到 0：分数负了说明前端算错了，
+   * 静默写成 0 分会造出一条「榜首」记录（isBest / rank 都会骗人）。
+   *
+   * @param {*} raw 原始值
+   * @param {string} name 字段名（错误提示用）
+   * @param {boolean} required 是否必填
+   * @returns {number}
+   */
+  function needNumber (raw, name, required) {
+    if (raw === undefined || raw === null || raw === "") {
+      if (required) throw new HttpError(400, "缺少 " + name + " 字段")
+      return 0
+    }
+    if (typeof raw !== "number" && typeof raw !== "string") {
+      throw new HttpError(400, name + " 必须是数字")
+    }
+    const n = Number(raw)
+    if (!Number.isFinite(n)) throw new HttpError(400, name + " 必须是有限数字")
+    if (n < 0) throw new HttpError(400, name + " 不能为负数")
+    return n
+  }
+
   router.add("GET", "/api/games/scores", function (req, res, params, query) {
     const game = String(query.get("game") || "")
     if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
     const limit = Number(query.get("limit") || 20)
-    sendJson(res, 200, { ok: true, scores: db.getScores(game, limit) })
+    sendJson(res, 200, { ok: true, scores: getDb().getScores(game, limit) })
   })
 
   router.add("GET", "/api/games/scores/stats", function (req, res, params, query) {
     const game = String(query.get("game") || "")
     if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
-    sendJson(res, 200, { ok: true, stats: db.getStats(game) })
+    sendJson(res, 200, { ok: true, stats: getDb().getStats(game) })
   })
 
   router.add("GET", "/api/games/history", function (req, res, params, query) {
@@ -333,22 +380,24 @@ function registerGamesRoutes (router, sendJson, db) {
       to: query.get("to") ? Number(query.get("to")) : undefined,
       limit: query.get("limit") ? Number(query.get("limit")) : undefined
     }
-    sendJson(res, 200, { ok: true, history: db.getHistory(opts) })
+    sendJson(res, 200, { ok: true, history: getDb().getHistory(opts) })
   })
 
   router.add("POST", "/api/games/scores", function (req, res) {
     readJsonBody(req).then(function (body) {
       const game = needGame(body)
+      // score 必填：缺失或非法都要 400，不能让数据层静默写成 0 分
+      const score = needNumber(body.score, "score", true)
       const rec = {
         game: game,
-        score: body.score,
+        score: score,
         level: body.level,
-        durationMs: body.durationMs,
+        durationMs: needNumber(body.durationMs, "durationMs", false),
         steps: body.steps,
         hints: body.hints,
         detail: body.detail
       }
-      const r = db.insertScore(rec)
+      const r = getDb().insertScore(rec)
       sendJson(res, 200, {
         ok: true, id: r.id, rank: r.rank, isBest: r.isBest, score: r.score
       })
@@ -361,7 +410,7 @@ function registerGamesRoutes (router, sendJson, db) {
   router.add("GET", "/api/games/progress", function (req, res, params, query) {
     const game = String(query.get("game") || "")
     if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
-    sendJson(res, 200, { ok: true, progress: db.getProgress(game) })
+    sendJson(res, 200, { ok: true, progress: getDb().getProgress(game) })
   })
 
   router.add("POST", "/api/games/progress", function (req, res) {
@@ -369,7 +418,7 @@ function registerGamesRoutes (router, sendJson, db) {
       const game = needGame(body)
       const key = String(body.key || "").trim()
       if (!key) throw new HttpError(400, "缺少 key 字段")
-      db.setProgress(game, key, body.value === undefined ? null : body.value)
+      getDb().setProgress(game, key, body.value === undefined ? null : body.value)
       sendJson(res, 200, { ok: true })
     }).catch(function (err) {
       if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
@@ -378,14 +427,14 @@ function registerGamesRoutes (router, sendJson, db) {
   })
 
   router.add("GET", "/api/games/achievements", function (req, res) {
-    sendJson(res, 200, { ok: true, achievements: db.getAchievements() })
+    sendJson(res, 200, { ok: true, achievements: getDb().getAchievements() })
   })
 
   router.add("POST", "/api/games/achievements", function (req, res) {
     readJsonBody(req).then(function (body) {
       const id = String(body.id || "").trim()
       if (!id) throw new HttpError(400, "缺少 id 字段")
-      sendJson(res, 200, { ok: true, unlocked: db.unlockAchievement(id) })
+      sendJson(res, 200, { ok: true, unlocked: getDb().unlockAchievement(id) })
     }).catch(function (err) {
       if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
       sendJson(res, 500, { ok: false, error: "解锁成就失败" })
@@ -393,7 +442,7 @@ function registerGamesRoutes (router, sendJson, db) {
   })
 
   router.add("GET", "/api/games/overview", function (req, res) {
-    sendJson(res, 200, { ok: true, overview: db.getOverview() })
+    sendJson(res, 200, { ok: true, overview: getDb().getOverview() })
   })
 }
 
