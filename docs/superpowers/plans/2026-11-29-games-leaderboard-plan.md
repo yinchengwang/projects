@@ -121,9 +121,18 @@ test("没有 timeCap 就不按用时扣分", function () {
 })
 
 test("提示次数按 penaltyPerHint 扣分", function () {
+  // base 300 - 3×50 = 150
+  assert.strictEqual(
+    computeScore({ base: 300, hints: 3, penaltyPerHint: 50 }),
+    150
+  )
+})
+
+test("提示扣分超过基础分时夹到 0", function () {
+  // base 100 - 3×50 = -50 → 夹到 0
   assert.strictEqual(
     computeScore({ base: 100, hints: 3, penaltyPerHint: 50 }),
-    -50
+    0
   )
 })
 
