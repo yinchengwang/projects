@@ -45,6 +45,11 @@ function loadDotEnv (file) {
 function main () {
   loadDotEnv()
   const port = Number(process.env.PORT || 5173)
+  // 数据库目录：安装后指向安装目录，开发时在 apps/web/data/
+  if (!process.env.GAMES_DB_PATH) {
+    const { defaultDbPath } = require("./games-db.js")
+    process.env.GAMES_DB_PATH = defaultDbPath()
+  }
   const app = createApp()
   app.listen(port).then(function (p) {
     console.log("应用已启动：http://127.0.0.1:" + p)

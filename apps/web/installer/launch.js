@@ -175,7 +175,8 @@ async function startServer () {
     cwd: APP_DIR,
     env: Object.assign({}, process.env, {
       PORT: String(port),
-      AI_TIMER_ROOT: AI_TIMER_DIR
+      AI_TIMER_ROOT: AI_TIMER_DIR,
+      GAMES_DB_PATH: path.join(HOME, "games.db")
     }),
     detached: true,
     stdio: "ignore",

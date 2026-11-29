@@ -134,6 +134,18 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\app"
   RMDir /r "$INSTDIR\ai-timer"
+
+  ; 数据库**故意保留** —— 里面是用户的成绩与排行榜，删了就没了，
+  ; 装回来还能接着看。
+  ;
+  ; **绝不能删 games.db-wal**：SQLite 开着 WAL 模式，最近提交的数据
+  ; （包括建表语句）还留在 -wal 里没落盘到 games.db —— 实测强杀服务后
+  ; games.db 只有 4096 字节（纯文件头），表和行全在 -wal 里。
+  ; 删掉 -wal = 把用户成绩直接删掉。
+  ; -shm 是共享内存索引，服务停了就没用了，删掉无妨。
+  Delete "$INSTDIR\games.db-shm"
+
+  ; 只删空目录：games.db 还在时目录非空，RMDir 会失败（留着正是想要的）
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
