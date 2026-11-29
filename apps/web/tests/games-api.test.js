@@ -740,3 +740,56 @@ test("唯一索引建不出来时，写迁移成绩的接口不返回 500", asyn
     await app.close()
   }
 })
+
+test("唯一索引在运行期被删掉后，写迁移成绩的接口不返回 500", async function () {
+  // 复审 Important 1 的接口层表现：
+  // hasUniqueIndex 只是 openDb 那一刻的**一次性快照**。
+  // 索引在开库之后被外部删掉 → upsert 分支照抛
+  // "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+  // → 接口 500 → migrateFromLocalStorage 记 failed → 老键保留
+  // → 每轮都重试、每轮都失败 → **用户的老数据永远迁不走**。
+  //
+  // 期望：upsert 抛了之后重新探测一次索引，确认索引真不在了 → 转裸 INSERT
+  // → 接口返回 200。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gameapi-rundrop-"))
+  const file = path.join(dir, "test.db")
+  const db = openDb(file)
+  const app = createApp({ gamesDb: db })
+  const port = await app.listen(0)
+  const base = "http://127.0.0.1:" + port
+  try {
+    // 外部把唯一索引删掉（模拟外部工具 / 手工修库）
+    const raw = new DatabaseSync(file)
+    raw.exec("DROP INDEX idx_scores_migrated_item")
+    raw.close()
+
+    // 关键断言：写迁移成绩不能 500
+    const w = await req(base, "POST", "/api/games/scores", {
+      game: "snake",
+      score: 500,
+      durationMs: 1000,
+      detail: { migrated: true, from: "localStorage", itemKey: "score:snake" }
+    })
+    assert.strictEqual(w.status, 200,
+      "索引运行期消失时写迁移成绩不能 500 —— 500 会让老数据永远迁不走")
+    assert.strictEqual(w.body.ok, true)
+    assert.ok(w.body.id > 0, "迁移成绩要真的写进去")
+
+    // 正常成绩的接口也不受影响
+    const w2 = await req(base, "POST", "/api/games/scores", {
+      game: "snake", score: 50, durationMs: 1000
+    })
+    assert.strictEqual(w2.status, 200, "正常成绩的写入不能受影响")
+
+    // 库里查得到新写的迁移成绩
+    const list = await req(base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.status, 200)
+    assert.ok(
+      list.body.scores.some(function (x) { return x.score === 500 }),
+      "迁移成绩要能在排行榜里查到"
+    )
+  } finally {
+    app.server.closeAllConnections()
+    await app.close()
+  }
+})

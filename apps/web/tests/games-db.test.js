@@ -927,3 +927,286 @@ test("保留行的 id 是组内最小 id，与查询返回顺序无关", functio
     assert.strictEqual(list[0].id, 2, "保留行的 id 必须是组内最小 id（老 id 继续有效）")
   } finally { db.close() }
 })
+
+/* ------------------------------------------------------------
+ * 以下是「索引运行期消失」「合并逐组容错」「降级返回值」的用例
+ * ---------------------------------------------------------- */
+
+/**
+ * 造一个「唯一索引建不出来」的库文件（开库前就准备好）。
+ *
+ * 做法：先开一次库（索引建好），关掉，删掉索引，再插两行
+ * 同 (game, migrated_item) 但 detail 为空的行 ——
+ * 合并步骤看不到它们，于是 CREATE UNIQUE INDEX 必然失败，
+ * openDb 会走「降级路径」（裸 INSERT）。
+ *
+ * @param {string} prefix 临时目录前缀
+ * @returns {string} 库文件路径
+ */
+function makeDegradedDbFile (prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec("DROP INDEX IF EXISTS idx_scores_migrated_item")
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  ins.run("snake", 100, null, 0, null, null, null, 1000, "score:snake")
+  ins.run("snake", 320, null, 0, null, null, null, 2000, "score:snake")
+  raw.close()
+  return file
+}
+
+/**
+ * 造一条「detail 不同但条目标识相同」的迁移行 detail。
+ *
+ * 用途：让同一组里的几行 detail 字符串**排序不同** ——
+ * 这样按 detail 建的部分索引就能把查询返回顺序打乱
+ * （SQLite 命中部分索引时会走 "SEARCH scores USING INDEX"，
+ *  返回顺序按索引列排，不是按 rowid）。
+ *
+ * @param {string} itemKey 条目标识
+ * @param {string} sortKey 排序用的前缀（决定 detail 字符串的字典序）
+ * @returns {string} detail 的 JSON 字符串
+ */
+function detailWithSortPrefix (itemKey, sortKey) {
+  // key 的插入顺序决定 JSON.stringify 出来的字符串顺序
+  const obj = {}
+  obj[sortKey] = 1
+  obj.migrated = true
+  obj.from = MIGRATED_FROM
+  obj[MIGRATION_ITEM_KEY] = itemKey
+  return JSON.stringify(obj)
+}
+
+test("唯一索引在运行期被删掉后，写迁移成绩降级不抛（老数据不能永远迁不走）", function () {
+  // Important 1：hasUniqueIndex 只是 openDb 那一刻的**一次性快照**。
+  // 索引在开库之后被外部删掉（外部工具 / 旧版代码 / 手工修库 / 别的进程），
+  // upsert 分支就会抛
+  // "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+  // → 接口 500 → 迁移每轮都失败 → **用户的老数据永远迁不走**。
+  //
+  // 期望：upsert 抛了之后**重新探测一次索引**，
+  // 确认索引真的不在了 → 转裸 INSERT → 写进去，不抛。
+  const t = tempDb()
+  try {
+    // 先写一条正常成绩，确认开库后写入是正常的
+    const ok = t.db.insertScore({ game: "snake", score: 100, durationMs: 1000 })
+    assert.ok(ok.id > 0, "开库后写入本来是正常的")
+
+    // 外部把唯一索引删掉
+    const raw = new DatabaseSync(path.join(t.dir, "test.db"))
+    raw.exec("DROP INDEX idx_scores_migrated_item")
+    raw.close()
+
+    // 关键断言：写迁移成绩不能抛
+    let r = null
+    assert.doesNotThrow(function () {
+      r = t.db.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    }, "索引运行期消失时写迁移成绩不能抛 —— 抛了老数据就永远迁不走")
+
+    assert.ok(r && r.id > 0, "迁移成绩要真的写进去")
+    const list = t.db.getScores("snake", 20)
+    assert.ok(
+      list.some(function (x) { return x.score === 500 }),
+      "迁移成绩要能在库里查到"
+    )
+  } finally { t.db.close() }
+})
+
+test("索引运行期消失后，别的数据库错误照常抛（不能把真错误伪装成成功）", function () {
+  // Important 1 的另一半：降级不能变成「吞异常」。
+  // 索引不在时转裸 INSERT，裸 INSERT 再失败（这里用「表都没了」模拟）
+  // 就必须**照常抛**给调用方。
+  const t = tempDb()
+  try {
+    const raw = new DatabaseSync(path.join(t.dir, "test.db"))
+    raw.exec("DROP INDEX idx_scores_migrated_item")
+    raw.exec("DROP TABLE scores")
+    raw.close()
+
+    assert.throws(function () {
+      t.db.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    }, "库出真问题时必须抛出，不能伪装成写成功了")
+  } finally { t.db.close() }
+})
+
+test("一个库的索引状态不会串到另一个库上", function () {
+  // Important 1：降级状态必须是**每个库各自一份**的，
+  // 不能是模块级变量 —— 否则 A 库降级会把 B 库也拖进降级路径。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-multidb-"))
+  const fileA = path.join(dir, "a.db")
+  const fileB = path.join(dir, "b.db")
+  const dbA = openDb(fileA)
+  const dbB = openDb(fileB)
+  try {
+    // 只把 A 库的索引删掉
+    const raw = new DatabaseSync(fileA)
+    raw.exec("DROP INDEX idx_scores_migrated_item")
+    raw.close()
+
+    // A 库降级：写两次同一条 → 两行（降级的已知代价）
+    dbA.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    dbA.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    assert.strictEqual(dbA.getScores("snake", 20).length, 2,
+      "A 库索引没了 → 降级成裸 INSERT → 会有重复行")
+
+    // B 库索引还在：仍然幂等去重 → 只有一行
+    dbB.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    dbB.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    assert.strictEqual(dbB.getScores("snake", 20).length, 1,
+      "B 库的索引没被删 → 不该被 A 库的降级状态拖累")
+  } finally {
+    dbA.close()
+    dbB.close()
+  }
+})
+
+test("合并时有一组撞唯一约束，后面的组照样会被合并", function () {
+  // Important 2：多行分支的 update.run 原来没包 try/catch ——
+  // 异常冒到 applyMigrationDedupSchema 被 catch 掉 → 合并**半途中止**，
+  // 后面还没处理的组一行都没处理。
+  //
+  // 构造：
+  // - snake 组：两行同标识，但 (snake, score:snake) 已被「detail 为空」的
+  //   那一行占着唯一索引 → 该组的 UPDATE 必然撞唯一约束 → 抛。
+  // - sudoku 组：排在后面，正常可合并。
+  //
+  // 期望：snake 组被跳过（重复行留着，可接受），
+  // 但 **sudoku 组照样合并成一行** —— 循环不能被一个组打断。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-grp-cont-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  // 占位行：migrated_item 已占用 (snake, score:snake)，但 detail 为空
+  // → 合并步骤看不见它 → snake 组的 UPDATE 会撞唯一约束
+  ins.run("snake", 999, null, 0, null, null, null, 500, "score:snake")
+  // snake 组的两行重复迁移行（detail 带迁移标记）
+  const snakeDetail = JSON.stringify(migratedDetail("score:snake"))
+  ins.run("snake", 100, null, 0, null, null, snakeDetail, 1000, null)
+  ins.run("snake", 320, null, 0, null, null, snakeDetail, 2000, null)
+  // sudoku 组的两行重复迁移行（排在后面）
+  const sudokuDetail = JSON.stringify(migratedDetail("score:sudoku"))
+  ins.run("sudoku", 50, null, 0, null, null, sudokuDetail, 3000, null)
+  ins.run("sudoku", 80, null, 0, null, null, sudokuDetail, 4000, null)
+  raw.close()
+
+  const warns = []
+  const origWarn = console.warn
+  console.warn = function (msg) { warns.push(String(msg)) }
+  let db = null
+  try {
+    db = openDb(file)
+  } finally {
+    console.warn = origWarn
+  }
+  try {
+    assert.ok(db, "openDb 不能抛异常")
+
+    // 关键断言：排在后面的 sudoku 组照样被合并
+    const sudoku = db.getScores("sudoku", 20)
+    assert.strictEqual(sudoku.length, 1,
+      "snake 组撞约束不能让合并半途中止 —— 后面的组也要处理")
+    assert.strictEqual(sudoku[0].score, 80, "并且保留最高分")
+  } finally { db.close() }
+})
+
+test("降级写入返回的是刚插进去那行的 id，deduped 为 false", function () {
+  // Minor 1：降级路径是裸 INSERT，**总是插新行**，
+  // 但 id 原来取自写入前的 existing 查询、deduped 也照抄 existing ——
+  // 于是「deduped=true 却造了重复行」，语义反了，id 还指向了另一行。
+  const file = makeDegradedDbFile("gamedb-degrade-id-")
+  const warns = []
+  const origWarn = console.warn
+  console.warn = function (msg) { warns.push(String(msg)) }
+  let db = null
+  try {
+    db = openDb(file)
+  } finally {
+    console.warn = origWarn
+  }
+  try {
+    const r = db.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    assert.strictEqual(r.deduped, false,
+      "降级路径是裸 INSERT（插了新行），不能报 deduped=true")
+    assert.ok(r.id > 0, "要有 id")
+
+    // id 必须指向**刚插进去的那一行**
+    const list = db.getScores("snake", 20)
+    const inserted = list.filter(function (x) { return x.score === 500 })
+    assert.strictEqual(inserted.length, 1, "刚写的那行要在库里")
+    assert.strictEqual(r.id, inserted[0].id,
+      "返回的 id 必须指向刚插进去的那一行，不能指向别的行")
+
+    // 再写一次：又插一行，id 要变，deduped 还是 false
+    const r2 = db.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    assert.strictEqual(r2.deduped, false, "降级路径永远是新行，不是命中已有行")
+    assert.notStrictEqual(r2.id, r.id, "两次降级写入是两条不同的行，id 不能相同")
+  } finally { db.close() }
+})
+
+test("部分索引打乱扫描顺序时，保留行的 id 仍是组内最小 id", function () {
+  // Minor 2：上一轮说「黑盒测不出来」是错的 ——
+  // 在真实 schema 上建一个**匹配 WHERE 子句**的部分索引，
+  // SQLite 就会改走 "SEARCH scores USING INDEX"，
+  // 返回顺序按索引列（detail）排，不是按 rowid → 顺序真的能被打乱。
+  //
+  // 这里让三行的 detail 字符串按字典序排成 zzz < mmm < aaa，
+  // 于是查询返回的 id 顺序是 [3, 2, 1]（按 detail 排），
+  // 「查询结果第一行」是 id=3，而**组内最小 id 是 1**。
+  // 保留行取错就会留下 id=3，断言能抓到。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-partidx-"))
+  const file = path.join(dir, "test.db")
+
+  // 先造老库（只有 scores 表，没有 migrated_item 列）
+  const raw = new DatabaseSync(file)
+  raw.exec(
+    "CREATE TABLE scores (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, game TEXT NOT NULL, score INTEGER NOT NULL, " +
+    "level INTEGER, duration_ms INTEGER NOT NULL DEFAULT 0, steps INTEGER, hints INTEGER, " +
+    "detail TEXT, played_at INTEGER NOT NULL)"
+  )
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  // id=1 的 detail 排在最后（zzz），id=2 排最前（aaa），id=3 居中（mmm）
+  ins.run("snake", 100, null, 0, null, null, detailWithSortPrefix("score:snake", "zzz"), 1000)
+  ins.run("snake", 320, null, 0, null, null, detailWithSortPrefix("score:snake", "aaa"), 2000)
+  ins.run("snake", 250, null, 0, null, null, detailWithSortPrefix("score:snake", "mmm"), 3000)
+
+  // **在开库前**建这个部分索引 —— 它匹配合并查询的 WHERE 子句，
+  // SQLite 会用它代替全表扫描，返回顺序因此按 detail 排。
+  raw.exec(
+    "CREATE INDEX idx_detail_part ON scores(detail) WHERE detail IS NOT NULL AND detail <> ''"
+  )
+  raw.close()
+
+  // 开库前先确认这个索引确实能打乱顺序（否则用例就是空转）
+  const probe = new DatabaseSync(file)
+  const order = probe.prepare(
+    "SELECT id FROM scores WHERE detail IS NOT NULL AND detail <> ''"
+  ).all().map(function (r) { return Number(r.id) })
+  probe.close()
+  assert.notDeepStrictEqual(order, [1, 2, 3],
+    "部分索引应该把查询返回顺序打乱，实际顺序：" + JSON.stringify(order))
+
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "三行重复迁移行要合并成一条")
+    assert.strictEqual(list[0].score, 320, "保留最高分")
+    assert.strictEqual(list[0].id, 1,
+      "保留行的 id 必须是**组内最小 id**，与查询返回顺序无关")
+  } finally { db.close() }
+})
