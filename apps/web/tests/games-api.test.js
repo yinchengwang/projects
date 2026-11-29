@@ -195,13 +195,84 @@ test("meta 接口缺 key 时返回 400", async function () {
 test("meta 接口数据库抛异常时返回 500", async function () {
   const s = await startServerWithFakeDb(makeThrowingDb())
   try {
-    const g = await req(s.base, "GET", "/api/games/meta?key=k")
+    // 用白名单内的键名 —— 否则会先被键名白名单挡下（400），测不到数据库异常
+    const g = await req(s.base, "GET", "/api/games/meta?key=migrated_from_localstorage")
     assert.strictEqual(g.status, 500)
     assert.strictEqual(g.body.ok, false)
 
-    const p = await req(s.base, "POST", "/api/games/meta", { key: "k", value: "v" })
+    const p = await req(s.base, "POST", "/api/games/meta", {
+      key: "migrated_from_localstorage", value: "v"
+    })
     assert.strictEqual(p.status, 500)
     assert.strictEqual(p.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("meta 接口拒绝白名单之外的键名", async function () {
+  const s = await startServer()
+  try {
+    // 白名单只放行迁移标记本身和它的「已迁条目」前缀。
+    // 不加白名单的话，一个 POST 就能把整体迁移标记永久关掉。
+    const bad = await req(s.base, "POST", "/api/games/meta", {
+      key: "migrated_from_localstorage", value: "v1"
+    })
+    assert.strictEqual(bad.status, 200, "迁移标记本身要放行")
+
+    const evil = await req(s.base, "POST", "/api/games/meta", {
+      key: "some_other_key", value: "x"
+    })
+    assert.strictEqual(evil.status, 400, "白名单外的键名要 400")
+    assert.strictEqual(evil.body.ok, false)
+
+    // 读也要挡 —— 不然还能读别人的 meta
+    const evilGet = await req(s.base, "GET", "/api/games/meta?key=some_other_key")
+    assert.strictEqual(evilGet.status, 400)
+
+    // 被挡下的键不该真的写进库
+    const read = await req(s.base, "GET", "/api/games/meta?key=some_other_key")
+    assert.strictEqual(read.status, 400)
+  } finally { await stopServer(s) }
+})
+
+test("meta 接口放行迁移标记的 .done: 前缀键", async function () {
+  const s = await startServer()
+  try {
+    const w = await req(s.base, "POST", "/api/games/meta", {
+      key: "migrated_from_localstorage.done:score:sudoku", value: "1"
+    })
+    assert.strictEqual(w.status, 200)
+
+    const r = await req(s.base, "GET", "/api/games/meta?key=migrated_from_localstorage.done:score:sudoku")
+    assert.strictEqual(r.status, 200)
+    assert.strictEqual(r.body.value, "1")
+  } finally { await stopServer(s) }
+})
+
+test("meta 接口拒绝只有前缀没有条目标识的键", async function () {
+  const s = await startServer()
+  try {
+    const w = await req(s.base, "POST", "/api/games/meta", {
+      key: "migrated_from_localstorage.done:", value: "1"
+    })
+    assert.strictEqual(w.status, 400)
+  } finally { await stopServer(s) }
+})
+
+test("meta 接口拒绝过长的 value", async function () {
+  const s = await startServer()
+  try {
+    const long = "x".repeat(257)
+    const w = await req(s.base, "POST", "/api/games/meta", {
+      key: "migrated_from_localstorage", value: long
+    })
+    assert.strictEqual(w.status, 400, "超过 256 字符的 value 要 400")
+
+    // 刚好 256 字符要放行
+    const okLen = "x".repeat(256)
+    const w2 = await req(s.base, "POST", "/api/games/meta", {
+      key: "migrated_from_localstorage", value: okLen
+    })
+    assert.strictEqual(w2.status, 200)
   } finally { await stopServer(s) }
 })
 

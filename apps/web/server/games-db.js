@@ -14,8 +14,14 @@ const { DatabaseSync } = require("node:sqlite")
 
 const { HttpError } = require("./router.js")
 
-/** 迁移标记：老 localStorage 数据是否已导入过 */
-const MIGRATION_FLAG = "migrated_from_localstorage"
+// 迁移标记的单一真相在 shared/games/constants.js ——
+// shared/ 是浏览器安全的纯 JS，不含 node:sqlite，所以 server/ 引 shared/ 是安全的。
+// （反过来 shared/ 引 server/ 才会把服务端代码打进浏览器包。）
+const {
+  MIGRATION_FLAG,
+  META_VALUE_MAX_LENGTH,
+  isAllowedMetaKey
+} = require("../shared/games/constants.js")
 
 /** 建表语句 */
 const SCHEMA = `
@@ -449,6 +455,13 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
   router.add("GET", "/api/games/meta", function (req, res, params, query) {
     const key = String(query.get("key") || "")
     if (!key) { sendJson(res, 400, { ok: false, error: "缺少 key 参数" }); return }
+    // 键名白名单：只放行迁移标记本身和它的「已迁条目」前缀。
+    // 不加白名单的话，一个 POST 就能把整体迁移标记永久关掉
+    // （用户的老存档再也迁不进库）。
+    if (!isAllowedMetaKey(key)) {
+      sendJson(res, 400, { ok: false, error: "不允许的 meta 键名" })
+      return
+    }
     try {
       sendJson(res, 200, { ok: true, value: getDb().getMeta(key) })
     } catch (err) {
@@ -460,8 +473,14 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
     readJsonBody(req).then(function (body) {
       const key = String(body.key || "").trim()
       if (!key) throw new HttpError(400, "缺少 key 字段")
+      // 键名白名单：只允许迁移标记本身和它的「已迁条目」前缀
+      if (!isAllowedMetaKey(key)) throw new HttpError(400, "不允许的 meta 键名")
       // value 允许 null（表示清掉该键），其余一律转成字符串存
       const value = body.value === undefined || body.value === null ? "" : String(body.value)
+      // 长度限制：meta 只放标记，不该塞长文本
+      if (value.length > META_VALUE_MAX_LENGTH) {
+        throw new HttpError(400, "meta 的值太长了（上限 " + META_VALUE_MAX_LENGTH + " 字符）")
+      }
       getDb().setMeta(key, value)
       sendJson(res, 200, { ok: true })
     }).catch(function (err) {

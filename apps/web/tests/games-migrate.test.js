@@ -12,7 +12,8 @@ const {
   migrateFromLocalStorage,
   readLegacyData,
   MIGRATION_FLAG,
-  MIGRATION_VERSION
+  MIGRATION_VERSION,
+  MIGRATION_DONE_PREFIX
 } = require("../shared/games/migrate.js")
 
 /** 造一个假 storage */
@@ -297,4 +298,127 @@ test("写 meta 的标记失败会记进 failed，不影响已迁数据", async f
   assert.strictEqual(api.calls.scores.length, 1, "数据已经迁进库了")
   assert.strictEqual(r.migrated, false)
   assert.ok(r.failed.length >= 1)
+})
+
+/* ------------------------------------------------------------
+ * 下面是「聚合键部分失败后重试」的幂等用例
+ * ---------------------------------------------------------- */
+
+/**
+ * 造一个数独的老存档：最高分 + 若干章节。
+ * @param {number} chapters 章节数
+ * @returns {string} JSON 字符串
+ */
+function sudokuLegacy (chapters) {
+  const list = []
+  for (let i = 1; i <= chapters; i += 1) {
+    list.push({ id: i, unlocked: true, stars: { [i]: 3 } })
+  }
+  return JSON.stringify({ bestScore: 100, chapters: list })
+}
+
+test("聚合键部分失败后重试，成绩条数不翻倍", async function () {
+  const data = { games_sudoku: sudokuLegacy(3) }
+  const st = fakeStorage(data)
+  // 用一个可变开关控制故障：fakeApi 在构造时就捕获了 fail 函数，
+  // 所以开关得放在闭包里，改开关本身才生效。
+  const sw = { failChapter2: true }
+  const api = fakeApi({
+    fail: function (c) {
+      return sw.failChapter2 && c.type === "progress" && c.key === "chapter:2"
+    }
+  })
+
+  // 第一轮：chapter 2 写失败
+  await migrateFromLocalStorage(api, st)
+
+  // 第一轮之后：成绩写进去了（1 条），章节 1/3 成功，章节 2 失败
+  assert.strictEqual(api.calls.scores.length, 1, "第一轮成绩写了一次")
+  assert.strictEqual(api.calls.progress.length, 2, "第一轮成功的章节有 2 个")
+  assert.ok(data.games_sudoku, "没迁完，老键必须留着")
+
+  // 第二轮：故障恢复，重试
+  sw.failChapter2 = false
+  await migrateFromLocalStorage(api, st)
+
+  // 关键断言：最高分不能被再写一遍
+  assert.strictEqual(api.calls.scores.length, 1,
+    "重试不能把已迁成功的最高分再写一遍（否则排行榜出现重复成绩）")
+  assert.strictEqual(api.calls.scores[0].score, 100)
+  assert.strictEqual(api.calls.scores[0].game, "sudoku")
+
+  // 章节进度可以重复写（progress 表是主键 upsert，不产生重复行），
+  // 但失败的 chapter 2 这一轮必须补上
+  const chapters = api.calls.progress.map(function (p) { return p.key })
+  assert.ok(chapters.indexOf("chapter:2") !== -1, "失败的章节必须被补迁")
+
+  // 重试成功后老键删掉
+  assert.strictEqual(data.games_sudoku, undefined)
+})
+
+test("迁移前会读条目的「已迁标记」（不是只写不读）", async function () {
+  const st = fakeStorage({ games_sudoku: sudokuLegacy(2) })
+  const api = fakeApi()
+  await migrateFromLocalStorage(api, st)
+
+  const doneGets = api.calls.meta.filter(function (c) {
+    return c.op === "get" && c.key.indexOf(MIGRATION_DONE_PREFIX) === 0
+  })
+  assert.ok(doneGets.length >= 3,
+    "每个条目都要先读一次标记，实际读了 " + doneGets.length + " 次")
+})
+
+test("标记命中时跳过写入，并计入该键的已迁计数", async function () {
+  const data = { games_sudoku: sudokuLegacy(2) }
+  const st = fakeStorage(data)
+  // 预置标记：最高分已迁过
+  const api = fakeApi({
+    meta: { [MIGRATION_DONE_PREFIX + "score:sudoku"]: "1" }
+  })
+  const r = await migrateFromLocalStorage(api, st)
+  assert.strictEqual(api.calls.scores.length, 0, "标记命中的条目不该再写")
+  assert.strictEqual(r.scores, 0)
+  // 章节照常迁
+  assert.strictEqual(api.calls.progress.length, 2)
+  // 键最终还是要删（最高分已迁 + 章节全迁）
+  assert.strictEqual(data.games_sudoku, undefined)
+})
+
+test("最高分非法时老键不被删，未迁走的数据不会静默消失", async function () {
+  // I-1 的复现样例：Infinity 被跳过，章节 1 迁成功
+  const data = {
+    games_sudoku: JSON.stringify({
+      bestScore: "Infinity",
+      chapters: [{ id: 1, unlocked: true, stars: {} }]
+    })
+  }
+  const st = fakeStorage(data)
+  const api = fakeApi()
+  const r = await migrateFromLocalStorage(api, st)
+
+  assert.strictEqual(api.calls.progress.length, 1, "章节 1 照常迁")
+  assert.ok(data.games_sudoku, "最高分没迁走，老键不能被删")
+  assert.ok(r.skipped.indexOf("score:sudoku") !== -1, "被跳过的条目要报给调用方")
+  assert.strictEqual(r.migrated, false, "还有没迁走的数据就不算迁完")
+})
+
+test("零条目的老键会被删掉（不留垃圾键）", async function () {
+  // M-6：games_match3 = {chapters:{}} —— 一个条目都没有
+  const data = { games_match3: JSON.stringify({ chapters: {} }) }
+  const st = fakeStorage(data)
+  const api = fakeApi()
+  const r = await migrateFromLocalStorage(api, st)
+  assert.strictEqual(data.games_match3, undefined, "零条目的键应该被清掉")
+  assert.strictEqual(r.migrated, true)
+})
+
+test("迁移标记常量在 shared 与 server 之间是同一份", async function () {
+  const migrate = require("../shared/games/migrate.js")
+  const db = require("../server/games-db.js")
+  const constants = require("../shared/games/constants.js")
+  assert.strictEqual(migrate.MIGRATION_FLAG, constants.MIGRATION_FLAG)
+  assert.strictEqual(db.MIGRATION_FLAG, constants.MIGRATION_FLAG)
+  // 已迁条目前缀必须由 MIGRATION_FLAG 派生，不能手工另写一份
+  assert.strictEqual(constants.MIGRATION_DONE_PREFIX, constants.MIGRATION_FLAG + ".done:")
+  assert.strictEqual(migrate.MIGRATION_DONE_PREFIX, constants.MIGRATION_FLAG + ".done:")
 })

@@ -116,6 +116,33 @@ test("setMeta 用 POST 且带 JSON 体", async function () {
   assert.strictEqual(r, true)
 })
 
+test("共享常量模块是浏览器安全的纯 JS（不含 node: 内置模块）", function () {
+  const src = require("node:fs").readFileSync(
+    require.resolve("../shared/games/constants.js"), "utf8"
+  )
+  // 只看代码行（去掉注释）—— 注释里提到 node:sqlite 不算依赖
+  const code = src.split("\n").filter(function (line) {
+    const t = line.trim()
+    return t.indexOf("//") !== 0 && t.indexOf("*") !== 0
+  }).join("\n")
+  assert.ok(code.indexOf("node:") === -1, "constants.js 的代码里不能出现 node: 内置模块")
+  assert.ok(code.indexOf("require(") === -1, "constants.js 不该有依赖")
+})
+
+test("meta 键名白名单：只放行迁移标记本身和 .done: 前缀", function () {
+  const c = require("../shared/games/constants.js")
+  assert.strictEqual(c.isAllowedMetaKey(c.MIGRATION_FLAG), true)
+  assert.strictEqual(c.isAllowedMetaKey(c.MIGRATION_FLAG + ".done:score:sudoku"), true)
+  assert.strictEqual(c.isAllowedMetaKey(c.MIGRATION_FLAG + ".done:"), false, "光前缀不行")
+  assert.strictEqual(c.isAllowedMetaKey("some_other_key"), false)
+  assert.strictEqual(c.isAllowedMetaKey(""), false)
+})
+
+test("已迁条目前缀由 MIGRATION_FLAG 派生，不是手工另写一份", function () {
+  const c = require("../shared/games/constants.js")
+  assert.strictEqual(c.MIGRATION_DONE_PREFIX, c.MIGRATION_FLAG + ".done:")
+})
+
 test("接口报错时 Promise reject", async function () {
   global.fetch = function () {
     return Promise.resolve({
