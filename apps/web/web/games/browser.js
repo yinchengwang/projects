@@ -21,10 +21,17 @@
    *
    * games/pages/common.js 同样在列：排行榜页与历史记录页 require("./common.js")，
    * 漏掉它会在浏览器里抛「同步 require 拿到未加载的模块」。
+   *
+   * constants.js 与 migrate.js 也在列：storage.js 的 migrateToDatabase
+   * 会 require('./migrate.js')，而 migrate.js 又 require('./constants.js')。
+   * 同步 require 只认已载入缓存的模块，漏掉任何一个都会抛
+   * 「同步 require 拿到未加载的模块」。
    */
   const PRELOAD = [
     "/shared/ui.js",
     "/shared/platform.js",
+    "/shared/games/constants.js",
+    "/shared/games/migrate.js",
     "/shared/games/storage.js",
     "/shared/games/vibrate.js",
     "/shared/games/game2048.js",

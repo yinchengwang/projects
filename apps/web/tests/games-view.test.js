@@ -127,10 +127,35 @@ test("路由表覆盖 7 个页面", function () {
   assert.ok(ROUTES["/pages/history"], "应有历史记录页路由")
 })
 
-test("首页挂载后列出 4 个游戏与最高分", function () {
-  gameStorage.updateSnakeBestScore(120)
+/**
+ * 造一个假的 api（首页汇总改走接口后，onMount 不再同步出数据）。
+ *
+ * @param {object} [opts]
+ * @returns {object}
+ */
+function fakeApi (opts) {
+  const o = opts || {}
+  const overview = o.overview || {
+    snake: { best: 120, plays: 3, avg: 80 },
+    game2048: { best: 0, plays: 0, avg: 0 },
+    sudoku: { best: 0, plays: 0, avg: 0 },
+    match3: { best: 0, plays: 0, avg: 0 }
+  }
+  return {
+    getOverview: function () { return Promise.resolve(overview) },
+    getAchievements: function () { return Promise.resolve(o.achievements || []) },
+    getMeta: function () { return Promise.resolve(null) },
+    setMeta: function () { return Promise.resolve(true) },
+    saveScore: function () { return Promise.resolve({ id: 1, rank: 1, isBest: true, score: 0 }) },
+    saveProgress: function () { return Promise.resolve(true) },
+    unlockAchievement: function () { return Promise.resolve(true) }
+  }
+}
+
+test("首页挂载后列出 4 个游戏与最高分", async function () {
   const page = createPage("pages/index")
-  page.onMount()
+  page.api = fakeApi()
+  await page.onMount()
   assert.strictEqual(page.state.entries.length, 4)
   assert.strictEqual(page.state.achievementTotal, 8)
   const text = page.render(page.state).textContent
@@ -138,9 +163,10 @@ test("首页挂载后列出 4 个游戏与最高分", function () {
   assert.ok(text.indexOf("最高 120 分") >= 0, "应显示贪吃蛇最高分")
 })
 
-test("首页成就墙可展开收起", function () {
+test("首页成就墙可展开收起", async function () {
   const page = createPage("pages/index")
-  page.onMount()
+  page.api = fakeApi()
+  await page.onMount()
   page.onToggleAchievements()
   assert.strictEqual(page.state.showAchievements, true)
   assert.strictEqual(page.state.achievements.length, 8)
@@ -151,7 +177,8 @@ test("首页成就墙可展开收起", function () {
 test("首页清空进度后最高分归零", async function () {
   gameStorage.updateSnakeBestScore(200)
   const page = createPage("pages/index")
-  page.onMount()
+  page.api = fakeApi()
+  await page.onMount()
 
   const platform = require("../shared/platform.js")
   const pending = page.onClear()

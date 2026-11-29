@@ -293,6 +293,23 @@ function migrate () {
   }
 }
 
+// ==================== 迁移到数据库 ====================
+
+/**
+ * 把老 localStorage 数据迁到数据库。
+ *
+ * 迁移后老键会被删掉。老数据只存了最高分、没有完整历史，
+ * 所以迁过去是一条记录而非完整历史。
+ *
+ * @param {object} api shared/games/api.js
+ * @param {object} [storage] 类似 localStorage 的对象，默认全局 localStorage
+ * @returns {Promise<{migrated:boolean, scores:number, progress:number, achievements:number}>}
+ */
+function migrateToDatabase (api, storage) {
+  const migrate = require('./migrate.js')
+  return migrate.migrateFromLocalStorage(api, storage)
+}
+
 module.exports = {
   getSnakeBestScore,
   updateSnakeBestScore,
@@ -318,5 +335,6 @@ module.exports = {
   getUnlockedCount,
   getOverview,
   resetAll,
-  migrate
+  migrate,
+  migrateToDatabase: migrateToDatabase
 }

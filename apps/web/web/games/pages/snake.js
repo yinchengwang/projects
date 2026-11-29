@@ -39,6 +39,8 @@ const PAGE = {
 
     const self = this
     try {
+      // 成就解锁同步进数据库
+      achievements.setApi(this.api || require("../../../shared/games/api.js"))
       this.__unsubscribe = achievements.subscribe(function (a) {
         self.setData({ achievementToast: { title: a.name, desc: a.desc } })
       })
@@ -198,6 +200,7 @@ const PAGE = {
   /** 开始 / 重新开始 */
   onStart: function () {
     this.__game = snake.createInitialState()
+    this.__startedAt = Date.now()
     this.setData({ status: "playing", score: 0 })
     this.startLoop()
     this.draw()
@@ -269,13 +272,39 @@ const PAGE = {
   /** 游戏结束结算 */
   onGameOver: function () {
     const score = this.__game.score
+    const durationMs = Date.now() - (this.__startedAt || Date.now())
     gameStorage.updateSnakeBestScore(score)
     achievements.evaluate({ type: "snake.gameOver", score })
+    this.saveResult(score, durationMs)
 
     this.setData({ status: "over", score: score, best: gameStorage.getSnakeBestScore() })
     this.draw()
     platform.vibrateLong()
     platform.showToast({ title: "游戏结束，得分 " + score, icon: "none" })
+  },
+
+  /**
+   * 记录本局成绩。
+   * @param {number} score
+   * @param {number} durationMs
+   * @returns {Promise<object>}
+   */
+  saveResult: function (score, durationMs) {
+    const api = this.api || require("../../../shared/games/api.js")
+    const { computeScore } = require("../../../shared/games/scoring.js")
+    const final = computeScore({ base: score, durationMs: durationMs })
+    return api.saveScore({
+      game: "snake",
+      score: final,
+      durationMs: durationMs
+    }).then(function (r) {
+      if (r.isBest) {
+        platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })
+      }
+      return r
+    }).catch(function () {
+      // 写库失败不打断游戏
+    })
   }
 }
 

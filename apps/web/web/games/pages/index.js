@@ -30,8 +30,17 @@ const PAGE = {
   },
 
   onMount: function () {
+    const self = this
     gameStorage.migrate()
-    this.refresh()
+    const storage = require("../../../shared/games/storage.js")
+    const api = this.api || require("../../../shared/games/api.js")
+    // 成就解锁同步进数据库（排行榜页要显示成就数）
+    achievements.setApi(api)
+    return storage.migrateToDatabase(api).then(function () {
+      return self.refresh()
+    }).catch(function () {
+      return self.refresh()
+    })
   },
 
   /**
@@ -70,6 +79,16 @@ const PAGE = {
     return ui.el("div", { class: "games-page" }, [
       ui.pageHead({ eyebrow: "游戏中心", title: "挑一个玩玩", sub: "进度都存在本机" }),
       ui.el("div", { class: "game-grid" }, cards),
+      ui.el("div", { class: "game-grid" }, [
+        ui.el("a", { class: "game-entry", href: "/games/pages/leaderboard" }, [
+          ui.el("span", { class: "game-entry-label", text: "🏆 排行榜" }),
+          ui.el("span", { class: "game-entry-desc", text: "每个游戏一张榜 · 自己的历史成绩" })
+        ]),
+        ui.el("a", { class: "game-entry", href: "/games/pages/history" }, [
+          ui.el("span", { class: "game-entry-label", text: "📜 历史记录" }),
+          ui.el("span", { class: "game-entry-desc", text: "按时间倒序 · 每一局都在" })
+        ])
+      ]),
       ui.panel({
         title: "成就",
         children: [
@@ -84,24 +103,41 @@ const PAGE = {
 
   /** 读汇总数据 */
   refresh: function () {
-    let overview = { snakeBest: 0, g2048Best: 0, sudokuStars: 0, match3Stars: 0, achievementUnlocked: 0 }
-    try {
-      overview = gameStorage.getOverview()
-    } catch (e) {
-      // 读不到就用全 0，页面仍可显示
-    }
-    const bestMap = {
-      snake: "最高 " + overview.snakeBest + " 分",
-      game2048: "最高 " + overview.g2048Best + " 分",
-      sudoku: "已获 " + overview.sudokuStars + " 星",
-      match3: "已获 " + overview.match3Stars + " 星"
-    }
-    this.setData({
-      entries: ENTRIES.map(function (e) {
-        return { key: e.key, label: e.label, emoji: e.emoji, desc: e.desc, path: e.path, best: bestMap[e.key] }
-      }),
-      unlockedCount: overview.achievementUnlocked,
-      achievementTotal: achievements.ALL_IDS.length
+    const self = this
+    const api = this.api || require("../../../shared/games/api.js")
+    return api.getOverview().then(function (overview) {
+      const bestMap = {
+        snake: "最高 " + ((overview.snake && overview.snake.best) || 0) + " 分 · " +
+               ((overview.snake && overview.snake.plays) || 0) + " 局",
+        game2048: "最高 " + ((overview.game2048 && overview.game2048.best) || 0) + " 分 · " +
+               ((overview.game2048 && overview.game2048.plays) || 0) + " 局",
+        sudoku: "最高 " + ((overview.sudoku && overview.sudoku.best) || 0) + " 分 · " +
+               ((overview.sudoku && overview.sudoku.plays) || 0) + " 局",
+        match3: "最高 " + ((overview.match3 && overview.match3.best) || 0) + " 分 · " +
+               ((overview.match3 && overview.match3.plays) || 0) + " 局"
+      }
+      // 汇总接口只给成绩，成就数要另外问一次
+      return api.getAchievements().then(function (list) {
+        self.setData({
+          entries: ENTRIES.map(function (e) {
+            return {
+              key: e.key, label: e.label, emoji: e.emoji, desc: e.desc,
+              path: e.path, best: bestMap[e.key] || "还没玩过"
+            }
+          }),
+          unlockedCount: (list || []).length,
+          achievementTotal: achievements.ALL_IDS.length
+        })
+      })
+    }).catch(function () {
+      // 读不到就用空汇总，页面仍可显示
+      self.setData({
+        entries: ENTRIES.map(function (e) {
+          return { key: e.key, label: e.label, emoji: e.emoji, desc: e.desc, path: e.path, best: "读不到成绩" }
+        }),
+        unlockedCount: 0,
+        achievementTotal: achievements.ALL_IDS.length
+      })
     })
   },
 

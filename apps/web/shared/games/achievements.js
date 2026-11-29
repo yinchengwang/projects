@@ -2,9 +2,45 @@
  * achievements.js —— 成就规则引擎
  *
  * 游戏事件触发一组规则，命中即解锁成就并广播给订阅者。
+ *
+ * 成就同时写进数据库（排行榜页要显示成就数）。
+ * 数据库写失败不影响解锁 —— 本地存储是真相，数据库只是副本。
  */
 
 const storage = require('./storage.js')
+
+/**
+ * 可选的 api 注入（shared/games/api.js）。
+ *
+ * 由页面在启动时调 setApi 注入。没注入就只写本地，不报错。
+ * @type {object|null}
+ */
+let apiClient = null
+
+/**
+ * 注入 api 客户端（页面启动时调用）。
+ * @param {object} api shared/games/api.js
+ */
+function setApi (api) {
+  apiClient = api || null
+}
+
+/**
+ * 把解锁的成就同步到数据库。
+ *
+ * 失败静默 —— 成就解锁是本地行为，数据库写不进去不该打断游戏。
+ * @param {string} id 成就 id
+ */
+function syncToDatabase (id) {
+  if (!apiClient || typeof apiClient.unlockAchievement !== "function") return
+  try {
+    Promise.resolve(apiClient.unlockAchievement(id)).catch(function () {
+      // 写库失败不影响本地解锁
+    })
+  } catch (e) {
+    // 同上
+  }
+}
 
 /** 成就元数据表 */
 const ACHIEVEMENT_META = {
@@ -71,6 +107,7 @@ function evaluate (event) {
       const meta = ACHIEVEMENT_META[rule.id] || { name: rule.id, desc: '', emoji: '🏆' }
       const full = Object.assign({}, achievement, meta)
       unlocked.push(full)
+      syncToDatabase(rule.id)
       emit(full)
     }
   }
@@ -115,5 +152,6 @@ module.exports = {
   subscribe,
   evaluate,
   getAchievementList,
+  setApi,
   resetSubscribers
 }

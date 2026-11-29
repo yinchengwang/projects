@@ -42,6 +42,8 @@ const PAGE = {
     this.__unsubscribe = null
     const self = this
     try {
+      // 成就解锁同步进数据库
+      achievements.setApi(this.api || require("../../../shared/games/api.js"))
       this.__unsubscribe = achievements.subscribe(function (a) {
         self.setData({ achievementToast: { title: a.name, desc: a.desc } })
       })
@@ -186,6 +188,7 @@ const PAGE = {
       gameStorage.getMatch3EarnedStars(),
       gameStorage.getMatch3UnlockedChapters()
     )
+    this.__startedAt = Date.now()
 
     const config = match3.getLevelConfig(level)
     const chapter = match3.getChapterByLevel(level)
@@ -426,6 +429,7 @@ const PAGE = {
 
       gameStorage.setMatch3Stars(this.__game.level, stars)
       achievements.evaluate({ type: "match3.complete", stars: stars })
+      this.saveResult()
 
       // 每章最后一关解锁下一章
       const chapter = match3.getChapterByLevel(this.__game.level)
@@ -438,6 +442,42 @@ const PAGE = {
     }
     this.__game.status = "lost"
     this.setData({ status: "lost", stars: 0 })
+    this.saveResult()
+  },
+
+  /**
+   * 记录本局成绩。
+   *
+   * 三消的回合结算在页面层（适配器的事件基本不会自然触发），
+   * 所以这里直接读 state.score / state.stars / state.status。
+   * 失败的关卡也记一条 —— 排行榜要能看出这一局打了多少分。
+   *
+   * @returns {Promise<object>}
+   */
+  saveResult: function () {
+    const api = this.api || require("../../../shared/games/api.js")
+    const { computeScore } = require("../../../shared/games/scoring.js")
+    const durationMs = Date.now() - (this.__startedAt || Date.now())
+    const won = this.__game.status === "won"
+    // 难度系数：通关的关卡按星级给系数，失败的按 0.5
+    const level = won ? (1 + 0.5 * (this.__game.stars || 0)) : 0.5
+    const final = computeScore({
+      base: this.__game.score,
+      level: level,
+      durationMs: durationMs
+    })
+    return api.saveScore({
+      game: "match3",
+      score: final,
+      durationMs: durationMs
+    }).then(function (r) {
+      if (r.isBest) {
+        platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })
+      }
+      return r
+    }).catch(function () {
+      // 写库失败不打断游戏
+    })
   },
 
   /** 重玩本关 */

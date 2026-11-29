@@ -42,6 +42,8 @@ const PAGE = {
     this.__unsubscribe = null
     const self = this
     try {
+      // 成就解锁同步进数据库
+      achievements.setApi(this.api || require("../../../shared/games/api.js"))
       this.__unsubscribe = achievements.subscribe(function (a) {
         self.setData({ achievementToast: { title: a.name, desc: a.desc } })
       })
@@ -206,6 +208,9 @@ const PAGE = {
     // 难度随关卡递进：1-3 简单 / 4-6 中等 / 7-10 困难
     const difficulty = level <= 3 ? 0 : level <= 6 ? 1 : 2
     this.__game = sudoku.createInitialState(difficulty)
+    this.__difficulty = difficulty
+    this.__startedAt = Date.now()
+    this.__totalEmpty = this.countEmptyCells(this.__game)
 
     this.setData({
       phase: "play",
@@ -298,6 +303,7 @@ const PAGE = {
     const stars = this.calcStars()
     gameStorage.setSudokuChapterStars(this.state.currentChapter, this.state.currentLevel, stars)
     achievements.evaluate({ type: "sudoku.complete", hintCount: this.__game.hintCount })
+    this.saveResult()
 
     // 本章最后一关拿到星 → 解锁下一章
     if (this.state.currentLevel === LEVELS_PER_CHAPTER) {
@@ -306,6 +312,70 @@ const PAGE = {
 
     this.loadChapters()
     platform.vibrateShort({ type: "medium" })
+  },
+
+  /**
+   * 数一数棋盘上还剩几个空格（value === 0）。
+   *
+   * 不用 state.emptyCount —— 引擎的 placeNumber 不更新它，
+   * 只有 hint 会减 1，它反映的是「提示填了几格」而不是「填了几格」。
+   *
+   * @param {object} state
+   * @returns {number}
+   */
+  countEmptyCells: function (state) {
+    if (!state || !state.board) return 0
+    let n = 0
+    for (let r = 0; r < state.board.length; r++) {
+      const row = state.board[r]
+      if (!row) continue
+      for (let c = 0; c < row.length; c++) {
+        if (!row[c] || row[c].value === 0) n++
+      }
+    }
+    return n
+  },
+
+  /**
+   * 记录本局成绩。
+   *
+   * 基础分由适配器口径算（难度基数 × 完成度），
+   * 难度系数与提示惩罚交给统一计分 computeScore 处理，这里不重复扣。
+   *
+   * @returns {Promise<object>}
+   */
+  saveResult: function () {
+    const api = this.api || require("../../../shared/games/api.js")
+    const { computeScore } = require("../../../shared/games/scoring.js")
+    const durationMs = Date.now() - (this.__startedAt || Date.now())
+    // 难度系数：简单 1 / 中等 1.5 / 困难 2
+    const level = [1, 1.5, 2][this.__difficulty] || 1
+    // 提示次数：初始 3 次，每用一次减 1 → 用掉的次数 = 3 - 剩余
+    const usedHints = Math.max(0, 3 - (this.__game ? this.__game.hintCount : 0))
+    const totalEmpty = Math.max(1, this.__totalEmpty || 1)
+    const leftEmpty = this.countEmptyCells(this.__game)
+    const filled = Math.max(0, Math.min(1, (totalEmpty - leftEmpty) / totalEmpty))
+    const baseByDifficulty = [100, 200, 300]
+    const base = baseByDifficulty[this.__difficulty] * (1 + 0.5 * filled)
+    const final = computeScore({
+      base: base,
+      level: level,
+      durationMs: durationMs,
+      hints: usedHints,
+      penaltyPerHint: 10
+    })
+    return api.saveScore({
+      game: "sudoku",
+      score: final,
+      durationMs: durationMs
+    }).then(function (r) {
+      if (r.isBest) {
+        platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })
+      }
+      return r
+    }).catch(function () {
+      // 写库失败不打断游戏
+    })
   },
 
   /** 星级：0 次提示 3 星，1 次 2 星，2 次以上 1 星 */
