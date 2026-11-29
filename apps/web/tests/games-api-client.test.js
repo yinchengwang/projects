@@ -66,6 +66,56 @@ test("saveProgress 用 POST", async function () {
   assert.strictEqual(calls[0].url, "/api/games/progress")
 })
 
+test("getMeta 拼对 URL 并拆出 value", async function () {
+  const calls = fakeFetch({ ok: true, value: "v1" })
+  const api = require("../shared/games/api.js")
+  const v = await api.getMeta("migrated_from_localstorage")
+  assert.strictEqual(calls[0].url, "/api/games/meta?key=migrated_from_localstorage")
+  assert.strictEqual(calls[0].opts.method, undefined)
+  assert.strictEqual(v, "v1")
+})
+
+test("getMeta 没有值时返回 null", async function () {
+  fakeFetch({ ok: true, value: null })
+  const api = require("../shared/games/api.js")
+  const v = await api.getMeta("migrated_from_localstorage")
+  assert.strictEqual(v, null)
+})
+
+test("getMeta 响应体没有 value 字段时也返回 null", async function () {
+  fakeFetch({ ok: true })
+  const api = require("../shared/games/api.js")
+  const v = await api.getMeta("migrated_from_localstorage")
+  assert.strictEqual(v, null, "响应体缺 value 字段时不能返回 undefined")
+})
+
+test("getMeta 把返回值统一成字符串", async function () {
+  fakeFetch({ ok: true, value: 1 })
+  const api = require("../shared/games/api.js")
+  const v = await api.getMeta("migrated_from_localstorage")
+  assert.strictEqual(v, "1", "meta 的值应当统一成字符串")
+})
+
+test("getMeta 的 key 会被 URL 编码", async function () {
+  const calls = fakeFetch({ ok: true, value: null })
+  const api = require("../shared/games/api.js")
+  await api.getMeta("a b&c")
+  assert.strictEqual(calls[0].url, "/api/games/meta?key=a%20b%26c")
+})
+
+test("setMeta 用 POST 且带 JSON 体", async function () {
+  const calls = fakeFetch({ ok: true })
+  const api = require("../shared/games/api.js")
+  const r = await api.setMeta("migrated_from_localstorage", "v1")
+  assert.strictEqual(calls[0].opts.method, "POST")
+  assert.strictEqual(calls[0].url, "/api/games/meta")
+  assert.strictEqual(calls[0].opts.headers["Content-Type"], "application/json")
+  assert.deepStrictEqual(JSON.parse(calls[0].opts.body), {
+    key: "migrated_from_localstorage", value: "v1"
+  })
+  assert.strictEqual(r, true)
+})
+
 test("接口报错时 Promise reject", async function () {
   global.fetch = function () {
     return Promise.resolve({

@@ -157,6 +157,54 @@ test("overview 返回各游戏汇总", async function () {
   } finally { await stopServer(s) }
 })
 
+test("meta 能写能读，没有的键返回 value:null", async function () {
+  const s = await startServer()
+  try {
+    const miss = await req(s.base, "GET", "/api/games/meta?key=migrated_from_localstorage")
+    assert.strictEqual(miss.status, 200)
+    assert.strictEqual(miss.body.ok, true)
+    assert.strictEqual(miss.body.value, null)
+
+    const w = await req(s.base, "POST", "/api/games/meta", { key: "migrated_from_localstorage", value: "v1" })
+    assert.strictEqual(w.status, 200)
+    assert.strictEqual(w.body.ok, true)
+
+    const r = await req(s.base, "GET", "/api/games/meta?key=migrated_from_localstorage")
+    assert.strictEqual(r.body.value, "v1")
+
+    // 覆盖写
+    await req(s.base, "POST", "/api/games/meta", { key: "migrated_from_localstorage", value: "v2" })
+    const r2 = await req(s.base, "GET", "/api/games/meta?key=migrated_from_localstorage")
+    assert.strictEqual(r2.body.value, "v2")
+  } finally { await stopServer(s) }
+})
+
+test("meta 接口缺 key 时返回 400", async function () {
+  const s = await startServer()
+  try {
+    const g = await req(s.base, "GET", "/api/games/meta")
+    assert.strictEqual(g.status, 400)
+    assert.strictEqual(g.body.ok, false)
+
+    const p = await req(s.base, "POST", "/api/games/meta", { value: "v1" })
+    assert.strictEqual(p.status, 400)
+    assert.strictEqual(p.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
+test("meta 接口数据库抛异常时返回 500", async function () {
+  const s = await startServerWithFakeDb(makeThrowingDb())
+  try {
+    const g = await req(s.base, "GET", "/api/games/meta?key=k")
+    assert.strictEqual(g.status, 500)
+    assert.strictEqual(g.body.ok, false)
+
+    const p = await req(s.base, "POST", "/api/games/meta", { key: "k", value: "v" })
+    assert.strictEqual(p.status, 500)
+    assert.strictEqual(p.body.ok, false)
+  } finally { await stopServer(s) }
+})
+
 test("非法 JSON 返回 400", async function () {
   const s = await startServer()
   try {

@@ -160,6 +160,28 @@ const api = {
    */
   getOverview: function () {
     return request("/api/games/overview").then(function (d) { return d.overview || {} })
+  },
+
+  /**
+   * 读一个 meta 值（迁移标记之类）。
+   * 没有这个键时返回 null。
+   * @param {string} key
+   * @returns {Promise<string|null>}
+   */
+  getMeta: function (key) {
+    return request("/api/games/meta?key=" + encodeURIComponent(key))
+      .then(function (d) { return d.value === undefined || d.value === null ? null : String(d.value) })
+  },
+
+  /**
+   * 写一个 meta 值。
+   * @param {string} key
+   * @param {string} value
+   * @returns {Promise<boolean>}
+   */
+  setMeta: function (key, value) {
+    return post("/api/games/meta", { key: key, value: String(value) })
+      .then(function () { return true })
   }
 }
 

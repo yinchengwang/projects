@@ -303,7 +303,7 @@ function openDb (dbPath) {
   }
 }
 
-/** 注册 9 个游戏接口
+/** 注册 11 个游戏接口（9 个业务接口 + 2 个 meta 接口）
  *
  * @param {object} router 路由表
  * @param {Function} sendJson 发 JSON 响应
@@ -443,6 +443,31 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
 
   router.add("GET", "/api/games/overview", function (req, res) {
     sendJson(res, 200, { ok: true, overview: getDb().getOverview() })
+  })
+
+  // meta 接口：给迁移做幂等标记用（标记本身也在库里，读写都走同一个库）
+  router.add("GET", "/api/games/meta", function (req, res, params, query) {
+    const key = String(query.get("key") || "")
+    if (!key) { sendJson(res, 400, { ok: false, error: "缺少 key 参数" }); return }
+    try {
+      sendJson(res, 200, { ok: true, value: getDb().getMeta(key) })
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: "读取 meta 失败" })
+    }
+  })
+
+  router.add("POST", "/api/games/meta", function (req, res) {
+    readJsonBody(req).then(function (body) {
+      const key = String(body.key || "").trim()
+      if (!key) throw new HttpError(400, "缺少 key 字段")
+      // value 允许 null（表示清掉该键），其余一律转成字符串存
+      const value = body.value === undefined || body.value === null ? "" : String(body.value)
+      getDb().setMeta(key, value)
+      sendJson(res, 200, { ok: true })
+    }).catch(function (err) {
+      if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
+      sendJson(res, 500, { ok: false, error: "写入 meta 失败" })
+    })
   })
 }
 
