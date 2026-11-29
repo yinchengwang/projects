@@ -132,12 +132,16 @@ function rankOf (scores, i) {
  * 三消的失败局分数照写（不打折），靠 detail.won 区分 ——
  * 榜上标一句「未通关」，用户就不会问「我明明打了 3000 分怎么旁边那局 3000 分是通关的」。
  *
+ * level 的文案按游戏取（common.levelSuffix）：
+ * 贪吃蛇 / 2048 的 level 恒为 1，不显示；
+ * 数独显示「难度 中等」而不是「等级 1.5」；
+ * 三消显示「第 3 关」。
+ *
  * @param {object} s 一条成绩
  * @returns {string}
  */
 function metaSuffix (s) {
-  let out = ""
-  if (s.level !== undefined && s.level !== null) out += " · 等级 " + s.level
+  let out = common.levelSuffix(s)
   const detail = s.detail || {}
   if (detail.won === false) out += " · 未通关"
   else if (detail.won === true && detail.stars) out += " · " + detail.stars + " 星"

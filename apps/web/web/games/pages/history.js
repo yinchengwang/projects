@@ -42,7 +42,7 @@ const PAGE = {
         ui.el("span", { class: "game-hist-when", text: common.formatTime(h.playedAt) }),
         ui.el("span", { class: "game-hist-game", text: common.gameLabel(h.game) }),
         ui.el("span", { class: "game-hist-score", text: String(h.score) }),
-        ui.el("span", { class: "game-hist-meta", text: "用时 " + common.formatDuration(h.durationMs) })
+        ui.el("span", { class: "game-hist-meta", text: "用时 " + common.formatDuration(h.durationMs) + metaSuffix(h) })
       ])
     })
 
@@ -86,6 +86,23 @@ const PAGE = {
     this.setData({ game: game, history: [] })
     this.refresh()
   }
+}
+
+/**
+ * 一行后面的补充说明。
+ *
+ * 与排行榜页同一套口径（detail.won / detail.stars）：
+ * 失败局标「未通关」，通关局标「N 星」。
+ * 两页看的是同一批数据，信息量不该不一致。
+ *
+ * @param {object} h 一条历史
+ * @returns {string}
+ */
+function metaSuffix (h) {
+  const detail = (h && h.detail) || {}
+  if (detail.won === false) return " · 未通关"
+  if (detail.won === true && detail.stars) return " · " + detail.stars + " 星"
+  return ""
 }
 
 if (typeof global !== "undefined" && typeof global.__GAMES_PAGE__ === "function") global.__GAMES_PAGE__(PAGE)

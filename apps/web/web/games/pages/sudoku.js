@@ -395,11 +395,14 @@ const PAGE = {
       game: "sudoku",
       score: final,
       durationMs: durationMs,
-      // 难度写进 level，排行榜/统计可按难度分组
-      level: level,
+      // level 记难度编号（0 简单 / 1 中等 / 2 困难）——
+      // 难度系数（1 / 1.5 / 2）只是计分用的倍率，不是「等级」，
+      // 写进 level 会让排行榜显示成「等级 1.5」，用户看不懂。
+      // 系数另存到 detail.difficultyFactor，便于审计。
+      level: difficulty,
       // 用掉的提示次数写进 hints，可审计
       hints: usedHints,
-      detail: { difficulty: difficulty, won: true }
+      detail: { difficulty: difficulty, difficultyFactor: level, won: true }
     }).then(function (r) {
       if (r.isBest) {
         platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })

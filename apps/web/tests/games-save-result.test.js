@@ -227,25 +227,30 @@ async function playSudoku (level, hintCount) {
 test("数独简单难度：base 只表达完成度，难度由 level 承担", async function () {
   const rec = await playSudoku(1, 3)
   // base = 100 × (1 + 0.5 × 完成度)；测试里一格没填 → 完成度 0 → base 100
-  // level = 1（简单） → 100 分
+  // 难度系数 = 1（简单） → 100 分
   assert.strictEqual(rec.score, 100, "简单难度一格没填应是 100 分")
-  assert.strictEqual(rec.level, 1, "难度应写进 level 字段")
+  // level 记难度编号 0/1/2（不是难度系数）——
+  // 系数写进 level 会让排行榜显示成「等级 1.5」，用户看不懂
+  assert.strictEqual(rec.level, 0, "level 应写难度索引 0（简单）")
+  assert.strictEqual(rec.detail.difficultyFactor, 1, "难度系数应另存到 detail.difficultyFactor")
 })
 
 test("数独中等难度：只乘一次难度系数，不再乘难度基数", async function () {
   const rec = await playSudoku(4, 3)
-  // base 固定 100（完成度 0），level = 1.5（中等） → 150 分
+  // base 固定 100（完成度 0），难度系数 1.5（中等） → 150 分
   // 旧实现是 base 200 × level 1.5 = 300 分（难度算了两遍）
   assert.strictEqual(rec.score, 150, "中等难度应是 150 分（100 × 1.5），不是 300")
-  assert.strictEqual(rec.level, 1.5, "难度应写进 level 字段")
+  assert.strictEqual(rec.level, 1, "level 应写难度索引 1（中等）")
+  assert.strictEqual(rec.detail.difficultyFactor, 1.5, "难度系数应另存到 detail.difficultyFactor")
 })
 
 test("数独困难难度：只乘一次难度系数", async function () {
   const rec = await playSudoku(7, 3)
-  // base 固定 100（完成度 0），level = 2（困难） → 200 分
+  // base 固定 100（完成度 0），难度系数 2（困难） → 200 分
   // 旧实现是 base 300 × level 2 = 600 分（难度算了两遍）
   assert.strictEqual(rec.score, 200, "困难难度应是 200 分（100 × 2），不是 600")
-  assert.strictEqual(rec.level, 2, "难度应写进 level 字段")
+  assert.strictEqual(rec.level, 2, "level 应写难度索引 2（困难）")
+  assert.strictEqual(rec.detail.difficultyFactor, 2, "难度系数应另存到 detail.difficultyFactor")
 })
 
 test("数独用掉提示要扣分并记进 hints 字段", async function () {

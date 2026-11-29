@@ -62,9 +62,51 @@ function gameLabel (key) {
   return hit ? hit.label : String(key || "")
 }
 
+/**
+ * 各游戏对 level 字段的解读。
+ *
+ * level 的语义统一为「关卡 / 难度编号」，但每个游戏编号的含义不同，
+ * 所以文案也必须按游戏取 —— 统一写「等级」会同时出两种错：
+ * 贪吃蛇 / 2048 恒为 1，榜上每行都挂一句「等级 1」（纯噪音）；
+ * 数独的 level 是难度（1 / 1.5 / 2），写成「等级 1.5」是误导（那不是等级，是难度倍率）。
+ *
+ * - snake / game2048：level 无意义（恒为 1），整句不显示
+ * - sudoku：level 是难度索引 0 简单 / 1 中等 / 2 困难
+ * - match3：level 是关卡号
+ */
+const LEVEL_LABELS = {
+  sudoku: { label: "难度", values: ["简单", "中等", "困难"] },
+  match3: { label: "第", suffix: "关" }
+}
+
+/**
+ * 把一条成绩的 level 渲染成一句人能看懂的话。
+ *
+ * 渲染不出来时返回空串 —— 调用方直接拼在文案后面，
+ * 空串就等于这句话不存在，不会留下「· 」这种半截标点。
+ *
+ * @param {object} s 一条成绩（要有 game 与 level）
+ * @returns {string} 形如「 · 难度 中等」「 · 第 3 关」
+ */
+function levelSuffix (s) {
+  if (!s) return ""
+  const level = s.level
+  if (level === undefined || level === null) return ""
+  const conf = LEVEL_LABELS[s.game]
+  if (!conf) return ""
+  if (conf.values) {
+    const name = conf.values[Number(level)]
+    // 难度索引越界（老数据里存过系数 1 / 1.5 / 2）时不硬编一个名字
+    if (!name) return ""
+    return " · " + conf.label + " " + name
+  }
+  return " · " + conf.label + " " + level + " " + (conf.suffix || "")
+}
+
 module.exports = {
   GAMES: GAMES,
   formatTime: formatTime,
   formatDuration: formatDuration,
-  gameLabel: gameLabel
+  gameLabel: gameLabel,
+  levelSuffix: levelSuffix
 }

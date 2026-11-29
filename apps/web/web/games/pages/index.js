@@ -34,11 +34,10 @@ const PAGE = {
   onMount: function () {
     const self = this
     gameStorage.migrate()
-    const storage = require("../../../shared/games/storage.js")
     const api = this.api || require("../../../shared/games/api.js")
     // 成就解锁同步进数据库（排行榜页要显示成就数）
     achievements.setApi(api)
-    return storage.migrateToDatabase(api).then(function () {
+    return gameStorage.migrateToDatabase(api).then(function () {
       return self.refresh()
     }).catch(function () {
       return self.refresh()
@@ -79,7 +78,7 @@ const PAGE = {
     })
 
     return ui.el("div", { class: "games-page" }, [
-      ui.pageHead({ eyebrow: "游戏中心", title: "挑一个玩玩", sub: "进度都存在本机" }),
+      ui.pageHead({ eyebrow: "游戏中心", title: "挑一个玩玩", sub: "成绩与进度存在本机数据库里" }),
       ui.el("div", { class: "game-grid" }, cards),
       ui.el("div", { class: "game-grid" }, [
         ui.el("a", { class: "game-entry", href: "/games/pages/leaderboard" }, [
@@ -107,44 +106,40 @@ const PAGE = {
   refresh: function () {
     const self = this
     const api = this.api || require("../../../shared/games/api.js")
-    // 汇总与成就是两个独立接口，互不依赖 —— 并行发，省一个 RTT
-    return Promise.all([api.getOverview(), api.getAchievements()])
-      .then(function (res) {
-        const overview = res[0] || {}
-        const achList = res[1] || []
-        const bestMap = {
-          snake: "最高 " + ((overview.snake && overview.snake.best) || 0) + " 分 · " +
-                 ((overview.snake && overview.snake.plays) || 0) + " 局",
-          game2048: "最高 " + ((overview.game2048 && overview.game2048.best) || 0) + " 分 · " +
-                 ((overview.game2048 && overview.game2048.plays) || 0) + " 局",
-          sudoku: "最高 " + ((overview.sudoku && overview.sudoku.best) || 0) + " 分 · " +
-                 ((overview.sudoku && overview.sudoku.plays) || 0) + " 局",
-          match3: "最高 " + ((overview.match3 && overview.match3.best) || 0) + " 分 · " +
-                 ((overview.match3 && overview.match3.plays) || 0) + " 局"
-        }
-        self.setData({
-          entries: ENTRIES.map(function (e) {
-            return {
-              key: e.key, label: e.label, emoji: e.emoji, desc: e.desc,
-              path: e.path, best: bestMap[e.key] || "还没玩过"
-            }
-          }),
-          // 成就数与成就墙用同一个数据源（数据库）——
-          // 之前折叠处读 DB、展开处读本地，迁移没跑完时两处数字会打架
-          unlockedCount: achList.length,
-          achievementTotal: achievements.ALL_IDS.length,
-          // 数据库只存了「哪些成就解锁了」，元数据（名字/描述/表情）还是本地的
-          achievementIds: achList.map(function (a) { return a.id })
-        })
-      }).catch(function () {
-      // 读不到就用空汇总，页面仍可显示
+    // 汇总与成就是两个独立接口，互不依赖 —— 并行发，省一个 RTT。
+    // 用 allSettled 而不是 all：成就是附属信息，
+    // 它挂了不该把成绩汇总（首页的主功能）一起拖下水。
+    return Promise.allSettled([api.getOverview(), api.getAchievements()]).then(function (res) {
+      const overviewRes = res[0]
+      const achRes = res[1]
+      // 成绩汇总失败 → 这一块降级成「读不到成绩」
+      const overview = overviewRes.status === "fulfilled" ? (overviewRes.value || {}) : null
+      const bestMap = {
+        snake: "最高 " + ((overview && overview.snake && overview.snake.best) || 0) + " 分 · " +
+               ((overview && overview.snake && overview.snake.plays) || 0) + " 局",
+        game2048: "最高 " + ((overview && overview.game2048 && overview.game2048.best) || 0) + " 分 · " +
+               ((overview && overview.game2048 && overview.game2048.plays) || 0) + " 局",
+        sudoku: "最高 " + ((overview && overview.sudoku && overview.sudoku.best) || 0) + " 分 · " +
+               ((overview && overview.sudoku && overview.sudoku.plays) || 0) + " 局",
+        match3: "最高 " + ((overview && overview.match3 && overview.match3.best) || 0) + " 分 · " +
+               ((overview && overview.match3 && overview.match3.plays) || 0) + " 局"
+      }
+      // 成就失败 → 只让成就这块降级（数字显示 0），不影响上面的汇总
+      const achList = achRes.status === "fulfilled" ? (achRes.value || []) : []
       self.setData({
         entries: ENTRIES.map(function (e) {
-          return { key: e.key, label: e.label, emoji: e.emoji, desc: e.desc, path: e.path, best: "读不到成绩" }
+          return {
+            key: e.key, label: e.label, emoji: e.emoji, desc: e.desc,
+            path: e.path,
+            best: overview ? (bestMap[e.key] || "还没玩过") : "读不到成绩"
+          }
         }),
-        unlockedCount: 0,
+        // 成就数与成就墙用同一个数据源（数据库）——
+        // 之前折叠处读 DB、展开处读本地，迁移没跑完时两处数字会打架
+        unlockedCount: achList.length,
         achievementTotal: achievements.ALL_IDS.length,
-        achievementIds: []
+        // 数据库只存了「哪些成就解锁了」，元数据（名字/描述/表情）还是本地的
+        achievementIds: achList.map(function (a) { return a.id })
       })
     })
   },
@@ -181,6 +176,8 @@ const PAGE = {
       confirmText: "确认清空",
       confirmColor: "#e53e3e"
     }).then(function (r) {
+      // 取消就直接结束 —— 提示也放在守卫里面，
+      // 否则链条继续往下走会弹一个「已清空」的假提示
       if (!r.confirm) return null
       // 数据库也要清 —— 首页现在读的是数据库，
       // 只清本地的话清完首页还显示旧最高分与旧局数，两边永久不一致
@@ -192,10 +189,10 @@ const PAGE = {
         gameStorage.resetAll()
         self.setData({ showAchievements: false, achievements: [], achievementIds: [], unlockedCount: 0 })
         return self.refresh()
+      }).then(function () {
+        platform.showToast({ title: "已清空", icon: "success" })
+        return null
       })
-    }).then(function () {
-      platform.showToast({ title: "已清空", icon: "success" })
-      return null
     })
   }
 }

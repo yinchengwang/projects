@@ -89,8 +89,44 @@ function textsOfClass (node, cls) {
   return out
 }
 
+/**
+ * 拦住 platform.showToast，记录弹出的提示标题。
+ *
+ * 平台层的 toast 宿主是模块级变量（缓存住 body 里的那个节点），
+ * 直接读 DOM 会串到别的用例上 —— 所以这里换成桩，
+ * 记录调用内容，断言「弹了哪些提示」。
+ *
+ * @returns {Array<string>} 已记录到的标题（按弹出顺序）
+ */
+function toasts () {
+  if (!toasts.list) toasts.list = []
+  return toasts.list
+}
+
+/** 替换 platform.showToast 为记录用的桩 */
+function installToastRecorder () {
+  const platform = require("../shared/platform.js")
+  if (!platform.__origShowToast) platform.__origShowToast = platform.showToast
+  platform.showToast = function (opts) {
+    toasts().push(String((opts && opts.title) || ""))
+    return null
+  }
+}
+
+/** 还原 platform.showToast */
+function restoreToast () {
+  const platform = require("../shared/platform.js")
+  if (platform.__origShowToast) platform.showToast = platform.__origShowToast
+}
+
 test.beforeEach(function () {
   stub.reset()
+  toasts().length = 0
+  installToastRecorder()
+})
+
+test.afterEach(function () {
+  restoreToast()
 })
 
 test("7 个页面模块都能加载且形状正确", function () {
@@ -183,10 +219,11 @@ test("首页成就墙可展开收起", async function () {
 })
 
 test("首页清空进度后最高分归零", async function () {
-  gameStorage.updateSnakeBestScore(200)
   const page = createPage("pages/index")
   page.api = fakeApi()
   await page.onMount()
+  // onMount 里的迁移会把老键清掉，所以分数要在挂载之后再写
+  gameStorage.updateSnakeBestScore(200)
 
   const platform = require("../shared/platform.js")
   const pending = page.onClear()
@@ -227,6 +264,37 @@ test("取消清空时不清数据库也不清本地", async function () {
 
   assert.strictEqual(calls.length, 0, "取消就不该动数据库")
   assert.strictEqual(gameStorage.getSnakeBestScore(), 200, "取消就不该动本地")
+})
+
+test("取消清空时不弹「已清空」提示（什么都没删就别报成功）", async function () {
+  const page = createPage("pages/index")
+  page.api = fakeApi()
+  await page.onMount()
+  gameStorage.updateSnakeBestScore(200)
+
+  const platform = require("../shared/platform.js")
+  const pending = page.onClear()
+  platform.__testClickModal(false, "")
+  await pending
+
+  const titles = toasts()
+  assert.ok(titles.indexOf("已清空") < 0,
+    "取消清空不该弹「已清空」，实际弹了：" + JSON.stringify(titles))
+})
+
+test("确认清空后弹「已清空」提示", async function () {
+  const page = createPage("pages/index")
+  page.api = fakeApi()
+  await page.onMount()
+
+  const platform = require("../shared/platform.js")
+  const pending = page.onClear()
+  platform.__testClickModal(true, "")
+  await pending
+
+  const titles = toasts()
+  assert.ok(titles.indexOf("已清空") >= 0,
+    "确认清空应弹「已清空」，实际弹了：" + JSON.stringify(titles))
 })
 
 test("成就数与成就墙用同一个数据源（数据库的解锁名单）", async function () {
@@ -277,6 +345,47 @@ test("首页的汇总与成就是并行发的（不是串行，多一个 RTT）"
   assert.ok(achAsked, "应发起成就接口 —— 串行的话它还没轮到")
   release()
   await pending
+})
+
+test("成就接口失败只降级成就，成绩汇总照常显示", async function () {
+  const page = createPage("pages/index")
+  page.api = {
+    getOverview: function () {
+      return Promise.resolve({ snake: { best: 120, plays: 3, avg: 80 } })
+    },
+    // 成就接口挂了 —— 首页主功能（成绩汇总）不该被它拖下水
+    getAchievements: function () { return Promise.reject(new Error("成就接口挂了")) },
+    getMeta: function () { return Promise.resolve(null) },
+    setMeta: function () { return Promise.resolve(true) },
+    saveProgress: function () { return Promise.resolve(true) },
+    unlockAchievement: function () { return Promise.resolve(true) },
+    clearAll: function () { return Promise.resolve({}) }
+  }
+  await page.onMount()
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("最高 120 分") >= 0,
+    "成就挂了不该影响成绩汇总：" + text.slice(0, 200))
+  assert.ok(text.indexOf("读不到成绩") < 0,
+    "成绩读得到就不该显示「读不到成绩」：" + text.slice(0, 200))
+  assert.strictEqual(page.state.unlockedCount, 0, "成就降级后解锁数是 0")
+})
+
+test("成绩接口失败时首页显示「读不到成绩」，成就照常统计", async function () {
+  const page = createPage("pages/index")
+  page.api = {
+    getOverview: function () { return Promise.reject(new Error("汇总接口挂了")) },
+    getAchievements: function () { return Promise.resolve([{ id: "snake_first_blood" }]) },
+    getMeta: function () { return Promise.resolve(null) },
+    setMeta: function () { return Promise.resolve(true) },
+    saveProgress: function () { return Promise.resolve(true) },
+    unlockAchievement: function () { return Promise.resolve(true) },
+    clearAll: function () { return Promise.resolve({}) }
+  }
+  await page.onMount()
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("读不到成绩") >= 0,
+    "汇总失败应显示「读不到成绩」：" + text.slice(0, 200))
+  assert.strictEqual(page.state.unlockedCount, 1, "汇总挂了不该影响成就数")
 })
 
 test("贪吃蛇开始后状态变成 playing，方向键能改引擎方向", function () {
@@ -355,17 +464,48 @@ test("消消乐章节列表 6 章，第 1 章默认解锁", function () {
   page.onUnmount()
 })
 
-test("排行榜页渲染出分数、时间与等级", function () {
+test("排行榜页渲染出分数、时间与关卡", function () {
   const page = loadPage("pages/leaderboard")
   page.state = Object.assign({}, page.data, {
-    scores: [{ id: 1, score: 300, playedAt: new Date(2026, 0, 5, 9, 8).getTime(), level: 3 }],
+    scores: [{ id: 1, game: "match3", score: 300, playedAt: new Date(2026, 0, 5, 9, 8).getTime(), level: 3 }],
     stats: { best: 300, plays: 5, avg: 120, rank: 1 }
   })
   const text = page.render(page.state).textContent
   assert.ok(text.indexOf("300") >= 0, "应显示分数：" + text.slice(0, 200))
   assert.ok(text.indexOf("1-05 09:08") >= 0, "应显示格式化时间：" + text.slice(0, 200))
-  assert.ok(text.indexOf("等级 3") >= 0, "应显示等级：" + text.slice(0, 200))
+  assert.ok(text.indexOf("第 3 关") >= 0, "三消应显示关卡号：" + text.slice(0, 200))
   assert.ok(text.indexOf("第 1 名") >= 0, "应显示我的名次：" + text.slice(0, 200))
+})
+
+test("排行榜页的 level 文案按游戏区分，不出现无意义的「等级 1」", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [
+      { id: 1, game: "snake", score: 300, level: 1 },
+      { id: 2, game: "game2048", score: 200, level: 1 },
+      { id: 3, game: "sudoku", score: 100, level: 1 },
+      { id: 4, game: "match3", score: 50, level: 3 }
+    ]
+  })
+  const text = page.render(page.state).textContent
+  // 贪吃蛇 / 2048 的 level 恒为 1，是噪音，整句不显示
+  assert.ok(text.indexOf("等级") < 0, "不应出现「等级」字样：" + text.slice(0, 200))
+  // 数独的 level 是难度索引 → 显示难度名，不显示倍率
+  assert.ok(text.indexOf("难度 中等") >= 0, "数独应显示难度名：" + text.slice(0, 200))
+  assert.ok(text.indexOf("等级 1") < 0, "数独不该显示「等级 1」：" + text.slice(0, 200))
+  assert.ok(text.indexOf("1.5") < 0, "难度倍率不该出现在榜上：" + text.slice(0, 200))
+  // 三消显示关卡号
+  assert.ok(text.indexOf("第 3 关") >= 0, "三消应显示关卡号：" + text.slice(0, 200))
+})
+
+test("排行榜页数独难度索引越界时不硬编一个名字", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [{ id: 1, game: "sudoku", score: 100, level: 7 }]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("难度") < 0, "越界难度不该硬编名字：" + text.slice(0, 200))
+  assert.ok(text.indexOf("undefined") < 0, "不该出现 undefined：" + text.slice(0, 200))
 })
 
 test("排行榜页并列分数显示并列名次 1、1、3", function () {
@@ -386,8 +526,8 @@ test("排行榜页标出未通关的局（分数照写，靠 detail.won 区分�
   const page = loadPage("pages/leaderboard")
   page.state = Object.assign({}, page.data, {
     scores: [
-      { id: 1, score: 3000, level: 5, detail: { won: true, stars: 3 } },
-      { id: 2, score: 2000, level: 5, detail: { won: false } }
+      { id: 1, game: "match3", score: 3000, level: 5, detail: { won: true, stars: 3 } },
+      { id: 2, game: "match3", score: 2000, level: 5, detail: { won: false } }
     ]
   })
   const text = page.render(page.state).textContent
@@ -461,6 +601,19 @@ test("历史页缺 playedAt 时不出现 NaN", function () {
   })
   const text = page.render(page.state).textContent
   assert.ok(text.indexOf("NaN") < 0, "缺 playedAt 不应出现 NaN：" + text.slice(0, 200))
+})
+
+test("历史页标出未通关的局与通关星级（与排行榜页同一套口径）", function () {
+  const page = loadPage("pages/history")
+  page.state = Object.assign({}, page.data, {
+    history: [
+      { id: 1, game: "match3", score: 3000, playedAt: 1, durationMs: 1000, detail: { won: true, stars: 3 } },
+      { id: 2, game: "match3", score: 2000, playedAt: 1, durationMs: 1000, detail: { won: false } }
+    ]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("未通关") >= 0, "失败局应标出「未通关」：" + text.slice(0, 200))
+  assert.ok(text.indexOf("3 星") >= 0, "通关局应显示星级：" + text.slice(0, 200))
 })
 
 test("历史页空态时给出提示", function () {

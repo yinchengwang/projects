@@ -48,7 +48,8 @@ test("排行榜页有初始 data", function () {
 
 test("排行榜页 render 出行", function () {
   const page = Object.assign({}, PAGE, { data: Object.assign({}, PAGE.data, {
-    scores: [{ id: 1, score: 300, playedAt: new Date(2026, 0, 5, 9, 8).getTime(), level: 3 }],
+    // level 的语义是「关卡 / 难度编号」，三消记关卡号 → 显示「第 3 关」
+    scores: [{ id: 1, game: "match3", score: 300, playedAt: new Date(2026, 0, 5, 9, 8).getTime(), level: 3 }],
     stats: { best: 300, plays: 5, avg: 120, rank: 1 }
   }) })
   const node = page.render(page.data)
@@ -57,7 +58,7 @@ test("排行榜页 render 出行", function () {
   const text = node.textContent
   assert.ok(text.indexOf("300") >= 0, "应显示分数：" + text.slice(0, 200))
   assert.ok(text.indexOf("1-05 09:08") >= 0, "应显示格式化时间：" + text.slice(0, 200))
-  assert.ok(text.indexOf("等级 3") >= 0, "应显示等级：" + text.slice(0, 200))
+  assert.ok(text.indexOf("第 3 关") >= 0, "应显示关卡号：" + text.slice(0, 200))
   assert.ok(text.indexOf("第 1 名") >= 0, "应显示我的名次：" + text.slice(0, 200))
 })
 
