@@ -1,4 +1,4 @@
-# 游戏中心扩容与排行榜系统 实施计划 · 第 0 批（数据库链路）
+﻿# 游戏中心扩容与排行榜系统 实施计划 · 第 0 批（数据库链路）
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -809,6 +809,21 @@ function req (base, method, route, body) {
   })
 }
 
+/**
+ * 关掉临时服务。
+ *
+ * fetch 走的是 keep-alive 连接，server.close() 会等连接结束才回调，
+ * 所以先 closeAllConnections() 断开残留连接，测试进程才能退出 ——
+ * 否则 run-all.js 会挂死。
+ *
+ * @param {object} s startServer 返回的句柄
+ * @returns {Promise}
+ */
+function stopServer (s) {
+  s.app.server.closeAllConnections()
+  return s.app.close().then(function () { s.db.close() })
+}
+
 test("写入一局成绩后能读排行榜", async function () {
   const s = await startServer()
   try {
@@ -823,7 +838,7 @@ test("写入一局成绩后能读排行榜", async function () {
     const r = await req(s.base, "GET", "/api/games/scores?game=snake")
     assert.strictEqual(r.body.scores.length, 1)
     assert.strictEqual(r.body.scores[0].score, 250)
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 
 test("统计接口返回最高分与局数", async function () {
@@ -835,7 +850,7 @@ test("统计接口返回最高分与局数", async function () {
     assert.strictEqual(r.body.stats.best, 300)
     assert.strictEqual(r.body.stats.plays, 2)
     assert.strictEqual(r.body.stats.avg, 200)
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 
 test("历史接口按时间倒序", async function () {
@@ -846,7 +861,7 @@ test("历史接口按时间倒序", async function () {
     const r = await req(s.base, "GET", "/api/games/history")
     assert.strictEqual(r.body.history.length, 2)
     assert.ok(r.body.history[0].playedAt >= r.body.history[1].playedAt)
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 
 test("进度能写能读", async function () {
@@ -857,7 +872,7 @@ test("进度能写能读", async function () {
     })
     const r = await req(s.base, "GET", "/api/games/progress?game=sudoku")
     assert.deepStrictEqual(r.body.progress["chapter:1"], { unlocked: true, stars: 2 })
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 
 test("成就能解锁，重复解锁返回 unlocked:false", async function () {
@@ -867,7 +882,7 @@ test("成就能解锁，重复解锁返回 unlocked:false", async function () {
     assert.strictEqual(a.body.unlocked, true)
     const b = await req(s.base, "POST", "/api/games/achievements", { id: "snake_score_100" })
     assert.strictEqual(b.body.unlocked, false)
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 
 test("overview 返回各游戏汇总", async function () {
@@ -876,7 +891,7 @@ test("overview 返回各游戏汇总", async function () {
     await req(s.base, "POST", "/api/games/scores", { game: "snake", score: 100, durationMs: 1000 })
     const r = await req(s.base, "GET", "/api/games/overview")
     assert.strictEqual(r.body.overview.snake.best, 100)
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 
 test("非法 JSON 返回 400", async function () {
@@ -888,7 +903,7 @@ test("非法 JSON 返回 400", async function () {
       body: "{ 这不是 JSON"
     })
     assert.strictEqual(r.status, 400)
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 
 test("缺 game 字段返回 400", async function () {
@@ -896,7 +911,7 @@ test("缺 game 字段返回 400", async function () {
   try {
     const r = await req(s.base, "POST", "/api/games/scores", { score: 100 })
     assert.strictEqual(r.status, 400)
-  } finally { s.db.close() }
+  } finally { await stopServer(s) }
 })
 ```
 
