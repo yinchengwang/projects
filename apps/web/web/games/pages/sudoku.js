@@ -13,6 +13,7 @@ const sudoku = require("../../../shared/games/sudoku.js")
 const gameStorage = require("../../../shared/games/storage.js")
 const achievements = require("../../../shared/games/achievements.js")
 const vibrate = require("../../../shared/games/vibrate.js")
+const adapter = require("../../../shared/games/engine-adapter.js")
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
 
@@ -226,6 +227,7 @@ const PAGE = {
 
     // 难度随关卡递进：1-3 简单 / 4-6 中等 / 7-10 困难
     const difficulty = level <= 3 ? 0 : level <= 6 ? 1 : 2
+    // 新一局 = 新的 state 对象 → 结算闸门的标记自然失效
     this.__game = sudoku.createInitialState(difficulty)
     this.__difficulty = difficulty
     this.__startedAt = Date.now()
@@ -317,6 +319,10 @@ const PAGE = {
 
   /** 通关结算：按剩余提示次数评星 */
   onWin: function () {
+    // 幂等守卫：同一关只结算一次。
+    // 不挡住就会一局写多条成绩 —— 排行榜出现重复行、plays 虚高。
+    if (!adapter.claimSettlement(this.__game)) return
+
     this.setData({ status: "won" })
 
     const stars = this.calcStars()

@@ -11,6 +11,8 @@ const g2048 = require("../../../shared/games/game2048.js")
 const gameStorage = require("../../../shared/games/storage.js")
 const achievements = require("../../../shared/games/achievements.js")
 const vibrate = require("../../../shared/games/vibrate.js")
+const adapter = require("../../../shared/games/engine-adapter.js")
+const common = require("./common.js")
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
 
@@ -52,8 +54,31 @@ const PAGE = {
       this.__unsubscribe = null
     }
 
+    // 最高分：数据库是唯一真相（迁移后老 localStorage 键已被删掉）。
+    // 先用本地值垫一下（同步显示），再异步拉数据库的权威值。
     this.setData({ best: gameStorage.get2048BestScore() })
+    this.refreshBest()
     this.bindKeyboard()
+  },
+
+  /**
+   * 从数据库刷新最高分。
+   *
+   * 数据库是唯一真相；读不到时保留本地兜底值（接口失败不打断游戏）。
+   * @returns {Promise<number>}
+   */
+  refreshBest: function () {
+    const self = this
+    const api = this.api || require("../../../shared/games/api.js")
+    return common.fetchBestScore(api, "game2048", gameStorage.get2048BestScore())
+      .then(function (best) {
+        self.setData({ best: best })
+        // 引擎的 bestScore 也同步成权威值（引擎自己也会用它做本局比较）
+        if (self.__game && best > (self.__game.bestScore || 0)) {
+          self.__game.bestScore = best
+        }
+        return best
+      })
   },
 
   onUnmount: function () {
@@ -89,7 +114,9 @@ const PAGE = {
       ui.el("div", { class: "game-actions" }, [startButton])
     ]
 
-    if (state.hasWon && !state.keepGoing) {
+    // 本局已结束（status === "over"）时不再显示「结束本局」——
+    // 结算已经写过一次了，重复的按钮只会让人以为还能再结算一次。
+    if (state.hasWon && !state.keepGoing && state.status !== "over") {
       const keepButton = ui.el("button", { class: "game-btn", text: "继续挑战" })
       keepButton.addEventListener("click", function () { self.onKeepGoing() })
       const endButton = ui.el("button", { class: "game-btn", text: "结束本局" })
@@ -211,7 +238,9 @@ const PAGE = {
 
   /** 开新局 */
   onStart: function () {
-    this.__game = g2048.createInitialState(gameStorage.get2048BestScore())
+    // 新一局 = 新的 state 对象 → 结算闸门的标记自然失效，这一局可以正常结算。
+    // 引擎的 bestScore 用**历史**最高分（数据库的权威值，本地兜底）初始化。
+    this.__game = g2048.createInitialState(this.state.best || gameStorage.get2048BestScore())
     this.__startedAt = Date.now()
     this.setData({ score: 0, status: "playing", hasWon: false, keepGoing: false })
     this.draw()
@@ -243,6 +272,8 @@ const PAGE = {
 
     this.setData({
       score: this.__game.score,
+      // 引擎的 bestScore 是**本局**最高分，本页的 best 是**历史**最高分
+      // （来自数据库）。两者取大：本局超了历史纪录时立刻能看到。
       best: Math.max(this.state.best || 0, this.__game.bestScore),
       hasWon: this.__game.hasWon,
       keepGoing: this.__game.keepGoing
@@ -256,11 +287,19 @@ const PAGE = {
 
   /** 结束并持久化最高分 */
   finishGame: function () {
+    // 幂等守卫：同一局只结算一次。
+    //
+    // 2048 是**真实用户可达**的重复结算路径：
+    // finishGame() 把 status 置为 over，但 hasWon 仍为 true，
+    // render() 里「结束本局」按钮还会渲染出来 → 用户可以反复点，
+    // 每次点都写一条成绩 —— 排行榜出现重复行、plays 虚高、名次错乱。
+    if (!adapter.claimSettlement(this.__game)) return
+
     const score = this.__game.score
     const durationMs = Date.now() - (this.__startedAt || Date.now())
     gameStorage.update2048BestScore(score)
     this.saveResult(score, durationMs)
-    this.setData({ status: "over", best: gameStorage.get2048BestScore() })
+    this.setData({ status: "over" })
     this.draw()
   },
 
@@ -271,6 +310,7 @@ const PAGE = {
    * @returns {Promise<object>}
    */
   saveResult: function (score, durationMs) {
+    const self = this
     const api = this.api || require("../../../shared/games/api.js")
     const { computeScore } = require("../../../shared/games/scoring.js")
     const final = computeScore({
@@ -287,7 +327,9 @@ const PAGE = {
       if (r.isBest) {
         platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })
       }
-      return r
+      // 最高分以数据库为准：写完这局再拉一次统计。
+      // （saveScore 返回的 score 是**本局分**不是最高分，不能直接拿来用。）
+      return self.refreshBest().then(function () { return r })
     }).catch(function () {
       // 写库失败不打断游戏
     })

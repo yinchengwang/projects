@@ -156,11 +156,55 @@ function metaSuffix (s) {
   return out
 }
 
+/**
+ * 读数据库里的最高分。
+ *
+ * ---------------------------------------------------------------
+ * 为什么最高分必须读数据库
+ * ---------------------------------------------------------------
+ * 老数据（最高分）原来只存在 localStorage 的 games_ 前缀键里，
+ * 迁移到数据库后**老键会被删掉**。
+ * 如果游戏页还从 localStorage 读最高分，就会出现：
+ *   首页显示 320 分（读数据库）、排行榜有 320 分（读数据库）、
+ *   游戏页显示 0 分（读本地，老键已被删）——
+ *   用户会以为成绩丢了。这是「排行榜是我的核心诉求」直接命中的问题。
+ *
+ * 所以：**数据库是唯一真相**，localStorage 只作离线兜底
+ *（接口挂了、服务没起来时至少还能显示个本地值）。
+ *
+ * @param {object} api shared/games/api.js
+ * @param {string} game 游戏 key
+ * @param {number} fallback 接口不可用时的兜底值（一般是本地最高分）
+ * @returns {Promise<number>} 最高分
+ */
+function fetchBestScore (api, game, fallback) {
+  const fb = function () {
+    const n = Number(fallback)
+    return isFinite(n) && n > 0 ? n : 0
+  }
+  if (!api || typeof api.getStats !== "function") {
+    return Promise.resolve(fb())
+  }
+  return Promise.resolve()
+    .then(function () { return api.getStats(game) })
+    .then(function (stats) {
+      const best = Number(stats && stats.best)
+      // stats.best 缺失或非法 → 用兜底值
+      if (!isFinite(best)) return fb()
+      return best
+    })
+    .catch(function () {
+      // 接口失败不打断游戏 —— 退回本地兜底
+      return fb()
+    })
+}
+
 module.exports = {
   GAMES: GAMES,
   formatTime: formatTime,
   formatDuration: formatDuration,
   gameLabel: gameLabel,
   levelSuffix: levelSuffix,
-  metaSuffix: metaSuffix
+  metaSuffix: metaSuffix,
+  fetchBestScore: fetchBestScore
 }

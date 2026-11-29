@@ -539,6 +539,51 @@ test("消消乐章节列表 6 章，第 1 章默认解锁", function () {
   page.onUnmount()
 })
 
+test("2048 结束后不再显示「结束本局」按钮", function () {
+  // 结算已经写过一次成绩了，继续显示这个按钮只会让人以为还能再结算一次。
+  const page = createPage("pages/game2048")
+  page.onMount()
+  page.onStart()
+  page.__game.hasWon = true
+  page.__game.keepGoing = false
+  page.state.hasWon = true
+  page.state.keepGoing = false
+  page.state.status = "playing"
+  const before = page.render(page.state).textContent
+  assert.ok(before.indexOf("结束本局") >= 0, "进行中应显示「结束本局」：" + before.slice(0, 150))
+
+  page.state.status = "over"
+  const after = page.render(page.state).textContent
+  assert.ok(after.indexOf("结束本局") < 0,
+    "结束后不该再显示「结束本局」：" + after.slice(0, 150))
+  page.onUnmount()
+})
+
+test("贪吃蛇页的最高分取自数据库（迁移后 localStorage 已无此键）", async function () {
+  // 迁移把老键删了（数据进了数据库），只读 localStorage 会显示 0 分，
+  // 用户会以为成绩丢了 —— 首页/排行榜有 320 分，游戏页却显示 0。
+  const page = createPage("pages/snake")
+  page.api = {
+    getStats: function (game) {
+      return Promise.resolve({ game: game, best: 320, plays: 3, avg: 100, rank: 1 })
+    },
+    getOverview: function () { return Promise.resolve({}) },
+    getAchievements: function () { return Promise.resolve([]) },
+    getMeta: function () { return Promise.resolve(null) },
+    setMeta: function () { return Promise.resolve(true) },
+    saveProgress: function () { return Promise.resolve(true) },
+    unlockAchievement: function () { return Promise.resolve(true) }
+  }
+  page.onMount()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(page.state.best, 320,
+    "最高分应来自数据库，实际：" + page.state.best)
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("最高 320 分") >= 0,
+    "页面应显示数据库里的最高分：" + text.slice(0, 150))
+  page.onUnmount()
+})
+
 test("排行榜页渲染出分数、时间与关卡", function () {
   const page = loadPage("pages/leaderboard")
   page.state = Object.assign({}, page.data, {

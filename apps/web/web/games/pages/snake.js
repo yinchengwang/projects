@@ -15,6 +15,8 @@ const snake = require("../../../shared/games/snake.js")
 const gameStorage = require("../../../shared/games/storage.js")
 const achievements = require("../../../shared/games/achievements.js")
 const vibrate = require("../../../shared/games/vibrate.js")
+const adapter = require("../../../shared/games/engine-adapter.js")
+const common = require("./common.js")
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
 
@@ -59,8 +61,27 @@ const PAGE = {
       this.__unsubscribe = null
     }
 
+    // 最高分：数据库是唯一真相（迁移后老 localStorage 键已被删掉）。
+    // 先用本地值垫一下（同步显示），再异步拉数据库的权威值。
     this.setData({ best: gameStorage.getSnakeBestScore() })
+    this.refreshBest()
     this.bindKeyboard()
+  },
+
+  /**
+   * 从数据库刷新最高分。
+   *
+   * 数据库是唯一真相；读不到时保留本地兜底值（接口失败不打断游戏）。
+   * @returns {Promise<number>}
+   */
+  refreshBest: function () {
+    const self = this
+    const api = this.api || require("../../../shared/games/api.js")
+    return common.fetchBestScore(api, "snake", gameStorage.getSnakeBestScore())
+      .then(function (best) {
+        self.setData({ best: best })
+        return best
+      })
   },
 
   onUnmount: function () {
@@ -210,6 +231,7 @@ const PAGE = {
 
   /** 开始 / 重新开始 */
   onStart: function () {
+    // 新一局 = 新的 state 对象 → 结算闸门的标记自然失效，这一局可以正常结算
     this.__game = snake.createInitialState()
     this.__startedAt = Date.now()
     this.setData({ status: "playing", score: 0 })
@@ -282,13 +304,18 @@ const PAGE = {
 
   /** 游戏结束结算 */
   onGameOver: function () {
+    // 幂等守卫：同一局只结算一次。
+    // 结算入口可能被重复触发（定时器与手动同时触发、渲染重入），
+    // 不挡住就会一局写多条成绩 —— 排行榜出现重复行、plays 虚高。
+    if (!adapter.claimSettlement(this.__game)) return
+
     const score = this.__game.score
     const durationMs = Date.now() - (this.__startedAt || Date.now())
     gameStorage.updateSnakeBestScore(score)
     achievements.evaluate({ type: "snake.gameOver", score })
     this.saveResult(score, durationMs)
 
-    this.setData({ status: "over", score: score, best: gameStorage.getSnakeBestScore() })
+    this.setData({ status: "over", score: score })
     this.draw()
     platform.vibrateLong()
     platform.showToast({ title: "游戏结束，得分 " + score, icon: "none" })
@@ -301,6 +328,7 @@ const PAGE = {
    * @returns {Promise<object>}
    */
   saveResult: function (score, durationMs) {
+    const self = this
     const api = this.api || require("../../../shared/games/api.js")
     const { computeScore } = require("../../../shared/games/scoring.js")
     const final = computeScore({
@@ -317,7 +345,9 @@ const PAGE = {
       if (r.isBest) {
         platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })
       }
-      return r
+      // 最高分以数据库为准：写完这局再拉一次统计。
+      // （saveScore 返回的 score 是**本局分**不是最高分，不能直接拿来用。）
+      return self.refreshBest().then(function () { return r })
     }).catch(function () {
       // 写库失败不打断游戏
     })

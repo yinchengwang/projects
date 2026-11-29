@@ -197,6 +197,53 @@ function getAdapter (game) {
   return a
 }
 
+/**
+ * 结算闸门 —— 同一局只放行一次结算。
+ *
+ * ---------------------------------------------------------------
+ * 为什么需要它
+ * ---------------------------------------------------------------
+ * 一局结束时页面要写一条成绩。结算入口可能被**重复触发**：
+ *   - 2048 达成胜利后「结束本局」按钮可以反复点；
+ *   - 页面自己的结算方法可能被重复调用（渲染重入、定时器与手动同时触发）。
+ * 不加闸门就会一局写多条成绩：
+ * 排行榜出现重复行、plays 虚高、名次错乱 —— 直接伤害「排行榜」这个核心功能。
+ *
+ * ---------------------------------------------------------------
+ * 为什么标记记在 state 上
+ * ---------------------------------------------------------------
+ * 与事件去重（justOver）同一套理由：适配器是无状态的，
+ * 状态放闭包里会让「同一个 state 结算两次」的结果取决于调用顺序。
+ * 记在 state 上 → 同一局的 state 只会放行一次；
+ * 换一局（新的 state 对象）标记自然失效。
+ *
+ * ---------------------------------------------------------------
+ * 与 justOver 的关系
+ * ---------------------------------------------------------------
+ * justOver 记的是「本局已结束」（用于结束事件的去重），
+ * 本闸门记的是「本局已结算」（用于写成绩的去重）——
+ * 两者是**不同的语义**，用不同的键，互不干扰：
+ * 页面先判「结束」再判「结算」，顺序对了才不会漏写。
+ *
+ * @param {object} state 本局的引擎状态
+ * @returns {boolean} true = 本次可以结算；false = 本局已结算过，跳过
+ */
+function claimSettlement (state) {
+  if (!state) return false
+  if (state.__adapterSettled) return false
+  state.__adapterSettled = true
+  return true
+}
+
+/**
+ * 本局是否已经结算过。
+ * @param {object} state
+ * @returns {boolean}
+ */
+function isSettled (state) {
+  return !!(state && state.__adapterSettled)
+}
+
 /** 4 个旧引擎的适配器 */
 const ADAPTERS = {
   snake: {
@@ -466,5 +513,7 @@ function assertSwapInBounds (board, pos1, pos2) {
 module.exports = {
   ADAPTERS: ADAPTERS,
   getAdapter: getAdapter,
-  AdapterError: AdapterError
+  AdapterError: AdapterError,
+  claimSettlement: claimSettlement,
+  isSettled: isSettled
 }

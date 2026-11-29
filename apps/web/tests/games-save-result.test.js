@@ -62,13 +62,15 @@ function createPage (route) {
 
 /**
  * 造一个记录调用的假 api。
- * @param {object} [opts] opts.fail 为 true 时 saveScore 失败
+ * @param {object} [opts] opts.fail 为 true 时 saveScore 失败；
+ *   opts.stats 为 getStats 的返回值（默认最高分 0）；
+ *   opts.noStats 为 true 时**不提供** getStats（模拟接口不存在）
  * @returns {object}
  */
 function fakeApi (opts) {
   const o = opts || {}
   const calls = []
-  return {
+  const api = {
     calls: calls,
     saveScore: function (rec) {
       calls.push(rec)
@@ -82,6 +84,12 @@ function fakeApi (opts) {
     saveProgress: function () { return Promise.resolve(true) },
     unlockAchievement: function () { return Promise.resolve(true) }
   }
+  if (!o.noStats) {
+    api.getStats = function (game) {
+      return Promise.resolve(o.stats || { game: game, best: 0, plays: 0, avg: 0, rank: 1 })
+    }
+  }
+  return api
 }
 
 test.beforeEach(function () {
@@ -469,4 +477,171 @@ test("4 个游戏的成绩都带 level 字段（不再是 NULL）", async functi
     assert.ok(api.calls[0].level !== undefined && api.calls[0].level !== null,
       "成绩必须带 level 字段，不能是 NULL")
   })
+})
+
+// ==================== 结算幂等：一局只写一条成绩 ====================
+//
+// 不加幂等守卫时，一局能写多条成绩 —— 排行榜出现重复行、
+// plays 虚高、名次错乱，直接命中「排行榜是我的核心诉求」。
+
+test("贪吃蛇结算调两次只写一条成绩", async function () {
+  const page = createPage("pages/snake")
+  const api = fakeApi()
+  page.api = api
+  page.onMount()
+  page.onStart()
+  page.__game.score = 40
+  page.onGameOver()
+  page.onGameOver()
+  page.onGameOver()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(api.calls.length, 1,
+    "同一局结算多次只能写一条成绩，实际写了 " + api.calls.length + " 条")
+})
+
+test("2048 结算调两次只写一条成绩", async function () {
+  const page = createPage("pages/game2048")
+  const api = fakeApi()
+  page.api = api
+  page.onMount()
+  page.onStart()
+  page.__game.score = 128
+  page.finishGame()
+  page.finishGame()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(api.calls.length, 1,
+    "同一局结算多次只能写一条成绩，实际写了 " + api.calls.length + " 条")
+})
+
+test("2048 达成胜利后反复点「结束本局」只写一条成绩", async function () {
+  // 这是**真实用户可达**的路径：
+  // finishGame() 置 status="over"，但 hasWon 仍为 true，
+  // render() 里「结束本局」按钮还会渲染出来 → 用户可以反复点。
+  const page = createPage("pages/game2048")
+  const api = fakeApi()
+  page.api = api
+  page.onMount()
+  page.onStart()
+  page.__game.score = 2048
+  page.__game.hasWon = true
+  page.onEndWin()
+  page.onEndWin()
+  page.onEndWin()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(api.calls.length, 1,
+    "反复点「结束本局」只能写一条成绩，实际写了 " + api.calls.length + " 条")
+})
+
+test("数独通关结算调两次只写一条成绩", async function () {
+  const page = createPage("pages/sudoku")
+  const api = fakeApi()
+  page.api = api
+  page.onMount()
+  page.onLevelTap(1, 1, true)
+  page.__game.hintCount = 3
+  page.onWin()
+  page.onWin()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(api.calls.length, 1,
+    "同一关结算多次只能写一条成绩，实际写了 " + api.calls.length + " 条")
+})
+
+test("三消结算调两次只写一条成绩", async function () {
+  const page = createPage("pages/match3")
+  const api = fakeApi()
+  page.api = api
+  page.onMount()
+  page.startLevel(1)
+  page.__game.score = 500
+  page.finish("lost")
+  page.finish("lost")
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(api.calls.length, 1,
+    "同一关结算多次只能写一条成绩，实际写了 " + api.calls.length + " 条")
+})
+
+test("换一局后又能正常写一条成绩（幂等不是永久封禁）", async function () {
+  const page = createPage("pages/snake")
+  const api = fakeApi()
+  page.api = api
+  page.onMount()
+  page.onStart()
+  page.__game.score = 40
+  page.onGameOver()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  // 新一局 = 新的 state 对象
+  page.onStart()
+  page.__game.score = 60
+  page.onGameOver()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(api.calls.length, 2, "两局应写两条成绩")
+})
+
+// ==================== 最高分以数据库为准 ====================
+//
+// 迁移后老 localStorage 键已被删掉（数据进了数据库）。
+// 游戏页如果还从 localStorage 读最高分，就会出现
+// 「首页显示 320 分、排行榜有 320 分、游戏页显示 0 分」——
+// 用户会以为成绩丢了。这条直接命中「排行榜是我的核心诉求」。
+
+test("贪吃蛇页的最高分从数据库读（不是 localStorage）", async function () {
+  const page = createPage("pages/snake")
+  const api = fakeApi({ stats: { game: "snake", best: 320, plays: 3, avg: 100, rank: 1 } })
+  page.api = api
+  page.onMount()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(page.state.best, 320,
+    "最高分应来自数据库，实际：" + page.state.best)
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("最高 320 分") >= 0,
+    "页面应显示数据库里的最高分：" + text.slice(0, 120))
+})
+
+test("2048 页的最高分从数据库读（不是 localStorage）", async function () {
+  const page = createPage("pages/game2048")
+  const api = fakeApi({ stats: { game: "game2048", best: 4096, plays: 2, avg: 100, rank: 1 } })
+  page.api = api
+  page.onMount()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(page.state.best, 4096,
+    "最高分应来自数据库，实际：" + page.state.best)
+})
+
+test("数据库读不到最高分时退回本地兜底值（不显示 0 也不报错）", async function () {
+  const gameStorage = require("../shared/games/storage.js")
+  const page = createPage("pages/snake")
+  const api = fakeApi()
+  api.getStats = function () { return Promise.reject(new Error("接口挂了")) }
+  page.api = api
+  // 本地有个老值（没迁移走的用户）
+  gameStorage.updateSnakeBestScore(88)
+  page.onMount()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(page.state.best, 88,
+    "接口失败应退回本地兜底值，实际：" + page.state.best)
+})
+
+test("数据库没有该游戏时最高分为 0，不该崩", async function () {
+  const page = createPage("pages/snake")
+  const api = fakeApi({ stats: { game: "snake", best: 0, plays: 0, avg: 0, rank: 1 } })
+  page.api = api
+  page.onMount()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.strictEqual(page.state.best, 0)
+})
+
+test("结算后刷新最高分（写完这局重新读数据库）", async function () {
+  const page = createPage("pages/snake")
+  const api = fakeApi({ stats: { game: "snake", best: 320, plays: 3, avg: 100, rank: 1 } })
+  page.api = api
+  page.onMount()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  page.onStart()
+  page.__game.score = 500
+  page.onGameOver()
+  await new Promise(function (r) { setTimeout(r, 0) })
+  await new Promise(function (r) { setTimeout(r, 0) })
+  // 结算后应重新拉一次统计，页面 best = 数据库里的最高分
+  assert.strictEqual(page.state.best, 320,
+    "结算后最高分应刷新成数据库的值，实际：" + page.state.best)
 })

@@ -30,6 +30,10 @@
    * scoring.js 同样在列：4 个游戏页面的 saveResult() 会
    * require("../../../shared/games/scoring.js")。漏掉它时，
    * 结算会在 api.saveScore 之前就抛异常 —— 一局成绩都写不进库。
+   *
+   * engine-adapter.js 在列：4 个游戏页面的结算会
+   * require("../../../shared/games/engine-adapter.js") 取结算幂等闸门
+   * （同一局只写一条成绩）。漏掉它时页面加载即抛异常。
    */
   const PRELOAD = [
     "/shared/ui.js",
@@ -45,6 +49,7 @@
     "/shared/games/match3.js",
     "/shared/games/achievements.js",
     "/shared/games/share.js",
+    "/shared/games/engine-adapter.js",
     "/shared/games/api.js",
     "/games/pages/common.js"
   ]

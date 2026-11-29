@@ -13,6 +13,7 @@ const match3 = require("../../../shared/games/match3.js")
 const gameStorage = require("../../../shared/games/storage.js")
 const achievements = require("../../../shared/games/achievements.js")
 const vibrate = require("../../../shared/games/vibrate.js")
+const adapter = require("../../../shared/games/engine-adapter.js")
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
 
@@ -183,6 +184,7 @@ const PAGE = {
 
   /** 开始关卡 */
   startLevel: function (level) {
+    // 新一关 = 新的 state 对象 → 结算闸门的标记自然失效
     this.__game = match3.createGameState(
       level,
       gameStorage.getMatch3EarnedStars(),
@@ -417,6 +419,10 @@ const PAGE = {
 
   /** 结束本关 */
   finish: function (result) {
+    // 幂等守卫：同一关只结算一次。
+    // 不挡住就会一局写多条成绩 —— 排行榜出现重复行、plays 虚高。
+    if (!adapter.claimSettlement(this.__game)) return
+
     if (result === "won") {
       const stars = match3.calculateStars(
         this.__game.score,
