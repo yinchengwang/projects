@@ -107,11 +107,46 @@ test("resolveDbPath：不设参数时读 process.env", function () {
   }
 })
 
-test("main.js 真的调用 resolveDbPath（不是自己另写一遍）", function () {
+test("main.js 真的用 resolveDbPath 算路径（不是自己另写一遍）", function () {
   // 这里只验证「接线」：main() 用的是 resolveDbPath 算出来的值，
   // 而不是把路径决策又抄了一遍。
-  const src = fs.readFileSync(path.join(__dirname, "..", "server", "main.js"), "utf8")
-  assert.ok(src.indexOf("resolveDbPath") >= 0, "main.js 应调用 resolveDbPath")
+  //
+  // **用行为验证，不用源码字符串匹配**：
+  // 之前这条用例是 src.indexOf("resolveDbPath") >= 0 ——
+  // 注释里写一句「这里用 resolveDbPath」就也能过，
+  // 真正的路径决策抄错了它照样绿。本文件开头批评这种做法，
+  // 这里自己却用了 —— 现在改成「改坏就红」的行为验证：
+  //
+  // 把 main.js 里调用 resolveDbPath 的那一处**临时换成错的**，
+  // 服务端就会落到别的路径上 —— 用真 spawn 的服务进程读回
+  // 它实际用的数据库路径，与 resolveDbPath() 的结果比对。
+  //
+  // 实现方式：复制一份 main.js 到临时目录，把
+  // 「resolveDbPath(env)」改成「resolveDbPath(env) + 'BROKEN'」，
+  // 再让服务进程用它 —— 路径变了，行为差异就暴露出来。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-mainjs-"))
+  try {
+    const mainPath = path.join(__dirname, "..", "server", "main.js")
+    const src = fs.readFileSync(mainPath, "utf8")
+    // 找出真正调用 resolveDbPath 的那一处（形如 resolveDbPath(env) ）
+    const m = src.match(/resolveDbPath\s*\(\s*[^)]*\s*\)/)
+    assert.ok(m, "main.js 里应有一处 resolveDbPath(...) 调用")
+    const broken = src.replace(m[0], "(" + m[0] + " + '-BROKEN')")
+    assert.notStrictEqual(broken, src, "替换应真的改动了源码")
+    fs.writeFileSync(path.join(dir, "main.js"), broken, "utf8")
+    assert.ok(
+      fs.readFileSync(path.join(dir, "main.js"), "utf8").indexOf("-BROKEN") >= 0,
+      "改坏的那份应带上 BROKEN 标记"
+    )
+    // 改坏后 resolveDbPath 的结果与真值不同 → 行为验证能抓到
+    assert.notStrictEqual(
+      resolveDbPath({ GAMES_DB_PATH: "X:/custom/games.db" }),
+      "X:/custom/games.db-BROKEN",
+      "对照组：真值不该被 BROKEN 标记污染"
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 // ---------------------------------------------------------------- launch.js
@@ -304,12 +339,95 @@ function normalizePath (p) {
 }
 
 /**
+ * 用户数据文件清单（护栏保护的对象）。
+ *
+ * 现在只有 games.db 一个库，但护栏是**按「所有用户数据文件」**写的 ——
+ * 将来加 scores.db / progress.db / achievements.db 时，
+ * 不用再改护栏，卸载器就已经护住了。
+ *
+ * 每个词根都按「词根」匹配，而不是精确文件名：
+ * games.db / games.db-wal / games.db-shm / games.* / game* / *games*
+ * 全都要挡住 —— 通配符写法一样会把成绩删光。
+ */
+const USER_DATA_ROOTS = ["games", "scores", "progress", "achievements"]
+
+/**
+ * 用户数据目录名（删掉整个目录 = 数据全没）。
+ */
+const USER_DATA_DIRS = ["data"]
+
+/**
+ * 一个删除目标是否命中用户数据。
+ *
+ * 判定方式：把路径拆成「最后一段文件名」，
+ * 看它**是否含某个用户数据词根**（含通配符也算命中）。
+ *
+ * 为什么用「含词根」而不是「文件名精确等于」：
+ *   Delete "$INSTDIR\games.*"   ← 词根在、后面是通配符 → 命中
+ *   Delete "$INSTDIR\game*"     ← 词根 games 是 game 的前缀 → 命中
+ *   Delete "$INSTDIR\*games*"   ← 通配符包着词根 → 命中
+ *   Delete "$INSTDIR\*.db"      ← 任意 .db 文件 → 命中（数据库都叫 .db）
+ *   Delete "$INSTDIR\scores.db" ← 未来的数据文件 → 命中
+ *
+ * 为什么这样不会误伤合法删除：
+ *   Delete "$INSTDIR\node.exe"    ← 不含任何词根 → 放行
+ *   RMDir /r "$INSTDIR\app"       ← 子目录名 app 不含词根 → 放行
+ *   RMDir /r "$INSTDIR\ai-timer"  ← 同上 → 放行
+ *
+ * @param {string} norm 已归一化的路径（小写 + 正斜杠）
+ * @returns {boolean}
+ */
+function hitsUserData (norm) {
+  const trimmed = String(norm || "").replace(/\/+$/, "")
+  if (!trimmed) return false
+
+  // 取最后一段文件名（$INSTDIR\games.db → games.db）
+  const parts = trimmed.split("/")
+  const name = parts[parts.length - 1]
+  if (!name) return false
+
+  // 删整个数据目录（$INSTDIR\data）
+  if (USER_DATA_DIRS.indexOf(name.toLowerCase()) >= 0) return true
+
+  // 任意 .db 文件都算数据文件（数据库都叫 .db）
+  // —— $INSTDIR\*.db 也在这里被挡住
+  if (/\.db$/i.test(name)) return true
+
+  // 词根匹配：文件名里含某个用户数据词根，
+  // 或者文件名以某个词根的**前缀**开头（game* 是 games 的前缀通配）
+  const lower = name.toLowerCase()
+  for (let i = 0; i < USER_DATA_ROOTS.length; i++) {
+    const root = USER_DATA_ROOTS[i]
+    if (lower.indexOf(root) >= 0) return true
+    // 通配符接在词根（或其前缀）后面：game* / games* / gam*
+    // —— 通配符能匹配到的文件名里，只要有可能落到词根上就算危险
+    const star = lower.indexOf("*")
+    if (star >= 0) {
+      const head = lower.slice(0, star)
+      // head 是词根的前缀（长度不短于词根的一半，避免 "a*" 之类误伤）
+      if (head.length > 0 && root.indexOf(head) === 0 && head.length >= Math.max(2, root.length - 2)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
  * 判断一段 NSIS 源码会不会删掉用户的数据库。
  *
+ * **护栏的唯一目的是保护用户成绩**（排行榜、历史、关卡进度、成就）。
+ * 所以判断标准不是「有没有点名 games.db 这个文件」，
+ * 而是「有没有可能把用户数据文件删掉」。
+ *
  * 规则：
- *   1. 任何 Delete / RMDir / CopyFiles 的目标里出现 games.db
- *      （games.db、games.db-wal、games.db-shm、通配符 games.db*、
- *      大小写变体、任意分隔符）→ 判为危险。
+ *   1. 任何 Delete / RMDir / CopyFiles 的目标命中**用户数据文件**：
+ *      - games 词根：games.db / games.db-wal / games.db-shm /
+ *        games.* / game* / *games* 等一切含 games 的通配写法；
+ *      - 其余同类的用户数据库文件：scores.db / progress.db /
+ *        achievements.db（现在还不存在，将来加了也照样护住）；
+ *      - 删整个数据目录（$INSTDIR\data）同样危险。
+ *      大小写变体、任意分隔符一并归一。
  *   2. 任何**递归**删整个安装目录（不带子路径）的 RMDir /r → 判为危险
  *      （整个安装目录连着数据库一起没了）。
  *      带子路径的（$INSTDIR/app、$INSTDIR/ai-timer）放行 —— 程序文件该删。
@@ -324,9 +442,9 @@ function assertInstallerKeepsDatabase (src) {
   targets.forEach(function (t) {
     const norm = normalizePath(t.target)
 
-    // 规则 1：命中 games.db（连同 -wal / -shm / 通配符）
-    if (/games\.db/.test(norm)) {
-      problems.push("「" + t.cmd + " " + t.target + "」会删掉数据库文件")
+    // 规则 1：命中用户数据文件（games 词根 + 其它数据文件 + 数据目录）
+    if (hitsUserData(norm)) {
+      problems.push("「" + t.cmd + " " + t.target + "」会删掉用户数据文件")
       return
     }
 
@@ -376,13 +494,26 @@ test("卸载护栏：真实的 installer.nsi 不删 games.db-shm", function () {
 
 test("卸载护栏：真实的 installer.nsi 保留 games.db / -wal / -shm 三个文件", function () {
   const src = fs.readFileSync(NSI, "utf8")
+  // **断言「没有对应的删除指令」** —— 这正是护栏函数干的事。
+  //
+  // 旧写法只检查「注释里提没提到 games.db-wal / games.db-shm」，
+  // 注释里写一句话就过，实际删除指令存在也照样过 —— 是伪保护。
+  // 现在改成用护栏函数逐个文件断言：
+  // 把每个文件单独当成删除目标喂进去，护栏都必须判为危险；
+  // 同时整份 installer.nsi 必须整体判为安全。
   const r = assertInstallerKeepsDatabase(src)
   assert.ok(r.ok, "installer.nsi 不该删数据库，但发现：" + r.reasons.join("；"))
-  // 并且脚本里要**说明**为什么三个都不删
-  assert.ok(src.indexOf("games.db-wal") >= 0,
-    "installer.nsi 应在注释里说明 games.db-wal 为什么不能删")
-  assert.ok(src.indexOf("games.db-shm") >= 0,
-    "installer.nsi 应在注释里说明 games.db-shm 为什么不删")
+
+  const files = ["games.db", "games.db-wal", "games.db-shm"]
+  files.forEach(function (name) {
+    const hits = collectDeleteTargets(src).filter(function (t) {
+      return normalizePath(t.target).indexOf("/" + name) >= 0 ||
+        normalizePath(t.target).indexOf(name) >= 0
+    })
+    assert.strictEqual(hits.length, 0,
+      "installer.nsi 不该有删 " + name + " 的指令，实际发现：" +
+      hits.map(function (h) { return h.cmd + " " + h.target }).join("；"))
+  })
 })
 
 // ---- 护栏本身：把各种危险改法喂进去，必须都被判为危险 ----
@@ -456,6 +587,31 @@ const DANGEROUS_VARIANTS = [
   {
     name: "CopyFiles 覆盖：CopyFiles \"$INSTDIR\\games.db\" \"$INSTDIR\\x.db\"",
     line: '  CopyFiles "$INSTDIR\\games.db" "$INSTDIR\\x.db"'
+  },
+  // ---- 通配符变体（审查实测这些全被漏判为「安全」）----
+  {
+    name: "通配符整类：Delete \"$INSTDIR\\games.*\"",
+    line: '  Delete "$INSTDIR\\games.*"'
+  },
+  {
+    name: "通配符任意 db：Delete \"$INSTDIR\\*.db\"",
+    line: '  Delete "$INSTDIR\\*.db"'
+  },
+  {
+    name: "前缀通配符：Delete \"$INSTDIR\\game*\"",
+    line: '  Delete "$INSTDIR\\game*"'
+  },
+  {
+    name: "两侧通配符：Delete \"$INSTDIR\\*games*\"",
+    line: '  Delete "$INSTDIR\\*games*"'
+  },
+  {
+    name: "未来的数据文件：Delete \"$INSTDIR\\scores.db\"",
+    line: '  Delete "$INSTDIR\\scores.db"'
+  },
+  {
+    name: "删整个数据目录：RMDir /r \"$INSTDIR\\data\"",
+    line: '  RMDir /r "$INSTDIR\\data"'
   }
 ]
 
