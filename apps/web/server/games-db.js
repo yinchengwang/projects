@@ -12,6 +12,8 @@ const fs = require("node:fs")
 const path = require("node:path")
 const { DatabaseSync } = require("node:sqlite")
 
+const { HttpError } = require("./router.js")
+
 /** 迁移标记：老 localStorage 数据是否已导入过 */
 const MIGRATION_FLAG = "migrated_from_localstorage"
 
@@ -301,9 +303,104 @@ function openDb (dbPath) {
   }
 }
 
+/** 注册 9 个游戏接口 */
+function registerGamesRoutes (router, sendJson, db) {
+  const { readJsonBody } = require("./body.js")
+
+  function needGame (body) {
+    const game = String(body.game || "").trim()
+    if (!game) throw new HttpError(400, "缺少 game 字段")
+    return game
+  }
+
+  router.add("GET", "/api/games/scores", function (req, res, params, query) {
+    const game = String(query.get("game") || "")
+    if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
+    const limit = Number(query.get("limit") || 20)
+    sendJson(res, 200, { ok: true, scores: db.getScores(game, limit) })
+  })
+
+  router.add("GET", "/api/games/scores/stats", function (req, res, params, query) {
+    const game = String(query.get("game") || "")
+    if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
+    sendJson(res, 200, { ok: true, stats: db.getStats(game) })
+  })
+
+  router.add("GET", "/api/games/history", function (req, res, params, query) {
+    const opts = {
+      game: query.get("game") || undefined,
+      from: query.get("from") ? Number(query.get("from")) : undefined,
+      to: query.get("to") ? Number(query.get("to")) : undefined,
+      limit: query.get("limit") ? Number(query.get("limit")) : undefined
+    }
+    sendJson(res, 200, { ok: true, history: db.getHistory(opts) })
+  })
+
+  router.add("POST", "/api/games/scores", function (req, res) {
+    readJsonBody(req).then(function (body) {
+      const game = needGame(body)
+      const rec = {
+        game: game,
+        score: body.score,
+        level: body.level,
+        durationMs: body.durationMs,
+        steps: body.steps,
+        hints: body.hints,
+        detail: body.detail
+      }
+      const r = db.insertScore(rec)
+      sendJson(res, 200, {
+        ok: true, id: r.id, rank: r.rank, isBest: r.isBest, score: r.score
+      })
+    }).catch(function (err) {
+      if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
+      sendJson(res, 500, { ok: false, error: "写入成绩失败" })
+    })
+  })
+
+  router.add("GET", "/api/games/progress", function (req, res, params, query) {
+    const game = String(query.get("game") || "")
+    if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
+    sendJson(res, 200, { ok: true, progress: db.getProgress(game) })
+  })
+
+  router.add("POST", "/api/games/progress", function (req, res) {
+    readJsonBody(req).then(function (body) {
+      const game = needGame(body)
+      const key = String(body.key || "").trim()
+      if (!key) throw new HttpError(400, "缺少 key 字段")
+      db.setProgress(game, key, body.value === undefined ? null : body.value)
+      sendJson(res, 200, { ok: true })
+    }).catch(function (err) {
+      if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
+      sendJson(res, 500, { ok: false, error: "写入进度失败" })
+    })
+  })
+
+  router.add("GET", "/api/games/achievements", function (req, res) {
+    sendJson(res, 200, { ok: true, achievements: db.getAchievements() })
+  })
+
+  router.add("POST", "/api/games/achievements", function (req, res) {
+    readJsonBody(req).then(function (body) {
+      const id = String(body.id || "").trim()
+      if (!id) throw new HttpError(400, "缺少 id 字段")
+      sendJson(res, 200, { ok: true, unlocked: db.unlockAchievement(id) })
+    }).catch(function (err) {
+      if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
+      sendJson(res, 500, { ok: false, error: "解锁成就失败" })
+    })
+  })
+
+  router.add("GET", "/api/games/overview", function (req, res) {
+    sendJson(res, 200, { ok: true, overview: db.getOverview() })
+  })
+}
+
 module.exports = {
   openDb: openDb,
   defaultDbPath: defaultDbPath,
+  registerGamesRoutes: registerGamesRoutes,
   MIGRATION_FLAG: MIGRATION_FLAG,
   SCHEMA: SCHEMA
 }

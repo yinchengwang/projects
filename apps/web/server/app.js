@@ -14,6 +14,7 @@ const { createRouter, HttpError } = require("./router.js")
 const { createStaticHandler } = require("./static.js")
 const { checkBackends } = require("./health.js")
 const { registerAiTimerRoutes } = require("./aitimer.js")
+const { openDb, registerGamesRoutes } = require("./games-db.js")
 
 const ROOT = path.resolve(__dirname, "..")
 const WEB_DIR = path.join(ROOT, "web")
@@ -53,6 +54,8 @@ function sendJson (res, status, body, extraHeaders) {
  */
 function createApp (opts) {
   const options = opts || {}
+  // 游戏数据库：外部传入优先（测试用临时库），否则按默认路径开
+  const gamesDb = options.gamesDb || openDb()
   const router = createRouter()
   const webRoot = options.webRoot || WEB_DIR
   const routes = options.routes || []
@@ -210,6 +213,9 @@ function createApp (opts) {
   // AI 定时任务产物的三个接口（索引 / 单篇 / 原文）。
   registerAiTimerRoutes(router, sendJson)
 
+  // 游戏模块的 9 个接口（成绩 / 统计 / 历史 / 进度 / 成就 / 汇总）。
+  registerGamesRoutes(router, sendJson, gamesDb)
+
   const server = http.createServer(function (req, res) {
     const rawUrl = req.url || "/"
     const rawPath = rawUrl.split("?")[0]
@@ -250,6 +256,7 @@ function createApp (opts) {
 
   return {
     server: server,
+    gamesDb: gamesDb,
     listen: function (port) {
       return new Promise(function (resolve, reject) {
         server.listen(port, "127.0.0.1", function () { resolve(server.address().port) })
