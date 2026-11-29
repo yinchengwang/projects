@@ -42,7 +42,7 @@ const PAGE = {
         ui.el("span", { class: "game-hist-when", text: common.formatTime(h.playedAt) }),
         ui.el("span", { class: "game-hist-game", text: common.gameLabel(h.game) }),
         ui.el("span", { class: "game-hist-score", text: String(h.score) }),
-        ui.el("span", { class: "game-hist-meta", text: "用时 " + common.formatDuration(h.durationMs) + metaSuffix(h) + common.levelSuffix(h) })
+        ui.el("span", { class: "game-hist-meta", text: "用时 " + common.formatDuration(h.durationMs) + common.levelSuffix(h) + metaSuffix(h) })
       ])
     })
 
@@ -95,8 +95,9 @@ const PAGE = {
  * 失败局标「未通关」，通关局标「N 星」。
  * 两页看的是同一批数据，信息量不该不一致。
  *
- * level 文案（关卡号 / 难度）由 common.levelSuffix 单独拼在后面 ——
- * 与排行榜页共用同一套映射，两页不会各写一遍后走样。
+ * level 文案（关卡号 / 难度）由 common.levelSuffix 拼在**前面** ——
+ * 与排行榜页共用同一套映射与同一个拼接顺序，两页不会各写一遍后走样。
+ * （用户横跳两页看到的应是同一句话的同一种排列。）
  *
  * @param {object} h 一条历史
  * @returns {string}

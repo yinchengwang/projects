@@ -297,6 +297,56 @@ test("确认清空后弹「已清空」提示", async function () {
     "确认清空应弹「已清空」，实际弹了：" + JSON.stringify(titles))
 })
 
+test("清库失败时不清本地、不弹「已清空」（数据库没清就别报成功）", async function () {
+  const page = createPage("pages/index")
+  page.api = fakeApi()
+  // 把 clearAll 换成会失败的版本 —— 数据库清不掉
+  page.api.clearAll = function () {
+    return Promise.reject(new Error("数据库连接失败"))
+  }
+  await page.onMount()
+  // onMount 里的迁移会把老键清掉，所以分数要在挂载之后再写
+  gameStorage.updateSnakeBestScore(200)
+
+  const platform = require("../shared/platform.js")
+  const pending = page.onClear()
+  platform.__testClickModal(true, "")
+  await pending
+
+  // 数据库没清 → 本地也不该清（两边都没动，仍然一致）
+  assert.strictEqual(gameStorage.getSnakeBestScore(), 200,
+    "清库失败时本地不该被清掉")
+  const titles = toasts()
+  assert.ok(titles.indexOf("已清空") < 0,
+    "清库失败不该弹「已清空」，实际弹了：" + JSON.stringify(titles))
+  assert.ok(titles.some(function (t) { return t.indexOf("清空失败") >= 0 }),
+    "清库失败应弹错误提示，实际弹了：" + JSON.stringify(titles))
+})
+
+test("清库失败时成就墙不被收起（数据库没清就别塌成就墙）", async function () {
+  const page = createPage("pages/index")
+  page.api = fakeApi({ achievements: [{ id: "snake_first_blood" }] })
+  page.api.clearAll = function () {
+    return Promise.reject(new Error("数据库连接失败"))
+  }
+  await page.onMount()
+  // 先展开成就墙 —— 清库失败时它不该被收起
+  page.onToggleAchievements()
+  assert.strictEqual(page.state.showAchievements, true)
+  assert.strictEqual(page.state.achievements.length, 8)
+
+  const platform = require("../shared/platform.js")
+  const pending = page.onClear()
+  platform.__testClickModal(true, "")
+  await pending
+
+  // 清库失败 → 数据库里的成绩一条没删 → 成就墙不该被收起
+  assert.strictEqual(page.state.showAchievements, true,
+    "清库失败时成就墙不该被收起")
+  assert.strictEqual(page.state.achievements.length, 8,
+    "清库失败时成就墙不该被清空")
+})
+
 test("成就数与成就墙用同一个数据源（数据库的解锁名单）", async function () {
   const page = createPage("pages/index")
   // 数据库里有 2 个成就解锁了
@@ -661,6 +711,37 @@ test("历史页标出未通关的局与通关星级（与排行榜页同一套�
   const text = page.render(page.state).textContent
   assert.ok(text.indexOf("未通关") >= 0, "失败局应标出「未通关」：" + text.slice(0, 200))
   assert.ok(text.indexOf("3 星") >= 0, "通关局应显示星级：" + text.slice(0, 200))
+})
+
+test("历史页的关卡 / 通关文案顺序与排行榜页一致（关卡在前、通关在后）", function () {
+  const historyPage = loadPage("pages/history")
+  historyPage.state = Object.assign({}, historyPage.data, {
+    history: [
+      { id: 1, game: "match3", score: 2000, playedAt: 1, durationMs: 1000, level: 3, detail: { won: false } },
+      { id: 2, game: "match3", score: 3000, playedAt: 1, durationMs: 1000, level: 3, detail: { won: true, stars: 3 } }
+    ]
+  })
+  const histMeta = textsOfClass(historyPage.render(historyPage.state), "game-hist-meta")
+  assert.strictEqual(histMeta.length, 2, "应有两行：" + JSON.stringify(histMeta))
+  // 关卡号在前、「未通关」在后 —— 与排行榜页同一种排列
+  assert.ok(histMeta[0].indexOf("第 3 关 · 未通关") >= 0,
+    "失败局应是「第 3 关 · 未通关」，实际：" + histMeta[0])
+  assert.ok(histMeta[1].indexOf("第 3 关 · 3 星") >= 0,
+    "通关局应是「第 3 关 · 3 星」，实际：" + histMeta[1])
+
+  // 同样的数据在排行榜页上，顺序必须一模一样
+  const leaderboardPage = loadPage("pages/leaderboard")
+  leaderboardPage.state = Object.assign({}, leaderboardPage.data, {
+    scores: [
+      { id: 1, game: "match3", score: 2000, playedAt: 1, level: 3, detail: { won: false } },
+      { id: 2, game: "match3", score: 3000, playedAt: 1, level: 3, detail: { won: true, stars: 3 } }
+    ]
+  })
+  const rankMeta = textsOfClass(leaderboardPage.render(leaderboardPage.state), "game-rank-meta")
+  assert.ok(rankMeta[0].indexOf("第 3 关 · 未通关") >= 0,
+    "排行榜失败局应是「第 3 关 · 未通关」，实际：" + rankMeta[0])
+  assert.ok(rankMeta[1].indexOf("第 3 关 · 3 星") >= 0,
+    "排行榜通关局应是「第 3 关 · 3 星」，实际：" + rankMeta[1])
 })
 
 test("历史页空态时给出提示", function () {

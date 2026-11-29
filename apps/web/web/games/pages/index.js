@@ -2,8 +2,8 @@
 /**
  * index —— 游戏中心首页
  *
- * 4 个游戏 + 各自最高分 / 星数 + 成就墙 + 清空进度。
- * 汇总数据直接取 storage.getOverview()，不逐个游戏自己算。
+ * 4 个游戏 + 各自「最高 N 分 · M 局」+ 成就墙 + 清空进度。
+ * 汇总数据直接取数据库接口 api.getOverview()，不逐个游戏自己算。
  */
 
 const gameStorage = require("../../../shared/games/storage.js")
@@ -181,8 +181,14 @@ const PAGE = {
       if (!r.confirm) return null
       // 数据库也要清 —— 首页现在读的是数据库，
       // 只清本地的话清完首页还显示旧最高分与旧局数，两边永久不一致
+      //
+      // 清库失败**不能**当成功：吞掉错误会清掉本地、弹「已清空」，
+      // 而数据库里的成绩一条没删 —— 用户下次刷新旧最高分原样回来，
+      // 本地与数据库从「永久不一致」变成「反复出现」。
+      // 所以失败时：不清本地、不清状态、弹错误提示。
+      // （失败时两边都没动，本地与数据库仍是一致的。）
       const clearDb = api && typeof api.clearAll === "function"
-        ? api.clearAll().catch(function () { return null })
+        ? api.clearAll()
         : Promise.resolve(null)
       return clearDb.then(function () {
         // 本地只删不种（storage.resetAll 不再重种老键）
@@ -191,6 +197,12 @@ const PAGE = {
         return self.refresh()
       }).then(function () {
         platform.showToast({ title: "已清空", icon: "success" })
+        return null
+      }).catch(function (err) {
+        platform.showToast({
+          title: "清空失败：" + (err && err.message ? err.message : "数据库清空出错"),
+          icon: "error"
+        })
         return null
       })
     })

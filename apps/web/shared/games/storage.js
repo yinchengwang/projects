@@ -271,8 +271,8 @@ function resetAll () {
   keys.forEach(function (k) {
     try { localStorage.removeItem(k) } catch (e) { /* 忽略 */ }
   })
-  // 版本标记也一并清掉：老键都没了，下次 migrate() 会重新初始化一份干净的默认数据
-  try { localStorage.removeItem(VERSION_KEY) } catch (e) { /* 忽略 */ }
+  // 版本标记 games_version 本身就带 games_ 前缀，已被上面的循环一并删掉 ——
+  // 老键都没了，下次 migrate() 会重新初始化一份干净的默认数据
 }
 
 /** 版本迁移 + 初始化 */
