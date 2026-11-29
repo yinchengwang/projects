@@ -187,15 +187,25 @@ const PAGE = {
       // 本地与数据库从「永久不一致」变成「反复出现」。
       // 所以失败时：不清本地、不清状态、弹错误提示。
       // （失败时两边都没动，本地与数据库仍是一致的。）
+      //
+      // 「没有 clearAll 这个能力」同样算失败，不能当成功：
+      // 若此时 resolve 走成功分支，会清掉本地、弹「已清空」，
+      // 而数据库一条没删 —— 与「清库失败」是同一个不一致模式，
+      // 只是触发条件换成了「接口不存在」。
+      // 所以这里主动 reject，让它落到下面的错误分支：不清本地、弹错误提示。
       const clearDb = api && typeof api.clearAll === "function"
         ? api.clearAll()
-        : Promise.resolve(null)
+        : Promise.reject(new Error("清库接口不可用"))
       return clearDb.then(function () {
         // 本地只删不种（storage.resetAll 不再重种老键）
         gameStorage.resetAll()
         self.setData({ showAchievements: false, achievements: [], achievementIds: [], unlockedCount: 0 })
         return self.refresh()
       }).then(function () {
+        // 注意：platform.showToast 目前**不消费** opts.icon（它是纯装饰性参数），
+        // 所以「已清空」与「清空失败」在视觉上完全一样 —— 用户只能靠文案区分。
+        // 这里靠文案区分：成功是「已清空」，失败是「清空失败：xxx」。
+        // （要真正区分开，得改 platform.showToast，那是全站共享模块，留作后续项。）
         platform.showToast({ title: "已清空", icon: "success" })
         return null
       }).catch(function (err) {

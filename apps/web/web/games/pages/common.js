@@ -68,7 +68,8 @@ function gameLabel (key) {
  * level 的语义统一为「关卡 / 难度编号」，但每个游戏编号的含义不同，
  * 所以文案也必须按游戏取 —— 统一写「等级」会同时出两种错：
  * 贪吃蛇 / 2048 恒为 1，榜上每行都挂一句「等级 1」（纯噪音）；
- * 数独的 level 是难度（1 / 1.5 / 2），写成「等级 1.5」是误导（那不是等级，是难度倍率）。
+ * 数独的 level 是难度索引（0 简单 / 1 中等 / 2 困难），
+ * 写成「等级 1.5」是误导（那不是等级，是难度倍率）。
  *
  * - snake / game2048：level 无意义（恒为 1），整句不显示
  * - sudoku：level 是难度索引 0 简单 / 1 中等 / 2 困难
@@ -129,10 +130,37 @@ function levelSuffix (s) {
   return " · " + conf.label + " " + level + " " + (conf.suffix || "")
 }
 
+/**
+ * 一行成绩后面的补充说明（关卡 / 难度 + 通关情况）。
+ *
+ * 历史页与排行榜页原本各写了一份字面相同的 metaSuffix ——
+ * 两份拷贝迟早各自走样（这已经是「顺序不一致」问题的第 2 次发生），
+ * 所以收敛到这一份，两页共用同一个函数、同一种排列。
+ *
+ * 顺序固定为：**关卡 / 难度在前，通关情况在后**。
+ * 用户横跳两页看到的应是同一句话的同一种排列。
+ *
+ * - 三消的失败局分数照写（不打折），靠 detail.won 区分 ——
+ *   榜上标一句「未通关」，用户就不会问「我明明打了 3000 分怎么旁边那局 3000 分是通关的」。
+ * - detail.won === false → 「 · 未通关」
+ * - detail.won === true 且有 stars → 「 · N 星」
+ *
+ * @param {object} s 一条成绩
+ * @returns {string} 形如「 · 第 3 关 · 未通关」
+ */
+function metaSuffix (s) {
+  let out = levelSuffix(s)
+  const detail = (s && s.detail) || {}
+  if (detail.won === false) out += " · 未通关"
+  else if (detail.won === true && detail.stars) out += " · " + detail.stars + " 星"
+  return out
+}
+
 module.exports = {
   GAMES: GAMES,
   formatTime: formatTime,
   formatDuration: formatDuration,
   gameLabel: gameLabel,
-  levelSuffix: levelSuffix
+  levelSuffix: levelSuffix,
+  metaSuffix: metaSuffix
 }

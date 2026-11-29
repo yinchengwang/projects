@@ -234,20 +234,10 @@ function getUnlockedCount () {
   return getAchievements().unlocked.length
 }
 
-// ==================== 汇总数据（供首页展示） ====================
+// ==================== 清空与迁移 ====================
 
-/** 各游戏最高分 / 进度汇总 */
-function getOverview () {
-  return {
-    snakeBest: getSnakeBestScore(),
-    g2048Best: get2048BestScore(),
-    sudokuStars: getSudokuTotalStars(),
-    match3Stars: getMatch3TotalStars(),
-    achievementUnlocked: getUnlockedCount()
-  }
-}
-
-/** 清空全部游戏数据（只清 games_ 前缀的键）
+/**
+ * 清空全部游戏数据（只清 games_ 前缀的键）
  *
  * **不再调 migrate() 重种老键。**
  *
@@ -344,7 +334,6 @@ module.exports = {
   recordAchievementProgress,
   isAchievementUnlocked,
   getUnlockedCount,
-  getOverview,
   resetAll,
   migrate,
   migrateToDatabase: migrateToDatabase

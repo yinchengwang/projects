@@ -5,6 +5,12 @@
  *
  * 成就同时写进数据库（排行榜页要显示成就数）。
  * 数据库写失败不影响解锁 —— 本地存储是真相，数据库只是副本。
+ *
+ * 但「数据库只是副本」不等于「数据库写失败就永远不管」：
+ * 首页成就墙的**解锁状态**读的是数据库（成就数、点亮与否都看它），
+ * 所以副本缺一条，用户看到的就是「这个成就永远不亮」。
+ * 因此写库放在 evaluate 的循环里、每次命中都补写一次（写库幂等），
+ * 让「写库失败」可以自愈。
  */
 
 const storage = require('./storage.js')
@@ -29,13 +35,16 @@ function setApi (api) {
  * 把解锁的成就同步到数据库。
  *
  * 失败静默 —— 成就解锁是本地行为，数据库写不进去不该打断游戏。
+ * 但静默不等于「算了」：下次同一规则再命中时会**再补写一次**（见 evaluate），
+ * 写库是幂等的（服务端先查后插），所以补写不会产生重复记录。
+ * 这样「写库失败一次 → 成就永远不亮」的坑就自愈了。
  * @param {string} id 成就 id
  */
 function syncToDatabase (id) {
   if (!apiClient || typeof apiClient.unlockAchievement !== "function") return
   try {
     Promise.resolve(apiClient.unlockAchievement(id)).catch(function () {
-      // 写库失败不影响本地解锁
+      // 写库失败不影响本地解锁 —— 下次命中同一规则时会再补写
     })
   } catch (e) {
     // 同上
@@ -103,11 +112,22 @@ function evaluate (event) {
     const rule = RULES[i]
     if (!rule.test(event)) continue
     const achievement = storage.unlockAchievement(rule.id)
+    // 补写数据库放在 if 之外：**每次命中规则都写一次**。
+    //
+    // 放在 if (achievement) 里面的话，storage.unlockAchievement 是幂等的
+    // （本地已解锁就返回 null）→ 第二次命中时 achievement 为 null → 不再写库。
+    // 那么「第一次写库失败（DB 短暂不可用 / 磁盘满 / 服务重启）」之后，
+    // 这个成就就永远停在「本地有、DB 无」的状态：
+    // 首页的解锁名单只读 DB → 成就墙上永远不亮、解锁数永远少 1，
+    // 而且无重试、无补写、无告警。
+    //
+    // 写库本身是幂等的（服务端 unlockAchievement 先查后插），
+    // 所以重复写不会产生重复记录 —— 补写是安全的。
+    syncToDatabase(rule.id)
     if (achievement) {
       const meta = ACHIEVEMENT_META[rule.id] || { name: rule.id, desc: '', emoji: '🏆' }
       const full = Object.assign({}, achievement, meta)
       unlocked.push(full)
-      syncToDatabase(rule.id)
       emit(full)
     }
   }

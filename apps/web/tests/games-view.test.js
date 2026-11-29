@@ -323,6 +323,31 @@ test("清库失败时不清本地、不弹「已清空」（数据库没清就�
     "清库失败应弹错误提示，实际弹了：" + JSON.stringify(titles))
 })
 
+test("清库能力缺失时不清本地、不弹「已清空」（接口不存在也算失败）", async function () {
+  const page = createPage("pages/index")
+  page.api = fakeApi()
+  // 把 clearAll 整个删掉 —— 这个接口不存在，
+  // 清库这一步根本没发生，数据库里的成绩一条没删
+  delete page.api.clearAll
+  await page.onMount()
+  // onMount 里的迁移会把老键清掉，所以分数要在挂载之后再写
+  gameStorage.updateSnakeBestScore(200)
+
+  const platform = require("../shared/platform.js")
+  const pending = page.onClear()
+  platform.__testClickModal(true, "")
+  await pending
+
+  // 数据库没清 → 本地也不该清（两边都没动，仍然一致）
+  assert.strictEqual(gameStorage.getSnakeBestScore(), 200,
+    "没有 clearAll 能力时本地不该被清掉")
+  const titles = toasts()
+  assert.ok(titles.indexOf("已清空") < 0,
+    "没有 clearAll 能力不该弹「已清空」，实际弹了：" + JSON.stringify(titles))
+  assert.ok(titles.some(function (t) { return t.indexOf("清空失败") >= 0 }),
+    "没有 clearAll 能力应弹错误提示，实际弹了：" + JSON.stringify(titles))
+})
+
 test("清库失败时成就墙不被收起（数据库没清就别塌成就墙）", async function () {
   const page = createPage("pages/index")
   page.api = fakeApi({ achievements: [{ id: "snake_first_blood" }] })

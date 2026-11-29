@@ -86,6 +86,10 @@ function fakeApi (opts) {
 
 test.beforeEach(function () {
   stub.reset()
+  // achievements.setApi 写的是模块级单例，stub.reset() 清不掉它 ——
+  // 上一条用例注入的假 api 会漏进下一条，让「写了几次」的计数对不上。
+  // 每条用例都从「没注入 api」开始，注入由用例自己负责。
+  require("../shared/games/achievements.js").setApi(null)
 })
 
 test("贪吃蛇结束会把成绩写进数据库", async function () {
@@ -326,6 +330,101 @@ test("三消成绩带关卡号（level 字段）", async function () {
   page.finish("lost")
   await new Promise(function (r) { setTimeout(r, 0) })
   assert.strictEqual(api.calls[0].level, 3, "关卡号应写进 level 字段")
+})
+
+// ==================== 成就写库失败可自愈 ====================
+
+/**
+ * 造一个「写库先失败一次、之后成功」的假 api。
+ *
+ * 模拟「DB 短暂不可用 / 磁盘满 / 服务重启」。
+ * @param {Array<string>} written 记录写入的成就 id
+ * @returns {object} 假 api
+ */
+function flakyAchApi (written) {
+  let failNext = true
+  return {
+    unlockAchievement: function (id) {
+      written.push(id)
+      if (failNext) {
+        failNext = false
+        return Promise.reject(new Error("模拟写库失败"))
+      }
+      return Promise.resolve(true)
+    }
+  }
+}
+
+/**
+ * 只触发「game2048_reach_4096」这一条规则的事件。
+ *
+ * 用它而不是 snake.gameOver —— 页面（snake.js）在结算时也会
+ * evaluate({ type: 'snake.gameOver' })，那些调用会混进同一条计数里。
+ *
+ * 注意 tileValue 4096 会同时命中 game2048_reach_2048 与 game2048_reach_4096
+ * 两条规则（2048 达成 + 数值狂人），所以下面按 id 过滤后再计数 ——
+ * 只数自己关心的那一条，不受另一条规则影响。
+ */
+const ACH_EVENT = { type: "game2048.merge", tileValue: 4096 }
+const ACH_ID = "game2048_reach_4096"
+
+/** 只数某个成就 id 的写入次数 */
+function countOf (written, id) {
+  return written.filter(function (x) { return x === id }).length
+}
+
+test("成就写库失败后，下次触发同一规则会补写成功（成就不会永远不亮）", async function () {
+  const achievements = require("../shared/games/achievements.js")
+  const gameStorage = require("../shared/games/storage.js")
+
+  const written = []
+  achievements.setApi(flakyAchApi(written))
+
+  // 第 1 次触发：本地解锁了，但写库失败（静默吞掉）
+  const first = achievements.evaluate(ACH_EVENT)
+  assert.ok(first.some(function (a) { return a.id === ACH_ID }),
+    "第 1 次应新解锁 " + ACH_ID)
+  await new Promise(function (r) { setTimeout(r, 0) })
+
+  // 本地已解锁，但数据库里没有
+  assert.strictEqual(gameStorage.isAchievementUnlocked(ACH_ID), true,
+    "本地应已解锁")
+  assert.strictEqual(countOf(written, ACH_ID), 1, "第 1 次应写过一次库")
+
+  // 第 2 次触发同一规则：本地已解锁（幂等 → 返回 null），
+  // 但**仍必须补写数据库** —— 否则这个成就永远停在「本地有、DB 无」，
+  // 首页只读 DB → 成就墙上永远不亮、解锁数永远少 1
+  const second = achievements.evaluate(ACH_EVENT)
+  assert.ok(!second.some(function (a) { return a.id === ACH_ID }),
+    "第 2 次不应再算「新解锁」")
+  await new Promise(function (r) { setTimeout(r, 0) })
+
+  assert.strictEqual(countOf(written, ACH_ID), 2,
+    "第 2 次命中同一规则必须再补写一次数据库")
+
+  achievements.setApi(null)
+})
+
+test("成就补写是幂等的：写库失败后补写成功，不会产生重复的本地记录", async function () {
+  const achievements = require("../shared/games/achievements.js")
+  const gameStorage = require("../shared/games/storage.js")
+
+  const written = []
+  achievements.setApi(flakyAchApi(written))
+
+  achievements.evaluate(ACH_EVENT)
+  await new Promise(function (r) { setTimeout(r, 0) })
+  achievements.evaluate(ACH_EVENT)
+  await new Promise(function (r) { setTimeout(r, 0) })
+
+  // 本地只应有一条 —— 补写只碰数据库，不重复插本地
+  const local = gameStorage.getAchievements().unlocked
+    .filter(function (a) { return a.id === ACH_ID })
+  assert.strictEqual(local.length, 1, "本地不应出现重复的解锁记录")
+  // 数据库侧被写了两次 —— 但服务端 unlockAchievement 先查后插，是幂等的
+  assert.strictEqual(countOf(written, ACH_ID), 2, "每次命中都补写一次")
+
+  achievements.setApi(null)
 })
 
 // ==================== 成绩字段完整性 ====================
