@@ -253,6 +253,16 @@ var manifest = [
       {
         "path": "/games/pages/match3",
         "title": "消消乐"
+      },
+      {
+        "path": "/games/pages/leaderboard",
+        "title": "排行榜",
+        "desc": "各游戏成绩排行"
+      },
+      {
+        "path": "/games/pages/history",
+        "title": "历史记录",
+        "desc": "每一局的战绩"
       }
     ]
   }

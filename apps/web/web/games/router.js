@@ -11,7 +11,9 @@ const ROUTES = {
   "/pages/snake": function () { return require("./pages/snake.js") },
   "/pages/game2048": function () { return require("./pages/game2048.js") },
   "/pages/sudoku": function () { return require("./pages/sudoku.js") },
-  "/pages/match3": function () { return require("./pages/match3.js") }
+  "/pages/match3": function () { return require("./pages/match3.js") },
+  "/pages/leaderboard": function () { return require("./pages/leaderboard.js") },
+  "/pages/history": function () { return require("./pages/history.js") }
 }
 
 /**

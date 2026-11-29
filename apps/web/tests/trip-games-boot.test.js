@@ -184,8 +184,8 @@ function bootModule (module, pathname) {
 /** trip 的 3 个页面 */
 const TRIP_PAGES = ["index", "new-trip", "detail"]
 
-/** games 的 5 个页面 */
-const GAMES_PAGES = ["index", "snake", "game2048", "sudoku", "match3"]
+/** games 的 7 个页面 */
+const GAMES_PAGES = ["index", "snake", "game2048", "sudoku", "match3", "leaderboard", "history"]
 
 test("trip：预载链能让首页挂载出内容", function () {
   const { appMain } = bootModule("trip", "/trip/pages/index")
@@ -228,7 +228,7 @@ test("games：预载链能让首页挂载出内容", function () {
   })
 })
 
-test("games：5 个页面模块都能经 cjs-loader 加载并渲染", function () {
+test("games：7 个页面模块都能经 cjs-loader 加载并渲染", function () {
   const { sandbox } = bootModule("games", "/games/pages/index")
   return new Promise(function (resolve) { setTimeout(resolve, 500) }).then(function () {
     assert.ok(sandbox.CJS, "cjs-loader 应挂到 window.CJS")

@@ -29,7 +29,8 @@
     "/shared/games/sudoku.js",
     "/shared/games/match3.js",
     "/shared/games/achievements.js",
-    "/shared/games/share.js"
+    "/shared/games/share.js",
+    "/shared/games/api.js"
   ]
 
   /** 模块内路径 → 页面文件路径（URL 路径） */
@@ -38,7 +39,9 @@
     "/pages/snake": "/games/pages/snake.js",
     "/pages/game2048": "/games/pages/game2048.js",
     "/pages/sudoku": "/games/pages/sudoku.js",
-    "/pages/match3": "/games/pages/match3.js"
+    "/pages/match3": "/games/pages/match3.js",
+    "/pages/leaderboard": "/games/pages/leaderboard.js",
+    "/pages/history": "/games/pages/history.js"
   }
 
   let currentPage = null

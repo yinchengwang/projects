@@ -108,7 +108,9 @@ function buildManifest () {
         { path: "/" + GAMES + "/pages/snake", title: "贪吃蛇" },
         { path: "/" + GAMES + "/pages/game2048", title: "2048" },
         { path: "/" + GAMES + "/pages/sudoku", title: "数独" },
-        { path: "/" + GAMES + "/pages/match3", title: "消消乐" }
+        { path: "/" + GAMES + "/pages/match3", title: "消消乐" },
+        { path: "/" + GAMES + "/pages/leaderboard", title: "排行榜", desc: "各游戏成绩排行" },
+        { path: "/" + GAMES + "/pages/history", title: "历史记录", desc: "每一局的战绩" }
       ]
     }
   ]

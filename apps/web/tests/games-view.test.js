@@ -98,9 +98,11 @@ test("渲染结果不含 undefined / NaN", function () {
   })
 })
 
-test("路由表覆盖 5 个页面", function () {
+test("路由表覆盖 7 个页面", function () {
   const { ROUTES } = require("../web/games/router.js")
-  assert.strictEqual(Object.keys(ROUTES).length, 5)
+  assert.strictEqual(Object.keys(ROUTES).length, 7)
+  assert.ok(ROUTES["/pages/leaderboard"], "应有排行榜页路由")
+  assert.ok(ROUTES["/pages/history"], "应有历史记录页路由")
 })
 
 test("首页挂载后列出 4 个游戏与最高分", function () {
