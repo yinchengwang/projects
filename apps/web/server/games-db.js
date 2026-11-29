@@ -174,12 +174,21 @@ function warnSchemaStep (step, err) {
  * @returns {string|null} 条目标识
  */
 function deriveMigratedItem (row) {
-  const col = row.migrated_item
-  if (typeof col === "string" && col !== "" && isValidMigrationItemKey(col)) return col
+  // 先看 detail：没有迁移标记的行一律不参与去重。
+  //
+  // **不能只看 migrated_item 列**：那是外部可写的列，
+  // 一个正常成绩行若被外部工具误填了 migrated_item='score:snake'，
+  // 就会混进合并组，被当成「迁移来的老成绩」处理（甚至被合并掉）。
+  // 列里的值只对「本来就是迁移行」才有意义。
   if (!row.detail) return null
   let detail = null
   try { detail = JSON.parse(row.detail) } catch (e) { return null }
   if (!isLegacyMigratedRow(detail)) return null
+
+  // 列里有值就采用（上一轮迁移回填好的）
+  const col = row.migrated_item
+  if (typeof col === "string" && col !== "" && isValidMigrationItemKey(col)) return col
+
   const itemKey = migrationItemKey(detail)
   if (itemKey) return itemKey
   // 老行（没有 itemKey）：按 score:<游戏名> 反推
@@ -217,7 +226,10 @@ function deriveMigratedItem (row) {
 function mergeDuplicateMigratedRows (db) {
   const rows = db.prepare(
     "SELECT id, game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item " +
-    "FROM scores WHERE detail IS NOT NULL AND detail <> ''"
+    "FROM scores WHERE detail IS NOT NULL AND detail <> '' " +
+    // 显式排序：不依赖 SQLite 未声明的扫描顺序。
+    // keepId 另外还用 Math.min 算了一遍（与顺序无关），这里排序是双保险。
+    "ORDER BY id ASC"
   ).all()
 
   // 按 (游戏, 条目标识) 分组
@@ -276,7 +288,9 @@ function mergeDuplicateMigratedRows (db) {
       return null
     }
 
-    const keepId = Number(list[0].id)
+    // 保留行的 id = **组内最小 id**（不是查询结果第一行的 id ——
+    // 那个 SELECT 没有 ORDER BY，依赖的是 SQLite 未声明的扫描顺序）
+    const keepId = Math.min.apply(null, list.map(function (r) { return Number(r.id) }))
     const merged = {
       score: Math.max.apply(null, list.map(function (r) { return Number(r.score) || 0 })),
       level: pickNotNull("level"),
@@ -364,6 +378,36 @@ function createMigratedItemUniqueIndex (db) {
 }
 
 /**
+ * 查「迁移条目标识」唯一索引在不在。
+ *
+ * **为什么必须显式查、而不是靠建索引那次有没有抛异常**：
+ * 建索引失败只有两种来源 ——
+ * a) 库里还有没合并干净的重复行（CREATE UNIQUE INDEX 直接失败）；
+ * b) 索引**已经存在**（CREATE UNIQUE INDEX IF NOT EXISTS 静默跳过，
+ *    即使这次因为别的原因失败过，索引也可能是在的）。
+ *
+ * 两种情况都会「记一条警告」，光看警告分不出索引到底在不在。
+ * 而 insertScore 的 upsert 分支硬依赖这个索引：
+ * 索引不在 → SQLite 报 "ON CONFLICT clause does not match any
+ * PRIMARY KEY or UNIQUE constraint" → 迁移成绩写不进去 →
+ * 用户的老数据永远迁不走。所以必须直接查 sqlite_master。
+ *
+ * @param {object} db DatabaseSync 句柄
+ * @returns {boolean} 索引在不在
+ */
+function hasMigratedItemUniqueIndex (db) {
+  try {
+    const row = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_scores_migrated_item'"
+    ).get()
+    return !!row
+  } catch (e) {
+    // 查不了就当没有 → 走降级路径（宁可重复，不可迁移不了）
+    return false
+  }
+}
+
+/**
  * 打开数据库（文件不存在则建）。
  * @param {string} [dbPath]
  * @returns {object} 带各查询方法的句柄
@@ -381,6 +425,10 @@ function openDb (dbPath) {
   db.exec(SCHEMA)
   // schema 迁移失败不许抛：历史数据再脏也不该让整个游戏模块起不来
   applyMigrationDedupSchema(db)
+  // 唯一索引在不在 —— insertScore 的迁移写入分支靠它决定走 upsert 还是降级。
+  // 索引不存在时 upsert 会直接抛（ON CONFLICT clause does not match any
+  // PRIMARY KEY or UNIQUE constraint），那会让用户的老数据永远迁不走。
+  const hasUniqueIndex = hasMigratedItemUniqueIndex(db)
 
   /**
    * 把数据库行转成对外对象。
@@ -446,29 +494,69 @@ function openDb (dbPath) {
           "SELECT id FROM scores WHERE game = ? AND migrated_item = ?"
         ).get(game, migratedItem)
         deduped = !!existing
-        db.prepare(
-          "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-          "ON CONFLICT(game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> '' " +
-          "DO UPDATE SET " +
-          "score = MAX(scores.score, excluded.score), " +
-          "level = COALESCE(excluded.level, scores.level), " +
-          "duration_ms = excluded.duration_ms, " +
-          "steps = COALESCE(excluded.steps, scores.steps), " +
-          "hints = COALESCE(excluded.hints, scores.hints), " +
-          "detail = excluded.detail, " +
-          "played_at = MIN(scores.played_at, excluded.played_at)"
-        ).run(
-          game,
-          score,
-          r.level === undefined || r.level === null ? null : Number(r.level),
-          Math.max(0, Math.round(Number(r.durationMs) || 0)),
-          r.steps === undefined || r.steps === null ? null : Number(r.steps),
-          r.hints === undefined || r.hints === null ? null : Number(r.hints),
-          detail,
-          now,
-          migratedItem
-        )
+
+        if (hasUniqueIndex) {
+          db.prepare(
+            "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+            "ON CONFLICT(game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> '' " +
+            "DO UPDATE SET " +
+            "score = MAX(scores.score, excluded.score), " +
+            "level = COALESCE(excluded.level, scores.level), " +
+            "duration_ms = excluded.duration_ms, " +
+            "steps = COALESCE(excluded.steps, scores.steps), " +
+            "hints = COALESCE(excluded.hints, scores.hints), " +
+            "detail = excluded.detail, " +
+            "played_at = MIN(scores.played_at, excluded.played_at)"
+          ).run(
+            game,
+            score,
+            r.level === undefined || r.level === null ? null : Number(r.level),
+            Math.max(0, Math.round(Number(r.durationMs) || 0)),
+            r.steps === undefined || r.steps === null ? null : Number(r.steps),
+            r.hints === undefined || r.hints === null ? null : Number(r.hints),
+            detail,
+            now,
+            migratedItem
+          )
+        } else {
+          // **降级路径：唯一索引不在**（正是「建索引失败」这条退化路径本身造成的结果）。
+          //
+          // 此时上面的 ON CONFLICT 写法会被 SQLite 直接拒绝：
+          // "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"。
+          // 若照抛，迁移成绩一条都写不进去 →
+          // migrateFromLocalStorage 记 failed → 老键保留 → 每轮都重试、每轮都失败
+          // → **用户的老数据永远迁不走**，而且每次迁移请求都 500。
+          // 那比「可能有重复行」严重得多。
+          //
+          // 所以这里退化成**裸 INSERT**：
+          // - 写进去是第一位（能迁走 > 不重复）；
+          // - 代价是同一条老数据可能重复入库 → 排行榜出现重复成绩、plays 虚高。
+          //
+          // 重复能兜住多少：客户端每条成功写入都会打 meta 标记
+          // （MIGRATION_FLAG + ".done:" + 条目标识），下一轮迁移读到标记就跳过。
+          // 所以**同一条老数据在同一轮迁移里不会重复**（一条老记录只迁一次），
+          // 重复只可能出现在「标记写失败」或「用户清过标记」的场合 ——
+          // 兜得住大部分，但兜不住全部。
+          //
+          // 注意：这里不吞异常 —— 裸 INSERT 失败（磁盘满、库损坏）是**真错误**，
+          // 必须照常抛给调用方，不能伪装成「写成功了」。
+          db.prepare(
+            "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          ).run(
+            game,
+            score,
+            r.level === undefined || r.level === null ? null : Number(r.level),
+            Math.max(0, Math.round(Number(r.durationMs) || 0)),
+            r.steps === undefined || r.steps === null ? null : Number(r.steps),
+            r.hints === undefined || r.hints === null ? null : Number(r.hints),
+            detail,
+            now,
+            migratedItem
+          )
+        }
+
         if (existing) {
           id = Number(existing.id)
         } else {

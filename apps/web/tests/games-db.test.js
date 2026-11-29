@@ -601,6 +601,144 @@ test("唯一索引建不出来时只记警告，openDb 仍能成功（退化成�
   } finally { db.close() }
 })
 
+test("唯一索引建不出来时，迁移成绩仍能写进去（不能抛异常）", function () {
+  // 复审 Important：唯一索引建不出来时，insertScore 的 upsert 分支
+  // 会因为 "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+  // 直接抛异常 → 迁移成绩写不进去 → 用户的老数据永远迁不走。
+  //
+  // 期望：索引缺失时退化成裸 INSERT —— 写进去，不抛。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-degrade-write-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec("DROP INDEX IF EXISTS idx_scores_migrated_item")
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  ins.run("snake", 100, null, 0, null, null, null, 1000, "score:snake")
+  ins.run("snake", 320, null, 0, null, null, null, 2000, "score:snake")
+  raw.close()
+
+  const warns = []
+  const origWarn = console.warn
+  console.warn = function (msg) { warns.push(String(msg)) }
+  let db = null
+  try {
+    db = openDb(file)
+  } finally {
+    console.warn = origWarn
+  }
+  try {
+    assert.ok(db, "openDb 不能抛异常")
+
+    // 关键断言：写迁移成绩不能抛
+    let r = null
+    assert.doesNotThrow(function () {
+      r = db.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    }, "索引缺失时写迁移成绩不能抛 —— 抛了用户的老数据就永远迁不走")
+    assert.ok(r && r.id > 0, "迁移成绩要真的写进去（有 id）")
+
+    // 正常成绩也照样能写
+    let r2 = null
+    assert.doesNotThrow(function () {
+      r2 = db.insertScore({ game: "snake", score: 50 })
+    }, "正常成绩的写入路径完全不受索引缺失的影响")
+    assert.ok(r2 && r2.id > 0, "正常成绩也要写进去")
+
+    // 库里确实多出了这条迁移成绩
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 4, "两条历史重复行 + 新写的迁移成绩 + 新写的正常成绩")
+    assert.ok(
+      list.some(function (x) { return x.score === 500 }),
+      "新写的迁移成绩要能在库里查到"
+    )
+    assert.ok(
+      list.some(function (x) { return x.score === 50 }),
+      "新写的正常成绩要能在库里查到"
+    )
+  } finally { db.close() }
+})
+
+test("唯一索引缺失时重复写同一条迁移成绩会留下重复行（降级的已知代价）", function () {
+  // 降级成裸 INSERT 的代价：没有唯一约束兜着，同一条老数据会写进两行。
+  // 这是「可迁走」换来的取舍 —— 比「完全迁不了」强。
+  // 正常有索引时不会这样（那条另有用例覆盖）。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-degrade-dup-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec("DROP INDEX IF EXISTS idx_scores_migrated_item")
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  ins.run("snake", 100, null, 0, null, null, null, 1000, "score:snake")
+  ins.run("snake", 320, null, 0, null, null, null, 2000, "score:snake")
+  raw.close()
+
+  const origWarn = console.warn
+  console.warn = function () {}
+  let db = null
+  try {
+    db = openDb(file)
+  } finally {
+    console.warn = origWarn
+  }
+  try {
+    db.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    db.insertScore({ game: "snake", score: 500, detail: migratedDetail("score:snake") })
+    const list = db.getScores("snake", 20)
+    // 两条历史重复行（detail 为空）+ 两条新写的迁移成绩 = 4 行
+    assert.strictEqual(list.length, 4,
+      "没有唯一索引时同一条会重复入库 —— 这是已知取舍，断言把行为钉死")
+    const migrated = list.filter(function (x) {
+      return x.detail && x.detail[MIGRATION_ITEM_KEY]
+    })
+    assert.strictEqual(migrated.length, 2,
+      "两次写同一条迁移成绩 → 两行都在库里（没有唯一约束去重）")
+    assert.ok(db.getStats("snake").plays >= 4, "plays 会因重复行虚高 —— 降级的已知代价")
+  } finally { db.close() }
+})
+
+test("唯一索引建不起来时，正常成绩的去重行为不受影响", function () {
+  // 索引缺失只影响「迁移成绩」这条分支；正常成绩照旧裸 INSERT，每局独立
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-degrade-normal-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec("DROP INDEX IF EXISTS idx_scores_migrated_item")
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  ins.run("snake", 100, null, 0, null, null, null, 1000, "score:snake")
+  ins.run("snake", 320, null, 0, null, null, null, 2000, "score:snake")
+  raw.close()
+
+  const origWarn = console.warn
+  console.warn = function () {}
+  let db = null
+  try {
+    db = openDb(file)
+  } finally {
+    console.warn = origWarn
+  }
+  try {
+    db.insertScore({ game: "snake", score: 10 })
+    db.insertScore({ game: "snake", score: 10 })
+    db.insertScore({ game: "snake", score: 10 })
+    const normal = db.getScores("snake", 20).filter(function (x) { return !x.detail })
+    assert.strictEqual(normal.length, 5, "两行历史重复行 + 三局正常成绩，正常成绩各自独立")
+  } finally { db.close() }
+})
+
 test("老库里有无 itemKey 的重复迁移行时，开库后按 score:<游戏名> 反推合并", function () {
   // Important 1：上一轮实现之前写进去的老迁移行，detail 里没有 itemKey
   const file = makeLegacyDb([
@@ -681,5 +819,111 @@ test("非法 JSON 的 detail 行不会拖垮开库", function () {
     const list = db.getScores("snake", 20)
     assert.strictEqual(list.length, 2, "坏 detail 的行不能被吞掉，也不能拖垮开库")
     assert.strictEqual(db.getScores("snake", 20)[1].detail, null)
+  } finally { db.close() }
+})
+
+test("正常成绩行被误填 migrated_item 列时，不会被卷进迁移合并组", function () {
+  // 复审 Minor 2：deriveMigratedItem 原来「只要 migrated_item 列有值就采用」，
+  // 不再检查 detail 里有没有迁移标记。
+  //
+  // 一个正常成绩行若被外部工具误填了 migrated_item='score:snake'，
+  // 就会和真正的迁移行落进同一个合并组 →
+  // 两行被归并成一行（分数取最高），**真正的迁移行被删掉**，
+  // 而这行正常成绩的 detail（用户的真实游戏数据）也会被覆盖掉。
+  //
+  // 两条行用同一个标识，所以建库时得先 DROP 掉唯一索引。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-mislabel-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  raw.exec("DROP INDEX IF EXISTS idx_scores_migrated_item")
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  // 一行正常成绩（detail 里是真实游戏数据，没有迁移标记），但列被误填了
+  ins.run("snake", 999, null, 0, null, null, JSON.stringify({ level: 3 }), 1000, "score:snake")
+  // 一行真正的迁移成绩，标识同样是 score:snake → 两者会落进同一个合并组
+  const detail = JSON.stringify(migratedDetail("score:snake"))
+  ins.run("snake", 320, null, 0, null, null, detail, 2000, "score:snake")
+  raw.close()
+
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    // 正常成绩（999 分）必须还在 —— 它是用户真实打的一局
+    const normal = list.filter(function (x) { return x.score === 999 })
+    assert.strictEqual(normal.length, 1, "正常成绩行不能被吃掉")
+    assert.deepStrictEqual(normal[0].detail, { level: 3 },
+      "正常成绩的 detail 是用户的真实游戏数据，不能被迁移行的 detail 覆盖")
+    // 真正的迁移成绩也不能被合并掉
+    const migrated = list.filter(function (x) { return x.score === 320 })
+    assert.strictEqual(migrated.length, 1, "真正的迁移成绩不能被正常成绩挤掉")
+    assert.ok(migrated[0].detail && migrated[0].detail[MIGRATION_ITEM_KEY],
+      "迁移行的迁移标记不能被覆盖掉")
+  } finally { db.close() }
+})
+
+test("migrated_item 列被误填的正常成绩行，不会被回填逻辑改成迁移行", function () {
+  // 同上，但从回填那条路径验证：backfillMigratedItem 只处理「列是空」的行，
+  // 误填的行本来就有列值，不该被回填动；
+  // 关键是 deriveMigratedItem 不再因为「列有值」就把它认成迁移行。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-mislabel2-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  // 正常成绩，列被误填
+  ins.run("snake", 100, null, 0, null, null, null, 1000, "score:snake")
+  raw.close()
+
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "正常成绩不能被吃掉")
+    assert.strictEqual(list[0].score, 100)
+    assert.strictEqual(list[0].detail, null, "正常成绩的 detail 不该被改写成迁移标记")
+  } finally { db.close() }
+})
+
+test("保留行的 id 是组内最小 id，与查询返回顺序无关", function () {
+  // 复审 Minor 1：keepId 原来取的是「查询结果第一行」的 id，
+  // 而那个 SELECT 没有 ORDER BY —— 依赖 SQLite 未声明的扫描顺序。
+  // 现在 keepId 用 Math.min 算（与顺序无关），查询也显式 ORDER BY id。
+  //
+  // 断言的是**契约**（保留行的 id = 组内最小 id），
+  // 而不是「第一行是谁」—— 契约与查询顺序无关，才不会随 SQLite 变化而失效。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gamedb-keepid-"))
+  const file = path.join(dir, "test.db")
+  const first = openDb(file)
+  first.close()
+
+  const raw = new DatabaseSync(file)
+  const ins = raw.prepare(
+    "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+  const detail = JSON.stringify(migratedDetail("score:snake"))
+  // 先插一条别的行，把 id 序列拉开
+  ins.run("other", 999, null, 0, null, null, null, 500, null)
+  ins.run("snake", 100, null, 0, null, null, detail, 1000, null)
+  ins.run("snake", 320, null, 0, null, null, detail, 2000, null)
+  ins.run("snake", 250, null, 0, null, null, detail, 3000, null)
+  raw.close()
+
+  const db = openDb(file)
+  try {
+    const list = db.getScores("snake", 20)
+    assert.strictEqual(list.length, 1, "三行重复迁移行要合并成一条")
+    assert.strictEqual(list[0].score, 320, "保留最高分")
+    // 三条 snake 行的 id 分别是 2、3、4，最小 id 是 2
+    assert.strictEqual(list[0].id, 2, "保留行的 id 必须是组内最小 id（老 id 继续有效）")
   } finally { db.close() }
 })
