@@ -141,14 +141,22 @@ function fakeApi (opts) {
     sudoku: { best: 0, plays: 0, avg: 0 },
     match3: { best: 0, plays: 0, avg: 0 }
   }
+  const calls = o.calls || []
   return {
+    calls: calls,
     getOverview: function () { return Promise.resolve(overview) },
     getAchievements: function () { return Promise.resolve(o.achievements || []) },
     getMeta: function () { return Promise.resolve(null) },
     setMeta: function () { return Promise.resolve(true) },
     saveScore: function () { return Promise.resolve({ id: 1, rank: 1, isBest: true, score: 0 }) },
     saveProgress: function () { return Promise.resolve(true) },
-    unlockAchievement: function () { return Promise.resolve(true) }
+    unlockAchievement: function () { return Promise.resolve(true) },
+    // 「清空全部进度」要同时清数据库 —— 首页读的是数据库，
+    // 只清本地的话清完首页还显示旧最高分与旧局数
+    clearAll: function (game) {
+      calls.push({ clearAll: game })
+      return Promise.resolve({ scores: 1, progress: 0, achievements: 0 })
+    }
   }
 }
 
@@ -186,6 +194,89 @@ test("首页清空进度后最高分归零", async function () {
   await pending
 
   assert.strictEqual(gameStorage.getSnakeBestScore(), 0)
+})
+
+test("清空进度同时清数据库（否则首页还显示旧最高分，两边永久不一致）", async function () {
+  gameStorage.updateSnakeBestScore(200)
+  const calls = []
+  const page = createPage("pages/index")
+  page.api = fakeApi({ calls: calls })
+  await page.onMount()
+
+  const platform = require("../shared/platform.js")
+  const pending = page.onClear()
+  platform.__testClickModal(true, "")
+  await pending
+
+  assert.strictEqual(calls.length, 1, "应调一次 clearAll 清数据库")
+  assert.strictEqual(calls[0].clearAll, undefined, "不传 game 就是清全部")
+})
+
+test("取消清空时不清数据库也不清本地", async function () {
+  const calls = []
+  const page = createPage("pages/index")
+  page.api = fakeApi({ calls: calls })
+  await page.onMount()
+  // onMount 里的迁移会把老键清掉，所以分数要在挂载之后再写
+  gameStorage.updateSnakeBestScore(200)
+
+  const platform = require("../shared/platform.js")
+  const pending = page.onClear()
+  platform.__testClickModal(false, "")
+  await pending
+
+  assert.strictEqual(calls.length, 0, "取消就不该动数据库")
+  assert.strictEqual(gameStorage.getSnakeBestScore(), 200, "取消就不该动本地")
+})
+
+test("成就数与成就墙用同一个数据源（数据库的解锁名单）", async function () {
+  const page = createPage("pages/index")
+  // 数据库里有 2 个成就解锁了
+  page.api = fakeApi({
+    achievements: [{ id: "snake_first_blood" }, { id: "snake_score_100" }]
+  })
+  await page.onMount()
+  // 折叠处显示的数字 = 数据库里的条数
+  assert.strictEqual(page.state.unlockedCount, 2)
+  page.onToggleAchievements()
+  // 展开后点亮的也应该是这 2 个（不是本地那份）
+  const unlocked = page.state.achievements.filter(function (a) { return a.unlocked })
+  assert.strictEqual(unlocked.length, 2, "点亮的成就数应与折叠处一致")
+  assert.strictEqual(page.state.achievements.length, 8, "墙上还是 8 项")
+})
+
+test("首页的汇总与成就是并行发的（不是串行，多一个 RTT）", async function () {
+  const page = createPage("pages/index")
+  // 两个接口各自挂住，直到两者都发起过才一起放行 ——
+  // 串行的话第二个接口永远不会发起，测试会超时
+  let overviewAsked = false
+  let achAsked = false
+  let release = null
+  const gate = new Promise(function (resolve) { release = resolve })
+  page.api = {
+    getOverview: function () {
+      overviewAsked = true
+      return gate.then(function () {
+        return { snake: { best: 1, plays: 1, avg: 1 } }
+      })
+    },
+    getAchievements: function () {
+      achAsked = true
+      return gate.then(function () { return [] })
+    },
+    getMeta: function () { return Promise.resolve(null) },
+    setMeta: function () { return Promise.resolve(true) },
+    saveProgress: function () { return Promise.resolve(true) },
+    unlockAchievement: function () { return Promise.resolve(true) },
+    clearAll: function () { return Promise.resolve({}) }
+  }
+  const pending = page.onMount()
+  // 等两个接口都被发起
+  await new Promise(function (r) { setTimeout(r, 20) })
+  assert.ok(overviewAsked, "应发起汇总接口")
+  assert.ok(achAsked, "应发起成就接口 —— 串行的话它还没轮到")
+  release()
+  await pending
 })
 
 test("贪吃蛇开始后状态变成 playing，方向键能改引擎方向", function () {
@@ -289,6 +380,20 @@ test("排行榜页并列分数显示并列名次 1、1、3", function () {
   const node = page.render(page.state)
   // 同分同号，下一档跳号：1、1、3（不是 1、2、3）
   assert.deepStrictEqual(textsOfClass(node, "game-rank-no"), ["1", "1", "3"])
+})
+
+test("排行榜页标出未通关的局（分数照写，靠 detail.won 区分）", function () {
+  const page = loadPage("pages/leaderboard")
+  page.state = Object.assign({}, page.data, {
+    scores: [
+      { id: 1, score: 3000, level: 5, detail: { won: true, stars: 3 } },
+      { id: 2, score: 2000, level: 5, detail: { won: false } }
+    ]
+  })
+  const text = page.render(page.state).textContent
+  assert.ok(text.indexOf("3000") >= 0, "应显示分数：" + text.slice(0, 200))
+  assert.ok(text.indexOf("未通关") >= 0, "失败局应标出「未通关」：" + text.slice(0, 200))
+  assert.ok(text.indexOf("3 星") >= 0, "通关局应显示星级：" + text.slice(0, 200))
 })
 
 test("排行榜页名次按分数严格高于自己计数", function () {

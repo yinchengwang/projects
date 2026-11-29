@@ -361,3 +361,45 @@ test("解析失败原因无 status 时错误信息不出现 undefined", async fu
     }
   )
 })
+
+// ==================== 清空接口 ====================
+
+test("clearAll 发 DELETE 且不带 game 参数时清全部", async function () {
+  const calls = fakeFetch({ ok: true, scores: 3, progress: 2, achievements: 1 })
+  const api = require("../shared/games/api.js")
+  const r = await api.clearAll()
+  assert.strictEqual(calls[0].url, "/api/games/scores")
+  assert.strictEqual(calls[0].opts.method, "DELETE")
+  assert.strictEqual(r.scores, 3)
+  assert.strictEqual(r.progress, 2)
+  assert.strictEqual(r.achievements, 1)
+})
+
+test("clearAll 带 game 参数时拼上查询串", async function () {
+  const calls = fakeFetch({ ok: true, scores: 1, progress: 0, achievements: 0 })
+  const api = require("../shared/games/api.js")
+  await api.clearAll("snake")
+  assert.strictEqual(calls[0].url, "/api/games/scores?game=snake")
+  assert.strictEqual(calls[0].opts.method, "DELETE")
+})
+
+test("clearAll 缺字段时归零（不能是 undefined）", async function () {
+  fakeFetch({ ok: true })
+  const api = require("../shared/games/api.js")
+  const r = await api.clearAll()
+  assert.strictEqual(r.scores, 0)
+  assert.strictEqual(r.progress, 0)
+  assert.strictEqual(r.achievements, 0)
+})
+
+test("clearAll 接口报错时 Promise reject", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      status: 500,
+      ok: false,
+      json: function () { return Promise.resolve({ ok: false, error: "清空成绩失败" }) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.clearAll() }, /清空成绩失败/)
+})

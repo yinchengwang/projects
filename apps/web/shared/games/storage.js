@@ -247,7 +247,17 @@ function getOverview () {
   }
 }
 
-/** 清空全部游戏数据（只清 games_ 前缀的键） */
+/** 清空全部游戏数据（只清 games_ 前缀的键）
+ *
+ * **不再调 migrate() 重种老键。**
+ *
+ * 原来清完会立刻 migrate() 把 games_snake: {bestScore: 0} 这类老键种回去，
+ * 而老键正是 migrateToDatabase 的输入源 ——
+ * 一旦 MIGRATION_FLAG 丢了，下一轮迁移就会把这一堆 0 分老数据重写进库，
+ * 用户刚清空的成绩又回来了。
+ *
+ * 所以这里只删不种：清完就是空的，下次读的时候 getData 的默认值兜底。
+ */
 function resetAll () {
   const keys = []
   try {
@@ -261,7 +271,8 @@ function resetAll () {
   keys.forEach(function (k) {
     try { localStorage.removeItem(k) } catch (e) { /* 忽略 */ }
   })
-  migrate()
+  // 版本标记也一并清掉：老键都没了，下次 migrate() 会重新初始化一份干净的默认数据
+  try { localStorage.removeItem(VERSION_KEY) } catch (e) { /* 忽略 */ }
 }
 
 /** 版本迁移 + 初始化 */

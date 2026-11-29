@@ -25,6 +25,8 @@ const PAGE = {
     entries: [],
     showAchievements: false,
     achievements: [],
+    // 数据库里已解锁的成就 id（成就墙的解锁状态只看它）
+    achievementIds: [],
     unlockedCount: 0,
     achievementTotal: 0
   },
@@ -105,19 +107,21 @@ const PAGE = {
   refresh: function () {
     const self = this
     const api = this.api || require("../../../shared/games/api.js")
-    return api.getOverview().then(function (overview) {
-      const bestMap = {
-        snake: "最高 " + ((overview.snake && overview.snake.best) || 0) + " 分 · " +
-               ((overview.snake && overview.snake.plays) || 0) + " 局",
-        game2048: "最高 " + ((overview.game2048 && overview.game2048.best) || 0) + " 分 · " +
-               ((overview.game2048 && overview.game2048.plays) || 0) + " 局",
-        sudoku: "最高 " + ((overview.sudoku && overview.sudoku.best) || 0) + " 分 · " +
-               ((overview.sudoku && overview.sudoku.plays) || 0) + " 局",
-        match3: "最高 " + ((overview.match3 && overview.match3.best) || 0) + " 分 · " +
-               ((overview.match3 && overview.match3.plays) || 0) + " 局"
-      }
-      // 汇总接口只给成绩，成就数要另外问一次
-      return api.getAchievements().then(function (list) {
+    // 汇总与成就是两个独立接口，互不依赖 —— 并行发，省一个 RTT
+    return Promise.all([api.getOverview(), api.getAchievements()])
+      .then(function (res) {
+        const overview = res[0] || {}
+        const achList = res[1] || []
+        const bestMap = {
+          snake: "最高 " + ((overview.snake && overview.snake.best) || 0) + " 分 · " +
+                 ((overview.snake && overview.snake.plays) || 0) + " 局",
+          game2048: "最高 " + ((overview.game2048 && overview.game2048.best) || 0) + " 分 · " +
+                 ((overview.game2048 && overview.game2048.plays) || 0) + " 局",
+          sudoku: "最高 " + ((overview.sudoku && overview.sudoku.best) || 0) + " 分 · " +
+                 ((overview.sudoku && overview.sudoku.plays) || 0) + " 局",
+          match3: "最高 " + ((overview.match3 && overview.match3.best) || 0) + " 分 · " +
+                 ((overview.match3 && overview.match3.plays) || 0) + " 局"
+        }
         self.setData({
           entries: ENTRIES.map(function (e) {
             return {
@@ -125,18 +129,22 @@ const PAGE = {
               path: e.path, best: bestMap[e.key] || "还没玩过"
             }
           }),
-          unlockedCount: (list || []).length,
-          achievementTotal: achievements.ALL_IDS.length
+          // 成就数与成就墙用同一个数据源（数据库）——
+          // 之前折叠处读 DB、展开处读本地，迁移没跑完时两处数字会打架
+          unlockedCount: achList.length,
+          achievementTotal: achievements.ALL_IDS.length,
+          // 数据库只存了「哪些成就解锁了」，元数据（名字/描述/表情）还是本地的
+          achievementIds: achList.map(function (a) { return a.id })
         })
-      })
-    }).catch(function () {
+      }).catch(function () {
       // 读不到就用空汇总，页面仍可显示
       self.setData({
         entries: ENTRIES.map(function (e) {
           return { key: e.key, label: e.label, emoji: e.emoji, desc: e.desc, path: e.path, best: "读不到成绩" }
         }),
         unlockedCount: 0,
-        achievementTotal: achievements.ALL_IDS.length
+        achievementTotal: achievements.ALL_IDS.length,
+        achievementIds: []
       })
     })
   },
@@ -144,31 +152,48 @@ const PAGE = {
   /** 展开 / 收起成就墙 */
   onToggleAchievements: function () {
     if (this.state.showAchievements) {
-      this.setData({ showAchievements: false, achievements: [] })
+      this.setData({ showAchievements: false })
       return
     }
+    // 成就的**解锁状态**统一来自数据库（refresh 时拉过一次 achievementIds），
+    // 元数据（名字/描述/表情）来自本地常量表 —— 两边合成一份完整的墙。
+    // 这样折叠处显示的数字与展开处点亮的是同一份数据。
+    const unlockedMap = {}
+    ;(this.state.achievementIds || []).forEach(function (id) { unlockedMap[id] = true })
     let list = []
     try {
-      list = achievements.getAchievementList()
+      list = achievements.getAchievementList().map(function (a) {
+        return Object.assign({}, a, { unlocked: !!unlockedMap[a.id] })
+      })
     } catch (e) {
       list = []
     }
     this.setData({ showAchievements: true, achievements: list })
   },
 
-  /** 清空全部游戏存档 */
+  /** 清空全部游戏存档（本地 + 数据库） */
   onClear: function () {
     const self = this
+    const api = this.api || require("../../../shared/games/api.js")
     return platform.showModal({
       title: "清空所有数据",
-      content: "将删除全部最高分、关卡进度与成就，且不可恢复。确认继续？",
+      content: "将删除全部最高分、关卡进度与成就（含数据库里的历史成绩），且不可恢复。确认继续？",
       confirmText: "确认清空",
       confirmColor: "#e53e3e"
     }).then(function (r) {
       if (!r.confirm) return null
-      gameStorage.resetAll()
-      self.setData({ showAchievements: false, achievements: [] })
-      self.refresh()
+      // 数据库也要清 —— 首页现在读的是数据库，
+      // 只清本地的话清完首页还显示旧最高分与旧局数，两边永久不一致
+      const clearDb = api && typeof api.clearAll === "function"
+        ? api.clearAll().catch(function () { return null })
+        : Promise.resolve(null)
+      return clearDb.then(function () {
+        // 本地只删不种（storage.resetAll 不再重种老键）
+        gameStorage.resetAll()
+        self.setData({ showAchievements: false, achievements: [], achievementIds: [], unlockedCount: 0 })
+        return self.refresh()
+      })
+    }).then(function () {
       platform.showToast({ title: "已清空", icon: "success" })
       return null
     })

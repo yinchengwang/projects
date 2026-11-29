@@ -26,11 +26,16 @@
    * 会 require('./migrate.js')，而 migrate.js 又 require('./constants.js')。
    * 同步 require 只认已载入缓存的模块，漏掉任何一个都会抛
    * 「同步 require 拿到未加载的模块」。
+   *
+   * scoring.js 同样在列：4 个游戏页面的 saveResult() 会
+   * require("../../../shared/games/scoring.js")。漏掉它时，
+   * 结算会在 api.saveScore 之前就抛异常 —— 一局成绩都写不进库。
    */
   const PRELOAD = [
     "/shared/ui.js",
     "/shared/platform.js",
     "/shared/games/constants.js",
+    "/shared/games/scoring.js",
     "/shared/games/migrate.js",
     "/shared/games/storage.js",
     "/shared/games/vibrate.js",

@@ -24,6 +24,15 @@ const PAGE = {
     achievementToast: null
   },
 
+  /**
+   * 用时上限（毫秒）。
+   *
+   * 2048 是纯手动操作，一局从开局到死通常在 2~4 分钟；
+   * 5 分钟对绝大多数人是宽松的，
+   * 超出的每秒扣 1 分 —— 磨蹭不操作的人拿不到额外收益。
+   */
+  TIME_CAP: 5 * 60 * 1000,
+
   onMount: function () {
     this.__timer = null
     this.__canvas = null
@@ -264,11 +273,16 @@ const PAGE = {
   saveResult: function (score, durationMs) {
     const api = this.api || require("../../../shared/games/api.js")
     const { computeScore } = require("../../../shared/games/scoring.js")
-    const final = computeScore({ base: score, durationMs: durationMs })
+    const final = computeScore({
+      base: score,
+      durationMs: durationMs,
+      timeCap: this.TIME_CAP
+    })
     return api.saveScore({
       game: "game2048",
       score: final,
-      durationMs: durationMs
+      durationMs: durationMs,
+      level: 1
     }).then(function (r) {
       if (r.isBest) {
         platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })

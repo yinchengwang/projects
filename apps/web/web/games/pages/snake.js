@@ -28,6 +28,17 @@ const PAGE = {
     achievementToast: null
   },
 
+  /**
+   * 用时上限（毫秒）。
+   *
+   * 贪吃蛇速度有下限（MIN_SPEED 50ms/步），吃一个食物 +10 分。
+   * 一条蛇从 20 步长到满屏要吃上百个食物，
+   * 5 分钟足够打完一局正常的对局，
+   * 而磨蹭到 5 分钟以上才开始扣分 —— 每超一秒扣 1 分，
+   * 扣的是「赖着不走」的收益，不是正常玩法的收益。
+   */
+  TIME_CAP: 5 * 60 * 1000,
+
   onMount: function () {
     // 游戏状态与页面状态分开放：this.state 是渲染用，this.__game 是引擎状态
     this.__game = snake.createInitialState()
@@ -292,11 +303,16 @@ const PAGE = {
   saveResult: function (score, durationMs) {
     const api = this.api || require("../../../shared/games/api.js")
     const { computeScore } = require("../../../shared/games/scoring.js")
-    const final = computeScore({ base: score, durationMs: durationMs })
+    const final = computeScore({
+      base: score,
+      durationMs: durationMs,
+      timeCap: this.TIME_CAP
+    })
     return api.saveScore({
       game: "snake",
       score: final,
-      durationMs: durationMs
+      durationMs: durationMs,
+      level: 1
     }).then(function (r) {
       if (r.isBest) {
         platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })

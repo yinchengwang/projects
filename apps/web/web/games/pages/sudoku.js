@@ -19,6 +19,25 @@ const platform = require("../../../shared/platform.js")
 /** 每章 10 关 */
 const LEVELS_PER_CHAPTER = 10
 
+/**
+ * 各难度的难度系数（computeScore 的 level 参数）。
+ *
+ * 难度只在这里编码一次：基础分用固定基数（只表达完成度），
+ * 难度差异全部由这个系数承担 —— 与 engine-adapter.js 的口径一致，
+ * 不会出现「base 里算一遍难度、level 里再算一遍」的重复计难度。
+ */
+const DIFFICULTY_LEVEL = [1, 1.5, 2]
+
+/**
+ * 各难度的用时上限（毫秒）。
+ *
+ * 数独要一格一格推，难度越高耗时越长，所以上限随难度放宽：
+ * 简单 10 分钟 / 中等 15 分钟 / 困难 20 分钟。
+ * 超出的部分每秒扣 1 分 —— 扣的是「卡住不动」的收益，
+ * 而不是认真思考的收益，所以给得比贪吃蛇、2048 都宽。
+ */
+const DIFFICULTY_TIME_CAP = [10 * 60 * 1000, 15 * 60 * 1000, 20 * 60 * 1000]
+
 const PAGE = {
   data: {
     title: "数独",
@@ -339,8 +358,14 @@ const PAGE = {
   /**
    * 记录本局成绩。
    *
-   * 基础分由适配器口径算（难度基数 × 完成度），
-   * 难度系数与提示惩罚交给统一计分 computeScore 处理，这里不重复扣。
+   * 基础分 base 只表达「完成度」：固定基数 100 × (1 + 0.5 × 填对比例)，
+   * 满盘完成是 150 分。这个基数与游戏难度无关，
+   * 因此不同难度之间 base 可比。
+   *
+   * 难度系数 level 由 DIFFICULTY_LEVEL 给：简单 1 / 中等 1.5 / 困难 2，
+   * 乘在 base 上 —— 难度只在 level 这一处编码一次，不重复计算。
+   *
+   * 提示惩罚交给统一计分 computeScore 处理，这里不重复扣。
    *
    * @returns {Promise<object>}
    */
@@ -348,26 +373,33 @@ const PAGE = {
     const api = this.api || require("../../../shared/games/api.js")
     const { computeScore } = require("../../../shared/games/scoring.js")
     const durationMs = Date.now() - (this.__startedAt || Date.now())
+    const difficulty = Math.max(0, Math.min(2, this.__difficulty || 0))
     // 难度系数：简单 1 / 中等 1.5 / 困难 2
-    const level = [1, 1.5, 2][this.__difficulty] || 1
+    const level = DIFFICULTY_LEVEL[difficulty]
     // 提示次数：初始 3 次，每用一次减 1 → 用掉的次数 = 3 - 剩余
     const usedHints = Math.max(0, 3 - (this.__game ? this.__game.hintCount : 0))
     const totalEmpty = Math.max(1, this.__totalEmpty || 1)
     const leftEmpty = this.countEmptyCells(this.__game)
     const filled = Math.max(0, Math.min(1, (totalEmpty - leftEmpty) / totalEmpty))
-    const baseByDifficulty = [100, 200, 300]
-    const base = baseByDifficulty[this.__difficulty] * (1 + 0.5 * filled)
+    // 固定基数 100，只表达完成度（难度不在这里重复计）
+    const base = 100 * (1 + 0.5 * filled)
     const final = computeScore({
       base: base,
       level: level,
       durationMs: durationMs,
+      timeCap: DIFFICULTY_TIME_CAP[difficulty],
       hints: usedHints,
       penaltyPerHint: 10
     })
     return api.saveScore({
       game: "sudoku",
       score: final,
-      durationMs: durationMs
+      durationMs: durationMs,
+      // 难度写进 level，排行榜/统计可按难度分组
+      level: level,
+      // 用掉的提示次数写进 hints，可审计
+      hints: usedHints,
+      detail: { difficulty: difficulty, won: true }
     }).then(function (r) {
       if (r.isBest) {
         platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })

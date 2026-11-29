@@ -452,6 +452,15 @@ const PAGE = {
    * 所以这里直接读 state.score / state.stars / state.status。
    * 失败的关卡也记一条 —— 排行榜要能看出这一局打了多少分。
    *
+   * 分数**不打折**：失败局按原分写入，用 detail.won 标记，
+   * 而不是乘一个 0.5 系数 —— 打折是事后改数字，
+   * 用户会问「我明明打了 3000 分为什么榜上是 1500」；
+   * 分类才是把事实记下来，让排行榜按 won 分组展示。
+   *
+   * 星级也不进分数：星级是同一关内的完成质量，
+   * 乘进分数会让同一关不同星级分差 2.5 倍、跨关完全不可比。
+   * 星级写进 detail.stars 供后续分组。
+   *
    * @returns {Promise<object>}
    */
   saveResult: function () {
@@ -459,17 +468,25 @@ const PAGE = {
     const { computeScore } = require("../../../shared/games/scoring.js")
     const durationMs = Date.now() - (this.__startedAt || Date.now())
     const won = this.__game.status === "won"
-    // 难度系数：通关的关卡按星级给系数，失败的按 0.5
-    const level = won ? (1 + 0.5 * (this.__game.stars || 0)) : 0.5
+    const level = this.__game.level || 1
+    const config = match3.getLevelConfig(level)
+    // 用时上限按关卡步数给：一关 20~35 步，
+    // 每步正常思考 10 秒就已经是 200~350 秒了，
+    // 所以每步给 15 秒的宽裕上限（至少 3 分钟），
+    // 超出的每秒扣 1 分，扣的是「卡着不动」的收益。
+    const timeCap = Math.max(3 * 60 * 1000, (config.moves || 30) * 15 * 1000)
     const final = computeScore({
       base: this.__game.score,
-      level: level,
-      durationMs: durationMs
+      durationMs: durationMs,
+      timeCap: timeCap
     })
     return api.saveScore({
       game: "match3",
       score: final,
-      durationMs: durationMs
+      durationMs: durationMs,
+      // level 记关卡号，排行榜可按关卡分组
+      level: level,
+      detail: { won: won, stars: this.__game.stars || 0, level: level }
     }).then(function (r) {
       if (r.isBest) {
         platform.showToast({ title: "新纪录！" + final + " 分", icon: "success" })

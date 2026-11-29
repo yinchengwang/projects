@@ -63,6 +63,15 @@ function post (url, body) {
   })
 }
 
+/**
+ * 发一个 DELETE。
+ * @param {string} url
+ * @returns {Promise<object>}
+ */
+function del (url) {
+  return request(url, { method: "DELETE" })
+}
+
 /** 游戏接口集合 */
 const api = {
   /**
@@ -192,6 +201,26 @@ const api = {
   setMeta: function (key, value) {
     return post("/api/games/meta", { key: key, value: String(value) })
       .then(function () { return true })
+  },
+
+  /**
+   * 清空成绩（以及关卡进度、成就解锁记录）。
+   *
+   * 改造后首页读的是数据库，只清 localStorage 会让两边永久不一致，
+   * 所以「清空全部进度」必须同时清数据库。
+   *
+   * @param {string} [game] 只清这一个游戏；不传则全清
+   * @returns {Promise<{scores:number, progress:number, achievements:number}>}
+   */
+  clearAll: function (game) {
+    const q = game ? "?game=" + encodeURIComponent(game) : ""
+    return del("/api/games/scores" + q).then(function (d) {
+      return {
+        scores: Number(d.scores) || 0,
+        progress: Number(d.progress) || 0,
+        achievements: Number(d.achievements) || 0
+      }
+    })
   }
 }
 

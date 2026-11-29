@@ -375,3 +375,116 @@ test("games：排行榜页刷新失败时不炸页且 loading 归位", function 
     })
   })
 })
+
+/**
+ * 沙箱里的 fetch 只认磁盘上的静态文件，/api/games/scores 的 POST 会 404。
+ *
+ * 结算路径要真的走到 api.saveScore，才说明「成绩写进去了」。
+ * 这里把 POST /api/games/scores 换成成功响应，并记录收到的 payload。
+ *
+ * @param {object} sandbox 浏览器沙箱
+ * @param {Array} posted 收到的 payload 会被 push 进来
+ */
+function stubSaveScoreApi (sandbox, posted) {
+  const realFetch = sandbox.fetch
+  sandbox.fetch = function (url, opts) {
+    const method = (opts && opts.method) || "GET"
+    const clean = String(url).split("?")[0]
+    if (method === "POST" && clean === "/api/games/scores") {
+      let body = {}
+      try { body = JSON.parse((opts && opts.body) || "{}") } catch (e) { body = {} }
+      posted.push(body)
+      const text = JSON.stringify({ ok: true, id: 1, rank: 1, isBest: false, score: body.score })
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        text: function () { return Promise.resolve(text) },
+        json: function () { return Promise.resolve(JSON.parse(text)) }
+      })
+    }
+    return realFetch(url, opts)
+  }
+}
+
+test("games：贪吃蛇结算在浏览器加载链下不抛异常（守住 PRELOAD 里的 scoring.js）", function () {
+  const { sandbox } = bootModule("games", "/games/pages/index")
+  return new Promise(function (resolve) { setTimeout(resolve, 500) }).then(function () {
+    return sandbox.CJS.load("/games/pages/snake.js").then(function (page) {
+      page.state = Object.assign({}, page.data)
+      attachSetData(page)
+      const posted = []
+      stubSaveScoreApi(sandbox, posted)
+      page.onMount()
+      page.onStart()
+      page.__game.score = 40
+      // 关键：这一步以前会抛
+      // 「同步 require 拿到未加载的模块：/shared/games/scoring.js」
+      // —— 异常发生在 api.saveScore 之前，一局成绩都写不进去。
+      // Node 侧测不出来（原生 require 直接读盘），只有浏览器加载链才暴露。
+      assert.doesNotThrow(function () { page.onGameOver() })
+      return new Promise(function (resolve) { setTimeout(resolve, 20) }).then(function () {
+        assert.strictEqual(posted.length, 1, "应真的写出一条成绩")
+        assert.strictEqual(posted[0].game, "snake")
+        assert.strictEqual(posted[0].score, 40)
+      })
+    })
+  })
+})
+
+/**
+ * 从 browser.js 源码里读出 PRELOAD 数组。
+ * @returns {Array<string>}
+ */
+function readPreload () {
+  const src = fs.readFileSync(path.join(WEB, "games", "browser.js"), "utf8")
+  const m = /const PRELOAD = \[([\s\S]*?)\]/.exec(src)
+  assert.ok(m, "browser.js 里应能读出 PRELOAD")
+  return (m[1].match(/"([^"]+)"/g) || []).map(function (s) { return s.slice(1, -1) })
+}
+
+/**
+ * 解析模块请求路径（与 cjs-loader 同规则）。
+ * @param {string} fromDir
+ * @param {string} request
+ * @returns {string}
+ */
+function resolvePath (fromDir, request) {
+  if (request.charAt(0) === "/") return request
+  const parts = (fromDir + "/" + request).split("/")
+  const out = []
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i]
+    if (p === "" || p === ".") continue
+    if (p === "..") { out.pop(); continue }
+    out.push(p)
+  }
+  return "/" + out.join("/")
+}
+
+test("games：页面里 require 的模块都在 PRELOAD 里", function () {
+  const preloaded = readPreload()
+  // 扫 games 7 个页面源码里所有 require("...") 的请求串，换算成 URL 路径后核对
+  GAMES_PAGES.forEach(function (name) {
+    const file = "/games/pages/" + name + ".js"
+    const src = fs.readFileSync(toDisk(file), "utf8")
+    const dir = "/games/pages"
+    const reqRe = /require\("([^"]+)"\)/g
+    let m = reqRe.exec(src)
+    while (m) {
+      const target = resolvePath(dir, m[1])
+      assert.ok(
+        preloaded.indexOf(target) >= 0,
+        name + " require 了 " + target + "，但 browser.js 的 PRELOAD 里没有 —— 浏览器里会加载失败"
+      )
+      m = reqRe.exec(src)
+    }
+  })
+})
+
+test("games：PRELOAD 里有 scoring.js（4 个游戏结算都要它）", function () {
+  const preloaded = readPreload()
+  assert.ok(
+    preloaded.indexOf("/shared/games/scoring.js") >= 0,
+    "PRELOAD 必须含 /shared/games/scoring.js —— 4 个页面的 saveResult() 同步 require 它"
+  )
+})

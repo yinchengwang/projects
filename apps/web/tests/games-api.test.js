@@ -793,3 +793,65 @@ test("唯一索引在运行期被删掉后，写迁移成绩的接口不返回 5
     await app.close()
   }
 })
+
+// ==================== 清空接口 ====================
+
+test("DELETE /api/games/scores 清空全部成绩、进度与成就", async function () {
+  const s = await startServer()
+  try {
+    await req(s.base, "POST", "/api/games/scores", { game: "snake", score: 250, durationMs: 30000 })
+    await req(s.base, "POST", "/api/games/scores", { game: "match3", score: 800, durationMs: 30000 })
+    await req(s.base, "POST", "/api/games/progress", { game: "sudoku", key: "c1", value: { stars: 3 } })
+    await req(s.base, "POST", "/api/games/achievements", { id: "snake_first_blood" })
+
+    const before = await req(s.base, "GET", "/api/games/overview")
+    assert.ok(before.body.overview.snake, "清空前应有成绩")
+
+    const d = await req(s.base, "DELETE", "/api/games/scores")
+    assert.strictEqual(d.status, 200)
+    assert.strictEqual(d.body.ok, true)
+    assert.strictEqual(d.body.scores, 2, "应清掉 2 条成绩")
+    assert.strictEqual(d.body.progress, 1, "应清掉 1 条进度")
+    assert.strictEqual(d.body.achievements, 1, "应清掉 1 个成就")
+
+    const after = await req(s.base, "GET", "/api/games/overview")
+    assert.deepStrictEqual(after.body.overview, {}, "清空后汇总应为空")
+
+    const list = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(list.body.scores.length, 0, "清空后排行榜应为空")
+
+    const ach = await req(s.base, "GET", "/api/games/achievements")
+    assert.strictEqual(ach.body.achievements.length, 0, "清空后成就应为空")
+  } finally { await stopServer(s) }
+})
+
+test("DELETE /api/games/scores?game=xxx 只清那个游戏", async function () {
+  const s = await startServer()
+  try {
+    await req(s.base, "POST", "/api/games/scores", { game: "snake", score: 250, durationMs: 30000 })
+    await req(s.base, "POST", "/api/games/scores", { game: "match3", score: 800, durationMs: 30000 })
+    await req(s.base, "POST", "/api/games/achievements", { id: "snake_first_blood" })
+
+    const d = await req(s.base, "DELETE", "/api/games/scores?game=snake")
+    assert.strictEqual(d.status, 200)
+    assert.strictEqual(d.body.scores, 1, "只该清 1 条成绩")
+    assert.strictEqual(d.body.achievements, 0, "带 game 时不该清成就")
+
+    const snake = await req(s.base, "GET", "/api/games/scores?game=snake")
+    assert.strictEqual(snake.body.scores.length, 0)
+    const match3 = await req(s.base, "GET", "/api/games/scores?game=match3")
+    assert.strictEqual(match3.body.scores.length, 1, "别的游戏不该被动")
+    const ach = await req(s.base, "GET", "/api/games/achievements")
+    assert.strictEqual(ach.body.achievements.length, 1, "带 game 时成就该保留")
+  } finally { await stopServer(s) }
+})
+
+test("DELETE /api/games/scores 在空库上不报错", async function () {
+  const s = await startServer()
+  try {
+    const d = await req(s.base, "DELETE", "/api/games/scores")
+    assert.strictEqual(d.status, 200)
+    assert.strictEqual(d.body.ok, true)
+    assert.strictEqual(d.body.scores, 0)
+  } finally { await stopServer(s) }
+})

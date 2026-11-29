@@ -839,6 +839,49 @@ function openDb (dbPath) {
       return out
     },
 
+    /**
+     * 清空成绩。
+     *
+     * 给「清空全部进度」用 —— 改造后首页读的是数据库，
+     * 只清 localStorage 会让本地与数据库永久不一致。
+     *
+     * @param {string} [game] 只清这一个游戏；不传则清全部
+     * @returns {number} 删掉多少行
+     */
+    clearScores: function (game) {
+      if (game === undefined || game === null || String(game).trim() === "") {
+        const r = db.prepare("DELETE FROM scores").run()
+        return Number(r.changes) || 0
+      }
+      const r = db.prepare("DELETE FROM scores WHERE game = ?").run(String(game))
+      return Number(r.changes) || 0
+    },
+
+    /**
+     * 清空关卡进度。
+     *
+     * @param {string} [game] 只清这一个游戏；不传则清全部
+     * @returns {number} 删掉多少行
+     */
+    clearProgress: function (game) {
+      if (game === undefined || game === null || String(game).trim() === "") {
+        const r = db.prepare("DELETE FROM progress").run()
+        return Number(r.changes) || 0
+      }
+      const r = db.prepare("DELETE FROM progress WHERE game = ?").run(String(game))
+      return Number(r.changes) || 0
+    },
+
+    /**
+     * 清空成就解锁记录。
+     *
+     * @returns {number} 删掉多少行
+     */
+    clearAchievements: function () {
+      const r = db.prepare("DELETE FROM achievements").run()
+      return Number(r.changes) || 0
+    },
+
     /** 关掉数据库 */
     close: function () { db.close() }
   }
@@ -984,6 +1027,32 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
 
   router.add("GET", "/api/games/overview", function (req, res) {
     sendJson(res, 200, { ok: true, overview: getDb().getOverview() })
+  })
+
+  // 清空接口：给「清空全部进度」用。
+  //
+  // 改造后首页读的是数据库，只清 localStorage 会让两边永久不一致
+  // （用户点了清空，首页还显示旧最高分与旧局数）。
+  // 这个接口把成绩 / 关卡进度 / 成就解锁记录一起清掉。
+  //
+  // 带 game 参数时只清那个游戏；不带就全清。
+  router.add("DELETE", "/api/games/scores", function (req, res, params, query) {
+    const game = String(query.get("game") || "").trim()
+    try {
+      const db = getDb()
+      const scores = db.clearScores(game || undefined)
+      const progress = db.clearProgress(game || undefined)
+      // 成就是全局的（没有 game 维度），带 game 时不清成就
+      const achievements = game ? 0 : db.clearAchievements()
+      sendJson(res, 200, {
+        ok: true,
+        scores: scores,
+        progress: progress,
+        achievements: achievements
+      })
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: "清空成绩失败" })
+    }
   })
 
   // meta 接口：给迁移做幂等标记用（标记本身也在库里，读写都走同一个库）
