@@ -8,12 +8,15 @@
 const test = require("node:test")
 const assert = require("node:assert")
 
-/** 记录调用并返回预设结果 */
-function fakeFetch (payload) {
+/** 记录调用并返回预设结果。status 默认 200，ok 由 status 推导 */
+function fakeFetch (payload, status) {
   const calls = []
+  const code = status === undefined ? 200 : status
   global.fetch = function (url, opts) {
     calls.push({ url: url, opts: opts })
     return Promise.resolve({
+      status: code,
+      ok: code >= 200 && code < 300,
       json: function () { return Promise.resolve(payload) }
     })
   }
@@ -66,6 +69,8 @@ test("saveProgress 用 POST", async function () {
 test("接口报错时 Promise reject", async function () {
   global.fetch = function () {
     return Promise.resolve({
+      status: 200,
+      ok: true,
       json: function () { return Promise.resolve({ ok: false, error: "缺少 game 参数" }) }
     })
   }
@@ -82,6 +87,8 @@ test("网络异常时 Promise reject", async function () {
 test("响应体缺 ok 字段时也判定为失败（GET 类 500 的返回形态）", async function () {
   global.fetch = function () {
     return Promise.resolve({
+      status: 500,
+      ok: false,
       json: function () { return Promise.resolve({ error: "服务端出错" }) }
     })
   }
@@ -92,9 +99,61 @@ test("响应体缺 ok 字段时也判定为失败（GET 类 500 的返回形态�
 test("响应体缺 ok 字段时错误信息取自 error", async function () {
   global.fetch = function () {
     return Promise.resolve({
+      status: 500,
+      ok: false,
       json: function () { return Promise.resolve({ error: "服务端出错" }) }
     })
   }
   const api = require("../shared/games/api.js")
   await assert.rejects(function () { return api.getOverview() }, /服务端出错/)
+})
+
+test("HTTP 500 即使返回体带 ok:true 也判为失败", async function () {
+  fakeFetch({ ok: true, overview: { snake: { best: 10 } } }, 500)
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getOverview() })
+})
+
+test("HTTP 500 的错误信息带上状态码", async function () {
+  fakeFetch({ ok: true }, 500)
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getOverview() }, /500/)
+})
+
+test("HTTP 500 且返回体带 error 时优先用 error 原文", async function () {
+  fakeFetch({ ok: false, error: "服务端出错" }, 500)
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getOverview() }, /服务端出错/)
+})
+
+test("HTTP 200 但返回体非 JSON 时错误信息可读", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      status: 200,
+      ok: true,
+      json: function () { return Promise.reject(new SyntaxError("Unexpected token < in JSON at position 0")) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(
+    function () { return api.getOverview() },
+    function (err) {
+      assert.ok(err.message.indexOf("Unexpected token") === -1, "不应把 SyntaxError 原文抛给用户")
+      assert.ok(err.message.indexOf("非 JSON") !== -1, "错误信息应说明返回非 JSON")
+      assert.ok(err.message.indexOf("200") !== -1, "错误信息应带上 HTTP 状态码")
+      return true
+    }
+  )
+})
+
+test("HTTP 502 返回 HTML 错误页时报出 502", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      status: 502,
+      ok: false,
+      json: function () { return Promise.reject(new SyntaxError("Unexpected token < in JSON at position 0")) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getOverview() }, /502/)
 })
