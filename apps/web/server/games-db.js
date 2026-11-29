@@ -1,0 +1,296 @@
+"use strict"
+/**
+ * games-db.js —— 游戏数据持久化（SQLite）
+ *
+ * 用 Node 24 内置的 node:sqlite，零第三方依赖。
+ *
+ * 数据库路径：环境变量 GAMES_DB_PATH 优先，默认 apps/web/data/games.db
+ * （开发）。安装后由启动器指向 %LOCALAPPDATA%\WorkbenchApp\games.db。
+ */
+
+const fs = require("node:fs")
+const path = require("node:path")
+const { DatabaseSync } = require("node:sqlite")
+
+/** 迁移标记：老 localStorage 数据是否已导入过 */
+const MIGRATION_FLAG = "migrated_from_localstorage"
+
+/** 建表语句 */
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS scores (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  game        TEXT    NOT NULL,
+  score       INTEGER NOT NULL,
+  level       INTEGER,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  steps       INTEGER,
+  hints       INTEGER,
+  detail      TEXT,
+  played_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scores_game_score ON scores(game, score DESC);
+CREATE INDEX IF NOT EXISTS idx_scores_played_at ON scores(played_at DESC);
+
+CREATE TABLE IF NOT EXISTS progress (
+  game       TEXT NOT NULL,
+  key        TEXT NOT NULL,
+  value      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (game, key)
+);
+
+CREATE TABLE IF NOT EXISTS achievements (
+  id          TEXT PRIMARY KEY,
+  unlocked_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+`
+
+/**
+ * 算出数据库文件路径。
+ * @returns {string}
+ */
+function defaultDbPath () {
+  if (process.env.GAMES_DB_PATH) return process.env.GAMES_DB_PATH
+  return path.resolve(__dirname, "..", "data", "games.db")
+}
+
+/**
+ * 打开数据库（文件不存在则建）。
+ * @param {string} [dbPath]
+ * @returns {object} 带各查询方法的句柄
+ */
+function openDb (dbPath) {
+  const file = dbPath || defaultDbPath()
+  const dir = path.dirname(file)
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+
+  const db = new DatabaseSync(file)
+  db.exec("PRAGMA journal_mode = WAL")
+  db.exec("PRAGMA foreign_keys = ON")
+  db.exec(SCHEMA)
+
+  /**
+   * 把数据库行转成对外对象。
+   * @param {object} row
+   * @returns {object}
+   */
+  function toScore (row) {
+    return {
+      id: row.id,
+      game: row.game,
+      score: row.score,
+      level: row.level,
+      durationMs: row.duration_ms,
+      steps: row.steps,
+      hints: row.hints,
+      detail: row.detail ? JSON.parse(row.detail) : null,
+      playedAt: row.played_at
+    }
+  }
+
+  return {
+    path: file,
+
+    /**
+     * 写入一局成绩。
+     * @param {object} rec
+     * @returns {{id:number, score:number, rank:number, isBest:boolean}}
+     */
+    insertScore: function (rec) {
+      const r = rec || {}
+      const game = String(r.game || "")
+      const score = Math.max(0, Math.round(Number(r.score) || 0))
+      const now = Date.now()
+      const info = db.prepare(
+        "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+      ).run(
+        game,
+        score,
+        r.level === undefined || r.level === null ? null : Number(r.level),
+        Math.max(0, Math.round(Number(r.durationMs) || 0)),
+        r.steps === undefined || r.steps === null ? null : Number(r.steps),
+        r.hints === undefined || r.hints === null ? null : Number(r.hints),
+        r.detail ? JSON.stringify(r.detail) : null,
+        now
+      )
+
+      const id = Number(info.lastInsertRowid)
+      const bestRow = db.prepare("SELECT MAX(score) AS best FROM scores WHERE game = ?").get(game)
+      const best = bestRow && bestRow.best !== null ? Number(bestRow.best) : 0
+      const better = db.prepare(
+        "SELECT COUNT(*) AS n FROM scores WHERE game = ? AND score > ?"
+      ).get(game, score)
+      const rank = (better ? Number(better.n) : 0) + 1
+
+      return { id: id, score: score, rank: rank, isBest: score >= best }
+    },
+
+    /**
+     * 排行榜：按分数倒序。
+     * @param {string} game
+     * @param {number} [limit]
+     * @returns {Array<object>}
+     */
+    getScores: function (game, limit) {
+      const lim = Math.max(1, Math.min(500, Number(limit) || 20))
+      const rows = db.prepare(
+        "SELECT * FROM scores WHERE game = ? ORDER BY score DESC, played_at ASC LIMIT ?"
+      ).all(String(game), lim)
+      return rows.map(toScore)
+    },
+
+    /**
+     * 个人统计。
+     * @param {string} game
+     * @returns {{game:string, best:number, plays:number, avg:number, rank:number}}
+     */
+    getStats: function (game) {
+      const g = String(game)
+      const row = db.prepare(
+        "SELECT MAX(score) AS best, COUNT(*) AS plays, AVG(score) AS avg FROM scores WHERE game = ?"
+      ).get(g)
+      const best = row && row.best !== null ? Number(row.best) : 0
+      const plays = row ? Number(row.plays) : 0
+      const avg = row && row.avg !== null ? Math.round(Number(row.avg)) : 0
+      const better = db.prepare(
+        "SELECT COUNT(*) AS n FROM scores WHERE game = ? AND score > ?"
+      ).get(g, best)
+      return {
+        game: g,
+        best: best,
+        plays: plays,
+        avg: avg,
+        rank: (better ? Number(better.n) : 0) + 1
+      }
+    },
+
+    /**
+     * 历史记录：按时间倒序。
+     * @param {{game?:string, from?:number, to?:number, limit?:number}} opts
+     * @returns {Array<object>}
+     */
+    getHistory: function (opts) {
+      const o = opts || {}
+      const lim = Math.max(1, Math.min(1000, Number(o.limit) || 100))
+      const where = []
+      const params = []
+      if (o.game) { where.push("game = ?"); params.push(String(o.game)) }
+      if (o.from) { where.push("played_at >= ?"); params.push(Number(o.from)) }
+      if (o.to) { where.push("played_at <= ?"); params.push(Number(o.to)) }
+      const sql = "SELECT * FROM scores" +
+        (where.length ? " WHERE " + where.join(" AND ") : "") +
+        " ORDER BY played_at DESC LIMIT ?"
+      params.push(lim)
+      const rows = db.prepare(sql).all.apply(db.prepare(sql), params)
+      return rows.map(toScore)
+    },
+
+    /**
+     * 读关卡进度。
+     * @param {string} game
+     * @returns {object} key → value
+     */
+    getProgress: function (game) {
+      const rows = db.prepare("SELECT key, value FROM progress WHERE game = ?").all(String(game))
+      const out = {}
+      rows.forEach(function (r) {
+        try { out[r.key] = JSON.parse(r.value) } catch (e) { out[r.key] = null }
+      })
+      return out
+    },
+
+    /**
+     * 写关卡进度。
+     * @param {string} game
+     * @param {string} key
+     * @param {*} value
+     * @returns {boolean}
+     */
+    setProgress: function (game, key, value) {
+      db.prepare(
+        "INSERT INTO progress (game, key, value, updated_at) VALUES (?, ?, ?, ?) " +
+        "ON CONFLICT(game, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+      ).run(String(game), String(key), JSON.stringify(value), Date.now())
+      return true
+    },
+
+    /**
+     * 读已解锁成就。
+     * @returns {Array<{id:string, unlockedAt:number}>}
+     */
+    getAchievements: function () {
+      return db.prepare("SELECT id, unlocked_at FROM achievements ORDER BY unlocked_at ASC")
+        .all()
+        .map(function (r) { return { id: r.id, unlockedAt: Number(r.unlocked_at) } })
+    },
+
+    /**
+     * 解锁成就（已解锁则返回 false）。
+     * @param {string} id
+     * @returns {boolean} 本次是否新解锁
+     */
+    unlockAchievement: function (id) {
+      const key = String(id)
+      const exists = db.prepare("SELECT id FROM achievements WHERE id = ?").get(key)
+      if (exists) return false
+      db.prepare("INSERT INTO achievements (id, unlocked_at) VALUES (?, ?)").run(key, Date.now())
+      return true
+    },
+
+    /**
+     * 读 meta。
+     * @param {string} key
+     * @returns {string|null}
+     */
+    getMeta: function (key) {
+      const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(String(key))
+      return row ? row.value : null
+    },
+
+    /**
+     * 写 meta。
+     * @param {string} key
+     * @param {string} value
+     * @returns {boolean}
+     */
+    setMeta: function (key, value) {
+      db.prepare(
+        "INSERT INTO meta (key, value) VALUES (?, ?) " +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      ).run(String(key), String(value))
+      return true
+    },
+
+    /**
+     * 各游戏汇总。
+     * @returns {object} game → {best, plays, avg}
+     */
+    getOverview: function () {
+      const rows = db.prepare(
+        "SELECT game, MAX(score) AS best, COUNT(*) AS plays, AVG(score) AS avg FROM scores GROUP BY game"
+      ).all()
+      const out = {}
+      rows.forEach(function (r) {
+        out[r.game] = {
+          best: Number(r.best) || 0,
+          plays: Number(r.plays) || 0,
+          avg: r.avg !== null ? Math.round(Number(r.avg)) : 0
+        }
+      })
+      return out
+    },
+
+    /** 关掉数据库 */
+    close: function () { db.close() }
+  }
+}
+
+module.exports = {
+  openDb: openDb,
+  defaultDbPath: defaultDbPath,
+  MIGRATION_FLAG: MIGRATION_FLAG,
+  SCHEMA: SCHEMA
+}
