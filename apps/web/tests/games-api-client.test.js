@@ -157,3 +157,102 @@ test("HTTP 502 返回 HTML 错误页时报出 502", async function () {
   const api = require("../shared/games/api.js")
   await assert.rejects(function () { return api.getOverview() }, /502/)
 })
+
+test("状态码为 0 时判为失败（0 不是合法 HTTP 状态码）", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      status: 0,
+      ok: true,
+      json: function () { return Promise.resolve({ ok: true, overview: { snake: { best: 10 } } }) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getOverview() })
+})
+
+test("状态码为 0 时错误信息带上 0", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      status: 0,
+      ok: true,
+      json: function () { return Promise.resolve({ ok: true, overview: {} }) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getOverview() }, /0/)
+})
+
+test("状态码为 NaN 时判为失败（NaN 不是合法 HTTP 状态码）", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      status: NaN,
+      ok: true,
+      json: function () { return Promise.resolve({ ok: true, overview: { snake: { best: 10 } } }) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getOverview() })
+})
+
+test("未提供状态码时跳过状态码闸门，落到 ok 判断", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      ok: true,
+      json: function () { return Promise.resolve({ ok: true, overview: { snake: { best: 10 } } }) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  const o = await api.getOverview()
+  assert.strictEqual(o.snake.best, 10)
+})
+
+test("未提供状态码且返回体无 ok 时判为失败", async function () {
+  global.fetch = function () {
+    return Promise.resolve({
+      ok: true,
+      json: function () { return Promise.resolve({ error: "缺少 game 参数" }) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(function () { return api.getScores("") }, /缺少 game 参数/)
+})
+
+test("解析失败原因是 AbortError 时保留原始错误，不说非 JSON", async function () {
+  const aborted = new Error("The user aborted a request.")
+  aborted.name = "AbortError"
+  global.fetch = function () {
+    return Promise.resolve({
+      status: 200,
+      ok: true,
+      json: function () { return Promise.reject(aborted) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(
+    function () { return api.getOverview() },
+    function (err) {
+      assert.strictEqual(err.name, "AbortError", "应原样抛出 AbortError")
+      assert.ok(err.message.indexOf("非 JSON") === -1, "不应把 AbortError 误报为非 JSON")
+      assert.ok(err.message.indexOf("aborted") !== -1, "应保留 AbortError 的原始信息")
+      return true
+    }
+  )
+})
+
+test("解析失败原因无 status 时错误信息不出现 undefined", async function () {
+  const aborted = new Error("请求超时")
+  aborted.name = "AbortError"
+  global.fetch = function () {
+    return Promise.resolve({
+      json: function () { return Promise.reject(aborted) }
+    })
+  }
+  const api = require("../shared/games/api.js")
+  await assert.rejects(
+    function () { return api.getOverview() },
+    function (err) {
+      assert.ok(err.message.indexOf("undefined") === -1, "错误信息不应出现 undefined")
+      return true
+    }
+  )
+})

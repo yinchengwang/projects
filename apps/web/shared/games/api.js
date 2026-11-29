@@ -17,20 +17,25 @@
  * @returns {Promise<object>} 解析后的 JSON
  */
 function parse (res) {
-  const status = typeof res.status === "number" ? res.status : 0
+  // 只有提供了数字状态码才做状态码判定；0 不是合法 HTTP 状态码，NaN 也不是
+  const hasStatus = typeof res.status === "number"
   return res.json().then(function (data) {
     // 状态码是第一道闸：非 2xx 一律失败，错误信息优先取返回体里的 error
-    if (status !== 0 && (status < 200 || status >= 300)) {
-      throw new Error((data && data.error) || ("接口返回失败（HTTP " + status + "）"))
+    if (hasStatus && !(res.status >= 200 && res.status < 300)) {
+      throw new Error((data && data.error) || ("接口返回失败（HTTP " + res.status + "）"))
     }
     // 第二道闸：返回体必须自带 ok:true
     if (!data || data.ok !== true) {
       throw new Error((data && data.error) || "接口返回失败")
     }
     return data
-  }, function () {
-    // JSON 解析失败：服务端返回了 HTML 错误页之类的东西，报出状态码
-    throw new Error("接口返回非 JSON（HTTP " + (status || "未知") + "）")
+  }, function (reason) {
+    // 只有 JSON 语法错误才说明「服务端返回的不是 JSON」；
+    // AbortError（请求被取消/超时）等其它错误原样抛出，避免误导用户
+    if (reason && reason.name === "SyntaxError") {
+      throw new Error("接口返回非 JSON（HTTP " + (hasStatus ? res.status : "未知") + "）")
+    }
+    throw reason
   })
 }
 
