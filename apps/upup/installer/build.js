@@ -5,11 +5,11 @@
  * 流程：
  *   1. 摆好 staging 目录（node.exe + 应用文件 + ai-timer 数据 + 图标/文案）
  *   2. 调 makensis 编译 installer.nsi
- *   3. 产物落到 build/apps-web/
+ *   3. 产物落到 build/upup/
  *
  * 用法：
- *   node apps/web/installer/build.js
- *   node apps/web/installer/build.js --skip-ai-timer   不带 AI 简报数据
+ *   node apps/upup/installer/build.js
+ *   node apps/upup/installer/build.js --skip-ai-timer   不带 AI 简报数据
  *
  * 产物不入库（build/ 已在 .gitignore 里）。
  */
@@ -22,13 +22,13 @@ const { execFileSync } = require("node:child_process")
 const HERE = path.dirname(__filename)
 const REPO = path.resolve(HERE, "..", "..", "..")
 const UP = path.join(REPO, "apps", "upup")
-const OUT_DIR = path.join(REPO, "build", "apps-web")
+const OUT_DIR = path.join(REPO, "build", "upup")
 const STAGE = path.join(OUT_DIR, "staging")
 
 const { ensureNsis } = require("./fetch-nsis.js")
 
 const APP_VERSION = "1.0.0"
-const APP_NAME = "工作台"
+const APP_NAME = "upup"
 
 /**
  * 复制一个文件或目录。
@@ -49,7 +49,8 @@ function stageApp () {
   // 应用本体
   const appDir = path.join(STAGE, "app")
   fs.mkdirSync(appDir, { recursive: true })
-  ;["server", "shared", "client"].forEach(function (name) {
+  // 只打前端 + 共用层 + 服务端；wiki 是 Python 子进程，依赖不打入安装包
+  ;["client", "shared", "server"].forEach(function (name) {
     copy(path.join(UP, name), path.join(appDir, name))
   })
 

@@ -108,12 +108,8 @@ projects/
 │   ├── Dockerfile  docker-compose.yml
 │   └── CMakeLists.txt
 │
-├── apps/                  # 📱 微信小程序（4 个，零依赖零构建的原生小程序）
-│   ├── knowledge-hub/         # Reading Radar
-│   ├── programmer-workbench/  # DevBench
-│   ├── games/                 # 游戏中心
-│   ├── trip-log/
-│   └── .archive/
+├── apps/                  # 🖥️ upup 本机 Web 应用（统一入口，含 study / wiki 子模块）
+│   └── upup/                  # Node 服务，默认 5173，零 npm 依赖
 │
 ├── docs/                  # 📄 项目级文档（271 篇 .md）
 │   ├── arch/              #   架构设计（63 篇，含 modular-rag/ theory/ implementation/）

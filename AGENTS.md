@@ -68,12 +68,10 @@ clang-format -i $(git ls-files '*.c' '*.cpp' '*.h' '*.hpp')
 - GCC/Clang：`-Wall -Wextra -Wpedantic -Werror -Wno-sign-compare`
 - Debug：`-O0 -g3`；Release：`-O2 -DNDEBUG`
 
-## 前端说明（已合并）
-
-前端已从微信小程序重写为**本机 Web 应用**（2026-11-26 完成合并）。
+## 前端说明（upup 统一入口）
 
 原先的 4 个微信小程序（programmer-workbench / knowledge-hub / trip-log / games）已整体
-移植为原生 Web 页面，合并进 `apps/web/`：
+移植为原生 Web 页面，与学习中枢、Wiki 检索一起并入 **`apps/upup/`**（统一入口，默认 5173）：
 
 | 模块 | 路径 | 页面数 |
 |---|---|---|
@@ -82,21 +80,21 @@ clang-format -i $(git ls-files '*.c' '*.cpp' '*.h' '*.hpp')
 | AI 简报 | `/aitimer/` | 3 |
 | 足迹 | `/trip/` | 3 |
 | 游戏 | `/games/` | 5 |
+| 学习中枢 | `/study/` | — |
+| Wiki 检索 | `/wiki/` | — |
 
+`/study/` 是同进程路由；`/wiki/` 是 Python 子进程 + 反代。
 `/aitimer/` 是**唯一「数据在磁盘上」的模块** —— 它读仓库根的 `ai-timer/`（3 个 AI 定时任务的
 产物目录，被 `.gitignore` 忽略）。目录缺失时接口返回 200 + `exists: false`，前端显示空态。
 
-`apps/study-hub/`（学习中枢，5174）与 `apps/wiki-rag/`（Wiki 检索，8000）是**独立进程**，
-保持原地不动 —— 它们的前端硬编码了绝对路径，挂到子路径下会失效。
+/wiki/ 依赖 Python（本机 `py -3.12`，由 `UPUP_WIKI_PYTHON` 指定），其余模块零 npm 依赖、零构建
+（原生 ES2020 + DOM + Canvas，浏览器侧由 `apps/upup/client/cjs-loader.js` 加载 CommonJS 模块）。
 
 ```bash
-node apps/web/server/main.js                    # 合并应用，5173
-PORT=5174 node apps/study-hub/server/main.js    # 学习中枢，5174
-cd apps/wiki-rag && python -m server.main       # Wiki 检索，8000
+node apps/upup/server/main.js                    # upup 统一入口，5173（含 /study/ 与 /wiki/）
 ```
 
-合并应用零 npm 依赖、零构建（原生 ES2020 + DOM + Canvas，浏览器侧由
-`apps/web/web/cjs-loader.js` 加载 CommonJS 模块）。测试：`cd apps/web && node tests/run-all.js`。
+测试：`cd apps/upup && node tests/web/run-all.js`（另见 `tests/study/run-all.js` 与 `tests/server/`）。
 详见 [`apps/README.md`](apps/README.md)。
 
 ## 开发守则

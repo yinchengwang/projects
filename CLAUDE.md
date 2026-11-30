@@ -253,23 +253,22 @@ L4 modalities/                  模态之间禁互相 include
 - 注释用中文，坑用 `M<层>-<序号>` 编号（汇总在 `engine/db/docs/MODALITIES.md`）
 - 新测试放 `engine/db/test/unit/` 或 `engine/db/test/integration/`，命名 `test_*.c` 即被 `test/run.sh` 自动收集
 
-### 前端子项目（`apps/`）
+### 前端子项目（`apps/upup/`）
 
-前端已从微信小程序重写为**本机 Web 应用**（2026-11-26 完成合并）。
-
-`apps/web/` 是合并应用：组合根（`server/`）+ 共用层（`shared/`）+ 5 个模块前端（`web/`），
-共 46 个页面（workbench 18 / knowledge 17 / aitimer 3 / trip 3 / games 5）。
-零 npm 依赖、零构建（原生 ES2020 + DOM + Canvas），浏览器侧用 `web/cjs-loader.js` 加载
+前端已从微信小程序重写为**本机 Web 应用**，并与学习中枢、Wiki 检索统一并入 `apps/upup/`：
+组合根（`server/`）+ 共用层（`shared/`）+ 全部前端（`client/`），默认 5173。
+零 npm 依赖、零构建（原生 ES2020 + DOM + Canvas），浏览器侧用 `client/cjs-loader.js` 加载
 CommonJS 模块 —— 测试与浏览器跑的是同一份源码。
 
 `aitimer` 模块是**唯一「数据在磁盘上」的模块** —— 读仓库根的 `ai-timer/`（AI 定时任务产物，
 被 `.gitignore` 忽略）。目录缺失时接口返回 200 + `exists: false`，前端显示空态。
 
-`apps/study-hub/`（5174）与 `apps/wiki-rag/`（8000）是**独立进程**，原地保留。
+`study`（`/study/`）是同进程路由；`wiki`（`/wiki/`）是 Python 子进程 + 反代（依赖 py -3.12，
+由 `UPUP_WIKI_PYTHON` 指定），两者都不再是独立端口进程。
 
 ```bash
-node apps/web/server/main.js
-cd apps/web && node tests/run-all.js
+node apps/upup/server/main.js
+cd apps/upup && node tests/web/run-all.js
 ```
 
 详见 [`apps/README.md`](apps/README.md)。

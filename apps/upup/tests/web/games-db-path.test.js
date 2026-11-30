@@ -204,9 +204,9 @@ test("真 spawn 子进程：子进程看不到 GAMES_DB_PATH 时读到的是空�
 
 test("安装包不带上开发期的数据库文件", function () {
   const src = fs.readFileSync(path.join(INSTALLER, "build.js"), "utf8")
-  // 只准拷 server / shared / web 三样 —— data/ 不在其中
-  const m = src.match(/\[\s*"server"\s*,\s*"shared"\s*,\s*"client"\s*\]/)
-  assert.ok(m, "应只拷 server / shared / web，实际没找到这个数组")
+  // 只准拷 client / shared / server 三样 —— data/ 不在其中
+  const m = src.match(/\[\s*"client"\s*,\s*"shared"\s*,\s*"server"\s*\]/)
+  assert.ok(m, "应只拷 client / shared / server，实际没找到这个数组")
   assert.ok(src.indexOf('"data"') < 0, "build.js 不该拷 data/ 目录")
 })
 

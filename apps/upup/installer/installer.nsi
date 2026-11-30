@@ -1,6 +1,6 @@
-; 工作台 —— Windows 安装包脚本
+; upup —— Windows 安装包脚本
 ;
-; 由 apps/web/installer/build.js 调用（makensis /DSTAGE=... /DOUTFILE=...）。
+; 由 apps/upup/installer/build.js 调用（makensis /DSTAGE=... /DOUTFILE=...）。
 ; 单独跑这个脚本没意义 —— 目录结构靠 build.js 摆好。
 
 Unicode true
@@ -19,8 +19,8 @@ Unicode true
   !define APP_VERSION "0.0.0"
 !endif
 
-!define APP_NAME      "工作台"
-!define APP_ID        "WorkbenchApp"
+!define APP_NAME      "upup"
+!define APP_ID        "UpupApp"
 !define APP_REGKEY    "Software\${APP_ID}"
 !define UNINST_KEY    "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define MUI_PAGE_WELCOME_TEXT "左边是选择，右边是安装。"

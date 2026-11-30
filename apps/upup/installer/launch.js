@@ -29,20 +29,6 @@ const PORT_FILE = path.join(HOME, "port.txt")
 const DEFAULT_PORT = 5173
 
 /**
- * 不能用的端口。
- *
- * 5174 是 study-hub、8000 是 wiki-rag —— 这两个是独立进程，
- * 本应用不能占。而且 /api/health 会去探测它们：本应用要是也跑在 5174 上，
- * 探测就变成自己探自己，接口会无限递归（实测卡 17 秒）。
- *
- * @param {number} port
- * @returns {boolean}
- */
-function reserved (port) {
-  return port === 5174 || port === 8000
-}
-
-/**
  * 读 runtime.json。
  * @returns {object|null}
  */
@@ -72,8 +58,7 @@ function pidAlive (pid) {
 /**
  * 问服务一句「你活着吗」。
  *
- * 探的是首页而不是 /api/health —— 后者要去探测 study-hub 与 wiki-rag，
- * 那两个没起的时候要等 1.5 秒超时，不适合当就绪信号。
+ * 探首页即可，就绪后就能对外服务。
  *
  * @param {number} port
  * @returns {Promise<boolean>}
@@ -102,7 +87,6 @@ function freePort (start) {
   return new Promise(function (resolve) {
     const net = require("node:net")
     const tryPort = function (p) {
-      if (reserved(p)) { tryPort(p + 1); return }
       const srv = net.createServer()
       srv.once("error", function () {
         // 被占了 —— 往后找一个
@@ -253,7 +237,7 @@ if (require.main === module) {
     try {
       fs.appendFileSync(path.join(HOME, "launcher.log"), "[" + new Date().toISOString() + "] " + msg + "\n")
     } catch (e) { /* 日志写不进去就算了 */ }
-    notify("工作台启动失败：\n" + msg)
+    notify("upup 启动失败：\n" + msg)
     process.exit(1)
   })
 }

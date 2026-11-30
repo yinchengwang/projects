@@ -179,7 +179,7 @@ test("外壳：四个本页模块入口齐全", async function (t) {
   })
 })
 
-test("外壳：study 与 wiki 入口走本服务子路径且开新标签页", async function (t) {
+test("外壳：study 与 wiki 入口走本服务子路径", async function (t) {
   const app = createApp({ webRoot: path.resolve(__dirname, "..", "..", "client"), routes: [] })
   await app.listen(0)
   t.after(function () { return app.close() })
@@ -187,7 +187,6 @@ test("外壳：study 与 wiki 入口走本服务子路径且开新标签页", as
   const r = await request(app.server, "/")
   assert.ok(r.body.indexOf('href="/study/"') >= 0, "应含学习中枢的本服务子路径链接")
   assert.ok(r.body.indexOf('href="/wiki/"') >= 0, "应含 Wiki 检索的本服务子路径链接")
-  assert.ok(r.body.indexOf('target="_blank"') >= 0, "独立服务应开新标签页")
   assert.ok(r.body.indexOf("/shell.js") >= 0, "外壳应引入在线状态脚本")
 })
 
