@@ -252,18 +252,21 @@ function createServer(opts) {
     },
     /**
      * 主服务用的请求入口：/study 前缀由外层剥掉，这里只认 /api/... 与静态资源。
+     * 用只读视图覆盖 url，不改原始 req —— 避免异步 handler 里 readJsonBody(req)
+     * 读到被 finally 还原掉的 /study 前缀 URL（try/finally 包异步是反模式）。
      * @param {object} req
      * @param {string} innerPath 剥掉 /study 后的路径（含查询串）
      * @param {object} res
      */
     _handler: function (req, innerPath, res) {
-      const originalUrl = req.url
-      req.url = innerPath
-      try {
-        handler(req, res)
-      } finally {
-        req.url = originalUrl
-      }
+      const scopedReq = new Proxy(req, {
+        get: function (target, prop) {
+          if (prop === "url") return innerPath
+          const value = target[prop]
+          return typeof value === "function" ? value.bind(target) : value
+        }
+      })
+      handler(scopedReq, res)
     },
     close: function () {
       return new Promise(function (resolve) {
@@ -589,6 +592,7 @@ module.exports = {
   createApp: createApp,
   resolveStatic: resolveStatic,
   readFileChecked: readFileChecked,
+  sendJson: sendJson,
   ROOT: ROOT,
   WEB_DIR: WEB_DIR
 }

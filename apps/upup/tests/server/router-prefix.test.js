@@ -27,12 +27,16 @@ test("/study/ 返回 study 首页且资源路径带前缀", async () => {
   } finally { await app.close() }
 })
 
-test("/study/api/health 命中 study 路由（非 404）", async () => {
+test("/study/api/health 命中 study 路由（200 且含 study 字段）", async () => {
   const { createApp } = require("../../server/app.js")
   const app = createApp()
   await app.listen(0)
   try {
     const r = await request(app.server, "/study/api/health")
-    assert.notEqual(r.status, 404)
+    assert.equal(r.status, 200)
+    const body = JSON.parse(r.body)
+    assert.equal(body.ok, true)
+    assert.ok(body.bank, "响应应含 study 的 bank 统计字段")
+    assert.ok(body.learning, "响应应含 study 的 learning 字段")
   } finally { await app.close() }
 })

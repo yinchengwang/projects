@@ -265,9 +265,15 @@ function createApp (opts) {
   registerGamesRoutes(router, sendJson, gamesDbSource)
 
   // study 前缀分发：剥掉 /study 后交给 study app（路由 + 静态资源，业务 handler 零改动）
+  // 数据落到 apps/upup/data/study/app.db（可用 UPUP_DATA_DIR 覆盖），与主服务同生命周期。
   const { createApp: createStudyApp } = require("./study/app.js")
-  const studyApp = createStudyApp({ dbPath: ":memory:" })
+  const studyDataDir = process.env.UPUP_DATA_DIR
+    ? path.join(process.env.UPUP_DATA_DIR, "study")
+    : path.join(ROOT, "data", "study")
+  const studyDbPath = path.join(studyDataDir, "app.db")
+  const studyApp = createStudyApp({ dbPath: studyDbPath })
   const studyHandler = studyApp._handler || null
+  let studyClosed = false
 
   const server = http.createServer(function (req, res) {
     const rawUrl = req.url || "/"
@@ -276,7 +282,9 @@ function createApp (opts) {
     // /study 无尾斜杠跳到 /study/；/study/ 本身直接交给 study 静态根，
     // 否则按简报原文会把 /study/ 重定向到自己，形成死循环。
     if (rawPath === "/study") {
-      res.writeHead(302, { Location: "/study/" })
+      const queryIndex = rawUrl.indexOf("?")
+      const location = "/study/" + (queryIndex === -1 ? "" : rawUrl.slice(queryIndex))
+      res.writeHead(302, { Location: location })
       res.end()
       return
     }
@@ -352,6 +360,12 @@ function createApp (opts) {
         closeDbQuietly(externalDb)
         closeDbQuietly(lazyDb)
         lazyDb = null
+        // study 子应用持有独立的 SQLite 连接，一并关闭，避免句柄泄漏。
+        // 重复 close 要幂等：测试会调两次 app.close()。
+        if (studyApp && typeof studyApp.close === "function" && !studyClosed) {
+          studyClosed = true
+          return studyApp.close()
+        }
       })
     }
   }

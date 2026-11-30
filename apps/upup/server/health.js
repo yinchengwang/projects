@@ -94,7 +94,7 @@ function checkBackends (selfPort) {
         status: results[0].status,
         error: results[0].error,
         url: STUDY_URL,
-        hint: results[0].ok ? "" : "学习中枢未启动，请运行：PORT=5174 node apps/study-hub/server/main.js"
+        hint: results[0].ok ? "" : "学习中枢已随 upup 一同启动，无需单独运行；若未就绪请检查 /study/api/health"
       },
       wiki: {
         ok: results[1].ok,

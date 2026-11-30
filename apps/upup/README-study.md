@@ -68,7 +68,7 @@ cp .env.example .env
 | 变量 | 说明 | 默认 |
 |---|---|---|
 | `STUDY_HUB_LEARNING_ROOT` | learning 仓根目录。**不硬编码相对路径** | 无（未设＝纯本地模式） |
-| `STUDY_HUB_LOCAL_BANK` | 工程仓内置题库根（Codeforces 题在这） | `apps/study-hub/bank` |
+| `STUDY_HUB_LOCAL_BANK` | 工程仓内置题库根（Codeforces 题在这） | `apps/upup/server/study/bank` |
 | `STUDY_HUB_PYTHON` | 判题用的 Python 解释器，形如 `python` 或 `py -3`。本机装了多个解释器、numpy 只装在其中一个时用它指定 | 无（自动按 python3 → python → py -3 探测） |
 | `PORT` | 服务端口 | `5173` |
 | `ARK_API_KEY` | 火山方舟密钥（**只从环境变量读**） | 无 |
@@ -81,7 +81,7 @@ cp .env.example .env
 | `STUDY_HUB_LLM_SESSION_LIMIT` | 单次会话请求上限 | `20` |
 | `STUDY_HUB_LLM_DAILY_LIMIT` | 每日请求上限 | `100` |
 
-密钥还可以放在 `apps/study-hub/.env` 里（`projects/.gitignore` 已经忽略它），
+密钥还可以放在 `apps/upup/.env` 里（`projects/.gitignore` 已经忽略它），
 启动时自动读取；**已存在的环境变量优先，`.env` 不覆盖**。
 
 ## 目录结构
@@ -117,7 +117,7 @@ study-hub/
 | 顺序 | 根目录 | 内容 | 性质 |
 |---|---|---|---|
 | 1 | `learning/bank/` | 人审题库（LeetCode、牛客、剑指 Offer……） | 在 git 里，改动要人审 |
-| 2 | `apps/study-hub/bank/` | 机器抓的 Codeforces 题 | 也在 git 里，但内容由导入器生成 |
+| 2 | `apps/upup/server/study/bank/` | 机器抓的 Codeforces 题 | 也在 git 里，但内容由导入器生成 |
 
 - 同一个 id 出现在两个根里时，**以先出现的为准**（人审库优先），并在 `/api/health`
   的 `bank.warnings` 里记一笔。
@@ -496,7 +496,7 @@ C 要两件），没配密钥也照常可跑。
 | `report` | 打印每轨计数与欠账 | 不要 |
 
 ```bash
-cd projects/apps/study-hub
+cd projects/apps/upup
 node tools/supply.js plan            # DB/AI/算法三轨缺口
 node tools/supply.js verify --all     # 全部校验，只打印 diff，不自动提交
 node tools/supply.js report
@@ -649,5 +649,5 @@ node tests/run-all.js
 
 ## 归属
 
-- 服务端、判题器、前端、测试 → `projects/apps/study-hub/`（本仓）
+- 服务端、判题器、前端、测试 → `projects/apps/upup/`（本仓）
 - 题目本体、轮次清单、错题订正 → `learning/bank/`、`learning/progress/`、`learning/notes/`（学习仓）
