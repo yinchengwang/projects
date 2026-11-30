@@ -8,31 +8,44 @@
 - 当前版本**没有任何鉴权**：任何能访问端口的人都能读写全部模块数据（待办、笔记、游戏成绩、学习进度、Wiki 检索）。
 - **公网开放的前置条件（缺一不可）**：
   1. P3 的账号与服务端权威数据 / 鉴权完成；
-  2. HTTPS（TLS）已配置，Nginx 示例中的 80 端口仅用于本地转发演示。
+  2. HTTPS（TLS）已配置，Nginx 示例中的 80 端口仅用于本地转发演示（示例本身不含 TLS / 鉴权）。
 - `HOST=0.0.0.0` 只能在受控网络（本机回环、内网或 VPN）里验证，不要在有公网入口的机器上长期这样跑。
+
+## 前置条件（Linux）
+
+- Node ≥ 24（systemd 以 `/usr/bin/node` 启动，先确认 `command -v node` 与之相同；不一致就改 `upup.service` 的 `ExecStart`）。
+- `python3` 以及 `python3-venv`、`python3-pip`（Debian/Ubuntu 的 `ensurepip` 常缺，缺了 `python3 -m venv` 会失败）。
+- `openssl`（生成 P3 预留的 `UPUP_SESSION_SECRET`）。
+- root 权限（创建系统用户、写 `/etc/upup.env`、chown 目录）。
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
-| `upup.service` | systemd unit，`EnvironmentFile=/etc/upup.env`，`User=upup`，工作目录 `/opt/upup` |
-| `nginx.conf.example` | 反代示例（80 → 127.0.0.1:5173）；仅示例，不带 TLS/鉴权 |
-| `setup.sh` | 在干净 Linux 上建 venv、装 wiki 依赖、生成 `/etc/upup.env` |
+| `upup.service` | systemd unit，`User=upup`（setup.sh 创建）、`EnvironmentFile=/etc/upup.env`，工作目录 `/opt/upup` |
+| `nginx.conf.example` | 反代示例（80 → 127.0.0.1:5173），含 HTTP/1.1 与 300 秒读超时；不带 TLS/鉴权 |
+| `setup.sh` | 建系统用户并授权目录、建 venv 装 wiki 依赖、复制 wiki 语料/脚本、生成 `/etc/upup.env` |
 
 ## 部署步骤（Linux，受控网络内）
 
 ```bash
-# 1. 把 apps/upup 内容放到 /opt/upup（含 client / server / shared / wiki 等）
-# 2. 准备运行环境（需要 python3、openssl；写 /etc/upup.env 需要 root）
-sudo bash /opt/upup/deploy/setup.sh /opt/upup /var/lib/upup
+# 1. 把 apps/upup 内容放到 /opt/upup（含 client / server / shared / wiki / deploy 等）
+# 2. 准备运行环境（第三个参数是源仓根目录，用于复制 docs/wiki/projects 与 scripts/wiki）
+sudo bash /opt/upup/deploy/setup.sh /opt/upup /var/lib/upup /path/to/projects
 
-# 3. 安装 systemd 服务
+#    setup.sh 会：创建系统用户 upup（若不存在）、chown /opt/upup 与 /var/lib/upup、
+#    建 wiki/.venv 并装依赖、把语料/脚本放到 /var/lib/upup/wiki-projects、
+#    生成 /etc/upup.env（umask 077，重跑复用已有 UPUP_SESSION_SECRET）。
+#    注意：wiki 的 PROJECTS_ROOT 写进 env，避免 /opt/upup 下反推到根目录导致语料/脚本失效。
+
+# 3. 安装 systemd 服务（确认 command -v node 与 ExecStart=/usr/bin/node 一致）
 sudo cp /opt/upup/deploy/upup.service /etc/systemd/system/upup.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now upup
 
-# 4. 查看状态（/api/health 含 version / dataDir / dataWritable / wiki / study）
+# 4. 校验 /api/health：dataWritable=true，wiki.ok=true（首次加载索引可能要等一会儿）
 curl http://127.0.0.1:5173/api/health
+# 再校验检索页：curl http://127.0.0.1:5173/wiki/api/health
 ```
 
 `/etc/upup.env` 由 setup.sh 生成，包含：
@@ -42,26 +55,37 @@ HOST=127.0.0.1
 PORT=5173
 UPUP_DATA_DIR=/var/lib/upup
 UPUP_WIKI_PYTHON=/opt/upup/wiki/.venv/bin/python
+UPUP_PROJECTS_ROOT=/var/lib/upup/wiki-projects
+UPUP_WIKI_CORPUS=/var/lib/upup/wiki-projects/docs/wiki/projects
 UPUP_SESSION_SECRET=<openssl rand -hex 32>
 ```
 
-`UPUP_SESSION_SECRET` 是 P3 鉴权预留项（当前版本不参与运行），提前生成避免后续重启失效。
+`UPUP_SESSION_SECRET` 是 P3 鉴权预留项（当前版本不参与运行），重跑 setup.sh 会复用旧值。
 
 ## 本机（Windows）说明
 
 本机 wiki 依赖装在 `py -3.12`，默认 `python` 是缺依赖的 hermes venv。
-本地启动显式指定解释器：
+本地启动显式指定解释器（否则 wiki 降级、/api/health 的 wiki.ok=false 属预期）：
 
 ```powershell
 $env:UPUP_WIKI_PYTHON = "py -3.12"
 node apps/upup/server/main.js
 ```
 
-Linux 部署时 `setup.sh` 会把 `UPUP_WIKI_PYTHON` 指向 `wiki/.venv/bin/python`，不再依赖系统 Python。
-
 ## 验收（P2，受控网络）
+
+**Linux / 同网段另一设备：**
 
 ```bash
 HOST=0.0.0.0 PORT=5197 UPUP_DATA_DIR=$(mktemp -d) node apps/upup/server/main.js
-# 从同网段另一设备访问 / 与 /study/；本机访问 /api/health 确认 dataWritable=true
+# 另一设备访问 http://<主机IP>:5197/ 与 /study/；本机 curl /api/health 确认 dataWritable=true
+```
+
+**本机 Windows：**
+
+```powershell
+$env:UPUP_WIKI_PYTHON = "py -3.12"
+$env:HOST = "0.0.0.0"; $env:PORT = "5197"
+node apps/upup/server/main.js
+# 浏览器访问 http://127.0.0.1:5197/ 与 /study/
 ```
