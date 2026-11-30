@@ -2,14 +2,16 @@
 const test = require("node:test")
 const assert = require("node:assert/strict")
 const path = require("node:path")
-const { loadConfig } = require("../../server/config.js")
+const { loadConfig, DEFAULT_WIKI_WAIT_MS } = require("../../server/config.js")
 
 test("默认值与端口校验", () => {
   const c = loadConfig({})
   assert.equal(c.host, "127.0.0.1")
   assert.equal(c.port, 5173)
   assert.equal(c.wikiPort, 18000)
-  assert.equal(c.wikiWaitMs, 15000)
+  assert.equal(c.wikiWaitMs, DEFAULT_WIKI_WAIT_MS)
+  assert.equal(DEFAULT_WIKI_WAIT_MS, 25000)
+  assert.equal(c.dataDir, path.resolve(__dirname, "..", "..", "data"))
   assert.equal(c.trustProxy, false)
   assert.equal(typeof c.sessionSecret, "string")
   assert.ok(c.sessionSecret.length > 0)
@@ -20,7 +22,10 @@ test("默认值与端口校验", () => {
 })
 
 test("环境变量覆盖", () => {
-  const c = loadConfig({ HOST: "0.0.0.0", PORT: "8080", UPUP_DATA_DIR: "/tmp/x", UPUP_WIKI_PORT: "18999", UPUP_TRUST_PROXY: "1", UPUP_SESSION_SECRET: "s" })
+  const env = { HOST: "0.0.0.0", PORT: "8080", UPUP_DATA_DIR: "/tmp/x", UPUP_WIKI_PORT: "18999", UPUP_TRUST_PROXY: "1", UPUP_SESSION_SECRET: "s" }
+  const snapshot = JSON.parse(JSON.stringify(env))
+  const c = loadConfig(env)
+  assert.deepStrictEqual(env, snapshot, "loadConfig 不得修改传入的 env 对象")
   assert.equal(c.host, "0.0.0.0")
   assert.equal(c.port, 8080)
   assert.equal(c.dataDir, path.resolve("/tmp/x"))

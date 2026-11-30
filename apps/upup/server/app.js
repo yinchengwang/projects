@@ -263,18 +263,22 @@ function createApp (opts) {
   registerGamesRoutes(router, sendJson, gamesDbSource)
 
   // study 前缀分发：剥掉 /study 后交给 study app（路由 + 静态资源，业务 handler 零改动）
-  // 数据落到 apps/upup/data/study/app.db（可用 UPUP_DATA_DIR 覆盖），与主服务同生命周期。
+  // 数据落到 <dataDir>/study/app.db（默认 apps/upup/data/study，可用 UPUP_DATA_DIR 覆盖）。
+  // dataDir 优先取 options.config.dataDir，未传 config 才回退到 env / 默认路径，避免双真相源。
   const { createApp: createStudyApp } = require("./study/app.js")
-  const studyDataDir = process.env.UPUP_DATA_DIR
-    ? path.join(process.env.UPUP_DATA_DIR, "study")
-    : path.join(ROOT, "data", "study")
+  const dataDir = options.config && options.config.dataDir
+    ? options.config.dataDir
+    : (process.env.UPUP_DATA_DIR ? path.resolve(process.env.UPUP_DATA_DIR) : path.join(ROOT, "data"))
+  const studyDataDir = path.join(dataDir, "study")
   const studyDbPath = options.studyDbPath || path.join(studyDataDir, "app.db")
   const studyApp = createStudyApp({ dbPath: studyDbPath })
   const studyHandler = studyApp._handler || null
   let studyClosed = false
 
   // wiki 反代：测试可传 wikiState 注入假状态；默认惰性占位（未就绪 → 503）
-  const wikiState = options.wikiState || { port: 18000, ready: false, error: null }
+  // 默认端口优先取 config.wikiPort，未传 config 时才回退 18000。
+  const defaultWikiPort = options.config && options.config.wikiPort ? options.config.wikiPort : 18000
+  const wikiState = options.wikiState || { port: defaultWikiPort, ready: false, error: null }
   const { createWikiProxy } = require("./wiki-proxy.js")
   const wikiProxy = createWikiProxy(() => wikiState)
 

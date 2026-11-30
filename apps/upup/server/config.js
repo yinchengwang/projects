@@ -8,6 +8,9 @@
 const path = require("node:path")
 const crypto = require("node:crypto")
 
+/** wiki 子进程就绪等待默认值（慢机器加载 FastAPI + 索引可能需要更久）。 */
+const DEFAULT_WIKI_WAIT_MS = 25000
+
 function loadConfig (env) {
   const e = env || process.env
   const port = Number(e.PORT || 5173)
@@ -18,8 +21,8 @@ function loadConfig (env) {
   if (!Number.isInteger(wikiPort) || wikiPort < 1 || wikiPort > 65535) {
     throw new Error("UPUP_WIKI_PORT 必须是 1-65535 的整数")
   }
-  // wiki 首次启动要加载 FastAPI 与索引；慢机器可显式调大就绪等待，避免被误判为依赖缺失。
-  const wikiWaitMs = Number(e.UPUP_WIKI_WAIT_MS || 15000)
+  // 慢机器可显式调大就绪等待，避免被误判为依赖缺失；默认值见 DEFAULT_WIKI_WAIT_MS。
+  const wikiWaitMs = Number(e.UPUP_WIKI_WAIT_MS || DEFAULT_WIKI_WAIT_MS)
   if (!Number.isInteger(wikiWaitMs) || wikiWaitMs < 1000) {
     throw new Error("UPUP_WIKI_WAIT_MS 必须是 >=1000 的整数毫秒数")
   }
@@ -29,9 +32,10 @@ function loadConfig (env) {
     dataDir: path.resolve(e.UPUP_DATA_DIR || path.resolve(__dirname, "..", "data")),
     wikiPort: wikiPort,
     wikiWaitMs: wikiWaitMs,
+    // trustProxy / sessionSecret 预留给 P3（鉴权与反向代理场景），当前不参与运行。
     trustProxy: e.UPUP_TRUST_PROXY === "1",
     sessionSecret: e.UPUP_SESSION_SECRET || crypto.randomBytes(32).toString("hex")
   }
 }
 
-module.exports = { loadConfig }
+module.exports = { loadConfig, DEFAULT_WIKI_WAIT_MS }

@@ -49,7 +49,9 @@ async function startWikiProcess(opts) {
   }
   child.stdout.on("data", d => process.stdout.write("[wiki] " + d))
   child.stderr.on("data", d => process.stderr.write("[wiki] " + d))
-  const waitMs = options.waitMs === undefined || options.waitMs === null ? 15000 : Number(options.waitMs)
+  const waitMs = options.waitMs === undefined || options.waitMs === null
+    ? require("./config.js").DEFAULT_WIKI_WAIT_MS
+    : Number(options.waitMs)
   const deadline = Date.now() + waitMs
   // stop 幂等：已退出直接 resolve；SIGKILL 定时器保存并在退出后清理。
   function makeStop () {
