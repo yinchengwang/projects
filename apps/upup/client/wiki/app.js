@@ -13,7 +13,7 @@ async function api(path, options = {}) {
 
 async function loadLibraries() {
   try {
-    const [health, data] = await Promise.all([api("/api/health"), api("/api/projects")])
+    const [health, data] = await Promise.all([api("/wiki/api/health"), api("/wiki/api/projects")])
     $("#service-status").textContent = health.index_ready ? "索引就绪" : "索引未就绪"
     $(".top-status").classList.toggle("ready", health.index_ready)
     $("#embed-backend").textContent = health.embedding_backend === "sentence-transformers" ? `语义模型 · ${health.embedding_model}` : "演示降级 · 哈希嵌入"
@@ -58,7 +58,7 @@ async function submitQuestion(question) {
   $("#answer").className = "answer"
   $("#answer").textContent = "正在执行 BM25 + 向量检索并融合…"
   try {
-    const data = await api("/api/ask", { method: "POST", body: JSON.stringify({ query: question, projects: selectedProject ? [selectedProject] : null, limit: 12, answer_limit: 4 }) })
+    const data = await api("/wiki/api/ask", { method: "POST", body: JSON.stringify({ query: question, projects: selectedProject ? [selectedProject] : null, limit: 12, answer_limit: 4 }) })
     $("#answer").className = data.abstained ? "answer abstain" : "answer"
     $("#answer").textContent = data.answer
     $("#result-count").textContent = `${data.results.length} 个候选块`

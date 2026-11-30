@@ -5,14 +5,16 @@
 依次请求 health / projects / projects/{name} / search / ask，最后断言关键字段。
 """
 import json
+import os
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-APP_ROOT = r"C:\code\projects\apps\wiki-rag"
-PORT = 8012
+APP_ROOT = os.getenv("UPUP_WIKI_ROOT", str(Path(__file__).resolve().parent.parent))
+PORT = int(os.getenv("UPUP_WIKI_PORT", "8012"))
 BASE = "http://127.0.0.1:%d" % PORT
 
 
@@ -70,8 +72,9 @@ def main():
             print("   引用:", citation.get("project"), citation.get("page_file"),
                   "§", citation.get("section"))
 
-        # 断言：引用必须能回源到块库
-        chunks_path = APP_ROOT + r"\index\data\projects\postgres\chunks.json"
+        # 断言：引用必须能回源到块库（数据目录统一到 apps/upup/data/wiki）
+        data_root = Path(os.getenv("UPUP_DATA_DIR", str(Path(APP_ROOT).parent / "data"))) / "wiki"
+        chunks_path = data_root / "projects" / "postgres" / "chunks.json"
         with open(chunks_path, encoding="utf-8") as stream:
             blocks = json.load(stream)
         by_id = {block["block_id"]: block for block in blocks}

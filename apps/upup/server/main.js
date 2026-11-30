@@ -71,7 +71,17 @@ function main () {
   const port = Number(process.env.PORT || 5173)
   // 数据库目录：安装后指向安装目录，开发时在 apps/web/data/
   process.env.GAMES_DB_PATH = resolveDbPath(process.env)
-  const app = createApp()
+  // wiki 子进程：与主服务同生命周期；UPUP_WIKI_PYTHON 指向带依赖的解释器（本机 py -3.12）
+  const { startWikiProcess } = require("./wiki-process.js")
+  const wikiState = { port: Number(process.env.UPUP_WIKI_PORT) || 18000, ready: false, error: null, stop: async () => {} }
+  startWikiProcess({ port: wikiState.port }).then(function (result) {
+    wikiState.ready = !result.error
+    wikiState.error = result.error
+    wikiState.stop = result.stop
+    if (result.error) console.warn("[upup] " + result.error)
+  })
+
+  const app = createApp({ wikiState: wikiState })
   app.listen(port).then(function (p) {
     console.log("应用已启动：http://127.0.0.1:" + p)
   }).catch(function (err) {

@@ -62,7 +62,7 @@ def create_app(settings=None) -> FastAPI:
             "warnings": warnings,
         }
 
-    app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent.parent / "web", html=True), name="web")
+    app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent.parent.parent / "client" / "wiki", html=True), name="web")
     return app
 
 

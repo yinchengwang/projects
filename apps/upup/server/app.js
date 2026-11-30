@@ -66,7 +66,7 @@ function closeDbQuietly (db) {
 /**
  * 创建 HTTP 服务。
  * @param {{routes?: Array, webRoot?: string, mounts?: Array<{prefix: string, dir: string}>,
- *          sharedDir?: string, gamesDb?: object}} opts
+ *          sharedDir?: string, gamesDb?: object, wikiState?: object}} opts
  * @returns {{server: object, listen: Function, close: Function}}
  */
 function createApp (opts) {
@@ -275,6 +275,11 @@ function createApp (opts) {
   const studyHandler = studyApp._handler || null
   let studyClosed = false
 
+  // wiki 反代：测试可传 wikiState 注入假状态；默认惰性占位（未就绪 → 503）
+  const wikiState = options.wikiState || { port: 18000, ready: false, error: null }
+  const { createWikiProxy } = require("./wiki-proxy.js")
+  const wikiProxy = createWikiProxy(() => wikiState)
+
   const server = http.createServer(function (req, res) {
     const rawUrl = req.url || "/"
     const rawPath = rawUrl.split("?")[0]
@@ -294,6 +299,19 @@ function createApp (opts) {
         studyHandler(req, inner, res)
         return
       }
+    }
+
+    // /wiki 无尾斜杠跳到 /wiki/（保留 query）；/wiki/ 本身交给反代到 Python 服务
+    if (rawPath === "/wiki") {
+      const queryIndex = rawUrl.indexOf("?")
+      res.writeHead(302, { Location: "/wiki/" + (queryIndex === -1 ? "" : rawUrl.slice(queryIndex)) })
+      res.end()
+      return
+    }
+    if (rawPath.indexOf("/wiki/") === 0) {
+      const inner = rawUrl.slice("/wiki".length) || "/"
+      wikiProxy(req, inner, res)
+      return
     }
 
     const query = new URLSearchParams(rawUrl.indexOf("?") === -1 ? "" : rawUrl.slice(rawUrl.indexOf("?") + 1))
@@ -364,8 +382,11 @@ function createApp (opts) {
         // 重复 close 要幂等：测试会调两次 app.close()。
         if (studyApp && typeof studyApp.close === "function" && !studyClosed) {
           studyClosed = true
-          return studyApp.close()
+          return studyApp.close().then(function () {
+            if (wikiState && typeof wikiState.stop === "function") return wikiState.stop()
+          })
         }
+        if (wikiState && typeof wikiState.stop === "function") return wikiState.stop()
       })
     }
   }
