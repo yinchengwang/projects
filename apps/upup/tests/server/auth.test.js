@@ -69,6 +69,12 @@ test("middleware 从 cookie 取 userId；无 cookie 为 null；req.userId 不信
   assert.strictEqual(r2.userId, null, "middleware 应覆盖客户端伪造的 userId")
 })
 
+test("缺少 secret 直接抛错，不使用公开默认值", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "upup-auth-nosecret-"))
+  assert.throws(() => createAuth(path.join(dir, "auth.db"), ""), /secret/i)
+  assert.throws(() => createAuth(path.join(dir, "auth.db"), undefined), /secret/i)
+})
+
 test("user_buckets 表已建好（供 Task 10 数据 API 使用）", () => {
   const auth = tempAuth()
   const cols = auth.db.prepare("PRAGMA table_info(user_buckets)").all().map((r) => r.name)
@@ -78,7 +84,13 @@ test("user_buckets 表已建好（供 Task 10 数据 API 使用）", () => {
   assert.ok(cols.includes("version"))
 })
 
-test("parseCookies 解析常规 Cookie 头", () => {
-  assert.deepStrictEqual(parseCookies("a=1; b=2; a=3"), { a: "3", b: "2" })
-  assert.deepStrictEqual(parseCookies(undefined), {})
+test("parseCookies 解析常规 Cookie 头；原型属性名不构成污染", () => {
+  const normal = parseCookies("a=1; b=2; a=3")
+  assert.equal(normal.a, "3")
+  assert.equal(normal.b, "2")
+  assert.equal(parseCookies(undefined)["anything"], undefined)
+  const cookies = parseCookies("__proto__=evil")
+  assert.equal(Object.getPrototypeOf(cookies), null)
+  assert.equal(cookies["__proto__"], "evil")
+  assert.equal({}.evil, undefined, "普通对象不应被污染")
 })

@@ -48,7 +48,17 @@ function ensureSessionSecret (config, env) {
       return saved
     }
   } catch (err) {}
-  fs.writeFileSync(file, secret, { mode: 0o600 })
+  try {
+    // wx 保证并发启动时只有一个进程写入；其他进程拿到 EEXIST 后读已存在文件。
+    fs.writeFileSync(file, secret, { mode: 0o600, flag: "wx" })
+  } catch (err) {
+    if (err && err.code === "EEXIST") {
+      const saved = fs.readFileSync(file, "utf8").trim()
+      if (saved) secret = saved
+    } else {
+      throw err
+    }
+  }
   try { fs.chmodSync(file, 0o600) } catch (err) {}
   return secret
 }

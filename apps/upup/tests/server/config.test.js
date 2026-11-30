@@ -56,5 +56,7 @@ test("sessionSecret 本地持久化：首次生成、重启复用；环境变量
   const prod = loadConfig({ UPUP_SESSION_SECRET: "env-secret" })
   assert.equal(prod.sessionSecret, "env-secret")
   assert.equal(ensureSessionSecret(prod, { UPUP_SESSION_SECRET: "env-secret" }), "env-secret")
+  assert.ok(!fs.existsSync(path.join(path.resolve("/tmp/x"), SESSION_SECRET_FILE)),
+    "生产环境变量场景不应额外落盘 secret 文件")
   fs.rmSync(dir, { recursive: true, force: true })
 })

@@ -32,7 +32,8 @@ function createAuth (dbPath, secret) {
     );
   `)
 
-  const key = String(secret || "upup-default-secret")
+  const key = secret
+  if (!key) throw new Error("创建 auth 必须提供 session secret（UPUP_SESSION_SECRET）")
 
   function hashPassword (password, salt) {
     return crypto.scryptSync(String(password), salt, 32).toString("hex")
@@ -85,7 +86,7 @@ function createAuth (dbPath, secret) {
 
 /** 解析 Cookie 头为对象；同名取最后一个，值不做 URL 解码（token 为 hex）。 */
 function parseCookies (header) {
-  const out = {}
+  const out = Object.create(null)
   String(header || "").split(";").forEach(function (part) {
     const i = part.indexOf("=")
     if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim()

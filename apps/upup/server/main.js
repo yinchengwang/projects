@@ -17,15 +17,30 @@ const { createApp } = require("./app.js")
  */
 function runCreateUser (args) {
   if (args[0] !== "--create-user") return false
-  if (!args[1] || !args[2]) {
-    throw new Error("用法：node apps/upup/server/main.js --create-user <邮箱> <密码>")
+  // .env 必须先加载：UPUP_DATA_DIR / UPUP_SESSION_SECRET 可能写在里面。
+  loadDotEnv()
+  const email = String(args[1] || "").trim()
+  const password = String(args[2] || "")
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("邮箱格式不合法，用法：node apps/upup/server/main.js --create-user <邮箱> <密码>")
+  }
+  if (!password.trim()) {
+    throw new Error("密码不能为空，用法：node apps/upup/server/main.js --create-user <邮箱> <密码>")
   }
   const configModule = require("./config.js")
   const config = configModule.loadConfig()
   const secret = configModule.ensureSessionSecret(config)
   const auth = require("./auth.js").createAuth(path.join(config.dataDir, "auth.db"), secret)
-  auth.createUser(args[1], args[2])
-  console.log("已创建用户：" + args[1])
+  try {
+    auth.createUser(email, password)
+  } catch (err) {
+    if ((err && err.code === "SQLITE_CONSTRAINT_UNIQUE") || err.errcode === 2067 ||
+        (err && /UNIQUE constraint failed: users\.email/.test(String(err.message)))) {
+      throw new Error("用户已存在：" + email)
+    }
+    throw err
+  }
+  console.log("已创建用户：" + email)
   return true
 }
 
@@ -86,6 +101,7 @@ function resolveDbPath (env) {
 
 function main () {
   // 建号分支必须在任何服务启动逻辑（含 wiki 子进程与信号处理器）之前 return。
+  // .env 已在 runCreateUser 内加载；正常启动时在这里加载一次。
   if (runCreateUser(process.argv.slice(2))) return
   loadDotEnv()
   const config = require("./config.js").loadConfig()
@@ -138,7 +154,12 @@ function main () {
 }
 
 if (require.main === module) {
-  main()
+  try {
+    main()
+  } catch (err) {
+    console.error((err && err.message) || "启动失败")
+    process.exitCode = 1
+  }
 }
 
 module.exports = { main: main, loadDotEnv: loadDotEnv, resolveDbPath: resolveDbPath, runCreateUser: runCreateUser }
