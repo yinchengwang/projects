@@ -59,7 +59,7 @@ else
 fi
 
 echo "== 授权 =="
-chown -R upup:upup "$APP_DIR" "$DATA_DIR"
+chown -R upup:upup "$APP_DIR" "$DATA_DIR" "$PROJECTS_DIR"
 
 echo "== 生成 /etc/upup.env =="
 umask 077
@@ -73,5 +73,6 @@ if [[ -z "$SECRET" ]]; then
 fi
 printf 'HOST=127.0.0.1\nPORT=5173\nUPUP_DATA_DIR=%s\nUPUP_WIKI_PYTHON=%s/wiki/.venv/bin/python\nUPUP_PROJECTS_ROOT=%s\nUPUP_WIKI_CORPUS=%s/docs/wiki/projects\nUPUP_SESSION_SECRET=%s\n' \
   "$DATA_DIR" "$APP_DIR" "$PROJECTS_DIR" "$PROJECTS_DIR" "$SECRET" > /etc/upup.env
+chmod 600 /etc/upup.env
 echo "已生成 /etc/upup.env（权限 600）；请在 TLS 就绪且 P3 鉴权完成后再对外开放"
 echo "下一步：确认 command -v node 与 upup.service 的 ExecStart=/usr/bin/node 一致"

@@ -33,10 +33,11 @@
 # 2. 准备运行环境（第三个参数是源仓根目录，用于复制 docs/wiki/projects 与 scripts/wiki）
 sudo bash /opt/upup/deploy/setup.sh /opt/upup /var/lib/upup /path/to/projects
 
-#    setup.sh 会：创建系统用户 upup（若不存在）、chown /opt/upup 与 /var/lib/upup、
-#    建 wiki/.venv 并装依赖、把语料/脚本放到 /var/lib/upup/wiki-projects、
-#    生成 /etc/upup.env（umask 077，重跑复用已有 UPUP_SESSION_SECRET）。
+#    setup.sh 会：创建系统用户 upup（若不存在）、chown /opt/upup、/var/lib/upup 与 $PROJECTS_DIR、
+#    建 wiki/.venv 并装依赖、把语料/脚本放到 /opt/upup/wiki-projects、
+#    生成 /etc/upup.env（umask 077 + chmod 600，重跑复用已有 UPUP_SESSION_SECRET）。
 #    注意：wiki 的 PROJECTS_ROOT 写进 env，避免 /opt/upup 下反推到根目录导致语料/脚本失效。
+#    语料目录默认是 /opt/upup/wiki-projects，可用环境变量 UPUP_PROJECTS_ROOT_DIR 覆盖。
 
 # 3. 安装 systemd 服务（确认 command -v node 与 ExecStart=/usr/bin/node 一致）
 sudo cp /opt/upup/deploy/upup.service /etc/systemd/system/upup.service
@@ -46,6 +47,10 @@ sudo systemctl enable --now upup
 # 4. 校验 /api/health：dataWritable=true，wiki.ok=true（首次加载索引可能要等一会儿）
 curl http://127.0.0.1:5173/api/health
 # 再校验检索页：curl http://127.0.0.1:5173/wiki/api/health
+
+# 5. 首次部署需按 wiki README 建索引，否则 wiki 检索无数据：
+#    进入 wiki 目录运行 tools/ingest.py（见 apps/upup/wiki/README.md）。
+#    wiki_refs 门禁所需的源码浅克隆按需放到 $UPUP_PROJECTS_ROOT/.cache/repos/（如 postgres）。
 ```
 
 `/etc/upup.env` 由 setup.sh 生成，包含：
@@ -55,8 +60,8 @@ HOST=127.0.0.1
 PORT=5173
 UPUP_DATA_DIR=/var/lib/upup
 UPUP_WIKI_PYTHON=/opt/upup/wiki/.venv/bin/python
-UPUP_PROJECTS_ROOT=/var/lib/upup/wiki-projects
-UPUP_WIKI_CORPUS=/var/lib/upup/wiki-projects/docs/wiki/projects
+UPUP_PROJECTS_ROOT=/opt/upup/wiki-projects
+UPUP_WIKI_CORPUS=/opt/upup/wiki-projects/docs/wiki/projects
 UPUP_SESSION_SECRET=<openssl rand -hex 32>
 ```
 
