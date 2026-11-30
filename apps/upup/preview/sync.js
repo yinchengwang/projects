@@ -12,7 +12,7 @@
  *
  * 同步后跑一遍测试，确认两者一致（tests/preview-manifest.test.js）。
  *
- * 用法：node apps/web/preview/sync.js
+ * 用法：node apps/upup/preview/sync.js
  */
 
 const fs = require("node:fs")
@@ -35,8 +35,8 @@ function render () {
     '/**',
     ' * preview-manifest.js —— 页面清单的静态副本',
     ' *',
-    ' * 由 apps/web/preview/sync.js 从 server/preview-manifest.js 生成，**不要手改**。',
-    ' * 手改会在下次同步时被覆盖 —— 改源文件，然后跑 node apps/web/preview/sync.js。',
+    ' * 由 apps/upup/preview/sync.js 从 server/preview-manifest.js 生成，**不要手改**。',
+    ' * 手改会在下次同步时被覆盖 —— 改源文件，然后跑 node apps/upup/preview/sync.js。',
     ' *',
     ' * 做成静态文件而不是接口，是为了让预览页在 file:// 下也能用：',
     ' * 那时 fetch 会被 CORS 拦掉，而 <script src> 不会。',

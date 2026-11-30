@@ -115,7 +115,7 @@ function createApp (opts) {
     checkBackends(options.wikiState).then(function (result) {
       sendJson(res, 200, Object.assign({ ok: true }, result))
     }).catch(function (err) {
-      sendJson(res, 200, { ok: false, error: (err && err.message) || "探测失败" })
+      sendJson(res, 200, { ok: false, error: (err && err.message) || "健康检查失败" })
     })
   })
 

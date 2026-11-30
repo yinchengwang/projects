@@ -1,6 +1,6 @@
 # 前端页面预览
 
-把合并应用（`apps/web`）的**每一个页面**放进一个可点击的预览壳里 —— 左边是完整目录树，
+把 upup（`apps/upup`）的**每一个页面**放进一个可点击的预览壳里 —— 左边是完整目录树，
 右边是**真实运行的应用**，点哪页就跳哪页。
 
 不是截图，是活的：数据是真的（`ai-timer/` 里的真实简报、seed 数据），
@@ -9,7 +9,7 @@
 ## 打开
 
 ```bash
-node apps/web/preview/open.js
+node apps/upup/preview/open.js
 ```
 
 会启动应用服务（没启动才启动）并用默认浏览器打开 `http://127.0.0.1:5173/preview.html`。
@@ -33,9 +33,9 @@ node apps/web/preview/open.js
 ## 结构
 
 ```
-apps/web/
-├── web/preview.html            预览壳（左侧目录树 + 右侧 iframe）
-├── web/preview-manifest.js     页面清单的静态副本 —— 预览壳读它
+apps/upup/
+├── client/preview.html            预览壳（左侧目录树 + 右侧 iframe）
+├── client/preview-manifest.js     页面清单的静态副本 —— 预览壳读它
 ├── server/preview-manifest.js  页面清单的唯一数据源
 └── preview/
     ├── open.js                 一键启动 + 打开浏览器
@@ -45,7 +45,7 @@ apps/web/
 **清单为什么要同步成静态文件**：预览页可能被 `file://` 直接打开（双击打开），
 那时 `fetch` 会被 CORS 拦掉（Origin 是 `null`），而 `<script src>` 不会。
 
-**清单怎么保证不漏**：改了 `server/preview-manifest.js` 后跑 `node apps/web/preview/sync.js`。
+**清单怎么保证不漏**：改了 `server/preview-manifest.js` 后跑 `node apps/upup/preview/sync.js`。
 `tests/preview-manifest.test.js` 会守住两道 ——
 
 1. 静态副本与源文件一致（同步没漏跑）

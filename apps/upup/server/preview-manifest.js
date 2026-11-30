@@ -32,7 +32,7 @@ function buildManifest () {
       id: "shell",
       name: "应用外壳",
       pages: [
-        { path: "/", title: "模块入口首页", desc: "五个模块的入口卡片 + 两个独立服务状态" }
+        { path: "/", title: "模块入口首页", desc: "五个本页模块 + 学习中枢 / Wiki 检索两个子路径入口" }
       ]
     },
     {

@@ -8,6 +8,7 @@ test("首页与安装包使用 upup 名称", () => {
   const root = path.resolve(__dirname, "..")
   const html = fs.readFileSync(path.join(root, "client", "index.html"), "utf8")
   assert.ok(html.indexOf("<title>upup</title>") >= 0)
+  assert.ok(html.indexOf('<h1 class="app-title">upup</h1>') >= 0)
   assert.ok(html.indexOf('href="/study/"') >= 0)
   assert.ok(html.indexOf('href="/wiki/"') >= 0)
   const build = fs.readFileSync(path.join(root, "installer", "build.js"), "utf8")

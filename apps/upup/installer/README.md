@@ -75,7 +75,7 @@ node apps/upup/installer/build.js --skip-ai-timer   # 不带
 
 ## 一个坑（踩过了）
 
-**一、NSIS 脚本必须是 UTF-16LE。**
+**NSIS 脚本必须是 UTF-16LE。**
 NSIS 按 ANSI 读脚本，中文注释会直接报 `Bad text encoding`。
 仓库里源文件保持 UTF-8，`build.js` 在编译前转成 UTF-16LE。
 同理 `license.txt` / `README.txt` 也得转 —— 安装向导的文本框按 ANSI/UTF-16 渲染，

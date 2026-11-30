@@ -187,18 +187,38 @@ test("外壳：study 与 wiki 入口走本服务子路径", async function (t) {
   const r = await request(app.server, "/")
   assert.ok(r.body.indexOf('href="/study/"') >= 0, "应含学习中枢的本服务子路径链接")
   assert.ok(r.body.indexOf('href="/wiki/"') >= 0, "应含 Wiki 检索的本服务子路径链接")
-  assert.ok(r.body.indexOf("/shell.js") >= 0, "外壳应引入在线状态脚本")
 })
 
-test("接口：/api/health 返回两个后端的状态", async function (t) {
-  const app = createApp({ webRoot: path.resolve(__dirname, "..", "..", "client"), routes: [] })
+test("接口：/api/health 透传 wikiState（就绪与未就绪）", async function (t) {
+  const app = createApp({
+    webRoot: path.resolve(__dirname, "..", "..", "client"),
+    routes: [],
+    wikiState: { ready: true, error: null }
+  })
+  await app.listen(0)
+  t.after(function () { return app.close() })
+
+  let r = await request(app.server, "/api/health")
+  assert.strictEqual(r.status, 200)
+  let body = JSON.parse(r.body)
+  assert.strictEqual(body.ok, true)
+  assert.strictEqual(body.study.ok, true)
+  assert.strictEqual(body.wiki.ok, true)
+  assert.strictEqual(body.wiki.url, "/wiki/")
+})
+
+test("接口：/api/health 透传 wikiState 的未就绪错误文案", async function (t) {
+  const app = createApp({
+    webRoot: path.resolve(__dirname, "..", "..", "client"),
+    routes: [],
+    wikiState: { ready: false, error: "Wiki 服务未在 15 秒内就绪" }
+  })
   await app.listen(0)
   t.after(function () { return app.close() })
 
   const r = await request(app.server, "/api/health")
   assert.strictEqual(r.status, 200)
   const body = JSON.parse(r.body)
-  assert.strictEqual(body.ok, true)
-  assert.strictEqual(typeof body.study.ok, "boolean")
-  assert.strictEqual(typeof body.wiki.ok, "boolean")
+  assert.strictEqual(body.wiki.ok, false)
+  assert.strictEqual(body.wiki.error, "Wiki 服务未在 15 秒内就绪")
 })

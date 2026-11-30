@@ -72,15 +72,19 @@ mingw32-make check                       # 全套
 
 前端**不属于** engineering track。
 
-原先的 4 个微信小程序已重写为原生 Web 应用，合并进仓库根的 `apps/web/`（Node 服务，5173 端口）：
+原先的 4 个微信小程序已重写为原生 Web 页面，并与学习中枢、Wiki 检索一起并入仓库根的
+`apps/upup/`（Node 服务，默认 5173，统一入口）：
 
 | 模块 | 路径 | 页面数 |
 |---|---|---|
-| 程序员工作台（DevBench） | `apps/web/` 的 `/workbench/` | 18 |
-| 知识中心（Reading Radar） | `apps/web/` 的 `/knowledge/` | 17 |
-| 足迹 | `apps/web/` 的 `/trip/` | 3 |
-| 游戏 | `apps/web/` 的 `/games/` | 5 |
+| 程序员工作台（DevBench） | `/workbench/` | 18 |
+| 知识中心（Reading Radar） | `/knowledge/` | 17 |
+| AI 简报 | `/aitimer/` | 3 |
+| 足迹 | `/trip/` | 3 |
+| 游戏 | `/games/` | 5 |
+| 学习中枢 | `/study/` | — |
+| Wiki 检索 | `/wiki/` | — |
 
-学习中枢（`apps/study-hub/`，5174）与 Wiki 检索（`apps/wiki-rag/`，8000）是独立进程。
+`/study/` 是同进程路由；`/wiki/` 是 Python 子进程 + 反代，两者都是 upup 的子路径，不是独立端口服务。
 
 详见 `../apps/README.md`。
