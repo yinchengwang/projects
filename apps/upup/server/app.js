@@ -122,7 +122,7 @@ function createApp (opts) {
   })
 
   // 服务端权威数据接口：身份只认 auth.middleware 解析出的 req.userId。
-  // 测试的 app 若不传 auth，则注入一个恒拒名的占位，保证匿名访问不会读到任何用户数据。
+  // 不传 auth（例如下游模块的单元测试）就不注册数据路由，/api/data/* 返回 404。
   const auth = options.auth || null
   if (auth && auth.db) {
     registerDataRoutes(router, sendJson, auth.db, function (res) {

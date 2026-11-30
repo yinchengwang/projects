@@ -165,8 +165,15 @@ function clearAll () {
 function exportAll () {
   const data = {}
   try {
+    const isRemote = !!remote()
     keys().forEach(function (shortKey) {
       if (shortKey === KEYS.seeded) return
+      if (isRemote) {
+        // 远端代理的 get 已处理桶名，直接取值；远端无该键时返回 null。
+        const value = get(shortKey, null)
+        if (value !== null) data[shortKey] = value
+        return
+      }
       const raw = localStorage.getItem(fullKey(shortKey))
       if (raw === null || raw === undefined || raw === "") return
       try {
@@ -226,8 +233,14 @@ function usage () {
     const list = keys()
     let size = 0
     list.forEach(function (k) {
-      const raw = localStorage.getItem(fullKey(k))
-      if (raw !== null) size += raw.length
+      // 远端代理时用 get 取镜像值，再按 JSON 字符串长度估算；localStorage 用原始字符串长度。
+      if (remote()) {
+        const value = get(k, null)
+        if (value !== null) size += JSON.stringify(value).length
+      } else {
+        const raw = localStorage.getItem(fullKey(k))
+        if (raw !== null) size += raw.length
+      }
     })
     return { keys: list.length, currentSize: Math.ceil(size / 1024) }
   } catch (e) {

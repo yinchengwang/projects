@@ -8,9 +8,25 @@
  * 身份只认 req.userId（由 auth.middleware 从 session cookie 解析），
  * 绝不信任请求体或查询串里的 user_id。
  */
+const BUCKET_RE = /^[A-Za-z0-9_-]{1,64}$/
+const MAX_BODY = 2 * 1024 * 1024
+
+function isPlainObject (value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === null || proto === Object.prototype
+}
+
 function registerDataRoutes (router, sendJson, db, rejectAnon) {
+  function validBucket (bucket, res) {
+    if (BUCKET_RE.test(bucket)) return true
+    sendJson(res, 400, { error: "bucket 不合法（只允许字母数字下划线短横线，1-64 字符）" })
+    return false
+  }
+
   router.add("GET", "/api/data/:bucket", function (req, res, params) {
     if (!req.userId) return rejectAnon(res)
+    if (!validBucket(params.bucket, res)) return
     const row = db.prepare("SELECT data_json, version FROM user_buckets WHERE user_id=? AND bucket=?")
       .get(req.userId, params.bucket)
     let data = {}
@@ -22,8 +38,13 @@ function registerDataRoutes (router, sendJson, db, rejectAnon) {
 
   router.add("PATCH", "/api/data/:bucket", function (req, res, params) {
     if (!req.userId) return rejectAnon(res)
+    if (!validBucket(params.bucket, res)) return
     const { readJsonBody } = require("./body.js")
-    readJsonBody(req).then(function (payload) {
+    // 整桶快照可能超过默认 64KB；与 nginx client_max_body_size 2m 对齐。
+    readJsonBody(req, MAX_BODY).then(function (payload) {
+      if (!isPlainObject(payload.data === undefined ? {} : payload.data)) {
+        return sendJson(res, 400, { error: "data 必须是 JSON 对象" })
+      }
       const expected = Number(payload.version || 0)
       const row = db.prepare("SELECT version FROM user_buckets WHERE user_id=? AND bucket=?")
         .get(req.userId, params.bucket)
@@ -41,4 +62,4 @@ function registerDataRoutes (router, sendJson, db, rejectAnon) {
   })
 }
 
-module.exports = { registerDataRoutes }
+module.exports = { registerDataRoutes, BUCKET_RE, MAX_BODY }
