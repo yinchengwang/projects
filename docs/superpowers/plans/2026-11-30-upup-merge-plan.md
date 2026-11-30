@@ -41,32 +41,50 @@ apps/upup/
 
 # 阶段 P1：本地合并
 
-### Task 1: 骨架与 web 模块迁移
+### Task 1: 骨架、client 分层与 web 模块迁移
 
 **Files:**
-- Move: `apps/web/**` → `apps/upup/**`（`git mv apps/web apps/upup`）
-- Create: `apps/upup/tests/web/`（由原 `apps/upup/tests/` 中的 web 测试移入）
-- Modify: `apps/upup/tests/run-all.js`、`apps/upup/tests/*.test.js` 中相对 require 路径
+- Move: `apps/web` → `apps/upup`（`git mv apps/web apps/upup`）
+- Move: `apps/upup/web` → `apps/upup/client`（前端分层，不再叫 web）
+- Create: `apps/upup/tests/web/`（原 `apps/upup/tests/` 的 web 测试移入）
+- Modify: `apps/upup/server/app.js`（`WEB_DIR` 改指 `client`）、`apps/upup/installer/build.js`、`apps/upup/preview/{open.js,sync.js}`、`apps/upup/tests/web/**`
 
 **Interfaces:**
 - Consumes: 原 web 的全部测试与 server 模块
-- Produces: `apps/upup/server/app.js` 的 `createApp(opts)` 保持原签名；`node apps/upup/tests/run-all.js` 全绿
+- Produces: `apps/upup/client/` 前端根；`createApp(opts)` 签名不变；`node apps/upup/tests/web/run-all.js` 全绿；`node apps/upup/server/main.js` 首页正常
 
 - [ ] **Step 1: 移动目录**
 
 ```bash
 git mv apps/web apps/upup
+git mv apps/upup/web apps/upup/client
 git mv apps/upup/tests apps/upup/tests-web-tmp
 mkdir -p apps/upup/tests/web
 git mv apps/upup/tests-web-tmp/* apps/upup/tests/web/
+rmdir apps/upup/tests-web-tmp
 ```
 
-- [ ] **Step 2: 修正测试内的相对路径**（测试从 `tests/` 移到 `tests/web/`，`../shared/...` 变成 `../../shared/...`）
+- [ ] **Step 2: 批量修正测试中的相对路径**（测试从 `tests/` 移到 `tests/web/`，且前端目录 `web` 改名 `client`）
 
 ```bash
 cd apps/upup
-node -e "const fs=require('fs'),p=require('path');const d='tests/web';for(const f of fs.readdirSync(d)){if(!f.endsWith('.js'))continue;const q=p.join(d,f);let s=fs.readFileSync(q,'utf8');s=s.replace(/require\([\"']\.\.\/(shared|server)\//g,(m,g)=>'require(\"../../'+g+'/');s=s.replace(/path\.join\(ROOT,\"(shared|server)\"/g,'path.join(ROOT,\"../$1\"');fs.writeFileSync(q,s)}"
+node -e '
+const fs=require("fs"),p=require("path");const dir="tests/web";
+const rules=[
+  [/require\(["'"'"']\.\.\/shared\//g, "require(\"../../shared/"],
+  [/require\(["'"'"']\.\.\/server\//g, "require(\"../../server/"],
+  [/require\(["'"'"']\.\.\/web\//g, "require(\"../../client/"],
+  [/path\.(join|resolve)\(__dirname,\s*"\.\.",\s*"web"/g, m=>m.replace("\"..\", \"web\"","\"..\", \"..\", \"client\"")],
+  [/path\.(join|resolve)\(ROOT,\s*"web"/g, m=>m.replace("\"web\"","\"client\"")],
+  [/"web"/g, "\"client\""],
+  [/apps\/web/g, "apps/upup"]
+];
+function walk(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const q=p.join(d,e.name);if(e.isDirectory())walk(q);else if(e.name.endsWith(".js")){let s=fs.readFileSync(q,"utf8");for(const [re,to] of rules)s=s.replace(re,to);fs.writeFileSync(q,s)}}}
+walk(dir);
+'
 ```
+
+> 说明：`/"web"/g` 会同时把 `installer` staging 数组断言、`path.join(..., "web")` 参数改成 `client`，这正是分层改名所需。
 
 - [ ] **Step 3: 修正 run-all.js 的 ROOT**（`tests/web/run-all.js` 的 ROOT 要指向 `apps/upup`）
 
@@ -75,21 +93,44 @@ node -e "const fs=require('fs'),p=require('path');const d='tests/web';for(const 
 const ROOT = path.resolve(__dirname, "..", "..")
 ```
 
-- [ ] **Step 4: 跑测试验证**
+- [ ] **Step 4: 修正服务端与工具对前端目录的引用**
+
+```js
+// apps/upup/server/app.js 第 20 行
+const WEB_DIR = path.join(ROOT, "client")
+```
+
+```js
+// apps/upup/installer/build.js 第 24 行
+const UP = path.join(REPO, "apps", "upup")
+// stageApp() 中的复制清单：
+;["server", "shared", "client"].forEach(function (name) {
+  copy(path.join(UP, name), path.join(appDir, name))
+})
+```
+
+```js
+// apps/upup/preview/open.js 第 73 行、sync.js 第 22-23 行
+path.join(REPO, "apps", "upup", "server", "main.js")
+path.join(REPO, "apps", "upup", "server", "preview-manifest.js")
+path.join(REPO, "apps", "upup", "client", "preview-manifest.js")
+```
+
+- [ ] **Step 5: 跑测试验证并逐文件核对**
 
 Run: `cd apps/upup && node tests/web/run-all.js`
-Expected: 全部套件通过（与迁移前数量一致）
+Expected: 全部套件通过（与迁移前数量一致）。若某套件 FAIL，读失败断言定位残留的旧 `web` 路径，按 Step 2 规则补替换后重跑，直到全绿。
 
-- [ ] **Step 5: 启动验证**
+- [ ] **Step 6: 启动验证**
 
 Run: `node apps/upup/server/main.js` 后 `curl http://127.0.0.1:5173/`
 Expected: 首页 HTML 正常返回（此时标题仍是「工作台」，Task 4 改）
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
 git add -A apps/upup
-git commit -m "refactor: web 目录迁移为 apps/upup 并归位测试"
+git commit -m "refactor: web 迁移为 apps/upup，前端归入 client 分层"
 git push origin main
 ```
 
@@ -119,7 +160,54 @@ git mv apps/study-hub/tests/* apps/upup/tests/study/
 git rm -r apps/study-hub   # 剩余 .env.example 等文件随下条命令处理
 ```
 
-- [ ] **Step 2: 前端 fetch 路径加前缀**（35 处，逐文件精确替换）
+- [ ] **Step 4a: 修正 study 测试与服务端的相对路径**（tests 从 `tests/` 移到 `tests/study/`、server 从 `server/` 移到 `server/study/`、web 从 `web/` 移到 `client/study/`、core/judge/fixtures/tools/data 移到 `server/study/` 下，逐一修正）
+
+```bash
+cd apps/upup
+node -e '
+const fs=require("fs"),p=require("path");
+function walk(d){return fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>{const q=p.join(d,e.name);return e.isDirectory()?walk(q):[q]})}
+const files=[...walk("tests/study"),...walk("server/study")].filter(f=>f.endsWith(".js"));
+const rules=[
+  [/require\(["'"'"']\.\.\/fixtures\//g, "require(\"../../server/study/fixtures/"],
+  [/require\(["'"'"']\.\.\/core\//g, "require(\"../../server/study/core/"],
+  [/require\(["'"'"']\.\.\/judge\//g, "require(\"../../server/study/judge/"],
+  [/require\(["'"'"']\.\.\/bank\//g, "require(\"../../server/study/bank/"],
+  [/require\(["'"'"']\.\.\/server\//g, "require(\"../../server/study/"],
+  [/require\(["'"'"']\.\.\/web\//g, "require(\"../../client/study/"],
+  [/path\.join\(__dirname,\s*"\.\.",\s*"web"/g, m=>m.replace("\"..\", \"web\"","\"..\", \"..\", \"client\", \"study\"")],
+  [/path\.join\(__dirname,\s*"\.\.",\s*"core"/g, m=>m.replace("\"..\", \"core\"","\"..\", \"core\"")],
+  [/path\.join\(__dirname,\s*"\.\.",\s*"fixtures"/g, m=>m.replace("\"..\", \"fixtures\"","\"..\", \"fixtures\"")],
+  [/path\.join\(ROOT,\s*"web"/g, m=>m.replace("\"web\"","\"client\", \"study\"")],
+  [/path\.join\(__dirname,\s*"\.\.",\s*"bank"/g, m=>m.replace("\"..\", \"bank\"","\"..\", \"..\", \"server\", \"study\", \"bank\"")],
+  [/path\.resolve\(__dirname,\s*"\.\.",\s*"\.\.",\s*"\.\.",\s*"learning"\)/g, "path.resolve(__dirname, \"..\", \"..\", \"..\", \"..\", \"learning\")"],
+  [/path\.resolve\(ROOT,\s*"\.\.",\s*"\.\.",\s*"\.\.",\s*"learning"\)/g, "path.resolve(ROOT, \"..\", \"..\", \"..\", \"..\", \"learning\")"],
+  [/path\.resolve\(__dirname,\s*"\.\."\)/g, "path.resolve(__dirname, \"..\", \"..\")"]
+];
+for(const f of files){let s=fs.readFileSync(f,"utf8");for(const [re,to] of rules)s=s.replace(re,to);fs.writeFileSync(f,s)}
+'
+```
+
+> 这套替换只处理 `../` 前缀型引用。替换完成后逐文件跑 `node --test tests/study/<文件>` 验证；`resolveLearningRoot` 的 learning 仓回退路径原指向仓库外的 `../../../../learning`，搬迁后深度增加一层，规则中两条专门处理它。若个别测试用 `path.join(ROOT, "web")` 的变体写法，按报错补齐替换。
+
+- [ ] **Step 4b: 修正 run-all.js 的 ROOT**
+
+```js
+// apps/upup/tests/study/run-all.js 第 13 行
+const ROOT = path.resolve(__dirname, "..", "..")
+// 第 16 行 fs.readdirSync(path.join(ROOT, "tests")) 改为：
+fs.readdirSync(path.join(__dirname))
+// 第 34 行 execFileSync 的 cwd: ROOT 与 path.join(ROOT, "tests", file) 改为：
+cwd: ROOT, ... [path.join(__dirname, file)]
+```
+即 execFileSync 调用改为：
+```js
+const out = execFileSync(process.execPath, [path.join(__dirname, file)], {
+  cwd: ROOT, encoding: "utf8",
+})
+```
+
+- [ ] **Step 5: 前端 fetch 路径加前缀**（35 处，逐文件精确替换）
 
 `/api/health` 这条路由在 `client/study/pages/today.js` 中被调用；加上 `/study` 前缀后它命中 study 自己的健康检查（原样保留），不会和主服务的 `/api/health` 冲突。
 
@@ -128,7 +216,7 @@ cd apps/upup
 node -e "const fs=require('fs'),p=require('path');function walk(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const q=p.join(d,e.name);if(e.isDirectory())walk(q);else if(e.name.endsWith('.js')){let s=fs.readFileSync(q,'utf8');const t=s.replace(/[\"']\/api\//g,m=>m[0]+'/study/api/');if(t!==s)fs.writeFileSync(q,t)}}}walk('client/study')"
 ```
 
-- [ ] **Step 3: index.html 静态资源路径加前缀**
+- [ ] **Step 6: index.html 静态资源路径加前缀**
 
 ```html
 <!-- apps/upup/client/study/index.html：所有 /xxx 改为 /study/xxx -->
@@ -146,7 +234,7 @@ node -e "const fs=require('fs'),p=require('path');function walk(d){for(const e o
 <script src="/study/diagnose.js"></script>
 ```
 
-- [ ] **Step 4: study app.js 去 listen，导出路由装配**
+- [ ] **Step 7: study app.js 去 listen，导出路由装配**
 
 把 `apps/upup/server/study/app.js` 的 `createServer(opts)` 保留，但删除 `listen` 方法（第 230 行附近）与内部 `server.on("error")` 的一次性监听；文件末尾 `module.exports` 改为：
 
@@ -162,7 +250,7 @@ module.exports = {
 
 `createServer` 内部把静态根改为 `path.join(ROOT, "..", "..", "client", "study")`，`sendJson` 保持原样。
 
-- [ ] **Step 5: 主服务挂载 study**
+- [ ] **Step 8: 主服务挂载 study**
 
 在 `apps/upup/server/app.js` 的 `createApp()` 中，`const server = http.createServer(...)` 之前插入：
 
@@ -190,7 +278,7 @@ module.exports = {
 
 `studyHandler(req, innerPath, res)` 的实现：临时替换 `req.url = innerPath`，调用 `handleRequest(req, res)`，finally 恢复原 url。路由表里的路径注册保持 `/api/...`（前缀由外层剥掉）。
 
-- [ ] **Step 6: 写路由前缀测试**（`apps/upup/tests/server/router-prefix.test.js`）
+- [ ] **Step 9: 写路由前缀测试**（`apps/upup/tests/server/router-prefix.test.js`）
 
 ```js
 "use strict"
@@ -233,12 +321,12 @@ test("/study/api/health 命中 study 路由（非 404）", async () => {
 })
 ```
 
-- [ ] **Step 7: 跑测试验证**
+- [ ] **Step 10: 跑测试验证**
 
 Run: `cd apps/upup && node --test tests/server/router-prefix.test.js && node tests/study/run-all.js`
-Expected: 新测试 PASS；study 原测试全绿
+Expected: 新测试 PASS；study 原测试全绿（若个别测试因路径变动 FAIL，按 Step 4a 补充修正后重跑）
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 11: Commit**
 
 ```bash
 git add -A apps/upup apps/study-hub
@@ -251,7 +339,7 @@ git push origin main
 **Files:**
 - Move: `apps/wiki-rag/**` → `apps/upup/wiki/**`
 - Create: `apps/upup/server/wiki-process.js`、`apps/upup/server/wiki-proxy.js`
-- Modify: `apps/upup/server/app.js`（挂 `/wiki/`）、`apps/upup/wiki/server/config.py`、`apps/upup/wiki/server/main.py`、`apps/upup/wiki/web/*.js|html`、`apps/upup/wiki/tools/smoke.py`
+- Modify: `apps/upup/server/app.js`（挂 `/wiki/`）、`apps/upup/wiki/server/{config.py,main.py,app.py}`、`apps/upup/client/wiki/{app.js,index.html}`、`apps/upup/wiki/tools/smoke.py`
 
 **Interfaces:**
 - Consumes: `apps/upup/server/app.js` 的 `createApp(opts)`
@@ -265,17 +353,28 @@ git mv apps/wiki-rag apps/upup/wiki
 
 > 注：`apps/upup/wiki/tools/smoke.py` 第 14 行硬编码 `C:\code\projects\apps\wiki-rag`，Task 3 Step 5 会改成环境变量读取；迁移后到改完之前该脚本不可用，不影响其它测试。
 
-- [ ] **Step 2: config.py 改路径来源**（用环境变量替代相对层数计算）
+- [ ] **Step 2: config.py 改路径来源**（数据目录统一到 `apps/upup/data/wiki`，用环境变量可覆盖）
 
 ```python
 # apps/upup/wiki/server/config.py
 APP_ROOT = Path(os.getenv("UPUP_WIKI_ROOT", str(Path(__file__).resolve().parent.parent))).resolve()
-DEFAULT_DATA = APP_ROOT / "index" / "data"
-# 语料与脚本默认仍在仓库根，按 upup 的新深度重算；可被 UPUP_WIKI_CORPUS 覆盖
+UP_ROOT = APP_ROOT.parent                      # apps/upup
+# 语料与脚本仍在仓库根：apps/upup/wiki → apps/upup → apps → 仓库根
 PROJECTS_ROOT = Path(os.getenv("UPUP_PROJECTS_ROOT", str(APP_ROOT.parent.parent.parent))).resolve()
+# 数据统一落在 upup 的数据目录（P2 可由 UPUP_DATA_DIR 覆盖），不再放 wiki/index/data
+DEFAULT_DATA = Path(os.getenv("UPUP_DATA_DIR", str(UP_ROOT / "data"))) / "wiki"
 DEFAULT_CORPUS = PROJECTS_ROOT / "docs" / "wiki" / "projects"
 WIKI_SCRIPTS = PROJECTS_ROOT / "scripts" / "wiki"
 ```
+
+> 注：`REPO_ROOT` 若仍被其它模块引用，改为 `PROJECTS_ROOT.parent`。`index/data/` 里的现有索引（chunks.json / vectors.npy / lancedb）不是 git 跟踪文件（`.gitignore` 排除），用文件系统移动而非 `git mv`：
+>
+> ```powershell
+> New-Item -ItemType Directory -Force 'C:\code\projects\apps\upup\data\wiki' | Out-Null
+> Move-Item 'C:\code\projects\apps\upup\wiki\index\data\*' 'C:\code\projects\apps\upup\data\wiki\'
+> ```
+>
+> 移动后 wiki 的 `/api/health` 与检索必须仍能返回真实的 899 块 postgres 索引（Step 10 验证）。
 
 `get_settings()` 里 `WIKI_RAG_*` 保留为 fallback（先读新名后读旧名）：
 
@@ -315,7 +414,21 @@ PORT = int(os.getenv("UPUP_WIKI_PORT", "8012"))
 ```
 （补 `import os` 与 `from pathlib import Path`）
 
-- [ ] **Step 6: 写 wiki-process.js**
+- [ ] **Step 7: wiki 前端页与静态托管适配**（前端源迁到 `client/wiki/`，Python 侧也改从那里提供）
+
+为了「所有前端代码在 client/」，把 wiki 前端文件也搬过去：
+
+```bash
+git mv apps/upup/wiki/web apps/upup/client/wiki
+```
+
+`apps/upup/wiki/server/app.py` 的 StaticFiles 目录改为指向搬过去的 client：
+
+```python
+app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent.parent.parent / "client" / "wiki", html=True), name="web")
+```
+
+- [ ] **Step 8: 写 wiki-process.js**
 
 ```js
 // apps/upup/server/wiki-process.js
@@ -346,7 +459,7 @@ function probeHealth(port, timeoutMs) {
 async function startWikiProcess(opts) {
   const options = opts || {}
   const port = Number(options.port) || 18000
-  const python = options.python || "python"
+  const python = options.python || process.env.UPUP_WIKI_PYTHON || "python"
   const spawnFn = options.spawnFn || spawn
   let child
   try {
@@ -383,7 +496,7 @@ async function startWikiProcess(opts) {
 module.exports = { startWikiProcess, probeHealth, WIKI_ROOT }
 ```
 
-- [ ] **Step 7: 写 wiki-proxy.js**
+- [ ] **Step 9: 写 wiki-proxy.js**
 
 ```js
 // apps/upup/server/wiki-proxy.js
@@ -422,7 +535,7 @@ function createWikiProxy(getState) {
 module.exports = { createWikiProxy }
 ```
 
-- [ ] **Step 8: 主服务挂载 wiki + 生命周期**
+- [ ] **Step 10: 主服务挂载 wiki + 生命周期**
 
 在 `apps/upup/server/main.js` 的 `main()` 中 `createApp()` 之前：
 
@@ -454,7 +567,7 @@ startWikiProcess({ port: wikiState.port }).then(function (result) {
 
 `close()` 中调用 `wikiState.stop()`。
 
-- [ ] **Step 9: 写子进程测试**（`apps/upup/tests/server/wiki-process.test.js`）
+- [ ] **Step 11: 写子进程测试**（`apps/upup/tests/server/wiki-process.test.js`）
 
 下面的假 `spawn` 返回一个永不就绪的假子进程（无 stdout/stderr 事件），让 `startWikiProcess` 走 15 秒轮询直到超时；`waitMs` 传 0 使 deadline 立即到期，测试毫秒级完成。这是可观察的真实行为：spawn 成功但服务没起来时返回 error。
 
@@ -499,12 +612,13 @@ test("spawn 成功但服务不就绪时 15 秒轮询后返回中文错误", asyn
 })
 ```
 
-- [ ] **Step 10: 跑测试验证**
+- [ ] **Step 12: 跑测试验证**
 
-Run: `cd apps/upup && node --test tests/server/*.test.js && python -m pytest wiki/tests -q`
+Run: `cd apps/upup && node --test tests/server/*.test.js && py -3.12 -m pytest wiki/tests -q`
 Expected: 新测试 PASS；wiki 原 pytest 全绿
+> 注：本机 `python` 命令指向缺依赖的 hermes venv；wiki 依赖装在 `py -3.12` 环境里，用它跑 pytest。子进程测试用假 spawn，不依赖真实 Python。
 
-- [ ] **Step 11: Commit**
+- [ ] **Step 13: Commit**
 
 ```bash
 git add -A apps/upup apps/wiki-rag
@@ -689,7 +803,7 @@ Expected: 5 个入口全部 OK，无 5xx
 
 - [ ] **Step 3: 全量门禁**
 
-Run: `cd apps/upup && node tests/web/run-all.js && node tests/study/run-all.js && (cd wiki && python -m pytest tests -q)`
+Run: `cd apps/upup && node tests/web/run-all.js && node tests/study/run-all.js && (cd wiki && py -3.12 -m pytest tests -q)`
 Expected: 三套全绿
 
 - [ ] **Step 4: Commit**
@@ -923,14 +1037,18 @@ server {
 set -euo pipefail
 APP_DIR="${1:-/opt/upup}"
 DATA_DIR="${2:-/var/lib/upup}"
+PYTHON="${PYTHON:-python3}"
 mkdir -p "$DATA_DIR" "$APP_DIR"
 cd "$APP_DIR"
-python3 -m venv .venv
-.venv/bin/pip install -r wiki/requirements.txt
-printf 'HOST=127.0.0.1\nPORT=5173\nUPUP_DATA_DIR=%s\nUPUP_SESSION_SECRET=%s\n' \
-  "$DATA_DIR" "$(openssl rand -hex 32)" > /etc/upup.env
+"$PYTHON" -m venv wiki/.venv
+wiki/.venv/bin/pip install -r wiki/requirements.txt
+# Node 启动 Python 子进程时优先用 wiki/.venv/bin/python
+printf 'HOST=127.0.0.1\nPORT=5173\nUPUP_DATA_DIR=%s\nUPUP_WIKI_PYTHON=%s/wiki/.venv/bin/python\nUPUP_SESSION_SECRET=%s\n' \
+  "$DATA_DIR" "$APP_DIR" "$(openssl rand -hex 32)" > /etc/upup.env
 echo "已生成 /etc/upup.env；请在 TLS 就绪且 P3 鉴权完成后再对外开放"
 ```
+
+对应 `wiki-process.js` 里 `const python = options.python || process.env.UPUP_WIKI_PYTHON || "python"`（实施 Task 3 时一并写入）。
 
 - [ ] **Step 4: 部署文档与警告**
 
@@ -1359,7 +1477,7 @@ module.exports = { registerUploadRoutes }
 
 - [ ] **Step 4: 最终验收**
 
-Run: `cd apps/upup && node tests/web/run-all.js && node tests/study/run-all.js && (cd wiki && python -m pytest tests -q) && node --test tests/server/*.test.js && node tests/e2e-upup.js`
+Run: `cd apps/upup && node tests/web/run-all.js && node tests/study/run-all.js && (cd wiki && py -3.12 -m pytest tests -q) && node --test tests/server/*.test.js && node tests/e2e-upup.js`
 Expected: 全部通过
 
 手动检查：两个账号交叉登录，study 判题记录、游戏成绩、照片均隔离；越权访问他人 `user_id` 返回 403/404。
