@@ -11,6 +11,13 @@ const path = require("node:path")
 
 const { createApp } = require("./app.js")
 
+/** 按配置创建 auth 实例（建号与正常启动共用）。 */
+function createAuthInstance (config) {
+  const configModule = require("./config.js")
+  const secret = configModule.ensureSessionSecret(config)
+  return require("./auth.js").createAuth(path.join(config.dataDir, "auth.db"), secret)
+}
+
 /**
  * `--create-user <email> <password>` 建号。返回 true 表示已处理，主流程应立即 return。
  * @param {string[]} args process.argv.slice(2)
@@ -29,8 +36,7 @@ function runCreateUser (args) {
   }
   const configModule = require("./config.js")
   const config = configModule.loadConfig()
-  const secret = configModule.ensureSessionSecret(config)
-  const auth = require("./auth.js").createAuth(path.join(config.dataDir, "auth.db"), secret)
+  const auth = createAuthInstance(config)
   try {
     auth.createUser(email, password)
   } catch (err) {
@@ -106,7 +112,7 @@ function main () {
   loadDotEnv()
   const config = require("./config.js").loadConfig()
   // 把本地随机 sessionSecret 持久化，保证重启后会话不失效（生产走环境变量）。
-  require("./config.js").ensureSessionSecret(config)
+  const auth = createAuthInstance(config)
   // 数据库目录：安装后指向安装目录，开发时在 apps/upup/data/
   process.env.GAMES_DB_PATH = resolveDbPath(process.env)
   // wiki 子进程：与主服务同生命周期；UPUP_WIKI_PYTHON 指向带依赖的解释器（本机 py -3.12）
@@ -124,7 +130,7 @@ function main () {
     console.warn("[upup] wiki 子进程启动失败：" + wikiState.error)
   })
 
-  const app = createApp({ config: config, wikiState: wikiState })
+  const app = createApp({ config: config, wikiState: wikiState, auth: auth })
   // 信号处理器：退出前关闭 HTTP 服务、DB 与 wiki 子进程，避免 Python 变孤儿。
   let shuttingDown = false
   const shutdown = function (signal) {
@@ -162,4 +168,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { main: main, loadDotEnv: loadDotEnv, resolveDbPath: resolveDbPath, runCreateUser: runCreateUser }
+module.exports = { main: main, loadDotEnv: loadDotEnv, resolveDbPath: resolveDbPath, runCreateUser: runCreateUser, createAuthInstance: createAuthInstance }

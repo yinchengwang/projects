@@ -15,6 +15,7 @@ const { createStaticHandler } = require("./static.js")
 const { checkRuntime } = require("./health.js")
 const { registerAiTimerRoutes } = require("./aitimer.js")
 const { openDb, registerGamesRoutes } = require("./games-db.js")
+const { registerDataRoutes } = require("./data-api.js")
 
 const ROOT = path.resolve(__dirname, "..")
 const WEB_DIR = path.join(ROOT, "client")
@@ -119,6 +120,15 @@ function createApp (opts) {
       sendJson(res, 200, { ok: false, error: (err && err.message) || "健康检查失败" })
     })
   })
+
+  // 服务端权威数据接口：身份只认 auth.middleware 解析出的 req.userId。
+  // 测试的 app 若不传 auth，则注入一个恒拒名的占位，保证匿名访问不会读到任何用户数据。
+  const auth = options.auth || null
+  if (auth && auth.db) {
+    registerDataRoutes(router, sendJson, auth.db, function (res) {
+      sendJson(res, 401, { error: "请先登录" })
+    })
+  }
 
   // workbench 模块：所有 /workbench/pages/* 都返回同一个 HTML 壳，
   // 实际页面由前端的 cjs-loader 按路径加载。
@@ -284,6 +294,16 @@ function createApp (opts) {
   const wikiProxy = createWikiProxy(() => wikiState)
 
   const server = http.createServer(function (req, res) {
+    // 身份解析在最前面：study/wiki 分发之前就把 req.userId 挂上。
+    // middleware 是同步的，失败不应影响后续路由（未登录只会导致数据接口 401）。
+    if (auth && typeof auth.middleware === "function") {
+      try { auth.middleware(req, res, function () {}) } catch (err) {
+        console.error("[upup] 身份解析失败：" + (err && err.message || err))
+      }
+      if (req.userId === undefined) req.userId = null
+    } else {
+      req.userId = null
+    }
     const rawUrl = req.url || "/"
     const rawPath = rawUrl.split("?")[0]
 

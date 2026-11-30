@@ -42,12 +42,37 @@ function fullKey (key) {
 }
 
 /**
+ * 远端代理：登录后 window.UPUP_REMOTE_STORAGE 存在时，读写改走服务端权威存储；
+ * 未登录（或 Node 测试环境）仍走 localStorage，行为完全不变。
+ * 登录 UI 负责在 hydrate 成功后设置 window.UPUP_REMOTE_STORAGE。
+ */
+function remote () {
+  try {
+    return (typeof window !== "undefined" && window.UPUP_REMOTE_STORAGE) || null
+  } catch (e) {
+    return null
+  }
+}
+
+/** 前缀 `db:` 的远端桶名（与 storage 键域一致）。 */
+const REMOTE_BUCKET = "db"
+
+/**
  * 读取
  * @param {string} key
  * @param {*} defaultValue 读不到时返回
  * @returns {*}
  */
 function get (key, defaultValue) {
+  const r = remote()
+  if (r) {
+    try {
+      const value = r.get(key, defaultValue)
+      return value === undefined ? defaultValue : value
+    } catch (e) {
+      return defaultValue
+    }
+  }
   try {
     const raw = localStorage.getItem(fullKey(key))
     if (raw === null || raw === undefined || raw === "") return defaultValue
@@ -68,6 +93,10 @@ function get (key, defaultValue) {
  * @returns {boolean} 写成功返回 true，配额不足等失败返回 false
  */
 function set (key, value) {
+  const r = remote()
+  if (r) {
+    try { r.set(key, value); return true } catch (e) { return false }
+  }
   try {
     localStorage.setItem(fullKey(key), JSON.stringify(value))
     return true
@@ -83,6 +112,10 @@ function set (key, value) {
  * @returns {boolean}
  */
 function remove (key) {
+  const r = remote()
+  if (r) {
+    try { r.remove(key); return true } catch (e) { return false }
+  }
   try {
     localStorage.removeItem(fullKey(key))
     return true
@@ -93,6 +126,8 @@ function remove (key) {
 
 /** 列出本应用的全部键（不含前缀） */
 function keys () {
+  const r = remote()
+  if (r) return r.keys()
   const out = []
   try {
     for (let i = 0; i < localStorage.length; i += 1) {
@@ -110,6 +145,10 @@ function keys () {
  * @returns {boolean}
  */
 function clearAll () {
+  const r = remote()
+  if (r) {
+    try { r.clearAll(); return true } catch (e) { return false }
+  }
   try {
     keys().forEach(function (k) { localStorage.removeItem(fullKey(k)) })
     return true
@@ -197,6 +236,7 @@ function usage () {
 }
 
 module.exports = {
+  REMOTE_BUCKET: REMOTE_BUCKET,
   PREFIX: PREFIX,
   KEYS: KEYS,
   get: get,
