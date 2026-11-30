@@ -1,0 +1,30 @@
+"use strict"
+const test = require("node:test")
+const assert = require("node:assert/strict")
+const path = require("node:path")
+const { loadConfig } = require("../../server/config.js")
+
+test("默认值与端口校验", () => {
+  const c = loadConfig({})
+  assert.equal(c.host, "127.0.0.1")
+  assert.equal(c.port, 5173)
+  assert.equal(c.wikiPort, 18000)
+  assert.equal(c.wikiWaitMs, 15000)
+  assert.equal(c.trustProxy, false)
+  assert.equal(typeof c.sessionSecret, "string")
+  assert.ok(c.sessionSecret.length > 0)
+  assert.throws(() => loadConfig({ PORT: "99999" }), /PORT/)
+  assert.throws(() => loadConfig({ PORT: "abc" }), /PORT/)
+  assert.throws(() => loadConfig({ UPUP_WIKI_PORT: "0" }), /UPUP_WIKI_PORT/)
+  assert.throws(() => loadConfig({ UPUP_WIKI_WAIT_MS: "abc" }), /UPUP_WIKI_WAIT_MS/)
+})
+
+test("环境变量覆盖", () => {
+  const c = loadConfig({ HOST: "0.0.0.0", PORT: "8080", UPUP_DATA_DIR: "/tmp/x", UPUP_WIKI_PORT: "18999", UPUP_TRUST_PROXY: "1", UPUP_SESSION_SECRET: "s" })
+  assert.equal(c.host, "0.0.0.0")
+  assert.equal(c.port, 8080)
+  assert.equal(c.dataDir, path.resolve("/tmp/x"))
+  assert.equal(c.wikiPort, 18999)
+  assert.equal(c.trustProxy, true)
+  assert.equal(c.sessionSecret, "s")
+})

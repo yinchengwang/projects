@@ -55,7 +55,8 @@ async function main () {
     env: Object.assign({}, process.env, {
       PORT: String(PORT),
       UPUP_WIKI_PYTHON: "py -3.12",
-      UPUP_WIKI_PORT: String(WIKI_PORT)
+      UPUP_WIKI_PORT: String(WIKI_PORT),
+      UPUP_WIKI_WAIT_MS: "25000"
     }),
     stdio: ["ignore", "pipe", "pipe"]
   })

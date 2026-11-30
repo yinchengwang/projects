@@ -359,9 +359,10 @@ function createApp (opts) {
       if (externalDb) return externalDb
       return lazyDb
     },
-    listen: function (port) {
+    /** @param {number} port @param {string} [host] 监听地址，默认 127.0.0.1 */
+    listen: function (port, host) {
       return new Promise(function (resolve, reject) {
-        server.listen(port, "127.0.0.1", function () { resolve(server.address().port) })
+        server.listen(port, host || "127.0.0.1", function () { resolve(server.address().port) })
         server.on("error", reject)
       })
     },
