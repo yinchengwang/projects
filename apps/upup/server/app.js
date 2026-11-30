@@ -12,7 +12,7 @@ const path = require("node:path")
 
 const { createRouter, HttpError } = require("./router.js")
 const { createStaticHandler } = require("./static.js")
-const { checkBackends, checkRuntime } = require("./health.js")
+const { checkRuntime } = require("./health.js")
 const { registerAiTimerRoutes } = require("./aitimer.js")
 const { openDb, registerGamesRoutes } = require("./games-db.js")
 

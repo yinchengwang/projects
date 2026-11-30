@@ -5,8 +5,10 @@
 
 const test = require("node:test")
 const assert = require("node:assert")
-const { checkBackends, checkRuntime } = require("../../server/health.js")
+const fs = require("node:fs")
+const os = require("node:os")
 const path = require("node:path")
+const { checkBackends, checkRuntime } = require("../../server/health.js")
 
 test("checkBackends：study 恒在线，wiki 状态来自传入的 wikiState", async function () {
   const r = await checkBackends({ ready: true, error: null })
@@ -43,4 +45,38 @@ test("checkRuntime：数据目录不存在时 dataWritable=false", async functio
   const r = await checkRuntime(config, undefined)
   assert.strictEqual(r.dataWritable, false)
   assert.strictEqual(r.wiki.ok, false)
+})
+
+test("checkRuntime：真实可写目录 dataWritable=true 且不残留探针文件", async function () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "upup-health-"))
+  try {
+    const r = await checkRuntime({ dataDir: dir }, undefined)
+    assert.strictEqual(r.dataWritable, true)
+    const leftovers = fs.readdirSync(dir).filter(function (name) {
+      return name.indexOf(".upup-write-probe-") === 0
+    })
+    assert.deepStrictEqual(leftovers, [], "探针文件必须清理干净")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("checkRuntime：不可写目录 dataWritable=false（Windows 只读位不可靠则跳过）", async function (t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "upup-health-ro-"))
+  try {
+    fs.chmodSync(dir, 0o500)
+    if (process.platform !== "win32") {
+      const r = await checkRuntime({ dataDir: dir }, undefined)
+      assert.strictEqual(r.dataWritable, false)
+    } else {
+      // Windows 下 chmod 只读位语义不同：以「路径是文件而非目录」模拟写入失败。
+      const filePath = path.join(dir, "not-a-dir")
+      fs.writeFileSync(filePath, "x")
+      const r = await checkRuntime({ dataDir: filePath }, undefined)
+      assert.strictEqual(r.dataWritable, false)
+    }
+  } finally {
+    fs.chmodSync(dir, 0o700)
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
