@@ -99,3 +99,11 @@ node apps/upup/installer/build.js
 自带 Node 运行时、开始菜单与桌面入口，逐用户安装不需要管理员权限。
 wiki 的 Python 依赖不打入安装包。
 详见 [`upup/installer/README.md`](upup/installer/README.md)。
+
+## 远程部署
+
+部署模板在 [`upup/deploy/`](upup/deploy/README.md)（systemd unit、Nginx 示例、setup.sh）。
+
+> ⚠️ **安全警告**：当前 P2 版本**没有任何鉴权**。只允许在本地、内网或 VPN 里运行。
+> `HOST=0.0.0.0` 仅用于受控网络验证；**公网开放必须等 P3 鉴权完成且 HTTPS 配置就绪**，
+> 否则任何能访问端口的人都能读写全部模块数据。
