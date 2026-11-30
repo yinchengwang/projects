@@ -202,9 +202,12 @@ test("接口：/api/health 透传 wikiState（就绪与未就绪）", async func
   assert.strictEqual(r.status, 200)
   let body = JSON.parse(r.body)
   assert.strictEqual(body.ok, true)
+  assert.strictEqual(body.version, "1.0.0")
+  assert.ok(path.isAbsolute(body.dataDir), "dataDir 应为绝对路径")
+  assert.strictEqual(body.dataWritable, true)
   assert.strictEqual(body.study.ok, true)
   assert.strictEqual(body.wiki.ok, true)
-  assert.strictEqual(body.wiki.url, "/wiki/")
+  assert.strictEqual(body.wiki.error, null)
 })
 
 test("接口：/api/health 透传 wikiState 的未就绪错误文案", async function (t) {

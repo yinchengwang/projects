@@ -4,8 +4,8 @@
  *
  * 用 Node 24 内置的 node:sqlite，零第三方依赖。
  *
- * 数据库路径：环境变量 GAMES_DB_PATH 优先，默认 apps/web/data/games.db
- * （开发）。安装后由启动器指向 %LOCALAPPDATA%\WorkbenchApp\games.db。
+ * 数据库路径：环境变量 GAMES_DB_PATH 优先（启动器注入的安装目录），
+ * 否则由配置层的 dataDir 派生（UPUP_DATA_DIR，默认 apps/upup/data）。
  */
 
 const fs = require("node:fs")
@@ -65,7 +65,11 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
  */
 function defaultDbPath () {
   if (process.env.GAMES_DB_PATH) return process.env.GAMES_DB_PATH
-  return path.resolve(__dirname, "..", "data", "games.db")
+  // 与 config.js 共用 UPUP_DATA_DIR/默认 data 目录，避免两处各算一套路径。
+  const { loadConfig } = require("./config.js")
+  const dir = loadConfig(process.env).dataDir
+  fs.mkdirSync(dir, { recursive: true })
+  return path.join(dir, "games.db")
 }
 
 /**

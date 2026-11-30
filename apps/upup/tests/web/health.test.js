@@ -5,7 +5,8 @@
 
 const test = require("node:test")
 const assert = require("node:assert")
-const { checkBackends } = require("../../server/health.js")
+const { checkBackends, checkRuntime } = require("../../server/health.js")
+const path = require("node:path")
 
 test("checkBackends：study 恒在线，wiki 状态来自传入的 wikiState", async function () {
   const r = await checkBackends({ ready: true, error: null })
@@ -25,4 +26,21 @@ test("checkBackends：未传 wikiState 时给出默认未启动状态", async fu
   const r = await checkBackends()
   assert.strictEqual(r.wiki.ok, false)
   assert.strictEqual(r.wiki.error, "未启动")
+})
+
+test("checkRuntime：返回版本、数据目录、可写性与 wiki/study 状态", async function () {
+  const config = { dataDir: path.resolve(__dirname, "..", "..", "data") }
+  const r = await checkRuntime(config, { ready: true, error: null })
+  assert.strictEqual(r.version, "1.0.0")
+  assert.strictEqual(r.dataDir, config.dataDir)
+  assert.strictEqual(r.dataWritable, true)
+  assert.strictEqual(r.wiki.ok, true)
+  assert.strictEqual(r.study.ok, true)
+})
+
+test("checkRuntime：数据目录不存在时 dataWritable=false", async function () {
+  const config = { dataDir: path.join(__dirname, "no-such-dir-" + Date.now()) }
+  const r = await checkRuntime(config, undefined)
+  assert.strictEqual(r.dataWritable, false)
+  assert.strictEqual(r.wiki.ok, false)
 })

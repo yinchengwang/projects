@@ -12,7 +12,7 @@ const path = require("node:path")
 
 const { createRouter, HttpError } = require("./router.js")
 const { createStaticHandler } = require("./static.js")
-const { checkBackends } = require("./health.js")
+const { checkBackends, checkRuntime } = require("./health.js")
 const { registerAiTimerRoutes } = require("./aitimer.js")
 const { openDb, registerGamesRoutes } = require("./games-db.js")
 
@@ -110,9 +110,10 @@ function createApp (opts) {
     router.add(route.method, route.pattern, route.handler)
   })
 
-  // 后端在线状态：study 与 wiki 都随 upup 一同运行，wiki 状态来自子进程句柄
+  // 运行时健康检查：版本、数据目录可写性、wiki / study 状态
   router.add("GET", "/api/health", function (req, res) {
-    checkBackends(options.wikiState).then(function (result) {
+    const config = options.config || require("./config.js").loadConfig()
+    checkRuntime(config, options.wikiState).then(function (result) {
       sendJson(res, 200, Object.assign({ ok: true }, result))
     }).catch(function (err) {
       sendJson(res, 200, { ok: false, error: (err && err.message) || "健康检查失败" })
