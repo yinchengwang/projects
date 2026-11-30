@@ -1,8 +1,10 @@
 "use strict"
 const test = require("node:test")
 const assert = require("node:assert/strict")
+const fs = require("node:fs")
+const os = require("node:os")
 const path = require("node:path")
-const { loadConfig, DEFAULT_WIKI_WAIT_MS } = require("../../server/config.js")
+const { loadConfig, ensureSessionSecret, DEFAULT_WIKI_WAIT_MS, SESSION_SECRET_FILE } = require("../../server/config.js")
 
 test("默认值与端口校验", () => {
   const c = loadConfig({})
@@ -32,4 +34,27 @@ test("环境变量覆盖", () => {
   assert.equal(c.wikiPort, 18999)
   assert.equal(c.trustProxy, true)
   assert.equal(c.sessionSecret, "s")
+})
+
+test("sessionSecret 本地持久化：首次生成、重启复用；环境变量优先且不落盘", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "upup-secret-"))
+  const env = { UPUP_DATA_DIR: dir }
+  const first = loadConfig(env)
+  const saved = ensureSessionSecret(first, env)
+  assert.equal(saved, first.sessionSecret)
+  const file = path.join(dir, SESSION_SECRET_FILE)
+  assert.ok(fs.existsSync(file), "随机 secret 应落盘")
+  assert.equal(fs.readFileSync(file, "utf8"), saved)
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, "secret 文件权限应为 600")
+  }
+
+  const second = loadConfig(env)
+  assert.equal(second.sessionSecret, saved, "重启后应复用同一 secret")
+  assert.equal(ensureSessionSecret(second, env), saved)
+
+  const prod = loadConfig({ UPUP_SESSION_SECRET: "env-secret" })
+  assert.equal(prod.sessionSecret, "env-secret")
+  assert.equal(ensureSessionSecret(prod, { UPUP_SESSION_SECRET: "env-secret" }), "env-secret")
+  fs.rmSync(dir, { recursive: true, force: true })
 })

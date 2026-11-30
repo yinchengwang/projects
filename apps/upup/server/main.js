@@ -12,6 +12,24 @@ const path = require("node:path")
 const { createApp } = require("./app.js")
 
 /**
+ * `--create-user <email> <password>` 建号。返回 true 表示已处理，主流程应立即 return。
+ * @param {string[]} args process.argv.slice(2)
+ */
+function runCreateUser (args) {
+  if (args[0] !== "--create-user") return false
+  if (!args[1] || !args[2]) {
+    throw new Error("用法：node apps/upup/server/main.js --create-user <邮箱> <密码>")
+  }
+  const configModule = require("./config.js")
+  const config = configModule.loadConfig()
+  const secret = configModule.ensureSessionSecret(config)
+  const auth = require("./auth.js").createAuth(path.join(config.dataDir, "auth.db"), secret)
+  auth.createUser(args[1], args[2])
+  console.log("已创建用户：" + args[1])
+  return true
+}
+
+/**
  * 读取 .env 文件，把键塞进 process.env。已存在的环境变量优先。
  * @param {string} [file] 默认读 apps/upup/.env
  * @returns {object} 读到的键值对
@@ -67,8 +85,12 @@ function resolveDbPath (env) {
 }
 
 function main () {
+  // 建号分支必须在任何服务启动逻辑（含 wiki 子进程与信号处理器）之前 return。
+  if (runCreateUser(process.argv.slice(2))) return
   loadDotEnv()
   const config = require("./config.js").loadConfig()
+  // 把本地随机 sessionSecret 持久化，保证重启后会话不失效（生产走环境变量）。
+  require("./config.js").ensureSessionSecret(config)
   // 数据库目录：安装后指向安装目录，开发时在 apps/upup/data/
   process.env.GAMES_DB_PATH = resolveDbPath(process.env)
   // wiki 子进程：与主服务同生命周期；UPUP_WIKI_PYTHON 指向带依赖的解释器（本机 py -3.12）
@@ -119,4 +141,4 @@ if (require.main === module) {
   main()
 }
 
-module.exports = { main: main, loadDotEnv: loadDotEnv, resolveDbPath: resolveDbPath }
+module.exports = { main: main, loadDotEnv: loadDotEnv, resolveDbPath: resolveDbPath, runCreateUser: runCreateUser }
