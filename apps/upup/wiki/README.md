@@ -7,15 +7,15 @@
 要求 Python 3.11+。本应用是 `apps/` 下第一个带 pip 依赖与 HTTP 后端的应用（取舍见文末）。
 
 ```powershell
-cd C:\code\projects\apps\wiki-rag
+cd C:\code\projects\apps\upup\wiki
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python tools/ingest.py --project postgres
-python -m server.main
+py -3.12 -m server.main
 ```
 
-服务默认 `http://127.0.0.1:8000/`。
+服务默认 `http://127.0.0.1:18000/（也可由主服务反代：/wiki/）`。
 
 ```powershell
 python tools/ingest.py --project postgres   # 只重建指定库
@@ -35,7 +35,7 @@ python tools/ingest.py --all                # 重建语料里所有库
 | `/api/ask` | POST | 检索 + 抽取式回答 + 引用列表 + 检索抽屉数据 |
 | `/` | GET | 三栏静态页面 |
 
-门禁状态不是写死的：`tools/ingest.py` 实际以子进程运行 `projects/scripts/wiki/wiki_lint.py` 与 `wiki_refs.py`，把**退出码**写进 `metadata.json`，API 原样读出，任一非零即 `FAIL`。`wiki_refs.py` 需要该库的本地源码浅克隆，默认找 `projects/.cache/repos/<库名>`，可用 `WIKI_RAG_<库名大写>_REPO` 覆盖（如 `WIKI_RAG_POSTGRES_REPO`）。找不到源码仓时记 127 而非假装通过。
+门禁状态不是写死的：`tools/ingest.py` 实际以子进程运行 `projects/scripts/wiki/wiki_lint.py` 与 `wiki_refs.py`，把**退出码**写进 `metadata.json`，API 原样读出，任一非零即 `FAIL`。`wiki_refs.py` 需要该库的本地源码浅克隆，默认找 `projects/.cache/repos/<库名>`，可用 `UPUP_WIKI_<库名大写>_REPO（旧名 WIKI_RAG_* 仍兼容）` 覆盖（如 `UPUP_WIKI_POSTGRES_REPO`）。找不到源码仓时记 127 而非假装通过。
 
 ## 架构与数据流
 
@@ -53,7 +53,7 @@ docs/wiki/projects/<库>/*.md          ← 只读，不修改写作中的语料
 
 ## 分支与选型（计划 §1.3 要求写明）
 
-**向量库**：默认 `lancedb`（`0.41.0`，本机实测可装可跑）。另保留纯 NumPy + `.npy` 精确暴力检索后备，`WIKI_RAG_LANCEDB=0` 即切走；Windows 上装不上 lancedb 时就走这条。**不引入 chromadb**：依赖树过大，对百级页语料不划算。
+**向量库**：默认 `lancedb`（`0.41.0`，本机实测可装可跑）。另保留纯 NumPy + `.npy` 精确暴力检索后备，`UPUP_WIKI_LANCEDB=0` 即切走；Windows 上装不上 lancedb 时就走这条。**不引入 chromadb**：依赖树过大，对百级页语料不划算。
 
 **嵌入**：默认 `BAAI/bge-small-zh-v1.5`（离线加载，中文语料实测相关度明显优于英文 MiniLM）。加载失败（无模型缓存、无 torch、离线不下载）时，自动降级为纯 NumPy 的稳定 SHA-256 n-gram 特征哈希向量，并在 `/api/health` 返回 `embedding_backend=hash-fallback` + `embedding_warning`，前端顶栏显示「演示降级 · 哈希嵌入」。**这是演示用降级，不是语义嵌入**。换模型必须重建索引：向量维度或词表不同会让旧索引与查询维度不匹配，检索接口会返回明确的中文错误而不是静默出错。
 
@@ -81,7 +81,7 @@ python tools/smoke.py
 
 1. **首个 pip 依赖应用**：`requirements.txt` 逐行固定版本，只含检索、服务、测试所需包（FastAPI + uvicorn + numpy + lancedb + pyarrow + sentence-transformers + pytest），没有引入与检索/服务无关的包。
 2. **首个 Python HTTP 后端**：`server/` 提供 FastAPI 路由与静态文件托管。理由是混合检索、离线嵌入与索引持久化在纯静态前端里做不到；本应用独立于其他 app，也不接主核 `engine/db`。
-3. **保留了既有前端的核心取向**：`web/` 仍是纯静态 HTML/CSS/JS —— 零构建、零 CDN、零外部字体、无框架，与其他 apps 一致。
+3. **保留了既有前端的核心取向**：`client/wiki/` 仍是纯静态 HTML/CSS/JS —— 零构建、零 CDN、零外部字体、无框架，与其他 apps 一致。
 
 ## 目录
 
@@ -89,7 +89,7 @@ python tools/smoke.py
 server/  main.py（uvicorn 入口）、app.py、api_search.py、api_library.py、config.py
 core/    chunker / embedder / bm25 / fusion / extractive / wiki_source
 index/   build_index.py（IndexStore + 检索）、data/（产物，gitignore）
-web/     index.html / app.js / style.css
+client/wiki/   index.html / app.js / style.css（由 apps/upup/server 反代到 /wiki/）
 tests/   test_chunker / test_fusion / test_extractive / test_api / test_ingest
 tools/   ingest.py（全量/增量入库 CLI，跑真实门禁）、smoke.py（端到端冒烟与引用回源断言）
 ```

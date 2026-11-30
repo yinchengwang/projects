@@ -10,8 +10,8 @@ function createWikiProxy(getState) {
     const state = getState()
     if (!state.ready) {
       const msg = state.error || "Wiki 服务正在启动，请稍候"
-      res.writeHead(503, { "Content-Type": "text/html; charset=utf-8" })
-      res.end("<!doctype html><title>upup · Wiki</title><p>" + msg + "</p>")
+      res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" })
+      res.end(JSON.stringify({ error: msg }))
       return
     }
     const proxyReq = http.request({
@@ -22,8 +22,14 @@ function createWikiProxy(getState) {
       proxyRes.pipe(res)
     })
     proxyReq.on("error", function (err) {
-      res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" })
-      res.end("Wiki 服务连接失败：" + (err && err.code || "未知错误"))
+      const msg = "Wiki 服务连接失败：" + (err && err.code || "未知错误")
+      // 上游在响应已 pipe 之后断开：此时不能再写头，否则 ERR_HTTP_HEADERS_SENT 会崩主服务。
+      if (res.headersSent || res.writableEnded) {
+        res.destroy()
+        return
+      }
+      res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" })
+      res.end(JSON.stringify({ error: msg }))
     })
     if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") req.pipe(proxyReq)
     else proxyReq.end()

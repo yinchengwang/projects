@@ -79,9 +79,29 @@ function main () {
     wikiState.error = result.error
     wikiState.stop = result.stop
     if (result.error) console.warn("[upup] " + result.error)
+  }).catch(function (err) {
+    // startWikiProcess 内部已经吞掉大部分异常；这里兜住意外 rejection，保持 ready=false。
+    wikiState.ready = false
+    wikiState.error = String(err && err.message || err)
+    console.warn("[upup] wiki 子进程启动失败：" + wikiState.error)
   })
 
   const app = createApp({ wikiState: wikiState })
+  // 信号处理器：退出前关闭 HTTP 服务、DB 与 wiki 子进程，避免 Python 变孤儿。
+  let shuttingDown = false
+  const shutdown = function (signal) {
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log("收到 " + signal + "，正在关闭服务…")
+    Promise.resolve()
+      .then(function () { return wikiState.stop() })
+      .then(function () { return app.close() })
+      .catch(function (err) { console.error("关服出错：" + (err && err.message || err)) })
+      .then(function () { process.exit(0) })
+  }
+  process.on("SIGINT", function () { shutdown("SIGINT") })
+  process.on("SIGTERM", function () { shutdown("SIGTERM") })
+
   app.listen(port).then(function (p) {
     console.log("应用已启动：http://127.0.0.1:" + p)
   }).catch(function (err) {

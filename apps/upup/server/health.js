@@ -2,19 +2,20 @@
 /**
  * health.js —— 后端在线状态探测
  *
- * study-hub(5174) 与 wiki-rag(8000) 是**独立进程**，可能没启动。
- * 合并应用的外壳要能告诉用户「哪个还没起来」，而不是让用户点进去才发现。
+ * study 已合并进本服务（/study/），wiki 也以内部子进程 + /wiki/ 反代运行，
+ * 两者都不再需要独立端口。这里探测 study 的历史独立端口（兼容外部部署）与
+ * 本服务自己的 /wiki/api/health（反代到内部 Python 子进程）。
  *
  * 零依赖：用 node:http 发一个 GET，不引第三方 HTTP 客户端。
  */
 
 const http = require("node:http")
 
-/** study-hub 的地址（独立端口） */
+/** study 的历史独立地址（外部部署仍可通过 STUDY_HUB_URL 指定） */
 const STUDY_URL = process.env.STUDY_HUB_URL || "http://127.0.0.1:5174"
 
-/** wiki-rag 的地址（独立端口，Python） */
-const WIKI_URL = process.env.WIKI_RAG_URL || "http://127.0.0.1:8000"
+/** wiki 现在由本服务反代，探测的是自己的 /wiki/api/health 路径 */
+const WIKI_URL = "/wiki/api/health"
 
 /**
  * 探测一个 URL 是否可达。
@@ -38,17 +39,23 @@ function probe (url, timeoutMs, selfPort) {
       resolve(result)
     }
 
+    // 相对路径（如 /wiki/api/health）：探本服务自己，端口从 selfPort 取，
+    // 这类探测是反代到内部子进程，不算「自己探自己」，不做跳过。
+    const isRelative = String(url).charAt(0) === "/"
     let parsed
-    try {
-      parsed = new URL(url)
-    } catch (e) {
-      done({ ok: false, error: "地址不合法：" + url })
-      return
-    }
-
-    if (selfPort && parsed.port && Number(parsed.port) === Number(selfPort)) {
-      done({ ok: false, error: "目标端口就是本服务，已跳过探测" })
-      return
+    if (isRelative) {
+      parsed = { hostname: "127.0.0.1", port: selfPort || 80, pathname: url.split("?")[0], search: url.indexOf("?") === -1 ? "" : url.slice(url.indexOf("?")) }
+    } else {
+      try {
+        parsed = new URL(url)
+      } catch (e) {
+        done({ ok: false, error: "地址不合法：" + url })
+        return
+      }
+      if (selfPort && parsed.port && Number(parsed.port) === Number(selfPort)) {
+        done({ ok: false, error: "目标端口就是本服务，已跳过探测" })
+        return
+      }
     }
 
     const req = http.request(
@@ -86,7 +93,7 @@ function probe (url, timeoutMs, selfPort) {
 function checkBackends (selfPort) {
   return Promise.all([
     probe(STUDY_URL + "/api/health", undefined, selfPort),
-    probe(WIKI_URL + "/api/health", undefined, selfPort)
+    probe(WIKI_URL, undefined, selfPort)
   ]).then(function (results) {
     return {
       study: {
@@ -101,7 +108,7 @@ function checkBackends (selfPort) {
         status: results[1].status,
         error: results[1].error,
         url: WIKI_URL,
-        hint: results[1].ok ? "" : "Wiki 检索未启动，请运行：cd apps/wiki-rag && python -m server.main"
+        hint: results[1].ok ? "" : "Wiki 检索未就绪，请稍候或检查 /wiki/api/health"
       }
     }
   })

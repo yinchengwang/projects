@@ -7,11 +7,10 @@ from pathlib import Path
 from typing import Any
 
 APP_ROOT = Path(__file__).resolve().parent.parent
-PROJECTS_ROOT = APP_ROOT.parent.parent
 sys.path.insert(0, str(APP_ROOT))
 
 from index.build_index import IndexStore
-from server.config import get_settings
+from server.config import PROJECTS_ROOT, get_settings  # noqa: E402
 
 
 def _run_gate(script: Path, args: list[str], cwd: Path) -> int:
@@ -31,7 +30,7 @@ def ingest_project(project: str, corpus_root: Path | None = None,
 
     scripts = PROJECTS_ROOT / "scripts" / "wiki"
     gates = {"wiki_lint": _run_gate(scripts / "wiki_lint.py", [str(pages)], PROJECTS_ROOT)}
-    override = os.getenv(f"WIKI_RAG_{project.upper()}_REPO")
+    override = os.getenv(f"UPUP_WIKI_{project.upper()}_REPO", os.getenv(f"WIKI_RAG_{project.upper()}_REPO"))
     repo = Path(override).expanduser().resolve() if override else PROJECTS_ROOT / ".cache" / "repos" / project
     if repo.is_dir():
         gates["wiki_refs"] = _run_gate(

@@ -270,7 +270,7 @@ function createApp (opts) {
   const studyDataDir = process.env.UPUP_DATA_DIR
     ? path.join(process.env.UPUP_DATA_DIR, "study")
     : path.join(ROOT, "data", "study")
-  const studyDbPath = path.join(studyDataDir, "app.db")
+  const studyDbPath = options.studyDbPath || path.join(studyDataDir, "app.db")
   const studyApp = createStudyApp({ dbPath: studyDbPath })
   const studyHandler = studyApp._handler || null
   let studyClosed = false

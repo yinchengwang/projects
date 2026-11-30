@@ -59,7 +59,7 @@ def source_repo_for(project: str, corpus_root: Path, data_root: Path) -> Path | 
     import os
     from server.config import PROJECTS_ROOT
 
-    override = os.getenv(f"WIKI_RAG_{project.upper()}_REPO")
+    override = os.getenv(f"UPUP_WIKI_{project.upper()}_REPO", os.getenv(f"WIKI_RAG_{project.upper()}_REPO"))
     candidates = [Path(override)] if override else []
     catalog = PROJECTS_ROOT / "docs" / "wiki" / "catalog-projects.yml"
     # 不额外引入 YAML 解析器：显式配置优先，默认尝试仓库缓存目录。

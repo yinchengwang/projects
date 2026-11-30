@@ -49,25 +49,39 @@ async function startWikiProcess(opts) {
   }
   child.stdout.on("data", d => process.stdout.write("[wiki] " + d))
   child.stderr.on("data", d => process.stderr.write("[wiki] " + d))
-  const deadline = Date.now() + (options.waitMs === undefined || options.waitMs === null ? 15000 : Number(options.waitMs))
+  const waitMs = options.waitMs === undefined || options.waitMs === null ? 15000 : Number(options.waitMs)
+  const deadline = Date.now() + waitMs
+  // stop 幂等：已退出直接 resolve；SIGKILL 定时器保存并在退出后清理。
+  function makeStop () {
+    let killTimer = null
+    return function stop () {
+      return new Promise(function (resolve) {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve()
+        child.once("exit", function () {
+          if (killTimer) { clearTimeout(killTimer); killTimer = null }
+          resolve()
+        })
+        child.kill("SIGTERM")
+        if (typeof child.kill === "function") {
+          killTimer = setTimeout(function () {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+          }, 3000)
+          if (killTimer.unref) killTimer.unref()
+        }
+      })
+    }
+  }
   while (Date.now() < deadline) {
     if (spawnError) break
     if (await probeHealth(port, 1000)) {
-      return {
-        port: port, child: child,
-        stop: () => new Promise(resolve => {
-          child.once("exit", resolve)
-          child.kill("SIGTERM")
-          setTimeout(() => child.kill("SIGKILL"), 3000).unref()
-        }),
-        error: null
-      }
+      return { port: port, child: child, stop: makeStop(), error: null }
     }
     await new Promise(r => setTimeout(r, 300))
   }
   child.kill("SIGTERM")
-  return { port: port, child: child, stop: async () => { child.kill("SIGKILL") },
-    error: spawnError ? String(spawnError.message || spawnError) : "Wiki 服务未在 15 秒内就绪（可能未安装 Python 依赖）" }
+  return { port: port, child: child, stop: makeStop(),
+    error: spawnError ? String(spawnError.message || spawnError)
+      : "Wiki 服务未在 " + Math.round(waitMs / 1000) + " 秒内就绪（可能未安装 Python 依赖）" }
 }
 
 module.exports = { startWikiProcess, probeHealth, WIKI_ROOT }

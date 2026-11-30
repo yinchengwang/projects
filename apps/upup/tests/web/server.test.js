@@ -136,13 +136,11 @@ test("外壳：首页含六个模块导航入口", async function (t) {
 
   const r = await request(app.server, "/")
   assert.strictEqual(r.status, 200)
-  // 四个本页模块 + 两个独立服务（后者走各自端口，不再是 /study/ 与 /wiki/ 本地路径）
-  const expected = ["/workbench/", "/knowledge/", "/trip/", "/games/"]
+  // 四个本页模块 + study / wiki（均已合并进本服务的子路径）
+  const expected = ["/workbench/", "/knowledge/", "/trip/", "/games/", "/study/", "/wiki/"]
   expected.forEach(function (href) {
     assert.ok(r.body.indexOf(href) >= 0, "外壳应含入口：" + href)
   })
-  assert.ok(r.body.indexOf("127.0.0.1:5174") >= 0, "外壳应含学习中枢的独立端口入口")
-  assert.ok(r.body.indexOf("127.0.0.1:8000") >= 0, "外壳应含 Wiki 检索的独立端口入口")
 })
 
 test("workbench 模块的页面能被访问", async function (t) {
@@ -181,14 +179,14 @@ test("外壳：四个本页模块入口齐全", async function (t) {
   })
 })
 
-test("外壳：两个独立服务指向各自端口且开新标签页", async function (t) {
+test("外壳：study 与 wiki 入口走本服务子路径且开新标签页", async function (t) {
   const app = createApp({ webRoot: path.resolve(__dirname, "..", "..", "client"), routes: [] })
   await app.listen(0)
   t.after(function () { return app.close() })
 
   const r = await request(app.server, "/")
-  assert.ok(r.body.indexOf("http://127.0.0.1:5174/") >= 0, "应含 study-hub 的独立端口链接")
-  assert.ok(r.body.indexOf("http://127.0.0.1:8000/") >= 0, "应含 wiki-rag 的独立端口链接")
+  assert.ok(r.body.indexOf('href="/study/"') >= 0, "应含学习中枢的本服务子路径链接")
+  assert.ok(r.body.indexOf('href="/wiki/"') >= 0, "应含 Wiki 检索的本服务子路径链接")
   assert.ok(r.body.indexOf('target="_blank"') >= 0, "独立服务应开新标签页")
   assert.ok(r.body.indexOf("/shell.js") >= 0, "外壳应引入在线状态脚本")
 })
