@@ -264,9 +264,30 @@ function createApp (opts) {
   // 传 provider 时是懒加载 —— 只有真被访问到才开库。
   registerGamesRoutes(router, sendJson, gamesDbSource)
 
+  // study 前缀分发：剥掉 /study 后交给 study app（路由 + 静态资源，业务 handler 零改动）
+  const { createApp: createStudyApp } = require("./study/app.js")
+  const studyApp = createStudyApp({ dbPath: ":memory:" })
+  const studyHandler = studyApp._handler || null
+
   const server = http.createServer(function (req, res) {
     const rawUrl = req.url || "/"
     const rawPath = rawUrl.split("?")[0]
+
+    // /study 无尾斜杠跳到 /study/；/study/ 本身直接交给 study 静态根，
+    // 否则按简报原文会把 /study/ 重定向到自己，形成死循环。
+    if (rawPath === "/study") {
+      res.writeHead(302, { Location: "/study/" })
+      res.end()
+      return
+    }
+    if (rawPath.indexOf("/study/") === 0) {
+      const inner = rawUrl.slice("/study".length) || "/"
+      if (studyHandler) {
+        studyHandler(req, inner, res)
+        return
+      }
+    }
+
     const query = new URLSearchParams(rawUrl.indexOf("?") === -1 ? "" : rawUrl.slice(rawUrl.indexOf("?") + 1))
     const found = router.find(req.method, rawPath)
 
