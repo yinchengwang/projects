@@ -1,0 +1,106 @@
+---
+project: faiss
+page_type: overview
+display_name: Faiss
+repo: https://github.com/facebookresearch/faiss
+license: MIT
+language: C++
+stars: 41873
+stars_as_of: 2026-11-23
+refs:
+  - path: faiss/Index.h
+    symbols: [Index, SearchParameters]
+  - path: faiss/IndexIVF.h
+    symbols: [IndexIVFInterface, SearchParametersIVF]
+  - path: faiss/impl/ProductQuantizer.cpp
+    symbols: [ProductQuantizer]
+  - path: faiss/impl/HNSW.cpp
+    symbols: [HNSW, search_level_0]
+  - path: faiss/impl/index_write.cpp
+    symbols: [write_index]
+---
+## 一句话职责
+
+Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻」做成一套可组合的 `Index` 类族，覆盖 IVF、PQ、HNSW 与 GPU。
+
+## 机制是什么
+
+**faiss 的核心思想是「一切皆 Index」。** `Index.h` 用 `struct Index` 统一 `train` / `add` / `search` 三种动作，所有向量以紧凑 row-major `x[i*d+j]` 存放；`SearchParameters` 作为独立参数基类，让每种索引族有自己的旋钮子类。`index_factory` 再往上加一层字符串 DSL（`IVF4096,PQ16` 一行即构造复合索引）。
+
+**三个独有的机制面构成本组页面的骨架：**
+
+- **IVF（倒排文件）**：`Level1Quantizer` 把量化器训练与桶存储解耦，`IndexIVF::search1` 走「粗量化 → 预取 → 逐桶扫描」三段式，`SearchParametersIVF` 暴露 `nprobe` / `max_codes` / `max_empty_result_buckets` 等预算旋钮；`InvertedLists` 家族让桶后端可换（内存数组 / mmap 磁盘 / 分块组合）。
+- **压缩量化**：`ProductQuantizer` 把 d 维切成 M 段各自 k-means，`code_size = ceil(nbits*M/8)`；`IndexPQ` 用 ADC 查表算近似距离，并提供 polysemous / SDC 四种搜索模式；`ScalarQuantizer` 内置高斯 Lloyd-Max 最优码本，逐维量化。
+- **HNSW 图**：`HNSW` 用 `random_level` 生成层级、`shrink_neighbor_list` 的启发式连边、`MinimaxHeapT` 双堆束搜索；`efConstruction` / `efSearch` 控制构建与查询预算。
+
+**再往外是三类「胶水」机制**：`IndexRefine` 两阶段重排、`IndexIDMap` 业务 ID 映射、`IndexShards` 分片组合；`write_index` / `read_index` 用 fourcc 标签递归序列化；`GpuIndexIVFPQ` 用预计算表把 PQ 扫描搬上 GPU。
+
+## 怎么实现的
+
+本文按 5 个机制域、共 10 篇机制页组织，**每组恰好 2 篇**：
+
+**A 索引抽象与暴力检索。** `a01` 讲 `Index` 的字段与纯虚接口、`SearchParameters` 的所有权纪律，以及 `index_factory` 的正则 DSL（`find_matching_parentheses` 的括号配对报错、`IDMap` 前后缀递归包裹）。`a02` 讲 `IndexFlat` 的零压缩码数组、L2 最大堆/IP 最小堆的 Top-K 选择、`IndexFlatCodes` 的模板方法（`sa_encode` / distance computer），以及 mmap 视图不可 `reset` 的生命周期约束。
+
+**B IVF 倒排与聚类。** `b01` 讲 `search1` 的 `nprobe = min(nlist, ...)` 钳制、`quantizer->search` 与 `prefetch_lists` 的两段计时、五步逐桶循环，以及 `InvertedLists` 的 RAII 视图 `ScopedCodes` / `ScopedIds`。`b02` 讲 `Clustering` 以 Index 为分配器的 Lloyd 迭代、`nredo` 取最优、`nx == k` 的边界退化，以及 `IndexIVFFlat` 如何消费聚类结果（`add_core` 按桶号分给 OpenMP 线程）。
+
+**C 量化与压缩。** `c01` 讲 PQ 的 `dsub` / `ksub` / `code_size` 推导、并行训练切片、为向量化保留冗余距离缓冲，以及 `IndexPQ` 的 `ST_PQ` / polysemous / `ST_SDC` 四模式。`c02` 讲 `kLloydMaxCentroids1/2/3/4/8` 高斯最优码本、四种开箱即训练的 qtype、`select_InvertedListScanner` 的复用，以及 Codec 接口带来的可组合性。
+
+**D 图索引与组合器。** `d01` 讲 HNSW 的层概率公式、`offsets + neighbors` 扁平数组、`shrink_neighbor_list` 的邻居剔除启发式、`count_below(efSearch)` 与 `nstep > efSearch` 双停止条件。`d02` 讲 `IndexRefine` 的 `k_base = k*k_factor` 两阶段重排、`IndexIDMap` 强制 `add_with_ids`、`IndexShards` 的同构校验与标签平移。
+
+**E 序列化与加速。** `e01` 讲 fourcc 类型标签 + 递归 `write_index`、`IO_FLAG_*` 位标志（尤其 `IO_FLAG_MMAP_IFC` 的临时方案标注）与反序列化的循环限制。`e02` 讲 `verifyPQSettings_` 的共享内存预算校验、`copyFrom` 的 CPU→GPU 搬运限制、预计算表与 `appendVectors_` 的子空间批量编码。
+
+**盘点范围**：`.cache/repos/faiss` 浅克隆 `ee640eefc8a46e241d0d374c23ff5e4d90ce6ce7`；源码主体 `faiss/` 606 文件 / 约 18.7 万行（`impl/` 185 文件 / 6.2 万行，根 124 文件 / 4.3 万行，`gpu/` 137 文件 / 3.2 万行，`utils/` 94 文件 / 2.6 万行，`invlists/` 14 文件 / 4593 行）。`tests/` 167 文件 / 6.5 万行不建页。
+
+## 关键取舍
+
+**faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
+
+**第二个取舍是「压缩有损、结构可组合」。** PQ/SQ 以精度换内存，`IndexRefine` 再通过两阶段把精度补回来；组合器让小索引拼成大系统。
+
+**第三个取舍是「存储与算法解耦」。** `InvertedLists` 让 IVF 的桶后端可换，`SearchParameters` 让旋钮与主体分离，`Codec` 接口让量化器可复用。
+
+**第四个取舍是「兼容与防御优先」。** 序列化连「may not be useful」的字段也写；反序列化加循环限制与溢出检查；GPU 构造期做资源校验。
+
+**与主核（多模态数据库内核 `engine/db/`，PostgreSQL 风格）的关系**：**两者在「分区/索引/压缩/持久化」五个问题上同构，但可观测性差距明显**。faiss 的 IVF 对应主核分区与页目录；PQ/SQ 压缩对应 TOAST 与列式 `vstore`；HNSW 图对应主核手写的 `hnsw.c` / `vindex.c`（定长记录、checkpoint 式持久化、崩溃重建）；组合器对应 `pg_inherits` 与 `IndexAmRoutine`；fourcc 序列化对应页类型字节与 `H_LSN` / `H_CKSUM`。**faiss 把 do 做到极致，主核把 why 与 what-state 做成系统视图**：`pg_settings.source`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE`、`pg_index.indisvalid` 在 faiss 里没有对等物。
+
+**与 AI 工程的关系**：**faiss 的十个机制对 agent 系统直接可用**。其一，**接口要薄**：训练/添加/搜索三类动作撑起全库。其二，**旋钮要显式**：精度/速度权衡交给调用方。其三，**存储与算法解耦**：换后端不改循环。其四，**索引当派生结构**：可重建就不记日志。其五，**约束前置**：构造期校验资源。其六，**压缩可度量**：报告压缩率与误差。其七，**执行路径可解释**：agent 应报告探了哪些桶、卡在哪。其八，**配置可回读**：索引描述要可持久化、可审计。其九，**组合拓扑可查询**：报告索引由什么组成。其十，**反序列化当不可信输入**：循环限制与校验和。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `faiss/Index.h` | `Index` | 统一索引抽象（441 行） |
+| `faiss/index_factory.cpp` | `index_factory` | 字符串工厂（1407 行） |
+| `faiss/IndexIVF.cpp` | `search1` | IVF 逐桶搜索（1859 行） |
+| `faiss/Clustering.cpp` | `Clustering` | k-means 迭代（648 行） |
+| `faiss/impl/ProductQuantizer.cpp` | `ProductQuantizer` | 乘积量化（978 行） |
+| `faiss/impl/ScalarQuantizer.cpp` | `ScalarQuantizer` | 标量量化（743 行） |
+| `faiss/impl/HNSW.cpp` | `HNSW` | 分层图（2057 行） |
+| `faiss/IndexRefine.cpp` | `IndexRefine` | 两阶段重排（398 行） |
+| `faiss/impl/index_write.cpp` | `write_index` | fourcc 序列化（1534 行） |
+| `faiss/gpu/GpuIndexIVFPQ.cu` | `GpuIndexIVFPQ` | GPU IVFPQ（623 行） |
+
+## 参考
+
+- [faiss 源码仓库](https://github.com/facebookresearch/faiss)
+- [faiss Wiki](https://github.com/facebookresearch/faiss/wiki)
+- [PQ 原始论文（Jégou et al.）](https://hal.inria.fr/inria-00548536)
+- [HNSW 原始论文（Malkov & Yashunin）](https://arxiv.org/abs/1603.09320)
+
+## 与主核 / AI 的关系
+
+faiss 与主核（多模态数据库内核 `engine/db/`）在五个核心问题上给出同构的答案，但可观测性差距明显——**这五个同构点恰好是本组 10 篇机制页的骨架**。
+
+**其一，分区与两级寻址。** IVF 的 `nlist` 桶 + `nprobe` 探桶，对应主核的分区与 `row_id / k` 页目录——**先定位局部、再局部扫描**。
+
+**其二，压缩与存储。** PQ/SQ 用定长码换内存，对应主核的列式 `vstore`（每向量 `dim*4` 字节、页内连续）与 TOAST 分块压缩——**都是用固定长度换算术寻址**；区别在于主核保留 fp32 精度，faiss 选择有损压缩。
+
+**其三，图索引的持久化哲学。** 主核 `vindex.h` 明确「索引是从数据重建的……插入路径上一条索引日志都不用写」，崩溃后 `reindex`；faiss 的 `write_index` 把图整份序列化——**都把图当派生结构**，主核的恢复策略更系统。
+
+**其四，组合结构。** `IndexRefine` / `IndexShards` 是 C++ 对象，外部看不到拓扑；主核用 `pg_inherits` / `pg_partitioned_table` 把组合关系做成系统目录，`EXPLAIN` 可展示——**可查询性主核更强**。
+
+**其五，持久化格式。** faiss 的 fourcc 只标类型不标版本；主核有 `H_LSN` / `H_CKSUM` 页头、`pg_control` 版本与重放幂等——**版本、校验和、恢复语义在主核是系统级纪律**。
+
+**但有一处成熟度差距值得警惕：「do 与 why/what-state 的分离」。** **faiss 把 do（检索）做到极致，`nprobe` / `efSearch` / `k_factor` 一应俱全；主核额外把 why（配置来源 `pg_settings.source`）、what-state（索引状态 `pg_index.indisvalid`、使用统计 `pg_stat_user_indexes.idx_scan`）、how-much（`EXPLAIN ANALYZE` 的实际耗时/行数）做成可查询的系统视图**——**「系统当前处于什么状态、为什么这样、跑了什么、花了多少」必须能回答**。
+
+**对 AI 工程，faiss 的机制直接可用。** 其一，**接口要薄**：三类动作撑起全库。其二，**旋钮要显式**：权衡交给调用方。其三，**存储与算法解耦**：换后端不改循环。其四，**索引当派生结构**：可重建就不记日志。其五，**约束前置**：构造期校验资源。其六，**压缩可度量**：报告误差与收益。其七，**执行路径可解释**：报告探了哪些桶。其八，**配置可回读**：索引描述可审计。其九，**组合拓扑可查询**：报告索引组成。其十，**持久化可校验**：版本 + 校验和 + 幂等恢复。

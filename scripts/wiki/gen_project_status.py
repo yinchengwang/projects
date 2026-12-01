@@ -70,6 +70,8 @@ GATES_PASS_PROJECTS = {
     "open-webui": "待阶段 0B 扩展后入 wiki-rag",
     "anythingllm": "待阶段 0B 扩展后入 wiki-rag",
     "fastgpt": "待阶段 0B 扩展后入 wiki-rag",
+    "faiss": "待阶段 0B 扩展后入 wiki-rag",
+    "tigerbeetle": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
