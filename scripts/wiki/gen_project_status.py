@@ -83,6 +83,7 @@ GATES_PASS_PROJECTS = {
     "graphiti": "待阶段 0B 扩展后入 wiki-rag",
     "flashrag": "待阶段 0B 扩展后入 wiki-rag",
     "mem0": "待阶段 0B 扩展后入 wiki-rag",
+    "swe-agent": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
