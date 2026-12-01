@@ -46,25 +46,39 @@
   }
 
   /**
+   * 销毁当前远端实例并把未同步写冲刷到服务端（切换账号前调用）。
+   *
+   * 时机至关重要：必须在 POST /api/login 之前、cookie 仍是旧账号时执行，
+   * 否则旧实例的脏数据会带着新账号 cookie 写进新桶。
+   * 用 keepalive=true 冲涮：失败路径 remote-storage 内部已写镜像，
+   * 此时 dispose(false) 保留镜像；成功才 dispose(true) 清镜像。
+   * @returns {Promise<void>}
+   */
+  function retireRemoteStorage () {
+    const previous = root.UPUP_REMOTE_STORAGE
+    if (!previous || typeof previous.dispose !== "function") return Promise.resolve()
+    return Promise.resolve(previous.flush({ keepalive: true }))
+      .then(function (ok) {
+        // flush 成功（true）→ 服务端已收到且内部已清镜像；失败（false）→ 内部已写镜像，必须保留。
+        previous.dispose(ok === true)
+      }, function () {
+        // 异常也按失败处理：宁可留镜像，也不能丢用户数据。
+        previous.dispose(false)
+      })
+      .then(function () {
+        if (root.UPUP_REMOTE_STORAGE === previous) root.UPUP_REMOTE_STORAGE = undefined
+      })
+  }
+
+  /**
    * 建立远端存储并完成首次快照拉取。
-   * 切换账号时必须先销毁旧实例（先 flush 未同步写、再摘监听/清镜像），
-   * 否则旧实例的 pagehide 监听会带着新 cookie 把上一账号的数据写进新桶。
+   * 调用方在切换账号前必须先 retireRemoteStorage()（见 login.js）；
+   * 这里只负责建立新实例并 hydrate，不再隐式销毁旧实例。
    * @returns {Promise<object>} 远端存储实例（已挂到 window）
    */
   function enableRemoteStorage () {
     if (!root.CJS) return Promise.reject(new Error("cjs-loader 未加载"))
-    const previous = root.UPUP_REMOTE_STORAGE
-    const retire = function () {
-      if (!previous || typeof previous.dispose !== "function") return Promise.resolve()
-      // flush 只发旧实例的 PATCH，用当前（旧）cookie；发完再 dispose。
-      return Promise.resolve(previous.flush()).catch(function () {}).then(function () {
-        previous.dispose(true)
-        if (root.UPUP_REMOTE_STORAGE === previous) root.UPUP_REMOTE_STORAGE = undefined
-      })
-    }
-    return retire().then(function () {
-      return root.CJS.load("/shared/core/remote-storage.js")
-    }).then(function (mod) {
+    return root.CJS.load("/shared/core/remote-storage.js").then(function (mod) {
       return fetchUserId().then(function (userId) {
         const remote = mod.createRemoteStorage(function (url, opts) {
           return root.fetch(url, opts)
@@ -100,6 +114,7 @@
   const api = {
     bootstrap: bootstrap,
     enableRemoteStorage: enableRemoteStorage,
+    retireRemoteStorage: retireRemoteStorage,
     disableRemoteStorage: disableRemoteStorage,
     fetchUserId: fetchUserId,
     ready: null

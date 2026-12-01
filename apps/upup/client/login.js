@@ -7,7 +7,7 @@
  * 已登录时显示「退出登录」：登出请求失败也会销毁远端实例并跳首页，
  * 避免旧实例的卸载监听把上一账号的数据写进共享镜像。
  */
-(function () {
+;(function () {
   "use strict"
 
   const form = document.querySelector("#login-form")
@@ -40,13 +40,20 @@
       event.preventDefault()
       showError("")
       if (submit) submit.disabled = true
-      fetch("/api/login", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          email: document.querySelector("#email").value,
-          password: document.querySelector("#password").value
+      // 关键：先在旧 cookie（账号 A）下冲刷旧实例并销毁，再发 /api/login 换 B 的 cookie。
+      // 否则旧实例的脏数据会带着 B 的 cookie 写进 B 的桶。
+      const retire = window.UPUP_SESSION && typeof window.UPUP_SESSION.retireRemoteStorage === "function"
+        ? window.UPUP_SESSION.retireRemoteStorage()
+        : Promise.resolve()
+      retire.then(function () {
+        return fetch("/api/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            email: document.querySelector("#email").value,
+            password: document.querySelector("#password").value
+          })
         })
       }).then(function (res) {
         return res.json().then(function (body) { return { ok: res.ok, body: body } })
