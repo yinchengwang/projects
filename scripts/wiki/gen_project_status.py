@@ -78,6 +78,9 @@ GATES_PASS_PROJECTS = {
     "milvus": "待阶段 0B 扩展后入 wiki-rag",
     "onyx": "待阶段 0B 扩展后入 wiki-rag",
     "prometheus": "待阶段 0B 扩展后入 wiki-rag",
+    "txtai": "待阶段 0B 扩展后入 wiki-rag",
+    "docling": "待阶段 0B 扩展后入 wiki-rag",
+    "graphiti": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
