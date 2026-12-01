@@ -244,6 +244,9 @@ test("units 表：upsert / get / list / count / replace", function () {
 test("sessions 表：插入 / 改 / 取 / 列表 / 取未关闭的", function () {
   const db = openDb(":memory:")
   const store = createStore(db)
+  const { withUser } = require("../../server/study/db.js")
+  // P3b：sessions 已按用户隔离；测试显式在 user 0 上下文里跑，语义与单机模式一致。
+  return withUser(0, function () {
   store.insertSession({
     id: "s1",
     started_at: "2026-11-12T01:00:00.000Z",
@@ -275,8 +278,8 @@ test("sessions 表：插入 / 改 / 取 / 列表 / 取未关闭的", function ()
   store.updateSession("s2", { ended_at: "2026-11-12T04:00:00.000Z" })
   assert.equal(store.getLatestOpenSession(), undefined)
   db.close()
+  })
 })
-
 test("session_queue 表：整体覆盖 / 列出 / 改状态 / 数完成数", function () {
   const db = openDb(":memory:")
   const store = createStore(db)

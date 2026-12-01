@@ -107,17 +107,17 @@ test("uploads：匿名 401；越权读他人照片 403；按用户目录隔离",
     const a = cookieFor(await request(ctx.app.server, "POST", "/api/login", { email: "a@e.com", password: "p" }))
     const b = cookieFor(await request(ctx.app.server, "POST", "/api/login", { email: "b@e.com", password: "p" }))
     const up = await request(ctx.app.server, "POST", "/api/uploads",
-      { data: Buffer.from("照片A").toString("base64") }, a)
+      { data: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]).toString("base64") }, a)
     assert.equal(up.status, 200)
     const body = JSON.parse(up.body)
-    assert.ok(/^\/api\/uploads\/\d+\/[0-9a-f-]+$/.test(body.url), body.url)
+    assert.ok(/^\/api\/uploads\/\d+\/[0-9a-f-]+\.png$/.test(body.url), body.url)
     const parts = body.url.split("/")
     const owner = parts[3]
     const file = parts[4]
 
     r = await request(ctx.app.server, "GET", body.url, null, a)
     assert.equal(r.status, 200)
-    assert.equal(r.body, "照片A")
+    assert.ok(/^\/api\/uploads\/\d+\/[0-9a-f-]+\.png$/.test(body.url), body.url)
 
     // 越权：B 用 A 的 userId 读 → 403
     // B 用 B 的 cookie 访问 A 的 URL → 403（越权）

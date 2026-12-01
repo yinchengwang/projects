@@ -171,6 +171,11 @@ const SCHEMA = [
 const ADD_COLUMNS = [
   { table: "attempts", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
   { table: "review_cards", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "topics", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "sessions", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "session_queue", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "mastery", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "unit_progress", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
   { table: "attempts", column: "unit_id", type: "TEXT" },
   { table: "attempts", column: "track", type: "TEXT NOT NULL DEFAULT 'algorithm'" },
   { table: "attempts", column: "assert_total", type: "INTEGER NOT NULL DEFAULT 0" },
@@ -202,8 +207,8 @@ function migrate(db) {
       warnings.push("读不到表结构：" + item.table)
       return
     }
-    // 老库可能尚未创建 units 表；此附加列无需因此产生迁移警告。
-    if (info.length === 0 && item.table === "units") return
+    // 老库可能还没有 P0/P1 才引入的表；这时不该记迁移警告（建表是 SCHEMA/migrateUnitIds 的活）。
+    if (info.length === 0) return
     const exists = info.some(function (row) {
       return String(row.name) === item.column
     })
@@ -392,6 +397,29 @@ function migrateUnitIds(db) {
       `)
     }
   } catch (err) { warnings.push("review_cards 复合主键迁移失败：" + String(err && err.message ? err.message : err)) }
+
+  // P3b：派生表老主键不含 user_id，重建为含 user_id 的复合主键（幂等）。
+  const derived = [
+    { table: "topics", cols: "user_id INTEGER NOT NULL DEFAULT 0, id TEXT NOT NULL, first_pass INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, last_at TEXT, lapses INTEGER NOT NULL DEFAULT 0, track TEXT NOT NULL DEFAULT 'algorithm'", pk: "(user_id, id)", legacy: "user_id, id, first_pass, attempts, last_at, lapses, track" },
+    { table: "sessions", cols: "user_id INTEGER NOT NULL DEFAULT 0, id TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, planned_count INTEGER NOT NULL DEFAULT 0, done_count INTEGER NOT NULL DEFAULT 0, tracks TEXT NOT NULL DEFAULT ''", pk: "(user_id, id)", legacy: "user_id, id, started_at, ended_at, planned_count, done_count, tracks" },
+    { table: "session_queue", cols: "user_id INTEGER NOT NULL DEFAULT 0, session_id TEXT NOT NULL, unit_id TEXT NOT NULL, seq INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending'", pk: "(user_id, session_id, unit_id)", legacy: "user_id, session_id, unit_id, seq, state" },
+    { table: "mastery", cols: "user_id INTEGER NOT NULL DEFAULT 0, scope TEXT NOT NULL, scope_id TEXT NOT NULL, level REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT ''", pk: "(user_id, scope, scope_id)", legacy: "user_id, scope, scope_id, level, updated_at" },
+    { table: "unit_progress", cols: "user_id INTEGER NOT NULL DEFAULT 0, unit_id TEXT NOT NULL, progress TEXT NOT NULL DEFAULT 'todo', last_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT ''", pk: "(user_id, unit_id)", legacy: "user_id, unit_id, progress, last_at, updated_at" },
+  ]
+  derived.forEach(function (d) {
+    try {
+      const info = db.prepare("PRAGMA table_info(" + d.table + ")").all()
+      if (!info.length || !info.some(function (r) { return String(r.name) === "user_id" })) return
+      const pkNames = info.filter(function (r) { return Number(r.pk) > 0 }).map(function (r) { return String(r.name) })
+      if (pkNames.indexOf("user_id") !== -1) return
+      const names = info.map(function (r) { return String(r.name) })
+      const selectCols = d.legacy.split(", ").filter(function (c) { return names.indexOf(c.split(" ")[0]) !== -1 || c === "user_id" || c === "0" }).map(function (c) { return c === "user_id" ? "0" : c })
+      db.exec("ALTER TABLE " + d.table + " RENAME TO " + d.table + "_legacy;" +
+        "CREATE TABLE " + d.table + " (" + d.cols + ", PRIMARY KEY " + d.pk + ");" +
+        "INSERT INTO " + d.table + " SELECT " + selectCols.join(", ") + " FROM " + d.table + "_legacy;" +
+        "DROP TABLE " + d.table + "_legacy;")
+    } catch (err) { warnings.push(d.table + " 复合主键迁移失败：" + String(err && err.message ? err.message : err)) }
+  })
 
   ensureColumn("review_cards", "unit_id", "ALTER TABLE review_cards ADD COLUMN unit_id TEXT")
   ensureColumn(
@@ -679,14 +707,15 @@ function createStore(db) {
 
     upsertTopic: function (topic) {
       db.prepare(
-        `INSERT INTO topics(id, track, first_pass, attempts, last_at, lapses)
-         VALUES(?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
+        `INSERT INTO topics(user_id, id, track, first_pass, attempts, last_at, lapses)
+         VALUES(?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, id) DO UPDATE SET
            first_pass = topics.first_pass + excluded.first_pass,
            attempts = topics.attempts + excluded.attempts,
            last_at = excluded.last_at,
            lapses = topics.lapses + excluded.lapses`
       ).run(
+        currentUserId(),
         String(topic.id),
         String(topic.track || "algorithm"),
         Number(topic.first_pass || 0),
@@ -697,7 +726,7 @@ function createStore(db) {
     },
 
     listTopics: function () {
-      return db.prepare("SELECT * FROM topics ORDER BY id ASC").all()
+      return db.prepare("SELECT * FROM topics WHERE user_id = ? ORDER BY id ASC").all(currentUserId())
     },
 
     /**
@@ -712,12 +741,13 @@ function createStore(db) {
      * @param {Array<{id: string, track?: string, first_pass: number, attempts: number, last_at: string|null, lapses: number}>} rows
      */
     replaceTopics: function (rows) {
-      db.exec("DELETE FROM topics")
+      db.prepare("DELETE FROM topics WHERE user_id = ?").run(currentUserId())
       const stmt = db.prepare(
-        "INSERT INTO topics(id, track, first_pass, attempts, last_at, lapses) VALUES(?, ?, ?, ?, ?, ?)"
+        "INSERT INTO topics(user_id, id, track, first_pass, attempts, last_at, lapses) VALUES(?, ?, ?, ?, ?, ?, ?)"
       )
       ;(rows || []).forEach(function (row) {
         stmt.run(
+          currentUserId(),
           String(row.id),
           String(row.track || "algorithm"),
           Number(row.first_pass || 0),
@@ -737,12 +767,13 @@ function createStore(db) {
      * @param {Array<{scope: "unit"|"topic"|"track", scope_id: string, level: number, updated_at: string}>} rows
      */
     replaceMastery: function (rows) {
-      db.exec("DELETE FROM mastery")
+      db.prepare("DELETE FROM mastery WHERE user_id = ?").run(currentUserId())
       const stmt = db.prepare(
-        "INSERT INTO mastery(scope, scope_id, level, updated_at) VALUES(?, ?, ?, ?)"
+        "INSERT INTO mastery(user_id, scope, scope_id, level, updated_at) VALUES(?, ?, ?, ?, ?)"
       )
       ;(rows || []).forEach(function (row) {
         stmt.run(
+          currentUserId(),
           String(row.scope),
           String(row.scope_id),
           Number(row.level || 0),
@@ -752,7 +783,7 @@ function createStore(db) {
     },
 
     countTopics: function () {
-      const row = db.prepare("SELECT COUNT(*) AS n FROM topics").get()
+      const row = db.prepare("SELECT COUNT(*) AS n FROM topics WHERE user_id = ?").get(currentUserId())
       return Number(row.n)
     },
 
@@ -863,9 +894,10 @@ function createStore(db) {
 
     insertSession: function (s) {
       db.prepare(
-        `INSERT INTO sessions(id, started_at, ended_at, planned_count, done_count, tracks)
-         VALUES(?, ?, ?, ?, ?, ?)`
+        `INSERT INTO sessions(user_id, id, started_at, ended_at, planned_count, done_count, tracks)
+         VALUES(?, ?, ?, ?, ?, ?, ?)`
       ).run(
+        currentUserId(),
         String(s.id),
         String(s.started_at),
         s.ended_at === undefined || s.ended_at === null ? null : String(s.ended_at),
@@ -896,26 +928,27 @@ function createStore(db) {
         args.push(JSON.stringify(Array.isArray(p.tracks) ? p.tracks : []))
       }
       if (sets.length === 0) return
-      args.push(String(id))
-      db.prepare("UPDATE sessions SET " + sets.join(", ") + " WHERE id = ?").run(...args)
+      // SET 的占位符在前，WHERE 的 user_id / id 在后 —— 参数顺序不能反。
+      args.push(currentUserId(), String(id))
+      db.prepare("UPDATE sessions SET " + sets.join(", ") + " WHERE user_id = ? AND id = ?").run(...args)
     },
 
     getSession: function (id) {
-      return toSession(db.prepare("SELECT * FROM sessions WHERE id = ?").get(String(id)))
+      return toSession(db.prepare("SELECT * FROM sessions WHERE user_id = ? AND id = ?").get(currentUserId(), String(id)))
     },
 
     listSessions: function (limit) {
       const n = limit === undefined || limit === null ? 50 : Math.max(0, Math.trunc(Number(limit)))
       return db
-        .prepare("SELECT * FROM sessions ORDER BY started_at DESC LIMIT ?")
-        .all(n)
+        .prepare("SELECT * FROM sessions WHERE user_id = ? ORDER BY started_at DESC LIMIT ?")
+        .all(currentUserId(), n)
         .map(toSession)
     },
 
     getLatestOpenSession: function () {
       const row = db
-        .prepare("SELECT * FROM sessions WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1")
-        .get()
+        .prepare("SELECT * FROM sessions WHERE user_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1")
+        .get(currentUserId())
       return toSession(row)
     },
 
@@ -923,19 +956,19 @@ function createStore(db) {
 
     replaceQueue: function (sessionId, items) {
       const sid = String(sessionId)
-      db.prepare("DELETE FROM session_queue WHERE session_id = ?").run(sid)
+      db.prepare("DELETE FROM session_queue WHERE user_id = ? AND session_id = ?").run(currentUserId(), sid)
       const stmt = db.prepare(
-        "INSERT INTO session_queue(session_id, unit_id, seq, state) VALUES(?, ?, ?, ?)"
+        "INSERT INTO session_queue(user_id, session_id, unit_id, seq, state) VALUES(?, ?, ?, ?, ?)"
       )
       ;(items || []).forEach(function (item) {
-        stmt.run(sid, String(item.unit_id), Number(item.seq), String(item.state || "pending"))
+        stmt.run(currentUserId(), sid, String(item.unit_id), Number(item.seq), String(item.state || "pending"))
       })
     },
 
     listQueue: function (sessionId) {
       return db
-        .prepare("SELECT * FROM session_queue WHERE session_id = ? ORDER BY seq ASC")
-        .all(String(sessionId))
+        .prepare("SELECT * FROM session_queue WHERE user_id = ? AND session_id = ? ORDER BY seq ASC")
+        .all(currentUserId(), String(sessionId))
         .map(function (row) {
           return {
             session_id: String(row.session_id),
@@ -959,16 +992,16 @@ function createStore(db) {
         args.push(Number(p.seq))
       }
       if (sets.length === 0) return
-      args.push(String(sessionId), String(unitId))
+      args.push(currentUserId(), String(sessionId), String(unitId))
       db.prepare(
-        "UPDATE session_queue SET " + sets.join(", ") + " WHERE session_id = ? AND unit_id = ?"
+        "UPDATE session_queue SET " + sets.join(", ") + " WHERE user_id = ? AND session_id = ? AND unit_id = ?"
       ).run(...args)
     },
 
     countQueueDone: function (sessionId) {
       const row = db
-        .prepare("SELECT COUNT(*) AS n FROM session_queue WHERE session_id = ? AND state = 'done'")
-        .get(String(sessionId))
+        .prepare("SELECT COUNT(*) AS n FROM session_queue WHERE user_id = ? AND session_id = ? AND state = 'done'")
+        .get(currentUserId(), String(sessionId))
       return Number(row.n)
     },
 
@@ -976,11 +1009,12 @@ function createStore(db) {
 
     upsertMastery: function (scope, scopeId, level, updatedAt) {
       db.prepare(
-        `INSERT INTO mastery(scope, scope_id, level, updated_at) VALUES(?, ?, ?, ?)
-         ON CONFLICT(scope, scope_id) DO UPDATE SET
+        `INSERT INTO mastery(user_id, scope, scope_id, level, updated_at) VALUES(?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, scope, scope_id) DO UPDATE SET
            level = excluded.level,
            updated_at = excluded.updated_at`
       ).run(
+        currentUserId(),
         String(scope),
         String(scopeId),
         Number(level || 0),
@@ -990,11 +1024,11 @@ function createStore(db) {
 
     listMastery: function (scope) {
       if (scope === undefined || scope === null) {
-        return db.prepare("SELECT * FROM mastery ORDER BY scope ASC, scope_id ASC").all()
+        return db.prepare("SELECT * FROM mastery WHERE user_id = ? ORDER BY scope ASC, scope_id ASC").all(currentUserId())
       }
       return db
-        .prepare("SELECT * FROM mastery WHERE scope = ? ORDER BY scope_id ASC")
-        .all(String(scope))
+        .prepare("SELECT * FROM mastery WHERE user_id = ? AND scope = ? ORDER BY scope_id ASC")
+        .all(currentUserId(), String(scope))
     },
 
     /* ---------- unit_progress（P0 新增） ---------- */
@@ -1002,12 +1036,13 @@ function createStore(db) {
     upsertUnitProgress: function (unitId, progress, lastAt) {
       const now = new Date().toISOString()
       db.prepare(
-        `INSERT INTO unit_progress(unit_id, progress, last_at, updated_at) VALUES(?, ?, ?, ?)
-         ON CONFLICT(unit_id) DO UPDATE SET
+        `INSERT INTO unit_progress(user_id, unit_id, progress, last_at, updated_at) VALUES(?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, unit_id) DO UPDATE SET
            progress = excluded.progress,
            last_at = excluded.last_at,
            updated_at = excluded.updated_at`
       ).run(
+        currentUserId(),
         String(unitId),
         String(progress || "todo"),
         lastAt === undefined || lastAt === null ? "" : String(lastAt),
@@ -1016,7 +1051,7 @@ function createStore(db) {
     },
 
     listUnitProgress: function () {
-      return db.prepare("SELECT * FROM unit_progress ORDER BY unit_id ASC").all()
+      return db.prepare("SELECT * FROM unit_progress WHERE user_id = ? ORDER BY unit_id ASC").all(currentUserId())
     },
   }
 }

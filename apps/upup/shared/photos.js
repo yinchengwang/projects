@@ -30,11 +30,18 @@ function blobToBase64 (blob) {
   })
 }
 
-/** HTTP 取回已上传的照片字节。 */
+/** HTTP 取回已上传的照片字节，按响应 content-type 包装成 Blob。 */
 function fetchRemoteBytes (url) {
   return fetch(url, { credentials: "same-origin" }).then(function (res) {
     if (!res.ok) throw new Error("照片下载失败：" + res.status)
-    return res.arrayBuffer()
+    const type = res.headers && typeof res.headers.get === "function"
+      ? res.headers.get("content-type") || ""
+      : ""
+    return res.arrayBuffer().then(function (bytes) {
+      const mime = /^image\//.test(type) ? type.split(";")[0] : "image/*"
+      // 预览 (URL.createObjectURL) 与导出 (FileReader.readAsDataURL) 都要求 Blob。
+      return typeof Blob !== "undefined" ? new Blob([bytes], { type: mime }) : bytes
+    })
   })
 }
 
@@ -257,18 +264,28 @@ function deleteAll (tripId) {
  * @returns {Promise<number>}
  */
 function count () {
-  return withStore([STORE_NAME], "readonly", function (store) {
-    return store.count()
+  const store = remoteStore()
+  if (store) {
+    return Promise.resolve(store.keys().filter(function (k) { return k.indexOf("photo:") === 0 }).length)
+  }
+  return withStore([STORE_NAME], "readonly", function (s) {
+    return s.count()
   })
 }
 
 /**
- * 清空全部照片。
+ * 清空全部照片。远端模式只清 db 桶里的 photo: 映射（服务端文件保留，避免误删）。
  * @returns {Promise<void>}
  */
 function clear () {
-  return withStore([STORE_NAME], "readwrite", function (store) {
-    store.clear()
+  const store = remoteStore()
+  if (store) {
+    store.keys().filter(function (k) { return k.indexOf("photo:") === 0 })
+      .forEach(function (k) { store.remove(k) })
+    return Promise.resolve()
+  }
+  return withStore([STORE_NAME], "readwrite", function (s) {
+    s.clear()
   }).then(function () {})
 }
 

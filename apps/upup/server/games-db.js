@@ -168,8 +168,8 @@ function migrateUserColumns (db) {
 
   if (!hasColumn("scores", "user_id")) {
     try { db.exec("ALTER TABLE scores ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (e) { warnSchemaStep("scores 加 user_id", e) }
-    try { db.exec("CREATE INDEX IF NOT EXISTS idx_scores_user_game ON scores(user_id, game, score DESC)") } catch (e) {}
   }
+  try { db.exec("CREATE INDEX IF NOT EXISTS idx_scores_user_game ON scores(user_id, game, score DESC)") } catch (e) {}
 
   if (!hasColumn("progress", "user_id")) {
     try {
@@ -301,7 +301,7 @@ function mergeDuplicateMigratedRows (db) {
   // 不是按 rowid —— 确实能把顺序打乱（见 tests/games-db.test.js 里
   // 「部分索引打乱扫描顺序时保留行仍是组内最小 id」那条用例）。
   const rows = db.prepare(
-    "SELECT id, game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item " +
+    "SELECT id, user_id, game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item " +
     "FROM scores WHERE detail IS NOT NULL AND detail <> ''"
   ).all()
 
@@ -311,8 +311,8 @@ function mergeDuplicateMigratedRows (db) {
   rows.forEach(function (row) {
     const itemKey = deriveMigratedItem(row)
     if (!itemKey) return
-    const gk = row.game + "::" + itemKey
-    if (!groups[gk]) { groups[gk] = { game: row.game, itemKey: itemKey, rows: [] }; order.push(gk) }
+    const gk = Number(row.user_id || 0) + "::" + row.game + "::" + itemKey
+    if (!groups[gk]) { groups[gk] = { userId: Number(row.user_id || 0), game: row.game, itemKey: itemKey, rows: [] }; order.push(gk) }
     groups[gk].rows.push(row)
   })
 
@@ -433,13 +433,13 @@ function mergeDuplicateMigratedRows (db) {
  */
 function backfillMigratedItem (db) {
   const rows = db.prepare(
-    "SELECT id, game, detail, migrated_item FROM scores " +
+    "SELECT id, user_id, game, detail, migrated_item FROM scores " +
     "WHERE (migrated_item IS NULL OR migrated_item = '') AND detail IS NOT NULL AND detail <> ''"
   ).all()
   if (!rows.length) return
   const update = db.prepare("UPDATE scores SET migrated_item = ? WHERE id = ?")
   const existing = db.prepare(
-    "SELECT id FROM scores WHERE game = ? AND migrated_item = ? AND id <> ? " +
+    "SELECT id FROM scores WHERE user_id = ? AND game = ? AND migrated_item = ? AND id <> ? " +
     "AND migrated_item IS NOT NULL AND migrated_item <> ''"
   )
 
@@ -447,7 +447,7 @@ function backfillMigratedItem (db) {
     const itemKey = deriveMigratedItem(row)
     if (!itemKey) return
     // 目标标识已被别的行占用 → 不写（否则撞唯一约束）
-    const hit = existing.get(row.game, itemKey, row.id)
+    const hit = existing.get(Number(row.user_id || 0), row.game, itemKey, row.id)
     if (hit) return
     try {
       update.run(itemKey, row.id)
@@ -466,6 +466,17 @@ function backfillMigratedItem (db) {
  * @param {object} db DatabaseSync 句柄
  */
 function createMigratedItemUniqueIndex (db) {
+  // P3b：老库可能已有同名旧索引 (game, migrated_item)，IF NOT EXISTS 会静默跳过，
+  // 而 upsert 的冲突目标是 (user_id, game, migrated_item) —— 不匹配就永久 500。
+  // 定义不含 USER_ID 时先删旧索引再按新定义重建。
+  try {
+    const row = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_scores_migrated_item'"
+    ).get()
+    if (row && String(row.sql || "").toUpperCase().indexOf("USER_ID") === -1) {
+      db.exec("DROP INDEX idx_scores_migrated_item")
+    }
+  } catch (e) {}
   db.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_migrated_item " +
     "ON scores(user_id, game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> ''"
@@ -506,6 +517,7 @@ function hasMigratedItemUniqueIndex (db) {
     // 否则 upsert 的冲突目标匹配不上 → 一样会抛。
     if (sql.indexOf("MIGRATED_ITEM") === -1) return false
     if (sql.indexOf("WHERE") === -1) return false
+    if (sql.indexOf("USER_ID") === -1) return false   // 老索引 (game, migrated_item) 不匹配 upsert
     return true
   } catch (e) {
     // 查不了就当没有 → 走降级路径（宁可重复，不可迁移不了）
@@ -1140,6 +1152,7 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
 
   // meta 接口：给迁移做幂等标记用（标记本身也在库里，读写都走同一个库）
   router.add("GET", "/api/games/meta", function (req, res, params, query) {
+    const uid = Number(req.userId || 0)
     const key = String(query.get("key") || "")
     if (!key) { sendJson(res, 400, { ok: false, error: "缺少 key 参数" }); return }
     // 键名白名单：只放行迁移标记本身和它的「已迁条目」前缀。
@@ -1150,7 +1163,7 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
       return
     }
     try {
-      sendJson(res, 200, { ok: true, value: getDb().getMeta(key) })
+      sendJson(res, 200, { ok: true, value: getDb().getMeta(key + "@u" + uid) })
     } catch (err) {
       sendJson(res, 500, { ok: false, error: "读取 meta 失败" })
     }
@@ -1168,7 +1181,7 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
       if (value.length > META_VALUE_MAX_LENGTH) {
         throw new HttpError(400, "meta 的值太长了（上限 " + META_VALUE_MAX_LENGTH + " 字符）")
       }
-      getDb().setMeta(key, value)
+      getDb().setMeta(key + "@u" + Number(req.userId || 0), value)
       sendJson(res, 200, { ok: true })
     }).catch(function (err) {
       if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
