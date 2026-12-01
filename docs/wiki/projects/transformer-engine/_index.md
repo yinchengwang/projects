@@ -3,10 +3,10 @@ project: transformer-engine
 page_type: overview
 display_name: Transformer Engine
 repo: https://github.com/NVIDIA/TransformerEngine
-license: BSD-3-Clause
+license: Apache-2.0
 language: Python
 stars: 3611
-stars_as_of: 2026-11-29
+stars_as_of: 2026-11-22
 refs:
   - path: transformer_engine/pytorch/quantization.py
     symbols: [autocast, FP8GlobalStateManager]

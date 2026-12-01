@@ -3,10 +3,10 @@ project: megatron-lm
 page_type: overview
 display_name: Megatron-LM
 repo: https://github.com/NVIDIA/Megatron-LM
-license: BSD-3-Clause
+license: NOASSERTION
 language: Python
 stars: 18454
-stars_as_of: 2026-11-29
+stars_as_of: 2026-11-22
 refs:
   - path: megatron/core/parallel_state.py
     symbols: [RankGenerator, initialize_model_parallel]

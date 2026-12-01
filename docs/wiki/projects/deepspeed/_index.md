@@ -3,10 +3,10 @@ project: deepspeed
 page_type: overview
 display_name: DeepSpeed
 repo: https://github.com/deepspeedai/DeepSpeed
-license: MIT
+license: Apache-2.0
 language: Python
 stars: 43347
-stars_as_of: 2026-11-29
+stars_as_of: 2026-11-22
 refs:
   - path: deepspeed/runtime/engine.py
     symbols: [DeepSpeedEngine, EngineTimers]
