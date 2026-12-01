@@ -3,29 +3,97 @@
  * remote-storage.js —— 服务端权威存储的浏览器适配层
  *
  * 保持 storage.js 的同步签名：登录时 hydrate() 拉快照，写入 debounce 500ms
- * 批量 PATCH。409 冲突时重新拉快照、合并未同步键并重试；只有卸载路径
- * （pagehide / visibilitychange）才带 keepalive，且大 body 放弃卸载发送。
+ * 批量 PATCH。409 冲突重拉快照合并后重试；网络失败走独立 retryTimer 指数退避，
+ * 次数耗尽后暂停自动重试（等下一次用户修改再试）。只有卸载路径
+ * （pagehide / visibilitychange）才带 keepalive；超出配额或卸载放弃时把数据
+ * 落到 localStorage 待同步镜像，下次 hydrate 自动补传。
+ *
  * 未登录时 window.UPUP_REMOTE_STORAGE 不存在，storage.js 照旧走 localStorage。
  */
 const DEBOUNCE_MS = 500
-const MAX_KEEPALIVE_BYTES = 60 * 1024   // Fetch keepalive 的 body 配额约 64KiB
-const MAX_RETRIES = 3
+/** Fetch keepalive 的 body 配额约 64KiB，留余量取 48KiB。 */
+const MAX_KEEPALIVE_BYTES = 48 * 1024
+/** 失败重试的指数退避间隔（毫秒）。 */
+const RETRY_DELAYS = [500, 2000, 8000]
+/** 待同步镜像的 localStorage 键前缀。 */
+const MIRROR_PREFIX = "upup:pending:"
 
-function createRemoteStorage (fetchFn, bucket) {
+/** 字符串的真实 UTF-8 字节数（中文一个字 3 字节，不能用 .length）。 */
+function byteLength (text) {
+  const s = String(text)
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length
+  if (typeof Buffer !== "undefined") return Buffer.byteLength(s, "utf8")
+  return unescape(encodeURIComponent(s)).length
+}
+
+function createRemoteStorage (fetchFn, bucket, options) {
+  const opts = options || {}
+  const retryDelays = Array.isArray(opts.retryDelays) ? opts.retryDelays : RETRY_DELAYS
+
   let data = Object.create(null)
   let version = 0
   let timer = null
+  let retryTimer = null
   let dirty = false
   let inFlight = null
-  let retries = 0
+  let wroteDuringFlight = false
+  let retryIndex = 0
+  let retryPaused = false
 
   function url () { return "/api/data/" + bucket }
+  function mirrorKey () { return MIRROR_PREFIX + bucket }
+
   /** 本地未同步键覆盖远端同名键。 */
   function merge (remote, local) {
     const out = Object.create(null)
     Object.keys(remote || {}).forEach(function (k) { out[k] = remote[k] })
     Object.keys(local || {}).forEach(function (k) { out[k] = local[k] })
     return out
+  }
+
+  function storage () {
+    try {
+      return typeof localStorage === "undefined" ? null : localStorage
+    } catch (e) {
+      return null
+    }
+  }
+
+  /** 卸载放弃同步时把镜像落到 localStorage，下次 hydrate 补传。 */
+  function saveMirror (reason) {
+    const store = storage()
+    if (!store) {
+      console.warn("[upup] " + reason + "；本次改动未能上传，请留意")
+      return false
+    }
+    try {
+      store.setItem(mirrorKey(), JSON.stringify({ data: data, version: version }))
+      console.warn("[upup] " + reason + "；改动已存入本地待同步镜像，下次进入会自动补传")
+      return true
+    } catch (e) {
+      console.warn("[upup] " + reason + "；写本地镜像失败，本次改动未能上传，请留意")
+      return false
+    }
+  }
+
+  function readMirror () {
+    const store = storage()
+    if (!store) return null
+    try {
+      const raw = store.getItem(mirrorKey())
+      if (!raw) return null
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== "object") return null
+      return parsed
+    } catch (e) {
+      return null
+    }
+  }
+
+  function clearMirror () {
+    const store = storage()
+    if (!store) return
+    try { store.removeItem(mirrorKey()) } catch (e) {}
   }
 
   function fetchSnapshot () {
@@ -39,32 +107,36 @@ function createRemoteStorage (fetchFn, bucket) {
   }
 
   /**
-   * hydrate：若本地有未同步写（dirty / inFlight）先冲刷；只有冲刷确实失败才保留
-   * pending 覆盖快照，否则直接用远端快照，避免成功后又重复写一次。
+   * hydrate：先补传本地待同步镜像，再冲刷未同步写，最后拉远端快照。
+   * 快照合并用「当前 data」而不是入口快照，避免把 hydrate 期间的新写入回滚成旧值。
    */
   function hydrate () {
-    const pending = dirty ? Object.assign(Object.create(null), data) : null
-    function apply (flushOk) {
-      return fetchSnapshot().then(function (body) {
-        data = merge(body.data, flushOk || !pending ? null : pending)
-        version = typeof body.version === "number" ? body.version : 0
-        if (!flushOk && pending) schedule()
-      })
-    }
     return Promise.resolve()
       .then(function () {
-        if (inFlight) return inFlight.then(function (ok) { return ok !== false })
-        if (dirty) return patchWithConflict()
-        return true
-      })
-      .then(apply)
-      .catch(function (err) {
-        if (pending) {
-          data = pending
+        const mirror = readMirror()
+        if (mirror) {
+          data = merge(mirror.data, data)
+          if (typeof mirror.version === "number") version = mirror.version
           dirty = true
           schedule()
         }
+        if (inFlight) return inFlight
+        if (dirty) return patchWithConflict()
+        return true
+      })
+      .then(function (flushResult) {
+        const flushOk = flushResult !== false
+        return fetchSnapshot().then(function (body) {
+          const localDirty = dirty || wroteDuringFlight
+          data = merge(body.data, (flushOk && !localDirty) ? null : data)
+          version = typeof body.version === "number" ? body.version : 0
+          if (localDirty || !flushOk) schedule()
+        })
+      })
+      .catch(function (err) {
+        dirty = true
         console.warn("[upup] 拉取快照失败：" + (err && err.message || err))
+        schedule()
       })
   }
 
@@ -73,17 +145,12 @@ function createRemoteStorage (fetchFn, bucket) {
     console.warn("[upup] " + msg)
   }
 
-  /** 409 冲突：拉最新快照 → 合并本地未同步键 → 更新 version → 重排一次重试。 */
+  /** 409 冲突：拉最新快照 → 合并本地未同步键 → 更新 version → 重排重试。 */
   function handleConflict () {
     return fetchSnapshot().then(function (body) {
       version = typeof body.version === "number" ? body.version : 0
       data = merge(body.data, data)
       dirty = true
-      retries += 1
-      if (retries > MAX_RETRIES) {
-        console.warn("[upup] 连续 " + retries + " 次版本冲突，请刷新页面后重试；本地改动已保留")
-        retries = 0
-      }
       schedule()
     }).catch(function (err) {
       markFailed("冲突后刷新快照失败：" + (err && err.message || err))
@@ -91,27 +158,47 @@ function createRemoteStorage (fetchFn, bucket) {
     })
   }
 
+  /** 失败重试：独立 retryTimer + 指数退避；次数耗尽后暂停自动重试。 */
+  function scheduleRetry () {
+    if (retryIndex >= retryDelays.length) {
+      dirty = true
+      if (!retryPaused) {
+        retryPaused = true
+        console.warn("[upup] 已暂停自动重试，下次修改时重试（本地改动已保留在镜像）")
+      }
+      return
+    }
+    const delay = retryDelays[retryIndex]
+    retryIndex += 1
+    clearTimeout(retryTimer)
+    retryTimer = setTimeout(function () {
+      retryTimer = null
+      patchWithConflict()
+    }, delay)
+  }
+
   /**
    * 冲刷一次写。opts.keepalive 仅供卸载路径使用；常规写入不带 keepalive，
-   * 避免 2MB 整桶快照超过 Fetch keepalive 的 64KiB 配额。
+   * 避免整桶快照超过 Fetch keepalive 的 64KiB 配额。
    */
   function patchWithConflict (opts) {
     clearTimeout(timer)
     timer = null
     if (inFlight) {
-      // inFlight 期间又有写入：等当前请求完成后由收尾处重排，不能把新写入丢掉。
-      if (dirty) schedule()
+      // 已在途：不新建任何定时器，交给收尾统一重排（dirty 由新写入置位）。
       return inFlight
     }
     if (!dirty) return Promise.resolve(true)
     dirty = false
+    wroteDuringFlight = false
     const local = Object.assign(Object.create(null), data)
     const sentVersion = version
     const payload = JSON.stringify({ data: local, version: sentVersion })
     const keepalive = !!(opts && opts.keepalive)
-    if (keepalive && payload.length > MAX_KEEPALIVE_BYTES) {
-      console.warn("[upup] 卸载时待同步数据超过 60KB，keepalive 无法发送；数据已保留在本地镜像，下次进来自动重试")
+    if (keepalive && byteLength(payload) > MAX_KEEPALIVE_BYTES) {
+      // 卸载路径无法发送：真正落盘到镜像，不谎报「已保留在内存」。
       dirty = true
+      saveMirror("卸载时待同步数据超过 keepalive 配额（" + MAX_KEEPALIVE_BYTES + " 字节）")
       return Promise.resolve(false)
     }
     const requestOpts = {
@@ -125,39 +212,75 @@ function createRemoteStorage (fetchFn, bucket) {
       return r.json().then(function (body) {
         if (typeof body.version === "number") version = body.version
         if (body.error) { markFailed("同步失败：" + body.error); return false }
-        retries = 0
         return true
       })
     }).catch(function (err) {
-      markFailed("同步请求失败：" + (err && err.message || err))
-      return false
+      return { failed: true, error: err }
     }).then(function (result) {
       inFlight = null
-      // 请求在途期间的新写入必须重排，否则永远停在本地。
-      if (dirty) schedule()
-      if (result === "conflict") return handleConflict().then(function () { return false })
-      if (result === false && !keepalive) {
-        // 普通网络/服务端失败：有限次退避重试，避免短暂断网导致永久挂起。
-        retries += 1
-        if (retries <= MAX_RETRIES) schedule()
-        else {
-          console.warn("[upup] 已重试 " + retries + " 次仍失败，数据保留在本地镜像")
-          retries = 0
+      const hadNewWrites = wroteDuringFlight || dirty
+      wroteDuringFlight = false
+
+      if (result && result.failed) {
+        markFailed("同步请求失败：" + (result.error && result.error.message || result.error))
+        if (keepalive) {
+          saveMirror("页面卸载时同步请求失败")
+          return false
         }
+        if (hadNewWrites) schedule()
+        else scheduleRetry()
+        return false
       }
-      return result
+      if (result === "conflict") {
+        return handleConflict().then(function () { return false })
+      }
+      if (result === false) {
+        if (keepalive) {
+          saveMirror("页面卸载时服务端拒绝写入")
+          return false
+        }
+        if (hadNewWrites) schedule()
+        else scheduleRetry()
+        return false
+      }
+      // 成功
+      retryIndex = 0
+      retryPaused = false
+      clearMirror()
+      if (hadNewWrites) schedule()
+      return true
     })
     return inFlight
   }
 
+  /** 新写入：正常 debounce，并重置重试状态（用户主动修改后恢复自动重试）。 */
   function schedule () {
     dirty = true
+    retryIndex = 0
+    retryPaused = false
+    clearTimeout(retryTimer)
+    retryTimer = null
+    if (inFlight) {
+      wroteDuringFlight = true
+      return
+    }
     clearTimeout(timer)
-    timer = setTimeout(function () { patchWithConflict() }, DEBOUNCE_MS)
+    timer = setTimeout(function () {
+      timer = null
+      patchWithConflict()
+    }, DEBOUNCE_MS)
   }
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    const unload = function () { patchWithConflict({ keepalive: true }) }
+    const unload = function () {
+      if (!dirty) return
+      const payload = JSON.stringify({ data: data, version: version })
+      if (byteLength(payload) > MAX_KEEPALIVE_BYTES) {
+        saveMirror("卸载时待同步数据超过 keepalive 配额（" + MAX_KEEPALIVE_BYTES + " 字节）")
+        return
+      }
+      patchWithConflict({ keepalive: true })
+    }
     window.addEventListener("pagehide", unload)
     window.addEventListener("visibilitychange", function () {
       if (window.document && window.document.visibilityState === "hidden") unload()
@@ -175,4 +298,4 @@ function createRemoteStorage (fetchFn, bucket) {
   }
 }
 
-module.exports = { createRemoteStorage, DEBOUNCE_MS, MAX_KEEPALIVE_BYTES }
+module.exports = { createRemoteStorage, DEBOUNCE_MS, MAX_KEEPALIVE_BYTES, RETRY_DELAYS, byteLength }
