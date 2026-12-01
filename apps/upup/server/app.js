@@ -144,12 +144,67 @@ function createApp (opts) {
     return false
   }
 
+  // 当前会话身份：前端据此给镜像键加 userId，避免跨账号串数据。
+  router.add("GET", "/api/session", function (req, res) {
+    sendJson(res, 200, { userId: req.userId || null })
+  })
+
+  // 登录失败限速：按 IP + 邮箱计数，5 次失败锁 60 秒（内存即可，零依赖）。
+  // 注意：多实例部署时不共享，需在反代层补充限速（deploy/README 已注明）。
+  const loginFailures = new Map()
+  const LOGIN_MAX_FAILURES = 5
+  const LOGIN_LOCK_MS = 60000
+  function clientIp (req) {
+    const fwd = String((req.headers && req.headers["x-forwarded-for"]) || "").split(",")[0].trim()
+    return fwd || (req.socket && req.socket.remoteAddress) || "unknown"
+  }
+  function checkLoginThrottle (key) {
+    const rec = loginFailures.get(key)
+    if (!rec) return { locked: false, record: { count: 0, lockedUntil: 0 } }
+    if (rec.lockedUntil > Date.now()) {
+      return { locked: true, record: rec, waitMs: rec.lockedUntil - Date.now() }
+    }
+    if (rec.lockedUntil && rec.lockedUntil <= Date.now()) {
+      const fresh = { count: 0, lockedUntil: 0 }
+      loginFailures.set(key, fresh)
+      return { locked: false, record: fresh }
+    }
+    return { locked: false, record: rec }
+  }
+  function noteLoginFailure (key, record) {
+    const next = { count: record.count + 1, lockedUntil: 0 }
+    if (next.count >= LOGIN_MAX_FAILURES) {
+      next.lockedUntil = Date.now() + LOGIN_LOCK_MS
+      next.count = 0
+    }
+    loginFailures.set(key, next)
+    return next
+  }
+
   if (auth && typeof auth.login === "function") {
     router.add("POST", "/api/login", function (req, res) {
       const { readJsonBody } = require("./body.js")
       readJsonBody(req).then(function (body) {
-        const token = auth.login(String(body.email || ""), String(body.password || ""))
-        if (!token) return sendJson(res, 401, { error: "邮箱或密码不正确" })
+        const email = String(body.email || "")
+        const throttleKey = clientIp(req) + "|" + email
+        const throttle = checkLoginThrottle(throttleKey)
+        if (throttle.locked) {
+          sendJson(res, 429, {
+            error: "登录失败次数过多，请 " + Math.ceil((throttle.waitMs || 0) / 1000) + " 秒后再试"
+          })
+          return
+        }
+        const token = auth.login(email, String(body.password || ""))
+        if (!token) {
+          const next = noteLoginFailure(throttleKey, throttle.record)
+          if (next.lockedUntil > Date.now()) {
+            sendJson(res, 429, { error: "登录失败次数过多，请 60 秒后再试" })
+          } else {
+            sendJson(res, 401, { error: "邮箱或密码不正确" })
+          }
+          return
+        }
+        loginFailures.delete(throttleKey)
         const secure = isSecureRequest(req) ? "; Secure" : ""
         res.setHeader("Set-Cookie",
           "upup_session=" + token + "; " + SESSION_COOKIE_ATTRS + secure + "; Max-Age=" + SESSION_MAX_AGE)

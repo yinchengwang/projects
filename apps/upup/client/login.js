@@ -2,9 +2,10 @@
 /**
  * login.js —— 登录页脚本
  *
- * 提交表单 → POST /api/login；成功后启用服务端权威存储（远端模式）再跳回首页，
- * hydrate 失败只提示、不阻断（仍可用 localStorage 模式继续）。
- * 已登录时显示「退出登录」。
+ * 提交表单 → POST /api/login；成功后统一走 session.js 启用服务端权威存储
+ * （hydrate 后再跳首页）；hydrate 失败只提示、不阻断。
+ * 已登录时显示「退出登录」：登出请求失败也会销毁远端实例并跳首页，
+ * 避免旧实例的卸载监听把上一账号的数据写进共享镜像。
  */
 (function () {
   "use strict"
@@ -15,22 +16,23 @@
   const submit = document.querySelector("#submit")
 
   function showError (msg) {
-    errBox.textContent = msg || ""
+    if (errBox) errBox.textContent = msg || ""
   }
 
   function showHint (msg) {
     if (hint) hint.textContent = msg
   }
 
-  /** 登录成功后启用远端存储：拉到快照才切到远端模式。 */
+  /** 登录成功后启用远端存储：统一走 session.js 的入口，避免两处 hydrate。 */
   function enableRemoteStorage () {
     if (window.UPUP_SESSION) return window.UPUP_SESSION.enableRemoteStorage()
-    return window.CJS.load("/shared/core/remote-storage.js").then(function (mod) {
-      const remote = mod.createRemoteStorage(function (url, opts) { return fetch(url, opts) }, "db")
-      return remote.hydrate().then(function () {
-        window.UPUP_REMOTE_STORAGE = remote
-      })
-    })
+    return Promise.reject(new Error("会话模块未加载，无法启用云端存储"))
+  }
+
+  /** 退出登录：销毁远端实例（含镜像清理），回到 localStorage。 */
+  function disableRemoteStorage () {
+    if (window.UPUP_SESSION) window.UPUP_SESSION.disableRemoteStorage()
+    else window.UPUP_REMOTE_STORAGE = undefined
   }
 
   if (form) {
@@ -40,6 +42,7 @@
       if (submit) submit.disabled = true
       fetch("/api/login", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           email: document.querySelector("#email").value,
@@ -56,9 +59,12 @@
         return enableRemoteStorage().then(function () {
           location.href = "/"
         }, function (err) {
-          // 能登录但数据没拉下来：提示后仍回首页（走 localStorage 模式）。
+          // 能登录但数据没拉下来：提示后照样回首页（首页走本机存储模式）。
           showHint("登录成功，但云端数据加载失败：" + ((err && err.message) || err) + "；已回到本机存储模式")
-          if (submit) submit.disabled = false
+          try {
+            sessionStorage.setItem("upup:login-hint", hint.textContent)
+          } catch (e) {}
+          location.href = "/"
         })
       }).catch(function (err) {
         showError("登录请求失败：" + ((err && err.message) || err))
@@ -67,23 +73,28 @@
     })
   }
 
-  // 已登录？用一次匿名探测判断（GET /api/data/db 返回 200 即已登录）。
-  fetch("/api/data/db", { method: "GET" }).then(function (res) {
-    if (!res.ok) return
-    document.body.classList.add("logged-in")
-    showHint("当前已登录，可直接返回首页；如要切换账号请先退出。")
-    if (!form) return
-    const logout = document.createElement("button")
-    logout.type = "button"
-    logout.className = "login-submit login-logout"
-    logout.textContent = "退出登录"
-    logout.addEventListener("click", function () {
-      fetch("/api/logout", { method: "POST" }).then(function () {
-        if (window.UPUP_SESSION) window.UPUP_SESSION.disableRemoteStorage()
-        else window.UPUP_REMOTE_STORAGE = undefined
-        location.href = "/"
+  // 已登录时给出「退出登录」按钮；会话探测由 session.js 统一负责（带超时兜底）。
+  if (window.UPUP_SESSION) {
+    window.UPUP_SESSION.ready.then(function (loggedIn) {
+      if (!loggedIn || !form) return
+      document.body.classList.add("logged-in")
+      showHint("当前已登录，可直接返回首页；如要切换账号请先退出。")
+      const logout = document.createElement("button")
+      logout.type = "button"
+      logout.className = "login-submit login-logout"
+      logout.textContent = "退出登录"
+      logout.addEventListener("click", function () {
+        fetch("/api/logout", { method: "POST", credentials: "same-origin" }).then(function () {
+          disableRemoteStorage()
+          location.href = "/"
+        }, function (err) {
+          // 登出请求失败也要清本地会话状态，避免旧实例继续写共享镜像。
+          disableRemoteStorage()
+          showError("退出登录请求失败：" + ((err && err.message) || err))
+          location.href = "/"
+        })
       })
+      form.appendChild(logout)
     })
-    form.appendChild(logout)
-  }).catch(function () {})
+  }
 })()

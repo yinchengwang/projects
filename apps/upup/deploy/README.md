@@ -11,6 +11,17 @@
   2. HTTPS（TLS）已配置，Nginx 示例中的 80 端口仅用于本地转发演示（示例本身不含 TLS / 鉴权）。
 - `HOST=0.0.0.0` 只能在受控网络（本机回环、内网或 VPN）里验证，不要在有公网入口的机器上长期这样跑。
 
+## 反向代理与 Secure cookie（P3）
+
+`UPUP_TRUST_PROXY=1` 时，登录接口按 `X-Forwarded-Proto: https` 决定给 cookie 加 `Secure` 标记。
+**只有可信反向代理能访问后端时才能启用该开关**——否则客户端可伪造该请求头。
+Nginx 示例已透传 `X-Forwarded-Proto` / `X-Forwarded-For`；上线前请：
+
+1. 用 HTTPS 终结在 Nginx（TLS），后端只监听 `127.0.0.1`；
+2. 在 Nginx 配置限速（登录接口按 IP 限速，如 `limit_req zone=login burst=5 nodelay`），
+   服务端已有按 IP+邮箱的 5 次失败锁 60 秒，但多实例部署时不共享计数，需反代层补充；
+3. 启动日志若出现「已启用 UPUP_TRUST_PROXY」告警，确认第 1 条已满足。
+
 ## 前置条件（Linux）
 
 - Node ≥ 24（systemd 以 `/usr/bin/node` 启动，先确认 `command -v node` 与之相同；不一致就改 `upup.service` 的 `ExecStart`）。

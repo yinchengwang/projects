@@ -29,6 +29,9 @@ function byteLength (text) {
 function createRemoteStorage (fetchFn, bucket, options) {
   const opts = options || {}
   const retryDelays = Array.isArray(opts.retryDelays) ? opts.retryDelays : RETRY_DELAYS
+  // 镜像必须按用户隔离：否则 A 的离线数据会在 B 登录后被补传到 B 的账户。
+  const userId = opts.userId == null ? "anonymous" : String(opts.userId)
+  let disposed = false
 
   let data = Object.create(null)
   let version = 0
@@ -41,7 +44,9 @@ function createRemoteStorage (fetchFn, bucket, options) {
   let retryPaused = false
 
   function url () { return "/api/data/" + bucket }
-  function mirrorKey () { return MIRROR_PREFIX + bucket }
+  function mirrorKey () { return MIRROR_PREFIX + userId + ":" + bucket }
+  /** 老版本镜像键（不含 userId），升级时一次性清理，避免残留数据被误补传。 */
+  function legacyMirrorKey () { return MIRROR_PREFIX + bucket }
 
   /** 本地未同步键覆盖远端同名键。 */
   function merge (remote, local) {
@@ -79,6 +84,8 @@ function createRemoteStorage (fetchFn, bucket, options) {
   function readMirror () {
     const store = storage()
     if (!store) return null
+    // 迁移：老键没有 userId，无法判断归属，直接丢弃（不读取、不补传）。
+    try { store.removeItem(legacyMirrorKey()) } catch (e) {}
     try {
       const raw = store.getItem(mirrorKey())
       if (!raw) return null
@@ -111,6 +118,7 @@ function createRemoteStorage (fetchFn, bucket, options) {
    * 快照合并用「当前 data」而不是入口快照，避免把 hydrate 期间的新写入回滚成旧值。
    */
   function hydrate () {
+    if (disposed) return Promise.reject(new Error("远端存储实例已销毁"))
     return Promise.resolve()
       .then(function () {
         const mirror = readMirror()
@@ -255,6 +263,7 @@ function createRemoteStorage (fetchFn, bucket, options) {
 
   /** 新写入：正常 debounce，并重置重试状态（用户主动修改后恢复自动重试）。 */
   function schedule () {
+    if (disposed) return
     dirty = true
     retryIndex = 0
     retryPaused = false
@@ -271,9 +280,11 @@ function createRemoteStorage (fetchFn, bucket, options) {
     }, DEBOUNCE_MS)
   }
 
+  let unloadHandler = null
+  let visibilityHandler = null
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     const unload = function () {
-      if (!dirty) return
+      if (disposed || !dirty) return
       const payload = JSON.stringify({ data: data, version: version })
       if (byteLength(payload) > MAX_KEEPALIVE_BYTES) {
         saveMirror("卸载时待同步数据超过 keepalive 配额（" + MAX_KEEPALIVE_BYTES + " 字节）")
@@ -281,10 +292,29 @@ function createRemoteStorage (fetchFn, bucket, options) {
       }
       patchWithConflict({ keepalive: true })
     }
-    window.addEventListener("pagehide", unload)
-    window.addEventListener("visibilitychange", function () {
+    unloadHandler = unload
+    visibilityHandler = function () {
       if (window.document && window.document.visibilityState === "hidden") unload()
-    })
+    }
+    window.addEventListener("pagehide", unloadHandler)
+    window.addEventListener("visibilitychange", visibilityHandler)
+  }
+
+  /** 销毁实例：摘掉卸载监听、停掉定时器，可选清掉本用户镜像（登出时调用）。 */
+  function dispose (clearSavedMirror) {
+    disposed = true
+    if (unloadHandler && typeof window !== "undefined" && window.removeEventListener) {
+      window.removeEventListener("pagehide", unloadHandler)
+      window.removeEventListener("visibilitychange", visibilityHandler)
+    }
+    unloadHandler = null
+    visibilityHandler = null
+    clearTimeout(timer)
+    clearTimeout(retryTimer)
+    timer = null
+    retryTimer = null
+    dirty = false
+    if (clearSavedMirror) clearMirror()
   }
 
   return {
@@ -294,8 +324,11 @@ function createRemoteStorage (fetchFn, bucket, options) {
     keys: function () { return Object.keys(data) },
     clearAll: function () { data = Object.create(null); schedule() },
     hydrate: hydrate,
-    flush: patchWithConflict
+    flush: patchWithConflict,
+    dispose: dispose,
+    mirrorKey: mirrorKey,
+    userId: userId
   }
 }
 
-module.exports = { createRemoteStorage, DEBOUNCE_MS, MAX_KEEPALIVE_BYTES, RETRY_DELAYS, byteLength }
+module.exports = { createRemoteStorage, DEBOUNCE_MS, MAX_KEEPALIVE_BYTES, RETRY_DELAYS, byteLength, MIRROR_PREFIX }

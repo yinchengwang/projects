@@ -57,9 +57,17 @@ function createAuth (dbPath, secret) {
       .run(String(email), hashPassword(password, salt), salt, new Date().toISOString())
   }
 
+  // 邮箱不存在时也做一次等成本 scrypt，避免用响应时间差枚举用户。
+  const DUMMY_SALT = "upup-dummy-salt-for-constant-time"
+  const DUMMY_HASH = hashPassword("dummy-password", DUMMY_SALT)
+
   function login (email, password) {
     const row = db.prepare("SELECT * FROM users WHERE email=?").get(String(email))
-    if (!row || !safeEqualHex(hashPassword(password, row.salt), row.password_hash)) return null
+    if (!row) {
+      hashPassword(String(password), DUMMY_SALT)
+      return null
+    }
+    if (!safeEqualHex(hashPassword(password, row.salt), row.password_hash)) return null
     const token = crypto.randomBytes(32).toString("hex")
     db.prepare("INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)")
       .run(tokenHash(token), row.id, Date.now() + SESSION_TTL_MS)

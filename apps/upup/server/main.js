@@ -111,6 +111,10 @@ function main () {
   if (runCreateUser(process.argv.slice(2))) return
   loadDotEnv()
   const config = require("./config.js").loadConfig()
+  if (config.trustProxy) {
+    console.warn("[upup] 已启用 UPUP_TRUST_PROXY：Secure cookie 依赖反向代理设置 X-Forwarded-Proto: https，" +
+      "请确保只有可信代理能访问本服务，否则客户端可伪造该头（详见 deploy/README.md）")
+  }
   // 把本地随机 sessionSecret 持久化，保证重启后会话不失效（生产走环境变量）。
   const auth = createAuthInstance(config)
   // 数据库目录：安装后指向安装目录，开发时在 apps/upup/data/

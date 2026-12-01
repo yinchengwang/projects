@@ -44,12 +44,15 @@ test("登录脚本：POST /api/login，成功后启用远端存储再跳首页",
   assert.ok(js.indexOf("/api/logout") >= 0, "应支持登出")
 })
 
-test("登出会摘掉远端存储，回到 localStorage 模式", function () {
+test("登出会销毁远端实例并摘掉全局引用，回到 localStorage 模式", function () {
   const js = read("login.js")
-  const idx = js.indexOf("/api/logout")
+  assert.ok(js.indexOf("disableRemoteStorage()") >= 0, "登出应调 disableRemoteStorage")
+  const session = read("session.js")
+  const idx = session.indexOf("function disableRemoteStorage")
   assert.ok(idx > 0)
-  const tail = js.slice(idx)
-  assert.ok(tail.indexOf("UPUP_REMOTE_STORAGE = undefined") >= 0,
+  const body = session.slice(idx, idx + 400)
+  assert.ok(body.indexOf("dispose(true)") >= 0, "disableRemoteStorage 应先 dispose 并清镜像")
+  assert.ok(body.indexOf("UPUP_REMOTE_STORAGE = undefined") >= 0,
     "登出后应清空 window.UPUP_REMOTE_STORAGE")
 })
 
@@ -101,7 +104,11 @@ test("session.js：已登录时挂上远端存储并完成 hydrate", function ()
     CJS: {
       load: function (p) {
         assert.equal(p, "/shared/core/remote-storage.js")
-        return Promise.resolve({ createRemoteStorage: function () { return remoteStub } })
+        return Promise.resolve({ createRemoteStorage: function (fn, bucket, opts) {
+          assert.equal(bucket, "db")
+          assert.ok(opts && opts.userId !== undefined, "创建远端存储必须传 userId（镜像按用户隔离）")
+          return remoteStub
+        } })
       }
     },
     addEventListener: function () {},

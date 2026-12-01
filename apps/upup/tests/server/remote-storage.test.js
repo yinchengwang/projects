@@ -189,19 +189,83 @@ test("卸载时超 keepalive 配额：真实落 localStorage 镜像，hydrate �
       state.version += 1
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ version: state.version }) })
     }
-    const remote = createRemoteStorage(fetchFn, "db")
+    const remote = createRemoteStorage(fetchFn, "db", { userId: "u1" })
     remote.set("big", big)
     const ok = await remote.flush({ keepalive: true })
     assert.equal(ok, false)
     assert.equal(patches, 0, "超配额不得尝试 keepalive 请求")
-    assert.ok(global.localStorage.getItem("upup:pending:db"), "应写入本地待同步镜像")
+    assert.equal(remote.mirrorKey(), "upup:pending:u1:db", "镜像键必须含 userId")
+    assert.ok(global.localStorage.getItem("upup:pending:u1:db"), "应写入本地待同步镜像")
 
     // 新实例模拟「下次进入」：hydrate 应先把镜像补传上去
-    const again = createRemoteStorage(fetchFn, "db")
+    const again = createRemoteStorage(fetchFn, "db", { userId: "u1" })
     await again.hydrate()
     assert.equal(patches, 1, "hydrate 应补传镜像数据")
     assert.equal(state.data.big, big)
-    assert.equal(global.localStorage.getItem("upup:pending:db"), null, "补传成功后应清掉镜像")
+    assert.equal(global.localStorage.getItem("upup:pending:u1:db"), null, "补传成功后应清掉镜像")
+  })
+})
+
+test("userId 隔离镜像：A 写镜像 → dispose → B 的 hydrate 读不到 A 的数据", async function () {
+  await withLocalStorage(async function () {
+    const state = { data: {}, version: 0 }
+    let aPatches = 0
+    const fetchFn = function (url, opts) {
+      if (!opts || !opts.method || opts.method === "GET") {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ data: Object.assign({}, state.data), version: state.version }) })
+      }
+      // A 的卸载路径（keepalive）故意失败，触发 saveMirror
+      if (opts.keepalive) {
+        aPatches += 1
+        return Promise.reject(new Error("离线，无法发送"))
+      }
+      const payload = JSON.parse(opts.body)
+      state.data = Object.assign({}, payload.data)
+      state.version += 1
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ version: state.version }) })
+    }
+    const warnings = []
+    const origWarn = console.warn
+    console.warn = function (m) { warnings.push(String(m)) }
+    try {
+      const a = createRemoteStorage(fetchFn, "db", { userId: "A" })
+      a.set("secret", "A-only")
+      await a.flush({ keepalive: true })
+      assert.equal(aPatches, 1, "卸载路径应尝试过 keepalive 请求")
+      assert.ok(global.localStorage.getItem("upup:pending:A:db"), "失败后应写入含 userId 的镜像键")
+
+      // 另一种情况：dispose(false) 保留镜像，但 B 的 hydrate 也绝不读 A 的键
+      const b = createRemoteStorage(fetchFn, "db", { userId: "B" })
+      await b.hydrate()
+      assert.equal(state.data.secret, undefined, "B 不应补传 A 的镜像数据")
+      assert.equal(b.get("secret", null), null)
+      assert.ok(global.localStorage.getItem("upup:pending:A:db"), "A 的镜像仍原封不动，等待 A 自己回来处理")
+
+      // dispose(true) 清掉自己用户的镜像
+      const a2 = createRemoteStorage(fetchFn, "db", { userId: "A" })
+      a2.dispose(true)
+      assert.equal(global.localStorage.getItem("upup:pending:A:db"), null, "dispose 应清 A 的镜像")
+    } finally {
+      console.warn = origWarn
+    }
+  })
+})
+
+test("旧镜像键 upup:pending:db 升级后被丢弃，不会被任何用户补传", async function () {
+  await withLocalStorage(async function () {
+    global.localStorage.setItem("upup:pending:db", JSON.stringify({ data: { legacy: 1 }, version: 1 }))
+    let patches = 0
+    const fetchFn = function (url, opts) {
+      if (!opts || !opts.method || opts.method === "GET") {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ data: {}, version: 0 }) })
+      }
+      patches += 1
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ version: 1 }) })
+    }
+    const remote = createRemoteStorage(fetchFn, "db", { userId: "C" })
+    await remote.hydrate()
+    assert.equal(patches, 0, "旧键无 userId，不应补传")
+    assert.equal(global.localStorage.getItem("upup:pending:db"), null, "旧键应被清理")
   })
 })
 
