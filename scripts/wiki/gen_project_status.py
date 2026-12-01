@@ -92,6 +92,8 @@ GATES_PASS_PROJECTS = {
     "colbert": "待阶段 0B 扩展后入 wiki-rag",
     "pyserini": "待阶段 0B 扩展后入 wiki-rag",
     "vanna": "待阶段 0B 扩展后入 wiki-rag",
+    "camel": "待阶段 0B 扩展后入 wiki-rag",
+    "ag2": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
