@@ -130,6 +130,45 @@ function createApp (opts) {
     })
   }
 
+  // 登录 / 登出：Set-Cookie 用 HttpOnly + SameSite=Lax；HTTPS 场景补 Secure。
+  const SESSION_COOKIE_ATTRS = "HttpOnly; SameSite=Lax; Path=/"
+  const SESSION_MAX_AGE = 30 * 86400
+
+  function isSecureRequest (req) {
+    if (req && req.socket && req.socket.encrypted) return true
+    const config = options.config || {}
+    if (config.trustProxy) {
+      const proto = String((req.headers && req.headers["x-forwarded-proto"]) || "").split(",")[0].trim()
+      if (proto === "https") return true
+    }
+    return false
+  }
+
+  if (auth && typeof auth.login === "function") {
+    router.add("POST", "/api/login", function (req, res) {
+      const { readJsonBody } = require("./body.js")
+      readJsonBody(req).then(function (body) {
+        const token = auth.login(String(body.email || ""), String(body.password || ""))
+        if (!token) return sendJson(res, 401, { error: "邮箱或密码不正确" })
+        const secure = isSecureRequest(req) ? "; Secure" : ""
+        res.setHeader("Set-Cookie",
+          "upup_session=" + token + "; " + SESSION_COOKIE_ATTRS + secure + "; Max-Age=" + SESSION_MAX_AGE)
+        sendJson(res, 200, { ok: true })
+      }).catch(function (err) {
+        sendJson(res, 400, { error: (err && err.message) || "请求体解析失败" })
+      })
+    })
+
+    router.add("POST", "/api/logout", function (req, res) {
+      // 服务端注销 session，只清客户端 cookie 的话旧 token 仍能复用。
+      if (typeof auth.logout === "function") auth.logout(auth.tokenFromRequest(req))
+      const secure = isSecureRequest(req) ? "; Secure" : ""
+      res.setHeader("Set-Cookie",
+        "upup_session=; " + SESSION_COOKIE_ATTRS + secure + "; Max-Age=0")
+      sendJson(res, 200, { ok: true })
+    })
+  }
+
   // workbench 模块：所有 /workbench/pages/* 都返回同一个 HTML 壳，
   // 实际页面由前端的 cjs-loader 按路径加载。
   // 带扩展名的请求（页面模块 .js、样式 .css）必须落到静态托管，否则壳会盖住源码。

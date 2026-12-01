@@ -98,6 +98,10 @@
 
   function boot () {
     let chain = Promise.resolve()
+    // 先等会话探测完成：已登录则先切到远端存储，避免页面先按 localStorage 渲染再被覆盖。
+    if (window.UPUP_SESSION && window.UPUP_SESSION.ready) {
+      chain = chain.then(function () { return window.UPUP_SESSION.ready })
+    }
     PRELOAD.forEach(function (p) {
       chain = chain.then(function () { return CJS.load(p) })
     })

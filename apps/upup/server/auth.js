@@ -74,14 +74,26 @@ function createAuth (dbPath, secret) {
     return row.user_id
   }
 
+  /** 注销 session：删掉服务端记录，token 立刻失效（不只是清客户端 cookie）。 */
+  function logout (token) {
+    if (!token) return false
+    const info = db.prepare("DELETE FROM sessions WHERE token_hash=?").run(tokenHash(token))
+    return !!(info && info.changes)
+  }
+
+  /** 从 Cookie 头里取当前 session token。 */
+  function tokenFromRequest (req) {
+    const cookies = parseCookies(req && req.headers && req.headers.cookie)
+    return cookies[SESSION_COOKIE] || null
+  }
+
   function middleware (req, res, next) {
-    const cookies = parseCookies(req.headers && req.headers.cookie)
-    req.userId = getUserId(cookies[SESSION_COOKIE]) || null
+    req.userId = getUserId(tokenFromRequest(req)) || null
     if (typeof next === "function") next()
     return req.userId
   }
 
-  return { createUser, login, getUserId, middleware, db, SESSION_COOKIE }
+  return { createUser, login, logout, getUserId, tokenFromRequest, middleware, db, SESSION_COOKIE }
 }
 
 /** 解析 Cookie 头为对象；同名取最后一个，值不做 URL 解码（token 为 hex）。 */
