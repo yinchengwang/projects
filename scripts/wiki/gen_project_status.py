@@ -76,6 +76,7 @@ GATES_PASS_PROJECTS = {
     "duckdb": "待阶段 0B 扩展后入 wiki-rag",
     "clickhouse": "待阶段 0B 扩展后入 wiki-rag",
     "milvus": "待阶段 0B 扩展后入 wiki-rag",
+    "onyx": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
