@@ -193,7 +193,7 @@ function put (tripId, photoId, blob) {
 
 /**
  * 取一张照片。
- * 远端模式：从 db 桶拿 URL → fetch 字节，返回 {blob: ArrayBuffer}；
+ * 远端模式：从 db 桶拿 URL → fetch 字节，返回 {blob: Blob}；
  * 本地模式：照旧从 IndexedDB 取（含 blob 字段）。
  */
 function get (tripId, photoId) {

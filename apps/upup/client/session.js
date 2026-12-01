@@ -47,11 +47,24 @@
 
   /**
    * 建立远端存储并完成首次快照拉取。
+   * 切换账号时必须先销毁旧实例（先 flush 未同步写、再摘监听/清镜像），
+   * 否则旧实例的 pagehide 监听会带着新 cookie 把上一账号的数据写进新桶。
    * @returns {Promise<object>} 远端存储实例（已挂到 window）
    */
   function enableRemoteStorage () {
     if (!root.CJS) return Promise.reject(new Error("cjs-loader 未加载"))
-    return root.CJS.load("/shared/core/remote-storage.js").then(function (mod) {
+    const previous = root.UPUP_REMOTE_STORAGE
+    const retire = function () {
+      if (!previous || typeof previous.dispose !== "function") return Promise.resolve()
+      // flush 只发旧实例的 PATCH，用当前（旧）cookie；发完再 dispose。
+      return Promise.resolve(previous.flush()).catch(function () {}).then(function () {
+        previous.dispose(true)
+        if (root.UPUP_REMOTE_STORAGE === previous) root.UPUP_REMOTE_STORAGE = undefined
+      })
+    }
+    return retire().then(function () {
+      return root.CJS.load("/shared/core/remote-storage.js")
+    }).then(function (mod) {
       return fetchUserId().then(function (userId) {
         const remote = mod.createRemoteStorage(function (url, opts) {
           return root.fetch(url, opts)

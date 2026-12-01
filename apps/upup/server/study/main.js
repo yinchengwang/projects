@@ -68,12 +68,12 @@ function checkLegacyEnvNames(env) {
   const hints = []
   if (e.ALGO_PLAN_LEARNING_ROOT !== undefined) {
     hints.push(
-      "环境变量 ALGO_PLAN_LEARNING_ROOT 已改名为 STUDY_HUB_LEARNING_ROOT，旧名字不再生效"
+      "环境变量 ALGO_PLAN_LEARNING_ROOT 已改名为 UPUP_STUDY_LEARNING_ROOT（STUDY_HUB_LEARNING_ROOT 为兼容旧名），旧名字不再生效"
     )
   }
   if (e.ALGO_PLAN_LOCAL_BANK !== undefined) {
     hints.push(
-      "环境变量 ALGO_PLAN_LOCAL_BANK 已改名为 STUDY_HUB_LOCAL_BANK，旧名字不再生效"
+      "环境变量 ALGO_PLAN_LOCAL_BANK 已改名为 UPUP_STUDY_LOCAL_BANK（STUDY_HUB_LOCAL_BANK 为兼容旧名），旧名字不再生效"
     )
   }
   return hints

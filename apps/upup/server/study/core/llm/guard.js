@@ -166,11 +166,11 @@ function consumeBatch(store, batchId, date) {
  */
 function seedLimits(store, env) {
   const e = env || {}
-  const session = Number(e.STUDY_HUB_LLM_SESSION_LIMIT)
+  const session = Number(e.UPUP_STUDY_LLM_SESSION_LIMIT !== undefined ? e.UPUP_STUDY_LLM_SESSION_LIMIT : e.STUDY_HUB_LLM_SESSION_LIMIT)
   if (Number.isFinite(session) && session > 0 && !store.getSetting(SESSION_LIMIT_KEY, "")) {
     store.setSetting(SESSION_LIMIT_KEY, String(Math.floor(session)))
   }
-  const daily = Number(e.STUDY_HUB_LLM_DAILY_LIMIT)
+  const daily = Number(e.UPUP_STUDY_LLM_DAILY_LIMIT !== undefined ? e.UPUP_STUDY_LLM_DAILY_LIMIT : e.STUDY_HUB_LLM_DAILY_LIMIT)
   if (Number.isFinite(daily) && daily > 0 && !store.getSetting(DAILY_LIMIT_KEY, "")) {
     store.setSetting(DAILY_LIMIT_KEY, String(Math.floor(daily)))
   }

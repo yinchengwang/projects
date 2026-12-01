@@ -21,7 +21,7 @@ function normalizeWikiState (wikiState, defaultError) {
  * @returns {boolean}
  */
 function isDataWritable (dir) {
-  const probe = path.join(dir, ".upup-write-probe-" + process.pid + "-" + Date.now())
+  const probe = path.join(dir, ".upup-write-probe-" + process.pid + "-" + Date.now() + "-" + require("node:crypto").randomUUID())
   try {
     fs.writeFileSync(probe, "ok")
     fs.unlinkSync(probe)

@@ -1,15 +1,21 @@
-# upup 部署模板（P2）
+# upup 部署模板（P3 已落地）
 
 本目录提供一套可在 Linux 上落地的部署模板：systemd unit、Nginx 示例与一键准备脚本。
-**P2 阶段只做本地 / 内网 / VPN 的模拟部署验证，不真正暴露公网。**
+默认适合本地 / 内网 / VPN 使用；公网开放必须完成下方前置条件。
 
 ## ⚠️ 安全窗口（务必先读）
 
-- 当前版本**没有任何鉴权**：任何能访问端口的人都能读写全部模块数据（待办、笔记、游戏成绩、学习进度、Wiki 检索）。
+- P3 鉴权已落地：账号 + scrypt 密码 + HMAC session + HttpOnly cookie + 登录失败 5 次锁 60 秒；
+  所有用户数据按登录用户隔离。**不要再按「无鉴权」的旧口径部署**。
 - **公网开放的前置条件（缺一不可）**：
-  1. P3 的账号与服务端权威数据 / 鉴权完成；
-  2. HTTPS（TLS）已配置，Nginx 示例中的 80 端口仅用于本地转发演示（示例本身不含 TLS / 鉴权）。
+  1. HTTPS（TLS）已配置，Nginx 示例中的 80 端口仅用于本地转发演示（示例本身不含 TLS / 鉴权）；
+  2. Nginx 配置反代限速（登录接口按 IP 限速，见下文），后端只监听 `127.0.0.1`；
+  3. `/etc/upup.env` 中 `UPUP_SESSION_SECRET` 为固定强随机值（setup.sh 生成，重启不失效）。
 - `HOST=0.0.0.0` 只能在受控网络（本机回环、内网或 VPN）里验证，不要在有公网入口的机器上长期这样跑。
+
+## 已知限制
+
+- **单机期 localStorage / IndexedDB 的旧数据不自动迁移**：用户明确决定不做迁移（单机期没有实际使用，不存在迁移需求）。升级到登录模式后，本机旧数据仍留在浏览器里，不会自动上传到服务端；需要的话请手动导出再导入。
 
 ## 反向代理与 Secure cookie（P3）
 
@@ -26,7 +32,7 @@ Nginx 示例已透传 `X-Forwarded-Proto` / `X-Forwarded-For`；上线前请：
 
 - Node ≥ 24（systemd 以 `/usr/bin/node` 启动，先确认 `command -v node` 与之相同；不一致就改 `upup.service` 的 `ExecStart`）。
 - `python3` 以及 `python3-venv`、`python3-pip`（Debian/Ubuntu 的 `ensurepip` 常缺，缺了 `python3 -m venv` 会失败）。
-- `openssl`（生成 P3 预留的 `UPUP_SESSION_SECRET`）。
+- `openssl`（生成 `UPUP_SESSION_SECRET`：P3 鉴权必需，缺失会导致 auth 启动失败）。
 - root 权限（创建系统用户、写 `/etc/upup.env`、chown 目录）。
 
 ## 文件
@@ -76,7 +82,10 @@ UPUP_WIKI_CORPUS=/opt/upup/wiki-projects/docs/wiki/projects
 UPUP_SESSION_SECRET=<openssl rand -hex 32>
 ```
 
-`UPUP_SESSION_SECRET` 是 P3 鉴权预留项（当前版本不参与运行），重跑 setup.sh 会复用旧值。
+`UPUP_SESSION_SECRET` 是 P3 鉴权必需项（缺失会导致 auth 启动失败），重跑 setup.sh 会复用旧值。
+
+Nginx 示例的 `client_max_body_size` 为 8m，覆盖 `/api/uploads` 的 5MB 二进制（约 7MB base64）；
+`/api/data/*` 自身仍限 2m，二者口径不同是有意的。
 
 ## 本机（Windows）说明
 

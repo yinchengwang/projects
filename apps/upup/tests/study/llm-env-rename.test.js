@@ -78,3 +78,47 @@ test("旧名字一个都不许残留在源码里", function () {
     assert.strictEqual(text.indexOf("ALGO_PLAN_LLM_"), -1, rel + " 里还残留旧环境变量名")
   })
 })
+
+
+// —— P3b 第二轮改名：UPUP_STUDY_LLM_* 为新名，STUDY_HUB_LLM_* 为兼容旧名 ——
+test("UPUP_STUDY_LLM_ENABLED 优先于旧名 STUDY_HUB_LLM_ENABLED", function () {
+  const off = createLlmClient({ env: { ARK_API_KEY: "k", UPUP_STUDY_LLM_ENABLED: "0", STUDY_HUB_LLM_ENABLED: "1" } })
+  assert.strictEqual(off.name, "null", "新名的 0 应优先生效")
+  assert.ok(off.reason.indexOf("UPUP_STUDY_LLM_ENABLED") !== -1)
+  const on = createLlmClient({ env: { ARK_API_KEY: "k", UPUP_STUDY_LLM_ENABLED: "1", STUDY_HUB_LLM_ENABLED: "0" } })
+  assert.strictEqual(on.name, "ark", "新名 1 应覆盖旧名 0")
+  const legacy = createLlmClient({ env: { ARK_API_KEY: "k", STUDY_HUB_LLM_ENABLED: "0" } })
+  assert.strictEqual(legacy.name, "null", "只有旧名时仍生效一个版本")
+})
+
+test("UPUP_STUDY_LLM_PROVIDER / MODEL / BASE_URL 新名优先，旧名兜底", function () {
+  assert.strictEqual(
+    createLlmClient({ env: { ARK_API_KEY: "k", UPUP_STUDY_LLM_PROVIDER: "anthropic", STUDY_HUB_LLM_PROVIDER: "ark" } }).name,
+    "anthropic"
+  )
+  assert.strictEqual(
+    createLlmClient({ env: { ARK_API_KEY: "k", STUDY_HUB_LLM_PROVIDER: "anthropic" } }).name,
+    "anthropic", "旧名仍兼容"
+  )
+  assert.strictEqual(
+    createLlmClient({ env: { ARK_API_KEY: "k", UPUP_STUDY_LLM_MODEL: "new-model", STUDY_HUB_LLM_MODEL: "old-model" } }).model,
+    "new-model"
+  )
+  assert.strictEqual(
+    createLlmClient({ env: { ARK_API_KEY: "k", STUDY_HUB_LLM_MODEL: "old-model" } }).model,
+    "old-model"
+  )
+  assert.strictEqual(
+    createLlmClient({ env: { ARK_API_KEY: "k", UPUP_STUDY_LLM_BASE_URL: "https://new.test/api", STUDY_HUB_LLM_BASE_URL: "https://old.test/api" } }).baseUrl,
+    "https://new.test/api"
+  )
+})
+
+test("UPUP_STUDY_LLM_SESSION_LIMIT / _DAILY_LIMIT 新名优先，旧名兜底", function () {
+  const store = makeStore()
+  seedLimits(store, { UPUP_STUDY_LLM_SESSION_LIMIT: "30", UPUP_STUDY_LLM_DAILY_LIMIT: "200", STUDY_HUB_LLM_SESSION_LIMIT: "40", STUDY_HUB_LLM_DAILY_LIMIT: "300" })
+  assert.deepStrictEqual(limits(store), { sessionLimit: 30, dailyLimit: 200 })
+  const legacy = makeStore()
+  seedLimits(legacy, { STUDY_HUB_LLM_SESSION_LIMIT: "40", STUDY_HUB_LLM_DAILY_LIMIT: "300" })
+  assert.deepStrictEqual(limits(legacy), { sessionLimit: 40, dailyLimit: 300 })
+})

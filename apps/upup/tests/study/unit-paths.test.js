@@ -88,3 +88,24 @@ test("checkLegacyEnvNames 只提示旧变量存在，不读它的值", function 
 test("checkLegacyEnvNames 没有旧变量时返回空数组", function () {
   assert.deepEqual(main.checkLegacyEnvNames({}), [])
 })
+
+
+// —— P3b 第二轮改名：UPUP_STUDY_* 新名优先，STUDY_HUB_* 兼容旧名 ——
+test("UPUP_STUDY_LEARNING_ROOT 优先于旧名 STUDY_HUB_LEARNING_ROOT", function () {
+  const a = fs.mkdtempSync(path.join(os.tmpdir(), "study-new-root-"))
+  const b = fs.mkdtempSync(path.join(os.tmpdir(), "study-old-root-"))
+  const got = paths.resolveLearningRoot({ UPUP_STUDY_LEARNING_ROOT: a, STUDY_HUB_LEARNING_ROOT: b })
+  assert.equal(got.root, path.resolve(a))
+  assert.equal(got.ok, true)
+  const legacy = paths.resolveLearningRoot({ STUDY_HUB_LEARNING_ROOT: b })
+  assert.equal(legacy.root, path.resolve(b), "旧名仍兼容一个版本")
+})
+
+test("UPUP_STUDY_PYTHON / UPUP_STUDY_LOCAL_BANK 新名优先，旧名兜底", function () {
+  assert.equal(paths.resolvePythonOverride({ UPUP_STUDY_PYTHON: "py -3.12", STUDY_HUB_PYTHON: "python3" }), "py -3.12")
+  assert.equal(paths.resolvePythonOverride({ STUDY_HUB_PYTHON: "python3" }), "python3")
+  const a = fs.mkdtempSync(path.join(os.tmpdir(), "study-new-bank-"))
+  const b = fs.mkdtempSync(path.join(os.tmpdir(), "study-old-bank-"))
+  assert.equal(paths.localBankDir({ UPUP_STUDY_LOCAL_BANK: a, STUDY_HUB_LOCAL_BANK: b }), path.resolve(a))
+  assert.equal(paths.localBankDir({ STUDY_HUB_LOCAL_BANK: b }), path.resolve(b))
+})

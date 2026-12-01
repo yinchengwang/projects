@@ -77,6 +77,23 @@ test("登录成功后清除失败计数", async function (t) {
   } finally { await app.close() }
 })
 
+test("未启用 trustProxy 时伪造 XFF 不影响限速计数（按真实 socket IP）", async function (t) {
+  const auth = makeAuth(t)
+  const app = createApp({ routes: [], auth: auth, studyDbPath: ":memory:" })
+  await app.listen(0)
+  try {
+    // 每次换一个伪造 XFF，但真实来源 IP 相同 → 失败计数应按真实 IP 累加，第 5 次锁定。
+    const statuses = []
+    for (let i = 0; i < 5; i += 1) {
+      const r = await request(app.server, "POST", "/api/login",
+        { email: "a@e.com", password: "wrong" }, null, { "x-forwarded-for": "1.2.3." + i })
+      statuses.push(r.status)
+    }
+    assert.deepEqual(statuses, [401, 401, 401, 401, 429],
+      "伪造 XFF 不能拆散同一真实 IP 的失败计数")
+  } finally { await app.close() }
+})
+
 test("GET /api/session 返回当前 userId，未登录为 null", async function (t) {
   const auth = makeAuth(t)
   const app = createApp({ routes: [], auth: auth, studyDbPath: ":memory:" })

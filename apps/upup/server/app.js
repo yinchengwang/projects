@@ -158,8 +158,13 @@ function createApp (opts) {
   const LOGIN_MAX_FAILURES = 5
   const LOGIN_LOCK_MS = 60000
   function clientIp (req) {
-    const fwd = String((req.headers && req.headers["x-forwarded-for"]) || "").split(",")[0].trim()
-    return fwd || (req.socket && req.socket.remoteAddress) || "unknown"
+    // X-Forwarded-For 可伪造：只有 trustProxy（可信反代）时才采信，否则用 socket 地址。
+    const config = options.config || {}
+    if (config.trustProxy) {
+      const fwd = String((req.headers && req.headers["x-forwarded-for"]) || "").split(",")[0].trim()
+      if (fwd) return fwd
+    }
+    return (req.socket && req.socket.remoteAddress) || "unknown"
   }
   function checkLoginThrottle (key) {
     const rec = loginFailures.get(key)
@@ -444,14 +449,14 @@ function createApp (opts) {
         })
         .catch(function (err) {
           if (res.headersSent || res.writableEnded || res.destroyed) {
-            console.error("[apps/web] 接口 " + req.method + " " + rawPath + " 处理异常（响应已发出）：", err)
+            console.error("[upup] 接口 " + req.method + " " + rawPath + " 处理异常（响应已发出）：", err)
             if (!res.writableEnded && !res.destroyed) res.end()
             return
           }
           const isHttpError = err instanceof HttpError
           const status = isHttpError && err.status >= 400 && err.status <= 599 ? err.status : 500
           if (!isHttpError) {
-            console.error("[apps/web] 接口 " + req.method + " " + rawPath + " 处理异常：", err)
+            console.error("[upup] 接口 " + req.method + " " + rawPath + " 处理异常：", err)
           }
           sendJson(res, status, { error: isHttpError ? err.message : "服务端出错" })
         })
