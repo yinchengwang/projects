@@ -63,6 +63,10 @@ GATES_PASS_PROJECTS = {
     "transformer-engine": "待阶段 0B 扩展后入 wiki-rag",
     "llama-factory": "待阶段 0B 扩展后入 wiki-rag",
     "kotaemon": "待阶段 0B 扩展后入 wiki-rag",
+    "private-gpt": "待阶段 0B 扩展后入 wiki-rag",
+    "r2r": "待阶段 0B 扩展后入 wiki-rag",
+    "qanything": "待阶段 0B 扩展后入 wiki-rag",
+    "verba": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
