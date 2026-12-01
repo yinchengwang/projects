@@ -87,6 +87,8 @@ GATES_PASS_PROJECTS = {
     "agno": "待阶段 0B 扩展后入 wiki-rag",
     "flashrank": "待阶段 0B 扩展后入 wiki-rag",
     "ragatouille": "待阶段 0B 扩展后入 wiki-rag",
+    "infinity": "待阶段 0B 扩展后入 wiki-rag",
+    "marker": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
