@@ -62,6 +62,7 @@ GATES_PASS_PROJECTS = {
     "megatron-lm": "待阶段 0B 扩展后入 wiki-rag",
     "transformer-engine": "待阶段 0B 扩展后入 wiki-rag",
     "llama-factory": "待阶段 0B 扩展后入 wiki-rag",
+    "kotaemon": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
