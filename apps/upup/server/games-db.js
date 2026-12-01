@@ -31,6 +31,7 @@ const {
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS scores (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id     INTEGER NOT NULL DEFAULT 0,
   game        TEXT    NOT NULL,
   score       INTEGER NOT NULL,
   level       INTEGER,
@@ -44,16 +45,19 @@ CREATE INDEX IF NOT EXISTS idx_scores_game_score ON scores(game, score DESC);
 CREATE INDEX IF NOT EXISTS idx_scores_played_at ON scores(played_at DESC);
 
 CREATE TABLE IF NOT EXISTS progress (
+  user_id    INTEGER NOT NULL DEFAULT 0,
   game       TEXT NOT NULL,
   key        TEXT NOT NULL,
   value      TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
-  PRIMARY KEY (game, key)
+  PRIMARY KEY (user_id, game, key)
 );
 
 CREATE TABLE IF NOT EXISTS achievements (
-  id          TEXT PRIMARY KEY,
-  unlocked_at INTEGER NOT NULL
+  user_id    INTEGER NOT NULL DEFAULT 0,
+  id         TEXT NOT NULL,
+  unlocked_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -146,6 +150,62 @@ function applyMigrationDedupSchema (db) {
   try { mergeDuplicateMigratedRows(db) } catch (e) { warnSchemaStep("合并历史重复迁移行", e) }
   try { backfillMigratedItem(db) } catch (e) { warnSchemaStep("回填迁移条目标识", e) }
   try { createMigratedItemUniqueIndex(db) } catch (e) { warnSchemaStep("建立迁移条目标识唯一索引", e) }
+}
+
+/**
+ * P3b 用户隔离迁移：给成绩相关表加 user_id（老行默认 0，单机模式兼容）。
+ * 幂等：列已存在就跳过。progress / achievements 的主键要带上 user_id，
+ * SQLite 不能直接 ALTER 主键，所以老表重建一次再拷回数据。
+ */
+function migrateUserColumns (db) {
+  const hasColumn = function (table, column) {
+    try {
+      return db.prepare("PRAGMA table_info(" + table + ")").all().some(function (r) {
+        return String(r.name) === column
+      })
+    } catch (e) { return false }
+  }
+
+  if (!hasColumn("scores", "user_id")) {
+    try { db.exec("ALTER TABLE scores ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0") } catch (e) { warnSchemaStep("scores 加 user_id", e) }
+    try { db.exec("CREATE INDEX IF NOT EXISTS idx_scores_user_game ON scores(user_id, game, score DESC)") } catch (e) {}
+  }
+
+  if (!hasColumn("progress", "user_id")) {
+    try {
+      db.exec(`
+        ALTER TABLE progress RENAME TO progress_legacy;
+        CREATE TABLE progress (
+          user_id INTEGER NOT NULL DEFAULT 0,
+          game TEXT NOT NULL,
+          key TEXT NOT NULL,
+          value TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, game, key)
+        );
+        INSERT INTO progress(user_id, game, key, value, updated_at)
+          SELECT 0, game, key, value, updated_at FROM progress_legacy;
+        DROP TABLE progress_legacy;
+      `)
+    } catch (e) { warnSchemaStep("progress 重建加 user_id", e) }
+  }
+
+  if (!hasColumn("achievements", "user_id")) {
+    try {
+      db.exec(`
+        ALTER TABLE achievements RENAME TO achievements_legacy;
+        CREATE TABLE achievements (
+          user_id INTEGER NOT NULL DEFAULT 0,
+          id TEXT NOT NULL,
+          unlocked_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, id)
+        );
+        INSERT INTO achievements(user_id, id, unlocked_at)
+          SELECT 0, id, unlocked_at FROM achievements_legacy;
+        DROP TABLE achievements_legacy;
+      `)
+    } catch (e) { warnSchemaStep("achievements 重建加 user_id", e) }
+  }
 }
 
 /**
@@ -408,7 +468,7 @@ function backfillMigratedItem (db) {
 function createMigratedItemUniqueIndex (db) {
   db.exec(
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_migrated_item " +
-    "ON scores(game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> ''"
+    "ON scores(user_id, game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> ''"
   )
 }
 
@@ -469,6 +529,9 @@ function openDb (dbPath) {
   try { db.exec("PRAGMA foreign_keys = ON") } catch (e) { warnSchemaStep("开启外键约束", e) }
   // 建表失败必须抛：没有表的话每个接口都会 500，不如早点失败
   db.exec(SCHEMA)
+  // P3b：用户隔离（老库补列 / 重建主键），必须在迁移去重之前 ——
+  // 去重的唯一索引引用了 user_id，列得先存在。
+  migrateUserColumns(db)
   // schema 迁移失败不许抛：历史数据再脏也不该让整个游戏模块起不来
   applyMigrationDedupSchema(db)
   // 唯一索引在不在 —— insertScore 的迁移写入分支靠它决定走 upsert 还是降级。
@@ -521,6 +584,7 @@ function openDb (dbPath) {
     insertScore: function (rec) {
       const r = rec || {}
       const game = String(r.game || "")
+      const uid = Number(r.user_id || 0)
       const score = Math.max(0, Math.round(Number(r.score) || 0))
       const now = Date.now()
       const detail = r.detail ? JSON.stringify(r.detail) : null
@@ -542,11 +606,12 @@ function openDb (dbPath) {
         // （不能靠 lastInsertRowid 判断 —— upsert 走 DO UPDATE 时它返回的是
         //  上一次 INSERT 的 rowid，是个陈旧值。）
         const existing = db.prepare(
-          "SELECT id FROM scores WHERE game = ? AND migrated_item = ?"
-        ).get(game, migratedItem)
+          "SELECT id FROM scores WHERE user_id = ? AND game = ? AND migrated_item = ?"
+        ).get(uid, game, migratedItem)
 
         // 两条路径（upsert / 裸 INSERT）用的是同一组参数
         const params = [
+          uid,
           game,
           score,
           r.level === undefined || r.level === null ? null : Number(r.level),
@@ -560,8 +625,8 @@ function openDb (dbPath) {
 
         // 裸 INSERT 语句（降级路径用）
         const insertSql =
-          "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          "INSERT INTO scores (user_id, game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 
         /**
          * 降级路径：裸 INSERT。
@@ -602,9 +667,9 @@ function openDb (dbPath) {
         if (hasUniqueIndex) {
           try {
             const stmt = db.prepare(
-              "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
-              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-              "ON CONFLICT(game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> '' " +
+              "INSERT INTO scores (user_id, game, score, level, duration_ms, steps, hints, detail, played_at, migrated_item) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+              "ON CONFLICT(user_id, game, migrated_item) WHERE migrated_item IS NOT NULL AND migrated_item <> '' " +
               "DO UPDATE SET " +
               "score = MAX(scores.score, excluded.score), " +
               "level = COALESCE(excluded.level, scores.level), " +
@@ -620,8 +685,8 @@ function openDb (dbPath) {
               id = Number(existing.id)
             } else {
               const row = db.prepare(
-                "SELECT id FROM scores WHERE game = ? AND migrated_item = ?"
-              ).get(game, migratedItem)
+                "SELECT id FROM scores WHERE user_id = ? AND game = ? AND migrated_item = ?"
+              ).get(uid, game, migratedItem)
               id = row ? Number(row.id) : 0
             }
           } catch (e) {
@@ -655,9 +720,10 @@ function openDb (dbPath) {
         }
       } else {
         const info = db.prepare(
-          "INSERT INTO scores (game, score, level, duration_ms, steps, hints, detail, played_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+          "INSERT INTO scores (user_id, game, score, level, duration_ms, steps, hints, detail, played_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         ).run(
+          uid,
           game,
           score,
           r.level === undefined || r.level === null ? null : Number(r.level),
@@ -670,11 +736,11 @@ function openDb (dbPath) {
         id = Number(info.lastInsertRowid)
       }
 
-      const bestRow = db.prepare("SELECT MAX(score) AS best FROM scores WHERE game = ?").get(game)
+      const bestRow = db.prepare("SELECT MAX(score) AS best FROM scores WHERE user_id = ? AND game = ?").get(uid, game)
       const best = bestRow && bestRow.best !== null ? Number(bestRow.best) : 0
       const better = db.prepare(
-        "SELECT COUNT(*) AS n FROM scores WHERE game = ? AND score > ?"
-      ).get(game, score)
+        "SELECT COUNT(*) AS n FROM scores WHERE user_id = ? AND game = ? AND score > ?"
+      ).get(uid, game, score)
       const rank = (better ? Number(better.n) : 0) + 1
 
       return { id: id, score: score, rank: rank, isBest: score >= best, deduped: deduped }
@@ -686,11 +752,12 @@ function openDb (dbPath) {
      * @param {number} [limit]
      * @returns {Array<object>}
      */
-    getScores: function (game, limit) {
+    getScores: function (game, limit, userId) {
       const lim = Math.max(1, Math.min(500, Number(limit) || 20))
+      const uid = Number(userId || 0)
       const rows = db.prepare(
-        "SELECT * FROM scores WHERE game = ? ORDER BY score DESC, played_at ASC LIMIT ?"
-      ).all(String(game), lim)
+        "SELECT * FROM scores WHERE user_id = ? AND game = ? ORDER BY score DESC, played_at ASC LIMIT ?"
+      ).all(uid, String(game), lim)
       return rows.map(toScore)
     },
 
@@ -699,17 +766,18 @@ function openDb (dbPath) {
      * @param {string} game
      * @returns {{game:string, best:number, plays:number, avg:number, rank:number}}
      */
-    getStats: function (game) {
+    getStats: function (game, userId) {
       const g = String(game)
+      const uid = Number(userId || 0)
       const row = db.prepare(
-        "SELECT MAX(score) AS best, COUNT(*) AS plays, AVG(score) AS avg FROM scores WHERE game = ?"
-      ).get(g)
+        "SELECT MAX(score) AS best, COUNT(*) AS plays, AVG(score) AS avg FROM scores WHERE user_id = ? AND game = ?"
+      ).get(uid, g)
       const best = row && row.best !== null ? Number(row.best) : 0
       const plays = row ? Number(row.plays) : 0
       const avg = row && row.avg !== null ? Math.round(Number(row.avg)) : 0
       const better = db.prepare(
-        "SELECT COUNT(*) AS n FROM scores WHERE game = ? AND score > ?"
-      ).get(g, best)
+        "SELECT COUNT(*) AS n FROM scores WHERE user_id = ? AND game = ? AND score > ?"
+      ).get(uid, g, best)
       return {
         game: g,
         best: best,
@@ -726,9 +794,10 @@ function openDb (dbPath) {
      */
     getHistory: function (opts) {
       const o = opts || {}
+      const uid = Number(o.userId || 0)
       const lim = Math.max(1, Math.min(1000, Number(o.limit) || 100))
-      const where = []
-      const params = []
+      const where = ["user_id = ?"]
+      const params = [uid]
       if (o.game) { where.push("game = ?"); params.push(String(o.game)) }
       // 显式判断，避免 from/to 为 0 时被当成「未传」而静默忽略
       if (o.from !== undefined && o.from !== null) {
@@ -753,8 +822,9 @@ function openDb (dbPath) {
      * @param {string} game
      * @returns {object} key → value
      */
-    getProgress: function (game) {
-      const rows = db.prepare("SELECT key, value FROM progress WHERE game = ?").all(String(game))
+    getProgress: function (game, userId) {
+      const uid = Number(userId || 0)
+      const rows = db.prepare("SELECT key, value FROM progress WHERE user_id = ? AND game = ?").all(uid, String(game))
       const out = {}
       rows.forEach(function (r) {
         try { out[r.key] = JSON.parse(r.value) } catch (e) { out[r.key] = null }
@@ -769,11 +839,12 @@ function openDb (dbPath) {
      * @param {*} value
      * @returns {boolean}
      */
-    setProgress: function (game, key, value) {
+    setProgress: function (game, key, value, userId) {
+      const uid = Number(userId || 0)
       db.prepare(
-        "INSERT INTO progress (game, key, value, updated_at) VALUES (?, ?, ?, ?) " +
-        "ON CONFLICT(game, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
-      ).run(String(game), String(key), JSON.stringify(value), Date.now())
+        "INSERT INTO progress (user_id, game, key, value, updated_at) VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT(user_id, game, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+      ).run(uid, String(game), String(key), JSON.stringify(value), Date.now())
       return true
     },
 
@@ -781,9 +852,10 @@ function openDb (dbPath) {
      * 读已解锁成就。
      * @returns {Array<{id:string, unlockedAt:number}>}
      */
-    getAchievements: function () {
-      return db.prepare("SELECT id, unlocked_at FROM achievements ORDER BY unlocked_at ASC")
-        .all()
+    getAchievements: function (userId) {
+      const uid = Number(userId || 0)
+      return db.prepare("SELECT id, unlocked_at FROM achievements WHERE user_id = ? ORDER BY unlocked_at ASC")
+        .all(uid)
         .map(function (r) { return { id: r.id, unlockedAt: Number(r.unlocked_at) } })
     },
 
@@ -792,11 +864,12 @@ function openDb (dbPath) {
      * @param {string} id
      * @returns {boolean} 本次是否新解锁
      */
-    unlockAchievement: function (id) {
+    unlockAchievement: function (id, userId) {
       const key = String(id)
-      const exists = db.prepare("SELECT id FROM achievements WHERE id = ?").get(key)
+      const uid = Number(userId || 0)
+      const exists = db.prepare("SELECT id FROM achievements WHERE user_id = ? AND id = ?").get(uid, key)
       if (exists) return false
-      db.prepare("INSERT INTO achievements (id, unlocked_at) VALUES (?, ?)").run(key, Date.now())
+      db.prepare("INSERT INTO achievements (user_id, id, unlocked_at) VALUES (?, ?, ?)").run(uid, key, Date.now())
       return true
     },
 
@@ -828,10 +901,11 @@ function openDb (dbPath) {
      * 各游戏汇总。
      * @returns {object} game → {best, plays, avg}
      */
-    getOverview: function () {
+    getOverview: function (userId) {
+      const uid = Number(userId || 0)
       const rows = db.prepare(
-        "SELECT game, MAX(score) AS best, COUNT(*) AS plays, AVG(score) AS avg FROM scores GROUP BY game"
-      ).all()
+        "SELECT game, MAX(score) AS best, COUNT(*) AS plays, AVG(score) AS avg FROM scores WHERE user_id = ? GROUP BY game"
+      ).all(uid)
       const out = {}
       rows.forEach(function (r) {
         out[r.game] = {
@@ -852,12 +926,13 @@ function openDb (dbPath) {
      * @param {string} [game] 只清这一个游戏；不传则清全部
      * @returns {number} 删掉多少行
      */
-    clearScores: function (game) {
+    clearScores: function (game, userId) {
+      const uid = Number(userId || 0)
       if (game === undefined || game === null || String(game).trim() === "") {
-        const r = db.prepare("DELETE FROM scores").run()
+        const r = db.prepare("DELETE FROM scores WHERE user_id = ?").run(uid)
         return Number(r.changes) || 0
       }
-      const r = db.prepare("DELETE FROM scores WHERE game = ?").run(String(game))
+      const r = db.prepare("DELETE FROM scores WHERE user_id = ? AND game = ?").run(uid, String(game))
       return Number(r.changes) || 0
     },
 
@@ -867,12 +942,13 @@ function openDb (dbPath) {
      * @param {string} [game] 只清这一个游戏；不传则清全部
      * @returns {number} 删掉多少行
      */
-    clearProgress: function (game) {
+    clearProgress: function (game, userId) {
+      const uid = Number(userId || 0)
       if (game === undefined || game === null || String(game).trim() === "") {
-        const r = db.prepare("DELETE FROM progress").run()
+        const r = db.prepare("DELETE FROM progress WHERE user_id = ?").run(uid)
         return Number(r.changes) || 0
       }
-      const r = db.prepare("DELETE FROM progress WHERE game = ?").run(String(game))
+      const r = db.prepare("DELETE FROM progress WHERE user_id = ? AND game = ?").run(uid, String(game))
       return Number(r.changes) || 0
     },
 
@@ -881,8 +957,9 @@ function openDb (dbPath) {
      *
      * @returns {number} 删掉多少行
      */
-    clearAchievements: function () {
-      const r = db.prepare("DELETE FROM achievements").run()
+    clearAchievements: function (userId) {
+      const uid = Number(userId || 0)
+      const r = db.prepare("DELETE FROM achievements WHERE user_id = ?").run(uid)
       return Number(r.changes) || 0
     },
 
@@ -952,13 +1029,13 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
     const game = String(query.get("game") || "")
     if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
     const limit = Number(query.get("limit") || 20)
-    sendJson(res, 200, { ok: true, scores: getDb().getScores(game, limit) })
+    sendJson(res, 200, { ok: true, scores: getDb().getScores(game, limit, req.userId || 0) })
   })
 
   router.add("GET", "/api/games/scores/stats", function (req, res, params, query) {
     const game = String(query.get("game") || "")
     if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
-    sendJson(res, 200, { ok: true, stats: getDb().getStats(game) })
+    sendJson(res, 200, { ok: true, stats: getDb().getStats(game, req.userId || 0) })
   })
 
   router.add("GET", "/api/games/history", function (req, res, params, query) {
@@ -966,7 +1043,8 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
       game: query.get("game") || undefined,
       from: query.get("from") ? Number(query.get("from")) : undefined,
       to: query.get("to") ? Number(query.get("to")) : undefined,
-      limit: query.get("limit") ? Number(query.get("limit")) : undefined
+      limit: query.get("limit") ? Number(query.get("limit")) : undefined,
+      userId: req.userId || 0
     }
     sendJson(res, 200, { ok: true, history: getDb().getHistory(opts) })
   })
@@ -983,7 +1061,8 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
         durationMs: needNumber(body.durationMs, "durationMs", false),
         steps: body.steps,
         hints: body.hints,
-        detail: body.detail
+        detail: body.detail,
+        user_id: req.userId || 0
       }
       const r = getDb().insertScore(rec)
       sendJson(res, 200, {
@@ -998,7 +1077,7 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
   router.add("GET", "/api/games/progress", function (req, res, params, query) {
     const game = String(query.get("game") || "")
     if (!game) { sendJson(res, 400, { ok: false, error: "缺少 game 参数" }); return }
-    sendJson(res, 200, { ok: true, progress: getDb().getProgress(game) })
+    sendJson(res, 200, { ok: true, progress: getDb().getProgress(game, req.userId || 0) })
   })
 
   router.add("POST", "/api/games/progress", function (req, res) {
@@ -1006,7 +1085,7 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
       const game = needGame(body)
       const key = String(body.key || "").trim()
       if (!key) throw new HttpError(400, "缺少 key 字段")
-      getDb().setProgress(game, key, body.value === undefined ? null : body.value)
+      getDb().setProgress(game, key, body.value === undefined ? null : body.value, req.userId || 0)
       sendJson(res, 200, { ok: true })
     }).catch(function (err) {
       if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
@@ -1015,14 +1094,14 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
   })
 
   router.add("GET", "/api/games/achievements", function (req, res) {
-    sendJson(res, 200, { ok: true, achievements: getDb().getAchievements() })
+    sendJson(res, 200, { ok: true, achievements: getDb().getAchievements(req.userId || 0) })
   })
 
   router.add("POST", "/api/games/achievements", function (req, res) {
     readJsonBody(req).then(function (body) {
       const id = String(body.id || "").trim()
       if (!id) throw new HttpError(400, "缺少 id 字段")
-      sendJson(res, 200, { ok: true, unlocked: getDb().unlockAchievement(id) })
+      sendJson(res, 200, { ok: true, unlocked: getDb().unlockAchievement(id, req.userId || 0) })
     }).catch(function (err) {
       if (err instanceof HttpError) { sendJson(res, err.status, { ok: false, error: err.message }); return }
       sendJson(res, 500, { ok: false, error: "解锁成就失败" })
@@ -1030,7 +1109,7 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
   })
 
   router.add("GET", "/api/games/overview", function (req, res) {
-    sendJson(res, 200, { ok: true, overview: getDb().getOverview() })
+    sendJson(res, 200, { ok: true, overview: getDb().getOverview(req.userId || 0) })
   })
 
   // 清空接口：给「清空全部进度」用。
@@ -1044,10 +1123,10 @@ function registerGamesRoutes (router, sendJson, dbOrProvider) {
     const game = String(query.get("game") || "").trim()
     try {
       const db = getDb()
-      const scores = db.clearScores(game || undefined)
-      const progress = db.clearProgress(game || undefined)
-      // 成就是全局的（没有 game 维度），带 game 时不清成就
-      const achievements = game ? 0 : db.clearAchievements()
+      const scores = db.clearScores(game || undefined, req.userId || 0)
+      const progress = db.clearProgress(game || undefined, req.userId || 0)
+      // 成就按用户隔离；带 game 时不清成就
+      const achievements = game ? 0 : db.clearAchievements(req.userId || 0)
       sendJson(res, 200, {
         ok: true,
         scores: scores,

@@ -16,6 +16,7 @@ const { checkRuntime } = require("./health.js")
 const { registerAiTimerRoutes } = require("./aitimer.js")
 const { openDb, registerGamesRoutes } = require("./games-db.js")
 const { registerDataRoutes } = require("./data-api.js")
+const { registerUploadRoutes } = require("./uploads.js")
 
 const ROOT = path.resolve(__dirname, "..")
 const WEB_DIR = path.join(ROOT, "client")
@@ -124,6 +125,8 @@ function createApp (opts) {
   // 服务端权威数据接口：身份只认 auth.middleware 解析出的 req.userId。
   // 不传 auth（例如下游模块的单元测试）就不注册数据路由，/api/data/* 返回 404。
   const auth = options.auth || null
+  const runtimeConfig = options.config || require("./config.js").loadConfig()
+  registerUploadRoutes(router, sendJson, runtimeConfig, { auth: auth })
   if (auth && auth.db) {
     registerDataRoutes(router, sendJson, auth.db, function (res) {
       sendJson(res, 401, { error: "请先登录" })

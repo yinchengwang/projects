@@ -113,6 +113,8 @@ function createServer(opts) {
   const router = createRouter()
   const routes = options.routes || []
   const webRoot = options.webRoot || WEB_DIR
+  /** P3b：当前请求的 userId（0 = 未登录单机模式）。ALS 避免并发串号。 */
+  const { withUser } = require("./db.js")
   /** 常驻的 server 错误监听器只装一次，避免 listen 被调多次时重复挂 */
   let runtimeErrorHandled = false
   routes.forEach(function (route) {
@@ -259,14 +261,18 @@ function createServer(opts) {
      * @param {object} res
      */
     _handler: function (req, innerPath, res) {
-      const scopedReq = new Proxy(req, {
-        get: function (target, prop) {
-          if (prop === "url") return innerPath
-          const value = target[prop]
-          return typeof value === "function" ? value.bind(target) : value
-        }
+      // P3b：把主服务 middleware 解析出的 userId 带进 study 的 ALS 上下文，
+      // 供 attempts/review_cards 的读写按用户隔离；未登录为 0（单机兼容）。
+      return withUser(req.userId || 0, function () {
+        const scopedReq = new Proxy(req, {
+          get: function (target, prop) {
+            if (prop === "url") return innerPath
+            const value = target[prop]
+            return typeof value === "function" ? value.bind(target) : value
+          }
+        })
+        return handler(scopedReq, res)
       })
-      handler(scopedReq, res)
     },
     close: function () {
       return new Promise(function (resolve) {

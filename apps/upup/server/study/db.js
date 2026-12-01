@@ -13,6 +13,17 @@ const fs = require("node:fs")
 const path = require("node:path")
 
 const { DatabaseSync } = require("node:sqlite")
+const { AsyncLocalStorage } = require("node:async_hooks")
+
+/** 当前请求的 userId（0 = 未登录单机模式）。用 ALS 避免并发请求串号。 */
+const userContext = new AsyncLocalStorage()
+function currentUserId() {
+  const value = userContext.getStore()
+  return Number(value || 0)
+}
+function withUser(userId, fn) {
+  return userContext.run(Number(userId || 0), fn)
+}
 
 /**
  * 把 units 表的一行整理成上层好用的形状。
@@ -58,6 +69,7 @@ function parseJsonList(text) {
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS attempts (
      id            INTEGER PRIMARY KEY,
+     user_id       INTEGER NOT NULL DEFAULT 0,
      problem_id    TEXT NOT NULL,
      ts            TEXT NOT NULL,
      language      TEXT NOT NULL,
@@ -75,6 +87,7 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS attempts_problem ON attempts(problem_id)`,
   `CREATE INDEX IF NOT EXISTS attempts_ts ON attempts(ts)`,
   `CREATE TABLE IF NOT EXISTS review_cards (
+     user_id        INTEGER NOT NULL DEFAULT 0,
      problem_id     TEXT PRIMARY KEY,
      easiness       REAL NOT NULL DEFAULT 2.5,
      interval_days  INTEGER NOT NULL DEFAULT 1,
@@ -156,6 +169,8 @@ const SCHEMA = [
  * NOT NULL 的列必须带 DEFAULT，否则老库 ALTER 会失败。
  */
 const ADD_COLUMNS = [
+  { table: "attempts", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "review_cards", column: "user_id", type: "INTEGER NOT NULL DEFAULT 0" },
   { table: "attempts", column: "unit_id", type: "TEXT" },
   { table: "attempts", column: "track", type: "TEXT NOT NULL DEFAULT 'algorithm'" },
   { table: "attempts", column: "assert_total", type: "INTEGER NOT NULL DEFAULT 0" },
@@ -264,6 +279,9 @@ function openDb(filePath) {
   }
   // P1 的 migrateUnitIds(db)：补列兜底 + 会话两张表 + 老行回填 unit_id
   migrateUnitIds(db)
+  // P3b：老库补了 user_id 后补索引（新建库的 SCHEMA 已含这些索引，IF NOT EXISTS 幂等）
+  try { db.exec("CREATE INDEX IF NOT EXISTS attempts_user ON attempts(user_id)") } catch (e) {}
+  try { db.exec("CREATE INDEX IF NOT EXISTS review_cards_user ON review_cards(user_id)") } catch (e) {}
   return db
 }
 
@@ -346,6 +364,35 @@ function migrateUnitIds(db) {
     "assert_passed",
     "ALTER TABLE attempts ADD COLUMN assert_passed INTEGER NOT NULL DEFAULT 0"
   )
+  // P3b：老库 review_cards 的主键是 problem_id，加 user_id 后重建为复合主键。
+  // SQLite 不能直接 ALTER 主键；只在主键还是旧形状时重建（幂等）。
+  try {
+    const pk = db.prepare("PRAGMA table_info(review_cards)").all().filter(function (r) { return Number(r.pk) > 0 }).map(function (r) { return String(r.name) })
+    if (pk.length === 1 && pk[0] === "problem_id" && columnNames("review_cards").indexOf("user_id") !== -1) {
+      db.exec(`
+        ALTER TABLE review_cards RENAME TO review_cards_legacy;
+        CREATE TABLE review_cards (
+          user_id INTEGER NOT NULL DEFAULT 0,
+          problem_id TEXT NOT NULL,
+          easiness REAL NOT NULL DEFAULT 2.5,
+          interval_days INTEGER NOT NULL DEFAULT 1,
+          repetitions INTEGER NOT NULL DEFAULT 0,
+          last_quality INTEGER,
+          last_at TEXT,
+          next_review_at TEXT NOT NULL,
+          lapses INTEGER NOT NULL DEFAULT 0,
+          unit_id TEXT,
+          units_since INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (user_id, problem_id)
+        );
+        INSERT INTO review_cards SELECT 0, problem_id, easiness, interval_days, repetitions, last_quality, last_at, next_review_at, lapses, unit_id, units_since FROM review_cards_legacy;
+        DROP TABLE review_cards_legacy;
+        CREATE INDEX IF NOT EXISTS review_cards_user ON review_cards(user_id);
+        CREATE INDEX IF NOT EXISTS review_cards_due ON review_cards(next_review_at);
+      `)
+    }
+  } catch (err) { warnings.push("review_cards 复合主键迁移失败：" + String(err && err.message ? err.message : err)) }
+
   ensureColumn("review_cards", "unit_id", "ALTER TABLE review_cards ADD COLUMN unit_id TEXT")
   ensureColumn(
     "review_cards",
@@ -424,10 +471,11 @@ function createStore(db) {
     insertAttempt: function (attempt) {
       const result = db
         .prepare(
-          `INSERT INTO attempts(problem_id, unit_id, track, ts, language, code, verdict, passed_cases, total_cases, duration_ms, mode, assert_total, assert_passed)
-           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO attempts(user_id, problem_id, unit_id, track, ts, language, code, verdict, passed_cases, total_cases, duration_ms, mode, assert_total, assert_passed)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
+          currentUserId(),
           String(attempt.problem_id),
           attempt.unit_id === undefined || attempt.unit_id === null ? null : String(attempt.unit_id),
           String(attempt.track || "algorithm"),
@@ -447,8 +495,8 @@ function createStore(db) {
 
     listAttemptsByProblem: function (problemId) {
       return db
-        .prepare("SELECT * FROM attempts WHERE problem_id = ? ORDER BY ts DESC, id DESC")
-        .all(String(problemId))
+        .prepare("SELECT * FROM attempts WHERE user_id = ? AND problem_id = ? ORDER BY ts DESC, id DESC")
+        .all(currentUserId(), String(problemId))
     },
 
     /**
@@ -465,14 +513,14 @@ function createStore(db) {
       const legacy = id.indexOf(":") === -1 ? id : id.slice(id.indexOf(":") + 1)
       return db
         .prepare(
-          "SELECT * FROM attempts WHERE unit_id = ? OR (unit_id IS NULL AND problem_id = ?) " +
+          "SELECT * FROM attempts WHERE user_id = ? AND (unit_id = ? OR (unit_id IS NULL AND problem_id = ?)) " +
             "ORDER BY ts DESC, id DESC"
         )
-        .all(id, legacy)
+        .all(currentUserId(), id, legacy)
     },
 
     countAttempts: function () {
-      const row = db.prepare("SELECT COUNT(*) AS n FROM attempts").get()
+      const row = db.prepare("SELECT COUNT(*) AS n FROM attempts WHERE user_id = ?").get(currentUserId())
       return Number(row.n)
     },
 
@@ -482,7 +530,7 @@ function createStore(db) {
      * @returns {object[]}
      */
     listAttempts: function () {
-      return db.prepare("SELECT * FROM attempts ORDER BY ts ASC, id ASC").all()
+      return db.prepare("SELECT * FROM attempts WHERE user_id = ? ORDER BY ts ASC, id ASC").all(currentUserId())
     },
 
     /**
@@ -494,8 +542,8 @@ function createStore(db) {
      */
     countAttemptsSince: function (sinceIso) {
       const row = db
-        .prepare("SELECT COUNT(*) AS n FROM attempts WHERE ts >= ?")
-        .get(String(sinceIso || ""))
+        .prepare("SELECT COUNT(*) AS n FROM attempts WHERE user_id = ? AND ts >= ?")
+        .get(currentUserId(), String(sinceIso || ""))
       return Number(row.n)
     },
 
@@ -514,9 +562,9 @@ function createStore(db) {
     listAttemptSummaries: function () {
       return db
         .prepare(
-          "SELECT id, problem_id, ts, verdict, track, unit_id FROM attempts ORDER BY problem_id ASC, ts ASC, id ASC"
+          "SELECT id, problem_id, ts, verdict, track, unit_id FROM attempts WHERE user_id = ? ORDER BY problem_id ASC, ts ASC, id ASC"
         )
-        .all()
+        .all(currentUserId())
         .map(function (row) {
           // node:sqlite 返回的是 null 原型对象，转成普通对象方便比较与序列化
           return {
@@ -537,8 +585,8 @@ function createStore(db) {
      */
     countAttemptsByDay: function () {
       return db
-        .prepare("SELECT substr(ts,1,10) AS date, COUNT(*) AS count FROM attempts GROUP BY date ORDER BY date ASC")
-        .all()
+        .prepare("SELECT substr(ts,1,10) AS date, COUNT(*) AS count FROM attempts WHERE user_id = ? GROUP BY date ORDER BY date ASC")
+        .all(currentUserId())
         .map(function (row) {
           return { date: String(row.date), count: Number(row.count) }
         })
@@ -550,8 +598,8 @@ function createStore(db) {
       // 缺省时保留旧值：老链路（/api/review/:id/grade）不传这两个字段，
       // 传 NULL 会把新链路的 unit_id 与 units_since 抹掉。
       const existing = db
-        .prepare("SELECT unit_id, units_since FROM review_cards WHERE problem_id = ?")
-        .get(String(card.problem_id))
+        .prepare("SELECT unit_id, units_since FROM review_cards WHERE user_id = ? AND problem_id = ?")
+        .get(currentUserId(), String(card.problem_id))
       const unitId =
         card.unit_id === undefined || card.unit_id === null || String(card.unit_id) === ""
           ? existing && existing.unit_id
@@ -565,9 +613,9 @@ function createStore(db) {
             : 0
           : Math.max(0, Math.trunc(Number(card.units_since)))
       db.prepare(
-        `INSERT INTO review_cards(problem_id, unit_id, easiness, interval_days, repetitions, last_quality, last_at, next_review_at, lapses, units_since)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(problem_id) DO UPDATE SET
+        `INSERT INTO review_cards(user_id, problem_id, unit_id, easiness, interval_days, repetitions, last_quality, last_at, next_review_at, lapses, units_since)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, problem_id) DO UPDATE SET
            unit_id = excluded.unit_id,
            easiness = excluded.easiness,
            interval_days = excluded.interval_days,
@@ -578,6 +626,7 @@ function createStore(db) {
            lapses = excluded.lapses,
            units_since = excluded.units_since`
       ).run(
+        currentUserId(),
         String(card.problem_id),
         unitId,
         Number(card.easiness),
@@ -592,13 +641,13 @@ function createStore(db) {
     },
 
     getReviewCard: function (problemId) {
-      return db.prepare("SELECT * FROM review_cards WHERE problem_id = ?").get(String(problemId))
+      return db.prepare("SELECT * FROM review_cards WHERE user_id = ? AND problem_id = ?").get(currentUserId(), String(problemId))
     },
 
     listDueCards: function (nowIso) {
       return db
-        .prepare("SELECT * FROM review_cards WHERE next_review_at <= ? ORDER BY next_review_at ASC")
-        .all(String(nowIso))
+        .prepare("SELECT * FROM review_cards WHERE user_id = ? AND next_review_at <= ? ORDER BY next_review_at ASC")
+        .all(currentUserId(), String(nowIso))
     },
 
     /**
@@ -607,7 +656,7 @@ function createStore(db) {
      * @returns {object[]}
      */
     listReviewCards: function () {
-      return db.prepare("SELECT * FROM review_cards ORDER BY problem_id ASC").all()
+      return db.prepare("SELECT * FROM review_cards WHERE user_id = ? ORDER BY problem_id ASC").all(currentUserId())
     },
 
     /**
@@ -617,12 +666,12 @@ function createStore(db) {
      */
     listDueCardsByCount: function (k) {
       return db
-        .prepare("SELECT * FROM review_cards WHERE units_since >= ? ORDER BY units_since DESC, problem_id ASC")
-        .all(Number(k))
+        .prepare("SELECT * FROM review_cards WHERE user_id = ? AND units_since >= ? ORDER BY units_since DESC, problem_id ASC")
+        .all(currentUserId(), Number(k))
     },
 
     countReviewCards: function () {
-      const row = db.prepare("SELECT COUNT(*) AS n FROM review_cards").get()
+      const row = db.prepare("SELECT COUNT(*) AS n FROM review_cards WHERE user_id = ?").get(currentUserId())
       return Number(row.n)
     },
 
@@ -973,6 +1022,8 @@ function createStore(db) {
 }
 
 module.exports = {
+  withUser: withUser,
+  currentUserId: currentUserId,
   SCHEMA: SCHEMA,
   ADD_COLUMNS: ADD_COLUMNS,
   openDb: openDb,

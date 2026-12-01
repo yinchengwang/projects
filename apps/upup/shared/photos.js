@@ -1,19 +1,42 @@
 "use strict"
 /**
- * photos.js —— IndexedDB 图片存储层
+ * photos.js —— 图片存储层（IndexedDB + 登录后 HTTP 上传）
  *
- * trip-log 的照片原存在腾讯云（storage.uploadFile）。Web 侧没有 openid 也没有
- * 云 SDK，改用 IndexedDB 存 Blob：
- *   - 元数据（title/date/tags…）走 localStorage（db: 前缀）
- *   - 照片走 IndexedDB（存 Blob 二进制）
- *
- * 为什么要 IndexedDB 而不是 localStorage：单条记录最多 9 张 × 5MB = 45MB，
- * 远超 localStorage 的 ~5MB 配额。
- *
- * 键的构造：`<tripId>:<photoId>`，list(tripId) 用前缀匹配筛出该记录的全部照片。
- *
- * 所有方法都是 Promise 化的：IndexedDB 的原生回调 API 太难用。
+ * 未登录：照片走 IndexedDB（单机兼容，原行为不变）。
+ * 已登录（window.UPUP_REMOTE_STORAGE 存在）：put/get 走 /api/uploads，
+ * 文件落在服务端 <UPUP_DATA_DIR>/uploads/<userId>/，换设备可见、跨账号隔离。
  */
+
+/** 当前是否处于登录后的远端模式（不 require session.js，避免浏览器模块耦合）。 */
+function isRemoteMode () {
+  try {
+    return !!(typeof window !== "undefined" && window.UPUP_REMOTE_STORAGE)
+  } catch (e) {
+    return false
+  }
+}
+
+/** Blob → base64（保留 mime 供读取时还原）。 */
+function blobToBase64 (blob) {
+  return new Promise(function (resolve, reject) {
+    const reader = new FileReader()
+    reader.onload = function () {
+      const text = String(reader.result || "")
+      const comma = text.indexOf(",")
+      resolve(comma === -1 ? text : text.slice(comma + 1))
+    }
+    reader.onerror = function () { reject(new Error("照片读取失败")) }
+    reader.readAsDataURL(blob)
+  })
+}
+
+/** HTTP 取回已上传的照片字节。 */
+function fetchRemoteBytes (url) {
+  return fetch(url, { credentials: "same-origin" }).then(function (res) {
+    if (!res.ok) throw new Error("照片下载失败：" + res.status)
+    return res.arrayBuffer()
+  })
+}
 
 const DB_NAME = "apps-web-photos"
 const DB_VERSION = 1
@@ -124,55 +147,91 @@ function makeKey (tripId, photoId) {
   return String(tripId) + ":" + String(photoId)
 }
 
+/** 远端模式下记录照片 URL 的键（存进 UPUP_REMOTE_STORAGE 的 db 桶，随账号同步）。 */
+function remoteKey (tripId, photoId) {
+  return "photo:" + makeKey(tripId, photoId)
+}
+
+function remoteStore () {
+  return isRemoteMode() ? window.UPUP_REMOTE_STORAGE : null
+}
+
 /**
  * 存一张照片。
- * @param {string} tripId
- * @param {string} photoId
- * @param {Blob} blob
- * @returns {Promise<void>}
+ * 远端模式：base64 上传到 /api/uploads，返回 URL 存进随账号同步的 db 桶；
+ * 本地模式：照旧写 IndexedDB。
  */
 function put (tripId, photoId, blob) {
-  return withStore([STORE_NAME], "readwrite", function (store) {
-    store.put({ key: makeKey(tripId, photoId), tripId: String(tripId), photoId: String(photoId), blob: blob })
+  const store = remoteStore()
+  if (store) {
+    return blobToBase64(blob).then(function (base64) {
+      return fetch("/api/uploads", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ data: base64 })
+      })
+    }).then(function (res) {
+      if (!res.ok) throw new Error("照片上传失败：" + res.status)
+      return res.json()
+    }).then(function (body) {
+      if (body.error) throw new Error(body.error)
+      store.set(remoteKey(tripId, photoId), body.url)
+    })
+  }
+  return withStore([STORE_NAME], "readwrite", function (s) {
+    s.put({ key: makeKey(tripId, photoId), tripId: String(tripId), photoId: String(photoId), blob: blob })
   }).then(function () {})
 }
 
 /**
  * 取一张照片。
- * @param {string} tripId
- * @param {string} photoId
- * @returns {Promise<object|null>} 存的记录（含 blob 字段）；没有则 null
+ * 远端模式：从 db 桶拿 URL → fetch 字节，返回 {blob: ArrayBuffer}；
+ * 本地模式：照旧从 IndexedDB 取（含 blob 字段）。
  */
 function get (tripId, photoId) {
-  return withStore([STORE_NAME], "readonly", function (store) {
-    return store.get(makeKey(tripId, photoId))
+  const store = remoteStore()
+  if (store) {
+    const url = store.get(remoteKey(tripId, photoId), null)
+    if (!url) return Promise.resolve(null)
+    return fetchRemoteBytes(url).then(function (bytes) {
+      return { key: makeKey(tripId, photoId), tripId: String(tripId), photoId: String(photoId), blob: bytes }
+    }, function () { return null })
+  }
+  return withStore([STORE_NAME], "readonly", function (s) {
+    return s.get(makeKey(tripId, photoId))
   }).then(function (row) {
-    // IndexedDB 的 get 对不存在的键返回 undefined —— 统一成 null，
-    // 调用方用 `if (!row)` 判断即可，不必同时处理两种「空」
     return row === undefined ? null : row
   })
 }
 
 /**
- * 删一张照片。
- * @param {string} tripId
- * @param {string} photoId
- * @returns {Promise<void>}
+ * 删一张照片。远端模式删 db 桶里的 URL 映射（服务端文件保留，避免误删他人引用）。
  */
 function remove (tripId, photoId) {
-  return withStore([STORE_NAME], "readwrite", function (store) {
-    store.delete(makeKey(tripId, photoId))
+  const store = remoteStore()
+  if (store) {
+    store.remove(remoteKey(tripId, photoId))
+    return Promise.resolve()
+  }
+  return withStore([STORE_NAME], "readwrite", function (s) {
+    s.delete(makeKey(tripId, photoId))
   }).then(function () {})
 }
 
 /**
  * 列出某条记录的全部照片 id。
- * @param {string} tripId
- * @returns {Promise<string[]>}
  */
 function list (tripId) {
-  return withStore([STORE_NAME], "readonly", function (store) {
-    return store.getAll()
+  const store = remoteStore()
+  if (store) {
+    const prefix = "photo:" + String(tripId) + ":"
+    return Promise.resolve(store.keys()
+      .filter(function (k) { return k.indexOf(prefix) === 0 })
+      .map(function (k) { return k.slice(prefix.length) }))
+  }
+  return withStore([STORE_NAME], "readonly", function (s) {
+    return s.getAll()
   }).then(function (all) {
     const prefix = String(tripId) + ":"
     return (all || [])
@@ -221,5 +280,6 @@ module.exports = {
   deleteAll: deleteAll,
   count: count,
   clear: clear,
-  isAvailable: isAvailable
+  isAvailable: isAvailable,
+  isRemoteMode: isRemoteMode
 }
