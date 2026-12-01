@@ -1,0 +1,105 @@
+---
+project: milvus
+page_type: overview
+display_name: Milvus
+repo: https://github.com/milvus-io/milvus
+license: Apache-2.0
+language: Go
+stars: 46722
+stars_as_of: 2026-11-23
+refs:
+  - path: ./internal/storage/binlog_writer.go
+    symbols: [BinlogType, baseBinlogWriter, InsertBinlogWriter, DeleteBinlogWriter, IndexFileBinlogWriter, BinlogWriterOptions]
+  - path: ./internal/querynodev2/segments/search_reduce.go
+    symbols: [SearchReduce, SearchCommonReduce, SearchGroupByReduce, ReduceSearchResultData, getSearchResultDedupKey]
+---
+## 一句话职责
+
+Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调度，执行层管写入、压缩与检索，存储层管 binlog、manifest 与索引 codec；本组十篇机制页沿“写入 → 压缩 → 检索 → 协调 → 类型与距离”的顺序切开它的真实代码路径。
+
+## 机制是什么
+
+**Milvus 的核心不是单点算法，而是五类 coordinator/worker 的分工。** **协调层**由 `rootcoord`（DDL）、`datacoord`（段元数据与压缩调度）、`querycoordv2`（加载与均衡）组成；**执行层**由 `proxy`（入口）、`datanode`（写入与压缩）、`querynodev2`（加载与检索）承担；**存储层**是 `internal/storage` 的 binlog / manifest / 索引 codec。
+
+这个分工决定了本项目的十个机制面不是并列功能，而是一条数据生命周期：
+
+**写入与存储格式（A）**处理“记录如何变成可持久化的文件”。`binlog_writer.go` 用 `BinlogType`、`baseBinlogWriter` 把 insert/delete/index 事件封进带魔数和描述头的 binlog；`binlog_record_writer.go` 的 `BinlogRecordWriter` 则把整个记录批次按列组写入，V3 通过 `SegmentManifestBasePath` 和 `CommitManifestUpdates` 把数据与统计原子登记。
+
+**压缩与段管理（B）**处理“文件如何变少、删除如何生效”。`l0_compactor.go` 的 `LevelZeroCompactionTask` 用 Bloom Filter 把 L0 删除按目标段拆分，按内存预算分批重写 delta；`compactor.go` 只声明 `Compactor` 接口，把生命周期、身份与资源查询统一给执行器。
+
+**检索与归并（C）**处理“多个段的局部结果如何变成一个答案”。`segment.go` 的 `LocalSegment` 包装 segcore C 段，用 `LoadStateLock` 管理 pin/release；`search_reduce.go` 用 `SearchCommonReduce` / `SearchGroupByReduce` 做多路 top-k 归并，按 PK 或 (PK, element) 去重。
+
+**协调与元数据（D）**处理“DDL 之后怎么通知别人”。`rootcoord/broker.go` 把释放集合、监听通道、查询段状态收敛成 `Broker`/`ServerBroker`；`ddl_callbacks.go` 按资源族注册 ack 回调，以资源键加锁广播，并在控制通道 ack 后写墓碑、删 DataView、过期缓存。
+
+**类型与距离（E）**处理“字段是什么、向量怎么比”。`schema.go` 的 `SchemaHelper` 缓存主键/分区键/聚类键偏移，`StorageColumnResolver` 区分源列与 manifest 列；`calc_distance.go` 提供 L2/IP/Cosine 的纯实现与批量并发计算。
+
+## 怎么实现的
+
+本组按下列顺序组织 **5 个机制域、共 10 篇机制页**：
+
+**A 写入与存储格式（2 篇）**、**B 压缩与段管理（2 篇）**、**C 检索与归并（2 篇）**、**D 协调与元数据（2 篇）**、**E 类型与距离（2 篇）**。
+
+*这个顺序不是随意的：A 定义物理格式，B 维护段健康，C 在段上回答问题，D 让元数据变更传播到各组件，E 提供字段语义与距离原语。*
+
+**A 组讲「数据如何落盘」。** binlog writer 那一篇讲**`MagicNumber` 与描述事件先写、事件 writer 后写**，*`Finish` 串行计算 offset 并可整体加密*，*三种写入器各自创建事件*，*以及 `BinlogWriterOptions` 如何注入 edek*。打包记录写入器那一篇讲**列组拆分与 `packedBinlogRecordWriterBase` 的双侧状态**，*V2 写 FieldBinlog、V3 写 manifest + StatEntry*，*TTL/null/BM25 统计随写入收集*，*以及 `Close` 的 do-then-commit 原子提交*。
+
+**B 组讲「段如何变干净」。** L0 压缩那一篇讲**`Compact` 把计划切成 L0 与 target**，*内存预算与 `getMaxBatchSize` 分批*，*`applyBFInParallel` 用 `BatchApplyRet` 保存命中矩阵*，*以及 `splitAndWrite` 按 manifest 选择 V1/V3 路径*。压缩接口那一篇讲**37 行文件里的九个方法如何定义任务契约**，*executor 入队去重与 slot 记账*，*取消排队任务时显式失败*，*以及四种实现的编译期断言*。
+
+**C 组讲「答案如何产生」。** 查询节点段那一篇讲**`LocalSegment` 对 C 段的包装**，*sealed/growing 两种 `LoadStateLock` 初始状态*，*缓存负值避免 CGO*，*以及 `LoadDeltaData` 用独立池回放删除*。检索归并那一篇讲**多路选择与 `ComparePK` tie-break**，*元素级去重键*，*group by 的单字段 map 与多字段哈希链*，*以及 `TimestampedRetrieveResult` 的时间戳校验*。
+
+**D 组讲「元数据如何传播」。** broker 那一篇讲**九个方法全部转发到 `mixCoord`**，*`watchInfo` 打包监听参数*，*`GcConfirm` 把三态压成 bool*，*以及 `UnwatchChannels` 的 TODO*。DDL 回调那一篇讲**五组 register 函数**，*RBAC/数据库/集合的资源键锁*，*drop collection 的“先墓碑后删视图”顺序*，*以及 `CacheExpirationsGetter` 的多态过期*。
+
+**E 组讲「语义与原语」。** schema 那一篇讲**构造时校验与偏移缓存**，*三种特殊键的 O(1) 查询*，*大小估算的启发式常量*，*以及源列/manifest 列的分离*。distance 那一篇讲**三个 Pure 函数的真实公式**，*度量校验与参数错误*，*按左向量并发的距离矩阵*，*以及 goroutine 无上限的 TODO*。
+
+## 关键取舍
+
+**源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。
+
+**架构推论：**
+
+- 物理格式、压缩、检索、协调、语义五层解耦，让每个层可以独立演进，代价是跨层问题要沿多跳 RPC 追。
+- 写入和压缩都把“资源预算”放在显眼位置，说明这套系统把稳定性优先于极限吞吐。
+- 检索归并用确定性 tie-break 和去重键保证多路一致性，代价是元素级场景需要额外数组与严格校验。
+- DDL 靠广播 + ack + 墓碑获得可恢复性，代价是协调逻辑比单事务 catalog 复杂得多。
+
+而有一处主核明显更强：`engine/db/` 的 WAL、MVCC、catalog 与 `pg_stat_activity` / `EXPLAIN ANALYZE` 形成统一可观测闭环；Milvus 把能力分散在多个组件，单个组件故障时缺少跨组件的全链路解释。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `internal/storage/binlog_writer.go` | `BinlogType` / `baseBinlogWriter` | binlog 类型与事件序列化 |
+| `internal/storage/binlog_record_writer.go` | `BinlogRecordWriter` / `SegmentManifestBasePath` | 列组写入与 manifest 提交 |
+| `internal/datanode/compactor/l0_compactor.go` | `LevelZeroCompactionTask` | L0 删除重写 |
+| `internal/datanode/compactor/compactor.go` | `compactor` | 压缩任务接口 |
+| `internal/querynodev2/segments/segment.go` | `Segment` | 查询段包装与检索入口 |
+| `internal/querynodev2/segments/search_reduce.go` | `SearchReduce` | 多路 top-k 归并 |
+| `internal/rootcoord/broker.go` | `Broker` / `ServerBroker` | 协调层对外调用 |
+| `internal/rootcoord/ddl_callbacks.go` | `DDLCallback` | DDL ack 回调注册 |
+| `pkg/util/typeutil/schema.go` | `SchemaHelper` / `StorageColumnResolver` | 字段语义与物理列映射 |
+| `pkg/util/distance/calc_distance.go` | `CalcFloatDistance` | 批量距离计算 |
+
+## 参考
+
+- [Milvus 源码仓库](https://github.com/milvus-io/milvus)
+- [Milvus 架构总览](https://milvus.io/docs/architecture_overview.md)
+- [Milvus compaction 文档](https://milvus.io/docs/compaction.md)
+- [Milvus 相似度度量文档](https://milvus.io/docs/metric.md)
+
+## 与主核 / AI 的关系
+
+Milvus 与主核（多模态数据库内核 `engine/db/`）在五个核心问题上给出同构答案，但工程形态不同。
+
+**其一，逻辑视图与物理布局分离。** Milvus 的 `SegmentManifestBasePath` 与 manifest 把逻辑段映射到物理文件，主核的 catalog 把 relation 映射到 relfilenode 与 buffer pool 页。
+
+**其二，把小 I/O 合并成大块摊销开销。** binlog 的事件数组、V3 的列组提交对应主核的 WAL 组提交与 buffer pool 批量刷脏。
+
+**其三，候选过滤优于全量扫描。** L0 compactor 用 Bloom Filter 缩小删除目标，主核用索引扫描与 MVCC 可见性缩小堆页访问。
+
+**其四，确定性归并。** `SearchReduce` 用 `ComparePK` 做 tie-break，主核的并行 Merge Append 也依赖稳定排序键；两者都把“结果可复现”当成正确性的一部分。
+
+**其五，元数据变更必须有恢复路径。** DDL 回调先写 tombstone 再删 DataView，主核先提交 catalog 再回收文件；顺序反了就无法区分旧副本。
+
+**而有一处主核明显更强：「全链路可观测性」。** 主核有 `pg_stat_activity.wait_event_type`、`pg_locks`、`EXPLAIN ANALYZE` 与 `pg_stat_progress_vacuum`，能把一次查询或维护任务解释到行与页；Milvus 的对应信息散落在各组件的日志与 OTel span 中，需要跨组件关联才有同等视图。
+
+对 agent 工程的五条启示：其一，把状态变更写成可重放消息，并在崩溃恢复路径里保留墓碑；其二，用逻辑映射函数统一物理路径，避免各模块自行拼接；其三，复用确定性归并和去重键，保证多源结果可复现；其四，用内存预算和上限保护高并发路径；其五，主动补齐跨阶段耗时、等待与过滤统计，让 agent 也能解释自己的每一步。
