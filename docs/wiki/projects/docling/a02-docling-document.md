@@ -34,6 +34,10 @@ refs:
 
 `_EMPTY_DOCLING_DOC = DoclingDocument(name="dummy")` 作为 document 字段的默认值，避免「还没转换」时出现 `None`。这个哨兵在 `load()` 里也作为文档缺失时的默认值，保证加载一个不完整 ZIP 不会抛异常。
 
+`InputFormat` 与 `OutputFormat` 两个枚举项以及辅助映射表值得单独看。docstring 把 `InputFormat` 定义为「A document format supported by document backend parsers」，列出从 `DOCX` / `PDF` 到 `IWORK_PAGES` / `AFP` / `CALENDAR` 的三十多种格式；`FormatToExtensions`、`FormatToMimeType` 与反向的 `MimeTypeToFormat` 三张表构成格式嗅探的知识库。注意 `XML_XBRL` 同时映射到 `.xml` / `.xbrl` / `.htm` 三种后缀，`MD` 把 `txt` / `text` 都算进来——**同一格式允许多个后缀与 MIME，但反过来一个 MIME 可能映射到多个格式**（如 `application/xml` 同时属于 JATS / XBRL / DocLang），这正是 `_DocumentConversionInput._guess_from_content()` 要做内容消歧的原因。
+
+`OutputFormat` 则覆盖 `MARKDOWN` / `JSON` / `YAML` / `HTML` / `HTML_SPLIT_PAGE` / `TEXT` / `DOCTAGS` / `VTT` / `DOCLANG` / `DCLX` / `CHUNKS` / `LATEX`。其中 `DOCTAGS` 与 `DOCLANG` 是 Docling 专有的结构化文本格式，`CHUNKS` 直接输出分块结果——**输出格式列表本身就是「这份文档模型能被消费成什么」的清单**，与 `e01-chunking` 的分块选项形成闭环。
+
 ## 关键取舍
 
 **源码事实：** `document.py`（1490 行）顶部写明「DO NOT REMOVE; explicitly exposed from this location」，重导出 core 的 `DoclingDocument` 等类型。`ConversionAssets` 的 `document` 默认是 `_EMPTY_DOCLING_DOC = DoclingDocument(name="dummy")`；`save()` 用 `ZIP_DEFLATED` 写九个 JSON，文档走 `export_to_dict()`，注释是「For the document, ensure stable schema via export_to_dict」；`load()` 对 `version.json` 的异常只 `_log.error`，对 `status.json` 回退 `ConversionStatus.PENDING`。`ConversionResult` 的四个私有属性注释为「transient plumbing」。

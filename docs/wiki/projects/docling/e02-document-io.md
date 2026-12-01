@@ -36,6 +36,10 @@ refs:
 
 第四，错误判定方法把 `FailureCategory` 变成可查询维度。`has_parse_errors()` 只认 `BACKEND_FAILURE`，`has_inference_errors()` 只认 `INFERENCE_FAILURE`，与 `StandardPdfPipeline` 的 `STAGE_FAILURE_CATEGORY` 映射（ocr/layout/table → INFERENCE_FAILURE）以及 `InputDocument._init_doc()` 的 backend 失败标记（BACKEND_FAILURE）是同一套分类。换句话说，**错误类别从输入阶段一路贯穿到结果判定**，没有在中途丢失。
 
+第五，`save()` 的 ZIP 布局把「文档」与「关于文档的数据」并列成同级成员：`pages.json` 存页级运行单元，`timings.json` 存 `ProfilingItem` 字典，`confidence.json` 存 `ConfidenceReport`，而 `document.json` 存树本身。这种「一个成员一个 JSON」的设计让局部读取成为可能——调用方若只想知道状态，可以只读 `status.json` 而不反序列化整棵文档树。`indent` 参数默认 2，写出的 JSON 是可读的；`ensure_ascii=False` 保留中文原文。父目录用 `mkdir(parents=True, exist_ok=True)` 创建，写盘是一次性 `f.write(buf.getvalue())`，**没有临时文件与原子替换**，所以写盘中断可能留下半个 ZIP——`load()` 的分组件容错正好为这种情况兜底。
+
+第六，`load()` 里 `read_json()` 用 `zf.open(name, "r")` 逐个打开成员，`except KeyError: return None` 只处理「成员不存在」；成员存在但 JSON 损坏（`json.loads` 抛异常）并没有被吞掉，会向上传播。这个区分很微妙：**缺文件可以降级，坏内容不能**——因为坏内容意味着文件被破坏，静默跳过会掩盖数据损坏。相比之下 `version.json` / `status.json` 的 `model_validate` 异常被捕获并回退默认值，因为这两个字段有明确的「未知」语义（默认版本 / PENDING）。
+
 ## 关键取舍
 
 **源码事实：** `save()` 的注释原文「For the document, ensure stable schema via export_to_dict」，其余组件用 `to_jsonable()` + `model_dump(mode="json")`；`load()` 对 `version.json` 失败只 `_log.error`，对 `status.json` 回退 `ConversionStatus.PENDING`；`document` 默认值是 `_EMPTY_DOCLING_DOC = DoclingDocument(name="dummy")`；`has_parse_errors()` 的 docstring 原文「Whether any error has category BACKEND_FAILURE (backend/parse failure)」；`create_invalid()` 用 `model_construct()`，docstring 原文「the validated constructor cannot be used to set bare field values」。

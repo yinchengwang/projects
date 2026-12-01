@@ -34,6 +34,10 @@ refs:
 
 `keep_table_text_as_child(table_cluster, page)` 更复杂。docstring 说明：阅读顺序阶段只在表格没有网格时输出其嵌套簇，所以结构被丢弃的表格要靠嵌套簇保住文本；布局阶段会把落在表格框内的常规簇嵌进去，但**未被任何常规簇覆盖的 cell 会跟着网格一起丢**，所以要给它们补一个额外的文本子簇。函数先用 `_clusters_in_tree()` 递归展开布局簇与表格已有子簇，收集所有 `cell.index` 到 `held` 集合，再从 `page_cells_in_table()` 中挑出不在 `held` 里的 cell；若有，就构造一个新 `Cluster`，`id` 取所有相关簇 id 最大值 +1，`label=DocItemLabel.TEXT`，`bbox` 与 `confidence` 沿用表格，`cells=cells`，追加到 `table_cluster.children`。docstring 还解释了为什么只补「无人认领」的 cell：布局阶段每个文本 cell 最多给一个常规簇，而表格边缘的簇可能含框内行却不被嵌套（嵌套阈值是 80%）。
 
+两个模型共享的数据契约也值得注意。`LayoutPrediction` 在 `base_models.py` 里只有 `clusters: list[Cluster]` 一个字段；`Cluster` 带 `label`、`id`、`page_no`、`bbox`、`confidence`、`cells`、`code_language` 与 `children` 列表。表格侧 `TableStructurePrediction.table_map: dict[int, Table]` 以 cluster id 为键，`Table` 带 `otsl_seq`、`num_rows`、`num_cols`、`orientation`、`table_cells` 与 `field_cells`。**两个模型通过 cluster id 关联**：布局先给出表格簇，表格模型再对这个簇的裁剪图预测结构，结果按 id 挂回去。这种「id 作为跨阶段外键」的设计让每个模型可以独立演进，也解释了为什么 `keep_table_text_as_child()` 一定要给新簇分配一个不与现有簇冲突的 id。
+
+`TEXT_ELEM_LABELS` 等常量不是给模型输出用的，而是给**后处理与装配**用的：例如把 `FOOTNOTE` / `CAPTION` 与正文区分、把 `PAGE_HEADER` / `PAGE_FOOTER` 排除出阅读顺序、把 `FORM` / `KEY_VALUE_REGION` 当作容器处理。模型只需要产出标签，语义由这些分组常量统一解释——**「标签是数据，分组策略是代码」**的分工。
+
 ## 关键取舍
 
 **源码事实：** `base_layout_model.py`（66 行）中 `BaseLayoutModel.requires_layout_postprocessing: bool = True`，`__call__` 的原文是「pages = list(page_batch); predictions = self.predict_layout(conv_res, pages); for page, prediction in zip(pages, predictions): page.predictions.layout = prediction; yield page」；`TABLE_LABELS = [DocItemLabel.TABLE, DocItemLabel.DOCUMENT_INDEX]`。`base_table_model.py`（134 行）里 `BaseTableStructureModel.__call__` 第一步是「if not getattr(self, "enabled", True): yield from page_batch; return」；`degenerate_structure_reason()` docstring 原文引用 issue #3002，判断条件含「len(otsl_seq) >= max_steps - 2 and otsl_seq[-1] != "nl"」；`keep_table_text_as_child()` 注释里写「it nests a cluster only when more than 80% of it lies inside」。

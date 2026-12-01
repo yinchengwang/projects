@@ -44,6 +44,12 @@ refs:
 
 第五，两个子类的 `Literal` 判别式让 union `ChunkingOptionType` 在反序列化时不会歧义：JSON 里 `"chunker": "hybrid"` 只能落到 `HybridChunkerOptions`。这与 `FormatOption` 子类的 pydantic 校验是同一种工程风格——**类型系统承担分发职责，减少运行时 if-else**。
 
+第六，`ChunkingExportOptions` 虽然只有一个字段，却揭示了一个服务端设计判断：**分块结果默认不回带转换后的整份文档**。分块是为检索/嵌入服务的下游产物，完整 `DoclingDocument` 可能远大于块列表；让 `include_converted_doc` 默认 `False`，避免「为了几个块而把整棵树传回调用方」。只有确实需要在同一响应里做「块 ↔ 原文节点」对照的客户端才打开它。
+
+第七，`use_markdown_images` 与 `image_placeholder` 是一组互补策略：前者打开真实图片序列化并给 metadata 加 `has_image`，后者在关闭时仍然保留一个 `"![IMAGE]"` 占位——**即使不做图片处理，也要让文本里留下「这里原本有图」的事实**。这与 `DoclingDocument` 里图片节点作为一等公民的设计一致：切块可以降级表达，但不能把图片的存在抹掉。
+
+第八，`merge_peers=True` 的默认值和 `max_tokens` 的自动推导合在一起，定义了 hybrid 分块的基本行为：先按标题层级形成块，再把同标题下过小的相邻块合并，最后用 tokenizer 的预算校准大小。**「小块合并」与「大块拆分」是同一个 token 预算问题的两面**，选项层把两面都暴露出来，让调用方能按检索场景调整。
+
 ## 关键取舍
 
 **源码事实：** `chunking.py`（102 行）中 `ChunkingExportOptions.include_converted_doc = False`，docstring 是「Export options for the response of the chunking task」；`BaseChunkerOptions.use_markdown_tables` 的 Field description 原文「Use markdown table format instead of triplets for table serialization」；`use_markdown_images` 描述含「adds a `has_image` field to chunk metadata」；`HybridChunkerOptions.max_tokens` 描述「When left to none, the value is automatically extracted from the tokenizer」；`tokenizer` 默认 `"sentence-transformers/all-MiniLM-L6-v2"`；`merge_peers = True` 描述「Merge undersized successive chunks with same headings」。

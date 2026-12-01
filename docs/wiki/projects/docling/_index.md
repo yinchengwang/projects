@@ -53,15 +53,17 @@ Docling 是一个「多格式文档 → 统一结构化文档模型」的 Python
 
 ## 关键取舍
 
-**Docling 最重要的取舍是「结构化中间表示优先」。** 所有格式先转成 `DoclingDocument`，模型、流水线、分块都只面对这一棵树，避免「每个格式 × 每个下游功能」的组合爆炸。
+**源码事实：** `docling/backend/abstract_backend.py`（106 行）用三种形态收敛格式差异：`PaginatedDocumentBackend` 的 docstring 原文「require page-count awareness and page-by-page processing」，`DeclarativeDocumentBackend` 的 docstring 原文「transform to DoclingDocument straight without a recognition pipeline」；`docling/pipeline/base_pipeline.py`（498 行）在 `execute()` 里写「never report SUCCESS while conv_res.errors is non-empty」；`docling/pipeline/standard_pdf_pipeline.py`（1347 行）的模块 docstring 列出 five design goals，其中「per-run isolation」与「explicit back-pressure & shutdown」是并发纪律；`docling/datamodel/document.py`（1490 行）对文档字段用 `export_to_dict()`，注释是「For the document, ensure stable schema」。
 
-**第二个取舍是「三层解耦、各自可插拔」。** backend 只管读，models 只管预测，pipeline 只管调度——`isinstance(backend, PaginatedDocumentBackend)`、`requires_layout_postprocessing`、`enabled` 这些声明代替了类型嗅探。
+**架构推论：** Docling 最重要的取舍是「结构化中间表示优先」。所有格式先转成 `DoclingDocument`，模型、流水线、分块都只面对这一棵树，避免「每个格式 × 每个下游功能」的组合爆炸。
 
-**第三个取舍是「诚实的部分成功」。** 有错就不能报 `SUCCESS`；超时、页解析失败、推理失败都变成带 `FailureCategory` 的 `ErrorItem`，并降级为 `PARTIAL_SUCCESS`。
+**架构推论：** 第二个取舍是「三层解耦、各自可插拔」。backend 只管读，models 只管预测，pipeline 只管调度——`isinstance(backend, PaginatedDocumentBackend)`、`requires_layout_postprocessing`、`enabled` 这些声明代替了类型嗅探。
 
-**第四个取舍是「安全默认与可见降级」。** 导入守卫让 slim 安装可用、`\\ufffd` 让坏字形可见、ZIP 按实际解压字节限流、`max_tokens=None` 从 tokenizer 自动推导——每一处都选择了「不静默、不越界」。
+**架构推论：** 第三个取舍是「诚实的部分成功」。有错就不能报 `SUCCESS`；超时、页解析失败、推理失败都变成带 `FailureCategory` 的 `ErrorItem`，并降级为 `PARTIAL_SUCCESS`。
 
-**而有一处主核明显更强：生命周期、配置来源与执行路径要能查询。** 主核有 `pg_settings.source`（配置来自哪里）、`pg_stat_activity.wait_event_type`（每个 backend 等在哪）、`EXPLAIN ANALYZE`（走了哪条路径、实际多少行）、`pg_locks` 与 MVCC 快照；Docling 的 `_progress`、`_conversion_deadline` 是私有属性，`format_to_options` 是内存字典，外部无法查询「这次转换选了谁、跑到哪一步、为什么超时」。
+**架构推论：** 第四个取舍是「安全默认与可见降级」。导入守卫让 slim 安装可用、`\\ufffd` 让坏字形可见、ZIP 按实际解压字节限流、`max_tokens=None` 从 tokenizer 自动推导——每一处都选择了「不静默、不越界」。
+
+**而有一处主核明显更强：** 生命周期、配置来源与执行路径要能查询。主核有 `pg_settings.source`（配置来自哪里）、`pg_stat_activity.wait_event_type`（每个 backend 等在哪）、`EXPLAIN ANALYZE`（走了哪条路径、实际多少行）、`pg_locks` 与 MVCC 快照；Docling 的 `_progress`、`_conversion_deadline` 是私有属性，`format_to_options` 是内存字典，外部无法查询「这次转换选了谁、跑到哪一步、为什么超时」。
 
 ## 源码落点
 
