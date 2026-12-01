@@ -67,6 +67,8 @@ GATES_PASS_PROJECTS = {
     "r2r": "待阶段 0B 扩展后入 wiki-rag",
     "qanything": "待阶段 0B 扩展后入 wiki-rag",
     "verba": "待阶段 0B 扩展后入 wiki-rag",
+    "open-webui": "待阶段 0B 扩展后入 wiki-rag",
+    "anythingllm": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
