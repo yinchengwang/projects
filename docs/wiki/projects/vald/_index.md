@@ -1,0 +1,100 @@
+---
+project: vald
+page_type: overview
+display_name: Vald
+repo: https://github.com/vdaas/vald
+license: Apache-2.0
+language: Go
+stars: 1736
+stars_as_of: 2026-11-23
+refs:
+  - path: internal/core/algorithm/ngt/ngt.go
+    symbols: [NGT, searchInto, SearchValidatedInto]
+  - path: pkg/gateway/lb/handler/grpc/aggregation.go
+    symbols: [Aggregator, aggregationSearch, executeSearchBroadcast]
+  - path: pkg/agent/sidecar/service/observer/observer.go
+    symbols: [observer, backup, indexDir]
+---
+## 一句话职责
+
+云原生分布式向量搜索引擎：agent 管图索引，gateway 管分发聚合，discoverer 从 K8s 找节点，sidecar 管备份恢复。
+
+## 机制是什么
+
+**Vald 的价值在「把 ANN 搜索拆成完全解耦的四层」**：**索引执行层（agent）**、**请求接入与合并层（gateway/lb、filter、mirror）**、**集群拓扑层（discoverer + K8s）**、**生命周期层（index manager / index job / sidecar）**。
+
+**第一个独有面是「agent 索引后端的双实现」**：**NGT 图索引与 Faiss IVFPQ 量化索引共享同一个 gRPC 服务形状**（`Insert`/`Search`/`CreateIndex`/`SaveIndex`），**换后端不改网关**。NGT 侧用 vqueue 把「先删后插」的增量提交按时间戳最新者胜应用到图，**并支持 copy-on-write 保存与损坏索引备份轮转**。
+
+**第二个独有面是「搜索聚合的法定人数与两波广播」**：**`searchSubsetCount` 先只问 `agents - replica + 1` 个 agent**，**结果不够或失败才回退到剩余地址**；**quorum 达成后 grace 期取消其余调用**。**四种 Aggregator**（标准堆 / 配对堆 / 切片 / 池化切片）可按负载切换。
+
+**第三个独有面是「sidecar 备份的一致性协议」**：**备份前后两次 `os.Stat(metadata.json)` 比较**（ SameFile + ModTime + Size），**tar 写入经 io.Pipe 流式上传**，**失败先取消 writer context 再 Close，绝不把部分对象提交覆盖上一次好备份**。
+
+## 怎么实现的
+
+本文按下列顺序组织 **5 个机制域、共 10 篇机制页**：
+
+**A 索引后端（2 篇）**、**B 网关与负载均衡（2 篇）**、**C 索引管理与作业（2 篇）**、**D 发现与元数据（2 篇）**、**E 数据通路增强（2 篇）**。
+
+**A 组讲「向量怎么变成索引」。** NGT 那一篇讲 **`searchInto` 的栈上固定数组快路径**（`stackSearchResultCap`）、**`GetGraphStatistics` 用 singleflight 合并并发统计请求**、**`createIndexLocked` 的 RangePopDelete → RangePopInsert → core.CreateIndex 三段式**与**时间戳最新者胜**。Faiss 那一篇讲 **`Train`/`Add`/`Search` 的 CGO 边界校验**、`toSearchResult` 遇 `-1` 标签停止、**IVFPQ + InnerProduct/L2**、**zstd 包 gob 的两级压缩**。
+
+**B 组讲「请求怎么分发与合并」。** 搜索聚合那一篇讲 **`aggregationSearch` 的 quorum 提前取消与 grace 定时器**、**`searchSubsetCount` 子集广播 + `BroadCastSlice` 回退**、**`DistPayload` 用 float64 排序且 `rankable` 跳过 NaN**、**四种 Aggregator 的 `Send`/`Result` 契约**。网关广播那一篇讲 **`BroadCast`/`DoMulti`/`NextRotateOffset` 地址轮转**、`broadCastWith` 的回调与 carrier 池化、**mirror 的 `registers` 注册与自地址过滤**。
+
+**C 组讲「索引生命周期谁触发」。** 索引管理器那一篇讲 **四个 ticker（普通/强制 CreateIndex、普通/强制 SaveIndex）**、`saveOnTick` 的 `mu.TryLock` 让强制保存快速重试、**loadInfos 刷新未提交计数**。索引作业那一篇讲 **独立 job 的 `doCreateIndex` 通过 `OrderedRangeConcurrent` 并发打 agent**、**corrector 的 oversupply/shortage/timestamp 三类副本校正**与 targets 汇总。
+
+**D 组讲「集群状态从哪来」。** Discoverer 那一篇讲 **`refreshSnapshots` 每 tick 重建四类快照并三个 goroutine 并行排序**、**`responseNode`/`responsePod` 只读浅拷贝避免并发写共享切片**。元数据那一篇讲 **`Store` 的临时文件 + rename + syncDir 原子落盘**、**Redis 集群客户端与 Cassandra Query/Select/Batch 适配**。
+
+**E 组讲「数据通路增强」。** Sidecar 备份那一篇讲 **metadata 前后 stat 防混合索引代次**、**errSaveInProgress 检测仍在保存的文件**、**restorer 的 tar-slip 路径逃逸防护与失败清理**。过滤链那一篇讲 **ingress/egress 目标地址合并与 `filterAddrs`**、**errgroup 信号量的有界 fan-out、`limit==1` 时内联执行**。
+
+## 关键取舍
+
+**Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。
+
+**第二个取舍是「可用性优先于严格一致性」。** quorum 达成即可提前返回，**部分 agent 失败只记指标不阻塞整体结果**——**这是搜索系统对延迟的妥协**。
+
+**第三个取舍是「持久化与上传解耦」。** sidecar 用管道边打包边传，**失败不覆盖上次好备份**，**用一次额外 stat 换一致性**。
+
+**第四个取舍是「共享快照只读、写时复制」。** discoverer 发布快照后只读，**读请求拿浅拷贝**，**避免读写锁热路径**。
+
+**与主核（多模态数据库内核）的关系**：**两者在「索引状态可见性」「配置来源可追溯」「执行路径可观测」「副作用原子性」「并行与背压」五个问题上同构**，*但成熟度差距明显*。**PG 有 `pg_index.indisvalid`、`pg_settings.source`、`EXPLAIN ANALYZE`、`VACUUM FULL`、`pg_locks`，vald 只有 metrics 与分散的日志**——**「系统当前处于什么状态、为什么这样、跑了什么」要能查询，是主核值得坚持的方向**。
+
+**与 AI 工程的关系**：**agent 系统可直接借鉴五条**。*其一，**「后端可插拔」**——*检索器实现与编排解耦*。*其二，**「quorum + 提前终止」**——*多模型/多检索器投票要能容忍慢节点*。*其三，**「有界并行与背压」**——*errgroup 信号量限制 fan-out*。*其四，**「备份一致性窗口校验」**——*长事务导出要校验源未变*。*其五，**「输入验证前置」**——*NaN/Inf 在 CGO 边界前拦截*。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `internal/core/algorithm/ngt/ngt.go` | `NGT` / `searchInto` | 图索引核心与快路径 |
+| `internal/core/algorithm/faiss/faiss.go` | `Faiss` / `Train` / `toSearchResult` | 量化索引核心 |
+| `pkg/gateway/lb/handler/grpc/aggregation.go` | `Aggregator` / `aggregationSearch` | 搜索聚合与 quorum |
+| `pkg/gateway/lb/service/gateway.go` | `BroadCast` / `DoMulti` | 广播执行层 |
+| `pkg/manager/index/service/indexer.go` | `createIndex` / `saveOnTick` | 周期调度 |
+| `pkg/index/job/correction/service/corrector.go` | `correctShortage` / `correctOversupply` | 副本校正 |
+| `pkg/discoverer/k8s/service/discover.go` | `refreshSnapshots` / `GetPods` | K8s 拓扑快照 |
+| `pkg/agent/internal/metadata/metadata.go` | `Store` / `Load` | 原子元数据落盘 |
+| `pkg/agent/sidecar/service/observer/observer.go` | `backup` / `indexDir` | 一致性备份 |
+| `internal/sync/errgroup/group.go` | `SetLimit` / `TryGo` | 有界并行 |
+
+## 参考
+
+- [Vald 源码仓库](https://github.com/vdaas/vald)
+- [Vald 官方文档](https://vald.vdaas.org/)
+- [NGT 图索引论文（arXiv:1607.00613）](https://arxiv.org/abs/1607.00613)
+- [Faiss 论文（arXiv:1704.08384）](https://arxiv.org/abs/1704.08384)
+
+## 与主核 / AI 的关系
+
+Vald 与主核（多模态数据库内核）在五个核心问题上给出同构答案，但成熟度差距明显——这五个同构点恰好是本组 10 篇机制页的骨架。
+
+**其一，索引状态可见性。** NGT 的 `IsIndexing`/`IsSaving`/`IsFlushing` 与 PG 的 `pg_index.indisvalid`/`pg_stat_activity.wait_event_type` 同构——「索引当前处于什么状态要能查」。
+
+**其二，配置来源可追溯。** Vald 的 Helm values → config struct → functional option 三层同步，与 PG 的 `postgresql.conf` + `ALTER SYSTEM` + `pg_settings.source` 同构——「配置来自哪一层要能追溯」。
+
+**其三，执行路径可观测。** quorum 决策与 Aggregator 选择只有 metrics/日志，与 `EXPLAIN ANALYZE` 的执行路径展示同构但弱得多。
+
+**其四，副作用原子性。** metadata `Store` 的临时文件 + rename + syncDir，与 PG 的 WAL + `VACUUM FULL`/TOAST 的原子替换同构——「发布要原子、崩溃不留半成品」。
+
+**其五，并行与背压。** errgroup 信号量 + `limit==1` 内联执行，与 PG 的并行 Hash Join worker 预算与 `pg_locks` 同构。
+
+**但有一处成熟度差距值得警惕：「生命周期、配置来源、执行路径要能查询」。** PG 有 `pg_index.indisvalid`、`pg_settings.source`、`EXPLAIN ANALYZE`，vald 三者都只有日志与指标，没有统一查询面。
+
+**对 AI 工程，五条机制直接可用。** 其一，「后端可插拔」：检索器实现与编排解耦。其二，「quorum + 提前终止」：多检索器投票容忍慢节点。其三，「有界并行与背压」：限制 agent fan-out。其四，「备份一致性窗口校验」：长导出要校验源未变。其五，「输入验证前置」：NaN/Inf 在 CGO 边界前拦截。

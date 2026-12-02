@@ -1,0 +1,100 @@
+---
+project: usearch
+page_type: overview
+display_name: USearch
+repo: https://github.com/unum-cloud/usearch
+license: Apache-2.0
+language: C++
+stars: 4391
+stars_as_of: 2026-11-23
+refs:
+  - path: include/usearch/dense/ram_index.hpp
+    symbols: [ram_index, insert, last_visible_id_]
+  - path: include/usearch/dense/ram_metric.hpp
+    symbols: [quads_ladder, highest_kit, u1x8_serial_quads_kit_t]
+  - path: include/usearch/dense/ram_indexes.hpp
+    symbols: [maxsim]
+  - path: include/usearch/utilities/nvme_device.hpp
+    symbols: [io_queue_variant, nvme_executor]
+  - path: python/usearch/lib.pyi
+    symbols: [DenseIndex, Deferred]
+---
+## 一句话职责
+
+「一个邻近图，横跨 RAM / VRAM / NVMe 的向量检索引擎」——用模板矩阵把稠密、序列、形状、地理等多模态索引与多种硬件驻留层统一到同一套图游走骨架上。
+
+## 机制是什么
+
+**USearch 的核心不是单一 HNSW 实现，而是「多维模态 × 多驻留层」的模板矩阵**。源码 tarball（v3.0.0-rc.1，650 文件、约 41.97 万行）里，`include/usearch/` 下有 `dense/`、`basic/`、`sequence/`、`shapes/`、`geospatial/` 五个模态目录，每个模态都有 RAM 索引、VRAM 索引与检查点/重分片设施。`include/` 独占 94 文件、14.18 万行，是绝对核心；`src/` 的 157 文件主要是各 CPU/GPU 能力层的特化变体。
+
+**三个独有机制面**：
+
+- **批处理即事务**：`ram_index::insert` 用一次 CAS 发放整批 ID、`await_turn_` 按序等待、`keyed_.publish` 与 `publish_` 紧邻——读者看到整批或什么都看不到；`size()` 一次原子加载 `last_visible_id_` 就是可见性水印。
+- **能力阶梯 + 多标量量化**：`quads_ladder` / `highest_kit` 在编译期按 CPU 能力选距离核；`nk_dtype_of` 把 f16/bf16/e4m3/e5m2/i8/u8/u4x2/u1x8 映射到 NumKong dtype；`u1x8_serial_quads_kit_t` 的 `step_dimensions=128` 表明显式 1-bit 量化路径。
+- **遍历即算子**：`a_fold` 概念让 `search` / `search_if` / `multiply` / `attend` / `maxsim` 共用同一 best-first 图游走，只在 fold 处分叉。
+
+## 怎么实现的
+
+本文按 5 个机制域、共 10 篇机制页组织：A 图索引与事务插入（2 篇）、B 距离核与量化（2 篇）、C 检索与过滤遍历（2 篇）、D 持久化与驻留（2 篇）、E 绑定与调度（2 篇）。
+
+**A 组讲「图怎么长」。** `a01-hnsw-graph` 讲 `insert()` 的 `dispense_ → wire_ → await_turn_ → publish_` 五步与「锁在邻居表首槽、独立缓存行」；`a02-capacity-growth` 讲 `geometry_t` 构造时冻结、`chunk_schedule<10,23>` 的幂次增长、零值默认配置与 `reserve` 的 claim/release 借还。
+
+**B 组讲「距离怎么算」。** `b01-quantization-ladder` 讲 `nk_dtype_of` 映射表、`quads_ladder` / `highest_kit` 的能力阶梯，以及 f16(step 8)/i8·u8(step 16)/u1x8(step 128) 的量化粒度；`b02-simd-distance` 讲按能力特化的 kit 矩阵、`scan_scorer` 在 `quads_scorer` 与 `tiles_scorer` 间二分、度量从点积+范数推导。
+
+**C 组讲「图怎么被用」。** `c01-filtered-search` 讲 `search_if` 的「导航不过滤、只过滤准入」、`predicate_fold` 四路批量谓词与 visited 记忆化、`scan_k` 精确回退；`c02-multi-vector-batch` 讲 `multiply` / `attend` / `maxsim` 三种 fold 与跨 shard 可合并的 softmax carry。
+
+**D 组讲「数据怎么落盘」。** `d01-io-checkpoint` 讲 SafeGraphs 分片检查点的「头最后写」提交纪律、键列分块逐段拷贝、取消回调与加载后路由重置；`d02-nvme-residency` 讲 `io_queue_variant` 的 io_uring/SPDK/IOCP 自动探测、`nvme_reads_t` / `nvme_flight` 异步预取与 RAM/NVMe 分实现。
+
+**E 组讲「用户怎么调用」。** `e01-python-binding` 讲 4231 行类型桩的完整 API 面、`on`/`deferred` 双接收器与 `_settled` 的 asyncio 友好轮询；`e02-cpp-sdk` 讲 RAII 句柄、接收器类型决定完成方式、arena 输出寿命与 host/device value_lookup trampoline。
+
+**盘点范围**：650 文件 / 41.97 万行；`include/` 94 文件 14.18 万行、`src/` 157 文件 2.12 万行、`test/` 66 文件 3.47 万行、`python/` 16 文件 2.10 万行、`cpp/` 10 文件 5663 行；另有 c/rust/node/java/go/swift 等绑定。源码锚点 `usearch@3.0.0-rc.1`（codeload tarball，无 .git）。
+
+## 关键取舍
+
+**最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。
+
+**第二个取舍是「批处理原子性而非行级原子性」。** 一次 CAS 发一批 ID、一次水印发布整批；代价是小批可能被前面大批阻塞。
+
+**第三个取舍是「有损量化 + 上层召回补偿」。** 类注释明确写「retrieve widely from the quantized index and rerank against the originals」——量化不是无损的。
+
+**第四个取舍是「遍历即算子」。** 同一 `walk_` 支撑最近邻、过滤、稀疏乘积、注意力与 MaxSim，代价是 fold/rescoring 模板变多。
+
+**与主核（多模态数据库内核）的关系**：两者在「批量可见性」「编译期/运行时路径选择」「提交点纪律」「异步 I/O 可观测性」「配置来源可查询」五个问题上同构，但主核明显更成熟——PG 有 `pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE`、`VACUUM FULL`、`pg_settings.source`、`pg_stat_io`，而 USearch 的执行路径与 I/O 统计基本不可查询。
+
+**与 AI 工程的关系**：其一，**批量写入用单一可见性水印**；其二，**量化与距离核绑定，损失由重排补偿**；其三，**过滤不破坏导航拓扑**；其四，**并行算子中间状态要可合并**；其五，**执行路径与资源状态要可观测**。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `include/usearch/dense/ram_index.hpp` | `ram_index` / `insert` | RAM 图与批量事务插入 |
+| `include/usearch/dense/types.hpp` | `geometry_t` / `search_config_t` | 冻结几何与配置结构 |
+| `include/usearch/dense/ram_metric.hpp` | `quads_ladder` / `u1x8_serial_quads_kit_t` | 能力阶梯与 1-bit 量化 |
+| `include/usearch/dense/ram_indexes.hpp` | `maxsim` | 多 token 批算子 |
+| `include/usearch/dense/shard_checkpoints.hpp` | `save` / `load` / `finish` | 检查点提交纪律 |
+| `include/usearch/utilities/nvme_device.hpp` | `io_queue_variant` | 异步 I/O 队列封装 |
+| `python/usearch/lib.pyi` | `DenseIndex` / `Deferred` | Python 类型契约 |
+| `cpp/usearch/dense_index.hpp` | `dense_index_t` / `on` / `deferred` | C++ 接收器模式 |
+
+## 参考
+
+- [USearch 源码仓库](https://github.com/unum-cloud/usearch)
+- [USearch README](https://github.com/unum-cloud/usearch/blob/main/README.md)
+- [NumKong 张量库](https://github.com/unum-cloud/numkong)
+- [HNSW 论文（arXiv:1603.09320）](https://arxiv.org/abs/1603.09320)
+
+## 与主核 / AI 的关系
+
+USearch 与主核（多模态数据库内核）在五个核心问题上给出同构答案，但成熟度差距明显。
+
+**「批量水印发布」对应主核的 MVCC 提交与 `pg_locks`**——两者都让一批写入对读者不可分割，但主核的锁等待与事务状态可查询。
+
+**「编译期能力阶梯」对应主核的 `EXPLAIN ANALYZE` 算子选择**——同一接口多种物理实现，主核能报告实际选了哪条路径。
+
+**「头最后写的检查点」对应主核的 WAL 与 `CHECKPOINT`**——提交点收敛到最后一步，主核还有崩溃恢复与进度查询。
+
+**「异步 NVMe 队列」对应主核的 buffer pool 与 `pg_stat_io`**——都有慢介质隐藏延迟的机制，主核有块级 I/O 统计与等待事件。
+
+**「Deferred 状态轮询」对应主核的 `pg_stat_activity`**——都能观察长操作状态，主核用可查询关系暴露。
+
+对 agent 工程最直接的价值：批量写入要有单一可见性水印；有损优化要配上层补偿；过滤与导航分层；并行中间状态可合并；执行路径与资源状态必须可观测——PG 的可查询状态面是现成的设计模板。

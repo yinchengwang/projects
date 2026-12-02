@@ -1,0 +1,127 @@
+---
+project: diskann
+page_type: overview
+display_name: DiskANN
+repo: https://github.com/microsoft/DiskANN
+license: MIT
+language: Rust
+stars: 1979
+stars_as_of: 2026-11-29
+refs:
+  - path: diskann/src/graph/config/mod.rs
+    symbols: [Config, PruneKind, IntraBatchCandidates, MaxDegree, TriangleInequality, Occluding]
+  - path: diskann/src/graph/pipnn/mod.rs
+    symbols: [build_graph, Rows, Dataset, Backend, Kernels, leaf_k, c_max, p_samp, fanout, max_depth]
+  - path: diskann/src/graph/search/knn_search.rs
+    symbols: [Knn, BeamWidthZero, LZero, l_value, beam_width, SearchStats]
+  - path: diskann-disk/src/build/builder/build.rs
+    symbols: [DiskIndexBuilder, MergedVamanaIndexBuilder, determine_build_strategy]
+  - path: diskann-inmem/src/epoch.rs
+    symbols: [Registry, ReadGuard, WriteGuard, Retire, try_advance]
+  - path: diskann-bftree/src/provider.rs
+    symbols: [BfTreeProvider, BfTreeProviderParameters, FullPrecision, Quantized, StripedLocks]
+---
+
+---
+project: diskann
+page_type: overview
+display_name: DiskANN
+repo: https://github.com/microsoft/DiskANN
+license: MIT
+language: Rust
+stars: 1979
+stars_as_of: 2026-11-29
+refs:
+  - path: diskann/src/graph/config/mod.rs
+    symbols: [Config, PruneKind, IntraBatchCandidates, MaxDegree, TriangleInequality, Occluding]
+  - path: diskann/src/graph/pipnn/mod.rs
+    symbols: [build_graph, Rows, Dataset, Backend, Kernels, leaf_k, c_max, p_samp, fanout, max_depth]
+  - path: diskann/src/graph/search/knn_search.rs
+    symbols: [Knn, BeamWidthZero, LZero, l_value, beam_width, SearchStats]
+  - path: diskann-disk/src/build/builder/build.rs
+    symbols: [DiskIndexBuilder, MergedVamanaIndexBuilder, determine_build_strategy]
+  - path: diskann-inmem/src/epoch.rs
+    symbols: [Registry, ReadGuard, WriteGuard, Retire, try_advance]
+  - path: diskann-bftree/src/provider.rs
+    symbols: [BfTreeProvider, BfTreeProviderParameters, FullPrecision, Quantized, StripedLocks]
+---
+## 一句话职责
+
+可组合的向量索引库：同一套 Vamana 图算法通过 `DataProvider` 跑在内存、SSD、BfTree 与 Garnet KV 上，并把建图、量化、搜索参数与实时更新拆成可替换部件。
+
+## 机制是什么
+
+**DiskANN3 是「可组合库」而不是单体索引。** README 的定位很清楚：用户只需为自己的存储实现 `DataProvider` trait，库用向量更新与查询 API 通过它读写数据。仓库给出的 provider 示例包括内存（最高性能、易失）、磁盘（大于内存）、Garnet（KV 映射）与 Bf-tree（接到数据库 B 树）。
+
+**五个机制域、十篇页面**：A 图构建与量化、B 搜索与过滤、C 磁盘与 IO、D 内存与并发、E 存储后端与绑定，每组两篇。
+
+**三个独有面**：其一，`graph/config` 用 `PruneKind` + `robust_prune` 把 Vamana 的 alpha 剪枝做成度量驱动的可配置策略；`graph/pipnn` 提供「无图搜索的三步建图」。其二，`diskann-disk` 用搜索期 PQ + 扇区对齐读取 + 共享缓存把 Vamana 图放到 SSD。其三，`diskann-inmem` 用 epoch-based reclamation 与 `multi_insert` 三阶段并发支撑无合并实时更新。
+
+## 怎么实现的
+
+**A 组讲「图怎么长出来」。** `a01` 讲 `Config` 的 `pruned_degree`/`max_degree`/`alpha`/`PruneKind` 与 `robust_prune` 的渐近 alpha 循环（1.0 → alpha，增量 `alpha.min(1.2)`），默认值 `ALPHA=1.2`/`GRAPH_SLACK_FACTOR=1.3`/`MAX_OCCLUSION_SIZE=750`。`a02` 讲 PiPNN 的重叠叶 → 叶内 `leaf_k` 近邻 → RobustPrune 三步，默认 `c_max=512`/`fanout=[10,3]`/`max_depth=30`，以及 PQ / 标量 / MinMax 三档量化训练。
+
+**B 组讲「查询怎么走」。** `b01` 讲 `Knn` 的 `l_value` 与 `beam_width` 双旋钮、`NonZeroUsize` 与 `BeamWidthZero`/`LZero` 校验、`SearchScratch` 的 `best`/`visited`/`beam_nodes` 与对象池复用，`SearchStats` 报告 `cmps`/`hops`。`b02` 讲 `parse_query_filter` 的深度上限 2、`GenericIndex` 的倒排索引与反向映射、`InlineBetaStrategy` 的距离乘 `beta`、`AdaptiveL` 的 `sample_count >= 10` 约束。
+
+**C 组讲「SSD 上的图」。** `c01` 讲 `DiskIndexBuilder` 的共享流水线、`CommonBuildConfig` 与 `VamanaBuildConfig` 分层（搜索期 PQ 与建图量化独立）、`PQGeneration` 的训练校验。`c02` 讲 `DiskSectorGraph` 的扇区寻址公式、`AlignedFileReader` 的三重对齐与平台工厂、`CachedDiskVertexProvider` 的 `filter_cached_nodes`、`Cache` 的有界容量、`PQScratch` 的 A128 对齐缓冲。
+
+**D 组讲「并发与实时更新」。** `d01` 讲 `Representation` 的 `retire`/`read_guard` 与 EBR 的 retire/reclaim 分离、`ReadGuard::share` 无初始分配、起点固定在槽空间开头。`d02` 讲 `multi_insert` 三阶段、`DynamicBalancer` 动态偷取、`max_minibatch_par` 上限、`inplace_delete` 的局部修补与 IP-DiskANN 论文。
+
+**E 组讲「怎么接进数据库」。** `e01` 讲 `DataProvider` 契约、`BfTreeProvider` 的两层向量存储与 `FullPrecision`/`Quantized` 策略、`StripedLocks` 的 Fibonacci 哈希条带。`e02` 讲 Garnet 的 `extern "C"` 导出表、`docs/ffi-design.rs` 的非编译契约、`IndexState` 三态与 `InsertResult::SuccessStartTraining`，并明确 Python 绑定只在 legacy C++ 分支。
+
+**盘点范围**：1493 文件 / 880 个 `.rs` / 约 30.91 万行；主力 crate 为 `diskann-quantization`（144 文件/6.13 万行）、`diskann`（86/3.52 万）、`diskann-inmem`（63/2.84 万）、`diskann-disk`（85/1.88 万）、`diskann-label-filter`（50/1.27 万）。`rfcs/` 与 `vectorset/` 不建页。
+
+## 关键取舍
+
+**源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。
+
+**架构推论：** 「算法与存储解耦」是 DiskANN3 最大的结构决策——`DataProvider` 一个 trait 换掉整个后端。
+
+**架构推论：** 「搜索期与建图期量化分离」让内存/精度/延迟成为三条独立轴。
+
+**架构推论：** 「实时更新不合并」把索引维护从批处理变成在线局部修补——代价是并发控制复杂。
+
+**架构推论：** 「跨语言契约手写」换来可控 ABI，但带来双轨同步债务。
+
+**而有一处主核明显更强：** PG 有 `pg_index.indisvalid`、`pg_settings.source`、`pg_buffercache`、`EXPLAIN ANALYZE` 与 `pg_locks` 五类系统视图，索引状态、配置来源、缓存命中、执行路径、锁等待全部可查询；DiskANN 的对应能力散落在进程内计数器与返回值里，没有系统目录，也没有统一的可观测面。「系统当前处于什么状态、为什么这样、跑了什么」必须能回答——这是主核值得坚持的方向。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `diskann/src/graph/config/mod.rs` | `Config` / `PruneKind` | Vamana 构建配置与剪枝规则 |
+| `diskann/src/graph/internal/prune.rs` | `robust_prune` | Vamana 遮挡剪枝核心 |
+| `diskann/src/graph/pipnn/mod.rs` | `build_graph` | 无搜索建图三步流水线 |
+| `diskann/src/graph/search/knn_search.rs` | `Knn` / `beam_width` | KNN 搜索参数 |
+| `diskann-label-filter/src/parser/query_parser.rs` | `parse_query_filter` | 标签谓词解析 |
+| `diskann-disk/src/build/builder/build.rs` | `DiskIndexBuilder` | 磁盘构建流水线 |
+| `diskann-disk/src/search/provider/cached_disk_vertex_provider.rs` | `CachedDiskVertexProvider` | 磁盘节点缓存 |
+| `diskann-inmem/src/epoch.rs` | `Registry` / `ReadGuard` | epoch 回收 |
+| `diskann/src/graph/index.rs` | `multi_insert` / `inplace_delete` | 并发更新 |
+| `diskann-bftree/src/provider.rs` | `BfTreeProvider` | BfTree 存储后端 |
+| `diskann-garnet/src/lib.rs` | `create_index` / `search_vector` | Garnet FFI |
+
+## 参考
+
+- [DiskANN 官方仓库](https://github.com/microsoft/DiskANN)
+- [DiskANN 项目 Wiki（论文与机制总览）](https://github.com/microsoft/DiskANN/wiki/DiskANN-Project-and-Research-Overview-%282018%E2%80%90present%29)
+- [DiskANN 论文（NeurIPS 2019）](https://papers.nips.cc/paper/9527-rand-nsg-fast-accurate-billion-point-nearest-neighbor-search-on-a-single-node.pdf)
+- [Fresh-DiskANN 论文](https://arxiv.org/abs/2105.09613)
+
+## 与主核 / AI 的关系
+
+DiskANN 与主核（多模态数据库内核 `engine/db/`）在五个核心问题上给出同构答案，但成熟度差距明显——**这五个同构点恰好是十篇机制页的骨架**。
+
+**其一，索引键与堆表分离。** `CachedDiskVertexProvider` 从 SSD 取节点，相当于 PG 索引页从堆表取 tuple；`DiskSectorGraph` 的扇区寻址对应 `BufferPool` 按 block 号取页——**「索引用于找、数据用于用」**。但 PG 有 `pg_buffercache` 可查命中率，DiskANN 的 cache 没有系统视图。
+
+**其二，配置来源可追溯。** `Config` 的 `try_from_builder` 做交叉校验，对应 PG 的 `postgresql.conf` + `ALTER SYSTEM` + `pg_settings.source`——**「非法配置挡在构造期」**，但 DiskANN 没有「当前生效值来自哪里」的可查询记录。
+
+**其三，执行路径可观测。** `SearchStats` 报告 `cmps`/`hops`，对应 `EXPLAIN ANALYZE` 的 actual rows/time——**单次调用可度量**，但 PG 有 `pg_stat_statements` 跨查询聚合，DiskANN 没有。
+
+**其四，删除与回收。** EBR 的 retire/reclaim 分离对应 MVCC 的 `xmin/xmax` 与 `VACUUM`——**「旧版本何时可回收」是同一问题**；PG 能报告 dead tuples 与长事务阻塞，DiskANN 的 `try_advance` 只有进程内状态。
+
+**其五，锁与等待。** `StripedLocks` 的 Fibonacci 哈希条带对应 `pg_locks` 的锁模式与 `pg_stat_activity.wait_event_type`——**「并发冲突要能观察」**；DiskANN 靠不相交分区规避冲突，没有可查询的锁/等待视图。
+
+**而有一处主核明显更强：**「生命周期、配置来源、执行路径、锁等待要能查询」。PG 用 `pg_index.indisvalid`、`pg_settings.source`、`EXPLAIN ANALYZE`、`pg_locks` 四张视图回答「系统处于什么状态、为什么、跑了什么、谁在等」；DiskANN 全靠进程内计数器与调用方日志——**这是主核必须守住的观察面优势**。
+
+对 AI 工程，DiskANN 的五个机制直接可用。其一，**「存储抽象单一契约」**：agent 的记忆后端可换而不改检索算法。其二，**「搜索参数双轴」**：召回与并行度分别按预算调，不混成一个旋钮。其三，**「更新不合并」**：长期运行的 agent 知识库需要在线局部修补。其四，**「读无锁 + epoch 回收」**：读密集的检索服务要避免锁成为瓶颈。其五，**「可观测性要有系统视图」**：agent 的索引状态、配置来源、执行路径必须可查询——这是把 DiskANN 的教训反向用到主核与 agent 平台的关键。
