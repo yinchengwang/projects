@@ -60,10 +60,27 @@ test("答错进错题本，视图每次返回全新对象", function () {
   assert.notEqual(a.quiz.options, b.quiz.options)
 })
 
+test("错题本记录错误选项与错误时间，答对其它题后历史保留", function () {
+  const core = makeCore()
+  const wrong = core.answer("A")
+  assert.equal(wrong.wrongBook.length, 1)
+  assert.equal(wrong.wrongBook[0].id, "q1")
+  assert.equal(wrong.wrongBook[0].lastAnswer, "A")
+  assert.equal(typeof wrong.wrongBook[0].wrongAt, "string")
+  assert.ok(wrong.wrongBook[0].wrongAt.length > 0)
+
+  core.next()
+  const right = core.answer("F")
+  assert.equal(right.wrongBook.length, 1, "答对不清除历史错题")
+  assert.equal(right.wrongBook[0].lastAnswer, "A")
+  assert.equal(right.wrongBook[0].wrongAt, wrong.wrongBook[0].wrongAt)
+})
+
 test("判断题选项与下一题推进", function () {
   const core = makeCore()
   core.answer("A")
-  const vm = core.next()
+  core.next()
+  const vm = core.view()
   assert.equal(vm.quiz.id, "q2")
   assert.equal(vm.quiz.options[0].letter, "T")
   assert.equal(vm.quiz.options[1].text, "错误")

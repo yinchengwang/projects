@@ -63,7 +63,14 @@ function create (opts) {
     const diff = q ? khc.quizDifficulty(q.difficulty) : null
     const answers = (store.get && store.get().answers) || []
     const wrongIds = {}
-    answers.forEach(function (a) { if (!a.correct) wrongIds[a.questionId] = true })
+    const wrongDetail = {}
+    answers.forEach(function (a) {
+      if (!a.correct) {
+        wrongIds[a.questionId] = true
+        // 保留最后一次答错的选项与时间，与源页面错题库语义一致
+        wrongDetail[a.questionId] = { lastAnswer: a.userAnswer, wrongAt: a.wrongAt || a.date || "" }
+      }
+    })
 
     return {
       quiz: q ? {
@@ -85,7 +92,13 @@ function create (opts) {
       },
       wrongBook: Object.keys(wrongIds).map(function (id) {
         const item = all.filter(function (q2) { return q2.id === id })[0]
-        return item ? { id: id, question: item.stem } : { id: id, question: id }
+        const detail = wrongDetail[id] || {}
+        return {
+          id: id,
+          question: item ? item.stem : id,
+          lastAnswer: detail.lastAnswer || "",
+          wrongAt: detail.wrongAt || ""
+        }
       }),
       lastResult: state.result ? Object.assign({}, state.result) : null,
       finished: state.index >= session.length
@@ -101,8 +114,10 @@ function create (opts) {
     if (!letter) return view()
     const correct = judge(q, letter)
     const s = store.get()
+    const answeredAt = new Date().toISOString()
     const answers = (s.answers || []).concat([{
-      questionId: q.id, userAnswer: letter, correct: correct, date: new Date().toISOString().slice(0, 10)
+      questionId: q.id, userAnswer: letter, correct: correct,
+      date: answeredAt.slice(0, 10), wrongAt: answeredAt
     }])
     if (store.patch) store.patch({ answers: answers })
     else store.update({ answers: answers })

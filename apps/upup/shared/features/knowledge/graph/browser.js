@@ -14,6 +14,7 @@
 
 const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
+const khStores = require("../../../knowledge/stores.js")
 
 /** 兼容测试桩：逐节点摘除，不用 innerHTML 清空 */
 function clearChildren (node) {
@@ -29,7 +30,9 @@ function clearChildren (node) {
  */
 function mount (container, opts) {
   const options = opts || {}
-  const core = createCore({ store: options.store, links: options.links, layout: options.layout })
+  const store = options.store || khStores.knowledge
+  const links = options.links || store.links || khStores.knowledge.links || []
+  const core = createCore({ store: store, links: links, layout: options.layout })
   let destroyed = false
   let graph = null
 
@@ -58,8 +61,10 @@ function mount (container, opts) {
     if (options.createGraph) {
       if (graph && graph.destroy) graph.destroy()
       graph = options.createGraph({
-        nodes: vm.layout.points,
-        links: vm.layout.edges,
+        // 真实 knowledge-graph 组件会再调 graph-layout.layout()，只认 {source,target}。
+        // 因此 nodes/links 必须传原始节点与边；points/edges 仅供测试与调试。
+        nodes: store.getAll(),
+        links: links,
         points: vm.layout.points,
         edges: vm.layout.edges,
         selectedId: vm.selectedId,

@@ -7,6 +7,7 @@ dom.install()
 
 const harness = require("./helpers/feature-harness.js")
 const fakes = require("./helpers/fakes.js")
+const graphLayout = require("../../shared/knowledge/graph-layout.js")
 
 const NODES = [
   { id: "n1", name: "指针", domain: "C/C++", level: 2 },
@@ -52,8 +53,22 @@ test("mount 渲染源页面结构，并把坐标交给注入的 createGraph 工�
   const creates = r.factory.calls.filter(function (c) { return c && c.config })
   assert.equal(creates.length, 1)
   assert.equal(creates[0].config.nodes.length, 2)
-  assert.equal(creates[0].config.links.length, 1, "悬空边被 graph-layout 过滤")
+  assert.equal(creates[0].config.links.length, 1)
   assert.equal(typeof creates[0].config.points[0].x, "number")
+})
+
+test("注入组件的 nodes/links 用原始 {source,target} 形状，真实布局仍能画出边", function () {
+  const r = mountWith()
+  const config = r.factory.calls.filter(function (c) { return c && c.config })[0].config
+  assert.deepEqual(Object.keys(config.links[0]).sort(), ["source", "target", "type"])
+  assert.equal(config.links[0].source, "n1")
+  assert.equal(config.links[0].target, "n2")
+  assert.equal(config.nodes[0].name, "指针", "节点为原始结构，非布局点位")
+  // 真实 knowledge-graph.js 会拿 config.nodes/config.links 再跑一次 graph-layout.layout()
+  const geo = graphLayout.layout(config.nodes, config.links, { width: 400, height: 300 })
+  assert.ok(geo.edges.length > 0, "真实组件重算布局后边不应丢失")
+  assert.equal(geo.edges[0].from, "n1")
+  assert.equal(geo.edges[0].to, "n2")
 })
 
 test("点击节点后详情区出现，掌握度按钮写回 store 并触发 onChanged", function () {

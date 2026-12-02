@@ -74,6 +74,32 @@ test("模式切到 stack 后工厂收到 stack 配置，象限 chip 更新 list"
   assert.ok(changed >= 1)
 })
 
+test("注入自定义 radarModule 时 chip 文案仍取 shared 常量，core 注入语义不变", function () {
+  // core 的注入语义保留：它仍读 radarModule 的元数据，所以这里给足元数据让 core 正常工作；
+  // browser 的 chip 不得读注入模块 —— 若读了，文案/颜色会变成下面的假值。
+  const fakeMeta = {}
+  Object.keys(radarLayout.QUADRANT_META).forEach(function (k) {
+    fakeMeta[k] = { label: "假-" + radarLayout.QUADRANT_META[k].label, color: "#000000" }
+  })
+  const fakeModule = {
+    quadrantBubbles: radarLayout.quadrantBubbles,
+    resolveCollisions: radarLayout.resolveCollisions,
+    stackPolygon: radarLayout.stackPolygon,
+    QUADRANT_ORDER: radarLayout.QUADRANT_ORDER,
+    RING_ORDER: radarLayout.RING_ORDER,
+    RING_META: radarLayout.RING_META,
+    QUADRANT_META: fakeMeta
+  }
+  const r = mountWith({ mountOpts: { radarModule: fakeModule } })
+  const chips = collectByClass(r.container, "kh-chip")
+  assert.equal(chips.length, 4, "四个象限 chip 都渲染，未崩溃")
+  assert.deepEqual(chips.map(function (c) { return c._text }), ["语言", "系统", "算法", "工程"])
+  assert.deepEqual(chips.map(function (c) { return c.getAttribute("data-color") }),
+    ["#0284C7", "#7F77DD", "#30A46C", "#F5A524"])
+  assert.ok(r.handle.core.view().list[0].quadrantLabel.indexOf("假-") === 0,
+    "core 仍使用注入模块的元数据（注入语义不变）")
+})
+
 test("unmount 调用工厂 destroy，容器清空且 refresh 不再重绘", function () {
   const r = mountWith()
   r.handle.unmount()

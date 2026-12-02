@@ -12,6 +12,9 @@
 
 const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
+// QUADRANT_META 是 shared/ 下的常量层：browser 直接取，不从注入的布局模块读。
+// core 的 radarModule 注入语义保持不变（仅用于控制布局算法）。
+const radarLayoutMeta = require("../../../knowledge/radar-layout.js")
 
 /** 兼容测试桩：逐节点摘除，不用 innerHTML 清空 */
 function clearChildren (node) {
@@ -105,7 +108,7 @@ function mount (container, opts) {
     }
 
     const quadrantChips = vm.quadrants.map(function (key) {
-      const meta = (options.radarModule || radarLayoutMeta()).QUADRANT_META[key]
+      const meta = radarLayoutMeta.QUADRANT_META[key]
       const button = ui.el("button", {
         class: "kh-chip" + (vm.activeQuadrant === key ? " is-active" : ""),
         text: meta.label,
@@ -129,8 +132,6 @@ function mount (container, opts) {
     }))
     container.appendChild(page)
   }
-
-  function radarLayoutMeta () { return require("../../../knowledge/radar-layout.js") }
 
   refresh()
   return {
