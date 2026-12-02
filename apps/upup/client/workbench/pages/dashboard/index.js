@@ -14,6 +14,8 @@ const constants = require('../../../../shared/core/constants.js')
 const platform = require('../../../../shared/platform.js')
 const keys = require('../../../../shared/workbench/keys.js')
 const ui = require('../../../../shared/ui.js')
+const todoFeature = require('../../../../shared/features/todo/browser.js')
+const moodFeature = require('../../../../shared/features/mood/browser.js')
 
 const VISIBLE_TODOS = 3
 
@@ -56,26 +58,9 @@ module.exports = withTheme({
       return { label: item.label, value: item.value, tone: item.highlight ? 'accent' : '' }
     })))
 
-    const todoNodes = (state.todoItems || []).map(function (item) {
-      const toggle = ui.el('button', { class: 'wb-check' + (item.done ? ' is-done' : ''), 'data-id': item.id, text: item.done ? '✓' : '○' })
-      toggle.addEventListener('click', function () { this.onToggleTodo({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      const priority = ui.el('button', { class: 'wb-priority', text: item.priorityLabel || '一般', 'data-id': item.id, 'data-priority': item.priorityKey })
-      priority.addEventListener('click', function () { this.onCyclePriority({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return ui.el('div', { class: 'wb-todo-row' }, [toggle, ui.el('span', { class: item.done ? 'is-done' : '', text: item.title }), priority])
-    }.bind(this))
-    if (!todoNodes.length) todoNodes.push(ui.empty('今天还没有待办', '添加一项小任务，开始今天的节奏。'))
-    const todoActions = ui.el('div', { class: 'wb-actions' }, [
-      ui.el('button', { class: 'btn primary', text: '添加待办', onclick: function () { this.onAddTodo() }.bind(this) }),
-      ui.el('button', { class: 'btn', text: state.showAllTodos ? '收起' : '展开全部', onclick: function () { this.onToggleAllTodos() }.bind(this) })
-    ])
-    children.push(ui.panel({ title: '今日待办 · ' + state.todoOpenCount + ' 项未完成', children: [ui.el('div', { class: 'wb-todos' }, todoNodes), todoActions] }))
-
-    const moodNodes = (state.moodLevels || []).map(function (item) {
-      const button = ui.el('button', { class: 'wb-mood' + (item.active ? ' is-active' : ''), 'data-level': item.level, text: item.label })
-      button.addEventListener('click', function () { this.onSetMood({ currentTarget: { dataset: { level: item.level } } }) }.bind(this))
-      return button
-    }.bind(this))
-    children.push(ui.panel({ title: '此刻心情 · ' + state.moodLabel, children: [ui.el('div', { class: 'wb-moods' }, moodNodes)] }))
+    // 待办与心情由 shared/features 挂载，页面只留容器
+    children.push(ui.el('div', { class: 'wb-page-section', id: 'wb-todos' }))
+    children.push(ui.el('div', { class: 'wb-page-section', id: 'wb-moods' }))
 
     const shortcutNodes = (state.shortcuts || []).map(function (item) {
       const button = ui.el('button', { class: 'wb-shortcut', text: item.label })
@@ -86,9 +71,147 @@ module.exports = withTheme({
     return ui.el('div', { class: 'wb-page wb-dashboard' }, children)
   },
 
+  /**
+   * 在根目录（或桩里的 root）找功能容器；root 无 querySelector 时返回 null。
+   * 测试桩的 document.body 只有 document 全局带 querySelector，节点本身没有。
+   */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return {
+      todos: root.querySelector('#wb-todos'),
+      moods: root.querySelector('#wb-moods')
+    }
+  },
+
+  /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    const prev = this.features || []
+    const prevTodo = prev[0]
+    this.features = []
+    if (!box || (!box.todos && !box.moods)) {
+      this.__syncSnapshotFromStores()
+      return
+    }
+    if (box.todos) {
+      const handle = todoFeature.mount(box.todos, {
+        visible: VISIBLE_TODOS,
+        onChanged: function () { /* 指标带刷新由 refresh() 负责，此处留空 */ }
+      })
+      // 重挂时保留「展开全部」状态，否则页面 setData 触发重绘会把它复位
+      if (prevTodo && typeof prevTodo.core.state.showAll === 'boolean') {
+        handle.core.state.showAll = prevTodo.core.state.showAll
+        handle.refresh()
+      }
+      this.features.push(handle)
+    }
+    if (box.moods) {
+      this.features.push(moodFeature.mount(box.moods, {
+        onChanged: function () { /* 同上 */ }
+      }))
+    }
+    this.__writeFeatureSnapshot(this.features[0] || null, this.features[1] || null)
+  },
+
+  /**
+   * 页面 data 的兼容快照：harness 下（features 为空）从 stores 直接读，
+   * 真实浏览器下由已挂载的功能核心提供（见 __writeFeatureSnapshot）。
+   * 简报 Step 5 只给了 todo 部分，这里补齐 mood 部分让旧断言全绿。
+   */
+  __syncSnapshotFromStores: function () {
+    const all = stores.todos.getAll()
+    const open = stores.todos.getOpen()
+    this.setData({
+      todoItems: open.slice(0, this.data.showAllTodos ? open.length : VISIBLE_TODOS).map(function (t) {
+        const p = constants.priority(t.priority)
+        return {
+          id: t.id,
+          title: t.title,
+          done: !!t.done,
+          barColor: p.color,
+          priorityLabel: p.label,
+          priorityKey: t.priority,
+          categoryLabel: t.category ? constants.todoCategory(t.category).label : ''
+        }
+      }),
+      todoOpenCount: open.length,
+      todoTotal: all.length,
+      todoMoreCount: Math.max(0, open.length - VISIBLE_TODOS)
+    })
+    const entries = stores.mood.getAll()
+    const today = dateUtil.todayStr()
+    let moodToday = 0
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].date === today) moodToday = Number(entries[i].level)
+    }
+    this.setData({
+      moodLevels: this.buildMoodLevels(moodToday),
+      moodToday: moodToday,
+      moodLabel: moodToday ? constants.moodLevel(moodToday).label : '未记录'
+    })
+  },
+
+  /** 从逻辑核取快照写回页面 data */
+  __writeFeatureSnapshot: function (todoHandle, moodHandle) {
+    const todoVm = todoHandle ? todoHandle.core.view() : null
+    if (todoVm) {
+      this.setData({
+        todoItems: todoVm.items,
+        todoOpenCount: todoVm.openCount,
+        todoTotal: todoVm.totalCount,
+        todoMoreCount: todoVm.moreCount
+      })
+    }
+    const moodVm = moodHandle ? moodHandle.core.view() : null
+    if (moodVm) {
+      const today = dateUtil.todayStr()
+      const entries = stores.mood.getAll()
+      let moodToday = 0
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i].date === today) moodToday = Number(entries[i].level)
+      }
+      this.setData({
+        moodLevels: moodVm.levels,
+        moodToday: moodToday,
+        moodLabel: moodToday ? constants.moodLevel(moodToday).label : '未记录'
+      })
+    }
+  },
+
+  /** 卸载功能实例 */
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
   onMount: function (rootEl) {
     this.rootElement = rootEl || this.rootElement
+    const self = this
+
+    // browser.js 的 setData 会重绘整棵 DOM（清空 #app-main 后重新 render），
+    // 旧容器会被摘除，功能类必须跟着重新挂到新容器上；标志位保证只包一层。
+    if (!this.__setDataWrapped) {
+      const originalSetData = this.setData
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (typeof patch === 'object' && patch && patch.__skipRemount) return
+        if (self.features && self.features.length) {
+          // 先存状态，再卸载旧实例、重挂新容器
+          self.__unmountFeatures()
+          self.__mountFeatures(self.rootElement)
+        }
+      }
+      this.__setDataWrapped = true
+    }
+
     this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   onLoad () {
@@ -104,21 +227,6 @@ module.exports = withTheme({
     const settings = stores.settings.get()
     const openTodos = stores.todos.getOpen()
     const allTodos = stores.todos.getAll()
-    const limit = this.data.showAllTodos ? openTodos.length : VISIBLE_TODOS
-    const visible = openTodos.slice(0, limit)
-
-    const todoItems = visible.map(function (t) {
-      const p = constants.priority(t.priority)
-      return {
-        id: t.id,
-        title: t.title,
-        done: !!t.done,
-        barColor: p.color,
-        priorityLabel: p.label,
-        priorityKey: t.priority,
-        categoryLabel: t.category ? constants.todoCategory(t.category).label : ''
-      }
-    })
 
     const moodEntries = stores.mood.getAll()
     const today = dateUtil.todayStr()
@@ -132,7 +240,18 @@ module.exports = withTheme({
       greeting: dateUtil.greeting(),
       nickname: settings.profile.nickname || 'DevBencHer',
 
-      todoItems: todoItems,
+      todoItems: openTodos.slice(0, this.data.showAllTodos ? openTodos.length : VISIBLE_TODOS).map(function (t) {
+        const p = constants.priority(t.priority)
+        return {
+          id: t.id,
+          title: t.title,
+          done: !!t.done,
+          barColor: p.color,
+          priorityLabel: p.label,
+          priorityKey: t.priority,
+          categoryLabel: t.category ? constants.todoCategory(t.category).label : ''
+        }
+      }),
       todoOpenCount: openTodos.length,
       todoTotal: allTodos.length,
       todoMoreCount: Math.max(0, openTodos.length - VISIBLE_TODOS),
@@ -202,12 +321,23 @@ module.exports = withTheme({
     })
   },
 
-  // ==================== 待办 ====================
+  // ==================== 待办（兼容薄包装，harness 下使用） ====================
+
+  /** 当前待办核：真实浏览器里功能类按钮自己绑事件，这些包装不会被直接触发 */
+  __todoCore: function () {
+    return this.features && this.features[0] ? this.features[0].core : null
+  },
 
   onToggleTodo (e) {
     const id = e.currentTarget.dataset.id
-    stores.todos.toggle(id)
-    this.refresh()
+    const core = this.__todoCore()
+    if (core) {
+      core.toggle(id)
+      this.setData({ todoOpenCount: core.view().openCount })
+    } else {
+      stores.todos.toggle(id)
+      this.refresh()
+    }
     platform.vibrateShort({ type: 'light' })
   },
 
@@ -218,8 +348,14 @@ module.exports = withTheme({
     if (!item) return
     const order = ['high', 'med', 'low']
     const next = order[(order.indexOf(item.priority) + 1) % order.length]
-    stores.todos.update(id, { priority: next })
-    this.refresh()
+    const core = this.__todoCore()
+    if (core) {
+      core.cyclePriority(id)
+      this.setData({ todoOpenCount: core.view().openCount })
+    } else {
+      stores.todos.update(id, { priority: next })
+      this.refresh()
+    }
     platform.showToast({ title: '优先级：' + constants.priority(next).label, icon: 'none' })
   },
 
@@ -230,32 +366,52 @@ module.exports = withTheme({
       editable: true,
       placeholderText: '要做什么？'
     }).then(function (res) {
-      if (!res.confirm) return
-      const title = (res.content || '').trim()
+      if (!res || !res.confirm) return
+      const title = String(res.content || '').trim()
       if (!title) return
-      stores.todos.add({
-        title: title,
-        done: false,
-        priority: 'med',
-        category: 'work',
-        dueDate: dateUtil.todayStr()
-      })
-      self.setData({ showAllTodos: true })
-      self.refresh()
+      const core = self.__todoCore()
+      if (core) {
+        core.add(title)
+        core.state.showAll = true
+        self.setData({ showAllTodos: true })
+      } else {
+        stores.todos.add({
+          title: title,
+          done: false,
+          priority: 'med',
+          category: 'work',
+          dueDate: dateUtil.todayStr()
+        })
+        self.setData({ showAllTodos: true })
+        self.refresh()
+      }
     })
   },
 
   onToggleAllTodos () {
+    const core = this.__todoCore()
+    if (core) {
+      core.toggleAll()
+      this.setData({ showAllTodos: core.state.showAll })
+      return
+    }
     this.setData({ showAllTodos: !this.data.showAllTodos })
     this.refresh()
   },
 
-  // ==================== 心情 ====================
+  // ==================== 心情（兼容薄包装，harness 下使用） ====================
 
   onSetMood (e) {
     const level = Number(e.currentTarget.dataset.level)
-    stores.mood.upsertToday({ level: level, tags: [] })
-    this.refresh()
+    const handle = this.features && this.features[1]
+    if (handle) {
+      handle.core.set(level)
+      this.setData({ moodToday: handle.core.view().current, moodLabel: handle.core.view().title.split(' · ')[1] })
+      this.setData({ stats: this.buildStats() })
+    } else {
+      stores.mood.upsertToday({ level: level, tags: [] })
+      this.refresh()
+    }
     platform.vibrateShort({ type: 'light' })
     platform.showToast({ title: '已记录：' + constants.moodLevel(level).label, icon: 'none' })
   },

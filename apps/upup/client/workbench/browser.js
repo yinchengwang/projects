@@ -31,7 +31,12 @@
     "/shared/workbench/keys.js",
     "/shared/workbench/seed.js",
     "/shared/workbench/codetools.js",
-    "/shared/workbench/stores.js"
+    "/shared/workbench/stores.js",
+    // dashboard 页面同步 require 了这两个功能类，cjs-loader 要求先预载；core 先于 browser
+    "/shared/features/todo/core.js",
+    "/shared/features/todo/browser.js",
+    "/shared/features/mood/core.js",
+    "/shared/features/mood/browser.js"
   ]
 
   /** 模块内路径 → 页面文件路径 */
