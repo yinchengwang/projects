@@ -16,6 +16,9 @@
 - 不改 `withTheme`、`cjs-loader.js`、任何 `router.js`、`browser.js`（模块入口）的 PRELOAD 顺序
 - 不改任何 `.css` 文件；DOM 结构与 class 名逐字沿用原页面渲染代码
 - 不动 `apps/upup/server/**`、`apps/upup/wiki/**`、`engine/**`
+  - **唯一例外（已获用户批准）**：Task 15 可在 `apps/upup/server/study/app.js` 的 `resolveStatic` 里加一条
+    `/features/` → `shared/features/study/` 的静态映射（约 5 行），因为 study 前端用 `<script>` 直挂而非 cjs-loader。
+    不允许在任何 server 文件里改动其它逻辑。
 - 现有 186 个测试文件**一字不改**必须保持全绿（study 123/124 的 numpy 基线失败已接受）
 - 每个功能目录只有两个文件：`core.js`（零 DOM）、`browser.js`（浏览器）
 - `core.js` **自身源码**不得出现 `document`/`window`/`localStorage`/`indexedDB`/`requestAnimationFrame`/`canvas` 字样；它可 require `shared/*/stores.js`（数据层在加载期不触碰 DOM，运行时由 browser 层注入后端）
