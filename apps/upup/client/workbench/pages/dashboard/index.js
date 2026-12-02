@@ -84,10 +84,8 @@ module.exports = withTheme({
   },
 
   /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
-  __mountFeatures: function (root) {
+  __mountFeatures: function (root, preferredShowAll) {
     const box = this.__findFeatureBox(root)
-    const prev = this.features || []
-    const prevTodo = prev[0]
     this.features = []
     if (!box || (!box.todos && !box.moods)) {
       this.__syncSnapshotFromStores()
@@ -98,9 +96,10 @@ module.exports = withTheme({
         visible: VISIBLE_TODOS,
         onChanged: function () { /* 指标带刷新由 refresh() 负责，此处留空 */ }
       })
-      // 重挂时保留「展开全部」状态，否则页面 setData 触发重绘会把它复位
-      if (prevTodo && typeof prevTodo.core.state.showAll === 'boolean') {
-        handle.core.state.showAll = prevTodo.core.state.showAll
+      // 重挂时用上层保存的「展开全部」状态写回新核，
+      // 不能读 this.features —— 此时旧实例已被卸载，features 是空的。
+      if (typeof preferredShowAll === 'boolean') {
+        handle.core.state.showAll = preferredShowAll
         handle.refresh()
       }
       this.features.push(handle)
@@ -151,12 +150,40 @@ module.exports = withTheme({
     })
   },
 
+  /**
+   * 只写页面数据、不触发重绘。
+   * 功能快照在重挂流程里写回，若走 setData 会再次清空容器，
+   * 让刚挂上去的功能节点脱离 DOM；这里直接写 data / state。
+   */
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
   /** 从逻辑核取快照写回页面 data */
   __writeFeatureSnapshot: function (todoHandle, moodHandle) {
     const todoVm = todoHandle ? todoHandle.core.view() : null
     if (todoVm) {
-      this.setData({
-        todoItems: todoVm.items,
+      // 兼容字段统一：与 refresh() 从 stores 生成的 todoItems 形状对齐。
+      // 逻辑核的 vm 用 priorityColor 表示颜色，页面数据统一写 barColor；
+      // 分类标签逻辑核没有，按 store 里的原始数据补上。
+      const items = todoVm.items.map(function (item) {
+        const raw = stores.todos.find(item.id)
+        return {
+          id: item.id,
+          title: item.title,
+          done: !!item.done,
+          barColor: item.priorityColor,
+          priorityLabel: item.priorityLabel,
+          priorityKey: item.priorityKey,
+          categoryLabel: raw && raw.category ? constants.todoCategory(raw.category).label : ''
+        }
+      })
+      this.__assignData({
+        todoItems: items,
         todoOpenCount: todoVm.openCount,
         todoTotal: todoVm.totalCount,
         todoMoreCount: todoVm.moreCount
@@ -170,7 +197,7 @@ module.exports = withTheme({
       for (let i = 0; i < entries.length; i++) {
         if (entries[i].date === today) moodToday = Number(entries[i].level)
       }
-      this.setData({
+      this.__assignData({
         moodLevels: moodVm.levels,
         moodToday: moodToday,
         moodLabel: moodToday ? constants.moodLevel(moodToday).label : '未记录'
@@ -188,22 +215,38 @@ module.exports = withTheme({
 
   onMount: function (rootEl) {
     this.rootElement = rootEl || this.rootElement
-    const self = this
+    const originalSetData = this.setData
 
     // browser.js 的 setData 会重绘整棵 DOM（清空 #app-main 后重新 render），
-    // 旧容器会被摘除，功能类必须跟着重新挂到新容器上；标志位保证只包一层。
-    if (!this.__setDataWrapped) {
-      const originalSetData = this.setData
+    // 旧容器会被摘除，功能类必须跟着重新挂到新容器上。
+    // CJS 缓存让页面对象成为单例，每次 loadPage 都会 attach 一个新的 setData，
+    // 因此用「当前 setData 引用是否等于上次包装的源函数」判定，二次进入也能重包。
+    // 若调用方没有重新 attach（直接二次 onMount），当前引用就是上次的包装函数，
+    // 此时不再包一层，避免 wrap 链越来越长。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
       this.setData = function (patch) {
         originalSetData.call(self, patch)
-        if (typeof patch === 'object' && patch && patch.__skipRemount) return
+        // 重入守卫：写快照、showAll 写回等页面内部 setData 也会走到这里，
+        // 它们只写数据，不应再次触发卸载/重挂，否则写快照 → 重挂 → 写快照会无限递归。
+        if (remounting) return
         if (self.features && self.features.length) {
-          // 先存状态，再卸载旧实例、重挂新容器
-          self.__unmountFeatures()
-          self.__mountFeatures(self.rootElement)
+          // 在卸载前保存旧核的展开状态，否则 __unmountFeatures 会把 features 清空，
+          // 重挂时再也读不到原来的 showAll。
+          const prevShowAll = self.features[0] && self.features[0].core
+            ? self.features[0].core.state.showAll : undefined
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement, prevShowAll)
+          } finally {
+            remounting = false
+          }
         }
       }
-      this.__setDataWrapped = true
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
     }
 
     this.refresh()

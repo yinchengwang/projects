@@ -116,6 +116,9 @@
       return Promise.resolve(null)
     }
     return CJS.load(file).then(function (page) {
+      // 切页时先让旧页面收尾，与 games / trip 模块对齐；
+      // 页面单例被重复 loadPage 时，onUnmount 会卸掉上一轮挂的功能实例。
+      if (currentPage && typeof currentPage.onUnmount === "function") currentPage.onUnmount()
       currentPage = page
       currentPage.state = Object.assign({}, currentPage.data)
       attach(currentPage)
