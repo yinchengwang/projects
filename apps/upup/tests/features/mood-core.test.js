@@ -27,7 +27,7 @@ test("view() 输出 5 级选项与当前选中级别", function () {
   const vm = core.view()
   assert.equal(vm.levels.length, 5)
   assert.equal(vm.current, 0)
-  assert.ok(vm.levels[0].label.indexOf("😞") >= 0 || vm.levels[0].label.length > 0)
+  assert.equal(vm.levels[0].label, "😞 很差", "第一级心情应带 emoji 与文案")
 })
 
 test("set() 记录当天心情并让该级 active", function () {

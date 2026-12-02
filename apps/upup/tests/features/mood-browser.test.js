@@ -68,3 +68,19 @@ function findByClass (node, cls) {
   const list = collectByClass(node, cls)
   return list.length ? list[0] : null
 }
+
+test("set 后调用 onChanged 并传入新视图模型", function () {
+  const store = fakeMood()
+  const container = global.document.createElement("div")
+  const bridge = harness.loadBrowser("shared/features/mood")
+  let called = 0
+  let received = null
+  const handle = bridge.mount(container, {
+    store: store,
+    onChanged: function (vm) { called += 1; received = vm }
+  })
+  const btn = collectByClass(container, "wb-mood")[2]
+  btn.fire("click", { currentTarget: { dataset: { level: "3" } } })
+  assert.equal(called, 1, "onChanged 应调用一次")
+  assert.ok(received && received.current === 3, "回调参数应是新视图模型且 current=3")
+})
