@@ -2,6 +2,9 @@
  * 技术笔记 · 详情 / 编辑
  *
  * 带 id 为编辑，不带为新建。内容支持 Markdown，预览用 rich-text。
+ *
+ * B1 Task 10：详情数据读取交给 shared/features/notes/core.js；页面保留
+ * 表单渲染与全部事件方法（兼容薄包装），并继续产出 setData 快照字段。
  */
 
 const ui = require('../../../../../shared/ui.js')
@@ -10,6 +13,7 @@ const { withTheme } = require('../../../../../shared/core/with-theme.js')
 const stores = require('../../../../../shared/workbench/stores.js')
 const constants = require('../../../../../shared/core/constants.js')
 const md = require('../../../../../shared/core/md.js')
+const notesCore = require('../../../../../shared/features/notes/core.js')
 
 module.exports = withTheme({
   data: {
@@ -29,31 +33,28 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const rows = (state.items || []).map(function (item) {
-      const title = item.title || item.question || item.content || item.name || item.title || '未命名'
-      const meta = [item.categoryLabel, item.language, item.statusLabel, item.time, item.difficulty].filter(Boolean).join(' · ')
-      const card = ui.el('article', { class: 'wb-record-card' }, [
-        ui.el('strong', { text: title }),
-        ui.el('p', { class: 'wb-muted', text: meta }),
-        ui.el('p', { class: 'wb-record-preview', text: item.preview || item.description || item.answer || item.code || item.content || '' }),
-        ui.el('div', { class: 'wb-chip-row' }, (item.tags || []).map(function (tag) { return ui.pill(tag) }))
-      ])
-      if (item.id && typeof this.onOpen === 'function') card.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return card
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('暂无健身', '可创建一条记录开始整理。'))
-    const children = [ui.pageHead({ title: state.title || '健身', sub: '记录训练项目与时长。' })]
-    if (typeof this.onCreate === 'function') children.push(ui.el('button', { class: 'btn primary', text: '新建', onclick: this.onCreate.bind(this) }))
-    children.push(ui.el('div', { class: 'wb-record-list' }, rows))
-    if (state.editing || state.open || state.showForm) children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
+    // 详情表单由页面渲染；功能类只提供逻辑核用于读取详情（view(id)）。
+    const children = [
+      ui.el('p', { class: 'wb-label', text: '标题' }),
+      ui.el('input', { class: 'wb-input', value: state.formTitle || '', placeholder: '标题' }),
+      ui.el('p', { class: 'wb-label', text: '内容' }),
+      ui.el('pre', { class: 'wb-record-preview', text: state.content || '' })
+    ]
     return ui.el('div', { class: 'wb-page wb-' }, children)
   },
+
+  /** 当前详情逻辑核：优先用功能类 core（页面单例），无则直接用 stores */
+  __noteCore: function () {
+    if (!this.__core) this.__core = notesCore.create({ store: stores.techNotes })
+    return this.__core
+  },
+
   onLoad (query) {
     const id = (query && query.id) || ''
     const isEdit = !!id
-
-    let note = null
-    if (isEdit) note = stores.techNotes.find(id)
+    // 功能类 view(id) 返回单条详情视图；页面表单字段继续从原始 store 读。
+    const detail = this.__noteCore().view(id || undefined).detail
+    const note = detail || null
 
     this.setData({
       isEdit: isEdit,
@@ -142,8 +143,9 @@ module.exports = withTheme({
       updatedAt: new Date().toISOString()
     }
 
+    // 有 id 时优先走功能核 update，否则走 add；两条路径最终都落到同一 store。
     if (this.data.isEdit) {
-      stores.techNotes.update(this.data.noteId, payload)
+      this.__noteCore().update(this.data.noteId, payload)
     } else {
       stores.techNotes.add(Object.assign({ pinned: false }, payload))
     }
@@ -162,7 +164,7 @@ module.exports = withTheme({
       confirmColor: '#E5484D',
       success: function (res) {
         if (!res.confirm) return
-        stores.techNotes.remove(self.data.noteId)
+        self.__noteCore().remove(self.data.noteId)
         platform.showToast({ title: '已删除', icon: 'success' })
         setTimeout(function () { platform.navigateBack() }, 300)
       }

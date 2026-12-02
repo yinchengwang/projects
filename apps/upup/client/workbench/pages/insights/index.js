@@ -3,6 +3,9 @@
  *
  * 顶部一行快速输入（回车即存），下方时间线。
  * 排序：置顶优先 → 未归档优先 → 创建时间倒序。
+ *
+ * B1 Task 10：列表渲染交给 shared/features/insights/browser.js；页面保留
+ * 编辑面板与全部事件方法（兼容薄包装），继续产出 setData 快照字段。
  */
 
 const { withTheme } = require('../../../../shared/core/with-theme.js')
@@ -10,6 +13,8 @@ const stores = require('../../../../shared/workbench/stores.js')
 const dateUtil = require('../../../../shared/core/date.js')
 const ui = require('../../../../shared/ui.js')
 const platform = require('../../../../shared/platform.js')
+const insightsCore = require('../../../../shared/features/insights/core.js')
+const insightsFeature = require('../../../../shared/features/insights/browser.js')
 
 module.exports = withTheme({
   data: {
@@ -28,25 +33,7 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const quick = ui.el('div', { class: 'wb-quick-add' }, [
-      ui.el('input', { class: 'wb-input', value: state.quickText || '', placeholder: '记下一条闪念…' }),
-      ui.el('button', { class: 'btn primary', text: '记下' })
-    ])
-    const input = quick.children[0]
-    input.addEventListener('input', function (e) { this.onQuickInput({ detail: { value: e.target.value } }) }.bind(this))
-    quick.children[1].addEventListener('click', this.onQuickAdd.bind(this))
-    const rows = (state.items || []).map(function (item) {
-      const card = ui.el('article', { class: 'wb-insight-card' }, [
-        ui.el('button', { class: 'wb-insight-content', text: item.content }),
-        ui.el('p', { class: 'wb-muted', text: item.time + (item.pinned ? ' · 置顶' : '') + (item.archived ? ' · 已归档' : '') }),
-        ui.el('div', { class: 'wb-chip-row' }, (item.tags || []).map(function (tag) { return ui.pill('#' + tag) }))
-      ])
-      card.children[0].addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      card.addEventListener('contextmenu', function (e) { e.preventDefault(); this.onLongPress({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return card
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('还没有闪念', '随手记下想法，之后再整理。'))
-    const children = [ui.pageHead({ title: state.title, sub: state.count + ' 条记录 · ' + state.pinnedCount + ' 条置顶' }), quick, ui.el('div', { class: 'wb-insight-list' }, rows)]
+    const children = [ui.el('div', { class: 'wb-page-section', id: 'wb-insights' })]
     if (state.editing) {
       const textarea = ui.el('textarea', { class: 'wb-textarea' })
       textarea.value = state.formContent || ''
@@ -61,6 +48,92 @@ module.exports = withTheme({
     }
     return ui.el('div', { class: 'wb-page wb-insights' }, children)
   },
+
+  __insightsCore: function () {
+    if (!this.__core) this.__core = insightsCore.create({ store: stores.insights })
+    return this.__core
+  },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return root.querySelector('#wb-insights')
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      items: vm.items.map(function (item) {
+        return {
+          id: item.id,
+          content: item.content,
+          tags: item.tags,
+          pinned: item.pinned,
+          archived: item.archived,
+          time: item.time
+        }
+      }),
+      count: vm.count,
+      pinnedCount: vm.pinnedCount
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = insightsFeature.mount(box, {
+      onChanged: function () { /* 兼容快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
   onLoad () {
     this.refresh()
   },
@@ -108,7 +181,7 @@ module.exports = withTheme({
       platform.showToast({ title: '写点什么', icon: 'none' })
       return
     }
-    stores.insights.add({ content: text, tags: [], pinned: false, archived: false })
+    this.__insightsCore().add({ content: text, tags: [] })
     this.setData({ quickText: '' })
     this.refresh()
     platform.showToast({ title: '已记下', icon: 'success' })
@@ -118,7 +191,7 @@ module.exports = withTheme({
 
   onLongPress (e) {
     const id = e.currentTarget.dataset.id
-    const item = stores.insights.find(id)
+    const item = this.__insightsCore().find(id)
     if (!item) return Promise.resolve(null)
 
     const self = this
@@ -148,7 +221,7 @@ module.exports = withTheme({
         confirmColor: '#E5484D'
       }).then(function (m) {
         if (!m || !m.confirm) return null
-        stores.insights.remove(id)
+        self.__insightsCore().remove(id)
         self.refresh()
         platform.showToast({ title: '已删除', icon: 'success' })
         return null
@@ -159,7 +232,7 @@ module.exports = withTheme({
   // ==================== 编辑面板 ====================
 
   onOpen (e) {
-    const item = stores.insights.find(e.currentTarget.dataset.id)
+    const item = this.__insightsCore().find(e.currentTarget.dataset.id)
     if (!item) return
     this.setData({
       editing: true,
@@ -219,7 +292,7 @@ module.exports = withTheme({
       confirmColor: '#E5484D'
     }).then(function (res) {
       if (!res.confirm) return
-      stores.insights.remove(self.data.insightId)
+      self.__insightsCore().remove(self.data.insightId)
       self.setData({ editing: false })
       self.refresh()
       platform.showToast({ title: '已删除', icon: 'success' })

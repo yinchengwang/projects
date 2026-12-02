@@ -3,6 +3,9 @@
  *
  * 结构：今日打卡（5 个圆点）→ 最近 14 天色带 → 历史记录列表。
  * 点圆点记录今天；点历史项编辑当天；长按删除。
+ *
+ * B1 Task 10：今日打卡由 shared/features/mood/browser.js 接管；页面保留
+ * 历史色带、编辑面板与全部事件方法（兼容薄包装），继续产出 setData 快照字段。
  */
 
 const ui = require('../../../../../shared/ui.js')
@@ -11,6 +14,7 @@ const { withTheme } = require('../../../../../shared/core/with-theme.js')
 const stores = require('../../../../../shared/workbench/stores.js')
 const constants = require('../../../../../shared/core/constants.js')
 const dateUtil = require('../../../../../shared/core/date.js')
+const moodFeature = require('../../../../../shared/features/mood/browser.js')
 
 const STRIP_DAYS = 14
 
@@ -38,25 +42,91 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const rows = (state.items || []).map(function (item) {
-      const title = item.title || item.question || item.content || item.name || item.date || '未命名'
-      const meta = [item.categoryLabel, item.language, item.statusLabel, item.time, item.difficulty].filter(Boolean).join(' · ')
-      const card = ui.el('article', { class: 'wb-record-card' }, [
-        ui.el('strong', { text: title }),
-        ui.el('p', { class: 'wb-muted', text: meta }),
-        ui.el('p', { class: 'wb-record-preview', text: item.preview || item.description || item.answer || item.code || item.content || '' }),
-        ui.el('div', { class: 'wb-chip-row' }, (item.tags || []).map(function (tag) { return ui.pill(tag) }))
-      ])
-      if (item.id && typeof this.onOpen === 'function') card.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return card
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('暂无心情', '可创建一条记录开始整理。'))
-    const children = [ui.pageHead({ title: state.title || '心情', sub: '回顾每日心情记录。' })]
-    if (typeof this.onCreate === 'function') children.push(ui.el('button', { class: 'btn primary', text: '新建', onclick: this.onCreate.bind(this) }))
-    children.push(ui.el('div', { class: 'wb-record-list' }, rows))
-    if (state.editing || state.open || state.showForm) children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
+    const children = [
+      ui.el('div', { class: 'wb-page-section', id: 'wb-life-mood' })
+    ]
+    if (state.editing || state.open || state.showForm) {
+      children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
+    }
     return ui.el('div', { class: 'wb-page wb-' }, children)
   },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return root.querySelector('#wb-life-mood')
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    const today = dateUtil.todayStr()
+    const entries = stores.mood.getAll()
+    let todayLevel = 0
+    entries.forEach(function (e) { if (e.date === today) todayLevel = Number(e.level) })
+    this.__assignData({
+      levels: vm.levels,
+      todayLevel: todayLevel,
+      todayLabel: todayLevel ? constants.moodLevel(todayLevel).label : '未记录',
+      todayDate: today
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = moodFeature.mount(box, {
+      onChanged: function () { /* 兼容快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
   onLoad () {
     this.refresh()
   },
@@ -143,12 +213,19 @@ module.exports = withTheme({
     return streak
   },
 
-  /** 点圆点记录今天 */
+  /** 点圆点记录今天：有功能核时优先调 core */
   onSetToday (e) {
     const level = Number(e.currentTarget.dataset.level)
-    stores.mood.upsertToday({ level: level })
-    this.refresh()
-    wx.vibrateShort({ type: 'light' })
+    const handle = this.features && this.features[0]
+    if (handle) {
+      handle.core.set(level)
+      this.setData({ todayLevel: handle.core.view().current })
+      this.refresh()
+    } else {
+      stores.mood.upsertToday({ level: level })
+      this.refresh()
+    }
+    platform.vibrateShort({ type: 'light' })
     platform.showToast({ title: '已记录：' + constants.moodLevel(level).label, icon: 'none' })
   },
 

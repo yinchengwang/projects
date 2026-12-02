@@ -3,12 +3,47 @@
  *
  * 交互：搜索过滤 → 4 列网格 → 点选展开全屏面板（输入在上、结果在下、一键复制）。
  * 除 diff 外均随输入即时计算；diff 限制单侧 2000 字符，避免 O(mn) 卡顿。
+ *
+ * B1 Task 10：10 个工具功能类挂到各自容器；cron 无功能类，保留原页面逻辑。
+ * 页面事件方法与 setData 快照字段继续保留（兼容 harness 测试）。
  */
 
 const ui = require('../../../../shared/ui.js')
 const platform = require('../../../../shared/platform.js')
 const { withTheme } = require('../../../../shared/core/with-theme.js')
 const ct = require('../../../../shared/workbench/codetools.js')
+
+const jsonFormatFeature = require('../../../../shared/features/tools/json-format/browser.js')
+const jsonMinifyFeature = require('../../../../shared/features/tools/json-minify/browser.js')
+const base64Feature = require('../../../../shared/features/tools/base64/browser.js')
+const urlCodecFeature = require('../../../../shared/features/tools/url-codec/browser.js')
+const timestampFeature = require('../../../../shared/features/tools/timestamp/browser.js')
+const uuidFeature = require('../../../../shared/features/tools/uuid/browser.js')
+const hashFeature = require('../../../../shared/features/tools/hash/browser.js')
+const colorFeature = require('../../../../shared/features/tools/color/browser.js')
+const regexTestFeature = require('../../../../shared/features/tools/regex-test/browser.js')
+const diffFeature = require('../../../../shared/features/tools/diff/browser.js')
+
+const TOOL_FEATURES = {
+  json: [
+    { id: 'wb-tool-json-format', mountFn: jsonFormatFeature.mount },
+    { id: 'wb-tool-json-minify', mountFn: jsonMinifyFeature.mount }
+  ],
+  base64: [{ id: 'wb-tool-base64', mountFn: base64Feature.mount }],
+  url: [{ id: 'wb-tool-url-codec', mountFn: urlCodecFeature.mount }],
+  timestamp: [{ id: 'wb-tool-timestamp', mountFn: timestampFeature.mount }],
+  uuid: [{ id: 'wb-tool-uuid', mountFn: uuidFeature.mount }],
+  hash: [{ id: 'wb-tool-hash', mountFn: hashFeature.mount }],
+  color: [{ id: 'wb-tool-color', mountFn: colorFeature.mount }],
+  regex: [{ id: 'wb-tool-regex-test', mountFn: regexTestFeature.mount }],
+  diff: [{ id: 'wb-tool-diff', mountFn: diffFeature.mount }]
+}
+
+const TOOL_CONTAINER_IDS = [
+  'wb-tool-json-format', 'wb-tool-json-minify', 'wb-tool-base64',
+  'wb-tool-url-codec', 'wb-tool-timestamp', 'wb-tool-uuid',
+  'wb-tool-hash', 'wb-tool-color', 'wb-tool-regex-test', 'wb-tool-diff'
+]
 
 const TOOLS = [
   { id: 'json', label: 'JSON', symbol: '{}', keywords: 'json 格式化 美化 压缩 转义' },
@@ -112,7 +147,12 @@ module.exports = withTheme({
       ui.el('div', { class: 'wb-search-row' }, [search, ui.el('button', { class: 'btn', text: '清空', onclick: this.onClearSearch.bind(this) })]),
       ui.el('div', { class: 'wb-tool-grid' }, tools)
     ]
-    if (state.active) {
+    // 10 个工具功能类容器常驻；当前选中的工具由 onMount 挂功能。
+    TOOL_CONTAINER_IDS.forEach(function (id) {
+      children.push(ui.el('div', { class: 'wb-page-section', id: id }))
+    })
+    // cron 没有功能类，保留源页面面板与输入/输出框。
+    if (state.active === 'cron') {
       const input = ui.el('textarea', { class: 'wb-textarea', placeholder: '输入待处理内容…' })
       input.value = state.input || ''
       input.addEventListener('input', function (e) { this.onInput({ detail: { value: e.target.value } }) }.bind(this))
@@ -124,6 +164,65 @@ module.exports = withTheme({
     }
     return ui.el('div', { class: 'wb-page wb-tools' }, children)
   },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    const box = {}
+    TOOL_CONTAINER_IDS.forEach(function (id) { box[id] = root.querySelector('#' + id) })
+    return box
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const specs = TOOL_FEATURES[this.data.active] || []
+    specs.forEach(function (spec) {
+      const container = box[spec.id]
+      if (!container) return
+      this.features.push(spec.mountFn(container, {
+        onChanged: function () { /* 工具输出由功能类自己管理 */ }
+      }))
+    }.bind(this))
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+    // 工具页在选中不同工具时功能集合会变（含从无到有），因此每次 setData 都重挂，
+    // 不依赖 features 非空判定；remounting 守卫防止内部写回递归。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        remounting = true
+        try {
+          self.__unmountFeatures()
+          self.__mountFeatures(self.rootElement)
+        } finally {
+          remounting = false
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.refreshNow()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
   onLoad () {
     this.refreshNow()
   },

@@ -2,6 +2,9 @@
  * 面试题库 · 详情 / 编辑
  *
  * 复习计数：点「标记已复习」把 reviewCount +1 并记录日期。
+ *
+ * B1 Task 10：详情读取、复习计数与保存交给 shared/features/interview/core.js；
+ * 页面保留表单渲染与全部事件方法（兼容薄包装），继续产出 setData 快照字段。
  */
 
 const ui = require('../../../../../shared/ui.js')
@@ -10,6 +13,7 @@ const { withTheme } = require('../../../../../shared/core/with-theme.js')
 const stores = require('../../../../../shared/workbench/stores.js')
 const constants = require('../../../../../shared/core/constants.js')
 const dateUtil = require('../../../../../shared/core/date.js')
+const interviewCore = require('../../../../../shared/features/interview/core.js')
 
 module.exports = withTheme({
   data: {
@@ -30,29 +34,23 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const rows = (state.items || []).map(function (item) {
-      const title = item.title || item.question || item.content || item.name || item.title || '未命名'
-      const meta = [item.categoryLabel, item.language, item.statusLabel, item.time, item.difficulty].filter(Boolean).join(' · ')
-      const card = ui.el('article', { class: 'wb-record-card' }, [
-        ui.el('strong', { text: title }),
-        ui.el('p', { class: 'wb-muted', text: meta }),
-        ui.el('p', { class: 'wb-record-preview', text: item.preview || item.description || item.answer || item.code || item.content || '' }),
-        ui.el('div', { class: 'wb-chip-row' }, (item.tags || []).map(function (tag) { return ui.pill(tag) }))
-      ])
-      if (item.id && typeof this.onOpen === 'function') card.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return card
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('暂无资源收藏', '可创建一条记录开始整理。'))
-    const children = [ui.pageHead({ title: state.title || '资源收藏', sub: '汇总技术资源与链接。' })]
-    if (typeof this.onCreate === 'function') children.push(ui.el('button', { class: 'btn primary', text: '新建', onclick: this.onCreate.bind(this) }))
-    children.push(ui.el('div', { class: 'wb-record-list' }, rows))
-    if (state.editing || state.open || state.showForm) children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
-    return ui.el('div', { class: 'wb-page wb-' }, children)
+    return ui.el('div', { class: 'wb-page wb-' }, [
+      ui.el('p', { class: 'wb-label', text: '题目' }),
+      ui.el('input', { class: 'wb-input', value: state.question || '', placeholder: '题目' }),
+      ui.el('p', { class: 'wb-label', text: '答案' }),
+      ui.el('pre', { class: 'wb-record-preview', text: state.answer || '' })
+    ])
   },
+
+  __interviewCore: function () {
+    if (!this.__core) this.__core = interviewCore.create({ store: stores.interview })
+    return this.__core
+  },
+
   onLoad (query) {
     const id = (query && query.id) || ''
     const isEdit = !!id
-    const item = isEdit ? stores.interview.find(id) : null
+    const item = isEdit ? this.__interviewCore().find(id) : null
 
     const category = item ? item.category : 'frontend'
     const difficulty = item ? item.difficulty : 'med'
@@ -114,14 +112,10 @@ module.exports = withTheme({
       platform.showToast({ title: '请先保存题目', icon: 'none' })
       return
     }
-    const next = (this.data.reviewCount || 0) + 1
-    const today = new Date().toISOString()
-    stores.interview.update(this.data.questionId, {
-      reviewCount: next,
-      lastReviewed: today
-    })
+    this.__interviewCore().toggleReview(this.data.questionId)
+    const item = stores.interview.find(this.data.questionId)
     this.setData({
-      reviewCount: next,
+      reviewCount: item ? (item.reviewCount || 0) : 0,
       lastReviewedText: '刚刚'
     })
     platform.showToast({ title: '已记录复习', icon: 'success' })
@@ -168,7 +162,7 @@ module.exports = withTheme({
       confirmColor: '#E5484D',
       success: function (res) {
         if (!res.confirm) return
-        stores.interview.remove(self.data.questionId)
+        self.__interviewCore().remove(self.data.questionId)
         platform.showToast({ title: '已删除', icon: 'success' })
         setTimeout(function () { platform.navigateBack() }, 300)
       }

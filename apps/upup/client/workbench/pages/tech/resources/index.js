@@ -3,6 +3,9 @@
  *
  * 无独立详情页，编辑通过内联面板完成（fixed 覆盖层）。
  * 排序：未归档优先，其次按星级倒序，再按创建时间。
+ *
+ * B1 Task 10：列表渲染交给 shared/features/resources/browser.js；页面保留
+ * 编辑面板与全部事件方法（兼容薄包装），并继续产出 setData 快照字段。
  */
 
 const ui = require('../../../../../shared/ui.js')
@@ -10,6 +13,7 @@ const platform = require('../../../../../shared/platform.js')
 const { withTheme } = require('../../../../../shared/core/with-theme.js')
 const stores = require('../../../../../shared/workbench/stores.js')
 const constants = require('../../../../../shared/core/constants.js')
+const resourcesFeature = require('../../../../../shared/features/resources/browser.js')
 
 module.exports = withTheme({
   data: {
@@ -36,25 +40,99 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const rows = (state.items || []).map(function (item) {
-      const title = item.title || item.question || item.content || item.name || item.title || '未命名'
-      const meta = [item.categoryLabel, item.language, item.statusLabel, item.time, item.difficulty].filter(Boolean).join(' · ')
-      const card = ui.el('article', { class: 'wb-record-card' }, [
-        ui.el('strong', { text: title }),
-        ui.el('p', { class: 'wb-muted', text: meta }),
-        ui.el('p', { class: 'wb-record-preview', text: item.preview || item.description || item.answer || item.code || item.content || '' }),
-        ui.el('div', { class: 'wb-chip-row' }, (item.tags || []).map(function (tag) { return ui.pill(tag) }))
-      ])
-      if (item.id && typeof this.onOpen === 'function') card.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return card
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('暂无资源收藏', '可创建一条记录开始整理。'))
-    const children = [ui.pageHead({ title: state.title || '资源收藏', sub: '汇总技术资源与链接。' })]
-    if (typeof this.onCreate === 'function') children.push(ui.el('button', { class: 'btn primary', text: '新建', onclick: this.onCreate.bind(this) }))
-    children.push(ui.el('div', { class: 'wb-record-list' }, rows))
-    if (state.editing || state.open || state.showForm) children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
+    const children = [
+      ui.el('div', { class: 'wb-page-section', id: 'wb-tech-resources' })
+    ]
+    if (state.editing || state.open || state.showForm) {
+      children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
+    }
     return ui.el('div', { class: 'wb-page wb-' }, children)
   },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return root.querySelector('#wb-tech-resources')
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      items: vm.items.map(function (item) {
+        return {
+          id: item.id,
+          title: item.title,
+          color: item.color,
+          typeLabel: item.typeLabel,
+          categoryLabel: item.categoryLabel,
+          url: item.url,
+          note: '',
+          stars: item.stars,
+          archived: item.archived
+        }
+      }),
+      count: vm.count,
+      archivedCount: vm.archivedCount
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = resourcesFeature.mount(box, {
+      openUrl: function (url) { platform.navigateTo(url) },
+      onChanged: function () { /* 兼容快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
   onLoad () {
     this.refresh()
   },

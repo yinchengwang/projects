@@ -3,6 +3,9 @@
  *
  * 排序：进行中 → 开发中 → 已归档，同状态内按创建时间倒序。
  * 点卡片打开编辑面板，长按删除。
+ *
+ * B1 Task 10：列表渲染交给 shared/features/projects/browser.js；页面保留
+ * 编辑面板与全部事件方法（兼容薄包装），继续产出 setData 快照字段。
  */
 
 const { withTheme } = require('../../../../shared/core/with-theme.js')
@@ -10,6 +13,8 @@ const stores = require('../../../../shared/workbench/stores.js')
 const constants = require('../../../../shared/core/constants.js')
 const ui = require('../../../../shared/ui.js')
 const platform = require('../../../../shared/platform.js')
+const projectsCore = require('../../../../shared/features/projects/core.js')
+const projectsFeature = require('../../../../shared/features/projects/browser.js')
 
 const STATUS_ORDER = { active: 0, wip: 1, archived: 2 }
 
@@ -36,19 +41,7 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const rows = (state.items || []).map(function (item) {
-      const open = ui.el('button', { class: 'wb-project-open', text: item.name + ' · ' + item.statusLabel })
-      open.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      const meta = ui.el('p', { class: 'wb-muted', text: item.description || '暂无简介' })
-      const chips = ui.el('div', { class: 'wb-chip-row' }, (item.techStack || []).map(function (v) { return ui.pill(v) }))
-      return ui.el('article', { class: 'wb-project-card' }, [open, meta, chips, ui.el('p', { class: 'wb-muted', text: (item.highlights || []).join(' · ') })])
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('还没有项目', '添加一个项目，整理技术栈与成果。'))
-    const children = [
-      ui.pageHead({ title: state.title, sub: state.count + ' 个项目 · ' + state.activeCount + ' 个进行中' }),
-      ui.el('button', { class: 'btn primary', text: '新建项目', onclick: function () { this.onCreate() }.bind(this) }),
-      ui.el('div', { class: 'wb-project-list' }, rows)
-    ]
+    const children = [ui.el('div', { class: 'wb-page-section', id: 'wb-projects' })]
     if (state.editing) {
       const fields = [
         ['项目名称', 'formName', state.formName, 'text'],
@@ -68,6 +61,97 @@ module.exports = withTheme({
     }
     return ui.el('div', { class: 'wb-page wb-projects' }, children)
   },
+
+  __projectsCore: function () {
+    if (!this.__core) this.__core = projectsCore.create({ store: stores.projects })
+    return this.__core
+  },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return root.querySelector('#wb-projects')
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      items: vm.items.map(function (item) {
+        return {
+          id: item.id,
+          name: item.name,
+          description: item.description,
+          color: item.color,
+          statusLabel: item.statusLabel,
+          status: item.status,
+          techStack: item.techStack,
+          highlights: item.highlights,
+          stars: item.stars,
+          repoUrl: item.repoUrl,
+          demoUrl: item.demoUrl
+        }
+      }),
+      count: vm.count,
+      activeCount: vm.activeCount
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = projectsFeature.mount(box, {
+      onChanged: function () { /* 兼容快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
   onLoad () {
     this.refresh()
   },
@@ -117,7 +201,7 @@ module.exports = withTheme({
   },
 
   onOpen (e) {
-    const item = stores.projects.find(e.currentTarget.dataset.id)
+    const item = this.__projectsCore().find(e.currentTarget.dataset.id)
     if (item) this.openPanel(item)
   },
 
@@ -196,7 +280,7 @@ module.exports = withTheme({
     }
 
     if (this.data.isEdit) {
-      stores.projects.update(this.data.projectId, payload)
+      this.__projectsCore().update(this.data.projectId, payload)
     } else {
       stores.projects.add(payload)
     }
@@ -216,7 +300,7 @@ module.exports = withTheme({
       confirmColor: '#E5484D',
       success: function (res) {
         if (!res.confirm) return
-        stores.projects.remove(self.data.projectId)
+        self.__projectsCore().remove(self.data.projectId)
         self.setData({ editing: false })
         self.refresh()
         platform.showToast({ title: '已删除', icon: 'success' })
@@ -226,7 +310,7 @@ module.exports = withTheme({
 
   onLongPress (e) {
     const id = e.currentTarget.dataset.id
-    const item = stores.projects.find(id)
+    const item = this.__projectsCore().find(id)
     if (!item) return
     const self = this
     platform.showModal({
@@ -236,7 +320,7 @@ module.exports = withTheme({
       confirmColor: '#E5484D',
       success: function (res) {
         if (!res.confirm) return
-        stores.projects.remove(id)
+        self.__projectsCore().remove(id)
         self.refresh()
         platform.showToast({ title: '已删除', icon: 'success' })
       }

@@ -3,6 +3,9 @@
  *
  * 排序：置顶优先，其次按更新时间倒序。
  * 长按卡片可置顶 / 删除。
+ *
+ * B1 Task 10：列表渲染交给 shared/features/notes/browser.js；页面只留容器与
+ * 兼容薄包装（旧事件方法与 setData 快照字段继续产出，供 harness 测试使用）。
  */
 
 const ui = require('../../../../../shared/ui.js')
@@ -12,6 +15,7 @@ const stores = require('../../../../../shared/workbench/stores.js')
 const constants = require('../../../../../shared/core/constants.js')
 const dateUtil = require('../../../../../shared/core/date.js')
 const md = require('../../../../../shared/core/md.js')
+const notesFeature = require('../../../../../shared/features/notes/browser.js')
 
 module.exports = withTheme({
   data: {
@@ -22,25 +26,104 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const rows = (state.items || []).map(function (item) {
-      const title = item.title || item.question || item.content || item.name || item.title || '未命名'
-      const meta = [item.categoryLabel, item.language, item.statusLabel, item.time, item.difficulty].filter(Boolean).join(' · ')
-      const card = ui.el('article', { class: 'wb-record-card' }, [
-        ui.el('strong', { text: title }),
-        ui.el('p', { class: 'wb-muted', text: meta }),
-        ui.el('p', { class: 'wb-record-preview', text: item.preview || item.description || item.answer || item.code || item.content || '' }),
-        ui.el('div', { class: 'wb-chip-row' }, (item.tags || []).map(function (tag) { return ui.pill(tag) }))
-      ])
-      if (item.id && typeof this.onOpen === 'function') card.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return card
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('暂无笔记', '可创建一条记录开始整理。'))
-    const children = [ui.pageHead({ title: state.title || '技术笔记', sub: '技术笔记、按置顶与更新时间排序。' })]
-    if (typeof this.onCreate === 'function') children.push(ui.el('button', { class: 'btn primary', text: '新建', onclick: this.onCreate.bind(this) }))
-    children.push(ui.el('div', { class: 'wb-record-list' }, rows))
-    if (state.editing || state.open || state.showForm) children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
-    return ui.el('div', { class: 'wb-page wb-' }, children)
+    // 列表由 notes 功能类挂载；页面只输出容器节点。
+    return ui.el('div', { class: 'wb-page wb-' }, [
+      ui.el('div', { class: 'wb-page-section', id: 'wb-tech-notes' })
+    ])
   },
+
+  /** 测试桩 document.body 没有 querySelector，取不到容器就返回 null */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return root.querySelector('#wb-tech-notes')
+  },
+
+  /** 只写 data / state，不触发整树重绘 */
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  /** 从逻辑核写回页面兼容快照（excerpt → preview，与 refresh 的字段形状一致） */
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      items: vm.items.map(function (item) {
+        const raw = stores.techNotes.find(item.id)
+        return {
+          id: item.id,
+          title: item.title,
+          color: item.color,
+          categoryLabel: item.categoryLabel,
+          time: item.time,
+          preview: item.excerpt,
+          tags: item.tags,
+          pinned: item.pinned
+        }
+      }),
+      count: vm.count,
+      pinnedCount: vm.pinnedCount
+    })
+  },
+
+  /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = notesFeature.mount(box, {
+      onChanged: function () { /* 动作后由薄包装或下轮 refresh 同步快照 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  /** 卸载功能实例 */
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+
+    // browser.js 的 setData 会清空重建 #app-main；用函数引用判定避免 CJS 单例二次进入形成包装链。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        // 重入守卫：页面内部写快照不应再次触发卸载/重挂。
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+
+    this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
   onLoad () {
     this.refresh()
   },

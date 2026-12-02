@@ -3,6 +3,9 @@
  *
  * 排序：在读 → 想读 → 搁置 → 已读。
  * 点卡片打开编辑面板，可直接改当前页码（读完自动转已读）。
+ *
+ * B1 Task 10：列表渲染交给 shared/features/reading/browser.js；页面保留
+ * 编辑面板与全部事件方法（兼容薄包装），继续产出 setData 快照字段。
  */
 
 const ui = require('../../../../../shared/ui.js')
@@ -11,6 +14,8 @@ const { withTheme } = require('../../../../../shared/core/with-theme.js')
 const stores = require('../../../../../shared/workbench/stores.js')
 const constants = require('../../../../../shared/core/constants.js')
 const fmt = require('../../../../../shared/core/format.js')
+const readingCore = require('../../../../../shared/features/reading/core.js')
+const readingFeature = require('../../../../../shared/features/reading/browser.js')
 
 const STATUS_ORDER = { reading: 0, wishlist: 1, paused: 2, finished: 3 }
 
@@ -37,25 +42,104 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const rows = (state.items || []).map(function (item) {
-      const title = item.title || item.question || item.content || item.name || item.title || '未命名'
-      const meta = [item.categoryLabel, item.language, item.statusLabel, item.time, item.difficulty].filter(Boolean).join(' · ')
-      const card = ui.el('article', { class: 'wb-record-card' }, [
-        ui.el('strong', { text: title }),
-        ui.el('p', { class: 'wb-muted', text: meta }),
-        ui.el('p', { class: 'wb-record-preview', text: item.preview || item.description || item.answer || item.code || item.content || '' }),
-        ui.el('div', { class: 'wb-chip-row' }, (item.tags || []).map(function (tag) { return ui.pill(tag) }))
-      ])
-      if (item.id && typeof this.onOpen === 'function') card.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
-      return card
-    }.bind(this))
-    if (!rows.length) rows.push(ui.empty('暂无读书', '可创建一条记录开始整理。'))
-    const children = [ui.pageHead({ title: state.title || '读书', sub: '跟踪阅读进度与书单。' })]
-    if (typeof this.onCreate === 'function') children.push(ui.el('button', { class: 'btn primary', text: '新建', onclick: this.onCreate.bind(this) }))
-    children.push(ui.el('div', { class: 'wb-record-list' }, rows))
-    if (state.editing || state.open || state.showForm) children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
+    const children = [ui.el('div', { class: 'wb-page-section', id: 'wb-life-reading' })]
+    if (state.editing || state.open || state.showForm) {
+      children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
+    }
     return ui.el('div', { class: 'wb-page wb-' }, children)
   },
+
+  __readingCore: function () {
+    if (!this.__core) this.__core = readingCore.create({ store: stores.reading })
+    return this.__core
+  },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return root.querySelector('#wb-life-reading')
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      items: vm.items.map(function (item) {
+        return {
+          id: item.id,
+          title: item.title,
+          author: item.author,
+          color: item.color,
+          statusLabel: item.statusLabel,
+          status: item.status,
+          current: item.current,
+          total: item.total,
+          percent: item.percent,
+          rating: item.rating,
+          progressText: item.progressText
+        }
+      }),
+      count: vm.count,
+      readingCount: vm.readingCount,
+      finishedCount: vm.finishedCount
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = readingFeature.mount(box, {
+      onChanged: function () { /* 兼容快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
   onLoad () {
     this.refresh()
   },
@@ -108,7 +192,7 @@ module.exports = withTheme({
   },
 
   onOpen (e) {
-    const item = stores.reading.find(e.currentTarget.dataset.id)
+    const item = this.__readingCore().find(e.currentTarget.dataset.id)
     if (item) this.openPanel(item)
   },
 
@@ -186,7 +270,7 @@ module.exports = withTheme({
     if (status === 'finished') payload.finishedAt = new Date().toISOString()
 
     if (this.data.isEdit) {
-      stores.reading.update(this.data.bookId, payload)
+      this.__readingCore().update(this.data.bookId, payload)
     } else {
       stores.reading.add(payload)
     }
@@ -206,7 +290,7 @@ module.exports = withTheme({
       confirmColor: '#E5484D',
       success: function (res) {
         if (!res.confirm) return
-        stores.reading.remove(self.data.bookId)
+        self.__readingCore().remove(self.data.bookId)
         self.setData({ editing: false })
         self.refresh()
         platform.showToast({ title: '已删除', icon: 'success' })

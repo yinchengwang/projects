@@ -3,6 +3,9 @@
  *
  * 外观：主题三态（浅色/深色/跟随系统）+ 主色 5 选，改完立即生效。
  * 数据：统计 / 导出到剪贴板 / 从剪贴板恢复（merge 或 overwrite）/ 清空。
+ *
+ * B1 Task 10：资料与外观段渲染交给 shared/features/settings/browser.js；
+ * 页面保留统计、数据管理与全部事件方法（兼容薄包装）。
  */
 
 const { withTheme } = require('../../../../shared/core/with-theme.js')
@@ -12,6 +15,8 @@ const constants = require('../../../../shared/core/constants.js')
 const keys = require('../../../../shared/workbench/keys.js')
 const ui = require('../../../../shared/ui.js')
 const platform = require('../../../../shared/platform.js')
+const settingsFeature = require('../../../../shared/features/settings/browser.js')
+const settingsCore = require('../../../../shared/features/settings/core.js')
 
 module.exports = withTheme({
   data: {
@@ -32,33 +37,6 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const themeButtons = (state.themes || []).map(function (item) {
-      const button = ui.el('button', { class: 'wb-choice' + (item.active ? ' is-active' : ''), text: item.label })
-      button.addEventListener('click', function () { this.onSetTheme({ currentTarget: { dataset: { key: item.key } } }) }.bind(this))
-      return button
-    }.bind(this))
-    const colorButtons = (state.colors || []).map(function (item) {
-      const button = ui.el('button', { class: 'wb-color' + (item.active ? ' is-active' : ''), text: item.label, 'data-color': item.light })
-      button.addEventListener('click', function () { this.onSetPrimary({ currentTarget: { dataset: { key: item.key } } }) }.bind(this))
-      return button
-    }.bind(this))
-    const profileChildren = [
-      ui.el('div', { class: 'wb-profile-avatar', text: state.initial || 'D' }),
-      ui.el('div', { class: 'wb-profile-name', text: (state.profile && state.profile.nickname) || 'DevBencHer' }),
-      ui.el('p', { class: 'wb-muted', text: (state.profile && state.profile.role) || '个人资料与偏好设置' }),
-      ui.statGrid(state.stats || []),
-      ui.el('p', { class: 'wb-muted', text: '本机存储占用 ' + (state.usageText || '0 KB') })
-    ]
-    const appearance = [
-      ui.el('p', { class: 'wb-label', text: '主题模式' }),
-      ui.el('div', { class: 'wb-choice-row' }, themeButtons),
-      ui.el('p', { class: 'wb-label', text: '主题色' }),
-      ui.el('div', { class: 'wb-choice-row' }, colorButtons),
-      ui.el('label', { class: 'wb-toggle' }, [
-        ui.el('span', { text: '触感反馈' }),
-        ui.el('input', { type: 'checkbox', checked: state.haptics ? 'checked' : '' })
-      ])
-    ]
     const actions = [
       ui.el('button', { class: 'btn', text: '导出备份', onclick: function () { this.onExport() }.bind(this) }),
       ui.el('button', { class: 'btn', text: '恢复备份', onclick: function () { this.onImport() }.bind(this) }),
@@ -66,10 +44,88 @@ module.exports = withTheme({
     ]
     return ui.el('div', { class: 'wb-page wb-profile ' + (state.themeClass || 'theme-light') }, [
       ui.pageHead({ title: state.title || '我的', sub: '资料、外观与本机数据管理' }),
-      ui.panel({ title: '个人资料', children: profileChildren }),
-      ui.panel({ title: '外观偏好', children: appearance }),
+      ui.el('div', { class: 'wb-page-section', id: 'wb-profile-settings' }),
+      ui.panel({ title: '统计', children: [ui.statGrid(state.stats || []), ui.el('p', { class: 'wb-muted', text: '本机存储占用 ' + (state.usageText || '0 KB') })] }),
       ui.panel({ title: '数据管理', children: actions })
     ])
+  },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== 'function') return null
+    return root.querySelector('#wb-profile-settings')
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  /** 设置功能核：harness 下无容器也要能用薄包装驱动 store */
+  __settingsCore: function () {
+    if (!this.__core) this.__core = settingsCore.create({ store: stores.settings })
+    return this.__core
+  },
+
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : this.__settingsCore().view()
+    this.__assignData({
+      profile: vm.profile,
+      initial: vm.initial,
+      themes: vm.themes,
+      colors: vm.colors,
+      haptics: vm.haptics
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = settingsFeature.mount(box, {
+      onChanged: function () { /* 兼容快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === 'function') f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.refresh()
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   onLoad () {
@@ -161,13 +217,11 @@ module.exports = withTheme({
       return
     }
 
-    stores.settings.patch({
-      profile: Object.assign({}, this.data.profile, {
-        nickname: nickname,
-        role: (form.role || '').trim(),
-        motto: (form.motto || '').trim(),
-        bio: (form.bio || '').trim()
-      })
+    this.__settingsCore().updateProfile({
+      nickname: nickname,
+      role: (form.role || '').trim(),
+      motto: (form.motto || '').trim(),
+      bio: (form.bio || '').trim()
     })
 
     this.setData({ editing: false })
@@ -179,14 +233,14 @@ module.exports = withTheme({
 
   onSetTheme (e) {
     const key = e.currentTarget.dataset.key
-    stores.settings.patch({ theme: key })
+    this.__settingsCore().updateTheme(key)
     this.refreshTheme()
     this.refresh()
   },
 
   onSetPrimary (e) {
     const key = e.currentTarget.dataset.key
-    stores.settings.patch({ primaryColor: key })
+    this.__settingsCore().updateTheme(undefined, key)
     this.refreshTheme()
     this.refresh()
   },
