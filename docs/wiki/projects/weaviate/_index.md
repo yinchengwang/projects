@@ -1,0 +1,97 @@
+---
+project: weaviate
+page_type: overview
+display_name: Weaviate
+repo: https://github.com/weaviate/weaviate
+license: NOASSERTION
+language: Go
+stars: 16959
+stars_as_of: 2026-11-23
+refs:
+  - path: adapters/repos/db/lsmkv/store.go
+    symbols: [Store, AcquireBucketConsistentViewForRead]
+  - path: adapters/repos/db/vector/hnsw/index.go
+    symbols: [hnsw, entryPointID]
+  - path: usecases/traverser/hybrid/hybrid_fusion.go
+    symbols: [FusionRanked, FusionRelativeScore]
+---
+## 一句话职责
+
+开源向量数据库：把对象、属性倒排与向量索引装进同一个 shard，用 GraphQL/REST 对外提供语义检索、BM25 与混合搜索。
+
+## 机制是什么
+
+**Weaviate 的价值在于「一个 class 一套存储栈」**：DB 持有每个 collection 的 Index，Index 管 shard 与租户，Shard 同时持有 LSM Store（对象/属性/倒排）、向量索引与 WAL。
+
+**第一个独有面是 `lsmkv` 六种桶策略**（`adapters/repos/db/lsmkv/strategies.go`）：`StrategyReplace` / `StrategySetCollection` / `StrategyMapCollection` / `StrategyRoaringSet` / `StrategyRoaringSetRange` / `StrategyInverted`，同一套 memtable→WAL→segment 机制服务对象、过滤位图与 BM25 词项。
+
+**第二个独有面是向量索引三态**：HNSW 图索引（`entryPointID` / `selectNeighborsHeuristic` / PQ/SQ/BQ/RQ 量化）、Flat 暴力索引、Dynamic 在数据量超过阈值后按持久状态机（`verdictUpgraded` / `upgradingMarkerKey` 两套键空间）升级到 HNSW。
+
+**第三个独有面是检索融合**（`usecases/traverser/hybrid/`）：`sparseSearch` 走 BM25、`denseSearch` 走向量，再由 `FusionRanked`（RRF 风格）或 `FusionRelativeScore`（归一化分数）合并。
+
+## 怎么实现的
+
+本文按 5 个机制域、10 篇机制页组织。**A 对象与索引存储**、**B 向量索引与量化**、**C 全文与混合检索**、**D 多租户与分布式**、**E 接口与模块**，每组 2 篇。
+
+**A 组**：LSM 存储页讲 `Store` 以 `AcquireBucketForRead`/`AcquireBucketConsistentViewForRead` 固定 bucket 生命周期，`Bucket` 用 `lifetimeLock` 外、`flushAndSwitchMu` 内的锁序，WAL 经 `lazyCommitLogger` 懒创建。对象分析页讲 `Object` 的 `Vectors`/`MultiVectors` 多目标向量、`FromBinaryDisk` 系列解码路径，`analyzeProps`/`analyzeValue` 把属性切成 `Countable`，`PropertyOverlay` 支持在线改 tokenization 的迁移。
+
+**B 组**：HNSW 页讲 `hnsw` 的 `entryPointID`/`efConstruction`/`flatSearchCutoff`，`AddBatch` 先校验维度再 `checkAndCompress`，`selectNeighborsHeuristic` 的 Heuristic 1（含全零距离快路径与压缩/非压缩两条分支）。量化与动态页讲 `ProductQuantizer` 的 `DistanceLookUpTable` 预计算表与 8 路展开、`ScalarQuantizer` 的 `a`/`b` 标量映射，以及 Dynamic 的 `TryUpgrading`/`verdictUpgraded`/`upgradingMarkerKey` 中断恢复。
+
+**C 组**：BM25 页讲 `BM25F` 按 `USE_BLOCKMAX_WAND` 环境变量在 `wand`/`wandBlock` 双路径间切换，`queryStats.allBucketsAreInverted` 决定是否可走 BlockMax，`pinnedSearchableBuckets` 固定查询期间的 bucket。混合检索页讲 `sparseSearch`/`denseSearch` 的分数归一化，以及 `FusionRanked`/`FusionRelativeScore` 两种融合。
+
+**D 组**：多租户页讲 `AddTenants`/`validateTenants`/`GetConsistentTenants` 的一致性读，`sharding.State` 的 `Physical` 映射与 `Shard()` 哈希路由、`ValidateShardNames` 的恢复校验。复制与队列页讲 `coordinator` 的两阶段 `broadcast`/`commitAll`、`DiskQueue` 的 chunk 持久化与 `Scheduler.compressTasks` 的批次压缩。
+
+**E 组**：API/模块页讲 `Build` 从 schema 构造 GraphQL、`Provider.Register`/`GetArguments` 让模块注入参数、`MakeAppState`+`registerModules` 的启动装配。聚合页讲 `Aggregator.Do` 复用倒排桶与 `propLenTracker`、`LocalFilter`/`Clause`/`Operator` 的过滤表达。
+
+**盘点范围**：6239 文件、约 165.1 万行 Go；`adapters/repos/db/` 1511 文件/56.8 万行（`vector/` 472、`lsmkv/` 299）。测试与生成代码不建页。
+
+## 关键取舍
+
+**源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。
+
+**架构推论：** 「多策略单存储」用一套 WAL/segment 基建覆盖对象、过滤与全文，代价是策略分支散落在热路径（注释多次提到 inlining budget）。「向量三态」让小数据免于建图开销，代价是升级状态机复杂。「融合检索」把打分算法放在 traverser 层，底层索引保持可替换。
+
+**而有一处主核明显更强：状态可观测性。** PG 有 `pg_index.indisvalid`、`pg_settings.source`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE` 回答「索引什么状态、配置从哪来、正在等什么、实际怎么执行」；Weaviate 的升级状态存在 bolt、慢查询靠 `AnnotateSlowQueryLog`，缺少统一的可查询视图。
+
+对 AI 工程：agent 的记忆检索要把「对象存储、全文、向量」当三种可组合的视图；混合检索的融合权重与解释字段（`explainScore`）是可借鉴的溯源机制；升级状态机的双命名空间设计可直接用于 agent 的长期任务中断恢复。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `adapters/repos/db/lsmkv/store.go` | `Store` | 桶集合与读固定视图 |
+| `adapters/repos/db/lsmkv/strategies.go` | `StrategyInverted` | 六种桶策略 |
+| `entities/storobj/storage_object.go` | `Object` | 对象二进制编码 |
+| `adapters/repos/db/vector/hnsw/index.go` | `hnsw` | HNSW 图索引 |
+| `adapters/repos/db/vector/dynamic/index.go` | `verdictUpgraded` | 动态升级状态机 |
+| `adapters/repos/db/inverted/bm25_searcher.go` | `BM25F` | BM25 双路径 |
+| `usecases/traverser/hybrid/hybrid_fusion.go` | `FusionRanked` | 混合融合 |
+| `usecases/schema/tenant.go` | `AddTenants` | 租户生命周期 |
+| `usecases/replica/coordinator.go` | `coordinator` | 复制协调 |
+| `adapters/handlers/graphql/schema.go` | `Build` | GraphQL schema |
+| `adapters/repos/db/aggregator/aggregator.go` | `Aggregator` | 统计聚合 |
+
+## 参考
+
+- [Weaviate 源码仓库](https://github.com/weaviate/weaviate)
+- [Weaviate 文档：架构](https://docs.weaviate.io/weaviate/architecture)
+- [HNSW 论文（arXiv:1603.09320）](https://arxiv.org/abs/1603.09320)
+- [BM25 与 BlockMax WAND 说明](https://www.elastic.co/blog/faster-retrieval-of-top-hits-in-a-bm25-based-search-engine)
+
+## 与主核 / AI 的关系
+
+Weaviate 与多模态数据库内核 `engine/db/`（PostgreSQL 风格：catalog / WAL / 向量索引 / shard / MVCC）在五个问题上同构，但可观测性差距明显。
+
+**其一，桶 vs 表访问方法。** `lsmkv` 的 `StrategyReplace`/`StrategyInverted` 相当于 PG 的 `TableAmRoutine`/`IndexAmRoutine`——同一 CRUD 接口挂不同物理实现。
+
+**其二，WAL 与恢复。** `lazyCommitLogger` + `walPath` 对应 PG 的 WAL 与 `pg_stat_replication`；Weaviate 的恢复原则写在注释里，但缺少 PG 那样按 LSN 查询进度的系统视图。
+
+**其三，多租户与 catalog。** `AddTenants` 与 `sharding.State` 对应 PG 的 schema / `pg_namespace` 与分区表；`GetConsistentTenants` 的 consistency 参数相当于 `pg_settings` 的一致性读配置。
+
+**其四，向量索引生命周期。** `verdictUpgraded`/`upgradingMarkerKey` 对应 PG 的 `pg_index.indisvalid` 与 `REINDEX`；Weaviate 用 bolt 键而非系统表暴露状态。
+
+**其五，执行路径。** `FusionRanked`/`FusionRelativeScore` 与 `AnnotateSlowQueryLog` 是「算法选择 + 执行注释」，对应 `EXPLAIN ANALYZE`，但粒度与可查询性远不如 PG。
+
+**而有一处主核明显更强：系统状态、配置来源、等待事件、执行计划四类视图。** PG 有 `pg_index.indisvalid`、`pg_settings.source`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE`；Weaviate 没有统一入口回答这些问题。
+
+对 agent 的五条启示：其一，把记忆/全文/向量设计为可组合视图；其二，融合权重与解释要可追溯；其三，长任务升级/迁移要有中断恢复状态机；其四，状态与配置要可查询；其五，慢查询注解是最小可行的可观测性起点。

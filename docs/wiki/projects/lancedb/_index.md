@@ -1,0 +1,106 @@
+---
+project: lancedb
+page_type: overview
+display_name: LanceDB
+repo: https://github.com/lancedb/lancedb
+license: Apache-2.0
+language: Rust
+stars: 11969
+stars_as_of: 2026-11-23
+refs:
+  - path: rust/lancedb/src/table/dataset.rs
+    symbols: [DatasetConsistencyWrapper, ConsistencyMode]
+  - path: rust/lancedb/src/index/vector.rs
+    symbols: [IvfPqIndexBuilder, IvfHnswPqIndexBuilder]
+  - path: rust/lancedb/src/query/hybrid.rs
+    symbols: [rank, normalize_scores]
+  - path: rust/lancedb/src/embeddings.rs
+    symbols: [EmbeddingFunction, EmbeddingRegistry]
+  - path: rust/lancedb/src/catalog.rs
+    symbols: [Catalog, CatalogConnection]
+---
+## 一句话职责
+
+为检索而生的版本化列存数据库：把向量、全文、混合检索与过滤统一在同一份 Lance 数据集之上，并提供嵌入式（Embedded）与 Enterprise 两种形态。
+
+## 机制是什么
+
+**LanceDB 的定位是「retrieval-first database」**：它不是给通用 OLTP 加一个向量插件，而是以 Lance 列存格式为底座，把检索能力做成一等公民。Rust 核心在 `rust/lancedb/`，Python/TypeScript/Java 绑定分别在 `python/`、`nodejs/`、`java/`；用户侧应说 **Embedded**（进程内，类 SQLite）与 **Enterprise**（服务端集群），代码里的 `remote` 模块/`Remote*` 类型是内部实现，不面向用户。
+
+**第一个独有面是「版本化数据集 + 可切换一致性」**：`DatasetConsistencyWrapper` 用 `ConsistencyMode`（Lazy/Strong/Eventual）与 `pinned_version` 把「跟随最新」和「钉住历史版本」做成句柄状态；`checkout` / `restore` / `list_versions` / `checkout_as_of` 让时间旅行成为普通 API；`TableDelta` 用 Lance `Transaction` 序列表达任意两版本间的差异。
+
+**第二个独有面是「组合式索引家族」**：`IvfFlatIndexBuilder` / `IvfPqIndexBuilder` / `IvfHnswPqIndexBuilder` 等把 IVF 分区、PQ/SQ/RQ 量化与 HNSW 图组合，`IndexType` 统一向量/标量/FTS/插件索引；建索引由 `prepare_index` 校验、`build_index` 发布为新版本。
+
+**第三个独有面是「双路召回 + RRF 融合」**：`full_text_search` 声明 BM25 排序的倒排检索，向量查询叠加它就进入 `execute_hybrid`；两路结果经 `rank` / `normalize_scores` 统一量纲后由 `RRFReranker`（`1/(k+rank)`，k 默认 60）按 `_rowid` 累加融合。过滤侧 `prefilter` / `refine_factor` 给出「先过滤还是先搜、放大多少候选」的显式旋钮。
+
+## 怎么实现的
+
+本文按下列顺序组织 **5 个机制域、共 10 篇机制页**：
+
+**A 存储与版本（2 篇）**、**B 索引家族（2 篇）**、**C 检索能力（2 篇）**、**D 查询执行（2 篇）**、**E 事务与编目（2 篇）**。
+
+**A 组讲「数据怎么存、怎么回到过去」。** 一致性包装那一篇讲 `DatasetConsistencyWrapper` 的 `Arc<Mutex<DatasetState>>`、三档 `ConsistencyMode` 与 `refresh_window = min(3s, TTL/4)`、`get()` 对 `pinned_version` 的短路、`update()` 在并发 checkout 下静默忽略更新，`new_query_snapshot` 必须在同一锁采样里取 dataset 与 pin 来源。版本/time travel 那一篇讲 `checkout`（只读切换）/ `restore`（改写最新）的分级、`version_as_of` 取「不晚于时间戳的最大版本」、`TableDelta` 的 `(begin_version, end_version]` 开闭区间与「含 Restore 就拒绝行级 reader」。
+
+**B 组讲「索引怎么建」。** 向量索引那一篇讲 IVF 分区数默认约为行数平方根、`sample_rate=256`、`PQ` 偏好 8/16 值子向量以用 SIMD、HNSW 的 `num_edges=20` 与 `ef_construction=300`，以及「训练度量必须匹配查询度量」的硬约束。索引构建那一篇讲 `prepare_index` / `build_index` 两段式、`Index::Auto` 默认向量走 IvfPq、标量走 BTree、`guarded_index_name` 的 `_idx` / `_list_element_idx` 后缀与并发幂等复查，以及 `refresh_maintained_indexes` 对已打开 writer 的显式刷新。
+
+**C 组讲「两种召回」。** 全文那一篇讲 `FtsIndexBuilder`（Lance 倒排索引重导出）、BM25 排序、`FtsTableFunction` 作为 DataFusion UDTF、`parse_fts_query` 的 JSON 格式、位置信息开启 phrase query 与 n-gram 默认长度 3。Embedding 注册那一篇讲 Rust 的 `EmbeddingFunction` / `MemoryRegistry` / `MaybeEmbedded` 注入层，以及 Python 单例 `EmbeddingFunctionRegistry` 的装饰器注册、`parse_functions` 从表元数据恢复、`_restore` 用 `model_construct` 先探查且不信任外部元数据的安全边界。
+
+**D 组讲「查询怎么执行」。** 过滤/扫描那一篇讲 `only_if` 多次调用累积 AND、`prefilter` vs `postfilter` 的延迟/召回取舍、`refine_factor` 的候选放大、`create_plan` 的 RTE 三态路由、`configure_scanner` 三路过滤下推与 `canonicalize_sql_predicate` 的双引号到反引号改写。混合那一篇讲 `execute_hybrid` 两路共享 eligibility plan、`rank` / `normalize_scores` 的量纲统一与除零保护、`RRFReranker` 以 `_rowid` 累加两路贡献、零结果 schema 对称处理。
+
+**E 组讲「写与编目」。** 事务/并发那一篇讲 `ensure_mutable`、`update()` 的静默忽略与版本单调、`MergeInsertBuilder` 的 upsert 语义、`retries` 的「模糊写不重放」与 30 秒 timeout 细节、`use_index` 索引覆盖失效警告。Catalog 那一篇讲 `Catalog` / `CatalogConnection` 的两层编目与 embedding registry 传播、`DropDatabaseRequest::cascade`、分页 token 循环检测、`NamespaceClientPushdownOperation` 的能力协商与「分支查询留本地」。
+
+**盘点范围**：`rust/` 192 个 rs 文件约 18.76 万行、`python/` 261 个 py 文件约 16.27 万行（源码为 codeload tarball，1571 文件）。`nodejs/` / `java/` 绑定、`docs/` 与 `tests/` 不建页。每个写入 spec 的符号都先用词边界正则脚本验证真实存在。
+
+## 关键取舍
+
+**LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。
+
+**第二个取舍是「检索能力融入查询引擎」**。FTS 走 DataFusion UDTF、过滤走扫描器下推、`EXPLAIN ANALYZE` 能展示执行路径——检索不是旁路接口，而是计划的一部分。
+
+**第三个取舍是「显式旋钮而非隐式决策」**。一致性策略、`prefilter` / `refine_factor`、索引类型、下推能力都由调用方显式选择，正确性边界在计划期报错。
+
+**第四个取舍是「外部元数据不可信」**。Python registry 的 `_restore` 用 `model_construct` 先探查配置，远程代码与端点必须显式授权。
+
+**与主核（多模态数据库内核 `engine/db/`）的关系**：两者在「版本可见性、索引访问方法、谓词下推、能力注册、编目分层」五个问题上同构；PG 的 `pg_index.indisvalid`、`pg_settings.source`、`pg_locks`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE` 这些可查询视图，是 LanceDB 明显缺失的一层——**「系统当前是什么状态、为什么这样、实际做了什么」必须能回答**。
+
+**与 AI 工程的关系**：五个域直接可用——句柄级一致性、版本快照、组合检索、两路融合、写后维护；agent 必须能钉住快照、校验外部元数据、显式授权远程能力，并让所有状态与执行路径可观测。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `rust/lancedb/src/table/dataset.rs` | `DatasetConsistencyWrapper` | 一致性句柄与时间旅行状态 |
+| `rust/lancedb/src/table.rs` | `checkout` / `restore` / `list_versions` | 版本 API |
+| `rust/lancedb/src/index/vector.rs` | `IvfPqIndexBuilder` / `IvfHnswPqIndexBuilder` | 向量索引族 |
+| `rust/lancedb/src/table/create_index.rs` | `prepare_index` / `build_index` | 索引构建与发布 |
+| `rust/lancedb/src/query.rs` | `full_text_search` / `prefilter` / `refine_factor` | 检索与过滤入口 |
+| `rust/lancedb/src/query/hybrid.rs` | `rank` / `normalize_scores` | 混合结果归一化 |
+| `rust/lancedb/src/rerankers/rrf.rs` | `RRFReranker` | RRF 融合 |
+| `rust/lancedb/src/embeddings.rs` | `EmbeddingFunction` / `EmbeddingRegistry` | 嵌入函数注册 |
+| `rust/lancedb/src/table/merge.rs` | `MergeInsertBuilder` | 事务性 Upsert |
+| `rust/lancedb/src/catalog.rs` | `Catalog` / `CatalogConnection` | 两层编目 |
+
+## 参考
+
+- [LanceDB 官方文档](https://docs.lancedb.com/)
+- [LanceDB 源码仓库](https://github.com/lancedb/lancedb)
+- [Lance 列存格式项目](https://github.com/lancedb/lance)
+- [LanceDB 混合检索文档](https://docs.lancedb.com/guides/hybrid-search)
+
+## 与主核 / AI 的关系
+
+LanceDB 与主核（多模态数据库内核 `engine/db/`）在五个核心问题上给出同构答案，但可观测性差距明显——**这五个同构点恰好是本组 10 篇机制页的骨架**。
+
+**其一，版本可见性。** `pinned_version` / `checkout_as_of` 对应主核 `engine/db/src/txn/mvcc.c` 的 MVCC 快照与 PG 的 REPEATABLE READ——**「一次读看到一致版本」是共同纪律**。
+
+**其二，索引访问方法。** LanceDB 的 `IndexType` + builder 族对应 `engine/db/src/spi/index_am.h` 的访问方法与 PG 的 `pg_index.indisvalid`——**索引是类型化、可替换的内核对象**。
+
+**其三，谓词下推。** `configure_scanner` / `canonicalize_sql_predicate` 对应主核 `engine/db/src/storage/heap_scan.c` 与 PG 的 `EXPLAIN ANALYZE`——**谓词应在正确层应用且执行路径可解释**。
+
+**其四，能力注册。** `EmbeddingRegistry` / `NamespaceClientPushdownOperation` 对应 `engine/db/src/spi/registry.c` 与 PG 的 `pg_extension` / `pg_settings.source`——**能力要先注册、作用域要清楚、来源要可查**。
+
+**其五，编目分层。** `Catalog → Database → Table` 对应主核 `engine/db/src/catalog/catalog.c` 与 PG 的 `pg_namespace` / `pg_class`——**跨库管理与库内对象分离**。
+
+**但有一处成熟度差距值得主核与 agent 特别警惕：「状态、配置来源、执行路径要能查询」。** PG 的 `pg_locks`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE`、`pg_settings.source`，主核的 `lockstat` / `catalog_stats`，都能回答「现在什么状态、为什么这样、实际做了什么」；LanceDB 的一致性策略、融合贡献与索引覆盖状态只在 Rust 代码里，缺少系统视图。
+
+**对 AI 工程，十个机制直接可用。** 其一，**句柄级一致性**：不同任务各持策略。其二，**版本快照**：长任务钉住版本。其三，**组合索引**：按内存/精度/延迟点选 builder。其四，**两路融合**：RRF 抗量纲。其五，**显式旋钮**：把取舍交给调用方。其六，**外部元数据不可信**：先探查再授权。其七，**模糊写不重放**：用幂等键。其八，**写后索引维护**：optimize 显式安排。其九，**下推协商**：不假设服务方能力。其十，**状态可观测**：没有可观测性就没有自诊断。**

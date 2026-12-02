@@ -1,0 +1,99 @@
+---
+project: qdrant
+page_type: overview
+display_name: Qdrant
+repo: https://github.com/qdrant/qdrant
+license: Apache-2.0
+language: Rust
+stars: 35670
+stars_as_of: 2026-11-23
+refs:
+  - path: lib/segment/src/index/hnsw_index/hnsw.rs
+    symbols: [HNSWIndex]
+  - path: lib/quantization/src/encoded_vectors_u8.rs
+    symbols: [EncodedVectorsU8]
+  - path: lib/collection/src/shards/replica_set/replica_set_state.rs
+    symbols: [ReplicaState]
+  - path: lib/wal/src/segment.rs
+    symbols: [SEGMENT_MAGIC]
+---
+## 一句话职责
+
+面向向量的独立搜索引擎：把 REST/gRPC 查询一路压到磁盘上的分段 HNSW 图，并用量化、payload 过滤、分片副本与 WAL 支撑大规模在线检索。
+
+## 机制是什么
+
+Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路都做成可替换的层**，而不是只提供一个 ANN 算法库。源码仓库（`.cache/repos/qdrant`，commit `0e7061a`）里 Rust 源码 2193 个 `.rs`、约 63 万行，`lib/` 下 19 个 crate 正好对应这条链路：
+
+- **`lib/segment`（895+ 文件）**：一个 segment 是存储与索引的最小单位。`HNSWIndex` 把 id tracker、向量存储、量化向量、payload 索引和图组装起来；`ReadSegmentEntry` / `NonAppendableSegmentEntry` / `SegmentEntry` 三层 trait 在编译期区分只读、不可追加、可追加能力。
+- **`lib/quantization`**：`EncodedVectorsU8`（int8 标量量化，靠 offset/alpha/multiplier 还原分数）、`EncodedVectorsPQ`（256 质心 + LUT）、`EncodedVectorsBin`（1/1.5/2 bit）三种编码共存。
+- **`lib/sparse` + `lib/segment/src/index/query_optimization`**：稀疏向量走 `InvertedIndex` + `PostingList`；payload 过滤用 `CardinalityEstimation` + `ClauseOrder::by_rejection` 排条件顺序，冷索引用 1024 一批预取。
+- **`lib/collection` + `lib/shard`**：`HashRingRouter` 在 resharding 时维护 old/new 双环；`ReplicaSetState` / `ReplicaState` 表达十种副本状态；`SegmentOptimizer` 是 merge/indexing/vacuum/config-mismatch 四种优化器的公共骨架；`SerdeWal` 用 CBOR 把更新记录写入分片 WAL。
+- **`src/consensus.rs` + `lib/storage`**：`Consensus` 线程跑 Raft，`RaftMessageBroker` 给每个 peer 一个发送任务（watch 通道只留最新心跳，用序号过滤乱序）；`State` 是集合的完整持久化快照，由共识状态机复制。
+- **`src/actix/api` + `src/tonic/api`**：REST 与 gRPC 两条入口汇合到 `Dispatcher::toc()`；请求在 API 层完成鉴权、推理转换与硬件计量。
+
+## 怎么实现的
+
+本文按下列顺序组织 **5 个机制域、共 10 篇机制页**：
+
+**A 存储与索引（2 篇）**、**B 量化与度量（2 篇）**、**C 过滤与稀疏（2 篇）**、**D 分布式与持久化（2 篇）**、**E 集合与服务（2 篇）**。
+
+**A 组讲「段与图」。** HNSW 篇讲 `search_on_level` 的 beam 循环、`SearchAlgorithm::Acorn` 的 2-hop 穿越、`level_factor = 1/ln(m)` 的层级概率、`subgraph_connectivity` 的随机删边连通性估算，以及「先单线程建前 256 点避免断链」的 release 阈值。Segment 篇讲三层 trait 的幂等契约、`VectorStorageEnum` 的 30+ 变体分派、`hnsw_graph()` 的内联图快捷通路，以及「不再自动推断 schema」的显式化取舍。
+
+**B 组讲「压缩与度量」。** 量化篇讲 int8 的 `get_shift()` 按距离类型区分 offset²、PQ 强制 256 质心以换取热路径零边界检查、BQ 的非对称查询编码。度量篇讲 `similarity` 统一为「越大越近」、`CosineMetric::similarity` 转发点积而归一化在 `preprocess` 做、`is_length_zero_or_normalized` 的 `1e-6` 幂等阈值，以及 AVX≥32 / SSE≥16 的运行时分派。
+
+**C 组讲「筛选与稀疏」。** Payload 篇讲 `by_rejection` 的 `conditions/(1-passing)` 排名公式、`CHECK_BATCH_SIZE=1024` 的冷索引批量预取、`resolve_filter` 物化为 bitset/列表。稀疏篇讲 `INDEX_FILE_NAME` 从 `.data` 改 `.dat` 的格式区分技巧、`PostingElementEx.max_next_weight` 的后缀最大值剪枝、RAM 索引禁止持久化的类型层分离。
+
+**D 组讲「多节点与落盘」。** 分片篇讲双环 resharding、十种 `ReplicaState`、本地死亡标记先于共识提交、Raft 心跳 watch 通道 + 序号过滤。WAL 篇讲 8 字节段头（magic `"wal"` + 版本 + 随机 CRC seed）、条目 8 字节对齐 + CRC32-C、启动时对 closed segments 做重叠/缺口双重校验、转移期 `INCREASED_RETENTION_FACTOR=10`。
+
+**E 组讲「集合与入口」。** 集合篇讲 `State` 的六字段快照、`MergeOptimizer` 的「首批 2 个要等第二批」收敛保证、`plan_optimizations_for_test` 的前缀一致性断言。API 篇讲 `query_points` 的七步执行链、鉴权在取 TOC 句柄时完成、推理转换在 API 层、Future 包装注入硬件计量。
+
+**盘点范围**：`lib/` 2061 个 `.rs` 约 59.4 万行、`src/` 131 个约 3.55 万行；`openapi/` 的 ytt spec、`proto` 与 `tests/` 不建页。`--src-prefix` 取 `lib,src`。
+
+## 关键取舍
+
+**Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。
+
+**第二个取舍是「近似与校准耦合」。** int8/PQ/BQ 都不是纯压缩，分数要靠与距离类型绑定的公式还原——换度量就必须重做校准。
+
+**第三个取舍是「带过滤的搜索不能走朴素 ANN」。** ACORN-1 的 2-hop 穿越、`OptimizedFilter` 的代价模型，都是为「过滤后图/倒排表被切断」准备的补偿。
+
+**第四个取舍是「共识只管元数据，数据靠 WAL + 副本」。** Raft 排序集合状态变更，shard 写入广播到所有副本，任一失败即报错——一致性模型比 PG 的事务简单得多。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `lib/segment/src/index/hnsw_index/hnsw.rs` | `HNSWIndex` | 图索引组装者 |
+| `lib/segment/src/entry/entry_point.rs` | `SegmentEntry` | 三层 segment trait |
+| `lib/quantization/src/encoded_vectors_u8.rs` | `EncodedVectorsU8` | int8 标量量化 |
+| `lib/segment/src/index/query_optimization/optimized_filter.rs` | `OptimizedFilter` | 过滤代价模型 |
+| `lib/sparse/src/index/inverted_index/mod.rs` | `InvertedIndex` | 稀疏倒排索引 |
+| `lib/collection/src/hash_ring.rs` | `HashRingRouter` | shard 路由/双环 |
+| `src/consensus.rs` | `Consensus` | Raft 共识线程 |
+| `lib/wal/src/segment.rs` | `SEGMENT_MAGIC` | WAL 段格式 |
+| `lib/collection/src/collection_state.rs` | `State` | 集合状态快照 |
+| `src/actix/api/query_api.rs` | `query_points` | REST 查询入口 |
+
+## 参考
+
+- [Qdrant 源码仓库](https://github.com/qdrant/qdrant)
+- [Qdrant 官方文档](https://qdrant.tech/documentation/)
+- [HNSW 论文（arXiv:1603.09320）](https://arxiv.org/abs/1603.09320)
+- [Raft 共识算法](https://raft.github.io/)
+
+## 与主核 / AI 的关系
+
+Qdrant 与主核（多模态数据库内核 `engine/db/`，PostgreSQL 风格）在五个核心问题上给出同构答案，但成熟度差距明显——**这五个同构点恰好是本组 10 篇机制页的骨架**。
+
+**其一，索引与数据分离。** `HNSWIndex` 把图（`links.bin`）与向量存储分开，对应 PG 的 `pg_index`（键）与堆表行分离——**索引用于找、堆表用于用**。`DenseGraphInline` 又把两者内联，是「索引组织表」的变体。
+
+**其二，代价模型驱动。** `ClauseOrder::by_rejection` 用 `conditions/(1-passing)` 决定过滤顺序，对应 PG planner 的 selectivity 估算与 join order——**先做最有选择性的操作**。
+
+**其三，预写日志与水位。** qdrant 的 `Wal` 分段 + CRC 对应 PG 的 WAL segment + page checksum；但 PG 有 `pg_current_wal_lsn()` / `pg_stat_replication.flush_lsn` 的对外水位视图，qdrant 的 `first_index` 只是内部字段——**这是差距**。
+
+**其四，后台维护任务。** `MergeOptimizer` 分批合并对应 PG 的 autovacuum 与 `VACUUM`；PG 有 `pg_stat_progress_vacuum` 暴露进度，qdrant 只有内部耗时聚合——**进度可观测性是差距**。
+
+**其五，运行态可观测性。** PG 有 `pg_locks`、`pg_stat_activity.wait_event_type`、`EXPLAIN ANALYZE`、`pg_settings.source`，能回答「谁在等什么、走了哪条路径、配置从哪来、估计准不准」；qdrant 的 SIMD 分派、过滤顺序、SIMD 路径、共识锁都是内部决策，没有对等的查询接口——**「系统当前处于什么状态、为什么这样、跑了什么」必须能回答，这是主核值得坚持的方向**。
+
+对 AI 工程，Qdrant 的十个机制直接可用。**其一，「分层可替换」**：agent 的检索栈要让索引/度量/量化可独立替换。**其二，「带过滤要 2-hop 补偿」**：agent 的条件检索不能直接用朴素 ANN。**其三，「量化与度量耦合」**：agent 换距离函数要重做校准。**其四，「冷数据批量预取」**：agent 访问慢速存储要批量化。**其五，「一致性哈希 + 双视图切换」**：agent 扩容用不可变视图 + 原子切换。**其六，「状态要细分到能力」**：agent 的 worker 状态区分可读/可写。**其七，「消息按序号去重保序」**：agent 的异步消息要防乱序。**其八，「收敛条件要明确」**：agent 的后台优化要保证每轮有进展。**其九，「多协议汇合一处」**：agent 的 HTTP/MCP/CLI 入口共享执行核心。**其十，「运行中请求要可观测」**：agent 的活跃任务要有状态查询接口。

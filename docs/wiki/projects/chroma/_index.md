@@ -1,0 +1,106 @@
+---
+project: chroma
+page_type: overview
+display_name: Chroma
+repo: https://github.com/chroma-core/chroma
+license: Apache-2.0
+language: Rust
+stars: 29731
+stars_as_of: 2026-11-23
+refs:
+  - path: rust/worker/src/server.rs
+    symbols: [WorkerServer]
+  - path: rust/wal3/src/writer.rs
+    symbols: [LogWriter]
+  - path: rust/index/src/hnsw.rs
+    symbols: [HnswIndex]
+  - path: rust/segment/src/blockfile_metadata.rs
+    symbols: [MetadataSegmentWriter]
+  - path: rust/types/src/collection.rs
+    symbols: [Collection]
+  - path: chromadb/api/client.py
+    symbols: [Client]
+---
+## 一句话职责
+
+开源向量数据库：以 Rust worker 执行算子图、WAL3 对象存储日志、HNSW/SPANN 索引与 Python `chromadb` 客户端构成混合架构。
+
+## 机制是什么
+
+**Chroma 的核心不是单一存储引擎，而是「分层装配」。** 一次写入从 Python `Client` 出发，经 Rust Frontend 的 v2 REST 路由鉴权、计量与配额，落到 Worker 的 gRPC 算子图；日志先写入对象存储上的 WAL3 fragment，再由 worker 应用到 segment（metadata / record / embedding），后台 compactor 把日志与 segment 合并成 HNSW/SPANN 索引。
+
+**第一个独有面是 WAL3。** 它不是本地 append-only 文件，而是 S3 上的不可变 parquet fragment + manifest；`LogWriter` 用 `EpochWriter` 表达写入世代，用 `write_quorum` 做多副本仲裁，用三阶段 `GarbageCollector` 回收旧 fragment。日志的「已提交位置」以 manifest 为准，而非文件偏移。
+
+**第二个独有面是算子图驱动的 worker。** `WorkerServer` 持有 dispatcher、log、sysdb、blockfile/hnsw/spann 三类 provider；检索按数据状态分路到 `knn_hnsw`（已成索引）、`knn_log`（仅日志）、`knn_merge`（两者合并），写入则走 `apply_log_to_segment_writer`。分路本身就是「索引滞后于日志」这一事实的显式建模。
+
+**第三个独有面是 embedding function 注册协议。** `EmbeddingFunction` 是一个 `Protocol[D]`，配合全局 `known_embedding_functions` 注册表与 `build_from_config`，让嵌入模型成为可序列化进集合配置的可插拔组件。
+
+## 怎么实现的
+
+本文按 5 个机制域、共 10 篇机制页组织：**A 服务与 API（2 篇）**、**B WAL3 写前日志（2 篇）**、**C 向量索引（2 篇）**、**D Segment 与数据模型（2 篇）**、**E Python 客户端（2 篇）**。
+
+**A 组讲「服务入口」。** Worker 篇讲 `query_service_entrypoint` 从 `CONFIG_PATH` 加载配置、`WorkerServer::try_from_config` 装配 dispatcher/log/provider、`run` 用 tonic 注册 `QueryExecutorServer` 并以 `is_ready()` 驱动健康检查。Frontend 篇讲 `FrontendServer::run` 用 axum 组路由、`/api/v2/...` 层级映射到 tenant/database/collection、`Scorecard` 与 `AdmissionControlledService` 做准入和熔断。
+
+**B 组讲「日志」。** WAL3 日志篇讲 `LogWriter` 的 epoch + `handle_errors_and_contention` 争用重试、`append_many_with_options` 的 pin 语义、`LogReader::scan_from_manifest` 与 `Limits` 的短读裁剪。GC 篇讲三阶段 `garbage_collect_phase0/1/3`、`write_quorum` 的两阶段仲裁、`CursorStore` 与 `INTRINSIC_CURSOR`。
+
+**C 组讲「索引」。** HNSW 篇讲 `HnswIndexConfig` 的 `DEFAULT_MAX_ELEMENTS=100` 取舍、`parse_persisted_hnsw_dim` 从 hnswlib 头部反推维度、`HnswIndexProvider` 按集合缓存与 `fork`。SPANN 篇讲 `GarbageCollectionContext` 双上下文、`SpannProvider` 如何把 HNSW provider 与 blockfile provider 组合起来。
+
+**D 组讲「数据与模型」。** Segment 篇讲 `MetadataSegmentWriter`/`RecordSegmentWriter` 的分片并发写入与 `commit` 返回 flusher。模型篇讲 `CollectionUuid`/`Collection` 字段、`CollectionConfiguration` 到内部配置的 HNSW/SPANN 路由。
+
+**E 组讲「客户端」。** Python 客户端篇讲 `Client` 门面、`SharedSystemClient` 引用计数与 `close()` 的 SQLite 锁规避。Embedding 篇讲 `EmbeddingFunction` 协议、`register_embedding_function` 装饰器与 `config_to_embedding_function` 反序列化。
+
+**盘点范围**：仓内 1173 个代码文件、约 44.7 万行（`rust/` 927 文件；`rust/worker` 4.5 万行、`rust/wal3` 3.55 万行、`rust/types` 3.51 万行、`rust/index` 3.08 万行、`rust/segment` 2.4 万行；`chromadb/api` 1.6 万行）。
+
+## 关键取舍
+
+**源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。
+
+**架构推论：** 「对象存储优先」是贯穿全仓的主线：索引容量、WAL 形态、GC 协议都围绕 S3 的延迟与一致性设计。
+
+**架构推论：** 「装配层与执行层分离」让 worker/frontend 只管生命周期与策略，算子与索引可独立演进。
+
+**架构推论：** 「强类型 + 显式配置路由」把集合身份、HNSW/SPANN 互斥、对外/内部配置转换都做成编译期或校验期约束。
+
+**而有一处主核明显更强：运行期状态可查询。** PG 有 `pg_stat_activity.wait_event_type`、`pg_index.indisvalid`、`pg_settings.source`、`EXPLAIN ANALYZE`，能回答「在等什么、索引是否可用、配置来自哪里、这次查询走了什么」；Chroma 的对应信息散落在源码注释与 OTel 指标里，没有统一的系统视图。
+
+对 agent 工程的五条启示：其一，**存储层级决定索引默认参数**；其二，**日志失败要三态分类**；其三，**破坏性维护要 token 授权与宽限期**；其四，**插件注册表要可查询可隔离**；其五，**运行期状态要有统一视图**，否则 agent 无法自主诊断。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `rust/worker/src/server.rs` | `WorkerServer` | gRPC 查询服务与依赖装配 |
+| `rust/frontend/src/server.rs` | `FrontendServer` | v2 REST 路由与策略层 |
+| `rust/wal3/src/writer.rs` | `LogWriter` | 对象存储日志追加写 |
+| `rust/wal3/src/gc.rs` | `GarbageCollector` | 三阶段垃圾回收 |
+| `rust/index/src/hnsw.rs` | `HnswIndex` | HNSW 薄封装 |
+| `rust/index/src/spann/types.rs` | `SpannIndexWriter` | SPANN 分区索引写入 |
+| `rust/segment/src/blockfile_metadata.rs` | `MetadataSegmentWriter` | 元数据 segment 写入 |
+| `rust/types/src/collection.rs` | `Collection` | 集合与运行元数据结构 |
+| `chromadb/api/client.py` | `Client` | Python 客户端门面 |
+| `chromadb/utils/embedding_functions/__init__.py` | `known_embedding_functions` | 嵌入函数注册表 |
+
+## 参考
+
+- [Chroma 源码仓库](https://github.com/chroma-core/chroma)
+- [Chroma 官方文档](https://docs.trychroma.com/)
+- [HNSW 论文（arXiv:1603.09320）](https://arxiv.org/abs/1603.09320)
+- [PostgreSQL 系统视图文档](https://www.postgresql.org/docs/current/views.html)
+
+## 与主核 / AI 的关系
+
+Chroma 与主核（多模态数据库内核 `engine/db/`）在「日志、索引、segment、目录层级」四个问题上同构，但取向不同：主核以 WAL + buffer pool + catalog 的统一事务为核心，Chroma 以对象存储上的不可变日志与可组合索引为核心。
+
+**其一，WAL3 vs 主核 WAL。** `LogWriter` 的 epoch 与 manifest CAS 对应主核的 LSN 与 checkpoint；前者把提交点放在对象存储元数据，后者放在共享内存与 control file。
+
+**其二，HNSW/SPANN vs 主核向量索引。** `HnswIndexProvider` 按 MB 缓存整索引，`SpannIndexWriter` 用 versions_map 协调质心与 posting list；主核 `engine/db/index/` 以页为单位纳入 buffer pool 与锁管理。
+
+**其三，segment 写入 vs 多模态算子。** `MetadataSegmentWriter` / `RecordSegmentWriter` 的分片并发对应主核对不同模态分别实现、但统一 SPI 入口。
+
+**其四，集合层级 vs catalog。** tenant/database/collection 的 newtype 层级对应主核 catalog 的数据库/schema/表，但 Chroma 缺少系统目录级依赖追踪。
+
+**其五，插件注册 vs 扩展机制。** `known_embedding_functions` 对应 PG 的 `pg_extension`，后者可 SQL 查询与 schema 隔离。
+
+**而有一处主核明显更强：`EXPLAIN ANALYZE` 与系统目录带来的执行透明度。** Chroma 的算子图在 docstring 里画得很清楚，但运行期没有等价的「这次查询走了哪些分支、各花多久、索引是否最新」的可查询接口。
+
+对 agent 工程的整体启示：其一，**把基础设施选择（对象存储）反映到所有层的默认参数**；其二，**运行期失败要三态化**；其三，**多组件更新要有显式编排协议**；其四，**插件与配置要可发现可校验**；其五，**为自动运维预留可查询状态视图**。
