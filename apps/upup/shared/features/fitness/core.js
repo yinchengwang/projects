@@ -64,7 +64,7 @@ function create (opts) {
       title: "健身",
       items: items,
       count: items.length
-    }, weeklyStats(list))
+    }, weeklyStats(list, today()))
   }
 
   function find (id) {
@@ -73,7 +73,7 @@ function create (opts) {
   }
 
   /** 只返回本周次数（简报动作 weeklyCount） */
-  function weeklyCount () { return weeklyStats(store.getAll()).weekCount }
+  function weeklyCount () { return weeklyStats(store.getAll(), today()).weekCount }
 
   function add (payload) {
     const input = payload || {}

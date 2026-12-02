@@ -65,7 +65,13 @@ function create (opts) {
   function byDate () {
     const groups = {}
     const order = []
-    sortEvents(store.getAll()).forEach(function (e) {
+    // 分组顺序只由日期键决定，不受单个事件的 done 状态影响；组内仍按开始时间升序
+    store.getAll().sort(function (a, b) {
+      const da = String(a.startAt || "").slice(0, 10)
+      const db = String(b.startAt || "").slice(0, 10)
+      if (da !== db) return da.localeCompare(db)
+      return String(a.startAt || "").localeCompare(String(b.startAt || ""))
+    }).forEach(function (e) {
       const date = String(e.startAt || "").slice(0, 10)
       if (!groups[date]) {
         groups[date] = { date: date, dateLabel: dateUtil.humanDay(date), items: [] }

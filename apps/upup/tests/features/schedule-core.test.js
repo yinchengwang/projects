@@ -46,6 +46,16 @@ test("byDate() 按日期分组（键用 date.js 的 todayStr 口径）", functio
   assert.equal(groups[1].items.length, 1)
 })
 
+test("byDate() 按日期升序，不受 done 状态影响", function () {
+  const core = makeCore([
+    { id: "a", title: "今天已完成", startAt: "2026-12-02T09:00", done: true },
+    { id: "b", title: "明天未完成", startAt: "2099-01-01T09:00", done: false }
+  ])
+  const groups = core.byDate()
+  assert.equal(groups[0].date, "2026-12-02")
+  assert.equal(groups[1].date, "2099-01-01")
+})
+
 test("add() 拼接 startAt 后追加；update()/remove() 视图同步", function () {
   const core = makeCore([])
   const vm = core.add({ title: "周会", date: "2026-11-01", time: "09:30", location: "线上" })

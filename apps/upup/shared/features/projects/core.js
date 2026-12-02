@@ -62,7 +62,8 @@ function buildPayload (input) {
     stars: Number(input.stars) || 0,
     repoUrl: String(input.repoUrl || "").trim(),
     demoUrl: String(input.demoUrl || "").trim(),
-    progress: input.progress === undefined ? 0 : Math.max(0, Number(input.progress) || 0)
+    // 默认 0，并把进度夹取在 0-100（与 progress() 的口径一致）
+    progress: input.progress === undefined ? 0 : Math.min(100, Math.max(0, Number(input.progress) || 0))
   }
 }
 

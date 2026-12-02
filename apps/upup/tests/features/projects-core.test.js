@@ -37,6 +37,14 @@ test("progress(id, n) 的百分比边界：0 / 100 / 超过 100 夹取", functio
   assert.equal(core.progress("p1", -20).items[0].percent, 0, "负数夹取到 0")
 })
 
+test("update({progress:150}) 夹到 100，负数夹到 0", function () {
+  const core = makeCore([{ id: "p1", name: "项目", progress: 10, status: "active" }])
+  core.update("p1", { progress: 150 })
+  assert.equal(core.find("p1").progress, 100)
+  core.update("p1", { progress: -20 })
+  assert.equal(core.find("p1").progress, 0)
+})
+
 test("add() 按逗号/顿号/换行拆分后追加，update()/remove() 视图同步", function () {
   const core = makeCore([])
   const vm = core.add({ name: "新项目", desc: "D", stack: "TypeScript, Vue、Node", formHighlights: "离线优先\n零依赖", status: "wip" })

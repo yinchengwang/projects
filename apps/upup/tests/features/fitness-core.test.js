@@ -53,6 +53,24 @@ test("weeklyCount() 单独返回本周次数，与 view 一致", function () {
   assert.equal(core.weeklyCount(), 1)
 })
 
+test("注入 today 后 weeklyStats 也用固定基准日期（跨周边界不随真实日期漂移）", function () {
+  const store = fakes.createFakeListStore([
+    { id: "f1", date: "2026-12-06", type: "cardio", name: "上周日", durationMin: 30, calories: 100 },
+    { id: "f2", date: "2026-12-07", type: "cardio", name: "本周一", durationMin: 40, calories: 200 }
+  ])
+  const core = harness.loadCore("shared/features/fitness").create({
+    today: function () { return "2026-12-10" },
+    store: store
+  })
+  // 2026-12-10 所在周是 12-07 ~ 12-13，12-06 是上一周的周日
+  assert.equal(core.view().weekCount, 1, "只统计本周（含注入的周一），不含上周日")
+  assert.equal(core.view().weekMinutes, 40)
+  assert.equal(core.weeklyCount(), 1, "weeklyCount 也必须用注入的基准日期")
+  const added = core.add({ name: "注入日", durationMin: 20 })
+  assert.equal(added.items[0].date, "2026-12-10", "add 的默认日期仍取自注入的 today")
+  assert.equal(added.weekCount, 2)
+})
+
 test("add() 写入今天日期并追加后视图同步", function () {
   const core = makeCore([])
   const vm = core.add({ name: "游泳", type: "sports", durationMin: 40, calories: 350 })

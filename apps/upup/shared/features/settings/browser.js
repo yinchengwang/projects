@@ -70,12 +70,13 @@ function mount (container, opts) {
           inputs.forEach(function (input) {
             patch[input.getAttribute("data-field")] = String(input.value || "").trim()
           })
-          const next = core.updateProfile(patch)
-          if (next.profile.nickname !== vm.profile.nickname || patch.nickname === String(vm.profile.nickname || "").trim()) {
+          // 空昵称直接给提示，不写库；有效昵称才交给 core（core 只管 trim 与落库）
+          if (!patch.nickname) {
+            platform.showToast({ title: "昵称不能为空", icon: "none" })
+          } else {
+            core.updateProfile(patch)
             editing = false
             commit()
-          } else {
-            platform.showToast({ title: "昵称不能为空", icon: "none" })
           }
         }
       }))
