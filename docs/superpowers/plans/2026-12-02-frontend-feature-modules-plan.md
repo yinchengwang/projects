@@ -198,7 +198,7 @@ const FEATURES_ROOT = path.resolve(__dirname, "..", "..", "..", "shared", "featu
  * @returns {object} 模块 exports
  */
 function loadModule (relPath) {
-  const abs = path.resolve(__dirname, "..", "..", relPath)
+  const abs = path.resolve(__dirname, "..", "..", "..", relPath)
   delete require.cache[require.resolve(abs)]
   return require(abs)
 }
