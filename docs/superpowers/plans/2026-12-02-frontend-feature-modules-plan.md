@@ -1511,6 +1511,10 @@ const moodFeature = require("../../../../shared/features/mood/browser.js")
 
 同时删除页面里已迁走的 `refresh()` 中待办/心情的 setData 字段（`todoItems`、`todoOpenCount`、`todoTotal`、`todoMoreCount`、`moodLevels`、`moodToday`、`moodLabel`）与对应 `onToggleTodo` / `onCyclePriority` / `onAddTodo` / `onToggleAllTodos` / `onSetMood` 方法。
 
+**计划原文遗漏（Task 6 实测后补充）**：
+1. `client/workbench/browser.js` 的 `loadPage()` 顺序是 `onMount → onLoad → onShow → draw()`，且每次 `setData()` 都 `draw()` 清空重建 #app-main。onMount 挂到旧容器的功能类会被摘除，真实浏览器点击失效（harness 的 setData 不 draw，测试发现不了）。落地做法：onMount 内包装 `this.setData`，每次原 setData 后 unmount 旧功能、从当前 DOM 重新挂；重挂时把旧 `core.state`（todo 的 `showAll`）写回；标志位防重复包装；`root` 无 `querySelector` 时包装空转走 stores 兜底。
+2. 旧 `wb-pages.test.js` 有 20+ 处依赖上述事件方法与 setData 字段，实测不能删。按批准裁决保留为薄包装（内部调 stores，有 feature.core 时优先调 core）与 setData 快照字段；薄包装在 harness（无 DOM 挂载）里起作用，真实浏览器里功能类按钮绑的是自己的事件，不会双重触发。
+
 - [ ] **Step 4: 跑现有页面测试（安全网，断言不许改）**
 
 Run: `cd apps/upup && node --test tests/web/wb-view.test.js tests/web/wb-pages.test.js tests/web/wb-core.test.js`
