@@ -102,6 +102,7 @@ GATES_PASS_PROJECTS = {
     "usearch": "待阶段 0B 扩展后入 wiki-rag",
     "diskann": "待阶段 0B 扩展后入 wiki-rag",
     "vald": "待阶段 0B 扩展后入 wiki-rag",
+    "vespa": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"

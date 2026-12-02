@@ -1,0 +1,99 @@
+---
+project: vespa
+page_type: overview
+display_name: Vespa
+repo: https://github.com/vespa-engine/vespa
+license: Apache-2.0
+language: Java
+stars: 7196
+stars_as_of: 2026-11-23
+schema_version: 1
+refs:
+  - path: searchlib/src/vespa/searchlib/queryeval/blueprint.h
+    symbols: [Blueprint, HitEstimate]
+  - path: searchlib/src/vespa/searchlib/tensor/hnsw_index.h
+    symbols: [HnswIndex, search_layer]
+  - path: searchlib/src/vespa/searchlib/features/bm25_feature.cpp
+    symbols: [Bm25Executor, Bm25Blueprint]
+  - path: config-model/src/main/java/com/yahoo/config/model/ConfigModelRepo.java
+    symbols: [ConfigModelRepo, topologicalSort]
+---
+## 一句话职责
+
+Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询规划、近似最近邻、全文打分、张量表达式、容器编排、配置部署与分布存储串成一套可组合的引擎。
+
+## 机制是什么
+
+本组选出的 10 个机制都能在源码里逐行验证，覆盖一条完整链路：**文档进入（A）→ 查询计划与 ANN 召回（B）→ 打分与排序（C）→ 表达式与容器编排（D）→ 配置与分布存储（E）**。
+
+三个独有面值得先点出来。其一，**`Blueprint` 是带命中估计与代价等级的迭代器工厂树**，不是直接的搜索迭代器；`WeakAndBlueprint` / `RankBlueprint` 都是可优化的中间节点，先优化排序再生成迭代器。其二，**HNSW 与 BM25 两种召回并存**：`HnswIndex` 实现分层小世界图，单写多读无锁、generation tracking、deadline 与过滤优先；`Bm25Executor` 在 docid 上直接按词频/字段长度/IDF 算分，数据缺失时降级。其三，**配置模型与内容节点分布**：`ConfigModelRepo` 用依赖图 + 拓扑排序把 services.xml 变成配置生产树，`BTreeBucketDatabase` 用单写多读 B+树维护 bucket 副本元数据。
+
+## 怎么实现的
+
+本文按下列顺序组织 **5 个机制域、共 10 篇机制页**：**A 文档与本地索引（2 篇）、B 查询计划与近似最近邻（2 篇）、C 排序框架与全文打分（2 篇）、D 张量表达式与容器查询（2 篇）、E 配置部署与分布存储（2 篇）**。
+
+**A 组讲「文档进入」。** 文档类型那一篇讲 **`DocumentType` 以 `StructDataType contentStructType` 定义结构、以 `inherits` 表达继承**，*`Document` 的 `internalSetId` 拒绝类型不匹配的文档 ID*，*`getSerializedSize` 真写一遍、`getApproxSize` 固定 4096*。元数据存储那一篇讲 **`DocumentMetaStore` 同时实现四个接口**，*正向 lid→元数据用 `TypeStableVectorBase` 直接寻址、反向 gid→lid 用 B 树*，*单一写迭代器 + generation 回收支撑单写多读*。
+
+**B 组讲「召回计划」。** 蓝图那一篇讲 **`Blueprint` 的 `HitEstimate` / `State` 位域 / `cost_tier`**，*线程局部 `bind_opts` 控制规划期排序*，*`WeakAndBlueprint` 把 `_n` / `_weights` / `StopWordStrategy` 建成节点状态*。HNSW 那一篇讲 **从入口层逐层 `find_nearest_in_layer`、第 0 层 `search_layer`**，*`exploration_slack` 与 `deadline->is_missed()` 控制召回/延迟*，*`ReachabilityResult` 量化删点后的图可达性*。
+
+**C 组讲「打分排序」。** BM25 那一篇讲 **`Bm25Executor::execute` 的分子/分母公式与 `degraded_score` 降级**，*`QueryTerm` 把 IDF 预乘进 `idf_mul_k1_plus_one`*，*`label:` 参数让打分只作用于带标签的词*。排名程序那一篇讲 **`RankProgram` 的 `LazyValue` 惰性求值与 setup 期常量折叠**，*五个独立 resolver 分别服务初排/精排/match/summary/dump*，*`SortSelection` 与 `MutateOperation` 把策略做成配置*。
+
+**D 组讲「表达式与容器」。** 张量表达式那一篇讲 **`Function` AST → `TensorFunction` 中间表示 → `InterpretedFunction::Instruction` 三级 IR**，*`Child::set()` 支持自底向上原地优化*，*`SymbolExtractor` 是排名框架的语法扩展点*。容器查询那一篇讲 **`Searcher` 责任链的五种角色共用 `search(Query, Execution)`**，*`SearchChain` 构造后不可变、同名 searcher 取最高版本*，*`StreamingVisitor` 把查询树序列化成 protobuf 交给 searchvisitor 插件*。
+
+**E 组讲「部署与分布」。** 配置模型那一篇讲 **`ConfigModelRepo` 从 services.xml 解析 XML id、由 registry 找 builders**，*`ModelGraphBuilder.topologicalSort()` 决定构建顺序*，*先 earlyProvisioning 再 doBuildModels，最后 prepare*。存储分布那一篇讲 **`BTreeBucketDatabase` 的无锁单写多读 B+树与 `(gc_timestamp << 32) | array_ref` 复合键**，*读必须持 `acquire_read_guard`*，*`BucketOwnershipCalculator` 用 super bucket 缓存优化顺序遍历*。
+
+**盘点范围**：codeload tarball 共 **22684 文件 / 约 349 万行**，其中 Java 8212 文件约 100 万行、C++ 4076 文件约 66 万行、头文件 3585 个约 25 万行。主要分区：`searchlib/` 38 万行、`vespalib/` 31 万行、`config-model/` 20 万行、`container-search/` 19 万行、`searchcore/` 14 万行、`storage/` 11 万行、`document/` 10 万行、`eval/` 5 万行。源码锚点 `vespa@codeload-tarball`（无 .git，refs 指向该 tarball 的真实源码路径）。`--src-prefix` 用逗号分隔多前缀：document/searchcore/searchlib/eval/container-search/config-model/storage。
+
+## 关键取舍
+
+**Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。
+
+**第二个取舍是「单写多读 + 代际回收」。** HNSW、`DocumentMetaStore`、`BTreeBucketDatabase` 三处都把并发收敛为单写、读并发，靠 generation / read guard 保证安全——**用纪律换掉锁的开销**。
+
+**第三个取舍是「在线可调的质量旋钮」。** `exploration_slack`、`deadline`、`filter_first_exploration`、`visitInconsistentBuckets(true)` 都说明**召回率与一致性是可调的，不是绝对的**。
+
+**第四个取舍是「策略配置化」。** `RankSetup` 把退化/多样性/软超时做成字段，`ConfigModelRepo` 把整个系统拓扑做成模型图——**可部署、可 A/B、可重建**。
+
+**与主核（多模态数据库内核）的关系**：两者在「计划树 vs 逻辑树」「generation vs MVCC」「可调近似 vs planner 开关」「配置生产树 vs catalog」「bucket 分布 vs shard 管理」五个问题上同构，但成熟度差距明显。**主核有 `EXPLAIN ANALYZE`、`pg_settings.source`、`pg_locks`、`pg_stat_activity.wait_event_type` 与 WAL 重放；Vespa 的执行画像、配置来源、等待视图与索引变更日志都不可查询**——这四点值得主核继续坚持。
+
+**与 AI 工程的关系**：这 10 个机制对 agent 系统直接有用。其一，**复杂检索先规划再执行**。其二，**内部紧凑 ID 与对外稳定 ID 分离**。其三，**打分特征要可降级、可解释**。其四，**责任链要不可变且可审计**。其五，**索引写操作要可重放**。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `document/src/main/java/com/yahoo/document/DocumentType.java` | `DocumentType` | 文档类型与继承 |
+| `searchcore/src/vespa/searchcore/proton/documentmetastore/documentmetastore.h` | `DocumentMetaStore` | lid/gid 双向映射 |
+| `searchlib/src/vespa/searchlib/queryeval/blueprint.h` | `Blueprint` | 查询蓝图计划树 |
+| `searchlib/src/vespa/searchlib/tensor/hnsw_index.h` | `HnswIndex` | 近似最近邻索引 |
+| `searchlib/src/vespa/searchlib/features/bm25_feature.cpp` | `Bm25Executor` | BM25 打分 |
+| `searchlib/src/vespa/searchlib/fef/rank_program.h` | `RankProgram` | 惰性排名程序 |
+| `eval/src/vespa/eval/eval/tensor_function.h` | `TensorFunction` | 张量函数 IR |
+| `container-search/src/main/java/com/yahoo/search/Searcher.java` | `Searcher` | 责任链抽象 |
+| `config-model/src/main/java/com/yahoo/config/model/ConfigModelRepo.java` | `ConfigModelRepo` | 配置模型仓库 |
+| `storage/src/vespa/storage/bucketdb/btree_bucket_database.h` | `BTreeBucketDatabase` | bucket 副本数据库 |
+
+## 参考
+
+- [Vespa 源码仓库](https://github.com/vespa-engine/vespa)
+- [Vespa 官方文档](https://docs.vespa.ai/)
+- [Vespa 架构与 Proton 引擎](https://docs.vespa.ai/en/proton.html)
+- [HNSW 原始论文（arXiv:1603.09320）](https://arxiv.org/abs/1603.09320)
+
+## 与主核 / AI 的关系
+
+十篇机制页与主核（多模态数据库内核）在五个核心问题上给出同构答案，但成熟度差距明显——**这五个同构点恰好是本组 10 篇机制页的骨架**。
+
+**其一，计划树 vs 逻辑树。** `Blueprint` 的 `HitEstimate` / `cost_tier` 对应主核 planner 的行数估算与 `EXPLAIN` cost；`RankProgram` 的特征 DAG 对应执行算子树——**声明式依赖、命令式执行**。
+
+**其二，世代 vs MVCC。** HNSW、`DocumentMetaStore`、`BTreeBucketDatabase` 都用 generation / read guard 让读写并存；主核用 MVCC 快照与 VACUUM——**读者代际决定回收边界**。
+
+**其三，可调近似 vs planner 开关。** `exploration_slack` / `deadline` / `filter_first_exploration` 对应主核 `enable_seqscan` 等 GUC——**策略可切换但要限作用域**。
+
+**其四，配置生产树 vs catalog。** `ConfigModelRepo` 用 `topologicalSort` 从 services.xml 建树；主核 catalog 用系统表描述对象——**配置要有确定的构建顺序与来源**。
+
+**其五，bucket 分布 vs shard 管理。** `BTreeBucketDatabase` 的单写多读 B+树与主核 shard 元数据同构——**分布元数据要高效范围查询且并发安全**。
+
+**但有一处成熟度差距值得主核与 agent 特别警惕：「执行画像、配置来源、等待关系、变更日志要能查询」。** 主核有 `EXPLAIN ANALYZE`、`pg_settings.source`、`pg_locks` / `pg_stat_activity.wait_event_type`、WAL 重放；Vespa 虽然用 OTel span 与 `ReachabilityResult` 做诊断，**但没有把它们做成可查询的产品化视图**。
+
+**对 AI 工程，这十条机制直接可用。** 其一，**规划与执行分层**。其二，**内外 ID 分离**。其三，**打分降级与可解释**。其四，**不可变责任链 + 审计**。其五，**索引写操作可重放**。其六，**超时下沉到最内层循环**。其七，**配置来源可查询**。
