@@ -29,12 +29,84 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    return ui.el('div', { class: 'wb-page wb-' }, [
-      ui.el('p', { class: 'wb-label', text: '标题' }),
-      ui.el('input', { class: 'wb-input', value: state.formTitle || '', placeholder: '标题' }),
-      ui.el('p', { class: 'wb-label', text: '代码' }),
-      ui.el('pre', { class: 'wb-record-preview', text: state.code || '' })
-    ])
+    const self = this
+    const children = [ui.pageHead({
+      title: state.isEdit ? '编辑片段' : '新建片段',
+      sub: '记录可复用的代码片段。'
+    })]
+
+    // 标题（onTitle）
+    const titleInput = ui.el('input', {
+      class: 'wb-input', value: state.formTitle || '', placeholder: '标题'
+    })
+    titleInput.addEventListener('input', function (e) {
+      self.onTitle({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('label', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '标题' }), titleInput
+    ]))
+
+    // 语言（onLanguage）：沿用页面 languages 的 key / label / color 字段
+    const languageRow = ui.el('div', { class: 'wb-choice-row' })
+    ;(state.languages || []).forEach(function (l) {
+      const btn = ui.el('button', {
+        class: 'btn' + (l.active ? ' is-active' : ''), text: l.label
+      })
+      btn.addEventListener('click', function () {
+        self.onLanguage({ currentTarget: { dataset: { key: l.key } } })
+      })
+      languageRow.appendChild(btn)
+    })
+    children.push(ui.el('div', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '语言' }), languageRow
+    ]))
+
+    // 描述（onDescription）
+    const descInput = ui.el('input', {
+      class: 'wb-input', value: state.description || '', placeholder: '描述'
+    })
+    descInput.addEventListener('input', function (e) {
+      self.onDescription({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('label', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '描述' }), descInput
+    ]))
+
+    // 标签（onTags）
+    const tagsInput = ui.el('input', {
+      class: 'wb-input', value: state.tagsText || '', placeholder: '例如：react, hooks'
+    })
+    tagsInput.addEventListener('input', function (e) {
+      self.onTags({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('label', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '标签（逗号或空格分隔）' }), tagsInput
+    ]))
+
+    // 代码（onCode）
+    const codeArea = ui.el('textarea', { class: 'wb-textarea', placeholder: '输入代码片段…' })
+    codeArea.value = state.code || ''
+    codeArea.addEventListener('input', function (e) {
+      self.onCode({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('div', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '代码（' + (state.lineCount || 1) + ' 行）' }), codeArea
+    ]))
+
+    children.push(ui.el('div', { class: 'wb-actions' }, [
+      ui.el('button', {
+        class: 'btn', text: state.favorite ? '取消收藏' : '收藏',
+        onclick: function () { self.onToggleFavorite() }
+      }),
+      ui.el('button', { class: 'btn', text: '复制代码', onclick: function () { self.onCopyCode() } }),
+      ui.el('button', { class: 'btn primary', text: '保存', onclick: function () { self.onSave() } })
+    ]))
+    if (state.isEdit) {
+      children.push(ui.el('div', { class: 'wb-actions' }, [
+        ui.el('button', { class: 'btn danger', text: '删除片段', onclick: function () { self.onDelete() } })
+      ]))
+    }
+    return ui.el('div', { class: 'wb-page wb-' }, children)
   },
 
   __snippetCore: function () {

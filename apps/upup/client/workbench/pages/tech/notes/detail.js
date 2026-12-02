@@ -33,13 +33,78 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    // 详情表单由页面渲染；功能类只提供逻辑核用于读取详情（view(id)）。
-    const children = [
-      ui.el('p', { class: 'wb-label', text: '标题' }),
-      ui.el('input', { class: 'wb-input', value: state.formTitle || '', placeholder: '标题' }),
-      ui.el('p', { class: 'wb-label', text: '内容' }),
-      ui.el('pre', { class: 'wb-record-preview', text: state.content || '' })
-    ]
+    const self = this
+    const children = [ui.pageHead({
+      title: state.isEdit ? '编辑笔记' : '新建笔记',
+      sub: '内容支持 Markdown，可切换预览。'
+    })]
+
+    // 标题（onTitle）
+    const titleInput = ui.el('input', {
+      class: 'wb-input', value: state.formTitle || '', placeholder: '标题'
+    })
+    titleInput.addEventListener('input', function (e) {
+      self.onTitle({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('label', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '标题' }), titleInput
+    ]))
+
+    // 分类（onCategory）：沿用页面 categories 的 key / label 字段
+    const categoryRow = ui.el('div', { class: 'wb-choice-row' })
+    ;(state.categories || []).forEach(function (c) {
+      const btn = ui.el('button', {
+        class: 'btn' + (c.active ? ' is-active' : ''), text: c.label
+      })
+      btn.addEventListener('click', function () {
+        self.onCategory({ currentTarget: { dataset: { key: c.key } } })
+      })
+      categoryRow.appendChild(btn)
+    })
+    children.push(ui.el('div', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '分类' }), categoryRow
+    ]))
+
+    // 标签（onTags）
+    const tagsInput = ui.el('input', {
+      class: 'wb-input', value: state.tagsText || '', placeholder: '例如：react, hooks'
+    })
+    tagsInput.addEventListener('input', function (e) {
+      self.onTags({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('label', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '标签（逗号或空格分隔）' }), tagsInput
+    ]))
+
+    // 内容（onContent）/ 预览（onTogglePreview）
+    const previewBtn = ui.el('button', {
+      class: 'btn', text: state.preview ? '编辑' : '预览',
+      onclick: function () { self.onTogglePreview() }
+    })
+    children.push(ui.el('div', { class: 'wb-field' }, [
+      ui.el('div', { class: 'wb-search-row' }, [
+        ui.el('span', { class: 'wb-label', text: '内容（Markdown）' }), previewBtn
+      ])
+    ]))
+    if (state.preview) {
+      // 预览态用 pre 展示已渲染 HTML 的纯文本，编辑仍由 textarea 承担
+      children.push(ui.el('pre', { class: 'wb-record-preview', text: state.html || '没有可预览的内容' }))
+    }
+    const contentArea = ui.el('textarea', { class: 'wb-textarea', placeholder: '支持 # 标题、**粗体**、`代码`' })
+    contentArea.value = state.content || ''
+    contentArea.addEventListener('input', function (e) {
+      self.onContent({ detail: { value: e.target.value } })
+    })
+    children.push(contentArea)
+
+    children.push(ui.el('div', { class: 'wb-actions' }, [
+      ui.el('button', { class: 'btn primary', text: '保存', onclick: function () { self.onSave() } })
+    ]))
+    if (state.isEdit) {
+      children.push(ui.el('div', { class: 'wb-actions' }, [
+        ui.el('button', { class: 'btn danger', text: '删除这篇笔记', onclick: function () { self.onDelete() } })
+      ]))
+    }
     return ui.el('div', { class: 'wb-page wb-' }, children)
   },
 

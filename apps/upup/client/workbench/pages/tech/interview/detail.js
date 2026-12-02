@@ -34,12 +34,80 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    return ui.el('div', { class: 'wb-page wb-' }, [
-      ui.el('p', { class: 'wb-label', text: '题目' }),
-      ui.el('input', { class: 'wb-input', value: state.question || '', placeholder: '题目' }),
-      ui.el('p', { class: 'wb-label', text: '答案' }),
-      ui.el('pre', { class: 'wb-record-preview', text: state.answer || '' })
-    ])
+    const self = this
+    const children = [ui.pageHead({
+      title: state.isEdit ? '编辑题目' : '新建题目',
+      sub: '记录问题、答案与复习状态。'
+    })]
+
+    // 题目（onQuestion）
+    const questionInput = ui.el('input', {
+      class: 'wb-input', value: state.question || '', placeholder: '题目'
+    })
+    questionInput.addEventListener('input', function (e) {
+      self.onQuestion({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('label', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '题目' }), questionInput
+    ]))
+
+    // 分类（onCategory）：沿用页面 categories 的 key / label 字段
+    const categoryRow = ui.el('div', { class: 'wb-choice-row' })
+    ;(state.categories || []).forEach(function (c) {
+      const btn = ui.el('button', {
+        class: 'btn' + (c.active ? ' is-active' : ''), text: c.label
+      })
+      btn.addEventListener('click', function () {
+        self.onCategory({ currentTarget: { dataset: { key: c.key } } })
+      })
+      categoryRow.appendChild(btn)
+    })
+    children.push(ui.el('div', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '分类' }), categoryRow
+    ]))
+
+    // 难度（onDifficulty）：沿用页面 difficulties 的 key / label 字段
+    const difficultyRow = ui.el('div', { class: 'wb-choice-row' })
+    ;(state.difficulties || []).forEach(function (d) {
+      const btn = ui.el('button', {
+        class: 'btn' + (d.active ? ' is-active' : ''), text: d.label
+      })
+      btn.addEventListener('click', function () {
+        self.onDifficulty({ currentTarget: { dataset: { key: d.key } } })
+      })
+      difficultyRow.appendChild(btn)
+    })
+    children.push(ui.el('div', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '难度' }), difficultyRow
+    ]))
+
+    // 答案（onAnswer）
+    const answerArea = ui.el('textarea', { class: 'wb-textarea', placeholder: '输入答案…' })
+    answerArea.value = state.answer || ''
+    answerArea.addEventListener('input', function (e) {
+      self.onAnswer({ detail: { value: e.target.value } })
+    })
+    children.push(ui.el('div', { class: 'wb-field' }, [
+      ui.el('span', { class: 'wb-label', text: '答案' }), answerArea
+    ]))
+
+    children.push(ui.el('div', { class: 'wb-actions' }, [
+      ui.el('button', {
+        class: 'btn', text: state.starred ? '取消收藏' : '收藏',
+        onclick: function () { self.onToggleStar() }
+      }),
+      ui.el('button', { class: 'btn', text: '标记已复习', onclick: function () { self.onMarkReviewed() } }),
+      ui.el('button', { class: 'btn primary', text: '保存', onclick: function () { self.onSave() } })
+    ]))
+    children.push(ui.el('p', {
+      class: 'wb-muted', text: '复习 ' + (state.reviewCount || 0) + ' 次 · ' + (state.lastReviewedText || '尚未复习')
+    }))
+    if (state.isEdit) {
+      children.push(ui.el('div', { class: 'wb-actions' }, [
+        ui.el('button', { class: 'btn danger', text: '删除题目', onclick: function () { self.onDelete() } })
+      ]))
+    }
+    return ui.el('div', { class: 'wb-page wb-' }, children)
   },
 
   __interviewCore: function () {

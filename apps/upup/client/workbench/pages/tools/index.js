@@ -139,7 +139,7 @@ module.exports = withTheme({
         ui.el('strong', { text: item.label }),
         ui.el('span', { class: 'wb-muted', text: item.keywords })
       ])
-      button.addEventListener('click', function () { this.onChoose({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
+      button.addEventListener('click', function () { this.onOpen({ currentTarget: { dataset: { id: item.id } } }) }.bind(this))
       return button
     }.bind(this))
     const children = [

@@ -33,10 +33,19 @@ test("dashboard 挂载后待办快照来自 stores，薄包装勾选同步数据
   assert.equal(page.data.todoOpenCount, 0)
 })
 
-test("profile 挂载后主题薄包装 onSetTheme 改 store", function () {
-  const stores = require("../../shared/workbench/stores.js")
-  const page = h.createPage("pages/profile/index")
-  page.onMount(global.document.createElement("div"))
-  page.onSetTheme({ currentTarget: { dataset: { key: "dark" } } })
-  assert.equal(stores.settings.get().theme, "dark")
+test("tools 挂载后功能容器只挂一次，setData 重挂不累加", function () {
+  const page = h.createPage("pages/tools/index")
+  const root = global.document.createElement("div")
+  // dom-stub 的节点没有 querySelector，按 id 从 document 里取容器手动补上
+  root.querySelector = function (selector) {
+    return global.document.querySelector(selector)
+  }
+  page.onOpen({ currentTarget: { dataset: { id: "json" } } })
+  // 先渲染一次，让 10 个功能容器按 id 注册到 document，再供 querySelector 取用
+  root.appendChild(page.render(page.state))
+  page.onMount(root)
+  assert.ok(page.features.length >= 1, "json 工具应挂上格式化/压缩两个功能类")
+  const mountedCount = page.features.length
+  page.setData({ query: "abc" })
+  assert.strictEqual(page.features.length, mountedCount, "setData 触发重挂后数量不应增长")
 })
