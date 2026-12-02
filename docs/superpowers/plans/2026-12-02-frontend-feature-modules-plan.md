@@ -1475,8 +1475,8 @@ Expected: 全绿（改造前基线）
 并在文件顶部加 require：
 
 ```js
-const todoFeature = require("../../../shared/features/todo/browser.js")
-const moodFeature = require("../../../shared/features/mood/browser.js")
+const todoFeature = require("../../../../shared/features/todo/browser.js")
+const moodFeature = require("../../../../shared/features/mood/browser.js")
 ```
 
 - [ ] **Step 3: 改 onMount / onUnmount：挂功能并统一卸载**
