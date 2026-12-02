@@ -3,8 +3,9 @@
  * games/game2048/core.js —— 2048 逻辑核（零 DOM）
  *
  * 引擎来自 shared/games/game2048.js（纯逻辑，无 canvas）。
- * 渲染（canvas 绘制）、计时器、存档都在 browser.js —— 这样小程序侧
- * 可以直接复用这里的 move/reset/view 逻辑，用自己的 canvas 组件画。
+ * 本层只做状态映射与胜负/继续判定：不碰 DOM、不设计时器、不做存档。
+ * 渲染与键盘由 browser.js 负责；最佳分存档留待 Task 14 页面接入时
+ * 从外部传入（opts.bestScore）。
  *
  * 注：引擎 state 的真实字段是 board / bestScore / hasWon / isGameOver，
  * 且 engine.move 原地修改 state（返回 {moved, mergedTile}，没有 state 字段）；
@@ -14,9 +15,9 @@
 
 /**
  * 创建 2048 逻辑核。
- * @param {{engine: object, adapter: object, timeCap?: number}} opts
+ * @param {{engine: object, adapter: object, timeCap?: number, bestScore?: number}} opts
  *        engine/adapter 必传：核心不 require 任何具体实现，便于小程序换渲染
- * @returns {{reset: Function, move: Function, view: Function, state: object}}
+ * @returns {{reset: Function, move: Function, continueAfterWin: Function, view: Function, state: object}}
  */
 function create (opts) {
   const options = opts || {}
@@ -25,7 +26,7 @@ function create (opts) {
   const adapter = options.adapter
   const timeCap = Number(options.timeCap) || 5 * 60 * 1000
 
-  let game = engine.createInitialState()
+  let game = engine.createInitialState(options.bestScore)
   const state = { status: "ready", startedAt: 0, keepGoing: false }
 
   function view () {
@@ -41,7 +42,7 @@ function create (opts) {
   }
 
   function reset () {
-    game = engine.createInitialState()
+    game = engine.createInitialState(options.bestScore)
     state.status = "playing"
     state.keepGoing = false
     state.startedAt = Date.now()
@@ -55,7 +56,7 @@ function create (opts) {
    * @returns {object} 新视图模型
    */
   function move (direction, now) {
-    if (state.status !== "playing") return view()
+    if (state.status !== "playing" && !(state.status === "won" && state.keepGoing)) return view()
     const result = engine.move(game, direction)
     if (!result || !result.moved) return view()
     // engine.move 已原地改 game，result 只有 {moved, mergedTile}，不重新赋值
@@ -66,12 +67,25 @@ function create (opts) {
     }
     // 胜利判定必须在移动之后：合成 2048 那一步才置 hasWon
     const won = adapter.isWin ? adapter.isWin(game) : !!game.hasWon
-    if (won) state.status = "won"
+    if (won && !state.keepGoing) state.status = "won"
     else if (adapter.isOver ? adapter.isOver(game) : !!game.isGameOver) state.status = "over"
     return view()
   }
 
-  return { reset: reset, move: move, view: view, state: state }
+  /**
+   * 合成 2048 后继续游戏：通知引擎并把状态归一回可移动。
+   * keepGoing 置位后 view().hasWon 永久收敛为 false（简报口径），
+   * 后续移动不再重复进入 won 状态。
+   * @returns {object} 新视图模型
+   */
+  function continueAfterWin () {
+    if (engine.keepGoing) engine.keepGoing(game)
+    state.keepGoing = true
+    state.status = "playing"
+    return view()
+  }
+
+  return { reset: reset, move: move, continueAfterWin: continueAfterWin, view: view, state: state }
 }
 
 module.exports = { create: create }
