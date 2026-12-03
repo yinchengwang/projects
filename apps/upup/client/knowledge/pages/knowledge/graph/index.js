@@ -13,6 +13,7 @@ const graphLayout = require("../../../../../shared/knowledge/graph-layout.js")
 const createGraph = require("../../../components/knowledge-graph.js")
 const ui = require("../../../../../shared/ui.js")
 const platform = require("../../../../../shared/platform.js")
+const graphFeature = require("../../../../../shared/features/knowledge/graph/browser.js")
 const syncTheme = require("../../../theme-bridge.js").syncTheme
 
 module.exports = withTheme({
@@ -29,56 +30,11 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const domainChips = (state.domains || []).map(function (d) {
-      const button = ui.el("button", {
-        class: "kh-chip" + (state.activeDomain === d.key ? " is-active" : ""),
-        text: d.label,
-        "data-color": d.color
-      })
-      button.addEventListener("click", function () {
-        this.onPickDomain({ currentTarget: { dataset: { key: d.key } } })
-      }.bind(this))
-      return button
-    })
-
-    const canvas = ui.el("canvas", { class: "kh-canvas" })
-    this.__canvas = canvas
-    this.__graph = createGraph.create({
-      nodes: state.nodes || [],
-      links: state.links || [],
-      selectedId: state.selectedId || "",
-      brand: state.brand || "#6366F1"
-    })
-
-    const rows = (state.list || []).map(function (n) {
-      const button = ui.el("button", { class: "kh-list-row kh-row-btn" }, [
-        ui.el("span", { class: "kh-dot", "data-color": n.color }),
-        ui.el("div", { class: "kh-list-main" }, [
-          ui.el("div", { class: "kh-list-title", text: n.name }),
-          ui.el("div", { class: "kh-list-sub", text: n.domain + " · 掌握度 " + n.level })
-        ])
-      ])
-      button.addEventListener("click", function () {
-        this.onSelect({ currentTarget: { dataset: { id: n.id } } })
-      }.bind(this))
-      return button
-    })
-
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "知识图谱", sub: "点节点看前置与后续，可调掌握度" }),
-      ui.panel({
-        title: "关系图",
-        children: [ui.el("div", { class: "kh-canvas-wrap" }, [canvas])]
-      }),
-      ui.panel({
-        title: "节点 · " + (state.list || []).length + " 个",
-        children: [ui.el("div", { class: "kh-chips" }, domainChips), ui.el("div", { class: "kh-list" }, rows)]
-      })
-    ]
-
-    if (state.selected) children.push(this.renderDetail(state))
-
-    return ui.el("div", { class: "kh-page" }, children)
+    // 关系图与节点列表由 graph 功能类接管；页面只留容器节点。
+    // 原 render/renderDetail 保留为兼容旧断言的只读渲染方法。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-graph" })
+    ])
   },
 
   /** 选中节点详情 */
@@ -107,10 +63,92 @@ module.exports = withTheme({
     })
   },
 
+  /** 测试桩无 querySelector，取不到容器则返回 null */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-graph")
+  },
+
+  /** 只写 data / state，不触发整树重绘 */
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  /** 从功能核写回页面兼容快照 */
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      nodes: stores.knowledge.getAll(),
+      links: stores.knowledge.links,
+      list: vm.list,
+      selectedId: vm.selectedId,
+      selected: vm.selected,
+      related: vm.related
+    })
+  },
+
+  /** 挂功能类；注入真实 Canvas 组件工厂 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = graphFeature.mount(box, {
+      store: stores.knowledge,
+      links: stores.knowledge.links,
+      createGraph: createGraph.create,
+      brand: this.data.brand || "#6366F1",
+      onChanged: function () { /* 快照由事件薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
+  },
+
   onMount: function (rootElement) {
     this.rootElement = rootElement || this.rootElement
     this.refresh()
     syncTheme(this)
+
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+    if (this.__graph) {
+      this.__graph.destroy()
+      this.__graph = null
+    }
   },
 
   onLoad () {

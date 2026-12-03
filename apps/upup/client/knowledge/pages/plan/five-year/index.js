@@ -12,6 +12,7 @@ const seedData = require("../../../../../shared/knowledge/seed-data.js")
 const ui = require("../../../../../shared/ui.js")
 const platform = require("../../../../../shared/platform.js")
 const syncTheme = require("../../../theme-bridge.js").syncTheme
+const fiveYearFeature = require("../../../../../shared/features/knowledge/five-year/browser.js")
 
 const WEEK = ["日", "一", "二", "三", "四", "五", "六"]
 
@@ -35,83 +36,94 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const year = state.year
-    const month = state.month
-    const config = state.config || { theme: "", core: "", actions: [], extras: [], habits: [] }
+    // 月历与打卡由 five-year 功能类接管；页面只留容器节点。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-five-year" })
+    ])
+  },
 
-    const shiftYear = [
-      ui.el("button", { class: "kh-btn", text: "上一年", onclick: function () { this.onShiftYear({ currentTarget: { dataset: { delta: "-1" } } }) }.bind(this) }),
-      ui.el("button", { class: "kh-btn", text: "下一年", onclick: function () { this.onShiftYear({ currentTarget: { dataset: { delta: "1" } } }) }.bind(this) })
-    ]
-    const shiftMonth = [
-      ui.el("button", { class: "kh-btn", text: "上月", onclick: function () { this.onShiftMonth({ currentTarget: { dataset: { delta: "-1" } } }) }.bind(this) }),
-      ui.el("button", { class: "kh-btn", text: "下月", onclick: function () { this.onShiftMonth({ currentTarget: { dataset: { delta: "1" } } }) }.bind(this) })
-    ]
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-five-year")
+  },
 
-    const habitButtons = (state.habits || []).map(function (h) {
-      const button = ui.el("button", { class: "kh-chip", text: h.icon + " " + h.label })
-      button.addEventListener("click", function () {
-        this.onQuickCheck({ currentTarget: { dataset: { habit: h.id } } })
-      }.bind(this))
-      return button
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
     })
+  },
 
-    const weekHead = (state.weeks || WEEK).map(function (w) {
-      return ui.el("span", { class: "kh-week-cell", text: w })
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      year: vm.year, month: vm.month, years: vm.years, weeks: vm.weeks,
+      days: vm.days, config: vm.config, habits: vm.habits,
+      streak: vm.streak, totalDays: vm.totalDays, monthPct: vm.monthPct,
+      current: vm.current, showEdit: vm.showEdit, editForm: vm.editForm,
+      projects: vm.projects
     })
+  },
 
-    const calendarRows = (state.days || []).map(function (row) {
-      const cells = row.map(function (cell) {
-        if (!cell) return ui.el("span", { class: "kh-day-cell is-blank" })
-        const button = ui.el("button", {
-          class: "kh-day-cell"
-            + (cell.isToday ? " is-today" : "")
-            + (cell.hasLearning ? " has-learning" : ""),
-          text: String(cell.day)
-        })
-        button.addEventListener("click", function () {
-          this.onOpenDay({ currentTarget: { dataset: { day: String(cell.day) } } })
-        }.bind(this))
-        return button
-      })
-      return ui.el("div", { class: "kh-week-row" }, cells)
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = fiveYearFeature.mount(box, {
+      store: stores.fiveYearPlan,
+      seedData: seedData,
+      year: this.data.year,
+      month: this.data.month,
+      onChanged: function () { /* 快照由薄包装或下轮 refresh 同步 */ }
     })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
 
-    const projectRows = (state.projects || []).map(function (p) {
-      return ui.el("div", { class: "kh-list-row" }, [
-        ui.el("div", { class: "kh-list-main" }, [
-          ui.el("div", { class: "kh-list-title", text: p.name }),
-          ui.el("div", { class: "kh-list-sub", text: p.desc })
-        ])
-      ])
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
     })
+    this.features = []
+  },
 
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "五年计划", sub: year + " 年 · " + month + " 月" }),
-      ui.statGrid([
-        { label: "连续打卡", value: String(state.streak) },
-        { label: "本月完成度", value: state.monthPct + "%" },
-        { label: "累计打卡天", value: String(state.totalDays) }
-      ]),
-      ui.panel({
-        title: year + " · " + (config.theme || ""),
-        children: [
-          ui.el("p", { class: "reason", text: config.core || "" }),
-          ui.el("div", { class: "kh-actions" }, shiftYear),
-          ui.el("div", { class: "kh-actions" }, shiftMonth),
-          ui.el("div", { class: "kh-chips" }, habitButtons)
-        ]
-      }),
-      ui.panel({ title: "月历", children: [ui.el("div", { class: "kh-week-head" }, weekHead)].concat(calendarRows) }),
-      ui.panel({
-        title: year + " 核心项目",
-        children: projectRows.length ? projectRows : [ui.empty("这一年没有配置项目", "去 seed-data.js 补一条")]
-      })
-    ]
+  onMount: function (rootElement) {
+    this.rootElement = rootElement || this.rootElement
+    if (this.data.month === 1 && !this.__monthInit) {
+      const now = new Date()
+      this.setData({ year: now.getFullYear(), month: now.getMonth() + 1 })
+    }
+    this.__monthInit = true
+    this.refresh()
+    syncTheme(this)
 
-    if (state.showEdit) children.push(this.renderDayEditor(state))
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
 
-    return ui.el("div", { class: "kh-page" }, children)
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   /** 当日编辑面板 */
@@ -134,17 +146,6 @@ module.exports = withTheme({
       title: state.month + " 月 " + state.current + " 日",
       children: [note, ui.el("div", { class: "kh-actions" }, actions)]
     })
-  },
-
-  onMount: function (rootElement) {
-    this.rootElement = rootElement || this.rootElement
-    if (this.data.month === 1 && !this.__monthInit) {
-      const now = new Date()
-      this.setData({ year: now.getFullYear(), month: now.getMonth() + 1 })
-    }
-    this.__monthInit = true
-    this.refresh()
-    syncTheme(this)
   },
 
   onLoad () {

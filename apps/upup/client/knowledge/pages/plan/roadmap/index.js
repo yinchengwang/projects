@@ -12,6 +12,7 @@ const khc = require("../../../../../shared/knowledge/kh-constants.js")
 const ui = require("../../../../../shared/ui.js")
 const platform = require("../../../../../shared/platform.js")
 const syncTheme = require("../../../theme-bridge.js").syncTheme
+const roadmapFeature = require("../../../../../shared/features/knowledge/roadmap/browser.js")
 
 module.exports = withTheme({
   data: {
@@ -27,58 +28,84 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const stats = state.stats || { total: 0, doing: 0, done: 0 }
+    // 项目列表与表单由 roadmap 功能类接管；页面只留容器节点。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-roadmap" })
+    ])
+  },
 
-    const filterChips = (state.statuses || []).map(function (s) {
-      const button = ui.el("button", {
-        class: "kh-chip" + (state.filter === s.key ? " is-active" : ""),
-        text: s.label,
-        "data-color": s.color
-      })
-      button.addEventListener("click", function () {
-        this.onPickFilter({ currentTarget: { dataset: { status: s.key } } })
-      }.bind(this))
-      return button
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-roadmap")
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
     })
+  },
 
-    const rows = (state.list || []).map(function (p) {
-      const button = ui.el("button", { class: "kh-list-row kh-row-btn" }, [
-        ui.el("div", { class: "kh-list-main" }, [
-          ui.el("div", { class: "kh-list-title", text: p.name }),
-          ui.el("div", { class: "kh-list-sub", text: p.description })
-        ]),
-        ui.pill(p.statusLabel, "accent"),
-        ui.pill(p.priorityLabel, "warn")
-      ])
-      button.addEventListener("click", function () {
-        this.onOpen({ currentTarget: { dataset: { id: p.id } } })
-      }.bind(this))
-      return button
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      list: vm.list, stats: vm.stats, current: vm.current,
+      showAdd: vm.showAdd, form: vm.form, filter: vm.filter
     })
+  },
 
-    const add = ui.el("button", { class: "kh-btn primary", text: "新增项目", onclick: function () { this.onOpenAdd() }.bind(this) })
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = roadmapFeature.mount(box, {
+      store: stores.studyProjects,
+      knowledgeStore: stores.knowledge,
+      onChanged: function () { /* 快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
 
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "项目路线", sub: "学习项目的状态与优先级" }),
-      ui.statGrid([
-        { label: "全部", value: String(stats.total) },
-        { label: "进行中", value: String(stats.doing) },
-        { label: "已完成", value: String(stats.done) }
-      ]),
-      ui.panel({
-        title: "学习项目 · " + (state.list || []).length + " 个",
-        children: [
-          ui.el("div", { class: "kh-chips" }, filterChips),
-          ui.el("div", { class: "kh-list" }, rows.length ? rows : [ui.empty("没有匹配的项目", "换个状态筛选或新增")]),
-          ui.el("div", { class: "kh-actions" }, [add])
-        ]
-      })
-    ]
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
+  },
 
-    if (state.current) children.push(this.renderDetail(state))
-    if (state.showAdd) children.push(this.renderAddForm(state))
+  onMount: function (rootElement) {
+    this.rootElement = rootElement || this.rootElement
+    this.refresh()
+    syncTheme(this)
 
-    return ui.el("div", { class: "kh-page" }, children)
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   /** 项目详情 */
@@ -162,12 +189,6 @@ module.exports = withTheme({
         ui.el("div", { class: "kh-actions" }, actions)
       ]
     })
-  },
-
-  onMount: function (rootElement) {
-    this.rootElement = rootElement || this.rootElement
-    this.refresh()
-    syncTheme(this)
   },
 
   onLoad () {

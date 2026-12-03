@@ -14,6 +14,8 @@ const stores = require("../../../../../shared/knowledge/stores.js")
 const khc = require("../../../../../shared/knowledge/kh-constants.js")
 const ui = require("../../../../../shared/ui.js")
 const platform = require("../../../../../shared/platform.js")
+const syncTheme = require("../../../theme-bridge.js").syncTheme
+const quizFeature = require("../../../../../shared/features/knowledge/quiz/browser.js")
 
 const MODES = [
   { key: "plan", label: "今日计划" },
@@ -48,28 +50,96 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "题库练习", sub: "7 大技术栈 · 5 种题型" })
-    ]
+    // 交互由 quiz 功能类接管；页面只留容器节点，事件方法保留为兼容薄包装。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-quiz" })
+    ])
+  },
 
-    const tabs = (state.modes || MODES).map(function (m) {
-      const button = ui.el("button", {
-        class: "kh-tab" + (state.mode === m.key ? " is-active" : ""),
-        text: m.label
-      })
-      button.addEventListener("click", function () {
-        this.onMode({ currentTarget: { dataset: { mode: m.key } } })
-      }.bind(this))
-      return button
+  /** 测试桩 document.body 没有 querySelector，取不到容器就返回 null */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-quiz")
+  },
+
+  /** 只写 data / state，不触发整树重绘 */
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
     })
-    children.push(ui.el("div", { class: "kh-tabs" }, tabs))
+  },
 
-    if (state.mode === "quiz") children.push(this.renderQuiz(state))
-    else if (state.mode === "wrong") children.push(this.renderWrong(state))
-    else if (state.mode === "stats") children.push(this.renderStats(state))
-    else children.push(this.renderPlan(state), this.renderList(state))
+  /** 从功能核写回页面兼容快照（页面旧字段与 core vm 形状不完全一致） */
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    const plan = stores.quizzes.getTodayPlan()
+    const stats = stores.quizzes.getStats()
+    const q = vm.quiz
+    this.__assignData({
+      plan: {
+        stack: plan.stack,
+        stackLabel: khc.stackMeta(plan.stack).label,
+        done: plan.completed || 0,
+        total: plan.questionIds.length
+      },
+      planPercent: plan.questionIds.length ? Math.round((plan.completed || 0) / plan.questionIds.length * 100) : 0,
+      questions: this.filteredQuestions(),
+      wrongs: stores.quizzes.getWrongBook(),
+      stats: {
+        totalAnswered: stats.totalAnswered,
+        totalCorrect: stats.totalCorrect,
+        streak: stats.streak,
+        accuracy: stats.accuracy,
+        accuracyPct: Math.round(stats.accuracy * 100)
+      },
+      session: q ? [q] : [],
+      index: 0,
+      q: q ? {
+        id: q.id,
+        type: q.type,
+        stem: q.question,
+        stackLabel: q.stackLabel,
+        difficulty: q.difficulty,
+        answerText: q.type === "选择题" ? q.answer : "",
+        explain: q.explain || "",
+        position: q.position
+      } : null,
+      options: q ? q.options : [],
+      picked: vm.picked,
+      result: vm.lastResult,
+      progress: khc.STACK_META.map(function (s) {
+        const p = stores.quizzes.getProgress(s.key)
+        return {
+          key: s.key, label: s.label, color: s.color,
+          total: p.total, answered: p.answered, correct: p.correct,
+          percent: p.total ? Math.round(p.answered / p.total * 100) : 0
+        }
+      })
+    })
+  },
 
-    return ui.el("div", { class: "kh-page" }, children)
+  /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = quizFeature.mount(box, {
+      store: stores.quizzes,
+      onChanged: function () { /* 快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  /** 卸载功能实例 */
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
   },
 
   /** 今日计划卡 */
@@ -261,7 +331,34 @@ module.exports = withTheme({
     this.rootElement = rootElement || this.rootElement
     if (!this.data.stacks.length) this.setData({ stacks: khc.STACK_META })
     this.refresh()
-    this.refreshTheme()
+    syncTheme(this)
+
+    const originalSetData = this.setData
+    // browser.js 的 setData 会清空重建 #app-main；函数引用判定避免 CJS 单例二次进入形成包装链。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   refresh () {

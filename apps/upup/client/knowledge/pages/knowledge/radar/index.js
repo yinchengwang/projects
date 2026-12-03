@@ -10,6 +10,7 @@ const seedData = require("../../../../../shared/knowledge/seed-data.js")
 const radarLayout = require("../../../../../shared/knowledge/radar-layout.js")
 const createRadar = require("../../../components/radar-chart.js")
 const ui = require("../../../../../shared/ui.js")
+const radarFeature = require("../../../../../shared/features/knowledge/radar/browser.js")
 const syncTheme = require("../../../theme-bridge.js").syncTheme
 
 const MODES = [
@@ -35,99 +36,96 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const modeTabs = (state.modes || MODES).map(function (m) {
-      const button = ui.el("button", {
-        class: "kh-tab" + (state.mode === m.key ? " is-active" : ""),
-        text: m.label
-      })
-      button.addEventListener("click", function () {
-        this.onMode({ currentTarget: { dataset: { mode: m.key } } })
-      }.bind(this))
-      return button
+    // 三模式内容由 radar 功能类接管；页面只留容器节点。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-radar" })
+    ])
+  },
+
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-radar")
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
     })
+  },
 
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "技术雷达", sub: "知识点分布、技术栈掌握度与能力差距" }),
-      ui.el("div", { class: "kh-tabs" }, modeTabs)
-    ]
-
-    if (state.mode === "gap") {
-      const gapRows = (state.gaps || []).map(function (g) {
-        return ui.el("div", { class: "kh-list-row" }, [
-          ui.el("div", { class: "kh-list-main" }, [
-            ui.el("div", { class: "kh-list-title", text: g.label }),
-            ui.progressBar(g.percent, { color: g.color })
-          ]),
-          ui.el("span", { class: "kh-list-sub", text: g.level + " / " + g.target + " · " + g.advice })
-        ])
-      })
-      children.push(ui.panel({ title: "能力差距", children: gapRows.length ? gapRows : [ui.empty("暂无差距数据", "先去知识图谱打分")] }))
-      return ui.el("div", { class: "kh-page" }, children)
-    }
-
-    const canvas = ui.el("canvas", { class: "kh-canvas" })
-    this.__canvas = canvas
-    this.__radar = createRadar.create({
-      mode: state.mode === "stack" ? "stack" : "quadrant",
-      items: state.items || [],
-      rows: state.rows || [],
-      isDark: !!state.isDark
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      mode: vm.mode,
+      items: vm.items,
+      rows: vm.rows,
+      gaps: vm.gaps,
+      list: vm.list,
+      activeQuadrant: vm.activeQuadrant,
+      activeRing: vm.activeRing,
+      stats: vm.stats
     })
+  },
 
-    children.push(ui.panel({
-      title: state.mode === "stack" ? "技术栈掌握度" : "知识点分布",
-      children: [ui.el("div", { class: "kh-canvas-wrap" }, [canvas])]
-    }))
-
-    if (state.mode === "stack") {
-      const rowNodes = (state.rows || []).map(function (r) {
-        return ui.el("div", { class: "kh-list-row" }, [
-          ui.el("div", { class: "kh-list-main" }, [
-            ui.el("div", { class: "kh-list-title", text: r.label }),
-            ui.progressBar(r.percent, { color: r.color })
-          ]),
-          ui.el("span", { class: "kh-list-sub", text: r.answered + " / " + r.total })
-        ])
-      })
-      children.push(ui.panel({ title: "7 个技术栈", children: rowNodes }))
-      return ui.el("div", { class: "kh-page" }, children)
-    }
-
-    const quadrantChips = (state.quadrants || []).map(function (key) {
-      const meta = radarLayout.QUADRANT_META[key]
-      const button = ui.el("button", {
-        class: "kh-chip" + (state.activeQuadrant === key ? " is-active" : ""),
-        text: meta.label,
-        "data-color": meta.color
-      })
-      button.addEventListener("click", function () {
-        this.onPickQuadrant({ currentTarget: { dataset: { key: key } } })
-      }.bind(this))
-      return button
+  /** 挂功能类；注入真实 Canvas 组件工厂 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = radarFeature.mount(box, {
+      createRadar: createRadar.create,
+      radarModule: radarLayout,
+      isDark: !!this.data.isDark,
+      onChanged: function () { /* 快照由事件薄包装或下轮 refresh 同步 */ }
     })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
 
-    const listRows = (state.list || []).map(function (it) {
-      return ui.el("div", { class: "kh-list-row" }, [
-        ui.el("span", { class: "kh-dot", "data-color": it.color }),
-        ui.el("div", { class: "kh-list-main" }, [
-          ui.el("div", { class: "kh-list-title", text: it.title }),
-          ui.el("div", { class: "kh-list-sub", text: it.quadrantLabel + " · " + it.ringLabel + " · " + it.desc })
-        ])
-      ])
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
     })
-
-    children.push(ui.panel({
-      title: "知识点 · " + (state.list || []).length + " 个",
-      children: [ui.el("div", { class: "kh-chips" }, quadrantChips), ui.el("div", { class: "kh-list" }, listRows)]
-    }))
-
-    return ui.el("div", { class: "kh-page" }, children)
+    this.features = []
   },
 
   onMount: function (rootElement) {
     this.rootElement = rootElement || this.rootElement
     this.refresh()
     syncTheme(this)
+
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+    if (this.__radar) {
+      this.__radar.destroy()
+      this.__radar = null
+    }
   },
 
   onLoad () {

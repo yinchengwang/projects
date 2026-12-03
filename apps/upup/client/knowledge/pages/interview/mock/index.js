@@ -13,6 +13,7 @@ const date = require("../../../../../shared/core/date.js")
 const ui = require("../../../../../shared/ui.js")
 const platform = require("../../../../../shared/platform.js")
 const syncTheme = require("../../../theme-bridge.js").syncTheme
+const interviewMockFeature = require("../../../../../shared/features/knowledge/interview-mock/browser.js")
 
 const ROLES = ["后端开发", "前端开发", "算法工程师", "全栈工程师"]
 const LEVELS = ["初级", "中级", "高级"]
@@ -66,16 +67,87 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "模拟面试", sub: "配置 → 答题 → 评分报告" })
-    ]
+    // 配置/答题/报告与历史由 interview-mock 功能类接管；页面只留容器节点。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-interview-mock" })
+    ])
+  },
 
-    if (state.step === "interview") children.push(this.renderInterview(state))
-    else if (state.step === "result") children.push(this.renderResult(state))
-    else children.push(this.renderConfig(state))
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-interview-mock")
+  },
 
-    children.push(this.renderHistory(state))
-    return ui.el("div", { class: "kh-page" }, children)
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
+
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      step: vm.step, roles: vm.roles, levels: vm.levels,
+      config: vm.config, questions: vm.questions, index: vm.index,
+      answers: vm.answers, remaining: vm.remaining,
+      result: vm.result, history: vm.history
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = interviewMockFeature.mount(box, {
+      store: stores.mockInterviews,
+      seedData: seedData,
+      onChanged: function () { /* 快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootElement) {
+    this.rootElement = rootElement || this.rootElement
+    this.setData({ history: stores.mockInterviews.getAll() })
+    syncTheme(this)
+
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.stopTimer()
+    this.__unmountFeatures()
   },
 
   /** 配置面板 */
@@ -216,12 +288,6 @@ module.exports = withTheme({
       title: "历史记录 · " + (state.history || []).length + " 场",
       children: rows.length ? rows : [ui.empty("还没有模拟面试记录", "完成一场就会出现在这里")]
     })
-  },
-
-  onMount: function (rootElement) {
-    this.rootElement = rootElement || this.rootElement
-    this.setData({ history: stores.mockInterviews.getAll() })
-    syncTheme(this)
   },
 
   onLoad () {

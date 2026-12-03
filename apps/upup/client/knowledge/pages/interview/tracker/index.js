@@ -10,6 +10,7 @@ const date = require("../../../../../shared/core/date.js")
 const ui = require("../../../../../shared/ui.js")
 const platform = require("../../../../../shared/platform.js")
 const syncTheme = require("../../../theme-bridge.js").syncTheme
+const interviewTrackerFeature = require("../../../../../shared/features/knowledge/interview-tracker/browser.js")
 
 module.exports = withTheme({
   data: {
@@ -25,46 +26,84 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "面试追踪", sub: "公司状态流转与面试时间线" })
-    ]
+    // 公司列表与表单由 interview-tracker 功能类接管；页面只留容器节点。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-interview-tracker" })
+    ])
+  },
 
-    if (state.current) {
-      children.push(this.renderDetail(state))
-    } else {
-      const rows = (state.list || []).map(function (c) {
-        const button = ui.el("button", { class: "kh-list-row kh-row-btn" }, [
-          ui.el("div", { class: "kh-list-main" }, [
-            ui.el("div", { class: "kh-list-title", text: c.name + " · " + c.position }),
-            ui.el("div", { class: "kh-list-sub", text: c.timelineCount + " 条记录 · " + c.updated })
-          ]),
-          ui.pill(c.status, "accent")
-        ])
-        button.addEventListener("click", function () {
-          this.onOpen({ currentTarget: { dataset: { id: c.id } } })
-        }.bind(this))
-        return button
-      })
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-interview-tracker")
+  },
 
-      const add = ui.el("button", {
-        class: "kh-btn primary",
-        text: "添加公司",
-        onclick: function () { this.onOpenAdd() }.bind(this)
-      })
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
+    })
+  },
 
-      children.push(ui.panel({
-        title: "公司列表 · " + (state.list || []).length + " 家",
-        children: [
-          ui.el("div", { class: "kh-list" }, rows.length ? rows : [ui.empty("还没有投递记录", "添加第一家公司")]),
-          ui.el("div", { class: "kh-actions" }, [add])
-        ]
-      }))
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      list: vm.list, current: vm.current,
+      showAdd: vm.showAdd, showRecord: vm.showRecord,
+      form: vm.form, recForm: vm.recForm
+    })
+  },
+
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = interviewTrackerFeature.mount(box, {
+      store: stores.interviews,
+      onChanged: function () { /* 快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
+  },
+
+  onMount: function (rootElement) {
+    this.rootElement = rootElement || this.rootElement
+    this.refresh()
+    syncTheme(this)
+
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
     }
+    this.__mountFeatures(this.rootElement)
+  },
 
-    if (state.showAdd) children.push(this.renderAddForm(state))
-    if (state.showRecord) children.push(this.renderRecordForm(state))
-
-    return ui.el("div", { class: "kh-page" }, children)
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   /** 公司详情 */
@@ -163,12 +202,6 @@ module.exports = withTheme({
       title: "记录一场面试",
       children: [ui.el("div", { class: "kh-chips" }, typeButtons), content, ui.el("div", { class: "kh-actions" }, actions)]
     })
-  },
-
-  onMount: function (rootElement) {
-    this.rootElement = rootElement || this.rootElement
-    this.refresh()
-    syncTheme(this)
   },
 
   onLoad () {

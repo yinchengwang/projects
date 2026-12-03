@@ -12,6 +12,7 @@ const seedData = require("../../../../../shared/knowledge/seed-data.js")
 const ui = require("../../../../../shared/ui.js")
 const mdBlock = require("../../../md-block.js").mdBlock
 const syncTheme = require("../../../theme-bridge.js").syncTheme
+const interviewBankFeature = require("../../../../../shared/features/knowledge/interview-bank/browser.js")
 
 module.exports = withTheme({
   data: {
@@ -33,72 +34,87 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "面试题库", sub: "算法与后端两类，共 " + (state.list || []).length + " 题" })
-    ]
+    // 题库列表由 interview-bank 功能类接管；页面只留容器节点。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-interview-bank" })
+    ])
+  },
 
-    const bankTabs = (state.banks || []).map(function (b) {
-      const button = ui.el("button", {
-        class: "kh-tab" + (state.bank === b.key ? " is-active" : ""),
-        text: b.label
-      })
-      button.addEventListener("click", function () {
-        this.onSwitchBank({ currentTarget: { dataset: { key: b.key } } })
-      }.bind(this))
-      return button
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-interview-bank")
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
     })
-    children.push(ui.el("div", { class: "kh-tabs" }, bankTabs))
+  },
 
-    const categoryChips = (state.categories || []).map(function (cat) {
-      const button = ui.el("button", {
-        class: "kh-chip" + (state.category === cat ? " is-active" : ""),
-        text: cat
-      })
-      button.addEventListener("click", function () {
-        this.onPickCategory({ currentTarget: { dataset: { cat: cat } } })
-      }.bind(this))
-      return button
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    const cur = vm.current
+    this.__assignData({
+      bank: vm.bank, categories: vm.categories, list: vm.list,
+      query: vm.query, category: vm.category, showBookmarks: vm.showBookmarks,
+      viewedCount: vm.viewedCount, bookmarkCount: vm.bookmarkCount,
+      current: cur, html: cur && cur.answer ? md2html(cur.answer) : ""
     })
+  },
 
-    const search = ui.el("input", { class: "kh-input", type: "search", placeholder: "搜索题目" })
-    search.value = state.query || ""
-    search.addEventListener("input", function (event) {
-      this.onSearch({ detail: { value: event.target.value } })
-    }.bind(this))
-
-    const bookmarkToggle = ui.el("button", {
-      class: "kh-btn" + (state.showBookmarks ? " primary" : ""),
-      text: "只看收藏（" + (state.bookmarkCount || 0) + "）",
-      onclick: function () { this.onToggleBookmarks() }.bind(this)
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = interviewBankFeature.mount(box, {
+      store: stores.interviewBank,
+      seedData: seedData,
+      onChanged: function () { /* 快照由薄包装或下轮 refresh 同步 */ }
     })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
 
-    const rows = (state.list || []).map(function (q) {
-      const button = ui.el("button", { class: "kh-list-row kh-row-btn" }, [
-        ui.el("div", { class: "kh-list-main" }, [
-          ui.el("div", { class: "kh-list-title", text: q.question }),
-          ui.el("div", { class: "kh-list-sub", text: q.category + " · " + q.difficulty + (q.viewed ? " · 已读" : "") })
-        ]),
-        q.bookmarked ? ui.pill("已收藏", "warn") : ui.pill("未收藏")
-      ])
-      button.addEventListener("click", function () {
-        this.onOpen({ currentTarget: { dataset: { id: q.id } } })
-      }.bind(this))
-      return button
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
     })
+    this.features = []
+  },
 
-    children.push(ui.panel({
-      title: "题目列表 · 已浏览 " + (state.viewedCount || 0) + " 题",
-      children: [
-        ui.el("div", { class: "kh-chips" }, categoryChips),
-        search,
-        ui.el("div", { class: "kh-actions" }, [bookmarkToggle]),
-        ui.el("div", { class: "kh-list" }, rows.length ? rows : [ui.empty("没有匹配的题目", "清空搜索或切换分类")])
-      ]
-    }))
+  onMount: function (rootElement) {
+    this.rootElement = rootElement || this.rootElement
+    this.refresh()
+    syncTheme(this)
 
-    if (state.current) children.push(this.renderDetail(state))
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
 
-    return ui.el("div", { class: "kh-page" }, children)
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   /** 题目详情 */
@@ -122,12 +138,6 @@ module.exports = withTheme({
         ui.el("div", { class: "kh-actions" }, [bookmark, close])
       ]
     })
-  },
-
-  onMount: function (rootElement) {
-    this.rootElement = rootElement || this.rootElement
-    this.refresh()
-    syncTheme(this)
   },
 
   onLoad () {

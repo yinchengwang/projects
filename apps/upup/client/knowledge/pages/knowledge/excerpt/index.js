@@ -10,6 +10,7 @@ const date = require("../../../../../shared/core/date.js")
 const ui = require("../../../../../shared/ui.js")
 const platform = require("../../../../../shared/platform.js")
 const syncTheme = require("../../../theme-bridge.js").syncTheme
+const excerptFeature = require("../../../../../shared/features/knowledge/excerpt/browser.js")
 
 module.exports = withTheme({
   data: {
@@ -28,64 +29,88 @@ module.exports = withTheme({
   },
 
   render: function (state) {
-    const stats = state.stats || { total: 0, favorites: 0, reading: 0, mastered: 0, books: 0 }
+    // 摘抄列表与表单由 excerpt 功能类接管；页面只留容器节点。
+    return ui.el("div", { class: "kh-page" }, [
+      ui.el("div", { class: "kh-page-section", id: "kh-excerpt" })
+    ])
+  },
 
-    const bookChips = (state.books || []).map(function (b) {
-      const button = ui.el("button", {
-        class: "kh-chip" + (state.filterBook === b ? " is-active" : ""),
-        text: b
-      })
-      button.addEventListener("click", function () {
-        this.onPickBook({ currentTarget: { dataset: { book: b } } })
-      }.bind(this))
-      return button
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#kh-excerpt")
+  },
+
+  __assignData: function (patch) {
+    const self = this
+    Object.keys(patch || {}).forEach(function (key) {
+      self.data[key] = patch[key]
+      if (self.state) self.state[key] = patch[key]
     })
+  },
 
-    const search = ui.el("input", { class: "kh-input", type: "search", placeholder: "搜索内容或书名" })
-    search.value = state.query || ""
-    search.addEventListener("input", function (event) {
-      this.onSearch({ detail: { value: event.target.value } })
-    }.bind(this))
-
-    const rows = (state.list || []).map(function (e) {
-      const button = ui.el("button", { class: "kh-list-row kh-row-btn" }, [
-        ui.el("div", { class: "kh-list-main" }, [
-          ui.el("div", { class: "kh-list-title", text: e.content }),
-          ui.el("div", { class: "kh-list-sub", text: (e.book || "未归类") + " · " + e.statusLabel + " · " + e.date })
-        ]),
-        e.favorite ? ui.pill("已收藏", "warn") : ui.pill(e.statusLabel, "accent")
-      ])
-      button.addEventListener("click", function () {
-        this.onOpen({ currentTarget: { dataset: { id: e.id } } })
-      }.bind(this))
-      return button
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      books: vm.books,
+      tags: vm.tags,
+      stats: vm.stats,
+      query: vm.query,
+      filterBook: vm.filterBook,
+      filterTag: vm.filterTag,
+      list: vm.items
     })
+  },
 
-    const add = ui.el("button", { class: "kh-btn primary", text: "新增摘抄", onclick: function () { this.onOpenAdd() }.bind(this) })
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = excerptFeature.mount(box, {
+      store: stores.excerpts,
+      onChanged: function () { /* 快照由薄包装或下轮 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
 
-    const children = [
-      ui.pageHead({ eyebrow: "Reading Radar", title: "摘抄管理", sub: "书籍摘录、收藏与状态流转" }),
-      ui.statGrid([
-        { label: "全部", value: String(stats.total) },
-        { label: "已收藏", value: String(stats.favorites) },
-        { label: "在读", value: String(stats.reading) },
-        { label: "精读", value: String(stats.mastered) }
-      ]),
-      ui.panel({
-        title: "摘抄 · " + (state.list || []).length + " 条",
-        children: [
-          ui.el("div", { class: "kh-chips" }, bookChips),
-          search,
-          ui.el("div", { class: "kh-list" }, rows.length ? rows : [ui.empty("没有匹配的摘抄", "换个书名或清空搜索")]),
-          ui.el("div", { class: "kh-actions" }, [add])
-        ]
-      })
-    ]
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
+  },
 
-    if (state.current) children.push(this.renderDetail(state))
-    if (state.showAdd) children.push(this.renderAddForm(state))
+  onMount: function (rootElement) {
+    this.rootElement = rootElement || this.rootElement
+    this.refresh()
+    syncTheme(this)
 
-    return ui.el("div", { class: "kh-page" }, children)
+    const originalSetData = this.setData
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      const self = this
+      let remounting = false
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        if (remounting) return
+        if (self.features && self.features.length) {
+          remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
   },
 
   /** 详情 */
@@ -141,12 +166,6 @@ module.exports = withTheme({
     ]
 
     return ui.panel({ title: "新增摘抄", children: [ui.el("div", { class: "kh-form" }, inputs), ui.el("div", { class: "kh-actions" }, actions)] })
-  },
-
-  onMount: function (rootElement) {
-    this.rootElement = rootElement || this.rootElement
-    this.refresh()
-    syncTheme(this)
   },
 
   onLoad () {
