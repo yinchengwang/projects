@@ -90,12 +90,40 @@ clang-format -i $(git ls-files '*.c' '*.cpp' '*.h' '*.hpp')
 /wiki/ 依赖 Python（本机 `py -3.12`，由 `UPUP_WIKI_PYTHON` 指定），其余模块零 npm 依赖、零构建
 （原生 ES2020 + DOM + Canvas，浏览器侧由 `apps/upup/client/cjs-loader.js` 加载 CommonJS 模块）。
 
+**功能类**：页面里的功能逻辑已抽成 `shared/features/<功能>/{core.js, browser.js}` 两层，现有
+**52 个**功能目录 —— workbench 13（待办/心情/闪念/笔记/片段/面试/资源/读书/健身/日程/项目/
+设置/捕获）、工具 10、knowledge 10、trip 3、games 5（2048/贪吃蛇/数独/消消乐/排行榜）、
+aitimer 2、study 9。
+
+| 层 | 契约 | 职责 |
+|---|---|---|
+| `core.js` | `create(opts) -> {view, ...动作}`，方法返回新 vm | 零 DOM 逻辑核，数据注入（store / api / engine / ui） |
+| `browser.js` | `mount(container, opts) -> {refresh, unmount, core}` | 浏览器渲染层，只 require `shared/`，不 require `client/` |
+
+页面在 `onMount` 里 `xxx.mount(容器)` 接入、`onUnmount` 里 `unmount()`；**换界面只需改调用**，
+不用复制逻辑或渲染代码。`core.js` 可被小程序复用（`setData(core.view())`），渲染层各自一份
+（小程序侧要自己的 wxml）—— 复用的是逻辑，不是渲染。
+
+功能类的加载通道有两个，**不要混**：
+
+- workbench / knowledge / trip / games / aitimer 走 `client/cjs-loader.js` 的 CommonJS 通道，
+  页面 `require` 功能类前必须在模块 `browser.js` 的 `PRELOAD` 里按 core→browser 顺序预载；
+- **study 是例外**：功能类写成 UMD，浏览器里靠 `client/study/index.html` 的 `<script>` 直挂
+  `window.StudyHubFeatures.<功能>.{Core,Browser}`，不经 cjs-loader；页面脚本又先于它加载，
+  所以页面里必须**在渲染时求值** `currentFeature()`，不能在 IIFE 顶部缓存成常量。
+
+测试：`cd apps/upup && node tests/web/run-all.js`（另见 `tests/study/run-all.js` 与 `tests/server/`）。
+功能类自带三层门禁：`node tests/features/run-all.js` —— `tests/features/` 下 **108 个套件**
+（52 功能 × core/browser 两类 + 搬家 2 + 架构护栏 1 + study 加载顺序 1）。
+另有 `tests/features/architecture-guard.test.js` 4 条护栏（browser 不 require `client/`、
+core 源码无 DOM 字样、删 DOM 全局后 core 仍能 require 并导出 `create`、core/browser 成对）。
+
 ```bash
 node apps/upup/server/main.js                    # upup 统一入口，5173（含 /study/ 与 /wiki/）
 ```
 
-测试：`cd apps/upup && node tests/web/run-all.js`（另见 `tests/study/run-all.js` 与 `tests/server/`）。
-详见 [`apps/README.md`](apps/README.md)。
+详见 [`apps/README.md`](apps/README.md)，验收与缺陷史见
+[`docs/superpowers/notes/2026-12-03-feature-modules-summary.md`](docs/superpowers/notes/2026-12-03-feature-modules-summary.md)。
 
 ## 开发守则
 

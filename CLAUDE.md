@@ -260,6 +260,28 @@ L4 modalities/                  模态之间禁互相 include
 零 npm 依赖、零构建（原生 ES2020 + DOM + Canvas），浏览器侧用 `client/cjs-loader.js` 加载
 CommonJS 模块 —— 测试与浏览器跑的是同一份源码。
 
+**功能类**：页面功能逻辑已抽成 `shared/features/<功能>/{core.js, browser.js}` 两层，共
+**52 个**功能目录（workbench 13 / 工具 10 / knowledge 10 / trip 3 / games 5 / aitimer 2 / study 9）：
+
+- `core.js` —— 零 DOM 逻辑核，`create(opts) -> {view, ...动作}`，动作返回新 vm；数据靠注入
+  （store / api / engine / ui），因此**可被小程序复用**（`setData(core.view())`）。
+- `browser.js` —— 浏览器渲染层，`mount(container, opts) -> {refresh, unmount, core}`；
+  只 require `shared/`，不 require `client/`，**不可跨端复用**（小程序侧要自己的 wxml）。
+
+页面在 `onMount` 里 `xxx.mount(容器)` 接入、`onUnmount` 里 `unmount()`；**换界面只需改调用**。
+
+加载通道有两个，不要混：workbench / knowledge / trip / games / aitimer 走 cjs-loader 的
+CommonJS 通道（页面 require 的功能类必须在模块 `browser.js` 的 `PRELOAD` 里按 core→browser
+预载）；**study 是例外** —— 功能类写成 UMD，靠 `client/study/index.html` 的 `<script>` 直挂
+`window.StudyHubFeatures.<功能>`，页面脚本先于它加载，所以页面必须在渲染时求值
+`currentFeature()`，不能在 IIFE 顶部缓存成常量。
+
+测试：`cd apps/upup && node tests/web/run-all.js`（另见 `tests/study/run-all.js`、
+`tests/server/`）。功能类三层门禁：`node tests/features/run-all.js` —— `tests/features/` 下
+**108 个套件**（52 功能 × core/browser + 搬家 2 + 架构护栏 1 + study 加载顺序 1）。
+`tests/features/architecture-guard.test.js` 4 条护栏：browser 不 require `client/`、core 源码
+无 DOM 字样、删 DOM 全局后 core 仍能 require 并导出 `create`、core/browser 成对。
+
 `aitimer` 模块是**唯一「数据在磁盘上」的模块** —— 读仓库根的 `ai-timer/`（AI 定时任务产物，
 被 `.gitignore` 忽略）。目录缺失时接口返回 200 + `exists: false`，前端显示空态。
 
@@ -271,4 +293,5 @@ node apps/upup/server/main.js
 cd apps/upup && node tests/web/run-all.js
 ```
 
-详见 [`apps/README.md`](apps/README.md)。
+详见 [`apps/README.md`](apps/README.md)；功能类验收与真实缺陷史见
+[`docs/superpowers/notes/2026-12-03-feature-modules-summary.md`](docs/superpowers/notes/2026-12-03-feature-modules-summary.md)。
