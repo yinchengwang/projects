@@ -17,8 +17,15 @@
   const A = window.StudyHub || window.AlgoPlan
   const el = A.el
 
-  /** 功能类 window 出口（UMD：浏览器里由 features/study/session/{core,browser}.js 挂载） */
-  const feature = (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.session) || null
+  /**
+   * 功能类 window 出口（UMD：浏览器里由 features/study/session/{core,browser}.js 挂载）。
+   *
+   * **必须 render 时求值**：index.html 里页面脚本先于功能类脚本加载，
+   * 在 IIFE 顶部取会把 null 固化下来，浏览器路径就整条失效。
+   */
+  function currentFeature() {
+    return (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.session) || null
+  }
 
   /**
    * 公共界面构件。浏览器里 ui.js 先加载挂 window.AlgoPlanUI；
@@ -393,12 +400,13 @@
    * @returns {Promise<void>}
    */
   async function render(view, extraWarnings) {
-    if (feature && typeof feature.mount === "function") {
+    const f = currentFeature()
+    if (f && typeof f.mount === "function") {
       // 浏览器路径：容器交功能类渲染，api / ui 由页面注入（不 require client/ 或 shared/ui.js）
       const host = document.createElement("div")
       view.textContent = ""
       view.appendChild(host)
-      const handle = feature.mount(host, {
+      const handle = f.mount(host, {
         api: A,
         ui: UI,
         onChanged: function () {},

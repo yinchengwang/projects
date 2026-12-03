@@ -2,8 +2,14 @@
 /**
  * study/answer/core.js —— 作答逻辑核（零 DOM）
  *
- * 数据来自 GET /study/api/bank、/study/api/problem/:id；写动作 POST
- * /study/api/attempt {problemId,code,language,mode}、/study/api/correction {problemId,text}。
+ * 数据来自 GET /study/api/bank、/study/api/units/:id；写动作 POST
+ * /study/api/units/:id/judge {code,language}、/study/api/correction {problemId,text}。
+ *
+ * 口径来源：P2 起旧的 GET /study/api/problem/:id 与 POST /study/api/attempt 已下线
+ * （见 server/study/api.js:8-11、api-units.js:129-132、api-unit-run.js:148-217），
+ * 真实端点是单元路由。view 的字段名保持不变（problem / statement / samples / totalCases），
+ * 只把取值来源改成单元响应：{unit, statement_html, cases}。
+ *
  * 页面已退役（P2），本功能类只作为可测实现保留。
  * UMD：浏览器挂 root.StudyHubFeatures.answer.Core，Node 下 module.exports。
  */
@@ -89,8 +95,17 @@
 
     function load (id) {
       if (id !== undefined) state.problemId = String(id || "")
-      return api.getJson("/study/api/problem/" + encodeURIComponent(state.problemId)).then(function (problem) {
-        state.problem = problem || {}
+      // 真实端点：GET /study/api/units/:id → {unit, statement_html, cases}
+      return api.getJson("/study/api/units/" + encodeURIComponent(state.problemId)).then(function (payload) {
+        // view 仍按「problem」口径取字段（problem.title / problem.cases / problem.statement），
+        // 这里把单元响应摊平成同一形状，退役页与旧断言都不用改字段名。
+        const p = payload || {}
+        const unit = p.unit || {}
+        state.problem = Object.assign({}, unit, {
+          // 单元接口同时给 markdown 原文与渲染后的 HTML，优先原文（页面按纯文本 pre 显示）
+          statement: String(unit.statement || p.statement_html || ""),
+          cases: p.cases || null,
+        })
         state.error = ""
         return view()
       }).catch(function (err) { state.error = String((err && err.message) || err); return view() })
@@ -98,12 +113,21 @@
 
     function attempt (body) {
       const payload = body || {}
-      return api.postJson("/study/api/attempt", {
-        problemId: state.problemId,
+      // 真实端点与 body 口径：POST /study/api/units/:id/judge {code, language}
+      return api.postJson("/study/api/units/" + encodeURIComponent(state.problemId) + "/judge", {
         code: String(payload.code || ""),
         language: payload.language || "cpp",
-        mode: payload.mode || "solve",
-      }).then(function (result) { state.verdict = result || null; return view() })
+      }).then(function (res) {
+        // 判题响应是 {verdict, passed, total, durationMs, message, failed, ...}，
+        // 面板纯函数读的是 passedCases / totalCases / failedCase，这里对齐字段。
+        const r = res || {}
+        state.verdict = Object.assign({}, r, {
+          passedCases: r.passed !== undefined ? r.passed : r.passedCases,
+          totalCases: r.total !== undefined ? r.total : r.totalCases,
+          failedCase: r.failed !== undefined ? r.failed : r.failedCase,
+        })
+        return view()
+      })
         .catch(function (err) {
           state.verdict = { verdict: "runtime_error", message: String((err && err.message) || err) }
           return view()

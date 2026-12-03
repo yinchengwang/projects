@@ -16,6 +16,22 @@ function findByClass (node, cls) {
   return walk(node)
 }
 
+/**
+ * 按属性语义查找（不用 children[i] 硬路径：布局一改数字就全错）。
+ * @param {object} node 根节点
+ * @param {string} name 属性名
+ * @param {string} value 属性值
+ * @returns {object|null}
+ */
+function findByAttr (node, name, value) {
+  function walk (n) {
+    if (n.attributes && n.attributes[name] === value) return n
+    for (const c of (n.children || [])) { const f = walk(c); if (f) return f }
+    return null
+  }
+  return walk(node)
+}
+
 const PAYLOAD = {
   unit: { id: "db:mvcc", title: "MVCC", track: "database", kind: "card", entry: { graded: "script" }, asserts: [] },
   statement_html: "<p>正文</p>",
@@ -36,8 +52,10 @@ test("mount 渲染左右两栏，load 后五种动作按钮就位", async functi
   assert.ok(findByClass(container, "unit-col-read"))
   assert.ok(findByClass(container, "unit-col-do"))
   assert.ok(findByClass(container, "unit-result"))
-  const run = findByClass(container, "unit-result") && container.children[1].children[1].children[0].children[3]
+  // 语义查找：按 id 找「运行断言」按钮，不靠 children[i] 硬路径
+  const run = findByAttr(container, "id", "unit-run")
   assert.ok(run, "运行断言按钮存在")
+  assert.equal(run.textContent, "运行断言")
   handle.unmount()
   assert.equal(container.children.length, 0)
 })

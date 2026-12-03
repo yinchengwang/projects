@@ -16,8 +16,15 @@
   const A = window.StudyHub
   const el = A.el
 
-  /** 功能类 window 出口（UMD：浏览器里由 features/study/supply/{core,browser}.js 挂载） */
-  const feature = (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.supply) || null
+  /**
+   * 功能类 window 出口（UMD：浏览器里由 features/study/supply/{core,browser}.js 挂载）。
+   *
+   * **必须 render 时求值**：index.html 里页面脚本先于功能类脚本加载，
+   * 在 IIFE 顶部取会把 null 固化下来，浏览器路径就整条失效。
+   */
+  function currentFeature() {
+    return (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.supply) || null
+  }
 
   /**
    * 公共界面构件。浏览器里 ui.js 先加载挂 window.StudyHubUI；
@@ -256,12 +263,13 @@
   A.pages.supply = {
     title: "供给",
     render: async function (view) {
-      if (feature && typeof feature.mount === "function") {
+      const f = currentFeature()
+      if (f && typeof f.mount === "function") {
         // 浏览器路径：功能类自己拉供给状态并渲染；api / ui 由页面注入
         const host = document.createElement("div")
         view.textContent = ""
         view.appendChild(host)
-        const handle = feature.mount(host, { api: A, ui: UI, onChanged: function () {} })
+        const handle = f.mount(host, { api: A, ui: UI, onChanged: function () {} })
         if (handle && typeof handle.load === "function") await handle.load()
         return
       }

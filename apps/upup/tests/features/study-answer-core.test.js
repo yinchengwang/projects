@@ -20,21 +20,30 @@ test("loadBank/load/attempt/correct 打真实端点", async function () {
     getJson: function (path) {
       calls.push(path)
       if (path === "/study/api/bank") return Promise.resolve({ items: [{ id: "lc1" }], total: 1 })
-      return Promise.resolve({ id: "lc1", title: "两数之和", cases: { total: 3, sample: [] }, statement: "题面" })
+      // 真实单元详情响应：{unit, statement_html, cases}
+      return Promise.resolve({
+        unit: { id: "lc1", title: "两数之和", kind: "problem" },
+        statement_html: "<p>题面</p>",
+        cases: { total: 3, sample: [] },
+      })
     },
-    postJson: function (path, body) { calls.push({ path: path, body: body }); return Promise.resolve({ verdict: "pass", diff: "d" }) },
+    postJson: function (path, body) { calls.push({ path: path, body: body }); return Promise.resolve({ verdict: "pass", passed: 1, total: 3, durationMs: 5, failed: null }) },
   }
   const core = harness.loadCore("shared/features/study/answer").create({ api: api })
   await core.loadBank()
   const vm = await core.load("lc1")
   assert.equal(vm.bankCount, 1)
   assert.equal(vm.problem.title, "两数之和")
-  assert.deepEqual(calls[1], "/study/api/problem/lc1")
-  await core.attempt({ code: "int main(){}", language: "cpp" })
+  assert.equal(vm.totalCases, 3)
+  assert.deepEqual(calls[1], "/study/api/units/lc1")
+  const judged = await core.attempt({ code: "int main(){}", language: "cpp" })
+  // 旧 /study/api/attempt 已下线，真实端点是单元判题路由，body 只收 {code, language}
   assert.deepEqual(calls[2], {
-    path: "/study/api/attempt",
-    body: { problemId: "lc1", code: "int main(){}", language: "cpp", mode: "solve" },
+    path: "/study/api/units/lc1/judge",
+    body: { code: "int main(){}", language: "cpp" },
   })
+  // 响应字段从 passed/total/failed 摊平到面板读的 passedCases/totalCases/failedCase
+  assert.equal(judged.verdictPanel.rows[0].value, "1 / 3 通过")
   await core.correct("错因")
   assert.deepEqual(calls[3], { path: "/study/api/correction", body: { problemId: "lc1", text: "错因" } })
 })
