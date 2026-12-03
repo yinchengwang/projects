@@ -298,10 +298,6 @@ module.exports = withTheme({
     this.setData({ history: stores.mockInterviews.getAll() })
   },
 
-  onUnmount () {
-    this.stopTimer()
-  },
-
   onPick (e) {
     const ds = e.currentTarget.dataset
     const field = ds.field

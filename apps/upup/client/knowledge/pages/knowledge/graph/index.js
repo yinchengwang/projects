@@ -249,13 +249,6 @@ module.exports = withTheme({
     if (this.__graph && this.__canvas) this.__graph.attachCanvas(this.__canvas)
   },
 
-  onUnmount () {
-    if (this.__graph) {
-      this.__graph.destroy()
-      this.__graph = null
-    }
-  },
-
   onShareAppMessage () {
     return { title: "Reading Radar · 知识图谱", path: "/knowledge/pages/knowledge/graph/index" }
   }

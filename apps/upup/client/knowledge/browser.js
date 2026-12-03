@@ -147,8 +147,10 @@
       page.data = initial
       page.state = Object.assign({}, initial)
       attach(page)
+      // onMount 里的 refresh()/syncTheme() 已经通过 setData 触发 draw()，
+      // 容器与功能内容此时都在 DOM 中；这里再 draw() 会清空重建整棵树，
+      // 让功能实例挂在被摘除的旧容器上，导致首屏空白。
       if (typeof currentPage.onMount === "function") currentPage.onMount(document.getElementById("app-main"))
-      draw()
       return currentPage
     })
   }

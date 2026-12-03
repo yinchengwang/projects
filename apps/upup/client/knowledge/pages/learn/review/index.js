@@ -189,38 +189,6 @@ module.exports = withTheme({
     })
   },
 
-  onMount: function (rootElement) {
-    this.rootElement = rootElement || this.rootElement
-    this.refresh()
-    syncTheme(this)
-
-    const originalSetData = this.setData
-    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
-      const self = this
-      let remounting = false
-      this.setData = function (patch) {
-        originalSetData.call(self, patch)
-        if (remounting) return
-        if (self.features && self.features.length) {
-          remounting = true
-          try {
-            self.__unmountFeatures()
-            self.__mountFeatures(self.rootElement)
-          } finally {
-            remounting = false
-          }
-        }
-      }
-      this.__wrappedSetData = this.setData
-      this.__wrappedOriginalSetData = originalSetData
-    }
-    this.__mountFeatures(this.rootElement)
-  },
-
-  onUnmount: function () {
-    this.__unmountFeatures()
-  },
-
   onLoad () {
     this.refresh()
   },

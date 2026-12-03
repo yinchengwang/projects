@@ -236,13 +236,6 @@ module.exports = withTheme({
     if (this.__radar && this.__canvas) this.__radar.attachCanvas(this.__canvas)
   },
 
-  onUnmount () {
-    if (this.__radar) {
-      this.__radar.destroy()
-      this.__radar = null
-    }
-  },
-
   onShareAppMessage () {
     return { title: "Reading Radar · 技术雷达", path: "/knowledge/pages/knowledge/radar/index" }
   }
