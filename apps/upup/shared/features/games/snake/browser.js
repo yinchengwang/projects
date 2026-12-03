@@ -10,7 +10,15 @@
  * 页面的 startLoop 驱动的是页面自己的 __game，legacy 画布与循环都失效 ——
  * 所以 tick 定时器必须收进功能类，否则功能类路径下蛇永远不动、永不 over。
  * 定时器按 core.view().speed 设间隔，速度变化（吃到食物后变快）时重启；
- * unmount 停表，over/won 后不再推进。opts.autoTick === false 可关掉（测试用）。
+ * unmount 停表，over/won 后不再推进。
+ *
+ * 开局同样收在本层：mount 只渲染，不调 core.start()（默认停在 ready，蛇静止），
+ * 必须由玩家点「开始」（或 opts.autoStart === true 直达链接）才真正开局。
+ * 否则「挂载即开局 → 撞死 → 页面写低分 → setData 重挂 → 再开局」会无限循环。
+ * 三个动作按钮同页面的 legacy 版本：开始/暂停/继续（同一按钮按 status 换文案与
+ * data-action）、重开；class 只用页面已有的 game-btn / game-btn primary / game-actions。
+ * opts.autoTick === false 保留「start 后也不自动推帧」的语义（测试 / 逐帧调试用），
+ * setInterval / clearInterval 亦可注入，测试不必依赖真实 100ms 定时器。
  */
 
 const createCore = require("./core.js").create
@@ -27,8 +35,11 @@ function clearChildren (node) {
 /**
  * @param {HTMLElement} container
  * @param {{engine?: object, adapter?: object, bestScore?: number, timeCap?: number,
- *          getContext?: Function, getSize?: Function, onChanged?: Function}} [opts]
- * @returns {{refresh: Function, unmount: Function, core: object, onKey: Function}}
+ *          autoStart?: boolean, autoTick?: boolean,
+ *          getContext?: Function, getSize?: Function, onChanged?: Function,
+ *          setInterval?: Function, clearInterval?: Function}} [opts]
+ * @returns {{refresh: Function, step: Function, unmount: Function, core: object,
+ *            onKey: Function, action: Function, getTimer: Function}}
  */
 function mount (container, opts) {
   const options = opts || {}
@@ -41,6 +52,8 @@ function mount (container, opts) {
   const getContext = options.getContext || function (canvas) { return canvas.getContext("2d") }
   const getSize = options.getSize || function () { return { w: 320, h: 240 } }
   const autoTick = options.autoTick !== false
+  const setTimer = options.setInterval || function (cb, ms) { return setInterval(cb, ms) }
+  const clearTimer = options.clearInterval || function (id) { clearInterval(id) }
   let destroyed = false
   let canvas = null
   let timer = null
@@ -75,10 +88,10 @@ function mount (container, opts) {
     })
   }
 
-  /** 停表：间隔变更、终局、卸载都走这里 */
+  /** 停表：间隔变更、暂停、终局、卸载都走这里 */
   function stopTimer () {
     if (timer !== null) {
-      clearInterval(timer)
+      clearTimer(timer)
       timer = null
       timerSpeed = 0
     }
@@ -96,6 +109,7 @@ function mount (container, opts) {
   /**
    * 按 vm.speed 同步定时器。
    * 速度没变就不动 —— 否则每次 refresh 都重建定时器，会把节奏拖慢。
+   * 只有 playing 态才有表：ready / paused / over 一律停表（棋盘内容保留）。
    */
   function syncTimer (vm) {
     if (!autoTick || destroyed || vm.status !== "playing") {
@@ -110,16 +124,44 @@ function mount (container, opts) {
     if (timer !== null && timerSpeed === speed) return
     stopTimer()
     timerSpeed = speed
-    timer = setInterval(step, speed)
+    timer = setTimer(step, speed)
   }
 
   function refresh () {
     if (destroyed) return
     const vm = core.view()
     scoreBar.textContent = "得分 " + vm.score + " · 最高 " + vm.best
+    // 主按钮：进行中显示「暂停」，暂停中显示「继续」，未开局 / 终局显示「开始」。
+    // 文案与 data-action 同步改，点击处理只读 data-action，不另存状态。
+    const playing = vm.status === "playing"
+    actionBtn.textContent = playing ? "暂停" : (vm.status === "paused" ? "继续" : "开始")
+    actionBtn.setAttribute("data-action", playing ? "pause" : "start")
     draw(vm)
     if (options.onChanged) options.onChanged(vm)
     syncTimer(vm)
+  }
+
+  /**
+   * 按 data-action 派发玩家动作。
+   * start：ready / over 时开新局；paused 时继续（按当前 speed 重新起表）。
+   * pause：进行中暂停，停表但保留棋盘。
+   * restart：任意状态重开一局。
+   * @param {string} name start|pause|restart
+   */
+  function action (name) {
+    if (destroyed) return core.view()
+    const current = core.view().status
+    if (name === "pause") {
+      core.pause()
+    } else if (name === "restart") {
+      core.start()
+    } else if (current === "paused") {
+      core.resume()
+    } else {
+      core.start()
+    }
+    refresh()
+    return core.view()
   }
 
   function onKey (event) {
@@ -134,7 +176,13 @@ function mount (container, opts) {
   }
 
   const size = getSize()
-  canvas = ui.el("canvas", { class: "game-canvas" })
+  // 位图尺寸必须和绘制坐标系一致：draw() 按 getSize() 的坐标画，
+  // 不传 width/height 时 <canvas> 默认 300×150，CSS 再拉伸 → 坐标系与位图错位。
+  canvas = ui.el("canvas", {
+    class: "game-canvas",
+    width: String(size.w),
+    height: String(size.h)
+  })
   const scoreBar = ui.el("div", { class: "snake-score" })
   const dirButtons = ["up", "down", "left", "right"].map(function (d) {
     const label = { up: "↑", down: "↓", left: "←", right: "→" }[d]
@@ -142,11 +190,18 @@ function mount (container, opts) {
     button.addEventListener("click", function () { core.move(d); refresh() })
     return button
   })
+  const actionBtn = ui.el("button", { class: "game-btn primary", "data-action": "start", text: "开始" })
+  actionBtn.addEventListener("click", function () { action(actionBtn.getAttribute("data-action")) })
+  const restartBtn = ui.el("button", { class: "game-btn", "data-action": "restart", text: "重开" })
+  restartBtn.addEventListener("click", function () { action("restart") })
+
   container.appendChild(scoreBar)
   container.appendChild(ui.el("div", { class: "game-canvas-wrap" }, [canvas]))
   container.appendChild(ui.el("div", { class: "game-dirs" }, dirButtons))
+  container.appendChild(ui.el("div", { class: "game-actions" }, [actionBtn, restartBtn]))
 
-  core.start()
+  // 默认停在 ready：只有显式 autoStart 才直达开局（测试 / 直达链接）
+  if (options.autoStart === true) core.start()
   refresh()
 
   if (typeof window !== "undefined" && window.addEventListener) {
@@ -156,6 +211,7 @@ function mount (container, opts) {
   return {
     refresh: refresh,
     step: step,
+    action: action,
     unmount: function () {
       destroyed = true
       stopTimer()
@@ -163,7 +219,8 @@ function mount (container, opts) {
       clearChildren(container)
     },
     core: core,
-    onKey: onKey
+    onKey: onKey,
+    getTimer: function () { return timer }
   }
 }
 
