@@ -11,7 +11,7 @@
  * 真实 state 字段是 board/moves/score/goals/status/stars（status 由本核维护）。
  * 判定胜负优先 adapter.isWin / adapter.isOver（不用 match3.complete 事件——
  * 引擎 move 不推进回合，事件几乎不会自然触发）。
- * vm 对外字段：cells/moves/score/goals/status/won/over/stars/level/chapterName。
+ * vm 对外字段：cells/moves/score/goals/status/won/over/stars/level/chapterName/levelTypeName。
  */
 
 /**
@@ -63,10 +63,12 @@ function create (opts) {
         emoji: g.type === "score" ? "⭐" : (meta ? meta.emoji : "❓")
       }
     })
+    const typeInfo = engine.LEVEL_TYPE_INFO ? engine.LEVEL_TYPE_INFO[config.type] : null
     return {
       status: state.status,
       level: state.level,
       chapterName: chapter ? chapter.name : "",
+      levelTypeName: typeInfo && typeInfo.name ? typeInfo.name : "",
       cells: buildCells(),
       moves: Number((game && game.moves) || 0),
       maxMoves: Number((game && game.maxMoves) || 0),
@@ -112,6 +114,19 @@ function create (opts) {
   }
 
   /**
+   * 同步目标进度（同源页面 applyRemoval 的口径）：
+   * score 类 current 取当前分数，元素类取 collected[type] 的累计收集数。
+   */
+  function syncGoals () {
+    if (!game || !Array.isArray(game.goals)) return
+    const collected = game.collected || {}
+    game.goals.forEach(function (g) {
+      if (g.type === "score") g.current = Number(game.score) || 0
+      else g.current = Number(collected[g.type]) || 0
+    })
+  }
+
+  /**
    * 交换两格并完成一个回合。
    * @param {string} pos1 "row,col"
    * @param {string} pos2 "row,col"
@@ -121,13 +136,48 @@ function create (opts) {
     if (!engine.isValidSwap(game.board, pos1, pos2)) return view()
     engine.doSwap(game.board, pos1, pos2)
 
-    const matches = engine.findMatches(game.board) || []
-    if (matches.length) {
-      let removed = 0
-      matches.forEach(function (m) { removed += (m.cells || []).length })
-      const gain = engine.calculateScore ? engine.calculateScore(removed, 1) : removed * 10
+    // 连锁结算，最多 64 次（同源页面 resolveMatches 的 guard）；
+    // 每轮消除后同步目标，按 combo 计分，再下落找下一轮匹配。
+    let current = engine.findMatches(game.board) || []
+    for (let combo = 1; combo <= 64 && current.length > 0; combo++) {
+      const positions = new Set()
+      current.forEach(function (m) { (m.cells || []).forEach(function (p) { positions.add(p) }) })
+      if (engine.analyzeMatchShape) {
+        const shape = engine.analyzeMatchShape(current)
+        let special = null
+        let specialPos = null
+        if (shape.line5 && shape.line5.length) {
+          special = engine.SpecialType && engine.SpecialType.RAINBOW
+          specialPos = shape.line5[0]
+        } else if (shape.intersections && shape.intersections.length) {
+          special = engine.SpecialType && engine.SpecialType.BOMB
+          specialPos = shape.intersections[0]
+        } else if (shape.line4 && shape.line4.length) {
+          special = engine.SpecialType && engine.SpecialType.ROW_CLEAR
+          specialPos = shape.line4[0]
+        }
+        if (special && specialPos && engine.triggerSpecial) {
+          engine.triggerSpecial(game.board, specialPos, special).forEach(function (p) { positions.add(p) })
+        }
+      }
+      positions.forEach(function (pos) {
+        const parts = String(pos).split(",").map(Number)
+        const cell = game.board[parts[0]] && game.board[parts[0]][parts[1]]
+        if (!cell) return
+        if (cell.element) {
+          game.collected = game.collected || {}
+          game.collected[cell.element] = (Number(game.collected[cell.element]) || 0) + 1
+          cell.element = null
+        }
+        cell.gem = null
+        cell.special = null
+      })
+      syncGoals()
+      const gain = engine.calculateScore ? engine.calculateScore(positions.size, combo) : positions.size * 10
       game.score = (Number(game.score) || 0) + gain
+      syncGoals()
       if (engine.dropGems) engine.dropGems(game.board)
+      current = engine.findMatches(game.board) || []
     }
     game.moves = Math.max(0, (Number(game.moves) || 0) - 1)
     state.selected = ""

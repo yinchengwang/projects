@@ -50,3 +50,39 @@ test("前后篇链接由 core 导航数据生成，unmount 清空", function () 
   handle.unmount()
   assert.equal(container.children.length, 0)
 })
+
+test("只注入 api 时 mount 按 docId 异步拉正文，兑现后显示真实标题/正文", async function () {
+  const container = global.document.createElement("div")
+  const doc = { id: "d2", title: "异步加载的真实文档", date: "2026-12-03", body: "真实正文内容", size: 4096 }
+  const api = { getDoc: function (id) {
+    assert.equal(id, "d2")
+    return Promise.resolve({ doc: doc })
+  } }
+  const mdBlock = function (md) {
+    const node = global.document.createElement("div")
+    node.className = "aitimer-md"
+    node.textContent = String(md || "")
+    return node
+  }
+  const handle = harness.loadBrowser("shared/features/aitimer/doc").mount(container, {
+    docId: "d2", api: api, mdBlock: mdBlock
+  })
+  assert.equal(handle.core.view().title, "")
+  await new Promise(function (resolve) { setTimeout(resolve, 0) })
+  assert.equal(handle.core.view().title, "异步加载的真实文档")
+  assert.match(container.textContent, /异步加载的真实文档/)
+  assert.match(container.textContent, /真实正文内容/)
+  assert.doesNotMatch(container.textContent, /文档不存在/)
+})
+
+test("返回句柄带 load，可再次拉数据并重绘", async function () {
+  const container = global.document.createElement("div")
+  const api = { getDoc: function (id) { return Promise.resolve({ doc: { id: id, title: "再次加载", body: "新正文" } }) } }
+  const handle = harness.loadBrowser("shared/features/aitimer/doc").mount(container, {
+    api: api, mdBlock: function () { return global.document.createElement("div") }
+  })
+  assert.equal(typeof handle.load, "function")
+  const vm = await handle.load("d3")
+  assert.equal(vm.title, "再次加载")
+  assert.match(container.textContent, /再次加载/)
+})

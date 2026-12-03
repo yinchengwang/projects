@@ -6,6 +6,8 @@
  * aitimer-md / aitimer-nav / aitimer-nav-link / aitimer-nav-empty / aitimer-note /
  * aitimer-links / aitimer-link）。core 只管数据与前后篇定位；Markdown → DOM 由
  * 注入的 mdBlock(md, md2html) 完成，不 require client/ 下的文件。
+ *
+ * 数据在磁盘上：只注入 api（不注入 doc）时，mount 会按 docId 异步拉正文并重绘。
  */
 
 const createCore = require("./core.js").create
@@ -115,9 +117,17 @@ function mount (container, opts) {
     if (options.onChanged) options.onChanged(vm)
   }
 
+  /** 拉数据后重绘（同源 series/browser.js 的 load 写法） */
+  function load (id) {
+    return core.loadDoc(id).then(function () { refresh(); return core.view() })
+  }
+
   refresh()
+  // 只注入 api 时先渲染空态，拿到 docId 就异步取正文，兑现后重绘
+  if (options.docId && typeof core.loadDoc === "function") load(options.docId)
+
   return {
-    refresh: refresh,
+    refresh: refresh, load: load,
     unmount: function () { destroyed = true; clearChildren(container) },
     core: core
   }

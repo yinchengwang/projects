@@ -34,7 +34,14 @@ function fakeEngine (cfg) {
     dropGems: function () { this.calls.push(["drop"]) },
     getChapterByLevel: function (lv) { return match3.getChapterByLevel(lv) },
     getLevelConfig: function (lv) { return match3.getLevelConfig(lv) },
-    checkGoalsComplete: function (s) { return c.winOnSwap === true },
+    LEVEL_TYPE_INFO: match3.LEVEL_TYPE_INFO,
+    SpecialType: match3.SpecialType,
+    analyzeMatchShape: match3.analyzeMatchShape,
+    triggerSpecial: function () { return [] },
+    checkGoalsComplete: function (state) {
+      if (c.winOnSwap) return true
+      return state.goals.every(function (g) { return Number(g.current) >= Number(g.target) })
+    },
     calculateStars: function () { return 3 }
   }
 }
@@ -73,6 +80,8 @@ test("有匹配时算分并下落，目标达成后置 won 且判胜用 adapter.
     matches: [{ cells: ["0,0", "0,1", "0,2"], direction: "h" }],
     winOnSwap: true
   })
+  // 下落一次后不再给匹配，避免连锁重复计分（本例只验单次 3 连）
+  engine.dropGems = function () { engine.calls.push(["drop"]); engine.findMatches = function () { return [] } }
   const core = load({ engine: engine, adapter: adapter.getAdapter("match3") })
   core.start(1)
   const vm = core.swap("0,0", "0,1")
@@ -118,4 +127,61 @@ test("真实引擎冒烟：章节/关卡配置可从真实模块取到", functio
   const vm = core.start(1)
   assert.equal(vm.cells.length, 81)
   assert.equal(vm.chapterName, "魔法森林")
+  assert.equal(vm.levelTypeName, "普通关", "view 应暴露引擎 LEVEL_TYPE_INFO 的关卡类型名")
+})
+
+/** 造一个无三连的固定棋盘（(r+c)%6 行/列都递增），再摆出确定的交换局面 */
+function fixedBoard (board) {
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      board[r][c] = match3.createGemCell((r + c) % 6)
+    }
+  }
+  // 第 0 行 [1,1,2,1]：交换 (0,2)↔(0,3) 后成三连 [1,1,1,2]
+  ;[[0, 0, 1], [0, 1, 1], [0, 2, 2], [0, 3, 1]].forEach(function (x) {
+    board[x[0]][x[1]].gem = x[2]
+  })
+}
+
+test("真实引擎通关：swap 同步 goals 后 score/元素目标达成即 won", function () {
+  const core = load({ engine: match3, adapter: adapter.getAdapter("match3") })
+  core.start(1)
+  const g = core.state.game
+  fixedBoard(g.board)
+  g.board[0][0].element = "coin" // 被消除时计入 collected.coin
+  g.snails = []
+  g.moves = 10
+  g.goals = [
+    { type: "score", target: 1, current: 0 },
+    { type: "coin", target: 1, current: 0 }
+  ]
+  const vm = core.swap("0,2", "0,3")
+  assert.ok(vm.score > 0, "三连应计分")
+  assert.equal(vm.goals[0].current, vm.score, "score 类目标应同步为当前分数")
+  assert.equal(vm.goals[1].current, 1, "元素类目标应同步为 collected[type]")
+  assert.equal(vm.won, true, "真实引擎 checkGoalsComplete 应判通关")
+  assert.equal(vm.status, "won")
+})
+
+test("连锁：按真实计分公式累加 combo 加成，且循环最多 64 次", function () {
+  let calls = 0
+  const engine = fakeEngine()
+  engine.calculateScore = match3.calculateScore // 真实公式：combo>1 有 0.5×combo 加成
+  engine.findMatches = function () { calls++; return calls <= 2 ? [{ cells: ["0,0", "0,1", "0,2"], direction: "h" }] : [] }
+  const core = load({ engine: engine, adapter: adapter.getAdapter("match3") })
+  core.start(1)
+  const vm = core.swap("0,0", "0,1")
+  assert.equal(calls, 3, "两轮匹配 + 一次终止探测")
+  assert.equal(engine.calls.filter(function (c) { return c[0] === "drop" }).length, 2)
+  // 第 1 轮 3×10×1=30；第 2 轮 3×10×(1+2×0.5)=60
+  assert.equal(vm.score, 90, "应计入第二轮连锁加成")
+
+  let forever = 0
+  const stuck = fakeEngine()
+  stuck.calculateScore = match3.calculateScore
+  stuck.findMatches = function () { forever++; return [{ cells: ["0,0", "0,1", "0,2"], direction: "h" }] }
+  const core2 = load({ engine: stuck, adapter: adapter.getAdapter("match3") })
+  core2.start(1)
+  core2.swap("0,0", "0,1")
+  assert.equal(forever, 65, "guard 上限 64 轮 + 末尾一次探测，不会死循环")
 })

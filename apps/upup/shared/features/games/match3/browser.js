@@ -73,8 +73,8 @@ function mount (container, opts) {
         ui.el("div", { class: "game-goals" }, goals),
         grid,
         ui.el("div", { class: "game-actions" }, [
-          ui.el("button", { class: "game-btn primary", text: "重玩本关", onclick: function () { core.retry(); refresh() } }),
-          ui.el("button", { class: "game-btn", text: "返回章节", onclick: function () { core.view(); refresh() } })
+          ui.el("button", { class: "game-btn primary", text: "重玩本关", onclick: function () { core.retry(); refresh() } })
+          // 本功能类没有章节列表视图，移除无副作用的「返回章节」按钮（保留重玩入口）
         ])
       ]
     }))
