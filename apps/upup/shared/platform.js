@@ -202,6 +202,23 @@
    * ============================================================ */
 
   /**
+   * 取 history 宿主。
+   *
+   * 浏览器里必须取 `window`：浏览器**没有** `global` 这个标识符（`global` 只是
+   * Node 的别名），写 `global.history` 会直接抛 `ReferenceError: global is not
+   * defined`，navigateTo / navigateBack / switchTab 三个导航 API 全线失效。
+   *
+   * 只有 Node 单测环境没有 window，此时回落到全局对象上的 history 桩
+   * （浏览器里 window 必然存在，永远走第一条分支）。
+   * @returns {object|null}
+   */
+  function getHistory () {
+    if (typeof window !== "undefined" && window.history) return window.history
+    if (typeof globalThis !== "undefined" && globalThis.history) return globalThis.history
+    return null
+  }
+
+  /**
    * 压栈跳转。接受字符串或 `{url}` 对象，兼容旧调用形状。
    * 小程序风格的 `/pages/...` 会补上 `/workbench` 前缀。
    * @param {string|{url:string}} target
@@ -209,13 +226,15 @@
   function navigateTo (target) {
     const url = normalizeUrl(target)
     if (!url || !isBrowser) return
-    global.history.pushState({ url: url }, "", url)
+    const history = getHistory()
+    if (history) history.pushState({ url: url }, "", url)
   }
 
   /** 回退一步 */
   function navigateBack () {
     if (!isBrowser) return
-    global.history.back()
+    const history = getHistory()
+    if (history) history.back()
   }
 
   /**
@@ -225,7 +244,8 @@
   function switchTab (target) {
     const url = normalizeUrl(target)
     if (!url || !isBrowser) return
-    global.history.replaceState({ url: url }, "", url)
+    const history = getHistory()
+    if (history) history.replaceState({ url: url }, "", url)
   }
 
   /**
