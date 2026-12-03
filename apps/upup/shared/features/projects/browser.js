@@ -27,12 +27,6 @@ function mount (container, opts) {
   function notify (vm) { if (options.onChanged) options.onChanged(vm) }
   function commit () { refresh(); notify(core.view()) }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -44,7 +38,7 @@ function mount (container, opts) {
         ui.el("div", { class: "wb-chip-row" }, item.techStack.map(function (tag) { return ui.pill(tag) })),
         ui.el("p", { class: "wb-muted", text: item.highlights.join(" · ") }),
         ui.progressBar(item.percent, { color: item.color }),
-        actionButton("progress", "更新进度", item.id, function () {
+        ui.actionButton("progress", "更新进度", item.id, function () {
           platform.showModal({
             title: "更新项目进度",
             editable: true,
@@ -58,7 +52,7 @@ function mount (container, opts) {
             commit()
           })
         }),
-        actionButton("remove", "删除", item.id, function () {
+        ui.actionButton("remove", "删除", item.id, function () {
           platform.showModal({
             title: "删除这个项目？",
             content: "「" + item.name + "」删除后无法恢复。",

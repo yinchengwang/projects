@@ -27,12 +27,6 @@ function mount (container, opts) {
   function notify () { if (options.onChanged) options.onChanged(core.view()) }
   function commit () { refresh(); notify() }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -42,7 +36,7 @@ function mount (container, opts) {
         ui.el("strong", { text: item.title }),
         ui.el("p", { class: "wb-muted", text: item.categoryLabel + " · " + item.typeLabel + " · " + "★".repeat(item.stars) }),
         ui.el("p", { class: "wb-record-preview", text: item.excerpt }),
-        actionButton("open", "打开", item.id, function () {
+        ui.actionButton("open", "打开", item.id, function () {
           const result = core.open(item.id)
           if (!result.url) {
             platform.showToast({ title: "没有可打开的链接", icon: "none" })
@@ -51,12 +45,12 @@ function mount (container, opts) {
           if (typeof options.openUrl === "function") options.openUrl(result.url)
           notify()
         }),
-        actionButton("archive", item.archived ? "取消归档" : "归档", item.id, function () {
+        ui.actionButton("archive", item.archived ? "取消归档" : "归档", item.id, function () {
           core.archive(item.id)
           platform.showToast({ title: item.archived ? "已取消归档" : "已归档", icon: "none" })
           commit()
         }),
-        actionButton("remove", "删除", item.id, function () {
+        ui.actionButton("remove", "删除", item.id, function () {
           platform.showModal({
             title: "删除资源？",
             content: "「" + item.title + "」删除后无法恢复。",

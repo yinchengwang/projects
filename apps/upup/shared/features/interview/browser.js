@@ -26,12 +26,6 @@ function mount (container, opts) {
   function notify () { if (options.onChanged) options.onChanged(core.view()) }
   function commit () { refresh(); notify() }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -41,17 +35,17 @@ function mount (container, opts) {
         ui.el("strong", { text: item.question }),
         ui.el("p", { class: "wb-muted", text: item.categoryLabel + " · " + item.difficultyLabel }),
         ui.el("p", { class: "wb-record-preview", text: item.excerpt }),
-        actionButton("favorite", item.starred ? "取消收藏" : "收藏", item.id, function () {
+        ui.actionButton("favorite", item.starred ? "取消收藏" : "收藏", item.id, function () {
           core.toggle(item.id)
           platform.showToast({ title: item.starred ? "已取消收藏" : "已收藏", icon: "none" })
           commit()
         }),
-        actionButton("review", "复习 " + item.reviewCount + " 次", item.id, function () {
+        ui.actionButton("review", "复习 " + item.reviewCount + " 次", item.id, function () {
           core.toggleReview(item.id)
           platform.showToast({ title: "已记录复习", icon: "success" })
           commit()
         }),
-        actionButton("remove", "删除", item.id, function () {
+        ui.actionButton("remove", "删除", item.id, function () {
           platform.showModal({
             title: "删除题目？",
             content: "「" + item.question + "」删除后无法恢复。",

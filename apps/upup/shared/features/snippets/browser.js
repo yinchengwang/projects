@@ -13,13 +13,8 @@
 const createCore = require("./core.js").create
 const ui = require("../../ui.js")
 const platform = require("../../platform.js")
-
-function parseTags (text) {
-  return String(text || "")
-    .split(/[,，、\s]+/)
-    .map(function (t) { return t.trim().replace(/^#/, "") })
-    .filter(function (t) { return !!t })
-}
+// 标签解析（逗号、顿号、空格分隔，去 # 前缀）已抽到 shared/core/format.js
+const fmt = require("../../core/format.js")
 
 /**
  * 把代码片段功能挂到容器上。
@@ -34,12 +29,6 @@ function mount (container, opts) {
   function notify () { if (options.onChanged) options.onChanged(core.view()) }
   function commit () { refresh(); notify() }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -50,12 +39,12 @@ function mount (container, opts) {
         ui.el("p", { class: "wb-muted", text: item.languageLabel + " · " + item.time + " · " + item.lineCount + " 行" }),
         ui.el("p", { class: "wb-record-preview", text: item.excerpt }),
         ui.el("div", { class: "wb-chip-row" }, item.tags.map(function (tag) { return ui.pill(tag) })),
-        actionButton("favorite", item.favorite ? "取消收藏" : "收藏", item.id, function () {
+        ui.actionButton("favorite", item.favorite ? "取消收藏" : "收藏", item.id, function () {
           core.toggle(item.id)
           platform.showToast({ title: item.favorite ? "已取消收藏" : "已收藏", icon: "none" })
           commit()
         }),
-        actionButton("copy", "复制", item.id, function () {
+        ui.actionButton("copy", "复制", item.id, function () {
           const result = core.copy(item.id)
           if (!result.code) {
             platform.showToast({ title: "没有可复制的代码", icon: "none" })
@@ -66,7 +55,7 @@ function mount (container, opts) {
           })
           notify()
         }),
-        actionButton("remove", "删除", item.id, function () {
+        ui.actionButton("remove", "删除", item.id, function () {
           platform.showModal({
             title: "删除片段？",
             content: "「" + item.title + "」删除后无法恢复。",
@@ -99,7 +88,7 @@ function mount (container, opts) {
           const title = String(parts[0] || "").trim()
           const code = String(parts.slice(1).join(";") || "")
           if (!title || !code.trim()) return
-          core.add({ title: title, code: code, language: "typescript", tags: parseTags("") })
+          core.add({ title: title, code: code, language: "typescript", tags: fmt.parseTags("") })
           commit()
         })
       }

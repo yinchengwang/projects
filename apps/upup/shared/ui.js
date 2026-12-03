@@ -178,6 +178,23 @@
   }
 
   /**
+   * 卡片内的动作按钮。
+   *
+   * 功能类给列表项加操作入口时反复用同一个形状：`btn` class + `data-action` + `data-id`。
+   * 抽在这里是因为纯 DOM 构造、无参数化成本（与「15 页各复制 setData 包装不抽」不同）。
+   * @param {string} action 动作名，写进 data-action
+   * @param {string} label 按钮文案
+   * @param {string} id 记录 id，写进 data-id
+   * @param {Function} handler 点击处理
+   * @returns {object} 按钮节点
+   */
+  function actionButton (action, label, id, handler) {
+    const button = el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
+    button.addEventListener("click", handler)
+    return button
+  }
+
+  /**
    * 把页面挂到容器上。
    *
    * 页面形状：{ data, render(state) → 节点, on? }
@@ -240,6 +257,7 @@
     kv: kv,
     empty: empty,
     progressBar: progressBar,
+    actionButton: actionButton,
     mount: mount,
     rerender: rerender,
     clear: clear

@@ -14,14 +14,8 @@
 const createCore = require("./core.js").create
 const ui = require("../../ui.js")
 const platform = require("../../platform.js")
-
-/** 解析标签：逗号、顿号、空格分隔，去 # 前缀（同 notes/detail.js:112-117） */
-function parseTags (text) {
-  return String(text || "")
-    .split(/[,，、\s]+/)
-    .map(function (t) { return t.trim().replace(/^#/, "") })
-    .filter(function (t) { return !!t })
-}
+// 标签解析（逗号、顿号、空格分隔，去 # 前缀）已抽到 shared/core/format.js
+const fmt = require("../../core/format.js")
 
 /**
  * 把技术笔记功能挂到容器上。
@@ -37,12 +31,6 @@ function mount (container, opts) {
   function notify (vm) { if (options.onChanged) options.onChanged(vm) }
   function commit (vm) { refresh(); notify(vm) }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -54,12 +42,12 @@ function mount (container, opts) {
         ui.el("p", { class: "wb-record-preview", text: item.excerpt }),
         ui.el("div", { class: "wb-chip-row" }, item.tags.map(function (tag) { return ui.pill(tag) }))
       ]
-      children.push(actionButton("pin", item.pinned ? "取消置顶" : "置顶", item.id, function () {
+      children.push(ui.actionButton("pin", item.pinned ? "取消置顶" : "置顶", item.id, function () {
         core.togglePin(item.id)
         platform.showToast({ title: item.pinned ? "已取消置顶" : "已置顶", icon: "none" })
         commit(core.view())
       }))
-      children.push(actionButton("remove", "删除", item.id, function () {
+      children.push(ui.actionButton("remove", "删除", item.id, function () {
         platform.showModal({
           title: "删除笔记？",
           content: "「" + item.title + "」删除后无法恢复。",
@@ -98,7 +86,7 @@ function mount (container, opts) {
             title: title,
             content: content,
             category: "frontend",
-            tags: parseTags("")
+            tags: fmt.parseTags("")
           })
           commit(core.view())
         })

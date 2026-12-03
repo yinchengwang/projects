@@ -42,10 +42,23 @@ function truncate (str, n) {
   return str.length > n ? str.slice(0, n) + '…' : str
 }
 
+/**
+ * 把逗号/顿号/空格分隔的标签串解析成数组，并去掉 # 前缀。
+ * @param {string} text
+ * @returns {string[]}
+ */
+function parseTags (text) {
+  return String(text || '')
+    .split(/[,，、\s]+/)
+    .map(function (t) { return t.trim().replace(/^#/, '') })
+    .filter(function (t) { return !!t })
+}
+
 module.exports = {
   clamp: clamp,
   percent: percent,
   duration: duration,
   bytes: bytes,
-  truncate: truncate
+  truncate: truncate,
+  parseTags: parseTags
 }

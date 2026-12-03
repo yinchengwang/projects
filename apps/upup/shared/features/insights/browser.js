@@ -26,12 +26,6 @@ function mount (container, opts) {
   function notify (vm) { if (options.onChanged) options.onChanged(vm) }
   function commit () { refresh(); notify(core.view()) }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -57,12 +51,12 @@ function mount (container, opts) {
         ui.el("button", { class: "wb-insight-content", text: item.content }),
         ui.el("p", { class: "wb-muted", text: item.time + (item.pinned ? " · 置顶" : "") + (item.archived ? " · 已归档" : "") }),
         ui.el("div", { class: "wb-chip-row" }, item.tags.map(function (tag) { return ui.pill("#" + tag) })),
-        actionButton("togglePin", item.pinned ? "取消置顶" : "置顶", item.id, function () {
+        ui.actionButton("togglePin", item.pinned ? "取消置顶" : "置顶", item.id, function () {
           core.togglePin(item.id)
           platform.showToast({ title: item.pinned ? "已取消置顶" : "已置顶", icon: "success" })
           commit()
         }),
-        actionButton("remove", "删除", item.id, function () {
+        ui.actionButton("remove", "删除", item.id, function () {
           platform.showModal({
             title: "删除这条闪念？",
             content: "删除后无法恢复。",

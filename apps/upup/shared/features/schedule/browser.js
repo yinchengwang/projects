@@ -26,12 +26,6 @@ function mount (container, opts) {
   function notify (vm) { if (options.onChanged) options.onChanged(vm) }
   function commit () { refresh(); notify(core.view()) }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -41,12 +35,12 @@ function mount (container, opts) {
         ui.el("strong", { text: item.title }),
         ui.el("p", { class: "wb-muted", text: item.dateLabel + " " + item.timeLabel + (item.location ? " · " + item.location : "") }),
         ui.el("p", { class: "wb-record-preview", text: item.note || (item.reminder ? "已设提醒" : "无提醒") }),
-        actionButton("toggle", item.done ? "取消完成" : "完成", item.id, function () {
+        ui.actionButton("toggle", item.done ? "取消完成" : "完成", item.id, function () {
           core.toggle(item.id)
           platform.vibrateShort({ type: "light" })
           commit()
         }),
-        actionButton("remove", "删除", item.id, function () {
+        ui.actionButton("remove", "删除", item.id, function () {
           platform.showModal({
             title: "删除这条日程？",
             content: "「" + item.title + "」删除后无法恢复。",

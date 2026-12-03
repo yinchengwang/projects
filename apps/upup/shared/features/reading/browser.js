@@ -27,12 +27,6 @@ function mount (container, opts) {
   function notify (vm) { if (options.onChanged) options.onChanged(vm) }
   function commit () { refresh(); notify(core.view()) }
 
-  function actionButton (action, label, id, handler) {
-    const button = ui.el("button", { class: "btn", "data-action": action, "data-id": id, text: label })
-    button.addEventListener("click", handler)
-    return button
-  }
-
   function refresh () {
     if (destroyed) return
     ui.clear(container)
@@ -43,7 +37,7 @@ function mount (container, opts) {
         ui.el("p", { class: "wb-muted", text: item.statusLabel + " · " + item.author }),
         ui.el("p", { class: "wb-record-preview", text: item.progressText + (item.rating ? " · ★".repeat(item.rating) : "") }),
         ui.progressBar(item.percent, { color: item.color }),
-        actionButton("progress", "更新进度", item.id, function () {
+        ui.actionButton("progress", "更新进度", item.id, function () {
           platform.showModal({
             title: "更新阅读进度",
             editable: true,
@@ -57,7 +51,7 @@ function mount (container, opts) {
             commit()
           })
         }),
-        actionButton("remove", "删除", item.id, function () {
+        ui.actionButton("remove", "删除", item.id, function () {
           platform.showModal({
             title: "删除这本书？",
             content: "「" + item.title + "」删除后无法恢复。",
