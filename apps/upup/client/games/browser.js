@@ -51,6 +51,15 @@
     "/shared/games/share.js",
     "/shared/games/engine-adapter.js",
     "/shared/games/api.js",
+    // games 功能类：core 先于 browser，且都在页面之前预载。
+    "/shared/features/games/snake/core.js",
+    "/shared/features/games/snake/browser.js",
+    "/shared/features/games/sudoku/core.js",
+    "/shared/features/games/sudoku/browser.js",
+    "/shared/features/games/match3/core.js",
+    "/shared/features/games/match3/browser.js",
+    "/shared/features/games/leaderboard/core.js",
+    "/shared/features/games/leaderboard/browser.js",
     "/games/pages/common.js"
   ]
 
@@ -123,8 +132,11 @@
       currentPage = page
       currentPage.state = Object.assign({}, currentPage.data)
       attach(currentPage)
+      // onMount 里的 refresh()/setData 已通过 draw() 渲染出容器并挂好功能实例；
+      // 这里再 draw() 会清空重建整棵树，把功能实例挂着的容器从 DOM 摘除，
+      // 而 games 模块不像 workbench 那样在 onMount 后调 onLoad/onShow，没有
+      // 后续 setData 触发重挂 → 首屏空白。
       if (typeof currentPage.onMount === "function") currentPage.onMount(document.getElementById("app-main"))
-      draw()
       return currentPage
     })
   }

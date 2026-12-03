@@ -9,6 +9,7 @@
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
 const common = require("./common.js")
+const leaderboardFeature = require("../../../shared/features/games/leaderboard/browser.js")
 
 const PAGE = {
   data: {
@@ -20,11 +21,92 @@ const PAGE = {
     loading: false
   },
 
-  onMount: function () {
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
+    const self = this
     this.refresh()
+
+    const originalSetData = this.setData
+    // browser.js 的 setData 会清空重建 #app-main；用函数引用判定避免 CJS 单例二次进入形成包装链。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        // 重入守卫：页面内部写快照不应再次触发卸载/重挂。
+        if (self.__remounting) return
+        if (self.features && self.features.length) {
+          self.__remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            self.__remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
+  /** 测试桩 document.body 没有 querySelector，取不到容器就返回 null */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#gm-feature-root")
+  },
+
+  /** 只写 data / state，不触发整树重绘 */
+  __assignData: function (patch) {
+    Object.keys(patch || {}).forEach(function (key) {
+      this.data[key] = patch[key]
+      if (this.state) this.state[key] = patch[key]
+    }, this)
+  },
+
+  /** 从功能核写回页面兼容快照 */
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      scores: vm.rows.map(function (r) {
+        return { id: r.id, game: r.game, user: r.user, score: r.score, playedAt: r.playedAt }
+      }),
+      stats: vm.stats,
+      loading: vm.loading,
+      error: vm.error
+    })
+  },
+
+  /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const handle = leaderboardFeature.mount(box, {
+      api: this.api || require("../../../shared/games/api.js"),
+      games: common.GAMES,
+      onChanged: function () { /* 快照由下轮 setData 或 refresh 同步 */ }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  /** 卸载功能实例 */
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
   },
 
   render: function (state) {
+    if (this.features && this.features.length) {
+      return ui.el("div", { id: "gm-feature-root" })
+    }
     const self = this
 
     const picker = ui.el("select", { class: "game-select" })

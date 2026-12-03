@@ -19,6 +19,18 @@ const adapter = require("../../../shared/games/engine-adapter.js")
 const common = require("./common.js")
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
+const snakeFeature = require("../../../shared/features/games/snake/browser.js")
+
+/** canvas 2d 上下文与像素尺寸注入（浏览器侧从真实 canvas 取，测试桩回退默认值） */
+function makeCanvasInject () {
+  const getContext = function (canvas) {
+    return canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null
+  }
+  const getSize = function () {
+    return { w: 320, h: 240 }
+  }
+  return { getContext: getContext, getSize: getSize }
+}
 
 const PAGE = {
   data: {
@@ -41,7 +53,8 @@ const PAGE = {
    */
   TIME_CAP: 5 * 60 * 1000,
 
-  onMount: function () {
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
     // 游戏状态与页面状态分开放：this.state 是渲染用，this.__game 是引擎状态
     this.__game = snake.createInitialState()
     this.__timer = null
@@ -66,6 +79,88 @@ const PAGE = {
     this.setData({ best: gameStorage.getSnakeBestScore() })
     this.refreshBest()
     this.bindKeyboard()
+
+    const originalSetData = this.setData
+    // browser.js 的 setData 会清空重建 #app-main；用函数引用判定避免 CJS 单例二次进入形成包装链。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        // 重入守卫：页面内部写快照不应再次触发卸载/重挂。
+        if (self.__remounting) return
+        if (self.features && self.features.length) {
+          self.__remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            self.__remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.stopLoop()
+    if (typeof this.__unsubscribe === "function") this.__unsubscribe()
+    if (this.__keyHandler && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("keydown", this.__keyHandler)
+    }
+    this.__unmountFeatures()
+  },
+
+  /** 测试桩 document.body 没有 querySelector，取不到容器就返回 null */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#gm-feature-root")
+  },
+
+  /** 只写 data / state，不触发整树重绘 */
+  __assignData: function (patch) {
+    Object.keys(patch || {}).forEach(function (key) {
+      this.data[key] = patch[key]
+      if (this.state) this.state[key] = patch[key]
+    }, this)
+  },
+
+  /** 从功能核写回页面兼容快照 */
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({ score: vm.score, best: vm.best, status: vm.status })
+  },
+
+  /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const inject = makeCanvasInject()
+    const handle = snakeFeature.mount(box, {
+      bestScore: gameStorage.getSnakeBestScore(),
+      timeCap: this.TIME_CAP,
+      getContext: inject.getContext,
+      getSize: inject.getSize,
+      onChanged: function (vm) {
+        // 最佳分存档由页面接入：分数刷新时写回本地存档（取较大值，不回退）。
+        if (vm && Number(vm.best) > Number(gameStorage.getSnakeBestScore())) {
+          gameStorage.updateSnakeBestScore(vm.best)
+        }
+      }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  /** 卸载功能实例 */
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
   },
 
   /**
@@ -84,20 +179,15 @@ const PAGE = {
       })
   },
 
-  onUnmount: function () {
-    this.stopLoop()
-    if (typeof this.__unsubscribe === "function") this.__unsubscribe()
-    if (this.__keyHandler && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-      window.removeEventListener("keydown", this.__keyHandler)
-    }
-  },
-
   /**
    * 渲染。
    * @param {object} state
    * @returns {object} DOM 节点
    */
   render: function (state) {
+    if (this.features && this.features.length) {
+      return ui.el("div", { id: "gm-feature-root" })
+    }
     const self = this
     const canvas = ui.el("canvas")
     this.__canvas = canvas

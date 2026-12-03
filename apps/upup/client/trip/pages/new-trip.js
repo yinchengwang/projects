@@ -6,6 +6,10 @@
  * 存进 IndexedDB（shared/photos.js），页面里用 objectURL 预览。
  *
  * IndexedDB 不可用时（隐私模式等）降级为「只存元数据」，并在页面上明示。
+ *
+ * B3 Task 14：表单/照片交互交给 shared/features/trip/new-trip/browser.js；页面
+ * 保留旧 render 与事件方法作为兼容路径（harness 桩下 features 为空时继续产出
+ * 旧断言依赖的 DOM 与 setData 快照），浏览器路径由功能类接管容器。
  */
 
 const store = require("../../../shared/trip/store.js")
@@ -13,6 +17,7 @@ const format = require("../../../shared/trip/format.js")
 const photos = require("../../../shared/photos.js")
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
+const newTripFeature = require("../../../shared/features/trip/new-trip/browser.js")
 
 const MAX_PHOTOS = 9
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024
@@ -34,7 +39,8 @@ const PAGE = {
     photoReady: true
   },
 
-  onMount: function () {
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
     const self = this
     this.setData({
       form: Object.assign({}, this.state.form, { date: format.todayISO() })
@@ -42,14 +48,92 @@ const PAGE = {
     photos.isAvailable().then(function (ok) {
       if (!ok) self.setData({ photoReady: false })
     })
+
+    const originalSetData = this.setData
+    // browser.js 的 setData 会清空重建 #app-main；用函数引用判定避免 CJS 单例二次进入形成包装链。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        // 重入守卫：页面内部写快照不应再次触发卸载/重挂。
+        if (self.__remounting) return
+        if (self.features && self.features.length) {
+          self.__remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            self.__remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+
+    this.__mountFeatures(this.rootElement)
+  },
+
+  onUnmount: function () {
+    this.__unmountFeatures()
+  },
+
+  /** 测试桩 document.body 没有 querySelector，取不到容器就返回 null */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#trip-feature-root")
+  },
+
+  /** 只写 data / state，不触发整树重绘 */
+  __assignData: function (patch) {
+    Object.keys(patch || {}).forEach(function (key) {
+      this.data[key] = patch[key]
+      if (this.state) this.state[key] = patch[key]
+    }, this)
+  },
+
+  /** 从功能表单写回页面兼容快照（照片字节只在 browser 透传，不进页面 data） */
+  __writeFeatureSnapshot: function (handle) {
+    if (!handle || !handle.form) return
+    this.__assignData({
+      form: Object.assign({}, handle.form),
+      files: [],
+      saving: false
+    })
+  },
+
+  /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
+  __mountFeatures: function (root) {
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    const self = this
+    const handle = newTripFeature.mount(box, {
+      store: store,
+      onSaved: function () { platform.navigateTo("/trip/pages/index") }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  /** 卸载功能实例 */
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
   },
 
   /**
    * 渲染。
+   * 浏览器路径（features 已挂载）只输出空容器，功能类写入完整表单；
+   * harness 路径（features 为空）保留原有渲染，旧断言继续通过。
    * @param {object} state
    * @returns {object} DOM 节点
    */
   render: function (state) {
+    if (this.features && this.features.length) {
+      return ui.el("div", { id: "trip-feature-root" })
+    }
     const self = this
     const form = state.form || {}
 
@@ -103,7 +187,7 @@ const PAGE = {
     })
     saveButton.addEventListener("click", function () { self.onSave() })
 
-    return ui.el("div", { class: "trip-page" }, [
+    return ui.el("div", { class: "trip-page", id: "trip-feature-root" }, [
       ui.pageHead({ title: "新增记录", sub: "标题与日期必填，照片可选" }),
       ui.panel({
         title: "基本信息",
@@ -137,15 +221,19 @@ const PAGE = {
 
   /**
    * 表单输入：只更新 state，不重绘（避免输入框丢焦点）。
+   * 浏览器路径下功能类自己监听 input，这里是 harness 桩下的兼容路径。
    * @param {string} field
    * @param {string} value
    */
   onInput: function (field, value) {
+    const feature = this.features && this.features[0]
+    if (feature && feature.form) feature.form[field] = value
     this.state.form = Object.assign({}, this.state.form)
     this.state.form[field] = value
+    this.data.form = this.state.form
   },
 
-  /** 选图 */
+  /** 选图（兼容薄包装：浏览器路径由功能类处理，桩下走 stores 快照） */
   onAddPhotos: function () {
     const self = this
     const current = this.state.files || []
@@ -184,7 +272,7 @@ const PAGE = {
     this.setData({ files: files })
   },
 
-  /** 保存 */
+  /** 保存（兼容薄包装：浏览器路径由功能类处理） */
   onSave: function () {
     const self = this
     const form = this.state.form || {}

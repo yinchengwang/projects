@@ -26,6 +26,11 @@
     "/shared/ui.js",
     "/shared/platform.js",
     "/shared/core/md2html.js",
+    // aitimer 功能类：core 先于 browser，且都在页面之前预载。
+    "/shared/features/aitimer/series/core.js",
+    "/shared/features/aitimer/series/browser.js",
+    "/shared/features/aitimer/doc/core.js",
+    "/shared/features/aitimer/doc/browser.js",
     "/aitimer/md-block.js"
   ]
 
@@ -90,8 +95,11 @@
       currentPage = page
       currentPage.state = Object.assign({}, currentPage.data)
       attach(currentPage)
+      // onMount 里的 refresh()/setData 已通过 draw() 渲染出容器并挂好功能实例；
+      // 这里再 draw() 会清空重建整棵树，把功能实例挂着的容器从 DOM 摘除，
+      // 而 aitimer 模块不像 workbench 那样在 onMount 后调 onLoad/onShow，
+      // 没有后续 setData 触发重挂 → 首屏空白。
       if (typeof currentPage.onMount === "function") currentPage.onMount(document.getElementById("app-main"))
-      draw()
       return currentPage
     })
   }

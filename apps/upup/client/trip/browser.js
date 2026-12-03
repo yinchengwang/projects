@@ -27,7 +27,14 @@
     "/shared/photos.js",
     "/shared/trip/format.js",
     "/shared/trip/store.js",
-    "/shared/trip/export.js"
+    "/shared/trip/export.js",
+    // trip 功能类：core 先于 browser，且都在页面之前预载。
+    "/shared/features/trip/trips/core.js",
+    "/shared/features/trip/trips/browser.js",
+    "/shared/features/trip/new-trip/core.js",
+    "/shared/features/trip/new-trip/browser.js",
+    "/shared/features/trip/trip-detail/core.js",
+    "/shared/features/trip/trip-detail/browser.js"
   ]
 
   /** 模块内路径 → 页面文件路径（URL 路径） */
@@ -96,8 +103,11 @@
       currentPage = page
       currentPage.state = Object.assign({}, currentPage.data)
       attach(currentPage)
+      // onMount 里的 refresh()/setData 已通过 draw() 渲染出容器并挂好功能实例；
+      // 这里再 draw() 会清空重建整棵树，把功能实例挂着的容器从 DOM 摘除，
+      // 而 trip 模块不像 workbench 那样在 onMount 后调 onLoad/onShow，没有
+      // 后续 setData 触发重挂 → 首屏空白。
       if (typeof currentPage.onMount === "function") currentPage.onMount(document.getElementById("app-main"))
-      draw()
       return currentPage
     })
   }
