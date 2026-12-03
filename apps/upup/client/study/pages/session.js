@@ -17,6 +17,9 @@
   const A = window.StudyHub || window.AlgoPlan
   const el = A.el
 
+  /** 功能类 window 出口（UMD：浏览器里由 features/study/session/{core,browser}.js 挂载） */
+  const feature = (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.session) || null
+
   /**
    * 公共界面构件。浏览器里 ui.js 先加载挂 window.AlgoPlanUI；
    * Node 下没有全局挂载，就 require 同一份文件——实现只有一份。
@@ -390,6 +393,20 @@
    * @returns {Promise<void>}
    */
   async function render(view, extraWarnings) {
+    if (feature && typeof feature.mount === "function") {
+      // 浏览器路径：容器交功能类渲染，api / ui 由页面注入（不 require client/ 或 shared/ui.js）
+      const host = document.createElement("div")
+      view.textContent = ""
+      view.appendChild(host)
+      const handle = feature.mount(host, {
+        api: A,
+        ui: UI,
+        onChanged: function () {},
+        extraWarnings: extraWarnings,
+      })
+      if (handle && typeof handle.load === "function") await handle.load()
+      return
+    }
     view.textContent = ""
     view.appendChild(el("div", { class: "panel", text: "正在加载本次学习…" }))
     let payload = null

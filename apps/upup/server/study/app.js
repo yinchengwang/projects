@@ -98,6 +98,12 @@ function resolveStatic(urlPath, webRoot) {
   } catch (e) {
     return null
   }
+  // /study/features/<x>/<core|browser>.js → apps/upup/shared/features/study/<x>/...
+  // 例外：仅此映射让浏览器能加载功能类；其余静态与路由逻辑不变。
+  // 用 ROOT（已是 apps/upup）拼，避免相对层级数错。
+  if (clean.indexOf("/features/") === 0) {
+    return path.resolve(ROOT, "shared", "features", "study", clean.slice("/features/".length))
+  }
   const rel = clean === "/" ? "index.html" : clean.replace(/^\/+/, "")
   const abs = path.resolve(base, rel)
   if (abs !== base && abs.indexOf(base + path.sep) !== 0) return null

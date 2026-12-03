@@ -20,6 +20,10 @@
 
   const el = A.el || (typeof require === "function" ? require("../ui.js").el : null)
 
+  /** 功能类 window 出口（UMD：浏览器里由 features/study/library/{core,browser}.js 挂载） */
+  const feature =
+    (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.library) || null
+
   /** 公共界面构件。浏览器里 ui.js 先加载；Node 下 require 同一份文件——实现只有一份。 */
   const UI =
     (typeof window !== "undefined" &&
@@ -268,6 +272,21 @@
    * @param {object} [params] 路由参数（单元库页不用，用的是 hash 上的 query）
    */
   async function renderPage(holder, params) {
+    if (feature && typeof feature.mount === "function") {
+      // 浏览器路径：功能类自己拉列表并渲染；筛选条件从地址栏 hash 读出来注入
+      const host = document.createElement("div")
+      holder.textContent = ""
+      holder.appendChild(host)
+      const handle = feature.mount(host, {
+        api: A,
+        ui: UI,
+        filter: readFilter(),
+        go: gotoHash,
+        onChanged: function () {},
+      })
+      if (handle && typeof handle.load === "function") await handle.load()
+      return
+    }
     const filter = readFilter()
     holder.textContent = ""
     holder.appendChild(el("div", { class: "panel", text: "正在打开单元库…" }))
