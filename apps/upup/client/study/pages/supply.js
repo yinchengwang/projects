@@ -16,6 +16,9 @@
   const A = window.StudyHub
   const el = A.el
 
+  /** 功能类 window 出口（UMD：浏览器里由 features/study/supply/{core,browser}.js 挂载） */
+  const feature = (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.supply) || null
+
   /**
    * 公共界面构件。浏览器里 ui.js 先加载挂 window.StudyHubUI；
    * Node 下没有全局挂载，就 require 同一份文件——实现只有一份。
@@ -253,6 +256,15 @@
   A.pages.supply = {
     title: "供给",
     render: async function (view) {
+      if (feature && typeof feature.mount === "function") {
+        // 浏览器路径：功能类自己拉供给状态并渲染；api / ui 由页面注入
+        const host = document.createElement("div")
+        view.textContent = ""
+        view.appendChild(host)
+        const handle = feature.mount(host, { api: A, ui: UI, onChanged: function () {} })
+        if (handle && typeof handle.load === "function") await handle.load()
+        return
+      }
       view.textContent = ""
       view.appendChild(el("div", { class: "panel", text: "正在看供给状态…" }))
       let status = null

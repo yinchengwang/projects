@@ -26,6 +26,10 @@
 
   const el = A.el || (typeof require === "function" ? require("../ui.js").el : null)
 
+  /** 功能类 window 出口（UMD：浏览器里由 features/study/unit/{core,browser}.js 挂载） */
+  const feature =
+    (typeof window !== "undefined" && window.StudyHubFeatures && window.StudyHubFeatures.unit) || null
+
   /** 公共界面构件。浏览器里 ui.js 先加载；Node 下 require 同一份文件——实现只有一份。 */
   const UI =
     (typeof window !== "undefined" &&
@@ -538,6 +542,19 @@
    * @param {{id?: string}} params 来自 hash 路由的 params
    */
   async function renderPage(holder, params) {
+    if (feature && typeof feature.mount === "function") {
+      // 浏览器路径：功能类自己拉单元并渲染；api / ui 由页面注入
+      const host = document.createElement("div")
+      holder.textContent = ""
+      holder.appendChild(host)
+      const handle = feature.mount(host, {
+        api: A,
+        ui: UI,
+        onChanged: function () {},
+      })
+      if (handle && typeof handle.load === "function") await handle.load((params || {}).id || "")
+      return
+    }
     const p = params || {}
     const id = String(p.id || "")
     holder.textContent = ""
