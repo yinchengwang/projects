@@ -111,6 +111,7 @@ GATES_PASS_PROJECTS = {
     "neo4j": "待阶段 0B 扩展后入 wiki-rag",
     "arangodb": "待阶段 0B 扩展后入 wiki-rag",
     "typedb": "待阶段 0B 扩展后入 wiki-rag",
+    "orientdb": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
