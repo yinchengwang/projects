@@ -128,22 +128,32 @@
   }
 
   /**
-   * 给页面补一个 setData：合并到 state 后重画。
-   * 页面模块沿用小程序写法（setData + render），这里用一处适配层衔接，
-   * 页面与测试里的代码都不需要改。
+   * 给页面补一个 setData：合并到 state 与 data 后重画。
+   *
+   * 为什么两份都要写：页面内部沿用小程序写法 —— 事件处理器读 this.data.xxx
+   * （如 tech/notes/detail 的 onSave 读 this.data.formTitle），render 用的却是
+   * this.state（见 loadPage 里的 state = Object.assign({}, data)，只有加载那一刻
+   * 拷一次）。只写 state 会让表单填了读不到、tools 页 onOpen 后 active 仍为空。
+   * 两条路径必须同步推进，嵌套 key 也要逐层补齐。
+   *
    * @param {object} page 页面实例
    */
   function attach (page) {
     page.setData = function (patch) {
       Object.keys(patch || {}).forEach(function (key) {
         const parts = key.split(".")
-        let node = page.state
+        let nodeState = page.state
+        let nodeData = page.data
         for (let i = 0; i < parts.length - 1; i++) {
           const part = parts[i]
-          if (typeof node[part] !== "object" || node[part] === null) node[part] = {}
-          node = node[part]
+          if (typeof nodeState[part] !== "object" || nodeState[part] === null) nodeState[part] = {}
+          if (typeof nodeData[part] !== "object" || nodeData[part] === null) nodeData[part] = {}
+          nodeState = nodeState[part]
+          nodeData = nodeData[part]
         }
-        node[parts[parts.length - 1]] = patch[key]
+        const field = parts[parts.length - 1]
+        nodeState[field] = patch[key]
+        nodeData[field] = patch[key]
       })
       draw()
     }
@@ -168,7 +178,10 @@
       if (typeof currentPage.onMount === "function") currentPage.onMount(document.getElementById("app-main"))
       if (typeof currentPage.onLoad === "function") currentPage.onLoad(readQuery())
       if (typeof currentPage.onShow === "function") currentPage.onShow()
-      draw()
+      // 这里不能再 draw()：13 个接入页的 onMount 都调了 refresh()/refreshNow()，
+      // 经 setData 已经 draw 出容器并把功能实例挂在真实节点上；末尾再 draw 会清空
+      // 重建整棵树，功能实例留在被摘除的旧容器上 → 首屏功能区全空。
+      // 与 knowledge / trip / games / aitimer 四个模块的处理一致，删掉同款末尾 draw()。
       return currentPage
     })
   }

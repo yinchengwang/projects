@@ -83,7 +83,7 @@ const PAGE = {
     this.__unmountFeatures()
   },
 
-  /** 测试桩 document.body 没有 querySelector，取不到容器就返回 null */
+  /** 测试桩的根节点没有 querySelector 方法，取不到容器就返回 null */
   __findFeatureBox: function (root) {
     if (!root || typeof root.querySelector !== "function") return null
     return root.querySelector("#gm-feature-root")

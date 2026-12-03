@@ -29,10 +29,11 @@ const PAGE = {
   onMount: function (rootEl) {
     this.rootElement = rootEl || this.rootElement
     const self = this
-    this.refresh()
 
     const originalSetData = this.setData
     // browser.js 的 setData 会清空重建 #app-main；用函数引用判定避免 CJS 单例二次进入形成包装链。
+    // 必须放在 refresh() 之前：refresh 先跑会在包装生效前重绘整树，
+    // 功能实例随后挂到已被摘除的旧容器上 → 首屏空白（与 trip/pages/detail.js 同一坑）。
     if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
       this.setData = function (patch) {
         originalSetData.call(self, patch)
@@ -51,6 +52,8 @@ const PAGE = {
       this.__wrappedSetData = this.setData
       this.__wrappedOriginalSetData = originalSetData
     }
+
+    this.refresh()
     this.__mountFeatures(this.rootElement)
   },
 
@@ -58,7 +61,7 @@ const PAGE = {
     this.__unmountFeatures()
   },
 
-  /** 测试桩 document.body 没有 querySelector，取不到容器就返回 null */
+  /** 测试桩的根节点没有 querySelector 方法，取不到容器就返回 null */
   __findFeatureBox: function (root) {
     if (!root || typeof root.querySelector !== "function") return null
     return root.querySelector("#at-feature-root")

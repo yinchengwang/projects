@@ -41,9 +41,6 @@ module.exports = withTheme({
 
   render: function (state) {
     const children = [ui.el('div', { class: 'wb-page-section', id: 'wb-life-fitness' })]
-    if (state.editing || state.open || state.showForm) {
-      children.push(ui.panel({ title: '编辑内容', children: [ui.el('p', { class: 'wb-muted', text: '表单字段可通过下方详情页操作。' })] }))
-    }
     return ui.el('div', { class: 'wb-page wb-' }, children)
   },
 
