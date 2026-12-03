@@ -93,3 +93,15 @@ test("start 的 warnings 被带到下一屏，load 失败写 error 不抛出", a
   const failed = await broken.load()
   assert.equal(failed.error, "断网了")
 })
+
+test("view() 返回浅拷贝：改 vm.session/settings 不污染内部状态", async function () {
+  const core = harness.loadCore("shared/features/study/session").create({ api: fakeApi(PAYLOAD) })
+  const vm = await core.load()
+  vm.session.total = 999
+  vm.settings.session.default_count = 99
+  vm.settings.tracks[0].unit_count = 99
+  const again = core.view()
+  assert.equal(again.session.total, 5, "session 必须是副本")
+  assert.equal(again.settings.session.default_count, 3, "settings 必须是副本")
+  assert.equal(again.settings.tracks[0].unit_count, 8, "settings.tracks 必须是副本")
+})

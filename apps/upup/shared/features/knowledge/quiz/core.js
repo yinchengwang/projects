@@ -14,6 +14,14 @@ const khStores = require("../../../knowledge/stores.js")
 const seedData = require("../../../knowledge/seed-data.js")
 const khc = require("../../../knowledge/kh-constants.js")
 
+/** 4 个视图模式（同源页面 MODES，位置与文案逐字一致） */
+const MODES = [
+  { key: "plan", label: "今日计划" },
+  { key: "list", label: "题目列表" },
+  { key: "wrong", label: "错题本" },
+  { key: "stats", label: "统计" }
+]
+
 /** 选择题把 "A. xxx" 拆成 letter/text；判断题固定 T/F */
 function optionsOf (q) {
   if (q.type === "判断题") {
@@ -43,7 +51,8 @@ function judge (q, user) {
 
 /**
  * @param {{store?: object, bank?: Array, questionIds?: Array}} [opts]
- * @returns {{view: Function, answer: Function, next: Function, reset: Function, state: object}}
+ * @returns {{view: Function, pick: Function, answer: Function, next: Function,
+ *            reset: Function, setMode: Function, state: object}}
  */
 function create (opts) {
   const options = opts || {}
@@ -52,9 +61,21 @@ function create (opts) {
   const session = (options.questionIds || all.map(function (q) { return q.id }))
     .map(function (id) { return all.filter(function (q) { return q.id === id })[0] })
     .filter(Boolean)
-  const state = { index: 0, answered: 0, correct: 0, picked: "", result: null, wrongBook: [] }
+  const state = { index: 0, answered: 0, correct: 0, picked: "", result: null, wrongBook: [], mode: "plan" }
 
   function current () { return session[state.index] || null }
+
+  /**
+   * 切视图模式（同源页面 onMode）。
+   * tab 渲染需要 vm.mode 与 4 个 tab 的 active 状态；没有它 tab 只是装饰。
+   * @param {string} mode plan|list|wrong|stats
+   */
+  function setMode (mode) {
+    const key = String(mode || "")
+    if (!MODES.some(function (m) { return m.key === key })) return view()
+    state.mode = key
+    return view()
+  }
 
   /** 纯数据 → 视图模型（每次返回全新对象） */
   function view () {
@@ -101,6 +122,10 @@ function create (opts) {
         }
       }),
       lastResult: state.result ? Object.assign({}, state.result) : null,
+      mode: state.mode,
+      modes: MODES.map(function (m) {
+        return { key: m.key, label: m.label, active: m.key === state.mode }
+      }),
       finished: state.index >= session.length
     }
   }
@@ -140,7 +165,7 @@ function create (opts) {
     return view()
   }
 
-  return { view: view, pick: pick, answer: answer, next: next, reset: reset, state: state }
+  return { view: view, pick: pick, answer: answer, next: next, reset: reset, setMode: setMode, MODES: MODES, state: state }
 }
 
 module.exports = { create: create }

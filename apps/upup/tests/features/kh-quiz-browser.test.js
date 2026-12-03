@@ -87,3 +87,25 @@ test("下一题推进，unmount 后 refresh 不再重绘", function () {
   r.handle.refresh()
   assert.equal(r.container.children.length, 0)
 })
+
+test("4 个 tab 不是装饰：点击切模式、写 core.state.mode 并高亮当前 tab", function () {
+  let changed = 0
+  const store = fakes.createFakeObjectStore({ answers: [], plans: [] })
+  const bridge = harness.loadBrowser("shared/features/knowledge/quiz")
+  dom.install()
+  const container = global.document.createElement("div")
+  const handle = bridge.mount(container, {
+    store: store, bank: BANK, onChanged: function () { changed++ }
+  })
+  let tabs = collectByClass(container, "kh-tab")
+  assert.equal(tabs.length, 4)
+  assert.ok(String(tabs[0].className).indexOf("is-active") >= 0, "默认「今日计划」高亮")
+
+  findByText(container, "错题本").fire("click", {})
+  assert.equal(handle.core.state.mode, "wrong", "点击应真的切到错题本")
+  tabs = collectByClass(container, "kh-tab")
+  assert.ok(String(tabs[2].className).indexOf("is-active") >= 0, "错题本 tab 高亮")
+  assert.equal(String(tabs[0].className).indexOf("is-active"), -1, "旧 tab 取消高亮")
+  assert.ok(changed >= 1)
+  handle.unmount()
+})

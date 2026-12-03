@@ -94,3 +94,13 @@ test("传入没有 getDoc 的 api 时抛中文错误", function () {
   assert.throws(function () { load({ docId: "d1", api: { getIndex: function () {} } }) },
     /doc 核心需要注入 doc 或 api/)
 })
+
+test("getDoc 失败时 loadDoc 不抛出，返回带 error 的可用 vm", async function () {
+  const core = load({
+    api: { getDoc: function () { return Promise.reject(new Error("读盘失败")) } },
+    docId: "d1"
+  })
+  const vm = await core.loadDoc("d1")
+  assert.equal(vm.error, "读盘失败")
+  assert.equal(vm.body, "", "正文为空但视图可用（页面不崩）")
+})

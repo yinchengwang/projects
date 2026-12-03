@@ -70,7 +70,9 @@ function mount (container, opts) {
         selectedId: vm.selectedId,
         brand: options.brand || "#6366F1"
       })
-      if (graph && graph.attachCanvas) graph.attachCanvas(canvas)
+      // attachCanvas 不能在这里调：组件第一步 getBoundingClientRect()，
+      // 画布还没进 DOM 时宽高为 0，它会直接 return —— 之后也不会重试。
+      // 统一放到 container.appendChild(page) 之后（见函数末尾）。
     }
 
     const rows = vm.list.map(function (n) {
@@ -125,6 +127,8 @@ function mount (container, opts) {
     }
 
     container.appendChild(page)
+    // 画布进 DOM 后再绑定 —— 组件 attachCanvas 第一步量尺寸，元素不在文档流里就是 0
+    if (graph && graph.attachCanvas) graph.attachCanvas(canvas)
   }
 
   refresh()

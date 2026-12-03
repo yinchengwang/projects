@@ -86,3 +86,18 @@ test("判断题选项与下一题推进", function () {
   assert.equal(vm.quiz.options[1].text, "错误")
   assert.equal(vm.lastResult, null)
 })
+
+test("view() 带 mode 与 4 个 tab 的 active 状态，setMode 切换并拒绝非法值", function () {
+  const core = makeCore()
+  const vm = core.view()
+  assert.equal(vm.mode, "plan")
+  assert.equal(vm.modes.length, 4)
+  assert.deepEqual(vm.modes.map(function (m) { return m.key }), ["plan", "list", "wrong", "stats"])
+  assert.equal(vm.modes[0].active, true)
+  assert.equal(vm.modes[1].active, false)
+
+  const next = core.setMode("wrong")
+  assert.equal(next.mode, "wrong")
+  assert.deepEqual(next.modes.filter(function (m) { return m.active }).map(function (m) { return m.key }), ["wrong"])
+  assert.equal(core.setMode("nope").mode, "wrong", "非法模式不应改动当前模式")
+})

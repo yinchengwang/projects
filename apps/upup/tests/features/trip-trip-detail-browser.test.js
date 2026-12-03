@@ -66,3 +66,18 @@ test("记录不存在时渲染空态", async function () {
   await new Promise(function (r) { setTimeout(r, 0) })
   assert.match(container.textContent, /记录不存在/)
 })
+
+test("读记录失败时渲染「读取失败」而不是「记录不存在」", async function () {
+  const container = global.document.createElement("div")
+  const handle = harness.loadBrowser("shared/features/trip/trip-detail").mount(container, {
+    store: {
+      get: function () { return Promise.reject(new Error("存储挂了")) },
+      getPhotoUrls: function () { return Promise.resolve([]) }
+    },
+    recordId: "t1"
+  })
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.ok(container.textContent.indexOf("读取失败") >= 0)
+  assert.ok(container.textContent.indexOf("存储挂了") >= 0)
+  handle.unmount()
+})

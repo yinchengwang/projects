@@ -148,12 +148,20 @@
         totalUnits += Number((track && track.unit_count) || 0)
       })
       return {
-        session: session,
+        // 浅拷贝：session / settings 直传内部引用时，调用方改 vm 就改到了 state.payload
+        session: Object.assign({}, session, {
+          tracks: Array.isArray(session.tracks) ? session.tracks.slice() : session.tracks,
+        }),
         queue: rows,
         queueLength: rows.length,
         summary: summary,
         tracks: trackSummary(cfg.tracks, rows),
-        settings: cfg,
+        settings: Object.assign({}, cfg, {
+          session: Object.assign({}, cfg.session),
+          tracks: Array.isArray(cfg.tracks)
+            ? cfg.tracks.map(function (track) { return Object.assign({}, track) })
+            : cfg.tracks,
+        }),
         defaultCount: Number(sessionCfg.default_count || 3),
         totalUnits: totalUnits,
         totalTracks: parseTracks(session.tracks).map(function (code) {

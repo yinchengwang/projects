@@ -108,3 +108,36 @@ test("unmount 调用工厂 destroy，容器清空且 refresh 不再重绘", func
   r.handle.refresh()
   assert.equal(r.container.children.length, 0)
 })
+
+/** 目标节点是否在容器子树里（dom-stub 不维护 parentNode） */
+function inContainer (root, target) {
+  if (root === target) return true
+  for (const c of (root.children || [])) {
+    if (inContainer(c, target)) return true
+  }
+  return false
+}
+
+test("attachCanvas 时画布已在容器内（三个模式都要满足）", function () {
+  const bridge = harness.loadBrowser("shared/features/knowledge/radar")
+  dom.install()
+  const container = global.document.createElement("div")
+  const seen = []
+  const handle = bridge.mount(container, {
+    seedData: seedData,
+    quizStore: { getProgress: function () { return { total: 4, answered: 2 } } },
+    knowledgeStore: { getGaps: function () { return {} } },
+    radarModule: radarLayout, box: { width: 400, height: 400 },
+    createRadar: function () {
+      return {
+        attachCanvas: function (canvas) { seen.push(inContainer(container, canvas)) },
+        destroy: function () {}
+      }
+    }
+  })
+  assert.deepEqual(seen, [true], "quadrant 模式 attachCanvas 时画布应在容器内")
+  handle.core.mode("stack")
+  handle.refresh()
+  assert.deepEqual(seen, [true, true], "stack 模式同理")
+  handle.unmount()
+})

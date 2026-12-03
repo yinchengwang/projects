@@ -31,18 +31,26 @@ function create (opts) {
   const options = opts || {}
   const store = options.store
   if (!store || !store.get || !store.getPhotoUrls) throw new Error("trip-detail 核心需要注入 store")
-  const state = { trip: null, photos: [] }
+  const state = { trip: null, photos: [], error: "" }
 
   /** 读记录 + 照片 URL，组装视图；每次返回全新对象 */
   function view () {
     return {
       trip: state.trip ? Object.assign({}, state.trip) : null,
-      photos: state.photos.map(function (p) { return Object.assign({}, p) })
+      photos: state.photos.map(function (p) { return Object.assign({}, p) }),
+      error: state.error
     }
+  }
+
+  /** 拉取失败写进 state.error 并返回可用 vm —— 不抛、也不留空态 */
+  function fail (err) {
+    state.error = String((err && err.message) || err)
+    return view()
   }
 
   function load (id) {
     state.photos = []
+    state.error = ""
     return Promise.resolve(store.get(id)).then(function (t) {
       state.trip = toDetail(t)
       if (!t) return view()
@@ -50,14 +58,15 @@ function create (opts) {
         state.photos = Array.isArray(urls) ? urls.slice() : []
         return view()
       })
-    })
+    }).catch(fail)
   }
 
   function update (id, patch) {
+    state.error = ""
     return Promise.resolve(store.update(id, patch)).then(function (t) {
       state.trip = toDetail(t)
       return view()
-    })
+    }).catch(fail)
   }
 
   return { load: load, update: update, view: view, state: state }

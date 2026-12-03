@@ -51,3 +51,17 @@ test("缺 api 报错；失败写 error 与中文提示", async function () {
   const vm = await core.load()
   assert.equal(vm.error, "断网")
 })
+
+test("view() 返回浅拷贝：改 vm 里的 tracks/gaps/warnings 不污染内部状态", async function () {
+  const core = harness.loadCore("shared/features/study/supply").create({
+    api: { getJson: function () { return Promise.resolve(STATUS) } },
+  })
+  const vm = await core.load()
+  vm.tracks[0].total = 999
+  vm.gaps[0].title = "外部改的"
+  vm.warnings.push("外部加的")
+  const again = core.view()
+  assert.equal(again.tracks[0].total, 3)
+  assert.equal(again.gaps[0].title, "X")
+  assert.deepEqual(again.warnings, ["提醒一句"])
+})

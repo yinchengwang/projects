@@ -87,7 +87,7 @@ function mount (container, opts) {
               const title = String(res.content || "").trim()
               if (!title) return
               core.add(title)
-              core.state.showAll = true
+              core.setShowAll(true)
               refresh()
               notify()
             })

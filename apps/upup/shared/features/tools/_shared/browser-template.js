@@ -87,7 +87,11 @@ function createMount (createCore, spec) {
           })
           btn.addEventListener("click", function () {
             mode = m.key
-            if (modeRow) modeRow.children.forEach(function (b) { b.className = "btn" })
+            // children 在真实浏览器里是 HTMLCollection —— 没有 forEach / pop 之类数组方法，
+            // 只能按下标循环（测试桩把它实现成数组，才让这类写法一直没暴露）。
+            if (modeRow) {
+              for (let i = 0; i < modeRow.children.length; i++) modeRow.children[i].className = "btn"
+            }
             btn.className = "btn primary"
           })
           return btn

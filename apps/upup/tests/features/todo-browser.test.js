@@ -78,3 +78,15 @@ function collectByClass (node, cls) {
   walk(node)
   return out
 }
+
+test("添加待办后通过 setShowAll 展开（browser 不再直接改 core.state）", async function () {
+  const r = mountWith([{ id: "t1", title: "第一项", done: false, priority: "med" }])
+  const core = r.handle.core
+  assert.equal(typeof core.setShowAll, "function", "core 应暴露 setShowAll")
+  assert.equal(core.view().showAll, false)
+  const toggled = core.setShowAll(true)
+  assert.equal(toggled.showAll, true)
+  assert.equal(core.view().showAll, true)
+  assert.equal(core.setShowAll(false).showAll, false)
+  r.handle.unmount()
+})

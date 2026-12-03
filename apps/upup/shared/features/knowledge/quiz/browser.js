@@ -50,14 +50,12 @@ function mount (container, opts) {
     if (destroyed) return
     clearChildren(container)
     const vm = core.view()
-    const tabs = [
-      { key: "plan", label: "今日计划" },
-      { key: "list", label: "题目列表" },
-      { key: "wrong", label: "错题本" },
-      { key: "stats", label: "统计" }
-    ].map(function (m) {
+    const tabs = (vm.modes || []).map(function (m) {
       return ui.el("button", {
-        class: "kh-tab" + (vm.mode === m.key ? " is-active" : ""), text: m.label
+        class: "kh-tab" + (m.active ? " is-active" : ""),
+        text: m.label,
+        "data-mode": m.key,
+        onclick: function () { commit(core.setMode(m.key)) }
       })
     })
     const page = ui.el("div", { class: "kh-page" }, [

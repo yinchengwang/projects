@@ -5,7 +5,12 @@
  * canvas 绘制、方向按钮与键盘绑定迁自 client/games/pages/snake.js，
  * class 逐字沿用源页面（games-page / game-canvas-wrap / game-dir / game-btn /
  * game-actions / game-dirs）。getContext / getSize 可注入，供测试用调用计数断言。
- * 不设计时器（节奏由页面层 setInterval 按 core.view().speed 驱动）、不做存档。
+ *
+ * 节奏由本层持有：源页面在 features 非空时把 #gm-feature-root 渲染成空容器，
+ * 页面的 startLoop 驱动的是页面自己的 __game，legacy 画布与循环都失效 ——
+ * 所以 tick 定时器必须收进功能类，否则功能类路径下蛇永远不动、永不 over。
+ * 定时器按 core.view().speed 设间隔，速度变化（吃到食物后变快）时重启；
+ * unmount 停表，over/won 后不再推进。opts.autoTick === false 可关掉（测试用）。
  */
 
 const createCore = require("./core.js").create
@@ -35,8 +40,11 @@ function mount (container, opts) {
   })
   const getContext = options.getContext || function (canvas) { return canvas.getContext("2d") }
   const getSize = options.getSize || function () { return { w: 320, h: 240 } }
+  const autoTick = options.autoTick !== false
   let destroyed = false
   let canvas = null
+  let timer = null
+  let timerSpeed = 0
 
   /** 绘制：网格值 0 空 / 1 蛇身 / 2 食物 / 3 蛇头（与源页面配色一致） */
   function draw (vm) {
@@ -67,12 +75,51 @@ function mount (container, opts) {
     })
   }
 
+  /** 停表：间隔变更、终局、卸载都走这里 */
+  function stopTimer () {
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+      timerSpeed = 0
+    }
+  }
+
+  /** 单步推进并重绘，供定时器与测试直接调用 */
+  function step () {
+    if (destroyed) return core.view()
+    const vm = core.tick()
+    refresh()
+    if (vm.status !== "playing") stopTimer()
+    return vm
+  }
+
+  /**
+   * 按 vm.speed 同步定时器。
+   * 速度没变就不动 —— 否则每次 refresh 都重建定时器，会把节奏拖慢。
+   */
+  function syncTimer (vm) {
+    if (!autoTick || destroyed || vm.status !== "playing") {
+      stopTimer()
+      return
+    }
+    const speed = Number(vm.speed) || 0
+    if (speed <= 0) {
+      stopTimer()
+      return
+    }
+    if (timer !== null && timerSpeed === speed) return
+    stopTimer()
+    timerSpeed = speed
+    timer = setInterval(step, speed)
+  }
+
   function refresh () {
     if (destroyed) return
     const vm = core.view()
     scoreBar.textContent = "得分 " + vm.score + " · 最高 " + vm.best
     draw(vm)
     if (options.onChanged) options.onChanged(vm)
+    syncTimer(vm)
   }
 
   function onKey (event) {
@@ -108,8 +155,10 @@ function mount (container, opts) {
 
   return {
     refresh: refresh,
+    step: step,
     unmount: function () {
       destroyed = true
+      stopTimer()
       if (typeof window !== "undefined" && window.removeEventListener) window.removeEventListener("keydown", onKey)
       clearChildren(container)
     },

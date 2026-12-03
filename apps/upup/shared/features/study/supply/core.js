@@ -47,11 +47,12 @@
         })
       })
       return {
-        tracks: tracks,
-        gaps: gaps,
+        // 浅拷贝一份：vm 直接指向 state.status 的数组，调用方改 vm 就等于改内部状态
+        tracks: tracks.map(function (item) { return Object.assign({}, item) }),
+        gaps: gaps.map(function (gap) { return Object.assign({}, gap) }),
         gapCounts: gapCounts,
-        reviewable: reviewable,
-        warnings: Array.isArray(data.warnings) ? data.warnings : [],
+        reviewable: reviewable.map(function (item) { return Object.assign({}, item) }),
+        warnings: (Array.isArray(data.warnings) ? data.warnings : []).slice(),
         totals: totals,
         reviews: Object.assign({}, state.reviews),
         notice: state.notice,

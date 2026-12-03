@@ -121,7 +121,9 @@ const PAGE = {
     const vm = handle && handle.core ? handle.core.view() : null
     if (!vm) return
     this.__assignData({
-      phase: "play",
+      // 功能类默认停在章节菜单（phase="menu"），只有真在对局里才写 play；
+      // 写死 play 会让章节/星级列表永不显示。
+      phase: vm.status === "ready" ? "menu" : "play",
       status: vm.status,
       cells: (vm.cells || []).map(function (row) { return row.slice() }),
       cursorRow: vm.cursorRow,
@@ -129,7 +131,8 @@ const PAGE = {
       selectedNumber: vm.selected,
       emptyCount: vm.emptyCount,
       hintCount: vm.hintCount,
-      currentLevel: 1
+      currentChapter: vm.chapter,
+      currentLevel: vm.status === "ready" ? 0 : vm.level
     })
   },
 
@@ -141,9 +144,14 @@ const PAGE = {
     const handle = sudokuFeature.mount(box, {
       chapters: this.state.chapters,
       onChanged: function (vm) {
-        // 关卡进度存档：评星/解锁按源页面真实方法写回（取 vm 的星星数）。
+        // 关卡进度存档：星级写回**真实**章节-关卡（写死 1,1 会让第 1 章第 1 关
+        // 永久占住所有星，后面 9 关永远解锁不了）。
         if (vm && vm.won && vm.stars !== undefined) {
-          gameStorage.setSudokuChapterStars(1, 1, vm.stars)
+          const chapter = Number(vm.chapter) || 1
+          const level = Number(vm.level) || 1
+          gameStorage.setSudokuChapterStars(chapter, level, vm.stars)
+          // 本章最后一关拿到星 → 解锁下一章（同源页面 onWin 的口径）
+          if (level === LEVELS_PER_CHAPTER) gameStorage.unlockSudokuChapter(chapter + 1)
         }
       }
     })

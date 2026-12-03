@@ -15,7 +15,7 @@
 /**
  * 创建贪吃蛇逻辑核。
  * @param {{engine: object, adapter: object, bestScore?: number, timeCap?: number}} opts
- * @returns {{start: Function, move: Function, pause: Function, resume: Function,
+ * @returns {{start: Function, move: Function, tick: Function, pause: Function, resume: Function,
  *            view: Function, state: object}}
  */
 function create (opts) {
@@ -69,15 +69,12 @@ function create (opts) {
   }
 
   /**
-   * 设方向并推进一帧。
-   * @param {string} dir up|down|left|right
+   * 推进一帧（不动方向）。
+   * 节奏由渲染层按 view().speed 起定时器驱动；方向由 move() 设。
    * @param {number} [now] 当前时间戳（可注入，便于测试时间惩罚）
    */
-  function move (dir, now) {
+  function tick (now) {
     if (state.status !== "playing") return view()
-    const d = toDirection(dir)
-    if (d === undefined) return view()
-    engine.setDirection(game, d)
     engine.tick(game)
     const elapsed = now ? now - state.startedAt : Date.now() - state.startedAt
     if (elapsed > timeCap) {
@@ -88,7 +85,20 @@ function create (opts) {
     return view()
   }
 
-  return { start: start, move: move, pause: pause, resume: resume, view: view, state: state }
+  /**
+   * 设方向并推进一帧。
+   * @param {string} dir up|down|left|right
+   * @param {number} [now] 当前时间戳（可注入，便于测试时间惩罚）
+   */
+  function move (dir, now) {
+    if (state.status !== "playing") return view()
+    const d = toDirection(dir)
+    if (d === undefined) return view()
+    engine.setDirection(game, d)
+    return tick(now)
+  }
+
+  return { start: start, move: move, tick: tick, pause: pause, resume: resume, view: view, state: state }
 }
 
 module.exports = { create: create }

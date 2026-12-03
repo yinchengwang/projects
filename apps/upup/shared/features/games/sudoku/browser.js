@@ -6,6 +6,10 @@
  * （games-page / game-sudoku-grid / game-sudoku-cell / fixed / error / selected /
  * game-dirs / game-keypad / game-dir / game-btn / game-actions / game-chapter）。
  * 引擎与适配器可注入；无 canvas、无键盘绑定（源页面数独只用按钮点击）。
+ *
+ * 首次挂载停在菜单态（显示章节 / 关卡列表），选关后才进 play ——
+ * 无条件 phase="play" 会让章节与星级列表永不出现，玩家再也选不了关。
+ * opts.autoStart === true 时直接按 opts.difficulty 开局（测试与直达链接用）。
  */
 
 const createCore = require("./core.js").create
@@ -20,7 +24,8 @@ function clearChildren (node) {
 
 /**
  * @param {HTMLElement} container
- * @param {{engine?: object, adapter?: object, bestScore?: number, onChanged?: Function}} [opts]
+ * @param {{engine?: object, adapter?: object, bestScore?: number, chapters?: Array,
+ *          difficulty?: number, autoStart?: boolean, onChanged?: Function}} [opts]
  * @returns {{refresh: Function, unmount: Function, core: object}}
  */
 function mount (container, opts) {
@@ -78,25 +83,37 @@ function mount (container, opts) {
         }),
         ui.el("button", {
           class: "game-btn", text: "返回章节",
-          onclick: function () { phase = "menu"; refresh() }
+          onclick: function () { toMenu() }
         })
       ])
       children.push(ui.panel({ title: "棋盘", children: [grid, actions] }))
       children.push(ui.panel({ title: "数字", children: [ui.el("div", { class: "game-dirs game-keypad" }, keys)] }))
     } else {
       const chapters = (options.chapters || []).map(function (ch) {
-        return ui.el("div", { class: "game-chapter" }, [
-          ui.el("button", {
-            class: "game-btn" + (ch.unlocked ? " primary" : ""),
-            text: "第 " + ch.id + " 章 · " + ch.totalStars + "/" + ch.maxStars + " 星" + (ch.unlocked ? "" : "（未解锁）"),
-            onclick: function () {
-              if (!ch.unlocked) return
-              core.start(ch.difficulty === undefined ? ch.id - 1 : ch.difficulty)
-              phase = "play"
-              refresh()
-              notify()
-            }
+        // 章节数据带 levels（页面 loadChapters 的结构）时逐关渲染；
+        // 只给章节（无 levels）时退化成「整章开局」按钮，不至于空白。
+        const levels = Array.isArray(ch.levels) && ch.levels.length
+          ? ch.levels
+          : [{ id: ch.id === undefined ? 1 : ch.id, stars: ch.totalStars || 0, unlocked: true }]
+        const levelButtons = levels.map(function (lv) {
+          const button = ui.el("button", {
+            class: "game-btn" + (lv.unlocked ? " primary" : ""),
+            "data-level": String(lv.id),
+            text: lv.stars > 0 ? String(lv.stars) + "★" : String(lv.id)
           })
+          button.addEventListener("click", function () {
+            if (!ch.unlocked || lv.unlocked === false) return
+            play(ch.id, lv.id)
+          })
+          return button
+        })
+        return ui.el("div", { class: "game-chapter" }, [
+          ui.el("p", {
+            class: "block-title",
+            text: "第 " + ch.id + " 章 · " + (ch.totalStars || 0) + "/" + (ch.maxStars || 0) + " 星"
+              + (ch.unlocked ? "" : "（未解锁）")
+          }),
+          ui.el("div", { class: "game-dirs" }, levelButtons)
         ])
       })
       children.push(chapters.length
@@ -109,11 +126,31 @@ function mount (container, opts) {
 
   function notify () { if (options.onChanged) options.onChanged(core.view()) }
 
-  core.start(options.difficulty === undefined ? 0 : options.difficulty)
-  phase = "play"
+  /** 按章节-关卡开局（菜单里点关卡、或外部直达都走这里） */
+  function play (chapter, level) {
+    core.startLevel(chapter, level)
+    phase = "play"
+    refresh()
+    notify()
+    return core.view()
+  }
+
+  /** 回到章节菜单 */
+  function toMenu () {
+    phase = "menu"
+    refresh()
+    return core.view()
+  }
+
+  if (options.autoStart === true) {
+    core.start(options.difficulty === undefined ? 0 : options.difficulty)
+    phase = "play"
+  }
   refresh()
   return {
     refresh: refresh,
+    play: play,
+    toMenu: toMenu,
     unmount: function () { destroyed = true; clearChildren(container) },
     core: core
   }

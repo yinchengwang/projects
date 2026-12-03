@@ -58,3 +58,18 @@ test("下拉切换游戏后重新拉榜", async function () {
   assert.deepEqual(picked, ["snake", "sudoku"])
   assert.equal(collectByClass(container, "game-rank-row").length, 1)
 })
+
+test("读榜失败：渲染错误提示，不伪装成「还没有成绩」", async function () {
+  const container = global.document.createElement("div")
+  const api = {
+    getScores: function () { return Promise.reject(new Error("数据库不可用")) },
+    getStats: function () { return Promise.resolve({}) }
+  }
+  const handle = harness.loadBrowser("shared/features/games/leaderboard").mount(container, { api: api })
+  await new Promise(function (r) { setTimeout(r, 0) })
+  assert.equal(collectByClass(container, "empty").length, 1)
+  assert.ok(container.textContent.indexOf("榜单读取失败") >= 0, "应提示读取失败")
+  assert.ok(container.textContent.indexOf("数据库不可用") >= 0, "应带上具体原因")
+  assert.equal(container.textContent.indexOf("还没有成绩"), -1, "不能渲染成空数据")
+  handle.unmount()
+})

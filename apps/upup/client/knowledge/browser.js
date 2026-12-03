@@ -140,6 +140,9 @@
       return Promise.resolve(null)
     }
     return CJS.load(file).then(function (page) {
+      // 切页时先让旧页面收尾（与 workbench / trip / games 模块对齐）：
+      // 页面单例被重复 loadPage 时，onUnmount 会卸掉上一轮挂的功能实例与定时器。
+      if (currentPage && typeof currentPage.onUnmount === "function") currentPage.onUnmount()
       currentPage = page
       // 深拷贝一份 data：页面模块被 cjs-loader 缓存，直接复用会把上一页的
       // 表单态、展开态带到下一次访问。

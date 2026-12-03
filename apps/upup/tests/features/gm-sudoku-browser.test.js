@@ -15,6 +15,16 @@ function collectByClass (node, cls, out) {
   return found
 }
 
+/** 在某个节点子树里按文本找按钮 */
+function findByText (node, text) {
+  if (node._text === text) return node
+  for (const c of (node.children || [])) {
+    const found = findByText(c, text)
+    if (found) return found
+  }
+  return null
+}
+
 /** 用真实引擎但固定桩棋盘，避免随机挖洞影响 DOM 断言 */
 function fakeEngine () {
   const board = []
@@ -53,8 +63,41 @@ function mountBridge (opts) {
   return { container: container, handle: handle }
 }
 
+/** 章节数据：与源页面 loadChapters 的结构一致（章下带 10 关） */
+function chaptersFixture () {
+  return [{
+    id: 1, unlocked: true, totalStars: 0, maxStars: 30,
+    levels: [
+      { id: 1, stars: 0, unlocked: true },
+      { id: 2, stars: 0, unlocked: false }
+    ]
+  }, { id: 2, unlocked: false, totalStars: 0, maxStars: 30, levels: [{ id: 1, stars: 0, unlocked: true }] }]
+}
+
+test("mount 默认停在章节菜单（章节/星级列表必须可见），选关后才进 play", function () {
+  const s = mountBridge({ chapters: chaptersFixture() })
+  // 菜单态：有章节块，没有棋盘格
+  assert.equal(collectByClass(s.container, "game-chapter").length, 2, "两章都渲染")
+  assert.equal(collectByClass(s.container, "game-sudoku-cell").length, 0, "菜单态不该有棋盘")
+  // 点第 1 章第 1 关
+  const firstLevel = collectByClass(s.container, "game-chapter")[0]
+  const levelBtn = collectByClass(firstLevel, "game-btn")[0]
+  levelBtn.fire("click", {})
+  assert.equal(collectByClass(s.container, "game-sudoku-cell").length, 81, "选关后进入 play")
+  assert.equal(s.handle.core.view().chapter, 1)
+  assert.equal(s.handle.core.view().level, 1)
+  // 返回章节
+  findByText(s.container, "返回章节").fire("click", {})
+  assert.equal(collectByClass(s.container, "game-chapter").length, 2, "返回章节后菜单重新可见")
+})
+
+test("opts.autoStart=true 时直接进 play（测试与直达链接用）", function () {
+  const s = mountBridge({ autoStart: true, difficulty: 0 })
+  assert.equal(collectByClass(s.container, "game-sudoku-cell").length, 81)
+})
+
 test("mount 渲染 81 格棋盘与数字键盘，class 沿用源页面", function () {
-  const s = mountBridge()
+  const s = mountBridge({ autoStart: true })
   s.handle.core.start(0)
   s.handle.refresh()
   assert.equal(collectByClass(s.container, "game-sudoku-cell").length, 81)
@@ -64,7 +107,7 @@ test("mount 渲染 81 格棋盘与数字键盘，class 沿用源页面", functio
 })
 
 test("格子点击移动光标，数字键盘填入；unmount 清空并屏蔽刷新", function () {
-  const s = mountBridge()
+  const s = mountBridge({ autoStart: true })
   s.handle.core.start(0)
   s.handle.refresh()
   const cells = collectByClass(s.container, "game-sudoku-cell")

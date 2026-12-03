@@ -7,7 +7,9 @@
  * 本核把这套回合逻辑收到 core，引擎仍只提供原子操作：
  *   isValidSwap(board,p1,p2) / doSwap(board,p1,p2) / findMatches(board) /
  *   calculateScore(n,combo) / dropGems(board) / checkGoalsComplete(state) /
- *   calculateStars(...) / getChapterByLevel / getLevelConfig。
+ *   damageObstacle(cell,n) / isObstacleDestroyed(cell) / clearObstacle(cell) /
+ *   updateSnails(state) / calculateStars(...) / getChapterByLevel / getLevelConfig。
+ * 回合结算按源页面口径补齐三块：无效交换回弹（不扣步）、障碍物伤害、蜗牛推进。
  * 真实 state 字段是 board/moves/score/goals/status/stars（status 由本核维护）。
  * 判定胜负优先 adapter.isWin / adapter.isOver（不用 match3.complete 事件——
  * 引擎 move 不推进回合，事件几乎不会自然触发）。
@@ -82,11 +84,26 @@ function create (opts) {
     }
   }
 
-  /** 判胜负：目标达成 / 适配器判胜 → won；步数用尽 → lost */
+  /** 判胜负：蜗牛落出 / 步数用尽 → lost；目标达成 → won（同源页面 afterTurn 的判定顺序） */
   function settle () {
-    const won = (engine.checkGoalsComplete ? engine.checkGoalsComplete(game) : false) ||
+    // 每步推进蜗牛，落出棋盘的格子清掉宝石（同源页面 afterTurn）
+    const snailResult = engine.updateSnails ? engine.updateSnails(game) : null
+    if (snailResult && Array.isArray(snailResult.snailRemoved)) {
+      const board = game.board
+      const size = Number(engine.BOARD_SIZE) || board.length
+      snailResult.snailRemoved.forEach(function (pos) {
+        const p = String(pos).split(",").map(Number)
+        if (p[0] >= 0 && p[0] < size && board[p[0]]) board[p[0]][p[1]].gem = null
+      })
+    }
+    const snailOver = !!(snailResult && snailResult.gameOver)
+    const goalsDone = (engine.checkGoalsComplete ? engine.checkGoalsComplete(game) : false) ||
       adapter.isWin(game)
-    if (won) {
+    // 源页面先判失败（蜗牛 / 步数）再判通关 —— 顺序反了会把「蜗牛已跑掉」记成通关
+    if (snailOver || Number(game.moves) <= 0 || adapter.isOver(game)) {
+      state.status = "lost"
+      game.status = "lost"
+    } else if (goalsDone) {
       state.status = "won"
       game.status = "won"
       if (engine.calculateStars) {
@@ -95,9 +112,6 @@ function create (opts) {
           Number(game.moves) || 0, Number(game.maxMoves) || 1
         )
       }
-    } else if (Number(game.moves) <= 0 || adapter.isOver(game)) {
-      state.status = "lost"
-      game.status = "lost"
     }
     return view()
   }
@@ -127,7 +141,49 @@ function create (opts) {
   }
 
   /**
+   * 执行一次消除（同源页面 applyRemoval）：
+   * 收集特殊元素 → 伤害障碍物（未破则宝石不消）→ 触发特效 → 清宝石。
+   * @param {Set<string>} positions 被消除的位置集合
+   */
+  function applyRemoval (positions) {
+    const board = game.board
+    positions.forEach(function (pos) {
+      const parts = String(pos).split(",").map(Number)
+      const cell = board[parts[0]] && board[parts[0]][parts[1]]
+      if (!cell) return
+      // 特殊元素收集
+      if (cell.element) {
+        game.collected = game.collected || {}
+        game.collected[cell.element] = (Number(game.collected[cell.element]) || 0) + 1
+        cell.element = null
+      }
+      // 障碍物伤害：打一下，破了才清掉；没破则宝石不消（同源页面口径）
+      if (cell.obstacle) {
+        if (engine.damageObstacle) engine.damageObstacle(cell, 1)
+        if (engine.isObstacleDestroyed && engine.isObstacleDestroyed(cell)) {
+          if (engine.clearObstacle) engine.clearObstacle(cell)
+        }
+        return
+      }
+      // 特效宝石触发
+      if (cell.special && engine.triggerSpecial) {
+        engine.triggerSpecial(board, pos, cell.special).forEach(function (p2) {
+          const q = String(p2).split(",").map(Number)
+          const other = board[q[0]] && board[q[0]][q[1]]
+          if (other && other.gem !== null && other.gem !== undefined) other.gem = null
+        })
+      }
+      cell.gem = null
+      cell.special = null
+    })
+    // 同步目标进度（同源页面在 applyRemoval 末尾同步）
+    syncGoals()
+  }
+
+  /**
    * 交换两格并完成一个回合。
+   * 无匹配 → 把交换换回来且不扣步数（同源页面 attemptSwap）；
+   * 有匹配 → 连锁消除、计分、下落，再扣一步并结算。
    * @param {string} pos1 "row,col"
    * @param {string} pos2 "row,col"
    */
@@ -136,9 +192,16 @@ function create (opts) {
     if (!engine.isValidSwap(game.board, pos1, pos2)) return view()
     engine.doSwap(game.board, pos1, pos2)
 
-    // 连锁结算，最多 64 次（同源页面 resolveMatches 的 guard）；
-    // 每轮消除后同步目标，按 combo 计分，再下落找下一轮匹配。
+    // 连锁结算，最多 64 次（同源页面 resolveMatches 的 guard）
     let current = engine.findMatches(game.board) || []
+    if (current.length === 0) {
+      // 无效交换：换回去、不扣步数、棋盘恢复原状
+      engine.doSwap(game.board, pos1, pos2)
+      state.selected = ""
+      sync()
+      return view()
+    }
+
     for (let combo = 1; combo <= 64 && current.length > 0; combo++) {
       const positions = new Set()
       current.forEach(function (m) { (m.cells || []).forEach(function (p) { positions.add(p) }) })
@@ -160,19 +223,7 @@ function create (opts) {
           engine.triggerSpecial(game.board, specialPos, special).forEach(function (p) { positions.add(p) })
         }
       }
-      positions.forEach(function (pos) {
-        const parts = String(pos).split(",").map(Number)
-        const cell = game.board[parts[0]] && game.board[parts[0]][parts[1]]
-        if (!cell) return
-        if (cell.element) {
-          game.collected = game.collected || {}
-          game.collected[cell.element] = (Number(game.collected[cell.element]) || 0) + 1
-          cell.element = null
-        }
-        cell.gem = null
-        cell.special = null
-      })
-      syncGoals()
+      applyRemoval(positions)
       const gain = engine.calculateScore ? engine.calculateScore(positions.size, combo) : positions.size * 10
       game.score = (Number(game.score) || 0) + gain
       syncGoals()

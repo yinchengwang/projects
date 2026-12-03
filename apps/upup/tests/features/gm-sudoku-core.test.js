@@ -100,3 +100,37 @@ test("真实引擎冒烟：createInitialState(0) 棋盘为 9x9 且字段可映�
   assert.equal(vm.cells[0][0].row, 0)
   assert.ok(vm.emptyCount > 0)
 })
+
+test("view() 带 chapter/level 与 stars（未通关时 stars=0）", function () {
+  const core = load({ engine: fakeEngine(), adapter: adapter.getAdapter("sudoku") })
+  const vm = core.start(0)
+  assert.equal(vm.chapter, 1)
+  assert.equal(vm.level, 1)
+  assert.equal(vm.stars, 0, "未通关时星级为 0（页面守卫认 vm.won && vm.stars !== undefined）")
+})
+
+test("startLevel(chapter, level) 按关卡递进难度并记住定位", function () {
+  const engine = fakeEngine()
+  const core = load({ engine: engine, adapter: adapter.getAdapter("sudoku") })
+  core.startLevel(2, 5)
+  const inits = engine.calls.filter(function (c) { return c[0] === "init" })
+  assert.deepEqual(inits[inits.length - 1], ["init", 1], "4-6 关是中等难度")
+  const vm = core.view()
+  assert.equal(vm.chapter, 2)
+  assert.equal(vm.level, 5)
+})
+
+test("真实引擎通关后 vm.won 为真且 stars > 0、chapter/level 有值", function () {
+  const core = load({ engine: sudoku, adapter: adapter.getAdapter("sudoku") })
+  core.startLevel(1, 1)
+  // 走真实引擎的 hint() → checkWin() 通关路径（提示次数临时调高，够填满所有空格）。
+  // 注意：引擎挖洞后 Ph 格仍带 isGiven=true，placeNumber 会跳过空格 —— 这是
+  // shared/games/sudoku.js 自身的既有缺陷，不在本次功能类修复范围内。
+  core.state.game.hintCount = 60
+  let vm = core.view()
+  for (let i = 0; i < 60 && !vm.won; i++) vm = core.hint()
+  assert.equal(vm.won, true, "填满即通关")
+  assert.ok(vm.stars > 0, "通关后星级必须 > 0（否则页面永远写不回去）")
+  assert.equal(vm.chapter, 1)
+  assert.equal(vm.level, 1)
+})

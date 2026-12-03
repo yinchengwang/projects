@@ -68,3 +68,20 @@ test("校验不过不发 PUT；缺 api 报错", async function () {
     harness.loadCore("shared/features/study/settings").create({})
   }, /需要注入 api/)
 })
+
+test("view() 返回浅拷贝：改 vm.settings/session/env 不污染内部状态", async function () {
+  const core = harness.loadCore("shared/features/study/settings").create({
+    api: {
+      getJson: function () { return Promise.resolve(SETTINGS) },
+      putJson: function () { return Promise.resolve({ ok: true }) },
+    },
+  })
+  const vm = await core.load()
+  vm.settings.session.default_count = 99
+  vm.session.default_count = 99
+  vm.env.python.ok = false
+  const again = core.view()
+  assert.equal(again.settings.session.default_count, 4, "settings 必须是副本")
+  assert.equal(again.session.default_count, 4, "session 必须是副本")
+  assert.equal(again.env.python.ok, true, "env 必须是副本")
+})

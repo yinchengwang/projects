@@ -94,6 +94,7 @@ function create (opts) {
   }
   let doc = options.doc || null
   let index = options.index || null
+  let error = ""
   const docId = options.docId || (doc && doc.id) || ""
 
   function view () {
@@ -113,12 +114,14 @@ function create (opts) {
       meta: meta,
       collectionName: nav.collectionName,
       prev: nav.prev,
-      next: nav.next
+      next: nav.next,
+      error: error
     }
   }
 
   /**
    * 经 api 拉正文（可选地同时拉索引算前后篇），返回新视图。
+   * 拉取失败写进 view().error 并返回可用 vm —— 不抛、也不让页面停在空态。
    * @param {string} id
    */
   function loadDoc (id) {
@@ -126,11 +129,16 @@ function create (opts) {
     if (!options.api || typeof options.api.getDoc !== "function") return Promise.resolve(view())
     return Promise.resolve(options.api.getDoc(target)).then(function (data) {
       doc = (data && data.doc) || null
+      error = ""
       if (options.api && typeof options.api.getIndex === "function") {
         return Promise.resolve(options.api.getIndex()).then(function (idx) { index = idx || null })
       }
       return undefined
     }).then(function () { return view() })
+      .catch(function (err) {
+        error = String((err && err.message) || err)
+        return view()
+      })
   }
 
   return { view: view, loadDoc: loadDoc }

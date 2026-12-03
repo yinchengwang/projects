@@ -101,3 +101,31 @@ test("unmount 调用 factory.destroy，容器清空后 refresh 不再重绘", fu
   r.handle.refresh()
   assert.equal(r.container.children.length, 0)
 })
+
+test("attachCanvas 时画布已在容器内（否则量不到尺寸，永久空白）", function () {
+  const seen = []
+  const bridge = harness.loadBrowser("shared/features/knowledge/graph")
+  dom.install()
+  const container = global.document.createElement("div")
+  const store = fakes.createFakeListStore(NODES)
+  const handle = bridge.mount(container, {
+    store: store, links: LINKS, layout: { width: 400, height: 300 },
+    createGraph: function () {
+      return {
+        attachCanvas: function (canvas) { seen.push(inContainer(container, canvas)) },
+        destroy: function () {}
+      }
+    }
+  })
+  assert.deepEqual(seen, [true], "attachCanvas 必须在 appendChild 之后调用")
+  handle.unmount()
+})
+
+/** 目标节点是否在容器子树里（dom-stub 不维护 parentNode，只能自己走一遍） */
+function inContainer (root, target) {
+  if (root === target) return true
+  for (const c of (root.children || [])) {
+    if (inContainer(c, target)) return true
+  }
+  return false
+}

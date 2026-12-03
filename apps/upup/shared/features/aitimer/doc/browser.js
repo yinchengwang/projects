@@ -61,16 +61,20 @@ function mount (container, opts) {
         eyebrow: vm.collectionName || "AI 定时任务",
         title: vm.title || "文档不存在",
         sub: vm.date ? vm.date + " · " + vm.sizeText : vm.sizeText
-      }),
-      ui.panel({ title: "元信息", children: [ui.kv(metaPairs)] }),
-      ui.panel({
-        title: "正文",
-        children: [
-          mdBlock(vm.body, md2html),
-          ui.el("p", { class: "aitimer-note", text: "注：解析器不支持 Markdown 表格与 wikilink，表格会显示为原始竖线文本。" })
-        ]
       })
     ]
+    // 读盘失败要看得见，不能静默当成「文档不存在」
+    if (vm.error) {
+      children.push(ui.panel({ title: "读取失败", children: [ui.empty(vm.error, "检查 ai-timer/ 目录后重试")] }))
+    }
+    children.push(ui.panel({ title: "元信息", children: [ui.kv(metaPairs)] }))
+    children.push(ui.panel({
+      title: "正文",
+      children: [
+        mdBlock(vm.body, md2html),
+        ui.el("p", { class: "aitimer-note", text: "注：解析器不支持 Markdown 表格与 wikilink，表格会显示为原始竖线文本。" })
+      ]
+    }))
     if (links.length) {
       children.push(ui.panel({
         title: "参考链接",
@@ -119,7 +123,14 @@ function mount (container, opts) {
 
   /** 拉数据后重绘（同源 series/browser.js 的 load 写法） */
   function load (id) {
-    return core.loadDoc(id).then(function () { refresh(); return core.view() })
+    // core.loadDoc 自己把失败写进 vm.error，这里再接一层兜住
+    // 「加载器本身抛错」（如 api 模块缺失），避免页面停在空态且控制台未处理拒绝。
+    return core.loadDoc(id)
+      .then(function () { refresh(); return core.view() })
+      .catch(function (err) {
+        if (!destroyed) refresh()
+        return Object.assign(core.view(), { error: String((err && err.message) || err) })
+      })
   }
 
   refresh()

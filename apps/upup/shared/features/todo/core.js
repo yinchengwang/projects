@@ -18,7 +18,7 @@ const PRIORITY_ORDER = ["high", "med", "low"]
  * @param {{store?: object, visible?: number}} [opts]
  *        store 省略时用 shared/workbench/stores.js 的 todos
  * @returns {{view: Function, toggle: Function, cyclePriority: Function,
- *            add: Function, toggleAll: Function, state: object}}
+ *            add: Function, toggleAll: Function, setShowAll: Function, state: object}}
  */
 function create (opts) {
   const options = opts || {}
@@ -71,7 +71,13 @@ function create (opts) {
 
   function toggleAll () { state.showAll = !state.showAll; return view() }
 
-  return { view: view, toggle: toggle, cyclePriority: cyclePriority, add: add, toggleAll: toggleAll, state: state }
+  /** 显式设置展开态（browser 新增待办后要展开，不要直接改 core.state） */
+  function setShowAll (flag) { state.showAll = !!flag; return view() }
+
+  return {
+    view: view, toggle: toggle, cyclePriority: cyclePriority, add: add,
+    toggleAll: toggleAll, setShowAll: setShowAll, state: state
+  }
 }
 
 module.exports = { create: create }

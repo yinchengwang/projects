@@ -89,3 +89,77 @@ test("unmount 后 refresh 不再绘制", function () {
   s.handle.refresh()
   assert.equal(s.ctx.calls.length, before)
 })
+
+/** 记录 setInterval / clearInterval 的假定时器（不依赖真实的 100ms 间隔） */
+function withFakeTimers (fn) {
+  const realSet = global.setInterval
+  const realClear = global.clearInterval
+  const timers = []
+  global.setInterval = function (cb, ms) {
+    const t = { cb: cb, ms: ms, cleared: false }
+    timers.push(t)
+    return t
+  }
+  global.clearInterval = function (t) { if (t) t.cleared = true }
+  try {
+    return fn(timers)
+  } finally {
+    global.setInterval = realSet
+    global.clearInterval = realClear
+  }
+}
+
+test("mount 后按 core.view().speed 起 tick 定时器，unmount 后停表且不再调 core", function () {
+  withFakeTimers(function (timers) {
+    const bridge = harness.loadBrowser("shared/features/games/snake")
+    const container = global.document.createElement("div")
+    const handle = bridge.mount(container, { getContext: function () { return fakeCtx() } })
+    assert.equal(timers.length, 1, "playing 态应起一个定时器")
+    assert.equal(timers[0].ms, handle.core.view().speed, "间隔取 core 的速度")
+
+    // 用暴露的 step 直接推进，避免真实定时器
+    const ticks = []
+    const realTick = handle.core.tick
+    handle.core.tick = function () { ticks.push(1); return realTick.call(handle.core) }
+    timers[0].cb()
+    assert.equal(ticks.length, 1, "定时器回调应推进一帧")
+
+    handle.unmount()
+    assert.equal(timers[0].cleared, true, "unmount 应 clearInterval")
+    const before = ticks.length
+    handle.step()
+    assert.equal(ticks.length, before, "卸载后不再调 core.tick")
+    assert.equal(container.children.length, 0)
+  })
+})
+
+test("over 后停表；opts.autoTick=false 时完全不建定时器", function () {
+  withFakeTimers(function (timers) {
+    const bridge = harness.loadBrowser("shared/features/games/snake")
+    const container = global.document.createElement("div")
+    const handle = bridge.mount(container, { getContext: function () { return fakeCtx() } })
+    const afterOver = []
+    const realTick = handle.core.tick
+    // 第二次推进就撞死：状态转 over 后定时器必须停
+    let n = 0
+    handle.core.tick = function () {
+      n++
+      const vm = realTick.call(handle.core)
+      if (n === 1) {
+        handle.core.state.status = "over"
+        return Object.assign({}, vm, { status: "over" })
+      }
+      afterOver.push(1)
+      return vm
+    }
+    timers[0].cb()
+    assert.equal(timers[0].cleared, true, "终局应停表")
+    handle.unmount()
+
+    const container2 = global.document.createElement("div")
+    const quiet = bridge.mount(container2, { getContext: function () { return fakeCtx() }, autoTick: false })
+    assert.equal(timers.length, 1, "autoTick:false 不建定时器")
+    quiet.step()
+    quiet.unmount()
+  })
+})

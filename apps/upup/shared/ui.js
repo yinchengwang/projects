@@ -203,8 +203,15 @@
   }
 
   function renderInto (container, page) {
-    while (container.children && container.children.length) {
-      container.children.pop()
+    // children 是 HTMLCollection，没有 pop()；必须用 removeChild 逐个摘。
+    // 测试桩里的「容器」可能只是个 { children: [] } 的假对象，那种情况直接清空数组。
+    const children = container.children
+    if (children) {
+      if (typeof container.removeChild === "function") {
+        while (children.length) container.removeChild(children[0])
+      } else {
+        children.length = 0
+      }
     }
     const node = page.render(page.state)
     if (node) container.appendChild(node)

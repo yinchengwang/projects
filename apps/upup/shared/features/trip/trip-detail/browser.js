@@ -35,7 +35,8 @@ function mount (container, opts) {
     if (!t) {
       container.appendChild(ui.el("div", { class: "trip-page" }, [
         ui.pageHead({ title: "详情" }),
-        ui.panel({ children: [ui.empty("记录不存在或已删除", "返回列表看看别的")] }),
+        // 读失败与「记录不存在」是两件事：有 error 先报错，别让用户以为记录丢了
+        ui.panel({ children: [vm.error ? ui.empty("读取失败", vm.error) : ui.empty("记录不存在或已删除", "返回列表看看别的")] }),
         ui.el("div", { class: "trip-actions" }, [
           ui.el("a", { class: "trip-btn", href: "/trip/pages/index", text: "返回列表" })
         ])
@@ -95,7 +96,13 @@ function mount (container, opts) {
   }
 
   function load (id) {
-    return core.load(id || recordId).then(function () { refresh(); return core.view() })
+    // core.load 自己把失败写进 state.error；这里再接一层兜住加载器本身抛错的情况
+    return core.load(id || recordId)
+      .then(function () { refresh(); return core.view() })
+      .catch(function (err) {
+        if (!destroyed) refresh()
+        return Object.assign(core.view(), { error: String((err && err.message) || err) })
+      })
   }
 
   refresh()

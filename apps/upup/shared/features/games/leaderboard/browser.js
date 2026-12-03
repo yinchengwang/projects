@@ -60,15 +60,17 @@ function mount (container, opts) {
       ui.el("span", { text: "共 " + (stats.plays || 0) + " 局" }),
       ui.el("span", { text: "平均 " + (stats.avg || 0) + " 分" })
     ])
+    // 读榜失败不能渲染成「还没有成绩」——那是「你还没玩」的暗示，
+    // 会把接口故障伪装成空数据，用户永远不会想到重试。
+    const body = vm.error
+      ? ui.empty("榜单读取失败", String(vm.error))
+      : (rows.length
+        ? ui.el("div", { class: "game-rank-list" }, rows)
+        : ui.empty("还没有成绩", "去玩一局，这里就有记录了"))
     container.appendChild(ui.el("div", { class: "games-page" }, [
       ui.pageHead({ eyebrow: "排行榜", title: vm.title, sub: "每一局都记着" }),
       ui.el("div", { class: "game-toolbar" }, [picker]),
-      ui.panel({
-        title: label,
-        children: [rows.length
-          ? ui.el("div", { class: "game-rank-list" }, rows)
-          : ui.empty("还没有成绩", "去玩一局，这里就有记录了")]
-      }),
+      ui.panel({ title: label, children: [body] }),
       ui.el("div", { class: "game-rank-foot-wrap" }, [footer])
     ]))
     if (options.onChanged) options.onChanged(vm)

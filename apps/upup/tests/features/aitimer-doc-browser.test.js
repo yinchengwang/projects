@@ -86,3 +86,15 @@ test("返回句柄带 load，可再次拉数据并重绘", async function () {
   assert.equal(vm.title, "再次加载")
   assert.match(container.textContent, /再次加载/)
 })
+
+test("getDoc 失败：写 vm.error 并渲染读取失败提示（不再未处理拒绝）", async function () {
+  const container = global.document.createElement("div")
+  const api = { getDoc: function () { return Promise.reject(new Error("磁盘读不到")) } }
+  const handle = harness.loadBrowser("shared/features/aitimer/doc").mount(container, {
+    api: api, docId: "d9", mdBlock: function () { return global.document.createElement("div") }
+  })
+  const vm = await handle.load("d9")
+  assert.equal(vm.error, "磁盘读不到")
+  assert.ok(container.textContent.indexOf("读取失败") >= 0, "页面要有错误提示")
+  assert.ok(container.textContent.indexOf("磁盘读不到") >= 0, "提示要带具体原因")
+})

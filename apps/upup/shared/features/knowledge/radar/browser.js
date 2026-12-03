@@ -40,6 +40,15 @@ function mount (container, opts) {
   function notify (vm) { if (options.onChanged) options.onChanged(vm) }
   function commit (vm) { refresh(); notify(vm) }
 
+  /**
+   * 画布进 DOM 后再交给组件 —— 组件 attachCanvas 第一步 getBoundingClientRect()，
+   * 元素不在文档流里时宽高为 0，它会直接 return 且不会重试。
+   * @param {object} canvas 已挂进容器的 canvas 节点
+   */
+  function attachChart (canvas) {
+    if (chart && chart.attachCanvas) chart.attachCanvas(canvas)
+  }
+
   function refresh () {
     if (destroyed) return
     clearChildren(container)
@@ -83,7 +92,7 @@ function mount (container, opts) {
         isDark: !!options.isDark,
         layout: vm.layout
       })
-      if (chart && chart.attachCanvas) chart.attachCanvas(canvas)
+      // attachCanvas 必须等画布进 DOM —— 组件第一步量尺寸，宽高为 0 就直接 return。
     }
     page.appendChild(ui.panel({
       title: vm.mode === "stack" ? "技术栈掌握度" : "知识点分布",
@@ -104,6 +113,7 @@ function mount (container, opts) {
         })
       }))
       container.appendChild(page)
+      attachChart(canvas)
       return
     }
 
@@ -131,6 +141,7 @@ function mount (container, opts) {
       children: [ui.el("div", { class: "kh-chips" }, quadrantChips), ui.el("div", { class: "kh-list" }, listRows)]
     }))
     container.appendChild(page)
+    attachChart(canvas)
   }
 
   refresh()

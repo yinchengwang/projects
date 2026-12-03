@@ -40,18 +40,25 @@
       const learning = health.learning || {}
       const bank = health.bank || {}
       return {
-        action: action,
+        action: action ? Object.assign({}, action) : null,
         actionLabel: action ? (KIND_TEXT[action.kind] || action.kind) : "",
         reviewQueueLength: (next && next.reviewQueueLength) || 0,
-        progress: progress,
+        // 一律浅拷贝：vm 是给调用方读的，直接暴露内部对象会让
+        // 「改 vm」变成「改内部状态」，下一次 view() 就悄悄变了。
+        // progress.quota 与 health.learning/bank 是唯一被渲染读到的嵌套层，
+        // 单独再拷一层就够（不引入深拷贝工具）。
+        progress: Object.assign({}, progress, { quota: Object.assign({}, quota) }),
         solved: (progress && progress.solved) || 0,
         reviewed: (progress && progress.reviewed) || 0,
         reviewMinutes: (progress && progress.reviewMinutes) || 0,
-        quota: quota,
+        quota: Object.assign({}, quota),
         quotaPercent: quotaPercent(progress),
-        health: health,
-        learning: learning,
-        bank: bank,
+        health: Object.assign({}, health, {
+          learning: Object.assign({}, learning),
+          bank: Object.assign({}, bank),
+        }),
+        learning: Object.assign({}, learning),
+        bank: Object.assign({}, bank),
         learningOk: !!learning.ok,
         loading: state.loading,
         error: state.error,

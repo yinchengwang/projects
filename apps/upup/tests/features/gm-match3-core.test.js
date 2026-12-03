@@ -28,7 +28,15 @@ function fakeEngine (cfg) {
     calls: [],
     createGameState: function (level) { this.calls.push(["init", level]); return Object.assign({}, state, { level: level }) },
     isValidSwap: function () { return c.invalidSwap !== true },
-    doSwap: function (b, p1, p2) { this.calls.push(["swap", p1, p2]) },
+    doSwap: function (b, p1, p2) {
+      this.calls.push(["swap", p1, p2])
+      // 真交换（引擎的 doSwap 是原地换格子），回弹断言才有意义
+      const a = p1.split(",").map(Number)
+      const d = p2.split(",").map(Number)
+      const tmp = b[a[0]][a[1]]
+      b[a[0]][a[1]] = b[d[0]][d[1]]
+      b[d[0]][d[1]] = tmp
+    },
     findMatches: function () { return c.matches || [] },
     calculateScore: function (n, combo) { return n * 10 },
     dropGems: function () { this.calls.push(["drop"]) },
@@ -64,15 +72,24 @@ test("start(level) 用真实引擎状态初始化：cells=81、moves/score/goals
   assert.equal(vm.level, 1)
 })
 
-test("swap 走真实 doSwap；无匹配时只扣一步、状态保持 playing", function () {
+test("swap 走真实 doSwap；无匹配时回弹、不扣步、棋盘恢复原状", function () {
   const engine = fakeEngine()
   const core = load({ engine: engine, adapter: adapter.getAdapter("match3") })
   core.start(1)
+  const before = core.state.game.board.map(function (row) {
+    return row.map(function (c) { return c.gem })
+  })
   const vm = core.swap("0,0", "0,1")
-  assert.deepEqual(engine.calls.filter(function (c) { return c[0] === "swap" }), [["swap", "0,0", "0,1"]])
-  assert.equal(vm.moves, 24)
+  // 交换 + 回弹 = 同一个 doSwap 调两次，参数对称
+  assert.deepEqual(engine.calls.filter(function (c) { return c[0] === "swap" }),
+    [["swap", "0,0", "0,1"], ["swap", "0,0", "0,1"]])
+  assert.equal(vm.moves, 25, "无效交换不扣步数")
   assert.equal(vm.score, 0)
   assert.equal(vm.status, "playing")
+  assert.deepEqual(core.state.game.board.map(function (row) {
+    return row.map(function (c) { return c.gem })
+  }), before, "棋盘应回到交换前的样子")
+  assert.equal(engine.calls.filter(function (c) { return c[0] === "drop" }).length, 0, "无匹配不下落")
 })
 
 test("有匹配时算分并下落，目标达成后置 won 且判胜用 adapter.isWin", function () {
@@ -93,7 +110,8 @@ test("有匹配时算分并下落，目标达成后置 won 且判胜用 adapter.
 })
 
 test("步数用尽且目标未达成时判 lost（isOver 真、isWin 假）", function () {
-  const engine = fakeEngine()
+  const engine = fakeEngine({ matches: [{ cells: ["0,0", "0,1", "0,2"], direction: "h" }] })
+  engine.dropGems = function () { engine.calls.push(["drop"]); engine.findMatches = function () { return [] } }
   const core = load({ engine: engine, adapter: adapter.getAdapter("match3") })
   core.start(1)
   core.state.game.moves = 1
@@ -161,6 +179,57 @@ test("真实引擎通关：swap 同步 goals 后 score/元素目标达成即 won
   assert.equal(vm.goals[1].current, 1, "元素类目标应同步为 collected[type]")
   assert.equal(vm.won, true, "真实引擎 checkGoalsComplete 应判通关")
   assert.equal(vm.status, "won")
+})
+
+test("真实引擎：消除波及障碍物会打掉它（applyRemoval 口径）", function () {
+  const core = load({ engine: match3, adapter: adapter.getAdapter("match3") })
+  core.start(1)
+  const g = core.state.game
+  fixedBoard(g.board)
+  // 第 0 行 [1,1,1,2,1]：交换 (0,3)↔(0,4) 后成四连 [1,1,1,1,2] → 触发 ROW_CLEAR
+  ;[[0, 2, 1], [0, 3, 2], [0, 4, 1]].forEach(function (x) { g.board[x[0]][x[1]].gem = x[2] })
+  const iceCell = g.board[0][7]
+  iceCell.obstacle = "ice"
+  iceCell.obstacleHp = match3.OBSTACLE_INFO.ice.hits
+  iceCell.gem = 1
+  g.snails = []
+  g.moves = 10
+  g.goals = [{ type: "score", target: 999999, current: 0 }]
+
+  core.swap("0,3", "0,4")
+  assert.equal(iceCell.obstacleHp, 0, "冰块 HP 应被打光")
+  assert.equal(iceCell.obstacle, null, "冰块应被清除")
+})
+
+test("真实引擎：蜗牛目标推进（收集蜗牛元素 → 目标达成通关）", function () {
+  const core = load({ engine: match3, adapter: adapter.getAdapter("match3") })
+  core.start(1)
+  const g = core.state.game
+  fixedBoard(g.board)
+  g.board[0][1].element = "snail"
+  g.snails = []
+  g.moves = 10
+  g.goals = [
+    { type: "score", target: 1, current: 0 },
+    { type: "snail", target: 1, current: 0 }
+  ]
+  const vm = core.swap("0,2", "0,3")
+  assert.equal(vm.goals[1].current, 1, "蜗牛目标应推进")
+  assert.equal(vm.won, true, "带蜗牛目标的关卡应能通关")
+})
+
+test("真实引擎：蜗牛落出棋盘 → lost（先判失败再判通关）", function () {
+  const core = load({ engine: match3, adapter: adapter.getAdapter("match3") })
+  core.start(1)
+  const g = core.state.game
+  fixedBoard(g.board)
+  g.snails = [{ row: 8, col: 0, movesLeft: 5 }]
+  g.moves = 10
+  g.goals = [{ type: "score", target: 1, current: 0 }]
+  const vm = core.swap("0,2", "0,3")
+  assert.ok(vm.score > 0, "三连照常计分")
+  assert.equal(vm.status, "lost", "蜗牛跑掉就是失败，不能被目标达成覆盖")
+  assert.equal(vm.won, false)
 })
 
 test("连锁：按真实计分公式累加 combo 加成，且循环最多 64 次", function () {

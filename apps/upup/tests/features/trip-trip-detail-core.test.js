@@ -63,3 +63,17 @@ test("view() 每次返回全新对象，外部改 tags 不污染内部", async f
 test("缺 store 时抛中文错误", function () {
   assert.throws(function () { load({}) }, /trip-detail 核心需要注入 store/)
 })
+
+test("store.get 失败时 load 不抛出，返回带 error 的可用 vm", async function () {
+  const store = {
+    get: function () { return Promise.reject(new Error("存储挂了")) },
+    update: function () { return Promise.reject(new Error("写入挂了")) },
+    getPhotoUrls: function () { return Promise.resolve([]) }
+  }
+  const core = load({ store: store })
+  const vm = await core.load("t1")
+  assert.equal(vm.error, "存储挂了")
+  assert.equal(vm.trip, null)
+  const updated = await core.update("t1", { title: "x" })
+  assert.equal(updated.error, "写入挂了")
+})

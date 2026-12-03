@@ -92,6 +92,16 @@
     })
   }
 
+  /** env 是一层嵌套对象（python / numpy），逐键浅拷贝一层就够 */
+  function copyEnv (env) {
+    const out = {}
+    Object.keys(env || {}).forEach(function (key) {
+      const value = env[key]
+      out[key] = value && typeof value === "object" ? Object.assign({}, value) : value
+    })
+    return out
+  }
+
   function create (opts) {
     const options = opts || {}
     if (!options.api) throw new Error("study/settings 核心需要注入 api")
@@ -104,14 +114,24 @@
       const sessionCfg = cfg.session || {}
       const reviewCfg = cfg.review || {}
       return {
-        settings: cfg,
+        // 一律浅拷贝：browser 会把 vm.fields / vm.tracks 里的对象拿去绑输入框，
+        // 直接给内部引用等于让「改 vm」变成「改内部状态」。
+        // session / review / env 是被渲染读到的嵌套层，各再拷一层。
+        settings: Object.assign({}, cfg, {
+          session: Object.assign({}, cfg.session),
+          review: Object.assign({}, cfg.review),
+          env: copyEnv(cfg.env),
+          tracks: Array.isArray(cfg.tracks)
+            ? cfg.tracks.map(function (track) { return Object.assign({}, track) })
+            : cfg.tracks,
+        }),
         tracks: tracks,
         weightSum: weightSum(tracks),
-        session: sessionCfg,
-        review: reviewCfg,
-        env: cfg.env || {},
+        session: Object.assign({}, sessionCfg),
+        review: Object.assign({}, reviewCfg),
+        env: copyEnv(cfg.env),
         envRows: envRows(cfg.env),
-        fields: state.fields,
+        fields: state.fields ? Object.assign({}, state.fields) : state.fields,
         saved: state.saved,
         error: state.error,
         status: state.status,
