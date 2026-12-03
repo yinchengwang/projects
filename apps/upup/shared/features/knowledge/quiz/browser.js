@@ -18,12 +18,6 @@ const ui = require("../../../ui.js")
 const platform = require("../../../platform.js")
 const khc = require("../../../knowledge/kh-constants.js")
 
-/** 兼容测试桩：逐节点摘除，不用 innerHTML 清空 */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /** 数据探测按钮：按 data-* 属性精确查找 */
 function findByAttr (node, key, value) {
   function walk (n) {
@@ -144,7 +138,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const tabs = (vm.modes || []).filter(function (m) {
       return UI_MODES.indexOf(m.key) >= 0
@@ -183,7 +177,7 @@ function mount (container, opts) {
   refresh()
   return {
     refresh: refresh,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

@@ -17,11 +17,6 @@ const format = require("../../../trip/format.js")
 const MAX_PHOTOS = 9
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024
 
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{store: object, chooseMedia?: Function, onSaved?: Function}} opts
@@ -41,7 +36,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const field = function (label, name, placeholder) {
       const input = ui.el("input", {
         class: "trip-input", "data-field": name,
@@ -144,7 +139,7 @@ function mount (container, opts) {
   refresh()
   return {
     refresh: refresh,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core,
     form: form
   }

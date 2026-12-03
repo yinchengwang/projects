@@ -16,12 +16,6 @@ const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
 const khStores = require("../../../knowledge/stores.js")
 
-/** 兼容测试桩：逐节点摘除，不用 innerHTML 清空 */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{store?: object, links?: Array, layout?: object, createGraph?: Function,
@@ -41,7 +35,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const page = ui.el("div", { class: "kh-page" })
     const domainChips = vm.domains.map(function (d) {
@@ -138,7 +132,7 @@ function mount (container, opts) {
       destroyed = true
       if (graph && graph.destroy) graph.destroy()
       graph = null
-      clearChildren(container)
+      ui.clear(container)
     },
     core: core
   }

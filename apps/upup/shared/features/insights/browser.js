@@ -13,12 +13,6 @@ const createCore = require("./core.js").create
 const ui = require("../../ui.js")
 const platform = require("../../platform.js")
 
-/** 兼容测试桩：逐节点摘除 */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * 把闪念功能挂到容器上。
  * @param {HTMLElement} container
@@ -40,7 +34,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
 
     const quick = ui.el("div", { class: "wb-quick-add" }, [
@@ -97,7 +91,7 @@ function mount (container, opts) {
   refresh()
   return {
     refresh: refresh,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

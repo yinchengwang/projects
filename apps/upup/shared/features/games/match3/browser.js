@@ -13,11 +13,6 @@ const match3 = require("../../../games/match3.js")
 const adapter = require("../../../games/engine-adapter.js")
 const ui = require("../../../ui.js")
 
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{engine?: object, adapter?: object, level?: number, onChanged?: Function}} [opts]
@@ -34,7 +29,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const children = [
       ui.pageHead({
@@ -88,7 +83,7 @@ function mount (container, opts) {
   refresh()
   return {
     refresh: refresh,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

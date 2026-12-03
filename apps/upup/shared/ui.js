@@ -202,17 +202,29 @@
     return page
   }
 
+  /**
+   * 清空容器的所有子节点。
+   *
+   * 为什么不用 `container.innerHTML = ""`：真实浏览器里可行，但测试桩（tests/web/dom-stub.js）
+   * 的节点是普通对象，赋值 innerHTML 不会清空 children —— 用 removeChild 两种环境都对。
+   * 也不用 `children.pop()`：真实 DOM 的 children 是 HTMLCollection，没有 pop。
+   *
+   * 这是各功能类 browser.js 里重复了 43 份的 clearChildren 的唯一实现。
+   * @param {object} container 容器节点
+   */
+  function clear (container) {
+    if (!container || !container.children) return
+    if (typeof container.removeChild === "function") {
+      while (container.children.length) container.removeChild(container.children[0])
+    } else {
+      container.children.length = 0
+    }
+  }
+
   function renderInto (container, page) {
     // children 是 HTMLCollection，没有 pop()；必须用 removeChild 逐个摘。
-    // 测试桩里的「容器」可能只是个 { children: [] } 的假对象，那种情况直接清空数组。
-    const children = container.children
-    if (children) {
-      if (typeof container.removeChild === "function") {
-        while (children.length) container.removeChild(children[0])
-      } else {
-        children.length = 0
-      }
-    }
+    // 测试桩里的「容器」可能只是个 { children: [] } 的假对象，那种情况……见 clear()。
+    clear(container)
     const node = page.render(page.state)
     if (node) container.appendChild(node)
   }
@@ -229,6 +241,7 @@
     empty: empty,
     progressBar: progressBar,
     mount: mount,
-    rerender: rerender
+    rerender: rerender,
+    clear: clear
   }
 })

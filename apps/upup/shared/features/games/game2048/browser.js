@@ -8,7 +8,7 @@
  * （对应 gameStorage.get2048BestScore）。核心逻辑在 core.js。
  * getContext/getSize 可注入，供测试与不同渲染后端使用。
  *
- * 注：清空容器用 clearChildren（逐节点 removeChild），不用 innerHTML="" —— 测试桩
+ * 注：清空容器用 ui.clear（逐节点 removeChild），不用 innerHTML="" —— 测试桩
  * 的 innerHTML 赋值不会动 children，浏览器里两者行为等价。
  */
 
@@ -16,15 +16,6 @@ const createCore = require("./core.js").create
 const engine = require("../../../games/game2048.js")
 const adapter = require("../../../games/engine-adapter.js")
 const ui = require("../../../ui.js")
-
-/**
- * 清空容器：不用 innerHTML，逐节点 removeChild 兼容 dom-stub。
- * @param {object} node 容器节点
- */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
 
 /**
  * 把 2048 挂到容器上。
@@ -121,7 +112,7 @@ function mount (container, opts) {
     unmount: function () {
       destroyed = true
       if (typeof window !== "undefined" && window.removeEventListener) window.removeEventListener("keydown", onKey)
-      clearChildren(container)
+      ui.clear(container)
     },
     core: core,
     onKey: onKey

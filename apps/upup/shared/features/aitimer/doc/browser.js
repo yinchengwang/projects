@@ -14,11 +14,6 @@ const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
 const md2html = require("../../../core/md2html.js").md2html
 
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /** 默认 mdBlock：用 shared/core/md2html 生成 HTML 写进容器（浏览器内生效） */
 function defaultMdBlock (md) {
   const node = ui.el("div", { class: "aitimer-md" })
@@ -41,7 +36,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const meta = vm.meta || {}
     const tags = meta.tags || []
@@ -139,7 +134,7 @@ function mount (container, opts) {
 
   return {
     refresh: refresh, load: load,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

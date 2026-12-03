@@ -17,12 +17,6 @@
 
 const ui = require("../../../ui.js")
 
-/** 兼容 DOM 桩：逐节点摘除，不用 innerHTML 清空 */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * 构造一个工具的挂载函数。
  * @param {Function} createCore core.js 的 create
@@ -45,7 +39,7 @@ function createMount (createCore, spec) {
 
     function refresh () {
       if (destroyed) return
-      clearChildren(container)
+      ui.clear(container)
 
       const children = []
       let primary = null
@@ -152,7 +146,7 @@ function createMount (createCore, spec) {
     refresh()
     return {
       refresh: refresh,
-      unmount: function () { destroyed = true; clearChildren(container) },
+      unmount: function () { destroyed = true; ui.clear(container) },
       core: core
     }
   }

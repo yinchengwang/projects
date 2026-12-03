@@ -16,12 +16,6 @@ const ui = require("../../../ui.js")
 // core 的 radarModule 注入语义保持不变（仅用于控制布局算法）。
 const radarLayoutMeta = require("../../../knowledge/radar-layout.js")
 
-/** 兼容测试桩：逐节点摘除，不用 innerHTML 清空 */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{seedData?: object, quizStore?: object, knowledgeStore?: object, radarModule?: object,
@@ -51,7 +45,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const page = ui.el("div", { class: "kh-page" })
     const tabs = [
@@ -151,7 +145,7 @@ function mount (container, opts) {
       destroyed = true
       if (chart && chart.destroy) chart.destroy()
       chart = null
-      clearChildren(container)
+      ui.clear(container)
     },
     core: core
   }

@@ -13,12 +13,6 @@ const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
 const platform = require("../../../platform.js")
 
-/** 兼容测试桩：逐节点摘除，不用 innerHTML 清空 */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{store?: object, seedData?: object, onChanged?: Function}} [opts]
@@ -52,7 +46,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const page = ui.el("div", { class: "kh-page" })
     page.appendChild(ui.pageHead({ eyebrow: "Reading Radar", title: "模拟面试", sub: "配置 → 答题 → 评分报告" }))
@@ -186,7 +180,7 @@ function mount (container, opts) {
     unmount: function () {
       destroyed = true
       stopTimer()
-      clearChildren(container)
+      ui.clear(container)
     },
     core: core
   }

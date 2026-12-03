@@ -26,12 +26,6 @@ const engine = require("../../../games/snake.js")
 const adapter = require("../../../games/engine-adapter.js")
 const ui = require("../../../ui.js")
 
-/** 逐节点摘除，兼容 dom-stub（innerHTML 赋值不动 children） */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{engine?: object, adapter?: object, bestScore?: number, timeCap?: number,
@@ -216,7 +210,7 @@ function mount (container, opts) {
       destroyed = true
       stopTimer()
       if (typeof window !== "undefined" && window.removeEventListener) window.removeEventListener("keydown", onKey)
-      clearChildren(container)
+      ui.clear(container)
     },
     core: core,
     onKey: onKey,

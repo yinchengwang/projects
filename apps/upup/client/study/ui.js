@@ -167,6 +167,23 @@
     return el("div", { class: "empty" }, children)
   }
 
+  /**
+   * 清空容器的所有子节点。
+   *
+   * 为什么不用 `container.innerHTML = ""`：真实浏览器里可行，但测试桩的节点是普通对象，
+   * 赋值 innerHTML 不会清空 children —— 用 removeChild 两种环境都对。
+   * 也不用 `children.pop()`：真实 DOM 的 children 是 HTMLCollection，没有 pop。
+   * @param {object} container 容器节点
+   */
+  function clear(container) {
+    if (!container || !container.children) return
+    if (typeof container.removeChild === "function") {
+      while (container.children.length) container.removeChild(container.children[0])
+    } else {
+      container.children.length = 0
+    }
+  }
+
   return {
     el: el,
     pageHead: pageHead,
@@ -177,5 +194,6 @@
     pill: pill,
     kv: kv,
     empty: empty,
+    clear: clear,
   }
 })

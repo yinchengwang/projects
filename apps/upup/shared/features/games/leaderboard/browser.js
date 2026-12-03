@@ -11,11 +11,6 @@
 const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
 
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{api?: object, seed?: Array, games?: Array, onChanged?: Function}} opts
@@ -32,7 +27,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const picker = ui.el("select", { class: "game-select" })
     games.forEach(function (g) {
@@ -82,7 +77,7 @@ function mount (container, opts) {
 
   refresh()
   if (options.api) load()
-  return { refresh: refresh, load: load, unmount: function () { destroyed = true; clearChildren(container) }, core: core }
+  return { refresh: refresh, load: load, unmount: function () { destroyed = true; ui.clear(container) }, core: core }
 }
 
 module.exports = { mount: mount }

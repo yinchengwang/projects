@@ -12,20 +12,6 @@ const ui = require("../../ui.js")
 const platform = require("../../platform.js")
 
 /**
- * 清空容器。
- *
- * 不用 `container.innerHTML = ""`：测试桩（tests/web/dom-stub.js）的节点是普通对象，
- * innerHTML 赋值不会动 children，浏览器里又与「逐个摘除子节点」等价。
- * 用 clearChildren 而非 innerHTML 专为兼容测试桩，浏览器里两者行为等价。
- * 这里统一按子节点逐个 removeChild，浏览器与桩两种环境都成立。
- * @param {object} node 容器节点
- */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
-/**
  * 把待办功能挂到容器上。
  * @param {HTMLElement} container 挂载点
  * @param {{visible?: number, store?: object, onChanged?: Function}} [opts]
@@ -40,7 +26,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const children = []
 
@@ -110,7 +96,7 @@ function mount (container, opts) {
   refresh()
   return {
     refresh: refresh,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

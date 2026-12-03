@@ -10,12 +10,6 @@
 const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
 
-/** 兼容测试桩：逐节点摘除，不用 innerHTML 清空 */
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{store?: object, seedData?: object, year?: number, month?: number, today?: string,
@@ -35,7 +29,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const page = ui.el("div", { class: "kh-page" })
 
@@ -129,7 +123,7 @@ function mount (container, opts) {
   refresh()
   return {
     refresh: refresh,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

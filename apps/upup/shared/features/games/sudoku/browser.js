@@ -17,11 +17,6 @@ const sudoku = require("../../../games/sudoku.js")
 const adapter = require("../../../games/engine-adapter.js")
 const ui = require("../../../ui.js")
 
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{engine?: object, adapter?: object, bestScore?: number, chapters?: Array,
@@ -40,7 +35,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const children = [
       ui.pageHead({
@@ -151,7 +146,7 @@ function mount (container, opts) {
     refresh: refresh,
     play: play,
     toMenu: toMenu,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

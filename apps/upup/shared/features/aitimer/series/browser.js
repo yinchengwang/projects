@@ -11,11 +11,6 @@
 const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
 
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 function difficultyLabel (v) {
   const map = { easy: "简单", medium: "中等", hard: "困难" }
   return map[String(v).toLowerCase()] || String(v)
@@ -53,7 +48,7 @@ function mount (container, opts) {
   /** 同步渲染当前视图（mount 时先画一帧，异步数据随后由 refresh 补上） */
   function render () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const back = ui.el("div", { class: "aitimer-nav" }, [
       ui.el("a", { class: "aitimer-nav-link", href: "/aitimer/pages/index", text: "← 返回产物概览" })
@@ -111,7 +106,7 @@ function mount (container, opts) {
   render()
   return {
     refresh: refresh, load: refresh,
-    unmount: function () { destroyed = true; clearChildren(container) },
+    unmount: function () { destroyed = true; ui.clear(container) },
     core: core
   }
 }

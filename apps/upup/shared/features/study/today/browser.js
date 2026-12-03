@@ -23,11 +23,6 @@
     return slot.Core
   }
 
-  function clearChildren (node) {
-    const list = node.children || []
-    while (list.length) node.removeChild(list[0])
-  }
-
   function mount (container, opts) {
     const options = opts || {}
     if (!options.api) throw new Error("study/today 渲染层需要注入 api")
@@ -36,6 +31,23 @@
     const UI = options.ui
     const core = resolveCore(options).create({ api: options.api })
     let destroyed = false
+
+    /**
+     * 清空容器。
+     *
+     * study 的 UI 是注入的（options.ui），契约里没有 clear；注入方（client/study/ui.js）
+     * 若有 clear 就用它，否则退到本地实现 —— 这样测试里的 fake ui 不必被迫实现 clear。
+     * 不用 innerHTML=""：测试桩的节点是普通对象，赋值不会清空 children。
+     */
+    function clearContainer (container) {
+      if (options.ui && typeof options.ui.clear === "function") return options.ui.clear(container)
+      if (!container || !container.children) return
+      if (typeof container.removeChild === "function") {
+        while (container.children.length) container.removeChild(container.children[0])
+      } else {
+        container.children.length = 0
+      }
+    }
 
     function notify (vm) { if (options.onChanged) options.onChanged(vm) }
     function commit (vm) { refresh(); notify(vm) }
@@ -118,7 +130,7 @@
 
     function refresh () {
       if (destroyed) return
-      clearChildren(container)
+      clearContainer(container)
       const vm = core.view()
       container.appendChild(UI.pageHead({
         eyebrow: "今日",
@@ -140,7 +152,7 @@
     refresh()
     return {
       refresh: refresh,
-      unmount: function () { destroyed = true; clearChildren(container) },
+      unmount: function () { destroyed = true; clearContainer(container) },
       core: core,
       load: function () { return core.load().then(commit) },
     }

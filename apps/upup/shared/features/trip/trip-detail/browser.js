@@ -11,11 +11,6 @@ const createCore = require("./core.js").create
 const ui = require("../../../ui.js")
 const platform = require("../../../platform.js")
 
-function clearChildren (node) {
-  const list = node.children || []
-  while (list.length) node.removeChild(list[0])
-}
-
 /**
  * @param {HTMLElement} container
  * @param {{store: object, recordId?: string, onDeleted?: Function}} opts
@@ -29,7 +24,7 @@ function mount (container, opts) {
 
   function refresh () {
     if (destroyed) return
-    clearChildren(container)
+    ui.clear(container)
     const vm = core.view()
     const t = vm.trip
     if (!t) {
@@ -107,7 +102,7 @@ function mount (container, opts) {
 
   refresh()
   if (recordId) load(recordId)
-  return { refresh: refresh, load: load, unmount: function () { destroyed = true; clearChildren(container) }, core: core }
+  return { refresh: refresh, load: load, unmount: function () { destroyed = true; ui.clear(container) }, core: core }
 }
 
 module.exports = { mount: mount }
