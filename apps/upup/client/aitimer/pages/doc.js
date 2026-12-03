@@ -140,14 +140,14 @@ const PAGE = {
       return ui.el("div", { id: "at-feature-root" })
     }
     if (state.loading) {
-      return ui.el("div", { class: "aitimer-page" }, [
+      return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
         ui.pageHead({ eyebrow: state.collectionName || "AI 定时任务", title: "加载中…" }),
         ui.panel({ children: [ui.empty("加载中…", "正在读取文档正文")] })
       ])
     }
 
     if (state.error) {
-      return ui.el("div", { class: "aitimer-page" }, [
+      return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
         ui.pageHead({ eyebrow: state.collectionName || "AI 定时任务", title: "文档加载失败" }),
         ui.panel({ children: [ui.empty("文档加载失败", state.error)] }),
         ui.el("div", { class: "aitimer-nav" }, [
@@ -158,7 +158,7 @@ const PAGE = {
 
     const doc = state.doc
     if (!doc) {
-      return ui.el("div", { class: "aitimer-page" }, [
+      return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
         ui.pageHead({ eyebrow: state.collectionName || "AI 定时任务", title: "文档不存在" }),
         ui.panel({ children: [ui.empty("找不到这篇文档", "它可能已被移动或删除")] }),
         ui.el("div", { class: "aitimer-nav" }, [
@@ -181,7 +181,7 @@ const PAGE = {
     ]
     if (meta.ref && meta.ref.length) metaPairs.push(["参考", meta.ref.join("、")])
 
-    return ui.el("div", { class: "aitimer-page" }, [
+    return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
       ui.pageHead({
         eyebrow: state.collectionName || "AI 定时任务",
         title: plainText(doc.title || doc.id),

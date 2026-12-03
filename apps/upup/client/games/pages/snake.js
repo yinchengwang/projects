@@ -78,7 +78,6 @@ const PAGE = {
     // 先用本地值垫一下（同步显示），再异步拉数据库的权威值。
     this.setData({ best: gameStorage.getSnakeBestScore() })
     this.refreshBest()
-    this.bindKeyboard()
 
     const originalSetData = this.setData
     // browser.js 的 setData 会清空重建 #app-main；用函数引用判定避免 CJS 单例二次进入形成包装链。
@@ -101,6 +100,9 @@ const PAGE = {
       this.__wrappedOriginalSetData = originalSetData
     }
     this.__mountFeatures(this.rootElement)
+    // 功能类浏览器路径由 browser.js 自己注册 onKey；只有未挂上（如 dom-stub 路径）
+    // 才注册 legacy 键盘监听，避免方向键同时驱动两套引擎。
+    if (!(this.features && this.features.length)) this.bindKeyboard()
   },
 
   onUnmount: function () {
@@ -108,6 +110,7 @@ const PAGE = {
     if (typeof this.__unsubscribe === "function") this.__unsubscribe()
     if (this.__keyHandler && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("keydown", this.__keyHandler)
+      this.__keyHandler = null
     }
     this.__unmountFeatures()
   },
@@ -135,9 +138,12 @@ const PAGE = {
 
   /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
   __mountFeatures: function (root) {
+    const self = this
     const box = this.__findFeatureBox(root)
     this.features = []
     if (!box) return
+    this.__featureSettled = false
+    this.__featureStartedAt = Date.now()
     const inject = makeCanvasInject()
     const handle = snakeFeature.mount(box, {
       bestScore: gameStorage.getSnakeBestScore(),
@@ -145,9 +151,19 @@ const PAGE = {
       getContext: inject.getContext,
       getSize: inject.getSize,
       onChanged: function (vm) {
-        // 最佳分存档由页面接入：分数刷新时写回本地存档（取较大值，不回退）。
-        if (vm && Number(vm.best) > Number(gameStorage.getSnakeBestScore())) {
-          gameStorage.updateSnakeBestScore(vm.best)
+        // core.view().best 恒等于 mount 时注入的存档值，move() 从不更新它，
+        // 故这里改用实时 score 与存档比较：超过才写回（storage 内部也会再比一次）。
+        const score = vm ? Number(vm.score) || 0 : 0
+        if (score > Number(gameStorage.getSnakeBestScore())) {
+          gameStorage.updateSnakeBestScore(score)
+        }
+        // 功能类 core 的 over 由 onKey→move() 产出，不经过页面的 legacy step()/onGameOver()，
+        // 故状态转 over 时直接按页面真实签名结算一次（onChanged 在 over 态会重复触发，
+        // 用 __featureSettled 做幂等闸门；每次重新 mount 新 core 时复位）。
+        if (vm && vm.status === "over" && !self.__featureSettled) {
+          self.__featureSettled = true
+          const now = Date.now()
+          self.saveResult(score, now - (self.__featureStartedAt || now))
         }
       }
     })
@@ -212,7 +228,7 @@ const PAGE = {
     const restartButton = ui.el("button", { class: "game-btn", text: "重开" })
     restartButton.addEventListener("click", function () { self.onStart() })
 
-    return ui.el("div", { class: "games-page" }, [
+    return ui.el("div", { class: "games-page", id: "gm-feature-root" }, [
       ui.pageHead({
         eyebrow: "贪吃蛇",
         title: "得分 " + (state.score || 0),

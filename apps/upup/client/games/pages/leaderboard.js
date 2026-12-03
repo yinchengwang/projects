@@ -139,7 +139,7 @@ const PAGE = {
       ui.el("span", { text: "平均 " + (stats.avg || 0) + " 分" })
     ])
 
-    return ui.el("div", { class: "games-page" }, [
+    return ui.el("div", { class: "games-page", id: "gm-feature-root" }, [
       ui.pageHead({ eyebrow: "排行榜", title: state.title, sub: "每一局都记着" }),
       ui.el("div", { class: "game-toolbar" }, [picker]),
       ui.panel({

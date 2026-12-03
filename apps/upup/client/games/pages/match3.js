@@ -164,7 +164,7 @@ const PAGE = {
     if (state.achievementToast) {
       children.push(ui.panel({ title: "成就解锁", children: [ui.el("p", { text: state.achievementToast.title || "已解锁新成就" })] }))
     }
-    return ui.el("div", { class: "games-page" }, children.filter(Boolean))
+    return ui.el("div", { class: "games-page", id: "gm-feature-root" }, children.filter(Boolean))
   },
 
   /** 棋盘 */

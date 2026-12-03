@@ -125,14 +125,14 @@ const PAGE = {
       return ui.el("div", { id: "at-feature-root" })
     }
     if (state.loading) {
-      return ui.el("div", { class: "aitimer-page" }, [
+      return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
         ui.pageHead({ eyebrow: "每日一特性", title: "加载中…" }),
         ui.panel({ children: [ui.empty("加载中…", "正在读取领域系列")] })
       ])
     }
 
     if (state.error) {
-      return ui.el("div", { class: "aitimer-page" }, [
+      return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
         ui.pageHead({ eyebrow: "每日一特性", title: "系列加载失败" }),
         ui.panel({ children: [ui.empty("系列加载失败", state.error)] })
       ])
@@ -140,7 +140,7 @@ const PAGE = {
 
     const s = state.series
     if (!s) {
-      return ui.el("div", { class: "aitimer-page" }, [
+      return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
         ui.pageHead({ eyebrow: "每日一特性", title: "系列不存在" }),
         ui.panel({ children: [ui.empty("找不到该领域系列", "返回概览页重新选择")] }),
         ui.el("div", { class: "aitimer-nav" }, [
@@ -159,7 +159,7 @@ const PAGE = {
       ])
     })
 
-    return ui.el("div", { class: "aitimer-page" }, [
+    return ui.el("div", { class: "aitimer-page", id: "at-feature-root" }, [
       ui.pageHead({
         eyebrow: "每日一特性",
         title: plainText(s.name || s.id),
