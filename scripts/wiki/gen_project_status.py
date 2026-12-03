@@ -106,6 +106,9 @@ GATES_PASS_PROJECTS = {
     "dgraph": "待阶段 0B 扩展后入 wiki-rag",
     "nebula": "待阶段 0B 扩展后入 wiki-rag",
     "janusgraph": "待阶段 0B 扩展后入 wiki-rag",
+    "memgraph": "待阶段 0B 扩展后入 wiki-rag",
+    "kuzu": "待阶段 0B 扩展后入 wiki-rag",
+    "neo4j": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
