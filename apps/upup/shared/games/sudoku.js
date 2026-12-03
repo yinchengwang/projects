@@ -163,9 +163,16 @@ function removeNumbers (solution, board, holes) {
     }
 
     if (countSolutions(board, emptySolution, 2) === 1) {
+      // 挖洞成功：空格必须把 isGiven 复位为 false。
+      // 否则空格仍带 isGiven=true，placeNumber / eraseCell 开头的 `if (cell.isGiven) return`
+      // 会整盘跳过，玩家除了 hint() 之外一个数字都填不进去。
+      board[row][col].isGiven = false
       removed++
     } else {
       board[row][col].value = tempValue
+      // 回滚分支显式写回 isGiven=true（与成功分支成对），
+      // 防止以后逻辑变动后这格既没值又不是给定格。
+      board[row][col].isGiven = true
     }
   }
   return removed

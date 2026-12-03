@@ -123,12 +123,21 @@ test("startLevel(chapter, level) 按关卡递进难度并记住定位", function
 test("真实引擎通关后 vm.won 为真且 stars > 0、chapter/level 有值", function () {
   const core = load({ engine: sudoku, adapter: adapter.getAdapter("sudoku") })
   core.startLevel(1, 1)
-  // 走真实引擎的 hint() → checkWin() 通关路径（提示次数临时调高，够填满所有空格）。
-  // 注意：引擎挖洞后 Ph 格仍带 isGiven=true，placeNumber 会跳过空格 —— 这是
-  // shared/games/sudoku.js 自身的既有缺陷，不在本次功能类修复范围内。
-  core.state.game.hintCount = 60
+  // 走真实玩家路径：按 solution 逐格 setCursor + place 填满所有空格。
+  // 不调 hint()、也不调高 hintCount —— 提示次数保持默认 3，正好对应 3 星。
+  // 这正是会被「挖洞后空格仍带 isGiven=true」缺陷卡住的路径：
+  // 一旦引擎没复位 isGiven，placeNumber 会整盘 return，这里永远填不满。
   let vm = core.view()
-  for (let i = 0; i < 60 && !vm.won; i++) vm = core.hint()
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      if (vm.cells[r][c].value !== 0) continue
+      core.setCursor(r, c)
+      vm = core.place(core.state.game.solution[r][c])
+    }
+  }
+  assert.equal(vm.cells.every(function (row) {
+    return row.every(function (cell) { return cell.value !== 0 })
+  }), true, "真实玩家路径应能填满整盘（而不是被 isGiven 保护卡住）")
   assert.equal(vm.won, true, "填满即通关")
   assert.ok(vm.stars > 0, "通关后星级必须 > 0（否则页面永远写不回去）")
   assert.equal(vm.chapter, 1)
