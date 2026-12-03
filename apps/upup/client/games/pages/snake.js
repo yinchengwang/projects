@@ -163,7 +163,9 @@ const PAGE = {
         if (vm && vm.status === "over" && !self.__featureSettled) {
           self.__featureSettled = true
           const now = Date.now()
-          self.saveResult(score, now - (self.__featureStartedAt || now))
+          // skipTimePenalty：功能类 core 的 tick() 已经按 timeCap 扣过超时分，
+          // 这里的 score 是扣完的分，不能再用 durationMs 扣第二遍。
+          self.saveResult(score, now - (self.__featureStartedAt || now), { skipTimePenalty: true })
         }
       }
     })
@@ -429,18 +431,29 @@ const PAGE = {
 
   /**
    * 记录本局成绩。
+   *
+   * 两条结算路径的用时惩罚来源不同，必须区分：
+   *   - 功能类路径（__mountFeatures 的 onChanged）：核心 tick() 已按 timeCap
+   *     扣过超时分，传进来的 score 是**扣完**的分，这里再扣就扣了两遍。
+   *   - legacy 路径（step() → onGameOver()）：页面自己的引擎没有时间惩罚，
+   *     必须由 computeScore 用 durationMs 扣，行为保持原样。
+   *
    * @param {number} score
    * @param {number} durationMs
+   * @param {{skipTimePenalty?: boolean}} [opts] skipTimePenalty 为 true 时不再扣用时
    * @returns {Promise<object>}
    */
-  saveResult: function (score, durationMs) {
+  saveResult: function (score, durationMs, opts) {
     const self = this
+    const o = opts || {}
     const api = this.api || require("../../../shared/games/api.js")
     const { computeScore } = require("../../../shared/games/scoring.js")
     const final = computeScore({
       base: score,
       durationMs: durationMs,
-      timeCap: this.TIME_CAP
+      // timeCap 传 0 = 不限用时 = 不扣分（见 scoring.js 的 timeCap 语义）。
+      // 功能类已经在 core 里扣过时间，这里不能再扣；legacy 路径没扣过，故保留 TIME_CAP。
+      timeCap: o.skipTimePenalty ? 0 : this.TIME_CAP
     })
     return api.saveScore({
       game: "snake",
