@@ -58,6 +58,10 @@ refs:
 
 **架构推论：** 毒消息靠 `isBadMessage` 判真后踢出，说明这套系统选择「跳过坏消息继续服务」而不是「停下等人工介入」；这让集群在个别损坏消息下仍可用，但也意味着错误可能被静默吞掉，只剩一条 warn 日志。
 
+**架构推论：** 客户端侧用「不可变快照 + watcher 重建」而不是「增量应用变更」，每次刷新都要重新组装整份 `ClusterState`（`constructState` 遍历所有 watched collection）；这让读侧零锁、状态永不自相矛盾，代价是集群大时每次刷新的组装成本可观。
+
+**架构推论：** `publish` 里有三处「先做副动作再落状态」：`ensureRegisteredSearcher`、`terms.startRecovering`、`PerReplicaStatesOps.flipState`。前两者让「状态」与「能力/term」保持同步，第三个在 per-replica-state 模式下先写自己的 znode 再走通用路径——这种「一个方法里多条写入通道」的写法让状态收敛快，但任一条失败都会留下局部不一致，只能靠下一轮发布修正。
+
 **而有一处主核明显更强：** 主核 `engine/db/` 的元数据变更走 catalog + WAL（`src/catalog/catalog_write.c` 配合 `src/wal/wal.c`），一次变更要么整体前滚要么整体回滚；Solr 的集群状态更新是「多条独立写命令」，**没有跨命令的原子性，中途失败只能靠重放幂等命令收敛**。
 
 ## 源码落点

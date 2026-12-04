@@ -68,7 +68,7 @@ refs:
 
 **架构推论：** 检查点直接从 mmap 读而不反序列化，是把「打开成本」压到接近零的关键；但它要求检查点条目**定长且字节序固定**，因此这个结构再也改不动了——只能靠 `m_uMinVer` 拦住更老的版本。
 
-**而有一处主核明显更强：「文件族的一致性由一个权威目录统一裁决」。** 主核 `engine/db/src/catalog/catalog.c` + `catalog_load.c` + `catalog_write.c` 维护一份带 CRC 的 catalog 记录，每个表/索引的文件集合与状态都登记在里面，`catalog_index_corrupt` 这类场景有专门测试；Manticore 的一致性只能从「目录里这一批文件在不在」反推，**没有一处可以查询『这张表当前属于第几代、由哪些文件精确构成』的地方**。
+**而有一处主核明显更强：**「文件族的一致性由一个权威目录统一裁决」。主核 `engine/db/src/catalog/catalog.c` + `catalog_load.c` + `catalog_write.c` 维护一份带 CRC 的 catalog 记录，每个表/索引的文件集合与状态都登记在里面，`catalog_index_corrupt` 这类场景有专门测试；Manticore 的一致性只能从「目录里这一批文件在不在」反推，**没有一处可以查询『这张表当前属于第几代、由哪些文件精确构成』的地方**。
 
 ## 源码落点
 
@@ -110,7 +110,7 @@ Manticore 的「文件族 + 逐文件版本」与主核（多模态数据库内�
 
 **其五，删除标记。** Manticore 有专门的 `.spk` kill list 与 `.spm` 死行位图，是**独立的删除状态文件**；主核用 `txn/mvcc.c` 的 `xmin/xmax` 在元组头里就地表达删除，再由 `txn/vacuum.c` 回收。**前者把删除外置，后者把删除内联**。
 
-**而有一处主核明显更强：「表的结构、状态与来源可查询」。** 主核能回答「这张表有几个索引、各自是否有效、用了哪个 access method、上次 checkpoint 的 LSN 是多少」，因为 catalog 与 `spi/registry.c` 把这些都登记成一等公民；Manticore 的对应信息散在 `.sph` JSON 头（只描述数据，不描述状态）、`ServedDesc_t`（只描述运行期serve 状态）与日志里，**没有一个把「物理文件集合」和「逻辑表状态」对齐的视图**。
+**而有一处主核明显更强：**「表的结构、状态与来源可查询」。主核能回答「这张表有几个索引、各自是否有效、用了哪个 access method、上次 checkpoint 的 LSN 是多少」，因为 catalog 与 `spi/registry.c` 把这些都登记成一等公民；Manticore 的对应信息散在 `.sph` JSON 头（只描述数据，不描述状态）、`ServedDesc_t`（只描述运行期serve 状态）与日志里，**没有一个把「物理文件集合」和「逻辑表状态」对齐的视图**。
 
 **对 agent 工程的 5 条启示：**
 

@@ -74,7 +74,7 @@ refs:
 
 **架构推论：** 「`SqlNode_t` 只存索引不存值」把语法树做成了极轻的 POD（十几个 int/float 字段），**代价是节点的语义依赖解析器的生命周期**，不能单独持久化或跨进程传递。
 
-**而有一处主核明显更强：「查询计划是可读、可解释、可回归的产物」。** 主核 `engine/db/src/query/exec_explain.c` 与 `exec_cost.c` 把「这条查询会走哪个索引、预计多少行、每步代价多少」输出成结构化文本，`test/unit/test_cbo.c` 与 `test_query.c` 对计划形状做断言；Manticore 的 `XQNode_t` 树只用于执行，**除了 `sphReconstructNode` 能把树还原成查询串之外，没有一处能把「重写前后发生了什么」呈现出来**——`sphOptimizeBoolean` 的调试输出只在 `XQDEBUG_STAT` 编译开关下才打印统计。
+**而有一处主核明显更强：**「查询计划是可读、可解释、可回归的产物」。主核 `engine/db/src/query/exec_explain.c` 与 `exec_cost.c` 把「这条查询会走哪个索引、预计多少行、每步代价多少」输出成结构化文本，`test/unit/test_cbo.c` 与 `test_query.c` 对计划形状做断言；Manticore 的 `XQNode_t` 树只用于执行，**除了 `sphReconstructNode` 能把树还原成查询串之外，没有一处能把「重写前后发生了什么」呈现出来**——`sphOptimizeBoolean` 的调试输出只在 `XQDEBUG_STAT` 编译开关下才打印统计。
 
 ## 源码落点
 
@@ -125,7 +125,7 @@ refs:
 
 **其五，并发模型。** Manticore 用 `%pure-parser` 保证解析器无全局状态，请求上下文挂在 `SqlParser_c` 上；主核的 `query/exec.c` 把解析与执行分离，执行侧靠 `txn/txn.c` 的显式 xid。**前者靠「每连接一个解析器对象」，后者靠「解析与执行分离 + 显式事务」**。
 
-**而有一处主核明显更强：「解析结果与计划可回归」。** 主核能用 `EXPLAIN` 输出计划、用 `test_cbo.c`/`test_query.c` 断言计划形状，改动优化器时能立刻看到哪些查询的计划变了；Manticore 的重写结果无法直接输出，`sphReconstructNode` 只能还原成查询串，**「这次重写把树改成了什么」只能靠加临时打印或读 `XQDEBUG_STAT` 编译分支**。
+**而有一处主核明显更强：**「解析结果与计划可回归」。主核能用 `EXPLAIN` 输出计划、用 `test_cbo.c`/`test_query.c` 断言计划形状，改动优化器时能立刻看到哪些查询的计划变了；Manticore 的重写结果无法直接输出，`sphReconstructNode` 只能还原成查询串，**「这次重写把树改成了什么」只能靠加临时打印或读 `XQDEBUG_STAT` 编译分支**。
 
 **对 agent 工程的 5 条启示：**
 

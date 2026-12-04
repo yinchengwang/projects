@@ -48,7 +48,13 @@ refs:
 
 **聚合结果用 postcard 序列化跨节点传。** `finalize_aggregation` 从 `intermediate_aggregation_result` 的字节串 `postcard::from_bytes` 出 `IntermediateAggregationResults`，再 `into_final_result(aggregations, limits)` 收成 `AggregationResults`，最后 `postcard::to_stdvec` 回字节。`finalize_aggregation_if_any` 还留了 `skip_aggregation_finalization` 开关，让调用方可以拿中间态。
 
-**叶子节点是另一侧的实现，root 只看契约。** `SearchJobPlacer` 持有 `SearcherPool`，`ClusterClient` 用 `leaf_search(request, client)` 与 `fetch_docs(request, client)` 两个方法把 gRPC 细节包住；`SearchService` trait 的对侧实现见 leaf 篇。
+**第二阶段刻意不再取一次负载。** `assign_client_fetch_docs_jobs` 先把 `partial_hits` 按 `split_id` 分组（每个 split 一个 `FetchDocsJob`，cost 是它要取回的命中数），再调 `assign_jobs_ignoring_load(fetch_docs_req_jobs, &HashSet::new())`，注释直接给了理由：「don't do a second call to GetLoad to place fetch_docs jobs」——第二阶段紧接第一阶段，节点负载几乎没变，省掉一轮 RTT 比省一次派发偏差更值。
+
+**规划与执行各自被包成带指标的未来。** `root_search` 里 `RootSearchMetricsFuture` 把「规划」与「执行」包成两个带指标的未来，`step` 分别是 `RootSearchMetricsStep::Plan` 与 `RootSearchMetricsStep::Exec { num_targeted_splits }`；执行结束后 `search_response.elapsed_time_micros = start_instant.elapsed().as_micros() as u64` 再返回，指标与副作用都收敛在这两个包装里。
+
+**root 只看契约，gRPC 细节被 `ClusterClient` 收走。** `SearchJobPlacer` 持有 `SearcherPool`（地址到 `SearcherNode` 的映射），`ClusterClient` 对外只提供 `leaf_search`、`fetch_docs`、`leaf_list_fields`、`leaf_list_terms` 等方法，最外层再套 `retry` 模块处理重试；于是 root 的编排逻辑里看不到任何 tonic 类型。
+
+
 
 ## 关键取舍
 

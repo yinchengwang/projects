@@ -39,6 +39,10 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 
 **它还背着一个 Sphinx 时代的历史包袱：兼容性。** `searchdhttpcompat.cpp` 专门做 Elasticsearch API 兼容，`SearchdCommandV_e` 保留了一整套二进制命令版本号（`VER_COMMAND_SEARCH = 0x128`），`IndexFiles_c` 的每个扩展名都带最低版本号以读得懂老表。**「能让十年前的索引继续打开」是这套代码的一条隐性契约。**
 
+**第四个可验证的横切事实是「同一件事在多处独立实现」。** doclist 的单命中内联在磁盘写入器（`CSphHitBuilder::DoclistEndEntry`）与 RT 段写入器（`CreateSegmentHits_T` 里的 `uEmbeddedHit`）各有一份；「跳过多少条采一个点」在 `.spe` 的 skiplist 与 RT 段的 `RtWordCheckpoint_t` 各有一套（前者默认 32，后者由 `iWordsCheckpoint` 传入，percolate 用 128）；「按字段限制」在 `XQLimitSpec_t` 的 `FieldMask_t` 与 doclist 的 `GetMask32()` 各有一份 32 位掩码。**读这套代码时要假定「同一个概念在不同层有不同的实现与不同的常量」，不能从一处推广到另一处。**
+
+**第五个事实是「硬机制靠外挂、本仓做粘合」。** 持久性靠 binlog（`BINLOG_VERSION = 17`，只收一个 `FnWriteCommit` 回调）；复制靠 wsrep/Galera（甚至要文本级修补 `grastate.dat`）；二级索引靠外部库（`secondary/secondary.h` 不在本仓）；列式与向量侧靠 `mcl` 子模块（`.gitmodules` 里唯一的登记项）。**这解释了为什么本仓的胶水代码格外厚：它把四个外部依赖的能力缝成一个看起来统一的搜索引擎。**
+
 ## 怎么实现的
 
 本文按 **5 个机制域、共 10 篇机制页** 组织：**A 索引格式与倒排（2 篇）**、**B 实时索引与反查（2 篇）**、**C 分词与解析（2 篇）**、**D 属性与索引维护（2 篇）**、**E 合并与分布式（2 篇）**。
@@ -69,7 +73,7 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 
 **第四个取舍是「共识外包」。** 复制完全架在 wsrep/Galera 上，本仓只做 writeset 的编解码与 SST 传输，甚至要文本级修补 Galera 的 `grastate.dat`。**省掉一个分布式协议的复杂度，换来「集群行为的一部分语义只能去读外部文档」。**
 
-**而有一处主核明显更强：「状态、来源与路径都可查询」。** 主核（`engine/db/`，PostgreSQL 风格）用 `catalog/catalog.c` + `catalog_stats.c` 把表定义、索引状态、统计量收在一处，`query/exec_explain.c` 与 `query/exec_cost.c` 让「选了哪条路、代价多少」成为可输出的事实，`common/lockstat.c` 让锁等待可统计；Manticore 的对应信息散在 `.sph` 头、`ServedDesc_t`、`SstProgressStatus_t` 与日志里，**没有一个能回答「这张表现在几个 chunk、上次合并省了多少、这条查询为什么没走二级索引」的统一视图**。
+**而有一处主核明显更强：**「状态、来源与路径都可查询」。主核（`engine/db/`，PostgreSQL 风格）用 `catalog/catalog.c` + `catalog_stats.c` 把表定义、索引状态、统计量收在一处，`query/exec_explain.c` 与 `query/exec_cost.c` 让「选了哪条路、代价多少」成为可输出的事实，`common/lockstat.c` 让锁等待可统计；Manticore 的对应信息散在 `.sph` 头、`ServedDesc_t`、`SstProgressStatus_t` 与日志里，**没有一个能回答「这张表现在几个 chunk、上次合并省了多少、这条查询为什么没走二级索引」的统一视图**。
 
 ## 源码落点
 

@@ -58,6 +58,12 @@ refs:
 
 **架构推论：** 引用计数 + 双端队列的组合让「换快照」变成 O(1) 的指针交换，代价是任何忘记 `decref()` 的调用点都会造成 searcher 泄漏，所以注释反复写「must be decremented」，还提供 `withSearcher` 这个 try/finally 包装当默认路径。
 
+**架构推论：** `openNewSearcher` 用「reader 有没有变」来判断要不要新对象（`openIfChanged` 返回 null 就复用），等于把「索引真变了」这个判断交给 Lucene 而不是自己维护版本号；好处是不会因为无意义的提交反复重建 searcher，坏处是「有没有变」的语义完全由 Lucene 决定，schema 变化还得靠 `newestSearcher.get().getSchema() == getLatestSchema()` 这条身份比较补一刀。
+
+**架构推论：** 预热顺序被写死成 `cacheList` 的顺序（filter 在前），因为「filters can help queryResults execute」；这是一条只有靠注释维持的隐式依赖——若将来有人调换了缓存注册顺序，预热会静默变慢而不报错，属于典型的「顺序即契约」风险点。
+
+**架构推论：** `onDeckSearchers > 1` 就打一条 `PERFORMANCE WARNING` 而不是拒绝，说明这套设计把并发打开视为可容忍的异常而非错误；配合 `maxWarmingSearchers` 的上限，形成「允许少量重叠、但绝不允许无限重叠」的渐进式背压——既不因偶发并发而失败，也不会让打开风暴拖垮进程。
+
 **而有一处主核明显更强：** 主核 `engine/db/` 的可见性由 MVCC 快照（`src/txn/mvcc.c`）保证，读事务持一个 xid 就能看到一致视图，不需要「引用计数 + 队列 + 预热线程」这套外部机制；Solr 的 searcher 生命周期完全靠人工 `incref/decref`，**没有「事务边界自动回收」这种结构性保证**。
 
 ## 源码落点

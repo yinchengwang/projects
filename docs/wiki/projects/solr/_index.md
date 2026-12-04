@@ -28,13 +28,15 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 
 本组选出的 10 个机制都能在源码里逐行验证，覆盖一条完整链路：**装配（A）→ schema 与写入（B）→ 查询解析与组件链（C）→ 缓存与分面（D）→ 集群（E）**。
 
-四个独有面值得先点出来。其一，**配置是可共享对象、core 是它的一个绑定**：`ConfigSet` 的类注释写 "Immutable"，`solrConfig` 字段是 `final`、`schema` 是 `volatile`；`SolrCore.reload(ConfigSet)` 不是就地改配置，而是 `cloneForReloadCore` 造一个新 core 再换指针。
+四个独有面值得先点出来。其一，**配置是可共享对象、core 是它的一个绑定**：`ConfigSet` 的类注释写 "Immutable"，`solrConfig` 字段是 `final`、`schema` 是 `volatile`；`SolrCore.reload(ConfigSet)` 不是就地改配置，而是 `cloneForReloadCore` 造一个新 core 再换指针，并显式 `newIndexWriter(core, false)` 以便让 writer 读上新配置。
 
-其二，**searcher 是可引用计数的可替换快照**：`SolrCore` 用 `_searcher` 加 `_searchers` / `_realtimeSearchers` 两个双端队列管理，`searcherLock` 与 `openSearcherLock` 两把锁有明确锁序（注释写 "one can acquire the openSearcherLock and then the searcherLock, but not vice-versa"），`maxWarmingSearchers` 默认 1 提供背压。
+其二，**searcher 是可引用计数的可替换快照**：`SolrCore` 用 `_searcher` 加 `_searchers` / `_realtimeSearchers` 两个双端队列管理，`searcherLock` 与 `openSearcherLock` 两把锁有明确锁序（注释写 "one can acquire the openSearcherLock and then the searcherLock, but not vice-versa"），`maxWarmingSearchers` 默认 1 提供背压；`openNewSearcher` 内部用 `DirectoryReader.openIfChanged` 判「索引到底有没有变」，没变就复用同一个 searcher 而不重建。
 
-其三，**托管 schema 的并发控制是一个整数**：`persistManagedSchemaToZooKeeper` 用 `zkClient.setData(path, data, schemaZkVersion)` 做 CAS，遇 `BadVersionException` 抛 `SchemaChangedInZkException`（CONFLICT / 409），`SchemaManager.doOperations` 在超时窗口内重读重试。
+其三，**托管 schema 的并发控制是一个整数**：`persistManagedSchemaToZooKeeper` 用 `zkClient.setData(path, data, schemaZkVersion)` 做 CAS，遇 `BadVersionException` 抛 `SchemaChangedInZkException`（CONFLICT / 409），`SchemaManager.doOperations` 在超时窗口内 `getFreshManagedSchema` 重读后重试。
 
-其四，**分片选主是 ZK 顺序节点加 term 双闸**：`LeaderElector.joinElection` 建 `EPHEMERAL_SEQUENTIAL` 节点，`checkIfIamLeader` 只认 `seqs.get(0)` 且只 watch 前驱；即便当上队首，`ShardTerms.canBecomeLeader` 还要判 `term == maxTerm`，不够格就 `rejoinLeaderElection`。
+其四，**分片选主是 ZK 顺序节点加 term 双闸**：`LeaderElector.joinElection` 建 `EPHEMERAL_SEQUENTIAL` 节点，`checkIfIamLeader` 只认 `seqs.get(0)` 且只 watch 前驱；即便当上队首，`ShardTerms.canBecomeLeader` 还要判 `term == maxTerm`，不够格就 `rejoinLeaderElection`。而 `ZkShardTerms` 的类注释把 term 变更限制成三条严格规则，其中「把某些副本抬到比 leader 更高的 term」必须以集合只读为前提——只读在这里是一道保证「term 变更」与「旧 leader 仍可写」不重叠的屏障。
+
+这四条合起来构成一套一致的工程立场：**凡是被广泛读取的东西都做成不可变快照 + 指针替换，凡是有竞争的地方都用版本号或序号而不是锁**。`ConfigSet` 的 `volatile schema`、`ClusterState.copyWith`、`ShardTerms` 的不可变实例、`ManagedIndexSchema` 的浅拷贝，都是同一条立场在不同层面的重述；代价是每次变更都要造新对象、每个读取点都要自己去拿「最新那份」，好处是读路径上几乎不出现锁。
 
 ## 怎么实现的
 

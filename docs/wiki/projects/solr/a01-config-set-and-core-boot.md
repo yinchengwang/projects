@@ -46,11 +46,13 @@ refs:
 
 第一跳在 `ConfigSetService`。`loadConfigSet(CoreDescriptor)` 先 `createCoreResourceLoader(dcore)` 建资源加载器（该方法是抽象方法，本地目录与 ZooKeeper 各一份实现），再读 configset 属性，最后把 solrconfig 与 schema 装进一个 `ConfigSet`。
 
-第二跳在 `SolrCore` 构造体。它先 `configSet.getSolrConfig()` 取出配置、从配置里拿 `getResourceLoader()`，再 `configSet.getIndexSchema()` 拿 schema，随后 `setLatestSchema(schema)` 并 `initIndex(reload)`。`initIndex` 里先 `initIndexReaderFactory()`，再按 `solrConfig.indexConfig.lockType` 在索引目录上开锁 —— 锁类型来自配置而不是硬编码。
+第二跳在 `SolrCore` 构造体。它先 `configSet.getSolrConfig()` 取出配置、从配置里拿 `getResourceLoader()`，再 `configSet.getIndexSchema()` 拿 schema，随后 `setLatestSchema(schema)` 并 `initIndex(reload)`。`initIndex` 的方法注释写 "Also fails fast (LockObtainFailedException) if an existing index directory is locked"，实现是三步：先 `initIndexReaderFactory()`；若目录已存在就 `solrCoreState.getIndexWriter(this, false).decref()` 触发一次拿 writer（注释写 "Fails fast on a lock conflict (LUCENE-6507/6508); solrCoreState caches the writer."）；若目录不存在才 `SolrIndexWriter.create(this, "SolrCore.initIndex", indexDir, getDirectoryFactory(), true, getLatestSchema(), solrConfig.indexConfig, solrDelPolicy, codec)` 建索引。最后 `cleanupOldIndexDirectories(reload)` 清掉旧目录。注意 `initIndex` 全程用的是 `getNewIndexDir()` 而不是 `getIndexDir()`——**装载期读「将要用的目录」，请求期才读「当前在用的目录」**，这是重载能平滑换目录的前提。
 
-第三跳在 `SolrIndexConfig.toIndexWriterConfig(core)`。它现场造 `IndexWriterConfig`，分析器不是直接 pin 一个 analyzer 实例，而是包一层 `DelayedSchemaAnalyzer`：该类继承 `DelegatingAnalyzerWrapper`，`getWrappedAnalyzer` 每次都去问 `core.getLatestSchema().getIndexAnalyzer()`。这样 schema 热替换后 IndexWriter 立刻用上新分析器，不必重建 writer。合并策略与调度器分别由 `buildMergePolicy` 与 `buildMergeScheduler` 造；若调度器是 `ConcurrentMergeScheduler`，Solr 还会显式调 `enableAutoIOThrottle()`。
+第三跳在 `SolrIndexConfig.toIndexWriterConfig(core)`。它现场造 `IndexWriterConfig`，分析器不是直接 pin 一个 analyzer 实例，而是包一层 `DelayedSchemaAnalyzer`：该类继承 `DelegatingAnalyzerWrapper`，`getWrappedAnalyzer` 每次都去问 `core.getLatestSchema().getIndexAnalyzer()`。这样 schema 热替换后 IndexWriter 立刻用上新分析器，不必重建 writer。合并策略与调度器分别由 `buildMergePolicy` 与 `buildMergeScheduler` 造；若调度器是 `ConcurrentMergeScheduler`，Solr 还会显式调 `enableAutoIOThrottle()`，并把 `maxMergeCount`、`maxThreadCount` 读出来填进指标。`toIndexWriterConfig` 里还设了 `iwc.setSimilarity(schema.getSimilarity())`——**打分器也来自 schema，不是 IndexWriter 的默认值**。
 
-第四跳是重载。`SolrCore.reload(ConfigSet)` 先 `synchronized (getUpdateHandler().getSolrCoreState().getReloadLock())` 保证同一时刻只有一个重载在跑，再判断 `cloneCoreState = getNewIndexDir().equals(getIndexDir())`（只有仍是同一个索引目录才复用 writer 状态），`cloneForReloadCore` 造出新 core，最后 `core.getSearcher(true, false, null, true)` 强制打开新 searcher。目录实例由 `CachingDirectoryFactory` 按路径缓存并引用计数（`CacheValue` 上的 `refCnt`），因此新旧 core 指向同一路径时共享同一个 Directory，不会出现两个 writer 抢同一个段文件。
+第四跳是重载。`SolrCore.reload(ConfigSet)` 先 `synchronized (getUpdateHandler().getSolrCoreState().getReloadLock())` 保证同一时刻只有一个重载在跑，然后 `solrCoreState.increfSolrCoreState()`，再判断 `cloneCoreState = getNewIndexDir().equals(getIndexDir())`（只有仍是同一个索引目录才复用 writer 状态）。`cloneForReloadCore` 把 `updateHandler` 与 `solrDelPolicy` 传下去、`cloneCoreState ? this : null` 决定要不要克隆状态，然后关键一步：`core.getUpdateHandler().getSolrCoreState().newIndexWriter(core, false)`——注释写 "we open a new IndexWriter to pick up the latest config"，**重载的核心是换 writer 以便读新配置**。再 `core.getSearcher(true, false, null, true)` 强制开新 searcher。失败时 `finally` 里 `IOUtils.closeQuietly(core)` 收尾。
+
+目录实例由 `CachingDirectoryFactory` 按路径缓存并引用计数（`CacheValue` 上的 `refCnt`），因此新旧 core 指向同一路径时共享同一个 Directory，不会出现两个 writer 抢同一个段文件。
 
 ## 关键取舍
 
@@ -61,6 +63,12 @@ refs:
 **架构推论：** 用 `DelayedSchemaAnalyzer` 而不是 pin 住 analyzer，把「谁在什么时候解析分析器」推迟到写入那一刻，代价是每次取分析器多一层委托。
 
 **架构推论：** 拍平成 `final` 字段让请求路径零解析成本，代价是任何新配置项都要动 `SolrConfig` 的构造逻辑，配置面与代码强耦合；而写错的配置项（如超过全局上限的 `maxBooleanClauses`）只能靠日志提醒，不会失败。
+
+**架构推论：** 装载期读 `getNewIndexDir()`、请求期读 `getIndexDir()`，两套目录名字并存，是为「重载中可以换目录」付的复杂度；`cloneCoreState` 那个布尔把「同一目录（可复用 writer）」与「换目录（不能复用）」两条路径显式分开，避免了在共享路径上写条件分支。
+
+**架构推论：** 重载必须换 writer（`newIndexWriter(core, false)`）而不是改现有 writer 的配置，因为 Lucene 的 `IndexWriterConfig` 在构造后基本不可变；这条外部约束决定了 Solr 的重载只能是「造新对象 + 换指针」，不可能做到真正的原地热更。
+
+**架构推论：** `initIndex` 在目录已存在时故意拿一次 writer 再立刻 `decref()`，用「能否拿到锁」当目录可用性的探针——把锁冲突暴露在装载期而不是首个写请求时，属于典型的「失败前置」手法；代价是每次装载都要碰一次写锁。
 
 **而有一处主核明显更强：** 主核 `engine/db/` 的 schema 是 catalog 系统表（`src/catalog/catalog_write.c` 写、`catalog_load.c` 读、`catalog_lock.c` 加锁），元数据可用 SQL 自查、可纳入事务；Solr 的 configset 只是 ZooKeeper 下的一组文件，**要审它只能把文件拉下来读，没有「用查询语言问自己的配置」这条路**。
 

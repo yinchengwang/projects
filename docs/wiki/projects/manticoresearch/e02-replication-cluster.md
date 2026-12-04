@@ -80,7 +80,7 @@ Manticore 的复制不是自研共识协议，而是接在 wsrep（Galera）之�
 
 **架构推论：** 「对 Galera 的 `grastate.dat` 做文本级修补」是接入外部系统的常见妥协：**没有 API 就只能改文件**。它用 `.new`/`.old` 双文件重写来降低「改一半崩了」的风险，但这本质上仍是「解析别人的私有格式」。
 
-**而有一处主核明显更强：「复制状态可查询且与 SQL 视图合一」。** 主核的 `catalog/catalog.c` 与 `catalog_stats.c` 让表的定义、状态、统计在同一个 catalog 里，`query/exec.c` 的同一条 SQL 路径能查系统信息；Manticore 的集群状态必须经 `ReplicateClustersStatus( VectorLike& dStatus )` 这样的专用函数填充，**用户拿到的是一张拼接出来的状态表，与表的定义（`ServedDesc_t`）分处两个世界**。
+**而有一处主核明显更强：**「复制状态可查询且与 SQL 视图合一」。主核的 `catalog/catalog.c` 与 `catalog_stats.c` 让表的定义、状态、统计在同一个 catalog 里，`query/exec.c` 的同一条 SQL 路径能查系统信息；Manticore 的集群状态必须经 `ReplicateClustersStatus( VectorLike& dStatus )` 这样的专用函数填充，**用户拿到的是一张拼接出来的状态表，与表的定义（`ServedDesc_t`）分处两个世界**。
 
 ## 源码落点
 
@@ -130,7 +130,7 @@ Manticore 的复制不是自研共识协议，而是接在 wsrep（Galera）之�
 
 **其五，元数据复制。** Manticore 有独立的 `ClusterBinlog_i` 记录集群成员变更（`OnClusterDelete`/`OnClusterLoad`/`ClusterTnx`/`OnClusterSynced`）；主核的 catalog 变更本身走 WAL，`catalog/catalog_write.c` 与 `catalog_load.c` 保证可重建。**前者把「集群元数据」与「数据」分成两条日志，后者用同一条**。
 
-**而有一处主核明显更强：「复制与恢复的状态在同一处可查」。** 主核能把「这张表的定义、当前 LSN、上次 checkpoint、复制进度」放在同一个 catalog 语义下查询；Manticore 的集群状态要经 `ReplicateClustersStatus` 单独拼表，节点状态、SST 进度（`SstProgressStatus_t`）与表的 `ServedDesc_t` 分属三处，**没有一个「这张表在哪个集群、追到第几号、还差多少」的统一视图**。
+**而有一处主核明显更强：**「复制与恢复的状态在同一处可查」。主核能把「这张表的定义、当前 LSN、上次 checkpoint、复制进度」放在同一个 catalog 语义下查询；Manticore 的集群状态要经 `ReplicateClustersStatus` 单独拼表，节点状态、SST 进度（`SstProgressStatus_t`）与表的 `ServedDesc_t` 分属三处，**没有一个「这张表在哪个集群、追到第几号、还差多少」的统一视图**。
 
 **对 agent 工程的 5 条启示：**
 

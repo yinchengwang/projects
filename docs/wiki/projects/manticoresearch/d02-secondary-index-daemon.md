@@ -74,7 +74,7 @@ refs:
 
 **架构推论：** 「`ServedIndex_c` 只能经 `MakeServedIndex` 造、析构私有」是强生命周期约束，**配合 `m_pTableLock` 与 `m_iMass`，说明 daemon 对表的访问需要「先按质量排序、再拿表锁、再交给 hazard pointer」三步**。
 
-**而有一处主核明显更强：「索引选择与统计有完整的系统视图」。** 主核的 `engine/db/src/spi/registry.c` 登记每种 access method，`query/exec_cost.c` 按统计估代价，`exec_explain.c` 把「选了哪个索引、为什么」输出给用户，`catalog_stats.c` 让统计量本身可查；Manticore 的二级索引选择只通过 `IteratorDesc_t`（`AddDesc` 填的「属性名 + 索引类型」）间接暴露，**「备选方案各是多少代价」完全没有出口**。
+**而有一处主核明显更强：**「索引选择与统计有完整的系统视图」。主核的 `engine/db/src/spi/registry.c` 登记每种 access method，`query/exec_cost.c` 按统计估代价，`exec_explain.c` 把「选了哪个索引、为什么」输出给用户，`catalog_stats.c` 让统计量本身可查；Manticore 的二级索引选择只通过 `IteratorDesc_t`（`AddDesc` 填的「属性名 + 索引类型」）间接暴露，**「备选方案各是多少代价」完全没有出口**。
 
 ## 源码落点
 
@@ -116,7 +116,7 @@ refs:
 
 **其五，表的登记。** Manticore 的 `ServedDesc_t` 轻（只有类型、路径、集群、设置），索引对象另挂；主核的 `catalog/catalog.c` 把表的定义、索引、状态全写进同一条记录。**前者把「描述」与「对象」分开，后者把「描述」当权威**。
 
-**而有一处主核明显更强：「选路决策与统计可查、可选、可对比」。** 主核能回答「这个查询有几个候选索引、各自代价多少、为什么选了这个」，因为 `exec_explain.c` 与 `exec_cost.c` 把中间量都算出来并输出了；Manticore 的 `SelectIterators` 只把最优的 `fBestCost` 通过出参交出去，**中间的所有候选代价在函数返回时就丢了，除非改代码加日志**。
+**而有一处主核明显更强：**「选路决策与统计可查、可选、可对比」。主核能回答「这个查询有几个候选索引、各自代价多少、为什么选了这个」，因为 `exec_explain.c` 与 `exec_cost.c` 把中间量都算出来并输出了；Manticore 的 `SelectIterators` 只把最优的 `fBestCost` 通过出参交出去，**中间的所有候选代价在函数返回时就丢了，除非改代码加日志**。
 
 **对 agent 工程的 5 条启示：**
 

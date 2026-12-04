@@ -74,7 +74,7 @@ refs:
 
 **架构推论：** 「`m_iBlobRowOffset` 默认 1」把「行头占一格」这个约定编码进默认值。**这类「默认值即约定」的写法很省代码但很难发现**——读代码的人必须知道第 0 格是长度。
 
-**而有一处主核明显更强：「属性读写的路径与代价可观测」。** 主核 `engine/db/src/storage/record.c` 与 `storage/value.c` 把「读第几列的哪个偏移」做成了带错误返回的显式 API，`query/exec_explain.c` 能报出每步读了多少行；Manticore 的 `sphGetRowAttr` 是 `FORCE_INLINE` 的无错误返回函数，**位偏移算错不会报错、只会读到位垃圾，且没有任何计数器能告诉你「这一步花了多少次属性访问」**。
+**而有一处主核明显更强：**「属性读写的路径与代价可观测」。主核 `engine/db/src/storage/record.c` 与 `storage/value.c` 把「读第几列的哪个偏移」做成了带错误返回的显式 API，`query/exec_explain.c` 能报出每步读了多少行；Manticore 的 `sphGetRowAttr` 是 `FORCE_INLINE` 的无错误返回函数，**位偏移算错不会报错、只会读到位垃圾，且没有任何计数器能告诉你「这一步花了多少次属性访问」**。
 
 ## 源码落点
 
@@ -125,7 +125,7 @@ refs:
 
 **其五，文档存储。** Manticore 有独立的 `Docstore_i` 走 `.spds` 文件、`DocstoreRT_i` 走内存，布局是 schema 的纯函数；主核把原文存进堆元组的文本列，溢出部分走 TOAST。**前者把「可检索全文」与「原文回显」分成两条存储，后者统一**。
 
-**而有一处主核明显更强：「读取越界与类型错配会报错」。** 主核的 `storage/value.c` 与 `storage/record.c` 对每次读都返回明确状态，`modalities/doc/jsonb_get.c` 读 JSON 路径失败有错误码；Manticore 的 `sphGetRowAttr` 是内联无返回值函数，**位偏移错、类型错、blob 偏移错都不会报错，只会读到垃圾字节**，这类缺陷只能在结果异常时倒推。
+**而有一处主核明显更强：**「读取越界与类型错配会报错」。主核的 `storage/value.c` 与 `storage/record.c` 对每次读都返回明确状态，`modalities/doc/jsonb_get.c` 读 JSON 路径失败有错误码；Manticore 的 `sphGetRowAttr` 是内联无返回值函数，**位偏移错、类型错、blob 偏移错都不会报错，只会读到垃圾字节**，这类缺陷只能在结果异常时倒推。
 
 **对 agent 工程的 5 条启示：**
 

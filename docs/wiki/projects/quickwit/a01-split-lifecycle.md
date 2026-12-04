@@ -34,7 +34,9 @@ Quickwit 的索引不是一棵可原地更新的树，而是一组 `.split` 单�
 
 ## 怎么实现的
 
-**元数据在索引侧成型，在打包后补全。** `SplitAttrs` 是索引期的可变草稿：`num_docs`、`time_range`、`uncompressed_docs_size_in_bytes` 由 `Indexer` 逐条累加，`delete_opstamp` 在建 workbench 时向 metastore 取 `last_delete_opstamp` 一次性写入；`replaced_split_ids` 留给合并与删除去填。等 `Packager` 算出 `footer_offsets` 与 `tags`，`create_split_metadata` 才把草稿转成不可变的 `SplitMetadata`。
+**元数据在索引侧成型，在上传前定型。** `SplitAttrs` 是索引期的可变草稿：`num_docs`、`time_range`、`uncompressed_docs_size_in_bytes` 由 `Indexer` 逐条累加，`delete_opstamp` 在建 workbench 时向 metastore 取 `last_delete_opstamp` 一次性写入；`replaced_split_ids` 留给合并与删除去填。`Packager` 负责抽出 `tags` 与算好 hotcache，但不碰元数据；真正的定型发生在 `Uploader::prepare_split_for_upload`——它先用 `Default::default()` 的占位 footer 调 `create_split_metadata`（注释「Footer offsets are unknown at this point, so we use default values.」），等 `SplitPayloadBuilder::get_split_payload` 拼出单文件后才拿到真实的 `footer_range`，再用结构体更新语法回填 `footer_offsets`。
+
+**内嵌恢复元数据也在这一刻被写进文件。** 同一个函数里 `create_split_recovery_metadata(&split_metadata, &packaged_split.split_attrs.replaced_split_ids)` 把元数据与父 split 血缘转成 proto 消息，`serialize()` 后作为 `get_split_payload` 的第三个参数塞进 split——所以「split 自述」不是事后补的，而是写文件时一并落盘的。
 
 **时间范围宁可放宽也不收紧。** `create_split_metadata` 对 start 用 `div_euclid(1_000_000_000)`（向下取整），对 end 用 `div_ceil`（向上取整），注释给了具体反例：若把最大时间戳截断，含 1.9 秒文档的 split 会得到 1 秒的上界，按时间倒序且 `search_after` 在 1.5 秒处时会误跳过这个真正的最优命中。同一函数还会把合并策略给出的成熟度与「保留期结束前必须成熟」的上界取 `min`，避免 split 在过期前一直可被合并。
 
@@ -42,9 +44,15 @@ Quickwit 的索引不是一棵可原地更新的树，而是一组 `.split` 单�
 
 **旧状态名在解析侧兼容。** `SplitState::from_str` 把废弃的 `ScheduledForDeletion` 映射到 `MarkedForDeletion`、`New` 映射到 `Staged`，而序列化永远只输出三个新名字，`Display` 与 `as_str` 保持一致。
 
+**「先记账、再写字节」在代码里的落点。** `Uploader` 收到一批 `PackagedSplitBatch` 后，先对整批调 `StageSplitsRequest::try_from_splits_metadata` 再 `metastore.stage_splits(...)`，失败就整批 `return`（一个字节都不上传）；`stage_splits` 成功后才 `for` 循环逐个 `upload_split(...)`，任一失败就 `kill_switch.kill_with_fault(...)` 把整条流水线打掉，让 supervisor 重建。这条顺序正是 `metastore.proto` 那句「Before creating any file, we need to stage the split」的实现形态。
+
 **测试期时间被钉死。** `utc_now_timestamp` 在 `cfg!(any(test, feature = "testsuite"))` 下返回常量 `1640577000`，让成熟度与保留期相关的断言不依赖墙钟。
 
 **RPC 侧只暴露迁移动作，不暴露字段级更新。** `MetastoreService` 里与生命周期相关的只有 `StageSplits`、`PublishSplits`、`MarkSplitsForDeletion`、`ListStaleSplits` 四个：状态只能沿三态前进，`delete_opstamp` 的推进是另一条专门的 RPC。
+
+**旧格式的兼容逻辑收在两个影子结构里。** `VersionedSplitMetadata` 承担整份元数据的版本分派，`SplitMetadataV0_8` 只承担 v0.8 的字段差异；转换代码里能看到具体的历史包袱，例如 v0.8 把 `node_id` 存成 `{node_id}/{pipeline_ord}`，新实现用 `rsplit_once('/')` 只保留前半段，注释解释了为什么值得这么写而不是升一个新版本：「Since pipeline_ord is no longer needed, we only extract the `node_id` portion to keep backward compatibility. This has the advantage of avoiding a brand new version.」同处还有两条 `serde(alias)`：`index_uid` 兼容旧名 `index_id`、`uncompressed_docs_size_in_bytes` 兼容旧名 `size_in_bytes`——字段改名靠别名而不是迁移脚本。
+
+**默认值也参与兼容语义。** v0.8 结构里 `maturity`、`tags`、`delete_opstamp`、`num_merge_ops`、`doc_mapping_uid` 全部带 `#[serde(default)]`；`doc_mapping_uid` 的注释写着「we default fill with zero: we don't know the right uid, and it's correct to assume all splits before when updates first appeared are compatible with each other.」——即「缺失字段填零」被论证成语义上正确，而不是图省事。
 
 ## 关键取舍
 

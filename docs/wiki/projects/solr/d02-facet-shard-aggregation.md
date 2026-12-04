@@ -56,6 +56,10 @@ refs:
 
 **架构推论：** 四种计数法各自带着不同的功能缺口（数值类型不支持 prefix、不支持 BytesRef 过滤），这些限制写在 `switch` 分支里而不是集中在 `selectFacetMethod` 的校验点，于是「能不能用」要靠读四个分支才能推断出来。
 
+**架构推论：** `PivotFacetProcessor` 与 `RangeFacetProcessor` 都 `extends SimpleFacets`，说明「嵌套分面」与「区间分面」是同一套基座上的两种变形，而不是独立子系统；继承带来的复用很实在（过滤器、参数解析、debug 都能共享），代价是三个类共用一份可变状态，改基类要同时验证三条路径。
+
+**架构推论：** 老分面（`FacetComponent`）与 JSON Facet（`FacetModule`，`COMPONENT_NAME = "facet_module"`）作为两个并列组件共存，说明这套 API 经历过一次未完成的换代——新接口的流式管道没有替掉旧的四方法分派，两套合并逻辑与服务端代码同时维护。
+
 **而有一处主核明显更强：** 主核 `engine/db/` 的聚合走 `src/query/` 的执行算子，在单进程内对已定位的页做计数，不存在「分片近似」问题；Solr 的分面必须处理 overrequest/refine 这套补偿，**根本原因是它把数据切到了多个分片、又没有全局字典**。
 
 ## 源码落点

@@ -62,7 +62,7 @@ refs:
 
 **架构推论：** 「显式栈深检查 + 换栈重试」把「复杂查询可能爆栈」从崩溃变成一条可读错误。这是把 C++ 递归的风险工程化的范例：**先算需要多少，再判当前够不够，最后选一条能跑的路**。
 
-**而有一处主核明显更强：「反向检索的剪枝效果可度量」。** 主核 `engine/db/src/modalities/ft/ft_index.c` 与 `ft_scan.c` 把索引扫描的页级 effort 暴露给 `query/exec_explain.c`；Manticore 的 `PercolateMatchResult_t` 只统计 `m_iQueriesMatched`、`m_iQueriesFailed`、`m_iEarlyOutQueries`、`m_iOnlyTerms`、`m_tmTotal` 与逐查询微秒数，**它能告诉你「剪掉了多少」，但答不出「为什么这条查询没被剪掉」**——没有一处记录是词表命中、布隆命中还是行级才通过。
+**而有一处主核明显更强：**「反向检索的剪枝效果可度量」。主核 `engine/db/src/modalities/ft/ft_index.c` 与 `ft_scan.c` 把索引扫描的页级 effort 暴露给 `query/exec_explain.c`；Manticore 的 `PercolateMatchResult_t` 只统计 `m_iQueriesMatched`、`m_iQueriesFailed`、`m_iEarlyOutQueries`、`m_iOnlyTerms`、`m_tmTotal` 与逐查询微秒数，**它能告诉你「剪掉了多少」，但答不出「为什么这条查询没被剪掉」**——没有一处记录是词表命中、布隆命中还是行级才通过。
 
 ## 源码落点
 
@@ -104,7 +104,7 @@ percolate 的「查询池 + 整段剪枝」在主核（`engine/db/`）里没有�
 
 **其五，失败可见性。** percolate 有 `m_iQueriesFailed` 与 `Warner_c` 收集诊断，主核有 `common/error.c` 的错误码与 `query/exec_explain.c` 的执行解释。**前者能给「哪条查询失败了」，后者能给「这一步行了几页」**。
 
-**而有一处主核明显更强：「结构化的执行上下文可查询」。** 主核的 `query/exec_internal.h` 让每个算子暴露输入输出与代价，`exec_explain.c` 把它渲染成可读计划；percolate 的 `PercolateMatchResult_t` 只有计数与耗时，**要定位「为什么这条查询没被剪枝」必须加日志重跑**，这正是 agent 在调试长链路任务时最缺的那种内省能力。
+**而有一处主核明显更强：**「结构化的执行上下文可查询」。主核的 `query/exec_internal.h` 让每个算子暴露输入输出与代价，`exec_explain.c` 把它渲染成可读计划；percolate 的 `PercolateMatchResult_t` 只有计数与耗时，**要定位「为什么这条查询没被剪枝」必须加日志重跑**，这正是 agent 在调试长链路任务时最缺的那种内省能力。
 
 **对 agent 工程的 5 条启示：**
 

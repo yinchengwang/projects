@@ -58,6 +58,10 @@ refs:
 
 **架构推论：** 升级时把原 schema 改名成 `.bak` 但失败只警告，等于承认「改名只是卫生措施」而不是正确性的一部分；真正的不变量是「托管文件存在且版本号单调」，其余都是可选的整洁度。
 
+**架构推论：** `persistManagedSchema` 先判 `loader instanceof ZkSolrResourceLoader` 再决定落 ZooKeeper 还是本地文件，等于用「加载器类型」充当运行模式标志；这让同一份代码天然支持单机与云两种部署，代价是「云模式」这件事被隐式表达，读代码时必须先看 loader 是谁。
+
+**架构推论：** `createOnly` 参数把「首次创建」与「后续更新」的语义压进同一个方法：前者容忍 `NodeExistsException` 并忽略版本号，后者检查 `BadVersionException`。两种语义共用一条代码路径，靠一个布尔切换，减少了重复但增加了阅读负担。
+
 **而有一处主核明显更强：** 主核 `engine/db/` 的 catalog 变更有事务与 WAL 兜底（`src/wal/wal.c` 前滚 + `src/catalog/catalog_lock.c` 加锁），失败可以回滚到变更前；Solr 的 schema 只有「版本号不许倒退」这一条不变量，**没有「变更中途崩了能回到旧 schema」的回滚路径**。
 
 ## 源码落点

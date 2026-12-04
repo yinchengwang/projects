@@ -62,6 +62,10 @@ refs:
 
 **架构推论：** 参数覆盖写在取值点而不是 `SolrParams` 层（那条 TODO 就是证据），让每个需要覆盖的地方都得重复两段 if；一旦某个新参数忘了走 `getParam`，本地参数就会静默失效——这类「约定靠自觉」的地方是 bug 温床。
 
+**架构推论：** 三档解析器（lucene / dismax / edismax）共享同一个 `QParser` 抽象与本地参数机制，但各自组装完全不同的内部解析器，等于「接口统一、实现分家」；好处是新增语法只要实现 `createParser`，坏处是同一句话在不同解析器下语义可能不同，用户切换 `defType` 时行为不可预期。
+
+**架构推论：** edismax 里 `userFields`（`uf`）不只决定「哪些字段可搜」，还决定「子句里的字段名要不要被清掉」——`splitIntoClauses` 里 `if (clause.field != null && !config.userFields.isAllowed(clause.field)) clause.field = null;` 把不允许的字段降级成默认字段查询。这是一条**权限式的语法改写**：用户写的 `title:foo` 在 `uf` 不含 `title` 时会静默变成「在默认字段里找 title:foo 这两个词」。
+
 **而有一处主核明显更强：** 主核 `engine/db/` 的查询入口是 SQL 解析器 + 执行计划（`src/query/` 下按算子拆分，配合 `src/index/` 的 B-tree 与向量索引），任何查询都要先过语法校验再生成计划，**语义白纸黑字只由语法决定**；Solr 的查询语义还要叠加插件注册表与 schema，读一条查询要三方信息。
 
 ## 源码落点

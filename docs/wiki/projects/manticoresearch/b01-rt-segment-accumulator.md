@@ -72,7 +72,7 @@ refs:
 
 **架构推论：** 「binlog 只收回调、不认识段结构」把持久化格式与内存结构解耦。代价是 `fnSaver` 里可以写任意字节，**格式演进的正确性完全依赖那个 lambda，而不是 binlog 框架**——所以 `BINLOG_VERSION` 的注释列表（v13 改 txn 格式、v15 大重构、v16 keywords_v2、v17 KNN chunk span）读起来像一份变更史而不是规范。
 
-**而有一处主核明显更强：「内存段的活行率、删除密度、合并收益都可查询」。** 主核 `engine/db/src/txn/vacuum.c` + `storage/heap_compact.c` 能把死元组比例算到页级，`catalog_stats.c` 让「这张表有多少死元组、上次 vacuum 回了多少」成为可查询状态；Manticore 的 `m_tAliveRows` 只是个原子计数，**「这个段里有多少行是墓碑、合并它值不值」没有任何对外视图**。
+**而有一处主核明显更强：**「内存段的活行率、删除密度、合并收益都可查询」。主核 `engine/db/src/txn/vacuum.c` + `storage/heap_compact.c` 能把死元组比例算到页级，`catalog_stats.c` 让「这张表有多少死元组、上次 vacuum 回了多少」成为可查询状态；Manticore 的 `m_tAliveRows` 只是个原子计数，**「这个段里有多少行是墓碑、合并它值不值」没有任何对外视图**。
 
 ## 源码落点
 
@@ -122,7 +122,7 @@ Manticore 的「不可变段 + 累加器 + binlog」与主核（`engine/db/`，P
 
 **其五，恢复的严格度。** Manticore 的 `ReplayFlags_e` 让调用方选择容忍什么错误（打不开的表、坏事务），`REPLAY_IGNORE_ALL_ERRORS=0xFF` 是明确的「尽力恢复」档位；主核的 `wal/recovery.c` 按 checkpoint + LSN 严格重放，`db_recover.c` 在上层做一致性校验。**前者把恢复策略参数化，后者把恢复语义写死**。
 
-**而有一处主核明显更强：「段的物理与逻辑负载可解释」。** 主核能回答「这张表有多少死元组、上次 vacuum 收了多少、当前有多少页被 pin」，因为 `catalog_stats.c` 与 `common/lockstat.c` 把这些当作一等状态；Manticore 的 `RtIndex_c::GetStatus` 只给总数与死数，**「为什么这个段不该合并」「这次合并预计回收多少」这类问题只能靠读日志里的耗时间接推断**。
+**而有一处主核明显更强：**「段的物理与逻辑负载可解释」。主核能回答「这张表有多少死元组、上次 vacuum 收了多少、当前有多少页被 pin」，因为 `catalog_stats.c` 与 `common/lockstat.c` 把这些当作一等状态；Manticore 的 `RtIndex_c::GetStatus` 只给总数与死数，**「为什么这个段不该合并」「这次合并预计回收多少」这类问题只能靠读日志里的耗时间接推断**。
 
 **对 agent 工程的 5 条启示：**
 

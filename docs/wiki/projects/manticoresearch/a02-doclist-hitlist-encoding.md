@@ -75,7 +75,7 @@ else:
 
 **架构推论：** 「hint 塞进 8 位」本质是把「这个 doclist 有多长」做成了 4 倍到 8 倍之间的粗估。它足够指导预读，但**不足以用于任何需要精确长度的场合**——所以 `DiskSubstringPayload_t` 另存一份精确的 `Slice64_t`（偏移 + 长度）。
 
-**而有一处主核明显更强：「倒排与辅助结构共用页级缓存与统计」。** 主核 `engine/db/src/modalities/ft/ft_index.c` 与 `ft_am_cache.c` 里的倒排页走统一的 buffer pool，命中率、脏页与 I/O 次数都在 `common/lockstat.c` 一类统计里可见；Manticore 的 doclist 是独立 mmap 文件，**预读是否有效只能靠 `PrefetchGate_t` 的内部计数自己判断，外部无法查询「这个词项的表有多大、读了几次、命中几次」。**
+**而有一处主核明显更强：**「倒排与辅助结构共用页级缓存与统计」。主核 `engine/db/src/modalities/ft/ft_index.c` 与 `ft_am_cache.c` 里的倒排页走统一的 buffer pool，命中率、脏页与 I/O 次数都在 `common/lockstat.c` 一类统计里可见；Manticore 的 doclist 是独立 mmap 文件，**预读是否有效只能靠 `PrefetchGate_t` 的内部计数自己判断，外部无法查询「这个词项的表有多大、读了几次、命中几次」。**
 
 ## 源码落点
 
@@ -119,7 +119,7 @@ Manticore 的 doclist 编码与主核（`engine/db/`，PostgreSQL 风格）的�
 
 **其五，删除表达。** Manticore 的 hitless 标志挂在词项文档数的最高位（`HITLESS_DOC_FLAG`），用「同一个整数的高位」编码两种语义；主核用 `ft_tomb.c` 独立的墓碑结构，**语义分离但多一次查找**。
 
-**而有一处主核明显更强：「倒排的读放大可被解释」。** 主核能回答「这次查询在倒排上花了多少页读、命中了多少 posting、跳表effort 多少」，因为 `query/exec_explain.c` 与 `query/exec_cost.c` 把代价估到了算子级；Manticore 的解码器是纯拉取式（`UnzipDoc` 一次一条），**没有任何一处记录「这个词项实际被解码了多少条、跳过多少条」**，只能靠日志里的总耗时反推。
+**而有一处主核明显更强：**「倒排的读放大可被解释」。主核能回答「这次查询在倒排上花了多少页读、命中了多少 posting、跳表effort 多少」，因为 `query/exec_explain.c` 与 `query/exec_cost.c` 把代价估到了算子级；Manticore 的解码器是纯拉取式（`UnzipDoc` 一次一条），**没有任何一处记录「这个词项实际被解码了多少条、跳过多少条」**，只能靠日志里的总耗时反推。
 
 **对 agent 工程的 5 条启示：**
 

@@ -72,7 +72,7 @@ RT 索引越写、磁盘 chunk 越多，查询就越慢；本页讲合并如何�
 
 **架构推论：** 「`RunDefers` 失败时拼错误」让「主操作失败 + 回滚也失败」这个最糟组合有了可读的诊断串，并把致命状（`m_tError.second`）标出来。**这是把「灾难路径」当作一等公民处理的做法。**
 
-**而有一处主核明显更强：「合并/清理的进度与收益可查询」。** 主核 `engine/db/src/txn/vacuum.c` 与 `storage/heap_compact.c` 能按表报出「扫了多少页、回收多少字节」，`query/exec_explain.c` 让这些数字进入可读输出，`test_vacuum_compact.c` 对回收效果做断言；Manticore 的合并统计只进日志（`RtMergeTimings_t` 的 build/attrs/words/finalize/publish 五段耗时），**没有任何 SQL 视图能回答『这张表现在有几个 chunk、上次合并省了多少行、下次会自动合并吗』**。
+**而有一处主核明显更强：**「合并/清理的进度与收益可查询」。主核 `engine/db/src/txn/vacuum.c` 与 `storage/heap_compact.c` 能按表报出「扫了多少页、回收多少字节」，`query/exec_explain.c` 让这些数字进入可读输出，`test_vacuum_compact.c` 对回收效果做断言；Manticore 的合并统计只进日志（`RtMergeTimings_t` 的 build/attrs/words/finalize/publish 五段耗时），**没有任何 SQL 视图能回答『这张表现在有几个 chunk、上次合并省了多少行、下次会自动合并吗』**。
 
 ## 源码落点
 
@@ -116,7 +116,7 @@ chunk 合并与主核（`engine/db/`）的空间回收是两个看起来相似�
 
 **其五，失败后的状态。** Manticore 有 `RtActionResult_e::TABLE_USABLE` 明确表达「已发布但有问题」；主核的 `db_recover.c` 在启动时重建一致性，运行期失败走 `common/error.c` 的错误码。**前者把中间态显式建模，后者靠事后恢复**。
 
-**而有一处主核明显更强：「回收的因果关系可追溯」。** 主核能回答「这次 VACUUM 回收了多少页、被谁挡住了（长事务 xmin）、下次预计回收多少」，因为 `txn/vacuum.c` 把统计与阻塞原因都算出来；Manticore 的合并只输出五段耗时与 chunk 数变化，**「为什么这次合并只回收了 3% 的行」没有任何数据支撑**——删除位图里没有密度统计。
+**而有一处主核明显更强：**「回收的因果关系可追溯」。主核能回答「这次 VACUUM 回收了多少页、被谁挡住了（长事务 xmin）、下次预计回收多少」，因为 `txn/vacuum.c` 把统计与阻塞原因都算出来；Manticore 的合并只输出五段耗时与 chunk 数变化，**「为什么这次合并只回收了 3% 的行」没有任何数据支撑**——删除位图里没有密度统计。
 
 **对 agent 工程的 5 条启示：**
 
