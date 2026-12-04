@@ -152,7 +152,6 @@ const PAGE = {
     this.features = []
     if (!box) return
     this.__featureSettled = false
-    this.__featureWinEvaluated = false
     this.__featureStartedAt = Date.now()
     const inject = makeCanvasInject()
     const handle = game2048Feature.mount(box, {
@@ -169,11 +168,11 @@ const PAGE = {
           gameStorage.update2048BestScore(score)
         }
 
-        // 成就评估：core 的 view 不暴露 mergedTile，只能按「首次达成 2048」评估。
-        // hasWon 在继续游戏后会收敛为 false，所以只认第一次为 true 的那一刻。
-        if (vm && vm.hasWon && !vm.keepGoing && !self.__featureWinEvaluated) {
-          self.__featureWinEvaluated = true
-          achievements.evaluate({ type: "game2048.merge", tileValue: 2048 })
+        // 成就评估：core 的 view().mergedTile 是「本步合并出的最大方块值」，
+        // 与 legacy 的 result.mergedTile 同口径 —— 合成 2048 / 4096 时都能正确解锁。
+        // 不再需要幂等闸门：没合成的步 mergedTile 为 0，成就层自己会去重。
+        if (vm && Number(vm.mergedTile) >= 2048) {
+          achievements.evaluate({ type: "game2048.merge", tileValue: Number(vm.mergedTile) })
         }
 
         // 功能类 core 的 over 由 onKey→move() 产出，不经过页面的 legacy doMove()/finishGame()，

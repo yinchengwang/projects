@@ -28,6 +28,9 @@ function create (opts) {
 
   let game = engine.createInitialState(options.bestScore)
   const state = { status: "ready", startedAt: 0, keepGoing: false }
+  // 本步合并出的最大方块值（不是累积值）：与 legacy 的 result.mergedTile 同口径，
+  // 成就层靠它判定「这一步合成到了 2048 / 4096」。reset() 与继续游戏后归零。
+  let mergedTile = 0
 
   function view () {
     const board = game && game.board ? game.board : []
@@ -37,12 +40,14 @@ function create (opts) {
       status: state.status,
       hasWon: !!(game && game.hasWon) && !state.keepGoing,
       keepGoing: state.keepGoing,
+      mergedTile: mergedTile,
       grid: board.map(function (row) { return row.slice() })
     }
   }
 
   function reset () {
     game = engine.createInitialState(options.bestScore)
+    mergedTile = 0
     state.status = "playing"
     state.keepGoing = false
     state.startedAt = Date.now()
@@ -56,10 +61,14 @@ function create (opts) {
    * @returns {object} 新视图模型
    */
   function move (direction, now) {
+    // 每步先归零：这一步没合成任何方块时，view().mergedTile 必须是 0，
+    // 不能残留上一步的值 —— 否则页面会拿旧值重复评成就。
+    mergedTile = 0
     if (state.status !== "playing" && !(state.status === "won" && state.keepGoing)) return view()
     const result = engine.move(game, direction)
     if (!result || !result.moved) return view()
     // engine.move 已原地改 game，result 只有 {moved, mergedTile}，不重新赋值
+    mergedTile = Number(result.mergedTile) || 0
     const elapsed = now ? now - state.startedAt : Date.now() - state.startedAt
     if (elapsed > timeCap) {
       const penalty = Math.floor((elapsed - timeCap) / 1000)
@@ -80,6 +89,7 @@ function create (opts) {
    */
   function continueAfterWin () {
     if (engine.keepGoing) engine.keepGoing(game)
+    mergedTile = 0
     state.keepGoing = true
     state.status = "playing"
     return view()

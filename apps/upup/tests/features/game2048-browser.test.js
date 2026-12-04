@@ -192,3 +192,100 @@ test("真实引擎：键盘左移后分数与棋盘都变了", function () {
   assert.notDeepEqual(after.grid, before.grid, "棋盘应发生变化")
   assert.equal(after.grid[0][0], 4, "合并后的方块应落在最左格")
 })
+
+// ==================== 绘制视觉：配色与圆角 ====================
+//
+// 上面所有用例只断言 clearRect/fillRect 被调用，**不检查画出来的颜色**。
+// 于是「接入功能类后棋盘从彩色变成一片同色方块」这种回归测不出来（实际发生过一次）。
+// 下面两条用记录 fillStyle 的 ctx 锁住配色与圆角路径。
+
+/**
+ * 记录所有 fillStyle 赋值与路径调用的假 ctx。
+ *
+ * 同时提供 fillRect（桩路径）与 beginPath/roundRect/fill（真路径），
+ * 这样无论 browser 层走哪条降级分支，都能记录到调用。
+ * @returns {object} 假 ctx
+ */
+function recordingCtx () {
+  const styles = []
+  const paths = []
+  let current = ""
+  return {
+    styles: styles,
+    paths: paths,
+    clearRect: function () {},
+    fillRect: function () { paths.push("fillRect") },
+    fillText: function () { paths.push("fillText") },
+    beginPath: function () { paths.push("beginPath") },
+    roundRect: function () { paths.push("roundRect") },
+    moveTo: function () {},
+    lineTo: function () {},
+    quadraticCurveTo: function () {},
+    closePath: function () {},
+    fill: function () { paths.push("fill") },
+    get fillStyle () { return current },
+    set fillStyle (v) { current = v; styles.push(v) },
+    set font (v) {}, set textAlign (v) {}, set textBaseline (v) {}
+  }
+}
+
+test("绘制用多方块配色（不是单一颜色），且走圆角路径", function () {
+  const container = global.document.createElement("div")
+  const bridge = harness.loadBrowser("shared/features/games/game2048")
+  const ctx = recordingCtx()
+  const handle = bridge.mount(container, {
+    engine: realEngineWithBoard(),
+    adapter: adapter.getAdapter("game2048"),
+    getContext: function () { return ctx },
+    getSize: function () { return { width: 400, height: 400 } }
+  })
+
+  const distinct = {}
+  ctx.styles.forEach(function (s) { distinct[s] = true })
+  const colors = Object.keys(distinct)
+  assert.ok(colors.length >= 3,
+    "至少要出现底板色 + 方块色 + 文字色三类，实际：" + colors.join(" / "))
+  assert.ok(colors.indexOf("#3c3a32") >= 0, "底板应是 legacy 的深色 #3c3a32")
+  assert.ok(colors.indexOf("#eee4da") < 0 || colors.length > 2,
+    "不能退回「所有方块同一个 #eee4da」的简化实现")
+
+  const rounded = ctx.paths.indexOf("roundRect") >= 0 || ctx.paths.indexOf("beginPath") >= 0
+  assert.ok(rounded, "应走圆角路径（roundRect 或手画 beginPath），实际路径：" + ctx.paths.join(","))
+  handle.unmount()
+})
+
+test("不同方块值用不同颜色（getTileColor 真的被用上）", function () {
+  const container = global.document.createElement("div")
+  const bridge = harness.loadBrowser("shared/features/games/game2048")
+  const ctx = recordingCtx()
+  // 固定棋盘：2 / 4 / 8 / 16 四种值，getTileColor 对它们返回不同颜色
+  const engineWithValues = {
+    createInitialState: function (bestScore) {
+      const state = engine.createInitialState(bestScore)
+      state.board = [[2, 4, 8, 16], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+      state.score = 0
+      state.hasWon = false
+      state.isGameOver = false
+      return state
+    },
+    move: engine.move,
+    canMove: engine.canMove,
+    keepGoing: engine.keepGoing,
+    getTileColor: engine.getTileColor,
+    getTextColor: engine.getTextColor,
+    CONFIG: engine.CONFIG
+  }
+  const handle = bridge.mount(container, {
+    engine: engineWithValues,
+    adapter: adapter.getAdapter("game2048"),
+    getContext: function () { return ctx },
+    getSize: function () { return { width: 400, height: 400 } }
+  })
+
+  const tileColors = [2, 4, 8, 16].map(function (v) { return engine.getTileColor(v) })
+  const uniqueTileColors = tileColors.filter(function (c, i) { return tileColors.indexOf(c) === i })
+  assert.ok(uniqueTileColors.length >= 3, "前提：真实引擎对这四种值返回至少三种颜色")
+  const missing = uniqueTileColors.filter(function (c) { return ctx.styles.indexOf(c) < 0 })
+  assert.deepEqual(missing, [], "每个方块色都应真的被设过，缺：" + missing.join(","))
+  handle.unmount()
+})

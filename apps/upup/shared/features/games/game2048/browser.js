@@ -39,20 +39,86 @@ function mount (container, opts) {
   let canvas = null
   let continueShown = false
 
+  /**
+   * 画一个填充的圆角矩形。
+   *
+   * 逐级降级，保证三种 ctx 都能跑：
+   *   1. 原生 roundRect + fill —— 现代浏览器，真圆角
+   *   2. 手画路径（beginPath/moveTo/quadraticCurveTo/closePath + fill）—— 老浏览器，真圆角
+   *   3. 只有 fillRect —— 测试桩 / 极简 ctx，退化成直角（只是少圆角，不影响功能）
+   * browser 层不依赖 client/ 下任何东西，只靠注入的 engine 与注入的 ctx。
+   */
+  function fillRoundRect (ctx, x, y, w, h, r) {
+    const radius = Math.max(0, Math.min(r, w / 2, h / 2))
+    const hasPath = typeof ctx.beginPath === "function" && typeof ctx.fill === "function"
+    if (hasPath && typeof ctx.roundRect === "function") {
+      ctx.beginPath()
+      ctx.roundRect(x, y, w, h, radius)
+      ctx.fill()
+      return
+    }
+    if (hasPath && typeof ctx.moveTo === "function" && typeof ctx.quadraticCurveTo === "function" &&
+        typeof ctx.closePath === "function") {
+      ctx.beginPath()
+      ctx.moveTo(x + radius, y)
+      ctx.lineTo(x + w - radius, y)
+      ctx.quadraticCurveTo(x + w, y, x + w, y + radius)
+      ctx.lineTo(x + w, y + h - radius)
+      ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h)
+      ctx.lineTo(x + radius, y + h)
+      ctx.quadraticCurveTo(x, y + h, x, y + h - radius)
+      ctx.lineTo(x, y + radius)
+      ctx.quadraticCurveTo(x, y, x + radius, y)
+      ctx.closePath()
+      ctx.fill()
+      return
+    }
+    if (typeof ctx.fillRect === "function") ctx.fillRect(x, y, w, h)
+  }
+
+  /**
+   * 绘制棋盘。
+   *
+   * 与 legacy（client/games/pages/game2048.js 的 draw()）等价：
+   * 底板圆角 12、每格按 getTileColor 上色 + 圆角 8、数字按 getTextColor 且字号随位数变化。
+   * 圆角半径按盘面尺寸等比缩放，这样换尺寸也不失真。
+   */
   function draw (vm) {
     const ctx = getContext(canvas)
     if (!ctx) return
     const size = getSize()
+    const cells = 4
+    const scale = size.width / 400
+    const cell = size.width / cells
+    const gap = 8 * scale
     ctx.clearRect(0, 0, size.width, size.height)
-    if (ctx.fillStyle !== undefined) ctx.fillStyle = "#faf8ef"
-    ctx.fillRect(0, 0, size.width, size.height)
-    const cell = size.width / 4
+
+    // 底板：深色圆角，与 legacy 同色
+    if (ctx.fillStyle !== undefined) ctx.fillStyle = "#3c3a32"
+    fillRoundRect(ctx, 0, 0, size.width, size.width, 12 * scale)
+
     vm.grid.forEach(function (row, r) {
       row.forEach(function (value, c) {
         if (!value) return
-        if (ctx.fillStyle !== undefined) ctx.fillStyle = "#eee4da"
-        ctx.fillRect(c * cell + 4, r * cell + 4, cell - 8, cell - 8)
-        if (ctx.fillText) ctx.fillText(String(value), c * cell + cell / 2, r * cell + cell / 2)
+        const x = gap / 2 + c * cell + gap / 2
+        const y = gap / 2 + r * cell + gap / 2
+        const w = cell - gap
+        const h = cell - gap
+
+        if (ctx.fillStyle !== undefined) ctx.fillStyle = engine.getTileColor(value)
+        fillRoundRect(ctx, x, y, w, h, 8 * scale)
+
+        if (ctx.fillText) {
+          if (ctx.fillStyle !== undefined) ctx.fillStyle = engine.getTextColor(value)
+          // 字号随位数变小，与 legacy 同一套阈值
+          if (ctx.font !== undefined) {
+            const px = (value >= 1024 ? 28 : value >= 128 ? 34 : 40) * scale
+            ctx.font = "bold " + Math.round(px) + "px sans-serif"
+          }
+          if (ctx.textAlign !== undefined) ctx.textAlign = "center"
+          if (ctx.textBaseline !== undefined) ctx.textBaseline = "middle"
+          ctx.fillText(String(value), x + w / 2, y + h / 2)
+        }
       })
     })
   }

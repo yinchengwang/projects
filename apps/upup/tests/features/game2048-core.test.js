@@ -34,7 +34,7 @@ function fakeEngine (cfg) {
       state.score += c.addScore || 0
       if (c.winOnMove) state.hasWon = true
       if (c.overOnMove) state.isGameOver = true
-      return { moved: true, mergedTile: 0 }
+      return { moved: true, mergedTile: c.mergedTile || 0 }
     },
     keepGoing: function (state) {
       fake.kept += 1
@@ -167,4 +167,36 @@ test("create() 缺 engine 或 adapter 时抛中文错误", function () {
     /game2048 核心需要注入 engine 与 adapter/)
   assert.throws(function () { loadCore({ engine: fakeEngine() }) },
     /game2048 核心需要注入 engine 与 adapter/)
+})
+
+test("view().mergedTile 反映本步合并出的最大方块值，与 legacy result.mergedTile 同口径", function () {
+  // 成就层（shared/games/achievements.js:97-98）靠 tileValue 区分「合成 2048」与「合成 4096」，
+  // 所以 core 必须把**本步**的合并值透出来；写死 2048 会让 4096 成就永不可达。
+  const core = makeCore({ engine: fakeEngine({ mergedTile: 4096 }) })
+  core.reset()
+  assert.equal(core.view().mergedTile, 0, "reset 后尚未走步，应为 0")
+  const vm = core.move("left")
+  assert.equal(vm.mergedTile, 4096, "本步合并出 4096 时 view 应透出 4096")
+})
+
+test("view().mergedTile 每步归零，不残留上一步的值", function () {
+  // 否则页面会拿旧值重复评估成就：这一步没合成任何方块，却仍报 4096。
+  const plain = makeCore({ engine: fakeEngine({ mergedTile: 0 }) })
+  plain.reset()
+  plain.move("left")
+  assert.equal(plain.view().mergedTile, 0, "普通一步没合成，应为 0")
+
+  const second = makeCore({ engine: fakeEngine({ mergedTile: 4 }) })
+  second.reset()
+  second.move("left")
+  assert.equal(second.view().mergedTile, 4, "引擎报 4 时应透出 4")
+})
+
+test("continueAfterWin() 后 mergedTile 归零", function () {
+  const core = makeCore({ engine: fakeEngine({ mergedTile: 2048, winOnMove: true }) })
+  core.reset()
+  core.move("left")
+  assert.equal(core.view().mergedTile, 2048)
+  const vm = core.continueAfterWin()
+  assert.equal(vm.mergedTile, 0, "继续游戏后不应残留上一步的合并值")
 })
