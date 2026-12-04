@@ -1,0 +1,106 @@
+---
+project: solr
+page_type: overview
+display_name: Solr
+repo: https://github.com/apache/solr
+license: Apache-2.0
+language: Java
+stars: 1706
+stars_as_of: 2026-11-22
+schema_version: 1
+refs:
+  - path: solr/core/src/java/org/apache/solr/core/SolrCore.java
+    symbols: [SolrCore, getSearcher, reload]
+  - path: solr/core/src/java/org/apache/solr/schema/ManagedIndexSchema.java
+    symbols: [ManagedIndexSchema, persistManagedSchemaToZooKeeper]
+  - path: solr/core/src/java/org/apache/solr/search/QParser.java
+    symbols: [QParser, getParser]
+  - path: solr/core/src/java/org/apache/solr/handler/component/FacetComponent.java
+    symbols: [FacetComponent, getFacetCounts]
+  - path: solr/core/src/java/org/apache/solr/cloud/LeaderElector.java
+    symbols: [LeaderElector, joinElection]
+---
+## 一句话职责
+
+Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可在线改 schema 的搜索服务器：ConfigSet 定装配、Searcher 定快照、managed schema 定字段、commit 定可见性、组件链定查询形状、分面定聚合、ZooKeeper 定协调、term 与 peer-sync 定副本一致。
+
+## 机制是什么
+
+本组选出的 10 个机制都能在源码里逐行验证，覆盖一条完整链路：**装配（A）→ schema 与写入（B）→ 查询解析与组件链（C）→ 缓存与分面（D）→ 集群（E）**。
+
+四个独有面值得先点出来。其一，**配置是可共享对象、core 是它的一个绑定**：`ConfigSet` 的类注释写 "Immutable"，`solrConfig` 字段是 `final`、`schema` 是 `volatile`；`SolrCore.reload(ConfigSet)` 不是就地改配置，而是 `cloneForReloadCore` 造一个新 core 再换指针。
+
+其二，**searcher 是可引用计数的可替换快照**：`SolrCore` 用 `_searcher` 加 `_searchers` / `_realtimeSearchers` 两个双端队列管理，`searcherLock` 与 `openSearcherLock` 两把锁有明确锁序（注释写 "one can acquire the openSearcherLock and then the searcherLock, but not vice-versa"），`maxWarmingSearchers` 默认 1 提供背压。
+
+其三，**托管 schema 的并发控制是一个整数**：`persistManagedSchemaToZooKeeper` 用 `zkClient.setData(path, data, schemaZkVersion)` 做 CAS，遇 `BadVersionException` 抛 `SchemaChangedInZkException`（CONFLICT / 409），`SchemaManager.doOperations` 在超时窗口内重读重试。
+
+其四，**分片选主是 ZK 顺序节点加 term 双闸**：`LeaderElector.joinElection` 建 `EPHEMERAL_SEQUENTIAL` 节点，`checkIfIamLeader` 只认 `seqs.get(0)` 且只 watch 前驱；即便当上队首，`ShardTerms.canBecomeLeader` 还要判 `term == maxTerm`，不够格就 `rejoinLeaderElection`。
+
+## 怎么实现的
+
+本文按下列顺序组织 **5 个机制域、共 10 篇机制页**：**A 核心容器与配置（2 篇）、B schema 与写入路径（2 篇）、C 查询解析与组件链（2 篇）、D 缓存与分面聚合（2 篇）、E SolrCloud 集群（2 篇）**。
+
+**A 组讲「一个 core 怎么站起来」。** 配置那篇讲 **`ConfigSet` 的 final/volatile 分层**、*`SolrIndexConfig` 的 `ramBufferSizeMB = 100` 默认*、*`CachingDirectoryFactory` 按路径缓存 Directory 并引用计数*。searcher 那篇讲 **`onDeckSearchers` 超 `maxWarmingSearchers` 就让路**、*`registerSearcher` 里换指针与减旧引用同一同步块*、*`useColdSearcher` 默认 false 意味着先预热再上桌*。
+
+**B 组讲「字段怎么定义、写入怎么落地」。** schema 那篇讲 **`IndexSchema.isMutable()` 恒 false、可写能力由 `ManagedIndexSchema` 覆写**、*`SchemaManager` 每轮 `getFreshManagedSchema` 后重试而非重放*、*`canApplyWithoutReload` 把纯增量挑出来走不 reload 的快路*。写入那篇讲 **`doNormalUpdate` 先写索引再写 tlog**（注释解释「if we log it, it's definitely been added to the index」）、*硬提交才拿 `getCommitLock()`，软提交跳过*、*`shouldCommit` 判 `writer.hasUncommittedChanges()`*。
+
+**C 组讲「一条查询怎么被拆开再拼回」。** 解析那篇讲 **`getParser` 只在 `qstr.startsWith(QueryParsing.LOCALPARAM_START)` 时剥 `{!...}`**、*`QParserPlugin.DEFAULT_QTYPE` 指向 lucene*、*edismax 先原样解析、失败才 `parseEscapedQuery`*。组件链那篇讲 **`nextStage = Math.min(nextStage, c.distributedProcess(rb))`**、*`HttpShardHandler` 在 `cancellationLock` 内合登记与入队*、*`createMainQuery` 强制分片 `START=0` 并回传 `FIELD_SORT_VALUES`*。
+
+**D 组讲「什么值得缓存、分面怎么补偿」。** 缓存那篇讲 **`filterCache` 键是 Query、`queryResultCache` 键是 `QueryResultKey`**、*`getDocSet` 只在 `largestPossible >= minSetSizeCached` 时缓存*、*有查询限制时不走 `computeIfAbsent` 以免等死*。分面那篇讲 **`selectFacetMethod` 四选一（enum/fcs/fc/uif）**、*overrequest 默认 `ratio 1.5 + count 10`*、*range 分面在分片侧强制 `mincount = 0`*。
+
+**E 组讲「谁在哪、坏了怎么补」。** 集群状态那篇讲 **发布前先 `ensureRegisteredSearcher`、RECOVERING/ACTIVE 与 term 同步变更**、*`ZkStateReader` 重连后重建全部 watcher*、*per-replica-state 把全局 state.json 拆成每副本 znode*。选主与恢复那篇讲 **`canBecomeLeader` 是 `term == maxTerm`**、*`ConnectionLossException` 时先查自己是否已注册*、*`doRecovery` 按 `requireTransactionLog` 分两路*。
+
+**盘点范围**：codeload tarball 共 **9067 文件**，Java **4753 文件 / 943561 行**。核心子树：`search/` 331 文件 / 62845 行（facet 65、join 41、grouping 34）、`handler/` 305 文件 / 66811 行（admin 140、component 62）、`cloud/` 105 文件 / 29595 行（api 45、overseer 9）、`update/` 104 文件 / 24670 行（processor 73）、`core/` 83 文件 / 20921 行、`schema/` 80 文件 / 20281 行、`request/` 22 文件 / 5729 行、`parser/` 8 文件 / 4404 行。集群状态的两个数据类不在 core 里，`ClusterState` 在 `solr/solrj/src/java`、`ZkStateReader` 在 `solr/solrj-zookeeper/src/java`，因此 `--src-prefix` 用三前缀。源码锚点 `solr@codeload-tarball`（无 .git）。
+
+## 关键取舍
+
+**源码事实：** `ConfigSet` 类注释写 "Immutable" 但 `schema` 字段是 `volatile`；`IndexSchema.isMutable()` 直接 `return false;`；`DirectUpdateHandler2.doNormalUpdate` 的注释写 tlog 写在索引之后，理由是「if we log it, it's definitely been added to the index」；`SolrIndexConfig` 默认 `ramBufferSizeMB = 100`、`useCompoundFile = false`；`QueryResultKey` 的过滤器哈希是 `h += filt.hashCode()`，注释说这是为了让不同顺序得同一哈希；`ShardTerms.canBecomeLeader` 是 `values.getOrDefault(coreNodeName, 0L) == maxTerm`；`SolrConfig` 里 `maxWarmingSearchers` 默认 1、`useColdSearcher` 默认 false；`FacetParams.FACET_OVERREQUEST_RATIO` 默认 1.5、`FACET_OVERREQUEST_COUNT` 默认 10。
+
+**架构推论：** Solr 把「不可变对象 + 指针替换」变成贯穿全栈的默认手法——ConfigSet 换 schema 是换指针、searcher 换代是换指针、ClusterState 更新是 `copyWith` 造新对象。代价是每次变更都要造新对象，收益是读侧完全无锁。
+
+**架构推论：** 三处「先便宜后精确」的两段式设计（overrequest 再 refine、先原样解析再转义重解析、先指纹判等再逐版本比对）说明这套代码的作者默认倾向是「用廉价近似覆盖绝大多数情况，只在异常分支付费」。
+
+**架构推论：** 一致性责任被分散到 ZooKeeper 的版本号、ZK 顺序节点的序号、tlog 的版本号三个不同机制上，每个机制各自成立但没有统一的不变量；这是分布式系统里常见的「局部正确、全局靠约定」。
+
+**而有一处主核明显更强：** 两者在「元数据 vs catalog」「tlog vs WAL」「searcher 快照 vs MVCC 快照」「分片 vs 页」「ZK 版本号 vs 事务 xid」五个问题上同构，但成熟度差距明显——**主核 `engine/db/` 有可被 SQL 自查的 catalog 系统表、带 `before` 镜像与显式中止态（`WAL_ABORT` / `WAL_ABORT_DONE`）的 WAL、由 `src/txn/vacuum.c` 统一裁决回收的 MVCC、以及唯一一条「重放到一致点」的 `src/wal/recovery.c` 恢复路径**；Solr 这五处分别退化为 `/admin/config` 读文件、只能前滚的 tlog、靠调用方自觉 `decref` 的 searcher 引用、以及 peer-sync / replication / replicate-only / fingerprint 四条并行的恢复路径。
+
+**对 AI 工程，这 10 个机制直接可用。** 其一，**分层可变性要显式标注**（`final` 配置 + `volatile` schema）。其二，**热替换要原子**（`registerSearcher` 换指针与减旧引用同块）。其三，**乐观并发用版本号 CAS**（`schemaZkVersion`）。其四，**可见性与耐久性分开**（软提交 vs 硬提交/`writer.commit()`）。其五，**扩展点自报位置**（`distributedProcess` 返回 stage 取最小值）。其六，**近似先于精确**（overrequest 再 refine）。其七，**缓存键要含全部影响输出的参数**（`QueryResultKey`）。其八，**背压放入口**（`onDeckSearchers` 上限）。其九，**恢复分级**（指纹 → 差量 → 全量）。其十，**队列消费必须幂等**（`peek → process → remove`）。
+
+## 源码落点
+
+| 路径 | 符号 | 作用 |
+|---|---|---|
+| `solr/core/src/java/org/apache/solr/core/SolrCore.java` | `SolrCore` | 一个索引目录与全套可替换快照的容器 |
+| `solr/core/src/java/org/apache/solr/core/SolrCore.java` | `getSearcher` | 引用计数与换代的主入口 |
+| `solr/core/src/java/org/apache/solr/core/SolrCore.java` | `reload` | 持重载锁克隆新 core |
+| `solr/core/src/java/org/apache/solr/schema/ManagedIndexSchema.java` | `persistManagedSchemaToZooKeeper` | schema 的版本号 CAS 写 |
+| `solr/core/src/java/org/apache/solr/update/DirectUpdateHandler2.java` | `commit` | 硬/软提交与开新 searcher |
+| `solr/core/src/java/org/apache/solr/search/QParser.java` | `getParser` | 本地参数分派解析器 |
+| `solr/core/src/java/org/apache/solr/handler/component/FacetComponent.java` | `getFacetCounts` | 四类分面的统一取数入口 |
+| `solr/core/src/java/org/apache/solr/search/SolrIndexSearcher.java` | `filterCache` | Query 到 DocSet 的位图缓存 |
+| `solr/core/src/java/org/apache/solr/cloud/LeaderElector.java` | `joinElection` | ZK 顺序节点选举 |
+| `solr/core/src/java/org/apache/solr/cloud/ShardTerms.java` | `canBecomeLeader` | term 闸决定谁够格当主 |
+
+## 参考
+
+- [Apache Solr 源码仓库](https://github.com/apache/solr)
+- [Solr 官方参考指南](https://solr.apache.org/guide/solr/latest/index.html)
+- [SolrCloud 部署与集群状态](https://solr.apache.org/guide/solr/latest/deployment-guide/solrcloud.html)
+- [Lucene 核心 API](https://lucene.apache.org/core/9_0_0/index.html)
+- [ZooKeeper 程序员指南](https://zookeeper.apache.org/doc/current/zookeeperProgrammers.html)
+
+## 与主核 / AI 的关系
+
+对照主核 `engine/db/`：主核是单机多模态内核，一条 WAL 加一套 catalog 就把一致性讲完；Solr 是分布式搜索服务器，一致性问题被拆到 ZK 版本号、term、tlog 版本、searcher 引用四处。两者的可比之处不在功能，而在**每处「谁说了算」都要有一个可验证的判据**。
+
+**其一，给每个机制找到它的判据。** Solr 的判据分别是 `schemaZkVersion`、`term == maxTerm`、`hasUncommittedChanges()`、引用计数归零。agent 的每个决策点也该有一个「怎么算对」的显式判据，而不是凭感觉收敛。
+
+**其二，把默认值当契约。** `maxWarmingSearchers = 1`、`useColdSearcher = false`、`overrequest ratio = 1.5` 这些数字就是产品行为。agent 的 top-k、重试次数、并行度默认值同样应被当成契约来审。
+
+**其三，避免「四条路径各自正确」。** 主核只有一条恢复路径，Solr 有四条。agent 的系统里如果同一个语义存在多套实现，正确性验证成本会指数上升——优先收敛到一条。
+
+**其四，让状态可被自身查询。** 主核的 catalog 能用 SQL 查，Solr 的 configset 只能读文件。agent 的中间状态（任务进度、工具调用记录）应尽可能结构化、可被自身查询，而不是散在日志里。
+
+**其五，读侧无锁靠写侧造新对象。** 这条在 Solr 里出现四次（ConfigSet、ClusterState、searcher、`ManagedIndexSchema`）。agent 的共享状态同样首选这种模型，只在真正必要时才引入锁。
+
+**而有一处主核明显更强：** 主核的一致性由单一事务管理器裁决，任何组件都问同一个真相源；Solr 的四处判据各自维护自己的状态机，**没有单一的「当前真相」入口，任何跨机制的推理都需要人肉对账**。

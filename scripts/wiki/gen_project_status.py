@@ -119,6 +119,10 @@ GATES_PASS_PROJECTS = {
     "elasticsearch": "待阶段 0B 扩展后入 wiki-rag",
     "typesense": "待阶段 0B 扩展后入 wiki-rag",
     "sonic": "待阶段 0B 扩展后入 wiki-rag",
+    "opensearch": "待阶段 0B 扩展后入 wiki-rag",
+    "solr": "待阶段 0B 扩展后入 wiki-rag",
+    "quickwit": "待阶段 0B 扩展后入 wiki-rag",
+    "manticoresearch": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
