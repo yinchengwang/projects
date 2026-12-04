@@ -117,6 +117,7 @@ GATES_PASS_PROJECTS = {
     "bleve": "待阶段 0B 扩展后入 wiki-rag",
     "meilisearch": "待阶段 0B 扩展后入 wiki-rag",
     "elasticsearch": "待阶段 0B 扩展后入 wiki-rag",
+    "typesense": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
