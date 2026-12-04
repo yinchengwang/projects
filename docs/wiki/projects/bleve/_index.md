@@ -1,0 +1,156 @@
+---
+project: bleve
+page_type: overview
+display_name: Bleve
+repo: https://github.com/blevesearch/bleve
+license: Apache-2.0
+language: Go
+stars: 11262
+stars_as_of: 2026-11-29
+refs:
+  - path: ./index.go
+    symbols: [Index]
+  - path: index/scorch/scorch.go
+    symbols: [Scorch]
+  - path: index/scorch/mergeplan/merge_plan.go
+    symbols: [MergePlanOptions]
+  - path: index/upsidedown/row.go
+    symbols: [TermFrequencyRow]
+  - path: search/scorer/scorer_term.go
+    symbols: [TermQueryScorer]
+  - path: analysis/type.go
+    symbols: [Analyzer]
+---
+## 一句话职责
+
+用纯 Go 实现的全文检索索引库：把 Lucene 的全套概念（倒排索引、不可变段、段合并、BM25 与 tf-idf、分析链）搬进一个可 `import` 的包，并把「怎么存」「怎么查」「怎么打分」三件事分别做成可替换的插件面。
+
+## 机制是什么
+
+Bleve 不是服务，是库——没有进程、没有网络协议、没有集群。它的定位可以从 `go.mod` 直接读出来：模块名 `github.com/blevesearch/bleve/v2`，Go 1.25，依赖里除 `bbolt`、`cobra`、`protobuf` 之外全是自家拆出来的子模块（`bleve_index_api`、`scorch_segment_api`、`upsidedown_store_api`、`zapx/v11` 到 `zapx/v17`、`vellum`、`segment`、`snowball` 等）。「把每个可替换面单独发一个模块」是 Bleve 最重要的架构选择。
+
+因此它的机制地图呈现为三层同心圆。
+
+**外圈是接口层。** `Index` 是唯一主契约，六个扩展接口（`IndexCopyable`、`SynonymIndex`、`TrainableIndex`、`InsightsIndex`、`IndexWithCallbacks`、`IndexFileCopyable`）用类型断言探测。`indexImpl` 是门面，自己不存任何索引结构，全部转发给底层。
+
+**中圈是两代索引实现。** 第一代 `upside_down` 把倒排摊平成有序 KV 行，键的第一个字节区分七种行类型，`0xff` 做前缀分隔符，写穿到 boltdb/moss/gtreap 三种后端之一。第二代 `scorch` 用不可变段 + 可替换根快照：一次批写变成一个 `.zap` 段文件，删除只改 roaring 位图，`root.bolt` 保存快照谱系，三个后台协程（introducer、persister、merger）用纪元通道串起来。
+
+**内圈是执行层。** `Query` 编译成 `Searcher` 树，所有节点都以「文档号递增」推进、靠 `Advance` 对齐，叶子是 `TermSearcher` 包一个 `TermFieldReader` 加一个 `TermQueryScorer`。打分器里 tf-idf 与 BM25 两条公式并存，靠 `avgDocLength > 0` 分流。排序键编码成字符串逐字节比较，前 N 条用堆维护，翻页用 `search_after` 游标。
+
+三圈的黏合剂是映射与分析链：映射把任意 Go 值遍历成字段列表并为每字段指定分析器名，分析器从注册表按名取出、跑「字符过滤 → 分词 → token 过滤」三段流水线。
+
+**盘点范围**：`.cache/repos/bleve` 共 804 个文件，其中 Go 源码 693 个、159196 行（含测试）。按目录分布：`analysis/` 280 文件 37021 行、`search/` 158 文件 40143 行、`index/` 102 文件 31030 行、仓根 35 文件 29112 行、`cmd/` 23 文件 1565 行、`document/` 19 文件 2555 行、`mapping/` 13 文件 5324 行、其余（`geo/`、`geov2/`、`registry/`、`fusion/`、`numeric/`、`util/`、`test/`、`config/`、`size/`）63 文件 12466 行。测试文件占绝大多数——`index/scorch/scorch_test.go` 单文件 9.5 万字节、`search/search_test.go` 14.4 万字节——它们不建页，但反过来是机制存在性的证据。
+
+## 怎么实现的
+
+本文库按 5 个机制领域组织，共 10 篇机制页；顺序恰好是数据从写入到被检索的完整路径。每篇的具体边界、实现路径与取舍以该页正文为准，本页只做导航。
+
+**A-索引接口与文档模型**是入口。`Index` 接口与 `indexImpl` 把「新建/打开」装配成「元数据文件 + KV 子目录 + 底层索引」三层；映射遍历把 Go 值变成字段列表，并把「存/索引/词向量/列存」折成位集。
+
+**B-Scorch 段引擎**是写入与合并的核心。段引入靠单 goroutine 换根快照，读侧拿引用计数快照实现读写分离；合并计划器是纯函数，三因子打分 + 分层预算。
+
+**C-持久化与倒排行存储**是两条落盘路线。scorch 把段写文件、把谱系写 bolt、按时间采样保留回滚点；upside_down 以「加新行 + 删旧行 + 词典增量」实现原地更新。
+
+**D-KV 后端与分析链**是可替换面的两端。同一 KV 契约在 boltdb/moss/gtreap 上有三种语义强度；分析链则是极简三段骨架加一堆插件。
+
+**E-查询、打分与排序**是读路径。查询编译成 Searcher 树、文档号驱动对齐；打分器双公式、排序键字符串化、收集器堆 + 游标分页。
+
+### A-索引接口与文档模型（2 篇）
+
+| 页文件 | 标题 |
+|---|---|
+| [`a01-index-interface.md`](a01-index-interface.md) | 索引接口与实现装配 |
+| [`a02-document-mapping.md`](a02-document-mapping.md) | 文档字段与映射遍历 |
+
+### B-Scorch 段引擎（2 篇）
+
+| 页文件 | 标题 |
+|---|---|
+| [`b01-scorch-segment.md`](b01-scorch-segment.md) | Scorch 段与快照引入 |
+| [`b02-scorch-merge.md`](b02-scorch-merge.md) | 段合并计划与执行 |
+
+### C-持久化与倒排行存储（2 篇）
+
+| 页文件 | 标题 |
+|---|---|
+| [`c01-scorch-persist.md`](c01-scorch-persist.md) | 快照持久化与回滚点 |
+| [`c02-upsidedown-index.md`](c02-upsidedown-index.md) | 倒排索引行式存储 |
+
+### D-KV 后端与分析链（2 篇）
+
+| 页文件 | 标题 |
+|---|---|
+| [`d01-kvstore.md`](d01-kvstore.md) | KV 后端与批写语义 |
+| [`d02-analysis-chain.md`](d02-analysis-chain.md) | 分析器与分词链 |
+
+### E-查询、打分与排序（2 篇）
+
+| 页文件 | 标题 |
+|---|---|
+| [`e01-query-searcher.md`](e01-query-searcher.md) | 查询类型与 Searcher 执行 |
+| [`e02-scoring-ranking.md`](e02-scoring-ranking.md) | 打分、排序与分页 |
+
+## 关键取舍
+
+**源码事实：** 主接口 `Index` 只声明读写与生命周期方法，能力扩展全部走独立的单方法接口，由调用点用类型断言探测。**源码事实：** 两代索引共存，`index_meta.json` 的 `index_type` 决定开哪个；元数据里 `IndexType` 为空的老索引会静默回退成 `upside_down`。**源码事实：** scorch 的段文件名是 `%012x.zap` 格式的纪元号，删除从不改段文件、只改 roaring 位图。**源码事实：** BM25 与 tf-idf 的切换判据是 `avgDocLength > 0` 这个数值阈值，而 `BM25_k1`/`BM25_b` 是包级可变变量（1.2 / 0.75），全进程共享。**源码事实：** 最弱的 KV 后端（gtreap）没有持久化、没有批事务，而索引层把「批是否原子」的责任完全交给后端。
+
+**架构推论：** 这个项目最值得学的是「把每个可替换面拆成一个独立 Go 模块」的彻底程度：`bleve_index_api` 定索引契约、`scorch_segment_api` 定段契约、`upsidedown_store_api` 定 KV 契约、`zapx/v11` 到 `zapx/v17` 是七个版本的段格式实现。结果是主仓里几乎没有格式细节，而这些子模块可以被别的项目单独引用。
+
+**架构推论：** 「插件注册表 + init 副作用」是这套设计的代价：所有分析器、分词过滤器、KV 后端、段插件都在 `init()` 里注册，忘记 import 就在运行时报「unknown xxx」，编译器帮不上忙。
+
+**架构推论：** 两代索引并存不是历史包袱，而是有意的迁移路径：老库能原地打开、新写入走新实现、合并时才统一重写。这套「格式版本并存 + 惰性迁移」比一次性大版本升级安全得多。
+
+**架构推论：** 这套设计的第三层取舍是「谁来承担格式兼容」。upside_down 用单版本号硬性拒绝老库（`Version` 为 7，不等即 `IncompatibleVersion`），scorch 用「段类型 + 段版本」两级注册表让 v11 到 v17 并存；两条路对应两种运维现实：索引可重建时硬拒绝最省事，索引不可重建（或重建代价极高）时必须并存。
+
+**而有一处主核明显更强：日志与事务的统一入口。** 主核 `engine/db/` 有一条横切的 WAL——任何页修改前先追加日志，恢复时按 LSN 重放，事务提交点由日志定义；Bleve 把持久化拆给两代实现各自处理（scorch 靠快照谱系、upside_down 靠后端批），没有统一的提交点，因此无法给出跨索引的一致恢复语义。
+
+## 源码落点
+
+| 路径 | 符号 | 对应职责 |
+|---|---|---|
+| `index.go` | `Index` | 唯一主契约：写入、读取、检索、字典、内部键值、生命周期 |
+| `index_impl.go` | `indexImpl` | 八字段门面，新建/打开装配链的落点 |
+| `index_meta.go` | `indexMeta` | 索引目录的元数据：storage / index_type / config |
+| `mapping/index.go` | `IndexMappingImpl` | 映射总配置与 `MapDocument` 遍历入口 |
+| `mapping/field.go` | `FieldMapping.Options` | 六个布尔折成 `FieldIndexingOptions` 位集 |
+| `document/document.go` | `Document` | 索引器输入：字段、复合字段、嵌套子文档 |
+| `index/scorch/scorch.go` | `Scorch` | 段引擎主体：根快照、纪元、四个通道 |
+| `index/scorch/introducer.go` | `introduceSegment` | 构建新快照、原子换根 |
+| `index/scorch/mergeplan/merge_plan.go` | `MergePlanOptions` | 合并策略旋钮：分层、增长倍率、每任务段数 |
+| `index/scorch/persister.go` | `prepareBoltSnapshot` | 把快照谱系写进 root.bolt |
+| `index/scorch/rollback.go` | `RollbackPoints` | 列举可回滚的历史快照 |
+| `index/upsidedown/row.go` | `TermFrequencyRow` | 词频行：`t|field|term|0xff|doc` |
+| `index/upsidedown/upsidedown.go` | `batchRows` | 词典增量 + 零分配编码 + 一次提交 |
+| `index/upsidedown/store/boltdb/store.go` | `Store` | 唯一开箱即用的持久化 KV 后端 |
+| `analysis/type.go` | `Analyzer` | 分析链对外入口 |
+| `analysis/token/lowercase/lowercase.go` | `toLowerDeferredCopy` | 就地小写快路径，变宽时回退 |
+| `search/query/query.go` | `ParseQuery` | 键名嗅探式查询反序列化 |
+| `search/searcher/search_conjunction.go` | `ConjunctionSearcher` | 文档号对齐（leapfrog）求交 |
+| `search/scorer/scorer_term.go` | `TermQueryScorer` | tf-idf 与 BM25 双公式打分器 |
+| `search/collector/topn.go` | `TopNCollector` | 前 N 收集、提前停、游标过滤 |
+| `search.go` | `SearchRequest` | 请求体与分页/排序/融合的组合约束 |
+
+## 参考
+
+- [Bleve 源码仓库](https://github.com/blevesearch/bleve)
+- [Bleve 官方文档](https://blevesearch.com/docs/)
+- [bleve_index_api 索引契约](https://github.com/blevesearch/bleve_index_api)
+- [upsidedown_store_api 键值契约](https://github.com/blevesearch/upsidedown_store_api)
+- [zapx 段格式实现](https://github.com/blevesearch/zapx)
+- [bbolt 嵌入式键值库](https://github.com/etcd-io/bbolt)
+
+## 与主核 / AI 的关系
+
+Bleve 与主核（多模态数据库内核 `engine/db/`）是同一问题的两种解法：主核是「一个数据库」，Bleve 是「一个可嵌入的索引库」。把两者逐机制对照，能看清「库」与「数据库」的分界线在哪里。
+
+**其一，事务边界。** 主核的 WAL 是横切的，写入的提交点由日志定义，崩溃后按 LSN 重放；Bleve 把持久化下放给两代索引与三种 KV 后端，`scorch` 的恢复是「从新往旧试快照，第一个成功即用」，**已确认的写入可能丢失**。对 agent 的启示：**记忆写入若要求不丢，必须自己拥有日志，而不是依赖底层存储的「尽力而为」快照**。
+
+**其二，模式与类型。** 主核的 schema 在 catalog 里强类型，tuple 编码按 schema 固定；Bleve 的映射是动态的、类型靠推断、字段可带自己的分析器。对 agent 的启示：**工具输出入库时，留一列显式的「动态区」（JSON/全文）比全量推断更可控**。
+
+**其三，索引与存储的解耦程度。** 主核自持 pager/heap/WAL，索引与存储同层；Bleve 把 KV 后端、段格式、索引类型三层全部外置成注册表插件。对 agent 的启示：**凡是「可能换实现」的面，都值得抽成窄接口 + 注册表；但必须同时提供「列出已注册项」的诊断入口**，否则忘记注册就是运行时故障。
+
+**其四，可观测性。** Bleve 的 `StatsMap` 暴露了相当细的计数器（分析时间、合并耗时、落盘纪元、按查询类型分桶的 IO 成本、term searcher 起止数），但这些都是**事后指标**；主核的 `EXPLAIN` 是**事前+事中的执行路径可见性**。对 agent 的启示：**指标能回答「花了多少」，只有计划视图才能回答「为什么这么走」**——两者都要有。
+
+**其五，打分与检索的配置化。** Bleve 把 BM25 的两个参数做成了包级变量，同一个进程内所有索引共享；分析器名写进映射、成为 schema 的一部分。对 agent 的启示是**两类东西要分清**：随数据而变的（分析器名、字段映射）必须进 schema 并随索引持久化；随部署而变的（k1、b、超时、限额）必须进配置并能按索引覆盖，不能是全局常量。
+
+**其六，插件版本并存。** `zapx` 从 v11 到 v17 七个段格式同时注册，老段用老插件读、新段用新插件写。对 agent 的启示：**协议、schema、提示模板都应带显式版本号并允许并存**，「全局升版」在大规模部署里几乎不可行。
