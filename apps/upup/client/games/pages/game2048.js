@@ -4,7 +4,12 @@
  *
  * 引擎在 shared/games/game2048.js（零 wx 依赖，纯逻辑）。
  * 与小程序版的差异只有「怎么拿到 canvas」：换成 getBoundingClientRect。
- * 绘制代码逐字保留。
+ *
+ * 功能类接入（与 snake 同构）：逻辑与渲染已抽到
+ * shared/features/games/game2048/{core,browser}.js，页面只负责把容器交给它。
+ * 页面自己的 legacy 实现（__game + draw + doMove + finishGame）保留给
+ * 「取不到功能类容器」的路径（测试桩 / dom-stub harness）：功能类挂上后
+ * render() 只返回一个空容器，绘制与键盘都归功能类所有，不会两份实现同时跑。
  */
 
 const g2048 = require("../../../shared/games/game2048.js")
@@ -15,12 +20,30 @@ const adapter = require("../../../shared/games/engine-adapter.js")
 const common = require("./common.js")
 const ui = require("../../../shared/ui.js")
 const platform = require("../../../shared/platform.js")
+const game2048Feature = require("../../../shared/features/games/game2048/browser.js")
+
+/**
+ * canvas 2d 上下文与像素尺寸注入（浏览器侧从真实 canvas 取，测试桩回退默认值）。
+ *
+ * 注意 2048 的尺寸口径与 snake 不同：功能类读的是 {width, height}，
+ * 不是 snake 的 {w, h} —— 传错时 canvas 位图尺寸会变成 NaN。
+ */
+function makeCanvasInject () {
+  const getContext = function (canvas) {
+    return canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null
+  }
+  const getSize = function () {
+    // 2048 是正方形棋盘：宽高同值（legacy attachCanvas 的兜底值也是 320）
+    return { width: 320, height: 320 }
+  }
+  return { getContext: getContext, getSize: getSize }
+}
 
 const PAGE = {
   data: {
     score: 0,
     best: 0,
-    status: "ready", // ready | playing | over
+    status: "ready", // ready | playing | won | over
     hasWon: false,
     keepGoing: false,
     achievementToast: null
@@ -35,13 +58,14 @@ const PAGE = {
    */
   TIME_CAP: 5 * 60 * 1000,
 
-  onMount: function () {
+  onMount: function (rootEl) {
+    this.rootElement = rootEl || this.rootElement
     this.__timer = null
     this.__canvas = null
     this.__ctx = null
     this.__size = null
     this.__unsubscribe = null
-    this.__game = g2048.createInitialState(gameStorage.get2048BestScore())
+    // 引擎由功能类持有（legacy 的 __game 只在 onStart 时才建，见下方 onStart）
 
     const self = this
     try {
@@ -58,7 +82,122 @@ const PAGE = {
     // 先用本地值垫一下（同步显示），再异步拉数据库的权威值。
     this.setData({ best: gameStorage.get2048BestScore() })
     this.refreshBest()
-    this.bindKeyboard()
+
+    const originalSetData = this.setData
+    // browser.js 的 setData 会清空重建 #app-main；用函数引用判定避免 CJS 单例二次进入形成包装链。
+    if (this.__wrappedOriginalSetData !== originalSetData && this.__wrappedSetData !== originalSetData) {
+      this.setData = function (patch) {
+        originalSetData.call(self, patch)
+        // 重入守卫：页面内部写快照不应再次触发卸载/重挂。
+        if (self.__remounting) return
+        if (self.features && self.features.length) {
+          self.__remounting = true
+          try {
+            self.__unmountFeatures()
+            self.__mountFeatures(self.rootElement)
+          } finally {
+            self.__remounting = false
+          }
+        }
+      }
+      this.__wrappedSetData = this.setData
+      this.__wrappedOriginalSetData = originalSetData
+    }
+    this.__mountFeatures(this.rootElement)
+    // 功能类浏览器路径由 browser.js 自己注册 onKey；只有未挂上（如 dom-stub 路径）
+    // 才注册 legacy 键盘监听，避免方向键同时驱动两套引擎。
+    if (!(this.features && this.features.length)) this.bindKeyboard()
+  },
+
+  onUnmount: function () {
+    if (typeof this.__unsubscribe === "function") this.__unsubscribe()
+    if (this.__keyHandler && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("keydown", this.__keyHandler)
+      this.__keyHandler = null
+    }
+    this.__unmountFeatures()
+  },
+
+  /** 测试桩的根节点没有 querySelector 方法，取不到容器就返回 null */
+  __findFeatureBox: function (root) {
+    if (!root || typeof root.querySelector !== "function") return null
+    return root.querySelector("#gm-feature-root")
+  },
+
+  /** 只写 data / state，不触发整树重绘 */
+  __assignData: function (patch) {
+    Object.keys(patch || {}).forEach(function (key) {
+      this.data[key] = patch[key]
+      if (this.state) this.state[key] = patch[key]
+    }, this)
+  },
+
+  /** 从功能核写回页面兼容快照 */
+  __writeFeatureSnapshot: function (handle) {
+    const vm = handle && handle.core ? handle.core.view() : null
+    if (!vm) return
+    this.__assignData({
+      score: vm.score,
+      best: vm.best,
+      status: vm.status,
+      hasWon: vm.hasWon,
+      keepGoing: vm.keepGoing
+    })
+  },
+
+  /** 挂功能类；取不到容器（如测试桩）时 features 为空 */
+  __mountFeatures: function (root) {
+    const self = this
+    const box = this.__findFeatureBox(root)
+    this.features = []
+    if (!box) return
+    this.__featureSettled = false
+    this.__featureWinEvaluated = false
+    this.__featureStartedAt = Date.now()
+    const inject = makeCanvasInject()
+    const handle = game2048Feature.mount(box, {
+      bestScore: gameStorage.get2048BestScore(),
+      timeCap: this.TIME_CAP,
+      getContext: inject.getContext,
+      // 2048 的 getSize 要 {width, height}（不是 snake 的 {w, h}）
+      getSize: inject.getSize,
+      onChanged: function (vm) {
+        // core.view().best 恒等于 mount 时注入的存档值，move() 从不更新它，
+        // 故这里改用实时 score 与存档比较：超过才写回（storage 内部也会再比一次）。
+        const score = vm ? Number(vm.score) || 0 : 0
+        if (score > Number(gameStorage.get2048BestScore())) {
+          gameStorage.update2048BestScore(score)
+        }
+
+        // 成就评估：core 的 view 不暴露 mergedTile，只能按「首次达成 2048」评估。
+        // hasWon 在继续游戏后会收敛为 false，所以只认第一次为 true 的那一刻。
+        if (vm && vm.hasWon && !vm.keepGoing && !self.__featureWinEvaluated) {
+          self.__featureWinEvaluated = true
+          achievements.evaluate({ type: "game2048.merge", tileValue: 2048 })
+        }
+
+        // 功能类 core 的 over 由 onKey→move() 产出，不经过页面的 legacy doMove()/finishGame()，
+        // 故状态转 over 时按页面真实签名结算一次（onChanged 在 over 态会重复触发，
+        // 用 __featureSettled 做幂等闸门；每次重新 mount 新 core 时复位）。
+        if (vm && vm.status === "over" && !self.__featureSettled) {
+          self.__featureSettled = true
+          const now = Date.now()
+          // skipTimePenalty：功能类 core 的 move() 已经按 timeCap 扣过超时分，
+          // 这里的 score 是扣完的分，不能再用 durationMs 扣第二遍。
+          self.saveResult(score, now - (self.__featureStartedAt || now), { skipTimePenalty: true })
+        }
+      }
+    })
+    this.features.push(handle)
+    this.__writeFeatureSnapshot(handle)
+  },
+
+  /** 卸载功能实例 */
+  __unmountFeatures: function () {
+    ;(this.features || []).forEach(function (f) {
+      if (f && typeof f.unmount === "function") f.unmount()
+    })
+    this.features = []
   },
 
   /**
@@ -73,7 +212,7 @@ const PAGE = {
     return common.fetchBestScore(api, "game2048", gameStorage.get2048BestScore())
       .then(function (best) {
         self.setData({ best: best })
-        // 引擎的 bestScore 也同步成权威值（引擎自己也会用它做本局比较）
+        // 引擎的 bestScore 也同步成权威值（legacy 引擎自己也会用它做本局比较）
         if (self.__game && best > (self.__game.bestScore || 0)) {
           self.__game.bestScore = best
         }
@@ -81,19 +220,18 @@ const PAGE = {
       })
   },
 
-  onUnmount: function () {
-    if (typeof this.__unsubscribe === "function") this.__unsubscribe()
-    if (this.__keyHandler && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-      window.removeEventListener("keydown", this.__keyHandler)
-    }
-  },
-
   /**
    * 渲染。
+   *
+   * 功能类挂上后这里只返回一个空容器：内容由 browser.js 自己渲染，
+   * 走 setData → 重挂链时新容器能被 __findFeatureBox 找到。
    * @param {object} state
    * @returns {object} DOM 节点
    */
   render: function (state) {
+    if (this.features && this.features.length) {
+      return ui.el("div", { id: "gm-feature-root" })
+    }
     const self = this
     const canvas = ui.el("canvas")
     this.__canvas = canvas
@@ -124,7 +262,8 @@ const PAGE = {
       children.push(ui.el("div", { class: "game-actions" }, [keepButton, endButton]))
     }
 
-    return ui.el("div", { class: "games-page" }, [
+    // id 让 legacy 树自举：功能类挂上后的第一次重挂也能取到容器（与 snake/数独/三消一致）
+    return ui.el("div", { class: "games-page", id: "gm-feature-root" }, [
       ui.pageHead({
         eyebrow: "2048",
         title: "得分 " + (state.score || 0),
@@ -222,7 +361,7 @@ const PAGE = {
     ctx.closePath()
   },
 
-  /** 键盘方向控制 */
+  /** 键盘方向控制（legacy 路径；功能类挂上时由 browser.js 持有） */
   bindKeyboard: function () {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return
     const self = this
@@ -305,18 +444,28 @@ const PAGE = {
 
   /**
    * 记录本局成绩。
+   *
+   * 两条结算路径的用时惩罚来源不同，必须区分：
+   *   - 功能类路径（__mountFeatures 的 onChanged）：核心 move() 已按 timeCap
+   *     扣过超时分，传进来的 score 是**扣完**的分，这里再扣就扣了两遍。
+   *   - legacy 路径（doMove() → finishGame()）：页面自己的引擎没有时间惩罚，
+   *     必须由 computeScore 用 durationMs 扣，行为保持原样（与 snake 同坑同解）。
+   *
    * @param {number} score
    * @param {number} durationMs
+   * @param {{skipTimePenalty?: boolean}} [opts] skipTimePenalty 为 true 时不再扣用时
    * @returns {Promise<object>}
    */
-  saveResult: function (score, durationMs) {
+  saveResult: function (score, durationMs, opts) {
     const self = this
+    const o = opts || {}
     const api = this.api || require("../../../shared/games/api.js")
     const { computeScore } = require("../../../shared/games/scoring.js")
     const final = computeScore({
       base: score,
       durationMs: durationMs,
-      timeCap: this.TIME_CAP
+      // timeCap 传 0 = 不限用时 = 不扣分（见 scoring.js 的 timeCap 语义）。
+      timeCap: o.skipTimePenalty ? 0 : this.TIME_CAP
     })
     return api.saveScore({
       game: "game2048",
@@ -343,6 +492,7 @@ const PAGE = {
  */
 function statusText (status) {
   if (status === "playing") return "进行中"
+  if (status === "won") return "已合成 2048"
   if (status === "over") return "已结束"
   return "准备好了吗？"
 }

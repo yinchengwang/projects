@@ -54,6 +54,10 @@
     // games 功能类：core 先于 browser，且都在页面之前预载。
     "/shared/features/games/snake/core.js",
     "/shared/features/games/snake/browser.js",
+    // 2048：页面 require 了 browser.js，browser.js 又同步 require core.js 与引擎，
+    // 漏掉任何一条都会抛「同步 require 拿到未加载的模块」。
+    "/shared/features/games/game2048/core.js",
+    "/shared/features/games/game2048/browser.js",
     "/shared/features/games/sudoku/core.js",
     "/shared/features/games/sudoku/browser.js",
     "/shared/features/games/match3/core.js",
