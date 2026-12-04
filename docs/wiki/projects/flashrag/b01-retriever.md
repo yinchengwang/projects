@@ -12,6 +12,8 @@ refs:
 
 `retriever.py`（1109 行）把 BM25、稠密向量、多模态向量、稀疏检索、Web 搜索与多检索器路由统一到 `_search` / `_batch_search` 两个方法名下，并用 `cache_manager`、`rerank_manager` 两个装饰器把"缓存命中"与"重排"横切在调用链上；上层流水线只看到 `retriever.batch_search(questions, return_score=True)`，完全不必知道背后是 Lucene、faiss、bm25s、Seismic 还是 HTTP API。这一层的边界非常明确：它负责"从语料里找出文档并附上分数"，不负责精炼（那是 refiner）、不负责生成（那是 generator）。文件顶部的两行环境设置已经透露了它的工程气质：`os.environ["TOKENIZERS_PARALLELISM"] = "false"` 与 `if get_device() == "cpu": faiss.omp_set_num_threads(1)`——前者规避分词器并行警告，后者在纯 CPU 机器上把 faiss 的 OpenMP 线程数压到 1，避免小批量检索时线程争抢反而变慢。这些细节不是算法，却决定了研究实验能否稳定复现。
 
+文件里实际有六个实现类，超出manifest 列出的五个：`BM25Retriever`（pyserini / bm25s 双后端）、`DenseRetriever`（faiss + 稠密编码器）、`MultiModalRetriever`（文本/图像双索引）、`SparseRetriever`（SPLADE + Seismic）、`SerperRetriever`（Google Serper Web API）与 `MultiRetrieverRouter`（多检索器并发路由）。它们共同遵守的契约只有两点：构造接受 `config`，`_search` / `_batch_search` 返回"文档字典列表"或"(文档列表, 分数列表)"二元组。文档字典至少含 `contents`，可选 `id` / `title` / `text` / `url`。这一极简契约让上层可以把任何后端当成同一个东西调用，也让 `MultiRetrieverRouter.add_source()` 能在结果上追加 `source` / `corpus_path` / `is_multimodal` 而不破坏下游。职责之外的事情这一层一概不做：它不判断该不该检索（那是 judger 与流水线的事）、不压缩文档（那是 refiner）、不拼提示（那是 PromptTemplate）、不算指标（那是 evaluator）。缓存与重排虽然由本文件的装饰器实现，但逻辑上属于横切关注点——它们被 `BaseTextRetriever` 统一套在 `search` / `batch_search` 上，因此 `SparseRetriever` 与 `SerperRetriever`（继承 `BaseRetriever` 而非 `BaseTextRetriever`）并不自动享有这两个能力。这个继承差异是真实的：稀疏检索和 Web 检索走的是各自的 `search` / `batch_search`，不经过缓存与重排装饰器，调用方若假设"所有检索器都有缓存"会踩坑。
+
 ## 机制是什么
 
 检索器家族的核心机制是**"薄基类 + 厚装饰器 + 多态实现"**。

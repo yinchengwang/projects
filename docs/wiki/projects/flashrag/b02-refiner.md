@@ -12,6 +12,8 @@ refs:
 
 `refiner.py`（213 行）负责把检索回来的原始文档"压缩"成更小、更相关的上下文，再交给生成器；它不负责首轮检索、不负责生成调用，只做"中间那一刀"。文件里四个实现代表四条研究路线：LLMLingua / SelectiveContext 用**小模型做 token 级剪枝**，ExtractiveRefiner 用**向量相似度做句子级选择**，AbstractiveRecompRefiner 用**seq2seq 模型做摘要式重写**。基类 `BaseRefiner` 极薄：构造时保存 `config`、`name = config["refiner_name"]`、`model_path = config["refiner_model_path"]`、`device = config["device"]`，以及 `input_prompt_flag = config["refiner_input_prompt_flag"] if ... else False`；`run(item)` 是 `pass`，`batch_run(dataset, batch_size=None)` 默认写成列表推导 `[self.run(item) for item in dataset]`。四个子类全部覆盖 `batch_run` 而不覆盖 `run`——说明这一层的真实接口是"对整个数据集批量处理"，因为压缩模型必须成批跑才有效。这个边界很重要：流水线里 `SequentialPipeline.run()` 会先 `retriever.batch_search()`，再 `refiner.batch_run(dataset)`，把结果写进 `dataset.update_output("refine_result", ...)`，最后才拼提示。精炼器是"检索结果与提示模板之间的可插拔变换器"。
 
+从职责边界看，精炼器不碰索引、不碰生成器，也不决定"要不要检索"——它只在检索结果已经拿到、提示尚未拼好这个窗口里工作。四个实现的返回契约是"一段可直接塞进 `{reference}` 占位符的文本"，至于这段文本是 token 剪枝后的完整提示、小模型压缩文本、按原文顺序排列的句子集合，还是 seq2seq 生成的摘要，流水线一概不关心。`SequentialPipeline.run()` 只做两件事：把结果写进 `dataset.output["refine_result"]`，然后用 `formatted_reference=r` 调用提示模板。这种"最弱契约"带来极大的实现自由度，也带来一个隐性风险：LLMLingua 在 `input_prompt_flag` 为真时返回的是**整段压缩后的提示**（含指令与问题），而 Extractive / Abstractive 返回的是**纯参考文本**，两者语义完全不同，却被流水线用同一个字段承载。调用方必须知道 `"llmlingua" in refiner.name` 这个特判分支的存在，否则会把"已经包含问题的提示"再次塞进模板的问题占位符。这也是为什么 `SequentialPipeline` 里专门写了 if "llmlingua" in self.refiner.name and input_prompt_flag 这一条件——它是四类精炼器之间语义差异的唯一调节处，理解它就理解了"为什么有些精炼器走 prompt 分支、有些走 retrieval 分支"。
+
 ## 机制是什么
 
 精炼器家族的机制可以概括为**"四种压缩粒度，一个批量接口"**。

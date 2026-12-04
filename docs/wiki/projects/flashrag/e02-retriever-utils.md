@@ -12,6 +12,10 @@ refs:
 
 `flashrag/retriever/utils.py`（155 行）是检索器背后的"基础设施层"：它负责把 numpy 类型递归转成可 JSON 序列化的原生类型、判断文本是否中文、按路径加载编码器模型并统一做 `eval()` / `.to(get_device())` / 可选 fp16、以及按三种策略对 transformer 的隐藏状态做池化。它**不负责检索器主体、不负责流水线**——`retriever.py`、`encoder.py`、`judger.py` 都复用这里的函数。这个文件的存在让"检索"与"模型加载/向量后处理"解耦：检索器只关心"拿到查询向量去查索引"，而"查询怎么变成向量"的细节（中文判定、指令前缀、池化策略、图像加载）都收在这里。文件顶部还有一个全局标志 `_has_printed_instruction = False`，注释是 `# trigger instruction print once`，确保"用了什么检索指令"只打印一次，避免批量实验刷屏。
 
+这层的职责可以概括为"把外部世界的杂乱输入变成检索器能用的统一表示"： numpy 分数要变成 JSON 可写类型、任意文本要判断语种、模型目录要变成 `(model, tokenizer)` 二元组、隐藏状态要变成固定长度向量、各种格式的语料要变成带 `contents` 字段的 `datasets.Dataset`。它不碰索引、不执行检索、不拼提示，因此虽然函数名里带着 "retriever"，实际上是被整个项目共享的基础设施——`judger.py` 用 `load_model` 与 `pooling`，`encoder.py` 用 `load_model` / `parse_query` / `pooling` / `parse_image`，`dataset/utils.py` 还有一份独立的 `convert_numpy`。从依赖方向看，这一层处于最底部：它只依赖 `transformers` / `datasets` / `langid` / `PIL` 与同包的 `flashrag.utils.get_device`，不反向依赖任何检索器或流水线类。这种"工具层无状态、只做转换"的分工让检索器实现可以非常薄——`DenseRetriever.load_model()` 只需构造 `Encoder`，而 `Encoder` 内部的四步链路（指令前缀 → 分词 → 前向 → 池化归一化）全部由这些函数拼成。代价是"配置在哪里生效"变得分散：池化策略在 `Config._set_additional_key()` 里推导，在 `retriever.py._check_pooling_method()` 里校验，最终在 `utils.pooling()` 里执行，三处各写一遍，没有单一来源。
+
+从"什么算失败"也能看出这层的定位：`load_corpus()` 遇到不支持的后缀 `raise NotImplementedError("Corpus format not supported!")`；`pooling()` 遇到不支持的方法 `raise NotImplementedError("Pooling method not implemented!")`；但 `judge_zh()` 用 `assert` 检查输入类型、`judge_image()` 对未知类型只警告返回 `False`、`load_corpus()` 找不到 `contents` 与 `text` 时也只警告。**"硬错误"留给真正做不了的事，"软警告"留给"可以猜一个继续跑"的事**——这套错误分级与研究工具包的宽容定位一致，但对生产系统来说，assert 在 `python -O` 下会被优化掉这一点需要特别注意。
+
 ## 机制是什么
 
 这层机制可以概括为**"四类小函数 + 一个全局状态"**。

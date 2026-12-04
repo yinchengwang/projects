@@ -12,6 +12,8 @@ refs:
 
 `PromptTemplate`（`base_prompt.py`，231 行）负责把"问题 + 检索结果"拼成一段可以送进生成器的文本或消息列表，并在超长时按 token 预算截断；它**不负责调用模型、不负责检索**。类级字段已经说明了它的契约：`placeholders = ["reference", "question"]` 是两个必须能被填充的占位符；`base_system_prompt` 的原文是 `"Answer the question based on the given document.Only give me the answer and do not output any other words.\nThe following are given documents.\n\n{reference}"`（注意两句之间**没有空格**，这是源码原样）；`base_user_prompt` 是 `"Question: {question}"`。构造时它先判断 `self.is_openai = config["framework"] == "openai"`，再读 `max_input_len = config['generator_max_input_len']`；非 openai 时还要从 `config["generator_model_path"]` 加载 `AutoConfig`，用 `model_config._name_or_path.lower()` 判断模型族：`"chat" in model_name or "instruct" in model_name or config['is_reasoning']` 三者之一成立就置 `self.is_chat = True`。这段判断决定后面拼成"消息列表"还是"纯文本"，是模板层最关键的开关。它还保留了被注释掉的 `# self._check_placeholder()`，说明占位符校验曾经启用过、后来因为参考为空这一场景被关掉——`_check_placeholder()` 里仍然留着 `if not flag and holder != "reference": assert False` 的逻辑，唯独放过 `reference`。
 
+职责边界非常清晰：它不调用模型、不访问索引，也不决定检索多少个文档；它只做"格式化 + 预算控制"两件事。输入可以是"问题 + 检索结果"这样的结构化参数，也可以是已经拼好的 `messages` 对话列表或裸字符串；输出是 OpenAI 风格的消息列表，或本地模型 chat template 展开后的纯文本。所有路径最终都要过 `truncate_prompt()`，因此"不超 `generator_max_input_len`"是这一层保证的硬约束。它与上下游的耦合点只有三处：`config["generator_max_input_len"]` 与 `config["generator_model_path"]` 决定tokenizer与模型族，`format_reference()` 的 `Doc {idx+1}(Title: ...) ...` 约定与 refiner 共享，以及 `get_string()` 的 `previous_gen` 参数为多轮/自回归实验留出续写钩子。除此之外它不持有任何状态（除懒加载的 tokenizer 与一次性判断出的 is_openai / is_chat），因此同一个模板实例可以被整批样本复用——`SequentialPipeline` 正是这样用的：逐条调 `get_string(question=q, retrieval_result=r)`，得到列表后一次性交给生成器。这种"无状态模板 + 批量生成"的组合是 RAG 工程里最经济的形态，代价是模板必须自己处理所有分支（chat / 非 chat / 截断 / example 预算），类体积因此膨胀到 231 行。
+
 ## 机制是什么
 
 提示模板的机制由**三种输入形态 × 两种输出形态 × 一次截断**构成。

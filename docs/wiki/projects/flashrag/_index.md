@@ -21,6 +21,8 @@ refs:
 
 FlashRAG 是一个"面向研究的最小可组合 RAG 工具包"：它用一份 YAML 配置驱动检索器、精炼器、生成器、评测器四类组件，再用四条流水线把它们串成论文里的不同 RAG 变体，让研究者能用最小改动复现与比较 BM25 / 稠密检索 / 多模态检索 / LLMLingua 压缩 / FiD / Adaptive-RAG 等方案。源码盘点范围是 `flashrag/` 下 86 个 py 文件、约 2.36 万行，其中 `prompt/` 4602 行/6 文件（主要是 `trace_examplars.py` 一个 4002 行的示例库）、`refiner/` 3525 行/5 文件（主要是 `llmlingua_compressor.py` 2177 行）、`pipeline/` 3099 行/8 文件、`retriever/` 2582 行/7 文件、`generator/` 1623 行/7 文件、`evaluator/` 1149 行/5 文件；`webui/`、`examples/`、`tests/` 不建页。
 
+这组页面把上述机制拆成 10 篇：A 组两篇讲"配置如何变成实例"（`a01-config` / `a02-factory`），B 组两篇讲"查询如何变成证据"（`b01-retriever` / `b02-refiner`），C 组两篇讲"证据如何变成回答"（`c01-generator` / `c02-prompt`），D 组两篇讲"数据如何进来、结果如何度量"（`d01-dataset` / `d02-evaluator`），E 组两篇讲"组件如何串成论文变体"（`e01-pipeline` / `e02-retriever-utils`）。每篇都先划定职责边界（明确"不负责什么"），再逐行读源码解释真实分支、docstring 与注释，最后对照主核与 agent 工程给出启示。
+
 ## 机制是什么
 
 FlashRAG 的价值在于**"把 RAG 研究拆成一条可任意替换的组件链"**。它没有试图做一个包装好的问答产品（那是 kotaemon 这类平台做的事），而是把自己定位成实验台：研究者改一个 YAML 字段就能换检索器、换生成后端、换压缩策略，跑出可比较的指标。这一定位决定了它的三个独有机制面。
@@ -50,6 +52,11 @@ FlashRAG 的价值在于**"把 RAG 研究拆成一条可任意替换的组件链
 **E 组讲"组件如何串成论文里的变体"。** 流水线那一篇讲 `BasicPipeline.evaluate()` 的 `pred_process_fun` 钩子与缓存落盘、`SequentialPipeline` 的六步主线与 `del refiner` 显存释放、`ConditionalPipeline` 的 True/False 分流与模板切换、`AdaptivePipeline` 的 A/B/C 三路（含 `IRCOTPipeline(max_iter=5)`）。检索辅助工具那一篇讲 `convert_numpy` 的重复定义、`judge_zh` 用 langid 而非正则、按模型名硬编码 E5/BGE 指令前缀、三种池化与缺 hidden state 时的降级，以及 `load_corpus` 的 `text` → `contents` 兜底。
 
 ## 关键取舍
+**源码事实：** 盘点范围 `flashrag/` 下 86 个 py、约 2.36 万行；`Config`（294 行）构造链依次为 `_build_yaml_loader` → `_load_file_config` → `_merge_external_config` → `_get_internal_config` → `_get_final_config` → `_check_final_config` → `_set_additional_key` → `_init_device` → `_set_seed` → `_prepare_dir`；`utils.py` 的五个 `get_*` 均用 `getattr(importlib.import_module(...), ClassName)(config)` 分派；`retriever.py`（1109 行）用 `@cache_manager` 与 `@rerank_manager` 装饰 `BaseTextRetriever` 的 `search`/`batch_search`；`refiner.py`（213 行）有 LLMLingua / SelectiveContext / Extractive / AbstractiveRecomp 四类实现；`generator.py`（594 行）有 EncoderDecoder / VLLM / HFCausalLM / FastChat 四类；`base_prompt.py`（231 行）的 `truncate_prompt` 有三条截断算法；`dataset.py`（184 行）定义 `Item` / `Dataset`；`metrics.py`（834 行）的 `BaseMetric` 由 `Evaluator._collect_metrics()` 经 `__subclasses__()` 递归发现；`pipeline.py`（203 行）定义四条流水线。
+
+**架构推论：** 「配置即实验快照」「选择逻辑集中」「组件以最弱字符串契约相接」三者叠加，让研究者可用最小 diff 切换论文变体；代价是来源、状态与执行路径都不可查询。
+
+**而有一处主核明显更强：**「可观测性」——PG 提供 `pg_settings.source`、`EXPLAIN ANALYZE`、`pg_stat_activity.wait_event_type`、`pg_cast`、`pg_attribute`，FlashRAG 在配置来源、执行路径、等待事件、类型转换规则与结构定义上都依赖读源码才能推断。
 
 **FlashRAG 最重要的取舍是「可组合性优先于产品化」。** 每个组件都是独立类 + 统一批量接口，工厂层负责分派，流水线负责编排；代价是没有统一的能力描述、状态视图与执行解释。
 

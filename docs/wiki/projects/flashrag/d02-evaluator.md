@@ -14,6 +14,10 @@ refs:
 
 `metrics.py`（834 行）与 `evaluator.py`（61 行）构成评测层：前者定义一组可继承的指标类，每个类有类属性 `metric_name` 与 `calculate_metric(data)`；后者负责"发现所有指标类 → 按配置实例化 → 逐条计算 → 汇总落盘"。它**不负责数据集装载、不负责流水线**——流水线只在末尾调 `self.evaluator.evaluate(dataset)`。这一层有三个设计支点：`BaseMetric` 用 `__subclasses__()` 递归发现所有指标（无需显式注册表）；指标计算一律返回 `(总体分数 dict, 每条样本分数 list)` 二元组；评测结果既汇总进 `metric_score.txt`，也通过 `item.update_evaluation_score()` 回填进每条样本的 `output["metric_score"]`。`Evaluator` 的 docstring 是「Evaluator is used to summarize the results of all metrics.」，一句话概括了它的定位——它**不实现任何指标**，只是调度与聚合。
 
+从职责边界看，这层不装载数据、不运行流水线，也不决定哪些指标"应该"被算——它只执行配置里列出的指标名，并把结果按统一格式返回与落盘。`Evaluator` 本身只有 61 行，是一个极薄的调度器；真正的逻辑在 `metrics.py` 的 834 行里，而且每个指标类都自己决定"从 dataset 的哪个字段取数据"：文本指标读 `data.pred` 与 `data.golden_answers`，检索指标读 `data.retrieval_result`，`CountToken` 读 `data.prompt`，`GAOKAOMM_Accuracy` 还要读 `item.subject` 与 `item.question_type`。这意味着"新增一个指标"除了继承 `BaseMetric`、写 `metric_name` 与 `calculate_metric`，还隐含要求"数据集已经准备好了对应字段"。框架对此没有声明式依赖检查，只有运行期的 `try/except`——字段缺失时指标被跳过并打印错误。因此"配置里写了 6 个指标、结果文件里只有 5 行"是完全可能的，调用方必须自己比对 `result_dict` 的键与 `config["metrics"]`。这一层的另一个边界是：它不做跨样本的统一归一化（除了 `normalize_answer` 这类文本清洗），也不做置信区间或显著性检验——它是论文实验的"打分器"，不是统计分析工具。
+
+还有一个容易被忽略的细节：`Evaluator` 里的 `self.metrics` 是小写化后的列表，但 `evaluate()` 把每个分数回填到样本时用的是这个小写名作键 （`item.update_evaluation_score(metric, metric_score)`），而各指标 `calculate_metric` 返回的字典键却未必同名——例如 `Retrieve_Recall` 返回的是 `retrieval_recall_top5` 而不是 `retrieval_recall`，`CountToken` 返回 `avg_input_tokens` 而不是 `input_tokens`。因此 `metric_score.txt` 里的键与 `output["metric_score"]` 里的键并不总是一一对应，后者是"按配置名索引"、前者是"按指标自己命名的结果键索引"。这种命名错位对只看汇总文件的用户没有影响，但对想从 `intermediate_data.json` 里按同一个名字取数并交叉验证的脚本来说是个陷阱。最后，`save_data()` 直接调 `dataset.save()`，因此落盘路径会经过 `Item.to_dict()` 的图片清理与 numpy 转换——这是评测层与数据集层之间唯一的隐式耦合。
+
 ## 机制是什么
 
 评测机制可以拆成"发现—实例化—计算—落盘"四步。

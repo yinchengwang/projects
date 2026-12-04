@@ -12,6 +12,8 @@ refs:
 
 `dataset.py`（184 行）定义两个类：`Item` 是**单条样本的容器**，`Dataset` 是**整个数据集的容器**；职责是把研究数据集（`.jsonl` / `.json` / `.parquet`）读成统一结构，并提供一个"新增字段自动落到 `output`、读取属性自动穿透到 item"的魔术访问层。它**不负责检索索引、不负责评测指标**。`Item` 的 docstring 把契约说得非常清楚：「A container class used to store and manipulate a sample within a dataset. Information related to this sample during training/inference will be stored in `self.output`. Each attribute of this class can be used like a dict key (also for key in `self.output`).」六个预设字段在 `__init__` 里逐个从 `item_dict` 取值并给默认值：`id`（默认 `None`）、`question`（默认 `None`）、`golden_answers`（默认 `[]`）、`choices`（默认 `[]`）、`metadata`（默认 `{}`）、`output`（默认 `{}`），最后**把整个原始字典挂到 `self.data`**——这一份"原始数据不丢"的设计让 `to_dict()` 能在导出时把输入字段与推理产物合并回去。`Dataset` 的 docstring 是「A container class used to store the whole dataset. Inside the class, each data sample will be stored in `Item` class. The properties of the dataset represent the list of attributes corresponding to each item in the dataset.」——"数据集属性 = 各 item 同名属性的列表"这句话解释了后面 `__getattr__` 的全部行为。
 
+这一层的职责边界也可以从"不做什么"划清：它不建立索引、不算指标、不调用模型，只负责"把数据读进来、把中间产物挂上去、把结果写出去"。流水线对它的使用方式高度一致：`dataset.question` 取问题列表，`dataset.update_output(key, value_list)` 批量挂结果，`dataset.retrieval_result` / `dataset.pred` 再取回某一步的产物，最后 dataset.save(path) 落盘。整个 RAG 流程因此可以被理解为对 Dataset 这份可变容器的一连串字段扩充：对 `Dataset` 这份可变容器的一连串字段扩充"：检索阶段加 `retrieval_result` / `doc_scores`，精炼阶段加 `refine_result`，提示阶段加 `prompt`，裁判阶段加 `judge_result`，生成阶段加 `pred`，评测阶段再加 `output["metric_score"]`。这也解释了为什么 `Item.__setattr__` 要把任何未预设字段都写进 `output`——它不是为了"动态属性"这个语言特性，而是为了让流水线代码能以最自然的方式累加中间产物。代价是这份容器没有任何 schema：字段拼错不会报错，只会多出一个空字段；类型不校验，任何对象都能挂上去（因此导出时才需要 `remove_images` / `convert_numpy` 兜底）。对研究实验来说这是灵活性，对生产系统来说这是需要额外加约束的地方。
+
 ## 机制是什么
 
 这层的机制是**"三层字段 + 双向魔术访问"**。

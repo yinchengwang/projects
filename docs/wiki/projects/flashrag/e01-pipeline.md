@@ -12,6 +12,10 @@ refs:
 
 `pipeline.py`（203 行）定义四条 RAG 流水线：`BasicPipeline` 是基类，`SequentialPipeline` 是"检索→精炼→生成"的顺序主线，`ConditionalPipeline` 用裁判把问题分成"要检索/不要检索"两路，`AdaptivePipeline` 用裁判把问题分成 no-rag / 单跳 / 多跳三路。它的职责是**把组件串成一次完整流程**，不负责单组件实现（retriever/refiner/generator 各自独立）、不负责评测指标（交给 `Evaluator`）。`BasicPipeline.__init__` 里只有五件事：保存 `config` 与 `device`、`self.retriever = None`（占位）、`self.evaluator = Evaluator(config)`、`self.save_retrieval_cache = config["save_retrieval_cache"]`、默认 `prompt_template = PromptTemplate(config)`。注意 **`Evaluator` 在基类构造时就创建好了**，所以每条流水线都自动带评估能力，而 `evaluate()` 方法统一封装了"可选的预测后处理 → 评测 → 保存检索缓存"三件事。
 
+从职责边界看，流水线层不实现任何组件算法，也不定义任何指标；它只做三件事：**装配**（构造或接收 retriever / generator / refiner / judger）、**编排**（决定谁先谁后、数据怎么分流合流）、**收尾**（评测、缓存落盘、资源释放）。这一定位让 `pipeline.py` 只有 203 行，却覆盖了论文里最常复现的四种 RAG 变体。四条流水线的共同底座是 `BasicPipeline`：它持有 `evaluator` 与 `prompt_template`，并把 `evaluate()` 作为唯一收尾入口，因此任何子类只要把数据写进 `Dataset.output` 就算完成任务。换句话说，`Dataset` 是流水线与各组件之间真正的"总线"——组件不直接互相调用，而是通过 `update_output()` 把结果写在同一个对象上，下一步再从同名属性读走。这种"以数据为中介"的编排方式让任何一步都可以被替换或跳过（例如把 refiner 设为 `None`），也让调试变得直观：把 `intermediate_data.json` 打开就能看到每一步写进了什么。代价是步骤之间的依赖是隐式的——代码里没有声明"refine_result 必须先于 prompt"，只靠 `run()` 里的语句顺序保证，重排步骤时容易出错。
+
+四条流水线对外暴露的接口高度一致：都提供 `run(dataset, do_eval=True, pred_process_fun=None)`，都返回同一个 `Dataset` 对象，都把 `judge_result` / `retrieval_result` / `pred` 等字段写在 `output` 里。这种一致性让上层实验脚本可以用同一套循环跑不同变体：构造一条流水线对象、读数据集、跑 `run`、写结果。代价是四条流水线的构造签名不同（`AdaptivePipeline` 要三个模板、`ConditionalPipeline` 不要模板），调用方必须知道具体类型才能正确初始化；工厂里没有 `get_pipeline()` 这一环，选择哪条流水线完全由实验脚本自己决定。这也符合 FlashRAG 的定位：它不替研究者决定实验设计，只把实验设计所需的零件准备好。
+
 ## 机制是什么
 
 流水线家族的机制是**"基类统一收尾 + 子类分派流程"**。
