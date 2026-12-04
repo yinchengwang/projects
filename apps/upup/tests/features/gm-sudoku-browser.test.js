@@ -121,3 +121,98 @@ test("格子点击移动光标，数字键盘填入；unmount 清空并屏蔽刷
   s.handle.refresh()
   assert.equal(s.container.children.length, 0)
 })
+
+// ==================== 真实引擎（shared/games/sudoku.js）====================
+//
+// 上面几条注入 fakeEngine（固定 5 在配置格），只证明契约对得上。
+// 这一段换成真实引擎 + adapter.getAdapter("sudoku")：棋盘与 solution 都由引擎
+// 随机生成，锁住「挖洞后的空格 isGiven 必须为 false」——上一轮修的正是它。
+// 若引擎没复位 isGiven，placeNumber 会整盘 return，这里的填数用例必然变红。
+
+/** 真实引擎挂载：engine 用模块本身 */
+function realMount (opts) {
+  return mountBridge(Object.assign({
+    engine: sudoku,
+    adapter: adapter.getAdapter("sudoku")
+  }, opts || {}))
+}
+
+/** 在 vm.cells 里找第一格满足条件的格子 */
+function findCell (vm, predicate) {
+  for (let r = 0; r < vm.cells.length; r++) {
+    for (let c = 0; c < vm.cells[r].length; c++) {
+      if (predicate(vm.cells[r][c])) return { row: r, col: c, cell: vm.cells[r][c] }
+    }
+  }
+  return null
+}
+
+test("真实引擎：opts.autoStart 未传时停在章节菜单，渲染章节列表而不是棋盘", function () {
+  const s = realMount({ chapters: chaptersFixture() })
+  assert.equal(s.handle.core.view().status, "ready", "未选关不该已开局")
+  assert.equal(collectByClass(s.container, "game-chapter").length, 2, "章节列表必须渲染")
+  assert.equal(collectByClass(s.container, "game-sudoku-cell").length, 0, "菜单态没有棋盘")
+})
+
+test("真实引擎：autoStart:true 直接按 opts.difficulty 开局并渲染 81 格", function () {
+  const s = realMount({ autoStart: true, difficulty: 0 })
+  const vm = s.handle.core.view()
+  assert.equal(vm.status, "playing")
+  assert.equal(vm.difficulty, 0, "简单难度 0 不能被当成假值丢掉")
+  assert.equal(collectByClass(s.container, "game-sudoku-cell").length, 81, "棋盘 81 格")
+  // 真实引擎挖洞后必然有空格子，且空格必须不带 isGiven，
+  // 否则玩家一个数字都填不进去（上一轮的缺陷）。
+  const empty = findCell(vm, function (cell) { return cell.value === 0 })
+  assert.ok(empty, "真实引擎应留下空格子")
+  assert.equal(empty.cell.isGiven, false, "挖出来的空格 isGiven 必须为 false")
+  s.handle.unmount()
+})
+
+test("真实引擎：点数字键把值真填进 view().cells（锁 isGiven 缺陷不复发）", function () {
+  const s = realMount({ autoStart: true, difficulty: 0 })
+  const vm = s.handle.core.view()
+  const target = findCell(vm, function (cell) { return cell.value === 0 && !cell.isGiven })
+  assert.ok(target, "应有一格可填的空格")
+  // 走在屏幕上的真实路径：点格子定位光标 → 点数字键填数
+  const cells = collectByClass(s.container, "game-sudoku-cell")
+  cells[target.row * 9 + target.col].fire("click")
+  const moved = s.handle.core.view()
+  assert.equal(moved.cursorRow, target.row)
+  assert.equal(moved.cursorCol, target.col)
+
+  // 填引擎自己 solution 里的正确值（避免触发 conflict 标记，也更像真人）
+  const answer = s.handle.core.state.game.solution[target.row][target.col]
+  const key = collectByClass(s.container, "game-dir").filter(function (n) {
+    return n.textContent === String(answer)
+  })[0]
+  key.fire("click")
+
+  const after = s.handle.core.view()
+  assert.equal(after.cells[target.row][target.col].value, answer, "填数值必须落进 view().cells")
+  assert.notEqual(after.cells[target.row][target.col].isConflict, true, "填对的值不该被判冲突")
+  // DOM 也要跟着变：该格子重新渲染成数字
+  const reCell = collectByClass(s.container, "game-sudoku-cell")[target.row * 9 + target.col]
+  assert.equal(reCell.textContent, String(answer))
+  s.handle.unmount()
+})
+
+test("真实引擎：给定格（isGiven）填数不生效，值保持不变", function () {
+  const s = realMount({ autoStart: true, difficulty: 0 })
+  const vm = s.handle.core.view()
+  const given = findCell(vm, function (cell) { return cell.isGiven && cell.value !== 0 })
+  assert.ok(given, "真实引擎应留下给定格")
+  const original = given.cell.value
+
+  const cells = collectByClass(s.container, "game-sudoku-cell")
+  cells[given.row * 9 + given.col].fire("click")
+  // 挑一个与给定值不同的数字来填，才能证明「不是本来就等于它」
+  const other = original === 9 ? 1 : original + 1
+  const key = collectByClass(s.container, "game-dir").filter(function (n) {
+    return n.textContent === String(other)
+  })[0]
+  key.fire("click")
+
+  assert.equal(s.handle.core.view().cells[given.row][given.col].value, original,
+    "给定格不能被玩家覆盖")
+  s.handle.unmount()
+})

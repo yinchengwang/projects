@@ -316,3 +316,123 @@ test("canvas 的 width/height 属性与 getSize() 一致（位图尺寸对齐坐
   assert.equal(canvas2.getAttribute("width"), "400")
   assert.equal(canvas2.getAttribute("height"), "300")
 })
+
+// ==================== 真实引擎（shared/games/snake.js）====================
+//
+// 上面各条要么注入 fakeEngine（只证明契约对得上），要么只断言「有没有表」。
+// 这一段统一注入真实引擎模块 + adapter.getAdapter("snake")：
+// 蛇头位移、撞墙判定、速度变化都是引擎自己算的，
+// 锁住「browser 层在真实引擎的签名下真能开局、真能走帧、真会撞死」。
+
+/** 从 view().grid 里取蛇头：引擎 getGrid 用 3 表示蛇头、1 表蛇身、2 表食物 */
+function headOf (vm) {
+  for (let r = 0; r < vm.grid.length; r++) {
+    for (let c = 0; c < vm.grid[r].length; c++) {
+      if (vm.grid[r][c] === 3) return { x: c, y: r }
+    }
+  }
+  return null
+}
+
+/**
+ * 触发一次「当前还活着的」定时器回调，等价于一次到点 tick。
+ * 吃到食物后速度变快，browser 层会换一张表，所以每次挑最后一张未清的。
+ */
+function tickOnce (t) {
+  const live = t.created.filter(function (x) { return !x.cleared })
+  const target = live.length ? live[live.length - 1] : t.created[t.created.length - 1]
+  if (target) target.cb()
+}
+
+/** 真实引擎挂载：engine 用模块本身，adapter 用真实适配器 */
+function realMount (opts) {
+  return mountBridge(Object.assign({
+    engine: snake,
+    adapter: adapter.getAdapter("snake")
+  }, opts || {}))
+}
+
+test("真实引擎：mount 后 ready 且无定时器，点「开始」才 playing 并按初始速度起表", function () {
+  const t = fakeTimers()
+  const s = realMount({ setInterval: t.setInterval, clearInterval: t.clearInterval })
+  assert.equal(s.handle.core.view().status, "ready", "挂载即开局会让页面反复写低分")
+  assert.equal(t.created.length, 0, "ready 态不该起表")
+  assert.equal(s.handle.getTimer(), null)
+
+  byAction(s.container, "start").fire("click")
+  const vm = s.handle.core.view()
+  assert.equal(vm.status, "playing")
+  assert.equal(t.created.length, 1, "开局应起一张表")
+  assert.equal(t.created[0].ms, snake.SNAKE_CONFIG.INITIAL_SPEED, "间隔取真实引擎初始速度 150ms")
+  assert.equal(s.handle.getTimer(), t.created[0])
+  assert.deepEqual(headOf(vm), { x: 10, y: 7 }, "真实引擎初始蛇头在 (10,7)（20x15 盘面中心，尚未走帧）")
+  s.handle.unmount()
+})
+
+test("真实引擎：表每跳一次蛇头真的右移一格（读 view().grid 的 3）", function () {
+  const t = fakeTimers()
+  const s = realMount({ setInterval: t.setInterval, clearInterval: t.clearInterval })
+  byAction(s.container, "start").fire("click")
+
+  const before = s.handle.core.view()
+  const start = headOf(before)
+  const gridBefore = before.grid.map(function (row) { return row.slice() })
+
+  for (let i = 0; i < 3; i++) tickOnce(t)
+  const after = s.handle.core.view()
+  const head = headOf(after)
+  assert.equal(after.status, "playing", "三帧还撞不到墙（初始 x=10，墙在 20）")
+  assert.equal(head.x, start.x + 3, "真实引擎 tick 每帧把蛇头右移一格")
+  assert.equal(head.y, start.y, "没转向就只在横轴上动")
+  assert.notDeepEqual(after.grid, gridBefore, "棋盘必须真的变了，而不是 fake 的固定返回")
+  s.handle.unmount()
+})
+
+test("真实引擎：持续同向 tick 到撞墙 → over、onChanged 收到 over、定时器全清", function () {
+  const t = fakeTimers()
+  const seen = []
+  const s = realMount({
+    setInterval: t.setInterval,
+    clearInterval: t.clearInterval,
+    onChanged: function (vm) { seen.push(vm.status) }
+  })
+  byAction(s.container, "start").fire("click")
+
+  let guard = 0
+  while (s.handle.core.view().status === "playing" && guard++ < 40) tickOnce(t)
+
+  const vm = s.handle.core.view()
+  assert.equal(vm.status, "over", "一直朝右必然撞墙")
+  assert.equal(vm.over, true, "适配器的 isOver 也要认撞墙")
+  assert.equal(guard, 10, "从 x=10 到墙外要 10 帧（9 帧到 19，第 10 帧越界）")
+  const head = headOf(vm)
+  assert.equal(head.x, 19, "撞墙那帧不推进，蛇头停在最后一格")
+  assert.ok(seen.indexOf("over") >= 0, "onChanged 必须收到过 over（页面靠它写成绩）")
+  assert.equal(t.created.every(function (x) { return x.cleared }), true, "over 后所有定时器都要清掉")
+  assert.equal(s.handle.getTimer(), null)
+  assert.equal(byAction(s.container, "start").textContent, "开始", "终局主按钮回到开始")
+})
+
+test("真实引擎：unmount 后 clearInterval 被调用，再跳表蛇头不推进", function () {
+  const t = fakeTimers()
+  const s = realMount({ setInterval: t.setInterval, clearInterval: t.clearInterval })
+  byAction(s.container, "start").fire("click")
+
+  const head0 = headOf(s.handle.core.view())
+  tickOnce(t)
+  const head1 = headOf(s.handle.core.view())
+  assert.equal(head1.x, head0.x + 1, "卸载前表是活的")
+
+  const live = t.created.filter(function (x) { return !x.cleared })
+  assert.equal(live.length, 1, "任意时刻只该有一张表在走")
+  s.handle.unmount()
+  assert.equal(live[0].cleared, true, "unmount 必须 clearInterval")
+  assert.equal(s.handle.getTimer(), null)
+  assert.equal(t.created.filter(function (x) { return !x.cleared }).length, 0, "不留未清的定时器")
+
+  // 真浏览器里清掉的句柄不会再触发；这里强行再调一次，
+  // 断言的是「即便被调起来也不推进」，锁住 destroyed 闸门。
+  tickOnce(t)
+  assert.deepEqual(headOf(s.handle.core.view()), head1, "卸载后再触发不推进蛇头")
+  assert.equal(s.container.children.length, 0)
+})
