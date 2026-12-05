@@ -107,7 +107,7 @@ if (*state->scan_desc)
 
 **架构推论：** 改写 `ScanKey` 而非重建 `ScanDesc` 是性能关键。`ExecReScan` 相对便宜（复用 `IndexScanState`），`index_beginscan` 贵得多。整个设计就是围绕「只动 key，不动 scan 骨架」展开的。
 
-**而有一处主核明显更强：** 索引层的「跳跃」能力是原生的。。 主核 `engine/db/` 的 B-tree（`index/btree.c`）是自己实现的，去重扫描可以直接在索引遍历逻辑里做 `skip-to-next-distinct`，不需要在外层套一层 CustomScan、也不需要反复 `ExecReScan`。TimescaleDB 之所以只能套壳，是因为它不能改 PostgreSQL 的 `nbtsearch.c`——这正是「扩展式」与「自研内核」在算法可及性上的分水岭：**同一个优化，自研内核可以做到 O(u × log k) 且常数极小，扩展只能做到 O(u × log k) 但每步都要重建扫描状态。**
+**而有一处主核明显更强：** 索引层的「跳跃」能力是原生的。主核 `engine/db/` 的 B-tree（`index/btree.c`）是自己实现的，去重扫描可以直接在索引遍历逻辑里做 `skip-to-next-distinct`，不需要在外层套一层 CustomScan、也不需要反复 `ExecReScan`。TimescaleDB 之所以只能套壳，是因为它不能改 PostgreSQL 的 `nbtsearch.c`——这正是「扩展式」与「自研内核」在算法可及性上的分水岭：**同一个优化，自研内核可以做到 O(u × log k) 且常数极小，扩展只能做到 O(u × log k) 但每步都要重建扫描状态。**
 
 ## 源码落点
 

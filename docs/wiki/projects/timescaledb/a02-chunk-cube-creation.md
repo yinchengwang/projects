@@ -63,7 +63,7 @@ id 分配很直接：`get_next_chunk_id()` 调 `ts_catalog_table_next_seq_id(cat
 
 **架构推论：** 索引在 chunk 上重建（`ts_chunk_index_create_all`）而不是共享，是 PG 分区模型逼出来的：每个 chunk 是独立 `Relation`，索引不能跨表复用。这带来「N 个 chunk × M 个索引」的 catalog 膨胀，也是 TimescaleDB 在大 chunk 数下 catalog 开销显著的原因之一。
 
-**而有一处主核明显更强：** 分块边界是自描述且可审计的。。 主核 `engine/db/` 的时序模态把分区目录写成 `ts_dir` 里的显式条目（`ts_dir_get` / `ts_dir_count` / `ts_dir_update`），窗口区间与所属文件一一对应，`ts_prune` 直接读它做裁剪；TimescaleDB 的「哪一片属于哪个 chunk」散落在 `dimension_slice.chunk_id` 与 `chunk_constraint` 两处，想知道一个 chunk 的完整边界得 join 三张表——审计一个 chunk 的真实覆盖范围比主核麻烦。
+**而有一处主核明显更强：** 分块边界是自描述且可审计的。主核 `engine/db/` 的时序模态把分区目录写成 `ts_dir` 里的显式条目（`ts_dir_get` / `ts_dir_count` / `ts_dir_update`），窗口区间与所属文件一一对应，`ts_prune` 直接读它做裁剪；TimescaleDB 的「哪一片属于哪个 chunk」散落在 `dimension_slice.chunk_id` 与 `chunk_constraint` 两处，想知道一个 chunk 的完整边界得 join 三张表——审计一个 chunk 的真实覆盖范围比主核麻烦。
 
 ## 源码落点
 

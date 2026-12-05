@@ -60,7 +60,7 @@ TimescaleDB 不发明新的存储引擎，它发明的是**「一张逻辑表 + 
 
 **架构推论：** 默认 chunk 间隔取「一周」是按「单 chunk 索引能装进内存」倒推的经验值，而不是按行数或字节数自适应。`ts_stats` 子系统后来补了自适应（`chunk_sizing_func`），但默认值始终是一周——保守的默认值对扩展来说比激进的自适应更重要。
 
-**而有一处主核明显更强：** 分区元数据的可查询性。。 主核 `engine/db/` 的时序模态（`src/modalities/ts/`）自带 `db_ts_part_count`、`db_ts_partition` 与 `ts_prune_part_info` 这组接口，分区窗口与行数是能被直接读出来的公开事实；TimescaleDB 的 `DimensionSlice` 虽然信息更全，却只能通过 `_timescaledb_catalog` 内部表或 `show_chunks` 间接观察，缺一层「分区布局健康度」的自查面。
+**而有一处主核明显更强：** 分区元数据的可查询性。主核 `engine/db/` 的时序模态（`src/modalities/ts/`）自带 `db_ts_part_count` 与 `ts_store_part_info` 这组接口，分区窗口与行数是能被直接读出来的公开事实；TimescaleDB 的 `DimensionSlice` 虽然信息更全，却只能通过 `_timescaledb_catalog` 内部表或 `show_chunks` 间接观察，缺一层「分区布局健康度」的自查面。
 
 ## 源码落点
 

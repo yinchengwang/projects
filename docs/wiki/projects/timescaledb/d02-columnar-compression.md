@@ -105,7 +105,7 @@ if (segment_info->is_null) return true;               /* 都空 → 同组 */
 
 **架构推论：** 压缩顺手写 cagg 失效（`continuous_agg_invalidate_range`）是「一次遍历，多个副作用」的优化。压缩本来就要扫全表并排序，顺便算出时间范围的 min/max 几乎免费；如果让 cagg 自己再扫一遍就浪费了。
 
-**而有一处主核明显更强：** 压缩与扫描在同一层，不需要「解压迭代器」这层 API 缝。。 主核 `engine/db/` 的时序模态把压缩编解码放在存储层：`src/modalities/ts/dod.c`（delta-of-delta）、`gorilla.c`（浮点 XOR）、`rle.c`（delta + RLE）都是 `ts_column.c` 页读取路径的一部分，`ts_column_scan` 解压后直接给执行器，**没有「前向/后向迭代器」这个额外抽象**——因为主核的列式页是定长可定位的，天然支持按行号跳。TimescaleDB 之所以必须提供「只能顺序解」的迭代器，是因为它的压缩块是变长位流、且要兼容 TOAST 与 PG 的 `varlena` 表示。**「能不能随机访问」这一个属性，把两边的 API 形状彻底分开了。**
+**而有一处主核明显更强：** 压缩与扫描在同一层，不需要「解压迭代器」这层 API 缝。主核 `engine/db/` 的时序模态把压缩编解码放在存储层：`src/modalities/ts/dod.c`（delta-of-delta）、`gorilla.c`（浮点 XOR）、`rle.c`（delta + RLE）都是 `ts_column.c` 页读取路径的一部分，`ts_column_scan` 解压后直接给执行器，**没有「前向/后向迭代器」这个额外抽象**——因为主核的列式页是定长可定位的，天然支持按行号跳。TimescaleDB 之所以必须提供「只能顺序解」的迭代器，是因为它的压缩块是变长位流、且要兼容 TOAST 与 PG 的 `varlena` 表示。**「能不能随机访问」这一个属性，把两边的 API 形状彻底分开了。**
 
 ## 源码落点
 

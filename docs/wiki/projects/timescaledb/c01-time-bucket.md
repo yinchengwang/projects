@@ -111,7 +111,7 @@ TIME_BUCKET(period, timestamp, offset, PG_INT64_MIN, PG_INT64_MAX, result);
 
 **架构推论：** `offset` 在 UTC 空间施加（而非本地时间），是为了让偏移不参与 DST 判断。这是「先把不确定的东西固化，再做有歧义的计算」的思路——一旦进了本地时间，就不再有干净的空间去施加固定偏移。
 
-**而有一处主核明显更强：** 桶化与裁剪是同一份代码。。 主核 `engine/db/` 的时序模态没有独立的 `time_bucket` 函数族，但它的分区裁剪 `ts_prune`（`ts_prune_select` / `ts_prune_contains_time`）直接按窗口判断「这个分区是否可能命中」，桶边界与分区边界是同一套算术。TimescaleDB 里 `time_bucket` 是标量函数、chunk 边界是 `dimension_slice`，两者只在 cagg 的 `bucket_function` 处间接对齐——一旦用户自定义 `chunk_time_interval` 不是桶宽的整数倍，桶与 chunk 就会错位，只能靠 `invalidation_expand_to_bucket_boundaries` 这类补偿逻辑兜。
+**而有一处主核明显更强：** 桶化与裁剪是同一份代码。主核 `engine/db/` 的时序模态没有独立的 `time_bucket` 函数族，但它的分区裁剪 `ts_prune`（`ts_prune_select` / `ts_prune_contains_time`）直接按窗口判断「这个分区是否可能命中」，桶边界与分区边界是同一套算术。TimescaleDB 里 `time_bucket` 是标量函数、chunk 边界是 `dimension_slice`，两者只在 cagg 的 `bucket_function` 处间接对齐——一旦用户自定义 `chunk_time_interval` 不是桶宽的整数倍，桶与 chunk 就会错位，只能靠 `invalidation_expand_to_bucket_boundaries` 这类补偿逻辑兜。
 
 ## 源码落点
 
@@ -147,7 +147,7 @@ TIME_BUCKET(period, timestamp, offset, PG_INT64_MIN, PG_INT64_MAX, result);
 
 TimescaleDB 的 `time_bucket` 必须处理 4 个正交维度（桶宽表示 × 时间类型 × offset/origin × 时区），因为它们都来自 PG 已有的类型系统与函数重载机制——用户已经习惯「同一个函数名接受什么类型都行」，扩展若不支持会在 `create_hypertable` 那一步就露馅。于是本仓有十几个重载、十几个 C 函数、一个按 `Oid` 分发的 switch。这是**宿主类型系统的税**。
 
-主核 `engine/db/` 的时序模态只有一种内部时间表示（int64 微秒）和一种分区窗口概念，`ts_prune` 用 `ts_prune_window_of_store` / `ts_prune_contains_time` 做判断，不存在「每种时间类型写一个函数」的问题。代价是主核的时序模态不提供 SQL 层的 `time_bucket`，用户要做时间对齐得自己在 SQL 里写算术——**主核把「类型多态」这件事整个省掉了**。
+主核 `engine/db/` 的时序模态只有一种内部时间表示（int64 微秒）和一种分区窗口概念，`ts_prune` 用 `ts_prune_windows_of_store` / `ts_prune_contains_time` 做判断，不存在「每种时间类型写一个函数」的问题。代价是主核的时序模态不提供 SQL 层的 `time_bucket`，用户要做时间对齐得自己在 SQL 里写算术——**主核把「类型多态」这件事整个省掉了**。
 
 **第二处差别在「DST 这类现实世界的恶意」。** TimescaleDB 必须正确（issue #7059、#9136 都是 DST 的真实 bug），因为 PG 用户会在带时区的时间列上分桶；主核的时序模态以 UTC 微秒为唯一语义，DST 问题从根上不存在，但也意味着它无法原生支持「按本地日历月分桶」。
 

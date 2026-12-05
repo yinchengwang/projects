@@ -81,7 +81,7 @@ TimescaleDB 作为扩展，**没有自己的 planner**。它能做的一切规�
 
 **架构推论：** `restrict_info` 把「无约束」显式建模为一个 `trivial` 状态，而不是靠「区间是 `[-inf, +inf]`」隐式表达。显式状态的好处是可以直接跳过该维的所有计算——在一次规划里这一点开销乘以维数、乘以嵌套查询层数是相当可观的。
 
-**而有一处主核明显更强：** 规划决策的可解释性。。 主核 `engine/db/` 的 `exec_cost_decide` 与 `exec_explain` 把「为什么选这条路径、代价怎么算」通过 `EXPLAIN` 输出，`catalog_stats.c` 保存了统计来源，agent 可以直接追问。TimescaleDB 的 chunk 排除结果只能从 `EXPLAIN` 的计划树形状（多少个 chunk 的 `Append`）反推，`ts_guc_debug_skip_scan_info` 这类调试 GUC 是零散的补丁而非统一的可观测面——`ts_hypertable_restrict_info_get_chunks` 到底排除了多少个 chunk、因为哪条条件排除的，没有结构化输出。
+**而有一处主核明显更强：** 规划决策的可解释性。主核 `engine/db/` 的 `exec_cost_decide` 与 `exec_explain` 把「为什么选这条路径、代价怎么算」通过 `EXPLAIN` 输出，`catalog_stats.c` 保存了统计来源，agent 可以直接追问。TimescaleDB 的 chunk 排除结果只能从 `EXPLAIN` 的计划树形状（多少个 chunk 的 `Append`）反推，`ts_guc_debug_skip_scan_info` 这类调试 GUC 是零散的补丁而非统一的可观测面——`ts_hypertable_restrict_info_get_chunks` 到底排除了多少个 chunk、因为哪条条件排除的，没有结构化输出。
 
 ## 源码落点
 
