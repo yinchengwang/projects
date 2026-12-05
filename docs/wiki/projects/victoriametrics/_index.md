@@ -29,7 +29,15 @@ VictoriaMetrics 是一个 Prometheus 兼容的时序数据库：它用 **LSM（`
 
 **VictoriaMetrics 的骨架是「通用 LSM + 分区」。** 所有「有序键值对」统一交给 `lib/mergeset`：它不懂语义，只负责缓冲、落 part、后台归并。倒排索引只是 mergeset 里的一批前缀键（`nsPrefixTagToMetricIDs = 1` 之类十个常量），样本块也是 part 里的有序记录，靠 `TSID` 排序与 metaindex 两级稀疏索引定位。写入先落 `rawRowsShards` 再转 `inmemoryPart`，然后按 small/big 两级 part 后台合并。它**没有 WAL**——一致性靠「part 一旦落盘即不可变」。
 
-三条主线由此展开：**写入侧**是「缓冲 → 内存 part → 文件 part → 大 part」的四跳；**检索侧**是「标签过滤 → 倒排取有序 TSID → metaindex 稀疏索引导航到块」；**查询侧**是「MetricsQL 解析 → 节点求值 → 按窗口 rollup 折叠」。
+三条主线由此展开，各自的入口函数可以顺着读：
+
+**写入侧**是四跳——`partition.AddRows` → `rawRowsShards.addRows`（按 `numRawRowsShards = cgroup.AvailableCPUs()` 分片）→ `flushRowssToInmemoryParts`（`mustCreateInmemoryPart` 造内存 part）→ `mustStoreToDisk` 落文件 part，之后交给 `smallPartsMerger` / `bigPartsMerger` 收敛。part 的规模上限不是常数而是函数：`getMaxInmemoryPartSize()` 把允许内存的 10% 摊给 `maxInmemoryParts = 60`，`getMaxSmallPartSize()` 按剩余内存除以 `defaultPartsToMerge = 15`。
+
+**检索侧**是三段——`TagFilters`（`NewTagFilters` 就把 `commonPrefix` 固定成 `nsPrefixTagToMetricIDs`）→ `Storage.SearchTSIDs`（逐日/逐分区查 `indexDB` 后 `mergeSortedTSIDs` 归并）→ `Search.Init` / `NextMetricBlock`（`partSearch.nextBHS` 用 `metaindexRow` 与 `blockcache` 两级跳）。TSID 本身不只是身份：`generateTSID` 把同 `(job, instance)` 的序列排到相邻位置。
+
+**查询侧**是三段——`getRollupConfigs` 把函数名与窗口翻成一组 `rollupConfig`（外加一个 `preFunc`）→ `EvalConfig` + `evalExpr` 按节点类型分派求值 → 各 rollup 函数在窗口内折叠。`EvalConfig` 的 `timestamps` 由 `sync.Once` 只算一次。
+
+**存储与计算的边界**是可选的第三层切分：`VMStorage` 同时实现 `vmselectapi.API` 与 `vminsertapi.API`，单机版把这几个包编进一个进程、集群版换成 RPC，调用方看不出区别。
 
 ## 怎么实现的
 
@@ -47,7 +55,7 @@ VictoriaMetrics 是一个 Prometheus 兼容的时序数据库：它用 **LSM（`
 
 **E 组讲「怎么算、怎么拆」。** MetricsQL 滚动函数与窗口配置那一篇讲 `rollupFuncs` 注册表与四张辅助语义表，*`MayAdjustWindow` 为什么把 Grafana 缩放的体验需求写进引擎*。三段分工那一篇讲 `VMStorage` 同时实现 `vminsertapi.API` 与 `vmselectapi.API`，*`tmpBlocksFile` 揭示了块流可能远大于内存*。
 
-**盘点范围**：`lib/` 与 `app/` 共 1037 个 Go 文件、约 26.9 万行（全仓含 `vendor/` 是 1095 个文件、28.6 万行）。`lib/storage` 3.56 万、`lib/promscrape` 3.15 万、`app/vmselect/promql` 2.63 万、`app/vmalert` 1.91 万、`lib/protoparser` 1.64 万、`app/vmselect/graphite` 1.34 万、`lib/mergeset` 0.52 万、`lib/encoding` 0.36 万。`app/vmui`（前端）、`deployment/`、`dashboards/`、`vendor/` 不建页。
+**盘点范围**：`lib/` 与 `app/` 共 1037 个 Go 文件、269492 行（含 `vendor/` 的全仓是 1095 个文件、285679 行）。`lib/storage` 40067 行（81 文件）、`lib/promscrape` 34090（163）、`app/vmselect/promql` 27481（28）、`app/vmalert` 20961（77）、`lib/protoparser` 18005（82）、`app/vmselect/graphite` 14155（23）、`lib/mergeset` 6002（22）、`lib/encoding` 4080（27）。`app/vmui`（前端）、`deployment/`、`dashboards/`、`vendor/` 不建页。
 
 ## 关键取舍
 

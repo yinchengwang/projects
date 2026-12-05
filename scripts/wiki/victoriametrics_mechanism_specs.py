@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """VictoriaMetrics 机制清单（时序数据库）。
 
-盘点范围：`lib/` 与 `app/` 共 1037 个 go 文件、约 26.9 万行
-（`lib/storage` 3.56 万、`lib/promscrape` 3.15 万、`app/vmselect/promql` 2.63 万、
-`app/vmalert` 1.91 万、`lib/protoparser` 1.64 万、`app/vmselect/graphite` 1.34 万、
-`lib/mergeset` 0.52 万、`lib/encoding` 0.36 万）。
+盘点范围：`lib/` 与 `app/` 共 1037 个 go 文件、269492 行
+（`lib/storage` 40067、`lib/promscrape` 34090、`app/vmselect/promql` 27481、
+`app/vmalert` 20961、`lib/protoparser` 18005、`app/vmselect/graphite` 14155、
+`lib/mergeset` 6002、`lib/encoding` 4080）。含 `vendor/` 的全仓是 1095 个 go 文件、
+285679 行。
 
 VictoriaMetrics 是「Prometheus 兼容的时序数据库」，核心在三条主线：
 

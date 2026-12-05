@@ -28,7 +28,7 @@ refs:
 
 ## 怎么实现的
 
-`retentionWatcher` 是个带抖动的分钟级 ticker：`d := timeutil.AddJitterToDuration(time.Minute)`，注释没写但抖动明显是为了避免多节点同时扫描。每 tick 算 `nowMsecs`、`minTimestamp = nowMsecs - tb.s.retentionMsecs`、`maxTimestamp = nowMsecs + tb.s.futureRetentionMsecs`，然后持 `tb.ptwsLock` 遍历 `tb.ptws`，把满足 `ptw.pt.tr.MaxTimestamp < minTimestamp || ptw.pt.tr.MinTimestamp > maxTimestamp` 的分区收进 `ptwsDrop`——注意这是**或**条件：既丢「太老」也丢「太未来」。
+`retentionWatcher` 是个带抖动的分钟级 ticker：`d := timeutil.AddJitterToDuration(time.Minute)`。抖动量本身有明确定义——`lib/timeutil` 里该函数注释写「adds up to 10% random jitter to d」，且「The maximum jitter is limited by 10 seconds」，实现是 `dv := min(d/10, 10*time.Second)` 再乘一个 `fastrand.Uint32()` 归一化随机数。所以这里的 ticker 周期是 60–66 秒之间的随机值。每 tick 算 `nowMsecs`、`minTimestamp = nowMsecs - tb.s.retentionMsecs`、`maxTimestamp = nowMsecs + tb.s.futureRetentionMsecs`，然后持 `tb.ptwsLock` 遍历 `tb.ptws`，把满足 `ptw.pt.tr.MaxTimestamp < minTimestamp || ptw.pt.tr.MinTimestamp > maxTimestamp` 的分区收进 `ptwsDrop`——注意这是**或**条件：既丢「太老」也丢「太未来」。
 
 真正的删除由 `partitionWrapper` 的引用计数接管，这是整个机制里最需要小心的地方。`decRef()` 里先 `refCount.Add(-1)`，若 `n < 0` 直接 `logger.Panicf("BUG: pts.refCount must be positive; got %d", n)`；`n > 0` 就返回；归零时才 `ptw.pt.MustClose()`，之后再看 `mustDrop`：为假就把 `ptw.pt = nil` 只关不删，为真就 `ptw.pt.Drop()` 删目录。`scheduleToDrop()` 只做一件事：`ptw.mustDrop.Store(true)`。这套设计让「正在被查询的分区」永远不会被删——查询方持着 ref，`decRef` 归零前删除不会发生。
 
