@@ -132,6 +132,7 @@ GATES_PASS_PROJECTS = {
     "zookeeper": "待阶段 0B 扩展后入 wiki-rag",
     "m3": "待阶段 0B 扩展后入 wiki-rag",
     "openobserve": "待阶段 0B 扩展后入 wiki-rag",
+    "tdengine": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
