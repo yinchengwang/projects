@@ -127,6 +127,7 @@ GATES_PASS_PROJECTS = {
     "timescaledb": "待阶段 0B 扩展后入 wiki-rag",
     "victoriametrics": "待阶段 0B 扩展后入 wiki-rag",
     "influxdb": "待阶段 0B 扩展后入 wiki-rag",
+    "iotdb": "待阶段 0B 扩展后入 wiki-rag",
 }
 
 WIKI_ROOT = PROJECTS_ROOT / "docs" / "wiki" / "projects"
