@@ -191,6 +191,35 @@
   }
 
   /**
+   * 自变更计数：本模块自己动 DOM 时 +1，MutationObserver 的回调据此忽略自己造成的变更。
+   *
+   * 为什么用计数而不是布尔：挂载是异步链（loadSettings → loadBank → mountPanel），
+   * 期间可能嵌套着别的自变更（refreshForProblem、refreshFillList），布尔量在嵌套时
+   * 会被内层提前清成 false，外层剩下的 DOM 操作就漏到 observer 眼里了。
+   */
+  var selfMutation = 0
+
+  /** observer 句柄：自变更结束时用它把队列里自己造成的那批记录丢掉 */
+  var viewObserver = null
+
+  /**
+   * 包一层：期间本模块自己的 DOM 操作不算「外部变更」。
+   * observer 的回调是微任务，同步代码跑完才轮得到它；所以出栈时用 takeRecords()
+   * 把已经排进队列的自变更记录清掉，回调根本不会被叫醒。
+   */
+  function selfMutate(fn) {
+    selfMutation += 1
+    try {
+      return fn()
+    } finally {
+      selfMutation -= 1
+      if (selfMutation === 0 && viewObserver && typeof viewObserver.takeRecords === "function") {
+        viewObserver.takeRecords()
+      }
+    }
+  }
+
+  /**
    * 公共界面构件（ui.js）：页头 / 主卡 / 普通卡 / 嵌套块 / 药丸 / 空态。
    * 没有 ui.js 时退回到本页自带的 el，保证工作台仍然能用。
    */
@@ -372,7 +401,9 @@
   function refreshHintButtons(problemId) {
     var holder = global.document.getElementById("llm-hint-buttons")
     if (!holder || !holder.parentNode) return
-    holder.parentNode.replaceChild(renderHintButtons(problemId), holder)
+    selfMutate(function () {
+      holder.parentNode.replaceChild(renderHintButtons(problemId), holder)
+    })
   }
 
   // ------------------------------------------------------------
@@ -398,17 +429,19 @@
     return select
   }
 
-  /** 当前题变了，刷新讲解与求助的按钮 */
+  /** 当前题变了，刷新讲解与求助的按钮。**只在真正换了题时调用**，且自己动 DOM 要屏蔽 observer */
   function refreshForProblem() {
     var problemId = currentProblemId()
-    var explainHolder = global.document.getElementById("llm-explain-buttons")
-    if (explainHolder && explainHolder.parentNode) {
-      explainHolder.parentNode.replaceChild(renderExplainButtons(problemId), explainHolder)
-    }
-    var hintHolder = global.document.getElementById("llm-hint-buttons")
-    if (hintHolder && hintHolder.parentNode) {
-      hintHolder.parentNode.replaceChild(renderHintButtons(problemId), hintHolder)
-    }
+    selfMutate(function () {
+      var explainHolder = global.document.getElementById("llm-explain-buttons")
+      if (explainHolder && explainHolder.parentNode) {
+        explainHolder.parentNode.replaceChild(renderExplainButtons(problemId), explainHolder)
+      }
+      var hintHolder = global.document.getElementById("llm-hint-buttons")
+      if (hintHolder && hintHolder.parentNode) {
+        hintHolder.parentNode.replaceChild(renderHintButtons(problemId), hintHolder)
+      }
+    })
   }
 
   // ------------------------------------------------------------
@@ -501,26 +534,94 @@
     })
   }
 
-  /** 缺题面的题列表，每条后面跟一个「让 LLM 补全」 */
+  /** 补全列表默认只摊开前几条，其余折叠；展开状态放模块变量里，页面重绘后仍然保持 */
+  var FILL_PREVIEW = 5
+  var fillExpanded = false
+
+  /** 来源 → 中文名；补全列表按它分组，51 道全摊成一片太难找 */
+  var SOURCE_LABELS = {
+    leetcode: "LeetCode",
+    codeforces: "Codeforces",
+    nowcoder: "牛客",
+    jz: "剑指 Offer",
+    self: "自建题",
+    llm: "LLM 生成",
+  }
+
+  /** 按来源分组，组内保持原顺序，组序按各组第一题出现的先后 */
+  function groupBySource(problems) {
+    var groups = []
+    var index = Object.create(null)
+    ;(problems || []).forEach(function (p) {
+      var source = String((p && p.source) || "") || "unknown"
+      if (!index[source]) {
+        index[source] = { source: source, items: [] }
+        groups.push(index[source])
+      }
+      index[source].items.push(p)
+    })
+    return groups
+  }
+
+  /**
+   * 缺题面的题列表：默认只摊开前 FILL_PREVIEW 条，其余折叠成一个「展开全部」按钮。
+   * 题库 51 道全 needsFill 时，51 个按钮会把这页撑爆，所以按来源分组、每条只留标题
+   * （题号塞进 title 属性，鼠标悬停才显示）。
+   */
   function renderFillList() {
-    var list = el("div", { class: "llm-row", id: "llm-fill-list" })
+    var list = el("div", { id: "llm-fill-list" })
     var missing = needsFillList(state.problems)
     if (missing.length === 0) {
       list.appendChild(el("span", { class: "muted", text: "题库里没有缺题面或缺用例的题。" }))
       return list
     }
-    missing.forEach(function (p) {
-      list.appendChild(el("span", { class: "llm-fill-item" }, [
-        el("span", { text: p.title + "（" + p.id + "）" }),
-        el("button", {
-          class: "btn",
-          type: "button",
-          text: "让 LLM 补全",
-          onclick: function () { onFill(p.id) },
-        }),
-      ]))
+    var shown = fillExpanded ? missing : missing.slice(0, FILL_PREVIEW)
+    var rest = missing.length - shown.length
+
+    groupBySource(shown).forEach(function (group) {
+      var row = el("div", { class: "llm-row" })
+      // 组内小标题：来源名 + 本组条数
+      row.appendChild(el("span", {
+        class: "muted",
+        text: (SOURCE_LABELS[group.source] || group.source) + "（" + group.items.length + " 道）",
+      }))
+      group.items.forEach(function (p) {
+        row.appendChild(el("span", { class: "llm-fill-item", title: p.id }, [
+          el("span", { text: p.title }),
+          el("button", {
+            class: "btn",
+            type: "button",
+            text: "让 LLM 补全",
+            onclick: function () { onFill(p.id) },
+          }),
+        ]))
+      })
+      list.appendChild(row)
     })
+
+    if (rest > 0) {
+      var tail = el("div", { class: "llm-row" })
+      tail.appendChild(el("button", {
+        class: "btn",
+        type: "button",
+        text: "展开全部（还有 " + rest + " 条）",
+        onclick: function () {
+          fillExpanded = true
+          refreshFillList()
+        },
+      }))
+      list.appendChild(tail)
+    }
     return list
+  }
+
+  /** 只换补全列表这一块（展开/收起时用，不动别的区块） */
+  function refreshFillList() {
+    var holder = global.document.getElementById("llm-fill-list")
+    if (!holder || !holder.parentNode) return
+    selfMutate(function () {
+      holder.parentNode.replaceChild(renderFillList(), holder)
+    })
   }
 
   /** 「让 LLM 补全」：调后端补全，**由后端写回题库**（G25） */
@@ -601,9 +702,14 @@
 
   /** 补全区块 */
   function renderFillSection() {
+    var missing = needsFillList(state.problems)
     return el("div", { class: "llm-block" }, [
       el("div", { class: "llm-row" }, [
-        el("strong", { text: "补全缺口" }),
+        el("strong", {
+          text: missing.length > 0
+            ? "补全题面（" + missing.length + " 道待补）"
+            : "补全题面",
+        }),
         el("span", { class: "muted", text: "题面或测试用例缺失的题，可以让 LLM 反推补齐。" }),
       ]),
       renderFillList(),
@@ -645,14 +751,16 @@
 
   /** 造题或补全之后，只刷新题库相关的两块（讲解与求助的输出不动） */
   function refreshBankViews() {
-    var picker = global.document.getElementById("llm-problem")
-    if (picker && picker.parentNode) {
-      picker.parentNode.replaceChild(renderProblemPicker(), picker)
-    }
-    var fillList = global.document.getElementById("llm-fill-list")
-    if (fillList && fillList.parentNode) {
-      fillList.parentNode.replaceChild(renderFillList(), fillList)
-    }
+    selfMutate(function () {
+      var picker = global.document.getElementById("llm-problem")
+      if (picker && picker.parentNode) {
+        picker.parentNode.replaceChild(renderProblemPicker(), picker)
+      }
+      var fillList = global.document.getElementById("llm-fill-list")
+      if (fillList && fillList.parentNode) {
+        fillList.parentNode.replaceChild(renderFillList(), fillList)
+      }
+    })
   }
 
   // ------------------------------------------------------------
@@ -717,24 +825,30 @@
     parts.push(renderFillSection())
     parts.push(renderSettingsSection())
 
-    return makePanel("LLM 工作台", parts, "llm-panel")
+    var panel = makePanel("LLM 工作台", parts, "llm-panel")
+    // **必须带 id**：mountPanel 靠 getElementById("llm-panel") 找旧面板来换掉，
+    // 只给 class 的话永远找不到 —— 旧面板留着、新面板再插一个，页面就被一节节往下撑。
+    if (panel && panel.setAttribute) panel.setAttribute("id", "llm-panel")
+    return panel
   }
 
-  /** 把面板挂到 main#view 顶部 */
+  /** 把面板挂到 main#view 顶部。自己动 DOM，必须包在 selfMutate 里 */
   function mountPanel() {
     var view = getView()
     if (!view) return
-    var old = global.document.getElementById("llm-panel")
-    if (old && old.parentNode) old.parentNode.removeChild(old)
-    view.insertBefore(renderPanel(), view.firstChild)
-    if (state.settings) {
-      var st = global.document.getElementById("llm-status")
-      if (st && !st.textContent) {
-        st.textContent = state.settings.effectiveProvider === "null"
-          ? ("LLM 未启用：" + state.settings.reason)
-          : ("LLM：" + state.settings.effectiveProvider + " / " + state.settings.effectiveModel)
+    selfMutate(function () {
+      var old = global.document.getElementById("llm-panel")
+      if (old && old.parentNode) old.parentNode.removeChild(old)
+      view.insertBefore(renderPanel(), view.firstChild)
+      if (state.settings) {
+        var st = global.document.getElementById("llm-status")
+        if (st && !st.textContent) {
+          st.textContent = state.settings.effectiveProvider === "null"
+            ? ("LLM 未启用：" + state.settings.reason)
+            : ("LLM：" + state.settings.effectiveProvider + " / " + state.settings.effectiveModel)
+        }
       }
-    }
+    })
   }
 
   /** 拉题库 */
@@ -759,11 +873,17 @@
     })
   }
 
+  /** mounting 守卫要覆盖**整个异步链**，直到 mountPanel 把 DOM 插完才放开 */
   var mounting = false
 
   /**
    * 挂载入口：拉设置与题库，然后挂面板。
    * refresh 为真时强制重新拉题库（「刷新题库」按钮用）。
+   *
+   * 守卫放在所有出口上：只有 mountPanel() 真的返回之后才 mounting = false。
+   * 老实现在 .then 里先清守卫再 mountPanel()，等于在插 DOM 之前就放行了 ——
+   * observer 被自己这次插入唤醒时看见 mounting === false，又调一次 mount()，
+   * 循环就这么成立的。
    */
   function mount(refresh) {
     if (mounting) return
@@ -774,20 +894,60 @@
         return state.problems
       })
       .then(function () {
-        mounting = false
         mountPanel()
       })
       .catch(function () {
+        // 拉数据失败：什么都不挂，但守卫一定要放开，否则之后再也挂不上
+      })
+      .then(function () {
         mounting = false
       })
   }
 
-  /** 页面上出现带 data-problem-id 的元素时，同步当前题 */
+  /** 上次同步过的题号：同一个 id 不重复 refreshForProblem */
+  var enhancedId = ""
+
+  /**
+   * 页面上出现带 data-problem-id 的元素时，同步当前题。
+   * 只在实际题号变化时动 DOM，且同一个 id 不重复刷 —— 否则每次重绘都 replaceChild，
+   * 又是一次 childList 变更。
+   */
   function enhance() {
     var id = findProblemIdInView(getView())
-    if (id && id !== state.currentId) {
-      state.currentId = id
-      refreshForProblem()
+    if (!id || id === enhancedId) return
+    enhancedId = id
+    if (id === state.currentId) return
+    state.currentId = id
+    refreshForProblem()
+  }
+
+  /** 进度：observer 回调在同一个动画帧内只跑一次，避免一次重绘唤醒 N 次 enhance */
+  var pending = false
+
+  /** 把本帧攒下的变更合并成一次处理 */
+  function scheduleSync() {
+    if (pending) return
+    pending = true
+    var run = function () {
+      pending = false
+      // 自变更期间的记录一律不算外部变更（takeRecords 也清掉微任务队列里的那批）
+      if (selfMutation > 0) {
+        if (viewObserver && typeof viewObserver.takeRecords === "function") viewObserver.takeRecords()
+        return
+      }
+      var view = getView()
+      if (!view) return
+      if (!global.document.getElementById("llm-panel")) {
+        // 只在守卫空闲时才补挂；mounting 期间说明挂载链正在跑，等它自己插好
+        if (!mounting) mount()
+        return
+      }
+      enhance()
+    }
+    if (typeof global.requestAnimationFrame === "function") {
+      global.requestAnimationFrame(run)
+    } else {
+      global.setTimeout(run, 16)
     }
   }
 
@@ -822,14 +982,16 @@
       mount()
       var view = getView()
       if (view && global.MutationObserver) {
-        var observer = new global.MutationObserver(function () {
-          if (!global.document.getElementById("llm-panel")) {
-            mount()
+        viewObserver = new global.MutationObserver(function (records) {
+          // 自己动的 DOM 不算外部变更（takeRecords 兜住微任务队列里剩下的那批）
+          if (selfMutation > 0) {
+            if (viewObserver && typeof viewObserver.takeRecords === "function") viewObserver.takeRecords()
             return
           }
-          enhance()
+          if (!records || records.length === 0) return
+          scheduleSync()
         })
-        observer.observe(view, { childList: true, subtree: true })
+        viewObserver.observe(view, { childList: true, subtree: true })
       }
     })
   }
