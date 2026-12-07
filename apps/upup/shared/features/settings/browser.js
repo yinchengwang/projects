@@ -118,7 +118,9 @@ function mount (container, opts) {
       ])
     ]
 
-    container.appendChild(ui.pageHead({ title: vm.title, sub: "资料、外观与偏好设置" }))
+    // 这里**不再输出 pageHead**：宿主页面（workbench 的 profile 页）自己已经画了页头，
+    // 功能类再画一个会出现两个同名「我的」标题，中间还夹着页面的统计面板 —— 实测就是这样乱掉的。
+    // 功能类只负责自己那两块内容，页头归页面。
     container.appendChild(ui.panel({ title: "个人资料", children: profileChildren }))
     container.appendChild(ui.panel({ title: "外观偏好", children: appearance }))
   }
