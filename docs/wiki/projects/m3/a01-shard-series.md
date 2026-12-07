@@ -28,6 +28,8 @@ refs:
 
 shard 这一侧是一个有状态容器。`dbShard` 内嵌 `sync.RWMutex`，同时持有 `lookup *shardMap`（series ID 到 `*Entry` 的映射）、`list *list.List`（插入顺序链表，用于 tick 与过期淘汰）、`state dbShardState`（open / closing）、`bootstrapState BootstrapState`、`insertQueue *dbShardInsertQueue`、`reverseIndex NamespaceIndex`、`lastEntryIndex uint64` 与 `increasingIndex`。**series 对象与索引对象被同一条引用链拴住**：`Entry` 实现 `doc.OnIndexSeries`、`bootstrap.SeriesRef`、`bootstrap.SeriesRefResolver` 三个接口，所以一个 series 的「数据引用」和「索引状态」永远是同一份对象。
 
+运行时那几个可调项被单独收进 `dbShardRuntimeOptions`（`writeNewSeriesAsync` / `tickSleepSeriesBatchSize` / `tickSleepPerSeries`），而它的结构体注释明确写着「does not contain its own mutex as some of the variables are needed each write which already at least acquires read lock from the shard mutex」——**为了省一次加锁，这些字段故意挂在 shard 自己的锁下**。`dbShard` 还并列持有一批函数字段（`newMergerFn` / `filesetsFn` / `filesetPathsBeforeFn` / `deleteFilesFn` / `snapshotFilesFn` / `newReaderFn` / `sleepFn`），全部为了在测试里替换成假实现；`tickWg` 与 `ticking` 则保证同一个 shard 不会被并发 tick。
+
 `Entry` 内部有三类状态：`ReaderWriterCount` 引用计数（防止正在被读或写的 series 被 tick 淘汰）、`entryIndexState`（记录哪些 blockStart 已索引 / 已尝试）、以及 `UniqueIndex`（进程内单调递增的 series 号，commitlog 用它做去重与元数据复用）。
 
 ## 怎么实现的
