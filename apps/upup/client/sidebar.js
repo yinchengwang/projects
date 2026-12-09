@@ -1,0 +1,323 @@
+"use strict"
+/**
+ * sidebar.js —— 侧栏交互层（骨架装配）
+ *
+ * 页面里的 .app-side 本来就是一串 <a class="nav-item">，静态可用。
+ * 本任务只交出静态导航骨架与渐进增强的装配流程：
+ *   - 把 .app-nav 里的链接包成 .nav-row（图标 + 文字 + 抓手）
+ *   - 按 nav-group / nav-sec / 连续 nav-item 重建导航树，插入 .nav-ind
+ *   - DOMContentLoaded 后装配，窄屏不做增强
+ * 六个交互（指示器 / 折叠 / 手风琴 / 浮层 / 拖宽 / 拖排）由后续任务实现，
+ * 这里只保留空占位，保证 enhance() 调用链能跑通。
+ *
+ * 状态（收起 / 宽度 / 展开的组 / 顺序）落 localStorage，
+ * 键统一走 upup.sidebar.v1，跨页面一致。
+ */
+;(function () {
+  "use strict"
+
+  var MOBILE = "(max-width: 860px)"
+  var KEY = "upup.sidebar.v1"
+  var W_MIN = 184
+  var W_MAX = 380
+  var W_DEFAULT = 216
+  var RAIL = 64
+
+  /* ------------------------------------------------------------ 图标 */
+
+  var ICON = {
+    home: '<path d="M3.4 10.9 12 3.6l8.6 7.3"/><path d="M5.7 9.7V20h12.6V9.7"/>',
+    terminal: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7.5 9.5 10.5 12l-3 2.5"/><path d="M13 14.5h4"/>',
+    code: '<path d="M8.5 6.5 3.5 12l5 5.5"/><path d="M15.5 6.5 20.5 12l-5 5.5"/>',
+    heart: '<path d="M12 20.2c-.4 0-6.9-4.3-6.9-9A4 4 0 0 1 12 8.6a4 4 0 0 1 6.9 2.6c0 4.7-6.5 9-6.9 9Z"/>',
+    wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.1-3.1a6 6 0 0 1-7.3 7.3l-6.6 6.6a2.1 2.1 0 0 1-3-3l6.6-6.6a6 6 0 0 1 7.3-7.3l-3.1 3.1Z"/>',
+    user: '<circle cx="12" cy="8" r="3.6"/><path d="M5 20c0-3.4 3.1-5.2 7-5.2s7 1.8 7 5.2"/>',
+    book: '<path d="M4.5 5.4A2.4 2.4 0 0 1 6.9 3H19v14.6H6.9a2.4 2.4 0 0 0-2.4 2.4V5.4Z"/><path d="M4.5 20A2.4 2.4 0 0 1 6.9 17.6H19V21H6.9"/>',
+    "book-open": '<path d="M12 6.6C10.4 5.2 8.3 4.6 4 4.6v12.9c4.3 0 6.4.6 8 2 1.6-1.4 3.7-2 8-2V4.6c-4.3 0-6.4.6-8 2Z"/><path d="M12 6.6v12.9"/>',
+    mic: '<rect x="9" y="3" width="6" height="10.5" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0"/><path d="M12 17.5V21"/>',
+    layers: '<path d="M12 3.2 3.2 8 12 12.8 20.8 8Z"/><path d="M3.2 12.8 12 17.6l8.8-4.8"/>',
+    calendar: '<rect x="3.4" y="5.2" width="17.2" height="15.4" rx="2.2"/><path d="M8 3v4.2"/><path d="M16 3v4.2"/><path d="M3.4 10.4h17.2"/>',
+    clock: '<circle cx="12" cy="12" r="8.4"/><path d="M12 7.4V12l3.2 2"/>',
+    "map-pin": '<path d="M12 21.2s6.2-5.9 6.2-10.2a6.2 6.2 0 1 0-12.4 0c0 4.3 6.2 10.2 6.2 10.2Z"/><circle cx="12" cy="10.8" r="2.2"/>',
+    gamepad: '<rect x="2.4" y="7.4" width="19.2" height="9.6" rx="4.8"/><path d="M7.2 10.4v3.2"/><path d="M5.6 12h3.2"/><circle cx="16.4" cy="11" r="0.9" fill="currentColor" stroke="none"/><circle cx="18.2" cy="13.2" r="0.9" fill="currentColor" stroke="none"/>',
+    graduation: '<path d="M2.6 8.6 12 4.2l9.4 4.4L12 13Z"/><path d="M6.2 11v4.2c0 1.6 2.6 2.9 5.8 2.9s5.8-1.3 5.8-2.9V11"/><path d="M21.4 8.6v5.6"/>',
+    search: '<circle cx="11" cy="11" r="6.4"/><path d="M15.8 15.8 20.6 20.6"/>',
+    trophy: '<path d="M8 4h8v3.6a4 4 0 0 1-8 0Z"/><path d="M8 5.2H5.2v1.2A3.2 3.2 0 0 0 8 9.6"/><path d="M16 5.2h2.8v1.2A3.2 3.2 0 0 1 16 9.6"/><path d="M12 11.6v3.2"/><path d="M9.2 19h5.6"/><path d="M10.4 14.8h3.2V19h-3.2z"/>',
+    history: '<path d="M3.6 12a8.4 8.4 0 1 0 2.6-6.1"/><path d="M3 4.2v5h5"/><path d="M12 8v4.4l3 1.8"/>',
+    plus: '<path d="M12 5.2v13.6"/><path d="M5.2 12h13.6"/>',
+    login: '<path d="M14.4 4h3.4a1.6 1.6 0 0 1 1.6 1.6v12.8a1.6 1.6 0 0 1-1.6 1.6h-3.4"/><path d="M9.6 8 13.6 12l-4 4"/><path d="M3.4 12h10.2"/>',
+    "arrow-left": '<path d="M20 12H4.6"/><path d="M10.4 6 4.4 12l6 6"/>',
+    grid: '<rect x="3.6" y="3.6" width="7" height="7" rx="1.6"/><rect x="13.4" y="3.6" width="7" height="7" rx="1.6"/><rect x="3.6" y="13.4" width="7" height="7" rx="1.6"/><rect x="13.4" y="13.4" width="7" height="7" rx="1.6"/>',
+    file: '<path d="M6.2 3.4h7.4l4.2 4.2v13H6.2Z"/><path d="M13.4 3.4v4.4h4.4"/>',
+    chevron: '<path d="M9.5 6 15.5 12l-6 6"/>',
+    dot: '<circle cx="12" cy="12" r="3"/>'
+  }
+
+  /** 先具体、后笼统 —— 顺序不能反，否则 /workbench/ 会盖掉 /workbench/pages/tech */
+  var RULES = [
+    [/^\/$/, "home"],
+    [/workbench\/pages\/dashboard/, "home"],
+    [/workbench\/pages\/tech/, "code"],
+    [/workbench\/pages\/life/, "heart"],
+    [/workbench\/pages\/tools/, "wrench"],
+    [/workbench\/pages\/profile/, "user"],
+    [/^\/workbench/, "terminal"],
+    [/knowledge\/pages\/dashboard/, "home"],
+    [/knowledge\/pages\/learn/, "book-open"],
+    [/knowledge\/pages\/interview/, "mic"],
+    [/knowledge\/pages\/knowledge/, "layers"],
+    [/knowledge\/pages\/plan/, "calendar"],
+    [/knowledge\/pages\/profile/, "user"],
+    [/^\/knowledge/, "book"],
+    [/^\/aitimer/, "clock"],
+    [/^\/trip\/pages\/new/, "plus"],
+    [/^\/trip/, "map-pin"],
+    [/^\/games\/pages\/leaderboard/, "trophy"],
+    [/^\/games\/pages\/history/, "history"],
+    [/^\/games/, "gamepad"],
+    [/^\/study/, "graduation"],
+    [/^\/wiki/, "search"],
+    [/login/, "login"]
+  ]
+
+  function iconFor (href) {
+    for (var i = 0; i < RULES.length; i += 1) {
+      if (RULES[i][0].test(href)) return RULES[i][1]
+    }
+    return "dot"
+  }
+
+  function iconSvg (name) {
+    var body = ICON[name] || ICON.dot
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" ' +
+      'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + "</svg>"
+  }
+
+  /* ------------------------------------------------------------ 状态 */
+
+  function readState () {
+    var raw = {}
+    try { raw = JSON.parse(localStorage.getItem(KEY) || "{}") || {} } catch (e) { raw = {} }
+    return {
+      collapsed: !!raw.collapsed,
+      width: typeof raw.width === "number" && raw.width > 0 ? raw.width : 0,
+      open: raw.open && typeof raw.open === "object" ? raw.open : {},
+      order: raw.order && typeof raw.order === "object" ? raw.order : {}
+    }
+  }
+
+  var state = readState()
+
+  function writeState () {
+    try { localStorage.setItem(KEY, JSON.stringify(state)) } catch (e) { /* 隐私模式：忽略 */ }
+  }
+
+  /* ------------------------------------------------------------ 运行时 */
+
+  var side = null
+  var shell = null
+  var originalHTML = ""
+  var originalClass = ""
+
+  function firstDirect (node, cls) {
+    for (var i = 0; i < node.children.length; i += 1) {
+      if (node.children[i].classList.contains(cls)) return node.children[i]
+    }
+    return null
+  }
+
+  /* -------------------------------------------------------- 构建导航 */
+
+  function makeRow (link) {
+    var row = document.createElement("div")
+    row.className = "nav-row"
+    row.dataset.key = link.getAttribute("href") || ""
+
+    link.classList.add("nav-item")
+    link.setAttribute("draggable", "false")
+
+    if (!link.querySelector(".nav-ico")) {
+      var ico = document.createElement("span")
+      ico.className = "nav-ico"
+      ico.innerHTML = iconSvg(iconFor(row.dataset.key))
+      link.insertBefore(ico, link.firstChild)
+    }
+
+    if (!link.querySelector(".nav-label")) {
+      var label = document.createElement("span")
+      label.className = "nav-label"
+      while (link.childNodes.length > 1) label.appendChild(link.childNodes[1])
+      label.textContent = label.textContent.trim()
+      link.appendChild(label)
+    }
+
+    row.appendChild(link)
+
+    var grip = document.createElement("span")
+    grip.className = "nav-grip"
+    grip.setAttribute("aria-hidden", "true")
+    row.appendChild(grip)
+
+    return row
+  }
+
+  function buildList (items, key, label) {
+    var sec = document.createElement("div")
+    sec.className = "nav-sec"
+    sec.setAttribute("data-sec", key)
+
+    if (label) {
+      var head = document.createElement("p")
+      head.className = "nav-group"
+      head.textContent = label
+      sec.appendChild(head)
+    }
+
+    var inner = document.createElement("div")
+    inner.className = "nav-sec-inner"
+    items.forEach(function (a) { inner.appendChild(makeRow(a)) })
+    sec.appendChild(inner)
+    return sec
+  }
+
+  function buildTree (node) {
+    var parentLink = firstDirect(node, "nav-item")
+    var body = firstDirect(node, "nav-sec-body")
+    var key = node.getAttribute("data-sec") || (parentLink ? parentLink.getAttribute("href") : "")
+
+    var sec = document.createElement("div")
+    sec.className = "nav-sec"
+    if (key) sec.setAttribute("data-sec", key)
+
+    if (parentLink) {
+      var row = makeRow(parentLink)
+      row.classList.add("nav-row--parent")
+      sec.appendChild(row)
+    }
+
+    if (body) {
+      var inner = document.createElement("div")
+      inner.className = "nav-sec-inner"
+      Array.prototype.forEach.call(Array.prototype.slice.call(body.querySelectorAll(".nav-item")), function (a) {
+        inner.appendChild(makeRow(a))
+      })
+
+      var wrap = document.createElement("div")
+      wrap.className = "nav-sec-body"
+      wrap.appendChild(inner)
+      sec.appendChild(wrap)
+    }
+
+    return sec
+  }
+
+  function enhanceNav (nav) {
+    var blocks = []
+    var current = null
+
+    Array.prototype.forEach.call(Array.prototype.slice.call(nav.children), function (node) {
+      if (node.classList.contains("nav-group")) {
+        current = { kind: "label", label: node.textContent.trim(), items: [] }
+        blocks.push(current)
+      } else if (node.classList.contains("nav-sec")) {
+        current = null
+        blocks.push({ kind: "tree", node: node })
+      } else if (node.classList.contains("nav-item")) {
+        if (!current) { current = { kind: "flat", items: [] }; blocks.push(current) }
+        current.items.push(node)
+      }
+    })
+
+    nav.textContent = ""
+    nav.classList.add("nav-tree")
+
+    var ind = document.createElement("span")
+    ind.className = "nav-ind"
+    ind.setAttribute("aria-hidden", "true")
+    nav.appendChild(ind)
+
+    blocks.forEach(function (b) {
+      if (b.kind === "tree") nav.appendChild(buildTree(b.node))
+      else if (b.kind === "label") nav.appendChild(buildList(b.items, "label:" + b.label, b.label))
+      else nav.appendChild(buildList(b.items, "flat:" + (b.items[0] ? b.items[0].getAttribute("href") : "0"), ""))
+    })
+  }
+
+  /* ------------------------------------------- 六交互占位（Task 3-8 实现） */
+
+  function syncIndicator () {}
+  function follow (ms) {}
+  function initOpenStates () {}
+  function setCollapsed (v) {}
+  function setRail (px) {}
+  function bindResizer () {}
+  function bindDrag (inner) {}
+  function toggleSection (sec) {}
+  function showFlyout (sec) {}
+  function hideFlyout () {}
+  function hideTip () {}
+  function showTip (row) {}
+  function bindGlobal () {}
+
+  /* ------------------------------------------------------------ 装配 */
+
+  function enhance () {
+    if (side.dataset.sb === "1") return
+    side.dataset.sb = "1"
+    originalHTML = side.innerHTML
+    originalClass = side.className
+
+    side.classList.add("app-side--enh")
+    shell = side.closest(".app-shell")
+    if (shell) shell.classList.add("app-shell--sb")
+
+    Array.prototype.forEach.call(Array.prototype.slice.call(side.querySelectorAll(".app-nav")), enhanceNav)
+
+    setRail(state.collapsed ? RAIL : (state.width || W_DEFAULT))
+    side.classList.toggle("is-collapsed", state.collapsed)
+
+    if (window.UpupNav && window.UpupNav.highlight) window.UpupNav.highlight()
+    initOpenStates()
+    syncIndicator()
+  }
+
+  function teardown () {
+    if (!side) return
+    side.innerHTML = originalHTML
+    side.className = originalClass
+    delete side.dataset.sb
+    if (shell) {
+      shell.classList.remove("app-shell--sb")
+      shell.style.removeProperty("--side-w")
+    }
+    if (window.UpupNav && window.UpupNav.highlight) window.UpupNav.highlight()
+  }
+
+  function boot () {
+    side = document.querySelector(".app-side")
+    if (!side) return
+    if (!side.querySelector(".app-nav")) return // study / wiki 自有一套侧栏，不接管
+    if (window.matchMedia && window.matchMedia(MOBILE).matches) return
+
+    enhance()
+    bindGlobal()
+
+    if (window.matchMedia) {
+      var mq = window.matchMedia(MOBILE)
+      var onChange = function (e) {
+        if (e.matches) teardown()
+        else { side.dataset.sb = ""; enhance() }
+      }
+      if (mq.addEventListener) mq.addEventListener("change", onChange)
+      else if (mq.addListener) mq.addListener(onChange)
+    }
+  }
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", boot)
+    } else {
+      boot()
+    }
+  }
+})()

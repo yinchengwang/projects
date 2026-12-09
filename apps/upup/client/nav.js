@@ -56,20 +56,32 @@
     return best
   }
 
-  /** 给当前页对应的导航项加 .active */
-  function highlight () {
+  /**
+   * 给当前页对应的导航项加 .active。
+   * @param {ParentNode} [root] 限定范围；sidebar.js 重建导航后需要再点一次
+   */
+  function highlight (root) {
     if (typeof document === "undefined" || !document.querySelectorAll) return
-    const items = Array.prototype.slice.call(document.querySelectorAll(".app-nav .nav-item"))
+    const scope = root || document
+    const items = Array.prototype.slice.call(scope.querySelectorAll(".app-nav .nav-item"))
     const active = pickActive(
       typeof location !== "undefined" ? location.pathname : "",
       items.map(function (node) { return { node: node, href: node.getAttribute("href") } })
     )
     if (!active) return
-    items.forEach(function (node) { node.classList.remove("active") })
+    items.forEach(function (node) {
+      node.classList.remove("active")
+      node.removeAttribute("aria-current")
+    })
     active.node.classList.add("active")
+    active.node.setAttribute("aria-current", "page")
   }
 
   if (typeof module === "object" && module.exports) module.exports = { pickActive: pickActive }
+
+  // 浏览器里挂到全局：sidebar.js 重建导航后要复用同一套匹配逻辑，
+  // 不能自己再写一遍前缀比较 —— 两份实现迟早会漂移。
+  if (typeof window !== "undefined") window.UpupNav = { pickActive: pickActive, highlight: highlight }
 
   if (typeof document !== "undefined" && typeof location !== "undefined") {
     if (document.readyState === "loading") {

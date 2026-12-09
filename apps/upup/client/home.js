@@ -29,7 +29,10 @@
 
   window.UPUP_SESSION.ready.then(function (loggedIn) {
     if (!loggedIn) return
-    link.textContent = "退出登录"
+    // sidebar.js 会把文字包进 .nav-label，直接改 textContent 会把图标一起冲掉
+    const label = link.querySelector(".nav-label")
+    if (label) label.textContent = "退出登录"
+    else link.textContent = "退出登录"
     link.href = "#logout"
     link.addEventListener("click", function (event) {
       event.preventDefault()
