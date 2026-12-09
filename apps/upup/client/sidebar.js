@@ -120,6 +120,11 @@
   var originalClass = ""
   var rafSync = 0
   var toggleBtn = null
+  var flyout = null
+  var tip = null
+  var flyOwner = null
+  var flyTimer = 0
+  var tipTimer = 0
 
   function firstDirect (node, cls) {
     for (var i = 0; i < node.children.length; i += 1) {
@@ -214,6 +219,7 @@
       row.classList.add("nav-row--parent")
       if (body) row.appendChild(makeChevron(bodyId))
       sec.appendChild(row)
+      bindParentRow(row, sec)
     }
 
     if (body) {
@@ -380,14 +386,139 @@
     })
   }
 
-  /* ----------------------------- 其余交互占位（Task 6-8 实现） */
+  /* ----------------------------- 其余交互占位（Task 7-8 实现） */
 
   function bindResizer () {}
   function bindDrag (inner) {}
-  function showFlyout (sec) {}
-  function hideFlyout () {}
-  function hideTip () {}
-  function showTip (row) {}
+
+  /* ---------------------------------------------------------- 浮出菜单 */
+
+  function ensureFlyout () {
+    if (!flyout) {
+      flyout = document.createElement("div")
+      flyout.className = "sb-flyout"
+      flyout.setAttribute("role", "menu")
+      flyout.addEventListener("pointerenter", function () { clearTimeout(flyTimer) })
+      flyout.addEventListener("pointerleave", scheduleHideFlyout)
+      document.body.appendChild(flyout)
+    }
+    return flyout
+  }
+
+  function showFlyout (sec) {
+    if (!sec) return
+    var inner = sec.querySelector(".nav-sec-inner")
+    if (!inner || !inner.children.length) return
+
+    var fly = ensureFlyout()
+    fly.textContent = ""
+
+    var parentRow = firstDirect(sec, "nav-row")
+    var anchor = parentRow ? parentRow.querySelector(".nav-item") : null
+    if (anchor) {
+      var title = anchor.cloneNode(true)
+      title.className = "sb-flyout-title"
+      title.removeAttribute("id")
+      fly.appendChild(title)
+    }
+
+    Array.prototype.forEach.call(inner.querySelectorAll(".nav-item"), function (a) {
+      var item = a.cloneNode(true)
+      item.className = "sb-flyout-item" + (a.classList.contains("active") ? " active" : "")
+      item.removeAttribute("id")
+      fly.appendChild(item)
+    })
+
+    var base = (parentRow || sec).getBoundingClientRect()
+    var fw = fly.offsetWidth
+    var fh = fly.offsetHeight
+    var left = base.right + 8
+    var top = base.top - 6
+    if (left + fw > window.innerWidth - 8) left = Math.max(8, base.left - fw - 8)
+    if (top + fh > window.innerHeight - 8) top = Math.max(8, window.innerHeight - fh - 8)
+    if (top < 8) top = 8
+
+    fly.style.left = Math.round(left) + "px"
+    fly.style.top = Math.round(top) + "px"
+    fly.classList.add("is-open")
+    flyOwner = sec
+    if (parentRow) parentRow.classList.add("is-open")
+  }
+
+  function hideFlyout () {
+    clearTimeout(flyTimer)
+    if (flyout) flyout.classList.remove("is-open")
+    if (flyOwner) {
+      var row = firstDirect(flyOwner, "nav-row")
+      if (row) row.classList.remove("is-open")
+    }
+    flyOwner = null
+  }
+
+  function scheduleHideFlyout () {
+    clearTimeout(flyTimer)
+    flyTimer = setTimeout(hideFlyout, 150)
+  }
+
+  /* ------------------------------------------------------------ 轻提示 */
+
+  function showTip (row) {
+    var link = row.querySelector(".nav-item")
+    if (!link) return
+    var label = link.querySelector(".nav-label")
+    var text = label ? label.textContent : link.textContent
+    if (!text) return
+
+    if (!tip) {
+      tip = document.createElement("div")
+      tip.className = "sb-tip"
+      tip.setAttribute("role", "tooltip")
+      document.body.appendChild(tip)
+    }
+    tip.textContent = text.trim()
+    tip.style.left = "0px"
+    tip.style.top = "0px"
+    tip.classList.add("is-open")
+
+    var box = row.getBoundingClientRect()
+    var th = tip.offsetHeight
+    var tw = tip.offsetWidth
+    var left = box.right + 8
+    if (left + tw > window.innerWidth - 8) left = Math.max(8, window.innerWidth - tw - 8)
+    tip.style.left = Math.round(left) + "px"
+    tip.style.top = Math.round(box.top + box.height / 2 - th / 2) + "px"
+  }
+
+  function hideTip () {
+    clearTimeout(tipTimer)
+    if (tip) tip.classList.remove("is-open")
+  }
+
+  function scheduleHideTip () {
+    clearTimeout(tipTimer)
+    tipTimer = setTimeout(hideTip, 80)
+  }
+
+  /** 收起态下点一级项只弹二级菜单；hover 90ms 弹、移出 150ms 收 */
+  function bindParentRow (row, sec) {
+    row.addEventListener("pointerenter", function () {
+      if (!side.classList.contains("is-collapsed")) return
+      clearTimeout(flyTimer)
+      flyTimer = setTimeout(function () { showFlyout(sec) }, 90)
+    })
+    row.addEventListener("pointerleave", function () {
+      if (!side.classList.contains("is-collapsed")) return
+      scheduleHideFlyout()
+    })
+    row.addEventListener("click", function (e) {
+      if (!side.classList.contains("is-collapsed")) return
+      if (e.target.closest(".nav-chev")) return
+      e.preventDefault()
+      if (flyOwner === sec && flyout && flyout.classList.contains("is-open")) hideFlyout()
+      else showFlyout(sec)
+    })
+  }
+
   function bindGlobal () {}
 
   /* ------------------------------------------------------------ 装配 */
@@ -426,6 +557,15 @@
     bindBrand()
 
     Array.prototype.forEach.call(Array.prototype.slice.call(side.querySelectorAll(".app-nav")), enhanceNav)
+
+    side.addEventListener("focusin", function (e) {
+      if (!side.classList.contains("is-collapsed")) return
+      var row = e.target.closest && e.target.closest(".nav-row")
+      if (!row) return
+      if (row.classList.contains("nav-row--parent")) showFlyout(row.closest(".nav-sec"))
+      else showTip(row)
+    })
+    side.addEventListener("focusout", function () { scheduleHideFlyout(); scheduleHideTip() })
 
     setRail(state.collapsed ? RAIL : (state.width || W_DEFAULT))
     side.classList.toggle("is-collapsed", state.collapsed)
