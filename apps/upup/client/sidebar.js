@@ -182,10 +182,28 @@
     return sec
   }
 
+  /** 展开箭头：aria-controls 指向稳定的 .nav-sec-body id（修正设计 §8 偏差） */
+  function makeChevron (bodyId) {
+    var btn = document.createElement("button")
+    btn.type = "button"
+    btn.className = "nav-chev"
+    btn.setAttribute("aria-expanded", "false")
+    btn.setAttribute("aria-controls", bodyId)
+    btn.setAttribute("aria-label", "展开子菜单")
+    btn.innerHTML = iconSvg("chevron")
+    btn.addEventListener("click", function (e) {
+      e.preventDefault()
+      e.stopPropagation()
+      toggleSection(btn.closest(".nav-sec"))
+    })
+    return btn
+  }
+
   function buildTree (node) {
     var parentLink = firstDirect(node, "nav-item")
     var body = firstDirect(node, "nav-sec-body")
     var key = node.getAttribute("data-sec") || (parentLink ? parentLink.getAttribute("href") : "")
+    var bodyId = "sb-body-" + (key || Math.random().toString(36).slice(2))
 
     var sec = document.createElement("div")
     sec.className = "nav-sec"
@@ -194,6 +212,7 @@
     if (parentLink) {
       var row = makeRow(parentLink)
       row.classList.add("nav-row--parent")
+      if (body) row.appendChild(makeChevron(bodyId))
       sec.appendChild(row)
     }
 
@@ -206,6 +225,7 @@
 
       var wrap = document.createElement("div")
       wrap.className = "nav-sec-body"
+      wrap.id = bodyId
       wrap.appendChild(inner)
       sec.appendChild(wrap)
     }
@@ -314,12 +334,56 @@
     follow(360)
   }
 
-  /* ----------------------------- 其余交互占位（Task 5-8 实现） */
+  /* ------------------------------------------------------------ 手风琴 */
 
-  function initOpenStates () {}
+  function setSection (sec, open) {
+    if (!sec) return
+    sec.classList.toggle("is-open", open)
+    var row = firstDirect(sec, "nav-row")
+    var btn = row ? row.querySelector(".nav-chev") : null
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false")
+    var key = sec.getAttribute("data-sec")
+    if (key) { state.open[key] = open; writeState() }
+  }
+
+  function toggleSection (sec, force) {
+    if (!sec) return
+    var open = typeof force === "boolean" ? force : !sec.classList.contains("is-open")
+    if (open && sec.parentNode) {
+      Array.prototype.forEach.call(sec.parentNode.children, function (sib) {
+        if (sib !== sec && sib.classList && sib.classList.contains("nav-sec") &&
+            sib.classList.contains("is-open")) setSection(sib, false)
+      })
+    }
+    setSection(sec, open)
+    follow(380)
+  }
+
+  function initOpenStates () {
+    Array.prototype.forEach.call(side.querySelectorAll(".nav-tree"), function (nav) {
+      var secs = Array.prototype.filter.call(nav.querySelectorAll(".nav-sec"), function (s) {
+        return !!firstDirect(s, "nav-sec-body")
+      })
+      var active = nav.querySelector(".nav-item.active")
+      var chosen = null
+
+      if (active) {
+        var owner = active.closest(".nav-sec")
+        if (owner && firstDirect(owner, "nav-sec-body")) chosen = owner
+      }
+      if (!chosen) {
+        for (var i = 0; i < secs.length; i += 1) {
+          if (state.open[secs[i].getAttribute("data-sec")]) { chosen = secs[i]; break }
+        }
+      }
+      secs.forEach(function (s) { setSection(s, s === chosen) })
+    })
+  }
+
+  /* ----------------------------- 其余交互占位（Task 6-8 实现） */
+
   function bindResizer () {}
   function bindDrag (inner) {}
-  function toggleSection (sec) {}
   function showFlyout (sec) {}
   function hideFlyout () {}
   function hideTip () {}
