@@ -126,6 +126,10 @@
   var flyTimer = 0
   var tipTimer = 0
 
+  function clamp (v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v)
+  }
+
   function firstDirect (node, cls) {
     for (var i = 0; i < node.children.length; i += 1) {
       if (node.children[i].classList.contains(cls)) return node.children[i]
@@ -388,7 +392,83 @@
 
   /* ----------------------------- 其余交互占位（Task 7-8 实现） */
 
-  function bindResizer () {}
+  function bindResizer () {
+    var rz = document.createElement("div")
+    rz.className = "sb-resizer"
+    rz.tabIndex = 0
+    rz.setAttribute("role", "separator")
+    rz.setAttribute("aria-orientation", "vertical")
+    rz.setAttribute("aria-label", "拖动调整侧边栏宽度，双击复位")
+    rz.setAttribute("aria-valuemin", String(W_MIN))
+    rz.setAttribute("aria-valuemax", String(W_MAX))
+    rz.setAttribute("aria-valuenow", String(Math.round(state.width || W_DEFAULT)))
+    side.appendChild(rz)
+
+    var startX = 0
+    var startW = 0
+    var dragging = false
+
+    function begin (e) {
+      if (e.button !== 0) return
+      if (e.pointerType === "touch") return // 触摸优先保证滚动
+      dragging = true
+      startX = e.clientX
+      startW = state.width || W_DEFAULT
+      side.classList.add("is-resizing")
+      if (shell) shell.classList.add("is-resizing")
+      document.body.classList.add("sb-resizing")
+      try { rz.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+      e.preventDefault()
+    }
+
+    function move (e) {
+      if (!dragging) return
+      var w = clamp(startW + (e.clientX - startX), W_MIN, W_MAX)
+      state.width = w
+      setRail(w)
+      rz.setAttribute("aria-valuenow", String(Math.round(w)))
+      syncIndicator()
+    }
+
+    function end () {
+      if (!dragging) return
+      dragging = false
+      side.classList.remove("is-resizing")
+      if (shell) shell.classList.remove("is-resizing")
+      document.body.classList.remove("sb-resizing")
+      writeState()
+      follow(80)
+    }
+
+    rz.addEventListener("pointerdown", begin)
+    rz.addEventListener("pointermove", move)
+    rz.addEventListener("pointerup", end)
+    rz.addEventListener("pointercancel", end)
+    rz.addEventListener("dblclick", function () {
+      state.width = W_DEFAULT
+      setRail(W_DEFAULT)
+      rz.setAttribute("aria-valuenow", String(W_DEFAULT))
+      writeState()
+      follow(340)
+    })
+    rz.addEventListener("keydown", function (e) {
+      var base = state.width || W_DEFAULT
+      var step = e.shiftKey ? 24 : 8
+      var next = null
+      if (e.key === "ArrowLeft") next = base - step
+      else if (e.key === "ArrowRight") next = base + step
+      else if (e.key === "Home") next = W_MIN
+      else if (e.key === "End") next = W_MAX
+      if (next === null) return
+      e.preventDefault()
+      next = clamp(next, W_MIN, W_MAX)
+      state.width = next
+      setRail(next)
+      rz.setAttribute("aria-valuenow", String(Math.round(next)))
+      writeState()
+      follow(340)
+    })
+  }
   function bindDrag (inner) {}
 
   /* ---------------------------------------------------------- 浮出菜单 */
@@ -559,6 +639,8 @@
     bindBrand()
 
     Array.prototype.forEach.call(Array.prototype.slice.call(side.querySelectorAll(".app-nav")), enhanceNav)
+
+    bindResizer()
 
     side.addEventListener("focusin", function (e) {
       if (!side.classList.contains("is-collapsed")) return
