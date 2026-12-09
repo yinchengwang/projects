@@ -119,6 +119,7 @@
   var originalHTML = ""
   var originalClass = ""
   var rafSync = 0
+  var toggleBtn = null
 
   function firstDirect (node, cls) {
     for (var i = 0; i < node.children.length; i += 1) {
@@ -291,11 +292,31 @@
     rafSync = requestAnimationFrame(step)
   }
 
-  /* ----------------------------- 其余交互占位（Task 4-8 实现） */
+  /* ------------------------------------------------------ 折叠 / 宽度 */
+
+  /** 侧栏与内容区共用一条 grid 轨道，只改这一个变量就能同帧联动 */
+  function setRail (px) {
+    if (!shell) return
+    shell.style.setProperty("--side-w", px + "px")
+  }
+
+  function setCollapsed (v) {
+    state.collapsed = !!v
+    writeState()
+    side.classList.toggle("is-collapsed", v)
+    setRail(v ? RAIL : (state.width || W_DEFAULT))
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", String(!v))
+      toggleBtn.setAttribute("aria-label", v ? "展开侧边栏" : "收起侧边栏")
+    }
+    hideFlyout()
+    hideTip()
+    follow(360)
+  }
+
+  /* ----------------------------- 其余交互占位（Task 5-8 实现） */
 
   function initOpenStates () {}
-  function setCollapsed (v) {}
-  function setRail (px) {}
   function bindResizer () {}
   function bindDrag (inner) {}
   function toggleSection (sec) {}
@@ -307,6 +328,27 @@
 
   /* ------------------------------------------------------------ 装配 */
 
+  /** 在品牌区塞一个折叠按钮；点击时翻转折叠状态 */
+  function bindBrand () {
+    var brand = side.querySelector(".app-brand")
+    if (!brand) return
+    brand.classList.add("sb-brand")
+
+    toggleBtn = document.createElement("button")
+    toggleBtn.type = "button"
+    toggleBtn.className = "sb-toggle"
+    toggleBtn.setAttribute("aria-expanded", "true")
+    toggleBtn.setAttribute("aria-label", "收起侧边栏")
+    toggleBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" ' +
+      'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<rect x="3.2" y="4.4" width="17.6" height="15.2" rx="2.6"/>' +
+      '<path d="M9.2 4.4v15.2"/>' +
+      '<path class="sb-arrow" d="M15.8 9.4 13.2 12l2.6 2.6"/></svg>'
+    toggleBtn.addEventListener("click", function () { setCollapsed(!state.collapsed) })
+    brand.appendChild(toggleBtn)
+  }
+
   function enhance () {
     if (side.dataset.sb === "1") return
     side.dataset.sb = "1"
@@ -317,10 +359,16 @@
     shell = side.closest(".app-shell")
     if (shell) shell.classList.add("app-shell--sb")
 
+    bindBrand()
+
     Array.prototype.forEach.call(Array.prototype.slice.call(side.querySelectorAll(".app-nav")), enhanceNav)
 
     setRail(state.collapsed ? RAIL : (state.width || W_DEFAULT))
     side.classList.toggle("is-collapsed", state.collapsed)
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", String(!state.collapsed))
+      toggleBtn.setAttribute("aria-label", state.collapsed ? "展开侧边栏" : "收起侧边栏")
+    }
 
     if (window.UpupNav && window.UpupNav.highlight) window.UpupNav.highlight()
     initOpenStates()
@@ -332,6 +380,7 @@
     side.innerHTML = originalHTML
     side.className = originalClass
     delete side.dataset.sb
+    toggleBtn = null
     if (shell) {
       shell.classList.remove("app-shell--sb")
       shell.style.removeProperty("--side-w")
