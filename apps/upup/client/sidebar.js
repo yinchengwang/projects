@@ -118,6 +118,7 @@
   var shell = null
   var originalHTML = ""
   var originalClass = ""
+  var rafSync = 0
 
   function firstDirect (node, cls) {
     for (var i = 0; i < node.children.length; i += 1) {
@@ -243,10 +244,55 @@
     })
   }
 
-  /* ------------------------------------------- 六交互占位（Task 3-8 实现） */
+  /* ---------------------------------------------------- 滑动指示器 */
 
-  function syncIndicator () {}
-  function follow (ms) {}
+  function syncIndicator () {
+    Array.prototype.forEach.call(side.querySelectorAll(".nav-tree"), function (nav) {
+      var ind = nav.querySelector(".nav-ind")
+      if (!ind) return
+      var active = nav.querySelector(".nav-item.active")
+      var target = null
+
+      if (active) {
+        var row = active.closest(".nav-row")
+        if (row && row.getBoundingClientRect().height > 2) target = row
+        else {
+          var owner = active.closest(".nav-sec")
+          var prow = owner ? firstDirect(owner, "nav-row") : null
+          if (prow) target = prow
+        }
+      }
+
+      Array.prototype.forEach.call(nav.querySelectorAll(".nav-row.is-descendant"), function (r) {
+        r.classList.remove("is-descendant")
+      })
+
+      if (!target) { ind.style.opacity = "0"; return }
+      if (target.classList.contains("nav-row--parent")) target.classList.add("is-descendant")
+
+      var nr = nav.getBoundingClientRect()
+      var tr = target.getBoundingClientRect()
+      ind.style.width = tr.width + "px"
+      ind.style.height = tr.height + "px"
+      ind.style.transform = "translate(" + (tr.left - nr.left) + "px," + (tr.top - nr.top) + "px)"
+      ind.style.opacity = "1"
+    })
+  }
+
+  /** 动画期间连续跟一下，指示器不会等动画结束才归位 */
+  function follow (ms) {
+    if (rafSync) cancelAnimationFrame(rafSync)
+    var t0 = performance.now()
+    function step () {
+      syncIndicator()
+      if (performance.now() - t0 < ms) rafSync = requestAnimationFrame(step)
+      else rafSync = 0
+    }
+    rafSync = requestAnimationFrame(step)
+  }
+
+  /* ----------------------------- 其余交互占位（Task 4-8 实现） */
+
   function initOpenStates () {}
   function setCollapsed (v) {}
   function setRail (px) {}
