@@ -407,6 +407,7 @@
 
   function showFlyout (sec) {
     if (!sec) return
+    clearTimeout(flyTimer)
     var inner = sec.querySelector(".nav-sec-inner")
     if (!inner || !inner.children.length) return
 
@@ -463,6 +464,7 @@
   /* ------------------------------------------------------------ 轻提示 */
 
   function showTip (row) {
+    clearTimeout(tipTimer)
     var link = row.querySelector(".nav-item")
     if (!link) return
     var label = link.querySelector(".nav-label")
@@ -565,7 +567,11 @@
       if (row.classList.contains("nav-row--parent")) showFlyout(row.closest(".nav-sec"))
       else showTip(row)
     })
-    side.addEventListener("focusout", function () { scheduleHideFlyout(); scheduleHideTip() })
+    side.addEventListener("focusout", function () {
+      if (!side.classList.contains("is-collapsed")) return
+      scheduleHideFlyout()
+      scheduleHideTip()
+    })
 
     setRail(state.collapsed ? RAIL : (state.width || W_DEFAULT))
     side.classList.toggle("is-collapsed", state.collapsed)
