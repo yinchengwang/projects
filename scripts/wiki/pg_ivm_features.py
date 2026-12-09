@@ -135,7 +135,7 @@ GROUPS = [
 
     ("B 触发器与变更捕获", [
         ("在每张基表上成对安装前后维护触发器",
-         "开发者只要改基表，IMMV 就会在同一事务里自动跟上；	self-join 也只装一套不会重复扣减",
+         "开发者只要改基表，IMMV 就会在同一事务里自动跟上；self-join 也只装一套不会重复扣减",
          [("graph-relate", "一条基表上的八类触发器与两个入口函数",
            "让读者看到 INSERT、DELETE、UPDATE、TRUNCATE 各有前后两个触发器、分别指向 before 与 maintenance 函数，从而理解配对计数为什么必须成对出现"),
           ("tree-ops", "触发器安装递归遍历 Query 的轨迹",
