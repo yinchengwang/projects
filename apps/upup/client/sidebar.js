@@ -1,15 +1,18 @@
 "use strict"
 /**
- * sidebar.js —— 侧栏交互层（骨架装配）
+ * sidebar.js —— 侧栏交互层（渐进增强）
  *
  * 页面里的 .app-side 本来就是一串 <a class="nav-item">，静态可用。
- * 本任务只交出静态导航骨架与渐进增强的装配流程：
- *   - 把 .app-nav 里的链接包成 .nav-row（图标 + 文字 + 抓手）
- *   - 按 nav-group / nav-sec / 连续 nav-item 重建导航树，插入 .nav-ind
- *   - DOMContentLoaded 后装配，窄屏不做增强
- * 六个交互（指示器 / 折叠 / 手风琴 / 浮层 / 拖宽 / 拖排）由后续任务实现，
- * 这里只保留空占位，保证 enhance() 调用链能跑通。
+ * 这个脚本在它之上补齐六个交互：
  *
+ *   1. 滑动指示器   切换菜单时高亮块平移过去，而不是原地消失再出现
+ *   2. 折叠侧边栏   只改 --side-w 一个变量，侧栏与主内容区同一条 grid 轨道联动
+ *   3. 手风琴       二级菜单 grid-template-rows 0fr → 1fr，子项按 --i 依次入场
+ *   4. 浮出菜单     收起时点一级图标直接弹二级，不用先展开侧栏
+ *   5. 拖拽宽度     右缘手柄拖动，拖动时关掉过渡做 1:1 跟手
+ *   6. 拖拽排序     行让位用 Web Animations 补间，松手写回顺序
+ *
+ * 窄屏（≤860px）与无 .app-nav（study / wiki）不接管；localStorage 不可用时静默降级。
  * 状态（收起 / 宽度 / 展开的组 / 顺序）落 localStorage，
  * 键统一走 upup.sidebar.v1，跨页面一致。
  */
@@ -217,7 +220,7 @@
     var parentLink = firstDirect(node, "nav-item")
     var body = firstDirect(node, "nav-sec-body")
     var key = node.getAttribute("data-sec") || (parentLink ? parentLink.getAttribute("href") : "")
-    var bodyId = "sb-body-" + (key || Math.random().toString(36).slice(2))
+    var bodyId = "sb-body-" + (key || Math.random().toString(36).slice(2)).replace(/[^\w-]/g, "-")
 
     var sec = document.createElement("div")
     sec.className = "nav-sec"
@@ -398,7 +401,7 @@
     })
   }
 
-  /* ----------------------------- 其余交互占位（Task 7-8 实现） */
+  /* ------------------------------------------------------------ 拖拽宽度 */
 
   function bindResizer () {
     var rz = document.createElement("div")
@@ -744,11 +747,40 @@
   function bindGlobal () {
     // 拖拽落定后的那一次 click 属于误触，capture 阶段拦掉，再交还后续事件
     document.addEventListener("click", function (e) {
-      if (!suppressClick) return
-      e.preventDefault()
-      e.stopPropagation()
-      suppressClick = false
+      if (suppressClick) {
+        e.preventDefault()
+        e.stopPropagation()
+        suppressClick = false
+        return
+      }
+      if (flyout && flyout.classList.contains("is-open") &&
+          !flyout.contains(e.target) && !side.contains(e.target)) {
+        hideFlyout()
+      }
     }, true)
+
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape") return
+      hideFlyout()
+      hideTip()
+    })
+
+    var lastW = window.innerWidth
+    window.addEventListener("resize", function () {
+      if (rafSync) return
+      rafSync = requestAnimationFrame(function () {
+        rafSync = 0
+        if (window.innerWidth !== lastW) {
+          lastW = window.innerWidth
+          syncIndicator()
+        }
+      })
+    })
+
+    if (typeof ResizeObserver === "function") {
+      var ro = new ResizeObserver(function () { if (!rafSync) syncIndicator() })
+      ro.observe(side)
+    }
   }
 
   /* ------------------------------------------------------------ 装配 */
@@ -821,11 +853,14 @@
     side.innerHTML = originalHTML
     side.className = originalClass
     delete side.dataset.sb
-    toggleBtn = null
     if (shell) {
       shell.classList.remove("app-shell--sb")
       shell.style.removeProperty("--side-w")
     }
+    if (flyout) { flyout.remove(); flyout = null }
+    if (tip) { tip.remove(); tip = null }
+    document.body.classList.remove("sb-resizing", "sb-dragging")
+    toggleBtn = null
     if (window.UpupNav && window.UpupNav.highlight) window.UpupNav.highlight()
   }
 
