@@ -494,7 +494,8 @@
       var r = byKey[k]
       if (r) { inner.appendChild(r); delete byKey[k] }
     })
-    rows.forEach(function (r) { if (r.parentNode === inner) inner.appendChild(r) })
+    // 第一遍已把 want 中的行按保存顺序 append；第二遍只补未命中的剩余项，避免覆盖排序
+    rows.forEach(function (r) { if (byKey[r.dataset.key] === r) inner.appendChild(r) })
   }
 
   function persistOrder (inner) {
@@ -588,11 +589,13 @@
 
     var sib = e.key === "ArrowUp" ? row.previousElementSibling : row.nextElementSibling
     if (!sib) return
-    var before = Array.prototype.map.call(inner.children, function (r) { return r.getBoundingClientRect().top })
+    var rows = Array.prototype.slice.call(inner.children)
+    var before = rows.map(function (r) { return r.getBoundingClientRect().top })
     if (e.key === "ArrowUp") inner.insertBefore(row, sib)
     else inner.insertBefore(sib, row)
 
-    Array.prototype.forEach.call(inner.children, function (r, idx) {
+    // 按插入前快照遍历（与 onRowMove 一致）：快照 idx 对应旧 top，才能算出真实位移
+    Array.prototype.forEach.call(rows, function (r, idx) {
       var dy = before[idx] - r.getBoundingClientRect().top
       if (Math.abs(dy) > 1 && r.animate) {
         r.animate(
