@@ -119,7 +119,13 @@ test("排序触摸不接管（Task 8）", function () {
 
 test("排序用 Web Animations，不写 inline transform", function () {
   assert.ok(/\.animate\(\s*\[/.test(js), "让位没用 Web Animations")
-  assert.ok(!/style\.transform\s*=/.test(js), "写了 inline transform，会覆盖手风琴入场")
+  // 只约束排序行的让位动画：指示器 .nav-ind 按设计要求写 ind.style.transform 定位，不在此列
+  var bodies = [
+    (js.match(/function onRowMove[\s\S]*?\n  \}/) || [""])[0],
+    (js.match(/function onRowKeydown[\s\S]*?\n  \}/) || [""])[0]
+  ]
+  assert.ok(bodies.every(function (b) { return b && !/style\.transform\s*=/.test(b) }),
+    "排序行写了 inline transform，会覆盖手风琴入场")
 })
 
 test("窄屏降级：boot 检测 860px、有 teardown、还原 DOM", function () {
