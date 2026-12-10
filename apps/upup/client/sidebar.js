@@ -130,6 +130,7 @@
   var flyOwner = null
   var flyTimer = 0
   var tipTimer = 0
+  var globalBound = false
 
   function clamp (v, lo, hi) {
     return v < lo ? lo : (v > hi ? hi : v)
@@ -783,6 +784,18 @@
     }
   }
 
+  /**
+   * 全局监听只绑一次。
+   * 窄屏冷启动时 boot 早退，bindGlobal 从未执行；之后拖宽到 >860px 由 mq 回调补跑，
+   * 反复跨越断点时若不挡住第二次，同一个 click / keydown / resize 回调会被叠加多份。
+   * teardown() 不摘这些监听（它们自己判空，保留更省事），所以靠这个标记守住幂等。
+   */
+  function ensureGlobal () {
+    if (globalBound) return
+    globalBound = true
+    bindGlobal()
+  }
+
   /* ------------------------------------------------------------ 装配 */
 
   /** 在品牌区塞一个折叠按钮；点击时翻转折叠状态 */
@@ -880,7 +893,7 @@
     if (mq) {
       var onChange = function (e) {
         if (e.matches) teardown()
-        else { side.dataset.sb = ""; enhance() }
+        else { side.dataset.sb = ""; enhance(); ensureGlobal() }
       }
       if (mq.addEventListener) mq.addEventListener("change", onChange)
       else if (mq.addListener) mq.addListener(onChange)
@@ -888,7 +901,7 @@
 
     if (window.matchMedia && window.matchMedia(MOBILE).matches) return
     enhance()
-    bindGlobal()
+    ensureGlobal()
   }
 
   if (typeof document !== "undefined") {
