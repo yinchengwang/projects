@@ -131,6 +131,7 @@
   var flyTimer = 0
   var tipTimer = 0
   var globalBound = false
+  var sideBound = false
 
   function clamp (v, lo, hi) {
     return v < lo ? lo : (v > hi ? hi : v)
@@ -835,19 +836,26 @@
 
     bindResizer()
 
-    side.addEventListener("keydown", onRowKeydown)
-    side.addEventListener("focusin", function (e) {
-      if (!side.classList.contains("is-collapsed")) return
-      var row = e.target.closest && e.target.closest(".nav-row")
-      if (!row) return
-      if (row.classList.contains("nav-row--parent")) showFlyout(row.closest(".nav-sec"))
-      else showTip(row)
-    })
-    side.addEventListener("focusout", function () {
-      if (!side.classList.contains("is-collapsed")) return
-      scheduleHideFlyout()
-      scheduleHideTip()
-    })
+    // side 上的三个监听与全局监听同理：每跨一次 860px 边界都会重跑 enhance()，
+    // 而 teardown() 只还原 innerHTML / className，side 始终是同一个节点，监听会跟着留下，
+    // 一次 Alt+↑ 就会移动 N 格、落盘 N 次。所以同样用标记守住幂等，只挂一次；
+    // 回调自身都判空，teardown 之后留着是安全的，也就没必要再写一套 removeEventListener。
+    if (!sideBound) {
+      sideBound = true
+      side.addEventListener("keydown", onRowKeydown)
+      side.addEventListener("focusin", function (e) {
+        if (!side.classList.contains("is-collapsed")) return
+        var row = e.target.closest && e.target.closest(".nav-row")
+        if (!row) return
+        if (row.classList.contains("nav-row--parent")) showFlyout(row.closest(".nav-sec"))
+        else showTip(row)
+      })
+      side.addEventListener("focusout", function () {
+        if (!side.classList.contains("is-collapsed")) return
+        scheduleHideFlyout()
+        scheduleHideTip()
+      })
+    }
 
     setRail(state.collapsed ? RAIL : (state.width || W_DEFAULT))
     side.classList.toggle("is-collapsed", state.collapsed)
@@ -899,7 +907,7 @@
       else if (mq.addListener) mq.addListener(onChange)
     }
 
-    if (window.matchMedia && window.matchMedia(MOBILE).matches) return
+    if (mq && mq.matches) return
     enhance()
     ensureGlobal()
   }

@@ -123,6 +123,26 @@ test("无 JS 降级：裸 .nav-sec-body 规则不含 grid-template-rows: 0fr", f
   }), "裸 .nav-sec-inner 应只做竖排，不裁剪")
 })
 
+test("无 JS 降级：裸 .nav-row / .nav-chev 不带只在增强态出现的隐藏样式", function () {
+  // 口径一致性护栏：无 JS 时 .nav-row / .nav-chev 本来就不存在（由增强脚本生成），
+  // 这里钉住的是「入场与箭头隐藏只挂在 .app-side--enh 下」这条口径，
+  // 防止有人把 opacity: 0 / translateY 写进裸选择器，将来手写这两类节点时被静默藏掉。
+  // 只看每条选择器的"主语"（最后一个组合子后面那段），避免误伤 .nav-row .nav-grip 这类后代规则。
+  var blocks = css.match(/[^{}]+\{[^{}]*\}/g) || []
+  var hidden = /opacity:\s*0(?![.\d])|transform:\s*translateY/
+  var subject = function (selector) {
+    var last = selector.split(",").pop()
+    return last.trim().split(/[\s>+~]+/).pop()
+  }
+  var bare = blocks.filter(function (block) {
+    var selector = block.slice(0, block.indexOf("{"))
+    if (/app-side--enh/.test(selector)) return false
+    return /^\.nav-row([.:[#]|$)|^\.nav-chev([.:[#]|$)/.test(subject(selector))
+  })
+  assert.ok(bare.every(function (block) { return !hidden.test(block) }),
+    "裸 .nav-row / .nav-chev 规则带了 opacity: 0 / translateY，无 JS 时会误伤")
+})
+
 test("手风琴箭头有 aria-expanded 与 aria-controls，且目标节点有 id", function () {
   assert.ok(/btn\.setAttribute\("aria-expanded"/.test(js), "箭头缺 aria-expanded")
   assert.ok(/aria-controls/.test(js), "箭头缺 aria-controls")
@@ -157,7 +177,8 @@ test("排序用 Web Animations，不写 inline transform", function () {
 })
 
 test("窄屏降级：boot 检测 860px、有 teardown、还原 DOM", function () {
-  assert.ok(/matchMedia\(MOBILE\)\.matches/.test(js), "boot 没检测窄屏")
+  assert.ok(/matchMedia\(MOBILE\)/.test(js), "boot 没检测窄屏")
+  assert.ok(/if\s*\(mq\s*&&\s*mq\.matches\)\s*return/.test(js), "窄屏判断没复用已拿到的 mq")
   assert.ok(/function teardown\s*\(/.test(js), "缺 teardown")
   assert.ok(/side\.innerHTML\s*=\s*originalHTML/.test(js), "teardown 没还原原始 DOM")
   assert.ok(/prefers-reduced-motion/.test(read("style.css")), "全局动效降级规则缺失")
