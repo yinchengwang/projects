@@ -267,7 +267,7 @@ for (uint32_t i = 0; i < rw->n_dest_nodes; i++) {
 
 那个 192 是**给副本写留的余量**，源码注释写着 `Replica writes are the last thing cut off when storage is backed up`——同样的队列深度，客户端直写早就被拒了，副本写还能再挤进去 192 个块。这是一条明确的优先级：**宁可让新请求排队，也要让已经在飞的复制落完**，否则 master 和副本会长期分叉。
 
-落位不是「覆盖」，是 `as_record_replace_if_better`：
+落位不是「覆盖」，是 `as_record_replace_if_better`，而它内部先用 `as_record_resolve_conflict` 判胜负：
 
 ```c
 if (! is_create && (result = as_record_resolve_conflict(policy, r->generation,
@@ -278,7 +278,12 @@ if (! is_create && (result = as_record_resolve_conflict(policy, r->generation,
 }
 ```
 
-本地版本更新时副本会**拒绝**这次写，并回 `AS_ERR_RECORD_EXISTS`——这个结果码不是错误，而是「我已经有更好的版本了」。master 收到它之后并不重试（`repl_write_should_retransmit_replicas` 只对 `AS_ERR_CLUSTER_KEY_MISMATCH` 返回真），因为重试也不会改变比较结果。
+`as_record_resolve_conflict` 的返回值是「-1 = 左边（本地）赢、1 = 右边（远端）赢、0 = 平」，社区版的策略是 `AS_NAMESPACE_CONFLICT_RESOLUTION_POLICY_LAST_UPDATE_TIME`：先比最后更新时间，平了再比代际。所以两个失败出口要分开看：
+
+- **本地严格更新（`result < 0`）→ 回 `AS_ERR_GENERATION`**，副本保留自己的版本，丢掉这次复制写的内容。
+- **完全平局（`result == 0`）→ 回 `AS_ERR_RECORD_EXISTS`**，内容相同不必重写，但仍然把 `as_xdr_submit` 走一遍——注释解释了原因：迁移路径不提交 XDR，所以如果迁移抢在复制写之前把记录搬走了，这里补一次提交才能让远端数据中心不丢这条变更。
+
+两个结果码都会随 ack 回到 master，而 master 收到后都不重试——`repl_write_should_retransmit_replicas` 只对 `AS_ERR_CLUSTER_KEY_MISMATCH` 返回真。理由很硬：重试不会让一个更旧的版本变成更新的版本。真正把两边拉齐的是后续的分区迁移与重复解析。
 
 ### ack 逐位收齐
 
@@ -500,7 +505,7 @@ send_write_response(&tr, &rw->response_db);
 
 **误解五：以为社区版没有复制写入。** 有，而且是真的：`replica_write.c` 里 `repl_write_make_message`、`repl_write_handle_op`、`repl_write_handle_ack` 全是完整实现，从副本真的会 `as_record_replace_if_better` 落盘并回 ack。空的是另一批函数——`finished_replicated`、`finished_not_replicated`、`repl_write_send_confirmation`、`sufficient_replica_destinations`——它们是**企业版语义的挂载点**（强一致、rack-aware、regime 校验）。看代码时把它们当成「没实现」会误判整条链路。
 
-**误解六：以为从副本会无条件覆盖本地记录。** 不会。`as_record_replace_if_better` 先做冲突解析（`as_record_resolve_conflict` 比较代际与最后更新时间），本地更新时返回 `AS_ERR_RECORD_EXISTS` 并**保留本地版本**。这个结果码会一路传回 master 作为 ack 的结果，而 master 收到它并不会重试——因为重试也不会让旧版本变成新版本。真正把两边拉齐的是后续的分区迁移与重复解析。
+**误解六：以为从副本会无条件覆盖本地记录。** 不会。`as_record_replace_if_better` 先调 `as_record_resolve_conflict` 判胜负，本地严格更新时回 `AS_ERR_GENERATION` 并**保留本地版本**，完全平局时回 `AS_ERR_RECORD_EXISTS` 表示「内容一样、不必重写」。两个码都会随 ack 回到 master，而 master 都不会重试。真正把两边拉齐的是后续的分区迁移与重复解析。
 
 **误解七：以为超时之后客户端一定收到 `AS_ERR_TIMEOUT`。** 取决于谁先拿到 `from.any`。如果 ack 回调先到并搬走了它，超时回调看到空指针直接返回，客户端收到的是**成功**——即使那一刻已经过了 `end_time`。这不是 bug，而是「以先发生的事实为准」：记录确实在截止时间前被所有副本确认了，只是回调线程稍微晚了一点。
 
