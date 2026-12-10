@@ -149,7 +149,7 @@ GROUPS = [
            "让读者看到每批只 extend 非交叉部分的 aligned_batch，从而理解同一标题不会被输出两次"),
           ("flow-chart", "单条 outline 超长时无法入批的分支",
            "让读者看到 current_batch 为空就强制放 remaining_outlines[0]，从而理解对齐循环不会因为一条超长标题卡死"),
-          ("state-diff", "LLM 对齐失败前后走 rule_based 的差异",
+          ("state-diff", "LLM 对齐失败前后走 _rule_based_align 的差异",
            "让读者看到 except 里返回 _rule_based_align，从而理解外部模型抖动不会让切分整体失败")]),
 
         ("outline 切块与原文跨度重放",
@@ -393,7 +393,7 @@ GROUPS = [
           ("step-machine", "kb→index_manager→retriever_configs→pipeline 的推进",
            "让读者看到 build_retriever_config 把 llm 与向量配置分别注入，从而理解每个检索器拿到的是自己知识库的模型"),
           ("graph-relate", "kb_project_id 与 task_id 拼接的关联",
-           "让读者看到 kb_task_project_id = task_id_kb_project_id，从而理解多知识库配置互不覆盖"),
+           "让读者看到 kb_task_project_id = f\"{task_id}_{kb_project_id}\"，从而理解多知识库配置互不覆盖"),
           ("state-diff", "自检命中与未命中时的管线选择",
            "让读者看到 self_cognition 返回真值就直接当答案，从而理解元问题不会进入正常检索链")]),
 
@@ -409,7 +409,7 @@ GROUPS = [
         ("MCP 工具服务器与异步任务",
          "服务层把问答暴露为接口，异步任务管理器跟踪长任务状态，MCP 工具把外部能力挂到执行器",
          [("arch-layers", "server→solver→pipeline→executor 的层次",
-           "让读者看到 KagMcpServer 暴露 qa-pipeline/kb-retrieve 工具、main_server 只做路由、真正逻辑在 do_qa_pipeline，从而理解接口层不承载业务状态"),
+           "让读者看到 KagMcpServer 暴露 qa-pipeline/kb-retrieve 工具、main_server.py 只做 HTTP 路由、真正逻辑在 do_qa_pipeline，从而理解接口层不承载业务状态"),
           ("step-machine", "任务入队→running→completed→TTL 过期的推进",
            "让读者看到 AsyncTaskManager 把结果放进 TTLCache、worker 先写 running 再执行并改 completed，从而理解长问答的状态查询与结果淘汰走同一 cache"),
           ("graph-relate", "McpExecutor 到 MCPClient 的调用指向",

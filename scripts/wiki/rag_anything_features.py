@@ -107,7 +107,7 @@ GROUPS = [
          [("flow-chart", "audio_deps_available 按 local/online/custom 的分支",
            "让读者看到 online 直接返回 True、custom 检查 callable、local 才 find_spec faster_whisper，从而理解不同 ASR 模式的依赖边界"),
           ("matrix-grid", "五种模态处理器与 caption 函数的对应格",
-           "让读者看到 image/video 用 vision_func 而 table/equation/audio 用 llm_func，从而理解模态决定调哪个模型"),
+           "让读者看到 image/video 用 vision_model_func 而 table/equation/audio 用 llm_model_func，从而理解模态决定调哪个模型"),
           ("collection-state", "modal_processors 字典的最终键集合",
            "让读者看到 generic 总是作为 fallback 存在，从而理解未知模态不会无处可去")]),
 
@@ -306,7 +306,7 @@ GROUPS = [
         ("视频场景检测、双通道对齐与窗口规划",
          "长视频先切场景、抽关键帧与音轨，再把视觉描述与语音片段按时间对齐，最后受场景数与 token 双重预算约束",
          [("arch-layers", "SceneDetect/OpenCV/VLM/ASR 四层来源",
-           "让读者看到视觉与语音分别产出 segments 再 merge_channels，从而理解双通道不是简单拼接文本"),
+           "让读者看到视觉与语音分别产出 segments 再 _merge_channels，从而理解双通道不是简单拼接文本"),
           ("timeline-gantt", "场景区间与语音片段在时间轴上的重叠",
            "让读者看到落在场景外的语音变成 audio-only 行，从而理解开头/中间/结尾的空白语音都不丢"),
           ("step-machine", "_plan_windows 按 max_scenes 与预算切窗的推进",
@@ -347,7 +347,7 @@ GROUPS = [
           ("flow-chart", "legacy caption 共享 chunk id 时的拒绝分支",
            "让读者看到跨文档共享旧 id 直接报错要求重建，从而理解删除不会误伤别人的实体"),
           ("state-diff", "删除前后 entity_chunks 与 entities_vdb 的内容",
-           "让读者看到存活 caption 被重放并受 source_ids_limit 约束，从而理解共享实体不会因一方删除而失去来源")]),
+           "让读者看到存活 caption 被重放并受 source_ids_limit_method 约束，从而理解共享实体不会因一方删除而失去来源")]),
     ]),
 
     ("G 查询", [

@@ -250,7 +250,7 @@ GROUPS = [
 
         ("批次切块与 chunk 元数据注入",
          "每个切块在写入向量库前被补上源文件标识：_data_point_fqn、_data_point_hash、路径与数据源 FQN",
-         [("struct-layout", "enrich_chunk 写入的四类元数据键",
+         [("struct-layout", "enrich_chunk_with_data_point_metadata 写入的四类元数据键",
            "让读者看到数据源 FQN 用下划线开头而其余用常量键，从而理解检索过滤与展示各用哪一字段"),
           ("array-segments", "切块列表到 documents_to_be_upserted 的拼接",
            "让读者看到一批多个文件的切块被 extend 到同一列表，从而理解 upsert 粒度是批而不是文件"),

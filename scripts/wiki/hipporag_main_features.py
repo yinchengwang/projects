@@ -86,7 +86,7 @@ GROUPS = [
         ("组件注入与 index_identity 责任绑定",
          "高级用户可以注入自己的嵌入模型、抽取 LLM 和预处理器；系统要求同时给出 index_identity，避免别人复用不兼容的旧索引",
          [("graph-relate", "注入组件、index_identity 与持有标记的指向",
-           "让读者看到注入任一组件就把 _owns_* 置为 False 且必须显式给 identity，从而理解 close 时为什么不会误关用户对象"),
+           "让读者看到注入 extraction_llm/qa_llm 时把 _owns_llm_model 置 False、注入 embedding_model 时把 _owns_embedding_model 置 False 且必须显式给 identity，从而理解 close 时为什么不会误关用户对象"),
           ("state-diff", "缺 identity 被拒与带 identity 放行的两种构造",
            "让读者看到 injected_index_producer 为真而 index_identity 为空时直接 ValueError，从而理解责任绑定是硬门禁而不是日志提示"),
           ("sequence-diagram", "__init__ 中模型、图、三库与 manifest 的构造顺序",
@@ -291,7 +291,7 @@ GROUPS = [
           ("flow-chart", "linking_top_k 小于等于零的短路出口",
            "让读者看到关掉链接就直接返回空数组，从而理解 DPR 模式根本不进入事实通路"),
           ("array-segments", "fact_embeddings 矩阵与打分向量的对应",
-           "让读者看到一行向量对应一个 fact_node_key，从而理解分数下标为什么能直接回查事实文本")]),
+           "让读者看到一行向量对应一个 fact_node_keys 中的事实 id，从而理解分数下标为什么能直接回查事实文本")]),
 
         ("DSPyFilter 事实重排",
          "候选三元组先按向量分数取前 k，再交给 LLM 按提示模板过滤；模型回吐的事实用近似字符串匹配回原候选",
