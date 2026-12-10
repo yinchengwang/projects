@@ -352,12 +352,12 @@ GROUPS = [
            "让读者看到 store 只在反向消费，从而理解前向图不会被反向缓存污染")]),
 
         ("CPU offload 与通信缓冲的量化标记",
-         "激活 offload 时保留量化元数据；userbuffer all-gather 用 is_ub_fp8 判断缓冲里装的是不是 FP8",
+         "激活 offload 时保留量化元数据；userbuffer all-gather 用 is_fp8_ubuf 判断缓冲里装的是不是 FP8",
          [("arch-layers", "模块层、通信层与缓冲层的归属",
            "让读者看到 TE 模块只发起通信、缓冲布局由公共层定义，从而理解前端不自己拼 NCCL 消息"),
           ("state-diff", "offload 前后设备上的张量与元数据",
            "让读者看到数据离开 GPU 而 scale_inv 仍在设备侧，从而理解恢复时不必重算缩放"),
-          ("flow-chart", "is_ub_fp8 命中与未命中的聚合差异",
+          ("flow-chart", "is_fp8_ubuf 命中与未命中的聚合差异",
            "让读者看到 FP8 缓冲走专门的 all-gather 路径，从而理解按字节聚合不会破坏缩放对齐")]),
     ]),
 
@@ -369,7 +369,7 @@ GROUPS = [
           ("tree-ops", "nvte_get_qkv_layout_group→get_qkv_format 的下切路径",
            "让读者看到先归族再取格式的两步查询，从而理解 Q/K/V 各自格式可以从同一个布局解出"),
           ("state-diff", "SBHD 与 THD 的 padding 表示差异",
-           "让读者看到 THD 用 cu_seqlens 表达变长，从而理解 padded 与 packed 序列不能共用同一套 Korn"),
+           "让读者看到 THD 用 cu_seqlens 表达变长，从而理解 padded 与 packed 序列不能共用同一套 kernel"),
           ("struct-layout", "Paged_KV 布局的 page_table 间接层",
            "让读者看到 KV 张量经页表间接寻址，从而理解推理期 KV cache 不需要连续内存")]),
 
@@ -488,7 +488,7 @@ GROUPS = [
 
         ("autocast 的进入、calibrating 与退出",
          "上下文管理器保存旧状态、压入新配方，calibrating 时只统计 amax 不真正量化",
-         [("step-machine", "save_state→autocast_enter→执行→restore→exit 的推进",
+         [("step-machine", "get_autocast_state→autocast_enter→执行→restore→exit 的推进",
            "让读者看到 __exit__ 在 finally 里清空 _fp8_state，从而理解异常路径也不会把实例卡成‘已进入’"),
           ("state-diff", "进入前后全局量化状态的字段",
            "让读者看到 enabled/calibrating/recipe/group 同时切换，从而理解嵌套区域能完整还原"),

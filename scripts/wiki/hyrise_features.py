@@ -299,7 +299,7 @@ GROUPS = [
         ("Insert 的两阶段行分配与数据写入",
          "插入先在锁内保留行并写 tid，再在锁外写值；提交才把 begin_cid 落到 commit id",
          [("step-machine", "保留行→写 tid→扩容段→写值→提交 的推进",
-           "让读者看到 get_append_mutex 只覆盖第一阶段，从而理解锁持有时间为什么短"),
+           "让读者看到 acquire_append_mutex 只覆盖第一阶段，从而理解锁持有时间为什么短"),
           ("timeline-gantt", "多个插入并发时的段 resize 重叠",
            "让读者看到反向列顺序 resize 且第一列最后，从而理解新行数何时对外可见"),
           ("state-diff", "提交与回滚时三向量的不同终态",
