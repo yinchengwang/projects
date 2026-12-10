@@ -107,10 +107,14 @@ test("浮层挂 body 且带边缘翻转", function () {
   assert.ok(/top\s*\+\s*fh\s*>\s*window\.innerHeight/.test(js), "缺底部边缘翻转")
 })
 
-test("拖宽与拖排都走 Pointer Events 且用 setPointerCapture", function () {
+test("拖宽走 Pointer Events 且用 setPointerCapture", function () {
   assert.ok(/rz\.addEventListener\("pointerdown"/.test(js), "缺拖宽 pointerdown")
   assert.ok(/setPointerCapture\(e\.pointerId\)/.test(js), "没用 setPointerCapture")
-  assert.ok(/e\.pointerType\s*===\s*"touch"/.test(js), "触摸排序没让位给滚动")
+})
+
+test("排序触摸不接管（Task 8）", function () {
+  assert.ok(/function onRowDown[\s\S]{0,300}e\.pointerType\s*===\s*"touch"/.test(js),
+    "Task 8 排序未在 onRowDown 中让位给触摸滚动")
 })
 
 test("排序用 Web Animations，不写 inline transform", function () {

@@ -410,7 +410,6 @@
 
     function begin (e) {
       if (e.button !== 0) return
-      if (e.pointerType === "touch") return // 触摸优先保证滚动
       dragging = true
       startX = e.clientX
       startW = state.width || W_DEFAULT
