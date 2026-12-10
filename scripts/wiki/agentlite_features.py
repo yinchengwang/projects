@@ -348,7 +348,7 @@ GROUPS = [
           ("state-diff", "PROMPT_DEBUG_FLAG 开关下日志文件的条目差异",
            "让读者看到关闭时 get_prompt/get_llm_output 不落盘、打开才写，从而理解默认日志里看不到原始 prompt"),
           ("array-segments", "一条终端日志里颜色码与正文的分段",
-           "让读者看到 str_color_remove 用 ANSI 正则去色后写文件，从而理解终端可读与文件干净可以兼得")]),
+           "让读者看到 str_color_remove 用 \\x1B 正则去色后写文件，从而理解终端可读与文件干净可以兼得")]),
 
         ("基准与示例：四套评测与动作模板复用",
          "开发者照 benchmark 里的四套评测和 example 里的搜索/天气示例，直接复用 BaseAction 模板搭自己的 agent",

@@ -362,7 +362,7 @@ GROUPS = [
           ("state-diff", "一个槽从占用到释放的状态变化",
            "让读者看到 peer 消费后槽被归还，从而理解超出在途上限为何必须等待")]),
 
-        ("DeepJIT 运行时编译与缓存",
+        ("deep_jit::Runtime 运行时编译与缓存",
          "安装时只编 host 扩展，GPU 内核在首次使用时按当前拓扑编译并落到缓存，换卡不必重编 wheel",
          [("arch-layers", "Python buffer 到 JIT 模板到 NVCC 的依赖方向",
            "让读者看到 csrc/kernels 只生成 std::format 源码字符串、编译交给 DeepJIT，从而理解安装期为何不需要目标 GPU"),

@@ -336,7 +336,7 @@ GROUPS = [
            "让读者看到 runMigrationSession 同时握着 session 与 validate 回调，从而理解写权限与验证结果必须由同一层裁决"),
           ("flow-chart", "deadline、缺 Self-audit 与 outcome 不一致的失败出口",
            "让读者看到三种失败各自关写权限或抛 SyncError，从而理解卡住的会话不会继续改文件"),
-          ("collection-state", "PERMISSION 允许与拒绝的请求种类集合",
+          ("collection-state", "permissionFor 允许与拒绝的请求种类集合",
            "让读者看到 read 只放行仓内真实路径、write 只在写权限开启且限于样例根，从而理解工具调用被沙箱约束")]),
 
         ("遥测：追踪、指标与日志",
