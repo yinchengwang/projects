@@ -70,10 +70,14 @@ Wiki 检索      /wiki/                 （无二级）
 **做法**：`grid-template-rows: 0fr → 1fr`，不写 `max-height` 魔数。
 
 ```css
-.nav-sec-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 300ms }
-.nav-sec.is-open > .nav-sec-body { grid-template-rows: 1fr }
-.nav-sec-inner { min-height: 0; overflow: hidden }
+/* 收起 / 展开 / 裁剪只在增强态生效；无 JS 时 .nav-sec-inner 只做竖排，二级全展开 */
+.app-side--enh .nav-sec-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 300ms }
+.app-side--enh .nav-sec.is-open > .nav-sec-body { grid-template-rows: 1fr }
+.app-side--enh .nav-sec-body > .nav-sec-inner { min-height: 0; overflow: hidden }
+.nav-sec-inner { display: flex; flex-direction: column; gap: 2px }
 ```
+
+> 渐进增强护栏：裸选择器（无 `.app-side--enh`）不得写 `grid-template-rows: 0fr` / `overflow: hidden` / `min-height: 0`，否则无 JS 时二级菜单被压成 0 高度。
 
 - 子项依次入场：每行写 `--i`，`transition-delay: calc(var(--i) * 26ms + 40ms)`；收起时延迟归零，整组一起收。
 - 单开（手风琴语义）：展开一个自动关掉兄弟，避免首页 7 个组同时撑开。
@@ -138,12 +142,12 @@ Wiki 检索      /wiki/                 （无二级）
 {
   "collapsed": false,
   "width": 216,
-  "open": { "/workbench/": true },
-  "order": { "/workbench/": ["/workbench/pages/tech/index", "..."] }
+  "open": { "workbench": true },
+  "order": { "workbench": ["tech", "life"] }
 }
 ```
 
-写入点只有三处：折叠切换、拖宽结束、手风琴开合与排序落定。读取失败（隐私模式、脏数据）一律回落默认值，不抛错。
+写入点只有三处：折叠切换、拖宽结束、手风琴开合与排序落定。读取失败（隐私模式、脏数据）一律回落默认值，不抛错。`open` / `order` 的键统一取 `data-sec` 值（如 `"workbench"`），不是 href。
 
 ## 7. DOM 契约
 
@@ -200,8 +204,8 @@ Wiki 检索      /wiki/                 （无二级）
 
 | 文件 | 变更 |
 | --- | --- |
-| `client/sidebar.css` | 新增，交互层样式，选择器全部挂在 `.app-side--enh` 下（当前重做版 478 行，原稿 613 行） |
-| `client/sidebar.js` | 新增，增强脚本（当前重做版 894 行，原稿 877 行，零依赖） |
+| `client/sidebar.css` | 新增，交互层样式，选择器全部挂在 `.app-side--enh` 下（当前重做版 597 行，原稿 613 行） |
+| `client/sidebar.js` | 新增，增强脚本（当前重做版 914 行，原稿 877 行，零依赖） |
 | `client/nav.js` | 暴露 `window.UpupNav`，`highlight()` 支持传根节点并写 `aria-current` |
 | `client/home.js` | 登录文案改写 `.nav-label`，避免破坏图标结构 |
 | `client/index.html` | 侧栏改为两层结构；修复 6 处中文乱码 |
@@ -221,4 +225,4 @@ Wiki 检索      /wiki/                 （无二级）
 - [x] ≤860px 与无 JS 两种降级路径表现正常
 - [x] `node tests/web/run-all.js` 全绿
 
-**验证依据**：`node tests/web/sidebar.test.js` 16 条契约护栏全绿；`node tests/web/run-all.js` 62 组全绿（2026-12-10 实测，exit code 0）。动画手感由浏览器人工验收，自动化只守结构契约。
+**验证依据**：`node tests/web/sidebar.test.js` 17 条契约护栏全绿（含无 JS 降级护栏）；`node tests/web/run-all.js` 全绿（2026-12-10 实测，exit code 0）。动画手感由浏览器人工验收，自动化只守结构契约。
