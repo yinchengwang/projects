@@ -247,7 +247,7 @@ GROUPS = [
          [("curve-plot", "border value 收紧时扫描量与延迟的变化",
            "让读者看到边界越紧游标越短，从而理解范围条件为什么能减少排序成本"),
           ("step-machine", "PGrnFillBorder 从扫描键填入 min/max 边界的推进",
-           "让读者看到只有 PGrnIsMeaningfulBorderValue 为真才填，从而理解 NULL 边界不会被当成有效区间"),
+           "让读者看到只有 PGrnIsMeaningfullMaxBorderValue 与 PGrnIsMeaningfullMinBorderValue 判定为真才填，从而理解 NULL 边界不会被当成有效区间"),
           ("state-diff", "设置边界前后 tableCursor 的枚举范围差异",
            "让读者看到游标只在区间内移动，从而理解范围查询不会扫完整张表")]),
 
