@@ -75,11 +75,16 @@ LocalBarrierManager::collect 回报，最后 pop_barrier_to_complete 与 state s
 回 BarrierCompleteResponse，横跨 5 个文件；一条 chunk 从 HashDataDispatcher 按 vnode
 切分、经 Permits 背压、到 StateTable::write_chunk、MemTable drain 成 SharedBufferBatch、
 上传并压实进 sstable，同样是多状态长链。单个字段声明或单个小 handler 留作标准页。
+现役白名单为 14 条深页 / 96 条标准页（共 110 页、330 张图），由 `totals()` 自动算出。
 """
 # 深页白名单：跨多文件、多次状态跃迁、失败模式多的机制链。
-# 复核源码后只保留下面 10 条——每条都横跨 ≥3 个文件、含 ≥2 次状态跃迁与失败分支；
-# 水印暂存、单机 actor 循环、单个字段声明等虽然挂在核心路径上，但正文 2,500 字
-# 说不完，留作标准页。
+# 复核源码后共保留 14 条。barrier 侧 10 条每条都横跨 ≥3 个文件、含 ≥2 次状态跃迁与
+# 失败分支；水印侧的 4 条（BufferedWatermarks / check_watermark_heap /
+# MAX_STAGED_WATERMARKS_PER_INPUT / CommitAndYieldBarrier）虽以
+# src/stream/src/executor/watermark/mod.rs 为核心定义，但被
+# executor/mod.rs 的 DynamicReceivers、hash_join、asof_join 三处消费，且各自含
+# 明确的多状态跃迁（in_heap 翻转、堆内补位、cap 丢最旧、提交级别切换），故进深页。
+# 单机 actor 循环、单个字段声明等仍留作标准页。
 DEEP = {
     "DynamicReceivers.poll_next 的阻塞与放行",
     "LocalBarrierManager 的事件桥",
@@ -91,6 +96,10 @@ DEEP = {
     "MaterializeExecutor 的五态机",
     "RefreshStart 与 LoadFinish 的握手",
     "SourceBackfillExecutor 的双流归并",
+    "BufferedWatermarks 的最小堆与暂存队列",
+    "check_watermark_heap 的发射条件",
+    "MAX_STAGED_WATERMARKS_PER_INPUT 的暂存上限",
+    "CommitAndYieldBarrier 的提交",
 }
 
 # (分组, [(特性, 用户能做什么, 图列表)])
@@ -312,7 +321,7 @@ GROUPS = [
          [("struct-layout", "LocalBarrierEvent 的主要变体与字段",
            "让读者看到每个变体都带 epoch 或 actor_id，从而理解 worker 能把事件归到正确 checkpoint"),
           ("matrix-grid", "事件变体 × 处理者的对照格",
-           "让读者看到进度事件走 update_* 系列、collected 走 collect，从而理解分派路径分明"),
+           "让读者看到进度事件走 update_create_mview_progress 等 update_* 方法、collected 走 collect，从而理解分派路径分明"),
           ("flow-chart", "worker 收到未知 term 与正常 term 的分支",
            "让读者看到 term 不匹配时忽略事件，从而理解 reset 期间的迟到事件无害")]),
 
@@ -392,7 +401,7 @@ GROUPS = [
 
         ("flush 的 MemTable drain 与 sanity check",
          "写操作先把 MemTable 里的 KeyOp 变成 SharedBufferValue，并对每条记录做一致性校验",
-         [("step-machine", "drain→遍历 KeyOp→do_*_sanity_check→flush_inner 的推进",
+         [("step-machine", "drain→遍历 KeyOp→do_insert_sanity_check / do_delete_sanity_check / do_update_sanity_check→flush_inner 的推进",
            "让读者看到 sanity check 在转换之前逐条进行，从而理解错序写入会在落盘前被发现"),
           ("matrix-grid", "Insert、Delete、Update × 生成的 SharedBufferValue",
            "让读者看到 Update 携带新值而旧值单列，从而理解 CDC 场景能保留变更前像"),
@@ -975,7 +984,7 @@ GROUPS = [
            "让读者看到完成后标记置位，从而理解不会重复处理同一分片")]),
 
         ("ChangeLogExecutor 的两种模式",
-         "普通模式直接透传变更，键控模式按 key _compact 并保留撤回，供下游 changelog 消费",
+         "普通模式直接透传变更，键控模式按 key 调 into_compacted_chunks_inline 压缩并保留撤回，供下游 changelog 消费",
          [("matrix-grid", "ChangeLogMode × 输出是否压缩的对照",
            "让读者看到 Keyed 才压缩，从而理解不同下游对撤回的需求不同"),
           ("flow-chart", "Keyed 与普通模式的分派",

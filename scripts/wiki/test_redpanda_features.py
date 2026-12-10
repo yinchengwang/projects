@@ -114,7 +114,7 @@ class TestRedpandaCoreCoverage(unittest.TestCase):
     """Kafka 兼容、日志段、raft、复制、seastar、压缩、消费者组必须在。"""
 
     CORE = [
-        "Kafka", "kafka", "ntp", "partition", "partition", "topic", "produce", "fetch",
+        "Kafka", "kafka", "ntp", "partition", "topic", "produce", "fetch",
         "acks", "high_watermark", "last_stable_offset", "log_start_offset",
         "日志段", "segment", "segment_appender", "index_state", "offset_tracker",
         "offset_to_filepos", "batch_cache",

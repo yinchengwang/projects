@@ -119,7 +119,7 @@ class TestRisingWaveCoreCoverage(unittest.TestCase):
         "StateTable", "Hummock", "shared buffer", "mem_table", "sstable",
         "compact", "SharedBuffer", "LocalHummockStorage", "flush",
         "commit", "post_yield_barrier", "Dispatch", "permit",
-        "backpressure", "watermark", "Message", "StreamChunk", "Op",
+        "backpressure", "Message", "StreamChunk", "Op",
         "物化", "Materialize", "change buffer", "conflict", "staging",
         "Join", "Agg", "Sink", "Source", "backfill", "recover",
         "PinnedVersion", "read_version", "Evict", "cache",

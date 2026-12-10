@@ -13,29 +13,31 @@ watermark 都是 Materialize 源码里真实存在的实体，不是串词。
 
 **源码锚点（实测自 D:\\opensource-repos\\stream\\materialize，
 repo_index.path_for('materialize')，repo_scale.py --show 为 1,140,444 行 /
-2,856 文件，T4-巨；门禁条目按 T3 放宽取 70–110）**：
+2,856 文件，T4-巨；门禁条目按 T3 放宽取 70–110。下面每条行数统一按
+non-blank（非空行）口径统计，与 `repo_scale.py` 的 count_lines 不同口径时以
+本处为准，避免拿 total 行数与 non-blank 行数混比）**：
 
 SQL 前端（adapter/src/coord/sequencer）：
   inner.rs                      3,257 行 —— sequence_* 命令分派
   inner/create_materialized_view.rs  983 行 —— explain/create 校验、select_timestamps、REFRESH
-  peek_sequencing.rs            2,229 行 —— peek 的排序与返回
+  peek_sequencing.rs            2,230 行（non-blank）—— peek 的排序与返回
   catalog/transact.rs           4,751 行 —— DDL 事务与目录落地
 
 compute（compute/src）：
-  render.rs                     2,273 行 —— build_compute_dataflow / render_plan_expr / oks-errs 双树
-  compute_state.rs              2,183 行 —— CreateDataflow/Schedule/AllowCompaction/Peek 命令
+  render.rs                     2,120 行 —— build_compute_dataflow / render_plan_expr / oks-errs 双树
+  compute_state.rs              1,970 行 —— CreateDataflow/Schedule/AllowCompaction/Peek 命令
   render/reduce.rs              2,790 行 —— ReducePlan / HierarchicalPlan / get_monoid
   sink/materialized_view_v2.rs  1,487 行 —— 自纠正 persist_sink 与 batch 描述
-  sink/correction.rs              460 行 —— Correction / consolidate_before / advance_since
+  sink/correction.rs              722 行 —— Correction / consolidate_before / advance_since
 
 storage（storage/src）：
   storage_state.rs              1,476 行 —— RunIngestion / RunSink / SuspendAndRestart
   render/persist_sink.rs        3,146 行 —— mint_batch_descriptions / write_batches / append_batches
   source/kafka.rs               2,049 行 —— KafkaSourceReader / resume upper
-  source/postgres/replication.rs 1,557 行 —— 复制槽与快照
+  source/postgres/replication.rs 1,573 行 —— 复制槽与快照
 
 persist（persist-client/src/internal）：
-  machine.rs                    3,222 行 —— Machine / compare_and_append / 幂等与不确定错误
+  machine.rs                    3,019 行 —— Machine / compare_and_append / 幂等与不确定错误
   state.rs                      4,360 行 —— HollowBatch / Since / CompareAndAppendBreak
   trace.rs                      2,565 行 —— Trace / push_batch / exert / apply_merge_res
   state_diff.rs                 1,658 行 —— StateDiff / ProtoStateFieldDiffs
@@ -44,7 +46,7 @@ persist（persist-client/src/internal）：
   persist/src/location.rs            —— Consensus::compare_and_set / Blob / SeqNo
 
 时间与集群（timely-util / cluster-controller / clusterd）：
-  timely-util/src/reclock.rs    1,821 行 —— reclock / remap_trace / reclocked_source_frontier
+  timely-util/src/reclock.rs    1,823 行 —— reclock / remap_trace / reclocked_source_frontier
   timely-util/src/columnar/batcher.rs 1,259 行 —— Chunker / ColumnChunker / ColumnMerger
   cluster-controller/src/strategy.rs 845 行 —— Baseline/Graceful/OnRefresh 三种策略
   clusterd/src/lib.rs                —— ComputeRuntimeRole / process_ordinal_from_hostname
@@ -54,18 +56,26 @@ persist（persist-client/src/internal）：
 create_materialized_view→controller→compute_state→render→persist_sink→Machine；
 一次 append 要跨 Indeterminate 重试、幂等判定、upper 冲突与 spine 合并。单个字段
 声明或单个 handler 留作标准页。DEEP 以 GROUPS 的下标挑选，保证标题逐字一致。
+现役白名单为 60 条深页 / 42 条标准页（共 102 页、226 张图），由 `totals()` 自动
+算出，改 `_DEEP_PICKS` 后无需手改数字。
 """
 
 # 按 (组下标, 特性下标) 选深页：跨多文件、多次状态跃迁、失败模式多的机制链。
+# 2026-12-11 复核：退掉 5 条只挂 2 张图、且核心机制只落在单个文件里的条目
+# （get_monoid → 只在 compute/src/render/reduce.rs；maybe_mint_batch_description →
+# 只在 compute/src/sink/materialized_view.rs；determine_dataflow_expiration →
+# 只在 compute/src/compute_state.rs；FueledMergeReq → 只在 persist-client/src/internal/trace.rs；
+# clusterd 进程角色 → 启动分支只在 clusterd/src/lib.rs），保留的每条都真的跨多文件
+# 或含多次状态跃迁。
 _DEEP_PICKS = {
     0: (0, 1, 2, 8, 11),
     1: (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13),
-    2: (0, 1, 3, 4, 5, 6, 7, 8, 9, 11),
+    2: (0, 1, 4, 5, 6, 7, 9),
     3: (0, 2, 3, 5, 7, 11),
     4: (0, 1, 2, 3, 4, 5, 6, 8, 9, 12, 13),
-    5: (0, 2, 3, 4, 5, 6, 8),
+    5: (0, 2, 4, 5, 6, 8),
     6: (0, 1, 2, 3, 4, 5, 6),
-    7: (0, 2, 3, 4, 5, 8, 9),
+    7: (2, 3, 4, 5, 8, 9),
 }
 
 # (分组, [(特性, 用户能做什么, 图列表)])
@@ -691,7 +701,7 @@ GROUPS = [
            "让读者看到广播早于渲染，从而理解所有 worker 看到同一份描述")]),
 
         ("Kafka 源 reader 与 resume upper",
-         "KafkaSourceReader 按分区消费，ResumeUpperProcessor 决定从哪里恢复",
+         "KafkaSourceReader 按分区消费，KafkaResumeUpperProcessor 决定从哪里恢复",
          [("collection-state", "分区与消费进度的快照",
            "让读者看到每个 pid 有独立进度，从而理解分区分配变化时的恢复粒度"),
           ("flow-chart", "恢复点选择的分支",
