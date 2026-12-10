@@ -119,6 +119,8 @@
   var originalHTML = ""
   var originalClass = ""
   var rafSync = 0
+  var suppressClick = false
+  var drag = null
   var toggleBtn = null
   var flyout = null
   var tip = null
@@ -187,6 +189,9 @@
     var inner = document.createElement("div")
     inner.className = "nav-sec-inner"
     items.forEach(function (a) { inner.appendChild(makeRow(a)) })
+    applyOrder(inner, key)
+    reindex(inner)
+    bindDrag(inner)
     sec.appendChild(inner)
     return sec
   }
@@ -232,6 +237,9 @@
       Array.prototype.forEach.call(Array.prototype.slice.call(body.querySelectorAll(".nav-item")), function (a) {
         inner.appendChild(makeRow(a))
       })
+      applyOrder(inner, key)
+      reindex(inner)
+      bindDrag(inner)
 
       var wrap = document.createElement("div")
       wrap.className = "nav-sec-body"
@@ -468,7 +476,137 @@
       follow(340)
     })
   }
-  function bindDrag (inner) {}
+  /* ------------------------------------------------------------ 拖拽排序 */
+
+  function reindex (inner) {
+    Array.prototype.forEach.call(inner.children, function (row, i) {
+      row.style.setProperty("--i", String(i))
+    })
+  }
+
+  function applyOrder (inner, key) {
+    var want = state.order[key]
+    if (!want || !want.length) return
+    var rows = Array.prototype.slice.call(inner.children)
+    var byKey = {}
+    rows.forEach(function (r) { if (!byKey[r.dataset.key]) byKey[r.dataset.key] = r })
+    want.forEach(function (k) {
+      var r = byKey[k]
+      if (r) { inner.appendChild(r); delete byKey[k] }
+    })
+    rows.forEach(function (r) { if (r.parentNode === inner) inner.appendChild(r) })
+  }
+
+  function persistOrder (inner) {
+    var sec = inner.closest(".nav-sec")
+    var key = sec ? sec.getAttribute("data-sec") : ""
+    if (!key) return
+    state.order[key] = Array.prototype.map.call(inner.children, function (r) { return r.dataset.key })
+    writeState()
+  }
+
+  function bindDrag (inner) {
+    inner.addEventListener("pointerdown", onRowDown)
+  }
+
+  function onRowDown (e) {
+    if (e.button !== 0) return
+    if (e.pointerType === "touch") return // 触摸优先保证滚动
+    if (side.classList.contains("is-collapsed")) return
+    if (e.target.closest(".nav-chev")) return
+    var row = e.target.closest(".nav-row")
+    if (!row || row.parentNode !== e.currentTarget) return
+
+    drag = { row: row, inner: e.currentTarget, y0: e.clientY, x0: e.clientX, on: false }
+    document.addEventListener("pointermove", onRowMove)
+    document.addEventListener("pointerup", onRowUp)
+    document.addEventListener("pointercancel", onRowUp)
+  }
+
+  function onRowMove (e) {
+    if (!drag) return
+
+    if (!drag.on) {
+      if (Math.abs(e.clientY - drag.y0) < 5) return
+      drag.on = true
+      drag.row.classList.add("is-dragging")
+      document.body.classList.add("sb-dragging")
+      suppressClick = true
+      try { drag.row.setPointerCapture(e.pointerId) } catch (err) { /* 忽略 */ }
+    }
+
+    var rows = Array.prototype.slice.call(drag.inner.children)
+    var ref = null
+    for (var i = 0; i < rows.length; i += 1) {
+      var r = rows[i]
+      if (r === drag.row) continue
+      var box = r.getBoundingClientRect()
+      if (e.clientY < box.top + box.height / 2) { ref = r; break }
+    }
+    if (ref === drag.row || ref === drag.row.nextElementSibling) return
+
+    var before = rows.map(function (r) { return r.getBoundingClientRect().top })
+    drag.inner.insertBefore(drag.row, ref)
+
+    rows.forEach(function (r, idx) {
+      if (r === drag.row) return
+      var dy = before[idx] - r.getBoundingClientRect().top
+      if (Math.abs(dy) > 1 && r.animate) {
+        r.animate(
+          [{ transform: "translateY(" + dy + "px)" }, { transform: "translateY(0)" }],
+          { duration: 200, easing: "cubic-bezier(.2,.8,.25,1)" }
+        )
+      }
+    })
+    reindex(drag.inner)
+  }
+
+  function onRowUp () {
+    document.removeEventListener("pointermove", onRowMove)
+    document.removeEventListener("pointerup", onRowUp)
+    document.removeEventListener("pointercancel", onRowUp)
+    if (drag && drag.on) {
+      drag.row.classList.remove("is-dragging")
+      document.body.classList.remove("sb-dragging")
+      persistOrder(drag.inner)
+      syncIndicator()
+      // click 在 pointerup 之后同步派发，这里放下一轮再解除抑制
+      setTimeout(function () { suppressClick = false }, 0)
+    }
+    drag = null
+  }
+
+  /** 键盘排序：Alt + ↑/↓ 把当前项上移 / 下移一格 */
+  function onRowKeydown (e) {
+    if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return
+    if (side.classList.contains("is-collapsed")) return
+    var row = e.target.closest(".nav-row")
+    if (!row) return
+    var inner = row.parentNode
+    if (!inner || !inner.classList.contains("nav-sec-inner")) return
+    e.preventDefault()
+
+    var sib = e.key === "ArrowUp" ? row.previousElementSibling : row.nextElementSibling
+    if (!sib) return
+    var before = Array.prototype.map.call(inner.children, function (r) { return r.getBoundingClientRect().top })
+    if (e.key === "ArrowUp") inner.insertBefore(row, sib)
+    else inner.insertBefore(sib, row)
+
+    Array.prototype.forEach.call(inner.children, function (r, idx) {
+      var dy = before[idx] - r.getBoundingClientRect().top
+      if (Math.abs(dy) > 1 && r.animate) {
+        r.animate(
+          [{ transform: "translateY(" + dy + "px)" }, { transform: "translateY(0)" }],
+          { duration: 180, easing: "cubic-bezier(.2,.8,.25,1)" }
+        )
+      }
+    })
+    reindex(inner)
+    persistOrder(inner)
+    syncIndicator()
+    var link = row.querySelector(".nav-item")
+    if (link) link.focus()
+  }
 
   /* ---------------------------------------------------------- 浮出菜单 */
 
@@ -600,7 +738,15 @@
     })
   }
 
-  function bindGlobal () {}
+  function bindGlobal () {
+    // 拖拽落定后的那一次 click 属于误触，capture 阶段拦掉，再交还后续事件
+    document.addEventListener("click", function (e) {
+      if (!suppressClick) return
+      e.preventDefault()
+      e.stopPropagation()
+      suppressClick = false
+    }, true)
+  }
 
   /* ------------------------------------------------------------ 装配 */
 
@@ -641,6 +787,7 @@
 
     bindResizer()
 
+    side.addEventListener("keydown", onRowKeydown)
     side.addEventListener("focusin", function (e) {
       if (!side.classList.contains("is-collapsed")) return
       var row = e.target.closest && e.target.closest(".nav-row")
