@@ -147,7 +147,7 @@ GROUPS = [
           ("struct-layout", "sb_barrier_t 里 count、init_count、serial 与 error 的字段排布",
            "让读者看到 serial 与 error 独立于 count，从而理解回调失败能让所有等待者一起收到 -1 而不是部分线程继续跑"),
           ("state-diff", "回调返回非零前后 barrier->error 与各等待者返回值的差异",
-           "让读者看到 cb 完成才 broadcast、回调失败则所有等待者一起收到 -1，从而理解初始化失败不会演变成半边线程先开跑"),
+           "让读者看到最后一个到达者先 broadcast 唤醒等待者、再调用 cb 设置错误状态，从而理解初始化失败时醒来的人仍能从 barrier->error 读到 -1、不会半边线程先开跑"),
           ("timeline-gantt", " worker 线程与 eventgen 线程在 worker_barrier 上的重叠",
            "让读者看到 barrier_threads 把主线程、工作线程与事件生成线程一并计入，从而理解限流模式下谁也算在起跑人数里")]),
 
