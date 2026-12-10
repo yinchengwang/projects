@@ -1,4 +1,4 @@
-﻿# upup 侧边栏交互设计
+# upup 侧边栏交互设计
 
 > **日期**：2026-12-09
 > **范围**：`apps/upup/client` 全站左侧导航（首页 + workbench / knowledge / aitimer / trip / games 五个模块外壳）
