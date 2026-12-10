@@ -850,6 +850,12 @@
 
   function teardown () {
     if (!side) return
+    // 先清掉悬停定时器与浮层拥有者，再移除 DOM，避免残留回调操作已卸载的节点
+    clearTimeout(flyTimer)
+    clearTimeout(tipTimer)
+    flyOwner = null
+    if (flyout) flyout.classList.remove("is-open")
+    if (tip) tip.classList.remove("is-open")
     side.innerHTML = originalHTML
     side.className = originalClass
     delete side.dataset.sb
@@ -868,13 +874,10 @@
     side = document.querySelector(".app-side")
     if (!side) return
     if (!side.querySelector(".app-nav")) return // study / wiki 自有一套侧栏，不接管
-    if (window.matchMedia && window.matchMedia(MOBILE).matches) return
 
-    enhance()
-    bindGlobal()
-
-    if (window.matchMedia) {
-      var mq = window.matchMedia(MOBILE)
+    // 先注册视口监听：窄屏冷启动时也要能收到「转宽」事件，再决定是否增强
+    var mq = window.matchMedia ? window.matchMedia(MOBILE) : null
+    if (mq) {
       var onChange = function (e) {
         if (e.matches) teardown()
         else { side.dataset.sb = ""; enhance() }
@@ -882,6 +885,10 @@
       if (mq.addEventListener) mq.addEventListener("change", onChange)
       else if (mq.addListener) mq.addListener(onChange)
     }
+
+    if (window.matchMedia && window.matchMedia(MOBILE).matches) return
+    enhance()
+    bindGlobal()
   }
 
   if (typeof document !== "undefined") {

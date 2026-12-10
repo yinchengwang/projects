@@ -89,10 +89,38 @@ test("指示器：单一 .nav-ind 且 .active 自身不带背景（不闪的关�
 })
 
 test("手风琴：grid-template-rows 0fr → 1fr，不用 max-height 魔数", function () {
-  assert.ok(/\.nav-sec-body\s*\{[^}]*grid-template-rows:\s*0fr/.test(css), "收起不是 0fr")
-  assert.ok(/\.nav-sec\.is-open\s*>\s*\.nav-sec-body\s*\{[^}]*grid-template-rows:\s*1fr/.test(css),
+  // 只匹配裸选择器：增强态的 .app-side--enh .nav-sec-body 允许 0fr（JS 运行时才生效）
+  assert.ok(/\.app-side--enh\s+\.nav-sec-body\s*\{[^}]*grid-template-rows:\s*0fr/.test(css),
+    "增强态收起不是 0fr")
+  assert.ok(/\.app-side--enh\s+\.nav-sec\.is-open\s*>\s*\.nav-sec-body\s*\{[^}]*grid-template-rows:\s*1fr/.test(css),
     "展开不是 1fr")
   assert.ok(!/max-height/.test(css), "出现了 max-height 魔数")
+})
+
+test("无 JS 降级：裸 .nav-sec-body 规则不含 grid-template-rows: 0fr", function () {
+  // 去掉注释后逐段扫描：只要选择器里没有 .app-side--enh，就不允许出现收起/裁剪/入场规则
+  var blocks = css.match(/[^{}]+\{[^{}]*\}/g) || []
+  var bare = blocks.filter(function (block) {
+    var selector = block.slice(0, block.indexOf("{"))
+    return !/app-side--enh/.test(selector) && /(^|[\s>,])\.nav-sec-body/.test(selector)
+  })
+  // 裸 .nav-sec-body 规则要么不存在，要么不得压成 0fr / 裁剪内容
+  assert.ok(bare.every(function (block) {
+    return !/grid-template-rows:\s*0fr|overflow:\s*hidden|min-height:\s*0/.test(block)
+  }), "裸 .nav-sec-body 规则会压成 0fr / 裁剪内容，无 JS 时二级菜单不可见")
+  assert.ok(/\.app-side--enh\s+\.nav-sec-body\s*\{[^}]*grid-template-rows:\s*0fr/.test(css),
+    "0fr 收起规则没挂在 .app-side--enh 下")
+  assert.ok(/\.app-side--enh\s+\.nav-sec-body\s*>\s*\.nav-sec-inner\s*\{[^}]*min-height:\s*0[^}]*overflow:\s*hidden/.test(css),
+    "裁剪规则未移到增强态")
+  // 增强态之外的 .nav-sec-inner 只做竖排，不能带裁剪
+  var inner = blocks.filter(function (block) {
+    var selector = block.slice(0, block.indexOf("{"))
+    return !/app-side--enh/.test(selector) && /(^|[\s>,])\.nav-sec-inner/.test(selector)
+  })
+  assert.ok(inner.length > 0 && inner.every(function (block) {
+    return /flex-direction:\s*column/.test(block) &&
+      !/grid-template-rows:\s*0fr|overflow:\s*hidden|min-height:\s*0/.test(block)
+  }), "裸 .nav-sec-inner 应只做竖排，不裁剪")
 })
 
 test("手风琴箭头有 aria-expanded 与 aria-controls，且目标节点有 id", function () {
