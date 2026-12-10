@@ -29,7 +29,7 @@
   mem0/client/main.py               2,312 行 —— MemoryClient / AsyncMemoryClient
   server/main.py                      560+ 行 —— REST 路由、鉴权、配置热更新
   全仓实测 503 文件 / 123,516 行；repo_scale.py --show mem0 判 T2-中档。
-  本清单 58 条（区间 42–72），深页 15 条。
+  本清单 48 条（区间 42–72），深页 15 条。
 
 **README 声明与源码实测的出入（写在前面，免得照 README 编条目）**：
   - README 宣传「Temporal Reasoning」「graph memory」是**托管平台**的能力；
@@ -62,7 +62,6 @@ DEEP = {
     "实体存储的精确匹配与语义去重",
     "作用域身份的构建与防篡改",
     "元数据过滤算子的翻译与逻辑组合",
-    "过期记忆的隐藏与 show_expired",
     "更新的原地重写与身份不可变",
     "删除的实体清理与历史补偿",
     "向量后端工厂与配置契约",
@@ -331,15 +330,6 @@ GROUPS = [
           ("flow-chart", "不支持的操作符直接抛错的分叉",
            "让读者看到未知算子在翻译期失败而不是静默忽略，从而理解拼错的操作符不会变成空过滤")]),
 
-        ("过期日期的隐藏与 show_expired",
-         "带 expiration_date 的记忆到期后默认从搜索与列表里消失，显式开关才能重新看到",
-         [("state-diff", "到期前后 _payload_is_expired 判定与结果可见性",
-           "让读者看到比较用的是 UTC 当天日期，从而理解跨时区调用在同一天边界可能不同"),
-          ("timeline-gantt", "写入、到期、被过滤三条时间线",
-           "让读者看到过期是读取时判定而非后台删除，从而理解数据仍在后端里"),
-          ("matrix-grid", "show_expired × 是否过期的四格可见性",
-           "让读者看到只有过期且不开开关才隐藏，从而理解历史记录不会因过期而丢")]),
-
         ("时间参数与衰减参数的拒绝路径",
          "OSS SDK 收到 timestamp、reference_date 或 decay 参数时直接抛说明性错误，不假装实现了平台的时间推理",
          [("flow-chart", "各入口对时间参数与 decay 参数的拒绝分支",
@@ -548,7 +538,7 @@ GROUPS = [
          [("graph-relate", "MemoryError 基类与子类的继承关系",
            "让读者看到所有子类共享同一个带建议的构造器，从而理解调用方能统一提取建议"),
           ("struct-layout", "异常里 error_code / details / suggestion 的字段顺序",
-           "让读者看到 ValidationError 用 VALIDATION_00N 分段，从而理解错误码能按类别聚合"),
+           "让读者看到 ValidationError 用 VALIDATION_001 / VALIDATION_002 / VALIDATION_003 三段，从而理解错误码能按类别聚合"),
           ("state-diff", "原始异常与转成 HTTP 状态码后的表现",
            "让读者看到 REST 层按异常类型映射 4xx/5xx，从而理解配置错误不会伪装成服务故障")]),
     ]),

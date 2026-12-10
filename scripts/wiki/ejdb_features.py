@@ -26,6 +26,7 @@ skip/limit/step 协议、双层读写锁与 WAL 拦截器上。
   src/jbr/jbr.c            1,163 行 —— HTTP/WebSocket 路由与分块流
   src/jbs/jbs.c             190 行 —— 独立服务进程与参数解析
    以上为核心文件；全仓 59 个源码文件 / 30,723 行，repo_scale 判为 T1-小档。
+   README 引用的查询语法文件 `jqp.leg` 未随本仓发布，阶段 B 源码落点应以公开的 `jqp.h` + `jql.c` 为准。
 
 **与同域前序项目的对照**：
   - leveldb 的 WAL 先行 + memtable + 分层文件 + 跨层归并 + 版本元数据链不是

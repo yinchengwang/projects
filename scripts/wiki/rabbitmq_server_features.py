@@ -237,7 +237,7 @@ GROUPS = [
            "让读者看到 ack 只改状态而不立刻删文件，从而理解空间回收要等 GC")]),
 
         ("classic queue 索引 v2 与 store v2",
-         "仲裁队列把消息 id、位置与确认状态放在索引；store v2 用段文件加偏移定位消息，索引段与 store 段一一对应，恢复由索引驱动",
+         "classic queue 把消息 id、位置与确认状态放在索引；store v2 用段文件加偏移定位消息，索引段与 store 段一一对应，恢复由索引驱动",
          [("struct-layout", "classic queue index v2 记录的 seq_id、location 与状态字段",
            "让读者看到 ENTRY_SIZE 是 32 字节、MAGIC 为 RCQI，从而理解索引文件能被按固定长度扫描恢复"),
           ("trace-path", "从索引段里的 location 到 store 段文件偏移的读取轨迹",
