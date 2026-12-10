@@ -1,4 +1,4 @@
-# upup 侧边栏交互设计
+﻿# upup 侧边栏交互设计
 
 > **日期**：2026-12-09
 > **范围**：`apps/upup/client` 全站左侧导航（首页 + workbench / knowledge / aitimer / trip / games 五个模块外壳）
@@ -205,7 +205,7 @@ Wiki 检索      /wiki/                 （无二级）
 | 文件 | 变更 |
 | --- | --- |
 | `client/sidebar.css` | 新增，交互层样式，选择器全部挂在 `.app-side--enh` 下（当前重做版 606 行，原稿 613 行） |
-| `client/sidebar.js` | 新增，增强脚本（当前重做版 922 行，原稿 877 行，零依赖） |
+| `client/sidebar.js` | 新增，增强脚本（当前重做版 946 行，原稿 877 行，零依赖） |
 | `client/nav.js` | 暴露 `window.UpupNav`，`highlight()` 支持传根节点并写 `aria-current` |
 | `client/home.js` | 登录文案改写 `.nav-label`，避免破坏图标结构 |
 | `client/index.html` | 侧栏改为两层结构；修复 6 处中文乱码 |
@@ -225,4 +225,4 @@ Wiki 检索      /wiki/                 （无二级）
 - [x] ≤860px 与无 JS 两种降级路径表现正常
 - [x] `node tests/web/run-all.js` 全绿
 
-**验证依据**：`node tests/web/sidebar.test.js` 18 条契约护栏全绿（含无 JS 降级护栏）；`node tests/web/run-all.js` 全绿（2026-12-10 实测，exit code 0）。动画手感由浏览器人工验收，自动化只守结构契约。
+**验证依据**：`node tests/web/sidebar.test.js` 20 条契约护栏全绿（含无 JS 降级护栏）；`node tests/web/run-all.js` 全绿（2026-12-10 实测，exit code 0）。动画手感由浏览器人工验收，自动化只守结构契约。
