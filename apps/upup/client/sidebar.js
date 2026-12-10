@@ -230,10 +230,15 @@
 
     if (parentLink) {
       var row = makeRow(parentLink)
-      row.classList.add("nav-row--parent")
-      if (body) row.appendChild(makeChevron(bodyId))
+      // 只有带二级的分组才是「父项」；叶子模块（学习中枢 / Wiki 检索）按普通行处理，
+      // 否则收起态点击会被 preventDefault 拦掉，而 showFlyout 又因没有二级直接返回 —— 完全不响应
+      if (body) {
+        row.classList.add("nav-row--parent")
+        row.appendChild(makeChevron(bodyId))
+      }
       sec.appendChild(row)
-      bindParentRow(row, sec)
+      if (body) bindParentRow(row, sec)
+      else bindLeafRow(row)
     }
 
     if (body) {
@@ -299,9 +304,13 @@
 
       if (active) {
         var row = active.closest(".nav-row")
-        if (row && row.getBoundingClientRect().height > 2) target = row
+        var owner = active.closest(".nav-sec")
+        // 收起用 grid-template-rows: 0fr 压外层，子行自身高度仍是 38px，
+        // 所以「行高 > 2」判不出折叠；以所属分组是否 is-open 为准
+        var isChild = row && owner && firstDirect(owner, "nav-row") !== row
+        var ownerOpen = owner && owner.classList.contains("is-open")
+        if (row && (!isChild || ownerOpen) && row.getBoundingClientRect().height > 2) target = row
         else {
-          var owner = active.closest(".nav-sec")
           var prow = owner ? firstDirect(owner, "nav-row") : null
           if (prow) target = prow
         }
@@ -743,6 +752,21 @@
       e.preventDefault()
       if (flyOwner === sec && flyout && flyout.classList.contains("is-open")) hideFlyout()
       else showFlyout(sec)
+    })
+  }
+
+  /**
+   * 叶子模块（没有二级的分组）在收起态只出轻提示，不拦截点击 —— 直接跳转。
+   * 键盘 focusin / focusout 由 side 上的统一监听负责，这里只管指针，避免双份提示。
+   */
+  function bindLeafRow (row) {
+    row.addEventListener("pointerenter", function () {
+      if (!side.classList.contains("is-collapsed")) return
+      showTip(row)
+    })
+    row.addEventListener("pointerleave", function () {
+      if (!side.classList.contains("is-collapsed")) return
+      scheduleHideTip()
     })
   }
 

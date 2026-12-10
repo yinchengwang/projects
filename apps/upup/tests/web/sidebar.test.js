@@ -149,6 +149,24 @@ test("手风琴箭头有 aria-expanded 与 aria-controls，且目标节点有 id
   assert.ok(/wrap\.id\s*=/.test(js), ".nav-sec-body 没生成 id，aria-controls 悬空")
 })
 
+test("叶子模块按普通行处理：无二级组不打 nav-row--parent、不拦点击", function () {
+  // 只有带 .nav-sec-body 的分组才是「父项」；学习中枢 / Wiki 检索这类叶子模块
+  // 一旦被当成父项，收起态点击会被 preventDefault 拦掉，而 showFlyout 无二级又直接返回 —— 完全无响应
+  assert.ok(/if\s*\(body\)\s*\{\s*row\.classList\.add\("nav-row--parent"\)/.test(js),
+    "nav-row--parent 没和 body 判断绑定，叶子模块会被误标为父项")
+  assert.ok(/else\s+bindLeafRow\(row\)/.test(js), "叶子行没有单独绑定")
+  var leaf = (js.match(/function bindLeafRow[\s\S]*?\n  \}/) || [""])[0]
+  assert.ok(leaf && !/preventDefault/.test(leaf), "bindLeafRow 拦了点击，叶子模块将无法跳转")
+  assert.ok(leaf && /showTip\(row\)/.test(leaf), "bindLeafRow 收起态不出轻提示")
+})
+
+test("指示器：子行是否有效目标看所属分组 is-open，不靠行高判断", function () {
+  // 收起是 grid-template-rows: 0fr 压外层，子行自身高度仍是 38px，纯高度判断恒为真
+  var body = (js.match(/function syncIndicator[\s\S]*?\n  \}/) || [""])[0]
+  assert.ok(body && /is-open/.test(body), "syncIndicator 没按分组展开状态判断")
+  assert.ok(body && /firstDirect\(owner,\s*"nav-row"\)/.test(body), "没退回到分组父行")
+})
+
 test("浮层挂 body 且带边缘翻转", function () {
   assert.ok(/document\.body\.appendChild\(flyout\)/.test(js), "浮层没挂 body，会被 overflow 裁掉")
   assert.ok(/left\s*\+\s*fw\s*>\s*window\.innerWidth/.test(js), "缺右侧边缘翻转")
