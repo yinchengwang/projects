@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 Write 的八步：log 与 memtable 分别在哪步变</title>
+<!-- viz: project=leveldb feature=wal-first-put
+     source: db/db_impl.cc#DBImpl::Write
+     source: db/db_impl.cc#BuildBatchGroup
+     source: db/log_writer.cc#Writer::AddRecord
+     source: db/write_batch.cc#InsertInto
+     source: db/memtable.cc#MemTable::Add
+     source: db/version_set.h#SetLastSequence
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:820px){.two{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 11px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+
+  .track{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:8px;
+         background:#fff;display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot-line);background:#e8b3a6}
+
+  .entries{border:1px solid var(--cell-line,#c9dcd6);border-radius:6px;background:#fff;
+           padding:5px 7px;min-height:56px;font:10px/1.5 Consolas,monospace}
+  .entry{padding:2px 5px;border-radius:4px;margin:1px 0;background:#f2f7f5;color:#2c4a44;
+         white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .entry.new{background:#f8dfd7;box-shadow:inset 2px 0 0 var(--hot-line);font-weight:700}
+  .entry .sq{color:#8a6a3a;font-weight:700}
+  .empty{color:#a8b6b3;font-size:10.5px;padding:8px 2px}
+
+  .seqbox{margin-top:9px;display:flex;align-items:center;gap:8px;font:10.5px Consolas,monospace;
+          color:#3c5250;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+  .seqbox .v{font-weight:700;color:#14705a;font-size:12px}
+  .seqbox .v.hot{color:#b0563f}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 Put 的八步 —— 两份副本分别在哪一步变</h2>
+<div class="sub">每步只改一处。上面是 log 文件（按 32KB 块算占用），下面是 memtable 的跳表条目。橙色标出这一步动了的区域。</div>
+
+<div class="two">
+  <div class="panel">
+    <h3>log 文件（logfile_）</h3>
+    <div class="when" id="logWhen"></div>
+    <div class="track" id="track"></div>
+    <div class="seqbox">
+      <span>物理记录类型</span><span class="v" id="recType">—</span>
+      <span style="margin-left:auto">块内偏移</span><span class="v" id="blkOff">31 B</span>
+    </div>
+  </div>
+  <div class="panel">
+    <h3>memtable（mem_ 的跳表，按 InternalKey 排序）</h3>
+    <div class="when" id="memWhen"></div>
+    <div class="entries" id="entries"></div>
+    <div class="seqbox">
+      <span>versions_->last_sequence_</span><span class="v" id="lastSeq">41</span>
+    </div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  数据源只有一个 <code>STEPS</code> 数组。每步给出 log 增量 <code>dLog</code>（字节）、memtable 新增条目
+  <code>dEntry</code>、序号是否推进 <code>commit</code>。<b>只有第 4 步和第 6 步动字节，其余步只动内存里的标量</b>——
+  这个分布本身就是 WAL 先行的形状：写入的重头在日志那一侧，memtable 只接一份解析后的副本。
+</div>
+
+<script>
+var BLOCK = 32768;
+var LOG_START = 31;      // 起点：log 里已有一条 31 字节的物理记录
+var SEQ_START = 41;      // 起点：LastSequence 是 41
+var BATCH_BYTES = 31;    // 物理记录 31 B = 7 B 头 + 24 B 批次内容
+
+var BASE_ENTRIES = [
+  { k: "user:03", seq: 33, type: "value", vsz: 4 },
+  { k: "user:17", seq: 20, type: "value", vsz: 2 }
+];
+
+var STEPS = [
+  { title: "第 1 步：DB::Put 在栈上组一个单记录批次",
+    body: "batch.Put(key, value) 往 rep_ 末尾推入 1 字节 tag、varint 长度的 key、varint 长度的 value，并把 count 从 0 改成 1。此时既没有序号，也没有任何 I/O——批次纯粹是内存里的一段字节。",
+    sym: "WriteBatch::Put → SetCount(1) + push_back(kTypeValue)",
+    dLog: 0, dEntry: null, commit: false, hot: null },
+
+  { title: "第 2 步：入队并等到自己成为队首",
+    body: "Writer 在栈上造好，push_back 进 writers_。MakeRoomForWrite 转过一圈：bg_error_ 是空的、L0 文件数没到减速阈值、mem_ 用量远小于 write_buffer_size，于是直接 break。log 与 memtable 一个字节都没动。",
+    sym: "writers_.push_back(&w); MakeRoomForWrite(false)",
+    dLog: 0, dEntry: null, commit: false, hot: null },
+
+  { title: "第 3 步：合并相邻批次，把序号烧进批次头",
+    body: "BuildBatchGroup 看队里没有别的写者，直接返回调用方自己的批次（这时不做复制）。SetSequence 把 42 写进偏移 0 那 8 个字节，局部变量 last_sequence 被推到 42。但 versions_ 里还是 41——序号此时只是写在内存的批次头上。",
+    sym: "SetSequence(batch, 42); last_sequence += Count(batch)",
+    dLog: 0, dEntry: null, commit: false, hot: null },
+
+  { title: "第 4 步：解锁，AddRecord 追加一条物理记录",
+    body: "24 字节的批次内容加 7 字节头正好 31 字节，块内剩余 32737 字节，远大于它，所以是一整条 kFullType。头里 4 字节 CRC、2 字节长度、1 字节类型；CRC 覆盖类型字节本身加 payload。两次 Append（头、payload）之后还调了一次 Flush。",
+    sym: "log_->AddRecord(...) → EmitPhysicalRecord(kFullType, ptr, 24)",
+    dLog: BATCH_BYTES, dEntry: null, commit: false, hot: "log" },
+
+  { title: "第 5 步：sync=false，没有额外的 fsync",
+    body: "那一次 Flush 只是把字节交给操作系统页缓存：进程崩溃不丢，机器断电会丢。要真正落盘，options.sync 必须为真，此时才额外调 logfile_->Sync()。注意这两件事是两个不同的调用点——Flush 每条记录都做，Sync 只在要求时做。",
+    sym: "if (status.ok() && options.sync) logfile_->Sync()",
+    dLog: 0, dEntry: null, commit: false, hot: null },
+
+  { title: "第 6 步：日志成功之后才插 memtable",
+    body: "if (status.ok()) 才调 InsertInto——日志失败时内存里一条都不插，所以「报告失败但读者能看见」这种状态不可能出现。MemTable::Add 从 Arena 申请 encoded_len 字节，按 varint 长度、user key、8 字节 tag、varint 值长度、value 依次写入，然后把这段字节挂进跳表。",
+    sym: "if (status.ok()) InsertInto(batch, mem_) → MemTable::Add(42, kTypeValue, ...)",
+    dLog: 0, dEntry: { k: "user:17", seq: 42, type: "value", vsz: 9 }, commit: false, hot: "mem" },
+
+  { title: "第 7 步：重新上锁，推进 LastSequence",
+    body: "清掉临时批次，然后 SetLastSequence(42)。这一行就是「提交点」：读者再进来取快照，拿到的就是 42，能看见刚插进去的那条。SetLastSequence 里有一句 assert(s >= last_sequence_)——序号只许前进。",
+    sym: "versions_->SetLastSequence(42)",
+    dLog: 0, dEntry: null, commit: true, hot: "seq" },
+
+  { title: "第 8 步：先提交、后唤醒后继写者",
+    body: "从队首逐个 pop_front，给每个被合并的写者填 status 与 done 并 Signal；最后 Signal 新的队首。顺序不能反：先唤醒的话，后继可能在序号还没推进时就去读 LastSequence，重新领号时与前面那批撞车。",
+    sym: "ready->cv.Signal(); writers_.front()->cv.Signal()",
+    dLog: 0, dEntry: null, commit: false, hot: null }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function stateAt(upTo) {
+  var logBytes = LOG_START, lastSeq = SEQ_START;
+  var entries = BASE_ENTRIES.slice();
+  for (var i = 0; i <= upTo; i++) {
+    logBytes += STEPS[i].dLog || 0;
+    if (STEPS[i].dEntry) entries.push(STEPS[i].dEntry);
+    if (STEPS[i].commit) lastSeq += 1;
+  }
+  return { logBytes: logBytes, lastSeq: lastSeq, entries: entries };
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function render() {
+  var s = stateAt(index);
+  var step = STEPS[index];
+
+  // ---- log 轨道：当前 32KB 块内的占用（极小量给最小可见宽度，否则看不见）----
+  var hasBatch = s.logBytes > LOG_START;
+  var html = [];
+  html.push('<div class="seg data' + (step.hot === "log" ? " hot" : "") +
+    '" style="flex:0 0 auto;min-width:120px" title="上一条物理记录 31 B">' +
+    '<span class="lbl">已有记录</span><span class="num">' + LOG_START + " B</span></div>");
+  if (hasBatch) {
+    html.push('<div class="seg slot' + (step.hot === "log" ? " hot" : "") +
+      '" style="flex:0 0 auto;min-width:76px" title="本批次 31 B（实际占比 0.09%，此处为可见放大）">' +
+      '<span class="lbl">本批次</span><span class="num">' + (s.logBytes - LOG_START) + " B</span></div>");
+  }
+  html.push('<div class="seg free" style="flex:1 1 auto;min-width:40px" title="块内剩余 ' +
+    (BLOCK - s.logBytes) + ' B">' +
+    '<span class="lbl">块内空闲</span><span class="num">' + (BLOCK - s.logBytes) + " B</span></div>");
+  track.innerHTML = html.join("");
+
+  document.getElementById("recType").textContent = s.logBytes > LOG_START ? "kFullType" : "—";
+  document.getElementById("blkOff").textContent = s.logBytes + " B";
+  document.getElementById("logWhen").textContent =
+    "step " + (index + 1) + " · block_offset_ = " + s.logBytes + " / " + BLOCK;
+
+  // ---- memtable 条目 ----
+  var rows = [];
+  for (var e = 0; e < s.entries.length; e++) {
+    var en = s.entries[e];
+    var isNew = step.dEntry && e === s.entries.length - 1;
+    rows.push('<div class="entry' + (isNew && step.hot === "mem" ? " new" : "") + '">' +
+      esc(en.k) + ' <span class="sq">@' + en.seq + "</span> · " + esc(en.type) +
+      " · vlen=" + en.vsz + "</div>");
+  }
+  document.getElementById("entries").innerHTML = rows.length
+    ? rows.join("")
+    : '<div class="empty">（空）</div>';
+  document.getElementById("memWhen").textContent =
+    "step " + (index + 1) + " · 条目 " + s.entries.length + " 条，seq 降序";
+
+  // ---- 序号 ----
+  var seqEl = document.getElementById("lastSeq");
+  seqEl.textContent = String(s.lastSeq) + (s.lastSeq === SEQ_START ? "（未推进）" : "（已提交）");
+  seqEl.className = "v" + (step.hot === "seq" ? " hot" : "");
+
+  // ---- 说明 ----
+  explain.innerHTML =
+    '<div class="title">' + esc(step.title) + "</div>" +
+    '<div class="body">' + esc(step.body) + "</div>" +
+    '<div class="sym">' + esc(step.sym) + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  var d = [];
+  for (var j = 0; j < STEPS.length; j++) {
+    var cls = j < index ? "dot done" : (j === index ? "dot cur" : "dot");
+    d.push('<div class="' + cls + '" data-go="' + j + '" title="第 ' + (j + 1) + ' 步"></div>');
+  }
+  dots.innerHTML = d.join("");
+}
+
+var timer = null;
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto();
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto();
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+render();
+window.__viz = {
+  steps: STEPS,
+  go: function (i) {
+    index = Math.max(0, Math.min(STEPS.length - 1, i));
+    render();
+  },
+  get: function () { return index; },
+  state: function () { return stateAt(index); }
+};
+</script>
+</body>
+</html>

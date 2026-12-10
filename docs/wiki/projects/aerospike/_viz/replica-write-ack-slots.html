@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>rw_request 的目标表与完成位</title>
+<!-- viz: project=aerospike feature=replica-write-ack
+     source: as/include/transaction/rw_request.h#rw_request
+     source: as/include/transaction/rw_request.h#dest_complete
+     source: as/src/transaction/replica_write.c#repl_write_setup_rw
+     source: as/src/transaction/replica_write.c#repl_write_reset_replicas
+     source: as/src/transaction/rw_request_hash.c#handle_hot_key
+     source: as/include/fabric/hb.h#AS_CLUSTER_SZ
+     kind: collection-state
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--done:#8fc9b6;
+    --best:#176b55;--hot:#d0604f;--empty:#f8faf9;--warn:#a9762f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:60px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.done{background:var(--done)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .slot .idx{position:absolute;top:-1px;left:2px;font-size:7.5px;color:#a9b8b5}
+  .que{display:flex;flex-direction:column;gap:3px}
+  .qe{display:flex;align-items:center;gap:7px;border:1px solid var(--slotline);
+      border-radius:5px;background:#fff;padding:3px 8px;font-size:10px;
+      font-family:Consolas,monospace;color:#3c5250}
+  .qe b{color:#14513f}
+  .qe .who{min-width:64px;color:#5d716e}
+  .qe.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#fdf2ee}
+  .emptyq{font-size:10.5px;color:#a9b8b5;font-family:Consolas,monospace}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block;word-break:break-all}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .legend{display:flex;gap:13px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--slotline)}
+  .sw.used{background:var(--used)}.sw.done{background:var(--done)}
+  .sw.empty{background:var(--empty)}
+</style>
+</head>
+<body>
+<h2>集合状态：<code>rw_request</code> 里此刻装了什么</h2>
+<div class="sub">八个槽是 <code>AS_CLUSTER_SZ</code> 烧进结构体的结果。目标表与完成位一一对应，改成真就永不回退。</div>
+
+<div class="panel">
+  <div class="hd"><b>dest_nodes[] / dest_complete[]</b><span>下标 i 一一对应，改用 memcmp 判变更</span></div>
+  <div class="slots" id="dests"></div>
+  <div class="meter" id="destMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>wait_queue</b><span>同 digest 的第二笔起，只排队 64 字节事务头</span></div>
+  <div class="que" id="queue"></div>
+  <div class="meter" id="queueMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>response_db</b><span>ops 回复暂存，必须活到 ack 收齐</span></div>
+  <div id="resdb" style="font-size:10.5px;font-family:Consolas,monospace;color:#3c5250"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="legend">
+  <span><i class="sw used"></i>目标已登记，尚未回话</span>
+  <span><i class="sw done"></i>已回 ack（<code>dest_complete[i]=true</code>）</span>
+  <span><i class="sw empty"></i>空槽（<code>AS_CLUSTER_SZ=8</code> 之外不可扩）</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么完成位不会回退</b>：重传时 <code>repl_write_reset_replicas</code> 会重建整个数组，
+  但按 <b>节点 ID</b> 而不是下标把真值搬过去。按下标继承会让「B 回过话」被记到「C」头上，
+  凭空少等一个副本。
+</div>
+
+<script>
+// 六个阶段，与正文「一次操作里数据怎么变」的表格一一对应。
+// 节点只写 B/C 这种占位 ID，不假装是真实 cf_node 数值。
+var STEPS = [
+  {
+    title: "① 入口：账本建立，还没有目标",
+    dests: [{node:null,done:false},{node:null,done:false},{node:null,done:false},{node:null,done:false},
+            {node:null,done:false},{node:null,done:false},{node:null,done:false},{node:null,done:false}],
+    queue: [], resdb: "空（used_sz = 0）",
+    hot: {dests: [], queue: []},
+    body: "rw_request_create 把 n_dest_nodes 置 0、dest_msg 置空、xmit_ms 与 retry_interval_ms 都清零，tid 从全局原子计数器里取。此时账本刚插进哈希，还没有任何目标。",
+    sym: "rw->n_dest_nodes = 0; rw->xmit_ms = 0; rw->retry_interval_ms = 0; rw->tid = as_faa_uint32(&g_rw_tid, 1);"
+  },
+  {
+    title: "② 本地提交后定目标：两个槽被占上",
+    dests: [{node:"B",done:false},{node:"C",done:false},{node:null,done:false},{node:null,done:false},
+            {node:null,done:false},{node:null,done:false},{node:null,done:false},{node:null,done:false}],
+    queue: [], resdb: "空（keep_pickle 为真，picked 记录另存 rw->pickle）",
+    hot: {dests: [0,1], queue: []},
+    body: "as_partition_get_other_replicas 遍历分区副本数组、跳过自己，把 B、C 拷进来。n_dest_nodes=2，其余六个槽保持初值——它们不会被清零，因为判断只看前 n_dest_nodes 个。",
+    sym: "rw->n_dest_nodes = as_partition_get_other_replicas(tr->rsv.p, rw->dest_nodes);"
+  },
+  {
+    title: "③ 广播与退避起点：xmit_ms 已经排好",
+    dests: [{node:"B",done:false},{node:"C",done:false},{node:null,done:false},{node:null,done:false},
+            {node:null,done:false},{node:null,done:false},{node:null,done:false},{node:null,done:false}],
+    queue: [], resdb: "空",
+    hot: {dests: [0,1], queue: []},
+    body: "repl_write_setup_rw 把 dest_complete 前 n_dest_nodes 位清成假，然后排第一次重传：xmit_ms = now + transaction_retry_ms，退避起点也是这个值。默认 1002 毫秒，比 1000 毫秒的超时上限还晚。",
+    sym: "rw->xmit_ms = cf_getms() + g_config.transaction_retry_ms; rw->retry_interval_ms = g_config.transaction_retry_ms;"
+  },
+  {
+    title: "④ B 回 ack：第 0 位置真，第 1 位仍是假",
+    dests: [{node:"B",done:true},{node:"C",done:false},{node:null,done:false},{node:null,done:false},
+            {node:null,done:false},{node:null,done:false},{node:null,done:false},{node:null,done:false}],
+    queue: [], resdb: "空",
+    hot: {dests: [0], queue: []},
+    body: "七道校验全过之后才置位。置完立刻遍历全部目标，发现第 1 位还是假，于是解锁返回——这一次 ack 不产生任何可见效果，客户端还在等。",
+    sym: "rw->dest_complete[i] = true; for (j = 0; j < n_dest_nodes; j++) if (!rw->dest_complete[j]) { unlock; return; }"
+  },
+  {
+    title: "⑤ 热点 key 插入：第二笔写挂在队尾",
+    dests: [{node:"B",done:true},{node:"C",done:false},{node:null,done:false},{node:null,done:false},
+            {node:null,done:false},{node:null,done:false},{node:null,done:false},{node:null,done:false}],
+    queue: [{who:"client#2", note:"64B 事务头"}, {who:"client#3", note:"64B 事务头"}],
+    resdb: "空（第一笔的响应还没生成）",
+    hot: {dests: [], queue: [0,1]},
+    body: "同一个 digest 的第二、三笔写撞进哈希，handle_hot_key 把它们挂到这本账的 wait_queue 上。排队的只有 64 字节头（AS_TRANSACTION_HEAD_SIZE），消息体和分区预留都不进队列；超过 transaction_pending_limit 就直接回 AS_ERR_KEY_BUSY。",
+    sym: "rw_request_wait_q_push(rw0, tr); rw->wait_queue_depth++;  // 只拷 tr_head"
+  },
+  {
+    title: "⑥ C 回 ack：全齐，账本即将销毁",
+    dests: [{node:"B",done:true},{node:"C",done:true},{node:null,done:false},{node:null,done:false},
+            {node:null,done:false},{node:null,done:false},{node:null,done:false},{node:null,done:false}],
+    queue: [{who:"client#2", note:"等第一笔完成后重放"}, {who:"client#3", note:"等第一笔完成后重放"}],
+    resdb: "已交给 send_write_response(tr, &rw->response_db)",
+    hot: {dests: [1], queue: [0,1]},
+    body: "最后一位置真，回调把 from.any 搬走、发响应、删哈希项。账本析构时排队的元素被重新塞回服务线程队列并置上 FROM_FLAG_RESTART——第二笔写这时才真正开始，所以热点 key 的延迟是第一笔延迟乘以排队深度。",
+    sym: "rw_request_hash_delete(&hkey, rw);  // 析构里：tr->from_flags |= FROM_FLAG_RESTART; as_service_enqueue_internal_keyd(tr);"
+  }
+];
+
+var SLOTS = 8;   // AS_CLUSTER_SZ，fabric/hb.h 里默认 8
+var cur = 0;
+
+function renderDests(s) {
+  var html = "";
+  for (var i = 0; i < SLOTS; i++) {
+    var d = s.dests[i], cls = "slot";
+    if (!d.node) cls += " empty";
+    else cls += d.done ? " done" : " used";
+    if (s.hot.dests.indexOf(i) >= 0) cls += " hot";
+    html += '<div class="' + cls + '"><span class="idx">' + i + "</span>" +
+      (d.node
+        ? '<span class="id">' + d.node + "</span><span>" + (d.done ? "true" : "false") + "</span>"
+        : "<span>空</span>") + "</div>";
+  }
+  document.getElementById("dests").innerHTML = html;
+  var used = s.dests.filter(function (d) { return d.node; }).length;
+  var done = s.dests.filter(function (d) { return d.done; }).length;
+  document.getElementById("destMeter").textContent =
+    "n_dest_nodes = " + used + " · dest_complete 为真 " + done + " / " + used +
+    (used && done === used ? " · 全齐，可以回调" : used ? " · 未齐，继续等" : " · 无需复制");
+}
+
+function renderQueue(s) {
+  var el = document.getElementById("queue");
+  if (!s.queue.length) {
+    el.innerHTML = '<div class="emptyq">空（wait_queue_head = NULL，depth = 0）</div>';
+  } else {
+    el.innerHTML = s.queue.map(function (q, i) {
+      return '<div class="qe' + (s.hot.queue.indexOf(i) >= 0 ? " hot" : "") + '">' +
+        '<b>#' + (i + 1) + "</b><span class=\"who\">" + q.who + "</span><span>" + q.note + "</span></div>";
+    }).join("");
+  }
+  document.getElementById("queueMeter").textContent =
+    "wait_queue_depth = " + s.queue.length +
+    (s.queue.length ? " · 超过 transaction_pending_limit 时回 AS_ERR_KEY_BUSY" : "");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderDests(s);
+  renderQueue(s);
+  document.getElementById("resdb").textContent = s.resdb;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  clusterSz: SLOTS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

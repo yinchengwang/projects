@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写路径的拥有关系：Writer、writers_、log_、mem_ 与 VersionSet</title>
+<!-- viz: project=leveldb feature=wal-first-put
+     source: db/db_impl.h#Writer
+     source: db/db_impl.h#writers_
+     source: db/db_impl.h#log_
+     source: db/db_impl.h#MemTable
+     source: db/version_set.h#LastSequence
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto}
+  svg{display:block}
+
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:82px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+
+  .legend{display:flex;gap:16px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>写路径的拥有关系 —— 谁持有谁、谁只是借指针</h2>
+<div class="sub">点节点看它的真实字段与职责。边上的标签是字段名或方法名，不写「关联」这类空话。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="legend">
+  <span>边标签 = 真实字段名 / 方法名</span>
+  <span><code>Writer::batch</code> 是借来的裸指针，不拥有批次</span>
+</div>
+
+<div class="note">
+  这张图要回答的问题：<b>并发写为什么不需要给 memtable 单独加锁</b>。答案在边上——
+  <code>writers_</code> 里的每个 <code>Writer</code> 只借调用方的批次指针，真正的
+  <code>log_</code> 与 <code>mem_</code> 由 <code>DBImpl</code> 独占持有，所以只要队首写者
+  独占 I/O 段，就不会有两个线程同时改同一棵跳表。
+</div>
+
+<script>
+var W = 740, H = 398;
+
+var NODES = [
+  { id: "caller", label: "调用方线程", sub: "栈上 WriteBatch", x: 18, y: 26, w: 156, h: 48,
+    detail: { title: "调用方线程", meta: "WriteBatch batch;  Writer w;",
+      lines: [
+        "WriteBatch 通常建在自己的栈上，只活到 Write 返回。",
+        "Writer 结构也在自己的栈上，push_back 进队列的只是一个指向它的指针。",
+        "所以 Write 返回前这个栈帧不能被回收——同步调用天然满足。"
+      ] } },
+  { id: "writer", label: "Writer", sub: "batch / sync / done / cv", x: 240, y: 26, w: 172, h: 48,
+    detail: { title: "DBImpl::Writer", meta: "Status status; WriteBatch* batch; bool sync; bool done; port::CondVar cv;",
+      lines: [
+        "batch 是裸指针：不拥有 WriteBatch，也不延长它的寿命。",
+        "cv 绑定库的 mutex_，用于排队等待与前驱出队唤醒。",
+        "status 与 done 由队首写者代填，写者自己只负责等。"
+      ] } },
+  { id: "queue", label: "writers_", sub: "std::deque<Writer*>", x: 240, y: 140, w: 172, h: 48,
+    detail: { title: "DBImpl::writers_", meta: "std::deque<Writer*> GUARDED_BY(mutex_)",
+      lines: [
+        "写者队列，只有 front() 往前推进。",
+        "队首把相邻批次合并处理后，逐个 pop_front 并 Signal。",
+        "队列本身受 mutex_ 保护，入队出队不需要额外同步。"
+      ] } },
+  { id: "dbimpl", label: "DBImpl", sub: "mem_ / imm_ / log_ / logfile_", x: 480, y: 26, w: 210, h: 62,
+    detail: { title: "DBImpl", meta: "MemTable* mem_; MemTable* imm_; log::Writer* log_; WritableFile* logfile_;",
+      lines: [
+        "独占持有当前 memtable 与它的日志，两者成对切换。",
+        "切换在 MakeRoomForWrite 里：imm_ = mem_，mem_ = new MemTable(...)。",
+        "has_imm_ 是原子量，让后台线程不加锁就能发现「有冻结表待落盘」。"
+      ] } },
+  { id: "logw", label: "log_ (log::Writer)", sub: "block_offset_ / dest_", x: 480, y: 140, w: 210, h: 48,
+    detail: { title: "log::Writer", meta: "WritableFile* dest_; uint64_t block_offset_;",
+      lines: [
+        "只认一个 WritableFile*，不知道里面装的是 WriteBatch。",
+        "block_offset_ 记录当前 32KB 块内已用字节；块尾不足 7 字节就零填充。",
+        "恢复时用 dest_length % kBlockSize 接上已有文件的块内偏移。"
+      ] } },
+  { id: "memtable", label: "mem_ (MemTable)", sub: "Arena + SkipList", x: 480, y: 254, w: 210, h: 48,
+    detail: { title: "MemTable", meta: "KeyComparator comparator_; int refs_; Arena arena_; Table table_;",
+      lines: [
+        "Table 是 SkipList<const char*, KeyComparator>，节点全在 Arena 里。",
+        "refs_ 是引用计数：读者 Get 时先 Ref，读完 Unref，归零才析构。",
+        "节点一旦链接进跳表就不再改，所以读可并发、写必须独占。"
+      ] } },
+  { id: "versions", label: "VersionSet", sub: "last_sequence_ / next_file_number_", x: 40, y: 254, w: 216, h: 48,
+    detail: { title: "VersionSet", meta: "uint64_t last_sequence_; uint64_t next_file_number_;",
+      lines: [
+        "序号的唯一权威：LastSequence() 读，SetLastSequence() 写。",
+        "NewFileNumber() 分配文件号，log 文件与 SSTable 共用这一个计数器。",
+        "SetLastSequence 里断言只增不减，这是它的全部不变量。"
+      ] } }
+];
+
+var EDGES = [
+  { from: "caller", to: "writer",   label: "&w",               curve: 0 },
+  { from: "writer", to: "queue",    label: "push_back(&w)",    curve: 0 },
+  { from: "queue",  to: "dbimpl",   label: "front() 推进",      curve: 0 },
+  { from: "dbimpl", to: "logw",     label: "log_",             curve: 0 },
+  { from: "dbimpl", to: "memtable", label: "mem_",             curve: 0 },
+  { from: "dbimpl", to: "versions", label: "SetLastSequence",  curve: 26 },
+  { from: "writer", to: "versions", label: "batch->rep_",      curve: -40 }
+];
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgePath(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var cx = (from.x + to.x) / 2 + curve;
+  var cy = (from.y + to.y) / 2 - Math.abs(curve) * 0.35;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  var out = ['<svg viewBox="0 0 ' + W + " " + H + '" width="100%" height="' + H +
+             '" xmlns="http://www.w3.org/2000/svg">'];
+  for (var e = 0; e < EDGES.length; e++) {
+    var a = nodeById(EDGES[e].from), b = nodeById(EDGES[e].to);
+    if (!a || !b) continue;
+    var p = edgePath(a, b, EDGES[e].curve);
+    out.push('<path class="edge-line" data-edge="' + e + '" d="' + p.d + '"></path>');
+    out.push('<text class="edge-label" x="' + p.mid.x + '" y="' + (p.mid.y - 5) +
+             '" text-anchor="middle">' + esc(EDGES[e].label) + '</text>');
+  }
+  for (var n = 0; n < NODES.length; n++) {
+    var nd = NODES[n];
+    out.push('<g data-node="' + nd.id + '">');
+    out.push('<rect class="node-rect" x="' + nd.x + '" y="' + nd.y + '" width="' + nd.w +
+             '" height="' + nd.h + '" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    out.push('<text class="node-label" x="' + (nd.x + nd.w / 2) + '" y="' + (nd.y + 21) +
+             '" text-anchor="middle">' + esc(nd.label) + '</text>');
+    out.push('<text class="node-sub" x="' + (nd.x + nd.w / 2) + '" y="' + (nd.y + 36) +
+             '" text-anchor="middle">' + esc(nd.sub) + '</text>');
+    out.push('</g>');
+  }
+  out.push('</svg>');
+  document.getElementById("canvas").innerHTML = out.join("");
+  bind();
+}
+
+function bind() {
+  var groups = document.querySelectorAll("[data-node]");
+  for (var i = 0; i < groups.length; i++) {
+    groups[i].addEventListener("click", function () {
+      var n = nodeById(this.getAttribute("data-node"));
+      highlight(n.id);
+      showNode(n);
+    });
+  }
+}
+
+function highlight(id) {
+  var lines = document.querySelectorAll(".edge-line");
+  for (var i = 0; i < lines.length; i++) {
+    var e = EDGES[Number(lines[i].getAttribute("data-edge"))];
+    var on = e.from === id || e.to === id;
+    lines[i].setAttribute("class", "edge-line" + (on ? " hot" : ""));
+  }
+  var groups = document.querySelectorAll("[data-node]");
+  for (var g = 0; g < groups.length; g++) {
+    var nid = groups[g].getAttribute("data-node");
+    var related = nid === id;
+    for (var k = 0; k < EDGES.length; k++) {
+      if ((EDGES[k].from === id && EDGES[k].to === nid) ||
+          (EDGES[k].to === id && EDGES[k].from === nid)) related = true;
+    }
+    var rect = groups[g].querySelector(".node-rect");
+    rect.setAttribute("class", "node-rect" + (nid === id ? " hot" : ""));
+    groups[g].style.opacity = related ? "1" : "0.55";
+  }
+}
+
+function showNode(n) {
+  var out = [];
+  out.push('<span class="k">' + esc(n.detail.title) + '</span>');
+  out.push('<div class="meta">' + esc(n.detail.meta) + '</div>');
+  if (n.detail.lines && n.detail.lines.length) {
+    out.push('<ul>');
+    for (var i = 0; i < n.detail.lines.length; i++) out.push('<li>' + esc(n.detail.lines[i]) + '</li>');
+    out.push('</ul>');
+  }
+  var into = [], outof = [];
+  for (var e = 0; e < EDGES.length; e++) {
+    if (EDGES[e].to === n.id) into.push(EDGES[e]);
+    if (EDGES[e].from === n.id) outof.push(EDGES[e]);
+  }
+  if (into.length) {
+    var s1 = [];
+    for (var a = 0; a < into.length; a++) s1.push(esc(nodeById(into[a].from).label) + ' (' + esc(into[a].label) + ')');
+    out.push('<div style="margin-top:6px;font-size:11px;color:#5d716e">被谁指向：' + s1.join("、") + '</div>');
+  }
+  if (outof.length) {
+    var s2 = [];
+    for (var b = 0; b < outof.length; b++) s2.push(esc(nodeById(outof[b].to).label) + ' (' + esc(outof[b].label) + ')');
+    out.push('<div style="font-size:11px;color:#5d716e">指向谁：' + s2.join("、") + '</div>');
+  }
+  document.getElementById("detail").innerHTML = out.join("");
+}
+
+render();
+highlight("writer");
+showNode(nodeById("writer"));
+window.__viz = {
+  nodes: NODES, edges: EDGES,
+  show: function (id) { highlight(id); showNode(nodeById(id)); },
+  set: function () { return 0; },
+  get: function () { return 0; }
+};
+</script>
+</body>
+</html>

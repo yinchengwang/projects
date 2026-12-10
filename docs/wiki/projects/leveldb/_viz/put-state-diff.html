@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 Put 前后：log 文件与 memtable 各多出什么字节</title>
+<!-- viz: project=leveldb feature=wal-first-put
+     source: db/log_writer.cc#EmitPhysicalRecord
+     source: db/log_format.h#kHeaderSize
+     source: db/memtable.cc#MemTable::Add
+     source: db/write_batch.cc#WriteBatchInternal::SetSequence
+     source: db/version_set.h#SetLastSequence
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:860px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:7px}
+
+  .zone{margin-bottom:9px}
+  .zone .zt{font-size:10px;color:#5d716e;font-family:Consolas,monospace;margin-bottom:3px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{width:24px;height:28px;display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:0;left:1px;font-size:6.5px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px;width:34px}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 Put 前后 —— 两份副本各多出多少字节</h2>
+<div class="sub">左右并排，偏移相同的位置是同一个字节。灰色斜纹表示「这段省略了 N 字节」——不要让读者以为文件只有这么长。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>操作前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>操作后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw add"></i>本次新增</span>
+  <span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw del"></i>失效/被遮蔽</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  字节数全部可算：批次内容 = 12 字节头 + 1 tag + 1 key 长度 + 7 key + 1 value 长度 + 2 value = <b>24 B</b>；
+  日志物理记录 = 7 B 头 + 24 B = <b>31 B</b>；memtable entry = 1 长度前缀 + 15 内部 key + 1 value 长度 + 2 value = <b>19 B</b>。
+  <b>同一次写，日志那边是 31 字节，内存那边是 19 字节</b>——差的正是日志头与批次头。
+</div>
+
+<script>
+// 每一步给两套渲染：before / after
+// 每个 zone = { title, items }
+// item = { v:"值", off:偏移, cls:"add|chg|del|", gap:"省略多少字节" }
+var STEPS = [
+  {
+    title: "第 1 步：只有日志尾部多出一条物理记录",
+    body: "EmitPhysicalRecord 拼出的 7 字节头里：前 4 字节是 CRC（覆盖从类型字节开始的 1 加 payload 长度个字节），接着 2 字节是小端长度 24，最后 1 字节类型是 1（kFullType）。payload 是完整的 WriteBatch——开头那 8 个字节就是刚烧进去的序号 42（小端 2A 00 00 00 00 00 00 00），接着 4 字节 count 是 1。注意：<b>CRC 那 4 个字节是示意值</b>，真实值由 crc32c 算出，随内容与种子变化；其余每个字节都能按格式自己推。",
+    stat: "日志 +31 B · memtable 未动 · last_sequence_ 仍是 41",
+    before: [
+      { title: "log 文件尾部：块内偏移 31，只有上一条 31 B 物理记录",
+        items: [
+          { v: "F2", off: 0, cls: "" }, { v: "7C", off: 1, cls: "" },
+          { v: "6A", off: 2, cls: "" }, { v: "91", off: 3, cls: "" },
+          { v: "17", off: 4, cls: "" }, { v: "00", off: 5, cls: "" },
+          { v: "01", off: 6, cls: "" },
+          { gap: "… 上一条 payload 24 B（块内偏移 7–30）" }
+        ] },
+      { title: "块内偏移 31 之后：还没有字节",
+        items: [
+          { v: "（空）", off: 31, cls: "" }
+        ] }
+    ],
+    after: [
+      { title: "log 文件尾部：多出一条 31 B 记录，块内偏移 31 → 62",
+        items: [
+          { v: "3F", off: 31, cls: "add" }, { v: "A1", off: 32, cls: "add" },
+          { v: "0C", off: 33, cls: "add" }, { v: "8D", off: 34, cls: "add" },
+          { v: "18", off: 35, cls: "add" }, { v: "00", off: 36, cls: "add" },
+          { v: "01", off: 37, cls: "add" },
+          { v: "2A", off: 38, cls: "add" }, { v: "00", off: 39, cls: "add" },
+          { v: "00", off: 40, cls: "add" }, { v: "00", off: 41, cls: "add" },
+          { v: "00", off: 42, cls: "add" }, { v: "00", off: 43, cls: "add" },
+          { v: "00", off: 44, cls: "add" }, { v: "00", off: 45, cls: "add" },
+          { v: "01", off: 46, cls: "add" }, { v: "00", off: 47, cls: "add" },
+          { v: "00", off: 48, cls: "add" }, { v: "00", off: 49, cls: "add" },
+          { v: "01", off: 50, cls: "add" }, { v: "07", off: 51, cls: "add" },
+          { v: "u", off: 52, cls: "add" }, { v: "s", off: 53, cls: "add" },
+          { v: "e", off: 54, cls: "add" }, { v: "r", off: 55, cls: "add" },
+          { v: ":", off: 56, cls: "add" }, { v: "1", off: 57, cls: "add" },
+          { v: "7", off: 58, cls: "add" }, { v: "02", off: 59, cls: "add" },
+          { v: "v", off: 60, cls: "add" }, { v: "2", off: 61, cls: "add" }
+        ] }
+    ]
+  },
+  {
+    title: "第 2 步：memtable 里多出一条 19 B entry，旧版本被遮蔽",
+    body: "MemTable::Add 从 Arena 申请 19 字节：1 字节 varint 写内部 key 长度 15、7 字节 user key、8 字节 tag、1 字节 varint 值长度、2 字节 value。tag 是 (42 << 8) | 1，小端写出来前两字节是 01 2A。跳表按 InternalKey 排序：user key 升序、序号降序，所以 42 号排到了 20 号前面——旧条目一个字节都没删，只是排到了后面。",
+    stat: "memtable +19 B · 条目数 3 条 · 旧版本仍在，仅被遮蔽",
+    before: [
+      { title: "memtable：user:17 只有 20 号版本（19 B entry）",
+        items: [
+          { v: "0F", off: 0, cls: "" }, { v: "u", off: 1, cls: "" }, { v: "s", off: 2, cls: "" },
+          { v: "e", off: 3, cls: "" }, { v: "r", off: 4, cls: "" }, { v: ":", off: 5, cls: "" },
+          { v: "1", off: 6, cls: "" }, { v: "7", off: 7, cls: "" },
+          { v: "01", off: 8, cls: "" }, { v: "14", off: 9, cls: "" },
+          { v: "00", off: 10, cls: "" }, { gap: "… 6 B 高位为零" },
+          { v: "02", off: 16, cls: "" }, { v: "v", off: 17, cls: "" }, { v: "1", off: 18, cls: "" }
+        ] }
+    ],
+    after: [
+      { title: "memtable：user:17 的 42 号版本排到 20 号之前（新增 19 B）",
+        items: [
+          { v: "0F", off: 0, cls: "add" }, { v: "u", off: 1, cls: "add" }, { v: "s", off: 2, cls: "add" },
+          { v: "e", off: 3, cls: "add" }, { v: "r", off: 4, cls: "add" }, { v: ":", off: 5, cls: "add" },
+          { v: "1", off: 6, cls: "add" }, { v: "7", off: 7, cls: "add" },
+          { v: "01", off: 8, cls: "add" }, { v: "2A", off: 9, cls: "add" },
+          { v: "00", off: 10, cls: "add" }, { gap: "… 6 B 高位为零" },
+          { v: "02", off: 16, cls: "add" }, { v: "v", off: 17, cls: "add" }, { v: "2", off: 18, cls: "add" },
+          { gap: "…" },
+          { v: "0F", off: 0, cls: "" }, { v: "u", off: 1, cls: "" },
+          { v: "01", off: 8, cls: "del" }, { v: "14", off: 9, cls: "del" },
+          { gap: "… 旧条目 19 B 仍在，只被遮蔽" }
+        ] }
+    ]
+  },
+  {
+    title: "第 3 步：只改 8 个字节的序号，其它全不动",
+    body: "SetLastSequence(42) 改的是 VersionSet 里的一个 uint64_t，跟日志和 memtable 都没关系。它是「提交点」：读者再进来取快照拿到的就是 42，能看见第 2 步插进去的那条。注意此时日志里已经有、memtable 里也已经有，但序号没推进之前，这两份都还不算数。",
+    stat: "last_sequence_ 41 → 42 · 日志与 memtable 不再变化 · 读者此时才能看见",
+    before: [
+      { title: "VersionSet::last_sequence_",
+        items: [
+          { v: "29", off: 0, cls: "" }, { v: "00", off: 1, cls: "" }, { v: "..", off: 2, cls: "" },
+          { v: "..", off: 3, cls: "" }, { v: "..", off: 4, cls: "" }, { v: "..", off: 5, cls: "" },
+          { v: "..", off: 6, cls: "" }, { v: "00", off: 7, cls: "" }
+        ] }
+    ],
+    after: [
+      { title: "VersionSet::last_sequence_",
+        items: [
+          { v: "2A", off: 0, cls: "chg" }, { v: "00", off: 1, cls: "" }, { v: "..", off: 2, cls: "" },
+          { v: "..", off: 3, cls: "" }, { v: "..", off: 4, cls: "" }, { v: "..", off: 5, cls: "" },
+          { v: "..", off: 6, cls: "" }, { v: "00", off: 7, cls: "" }
+        ] }
+    ]
+  }
+];
+
+var cur = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function renderZones(container, zones) {
+  var out = [];
+  for (var z = 0; z < zones.length; z++) {
+    var zone = zones[z];
+    out.push('<div class="zone"><div class="zt">' + esc(zone.title) + '</div><div class="bytes">');
+    for (var i = 0; i < zone.items.length; i++) {
+      var it = zone.items[i];
+      if (it.gap) {
+        out.push('<div class="byte gap" title="' + esc(it.gap) + '">…</div>');
+        continue;
+      }
+      var cls = "byte" + (it.cls ? " " + it.cls : "");
+      out.push('<div class="' + cls + '" title="偏移 ' + it.off + '">' +
+        '<span class="off">' + it.off + "</span>" + esc(it.v) + "</div>");
+    }
+    out.push("</div></div>");
+  }
+  container.innerHTML = out.join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderZones(document.getElementById("before"), s.before);
+  renderZones(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + esc(s.title) + "</div>" +
+    '<div class="body">' + esc(s.body) + "</div>" +
+    (s.stat ? '<div class="stat">' + esc(s.stat) + "</div>" : "");
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

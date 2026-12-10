@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 Write 的往返：DBImpl::Write 与 log::Writer</title>
+<!-- viz: project=leveldb feature=wal-first-put
+     source: db/db_impl.cc#DBImpl::Write
+     source: db/db_impl.cc#BuildBatchGroup
+     source: db/log_writer.cc#Writer::AddRecord
+     source: db/write_batch.cc#InsertInto
+     source: db/version_set.h#SetLastSequence
+     kind: sequence-diagram
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+    --back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .lock-bar{fill:rgba(208,96,79,.09);stroke:#e2b3a8;stroke-width:1}
+  .lock-lab{font-size:9.5px;fill:#b0563f}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:#3ba17f}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 Put 的往返 —— 谁在锁内、谁在锁外做 I/O</h2>
+<div class="sub">点「下一步」逐条推进。红线区间表示 <code>mutex_</code> 处于释放状态：只有写日志与插 memtable 这两段解锁，其余全在锁内。</div>
+
+<svg id="seq" viewBox="0 0 1040 440">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/>
+    </marker>
+  </defs>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  实线向右 = 调用/写入；虚线向左 = 返回或唤醒。参与者取自 <code>DBImpl</code> 的真实字段：
+  <b>log_</b> 是 <code>log::Writer*</code>，<b>logfile_</b> 是 <code>WritableFile*</code>，
+  <b>mem_</b> 是 <code>MemTable*</code>。<b>VersionSet</b> 是序号的唯一权威。
+</div>
+
+<script>
+var ACTORS = [
+  { id: "caller", label: "调用线程" },
+  { id: "write",  label: "DBImpl::Write" },
+  { id: "lock",   label: "mutex_" },
+  { id: "logw",   label: "log_ (log::Writer)" },
+  { id: "file",   label: "logfile_ (WritableFile)" },
+  { id: "mem",    label: "mem_ (MemTable)" }
+];
+
+// 每条消息：from / to / label / kind(fwd|back|self) / step
+var MSGS = [
+  { from: "caller", to: "write", label: "Write(opt, batch)", kind: "fwd", step: 0 },
+  { from: "write",  to: "lock",  label: "MutexLock l(&mutex_)", kind: "fwd", step: 1 },
+  { from: "write",  to: "write", label: "BuildBatchGroup + SetSequence", kind: "self", step: 2 },
+  { from: "write",  to: "logw",  label: "AddRecord(Contents(batch))", kind: "fwd", step: 3 },
+  { from: "logw",   to: "file",  label: "Append(header) / Append(payload)", kind: "fwd", step: 3 },
+  { from: "file",   to: "file",  label: "Flush()", kind: "self", step: 4 },
+  { from: "write",  to: "mem",   label: "InsertInto(batch, mem_)", kind: "fwd", step: 5 },
+  { from: "write",  to: "write", label: "SetLastSequence(last)", kind: "self", step: 6 },
+  { from: "write",  to: "caller", label: "Signal 后继写者 → 返回 status", kind: "back", step: 7 }
+];
+
+var STEPS = [
+  { title: "第 1 步：Put 包一个单记录批次",
+    body: "DB::Put 在栈上造一个 WriteBatch，塞一条 Put 记录，然后调 Write。单条写与批量写走同一条路：没有为单条写准备快捷通道，代价是每条写都带 12 字节批次头。",
+    sym: "DB::Put → Write(opt, &batch)" },
+  { title: "第 2 步：入队，等自己成为队首",
+    body: "在栈上造 Writer（batch/sync/done/cv），push_back 进 writers_。然后 while (!w.done && &w != writers_.front()) 循环 Wait——每轮醒来都重新检查，不假设「被唤醒就等于轮到我」。",
+    sym: "writers_.push_back(&w); w.cv.Wait()" },
+  { title: "第 3 步：合并相邻批次并烧入序号",
+    body: "MakeRoomForWrite 先确认内存够（绝大多数写在此 break 返回）。BuildBatchGroup 把紧挨着的批次合并——遇 sync 边界或超体积上限就断。SetSequence 把 last+1 写进批次头偏移 0，但 versions_ 里的值此时一点没动。",
+    sym: "SetSequence(write_batch, last_sequence + 1)" },
+  { title: "第 4 步：解锁，追加一条物理记录",
+    body: "mutex_.Unlock() 之后才 AddRecord。它按 32KB 块切分，每段拼 7 字节头（CRC/长度/类型）再 Append 头和 payload。批次只有 24 字节，远小于块，所以只产生一条 kFullType。",
+    sym: "log_->AddRecord(...); EmitPhysicalRecord(kFullType, ...)" },
+  { title: "第 5 步：sync 决定是否真正的 fsync",
+    body: "options.sync 为假时，EmitPhysicalRecord 里那次 Flush 已经把字节交给操作系统，进程崩溃不丢、机器断电会丢。sync 为真才额外调 logfile_->Sync()——注意这是两个不同的调用点。",
+    sym: "if (status.ok() && options.sync) logfile_->Sync()" },
+  { title: "第 6 步：日志成功之后才插 memtable",
+    body: "if (status.ok()) 是这条机制里最不能删的一行：日志失败时内存里一条都不插，所以「报告失败但读者能看见」这种状态不可能出现。InsertInto 每插一条就把 sequence_ 加一。",
+    sym: "if (status.ok()) InsertInto(write_batch, mem_)" },
+  { title: "第 7 步：重新上锁，推进 LastSequence",
+    body: "回到锁内清临时批次，然后 SetLastSequence——这一行就是「提交点」，读者可见性全挂在它上面。里面有一句 assert(s >= last_sequence_)：序号只许前进。",
+    sym: "versions_->SetLastSequence(last_sequence)" },
+  { title: "第 8 步：先提交、后唤醒",
+    body: "从队首逐个 pop_front，通知每个被合并的写者并 Signal；最后 Signal 新的队首。顺序不能反：先唤醒的话，后继可能在序号还没推进时就去读 LastSequence，重新领号时与前面那批撞车。",
+    sym: "ready->cv.Signal(); writers_.front()->cv.Signal()" }
+];
+
+var W = 1040, X0 = 70, DX = 180, TOP = 14, ACTOR_H = 34, Y0 = 84, DY = 44;
+var svg = document.getElementById("seq");
+var cur = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function actorX(i) { return X0 + i * DX; }
+function actorIndex(id) {
+  for (var i = 0; i < ACTORS.length; i++) if (ACTORS[i].id === id) return i;
+  return -1;
+}
+
+var LOCK_FREE_STEPS = [3, 4, 5];
+
+function render() {
+  var H = Y0 + MSGS.length * DY + 46;
+  var out = [];
+  var rows = [];
+  for (var i = 0; i < MSGS.length; i++) {
+    if (MSGS[i].step === cur) rows.push({ m: MSGS[i], y: Y0 + i * DY, i: i });
+  }
+
+  // 聚焦带
+  for (var r = 0; r < rows.length; r++) {
+    out.push('<rect x="24" y="' + (rows[r].y - 22) + '" width="' + (W - 48) +
+             '" height="40" class="focus-band"/>');
+  }
+  // 解锁区间标记
+  if (LOCK_FREE_STEPS.indexOf(cur) >= 0) {
+    var firstRow = -1, lastRow = -1;
+    for (var k = 0; k < MSGS.length; k++) {
+      if (MSGS[k].step === 3 || MSGS[k].step === 5) {
+        if (firstRow < 0) firstRow = k;
+        lastRow = k;
+      }
+    }
+    var y1 = Y0 + firstRow * DY - 20, y2 = Y0 + lastRow * DY + 16;
+    out.push('<rect x="26" y="' + y1 + '" width="5" height="' + (y2 - y1) + '" class="lock-bar"/>');
+    out.push('<text class="lock-lab" x="36" y="' + (y1 + 12) + '">mutex_ 已释放</text>');
+  }
+
+  // 生命线
+  for (var a = 0; a < ACTORS.length; a++) {
+    var ax = actorX(a);
+    out.push('<line x1="' + ax + '" y1="' + (TOP + ACTOR_H) + '" x2="' + ax +
+             '" y2="' + (H - 22) + '" class="life"/>');
+  }
+
+  // 参与者框
+  for (var b = 0; b < ACTORS.length; b++) {
+    var bx = actorX(b), bw = 148;
+    var involved = false;
+    for (var q = 0; q < rows.length; q++) {
+      if (rows[q].m.from === ACTORS[b].id || rows[q].m.to === ACTORS[b].id) involved = true;
+    }
+    var dim = (rows.length && !involved) ? " dim" : "";
+    out.push('<g class="actor' + dim + '">');
+    out.push('<rect x="' + (bx - bw / 2) + '" y="' + TOP + '" width="' + bw + '" height="' + ACTOR_H + '"/>');
+    out.push('<text x="' + bx + '" y="' + (TOP + 22) + '" text-anchor="middle">' + esc(ACTORS[b].label) + '</text>');
+    out.push('</g>');
+  }
+
+  // 消息
+  for (var m = 0; m < MSGS.length; m++) {
+    var msg = MSGS[m];
+    var y = Y0 + m * DY;
+    var ia = actorIndex(msg.from), ib = actorIndex(msg.to);
+    var hot = msg.step === cur;
+    if (msg.kind === "self") {
+      var sx = actorX(ia);
+      out.push('<path d="M' + sx + ',' + (y - 12) + ' h44 v22 h-44" class="msg' + (hot ? " hot" : "") + '"/>');
+      out.push('<text x="' + (sx + 52) + '" y="' + (y + 2) + '" class="msg-lab">' + esc(msg.label) + '</text>');
+    } else {
+      var xa = actorX(ia), xb = actorX(ib);
+      var back = msg.kind === "back";
+      var cls = "msg" + (back ? " back" : "") + (hot ? " hot" : "");
+      out.push('<line x1="' + xa + '" y1="' + y + '" x2="' + xb + '" y2="' + y + '" class="' + cls + '"/>');
+      out.push('<text x="' + ((xa + xb) / 2) + '" y="' + (y - 6) + '" text-anchor="middle" class="msg-lab' +
+               (back ? " back" : "") + '">' + esc(msg.label) + '</text>');
+    }
+    var dotX = msg.kind === "back" ? actorX(ib) + 24 : actorX(ia) + 24;
+    out.push('<circle cx="' + dotX + '" cy="' + y + '" r="8" class="num-bg' + (hot ? " hot" : "") + '"/>');
+    out.push('<text x="' + dotX + '" y="' + (y + 3.5) + '" text-anchor="middle" class="num">' + (m + 1) + '</text>');
+  }
+
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  var defs = svg.querySelector("defs");
+  var keep = defs ? defs.outerHTML : "";
+  svg.innerHTML = keep + out.join("");
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + esc(s.title) + '</div>' +
+    '<div class="body">' + esc(s.body) + '</div>' +
+    '<div class="sym">' + esc(s.sym) + '</div>';
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur >= STEPS.length - 1;
+
+  var dots = [];
+  for (var d = 0; d < STEPS.length; d++) {
+    var dc = d < cur ? "dot done" : (d === cur ? "dot cur" : "dot");
+    dots.push('<div class="' + dc + '" data-go="' + d + '" title="第 ' + (d + 1) + ' 步"></div>');
+  }
+  document.getElementById("dots").innerHTML = dots.join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+document.getElementById("dots").addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  cur = parseInt(go, 10);
+  render();
+});
+
+render();
+window.__viz = {
+  actors: ACTORS, msgs: MSGS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
