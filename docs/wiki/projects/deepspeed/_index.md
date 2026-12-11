@@ -8,12 +8,14 @@ language: Python
 stars: 43347
 stars_as_of: 2026-11-22
 refs:
-  - path: deepspeed/runtime/engine.py
-    symbols: [DeepSpeedEngine, EngineTimers]
+  - path: deepspeed/runtime/zero/partition_parameters.py
+    symbols: [DeepSpeedTensorOverride]
+  - path: deepspeed/runtime/zero/partitioned_param_coordinator.py
+    symbols: [ZeRoTraceMode]
+  - path: deepspeed/runtime/zero/parameter_offload.py
+    symbols: [ZeROOrderedDict]
   - path: deepspeed/runtime/zero/stage_1_and_2.py
-    symbols: [DeepSpeedZeroOptimizer, IPGBucket]
-  - path: deepspeed/runtime/zero/stage3.py
-    symbols: [DeepSpeedZeroOptimizer_Stage3]
+    symbols: [IPGBucket]
 ---
 ## 一句话职责
 

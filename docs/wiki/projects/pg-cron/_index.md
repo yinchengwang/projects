@@ -7,6 +7,15 @@ license: PostgreSQL
 language: C
 stars: 3928
 stars_as_of: 2026-11-29
+refs:
+  - path: src/pg_cron.c
+    symbols: [_PG_init]
+  - path: src/job_metadata.c
+    symbols: [cron_alter_job]
+  - path: src/entry.c
+    symbols: [free_entry]
+  - path: src/misc.c
+    symbols: [get_char]
 ---
 
 # pg_cron

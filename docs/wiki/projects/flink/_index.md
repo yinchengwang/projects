@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Java
 stars: 26489
 stars_as_of: 2026-11-22
+refs:
+  - path: flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/CheckpointCoordinator.java
+    symbols: [CheckpointCanceller]
+  - path: flink-runtime/src/main/java/org/apache/flink/runtime/checkpoint/PendingCheckpoint.java
+    symbols: [PendingCheckpoint]
+  - path: flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/StreamTask.java
+    symbols: [ResumeWrapper]
+  - path: flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/SubtaskCheckpointCoordinatorImpl.java
+    symbols: [SubtaskCheckpointCoordinatorImpl]
 ---
 
 # flink

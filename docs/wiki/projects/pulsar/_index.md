@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Java
 stars: 15369
 stars_as_of: 2026-11-23
+refs:
+  - path: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java
+    symbols: [State]
+  - path: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/BrokerService.java
+    symbols: [BrokerService]
+  - path: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/Producer.java
+    symbols: [Producer]
+  - path: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/Consumer.java
+    symbols: [Consumer]
 ---
 
 # pulsar

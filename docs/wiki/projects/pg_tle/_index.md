@@ -7,6 +7,15 @@ license: Apache-2.0
 language: C
 stars: 414
 stars_as_of: 2026-11-29
+refs:
+  - path: src/tleextension.c
+    symbols: [ExtensionVersionInfo]
+  - path: src/datatype.c
+    symbols: [pg_tle_create_shell_type]
+  - path: src/clientauth.c
+    symbols: [clientauth_init]
+  - path: src/passcheck.c
+    symbols: [passcheck_init]
 ---
 
 # pg_tle

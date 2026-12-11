@@ -8,12 +8,14 @@ language: Python
 stars: 10876
 stars_as_of: 2026-11-29
 refs:
-  - path: server/text_generation_server/server.py
-    symbols: [TextGenerationService]
-  - path: server/text_generation_server/utils/tokens.py
-    symbols: [NextTokenChooser, StoppingCriteria]
-  - path: server/text_generation_server/layers/attention/cuda.py
-    symbols: [attention, paged_attention]
+  - path: router/src/infer/mod.rs
+    symbols: [schedule]
+  - path: router/src/validation.rs
+    symbols: [tokenize]
+  - path: router/src/server.rs
+    symbols: [encoding_to_tokens]
+  - path: router/src/lib.rs
+    symbols: [from_py]
 ---
 ## 一句话职责
 

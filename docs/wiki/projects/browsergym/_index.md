@@ -7,6 +7,15 @@ license: NOASSERTION
 language: Python
 stars: 1449
 stars_as_of: 2026-11-29
+refs:
+  - path: browsergym/core/src/browsergym/core/env.py
+    symbols: [BrowserEnv]
+  - path: browsergym/core/src/browsergym/core/observation.py
+    symbols: [MarkingError]
+  - path: browsergym/core/src/browsergym/core/action/highlevel.py
+    symbols: [HighLevelAction]
+  - path: browsergym/core/src/browsergym/core/action/functions.py
+    symbols: [send_msg_to_user]
 ---
 
 # browsergym

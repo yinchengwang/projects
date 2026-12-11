@@ -7,6 +7,15 @@ license: MIT
 language: Python
 stars: 4145
 stars_as_of: 2026-11-29
+refs:
+  - path: src/hipporag/HippoRAG.py
+    symbols: [HippoRAG]
+  - path: src/hipporag/StandardRAG.py
+    symbols: [StandardRAG]
+  - path: src/hipporag/embedding_store.py
+    symbols: [BaseEmbeddingStore]
+  - path: src/hipporag/rerank.py
+    symbols: [Fact]
 ---
 
 # hipporag_main

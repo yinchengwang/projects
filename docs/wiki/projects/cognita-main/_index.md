@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Python
 stars: 4406
 stars_as_of: 2026-11-23
+refs:
+  - path: backend/settings.py
+    symbols: [Settings]
+  - path: backend/constants.py
+    symbols: [DataSourceType]
+  - path: backend/types.py
+    symbols: [ConfiguredBaseModel]
+  - path: backend/utils.py
+    symbols: [AsyncProcessPoolExecutor]
 ---
 
 # cognita_main

@@ -7,6 +7,15 @@ license: MIT
 language: Python
 stars: 1201
 stars_as_of: 2026-11-23
+refs:
+  - path: vectordb_bench/interface.py
+    symbols: [SIGNAL]
+  - path: vectordb_bench/models.py
+    symbols: [LoadTimeoutError]
+  - path: vectordb_bench/backend/assembler.py
+    symbols: [FilterNotSupportedError]
+  - path: vectordb_bench/backend/task_runner.py
+    symbols: [RunningStatus]
 ---
 
 # vectordbbench

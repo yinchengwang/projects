@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稀疏索引：追加时什么时候写一条</title>
+<!-- viz: project=kafka feature=offset-time-index
+     source: storage/src/main/java/org/apache/kafka/storage/internals/log/LogSegment.java#LogSegment
+     source: storage/src/main/java/org/apache/kafka/storage/internals/log/OffsetIndex.java#OffsetIndex
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --log:#cfe8de;--idx:#b8dcce;--hot:#f3b8ac;--hotline:#d0604f;
+    --ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;margin-bottom:9px}
+  .panel .label{font-size:10px;letter-spacing:.08em;color:#96a8a5;font-weight:700;margin-bottom:6px}
+  .items{display:flex;flex-wrap:wrap;gap:3px;min-height:26px}
+  .item{width:30px;height:26px;border-radius:4px;display:grid;place-items:center;
+        font-size:9px;font-family:Consolas,monospace;border:1px solid #c9dcd6;
+        background:var(--log);color:#2c4a44;flex:none}
+  .item.idx{background:var(--idx);border-color:#8fc9b6;font-weight:700}
+  .item.newrec{background:var(--hot);border-color:var(--hotline);animation:pop .35s ease}
+  .item.newidx{background:var(--hot);border-color:var(--hotline);animation:pop .35s ease;font-weight:700}
+  .empty{color:#a8b6b3;font-size:10.5px;font-family:inherit;line-height:26px}
+  @keyframes pop{from{transform:scale(.7)}to{transform:scale(1)}}
+
+  .counter{display:flex;align-items:center;gap:9px;margin-top:8px;font-size:11px}
+  .bar{flex:1;height:8px;border-radius:4px;background:#e6ecea;overflow:hidden}
+  .bar i{display:block;height:100%;background:#3ba17f;transition:width .25s}
+  .bar.over i{background:var(--hotline)}
+  .counter .num{font-family:Consolas,monospace;color:#14705a;font-weight:700;min-width:96px;text-align:right}
+  .counter .num.over{color:var(--hotline)}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:112px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 7px;
+                display:inline-block;white-space:pre;word-break:break-all}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>稀疏索引 —— 追加记录时什么时候才写一条索引</h2>
+<div class="sub">判据在累加<b>之前</b>检查，而且是「严格大于」。这两个细节决定了第几条记录触发。</div>
+
+<div class="panel">
+  <div class="label">.log 数据文件（每格一条记录，格内是 offset）</div>
+  <div class="items" id="log"><span class="empty">还没有记录</span></div>
+</div>
+
+<div class="panel">
+  <div class="label">.index 偏移索引（每格 8 字节，只有被索引的 offset 出现在这里）</div>
+  <div class="items" id="index"><span class="empty">还没有索引条目</span></div>
+  <div class="counter">
+    <span>bytesSinceLastIndexEntry</span>
+    <div class="bar" id="barwrap"><i id="barfill" style="width:0%"></i></div>
+    <span class="num" id="counter">0 / 4096 B</span>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">追加下一条 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>为什么稀疏：</b>每条记录都建索引，索引文件会与数据文件同量级（写放大翻倍）；
+  完全不建，每次查找都要扫整个段。<b><code>indexIntervalBytes</code> 就是那个旋钮</b>，
+  Kafka 选的是「索引远小于数据，读时多扫几 KB」。
+</div>
+
+<script>
+// 演示参数：每条记录 1 KB，间隔阈值 4 KB（真实默认 log.index.interval.bytes = 4096）
+var REC_BYTES = 1024;
+var INTERVAL = 4096;
+var BASE_OFFSET = 0;   // 段基偏移
+
+// 按 LogSegment.append 的真实顺序推演：
+//   for each batch:
+//       if (bytesSinceLastIndexEntry > indexIntervalBytes) { 写索引; 清零; }
+//       physicalPosition += size;  bytesSinceLastIndexEntry += size;
+// 注意两点：① 「先检查、后累加」；② 判据是「严格大于」。
+var STEPS = [
+  {
+    offset: 0, accAfter: 1024, wrote: false,
+    title: "追加 offset 0：累加器 0 → 1024",
+    body: "进循环时累加器是 0，0 > 4096 不成立，不写索引。然后把这一批的 1 KB 累加进去，累加器变 1024。索引文件此时仍是空的——除了段创建时写的那条 baseOffset 条目（这里不画）。",
+    sym: "if (bytesSinceLastIndexEntry > indexIntervalBytes) { … }\nbytesSinceLastIndexEntry += sizeInBytes;"
+  },
+  {
+    offset: 1, accAfter: 2048, wrote: false,
+    title: "追加 offset 1：累加器 1024 → 2048",
+    body: "检查时是 1024，仍不大于 4096，不写索引。索引条目数和记录数完全脱钩——这就是「稀疏」的含义。",
+    sym: "bytesSinceLastIndexEntry = 2048"
+  },
+  {
+    offset: 2, accAfter: 3072, wrote: false,
+    title: "追加 offset 2：累加器 2048 → 3072",
+    body: "还差 1 KB。此时若进程崩溃，索引里没有 offset 2 的位置——但没关系：恢复时从「最后一条索引条目」开始顺序扫就能重建。这正是稀疏索引仍然安全的原因。",
+    sym: "bytesSinceLastIndexEntry = 3072"
+  },
+  {
+    offset: 3, accAfter: 4096, wrote: false,
+    title: "追加 offset 3：累加器 3072 → 4096，恰好等于阈值",
+    body: "检查时是 3072，不大于 4096。累加后正好到 4096。注意：<b>等于不算触发</b>——判据是严格大于。如果写成 >=，这一条就会多写一条索引，索引会比设计值稍密。",
+    sym: "// 3072 > 4096 → false，不写索引"
+  },
+  {
+    offset: 4, accAfter: 5120, wrote: false,
+    title: "追加 offset 4：累加器 4096 → 5120",
+    body: "检查时是 4096，<b>4096 > 4096 仍然不成立</b>。要到下一批才超过。这是「严格大于」带来的微妙后果：真正触发写索引的是第 6 条记录，而不是第 5 条。",
+    sym: "// 4096 > 4096 → false，仍不写"
+  },
+  {
+    offset: 5, accAfter: 0, wrote: true,
+    title: "追加 offset 5：终于触发 —— 累加器 5120 > 4096",
+    body: "这一批进循环时累加器是 5120，大于 4096，于是写一条索引并清零。<b>关键在于写入的值</b>：offset 用的是这一批的 <code>lastOffset</code>，而物理位置用的是这一批<b>开始处</b>的 <code>physicalPosition</code>（还没加上这一批的长度）。所以这条索引的含义是「offset 5 所在的这一批，从某个位置开始」——不是精确到字节，是精确到批。查找时从这个位置再顺序扫就行。",
+    sym: "offsetIndex().append(batchLastOffset, physicalPosition);\nbytesSinceLastIndexEntry = 0;"
+  },
+  {
+    offset: 6, accAfter: 1024, wrote: false,
+    title: "追加 offset 6：累加器重新起步 0 → 1024",
+    body: "6 条记录、1 条新索引（不含段首那条）。索引增长是「台阶式」的，不是随记录数线性增长。<b>这个台阶的高度 = indexIntervalBytes</b>：调大它 → 索引更小、读时多扫；调小 → 索引更大、读更快。这是 Kafka 存储层唯一直接暴露给运维的「索引密度」旋钮。",
+    sym: "bytesSinceLastIndexEntry = 1024"
+  }
+];
+
+var index = 0;
+var logEl = document.getElementById("log");
+var indexEl = document.getElementById("index");
+var explain = document.getElementById("explain");
+var counterEl = document.getElementById("counter");
+var barEl = document.getElementById("barfill");
+var barWrap = document.getElementById("barwrap");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var upto = STEPS[index];
+
+  // ---- 数据文件：显示到当前步为止的所有记录 ----
+  logEl.innerHTML = STEPS.slice(0, index + 1).map(function (s, i) {
+    var hot = i === index ? " newrec" : "";
+    return '<div class="item' + hot + '">' + s.offset + "</div>";
+  }).join("");
+
+  // ---- 索引文件：段首 baseOffset 那条 + 已写的 ----
+  var idx = [{ offset: BASE_OFFSET, isBase: true }];
+  STEPS.slice(0, index + 1).forEach(function (s) {
+    if (s.wrote) idx.push({ offset: s.offset, isBase: false });
+  });
+  indexEl.innerHTML = idx.map(function (it) {
+    var isNew = !it.isBase && it.offset === upto.offset && upto.wrote;
+    return '<div class="item idx' + (isNew ? " newidx" : "") + '" title="索引条目 → offset ' +
+      it.offset + (it.isBase ? "（段首）" : "") + '">' + it.offset + "</div>";
+  }).join("");
+
+  // ---- 累加器 ----
+  // 展示「进循环时的值」更贴近代码，但读者更关心「现在攒了多少」。
+  // 这里展示累加后的值，并在超阈值时标红。
+  var acc = upto.accAfter;
+  var over = upto.wrote;
+  var pct = Math.min(100, acc / INTERVAL * 100);
+  barEl.style.width = pct.toFixed(1) + "%";
+  barWrap.classList.toggle("over", over);
+  counterEl.classList.toggle("over", over);
+  counterEl.textContent = acc + " / " + INTERVAL + " B";
+
+  explain.innerHTML =
+    '<div class="title">' + upto.title + "</div>" +
+    '<div class="body">' + upto.body + "</div>" +
+    '<div class="sym">' + upto.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  index = 0; render();
+});
+
+render();
+window.__viz = { steps: STEPS, interval: INTERVAL, recBytes: REC_BYTES, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

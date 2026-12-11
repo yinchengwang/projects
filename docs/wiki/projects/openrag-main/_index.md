@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Python
 stars: 4699
 stars_as_of: 2026-11-29
+refs:
+  - path: src/services/search_service.py
+    symbols: [SearchService]
+  - path: src/services/search_cache.py
+    symbols: [SingleflightTTLCache]
+  - path: src/services/search_suggest.py
+    symbols: [normalize_suggest_query]
+  - path: src/services/llm_gateway.py
+    symbols: [LlmGatewayError]
 ---
 
 # openrag_main

@@ -7,6 +7,15 @@ license: PostgreSQL
 language: PLpgSQL
 stars: 5420
 stars_as_of: 2026-11-29
+refs:
+  - path: pgmq-rs/src/queue/mod.rs
+    symbols: [create]
+  - path: pgmq-rs/src/pg_ext/mod.rs
+    symbols: [as_ref]
+  - path: pgmq-rs/src/queue/diesel/query.rs
+    symbols: [create_query]
+  - path: pgmq-rs/src/queue/macros.rs
+    symbols: [create]
 ---
 
 # pgmq

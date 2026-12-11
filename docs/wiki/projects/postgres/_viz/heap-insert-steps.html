@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>插入一条元组：页内空间六步变化</title>
+<!-- viz: project=postgres feature=heap-page-layout
+     source: src/backend/storage/page/bufpage.c#PageAddItemExtended
+     source: src/backend/storage/page/bufpage.c#PageGetFreeSpace
+     source: src/include/storage/itemid.h#ItemIdSetNormal
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  /* 地址轴：左端低地址，右端高地址，与真实内存顺序一致 */
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-bottom:3px}
+  .track{position:relative;height:62px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .25s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+  .seg.slot.hot{background:#e8b3a6}
+  .seg.data.hot{background:#e8b3a6}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 7px;
+                display:inline-block;word-break:break-all}
+
+  .numbers{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:10px}
+  .n{background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:7px 9px}
+  .n b{display:block;font-size:14px;color:#14705a;font-family:Consolas,monospace}
+  .n span{font-size:10px;color:var(--muted)}
+  .n.changed b{color:var(--hotline)}
+
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>插入一条元组 —— 8 KB 页里的六个瞬间</h2>
+<div class="sub">每步只改一处。红的区域是这一步动过的地方，下方的数字同步更新。</div>
+
+<div class="axis"><span>偏移 0（页头）</span><span>8 KB（页尾）</span></div>
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="numbers" id="numbers"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>为什么先写数据再写页头：</b>`pd_upper` 一变，那片区域逻辑上就属于元组了。先改页头
+  会让「页头指向未初始化字节」成为可能。同理，槽位一定在数据之后写——指针不能先于被指向者存在。
+</div>
+
+<script>
+var PAGE = 8192;
+var HEADER = 24;      // sizeof(PageHeaderData)
+var SLOT = 4;         // sizeof(ItemIdData)：15 位偏移 + 2 位标志 + 15 位长度
+var MAXALIGN = 8;     // 元组按 8 字节对齐
+
+function align(n) { return Math.ceil(n / MAXALIGN) * MAXALIGN; }
+
+// 每一步：title / body / sym 源码符号 / 相对上一帧的增量
+//   addSlots: 新增槽位数；addBytes: 新增元组原始字节；hotKey: 高亮哪一段
+var STEPS = [
+  {
+    title: "起点：刚格式化的空页",
+    body: "PageInit 把整页清零，写好页头：pd_lower = 24（页头之后就是第一个槽位的位置），pd_upper = 8192（数据区还没动）。空闲区 = 8192 − 24 = 8168 字节。",
+    sym: "PageInit(page, pageSize, specialSize)",
+    addSlots: 0, addBytes: 0, hotKey: null
+  },
+  {
+    title: "第 1 步：先算放不放得下",
+    body: "要放一条 52 字节的元组，实际需要 MAXALIGN(52) = 56 字节的数据 + 4 字节槽位 = 60 字节。空闲区 8168 字节，够。判据是 pd_lower + 4 ≤ pd_upper − 56，两次减法，不扫页。",
+    sym: "PageGetFreeSpace(page) → pd_upper - pd_lower",
+    addSlots: 0, addBytes: 0, hotKey: "free"
+  },
+  {
+    title: "第 2 步：元组字节从页尾往低地址写",
+    body: "memcpy 把元组拷到 8192 − 56 = 8136 处。注意方向：它往低地址长，和页头方向相反。此刻 pd_upper 还没改——字节已经就位，但页头还不承认它。",
+    sym: "memcpy((char *) page + upper - size, item, size)",
+    addSlots: 0, addBytes: 52, hotKey: "data"
+  },
+  {
+    title: "第 3 步：页头承认这块数据（pd_upper 下调）",
+    body: "pd_upper 从 8192 变成 8136（减的是对齐后的 56，不是原始的 52）。这一步之后，空闲区正式缩到 8112 字节。注意是页头跟着数据走，不是数据跟着页头走。",
+    sym: "((PageHeader) page)->pd_upper = upper",
+    addSlots: 0, addBytes: 4, hotKey: "free"
+  },
+  {
+    title: "第 4 步：写槽位（指针在后）",
+    body: "在偏移 24 处写一个 ItemIdData：低 15 位存偏移 8136，高 15 位存长度 52，中间 2 位是 LP_NORMAL。槽位必须在数据之后写——指针不能先于被指向者存在，否则并发读者或崩溃恢复会拿到脏数据。",
+    sym: "ItemIdSetNormal(itemId, upper - size, size)",
+    addSlots: 1, addBytes: 0, hotKey: "slot"
+  },
+  {
+    title: "第 5 步：pd_lower 上抬，一页插入完成",
+    body: "pd_lower 从 24 变成 28。现在 槽位0 → 偏移 8136、长度 52。空闲区 = 8136 − 28 = 8108 字节，仍是连续的一段——这就是「两头对向生长」的全部好处：剩余空间永远一个减法算得出来。",
+    sym: "((PageHeader) page)->pd_lower += sizeof(ItemIdData)",
+    addSlots: 0, addBytes: 0, hotKey: "slot"
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var numbers = document.getElementById("numbers");
+var dots = document.getElementById("dots");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+// 累计到当前步的状态。data 记「原始字节」，写入位置按 MAXALIGN 对齐。
+function stateAt(upTo) {
+  var slots = 0, raw = 0, upperMoved = false;
+  for (var i = 0; i <= upTo; i++) {
+    slots += STEPS[i].addSlots || 0;
+    raw += STEPS[i].addBytes || 0;
+  }
+  return { slots: slots, raw: raw };
+}
+
+function render() {
+  var st = stateAt(index);
+  var slotBytes = st.slots * SLOT;
+  // 数据区占用：把每条元组的原始字节按 MAXALIGN 对齐后累加。
+  // 这里只有一条 52 字节元组，对齐后 56。
+  var dataBytes = st.raw > 0 ? align(52) : 0;
+  var lower = HEADER + slotBytes;
+  var upper = PAGE - dataBytes;
+  var free = upper - lower;
+  var hot = STEPS[index].hotKey;
+
+  var segs = [
+    { cls: "head", label: "页头", num: HEADER + " B", bytes: HEADER, key: "head" },
+    { cls: "slot", label: "槽位×" + st.slots, num: slotBytes + " B", bytes: slotBytes, key: "slot" },
+    { cls: "free", label: "空闲区", num: free + " B", bytes: free, key: "free" },
+    { cls: "data", label: "元组", num: dataBytes + " B", bytes: dataBytes, key: "data" }
+  ];
+
+  track.innerHTML = segs.map(function (s) {
+    var pct = (s.bytes / PAGE * 100).toFixed(4);
+    var on = hot === s.key ? " hot" : "";
+    var show = s.bytes >= PAGE * 0.055;
+    var text = show ? '<span class="lbl">' + s.label + '</span><span class="num">' + s.num + "</span>" : "";
+    return '<div class="seg ' + s.cls + on + '" style="flex:0 0 ' + pct + '%" title="' +
+      s.label + " " + s.num + '">' + text + "</div>";
+  }).join("");
+
+  var step = STEPS[index];
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  // 三个随步骤变化的数字，变了的标红。
+  var prev = index > 0 ? stateAt(index - 1) : null;
+  var cells = [
+    { label: "pd_lower", value: HEADER + (prev ? (stateAt(index - 1).slots * SLOT) : 0) === HEADER + slotBytes ? lower : lower },
+    { label: "pd_upper", value: upper },
+    { label: "空闲字节", value: free }
+  ];
+  var prevLower = HEADER + (prev ? prev.slots * SLOT : 0);
+  var prevData = prev && prev.raw > 0 ? align(52) : 0;
+  var prevUpper = PAGE - prevData;
+  numbers.innerHTML = cells.map(function (c, i) {
+    var changed = false;
+    if (prev) {
+      if (i === 0) changed = c.value !== prevLower;
+      if (i === 1) changed = c.value !== prevUpper;
+      if (i === 2) changed = c.value !== (prevUpper - prevLower);
+    }
+    return '<div class="n' + (changed ? " changed" : "") + '"><b>' + c.value +
+      "</b><span>" + c.label + "</span></div>";
+  }).join("");
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { steps: STEPS, page: PAGE, header: HEADER, slot: SLOT, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

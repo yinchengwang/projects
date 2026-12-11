@@ -7,6 +7,15 @@ license: NOASSERTION
 language: Rust
 stars: 6409
 stars_as_of: 2026-11-22
+refs:
+  - path: src/adapter/src/coord/sequencer/inner.rs
+    symbols: [handle_spawn]
+  - path: src/adapter/src/coord/sequencer/inner/create_materialized_view.rs
+    symbols: [validity]
+  - path: src/adapter/src/peek_sequencing.rs
+    symbols: [try_peek_inner]
+  - path: src/adapter/src/catalog/transact.rs
+    symbols: [to_object_id]
 ---
 
 # materialize

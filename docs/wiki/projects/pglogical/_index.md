@@ -7,6 +7,15 @@ license: NOASSERTION
 language: C
 stars: 1244
 stars_as_of: 2026-11-29
+refs:
+  - path: pglogical.c
+    symbols: [_PG_init]
+  - path: pglogical_node.c
+    symbols: [create_node]
+  - path: pglogical_functions.c
+    symbols: [pglogical_create_node]
+  - path: pglogical_repset.c
+    symbols: [create_replication_set]
 ---
 
 # pglogical

@@ -7,6 +7,15 @@ license: NOASSERTION
 language: PLpgSQL
 stars: 2857
 stars_as_of: 2026-11-29
+refs:
+  - path: src/pg_partman_bgw.c
+    symbols: [_PG_init]
+  - path: sql/functions/create_partition.sql
+    symbols: [array_length]
+  - path: sql/functions/run_maintenance.sql
+    symbols: [pg_is_in_recovery]
+  - path: sql/functions/partition_data_time.sql
+    symbols: [pg_get_expr]
 ---
 
 # pg_partman

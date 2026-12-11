@@ -7,6 +7,15 @@ license: NOASSERTION
 language: C
 stars: 1515
 stars_as_of: 2026-11-29
+refs:
+  - path: pg_ivm.c
+    symbols: [_PG_init]
+  - path: createas.c
+    symbols: [makeIvmAggColumn]
+  - path: matview.c
+    symbols: [ivm_visible_in_prestate]
+  - path: subselect.c
+    symbols: [inline_cte]
 ---
 
 # pg_ivm

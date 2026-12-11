@@ -7,6 +7,15 @@ license: MIT
 language: Cuda
 stars: 10484
 stars_as_of: 2026-11-29
+refs:
+  - path: deep_ep/buffers/ep.py
+    symbols: [EPHandle]
+  - path: deep_ep/buffers/bucket.py
+    symbols: [BucketSession]
+  - path: deep_ep/buffers/engram.py
+    symbols: [EngramBuffer]
+  - path: deep_ep/buffers/pp.py
+    symbols: [PPBuffer]
 ---
 
 # deepep

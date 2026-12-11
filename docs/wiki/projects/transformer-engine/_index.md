@@ -8,12 +8,14 @@ language: Python
 stars: 3611
 stars_as_of: 2026-11-22
 refs:
-  - path: transformer_engine/pytorch/quantization.py
-    symbols: [autocast, FP8GlobalStateManager]
-  - path: transformer_engine/pytorch/module/linear.py
-    symbols: [Linear]
+  - path: transformer_engine/common/include/transformer_engine/recipe.h
+    symbols: [nvte_delayed_scaling_recipe_amax_and_scale_update]
+  - path: transformer_engine/common/include/transformer_engine/cast.h
+    symbols: [nvte_quantize]
   - path: transformer_engine/common/include/transformer_engine/gemm.h
-    symbols: [nvte_cublas_gemm_scaled]
+    symbols: [NVTEMatmulConfigAttribute]
+  - path: transformer_engine/common/include/transformer_engine/fused_attn.h
+    symbols: [NVTE_QKV_Layout]
 ---
 ## 一句话职责
 

@@ -366,6 +366,15 @@ def build_index(slug, pages, catalog):
         lines.append("stars: %s" % meta["stars"])
     if meta.get("stars_as_of"):
         lines.append("stars_as_of: %s" % meta["stars_as_of"])
+    # `refs` 是总览页的必填字段：`wiki_refs.check_refs` 对没有 refs 的页直接判
+    # 「refs 缺失或不是列表」。既有 109 个 `_index.md` 都带 refs，漏了会让
+    # `wiki_refs` 在每个新项目上红一次。
+    refs = SOURCE_REFS.get(slug)
+    if refs:
+        lines.append("refs:")
+        for path, symbols in refs:
+            lines.append("  - path: %s" % path)
+            lines.append("    symbols: [%s]" % ", ".join(symbols))
     lines.append("---")
     lines.append("")
     lines.append("# %s" % display)

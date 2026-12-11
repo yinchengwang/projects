@@ -7,6 +7,15 @@ license: MIT
 language: Go
 stars: 39654
 stars_as_of: 2026-11-23
+refs:
+  - path: internal/content/content.go
+    symbols: [CheckRawInput]
+  - path: internal/content/searchable.go
+    symbols: [AnchorText]
+  - path: internal/retrieval/plugin.go
+    symbols: [Profiles]
+  - path: internal/retrieval/retrieval.go
+    symbols: [validModalities]
 ---
 
 # quivr_main

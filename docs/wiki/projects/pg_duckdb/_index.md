@@ -7,6 +7,15 @@ license: MIT
 language: C++
 stars: 3320
 stars_as_of: 2026-11-29
+refs:
+  - path: src/pgduckdb.cpp
+    symbols: [_PG_init]
+  - path: src/pgduckdb_node.cpp
+    symbols: [CancelInterruptsHoldoffGuard]
+  - path: src/utility/main_thread_dispatcher.cpp
+    symbols: [PendingWork]
+  - path: src/pgduckdb_types.cpp
+    symbols: [NumericAsDouble]
 ---
 
 # pg_duckdb

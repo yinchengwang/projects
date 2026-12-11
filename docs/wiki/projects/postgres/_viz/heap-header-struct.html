@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PageHeaderData 物理布局</title>
+<!-- viz: project=postgres feature=heap-page-layout
+     source: src/include/storage/bufpage.h#PageHeaderData
+     source: src/include/storage/itemid.h#ItemIdData
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f2d9a0;--bit:#e9d9f5;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .sub code{background:#f4f7f6;border-radius:3px;padding:1px 4px;font-size:11px}
+
+  .ruler{position:relative;height:19px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;
+        color:#8a9a98;padding-left:2px;line-height:17px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;
+        flex-direction:column;justify-content:center;padding:0 5px;overflow:hidden;
+        cursor:default;transition:filter .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;
+              text-overflow:ellipsis;line-height:1.3}
+  .cell .type{font-size:9.5px;color:#4d6562;white-space:nowrap;overflow:hidden;
+              text-overflow:ellipsis;line-height:1.3}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.cross{background:#a8d4c2}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f8eed5,#f8eed5 5px,#f2e0b4 5px,#f2e0b4 10px)}
+  .cell:hover{filter:brightness(1.06);outline:2px solid #2f9b78;outline-offset:-2px;z-index:3}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:66px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail .why{margin-top:4px}
+
+  .legend{display:flex;gap:13px;margin-top:11px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .swatch{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.pad{background:repeating-linear-gradient(45deg,#f8eed5,#f8eed5 4px,#f2e0b4 4px,#f2e0b4 8px)}
+  .swatch.cross{background:#a8d4c2}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>PageHeaderData —— 页头正好 24 字节</h2>
+<div class="sub">hover 任一格看它的作用。8 字节的 <code>pd_lsn</code> 要求 8 字节对齐，之后 4 个 2 字节字段拼成 8 字节，中间没有 padding。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">把鼠标移到某个字段上</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>普通字段</span>
+  <span><i class="swatch cross"></i>跨 8 字节边界（2+2 拼成一格）</span>
+  <span><i class="swatch pad"></i>对齐 padding</span>
+</div>
+<div class="note">
+  页头之后紧跟 line pointer 数组（<code>ItemIdData pd_linp[FLEXIBLE_ARRAY_MEMBER]</code>），
+  每条 4 字节：15 位偏移 + 2 位标志 + 15 位长度。它从低地址向高地址长，与从页尾反向生长的
+  元组数据相对。
+</div>
+
+<script>
+// 只在 LP64（Linux/macOS x86-64、Windows x64）成立：
+//   PageXLogRecPtr = uint64 → 8 B，需 8 字节对齐
+//   uint16 / LocationIndex(=uint16) → 2 B
+//   TransactionId = uint32 → 4 B
+// 无 padding 是因为 8+2+2+2+2+2+2+4 = 24 恰好满足各字段的自然对齐。
+var FIELDS = [
+  { name: "pd_lsn",              type: "PageXLogRecPtr", size: 8, offset: 0,  cls: "field",
+    why: "本页最后一次修改对应的 WAL 位置。<b>崩溃恢复时靠它判断这一页要不要重放</b>：比 redo 起点早的页已经落盘，可以跳过；比它晚的必须重放。这一条使「恢复不必从头重放全部历史」成立。" },
+  { name: "pd_checksum",         type: "uint16", size: 2, offset: 8,  cls: "field",
+    why: "页校验和（CRC32C）。data checksum 打开时写入，读页时校验。<b>它保护的是「磁盘返回了坏数据」而不是「数据逻辑错误」</b>——后者是 WAL 与约束的事。" },
+  { name: "pd_flags",            type: "uint16", size: 2, offset: 10, cls: "field",
+    why: "标志位。目前用到两位：<code>PD_HAS_FREE_LINES</code>（pd_lower 之前有空槽位）与 <code>PD_PAGE_FULL</code>（UPDATE 时页内放不下新版本，暗示该剪枝了）。<b>两位都是 hint，不是真相</b>——注释明说「changes to it are not WAL-logged」，所以不能拿它当正确性依据。" },
+  { name: "pd_lower",            type: "LocationIndex", size: 2, offset: 12, cls: "field",
+    why: "空闲区起点。页头与槽位数组的边界，<b>每插入一条槽位就抬高 4</b>。它也是「页头 + 槽位」这段已用空间的终点。" },
+  { name: "pd_upper",            type: "LocationIndex", size: 2, offset: 14, cls: "field",
+    why: "空闲区终点。元组数据的边界，<b>从页尾向下生长，所以它往低地址走</b>。判空看的是 <code>pd_lower &lt; pd_upper</code>，一个比较就够，不用扫全页。" },
+  { name: "pd_special",          type: "LocationIndex", size: 2, offset: 16, cls: "field",
+    why: "特殊区起点。堆页一般是页大小（没有特殊区）；B-tree 在这里放 <code>BTMetaPageData</code> 之类。<b>同一套页格式被堆、索引、FSM 复用，差异就落在这个字段上。</b>" },
+  { name: "pd_pagesize_version", type: "uint16", size: 2, offset: 18, cls: "cross",
+    why: "页大小与布局版本号<b>打包在一个 16 位里</b>（低 8 位版本、高位页大小）。为什么不拆成两个字段？因为这 24 字节是每页都付的固定开销，一个字段省 2 字节，乘上百万个页就不是小数目了。" },
+  { name: "pd_prune_xid",        type: "TransactionId", size: 4, offset: 20, cls: "field",
+    why: "最早的「未清理 xid」。剪枝（prune）与 vacuum 用它判断还有没有活事务看得见待清理的元组。<b>为 0 表示没有可清理的候选</b>，可以整条快路径跳过。" }
+];
+
+var TOTAL = 24;   // sizeof(PageHeaderData) = 8+2+2+2+2+2+2+4
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+var ruler = document.getElementById("ruler");
+
+FIELDS.forEach(function (f) {
+  var cell = document.createElement("div");
+  cell.className = "cell " + f.cls;
+  cell.style.width = (f.size / TOTAL * 100) + "%";
+  cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + " · " + f.size + "B</span>";
+  cell.addEventListener("mouseenter", function () { show(f); });
+  cell.addEventListener("click", function () { show(f); });
+  row.appendChild(cell);
+});
+
+function show(f) {
+  detail.innerHTML = '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " – " + (f.offset + f.size - 1) + "</div>" +
+    '<div class="why">' + f.why + "</div>";
+}
+
+// 刻度尺：每 4 字节一格（24 字节下 4 看得很清楚）。
+for (var off = 0; off <= TOTAL; off += 4) {
+  var tick = document.createElement("div");
+  tick.className = "tick";
+  tick.style.left = (off / TOTAL * 100) + "%";
+  tick.textContent = off;
+  ruler.appendChild(tick);
+}
+
+show(FIELDS[3]);  // 首屏给 pd_lower，它最能说明「两头生长」
+window.__viz = { fields: FIELDS, total: TOTAL };
+</script>
+</body>
+</html>

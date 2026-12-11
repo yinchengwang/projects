@@ -7,6 +7,15 @@ license: MIT
 language: TypeScript
 stars: 1113
 stars_as_of: 2026-11-23
+refs:
+  - path: samples/python/production-reference/src/issue_capture.py
+    symbols: [advance_issue_capture]
+  - path: samples/python/production-reference/src/storage.py
+    symbols: [VersionedBlobStorage]
+  - path: samples/python/production-reference/src/config.py
+    symbols: [AppConfig]
+  - path: samples/python/teams/agent-targeted-messages/src/reminders.py
+    symbols: [ReminderCommand]
 ---
 
 # agents

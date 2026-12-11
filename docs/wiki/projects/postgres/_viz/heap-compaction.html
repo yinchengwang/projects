@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>碎片整理：死元组怎么被压紧</title>
+<!-- viz: project=postgres feature=heap-page-layout
+     source: src/backend/storage/page/bufpage.c#PageRepairFragmentation
+     source: src/include/storage/itemid.h#LP_DEAD
+     source: src/include/storage/itemid.h#LP_UNUSED
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--dead:#e3e6e5;--free:#eef4f2;
+    --hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-bottom:3px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .28s ease,background .2s;overflow:hidden;padding:0 2px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.slot{background:var(--slot)}
+  .seg.slot.unused{background:repeating-linear-gradient(45deg,#eef1f0,#eef1f0 4px,#e2e6e5 4px,#e2e6e5 8px)}
+  .seg.data{background:var(--data)}
+  .seg.data.dead{background:repeating-linear-gradient(45deg,#f0f2f1,#f0f2f1 4px,#e0e4e3 4px,#e0e4e3 8px);color:#8a9a98}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{outline:2px solid var(--hotline);outline-offset:-2px;z-index:2}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 7px;
+                display:inline-block;word-break:break-all}
+
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-top:10px}
+  .st{background:var(--paper);border:1px solid var(--line);border-radius:7px;padding:7px 9px}
+  .st b{display:block;font-size:14px;color:#14705a;font-family:Consolas,monospace}
+  .st span{font-size:10px;color:var(--muted)}
+  .st.warn b{color:var(--hotline)}
+
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>碎片整理 —— 三条死元组留下的空洞怎么被压紧</h2>
+<div class="sub">槽位号（逻辑身份）不变，变的是槽位里记的偏移。这是 TID 能稳定的原因。</div>
+
+<div class="axis"><span>偏移 0（页头）</span><span>8 KB（页尾）</span></div>
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="stats" id="stats"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>关键：</b>整理只移动活元组的字节并改写它们槽位里的偏移。<b>槽位本身的位置（槽号）不动</b>，
+  所以外部 TID 全部继续有效。这正是「TID 指向槽位而不是字节地址」换来的能力。
+</div>
+
+<script>
+var PAGE = 8192;
+var HEADER = 24;
+var SLOT = 4;
+
+// 初始状态：5 条元组，其中 slot2 与 slot4 已死。
+// 物理顺序与槽位顺序相反：槽位号越大，偏移越小。
+// 对齐后尺寸：40 / 64 / 48 / 72 / 56
+var INITIAL = [
+  { slot: 0, len: 40, state: "live" },
+  { slot: 1, len: 64, state: "live" },
+  { slot: 2, len: 48, state: "dead" },
+  { slot: 3, len: 72, state: "live" },
+  { slot: 4, len: 56, state: "dead" }
+];
+
+// 每一步给出「这一帧的元组布局」与「槽位布局」。
+// 用显式数据而不是计算出增量，因为整理过程的中间态不好用增量表达。
+var STEPS = [
+  {
+    title: "起点：5 条元组，2 条已死",
+    body: "页里曾有 5 条元组，其中 2 条被 DELETE 了：它们的槽位标成 LP_DEAD 或 LP_UNUSED，字节还占着地方。此时空闲区只剩 24 字节——按 pd_upper − pd_lower 算出来的值，看着快满了。",
+    sym: "before PageRepairFragmentation",
+    layout: "same",
+    hotSlots: [],
+    note: "空洞分散在中间，看起来「没空间」"
+  },
+  {
+    title: "第 1 步：收集仍占存储的槽位",
+    body: "PageRepairFragmentation 先扫一遍槽位表，只挑出「仍占存储」的（LP_NORMAL，以及少数仍带数据的 LP_DEAD）。另外 2 条死元组被排除在搬运名单之外。注意：它此时还没有动任何字节。",
+    sym: "if (ItemIdIsUsed(itemid)) itemidbase[nused++] = *itemid;",
+    layout: "same",
+    hotSlots: [0, 1, 3],
+    note: "只有 3 条进名单，槽号 0 / 1 / 3"
+  },
+  {
+    title: "第 2 步：从页尾开始向下重排活元组",
+    body: "3 条活元组被依次拷到页尾方向：槽位 0 的 40 字节放到最高地址，槽位 1 的 64 字节放它下面，槽位 3 的 72 字节再下面。原来散落的空洞被「挤」到中间，合成一整块连续空闲。",
+    sym: "memmove(page + upper - len, page + ItemIdGetOffset(itemid), len)",
+    layout: "packed",
+    hotSlots: [0, 1, 3],
+    note: "字节被搬了，槽号没变"
+  },
+  {
+    title: "第 3 步：改写槽位里的偏移",
+    body: "移完之后，每条活元组在页里的偏移都变了，所以槽位里的 lp_off 必须逐条更新。但<b>槽位自己在数组里的位置没动</b>——槽位 0 还是第 1 个，槽位 3 还是第 4 个。这就是 TID 能维持有效的全部原因。",
+    sym: "itemid->lp_off = upper - len;",
+    layout: "packed",
+    hotSlots: [0, 1, 3],
+    note: "lp_off 全变，槽号全不变"
+  },
+  {
+    title: "第 4 步：截短尾部 unused 槽位",
+    body: "排在最末尾的空槽位可以直接从数组里截掉，pd_lower 相应回落——这是唯一会让 pd_lower 下降的路径。中间的 unused 槽位不能截（会打乱后续槽号），只能留着当「可复用坑位」。",
+    sym: "((PageHeader) page)->pd_lower -= (ndead - i) * sizeof(ItemIdData);",
+    layout: "trimmed",
+    hotSlots: [],
+    note: "空闲区从 24 涨到 280 字节"
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var stats = document.getElementById("stats");
+var dots = document.getElementById("dots");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function buildSegments(mode) {
+  // 三种布局：same（原始，含空洞）/ packed（压紧）/ trimmed（压紧+截尾）
+  var slots, datas, freeBytes;
+
+  if (mode === "same") {
+    slots = [0, 1, 2, 3, 4].map(function (i) {
+      return { slot: i, state: INITIAL[i].state === "dead" ? "unused" : "used" };
+    });
+    datas = INITIAL.slice();
+    freeBytes = 24;
+  } else {
+    var live = [{ slot: 0, len: 40 }, { slot: 1, len: 64 }, { slot: 3, len: 72 }];
+    slots = [0, 1, 2, 3].map(function (i) {
+      // 槽 2 是唯一的中间空位，保留（不能截）
+      return { slot: i, state: i === 2 ? "unused" : "used" };
+    });
+    datas = live;
+    freeBytes = mode === "trimmed" ? 280 : 24;
+  }
+
+  var slotBytes = slots.length * SLOT;
+  var dataBytes = datas.reduce(function (a, d) { return a + d.len; }, 0);
+  var realFree = PAGE - HEADER - slotBytes - dataBytes;
+  var segs = [
+    { cls: "head", label: "页头", num: HEADER + " B", bytes: HEADER, key: "head" }
+  ];
+  slots.forEach(function (s) {
+    segs.push({
+      cls: "slot" + (s.state === "unused" ? " unused" : ""),
+      label: "槽" + s.slot, num: SLOT + " B", bytes: SLOT, key: "slot" + s.slot
+    });
+  });
+  segs.push({ cls: "free", label: "空闲", num: realFree + " B", bytes: realFree, key: "free" });
+  // 物理顺序：槽号大的在低地址，所以倒序 push
+  datas.slice().reverse().forEach(function (d) {
+    segs.push({
+      cls: "data" + (d.state === "dead" ? " dead" : ""),
+      label: "槽" + d.slot, num: d.len + " B", bytes: d.len, key: "data" + d.slot
+    });
+  });
+  return { segs: segs, realFree: realFree, slotCount: slots.length, dataBytes: dataBytes };
+}
+
+function render() {
+  var step = STEPS[index];
+  var built = buildSegments(step.layout);
+
+  track.innerHTML = built.segs.map(function (s) {
+    var pct = (s.bytes / PAGE * 100).toFixed(4);
+    var on = step.hotSlots.indexOf(s.key.replace("slot", "").replace("data", "")) >= 0 &&
+             (s.key.indexOf("slot") === 0 || s.key.indexOf("data") === 0) ? " hot" : "";
+    var text = "";
+    if (s.bytes >= PAGE * 0.004) {
+      text = '<span class="lbl">' + s.label + "</span>";
+      if (s.bytes >= PAGE * 0.012) text += '<span class="num">' + s.num + "</span>";
+    }
+    return '<div class="seg ' + s.cls + on + '" style="flex:0 0 ' + pct + '%" title="' +
+      s.label + " " + s.num + '">' + text + "</div>";
+  }).join("");
+
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  var beforeFree = 24;
+  var gained = built.realFree - beforeFree;
+  stats.innerHTML =
+    '<div class="st"><b>' + built.slotCount + '</b><span>槽位条数</span></div>' +
+    '<div class="st"><b>' + built.dataBytes + ' B</b><span>活元组字节</span></div>' +
+    '<div class="st' + (gained > 0 ? "" : " warn") + '"><b>' + built.realFree + ' B</b><span>连续空闲</span></div>' +
+    '<div class="st"><b>' + (gained > 0 ? "+" + gained + " B" : "0 B") + '</b><span>净增可用</span></div>';
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  document.getElementById("auto").textContent = "自动播放";
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1900);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Go
 stars: 4925
 stars_as_of: 2026-11-29
+refs:
+  - path: db.go
+    symbols: [NewDB]
+  - path: store.go
+    symbols: [NewStore]
+  - path: litefs.go
+    symbols: [init]
+  - path: client.go
+    symbols: [ReadStreamFrame]
 ---
 
 # litefs

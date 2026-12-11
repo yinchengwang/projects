@@ -24,6 +24,8 @@ refs:
 
 一致性级别是**两组独立的枚举 + 一组纯判定函数**。写侧 `ConsistencyLevel` 只有 `One` / `Majority` / `All`（外加一个内部 `consistencyLevelNone`）；读侧 `ReadConsistencyLevel` 有六个值：`ReadConsistencyLevelNone` / `ReadConsistencyLevelOne` / `ReadConsistencyLevelUnstrictMajority` / `ReadConsistencyLevelMajority` / `ReadConsistencyLevelUnstrictAll` / `ReadConsistencyLevelAll`。所谓 unstrict，注释写得非常清楚：**先按严格级别去等，等不到就退化成「至少有一个成功就返回」**。另有一个 `ConnectConsistencyLevel` 专管「连集群时至少连上几个节点」，五档（`Any` / `None` / `One` / `Majority` / `All`），`Any` 的策略注释是「attempt to connect to all, then the majority, then one and then none」。
 
+三个枚举各配一套 `Valid*` 与 `Validate*`：`ValidConsistencyLevels()` / `ValidConnectConsistencyLevels()` / `ValidReadConsistencyLevels()` 三个函数都**返回副本**，注释统一解释为 `to avoid callers mutating the set of valid read consistency levels`——**不做防御性拷贝的话，任何调用方一次 `append` 就能污染全局合法集合**。`ConnectConsistencyLevel` 管的是另一件事：连接阶段至少连上几个节点，`Any` 的策略注释是「attempt to connect to all, then the majority, then one and then none」，即它自己有一条降级链，而不是单一阈值。
+
 三个判定函数各管一件事，互不替代：`WriteConsistencyAchieved` 判「回执够不够」；`ReadConsistencyTermination` 判「是否可以提前收工」（`success >= majority` 就停，`All` 则必须 `remaining == 0`）；`ReadConsistencyAchieved` 判「最终是否达标」（`ReadConsistencyLevelUnstrictMajority` 只要 `numSuccess > 0`）。`NumDesiredForReadConsistency` 则回答「最多需要几份数据」——用于**提前截断解码量**。
 
 ## 怎么实现的

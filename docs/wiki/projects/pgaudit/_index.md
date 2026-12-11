@@ -7,6 +7,13 @@ license: NOASSERTION
 language: C
 stars: 1734
 stars_as_of: 2026-11-29
+refs:
+  - path: pgaudit.c
+    symbols: [AuditEventStackItem]
+  - path: sql/pgaudit.sql
+    symbols: [count]
+  - path: README.md
+    symbols: [select]
 ---
 
 # pgaudit

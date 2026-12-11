@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四类存储与命名空间的关系</title>
+<!-- viz: project=lightrag feature=storage-contracts
+     source: lightrag/base.py#StorageNameSpace
+     source: lightrag/base.py#BaseKVStorage
+     source: lightrag/base.py#BaseVectorStorage
+     source: lightrag/base.py#BaseGraphStorage
+     source: lightrag/base.py#DocStatusStorage
+     source: lightrag/namespace.py#NameSpace
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --base:#e3d9f2;--kv:#cfe8de;--vec:#bfe0ef;--graph:#f2dfc0;--doc:#f0d2cc;
+    --edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto}
+  svg{display:block}
+
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.05)}
+  .node-label{font-size:11px;font-weight:700;pointer-events:none}
+  .node-sub{font-size:9px;pointer-events:none;fill:#4d6562}
+  .edge-line{stroke:#a8c4be;stroke-width:1.3;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge-label{font-size:8.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-label.hot{fill:var(--hot);font-weight:700}
+  .dashed{stroke-dasharray:4 3}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:76px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10px;margin-top:2px;font-family:Consolas,monospace}
+  .detail .rel{margin-top:5px;font-size:11px;color:#5d716e}
+  .detail .rel b{color:#2c4a44;font-weight:600}
+
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.base{background:var(--base)}.sw.kv{background:var(--kv)}.sw.vec{background:var(--vec)}
+  .sw.graph{background:var(--graph)}.sw.doc{background:var(--doc)}
+
+  .note{margin-top:9px;font-size:10px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>四类存储契约：一个基类，四个分家；命名空间是正交轴</h2>
+<div class="sub">点任一节点看它继承谁、有哪些独有方法。虚线表示「同享命名空间但方法集完全不同」。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="detail" id="detail"><span class="k">点一个类看关系</span></div>
+
+<div class="legend">
+  <span><i class="sw base"></i>公共基类</span>
+  <span><i class="sw kv"></i>键值</span>
+  <span><i class="sw vec"></i>向量</span>
+  <span><i class="sw graph"></i>图</span>
+  <span><i class="sw doc"></i>文档状态</span>
+</div>
+
+<div class="note">
+  <b>为什么 DocStatusStorage 继承 BaseKVStorage 而其他的直接继承基类：</b>
+  文档状态本来就是「键 → 状态」的键值数据，它需要键值那套 `get_by_id` / `filter_keys`；
+  但它额外要求「有界分页 + 严格读」三个抽象方法，所以再派生一层。其余三类与键值毫无共性，
+  硬拉成一层只会让契约变虚。
+</div>
+
+<script>
+var W = 700, H = 356;
+
+// 节点：id / label / sub / x / y / w / h / color / detail
+var NODES = [
+  { id: "base", label: "StorageNameSpace", sub: "ABC · namespace + workspace + global_config",
+    x: 240, y: 16, w: 220, h: 44, color: "#e3d9f2",
+    detail: {
+      meta: "lightrag/base.py · StorageNameSpace(ABC)",
+      lines: [
+        "只有三个字段：namespace / workspace / global_config",
+        "initialize() / finalize() 是空实现的生命周期钩子",
+        "index_done_callback() 与 drop() 是抽象方法",
+        "drop_pending_* 与 has_pending_index_ops 有默认实现——默认值本身就是契约：只有真正会缓冲的后端才需要覆盖"
+      ]
+    } },
+  { id: "kv", label: "BaseKVStorage", sub: "744 行 · 键值",
+    x: 30, y: 140, w: 150, h: 42, color: "#cfe8de",
+    detail: {
+      meta: "lightrag/base.py · BaseKVStorage(StorageNameSpace, ABC)",
+      lines: [
+        "filter_keys(keys) 返回「还不存在」的那些——语义是差集，不是存在性检查",
+        "一次往返就能知道要写哪些，不必逐键查",
+        "get_by_id / get_by_id_strict 成对出现：宽松版容忍缺、严格版把「结果完整」写进契约"
+      ],
+      rel: "被 DocStatusStorage 继承"
+    } },
+  { id: "vec", label: "BaseVectorStorage", sub: "343 行 · 向量",
+    x: 200, y: 140, w: 155, h: 42, color: "#bfe0ef",
+    detail: {
+      meta: "lightrag/base.py · BaseVectorStorage(StorageNameSpace, ABC)",
+      lines: [
+        "requires_embedding_func: ClassVar[bool] = True —— 能力位，不物化向量的后端可置 False",
+        "meta_fields 决定哪些元数据随向量一起被过滤",
+        "容器名编码嵌入模型与维度（text_embedding_3_large_3072d），换模型 = 换容器 = 不可共存",
+        "清空工作区要连兄弟模型的容器一起清，且要求所有权证据；按名字模式猜被明确禁止"
+      ],
+      rel: "与其他三类无继承关系"
+    } },
+  { id: "graph", label: "BaseGraphStorage", sub: "954 行 · 图",
+    x: 375, y: 140, w: 160, h: 42, color: "#f2dfc0",
+    detail: {
+      meta: "lightrag/base.py · BaseGraphStorage(StorageNameSpace, ABC)",
+      lines: [
+        "方法集分三档：单条（has_node/get_node/get_edge/node_degree）、批量（*_batch）、迭代（iter_labels/iter_edges 带 batch_size）",
+        "迭代方法的存在说明「一次性取全部节点」在后端上不可接受——大图谱必须流式扫",
+        "search_labels 文档写明：空列表表示没有匹配，后端错误必须抛而不是返回空列表"
+      ],
+      rel: "与其他三类无继承关系"
+    } },
+  { id: "doc", label: "DocStatusStorage", sub: "1848 行 · 文档状态",
+    x: 30, y: 248, w: 150, h: 42, color: "#f0d2cc",
+    detail: {
+      meta: "lightrag/base.py · DocStatusStorage(BaseKVStorage, ABC)",
+      lines: [
+        "三个抽象方法：get_docs_by_statuses_page（有界分页）、get_docs_by_ids、resolve_doc_source_strict（严格读）",
+        "缺任何一个的后端根本无法实例化——用可实例化性代替能力位，没有降级路径",
+        "CursorPosition 三态：CURSOR_START / CursorAfter / CURSOR_END；next_position is CURSOR_END 是唯一终止信号，空 docs 不是"
+      ],
+      rel: "继承 BaseKVStorage"
+    } },
+  { id: "ns", label: "NameSpace", sub: "12 常量 · 物理容器名",
+    x: 530, y: 248, w: 150, h: 42, color: "#e8e4f0",
+    detail: {
+      meta: "lightrag/namespace.py · NameSpace",
+      lines: [
+        "7 个键值 + 3 个向量 + 1 个图 + 1 个文档状态 = 12 个常量，注释第一句「All namespace should not be changed」",
+        "它们是磁盘目录名与数据库容器名前缀，改名等于丢数据",
+        "is_namespace 用 endswith 判断——后端会把 workspace 拼在命名空间前后，形成 kv_store_full_docs_<workspace>",
+        "KV_STORE_CONFIG 刻意单独一个固定容器 _lightrag_config，注释写明「它不是工作区」"
+      ],
+      rel: "被四类存储的 namespace 字段引用"
+    } }
+];
+
+// 边：from / to / label / kind（solid|dashed）
+var EDGES = [
+  { from: "kv",    to: "base", label: "继承", kind: "solid" },
+  { from: "vec",   to: "base", label: "继承", kind: "solid" },
+  { from: "graph", to: "base", label: "继承", kind: "solid" },
+  { from: "doc",   to: "kv",   label: "继承", kind: "solid" },
+  { from: "ns",    to: "base", label: "namespace 取值", kind: "dashed" },
+  { from: "vec",   to: "graph", label: "无共性", kind: "dashed" }
+];
+
+function byId(id) { return NODES.filter(function (n) { return n.id === id; })[0]; }
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function path(a, b) {
+  var ac = { x: a.x + a.w / 2, y: a.y + a.h / 2 };
+  var bc = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+  var dx = bc.x - ac.x, dy = bc.y - ac.y;
+  var from, to;
+  if (Math.abs(dy) > Math.abs(dx) * 1.4) {
+    // 竖向为主
+    from = anchor(a, dy > 0 ? "b" : "t");
+    to = anchor(b, dy > 0 ? "t" : "b");
+    var my = (from.y + to.y) / 2;
+    return { d: "M" + from.x + "," + from.y + " C" + from.x + "," + my + " " + to.x + "," + my + " " + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: my } };
+  }
+  from = anchor(a, dx > 0 ? "r" : "l");
+  to = anchor(b, dx > 0 ? "l" : "r");
+  var mx = (from.x + to.x) / 2;
+  return { d: "M" + from.x + "," + from.y + " C" + mx + "," + from.y + " " + mx + "," + to.y + " " + to.x + "," + to.y,
+           mid: { x: mx, y: (from.y + to.y) / 2 } };
+}
+
+function render() {
+  var out = ['<svg viewBox="0 0 ' + W + " " + H + '" width="100%" height="' + H + '" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function (e, i) {
+    var a = byId(e.from), b = byId(e.to);
+    if (!a || !b) return;
+    var p = path(a, b);
+    out.push('<path class="edge-line' + (e.kind === "dashed" ? " dashed" : "") +
+             '" data-edge="' + i + '" d="' + p.d + '"></path>');
+    out.push('<text class="edge-label" data-elabel="' + i + '" x="' + p.mid.x + '" y="' +
+             (p.mid.y - 4) + '" text-anchor="middle">' + e.label + "</text>");
+  });
+  NODES.forEach(function (n) {
+    out.push('<g data-node="' + n.id + '" style="transition:opacity .15s">');
+    out.push('<rect class="node-rect" x="' + n.x + '" y="' + n.y + '" width="' + n.w +
+             '" height="' + n.h + '" rx="8" fill="' + n.color + '" stroke="#b7cbc5"></rect>');
+    out.push('<text class="node-label" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 18) +
+             '" text-anchor="middle">' + n.label + "</text>");
+    out.push('<text class="node-sub" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 31) +
+             '" text-anchor="middle">' + n.sub + "</text>");
+    out.push("</g>");
+  });
+  out.push("</svg>");
+  document.getElementById("canvas").innerHTML = out.join("");
+  bind();
+}
+
+function bind() {
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    g.addEventListener("click", function () {
+      var n = byId(g.dataset.node);
+      highlight(n.id);
+      show(n);
+    });
+  });
+}
+
+function highlight(id) {
+  document.querySelectorAll(".edge-line").forEach(function (line) {
+    var e = EDGES[Number(line.dataset.edge)];
+    line.classList.toggle("hot", e.from === id || e.to === id);
+  });
+  document.querySelectorAll(".edge-label").forEach(function (t) {
+    var e = EDGES[Number(t.dataset.elabel)];
+    t.classList.toggle("hot", e.from === id || e.to === id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    var nid = g.dataset.node;
+    var related = nid === id || EDGES.some(function (e) {
+      return (e.from === id && e.to === nid) || (e.to === id && e.from === nid);
+    });
+    g.style.opacity = related ? "1" : "0.42";
+  });
+}
+
+function show(n) {
+  var html = ['<span class="k">' + n.label + "</span>"];
+  html.push('<div class="meta">' + n.detail.meta + "</div>");
+  html.push("<ul style='margin:6px 0 0;padding-left:18px'>" +
+    n.detail.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>");
+  if (n.detail.rel) html.push('<div class="rel">' + n.detail.rel + "</div>");
+  var into = EDGES.filter(function (e) { return e.to === n.id; });
+  var outof = EDGES.filter(function (e) { return e.from === n.id; });
+  if (into.length) {
+    html.push('<div class="rel">入边：' + into.map(function (e) {
+      return byId(e.from).label + " —<b>" + e.label + "</b>→ 本类";
+    }).join("；") + "</div>");
+  }
+  if (outof.length) {
+    html.push('<div class="rel">出边：本类 —<b>' + "" + "</b>" + outof.map(function (e) {
+      return "<b>" + e.label + "</b>→ " + byId(e.to).label;
+    }).join("；") + "</div>");
+  }
+  document.getElementById("detail").innerHTML = html.join("");
+}
+
+render();
+show(byId("kv"));
+highlight("kv");
+window.__viz = { nodes: NODES, edges: EDGES, show: function (id) { highlight(id); show(byId(id)); } };
+</script>
+</body>
+</html>

@@ -8,12 +8,14 @@ language: Python
 stars: 18454
 stars_as_of: 2026-11-22
 refs:
-  - path: megatron/core/parallel_state.py
-    symbols: [RankGenerator, initialize_model_parallel]
+  - path: megatron/core/tensor_parallel/mappings.py
+    symbols: [_reduce]
   - path: megatron/core/tensor_parallel/layers.py
-    symbols: [ColumnParallelLinear, RowParallelLinear]
-  - path: megatron/core/transformer/transformer_layer.py
-    symbols: [TransformerLayer, TransformerLayerSubmodules]
+    symbols: [EmbeddingWithGradAccumulationFusion]
+  - path: megatron/core/tensor_parallel/generalized_tensor_parallelism.py
+    symbols: [GTPChain]
+  - path: megatron/core/pipeline_parallel/schedules.py
+    symbols: [get_forward_backward_func]
 ---
 ## 一句话职责
 

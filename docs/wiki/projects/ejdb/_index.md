@@ -7,6 +7,15 @@ license: MIT
 language: C
 stars: 1485
 stars_as_of: 2026-11-29
+refs:
+  - path: src/ejdb2.c
+    symbols: [jb_jbl_create_empty_object]
+  - path: src/ejdb2_internal.h
+    symbols: [iwrc]
+  - path: src/ejdb2.h.in
+    symbols: [iwrc]
+  - path: src/jql/jql.c
+    symbols: [MFCTX]
 ---
 
 # ejdb

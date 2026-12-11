@@ -7,6 +7,11 @@ license: NOASSERTION
 language: JavaScript
 stars: 13986
 stars_as_of: 2026-11-29
+refs:
+  - path: deps/rabbit/src/rabbit_channel.erl
+    symbols: [init, handle_method]
+  - path: deps/rabbit/src/rabbit_queue_type.erl
+    symbols: [deliver]
 ---
 
 # rabbitmq_server

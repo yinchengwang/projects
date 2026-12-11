@@ -27,7 +27,7 @@ Apache Kafka 是分布式提交日志：它把「消息」按 topic-partition �
 
 ## 机制是什么
 
-Kafka 的机制可以按五条主线切分，本目录的 10 篇机制页正好一一对应：
+Kafka 的机制可以按五条主线切分，本目录的 11 篇机制页正好一一对应：
 
 **A 日志存储与索引。** 一个分区日志被切成若干段（`LogSegment`），每段有三份文件：`.log` 存 record batch 字节、`.index` 存偏移索引、`.timeindex` 存时间索引。两套索引都是稀疏的（`indexIntervalBytes` 控制密度），条目大小分别是 8 字节与 12 字节。`UnifiedLog` 是段集合的门面，用 `ConcurrentSkipListMap` 按 `baseOffset` 组织，维护 LEO 与 `localLogStartOffset`。
 
@@ -39,13 +39,13 @@ Kafka 的机制可以按五条主线切分，本目录的 10 篇机制页正好�
 
 **E 协调者与日志压缩。** `GroupMetadataManager` 管四类组（classic / consumer / share / streams），rebalance 由客户端 leader 计算分配。`LogCleaner` 对 compact 分区做两遍扫描（`buildOffsetMap` 建稀疏哈希表 + `cleanSegments` 重写），只保留每个 key 的最新值与宽限期内的墓碑。
 
-**盘点范围**：仓库 7703 个文件。核心源码分布：`clients/src/main/java` 1357 文件 / 178616 行、`core/src/main/scala` 51 / 23027、`storage/src/main/java` 123 / 24926、`metadata/src/main/java` 179 / 27570、`group-coordinator/src/main/java` 114 / 46658、`raft/src/main/java` 91 / 18588。本目录 10 篇覆盖这六处的核心路径；`connect/`（连接器）、`streams/`（流处理库）、`shell/`（命令行）、`tools/` 不单独建页。
+**盘点范围**：仓库 7703 个文件。核心源码分布：`clients/src/main/java` 1357 文件 / 178616 行、`core/src/main/scala` 51 / 23027、`storage/src/main/java` 123 / 24926、`metadata/src/main/java` 179 / 27570、`group-coordinator/src/main/java` 114 / 46658、`raft/src/main/java` 91 / 18588。本目录 11 篇覆盖这六处的核心路径；`connect/`（连接器）、`streams/`（流处理库）、`shell/`（命令行）、`tools/` 不单独建页。
 
 ## 怎么实现的
 
-10 篇机制页按 5 组组织，每组 2 篇：
+11 篇机制页按 5 组组织，前四组各 2 篇、A 组 3 篇：
 
-- **A-日志存储与索引**：`a01-log-segment`（日志段与偏移/时间双索引）、`a02-unified-log`（UnifiedLog 的段管理与 LEO）
+- **A-日志存储与索引**：`a01-log-segment`（日志段总览）、`a02-unified-log`（UnifiedLog 的段管理与 LEO）、`a03-offset-time-index`（偏移索引与时间索引的 8/12 字节取舍）
 - **B-副本复制与高水位**：`b01-partition-replication`（分区状态机与高水位推进）、`b02-replica-fetch`（副本拉取与 leader/follower 角色）
 - **C-KRaft 元数据**：`c01-quorum-controller`（QuorumController 的元数据事件写入）、`c02-kraft-raft`（KRaft 共识与日志复制）
 - **D-客户端批处理与拉取**：`d01-producer-batching`（生产者累加器与批发送）、`d02-consumer-fetch`（消费者拉取与位点管理）

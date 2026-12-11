@@ -9,13 +9,13 @@ stars: 69585
 stars_as_of: 2026-11-29
 refs:
   - path: mem0/memory/main.py
-    symbols: [Memory, AsyncMemory, _add_to_vector_store, _search_vector_store]
-  - path: mem0/vector_stores/base.py
-    symbols: [VectorStoreBase, keyword_search]
-  - path: mem0/utils/scoring.py
-    symbols: [score_and_rank, normalize_bm25]
+    symbols: [Memory]
+  - path: mem0/memory/notices.py
+    symbols: [StaticFlagResult]
   - path: mem0/memory/storage.py
-    symbols: [SQLiteManager, get_history]
+    symbols: [SQLiteManager]
+  - path: mem0/memory/telemetry.py
+    symbols: [AnonymousTelemetry]
 ---
 ## 一句话职责
 

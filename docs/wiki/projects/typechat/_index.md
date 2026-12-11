@@ -7,6 +7,15 @@ license: MIT
 language: JavaScript
 stars: 8695
 stars_as_of: 2026-11-29
+refs:
+  - path: typescript/src/typechat.ts
+    symbols: [stripNulls]
+  - path: typescript/src/model.ts
+    symbols: [getTemperatureOptions]
+  - path: typescript/src/ts/validate.ts
+    symbols: [projectView]
+  - path: typescript/src/ts/compiler.ts
+    symbols: [findDiagnostic]
 ---
 
 # typechat

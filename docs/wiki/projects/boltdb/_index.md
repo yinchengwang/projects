@@ -7,6 +7,15 @@ license: MIT
 language: Go
 stars: 14626
 stars_as_of: 2026-11-23
+refs:
+  - path: db.go
+    symbols: [func]
+  - path: tx.go
+    symbols: [init]
+  - path: node.go
+    symbols: [root]
+  - path: bucket.go
+    symbols: [newBucket]
 ---
 
 # boltdb

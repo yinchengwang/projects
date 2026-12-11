@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Java
 stars: 1073
 stars_as_of: 2026-11-29
+refs:
+  - path: artemis-server/src/main/java/org/apache/activemq/artemis/core/server/impl/ActiveMQServerImpl.java
+    symbols: [ActiveMQServerImpl]
+  - path: artemis-server/src/main/java/org/apache/activemq/artemis/core/postoffice/impl/PostOfficeImpl.java
+    symbols: [PostOfficeImpl]
+  - path: artemis-server/src/main/java/org/apache/activemq/artemis/core/postoffice/impl/BindingsImpl.java
+    symbols: [BindingsImpl]
+  - path: artemis-server/src/main/java/org/apache/activemq/artemis/core/postoffice/AddressManager.java
+    symbols: [AddressManager]
 ---
 
 # artemis

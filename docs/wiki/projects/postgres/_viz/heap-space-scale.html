@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>堆页布局与存储结构</title>
+<!-- viz: project=postgres feature=heap-page-layout
+     source: src/include/storage/bufpage.h#PageHeaderData
+     source: src/include/storage/itemid.h#ItemIdData
+     source: src/include/access/htup_details.h#HeapTupleHeaderData
+     source: src/backend/storage/page/bufpage.c#PageAddItemExtended
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#c3e3d6;--slot:#9dd2c0;--data:#6fb49c;--free:#e9f0ee;--spec:#d9ccee;
+    --lsn:#b9c9e6;--txn:#e8c9b8;--flag:#cdd9c4;--off:#c6dcef;--len:#a8cfe0;
+    --hot:#c05a48;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 16px 16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:11px;margin-bottom:10px;line-height:1.55}
+  .sub b{color:#4d6562}
+
+  .toolbar{display:flex;gap:6px;align-items:center;margin-bottom:11px;flex-wrap:wrap;font-size:11px}
+  .toolbar .lab{color:var(--muted)}
+  .btn{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;
+       padding:3px 9px;background:#fff;color:#3c5250;cursor:pointer}
+  .btn.on{background:#176b55;border-color:#176b55;color:#fff}
+  .btn:not(.on):hover{border-color:#bfe4d7;color:var(--accent)}
+  .sep{width:1px;height:14px;background:var(--line);margin:0 2px}
+
+  .cap{font-size:10px;color:#7b8f8b;margin:0 0 3px}
+  .cap b{color:#3c5250;font-size:10.5px}
+
+  /* ---------- 页布局条 ---------- */
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:6px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;overflow:hidden;padding:0 4px;text-align:center;
+       border-right:1px solid rgba(255,255,255,.8);cursor:pointer;
+       transition:flex-basis .2s ease, filter .12s}
+  .seg:last-child{border-right:0}
+  .seg:hover{filter:brightness(.96)}
+  .seg.sel{outline:2px solid var(--accent);outline-offset:-2px;z-index:4}
+  .seg.head{background:var(--head)}
+  .seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.spec{background:var(--spec)}
+  .seg.void{background:repeating-linear-gradient(45deg,#f2f7f5,#f2f7f5 6px,#e6eeeb 6px,#e6eeeb 12px);
+            cursor:default}
+  .seg.md{background:linear-gradient(90deg,#eef4f2,#f7faf9 45%,#f7faf9 55%,#eef4f2);cursor:default}
+  .seg .lbl{font-weight:700;font-size:11px;white-space:nowrap;color:#153a34;line-height:1.25}
+  .seg .num{font-size:10.5px;color:#2f4a44;white-space:nowrap;font-family:Consolas,monospace}
+  .seg .hint{font-size:8.5px;color:#7b8f8b;white-space:nowrap}
+  .seg .dir{position:absolute;top:50%;transform:translateY(-50%);
+            font-size:14px;font-weight:700;color:#2f6259;opacity:.7}
+  .seg.arrow-r .dir{right:2px}
+  .seg.arrow-l .dir{left:2px}
+  /* 中间那段被压缩的空闲：用波浪边 + 字数示意 */
+  .seg.md .wave{position:absolute;left:0;right:0;top:0;height:100%;
+                background:repeating-linear-gradient(90deg,
+                  transparent 0 7px, rgba(150,180,172,.28) 7px 8px);opacity:.55}
+  .seg.md .ell{position:relative;z-index:2;font-size:15px;letter-spacing:5px;color:#7fa098}
+
+  /* ---------- 结构条（细节） ---------- */
+  .detail{margin-top:12px}
+  .dhead{display:flex;align-items:baseline;gap:8px;margin-bottom:4px;flex-wrap:wrap}
+  .dhead .t{font-size:11.5px;font-weight:700;color:#123f39}
+  .dhead .s{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace}
+  .strip{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .cell{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+        padding:0 5px;overflow:hidden;cursor:default;border-right:1px solid rgba(255,255,255,.85);
+        transition:filter .12s}
+  .cell:last-child{border-right:0}
+  .cell:hover{filter:brightness(1.05);outline:2px solid #2f9b78;outline-offset:-2px;z-index:3}
+  .cell .name{font-weight:700;font-size:10.5px;white-space:nowrap;overflow:hidden;
+              text-overflow:ellipsis;line-height:1.3;color:#173d37}
+  .cell .type{font-size:9px;color:#4d6562;white-space:nowrap;overflow:hidden;
+              text-overflow:ellipsis;line-height:1.3;font-family:Consolas,monospace}
+  .cell.lsn{background:var(--lsn)}
+  .cell.txn{background:var(--txn)}
+  .cell.flag{background:var(--flag)}
+  .cell.off{background:var(--off)}
+  .cell.len{background:var(--len)}
+  .cell.misc{background:#e2e8e6}
+  /* 字节刻度 */
+  .ruler{position:relative;height:14px;margin-bottom:2px}
+  .ruler i{position:absolute;top:0;font-size:8.5px;color:#9aa8a5;
+           font-family:Consolas,monospace;transform:translateX(-50%)}
+  .ruler i::before{content:"";position:absolute;left:50%;top:10px;width:1px;height:4px;
+                   background:#c9dcd6}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:6px;background:var(--paper);
+           padding:8px 10px;font-size:11.5px;line-height:1.65;min-height:56px}
+  .explain .k{font-weight:700;color:#14705a}
+  .explain .m{color:#9aa8a5;font-size:9.5px;font-family:Consolas,monospace;margin-left:6px}
+  .explain .w{margin-top:2px;color:#3c5250}
+
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:5px;margin-top:9px}
+  .st{background:var(--paper);border:1px solid var(--line);border-radius:5px;padding:5px 8px}
+  .st b{display:block;font-size:12px;color:#14705a;font-family:Consolas,monospace;line-height:1.3}
+  .st span{font-size:8.5px;color:var(--muted);line-height:1.3;display:block}
+  .st.warn b{color:var(--hot)}
+
+  .note{margin-top:9px;font-size:9.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>堆页布局与存储结构</h2>
+<div class="sub">
+  上条是<b>页内的四段</b>；中间空闲区长度上万字节，画不下也没必要画——用波浪段示意。
+  <b>点任一段</b>看它的字节级结构，这是这一页真正要讲的东西。
+</div>
+
+<div class="toolbar">
+  <span class="lab">页大小</span>
+  <button type="button" class="btn on" data-page="8192">8 KB</button>
+  <button type="button" class="btn" data-page="16384">16 KB</button>
+  <button type="button" class="btn" data-page="32768">32 KB</button>
+  <span class="sep"></span>
+  <span class="lab">元组</span>
+  <button type="button" class="btn on" data-n="1">1</button>
+  <button type="button" class="btn" data-n="3">3</button>
+  <button type="button" class="btn" data-n="6">6</button>
+</div>
+
+<div class="cap"><b>① 页内布局</b>　　偏移 0 → 页尾（点一段看结构）</div>
+<div class="track" id="track"></div>
+
+<div class="detail">
+  <div class="dhead">
+    <span class="t" id="dTitle">。</span>
+    <span class="s" id="dSrc"></span>
+  </div>
+  <div class="ruler" id="ruler"></div>
+  <div class="strip" id="strip"></div>
+  <div class="explain" id="explain"></div>
+</div>
+
+<div class="stats" id="stats"></div>
+
+<div class="note">
+  <b>为什么槽位能从中间插话：</b>槽位数组从页头之后往上长，元组字节从页尾往下长。
+  两者相向，中间的缝永远连续，判空只要 <code>pd_upper − pd_lower</code> 一次减法。
+  代价是<b>槽号顺序与元组物理顺序相反</b>，所以不许靠地址推插入顺序。
+</div>
+
+<script>
+var HEADER = 24;
+var SLOT = 4;
+var ALIGN = 8;
+var TUPLE_RAW = [52, 68, 44];
+var PAGE_SIZE_DEFAULT = 8192;
+
+var state = { page: 8192, n: 1, sel: "head" };
+
+function align(v) { return Math.ceil(v / ALIGN) * ALIGN; }
+function footprint(n) {
+  var t = 0;
+  for (var i = 0; i < n; i++) t += align(TUPLE_RAW[i % TUPLE_RAW.length]);
+  return t;
+}
+
+function facts() {
+  var page = state.page, n = state.n;
+  var slotBytes = n * SLOT;
+  var dataBytes = footprint(n);
+  var special = page === 32768 ? 128 : 0;
+  var lower = HEADER + slotBytes;
+  var upper = page - special - dataBytes;
+  return { page: page, n: n, slotBytes: slotBytes, dataBytes: dataBytes,
+           special: special, lower: lower, upper: upper, free: upper - lower };
+}
+
+/* ---------------- 三套字节级结构 ---------------- */
+
+var STRUCTS = {
+  head: {
+    title: "PageHeaderData —— 24 字节，零 padding",
+    src: "src/include/storage/bufpage.h#PageHeaderData",
+    fields: [
+      { o: 0,  b: 8, n: "pd_lsn",        t: "PageXLogRecPtr", cls: "lsn",
+        w: "本页最后一次修改对应的 WAL 记录末尾位置。必须能原子 8 字节读写，所以是 64 位对齐的单个值。" },
+      { o: 8,  b: 2, n: "pd_checksum",   t: "uint16", cls: "flag",
+        w: "页校验和。开启 data checksums 后每次写页重算；未开启时保持 0。" },
+      { o: 10, b: 2, n: "pd_flags",      t: "uint16", cls: "flag",
+        w: "只有 3 位有效：PD_HAS_FREE_LINES(0x1) / PD_PAGE_FULL(0x2) / PD_ALL_VISIBLE(0x4)。注释明确说前两个只是 hint 不是真相——因为它们不进 WAL。" },
+      { o: 12, b: 2, n: "pd_lower",      t: "LocationIndex", cls: "off",
+        w: "空闲区起点 = 页头 + 槽位数组的末尾。每加一个槽位 += 4。" },
+      { o: 14, b: 2, n: "pd_upper",      t: "LocationIndex", cls: "off",
+        w: "空闲区终点 = 元组数据区的起点。每写一条元组 -= MAXALIGN(len)。" },
+      { o: 16, b: 2, n: "pd_special",    t: "LocationIndex", cls: "off",
+        w: "特殊区起点。堆表等于页大小（没有特殊区）；B-tree 等索引页在这里放 opaque。" },
+      { o: 18, b: 2, n: "pd_pagesize_version", t: "uint16", cls: "misc",
+        w: "高 8 位是页大小档位，低 8 位是布局版本号。打包进一个 16 位，省下 2 字节 × 每页。" },
+      { o: 20, b: 4, n: "pd_prune_xid",  t: "TransactionId", cls: "txn",
+        w: "最老的待剪枝 XID，0 表示没有。VACUUM 与 pruning 靠它判断这页值不值得扫。" }
+    ],
+    tail: "pd_linp[] 是柔性数组，从偏移 24 开始——所以 sizeof(PageHeaderData) 就是 24。"
+  },
+  slot: {
+    title: "ItemIdData —— 4 字节位域，15+2+15",
+    src: "src/include/storage/itemid.h#ItemIdData",
+    fields: [
+      { o: 0,  b: 1.875, n: "lp_off",   t: ":15 位", cls: "off",
+        w: "元组在页内的偏移（从页首算）。15 位上限 32767，正好够 32 KB 页——这是 BLCKSZ 上限 32 KB 的直接原因。" },
+      { o: 1.875, b: 0.25, n: "lp_flags", t: ":2 位", cls: "flag",
+        w: "LP_UNUSED(0) / LP_NORMAL(1) / LP_REDIRECT(2) / LP_DEAD(3)。LP_REDIRECT 是 HOT 更新的关键：旧槽位不指向元组，而指向新槽位，索引就不必更新。" },
+      { o: 2.125, b: 1.875, n: "lp_len",  t: ":15 位", cls: "len",
+        w: "元组的字节长度（含头部与对齐）。LP_UNUSED 与 LP_REDIRECT 时必须为 0。" }
+    ],
+    tail: "15+2+15 = 32 位，正好 4 字节。位域所以取值必须走宏：ItemIdGetOffset / ItemIdSetNormal。"
+  },
+  data: {
+    title: "HeapTupleHeaderData —— 24 字节 + 可选 NULL 位图",
+    src: "src/include/access/htup_details.h#HeapTupleHeaderData",
+    fields: [
+      { o: 0,  b: 12, n: "t_choice",  t: "union", cls: "txn",
+        w: "union：HeapTupleFields（t_xmin 4 + t_xmax 4 + t_field3 4）或 DatumTupleFields（datum_len_ 4 + typmod 4 + typeid 4）。两个分支都是 12 字节，所以 union 不浪费。" },
+      { o: 12, b: 6,  n: "t_ctid",    t: "ItemPointerData", cls: "off",
+        w: "6 字节 = BlockIdData(4) + OffsetNumber(2)。指向本元组或它的更新版本——这是 UPDATE 链的指针。" },
+      { o: 18, b: 2,  n: "t_infomask2", t: "uint16", cls: "flag",
+        w: "低 11 位是属性个数，高 5 位是标志（HEAP_KEYS_UPDATED / HEAP_HOT_UPDATED / HEAP_ONLY_TUPLE 等）。" },
+      { o: 20, b: 2,  n: "t_infomask",  t: "uint16", cls: "flag",
+        w: "16 个标志位：HEAP_HASNULL / HEAP_HASVARWIDTH / HEAP_XMIN_COMMITTED / HEAP_XMAX_IS_LOCKED … 可见性判断主要靠这两位域。" },
+      { o: 22, b: 1,  n: "t_hoff",      t: "uint8", cls: "misc",
+        w: "元组数据起始偏移（含 NULL 位图），按 MAXALIGN 对齐。" },
+      { o: 23, b: 1,  n: "（位图区）",   t: "bits8[]", cls: "misc",
+        w: "偏移 23 起是 NULL 位图，只在 HEAP_HASNULL 时占用；占多长由属性个数决定，并向上对齐到 t_hoff。" }
+    ],
+    tail: "注意注释：t_infomask2 及之后的字段必须与 MinimalTupleData 保持一致，因为排序/哈希会把元组压成最小形式。"
+  },
+  spec: {
+    title: "特殊区（special space）—— 索引页的页尾私有区",
+    src: "src/include/storage/bufpage.h（pd_special 注释）",
+    fields: [
+      { o: 0, b: 1, n: "AM 私有 opaque", t: "各 AM 自定义", cls: "misc",
+        w: "从 pd_special 到页尾都归访问方法自己用。B-tree 放 BTPageOpaqueData（右兄弟、层级、标志），GiST/SP-GiST 放自己的。堆表没有这一段，pd_special 就等于页大小。" }
+    ],
+    tail: "PageInit 把 pd_special 初始化成页大小；索引 AM 随后改成自己的值。"
+  },
+  void: {
+    title: "空闲区 —— 一段连续的缝",
+    src: "src/include/storage/bufpage.h#PageGetFreeSpace",
+    fields: [
+      { o: 0, b: 1, n: "pd_lower … pd_upper", t: "连续字节", cls: "misc",
+        w: "两端相向生长，中间的缝永远连续。可用空间 = pd_upper − pd_lower，一次减法就够，不用扫页找洞。" }
+    ],
+    tail: "这条性质是整个页布局设计的核心收益。"
+  },
+  md: {
+    title: "空闲区（被压缩显示）",
+    src: "——",
+    fields: [
+      { o: 0, b: 1, n: "省略", t: "", cls: "misc",
+        w: "这一段长度上万字节，画出来只会把别的段挤成一条线。用波浪段示意，字节数照实标。" }
+    ],
+    tail: ""
+  }
+};
+
+/* ---------------- 渲染 ---------------- */
+
+function fmtPct(part, whole) {
+  var p = part / whole * 100;
+  if (p === 0) return "0%";
+  if (p < 0.01) return "<0.01%";
+  if (p < 1) return p.toFixed(2) + "%";
+  return p.toFixed(1) + "%";
+}
+
+function renderTrack(f) {
+  var page = f.page;
+  // 固定份额：页头、槽位、元组、特殊区各给保底；空闲区只占一小段示意
+  var parts = [
+    { key: "head", cls: "head", label: "页头", bytes: HEADER, flex: 13, dir: "r" },
+    { key: "slot", cls: "slot", label: "槽位×" + f.n, bytes: f.slotBytes, flex: 11, dir: "r" },
+    { key: "md",   cls: "md",   label: "空闲区", bytes: f.free, flex: 26, dir: "" },
+    { key: "data", cls: "data", label: "元组×" + f.n, bytes: f.dataBytes, flex: 36, dir: "l" },
+    { key: "spec", cls: "spec", label: "特殊区", bytes: f.special, flex: 0, dir: "" }
+  ].filter(function (p) { return p.key !== "spec" || p.bytes > 0; });
+
+  // 特殊区出现时从元组那里借一点
+  if (f.special > 0) {
+    parts.forEach(function (p) { if (p.key === "data") p.flex = 28;
+                                 if (p.key === "spec") p.flex = 12; });
+  }
+  var sum = parts.reduce(function (a, p) { return a + p.flex; }, 0);
+
+  document.getElementById("track").innerHTML = parts.map(function (p) {
+    var sel = state.sel === p.key ? " sel" : "";
+    var dir = p.dir ? '<span class="dir">' + (p.dir === "r" ? "→" : "←") + "</span>" : "";
+    var inner;
+    if (p.key === "md") {
+      inner = '<span class="wave"></span><span class="ell">· · ·</span>' +
+              '<span class="lbl">' + p.label + "</span>" +
+              '<span class="num">' + p.bytes + " B</span>" +
+              '<span class="hint">整页 ' + fmtPct(p.bytes, page) + "</span>";
+    } else {
+      inner = '<span class="lbl">' + p.label + "</span>" +
+              '<span class="num">' + p.bytes + " B</span>" +
+              '<span class="hint">整页 ' + fmtPct(p.bytes, page) + "</span>";
+    }
+    var arrow = (p.key === "head" || p.key === "slot") ? " arrow-r" :
+                (p.key === "data" ? " arrow-l" : "");
+    return '<div class="seg ' + p.cls + sel + arrow +
+      (p.key === "md" ? " clickable" : "") +
+      '" data-key="' + p.key + '" style="flex:0 0 ' + (p.flex / sum * 100).toFixed(3) +
+      '%" title="' + p.label + "：" + p.bytes + " B，占整页 " + fmtPct(p.bytes, page) +
+      '">' + inner + dir + "</div>";
+  }).join("");
+
+  document.querySelectorAll("#track .seg").forEach(function (el) {
+    el.addEventListener("click", function () {
+      var k = el.dataset.key;
+      if (k === "md") k = "void";
+      state.sel = (k === "head" || k === "slot" || k === "data" || k === "spec") ? k : "void";
+      renderAll();
+    });
+  });
+}
+
+function renderStruct() {
+  // 页头/槽位/元组/特殊区/空闲 各自对应一套结构；md 映射到 void
+  var key = state.sel === "md" ? "void" : state.sel;
+  var s = STRUCTS[key] || STRUCTS.head;
+  document.getElementById("dTitle").textContent = s.title;
+  document.getElementById("dSrc").textContent = s.src;
+
+  var total = s.fields.reduce(function (a, f) { return a + f.b; }, 0) || 1;
+  // 位域条只有 4 字节，刻度用 bit；其余用 byte
+  var isBits = (key === "slot");
+  var unitTotal = isBits ? 32 : total;
+
+  // 刻度
+  var ticks = [];
+  if (!isBits) {
+    for (var b = 0; b <= total; b++) {
+      if (total <= 26 || b % 4 === 0 || b === total) {
+        ticks.push('<i style="left:' + (b / total * 100) + '%">' + b + "</i>");
+      }
+    }
+  } else {
+    [0, 15, 17, 32].forEach(function (bit) {
+      ticks.push('<i style="left:' + (bit / 32 * 100) + '%">' + bit + "</i>");
+    });
+  }
+  document.getElementById("ruler").innerHTML = ticks.join("");
+
+  document.getElementById("strip").innerHTML = s.fields.map(function (f) {
+    var pct = f.b / total * 100;
+    var showType = pct > 11;
+    var showName = pct > 7;
+    return '<div class="cell ' + f.cls + '" data-n="' + f.n +
+      '" style="flex:0 0 ' + pct.toFixed(4) + '%" title="' + f.n + "：" + f.w.replace(/<[^>]+>/g, "") +
+      '"><span class="name">' + (showName ? f.n : "·") + "</span>" +
+      (showType ? '<span class="type">' + f.t + "</span>" : "") + "</div>";
+  }).join("");
+
+  var byName = {};
+  s.fields.forEach(function (f) { byName[f.n] = f; });
+
+  function show(f) {
+    var offText = isBits
+      ? "位 " + f.o + " – " + (f.o + f.b) + "（共 32 位 = 4 字节）"
+      : (f.b >= 1 ? "字节 " + f.o + " – " + (f.o + f.b - 1) : "");
+    document.getElementById("explain").innerHTML =
+      '<span class="k">' + f.n + "</span>" +
+      '<span class="m">' + (f.t || "") + (offText ? "　" + offText : "") + "</span>" +
+      '<div class="w">' + f.w + "</div>" +
+      (s.tail ? '<div class="m" style="margin-top:4px">' + s.tail + "</div>" : "");
+  }
+
+  document.querySelectorAll("#strip .cell").forEach(function (el) {
+    el.addEventListener("mouseenter", function () { show(byName[el.dataset.n]); });
+    el.addEventListener("click", function () { show(byName[el.dataset.n]); });
+  });
+  show(s.fields[0]);
+}
+
+function renderStats(f) {
+  var used = f.page - f.free;
+  document.getElementById("stats").innerHTML =
+    '<div class="st"><b>' + fmtPct(used, f.page) + '</b><span>已用 ' + used + " / " + f.page +
+      " B</span></div>" +
+    '<div class="st' + (f.free < f.page * 0.1 ? " warn" : "") + '"><b>' + f.free +
+      ' B</b><span>空闲 = pd_upper − pd_lower</span></div>' +
+    '<div class="st"><b>' + f.lower + '</b><span>pd_lower</span></div>' +
+    '<div class="st"><b>' + f.upper + '</b><span>pd_upper</span></div>' +
+    '<div class="st"><b>' + f.n + ' × 4</b><span>槽位字节</span></div>' +
+    '<div class="st"><b>' + (f.dataBytes ? Math.round(f.dataBytes / f.n) : 0) +
+      '</b><span>均元组（已对齐）</span></div>';
+}
+
+function renderAll() {
+  var f = facts();
+  renderTrack(f);
+  renderStruct();
+  renderStats(f);
+}
+
+document.querySelectorAll("[data-page]").forEach(function (b) {
+  b.addEventListener("click", function () {
+    document.querySelectorAll("[data-page]").forEach(function (x) { x.classList.remove("on"); });
+    b.classList.add("on");
+    state.page = parseInt(b.dataset.page, 10);
+    renderAll();
+  });
+});
+document.querySelectorAll("[data-n]").forEach(function (b) {
+  b.addEventListener("click", function () {
+    document.querySelectorAll("[data-n]").forEach(function (x) { x.classList.remove("on"); });
+    b.classList.add("on");
+    state.n = parseInt(b.dataset.n, 10);
+    renderAll();
+  });
+});
+
+renderAll();
+window.__viz = {
+  state: state, facts: facts, structs: STRUCTS,
+  set: function (page, n, sel) { state.page = page; state.n = n;
+                                 if (sel) state.sel = sel; renderAll(); }
+};
+</script>
+</body>
+</html>

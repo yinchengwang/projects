@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Rust
 stars: 9425
 stars_as_of: 2026-11-22
+refs:
+  - path: src/stream/src/executor/actor.rs
+    symbols: [for_test]
+  - path: src/stream/src/executor/barrier_align.rs
+    symbols: [barrier_align]
+  - path: src/stream/src/executor/dispatch.rs
+    symbols: [deref]
+  - path: src/stream/src/executor/mview/materialize.rs
+    symbols: [is_refreshing]
 ---
 
 # risingwave

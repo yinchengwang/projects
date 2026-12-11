@@ -7,6 +7,15 @@ license: GPL-2.0
 language: C
 stars: 6818
 stars_as_of: 2026-11-29
+refs:
+  - path: src/sysbench.c
+    symbols: [sb_report_intermediate]
+  - path: src/sysbench.h
+    symbols: [sb_more_events]
+  - path: src/db_driver.c
+    symbols: [db_register]
+  - path: src/db_driver.h
+    symbols: [db_register]
 ---
 
 # sysbench

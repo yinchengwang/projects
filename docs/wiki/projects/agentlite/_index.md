@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Jupyter Notebook
 stars: 651
 stars_as_of: 2026-11-29
+refs:
+  - path: agentlite/agents/ABCAgent.py
+    symbols: [ABCAgent]
+  - path: agentlite/agents/BaseAgent.py
+    symbols: [BaseAgent]
+  - path: agentlite/agents/ManagerAgent.py
+    symbols: [ManagerAgent]
+  - path: agentlite/agents/agent_utils.py
+    symbols: [name_checking]
 ---
 
 # agentlite

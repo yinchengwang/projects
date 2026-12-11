@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OffsetIndex 条目物理布局</title>
+<!-- viz: project=kafka feature=offset-time-index
+     source: storage/src/main/java/org/apache/kafka/storage/internals/log/OffsetIndex.java#OffsetIndex
+     source: storage/src/main/java/org/apache/kafka/storage/internals/log/TimeIndex.java#TimeIndex
+     source: storage/src/main/java/org/apache/kafka/storage/internals/log/AbstractIndex.java#AbstractIndex
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --off:#cfe8de;--pos:#b8dcce;--ts:#dcd2f0;--pad:#f2d9a0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .sub code{background:#f4f7f6;border-radius:3px;padding:1px 4px;font-size:11px}
+
+  .tabs{display:flex;gap:6px;margin-bottom:11px}
+  .tab{border:1px solid var(--line);background:#fff;border-radius:7px;padding:5px 11px;
+       font-size:11.5px;color:#5a6d6a;cursor:pointer;font-family:inherit}
+  .tab.on{background:#176b55;border-color:#176b55;color:#fff}
+  .tab:not(.on):hover{border-color:#bfe4d7;color:#176b55}
+
+  .ruler{position:relative;height:19px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;
+        color:#8a9a98;padding-left:2px;line-height:17px;transform:translateX(-1px)}
+  .row{position:relative;height:58px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;
+        flex-direction:column;justify-content:center;padding:0 5px;overflow:hidden;
+        cursor:default;transition:filter .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;
+              text-overflow:ellipsis;line-height:1.3}
+  .cell .type{font-size:9.5px;color:#4d6562;white-space:nowrap;overflow:hidden;
+              text-overflow:ellipsis;line-height:1.3}
+  .cell.off{background:var(--off)}
+  .cell.pos{background:var(--pos)}
+  .cell.ts{background:var(--ts)}
+  .cell:hover{filter:brightness(1.06);outline:2px solid #2f9b78;outline-offset:-2px;z-index:3}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail .why{margin-top:4px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .fileline{margin-top:9px;font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;
+            background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:6px 9px}
+</style>
+</head>
+<body>
+<h2>两套索引的条目长度不一样 —— 8 字节 vs 12 字节</h2>
+<div class="sub">同一个段里，<code>.index</code> 每条 8 字节，<code>.timeindex</code> 每条 12 字节。差在哪，为什么不能省。</div>
+
+<div class="tabs">
+  <button type="button" class="tab on" data-kind="offset">.index（偏移索引）8 B/条</button>
+  <button type="button" class="tab" data-kind="time">.timeindex（时间索引）12 B/条</button>
+</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"></div>
+
+<div class="fileline" id="fileline"></div>
+
+<div class="note">
+  <b>相对偏移是 8 字节能成立的全部原因。</b>若存绝对 offset（8 字节 long）+ 物理位置（4 字节 int），
+  一条就是 12 字节，索引文件直接大 50%。Kafka 选择「段内相对偏移」——因为一个段内的 offset 跨度有限，
+  4 字节 int 足够，代价是查索引时必须知道段的 <code>baseOffset</code>。
+</div>
+
+<script>
+// 两套布局的真实定义：
+//   OffsetIndex.ENTRY_SIZE = 8  → int 相对偏移(4) + int 物理位置(4)
+//   TimeIndex.ENTRY_SIZE  = 12  → long 时间戳(8) + int 偏移(4)
+var LAYOUTS = {
+  offset: {
+    total: 8,
+    fields: [
+      { name: "relativeOffset", type: "int32", size: 4, offset: 0, cls: "off",
+        why: "这条索引对应的 offset 减去段的 <code>baseOffset</code>。用相对值而不是绝对 offset，是为了让一个条目塞进 4 字节——段内的偏移跨度远小于 2³¹。" },
+      { name: "position", type: "int32", size: 4, offset: 4, cls: "pos",
+        why: "该 offset 在 <code>.log</code> 文件里的物理字节位置。查找时先二分索引拿到它，再从那里顺序扫到目标记录。这是「索引粗定位 + 文件内顺序扫」里的「粗定位」。" }
+    ],
+    fileline: "OffsetIndex.java: private static final int ENTRY_SIZE = 8;"
+  },
+  time: {
+    total: 12,
+    fields: [
+      { name: "timestamp", type: "int64", size: 8, offset: 0, cls: "ts",
+        why: "记录的时间戳（毫秒）。必须是 8 字节 long——毫秒级 Unix 时间早已超过 32 位 int 的范围，用 int 会在 2038 年前就溢出。" },
+      { name: "offset", type: "int32", size: 4, offset: 8, cls: "off",
+        why: "该时间戳对应的 offset。这里存的是 4 字节 int 而<b>不是</b>相对偏移——因为时间索引要求的是「第一条时间戳不小于目标的位置」，它给的 offset 已经能直接和 baseOffset 相加。" }
+    ],
+    fileline: "TimeIndex.java:  private static final int ENTRY_SIZE = 12;"
+  }
+};
+
+var current = "offset";
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+var ruler = document.getElementById("ruler");
+var fileline = document.getElementById("fileline");
+
+function render(kind) {
+  current = kind;
+  var layout = LAYOUTS[kind];
+  row.innerHTML = "";
+  ruler.innerHTML = "";
+  fileline.textContent = layout.fileline;
+
+  layout.fields.forEach(function (f) {
+    var cell = document.createElement("div");
+    cell.className = "cell " + f.cls;
+    cell.style.width = (f.size / layout.total * 100) + "%";
+    cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' +
+      f.type + " · " + f.size + "B</span>";
+    cell.addEventListener("mouseenter", function () { show(f, layout); });
+    cell.addEventListener("click", function () { show(f, layout); });
+    row.appendChild(cell);
+  });
+
+  // 刻度：8 字节每 4 一格，12 字节每 4 一格
+  var step = 4;
+  for (var off = 0; off <= layout.total; off += step) {
+    var tick = document.createElement("div");
+    tick.className = "tick";
+    tick.style.left = (off / layout.total * 100) + "%";
+    tick.textContent = off;
+    ruler.appendChild(tick);
+  }
+
+  show(layout.fields[0], layout);
+  document.querySelectorAll(".tab").forEach(function (btn) {
+    btn.classList.toggle("on", btn.dataset.kind === kind);
+  });
+}
+
+function show(f, layout) {
+  detail.innerHTML = '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " – " + (f.offset + f.size - 1) + " · 整条 " + layout.total + " 字节</div>" +
+    '<div class="why">' + f.why + "</div>";
+}
+
+document.querySelectorAll(".tab").forEach(function (btn) {
+  btn.addEventListener("click", function () { render(btn.dataset.kind); });
+});
+
+render("offset");
+window.__viz = { layouts: LAYOUTS, show: render };
+</script>
+</body>
+</html>

@@ -106,7 +106,7 @@ PostgreSQL 后端以进程承载客户端会话；SQL 解析、规划和执行�
 | [`c11-tuple-attribute-mapping-conversion.md`](c11-tuple-attribute-mapping-conversion.md) | Tuple 属性映射与转换 |
 | [`c12-heap-wal-redo.md`](c12-heap-wal-redo.md) | Heap WAL redo |
 | [`c13-large-object-storage.md`](c13-large-object-storage.md) | 大对象存储 |
-| [`c14-heap-page-layout.md`](c14-heap-page-layout.md) | Heap 页与 line pointer |
+| [`c14-heap-page-layout.md`](c14-heap-page-layout.md) | 堆页物理布局、槽位增长与碎片整理 |
 | [`c15-heap-index-fetch.md`](c15-heap-index-fetch.md) | Heap 回表取行 |
 
 ### D-索引族（17 篇）

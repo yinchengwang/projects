@@ -7,6 +7,15 @@ license: MIT
 language: Python
 stars: 24907
 stars_as_of: 2026-11-29
+refs:
+  - path: raganything/raganything.py
+    symbols: [RAGAnything]
+  - path: raganything/config.py
+    symbols: [RAGAnythingConfig]
+  - path: raganything/parser.py
+    symbols: [MineruExecutionError]
+  - path: raganything/parse_options.py
+    symbols: [relevant_parser_kwargs]
 ---
 
 # rag_anything

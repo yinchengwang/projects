@@ -7,6 +7,15 @@ license: Apache-2.0
 language: Python
 stars: 9201
 stars_as_of: 2026-11-29
+refs:
+  - path: kag/builder/default_chain.py
+    symbols: [DefaultStructuredBuilderChain]
+  - path: kag/builder/runner.py
+    symbols: [BuilderChainRunner]
+  - path: kag/builder/component/splitter/outline_splitter.py
+    symbols: [OutlineSplitter]
+  - path: kag/builder/component/extractor/schema_free_extractor.py
+    symbols: [SchemaFreeExtractor]
 ---
 
 # kag_master

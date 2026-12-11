@@ -7,6 +7,15 @@ license: NOASSERTION
 language: C
 stars: 619
 stars_as_of: 2026-11-29
+refs:
+  - path: src/pgsodium.c
+    symbols: [getline]
+  - path: src/helpers.c
+    symbols: [pgsodium_cmp]
+  - path: src/secretbox.c
+    symbols: [pgsodium_crypto_secretbox_keygen]
+  - path: src/aead.c
+    symbols: [pgsodium_crypto_aead_ietf_keygen]
 ---
 
 # pgsodium

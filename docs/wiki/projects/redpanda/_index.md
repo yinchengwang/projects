@@ -7,6 +7,15 @@ license: NOASSERTION
 language: C++
 stars: 12674
 stars_as_of: 2026-11-23
+refs:
+  - path: src/v/kafka/server/connection_context.cc
+    symbols: [parse_vcluster_connection_id]
+  - path: src/v/kafka/server/handlers/fetch/fetch_planner.h
+    symbols: [make_fetch_planner]
+  - path: src/v/kafka/server/handlers/fetch/fetch_plan_executor.h
+    symbols: [make_fetch_plan_executor]
+  - path: src/v/kafka/server/group.cc
+    symbols: [member_assignments]
 ---
 
 # redpanda

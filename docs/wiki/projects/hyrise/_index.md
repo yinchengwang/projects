@@ -7,6 +7,15 @@ license: MIT
 language: C++
 stars: 871
 stars_as_of: 2026-11-29
+refs:
+  - path: src/lib/storage/table.hpp
+    symbols: [TableStatistics]
+  - path: src/lib/storage/mvcc_data.hpp
+    symbols: [MvccData]
+  - path: src/lib/storage/value_segment.hpp
+    symbols: [ValueSegment]
+  - path: src/lib/storage/dictionary_segment.hpp
+    symbols: [BaseCompressedVector]
 ---
 
 # hyrise

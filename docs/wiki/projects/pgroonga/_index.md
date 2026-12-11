@@ -7,6 +7,15 @@ license: NOASSERTION
 language: C
 stars: 763
 stars_as_of: 2026-11-29
+refs:
+  - path: src/pgroonga.c
+    symbols: [IndexInfo]
+  - path: src/pgrn-wal.c
+    symbols: [PGrnWALData_]
+  - path: src/pgrn-jsonb.c
+    symbols: [pgroonga_match_script_jsonb]
+  - path: src/pgrn-options.c
+    symbols: [void]
 ---
 
 # pgroonga
