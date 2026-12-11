@@ -211,8 +211,8 @@ GROUPS = [
          "任务作者只需实现 setup 与 validate，就能把任意网站包装成可复现的 gym 任务",
          [("step-machine", "从 __init__ 建 RandomState 到 teardown 的任务推进",
            "让读者看到 seed 只进 RandomState、viewport/slow_mo/timeout 都有默认值，从而理解任务作者不必自己管浏览器"),
-          ("struct-layout", "AbstractBrowserTask 的 start_url 与 goal 两个必填",
-           "让读者看到种子只进 RandomState 而任务内容全靠 start_url 与 goal，从而理解同一任务类可以跑任意站点只要换这两个字符串"),
+          ("struct-layout", "基类 __init__ 硬编码的 seed 与五项浏览器默认值",
+           "让读者看到基类 __init__ 只收 seed、viewport/slow_mo/timeout/locale/timezone_id 五项直接写死，从而理解子类不必自己管浏览器参数"),
           ("graph-relate", "get_task_id、register_task 与 gym id 的映射",
            "让读者看到 register_task 给 id 加 browsergym/ 前缀并包成 frozen_partial，从而理解环境创建时冻结参数不可改")]),
 
