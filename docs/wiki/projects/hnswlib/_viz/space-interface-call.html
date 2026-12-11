@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>空间出口被抄进算法对象的两次时机</title>
+<!-- viz: project=hnswlib feature=space-interface
+     source: hnswlib/hnswlib.h#SpaceInterface
+     source: hnswlib/hnswalg.h#HierarchicalNSW
+     source: hnswlib/hnswalg.h#loadIndexNoExceptions
+     source: hnswlib/hnswalg.h#searchKnnNoExceptions
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+    --back:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:9.5px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>时序：三个出口在哪两次被抄进索引</h2>
+<div class="sub">构造时抄一次，加载时再抄一次；之后搜索全程只读这三个副本，不再回头问空间对象。</div>
+<svg id="seq" viewBox="0 0 760 420">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#c8705c"/>
+    </marker>
+  </defs>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">实线 = 取方法或调用；虚线向左 = 返回。构造和加载是两条独立路径，不会在同一次运行里都走。</div>
+
+<script>
+var ACTORS = [
+  {id:"app", label:"调用方"},
+  {id:"space", label:"L2Space / 自定义空间"},
+  {id:"alg", label:"HierarchicalNSW"},
+  {id:"query", label:"searchKnn"}
+];
+var MSGS = [
+  {from:"app", to:"space", label:"L2Space(dim)：选距离函数", kind:"fwd", step:0},
+  {from:"app", to:"alg", label:"new HierarchicalNSW(s, …)", kind:"fwd", step:1},
+  {from:"alg", to:"space", label:"get_data_size / get_dist_func / get_dist_func_param", kind:"fwd", step:1},
+  {from:"space", to:"alg", label:"三个值抄进字段", kind:"back", step:1},
+  {from:"app", to:"alg", label:"loadIndex(stream, s)", kind:"fwd", step:2},
+  {from:"alg", to:"space", label:"再取三个出口", kind:"fwd", step:2},
+  {from:"query", to:"alg", label:"query_data", kind:"fwd", step:3},
+  {from:"alg", to:"alg", label:"fstdistfunc_(query, point, param)", kind:"self", step:3},
+  {from:"alg", to:"query", label:"(distance, label) 结果堆", kind:"back", step:4}
+];
+var STEPS = [
+  {title:"空间先选好距离函数", body:"构造空间时按维度与 CPU 能力挑出最终函数指针，并对成员 dim_ 取地址备作参数。此时还没有算法对象。", sym:"L2Space(size_t dim)"},
+  {title:"构造索引：抄入三个出口", body:"在设置 M、ef、随机种子之前，索引依次调用三个方法，把值存进自己的 data_size_、fstdistfunc_、dist_func_param_。", sym:"data_size_ = s->get_data_size(); fstdistfunc_ = s->get_dist_func(); dist_func_param_ = s->get_dist_func_param();"},
+  {title:"加载索引：重新绑一次", body:"文件头不保存函数指针，只保存维度与段长等标量。加载时必须再传一个空间对象，三个出口重取一遍。", sym:"loadIndexNoExceptions(input, s)"},
+  {title:"搜索热路径：只读副本", body:"入口点、每层邻居、第零层候选，全部调用索引自己的函数指针，并把参数指针原样传入第三个参数。", sym:"fstdistfunc_(query_data, getDataByInternalId(cand), dist_func_param_)"},
+  {title:"结果按业务标签返回", body:"内部编号换成外部标签，按距离从小到大出队列。整条路径没有再访问空间对象。", sym:"getExternalLabel(rez.second)"}
+];
+var X0=78, DX=200, TOP=16, ACTOR_H=34, Y0=80, DY=46;
+var svg=document.getElementById("seq"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(tag,attrs,text){ var e=document.createElementNS(NS,tag);
+  for(var k in attrs) e.setAttribute(k,attrs[k]); if(text!=null) e.textContent=text; return e; }
+function actorX(i){ return X0+i*DX; }
+function render(){
+  var defs=svg.querySelector("defs");
+  while(svg.lastChild && svg.lastChild!==defs) svg.removeChild(svg.lastChild);
+  var H=Y0+MSGS.length*DY+44; svg.setAttribute("viewBox","0 0 760 "+H);
+  var rows=MSGS.map(function(m,i){return {m:m,y:Y0+i*DY};}).filter(function(r){return r.m.step===cur;});
+  rows.forEach(function(r){ svg.appendChild(el("rect",{x:24,y:r.y-22,width:712,height:40,"class":"focus-band"})); });
+  ACTORS.forEach(function(a,i){ svg.appendChild(el("line",{x1:actorX(i),y1:TOP+ACTOR_H,x2:actorX(i),y2:H-20,"class":"life"})); });
+  ACTORS.forEach(function(a,i){
+    var x=actorX(i), w=150;
+    var involved=rows.some(function(r){return r.m.from===a.id||r.m.to===a.id;});
+    var g=el("g",{"class":"actor"+((rows.length&&!involved)?" dim":"")});
+    g.appendChild(el("rect",{x:x-w/2,y:TOP,width:w,height:ACTOR_H}));
+    g.appendChild(el("text",{x:x,y:TOP+22,"text-anchor":"middle"},a.label));
+    svg.appendChild(g);
+  });
+  MSGS.forEach(function(m,i){
+    var y=Y0+i*DY, ia=ACTORS.findIndex(function(a){return a.id===m.from;}),
+        ib=ACTORS.findIndex(function(a){return a.id===m.to;}), hot=m.step===cur;
+    if(m.kind==="self"){
+      var x=actorX(ia);
+      svg.appendChild(el("path",{d:"M"+x+","+(y-12)+" h48 v22 h-48","class":"msg"+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:x+56,y:y+2,"class":"msg-lab"},m.label));
+    } else {
+      var xa=actorX(ia), xb=actorX(ib), back=m.kind==="back";
+      svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":"msg"+(back?" back":"")+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:(xa+xb)/2,y:y-6,"text-anchor":"middle","class":"msg-lab"+(back?" back":"")},m.label));
+    }
+    var dotX=m.kind==="back"?actorX(ib)+22:actorX(ia)+22;
+    svg.appendChild(el("circle",{cx:dotX,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:dotX,y:y+3.5,"text-anchor":"middle","class":"num"},String(i+1)));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

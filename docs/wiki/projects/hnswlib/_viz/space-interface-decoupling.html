@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>算法层与距离层的解耦</title>
+<!-- viz: project=hnswlib feature=space-interface
+     source: hnswlib/hnswlib.h#SpaceInterface
+     source: hnswlib/space_l2.h#L2Space
+     source: hnswlib/space_ip.h#InnerProductSpace
+     source: hnswlib/hnswalg.h#HierarchicalNSW
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:5px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:80px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .meta{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block;margin-top:5px}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>架构分层：图算法与距离定义之间只隔一层函数指针</h2>
+<div class="sub">点任一模块看它的依赖边界。特别注意"不存在的边"：算法层没有指向任何具体空间类的依赖。</div>
+
+<div class="layers" id="layers"></div>
+<div class="arrows">
+  <span class="up">↑ 注入方向：空间把三个出口交给算法</span>
+  <span class="down">↓ 调用方向：算法只调函数指针，不认具体类</span>
+</div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note"><b>这层的全部信息在"哪些边不存在"</b>：HierarchicalNSW 没有任何字段指向 L2Space 或 InnerProductSpace。两个空间头都反向 include hnswlib.h，靠 #pragma once 解开环。</div>
+
+<script>
+var LAYERS = [
+  {tag:"L3", name:"调用与绑定", desc:"用户看得见的一层", boxes:[
+    {id:"py", label:"python_bindings", sub:"space_name → 空间实例",
+     title:"python_bindings::Index", meta:"L3 · 按字符串选空间，设置 normalize",
+     body:"根据 space_name 决定 new 哪个空间；cosine 不产生新类，而是 InnerProductSpace 加归一化开关。索引对象只拿到一个基类指针。",
+     sym:"hnswlib::SpaceInterface<float>* l2space;"},
+    {id:"user", label:"自定义空间", sub:"继承 SpaceInterface",
+     title:"用户自己的空间", meta:"L3 · 实现三个纯虚方法",
+     body:"交出数据字节数、距离函数指针、参数指针。算法代码不需要认识这个类，也不需要为它增加模板参数。",
+     sym:"virtual DISTFUNC<MTYPE> get_dist_func() = 0;"}
+  ]},
+  {tag:"L2", name:"距离层", desc:"把业务或数学定义变成函数指针", boxes:[
+    {id:"l2", label:"L2Space", sub:"欧氏距离",
+     title:"L2Space", meta:"L2 · 按维度与 CPU 能力选函数",
+     body:"在构造函数里选出标量、SSE、AVX、AVX512 或带尾部补算的函数，交出 dim_ 的地址作为参数。算法层看不到任何一条条件编译。",
+     sym:"hnswlib/space_l2.h#L2Space"},
+    {id:"ip", label:"InnerProductSpace", sub:"内积 / cosine",
+     title:"InnerProductSpace", meta:"L2 · ip 与 cosine 共用同一个类",
+     body:"把内积转成 1.0f - InnerProduct(...)，让结果遵守「越小越近」。cosine 的归一化发生在进图之前，不在这里。",
+     sym:"hnswlib/space_ip.h#InnerProductSpace"}
+  ]},
+  {tag:"L1", name:"接口层", desc:"三个纯虚出口 + 三个注入字段", boxes:[
+    {id:"iface", label:"SpaceInterface", sub:"三个纯虚方法",
+     title:"SpaceInterface", meta:"L1 · 唯一允许的距离契约",
+     body:"get_data_size / get_dist_func / get_dist_func_param，加一个带实现的虚析构。它不解释参数指针指向什么，也不拥有向量数据。",
+     sym:"hnswlib/hnswlib.h#SpaceInterface"},
+    {id:"alg", label:"HierarchicalNSW", sub:"只认函数指针",
+     title:"HierarchicalNSW", meta:"L1 · 没有指向任何具体空间类的字段",
+     body:"构造与加载时各抄一次三个出口，存进 data_size_、fstdistfunc_、dist_func_param_。之后建图、插入、搜索全部通过这三个副本。",
+     sym:"hnswlib/hnswalg.h#HierarchicalNSW"}
+  ]},
+  {tag:"L0", name:"数据层", desc:"图结构与向量字节", boxes:[
+    {id:"mem", label:"data_level0_memory_", sub:"第零层连续块",
+     title:"data_level0_memory_", meta:"L0 · 索引自己 malloc 的字节数组",
+     body:"每个元素一段：链表头、链接数组、向量数据、外部标签。空间只回答这段数据有多长，不负责分配也不负责释放。",
+     sym:"hnswlib/hnswalg.h#getDataByInternalId"},
+    {id:"links", label:"linkLists_", sub:"高层邻接表",
+     title:"linkLists_", meta:"L0 · 高层节点的外挂内存块",
+     body:"搜到哪里就从哪里按内部编号取数据，再交给函数指针算距离。高层与第零层用的是同一套距离函数。",
+     sym:"hnswlib/hnswalg.h#searchKnnNoExceptions"}
+  ]}
+];
+var boxes={}; LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var curId=null;
+function render(){
+  var wrap=document.getElementById("layers");
+  wrap.innerHTML=LAYERS.map(function(L){
+    var hot=L.boxes.some(function(b){return b.id===curId;});
+    var dim=curId&&!hot;
+    return '<div class="layer '+L.tag+(hot?" hot":"")+(dim?" dim":"")+'">'+
+      '<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span>'+
+      '<span class="desc">'+L.desc+'</span></div><div class="boxes">'+
+      L.boxes.map(function(b){return '<span class="bx'+(b.id===curId?" hot":"")+
+        '" data-id="'+b.id+'">'+b.label+'<span class="sm">'+b.sub+'</span></span>';}).join("")+
+      '</div></div>';
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function(e){
+    e.addEventListener("click",function(){curId=e.dataset.id;render();showDetail();});
+  });
+}
+function showDetail(){
+  var d=document.getElementById("detail");
+  if(!curId){d.innerHTML='<div class="empty">点上方任一模块</div>';return;}
+  var b=boxes[curId];
+  d.innerHTML='<div class="title">'+b.title+'</div><div class="body">'+b.body+'</div>'+
+    '<div class="meta">'+b.meta+'</div><div class="meta">'+b.sym+'</div>';
+}
+render();
+window.__viz={layers:LAYERS,
+  set:function(id){ if(boxes[id]){curId=id;render();showDetail();} },get:function(){return curId;}};
+</script>
+</body>
+</html>
