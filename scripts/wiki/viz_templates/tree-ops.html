@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>tree-ops 骨架</title>
+<!-- viz: project=postgres feature=btree-split
+     source: src/backend/access/nbtree/nbtinsert.c#_bt_split
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .cell.new rect{fill:#fff3cd;stroke:#c9a227;stroke-width:1.6}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .note-t{font-size:9.5px;fill:#9aa8a5}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>树/图算法操作骨架</h2>
+<div class="sub">用于真实树形或图形结构上的操作：让读者逐步看到节点怎么变、指针怎么接、哪个节点被高亮是因为被访问。</div>
+<svg id="tree" viewBox="0 0 720 340"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  每个节点是一个「页/块」，节点里的格子是「键」。<b>高亮</b>表示这一步正在访问，
+  <b>黄色</b>表示这一步被插入/新建的内容，<b>灰色虚线</b>表示已处理完。
+</div>
+
+<script>
+// 节点：id / x,y,w / keys 键数组 / tag 上方标签
+// 逐步变化由 STEPS 里的 patch 描述
+var BASE_NODES = [
+  { id: "root", x: 270, y: 26,  w: 200, keys: [40, 80], tag: "根" },
+  { id: "p1",   x: 60,  y: 150, w: 170, keys: [10, 20, 30], tag: "叶子 1" },
+  { id: "p2",   x: 270, y: 150, w: 200, keys: [40, 50, 60], tag: "叶子 2" },
+  { id: "p3",   x: 510, y: 150, w: 170, keys: [80, 90], tag: "叶子 3" }
+];
+
+var BASE_EDGES = [
+  { from: "root", to: "p1" },
+  { from: "root", to: "p2" },
+  { from: "root", to: "p3" }
+];
+
+// 每步：cur 当前节点 / hit 高亮的键 / newKeys 新增的键 / add 新增节点 / addEdges
+var STEPS = [
+  { cur: "root", hit: 60, title: "从根开始，按键 65 往下找",
+    body: "根里有 40 和 80 两个键。65 落在 40 与 80 之间，所以走中间那条边去叶子 2——这正是 B-tree 用有序分隔键做路由的方式。",
+    sym: "_bt_search()" },
+  { cur: "p2", hit: null, title: "来到叶子 2：键本该插在这里",
+    body: "叶子 2 现在装 [40, 50, 60]。65 应该插在 60 之后。但先得检查这一页还有没有空间——页头里的 pd_upper 与 pd_lower 之间的缝决定了这一点。",
+    sym: "_bt_check_unique()" },
+  { cur: "p2", hit: 60, title: "页满了，要分裂",
+    body: "没有足够空间。于是这一页要分成两页，65 落在右半。分割点的选择决定后续利用率：平均分配才能让树保持稳定高度。",
+    sym: "_bt_split()" },
+  { cur: "p2new", hit: 65, add: { id: "p2new", x: 430, y: 250, w: 170, keys: [65, 70], tag: "新叶子" },
+    title: "新页挂好了，键也插进去了",
+    body: "原叶子留下 [40, 50]，新页装 [60, 65] 并接到根上。注意根多了一个分隔键 60——这层键不是数据，只是路由用的高位键。",
+    sym: "_bt_insert_parent()" }
+];
+
+var svg = document.getElementById("tree");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+var KEY_W = 30, KEY_H = 26, HEAD = 18;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(list, id) {
+  for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+  return null;
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var s = STEPS[cur];
+  var nodes = BASE_NODES.map(function (n) {
+    return { id: n.id, x: n.x, y: n.y, w: n.w, keys: n.keys.slice(), tag: n.tag };
+  });
+  var edges = BASE_EDGES.slice();
+  if (s.add) {
+    nodes.push({ id: s.add.id, x: s.add.x, y: s.add.y, w: s.add.w,
+                 keys: s.add.keys.slice(), tag: s.add.tag, isNew: true });
+    edges.push({ from: "root", to: s.add.id, isNew: true });
+  }
+
+  // 画边
+  edges.forEach(function (e) {
+    var a = nodeById(nodes, e.from), b = nodeById(nodes, e.to);
+    if (!a || !b) return;
+    var x1 = a.x + a.w / 2, y1 = a.y + HEAD + KEY_H;
+    var x2 = b.x + b.w / 2, y2 = b.y;
+    var hot = (s.cur === e.from || s.cur === e.to);
+    svg.appendChild(el("path", {
+      d: "M" + x1 + "," + y1 + " C" + x1 + "," + (y1 + 40) + " " + x2 + "," + (y2 - 40) + " " + x2 + "," + y2,
+      "class": "edge" + (hot ? " hot" : "") + (e.isNew ? " hot" : "")
+    }));
+  });
+
+  // 画节点
+  nodes.forEach(function (n) {
+    var g = el("g", { "class": "box" +
+      (n.id === s.cur ? " cur" : "") +
+      (n.isNew ? " hit" : "") });
+    g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: HEAD + KEY_H, rx: 4 }));
+    g.appendChild(el("text", { x: n.x + 6, y: n.y + 12, "class": "tag" }, n.tag || ""));
+    n.keys.forEach(function (k, i) {
+      var cx = n.x + 6 + i * (KEY_W + 2);
+      var isHit = (s.hit === k && (n.id === s.cur || n.isNew));
+      var cg = el("g", { "class": "cell" + (isHit ? " hot" : "") });
+      cg.appendChild(el("rect", { x: cx, y: n.y + HEAD, width: KEY_W, height: KEY_H }));
+      cg.appendChild(el("text", { x: cx + KEY_W / 2, y: n.y + HEAD + 17,
+                                  "text-anchor": "middle" }, String(k)));
+      g.appendChild(cg);
+    });
+    svg.appendChild(g);
+  });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: BASE_NODES, edges: BASE_EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

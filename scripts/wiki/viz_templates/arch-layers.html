@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>arch-layers 骨架</title>
+<!-- viz: project=postgres feature=postmaster
+     source: src/backend/postmaster/postmaster.c#PostmasterMain
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>架构分层骨架</h2>
+<div class="sub">用于「谁在谁上面、调用只能单向」这类问题：点任一模块看它的职责边界与所在层。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 调用只能向上（下层不依赖上层）</span>
+  <span class="down">↓ 数据流可以向下</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>分层不是画着好看</b>：每一层只能依赖它下面的层。跨层调用（L3 直接调 L0）是架构腐化的第一信号，
+  所以这张图的核心信息是「哪些边不存在」。
+</div>
+
+<script>
+// 层：tag / name / desc / boxes[]（每个 box: id,label,sub,detail）
+var LAYERS = [
+  { tag: "L3", name: "查询与执行", desc: "面向 SQL 语义，不关心页和锁", boxes: [
+    { id: "parser", label: "parser", sub: "语法树",
+      title: "parser", meta: "L3 · 只依赖 L2 的节点定义",
+      body: "把 SQL 文本换成原始解析树。它不查目录、不碰存储——这一步只做语法，不做语义。",
+      sym: "raw_parser()" },
+    { id: "planner", label: "optimizer", sub: "路径与计划",
+      title: "optimizer", meta: "L3 · 依赖 L2 的 catalog 与统计",
+      body: "枚举走法、估代价、产出计划树。它是唯一能读统计信息的地方，但读不到任何数据页。",
+      sym: "planner()" },
+    { id: "executor", label: "executor", sub: "节点驱动",
+      title: "executor", meta: "L3 · 依赖 L1 的表访问接口",
+      body: "按计划逐节点拉元组。它通过 TableAM 接口拿行，不知道行存在哪。",
+      sym: "ExecutorRun()" }
+  ]},
+  { tag: "L2", name: "目录与事务", desc: "元数据、可见性、日志", boxes: [
+    { id: "catalog", label: "catalog", sub: "系统表",
+      title: "catalog", meta: "L2 · 自己也是一张表，靠 L1 读",
+      body: "所有元数据存成表。引导期由硬编码行建出第一版目录，之后目录表自身也走正常读写路径。",
+      sym: "heap_insert() on pg_class" },
+    { id: "txn", label: "transam", sub: "事务与 WAL",
+      title: "transam", meta: "L2 · 提供 XID 与提交状态",
+      body: "分配 XID、维护提交状态、写 WAL。可见性判定的答案最终都来自这里。",
+      sym: "TransactionIdIsInProgress()" },
+    { id: "cache", label: "cache", sub: "relcache/syscache",
+      title: "cache", meta: "L2 · 读目录但缓存结果",
+      body: "把目录查询的结果缓存起来，靠失效消息保证不陈旧。少了它每次查表都要读系统表。",
+      sym: "RelationIdGetRelation()" }
+  ]},
+  { tag: "L1", name: "存储与索引", desc: "页、锁、表访问方法", boxes: [
+    { id: "buffer", label: "buffer", sub: "共享缓冲池",
+      title: "buffer", meta: "L1 · 依赖 smgr 做实际 IO",
+      body: "页在内存里的唯一入口。所有读写都要先拿到 buffer，钉住后才能访问字节。",
+      sym: "ReadBuffer()" },
+    { id: "heap", label: "access/heap", sub: "堆表",
+      title: "access/heap", meta: "L1 · 通过 buffer 访问页",
+      body: "把 TableAM 接口实现成堆表。它知道槽位与元组头，但不知道 SQL 语义。",
+      sym: "heap_insert()" },
+    { id: "index", label: "access/nbtree", sub: "索引",
+      title: "access/nbtree", meta: "L1 · 与 heap 平级，不互相依赖",
+      body: "索引返回 TID，堆表用 TID 取行。两者只通过 TID 通信，这是「索引可以任意换」的前提。",
+      sym: "btgettuple()" },
+    { id: "lmgr", label: "storage/lmgr", sub: "锁",
+      title: "storage/lmgr", meta: "L1 · 依赖 ipc 的共享内存",
+      body: "锁表与等待队列都在共享内存里。它必须足够底层，因为 L2 和 L3 都要用它。",
+      sym: "LockAcquire()" }
+  ]},
+  { tag: "L0", name: "操作系统接口", desc: "文件、信号、内存", boxes: [
+    { id: "smgr", label: "smgr/md", sub: "文件读写",
+      title: "smgr/md", meta: "L0 · 直接调操作系统",
+      body: "把「表 + 块号」换算成「文件 + 偏移」并读写。这一段是唯一碰文件描述符的地方。",
+      sym: "mdread()" },
+    { id: "ipc", label: "storage/ipc", sub: "共享内存",
+      title: "storage/ipc", meta: "L0 · 依赖操作系统共享内存",
+      body: "进程间共享的内存段与信号量。L1 的锁表、L0 的缓冲池都建立在这上面。",
+      sym: "ShmemInitStruct()" },
+    { id: "port", label: "port", sub: "平台垫片",
+      title: "port", meta: "L0 · 平台差异都收在这",
+      body: "Windows 与 Unix 的差异集中在这一层，上层完全不感知平台。这也解释了为什么 port/ 的代码不计入规模。",
+      sym: "pg_pread()" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) {
+  L.boxes.forEach(function (b) { boxes[b.id] = b; });
+});
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

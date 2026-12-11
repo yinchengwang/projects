@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>cache-hierarchy 骨架</title>
+<!-- viz: project=faiss feature=hnsw-search-cost
+     source: faiss/impl/HNSW.cpp#greedy_update_nearest
+     kind: cache-hierarchy -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;--disk:#f7faf9;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .levels{display:flex;flex-direction:column;gap:4px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;
+      display:flex;align-items:center;gap:12px;transition:all .15s}
+  .lv.L1{background:var(--l1)}
+  .lv.L2{background:var(--l2)}
+  .lv.L3{background:var(--l3)}
+  .lv.mem{background:var(--mem)}
+  .lv.disk{background:var(--disk)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:88px}
+  .lv .sz{font-size:9.5px;color:#5d716e;min-width:64px;
+          font-family:Consolas,monospace}
+  .lv .lat{font-size:9.5px;color:#7b8f8b;min-width:74px;
+           font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;
+           border:1px solid var(--line);position:relative}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:9.5px;color:#5d716e;min-width:180px}
+  .lv.dim{opacity:.4}
+
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>存储层级骨架</h2>
+<div class="sub">用于「数据在哪一层、搬一次要多久」：让人看到一次随机访问到底卡在哪个层级。</div>
+
+<div class="levels" id="levels"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>条形长度 = 相对耗时（对数）</b>，不是容量。HNSW 搜索的每跳都是一次随机访问，
+  所以 97% 的时间花在 <code>L3 / 内存</code> 那一层——这就是为什么 IndexHNSWFlatPanorama
+  要用部分距离计算提前淘汰候选：不是为了少算，是为了少拿数据。
+</div>
+
+<script>
+var LEVELS = [
+  { key: "L1",  nm: "L1 cache",   sz: "32 KB",   lat: "≈ 1 ns",   ms: 1,
+    why: "刚算过的距离常驻" },
+  { key: "L2",  nm: "L2 cache",   sz: "1 MB",    lat: "≈ 4 ns",   ms: 4,
+    why: "邻接表的相邻项" },
+  { key: "L3",  nm: "L3 cache",   sz: "32 MB",   lat: "≈ 20 ns",  ms: 20,
+    why: "一个社区的全部向量" },
+  { key: "mem", nm: "主内存",     sz: "64–512 GB", lat: "≈ 80 ns",  ms: 80,
+    why: "跨社区跳一次就走完 caches" },
+  { key: "disk",nm: "NVMe SSD",   sz: "TB 级",   lat: "≈ 80 μs",  ms: 80000,
+    why: "索引大于内存时被迫读盘" }
+];
+
+var STEPS = [
+  { title: "① 热路径：97% 的访问落在 L3 与内存",
+    body: "HNSW 的每一跳都要读一个节点的邻居表再算距离。邻居表在内存里，但**每个节点的邻居分散在数组不同位置**——所以每一跳基本都是一次 L3 或主存访问。这就是为什么 HNSW 的瓶颈不是算力而是访存。",
+    hot: ["L3", "mem"], dim: ["disk"],
+    sym: "qdis.distances_batch_4(...)  // 每批 4 个邻居，凑一次 cache line" },
+  { title: "② 代码里为什么一次处理 4 个邻居",
+    body: "不是随便选的常数。一次读取能把相邻的 4 个 int32 邻居装进同一条 cache line（64 字节 = 16 个 int32，但带距离计算时要留余量）。批处理 4 个把访存次数摊薄，这是纯手工的 cache 优化。",
+    hot: ["L1", "L2"], dim: ["disk"],
+    sym: "storage_idx_t saved_j[4];  // 一次处理 4 个邻居" },
+  { title: "③ 索引大于内存时：一次跳就是 80 微秒",
+    body: "内存放不下整个索引时，每一跳都可能触发缺页。80 微秒 vs 80 纳秒是 1000 倍——一次 100 跳的查询从 8 微秒变成 8 毫秒。**这就是为什么向量库要先算内存**，也是 DiskANN / SPANN 这类「专为磁盘设计」的索引存在的理由。",
+    hot: ["disk"], dim: ["L1"],
+    sym: "// 索引大小 = ntotal × (d × 4 + 2M × 4) 字节" }
+];
+
+var cur = 0;
+
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("levels").innerHTML = LEVELS.map(function (l) {
+    var cls = "lv " + l.key;
+    if (s.hot.indexOf(l.key) >= 0) cls += "";
+    else if (s.dim && s.dim.indexOf(l.key) >= 0) cls += " dim";
+    var w = Math.min(100, Math.log(l.ms + 1) / Math.log(80001) * 100);
+    var fillCls = "fill" + (s.hot.indexOf(l.key) >= 0 ? " hot" : "");
+    return '<div class="' + cls + '">' +
+      '<span class="nm">' + l.nm + "</span>" +
+      '<span class="sz">' + l.sz + "</span>" +
+      '<span class="lat">' + l.lat + "</span>" +
+      '<span class="bar"><span class="' + fillCls + '" style="width:' + w + '%"></span></span>' +
+      '<span class="why">' + l.why + "</span></div>";
+  }).join("");
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  levels: LEVELS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>trace-path 骨架</title>
+<!-- viz: project=faiss feature=hnsw-graph
+     source: faiss/impl/HNSW.cpp#search_from_candidates_fixVT
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;
+       font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>轨迹图骨架</h2>
+<div class="sub">用于「这一次实际走了哪些点、哪些被跳过、为什么跳过」：把一次真实执法的判定逐条列出来。</div>
+
+<table>
+  <thead>
+    <tr><th>步</th><th>访问点</th><th class="num">距离 d0</th><th class="num">count_below(d0)</th>
+        <th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>这个骨架专治「算法我懂了但不知道它实际怎么跑」</b>：每一行是一次真实的 hop，
+  <code>count_below</code> 是停止条件的实际值。ef = 4 的例子里，第 3 步候选池里已经有 4 个比 d0 更近的点，
+  循环就断了——这就是 HNSW 提前终止的全部。
+</div>
+
+<script>
+// 真实轨迹：查询点 q，ef=4
+var ROWS = [
+  { hop: 1, v: 0, d: 0.82, below: 0, act: "pop", tag: "best",
+    why: "候选池只有入口点 0。取出它，距离 0.82" },
+  { hop: 1, v: 3, d: 0.41, below: 0, act: "set+push", tag: "new",
+    why: "点 0 的邻居。第一次访问，距离更近，进结果集与候选池" },
+  { hop: 1, v: 5, d: 0.95, below: 0, act: "set+push", tag: "push",
+    why: "也是点 0 的邻居，但比当前最差的结果还远，只进候选池不进结果集" },
+  { hop: 2, v: 3, d: 0.41, below: 0, act: "pop", tag: "best",
+    why: "取出候选池里最近的 3，继续从它往外扩" },
+  { hop: 2, v: 7, d: 0.28, below: 0, act: "set+push", tag: "new",
+    why: "点 3 的邻居，比 0.41 更近，进结果集" },
+  { hop: 2, v: 9, d: 0.55, below: 1, act: "skip", tag: "skip",
+    why: "已访问过（另一条路径到过），vt.set 返回 false，整条跳过不计算距离" },
+  { hop: 3, v: 7, d: 0.28, below: 1, act: "pop", tag: "best",
+    why: "取最近的 7 继续" },
+  { hop: 3, v: 11, d: 0.19, below: 1, act: "set+push", tag: "new",
+    why: "更近，进结果集。此时结果集已有 3 个" },
+  { hop: 4, v: 11, d: 0.19, below: 3, act: "pop", tag: "best",
+    why: "取 11，检查 count_below(0.19)=3 < ef(4)，继续" },
+  { hop: 4, v: 12, d: 0.72, below: 4, act: "skip", tag: "skip",
+    why: "候选池里已有 4 个比 d0 更近的点 → 达到 ef，下一步循环顶部就会 break" }
+];
+
+// 每步高亮到第几条
+var CUT = [3, 6, 8, 10];
+
+var STEPS = [
+  { title: "① 从入口点开始", body: "候选池（MinimaxHeap）里只有入口点。它的距离先算一次，之后所有判断都以它作为「当前最近」。", sym: "candidates.push(nearest, d_nearest)", cut: 1 },
+  { title: "② 第一轮扩张：邻居 3 与 5", body: "取出口点 0，遍历它的邻居槽。3 更近（0.41 < 0.82），进结果集；5 更远（0.95），只进候选池。注意两者都调用了 vt.set——访问标记在这一步就打上，不管有没有进结果集。", sym: "if (!sel || sel->is_member(v1))", cut: 3 },
+  { title: "③ 第二轮：遇上已访问的点就整条跳过", body: "点 3 的邻居 9 已经被访问过（vt.set 返回 false），所以距离根本不算——这是 HNSW 最重要的省算手段。同一页里点 7 是新点且更近，进结果集。", sym: "counter += vt.set(v1) ? 1 : 0;", cut: 6 },
+  { title: "④ 第三轮：结果集在长大", body: "点 7 的邻居 11 距离 0.19，是目前最近。结果集此时有 3 个点（阈值 = ef = 4，还没满，所以任何点都能进）。", sym: "if (res.add_result(d, v1)) threshold = res.threshold;", cut: 8 },
+  { title: "⑤ 停止：count_below(d0) >= ef", body: "取最近候选 11（0.19），此时候选池里已有 4 个点比 0.19 更近。count_below 返回 4 >= efSearch(4)，循环顶端直接 break。这就是 HNSW「提前终止」——不是走完了全图，是**比当前最近的候选还近的点已经够 ef 个**。", sym: "int n_dis_below = candidates.count_below(d0); if (n_dis_below >= efSearch) break;", cut: 10 }
+];
+
+var cur = 0;
+
+function render() {
+  var s = STEPS[cur];
+  var cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '">' +
+      "<td>" + r.hop + "</td>" +
+      "<td>" + r.v + "</td>" +
+      '<td class="num">' + r.d.toFixed(2) + "</td>" +
+      '<td class="num">' + r.below + "</td>" +
+      '<td><span class="tag ' + r.tag + '">' + r.act + "</span></td>" +
+      "<td>" + r.why + "</td></tr>";
+  }).join("");
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

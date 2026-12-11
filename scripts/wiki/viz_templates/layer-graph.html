@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>layer-graph 骨架</title>
+<!-- viz: project=faiss feature=hnsw-graph
+     source: faiss/impl/HNSW.cpp#HNSW::search
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#a8d5c3;--l2:#8cc7b0;--edge:#9ab8b1;
+    --hot:#d0604f;--hit:#176b55;--dim:#dfe8e5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge{stroke:var(--edge);stroke-width:1.2;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge.dim{stroke:var(--dim);stroke-width:1}
+  .node circle{fill:var(--l0);stroke:#8fbfa8;stroke-width:1.3}
+  .node.l1 circle{fill:var(--l1)}
+  .node.l2 circle{fill:var(--l2)}
+  .node.dim circle{fill:var(--dim);stroke:#c8d4d1}
+  .node.hot circle{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .node.hit circle{fill:var(--hit);stroke:var(--hit);stroke-width:2.6}
+  .node.hit text{fill:#fff}
+  .node text{font-size:9px;fill:#14513f;font-family:Consolas,monospace;
+             text-anchor:middle;dominant-baseline:middle;pointer-events:none}
+  .ghost{opacity:.18}
+  .ghost circle{fill:#fff;stroke:#c8d4d1;stroke-dasharray:3 2;stroke-width:1}
+  .lbl{font-size:9.5px;fill:#5d716e}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>分层图骨架</h2>
+<div class="sub">用于「同一个节点在多层各有一份副本」的结构：层内边独立，跨层只能垂直下降。</div>
+
+<svg id="cg" viewBox="0 0 720 330"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>灰色虚线圆</b> = 这个点在别的层有副本，但当前层没有它。<b>实心圆</b> = 当前层真实存在的点。
+  层内边不能跨层，唯一的跨层动作是「沿着同一个点下降」。
+</div>
+
+<script>
+// faiss 真实形状：点 0 在 L2，点 1、2 在 L1，点 3、4、5 在 L0
+// 每层自己的边（层内独立）
+var NODES = [
+  // level 2
+  { id: 0, lv: 2, x: 360, y: 48 },
+  // level 1
+  { id: 0, lv: 1, x: 360, y: 152, ghost: true },   // 点 0 在 L1 的副本（如果它 level>=1 则真实）
+  { id: 1, lv: 1, x: 250, y: 152 },
+  { id: 2, lv: 1, x: 470, y: 152 },
+  // level 0
+  { id: 0, lv: 0, x: 360, y: 262, ghost: true },
+  { id: 1, lv: 0, x: 250, y: 262, ghost: true },
+  { id: 2, lv: 0, x: 470, y: 262, ghost: true },
+  { id: 3, lv: 0, x: 150, y: 262 },
+  { id: 4, lv: 0, x: 560, y: 262 },
+  { id: 5, lv: 0, x: 660, y: 262 },
+  { id: 6, lv: 0, x: 60,  y: 262 }
+];
+
+// 每层的边（节点用 "lv:id" 标识）
+var EDGES = [
+  { a: "2:0", b: "1:1" }, { a: "2:0", b: "1:2" },
+  { a: "1:1", b: "1:2" }, { a: "1:0", b: "1:1" }, { a: "1:0", b: "1:2" },
+  { a: "0:3", b: "0:6" }, { a: "0:3", b: "0:1" }, { a: "0:1", b: "0:0" },
+  { a: "0:0", b: "0:2" },  { a: "0:2", b: "0:4" }, { a: "0:4", b: "0:5" }
+];
+
+// HNSW 图里点 0 真实存在于 L2/L1/L0（它是入口点，层号最高）
+var REAL = { "2:0": true, "1:0": true, "0:0": true,
+             "1:1": true, "1:2": true,
+             "0:3": true, "0:4": true, "0:5": true, "0:6": true,
+             "0:1": false, "0:2": false };
+
+var STEPS = [
+  { title: "从最顶层的入口点开始",
+    body: "入口点 entry_point 是全图 level 最高的那个点（这里是点 0）。搜索一定从它开始，且从最高层开始——层数越高的图越稀疏，一步能跨很远。",
+    sym: "nearest = hnsw.entry_point;  level = hnsw.max_level",
+    hot: ["2:0"], edges: [] },
+  { title: "顶层贪心：只看邻居，走到更近的就换",
+    body: "在 level 2 里，点 0 没有层内邻居（顶层的点太少），所以它就停在这。贪心是「while 有更近的邻居就移动」，没有更近的就落到下一层。这里因为只有一个点，立刻下降。",
+    sym: "greedy_update_nearest(hnsw, qdis, level, nearest, d_nearest)",
+    hot: ["2:0"], edges: [] },
+  { title: "降到 level 1，继续贪心地走",
+    body: "从点 0 的 L1 副本继续。L1 里有 1、2 两个邻居。假定查询离点 2 更近，就走到 2。再看 2 的其他邻居——没有更近的了，再降一层。注意：层内边只在同层，不能从 L1 的 2 直接跳到 L0 的 4。",
+    sym: "for (level = max_level; level >= 1; level--) greedy_update_nearest(...)",
+    hot: ["1:0", "1:1", "1:2"], edges: [0, 1, 3] },
+  { title: "到 level 0 才换成束搜索（ef 个候选）",
+    body: "上面两层是「贪心只保留 1 个当前最近点」，到第 0 层才换成「保留 ef 个候选同时推进」。这是 HNSW 与普通跳表的根本区别：上层找入口，下层做真正的近邻搜索。ef 必须 ≥ k，否则凑不够结果。",
+    sym: "ef = max(efSearch, k); MinimaxHeap candidates(ef)",
+    hot: ["0:0", "0:2", "0:4"], edges: [7, 8, 9] }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("cg");
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function key(n) { return n.lv + ":" + n.id; }
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var hotSet = {};
+  (s.hot || []).forEach(function (k) { hotSet[k] = true; });
+  var hotEdges = {};
+  (s.edges || []).forEach(function (i) { hotEdges[i] = true; });
+
+  // 三层的背景带
+  [[2, 16, 96], [1, 120, 96], [0, 230, 84]].forEach(function (b) {
+    svg.appendChild(el("rect", { x: 20, y: b[1], width: 680, height: b[2],
+                                 rx: 8, "class": "band" }));
+    svg.appendChild(el("text", { x: 28, y: b[1] + 14, "class": "band-lab" },
+                       "level " + b[0] + (b[0] === 0 ? "（束搜索）" : "（贪心）")));
+  });
+
+  // 边
+  EDGES.forEach(function (e, i) {
+    var na = NODES.filter(function (n) { return key(n) === e.a; })[0];
+    var nb = NODES.filter(function (n) { return key(n) === e.b; })[0];
+    if (!na || !nb) return;
+    var isGhost = !REAL[e.a] || !REAL[e.b];
+    var cls = "edge";
+    if (hotEdges[i]) cls += " hot";
+    else if (isGhost) cls += " dim";
+    svg.appendChild(el("line", { x1: na.x, y1: na.y, x2: nb.x, y2: nb.y, "class": cls }));
+  });
+
+  // 节点
+  NODES.forEach(function (n) {
+    var k = key(n);
+    var real = REAL[k];
+    var cls = "node lv" + n.lv;
+    if (!real) cls += " ghost";
+    else if (hotSet[k]) cls += " hot";
+    // 当前步的入口点用深色
+    var g = el("g", { "class": cls });
+    g.appendChild(el("circle", { cx: n.x, cy: n.y, r: 13 }));
+    g.appendChild(el("text", { x: n.x, y: n.y }, String(n.id)));
+    svg.appendChild(g);
+  });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, real: REAL, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>matrix-grid 骨架</title>
+<!-- viz: project=postgres feature=table-lock-modes
+     source: src/include/storage/lockdefs.h#LOCKMODE
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:9.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 5px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:7px}
+  th.colh{writing-mode:vertical-rl;text-orientation:mixed;height:96px;
+          vertical-align:bottom;transform:rotate(180deg)}
+  td{border:1px solid var(--line);width:22px;height:22px;text-align:center;
+     font:9px/1 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>矩阵网格骨架</h2>
+<div class="sub">用于「两两之间能不能共存」：每一格是一次判定，冲突的地方一眼能数出来。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>兼容（可同时持有）</span>
+  <span><i class="sw conflict"></i>互斥（必须等）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>对称性</b>：冲突关系是对称的，所以矩阵关于对角线镜像。看到不对称就是把判定写错了。
+  这张表在代码里不是 8×8 数组，而是每把锁一个 8 位掩码——<code>conflictMask &amp; other &amp; LOCKMASK</code> 一次位与就判完。
+</div>
+
+<script>
+// postgres 八种表锁模式（真实定义）
+var MODES = [
+  "AccessShare", "RowShare", "RowExclusive", "ShareUpdateExclusive",
+  "Share", "ShareRowExclusive", "Exclusive", "AccessExclusive"
+];
+
+// 真实冲突矩阵：1 = 冲突
+var CONF = [
+  [0,0,0,0,0,0,0,1],
+  [0,0,0,0,0,0,1,1],
+  [0,0,0,0,0,1,1,1],
+  [0,0,0,0,1,1,1,1],
+  [0,0,0,1,1,1,1,1],
+  [0,0,1,1,1,1,1,1],
+  [0,1,1,1,1,1,1,1],
+  [1,1,1,1,1,1,1,1]
+];
+
+var STEPS = [
+  { title: "① 最弱的一行：AccessShare 只和 AccessExclusive 冲突",
+    body: "普通 SELECT 拿的就是 AccessShare。它几乎不拦任何东西——只有 ALTER TABLE / DROP 那种 AccessExclusive 会让它等。这就是「查询可以并发」的实现方式。",
+    row: 0, col: 0 },
+  { title: "② 最强的一列：AccessExclusive 和谁都冲突",
+    body: "DROP / ALTER TABLE / TRUNCATE / VACUUM FULL 都要 AccessExclusive。它一进来就独占，和全部 7 种冲突。这条列全红，正是线上「加个字段把库锁死」的根源。",
+    row: 7, col: 7 },
+  { title: "③ 中间那格：Share 与 RowExclusive 冲突",
+    body: "CREATE INDEX（非 CONCURRENTLY）拿 Share，而 UPDATE/INSERT/DELETE 拿 RowExclusive。两者冲突，所以建索引期间写操作全停。CONCURRENTLY 版拿的是 ShareUpdateExclusive，不在这格红——这是它不停写的全部原因。",
+    row: 4, col: 2 }
+];
+
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + MODES.map(function (m, j) {
+    return '<th class="colh' + (s.col === j ? " col-hot" : "") + '">' + m + "</th>";
+  }).join("") + "</tr></thead>";
+
+  var body = "<tbody>" + MODES.map(function (m, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = MODES.map(function (_, j) {
+      var c = CONF[i][j] ? "conflict" : "ok";
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      return '<td class="' + c + hot + '" title="' + MODES[i] + " × " + MODES[j] + '">' +
+        (CONF[i][j] ? "✕" : "·") + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + m + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+
+  document.getElementById("grid").innerHTML = head + body;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+var cur = 0;
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  modes: MODES, conflicts: CONF, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>state-diff 骨架</title>
+<!-- viz: project=postgres feature=heap-page-layout
+     source: src/backend/access/heap/heapam.c#heap_delete
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{width:26px;height:30px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>操作前后对比骨架</h2>
+<div class="sub">用于「改了几个字节」这类问题：左右并排，读者一眼看出改动面积极小或极大。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>操作前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>操作后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw add"></i>新增</span>
+  <span><i class="sw del"></i>失效/丢弃</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两侧必须逐字节对得上</b>：偏移相同的位置表示同一个字节。中间用波浪段表示「这段省略了 N 字节」，
+  不要让读者以为页只有这么长。
+</div>
+
+<script>
+// 每一步给两套字节：before / after
+// 每项 {v:"值", off:偏移, cls:"chg|add|del|", gap:"省略多少字节"}
+var STEPS = [
+  {
+    title: "删除一行——只改两个字段",
+    before: [
+      { v: "80", off: 12, cls: "" }, { v: "00", off: 14, cls: "" },
+      { v: "01", off: 8168, cls: "" }, { v: "F4", off: 8176, cls: "" },
+      { gap: "…" },
+      { v: "52", off: 8184, cls: "" }
+    ],
+    after: [
+      { v: "80", off: 12, cls: "" }, { v: "00", off: 14, cls: "" },
+      { v: "01", off: 8168, cls: "" }, { v: "F4", off: 8176, cls: "" },
+      { gap: "…" },
+      { v: "52", off: 8184, cls: "chg" }
+    ],
+    body: "删除一个行版本时，元组字节一个都不搬。变的只有行头里的 xmax（写上删除者的事务号）和槽位的 lp_flags（NORMAL → DEAD）。",
+    stat: "改动 1 个显示字节 / 实际 2 个字段 · 元组 52 B 未移动 · 页大小不变"
+  },
+  {
+    title: "插入一行——槽位与元组两端同时变",
+    before: [
+      { v: "80", off: 12, cls: "" }, { v: "00", off: 14, cls: "" },
+      { gap: "…" },
+      { v: "00", off: 8136, cls: "" }
+    ],
+    after: [
+      { v: "80", off: 12, cls: "" }, { v: "00", off: 14, cls: "" },
+      { v: "03", off: 28, cls: "add" },
+      { gap: "…" },
+      { v: "D0", off: 8128, cls: "add" }
+    ],
+    body: "pd_lower 往上抬了 4 字节（新槽位），pd_upper 往下走了 56 字节（新元组 52 B 对齐到 56）。中间那段缝短了 60 字节。",
+    stat: "pd_lower +4 · pd_upper −56 · 空闲区 −60 B"
+  },
+  {
+    title: "整页重写——几乎所有字节都变了",
+    before: [
+      { v: "80", off: 12, cls: "" }, { gap: "…" }, { v: "01", off: 8168, cls: "" },
+      { gap: "…" }, { v: "52", off: 8184, cls: "" }
+    ],
+    after: [
+      { v: "88", off: 12, cls: "chg" }, { gap: "…" },
+      { v: "01", off: 8168, cls: "chg" }, { gap: "…" }, { v: "40", off: 8188, cls: "chg" }
+    ],
+    body: "VACUUM FULL 或重写整页时，元组被紧凑排列，所有偏移都变了。这不是「改几个字节」，而是「重排整页」——所以它要独占锁。",
+    stat: "所有元组偏移变化 · 需要重写整个数据块 · 期间不可并发读"
+  }
+];
+
+var cur = 0;
+
+function renderBytes(container, items) {
+  container.innerHTML = items.map(function (it) {
+    if (it.gap) {
+      return '<div class="byte gap" title="省略 ' + it.gap + '">' + (it.gap === "…" ? "…" : it.gap) + "</div>";
+    }
+    var cls = "byte" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '" title="偏移 ' + it.off + '">' +
+      '<span class="off">' + it.off + "</span>" + it.v + "</div>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderBytes(document.getElementById("before"), s.before);
+  renderBytes(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

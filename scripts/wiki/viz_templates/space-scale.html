@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>space-scale 骨架</title>
+<!-- viz: project=postgres feature=heap-page-layout
+     source: src/include/storage/bufpage.h#PageHeaderData
+     source: src/backend/storage/page/bufpage.c#PageAddItem
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--special:#e5d9f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  button:hover,select:hover{border-color:#bfe4d7}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .18s ease;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.special{background:var(--special)}
+  .seg.grow{outline:2px solid #d98b3f;outline-offset:-2px;z-index:2}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.slot{background:var(--slot)}.sw.data{background:var(--data)}
+  .sw.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}
+  .sw.special{background:var(--special)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>堆页空间布局 —— 两头相向生长</h2>
+<div class="sub">页头与 line pointer 数组从低地址往高地址长，元组数据从页尾往低地址长，中间的空闲区两头受挤。</div>
+
+<div class="toolbar">
+  <label for="pagesize">页大小</label>
+  <select id="pagesize">
+    <option value="8192">8 KB（默认）</option>
+    <option value="16384">16 KB</option>
+    <option value="32768">32 KB</option>
+  </select>
+  <label for="tuples">插入元组</label>
+  <select id="tuples">
+    <option value="0">0 条</option>
+    <option value="2">2 条</option>
+    <option value="5">5 条</option>
+    <option value="8">8 条</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>偏移 0</span><span id="mid"></span><span id="end"></span></div>
+
+<div class="stats" id="stats"></div>
+
+<div class="legend">
+  <span><i class="sw head"></i>页头 24 B</span>
+  <span><i class="sw slot"></i>line pointer 4 B/条</span>
+  <span><i class="sw data"></i>元组数据</span>
+  <span><i class="sw free"></i>空闲区</span>
+  <span><i class="sw special"></i>特殊区</span>
+</div>
+
+<div class="note">
+  骨架说明：三段（页头 / 槽位 / 数据）各自的字节数都由变量算出，改 <code>HEADER</code>、
+  <code>SLOT</code>、元组尺寸即换结构。<b>不要写死百分比</b>——那样页大小一改就失真。
+  橙色边框标出「这一步谁长高了」，与页面里「一次操作里数据怎么变」那张 step-machine 对应。
+</div>
+
+<script>
+var HEADER = 24;      // PageHeaderData
+var SLOT = 4;         // ItemIdData：15 位偏移 + 2 位标志 + 15 位长度
+var SPECIAL = 0;      // 堆页无特殊区；索引页在这里放元数据
+// 元组尺寸按「一行 3 列小整数 + 24 B 头」估：只有结构示意用途，
+// 真实尺寸由 tuple descriptor 决定，页面正文要给真实算法。
+var TUPLE_SIZES = [36, 52, 44, 68, 40, 56, 48, 60];
+
+var state = { page: 8192, tuples: 0 };
+
+var track = document.getElementById("track");
+var stats = document.getElementById("stats");
+
+function render(changed) {
+  var page = state.page;
+  var n = state.tuples;
+  var slotBytes = n * SLOT;
+  var dataBytes = 0;
+  for (var i = 0; i < n; i++) dataBytes += TUPLE_SIZES[i % TUPLE_SIZES.length];
+  var free = page - HEADER - slotBytes - dataBytes - SPECIAL;
+
+  document.getElementById("end").textContent = "偏移 " + page + "（页尾）";
+  document.getElementById("mid").textContent = "";
+
+  var segs = [
+    { cls: "head", label: "页头", num: HEADER + " B", bytes: HEADER, key: "head" },
+    { cls: "slot", label: "槽位×" + n, num: slotBytes + " B", bytes: Math.max(slotBytes, 0), key: "slot" },
+    { cls: "free", label: "空闲区", num: free + " B", bytes: Math.max(free, 0), key: "free" },
+    { cls: "data", label: "元组数据", num: dataBytes + " B", bytes: Math.max(dataBytes, 0), key: "data" }
+  ];
+  if (SPECIAL > 0) segs.push({ cls: "special", label: "特殊区", num: SPECIAL + " B", bytes: SPECIAL, key: "special" });
+
+  track.innerHTML = segs.map(function (s) {
+    var pct = (s.bytes / page * 100).toFixed(4);
+    var grow = changed === s.key ? " grow" : "";
+    var text = s.bytes >= page * 0.06
+      ? '<span class="lbl">' + s.label + '</span><span class="num">' + s.num + "</span>"
+      : "";
+    return '<div class="seg ' + s.cls + grow + '" style="flex:0 0 ' + pct + '%" title="' +
+      s.label + " " + s.num + '">' + text + "</div>";
+  }).join("");
+
+  var usedPct = ((HEADER + slotBytes + dataBytes + SPECIAL) / page * 100).toFixed(1);
+  var maxTuples = Math.floor((page - HEADER) / (SLOT + 36));
+  stats.innerHTML =
+    '<div class="stat"><b>' + usedPct + '%</b><span>已用比例</span></div>' +
+    '<div class="stat' + (free < page * 0.1 ? " warn" : "") + '"><b>' + free + ' B</b><span>剩余空闲</span></div>' +
+    '<div class="stat"><b>' + n + '</b><span>元组条数</span></div>' +
+    '<div class="stat"><b>' + (dataBytes / Math.max(n, 1)).toFixed(0) + ' B</b><span>平均元组</span></div>' +
+    '<div class="stat"><b>' + maxTuples + '</b><span>极限条数（36B 元组）</span></div>';
+}
+
+document.getElementById("pagesize").addEventListener("change", function (e) {
+  state.page = parseInt(e.target.value, 10);
+  state.tuples = 0;
+  document.getElementById("tuples").value = "0";
+  render("free");
+});
+document.getElementById("tuples").addEventListener("change", function (e) {
+  state.tuples = parseInt(e.target.value, 10);
+  render("data");
+});
+document.getElementById("reset").addEventListener("click", function () {
+  state.page = 8192;
+  state.tuples = 0;
+  document.getElementById("pagesize").value = "8192";
+  document.getElementById("tuples").value = "0";
+  render(null);
+});
+
+render(null);
+window.__viz = { state: state, header: HEADER, slot: SLOT };
+</script>
+</body>
+</html>

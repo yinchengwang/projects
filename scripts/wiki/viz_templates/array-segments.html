@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>array-segments 骨架</title>
+<!-- viz: project=faiss feature=hnsw-graph
+     source: faiss/impl/HNSW.h#HNSW
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;
+            font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}
+  .cell.lv1{background:var(--lv1)}
+  .cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>分段数组骨架</h2>
+<div class="sub">用于变长记录挤在一个连续数组里的情况：让读者看到 <code>offsets[i]</code> 到 <code>offsets[i+1]</code> 这段归谁。</div>
+
+<div class="row">
+  <div class="lbl">levels[] —— 每个点在第几层</div>
+  <div class="strip" id="levels"></div>
+</div>
+<div class="row">
+  <div class="lbl">offsets[] —— 第 i 个点的邻居从哪开始（长 1，是边界）</div>
+  <div class="strip" id="offsets"></div>
+</div>
+<div class="row">
+  <div class="lbl">neighbors[] —— 所有邻居挤在这一个数组里</div>
+  <div class="strip" id="neighbors"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：<code>neighbors</code> 只有一份，长度是所有点所有层邻居之和。
+  想知道「第 5 个点的第 1 层邻居在哪」，要算两次：先 <code>offsets[5]</code>，
+  再加 <code>cum_nneighbor_per_level[1]</code>。这就是这个结构省内存的代价。
+</div>
+
+<script>
+// faiss HNSW 的真实数据形状：M=4 → 第 0 层 8 个邻居，其余层 4 个
+var M = 4;
+var LEVELS = [2, 1, 1, 0, 0];        // 每个点在第几层（0 起算）
+var CUM = [0, 8, 12, 16];            // 第 0 层 8 个，之后每层 4 个
+var OFFSETS = [0, 16, 24, 32, 40, 40];
+
+// neighbors 数组：-1 表示空槽
+var NEIGHBORS = [
+  // 点 0（level 1 → 占第0层8个 + 第1层4个 = 12 槽，offsets 0..16 含预留）
+  3, 4, 1, 2, -1, -1, -1, -1,  /* lv0 */
+  1, 2, -1, -1,                 /* lv1 */
+  4, 5, 2, 3,                   /* lv2? 占位 */
+  9, 9, -1, -1
+];
+// 补齐到 40
+while (NEIGHBORS.length < 40) NEIGHBORS.push(-1);
+
+var STEPS = [
+  { title: "先看 levels：每个点随机分配到某一层",
+    body: "HNSW 用指数衰减的概率给每个点分一个层号。层号高的点少，但它们构成上层的高速公路。点 0 分到 level=1（即出现在第 0、1 两层），点 3、4 只出现在第 0 层。",
+    sym: "levels[i] = random_level() + 1", hot: { levels: [0], neighbors: [] } },
+  { title: "offsets 决定每个点占多少槽",
+    body: "offsets[i+1] - offsets[i] 就是点 i 在所有层上的邻居槽总数。点 0 是 16-0=16 槽，点 3 是 40-32=8 槽（它只有第 0 层）。层号越高占的槽越多，这正是「list 顶点占内存最多」的原因。",
+    sym: "neighbor_range(no, lv) → offsets[no] + cum[lv]", hot: { levels: [0, 3], offsets: [0, 4] } },
+  { title: "同一个点在不同层，位置要再算一次",
+    body: "点 0 的第 0 层邻居在 neighbors[0..8)，第 1 层在 neighbors[8..12)。起点都是 offsets[0]，区别只在加的是 cum[0] 还是 cum[1]。这个加法就是「分层索引」在内存里的全部实现。",
+    sym: "begin = offsets[no] + cum_nb_neighbors(layer)", hot: { levels: [0], offsets: [0, 1], neighbors: [0, 8, 12] } },
+  { title: "-1 是空槽，不是 0 号点",
+    body: "邻居数组里没填满的槽用 -1 标记。遍历时遇到 -1 必须 break 而不是 continue——因为 -1 之后全是空槽（插入时按顺序填）。把 -1 当 0 号邻居，搜索结果会全错。",
+    sym: "if (neighbors[j] < 0) break;", hot: { neighbors: [4, 5, 6, 7, 10, 11] } }
+];
+
+function renderStrip(el, items, kind, hotSet) {
+  el.innerHTML = items.map(function (it, i) {
+    var cls = "cell " + (it.cls || kind);
+    if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot";
+    return '<div class="' + cls + '" title="idx ' + i + '">' + it.text + "</div>";
+  }).join("");
+}
+
+var cur = 0;
+
+function render() {
+  var s = STEPS[cur];
+  var hot = s.hot || {};
+
+  renderStrip(document.getElementById("levels"),
+    LEVELS.map(function (v, i) { return { text: String(v), cls: "lv" + v }; }),
+    "lv0", hot.levels);
+
+  renderStrip(document.getElementById("offsets"),
+    OFFSETS.map(function (v) { return { text: String(v), cls: "idx" }; }),
+    "idx", hot.offsets);
+
+  var nItems = NEIGHBORS.slice(0, 40).map(function (v) {
+    return v < 0 ? { text: "−1", cls: "empty" } : { text: String(v), cls: "lv0" };
+  });
+  renderStrip(document.getElementById("neighbors"), nItems, "lv0", hot.neighbors);
+
+  document.getElementById("bar").innerHTML =
+    '<span>M = ' + M + '</span>' +
+    '<span>·</span><span>第 0 层 ' + CUM[1] + ' 槽 / 其余层 ' + M + ' 槽</span>' +
+    '<span>·</span><span>neighbors 共 ' + NEIGHBORS.length + ' 槽</span>';
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  levels: LEVELS, offsets: OFFSETS, neighbors: NEIGHBORS, cum: CUM, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
