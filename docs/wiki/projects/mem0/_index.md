@@ -37,7 +37,7 @@ Mem0 是 agent 长期记忆层：把对话压成可检索的事实，提供跨�
 
 ## 怎么实现的
 
-按 **5 个机制域、10 篇机制页**组织：**A 记忆主类与 CRUD（2 篇）、B 事实抽取与去重（2 篇）、C 检索与排序（2 篇）、D 存储抽象与实体（2 篇）、E 审计与工程护栏（2 篇）**。
+按 **6 个机制域、11 篇机制页**组织：**A 记忆主类与 CRUD（2 篇）、B 事实抽取与去重（2 篇）、C 检索与排序（2 篇）、D 存储抽象与实体（2 篇）、E 审计与工程护栏（2 篇）、F v2 新增（1 篇）**。
 
 **A 组讲「门面与边界」。** `Memory` / `AsyncMemory` 是两套镜像实现，都继承只有五个方法的 `MemoryBase`；`_build_filters_and_metadata` 把 `user_id/agent_id/run_id` 从自由 metadata 中剥离、统一校验，作为租户边界贯穿向量库与 SQLite 会话分区。
 
@@ -48,6 +48,8 @@ Mem0 是 agent 长期记忆层：把对话压成可检索的事实，提供跨�
 **D 组讲「可插拔与实体」。** `VectorStoreBase` 用 11 个抽象方法 + 2 个默认方法定义适配器契约，score 语义写进 docstring；五个工厂按 provider 字符串动态 import。实体链接用 spaCy 本地抽取、精确匹配 + 0.95 语义阈值去重、8 实体上限与 4 线程并行加权。
 
 **E 组讲「审计与护栏」。** SQLite 的 `history` 表记录 ADD/UPDATE/DELETE 事件链，`messages` 只留每 scope 最近 10 条；提示与遥测按配额采样，敏感字段三层脱敏，慢查询阈值 2 秒。
+
+**F 组讲「v2 新增的写路径细化」。** [`f01-v3-batch-pipeline.md`](f01-v3-batch-pipeline.md) 把 `_add_to_vector_store` 的 Phase 0–8 九个阶段、Phase 7 内部 7a–7e 五个子步、以及三条失败出口对 `messages` 窗口的相反影响逐段拆开——这一层颗粒度比 B 组的「落库管线」更细，因为失败路径的差异只有逐阶段读才能发现。
 
 ## 关键取舍
 

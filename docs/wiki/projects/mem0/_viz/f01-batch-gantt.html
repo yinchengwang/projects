@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>批量嵌入、逐条处理与三次写入在时间轴上的分布</title>
+<!-- viz: project=mem0 feature=v3-batch-pipeline
+     source: mem0/memory/main.py#_add_to_vector_store
+     source: mem0/embeddings/base.py#embed_batch
+     source: mem0/memory/storage.py#batch_add_history
+     kind: timeline-gantt
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1d2833;--muted:#77858f;--line:#e1e8ee;--bg:#fff;--paper:#f7f9fb;
+    --net:#d97706;--netbg:#fdf1df;--cpu:#0f766e;--cpubg:#e3f3ef;
+    --io:#6d40c3;--iobg:#f0eaff;--accent:#1d4ed8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:9px}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:#5a6a76;margin-bottom:9px}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:middle}
+  .sw-net{background:var(--net)}.sw-cpu{background:var(--cpu)}.sw-io{background:var(--io)}
+  .wrap{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+  .ticks{position:relative;height:16px;margin-left:132px;font:9.5px Consolas,monospace;color:#9aa9b3}
+  .ticks span{position:absolute;transform:translateX(-50%)}
+  .lanes{position:relative}
+  .lane{position:relative;height:30px;margin-bottom:5px}
+  .lane .name{position:absolute;left:0;top:0;width:126px;height:30px;font-size:10.5px;
+              color:#3c5250;display:flex;align-items:center;font-family:Consolas,monospace}
+  .rail{position:absolute;left:132px;right:0;top:0;height:30px;background:#eef2f6;border-radius:5px}
+  .bar{position:absolute;top:3px;height:24px;border-radius:5px;display:flex;align-items:center;
+       justify-content:center;font-size:9.5px;white-space:nowrap;overflow:hidden;
+       transition:left .25s ease,width .25s ease,opacity .2s;color:#fff;font-weight:600}
+  .bar.net{background:var(--net)}.bar.cpu{background:var(--cpu)}.bar.io{background:var(--io)}
+  .bar.dim{opacity:.18}
+  .bar .t{overflow:hidden;text-overflow:ellipsis;padding:0 5px}
+  .gate{position:absolute;top:-3px;bottom:-3px;width:2px;background:#1d4ed8;opacity:.85}
+  .gate::after{content:attr(data-l);position:absolute;top:-15px;left:50%;transform:translateX(-50%);
+               font:9px Consolas,monospace;color:#1d4ed8;white-space:nowrap}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfd4e8;color:var(--accent)}
+  .controls button.primary{background:#1d4ed8;border-color:#1d4ed8;color:#fff}
+  .controls button.primary:hover{background:#1a44ba}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .toggle{margin-left:auto;font-size:11.5px;color:#5a6a76;display:flex;align-items:center;gap:6px;cursor:pointer}
+  .stepno{font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:100px}
+  .explain .title{font-weight:700;color:#14324d;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block;max-width:100%;overflow-wrap:anywhere}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:4px;border-radius:2px;background:#e4ebf1;cursor:pointer}
+  .dot.done{background:#a9c1e8}.dot.cur{background:var(--accent)}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>时间轴：四条泳道上的等待与计算</h2>
+<div class="sub">同一次 <code>add</code> 的耗时分布。橙色是网络等待、青色是本地 CPU、紫色是写库。数值是按经验设的示意时长，比例才是这张图要讲的事。</div>
+
+<div class="legend">
+  <span><i class="sw-net"></i>网络等待（embedder / LLM / vector store）</span>
+  <span><i class="sw-cpu"></i>本地 CPU（去重、哈希、词形、payload 组装）</span>
+  <span><i class="sw-io"></i>写库（向量库 insert / SQLite 事务）</span>
+</div>
+
+<div class="wrap">
+  <div class="ticks" id="ticks"></div>
+  <div class="lanes" id="lanes"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一段</button>
+  <button type="button" class="primary" id="next">下一段 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 段</span>
+  <label class="toggle"><input type="checkbox" id="onlyNet"> 只高亮网络段</label>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  关键读法：<b>两条青色段（Phase 4/5 去重与 payload 组装、词形归一）全程不产生 I/O</b>，
+  却决定了 Phase 6 要写几条。橙色段能不能被压掉，取决于后端有没有重写 <code>embed_batch</code> ——
+  基类的默认实现就是循环调单条，此时「批量」只剩个名字。
+</div>
+
+<script>
+var TOTAL_MS = 1000;
+
+var LANES = [
+  { id: "embed", name: "Embedder" },
+  { id: "llm", name: "LLM" },
+  { id: "vs", name: "VectorStore" },
+  { id: "cpu", name: "本地 CPU" },
+  { id: "db", name: "SQLite" },
+  { id: "ent", name: "EntityStore" }
+];
+
+// 时长单位：毫秒（示意）；文本为图上标签
+var BARS = [
+  { lane: "embed", from: 0, to: 70, kind: "net", label: "embed(search)", phase: 1 },
+  { lane: "vs", from: 70, to: 155, kind: "net", label: "search top_k=10", phase: 1 },
+  { lane: "cpu", from: 155, to: 172, kind: "cpu", label: "建 short-id 映射", phase: 1 },
+  { lane: "llm", from: 172, to: 500, kind: "net", label: "generate_response（单次抽取）", phase: 2 },
+  { lane: "cpu", from: 500, to: 528, kind: "cpu", label: "剥代码块 + json 解析", phase: 2 },
+  { lane: "embed", from: 528, to: 660, kind: "net", label: "embed_batch（4 条一次）", phase: 3 },
+  { lane: "cpu", from: 660, to: 700, kind: "cpu", label: "md5 ×2 + 词形 + payload ×2", phase: 4 },
+  { lane: "vs", from: 700, to: 790, kind: "io", label: "insert（2 条一次）", phase: 6 },
+  { lane: "db", from: 790, to: 812, kind: "io", label: "batch_add_history", phase: 6 },
+  { lane: "ent", from: 812, to: 940, kind: "net", label: "search_batch + insert", phase: 7 },
+  { lane: "db", from: 940, to: 966, kind: "io", label: "save_messages", phase: 8 }
+];
+
+var STEPS = [
+  { at: 172, title: "第一段：两次读（0 → 172 ms）",
+    body: "Phase 1 要两次往返：先把整段对话 embed 成查询向量，再拿它去 vector store 检索 top_k=10 条旧记忆。这两次是串行的，因为第二次要等第一次的向量。紧接着本地花十几毫秒把结果整理成 short-id 映射与 existing_hashes ——这段 CPU 极短，但它决定了后面去重能挡住什么。",
+    sym: "embed(parsed, \"search\") → search(query, vectors, top_k=10, filters)" },
+
+  { at: 500, title: "第二段：全管线最长的一次等待（172 → 500 ms）",
+    body: "LLM 抽取是这条管线里唯一的模型调用，也是耗时最长的一段。它前面串了两次向量往返、后面串了批量嵌入，所以整条 add 的延迟下限基本由它决定。返回值还要再过一次本地解析（剥代码块 + json.loads + 必要时 extract_json），这段只有几十毫秒，但它是失败率最高的一段——模型经常在 JSON 前后多说两句话。",
+    sym: "self.llm.generate_response(messages=[...], response_format={\"type\": \"json_object\"})" },
+
+  { at: 660, title: "第三段：批量嵌入（500 → 660 ms）",
+    body: "4 条事实的文本一次 embed_batch 发出去。如果后端重写了 embed_batch，这 130 ms 就是一次往返；如果没重写，基类的默认实现会循环调 4 次单条 embed，实际耗时是 4 倍——图上的比例会变，但「一次调用」的假象还在。这是同一段代码在不同后端上耗时差异最大的位置。",
+    sym: "mem_embeddings_list = self.embedding_model.embed_batch(mem_texts, \"add\")" },
+
+  { at: 700, title: "第四段：纯 CPU 的 40 ms 决定了要写几条（660 → 700 ms）",
+    body: "这段没有一条 I/O：算两次 md5、与 existing_hashes 和 seen_hashes 各比一次、lemmatize_for_bm25 做词形还原、deepcopy 元数据并填七个字段、生成 uuid4。4 条候选里有 1 条被 md5 挡掉、1 条因不在 embed_map 被过滤，实际只留 2 条。这段时间极短，却是整条管线里唯一「能把写入量降下来」的地方。",
+    sym: "mem_hash = hashlib.md5(text.encode()).hexdigest(); if mem_hash in existing_hashes or mem_hash in seen_hashes: continue" },
+
+  { at: 812, title: "第五段：两次写库（700 → 812 ms）",
+    body: "向量库 insert 与 SQLite batch_add_history 是两次独立的写，中间没有事务把它们连起来。图上它们紧挨着，代码里也是紧挨着——但这就是那个「记忆已存在、审计行还没写」的窗口。如果进程在 790 到 812 之间被杀，重启后你会看到两条可检索的记忆，get_history 却返回空列表。",
+    sym: "self.vector_store.insert(...) ; self.db.batch_add_history(history_records)" },
+
+  { at: 1000, title: "第六段：实体链接与收尾（812 → 1000 ms）",
+    body: "Phase 7 自己又要三次往返：批量 embed 实体、search_batch 找最近邻、批量 insert 新实体。整段被 try/except 包着，失败只记 warning，所以这段的耗时可长可短且不影响返回值。最后 save_messages 落到本地 SQLite，把窗口裁到十条以内。",
+    sym: "extract_entities_batch(all_texts); entity_store.search_batch(...); entity_store.insert(...); db.save_messages(...)" }
+];
+
+var index = 0, onlyNet = false, timer = null;
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function drawTicks() {
+  var t = [];
+  for (var ms = 0; ms <= TOTAL_MS; ms += 100) {
+    t.push('<span style="left:' + (ms / TOTAL_MS * 100) + '%">' + ms + 'ms</span>');
+  }
+  document.getElementById("ticks").innerHTML = t.join("");
+}
+
+function draw() {
+  var cut = STEPS[index].at;
+  var html = [];
+  for (var l = 0; l < LANES.length; l++) {
+    var lane = LANES[l];
+    var bars = [];
+    for (var b = 0; b < BARS.length; b++) {
+      var bar = BARS[b];
+      if (bar.lane !== lane.id) continue;
+      var active = bar.from < cut;
+      var dim = (index + 1 < STEPS.length) ? (active ? "" : " dim") : "";
+      if (onlyNet && bar.kind !== "net") dim = " dim";
+      var left = bar.from / TOTAL_MS * 100;
+      var width = (bar.to - bar.from) / TOTAL_MS * 100;
+      bars.push('<div class="bar ' + bar.kind + dim + '" style="left:' + left + '%;width:' + width + '%" title="' +
+        esc(bar.label + " · " + (bar.to - bar.from) + "ms") + '"><span class="t">' + esc(bar.label) + '</span></div>');
+    }
+    var g = '<div class="gate" style="left:' + (cut / TOTAL_MS * 100) + '%" data-l="' + cut + 'ms"></div>';
+    html.push('<div class="lane"><div class="name">' + esc(lane.name) + '</div>' +
+      '<div class="rail">' + bars.join("") + g + '</div></div>');
+  }
+  document.getElementById("lanes").innerHTML = html.join("");
+}
+
+function render() {
+  draw();
+  var s = STEPS[index];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + esc(s.title) + '</div>' +
+    '<div class="body">' + esc(s.body) + '</div>' +
+    '<div class="sym">' + esc(s.sym) + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  var d = [];
+  for (var k = 0; k < STEPS.length; k++) {
+    var c = k < index ? "dot done" : (k === index ? "dot cur" : "dot");
+    d.push('<div class="' + c + '" data-go="' + k + '"></div>');
+  }
+  document.getElementById("dots").innerHTML = d.join("");
+}
+
+document.getElementById("total").textContent = String(STEPS.length);
+drawTicks();
+
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("onlyNet").addEventListener("change", function () { onlyNet = this.checked; draw(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index++; render();
+  }, 1800);
+});
+document.getElementById("dots").addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+document.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowRight") { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } }
+  if (e.key === "ArrowLeft") { stopAuto(); if (index > 0) { index--; render(); } }
+});
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  bars: BARS,
+  go: function (i) { index = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return index; },
+  cut: function () { return STEPS[index].at; },
+  totals: function () {
+    var net = 0, cpu = 0, io = 0;
+    for (var i = 0; i < BARS.length; i++) {
+      var d = BARS[i].to - BARS[i].from;
+      if (BARS[i].kind === "net") net += d;
+      else if (BARS[i].kind === "cpu") cpu += d;
+      else io += d;
+    }
+    return { net: net, cpu: cpu, io: io, total: TOTAL_MS };
+  }
+};
+</script>
+</body>
+</html>

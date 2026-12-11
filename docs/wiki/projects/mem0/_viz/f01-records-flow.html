@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三条出口：哪些记录能进 persisted_records</title>
+<!-- viz: project=mem0 feature=v3-batch-pipeline
+     source: mem0/memory/main.py#persisted_records
+     source: mem0/memory/main.py#uuid_mapping
+     source: mem0/exceptions.py#VectorStoreError
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1d2b32;--muted:#77878f;--line:#e0e9ee;--bg:#fff;--paper:#f7fafb;
+    --ok:#0f766e;--okbg:#e4f4f0;--bad:#b4392a;--badbg:#fbe6e1;--warn:#a16207;--warnbg:#fdf4e0;
+    --accent:#2563eb;--grey:#94a3b0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .stage{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:6px 8px;overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfd4e8;color:var(--accent)}
+  .controls button.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+  .controls button.primary:hover{background:#1d4ed8}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:100px}
+  .explain .title{font-weight:700;color:#14324d;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block;max-width:100%;overflow-wrap:anywhere}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:4px;border-radius:2px;background:#e4ebf1;cursor:pointer}
+  .dot.done{background:#a9c1e8}.dot.cur{background:var(--accent)}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三条出口 · 哪几条记录能进 persisted_records</h2>
+<div class="sub">灰色是还没走到的判定，红色是「止步于此」，绿色是「继续往下」。同一个 <code>records</code> 列表，走不同分支结局完全不同。</div>
+
+<div class="stage"><svg id="svg" viewBox="0 0 1080 640" role="img" aria-label="add 管线的三条失败出口"></svg></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  三条出口对 <b>messages 窗口</b>的影响并不一致：抽取为空与向量库全败都会先 <code>save_messages</code>，
+  而 <code>LLMError</code> 抛在它之前，<b>本轮消息连窗口都进不去</b>。这个不对称是整条管线最容易踩的一处。
+</div>
+
+<script>
+// 节点布局（x,y,w,h）
+var NODES = [
+  { id: "start", x: 420, y: 8, w: 240, h: 34, label: "Phase 2 之后：拿到 extracted_memories", kind: "entry" },
+
+  { id: "q_empty", x: 400, y: 62, w: 280, h: 34, label: "extracted_memories 为空？", kind: "cond" },
+  { id: "exit_empty", x: 748, y: 62, w: 300, h: 44, label: "出口一：save_messages 后 return []", kind: "exit-ok" },
+
+  { id: "q_embed", x: 400, y: 122, w: 280, h: 34, label: "Phase 3 批量嵌入（失败逐条降级）", kind: "step" },
+  { id: "q_records", x: 400, y: 182, w: 280, h: 34, label: "去重与过滤后 records 为空？", kind: "cond" },
+  { id: "exit_rec0", x: 748, y: 182, w: 300, h: 44, label: "同一出口：save_messages 后 return []", kind: "exit-ok" },
+
+  { id: "q_batch", x: 400, y: 248, w: 280, h: 34, label: "Phase 6 批量 insert 成功？", kind: "cond" },
+  { id: "one_by_one", x: 96, y: 248, w: 260, h: 44, label: "降级：逐条 insert，成功的 append", kind: "step-warn" },
+
+  { id: "q_persist", x: 400, y: 318, w: 280, h: 34, label: "persisted_records 为空？", kind: "cond" },
+  { id: "exit_vs", x: 748, y: 318, w: 300, h: 50, label: "出口二：save_messages 后抛 VectorStoreError", kind: "exit-bad" },
+
+  { id: "hist", x: 400, y: 390, w: 280, h: 34, label: "批量 history（失败逐条降级）", kind: "step" },
+  { id: "hent", x: 400, y: 450, w: 280, h: 34, label: "Phase 7 实体链接（任何异常只 warning）", kind: "step" },
+  { id: "exit_ok", x: 748, y: 450, w: 300, h: 44, label: "出口三：save_messages + 返回 persisted_records", kind: "exit-ok" },
+
+  { id: "exit_llm", x: 96, y: 122, w: 260, h: 50, label: "LLMError：不 save_messages，直接抛", kind: "exit-bad" }
+];
+
+var N = {};
+for (var i = 0; i < NODES.length; i++) N[NODES[i].id] = NODES[i];
+
+// 每步要点亮哪些节点 / 哪条边处于“走到这里”
+var STEPS = [
+  { node: "start", title: "起点：Phase 2 之后的结构",
+    body: "不管后面怎么走，Phase 2 结束时手里只有一个东西：extracted_memories，一个由模型给出的对象列表。它还没有 id、没有向量、没有 payload——真正变成候选记录要等到 Phase 4/5。所以从这里往下，任何一步失败都还处在「还没写任何东西」的状态。",
+    sym: "extracted_memories = json.loads(response, strict=False).get(\"memory\", [])" },
+
+  { node: "q_empty", title: "判定一：模型抽到东西了吗",
+    body: "空列表走左边的出口一：先 save_messages(messages, session_scope)，再 return []。注意这是成功返回——消息进窗口、返回值是空列表、调用方看到一个正常的无新增 ADD。「没抽到」和「抽取失败」在这里被分开了：前者走这条，后者在 Phase 2 就抛 LLMError。",
+    sym: "if not extracted_memories: self.db.save_messages(...); return []" },
+
+  { node: "exit_empty", title: "出口一：静默成功",
+    body: "这条出口的产物只有两样：窗口里多了几行消息、返回值是空数组。向量库、history、entity_store 一律未动。对账时要注意：这轮对话确实被「处理过」了，下一轮 add 会把它当作前文看到，模型因此可能认为「这些已经记过了」。",
+    sym: "return []" },
+
+  { node: "q_embed", title: "Phase 3：批量嵌入是软失败",
+    body: "embed_batch 抛异常就逐条 embed，逐条也失败的文本不进 embed_map。这里没有任何异常向上冒——嵌入失败在 Phase 3 就已经被降级消化掉，它只会以 warning 日志的形式留下痕迹，然后在 Phase 4 里被 text not in embed_map 静默过滤。",
+    sym: "try: embed_map = dict(zip(texts, embed_batch(...))) except: 逐条 embed" },
+
+  { node: "q_records", title: "判定二：去重之后还有候选吗",
+    body: "md5 双重比对之后 records 可能为空：全部与旧记忆重复，或全部嵌入失败。此时走的还是出口一那条路——save_messages 后 return []。所以「一条都没写」有两种起因（没抽到 / 全被过滤），它们在接口层完全不可区分。",
+    sym: "if not records: self.db.save_messages(...); return []" },
+
+  { node: "q_batch", title: "判定三：批量写成功吗",
+    body: "Phase 6 的一次 insert 是这条管线的第一个硬失败点。批量成功就整体赋值 persisted_records = records；批量抛异常就降级成逐条 insert，每成功一条 append 一条。判据只有「有没有抛异常」，适配器内部的部分失败管线看不到。",
+    sym: "except Exception: for rec in records: insert([rec[2]], [rec[0]], [rec[3]]); persisted_records.append(rec)" },
+
+  { node: "q_persist", title: "判定四：逐条也一条没成吗",
+    body: "降级之后 still 为空，就是真正的硬失败：先 save_messages（让本轮对话留在窗口里），再抛 VectorStoreError。这条出口是三条里唯一一个「消息留着、事实一条没有」的组合——下一轮模型看到前文，会以为这轮说过的事已经被记住了。",
+    sym: "raise VectorStoreError(f\"Failed to insert any of the {len(records)} extracted memories into the vector store\")" }
+];
+
+var index = 0, timer = null;
+var svg = document.getElementById("svg");
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+var EDGES = [
+  { f: "start", t: "q_empty" },
+  { f: "q_empty", t: "exit_empty", label: "空", dir: 1 },
+  { f: "q_empty", t: "q_embed", label: "非空", dir: 0 },
+  { f: "q_embed", t: "q_records" },
+  { f: "q_records", t: "exit_rec0", label: "空", dir: 1 },
+  { f: "q_records", t: "q_batch", label: "非空", dir: 0 },
+  { f: "q_batch", t: "one_by_one", label: "抛异常", dir: -1 },
+  { f: "q_batch", t: "q_persist", label: "成功", dir: 0 },
+  { f: "one_by_one", t: "q_persist", label: "" },
+  { f: "q_persist", t: "exit_vs", label: "空", dir: 1 },
+  { f: "q_persist", t: "hist", label: "非空", dir: 0 },
+  { f: "hist", t: "hent" },
+  { f: "hent", t: "exit_ok", label: "", dir: 1 }
+];
+
+function edgePath(e) {
+  var a = N[e.f], b = N[e.t];
+  var ax = a.x + a.w / 2, ay = a.y + a.h;
+  var bx = b.x + b.w / 2, by = b.y;
+  if (e.dir === 1) { ax = a.x + a.w; ay = a.y + a.h / 2; bx = b.x; by = b.y + b.h / 2; }
+  if (e.dir === -1) { ax = a.x; ay = a.y + a.h / 2; bx = b.x + b.w; by = b.y + b.h / 2; }
+  if (e.dir === 1 || e.dir === -1) {
+    var mx = (ax + bx) / 2;
+    return { d: "M " + ax + " " + ay + " C " + mx + " " + ay + " " + mx + " " + by + " " + bx + " " + by,
+             lx: mx, ly: (ay + by) / 2 - 5 };
+  }
+  return { d: "M " + ax + " " + ay + " L " + bx + " " + by, lx: (ax + bx) / 2 + 6, ly: (ay + by) / 2 };
+}
+
+function draw() {
+  var out = ['<rect x="0" y="0" width="1080" height="640" fill="#ffffff"/>'];
+  var cur = STEPS[index].node;
+  var reached = {};
+  for (var s = 0; s <= index; s++) reached[STEPS[s].node] = true;
+
+  for (var e = 0; e < EDGES.length; e++) {
+    var ed = EDGES[e];
+    var p = edgePath(ed);
+    var on = reached[ed.f] && reached[ed.t];
+    var col = on ? "#2563eb" : "#cfd9e2";
+    out.push('<path d="' + p.d + '" fill="none" stroke="' + col + '" stroke-width="' + (on ? 2 : 1.3) + '"' + (on ? '' : ' stroke-dasharray="4 4"') + '/>');
+    if (ed.label) {
+      out.push('<text x="' + p.lx + '" y="' + p.ly + '" text-anchor="middle" font-size="9.5" fill="' + (on ? "#2563eb" : "#9aa9b4") + '" font-family="Consolas,monospace">' + esc(ed.label) + '</text>');
+    }
+  }
+
+  for (var i = 0; i < NODES.length; i++) {
+    var n = NODES[i];
+    var isCur = n.id === cur;
+    var isReached = reached[n.id];
+    var fill = "#f2f6f9", stroke = "#cfd9e2", tcol = "#6b7c88";
+    if (n.kind === "exit-ok") { fill = "#e4f4f0"; stroke = "#8fccbf"; tcol = "#0f5b52"; }
+    if (n.kind === "exit-bad") { fill = "#fbe6e1"; stroke = "#e0a294"; tcol = "#8f2e21"; }
+    if (n.kind === "step-warn") { fill = "#fdf4e0"; stroke = "#e3c88a"; tcol = "#7a5308"; }
+    if (n.kind === "cond") { fill = "#eef3fb"; stroke = "#b9cbe6"; tcol = "#1e3a5f"; }
+    if (isReached) { fill = n.kind === "exit-ok" ? "#d6efe8" : (n.kind === "exit-bad" ? "#f8d8d0" : (n.kind === "step-warn" ? "#fbebc8" : "#e3edfa")); }
+    if (isCur) { stroke = "#2563eb"; }
+    out.push('<rect x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" rx="7" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + (isCur ? 2.4 : 1.2) + '"/>');
+    var lines = n.label.split("\n");
+    for (var L = 0; L < lines.length; L++) {
+      out.push('<text x="' + (n.x + n.w / 2) + '" y="' + (n.y + n.h / 2 + 4 - (lines.length - 1) * 6 + L * 12) + '" text-anchor="middle" font-size="10.5" fill="' + tcol + '" font-weight="' + (isCur ? 700 : 500) + '">' + esc(lines[L]) + '</text>');
+    }
+    if (n.kind === "exit-ok" || n.kind === "exit-bad" || n.kind === "step-warn") {
+      out.push('<circle cx="' + (n.x + 9) + '" cy="' + (n.y + 9) + '" r="4" fill="' + (n.kind === "exit-ok" ? "#0f766e" : (n.kind === "exit-bad" ? "#b4392a" : "#a16207")) + '"/>');
+    }
+  }
+
+  // 右侧统计条
+  out.push('<text x="1064" y="600" text-anchor="end" font-size="10" fill="#94a3b0" font-family="Consolas,monospace">cur = ' + esc(cur) + '</text>');
+  svg.innerHTML = out.join("");
+}
+
+function render() {
+  draw();
+  var s = STEPS[index];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + esc(s.title) + '</div>' +
+    '<div class="body">' + esc(s.body) + '</div>' +
+    '<div class="sym">' + esc(s.sym) + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  var d = [];
+  for (var k = 0; k < STEPS.length; k++) {
+    var c = k < index ? "dot done" : (k === index ? "dot cur" : "dot");
+    d.push('<div class="' + c + '" data-go="' + k + '"></div>');
+  }
+  document.getElementById("dots").innerHTML = d.join("");
+}
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index++; render();
+  }, 1800);
+});
+document.getElementById("dots").addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+document.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowRight") { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } }
+  if (e.key === "ArrowLeft") { stopAuto(); if (index > 0) { index--; render(); } }
+});
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  nodes: NODES,
+  go: function (i) { index = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return index; },
+  exits: function () { return ["exit_empty", "exit_vs", "exit_llm", "exit_ok"]; },
+  nodeOf: function (i) { return STEPS[Math.max(0, Math.min(STEPS.length - 1, i))].node; }
+};
+</script>
+</body>
+</html>

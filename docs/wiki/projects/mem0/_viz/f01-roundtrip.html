@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 add 的跨组件往返：哪几次能批量、哪几次是本地</title>
+<!-- viz: project=mem0 feature=v3-batch-pipeline
+     source: mem0/memory/main.py#_add_to_vector_store
+     source: mem0/memory/storage.py#SQLiteManager
+     source: mem0/vector_stores/base.py#VectorStoreBase
+     kind: sequence-diagram
+     steps: 11 -->
+<style>
+  :root{
+    --ink:#1f2a33;--muted:#74838f;--line:#e2e8ee;--bg:#fff;--paper:#f7f9fb;
+    --net:#d97706;--netbg:#fdf3e3;--local:#0f766e;--localbg:#e6f4f1;
+    --batch:#7c3aed;--batchbg:#f1eafe;--accent:#1d4ed8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:#5a6a76;margin-bottom:10px}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:middle}
+  .sw-net{background:var(--net)}.sw-local{background:var(--local)}.sw-batch{background:var(--batch)}
+  .stage{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:6px 8px;overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfd4e8;color:var(--accent)}
+  .controls button.primary{background:#1d4ed8;border-color:#1d4ed8;color:#fff}
+  .controls button.primary:hover{background:#1a44ba}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .toggle{margin-left:auto;font-size:11.5px;color:#5a6a76;display:flex;align-items:center;gap:6px;cursor:pointer}
+  .stepno{font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:96px}
+  .explain .title{font-weight:700;color:#12324f;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block;max-width:100%;overflow-wrap:anywhere}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:4px;border-radius:2px;background:#e2e8ee;cursor:pointer}
+  .dot.done{background:#a9c1e8}.dot.cur{background:var(--accent)}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 add 的十一次跨组件往返 · 谁在等网络、谁在本地</h2>
+<div class="sub">V3 管线把「七条事实各嵌一次、各写一次」压成「一次批量嵌入 + 一次批量插入」。下面按真实调用顺序排开，可逐条步进。</div>
+
+<div class="legend">
+  <span><i class="sw-net"></i>网络往返（embedder / vector store / LLM / entity store）</span>
+  <span><i class="sw-local"></i>本地 SQLite（进程内，无网络）</span>
+  <span><i class="sw-batch"></i>批量调用（一次处理多条）</span>
+</div>
+
+<div class="stage"><svg id="svg" viewBox="0 0 1060 620" role="img" aria-label="add 管线时序图"></svg></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">11</span> 步</span>
+  <label class="toggle"><input type="checkbox" id="onlyNet"> 只看网络往返</label>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  只有两条箭头落在本地 SQLite 上（<b>get_last_messages</b> 与 <b>save_messages</b>），其余全部是跨进程等待。
+  <b>批量标记</b>出现在 Phase 3 的 embed_batch、Phase 6 的 insert、history 的 batch_add_history、Phase 7 的 search_batch/insert
+  四处——把「N 次小往返」换成「一次大往返」的收益全在这四处，也正因此每处都配了一条逐条降级。
+</div>
+
+<script>
+var PARTS = [
+  { id: "call", name: "调用方", x: 62 },
+  { id: "mem", name: "Memory", x: 216 },
+  { id: "db", name: "SQLite(db)", x: 372 },
+  { id: "emb", name: "Embedder", x: 528 },
+  { id: "vs", name: "VectorStore", x: 682 },
+  { id: "llm", name: "LLM", x: 836 },
+  { id: "ent", name: "EntityStore", x: 988 }
+];
+var P = {};
+for (var i = 0; i < PARTS.length; i++) P[PARTS[i].id] = PARTS[i];
+
+var TOP = 62, ROW = 44;
+
+var STEPS = [
+  { f: "call", t: "mem", phase: "调用", kind: "local", batch: false,
+    short: "add(messages, user_id=…)",
+    body: "Memory.add 先做参数归一：str 包成单条 user 消息、dict 包成单元素列表、expiration_date 归一成 YYYY-MM-DD；身份三元组交给 _build_filters_and_metadata 的同时，把 metadata 里伪造的 user_id/agent_id/run_id 剥掉，防止自由元数据把一条记忆塞进没请求过的作用域。",
+    sym: "Memory.add → _build_filters_and_metadata(…) → _add_to_vector_store(…)" },
+
+  { f: "mem", t: "db", phase: "Phase 0", kind: "local", batch: false,
+    short: "get_last_messages(scope, 10)",
+    body: "会话分区键由 _build_session_scope 拼出：三个身份键按 sorted 排序后拼成 a=1&r=2&u=3，值里的 % & = 先转义。SQL 内层按 created_at DESC 取 10 条、外层按 ASC 排回来，所以拿到的十条是按时间正序的「上一轮为止」窗口——本轮消息还在 Phase 8 等着写。",
+    sym: "SQLiteManager.get_last_messages(scope, limit=10)" },
+
+  { f: "mem", t: "emb", phase: "Phase 1", kind: "net", batch: false,
+    short: "embed(parsed, \"search\")",
+    body: "查询向量用的是整段对话拼成的串（parse_messages 拼成 role: content 多行），不是某一条消息。动作标记传 \"search\"，而写路径传 \"add\"——对「文档与查询可以不对称嵌入」的后端，这两个标记必须分开。",
+    sym: "self.embedding_model.embed(parsed_messages, \"search\")" },
+
+  { f: "mem", t: "vs", phase: "Phase 1", kind: "net", batch: false,
+    short: "search(top_k=10, filters)",
+    body: "top_k 硬编码 10，没有配置项，和会话窗口的 10 是两个独立的常量。filters 在这里被裁成 user_id/agent_id/run_id 三个键，actor_id 被丢掉；这个 search_filters 变量会一直活到 Phase 7，实体链接用的就是它，中间没有再裁一次。返回结果同时被用来建 existing_memories（短 id）与 existing_hashes（下一阶段去重）。",
+    sym: "self.vector_store.search(query, vectors, top_k=10, filters=search_filters)" },
+
+  { f: "mem", t: "llm", phase: "Phase 2", kind: "net", batch: false,
+    short: "generate_response(json)",
+    body: "整条管线里 LLM 只被调用这一次。系统提示词是 ADDITIVE_EXTRACTION_PROMPT，agent 身份（有 agent_id 无 user_id）时追加 AGENT_CONTEXT_SUFFIX 把口径改成「Agent 被告知…」。失败不吞：抛 LLMError 向上冒泡，所以 Phase 8 不会执行，本轮消息不会进窗口。",
+    sym: "self.llm.generate_response(messages=[system, user], response_format={\"type\": \"json_object\"})" },
+
+  { f: "mem", t: "emb", phase: "Phase 3", kind: "net", batch: true,
+    short: "embed_batch(texts, \"add\")",
+    body: "第一次批量：把所有抽出事实的文本一次嵌完，结果装进以文本本身为键的 embed_map。失败则降级成逐条 embed，失败的文本根本不进 map——所以嵌入失败的记录是静默消失的，只有一条 warning 日志。注意 embed_batch 是基类的非抽象方法，默认实现就是循环调 embed，是否真省往返取决于后端有没有重写它。",
+    sym: "embed_map = dict(zip(mem_texts, self.embedding_model.embed_batch(mem_texts, \"add\")))" },
+
+  { f: "mem", t: "vs", phase: "Phase 6", kind: "net", batch: true,
+    short: "insert(vectors, ids, payloads)",
+    body: "第二次批量：records 被拆成三个平行数组（r[2]/r[0]/r[3]）一次写下去。这一行之前是 Phase 4/5 的纯本地循环——算 payload、算 md5、比 existing_hashes 与 seen_hashes，一条网络都不发。成功时 persisted_records = records 整体赋值；失败降级成逐条 insert，只有真正成功的那几条被 append。",
+    sym: "self.vector_store.insert(vectors=all_vectors, ids=all_ids, payloads=all_payloads)" },
+
+  { f: "mem", t: "db", phase: "历史", kind: "local", batch: true,
+    short: "batch_add_history(records)",
+    body: "第三次批量，落在本地：一次 BEGIN + executemany(history) + COMMIT。异常时 ROLLBACK 并重新抛出，调用处接住后降级成逐条 add_history（每条独立事务）。注意批量构造只填六个键，actor_id 与 role 留 NULL——按 actor_id 过滤历史时，走批量管线的行会被漏掉。",
+    sym: "SQLiteManager.batch_add_history(history_records)" },
+
+  { f: "mem", t: "ent", phase: "Phase 7", kind: "net", batch: true,
+    short: "search_batch + insert",
+    body: "第四次批量，也是最复杂的一次：7a 全局去重（归一化 key 聚合成 memory_ids 集合）、7b 单次 embed_batch、7c search_batch(top_k=1) 找最近邻、7d 按 exact_match 或 score>=0.95 分成更新与插入、7e 单次 insert。整段被 try/except 包住，任何异常只记 warning，不影响已经落库的记忆。",
+    sym: "self.entity_store.search_batch(…) → self.entity_store.insert(…)" },
+
+  { f: "mem", t: "db", phase: "Phase 8", kind: "local", batch: false,
+    short: "save_messages(messages, scope)",
+    body: "第二次落本地：逐条 INSERT 之后紧跟一条删除语句，把该 scope 下不在「最近十条」里的行全删掉。所以 messages 表是一个容量恒为 10 的滚动窗口，不是日志。它放在最后一步是为了让窗口语义等于「已经过抽取的对话」，而不是「用户说过的话」。",
+    sym: "SQLiteManager.save_messages(messages, session_scope)" },
+
+  { f: "mem", t: "call", phase: "返回", kind: "local", batch: false,
+    short: "{\"results\": persisted_records}",
+    body: "返回项只从 persisted_records 派生，每条只有 id / memory / event 三个键。没有 created_at、没有 hash、没有 attributed_to——要拿全字段得再调一次 get。这条派生于「没被后端确认的记录不能作为成功报回去」的约束，是整条管线最该被抄走的一条设计规则。",
+    sym: "return {\"results\": [{\"id\": r[0], \"memory\": r[1], \"event\": \"ADD\"} for r in persisted_records]}" }
+];
+
+var index = 0, onlyNet = false, timer = null;
+var svg = document.getElementById("svg");
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function draw() {
+  var n = STEPS.length;
+  var H = TOP + 26 + n * ROW + 20;
+  svg.setAttribute("viewBox", "0 0 1060 " + H);
+
+  var out = [];
+  out.push('<rect x="0" y="0" width="1060" height="' + H + '" fill="#ffffff"/>');
+
+  // 参与者头部
+  for (var p = 0; p < PARTS.length; p++) {
+    var pt = PARTS[p];
+    out.push('<rect x="' + (pt.x - 62) + '" y="18" width="124" height="26" rx="6" fill="#eef3f8" stroke="#cfdbe6"/>');
+    out.push('<text x="' + pt.x + '" y="35" text-anchor="middle" font-size="11.5" font-weight="700" fill="#33475a">' + esc(pt.name) + '</text>');
+    out.push('<line x1="' + pt.x + '" y1="44" x2="' + pt.x + '" y2="' + (H - 12) + '" stroke="#dbe4ec" stroke-dasharray="4 4"/>');
+  }
+
+  // 箭头
+  for (var i = 0; i < n; i++) {
+    var s = STEPS[i];
+    var y = TOP + 22 + i * ROW;
+    var a = P[s.f].x, b = P[s.t].x;
+    var active = !onlyNet || s.kind === "net";
+    var cls = i === index ? "cur" : (i < index ? "past" : "future");
+    var dim = active ? 1 : 0.16;
+    var col = s.kind === "net" ? "#d97706" : "#0f766e";
+    var op = cls === "cur" ? 1 : (cls === "past" ? 0.85 : 0.42);
+
+    out.push('<g opacity="' + (op * dim) + '">');
+    if (a === b) {
+      out.push('<path d="M ' + a + ' ' + y + ' h 26 v 14 h -26" fill="none" stroke="' + col + '" stroke-width="' + (cls === "cur" ? 2.2 : 1.4) + '"/>');
+      out.push('<path d="M ' + (a - 1) + ' ' + (y + 7) + ' l 7 7 l -7 7" fill="none" stroke="' + col + '" stroke-width="1.6"/>');
+    } else {
+      var dir = b > a ? 1 : -1;
+      var x1 = a + dir * 4, x2 = b - dir * 6;
+      out.push('<line x1="' + x1 + '" y1="' + y + '" x2="' + x2 + '" y2="' + y + '" stroke="' + col + '" stroke-width="' + (cls === "cur" ? 2.4 : 1.5) + '"/>');
+      out.push('<path d="M ' + x2 + ' ' + y + ' l ' + (-8 * dir) + ' -4.5 l 0 9 z" fill="' + col + '"/>');
+    }
+    if (s.batch) {
+      var bx = (a + b) / 2;
+      out.push('<rect x="' + (bx - 20) + '" y="' + (y - 34) + '" width="40" height="12" rx="6" fill="#7c3aed" opacity="' + (cls === "cur" ? 1 : 0.7) + '"/>');
+      out.push('<text x="' + bx + '" y="' + (y - 25) + '" text-anchor="middle" font-size="8.5" fill="#fff" font-weight="700">批量</text>');
+    }
+    var lx = (a + b) / 2;
+    out.push('<text x="' + lx + '" y="' + (y - 12) + '" text-anchor="middle" font-size="10" fill="' + (cls === "cur" ? "#1f2a33" : "#5a6a76") + '" font-family="Consolas,monospace">' + esc(s.short) + '</text>');
+    out.push('<rect x="2" y="' + (y - 9) + '" width="46" height="14" rx="3" fill="#f2f6f9" opacity="' + (cls === "cur" ? 1 : 0.6) + '"/>');
+    out.push('<text x="25" y="' + (y + 2) + '" text-anchor="middle" font-size="8.5" fill="#7b8b95">' + esc(s.phase) + '</text>');
+    out.push('</g>');
+  }
+  out.push('<line x1="24" y1="' + (TOP + 16 + index * ROW) + '" x2="1044" y2="' + (TOP + 16 + index * ROW) + '" stroke="#1d4ed8" stroke-width="1" stroke-dasharray="2 3" opacity="0.55"/>');
+  svg.innerHTML = out.join("");
+}
+
+function render() {
+  draw();
+  var s = STEPS[index];
+  var badge = s.kind === "net" ? "网络往返" : "本地";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + esc(s.phase + " · " + s.f + " → " + s.t + "　[" + badge + (s.batch ? " · 批量" : "") + "]") + '</div>' +
+    '<div class="body">' + esc(s.body) + '</div>' +
+    '<div class="sym">' + esc(s.sym) + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  var d = [];
+  for (var j = 0; j < STEPS.length; j++) {
+    var c = j < index ? "dot done" : (j === index ? "dot cur" : "dot");
+    d.push('<div class="' + c + '" data-go="' + j + '" title="' + esc(STEPS[j].phase) + '"></div>');
+  }
+  document.getElementById("dots").innerHTML = d.join("");
+}
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("onlyNet").addEventListener("change", function () { onlyNet = this.checked; draw(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index++; render();
+  }, 1700);
+});
+document.getElementById("dots").addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+document.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowRight") { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } }
+  if (e.key === "ArrowLeft") { stopAuto(); if (index > 0) { index--; render(); } }
+});
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  go: function (i) { index = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return index; },
+  netCount: function () { return STEPS.filter(function (s) { return s.kind === "net"; }).length; },
+  state: function () {
+    var net = 0, local = 0, batch = 0;
+    for (var i = 0; i <= index; i++) {
+      if (STEPS[i].kind === "net") net++; else local++;
+      if (STEPS[i].batch) batch++;
+    }
+    return { index: index, net: net, local: local, batch: batch };
+  }
+};
+</script>
+</body>
+</html>
