@@ -19,13 +19,22 @@ refs:
 
 ## 先讲个场景
 
-运维照文档装好 pg_cron，`CREATE EXTENSION pg_cron;` 一路绿灯，`cron.job` 表建出来了，插一条 `* * * * *` 的任务，`SELECT * FROM cron.job` 能看到它。然后等。等五分钟、十分钟，`cron.job_run_details` 依然是一条记录都没有。查日志，什么错都没有。整个过程里最让人抓狂的不是报错，而是**没有任何东西告诉你哪里不对**。
+运维照文档装好 pg_cron，往 `postgresql.conf` 里加了 `shared_preload_libraries = 'pg_cron'`，为了让改动生效、又不想打断业务，顺手执行了 `pg_ctl reload`。`pg_ctl` 返回成功，日志里多了一行 "parameter cannot be changed without restarting the server"，被当成无害告警划过去了。
 
-问题几乎总是同一个：`postgresql.conf` 里少了一行 `shared_preload_libraries = 'pg_cron'`。少了它，扩展的 SQL 脚本照样能把 schema、表、C 函数、触发器全建出来——那些都是元数据，字符串和目录项，任何一个普通会话都能建。但**一个能在每分钟醒来、并且活得比所有客户端连接都久的执行体**，元数据变不出来。
+然后 `CREATE EXTENSION pg_cron;` 报错：
 
-这里必须分清两件事。`CREATE EXTENSION` 是在某个客户端会话里跑一段 SQL 脚本，会话结束它做过的一切都只是留在磁盘上的目录项，没有任何东西还在跑。而定时任务要求的是：PostgreSQL 的主进程 postmaster 一启动就有一个属于 pg_cron 的子进程常驻，它自己连数据库、自己读 `cron.job`、自己按分钟推进，客户端连不连、断不断、有没有人登录，都不影响它。这样的进程只能由 postmaster 在启动阶段创建，而 postmaster 唯一肯加载扩展代码的时机就是处理 `shared_preload_libraries` 那几行。
+```
+ERROR:  pg_cron can only be loaded via shared_preload_libraries
+HINT:  Add pg_cron to the shared_preload_libraries configuration variable in postgresql.conf.
+```
 
-所以这一页讲的是 pg_cron 的"出生证"：配置文件里的一个名字，怎样在 postmaster 启动的最早期变成一个已加载的动态库、一组登记好的配置参数、一条排队等着被 fork 的后台工作进程记录。这条链上任何一环断掉，后面所有机制——cron 表达式解析、待跑队列、两种执行路径——都不会有机会运行。看懂之后你会明白三件事：为什么忘了配预加载时错误要等到有人碰这个库才出现，为什么 `cron.*` 参数改完必须重启而不是 reload，以及为什么 launcher 被 `kill -9` 之后会自己回来、而正常退出反而不回来。
+问题就在这里**这句话本身自相矛盾**：配置里明明写了，为什么还说没写？于是排查方向立刻跑偏——去查配置文件路径、查是否写错了库名、查是不是 `ALTER SYSTEM` 覆盖了它，甚至怀疑安装包版本不对。真正的原因只有一句：那条配置**从来没有被读过**。
+
+`shared_preload_libraries` 是 `PGC_POSTMASTER` 参数，只在 postmaster 启动那一刻被读一次，之后任何 reload 都只是把它标记成"待重启生效"，值进不了内存。于是 postmaster 从来没加载过 `pg_cron.so`；等到 `CREATE EXTENSION` 建 C 函数、语言校验器 `dlopen` 这个库时，库是"第一次"被载入，`_PG_init` 也就第一次跑起来——而此刻它看到的 `process_shared_preload_libraries_in_progress` 是假。
+
+这里必须分清两件事。`CREATE EXTENSION` 是在某个客户端会话里跑一段 SQL 脚本，会话结束它做过的一切都只是留在磁盘上的目录项，没有任何东西还在跑。而定时任务要求的是：postmaster 一启动就有一个属于 pg_cron 的子进程常驻，它自己连数据库、自己读 `cron.job`、自己按分钟推进，客户端连不连、断不断、有没有人登录，都不影响它。**这样的进程只能由 postmaster 在启动阶段创建，而 postmaster 唯一肯加载扩展代码的时机就是处理 `shared_preload_libraries` 那几行**——重启之外没有第二条路。
+
+所以这一页讲的是 pg_cron 的"出生证"：配置文件里的一个名字，怎样在 postmaster 启动的最早期变成一个已加载的动态库、一组登记好的配置参数、一条排队等着被 fork 的后台工作进程记录。这条链上任何一环断掉，后面所有机制——cron 表达式解析、待跑队列、两种执行路径——都不会有机会运行。看懂之后你会明白三件事：为什么 reload 之后的报错会自相矛盾，为什么 `cron.*` 里有八个参数改完必须重启，以及为什么 launcher 被 `kill -9` 之后会自己回来、而干净退出反而不回来。
 
 ## 一句话职责
 
@@ -45,7 +54,7 @@ refs:
 
 四条边界，都是新手最容易误判的地方：
 
-- **不负责建表建函数**。`cron.job`、`cron.job_run_details`、`cron.schedule()` 这些都由 `CREATE EXTENSION` 执行的 SQL 脚本创建，与预加载完全无关。所以"表建出来了"不能证明预加载配对了，反过来"预加载配了但还没 CREATE EXTENSION"也是常见状态：launcher 起来了，但 `cron.job` 表还不存在，此时它读到的是空任务表。
+- **不负责建表建函数**。`cron.job`、`cron.job_run_details`、`cron.schedule()` 这些都由 `CREATE EXTENSION` 执行的 SQL 脚本创建，与预加载完全无关。但这两件事不能反过来推：脚本建 C 函数时会让语言校验器加载这个库，而那条路径必然撞上前面的 `ereport(ERROR)`，整个 `CREATE EXTENSION` 事务回滚——**所以"表真的建出来了"恰好能证明预加载配对了**。反过来倒是常见状态：预加载配了、还没 `CREATE EXTENSION`，此时 launcher 已经活着，但 `cron.job` 表不存在，它每轮读到的都是空任务表（`LoadCronJobList` 里显式处理了这种情况，把表当成空的）。
 - **不负责把 `.so` 放到正确位置**。库文件路径来自 `pg_cron.control` 的 `module_pathname = '$libdir/pg_cron'`，具体落到哪个目录由安装时的 `pg_config --pkglibdir` 决定。放错了是 `dlopen` 的失败，跟 `_PG_init` 里的逻辑无关。
 - **不做版本语义兼容**。`PG_MODULE_MAGIC` 只校验 ABI 结构体的字段逐字节相等（编译期的主版本、块大小、`sizeof(Datum)` 之类），它不能判断"这个版本的 pg_cron 与这个版本的 PostgreSQL 行为是否兼容"。ABI 对得上、逻辑对不上，是运行时才会暴露的另一类问题。
 - **不负责在 launcher 死后重启它**。重启是 postmaster 的 `maybe_start_bgworkers` 在管，判据是 `bgw_restart_time` 加上子进程的退出码。`_PG_init` 这里只负责把 `bgw_restart_time` 填成 1，剩下的语义完全由 postmaster 决定——包括"退出码 0 就永久不重启"这条反直觉的规则。
@@ -402,9 +411,9 @@ refs:
 
 ## 边界与常见误解
 
-**误解一：以为 `CREATE EXTENSION pg_cron` 会把调度器启起来。** 实际它只会建 schema、表、C 函数、触发器。这个库在那一刻被语言校验器 `dlopen` 进来时，`process_shared_preload_libraries_in_progress` 是假，`_PG_init` 直接 `ereport(ERROR)`——所以**如果真的没配预加载，`CREATE EXTENSION` 本身就会失败**，报的就是那条 "pg_cron can only be loaded via shared_preload_libraries"。能成功建出表，反倒说明至少有一个进程在预加载窗口里加载过它。
+**误解一：以为配了 `shared_preload_libraries` 就一定加载了。** 配了值不等于读了值。配置文件的改动只有 postmaster 重启时才被读进来；reload 只把它标记成 `GUC_PENDING_RESTART`。所以"配置里有这一行"和"这个库被加载过"是两件事，判断后者要看 `pg_stat_activity` 里有没有 `pg_cron launcher` 这个进程，或者日志里有没有 `pg_cron scheduler started`。
 
-**误解二：以为改了 `shared_preload_libraries` 用 `pg_ctl reload` 就能生效。** 不能。它是 `PGC_POSTMASTER` 参数，重载时只会打一句 "parameter cannot be changed without restarting the server"，并标记 `GUC_PENDING_RESTART`。必须重启。同理 `cron.*` 里八个 `PGC_POSTMASTER` 参数也都只能重启改。
+**误解二：以为改了 `shared_preload_libraries` 用 `pg_ctl reload` 就能生效。** 不能，而且失败方式很误导人：reload 只打一句 "parameter cannot be changed without restarting the server"，`pg_ctl` 的退出码仍然是 0。真正撞墙要等到下一次有人碰这个库——而那时报错说"只能通过 shared_preload_libraries 加载"，听起来像配置根本没写。同理 `cron.*` 里八个 `PGC_POSTMASTER` 参数也都只能重启改。
 
 **误解三：以为 `cron.*` 参数写错名字会报错。** 只要名字形如 `a.b`，配置文件解析就会把它当合法的自定义名收下（`valid_custom_variable_name` 只查语法），既不报错也不用它。所以 `cron.databse_name` 是**完全静默**的：pg_cron 看到的是默认值 `postgres`，任务全跑到 postgres 库去了。
 

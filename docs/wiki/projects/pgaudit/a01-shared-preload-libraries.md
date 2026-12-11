@@ -45,7 +45,7 @@ refs:
 
 1. **hook 必须在内核开始处理语句之前就位**。pgaudit 的全部能力来自替换 `ExecutorStart_hook`、`ExecutorCheckPerms_hook`、`ExecutorEnd_hook`、`ProcessUtility_hook`、`object_access_hook` 这五个全局函数指针。这五个变量的初值都是 `NULL`，内核的调用点写成 `if (ExecutorStart_hook) (*ExecutorStart_hook)(queryDesc, eflags); else standard_ExecutorStart(queryDesc, eflags);`——**NULL 的意思不是"没有实现"，而是"用内建实现"**。如果扩展在一条语句执行到一半时才把自己挂上去，那么它之前的语句漏记、之后的语句记了，审计就出现了没有标注的断层——而审计最不能接受的就是"不知道哪里缺了一段"。预加载把安装时机提前到任何用户连接建立之前，从第一个 backend 的第一条语句起，hook 就已经在链上。
 
-2. **有几个 GUC 必须在 postmaster 阶段就定义好**。GUC 系统按上下文分级：`PGC_POSTMASTER` 的变量只能在 postmaster 启动期间创建，运行期再创建会被内核用 `elog(FATAL, "cannot create PGC_POSTMASTER variables after startup")` 直接终止进程——因为此刻无法确定"这个值在启动之后还会不会变"。一个扩展如果想让自己的某个参数享受"启动时定死、之后不可改"的语义，就只能在预加载窗口里定义它。反过来，凡是依赖这类参数的机制，都自动被绑到了预加载上。
+2. **语句编号与审计栈必须覆盖整个连接的生命周期**。pgaudit 的 `statementTotal`、`substatementTotal` 与 `auditEventStack` 都是进程级全局状态，日志里的 `STATEMENT_ID` 从 1 开始按后端累加。如果扩展在会话中途才装上，前半小时的语句一条没记，而编号仍从 1 起——**日志看上去是完整的一套，实际缺了开头一整段**，且没有任何标记能说明它从哪条语句开始才是全的。预加载把"第一批语句"与"第一个编号"对齐，让 1 号对应的真的是这个 backend 的第一条被审计语句。
 
 3. **失败必须发生在没有业务连接的时候**。审计扩展最坏的失败模式不是"启动失败"，而是"启动成功但静默不记"。想象一下：扩展装上了，配置也写了，运维看到进程活着就以为审计在工作，三个月后合规检查发现日志里一条 DML 都没有。门禁把这种情况变成不可能——只要不满足条件，进程根本起不来，错误信息直接写在启动日志里，运维没有"以为它在工作"的余地。
 
@@ -340,9 +340,9 @@ $node->start;
 
 注意它把 `logging_collector` 关掉，让审计输出直接进 stderr，这样才能用 `log_contains` 读。这个测试验证的是 `ProcessUtility` 的栈检查，但它顺带证明了"预加载 + 配置 + 启动"这条最短路径是通的。
 
-`pgaudit.control` 与 `pgaudit--19.0.sql` 覆盖安装侧：前者声明 `module_pathname = '$libdir/pgaudit'`、`relocatable = true`；后者用 `AS 'MODULE_PATHNAME', 'pgaudit_ddl_command_end'` 把 SQL 函数指向那个库里的 C 符号。`CREATE EXTENSION` 时 `fmgr_c_validator` 会真的 `dlopen` 一次去校验符号存在——这一次加载发生在 backend 里，窗口标志是假值，但校验器**只找符号不调 `_PG_init`**（`internal_load_library` 在命中 `file_list` 时会跳过初始化，而首次加载时 `_PG_init` 确实会被调）。
+`pgaudit.control` 与 `pgaudit--19.0.sql` 覆盖安装侧：前者声明 `module_pathname = '$libdir/pgaudit'`、`relocatable = true`；后者用 `AS 'MODULE_PATHNAME', 'pgaudit_ddl_command_end'` 把 SQL 函数指向那个库里的 C 符号。`CREATE EXTENSION` 时 `fmgr_c_validator` 会走 `load_external_function` → `internal_load_library` 去校验符号存在——**这是一次真正的加载，`_PG_init` 会被调用**。所以校验器本身就是门禁的一个触发点，而不是"只查符号"的旁路。
 
-这里有一个真实的坑：`CREATE EXTENSION pgaudit` 在**没有**预加载的集群里执行时，`fmgr_c_validator` 触发的首次加载会让 `_PG_init` 跑一遍，门禁失败，扩展创建直接报错。所以正确顺序只能是先改配置重启，再 `CREATE EXTENSION`。
+由此得出一个真实的坑：`CREATE EXTENSION pgaudit` 在**没有**预加载的集群里执行时，校验器触发的首次加载会让 `_PG_init` 跑一遍，门禁失败，扩展创建直接报错。正确顺序只能是先改配置重启，再 `CREATE EXTENSION`。
 
 ## 一次操作里数据怎么变
 

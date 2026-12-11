@@ -254,7 +254,7 @@ hex_decode (secret_buf, secret_len, VARDATA (pgsodium_secret_key));
 
 三件事：
 
-1. **用 `sodium_malloc` 而不是 `palloc`**。`sodium_malloc` 分配的是 libsodium 的"受保护堆"内存：它把这块内存放在页边界上、在前后加不可访问的哨兵页，从而让越界读写更容易直接崩掉而不是静默改坏邻居。代价是它不属于 PostgreSQL 的内存上下文，`pfree` 与内存上下文重置都管不了它——所以这块内存**永远不会被释放**，生命周期就是进程的生命周期。对一个 postmaster 级的单例来说这是正确的取舍。
+1. **用 `sodium_malloc` 而不是 `palloc`**。`sodium_malloc` 分配的是 libsodium 的"受守卫堆"内存：分配区紧贴页边界结束、紧随其后是一个守卫页（越过末尾立即崩），返回指针之前先放一段金丝雀、若平台支持再加一个守卫页；`mlock` 也会被尝试调用以降低被换出的概率，但文档明确说它可能失败或退化成空操作而不影响返回。代价是它不属于 PostgreSQL 的内存上下文，`pfree` 与内存上下文重置都管不了它——所以这块内存**永远不会被释放**，生命周期就是进程的生命周期。对一个 postmaster 级的单例来说这是正确的取舍。
 2. **`VARDATA` 是唯一被用到的偏移**。`hex_decode` 把 32 字节写进 `VARDATA(pgsodium_secret_key)`，也就是跳过 4 字节头之后的位置。这 4 字节头从头到尾没被 `SET_VARSIZE` 写过（见"数据结构"一节），但因为所有读者都只用 `VARDATA` 与固定长度 32，这个"半成品 varlena"从不被当 varlena 解析。
 3. **分配 68 只填 32**。`crypto_sign_SECRETKEYBYTES` 是 64、`crypto_kdf_KEYBYTES` 是 32，多出来的 32 字节是纯余量。它不会写溢出（`hex_decode` 只写 32），但也确实是浪费——不影响正确性，只是读代码时容易误以为根密钥是 64 字节。
 
@@ -307,8 +307,8 @@ if (elevel == ERROR)
 | 8 | `popen` 成功，`getline` 读回 65 字节（64 字符 + `\n`） | 已初始化 | 1 个节点 | 同 6 | NULL |
 | 9 | 剥 `\n`，`strlen` 得 64，长度检查通过 | 已初始化 | 1 个节点 | 同 6 | NULL |
 | 10 | `pclose` 返回 0 | 已初始化 | 1 个节点 | 同 6 | NULL |
-| 11 | `sodium_malloc(68)` 成功 | 已初始化 | 1 个节点 | 同 6 | 68 字节，全为 `sodium_malloc` 填充态 |
-| 12 | `hex_decode` 写 `VARDATA`：前 32 字节变成根密钥 | 已初始化 | 1 个节点 | 同 6 | 前 32 字节已填，后 32 字节未动 |
+| 11 | `sodium_malloc(68)` 成功 | 已初始化 | 1 个节点 | 同 6 | 68 字节，全为 `0xdb` 填充 |
+| 12 | `hex_decode` 写 `VARDATA`：前 32 字节变成根密钥 | 已初始化 | 1 个节点 | 同 6 | 偏移 4–35 已填，其余仍是 `0xdb` |
 | 13 | `sodium_memzero(secret_buf, 64)` + `free` | 已初始化 | 1 个节点 | 同 6 | 同上 |
 | 14 | `elog(LOG, "primary server secret key loaded")`，标志置假，加载结束 | 已初始化 | 1 个节点 | 同 6 | 同上 |
 
@@ -354,7 +354,7 @@ if (elevel == ERROR)
 
 放弃的是"重启后密文还能解开"这件事的自动保证。pgsodium 自己一个字节都不持久化，所以数据目录的备份里没有根密钥；换一台机器恢复数据，如果取钥脚本给出的是新随机密钥，历史密文全部解不开，而且**不会报错**——解密会用错误的密钥算 MAC，得到 `invalid message`，看起来像数据损坏。
 
-换来的是**磁盘上没有明文根密钥**这个性质。密钥在 `sodium_malloc` 的受保护内存里，前后有哨兵页，进程崩溃时内容随进程消失；它不进 WAL、不进表、不进备份。示例脚本把密钥写进 `$PGDATA/pgsodium_root.key` 是**运维的选择**，不是扩展的要求——这一步等于把责任交回给了部署方：你要么自己备份那个文件，要么用 KMS 类脚本让密钥永远不落本地盘。**"扩展不碰密钥的持久化"这条边界，让安全模型可以被清晰地画出来**。
+换来的是**磁盘上没有明文根密钥**这个性质。密钥在 `sodium_malloc` 的受守卫堆里（末尾守卫页立即崩、前面有金丝雀、`mlock` 尽力而为），进程崩溃时内容随进程消失；它不进 WAL、不进表、不进备份。示例脚本把密钥写进 `$PGDATA/pgsodium_root.key` 是**运维的选择**，不是扩展的要求——这一步等于把责任交回给了部署方：你要么自己备份那个文件，要么用 KMS 类脚本让密钥永远不落本地盘。**"扩展不碰密钥的持久化"这条边界，让安全模型可以被清晰地画出来**。
 
 ### 取舍三：`popen` 同步执行脚本，而不是异步或缓存
 
@@ -410,7 +410,7 @@ if (elevel == ERROR)
 - [pgsodium 官方仓库](https://github.com/michelp/pgsodium)：本文所有符号的出处，`src/pgsodium.c` 的 `_PG_init` 覆盖了整条初始化路径。
 - [pgsodium README 的 Server Key Management 一节](https://github.com/michelp/pgsodium#server-key-management)：`shared_preload_libraries`、`pgsodium.getkey_script` 与"根密钥 SQL 不可见"三条说法的上游原文，与本文的 `process_shared_preload_libraries_in_progress` 判断逐条对得上。
 - [libsodium 文档：密钥派生](https://doc.libsodium.org/key_derivation)：`crypto_kdf_KEYBYTES` 为 32、`context` 必须 8 字节、单根密钥可派生 2 的 64 次方个子密钥的上游说明，解释本文"64 个十六进制字符 = 32 字节"的换算。
-- [libsodium 文档：受保护内存](https://doc.libsodium.org/memory_management)：`sodium_malloc` 的哨兵页与 `sodium_memzero` 不被优化掉的语义，对应本文第十步与第十一步。
+- [libsodium 文档：受保护内存](https://doc.libsodium.org/memory_management)：`sodium_malloc` 的守卫页、金丝雀与 `0xdb` 填充，以及"必须先 `sodium_init`"这条前置条件；`sodium_memzero` 不被优化掉的语义。对应本文第十步与第十一步。
 - [PostgreSQL 文档：shared_preload_libraries](https://www.postgresql.org/docs/current/runtime-config-client.html#RUNTIME-CONFIG-CLIENT-PRELOAD)：预加载的时机与"库在每个后端各加载一次"的说明，对应本文第四步与误解二。
 - [PostgreSQL 源码 seclabel.c](https://github.com/postgres/postgres/blob/master/src/backend/commands/seclabel.c)：`register_label_provider` 与 `label_provider_list` 的实现，解释本文第三步的 TopMemoryContext 归属。
 
