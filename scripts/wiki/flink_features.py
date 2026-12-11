@@ -499,8 +499,8 @@ GROUPS = [
          "当输入门未全部结束时，把 barrier 直接注入每个未结束通道来触发快照",
          [("step-machine", "遍历 gates→找未结束通道→processBarrier 的推进",
            "让读者看到注入直接调用处理器，从而理解没有上游源的任务也能 checkpoint"),
-          ("graph-relate", "InputGate 与 InputChannelInfo 的指向",
-           "让读者看到按通道索引注入，从而理解只影响尚未结束的输入"),
+          ("graph-relate", "ChannelStateWriter 到各通道的快照写入",
+           "让读者看到通道快照经 ChannelStateWriter 逐通道写出，从而理解 checkpoint 只写有数据的通道"),
           ("flow-chart", "没有 barrierHandler 时的失败分支",
            "让读者看到有网络输入必须有处理器，从而理解配置错误会立即暴露")]),
 
@@ -858,8 +858,8 @@ GROUPS = [
            "让读者看到两者分开，从而理解初始信用与动态信用来源不同"),
           ("space-scale", "独占缓冲与浮动缓冲的比例",
            "让读者看到浮动量随 backlog 增长，从而理解大 backlog 不会无限占内存"),
-          ("flow-chart", "initialCredit 为零时清未宣告信用的分支",
-           "让读者看到阻塞时清零，从而理解恢复消费不会用陈旧信用")]),
+          ("flow-chart", "initialCredit 为零时清 unannouncedCredit 的分支",
+           "让读者看到阻塞时把未宣告信用归零，从而理解恢复消费不会用陈旧信用")]),
 
         ("onBuffer 的背压回流与回收",
          "收到 buffer 后按序号插入接收队列，若 checkpoint 尚未开始则直接回收缓冲",
@@ -946,8 +946,8 @@ GROUPS = [
          "对齐完成后通知上游恢复消费，必要时先清空未宣告信用以保持一致",
          [("sequence-diagram", "下游恢复到上游继续发送的时序",
            "让读者看到恢复消息经客户端转发，从而理解背压解除有明确信号"),
-          ("flow-chart", "initialCredit 为零时清零信用分支",
-           "让读者看到清零避免陈旧信用，从而理解恢复后信用从正确基线开始"),
+          ("flow-chart", "resumeConsumption 里 initialCredit 为零的早退分支",
+           "让读者看到该分支直接 set 归零而不发通知，从而理解零信用通道恢复时不产生无效消息"),
           ("state-diff", "恢复前后上游可用信用",
            "让读者看到信用重新同步，从而理解不会因重复通知而超发")]),
 

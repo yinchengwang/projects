@@ -183,8 +183,8 @@ GROUPS = [
          "订阅命令先解析 SubType 与 subscriptionName，再接通 topic 与 consumer，最后回 Success",
          [("step-machine", "鉴权→topic 加载→addConsumer→Success 的推进",
            "让读者看到 addConsumer 成功后才发响应，从而理解订阅失败时客户端不会拿到半建立的 consumer"),
-          ("matrix-grid", "SubType × dispatcher 实现的对照格",
-           "让读者看到 Exclusive 与 Failover 共用单活跃消费者实现，从而理解两者差别在选主策略而非分发骨架"),
+          ("matrix-grid", "SubType × reuseOrCreateDispatcher 的复用判定",
+           "让读者看到 Exclusive 与 Failover 同用单活跃实现但复用条件不同，从而理解切换类型必须先关旧 dispatcher"),
           ("flow-chart", "订阅数超限时返回 ConsumerBusy 的分支",
            "让读者看到限制检查在 addConsumer 之前，从而理解超限订阅不会污染 dispatcher 状态")]),
 
@@ -568,8 +568,8 @@ GROUPS = [
 
         ("SubType 到 dispatcher 的映射",
          "Exclusive、Shared、Failover、Key_Shared 四种订阅类型选用不同 dispatcher 实现",
-         [("matrix-grid", "SubType × dispatcher 类的对照格",
-           "让读者看到 Key_Shared 依据 bucket 开关选不同实现，从而理解配置变化会换 dispatcher"),
+         [("matrix-grid", "Key_Shared 的 bucket 开关选两套实现",
+           "让读者看到 bucket 版走 PersistentEntryBucketDispatcher 而经典版走 PersistentStickyKeyDispatcher，从而理解同一个 SubType 会落到两个类"),
           ("flow-chart", "类型不匹配时关闭旧 dispatcher 的分支",
            "让读者看到先建新的再异步关旧的，从而理解订阅类型切换不会中断消费者太久"),
           ("state-diff", "切换前后 consumerList 的归属",
