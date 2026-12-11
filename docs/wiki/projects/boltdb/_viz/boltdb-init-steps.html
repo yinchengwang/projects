@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Open 判空、init、mmap、读 freelist 的推进</title>
+<!-- viz: project=boltdb feature=topic01
+     source: db.go#Open
+     source: db.go#init
+     source: db.go#mmap
+     source: db.go#mmapSize
+     source: freelist.go#read
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --wait:#eef1f4;--done:#d7e9dc;--hot:#fbe0cc;--hotline:#d98346;--ok:#3f8f6a;--accent:#2f6f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .lane{display:flex;gap:6px;margin-bottom:14px}
+  .stage{flex:1;border:1px solid #c6d1da;border-radius:7px;padding:6px 4px;text-align:center;
+         background:var(--wait);transition:background .18s,box-shadow .18s;min-width:0}
+  .stage .nm{font:10.5px/1.3 Consolas,monospace;font-weight:700;color:#33424c;
+             white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stage .st{font-size:9px;color:#8b969f}
+  .stage.done{background:var(--done)}
+  .stage.now{background:var(--hot);box-shadow:0 0 0 2px var(--hotline) inset}
+  .stage.now .st{color:#a2652f}
+
+  .rail{display:flex;gap:4px;margin-bottom:12px}
+  .tick{flex:1;height:4px;border-radius:2px;background:#e6ebef;cursor:pointer}
+  .tick.done{background:#b9d3e8}
+  .tick.cur{background:var(--ok)}
+
+  .controls{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:13px}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3a4952;cursor:pointer}
+  .controls button:hover{border-color:#a9c8d9;color:var(--accent)}
+  .controls button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  .controls button.primary:hover{background:#275b76}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#255d78;font-size:13px}
+
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:5px}
+  .explain .b{font-size:12px;line-height:1.75}
+  .explain .s{margin-top:8px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+              background:#fff;border:1px solid var(--line);border-radius:5px;padding:5px 8px;
+              display:inline-block}
+  .explain .warn{margin-top:7px;font-size:11px;color:#a2652f}
+
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>Open 的七步 —— 哪一步在锁内、哪一步已经有 mmap</h2>
+<div class="sub">每步只推进一个阶段。橙色是这一步在动的那个阶段，绿色是已经完成的。顺序不能换：后一步都依赖前一步的产物。</div>
+
+<div class="lane" id="lane"></div>
+<div class="rail" id="rail"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>freelist.read</code> 必须排在 <code>mmap</code> 之后。
+  读 freelist 要页号，页号在 meta 里，meta 要 mmap 才能读 —— 这条依赖链就是「启动顺序不能颠倒」的全部内容。
+</div>
+
+<script>
+// stage 的顺序即 Open 里的执行顺序；每步标出它推进到哪个 stage。
+var STAGES = [
+  { id: "lock",  nm: "flock",        st: "独占锁" },
+  { id: "stat",  nm: "Stat",         st: "判长度" },
+  { id: "init",  nm: "db.init",      st: "写四页" },
+  { id: "pool",  nm: "pagePool",     st: "按页大小" },
+  { id: "mmap",  nm: "db.mmap",      st: "映射 32KB" },
+  { id: "meta",  nm: "db.meta()",    st: "选高 txid" },
+  { id: "free",  nm: "freelist.read", st: "装载空闲表" }
+];
+
+var STEPS = [
+  { stage: "lock", title: "第 1 步：先拿锁，再碰文件",
+    body: "os.OpenFile 用 O_RDWR|O_CREATE 打开（读模式改 O_RDONLY），紧接着 flock 拿独占锁或共享锁。顺序不能换：init 必须发生在锁之后，否则两个进程会同时往同一个空文件里写两份不同的页 0，双 meta 的 txid 对齐当场被破坏。",
+    sym: "flock(db, mode, !db.readOnly, options.Timeout)",
+    warn: null, map: false },
+  { stage: "stat", title: "第 2 步：只看长度，二选一",
+    body: "db.ops.writeAt = db.file.WriteAt 先把写入口装好（这是测试钩子），然后 Stat。判据只有 info.Size() == 0，没有魔数探测 —— 所以「删掉文件再 Open」和「打开新建的空文件」走的是完全同一条路。",
+    sym: "if info.Size() == 0 { db.init() } else { 读首块定 pageSize }",
+    warn: "else 分支里 ReadAt 失败时 pageSize 保持零值，代码既不复位也不报错 —— 一条真实的空档。",
+    map: false },
+  { stage: "init", title: "第 3 步：四页一次写出去",
+    body: "db.pageSize = os.Getpagesize()，make([]byte, pageSize*4) 得到全零缓冲，然后在里面摆两个 meta（txid 0 与 1，freelist=2、root.root=3、pgid=4）、一个空 freelist 页（页 2）和一个空叶页（页 3），最后 writeAt(buf, 0) 加一次 fdatasync。",
+    sym: "db.ops.writeAt(buf, 0); fdatasync(db)",
+    warn: "文件上此时是 16384 字节（页大小 4096 时），非零字节不到一百个。",
+    map: false },
+  { stage: "pool", title: "第 4 步：按已定的页大小造页池",
+    body: "db.pagePool = sync.Pool{New: make([]byte, db.pageSize)}。注意它读的是 db.pageSize —— 新建库这条路上它刚被 init 设好，已有库那条路上它是从 meta 读出来的。两条路在这一步汇合，此后没有任何代码再关心页大小是从哪来的。",
+    sym: "New: func() interface{} { return make([]byte, db.pageSize) }",
+    warn: null, map: false },
+  { stage: "mmap", title: "第 5 步：mmap 要求两页，映射 32KB",
+    body: "mmap 第一个检查是 info.Size() < pageSize*2 就报 file size too small —— 只要求两页，因为唯一目的是「能读到两个 meta」。然后 mmapSize 从 1<<15（32768）起按 2 的幂找档，1GB 之后改按 1GB 步进。PROT_READ 加 MAP_SHARED：这是只读映射，写全部走 writeAt。",
+    sym: "mmapSize(size): for i := uint(15); i <= 30; i++ { if size <= 1<<i { return 1<<i } }",
+    warn: "映射 32768、文件 16384 —— 访问文件尾之后的页会收到 SIGBUS，所以第一次提交必须先 grow。",
+    map: true },
+  { stage: "meta", title: "第 6 步：两个 meta 各 validate 一次",
+    body: "db.meta0 = db.page(0).meta()、db.meta1 = db.page(1).meta()，然后分别 validate。只有两个都失败才返回错误 —— 任何一个有效就足以恢复。db.meta() 每次现算：比 txid 取大者，validate 失败退到另一份，都失败 panic。所以 init 之后当前 meta 是页 1（txid 1 > 0）。",
+    sym: "err0 := db.meta0.validate(); err1 := db.meta1.validate()",
+    warn: null, map: true },
+  { stage: "free", title: "第 7 步：最后才读 freelist",
+    body: "db.freelist = newFreelist(); db.freelist.read(db.page(db.meta().freelist))。这两行必须在 mmap 之后：read 要页号，页号来自 meta，meta 要 mmap。init 写的页 2 是 count=0，所以 read 直接把 ids 置 nil、reindex 清空 cache —— 空库在内存里就是三份集合都空的 freelist。",
+    sym: "db.freelist.read(db.page(db.meta().freelist))",
+    warn: null, map: true }
+];
+
+var index = 0;
+var lane = document.getElementById("lane");
+var rail = document.getElementById("rail");
+var explain = document.getElementById("explain");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var stageIdx = STAGES.findIndex(function (s) { return s.id === STEPS[index].stage; });
+
+  lane.innerHTML = STAGES.map(function (s, i) {
+    var cls = "stage";
+    if (i < stageIdx) cls += " done";
+    if (i === stageIdx) cls += " now";
+    return '<div class="' + cls + '"><div class="nm">' + s.nm + "</div>" +
+      '<div class="st">' + s.st + "</div></div>";
+  }).join("");
+
+  rail.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "tick done" : (i === index ? "tick cur" : "tick");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+  rail.querySelectorAll(".tick").forEach(function (el) {
+    el.addEventListener("click", function () {
+      stopAuto();
+      index = parseInt(el.dataset.go, 10);
+      render();
+    });
+  });
+
+  var s = STEPS[index];
+  explain.innerHTML = '<div class="t">' + s.title + "</div>" +
+    '<div class="b">' + s.body + "</div>" +
+    '<div class="s">' + s.sym + "</div>" +
+    (s.warn ? '<div class="warn">注意：' + s.warn + "</div>" : "");
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+
+var timer = null;
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+render();
+window.__viz = {
+  stages: STAGES, steps: STEPS,
+  go: function (i) { stopAuto(); index = i; render(); },
+  get: function () { return index; }
+};
+</script>
+</body>
+</html>

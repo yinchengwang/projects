@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>litefs 主备 × 文件类型允许矩阵</title>
+<!-- viz: project=litefs feature=f-u-s-e
+     source: db.go#Writeable
+     source: fuse/wal_node.go#WALNode
+     source: fuse/shm_node.go#SHMNode
+     source: fuse/root_node.go#Create
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;--warn:#fdf3e7;--warnline:#d9b98a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:left;padding-right:9px;min-width:150px}
+  th.colh{text-align:center;min-width:96px}
+  th.grp{background:#eef4f2;color:#3c5250;font-size:9.5px;letter-spacing:.04em}
+  td{border:1px solid var(--line);text-align:center;padding:5px 6px;
+     font:9.5px/1.4 Consolas,monospace;color:#8a9a98;white-space:nowrap}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.warn{background:var(--warn);color:#6b4f28}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700;background:#e6f2ea}
+  th.col-hot{color:var(--hot);background:#e6f2ea}
+
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .sw.warn{background:var(--warn);border-color:var(--warnline)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>主备角色 × 六类文件 × 三类操作：谁真的被 Writeable() 拦住</h2>
+<div class="sub">这张表是本文最容易看错的地方。黄色格是"权限位说不许、但代码根本不检查"或"代码检查了、但不是角色检查"，红色格才是一次真正的拒绝。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>放行（无角色检查或检查通过）</span>
+  <span><i class="sw conflict"></i>拒绝（Writeable() 为假 → ErrReadOnlyReplica）</span>
+  <span><i class="sw warn"></i>由另一个条件决定（不是角色）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>怎么读这张表</b>：列是"角色 × 文件类型"，行是"操作"。红色格里，副本那一侧由 <code>DB.Writeable()</code> 返回 <code>ErrReadOnlyReplica</code>；
+  同一行 primary 那侧必须是放行，否则就是编码错了。任何一个 primary 侧的红格都意味着主节点自己写不了自己的库。
+</div>
+
+<script>
+// 列：角色 + 文件类型
+var COLS = [
+  { id: "p-db",  label: "primary", grp: "database" },
+  { id: "r-db",  label: "replica", grp: "database" },
+  { id: "p-wal", label: "primary", grp: "wal" },
+  { id: "r-wal", label: "replica", grp: "wal" },
+  { id: "p-shm", label: "primary", grp: "shm" },
+  { id: "r-shm", label: "replica", grp: "shm" },
+  { id: "p-jrn", label: "primary", grp: "journal" },
+  { id: "r-jrn", label: "replica", grp: "journal" }
+];
+
+var GROUPS = [
+  { label: "database（库文件）", span: 2 },
+  { label: "wal（写前日志）", span: 2 },
+  { label: "shm（wal-index）", span: 2 },
+  { label: "journal（回滚日志）", span: 2 }
+];
+
+// 行：操作 + 每格的判定（ok / conflict / warn）+ 代码依据
+var ROWS = [
+  { op: "open(O_RDWR) + read", sym: "ReadDatabaseAt / ReadWALAt / ReadSHMAt",
+    cells: ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok"],
+    note: "读路径一处 Writeable 检查都没有。副本能读是它能工作的前提。" },
+  { op: "write 数据库页", sym: "WriteDatabaseAt",
+    cells: ["ok", "conflict", "ok", "ok", "ok", "ok", "ok", "ok"],
+    note: "唯一一处对 database 文件本身的角色检查。返回的 error 未经 ToError，应用侧会看到 EIO 而不是 EACCES。" },
+  { op: "write WAL 帧", sym: "WriteWALAt",
+    cells: ["ok", "ok", "ok", "conflict", "ok", "ok", "ok", "ok"],
+    note: "WAL 写被拦。注意 Attr 在副本上也报 0666——模式位在这里完全不代表真实权限。" },
+  { op: "write SHM（wal-index）", sym: "WriteSHMAt",
+    cells: ["ok", "ok", "ok", "ok", "ok", "warn", "ok", "ok"],
+    note: "没有任何角色检查。唯一的条件是 updatingSHM：为真说明是 SQLite 的 mmap 回写，吞掉并返回成功。副本必须能写 SHM 才能读 WAL 模式的库。" },
+  { op: "create journal", sym: "DB.CreateJournal",
+    cells: ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "conflict"],
+    note: "回滚日志模式事务的第一跳。副本在「建文件」这一步就被拒，走不到写页——这正是应用看到 SQLITE_READONLY 的真正位置。" },
+  { op: "truncate journal（=commit）", sym: "Setattr → CommitJournal",
+    cells: ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "conflict"],
+    note: "ftruncate(journal,0) 在 SQLite 语义里就是提交。CommitJournal 第一行判 Writeable，所以副本上这一步也被拦。" },
+  { op: "create database（新库）", sym: "Store.CreateDB",
+    cells: ["ok", "warn", "ok", "ok", "ok", "ok", "ok", "ok"],
+    note: "Store.CreateDB 里没有任何角色检查——副本上能凭空建出一个空库。这是本文列出的「能建不能写」那一格。" },
+  { op: "remove database 文件", sym: "RootNode.Remove",
+    cells: ["ok", "conflict", "ok", "ok", "ok", "ok", "ok", "ok"],
+    note: "删除路径单独判一次 IsPrimary()，比 Writeable 更严：即使副本持有 HALT 锁，删库也不允许。" }
+];
+
+// 每一步：聚焦一格（行 = ROWS 下标，列 = COLS 下标）
+var STEPS = [
+  { row: 1, col: 1, title: "① 真正的拒绝长这样",
+    body: "副本 + database + write：WriteDatabaseAt 第一行 if !db.Writeable() 命中，返回 ErrReadOnlyReplica。这条 error 没经过 ToError，bazil 拿不到 Errno() 就兜底成 EIO。",
+    sym: "if !db.Writeable() { return ErrReadOnlyReplica }" },
+  { row: 2, col: 3, title: "② WAL 也是被拦的，但错误码不同",
+    body: "副本 + wal + write：同样在 WriteWALAt 第一行被拒，但这里调了 ToError(err)，所以错误变成 EACCES，SQLite 归成 SQLITE_READONLY。同一个只读语义、两条写路径、两个应用层错误码。",
+    sym: "return ToError(err)  // EACCES" },
+  { row: 3, col: 5, title: "③ 唯一一个黄格：SHM 放行",
+    body: "副本 + shm + write：WriteSHMAt 里没有 Writeable 检查。判的是 updatingSHM——为真时直接 return len(data), nil，不落盘。这不是漏洞：SHM 是本地 wal-index 缓存，副本写不进去就没法读 WAL 模式的库。",
+    sym: "if db.updatingSHM.Load() { return len(data), nil }" },
+  { row: 4, col: 7, title: "④ 副本上事务真正卡住的位置",
+    body: "副本 + journal + create：CreateJournal 自带 Writeable 检查，于是在事务的第一跳就失败。回滚日志模式下应用看到的 SQLITE_READONLY 来自这里，而不是上一步那个 EIO。",
+    sym: "return nil, ErrReadOnlyReplica" },
+  { row: 6, col: 1, title: "⑤ 建库不拦：能建不能写",
+    body: "副本 + database + create：Store.CreateDB 只查重名、建目录、造文件、注册进 map，全程不问角色。所以副本上会长出一个主节点根本没有的空库，然后写不进任何一页——这是「只读保护只覆盖写路径」的直接后果。",
+    sym: "func (s *Store) CreateDB(name string) (db *DB, f *os.File, err error)" },
+  { row: 7, col: 1, title: "⑥ 删库比写库更严",
+    body: "副本 + database + remove：RootNode.Remove 判的是 store.IsPrimary() 而不是 db.Writeable()。差别在于持有 HALT 锁的副本可以写事务，但仍然不能删库——删库没有「远程执行」这条通道。",
+    sym: "if !n.fsys.store.IsPrimary() { return ToError(litefs.ErrReadOnlyReplica) }" }
+];
+
+var cur = 0;
+
+function render() {
+  var s = STEPS[cur];
+
+  var head = '<thead><tr><th class="rowh">操作</th>';
+  GROUPS.forEach(function (g) {
+    head += '<th class="grp" colspan="' + g.span + '">' + g.label + "</th>";
+  });
+  head += "</tr><tr><th class=\"rowh\">角色 / 文件</th>";
+  COLS.forEach(function (c, j) {
+    head += '<th class="colh' + (s.col === j ? " col-hot" : "") + '">' + c.label + "</th>";
+  });
+  head += "</tr></thead>";
+
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = r.cells.map(function (v, j) {
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      var txt = v === "conflict" ? "✕ 拒" : v === "warn" ? "△ 另判" : "· 放";
+      return '<td class="' + v + hot + '" title="' + r.op + " · " + COLS[j].id + '">' + txt + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r.op + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+
+  document.getElementById("grid").innerHTML = head + body;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  cols: COLS, rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

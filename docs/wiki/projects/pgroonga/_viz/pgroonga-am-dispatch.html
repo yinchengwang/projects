@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从 pg_am 到 rd_indam：CREATE INDEX 走的每一步与四道门</title>
+<!-- viz: project=pgroonga feature=pgroonga-handler
+     source: src/pgroonga.c#pgroonga_handler
+     source: src/pgroonga.c#PGrnIndexIsPGroonga
+     source: data/pgroonga.sql#pgroonga_handler
+     kind: flow-chart
+     steps: 11 -->
+<style>
+  :root{
+    --ink:#1d2733;--muted:#71818f;--line:#e2e9f0;--bg:#fff;--paper:#f6f9fc;
+    --run:#dbe8f5;--ok:#dff0e2;--stop:#fbe0d8;--accent:#2f5f8f;--warn:#b8560f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:12.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .ctrl{display:flex;gap:6px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+  .btn{border:1px solid #b9cbda;border-radius:5px;background:#fff;padding:4px 10px;
+       font-size:11px;cursor:pointer;color:#3a5368;transition:all .12s}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
+  .btn:disabled{opacity:.4;cursor:default}
+  .btn.primary{background:#2f5f8f;border-color:#2f5f8f;color:#fff;font-weight:700}
+  .step-ind{font:10.5px/1 Consolas,monospace;color:#7d8f9d;margin-left:auto}
+
+  .track{display:flex;gap:0;align-items:stretch;overflow-x:auto;padding:4px 0 10px}
+  .node{flex:0 0 auto;width:120px;border:1px solid var(--line);border-radius:7px;
+        background:#fff;padding:6px 7px;font-size:10px;line-height:1.45;color:#3a5368;
+        position:relative;transition:all .15s}
+  .node .nid{font:9px/1 Consolas,monospace;color:#93a3af;margin-bottom:2px}
+  .node .sym{font-family:Consolas,monospace;font-size:9.5px;color:#546b80;word-break:break-all}
+  .node .why{font-size:9px;color:#8b9aa6;margin-top:3px}
+  .node.done{background:var(--ok);border-color:#a8cdb1}
+  .node.now{background:#2f5f8f;border-color:#2f5f8f;color:#fff;box-shadow:0 0 0 2px #b9d3ea}
+  .node.now .nid,.node.now .sym,.node.now .why{color:#cfe1f2}
+  .node.stop{background:var(--stop);border-color:#e0b8a4}
+  .node.skip{opacity:.38}
+  .arrow{flex:0 0 16px;display:flex;align-items:center;justify-content:center;
+         color:#b3c2ce;font-size:11px}
+
+  .gates{margin-top:2px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .gates .gh{padding:6px 9px;font-size:11px;font-weight:700;color:#1c3a58;
+             background:var(--paper);border-bottom:1px solid var(--line)}
+  .gate{display:grid;grid-template-columns:1.15fr 1.9fr 58px;gap:8px;padding:4px 9px;
+        border-bottom:1px solid #f0f4f8;font-size:10.5px;align-items:baseline}
+  .gate:last-child{border-bottom:0}
+  .gate .g1{font-family:Consolas,monospace;color:#2a4358;font-size:10px}
+  .gate .g2{color:#6d8090}
+  .gate .g3{text-align:right;font-size:9.5px;font-weight:700}
+  .gate .pass{color:#3f7a5e}
+  .gate .block{color:#b8560f}
+  .gate.lit{background:#f2f7fc}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:96px}
+  .detail .title{font-weight:700;color:#1c3a58;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.72}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:#5f7385;font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block;word-break:break-all}
+  .detail .empty{color:#9aa8b3;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8b9aa6;line-height:1.62}
+  .note b{color:#546b80}
+  .note code{background:#eef3f8;padding:1px 4px;border-radius:3px;font-size:10px}
+</style>
+</head>
+<body>
+<h2>一条注册链 —— 从一句 CREATE EXTENSION 到一次指针比较</h2>
+<div class="sub">按「下一条 / 上一条」逐节点走，或点轨迹上任意节点。走完会看到四道门里每一道读的是哪个字段。</div>
+
+<div class="ctrl">
+  <span class="btn primary" id="prev">‹ 上一条</span>
+  <span class="btn primary" id="next">下一条 ›</span>
+  <span class="btn" id="reset">从第一步重走</span>
+  <span class="step-ind" id="ind"></span>
+</div>
+
+<div class="track" id="track"></div>
+
+<div class="gates">
+  <div class="gh">CREATE INDEX 的四道门 —— 各自读 IndexAmRoutine 的哪一项</div>
+  <div id="gateList"></div>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点「下一条」开始</div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么一句 <code>CREATE ACCESS METHOD</code> 就能让内核认识一个新索引。
+  答案是这条链只有一次"翻译"——<code>pg_am.amhandler</code> 那个函数 OID，
+  在 relcache 初始化时被 <code>OidFunctionCall0</code> 调一次，返回值缓存在
+  <code>relation->rd_indam</code>，此后所有判定与调用都读这份缓存。
+</div>
+
+<script>
+var NODES = [
+  { id: "sql", sym: "CREATE FUNCTION", why: "SQL 壳子",
+    title: "第一步：建出 handler 的 SQL 函数",
+    body: "CREATE FUNCTION pgroonga_handler(internal) RETURNS index_am_handler AS 'MODULE_PATHNAME', 'pgroonga_handler' LANGUAGE C。'MODULE_PATHNAME' 由 pgroonga.control 的 module_pathname = '$libdir/pgroonga' 替换成真正库路径。RETURNS index_am_handler 用的是伪类型——没有输入函数，SQL 层拿不到它的字面量。",
+    sym2: "CREATE FUNCTION pgroonga_handler(internal) RETURNS index_am_handler" },
+  { id: "am", sym: "CREATE ACCESS METHOD", why: "写 pg_am 一行",
+    title: "第二步：让 'USING pgroonga' 这五个字有地方查",
+    body: "CREATE ACCESS METHOD pgroonga TYPE INDEX HANDLER pgroonga_handler。内核 CreateAccessMethod 第一件事就是 superuser 检查，报错文案 'Must be superuser to create an access method.'。写完这一行，pg_am 里多一条 (amname='pgroonga', amtype='i', amhandler=<函数 OID>)。前面那句 DROP ACCESS METHOD IF EXISTS pgroonga CASCADE 是为了让 CREATE EXTENSION 可重入。",
+    sym2: "CREATE ACCESS METHOD pgroonga TYPE INDEX HANDLER pgroonga_handler" },
+  { id: "opc", sym: "31 × CREATE OPERATOR CLASS", why: "算子族",
+    title: "第三步：31 条 opclass 把 49 个策略号用起来",
+    body: "每条 CREATE OPERATOR CLASS … USING pgroonga 都要先过 opclasscmds.c 的上界检查：maxOpNumber = amroutine->amstrategies，再拿每个 OPERATOR n 的 n 去比，超了报 invalid operator number。注意这一步已经会调 pgroonga_handler 了——GetIndexAmRoutineByAmId 要先拿 routine 才知道上界。",
+    sym2: "maxOpNumber = amroutine->amstrategies" },
+  { id: "call", sym: "GetIndexAmRoutine", why: "OidFunctionCall0",
+    title: "第四步：handler 被调用，返回值被校验",
+    body: "OidFunctionCall0(amhandler) 拿 Datum，转成 const IndexAmRoutine *，IsA(routine, IndexAmRoutine) 校验 NodeTag，然后十一个 Assert 检查必需回调非空（生产构建里 Assert 是空的——内核选择信任 AM 提供者）。注释解释了为什么敢用通用调用入口：amhandler 若是内建函数，这条路径不涉及目录访问，所以给系统目录建索引时也安全。",
+    sym2: "datum = OidFunctionCall0(amhandler);" },
+  { id: "fill", sym: "pgroonga_handler", why: "makeNode + 41 条",
+    title: "第五步：一块全零内存被填满",
+    body: "IndexAmRoutine *routine = makeNode(IndexAmRoutine) 拿到 palloc0 出来的全零内存，然后 19 条属性位 + 22 条接口指针。零初始化的意义：只需声明'我要打开哪些能力'，新版本内核新增的布尔位自动是 false。ammarkpos 与 amrestrpos 是显式写 NULL，等于主动声明'我不做 mark/restore'。",
+    sym2: "IndexAmRoutine *routine = makeNode(IndexAmRoutine);" },
+  { id: "cache", sym: "InitIndexAmRoutine", why: "切上下文再挂",
+    title: "第六步：缓存在 rd_indexcxt 里",
+    body: "MemoryContextSwitchTo(relation->rd_indexcxt) → GetIndexAmRoutine → 挂到 relation->rd_indam → MemoryContextSwitchTo(oldctx)。那一行切换不是优化而是正确性：不切的话 makeNode 分配在调用者上下文，routine 随查询结束被释放，rd_indam 成了悬空指针。这也是 handler 里不能写'每次扫描都要做'的副作用的根本原因。",
+    sym2: "relation->rd_indam = GetIndexAmRoutine(relation->rd_amhandler);" },
+  { id: "gates", sym: "indexcmds 四道门", why: "读属性位",
+    title: "第七步：四道门放行（或拦下）",
+    body: "unique → amcanunique、INCLUDE → amcaninclude、多列 → amcanmulticol，第四道不看布尔位而看 amgettuple 是否为 NULL（因为'能不能做排除约束'等价于'能不能按顺序逐条取值'）。pgroonga 四道全过。",
+    sym2: "if (stmt->unique && !amRoutine->amcanunique) ereport(ERROR, …)" },
+  { id: "opt", sym: "amoptions", why: "解析 WITH",
+    title: "第八步：WITH (...) 被解析成 rd_options",
+    body: "pgroonga_options 接一张 17 项 relopt_parse_elt 表，build_reloptions 把字符串塞进 bytea 尾部数据区、把偏移写回 PGrnOptions 的 xxxOffset 字段，整块挂在 rd_options 上。选项名本身必须在 _PG_init 里先由 PGrnInitializeOptions 用 add_reloption_kind + add_reloption 登记——两段少一段就静默失效或直接报错。",
+    sym2: "build_reloptions(reloptions, validate, PGrnReloptionKind, sizeof(PGrnOptions), optionsMap, lengthof(optionsMap))" },
+  { id: "build", sym: "ambuild", why: "真正落地",
+    title: "第九步：pgroonga_build 建 sources 表与词典",
+    body: "到这里 handler 的任务早就结束了——它只是把 ambuild 指向 pgroonga_build。真正建 Groonga 对象的是这一步。唯一索引的拒绝也在这里：if (indexInfo->ii_Unique) PGrnCheckRC(GRN_FUNCTION_NOT_IMPLEMENTED, \"%s unique index isn't supported\")。注意它绕过了第七步那道统一检查，所以报错文案完全不同。",
+    sym2: "if (indexInfo->ii_Unique) PGrnCheckRC(GRN_FUNCTION_NOT_IMPLEMENTED, …)" },
+  { id: "scan", sym: "ambeginscan → amendscan", why: "四段式",
+    title: "第十步：扫描期间的临时状态",
+    body: "ambeginscan 里 malloc 一块 PGrnScanOpaqueData 塞进 scan->opaque，PGrnScanOpaqueInit 把 dlist_node 挂进全局链表 PGrnScanOpaques、计数加一。amrescan 里 MemoryContextReset + PGrnScanOpaqueReinit 清上一次结果。amendscan 里 PGrnScanOpaqueFin + MemoryContextDelete，计数减一。",
+    sym2: "so = (PGrnScanOpaque) malloc(sizeof(PGrnScanOpaqueData));" },
+  { id: "check", sym: "PGrnIndexIsPGroonga", why: "指针比较",
+    title: "第十一步：链尾——用函数指针地址判断归属",
+    body: "return index->rd_indam->aminsert == pgroonga_insert; 既不查 pg_am 名字也不比 OID。省掉一次 syscache 查找，代价是依赖'pgroonga_insert 地址唯一'这个不变量——所以它被声明成 static，不导出给别的编译单元填。二十多个调用点分布在 WAL、custom scan、顺序检索、query_expand、broken index 列表五条路径。",
+    sym2: "return index->rd_indam->aminsert == pgroonga_insert;" }
+];
+
+var GATES = [
+  { key: "unique", f: "amcanunique", v: "true", pass: true,
+    txt: "CREATE UNIQUE INDEX 的统一前置检查（indexcmds.c）" },
+  { key: "include", f: "amcaninclude", v: "true", pass: true,
+    txt: "INCLUDE 子句（indexcmds.c）" },
+  { key: "multicol", f: "amcanmulticol", v: "true", pass: true,
+    txt: "多列索引（indexcmds.c）" },
+  { key: "exclusion", f: "amgettuple != NULL", v: "非空", pass: true,
+    txt: "排除约束——不看布尔位，直接看接口实现" },
+  { key: "buildunique", f: "indexInfo->ii_Unique", v: "true → 拒绝", pass: false,
+    txt: "pgroonga_build 里的第二道唯一检查（真正的拒绝点）" }
+];
+
+var cur = -1;
+
+function renderTrack() {
+  var el = document.getElementById("track");
+  el.innerHTML = NODES.map(function (n, i) {
+    var cls = "node";
+    if (i < cur) cls += " done";
+    if (i === cur) cls += " now";
+    if (cur >= 0 && i > cur) cls += " skip";
+    return (i ? '<div class="arrow">›</div>' : "") +
+      '<div class="' + cls + '" data-i="' + i + '">' +
+      '<div class="nid">' + String(i + 1).padStart(2, "0") + "</div>" +
+      '<div class="sym">' + esc(n.sym) + "</div>" +
+      '<div class="why">' + esc(n.why) + "</div></div>";
+  }).join("");
+  el.querySelectorAll(".node").forEach(function (node) {
+    node.addEventListener("click", function () {
+      cur = parseInt(node.dataset.i, 10);
+      paintAll();
+    });
+  });
+}
+
+function renderGates() {
+  var el = document.getElementById("gateList");
+  var lit = cur >= 6;
+  el.innerHTML = GATES.map(function (g) {
+    var isLit = lit && (g.key === "buildunique" ? cur >= 8 : true);
+    return '<div class="gate' + (isLit ? " lit" : "") + '">' +
+      '<span class="g1">' + esc(g.f) + "</span>" +
+      '<span class="g2">' + esc(g.txt) + "</span>" +
+      '<span class="g3 ' + (g.pass ? "pass" : "block") + '">' +
+      (g.pass ? "✓ 放行" : "✗ 拒绝") + "</span></div>";
+  }).join("");
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (cur < 0) { d.innerHTML = '<div class="empty">点「下一条」开始</div>'; return; }
+  var n = NODES[cur];
+  d.innerHTML = '<div class="title">' + esc(n.title) + "</div>" +
+    '<div class="body">' + esc(n.body) + "</div>" +
+    '<div class="sym">' + esc(n.sym2) + "</div>";
+}
+
+function paintAll() {
+  renderTrack();
+  renderGates();
+  showDetail();
+  document.getElementById("ind").textContent =
+    (cur < 0 ? "未开始" : (cur + 1) + " / " + NODES.length);
+  document.getElementById("prev").disabled = cur <= 0;
+  document.getElementById("next").disabled = cur >= NODES.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; paintAll(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < NODES.length - 1) { cur++; paintAll(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; paintAll();
+});
+
+paintAll();
+
+window.__viz = {
+  nodes: NODES,
+  gates: GATES,
+  set: function (i) {
+    if (typeof i === "string") {
+      for (var k = 0; k < NODES.length; k++) if (NODES[k].id === i) { i = k; break; }
+    }
+    if (typeof i !== "number" || i < 0 || i >= NODES.length) return null;
+    cur = i; paintAll(); return NODES[cur];
+  },
+  next: function () { if (cur < NODES.length - 1) { cur++; paintAll(); } return NODES[cur]; },
+  prev: function () { if (cur > 0) { cur--; paintAll(); } return NODES[cur]; },
+  reset: function () { cur = 0; paintAll(); return NODES[0]; },
+  get: function () { return cur; },
+  steps: NODES.length
+};
+</script>
+</body>
+</html>

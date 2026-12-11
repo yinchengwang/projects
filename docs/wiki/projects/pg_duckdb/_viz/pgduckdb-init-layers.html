@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>_PG_init 六处登记落在哪一层</title>
+<!-- viz: project=pg_duckdb feature=shared-preload-libraries-p-g-init
+     source: src/pgduckdb.cpp#_PG_init
+     source: src/pgduckdb_guc.cpp#InitGUC
+     source: src/pgduckdb_hooks.cpp#DuckdbInitHooks
+     source: src/pgduckdb_node.cpp#DuckdbInitNode
+     source: src/pgduckdb_background_worker.cpp#InitBackgroundWorkersShmem
+     source: src/pgduckdb_xact.cpp#RegisterDuckdbXactCallback
+     kind: arch-layers
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1a2530;--muted:#6f7f8c;--line:#dde6ec;--bg:#fff;--paper:#f6f9fb;
+    --l0:#bfd9e8;--l1:#cfe3ee;--l2:#e0edf4;--l3:#eef4f8;
+    --accent:#1d6b8f;--warm:#b4614a;--ok:#2f7d5c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .ctl{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
+  .ctl button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:3px 9px;
+              font:11px/1.5 inherit;color:#3c505d;cursor:pointer;transition:all .12s}
+  .ctl button:hover{border-color:var(--accent);color:var(--accent)}
+  .ctl button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .ctl .sp{flex:1}
+  .ctl .cnt{font:10.5px/1 Consolas,monospace;color:var(--muted)}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 10px;background:var(--paper);
+         transition:background .16s,box-shadow .16s,opacity .16s}
+  .layer.L0{background:var(--l0)} .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)} .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--accent) inset}
+  .layer.dim{opacity:.4}
+  .layer .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:5px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#54707f;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123c52}
+  .layer .desc{font-size:9.5px;color:#7d909c}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a9c3d2;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#28414f;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#93a5b0;display:block;font-family:Consolas,monospace}
+  .bx.hot .sm{color:#c9e2ee}
+  .bx.no{border-style:dashed;color:#9caab3}
+  .bx.no .sm{color:#b7c3ca}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:9px 12px;min-height:100px}
+  .detail .title{font-weight:700;color:#123c52;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.72}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:3px 7px;display:inline-block}
+  .detail .empty{color:#9caab3;font-size:11px}
+  .legend{margin-top:9px;font-size:10px;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;
+            vertical-align:-1px;border:1px solid #a9c3d2}
+</style>
+</head>
+<body>
+
+<h2>_PG_init 的六次登记分别落在哪一层</h2>
+<div class="sub">postmaster 预加载窗口里只做登记，不建实例、不读系统表、不 fork 进程。点任一登记项看它写入了什么。</div>
+
+<div class="ctl">
+  <button data-step="0" class="on">0 进入 _PG_init</button>
+  <button data-step="1">1 InitGUC</button>
+  <button data-step="2">2 InitGUCHooks</button>
+  <button data-step="3">3 DuckdbInitHooks</button>
+  <button data-step="4">4 DuckdbInitNode</button>
+  <button data-step="5">5 InitBackgroundWorkersShmem</button>
+  <button data-step="6">6 RegisterDuckdbXactCallback</button>
+  <span class="sp"></span>
+  <span class="cnt" id="cnt">step 0 / 6</span>
+</div>
+
+<div class="layers" id="layers">
+  <div class="layer L0" data-layer="guard">
+    <div class="hd">
+      <span class="tag">L0</span>
+      <span class="name">入口守卫</span>
+      <span class="desc">在读任何配置之前先决定"要不要初始化"</span>
+    </div>
+    <div class="boxes">
+      <div class="bx" data-id="guard" data-step="0">_PG_init 守卫
+        <span class="sm">process_shared_preload_libraries_in_progress</span></div>
+    </div>
+  </div>
+
+  <div class="layer L1" data-layer="guc">
+    <div class="hd">
+      <span class="tag">L1</span>
+      <span class="name">GUC 表（进程级全局）</span>
+      <span class="desc">fork 之后全集群每个后端看到同一份参数</span>
+    </div>
+    <div class="boxes">
+      <div class="bx" data-id="invguc" data-step="1">InitGUC · 28 条定义
+        <span class="sm">DefineCustomVariable / DefineCustomDuckDBVariable</span></div>
+      <div class="bx" data-id="guchooks" data-step="2">InitGUCHooks · 抢 TimeZone 钩子
+        <span class="sm">prev_tz_assign_hook</span></div>
+    </div>
+  </div>
+
+  <div class="layer L2" data-layer="hooks">
+    <div class="hd">
+      <span class="tag">L2</span>
+      <span class="name">内核钩子变量（12 个槽位）</span>
+      <span class="desc">默认 NULL，必须自己兜底到 standard_* 实现</span>
+    </div>
+    <div class="boxes">
+      <div class="bx" data-id="hooks" data-step="3">DuckdbInitHooks · 7 槽
+        <span class="sm">planner / ExecutorStart / ExecutorFinish / Explain / emit_log / parse / utility</span></div>
+      <div class="bx" data-id="node" data-step="4">DuckdbInitNode · 自定义扫描
+        <span class="sm">RegisterCustomScanMethods("DuckDBScan")</span></div>
+    </div>
+  </div>
+
+  <div class="layer L3" data-layer="shmem">
+    <div class="hd">
+      <span class="tag">L3</span>
+      <span class="name">共享内存与事务管理器（跨进程）</span>
+      <span class="desc">要在共享内存定尺寸之前申请、要幂等登记</span>
+    </div>
+    <div class="boxes">
+      <div class="bx" data-id="shmem" data-step="5">InitBackgroundWorkersShmem
+        <span class="sm">ShmemRequest → ShmemStartup → ProcBgwStatePerDB</span></div>
+      <div class="bx" data-id="xact" data-step="6">RegisterDuckdbXactCallback
+        <span class="sm">RegisterXactCallback / RegisterSubXactCallback</span></div>
+      <div class="bx no" data-id="none" data-step="-1">DuckDBManager 实例
+        <span class="sm">不在预加载阶段创建</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="detail" id="detail">
+  <div class="title">第 0 步：唯一的一道守卫</div>
+  <div class="body">
+    <code>if (!process_shared_preload_libraries_in_progress) ereport(ERROR, ...)</code>。
+    这个布尔量在整个后端生命周期里只为真几行——<code>process_shared_preload_libraries()</code>
+    置真、调 <code>load_libraries</code>、立刻置假。所以它为假等于宣告「这个 .so 是被别的路径载入的」：
+    会话里 CREATE EXTENSION、会话里 LOAD、或 session_preload_libraries。
+    选 <code>ereport(ERROR)</code> 而不是 return，是为了让第一次有人碰到这个库时问题就变成一次可见失败。
+  </div>
+  <div class="sym">src/pgduckdb.cpp#_PG_init</div>
+</div>
+
+<div class="legend">
+  <span><i style="background:var(--l0)"></i>守卫</span>
+  <span><i style="background:var(--l1)"></i>GUC 表</span>
+  <span><i style="background:var(--l2)"></i>钩子变量</span>
+  <span><i style="background:var(--l3)"></i>共享内存 / 事务</span>
+  <span><i style="border-style:dashed"></i>明确不在这里发生</span>
+</div>
+
+<script>
+(function(){
+  var DATA = {
+    guard:{step:0,title:"第 0 步：唯一的一道守卫",cjk:
+      "process_shared_preload_libraries_in_progress 只在 load_libraries 调用期间为真。"+
+      "为假时 ereport(ERROR) 并给出 hint，覆盖三种非法载入路径：会话里 CREATE EXTENSION 触发语言校验器 dlopen、"+
+      "会话里 LOAD、以及 session_preload_libraries / local_preload_libraries。",
+      sym:"src/pgduckdb.cpp#_PG_init"},
+    invguc:{step:1,title:"第 1 步：InitGUC 定义 28 条 duckdb.* 参数",cjk:
+      "9 条 DefineCustomVariable + 19 条 DefineCustomDuckDBVariable。后者给每条参数挂 GucCheckDuckDBNotInitdHook："+
+      "一旦本后端已建好 DuckDB 实例，再改就被拒，因为实例创建时已把这些选项烧进去了。"+
+      "duckdb.postgres_role 是唯一 PGC_POSTMASTER 级；max_memory 与 memory_limit 绑同一个变量，threads 与 worker_threads 同理。"+
+      "boot 值路径用 strdup 而非 palloc，因为它要活过 fork。",
+      sym:"src/pgduckdb_guc.cpp#InitGUC"},
+    guchooks:{step:2,title:"第 2 步：InitGUCHooks 抢走内核 TimeZone 的赋值钩子",cjk:
+      "先 find_option(\"TimeZone\") 找到参数本体（16 之前自己遍历 guc_variables，之后内核导出），"+
+      "把原 assign_hook 存进 prev_tz_assign_hook，再装自己的 DuckAssignTimezone："+
+      "先调旧钩子做时区合法性校验，再用 extra 里的 pg_tz * 取规范名推给 DuckDB。"+
+      "用 GetConnectionUnsafe 是因为 GUC 可以在事务之外被改（SET LOCAL 回退、SIGHUP）。",
+      sym:"src/pgduckdb_guc.cpp#InitGUCHooks"},
+    hooks:{step:3,title:"第 3 步：DuckdbInitHooks 串起七个执行期槽位",cjk:
+      "统一写法 prev_x = x ? x : standard_x; x = DuckdbXHook。"+
+      "钩子变量默认是 NULL，不是指向标准实现——写成 prev_x = x 再无条件调用就是空指针，"+
+      "而且只在没有别的扩展先装钩子的干净环境里崩。"+
+      "emit_log_hook 与 post_parse_analyze_hook 没有 standard_* 可退，调用点前面必须有 if(prev)。",
+      sym:"src/pgduckdb_hooks.cpp#DuckdbInitHooks"},
+    node:{step:4,title:"第 4 步：DuckdbInitNode 注册 DuckDBScan",cjk:
+      "memset 清零后逐字段赋值 duckdb_scan_scan_methods 与 duckdb_scan_exec_methods，"+
+      "再 RegisterCustomScanMethods。五个 DSM/并行字段显式写 NULL，是一句「明确不支持」的声明。"+
+      "方法表是全局变量，注册只是把地址挂进内核链表、内核不拷贝内容——这与 BackgroundWorker 描述体整块拷走的语义正好相反。",
+      sym:"src/pgduckdb_node.cpp#DuckdbInitNode"},
+    shmem:{step:5,title:"第 5 步：申请共享内存并挂两段回调",cjk:
+      "请求段 RequestAddinShmemSpace(sizeof(BackgroundWorkerShmemStruct))，启动段 ShmemInitStruct 拿指针、"+
+      "ShmemInitHash 建以数据库 OID 为键的 ProcBgwStatePerDB。"+
+      "19 之后用 RegisterShmemCallbacks 一次登记，回调结构体必须是 static——"+
+      "因为内核只存指针，回调发生在 InitBackgroundWorkersShmem 已经返回之后，栈上的结构体那时早没了。",
+      sym:"src/pgduckdb_background_worker.cpp#InitBackgroundWorkersShmem"},
+    xact:{step:6,title:"第 6 步：登记事务与子事务回调",cjk:
+      "transaction_handler_configured 幂等守卫防重复注册——重复挂两遍会让 XACT_EVENT_PRE_COMMIT 提交两次 DuckDB 事务。"+
+      "回调体是 extern \"C\" 薄壳，内部走 InvokeCPPFunc 把 duckdb::Exception 转成 elog(ERROR) 并复位 PG_exception_stack："+
+      "C++ 异常穿过 PG_TRY 是未定义行为。子事务回调遇到 SAVEPOINT 直接抛「不支持」。",
+      sym:"src/pgduckdb_xact.cpp#RegisterDuckdbXactCallback"},
+    none:{step:-1,title:"明确不发生：预加载阶段不创建 DuckDB 实例",cjk:
+      "DuckDBManager::IsInitialized() 在预加载阶段恒为假。实例要到某会话第一条真正需要 DuckDB 的查询、"+
+      "在 BeginCustomScan 前后才被惰性建出来，而且每个后端进程各建一份。"+
+      "所以「预加载成功」离「能查 parquet」还差一整条懒初始化链："+
+      "IsExtensionRegistered 首次读 pg_extension、目录权限校验、MotherDuck 连接，全都在那条链上。",
+      sym:"src/pgduckdb_node.cpp#DuckdbInitNode"}
+  };
+
+  var boxes = Array.prototype.slice.call(document.querySelectorAll('.bx'));
+  var layers = Array.prototype.slice.call(document.querySelectorAll('.layer'));
+  var detail = document.getElementById('detail');
+  var cnt = document.getElementById('cnt');
+  var btns = Array.prototype.slice.call(document.querySelectorAll('.ctl button[data-step]'));
+  var cur = 0;
+
+  function render(id){
+    var d = DATA[id];
+    if(!d) return;
+    cur = d.step;
+    detail.innerHTML = '<div class="title">'+d.title+'</div>'+
+      '<div class="body">'+d.cjk+'</div>'+
+      '<div class="sym">'+d.sym+'</div>';
+    boxes.forEach(function(b){ b.classList.toggle('hot', b.dataset.id===id); });
+    btns.forEach(function(b){ b.classList.toggle('on', +b.dataset.step===cur); });
+    layers.forEach(function(l){ l.classList.remove('dim','hot'); });
+    var active = document.querySelector('.bx[data-id="'+id+'"]');
+    if(active){
+      var lay = active.closest('.layer');
+      layers.forEach(function(l){ if(l!==lay) l.classList.add('dim'); else l.classList.add('hot'); });
+    }
+    cnt.textContent = cur<0 ? 'step — ' : ('step '+cur+' / 6');
+  }
+
+  boxes.forEach(function(b){
+    b.addEventListener('click', function(){ render(b.dataset.id); });
+  });
+  btns.forEach(function(b){
+    b.addEventListener('click', function(){
+      var s = +b.dataset.step;
+      var target = s===0 ? 'guard'
+        : s===1 ? 'invguc' : s===2 ? 'guchooks' : s===3 ? 'hooks'
+        : s===4 ? 'node' : s===5 ? 'shmem' : 'xact';
+      render(target);
+    });
+  });
+
+  window.__viz = {
+    kind:'arch-layers',
+    steps:6,
+    current:function(){ return cur; },
+    goto:function(n){
+      if(n===0) render('guard');
+      else if(n===1) render('invguc');
+      else if(n===2) render('guchooks');
+      else if(n===3) render('hooks');
+      else if(n===4) render('node');
+      else if(n===5) render('shmem');
+      else if(n===6) render('xact');
+      else render('none');
+      return cur;
+    },
+    list:function(){ return Object.keys(DATA); }
+  };
+
+  render('guard');
+})();
+</script>
+</body>
+</html>

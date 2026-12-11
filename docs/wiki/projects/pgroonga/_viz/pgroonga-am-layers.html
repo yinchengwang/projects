@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>pgroonga_handler 三层契约：SQL 目录、C 回调表、Groonga 对象</title>
+<!-- viz: project=pgroonga feature=pgroonga-handler
+     source: src/pgroonga.c#pgroonga_handler
+     source: src/pgroonga.c#_PG_init
+     source: data/pgroonga.sql#pgroonga_handler
+     source: src/pgrn-options.c#pgroonga_options
+     kind: arch-layers
+     steps: 4 --><style>
+  :root{
+    --ink:#1d2733;--muted:#71818f;--line:#e2e9f0;--bg:#fff;--paper:#f6f9fc;
+    --l0:#cfe0f0;--l1:#dcecb8;--l2:#f6dcc4;--l3:#e2d6ee;
+    --accent:#2f5f8f;--hot:#2f5f8f;--warn:#c2703f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:6px}
+  .layer{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--paper);
+         transition:background .15s,box-shadow .15s,opacity .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:5px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#546b80;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:12px;font-weight:700;color:#1c3a58}
+  .layer .desc{font-size:9.5px;color:#7d8f9d}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a9bfd3;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2a4358;cursor:pointer;transition:all .12s;font-family:Consolas,monospace}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#2f5f8f;border-color:#2f5f8f;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8b9aa6;display:block;font-family:"Segoe UI",sans-serif}
+  .bx.hot .sm{color:#cfe1f2}
+  .bx.no{border-style:dashed;color:#9aa8b3}
+  .arrows{display:flex;justify-content:center;gap:20px;margin:6px 0;font-size:10px;color:#8b9aa6;flex-wrap:wrap}
+  .arrows .yes{color:#3f7a5e}
+  .arrows .no{color:var(--warn)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:96px}
+  .detail .title{font-weight:700;color:#1c3a58;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.72}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:#5f7385;font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block;word-break:break-all}
+  .detail .empty{color:#9aa8b3;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8b9aa6;line-height:1.62}
+  .note b{color:#546b80}
+  .note code{background:#eef3f8;padding:1px 4px;border-radius:3px;font-size:10px}
+</style>
+</head>
+<body>
+<h2>三层契约 —— 谁写目录、谁填指针、谁落地数据</h2>
+<div class="sub">点任一模块看它在哪一层、能做什么、不能做什么。<b>虚线框</b>是「看起来这层该管、其实不归它管」的位置。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="yes">↓ L0 写一条 pg_am，L2 才有 amhandler 可调</span>
+  <span class="no">✗ L3 的 Groonga 对象从不跨进 L0 / L1</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么换一个 PostgreSQL 大版本，检索核心一行都不用改。
+  答案在分层上——L0 是 SQL 目录项（版本无关）、L1 是一张函数指针表（签名随版本变，靠 <code>#if</code> 兜住）、
+  L3 是 Groonga 那套 <code>grn_obj</code>（完全不知道 PostgreSQL 存在）。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L0", name: "SQL 目录层", desc: "扩展脚本写 pg_am / pg_opclass，版本无关", boxes: [
+    { id: "func", label: "CREATE FUNCTION", sub: "RETURNS index_am_handler",
+      title: "建出 handler 的 SQL 壳", meta: "L0 · data/pgroonga.sql",
+      body: "CREATE FUNCTION pgroonga_handler(internal) RETURNS index_am_handler AS 'MODULE_PATHNAME', 'pgroonga_handler' LANGUAGE C。'MODULE_PATHNAME' 由 pgroonga.control 的 module_pathname = '$libdir/pgroonga' 替换。index_am_handler 是伪类型（typtype = 'p'），没有输入函数，SQL 层拿不到它的字面量——这是刻意的保护：handler 的返回值是内核对象地址，不该出现在任何表达式里。",
+      sym: "CREATE FUNCTION pgroonga_handler(internal) RETURNS index_am_handler" },
+    { id: "am", label: "CREATE ACCESS METHOD", sub: "TYPE INDEX HANDLER …",
+      title: "写进 pg_am 的那一行", meta: "L0 · 需要超级用户",
+      body: "CREATE ACCESS METHOD pgroonga TYPE INDEX HANDLER pgroonga_handler。内核 CreateAccessMethod 里第一个检查就是 superuser，报错文案是 Must be superuser to create an access method。这一行写完，'USING pgroonga' 这五个字才有地方查。前面那句 DROP ACCESS METHOD IF EXISTS pgroonga CASCADE 是为了让 CREATE EXTENSION 可重入。",
+      sym: "CREATE ACCESS METHOD pgroonga TYPE INDEX HANDLER pgroonga_handler" },
+    { id: "opc", label: "31 × CREATE OPERATOR CLASS", sub: "USING pgroonga",
+      title: "算子族：AM 的用法说明", meta: "L0 · 每条都要过 amstrategies 上界检查",
+      body: "data/pgroonga.sql 里 31 条 CREATE OPERATOR CLASS … USING pgroonga，覆盖 text、varchar、text[]、bool、jsonb、数字类型等。opclasscmds.c 里 maxOpNumber = amroutine->amstrategies，然后拿每个 OPERATOR n 的 n 去比，超了报 invalid operator number。opclass 全是 extconfig 里的扩展对象，不归 handler 管。",
+      sym: "maxOpNumber = amroutine->amstrategies" },
+    { id: "opts", label: "amoptions 的选项名", sub: "WITH (tokenizer=…)",
+      title: "看起来归 SQL、实际归 C", meta: "L0 声明名字，L1 才解析",
+      body: "WITH (tokenizer=…) 这些名字必须在 _PG_init 里用 add_reloption_kind + add_string_reloption 登记，再由 pgroonga_options 的 relopt_parse_elt 表接住。两段少一段就静默失效或直接报错——这不是 SQL 层能独立完成的事。",
+      sym: "add_reloption_kind() → add_string_reloption() → build_reloptions()", no: true }
+  ]},
+  { tag: "L1", name: "C 回调层", desc: "pgroonga_handler：一张 19 + 22 的赋值表", boxes: [
+    { id: "handler", label: "pgroonga_handler", sub: "makeNode + 41 条赋值",
+      title: "全页主角", meta: "L1 · 一个 makeNode，两批赋值",
+      body: "IndexAmRoutine *routine = makeNode(IndexAmRoutine) 拿到一块 palloc0 出来的全零内存（newNode 里是 palloc0），然后填 19 条属性位与 22 条接口指针。零初始化的意义是：只需声明'我要打开的能力'，不必声明'我要关闭的能力'——新版本内核新增的布尔位自动是 false。",
+      sym: "Datum pgroonga_handler(PG_FUNCTION_ARGS)" },
+    { id: "props", label: "amcanunique / amcanorderbyop", sub: "能力位不参与调用",
+      title: "属性段：给内核做前置判定", meta: "L1 · 19 位，几乎全 true",
+      body: "amstrategies = PGRN_N_STRATEGIES(49)、amsupport = 0、amcanorder / amcanorderbyop / amcanunique / amcanmulticol / amoptionalkey / amsearcharray / amcanparallel / amcaninclude 全 true，amsearchnulls / amstorage / ampredlocks / amusemaintenanceworkmem 全 false。这些位的用途是让 CREATE INDEX 阶段就能拒掉不支持的用法。",
+      sym: "routine->amcanunique = true;" },
+    { id: "cbs", label: "ambuild / aminsert / amgettuple", sub: "22 个函数指针",
+      title: "接口段：真正被调的东西", meta: "L1 · 其中 11 个被 Assert 强制非空",
+      body: "建索引组（ambuild / ambuildempty / ambulkdelete / amvacuumcleanup）、扫描组（ambeginscan / amrescan / amgettuple / amgetbitmap / amendscan）、规划组（amcostestimate / amoptions / amvalidate / ambuildphasename / amcanreturn + 并行三件套 + 版本门控的两个 amtranslate）。ammarkpos / amrestrpos 显式写 NULL。",
+      sym: "routine->aminsert = pgroonga_insert;" },
+    { id: "validate", label: "pgroonga_validate", sub: "return true",
+      title: "什么都不检查的校验回调", meta: "L1 · 有意的空实现",
+      body: "amvalidate 的用途是让 AM 检查 opclass 定义是否自洽。pgroonga 直接 return true：opclass 全是扩展自己写的，第三方基于它建 opclass 的场景不存在；真要查就得把 49 个策略号的左右类型与函数签名逐条核一遍，维护成本极高，而问题在建索引或首次查询时同样会暴露。",
+      sym: "static bool pgroonga_validate(Oid opClassOid) { return true; }", no: true }
+  ]},
+  { tag: "L2", name: "内核消费层", desc: "取一次、缓存起来、之后只读不调", boxes: [
+    { id: "get", label: "GetIndexAmRoutine", sub: "OidFunctionCall0",
+      title: "把 handler 的返回值取走", meta: "L2 · access/index/amapi.c",
+      body: "OidFunctionCall0(amhandler) 调函数拿 Datum，转成 const IndexAmRoutine *，再 IsA(routine, IndexAmRoutine) 校验 NodeTag，最后 Assert 十一个必需回调非空。注释解释了为什么敢在这里用通用调用入口：如果 amhandler 是内建函数，这条路径不涉及任何目录访问，所以给系统目录建索引时也安全。",
+      sym: "GetIndexAmRoutine(Oid amhandler)" },
+    { id: "cache", label: "InitIndexAmRoutine", sub: "rd_indexcxt + rd_indam",
+      title: "只调一次，然后一直用", meta: "L2 · 内存归属在这里定了",
+      body: "先 MemoryContextSwitchTo(relation->rd_indexcxt) 再调 GetIndexAmRoutine，把结果挂到 relation->rd_indam。这一行切换不是优化而是正确性：不切的话 makeNode 会分配在调用者上下文里，routine 随查询结束被释放，rd_indam 就成了悬空指针。也因此 handler 里不能写'每次扫描都要做'的逻辑。",
+      sym: "relation->rd_indam = GetIndexAmRoutine(relation->rd_amhandler);" },
+    { id: "gates", label: "indexcmds 四道门", sub: "unique / INCLUDE / 多列 / 排除",
+      title: "属性位在这里被真正读取", meta: "L2 · commands/indexcmds.c",
+      body: "四道检查依次读 amcanunique、amcaninclude、amcanmulticol，第四道不看布尔位而看 amgettuple 是否为 NULL——因为'能不能做排除约束'等价于'能不能按顺序逐条取值'，没有单独的能力位。pgroonga 四道全过，所以 CREATE UNIQUE INDEX 在这步不会被拦。",
+      sym: "if (stmt->unique && !amRoutine->amcanunique) ereport(ERROR, …)" },
+    { id: "host", label: "优化器 / 执行器", sub: "costestimate / beginscan …",
+      title: "上层路径一行特判都没有", meta: "L2 · EXPLAIN / 并行 / VACUUM 全走同一套",
+      body: "EXPLAIN、并行扫描、VACUUM、REINDEX、CLUSTER 都按 IndexAmRoutine 的通用约定推进，不为 pgroonga 特判。这也是 AM 抽象的价值：加一种索引等于加一张函数指针表，而不是给内核加 if 分支。",
+      sym: "amcostestimate → amoptions → ambeginscan → amgettuple → amendscan" }
+  ]},
+  { tag: "L3", name: "Groonga 落地层", desc: "grn_obj / grn_table_cursor，不知道 PG 存在", boxes: [
+    { id: "init", label: "_PG_init", sub: "grn_init / grn_ctx_init",
+      title: "让库活着，与 handler 分工", meta: "L3 · 两个布尔闸门：一次 / 成功",
+      body: "PGrnInitialized 是防重入闸门，PGrnBaseInitialized 是'跑成功了吗'标记——函数尾部 if (!PGrnBaseInitialized) PGrnCheckRC(GRN_UNKNOWN_ERROR, \"already tried to initialize and failed\")。grn_init、grn_set_segv_handler、grn_ctx_init、RegisterResourceReleaseCallback、PGrnInitializeCustomScan、PGrnInitializeOptions 全在这里，handler 里一条 Groonga 调用都没有。",
+      sym: "void _PG_init(void)" },
+    { id: "db", label: "PGrnEnsureDatabase", sub: "MyDatabaseId 守卫",
+      title: "幂等 + 时机守卫", meta: "L3 · _PG_init 里出现两次",
+      body: "函数头 if (grn_ctx_db(ctx)) return 做幂等，紧接着 if (!OidIsValid(MyDatabaseId)) return 做时机守卫。后者是因为 _PG_init 可能早到数据库身份还没建立——pgroonga_build_copy_source_parallel_main 里那句注释写得很直白：MyDatabaseId isn't initialized yet when _PG_Init() is called。",
+      sym: "PGrnEnsureDatabase(void)" },
+    { id: "opaque", label: "PGrnScanOpaqueData", sub: "searched / sorted / accessor",
+      title: "一次扫描的全部家当", meta: "L3 · 由 beginscan 创建、endscan 销毁",
+      body: "pgroonga_beginscan 里 malloc 一块塞进 scan->opaque。三段：检索产物（searched / sorted / targetTable）、取值通道（ctidAccessor / scoreAccessor / currentID）、资源管理（memoryContext + dlist_node）。dlist_node 让它挂进全局链表 PGrnScanOpaques，配合 RegisterResourceReleaseCallback 做到'查询中途报错也不漏'。",
+      sym: "so = (PGrnScanOpaque) malloc(sizeof(PGrnScanOpaqueData));" },
+    { id: "isgroonga", label: "PGrnIndexIsPGroonga", sub: "比较 aminsert 地址",
+      title: "跨层的那个判据", meta: "L3 边界 · 读的是 L2 的字段",
+      body: "用 index->rd_indam->aminsert == pgroonga_insert 判断归属，既不查 pg_am 名字也不比 OID。省掉一次 syscache 查找，代价是依赖'pgroonga_insert 地址唯一'这个不变量——所以它是 static 的，不导出给别的编译单元填。二十多个调用点分布在 WAL、custom scan、顺序检索、query_expand、broken index 列表五条路径。",
+      sym: "return index->rd_indam->aminsert == pgroonga_insert;" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+
+var curId = "handler";
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + (b.no ? " no" : "") +
+          '" data-id="' + b.id + '">' + b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + esc(b.title) + "</div>" +
+    '<div class="sym">' + esc(b.meta) + "</div>" +
+    '<div class="body">' + esc(b.body) + "</div>" +
+    '<div class="sym">' + esc(b.sym) + "</div>";
+}
+
+render();
+showDetail();
+
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); return boxes[id] || null; },
+  get: function () { return curId; },
+  ids: function () { return Object.keys(boxes); }
+};
+</script>
+</body>
+</html>

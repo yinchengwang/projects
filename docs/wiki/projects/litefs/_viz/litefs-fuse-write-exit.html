@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>litefs 写请求的两条出口</title>
+<!-- viz: project=litefs feature=f-u-s-e
+     source: db.go#Writeable
+     source: db.go#WriteDatabaseAt
+     source: fuse/fuse.go#ToError
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-bad rect{fill:#f8dfd7;stroke:#d0604f;stroke-width:1.4}
+  .n-bad text{font-size:11.5px;fill:#8a3a28;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));
+              stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.34}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次写请求在 litefs 里的两条出口</h2>
+<div class="sub">同一个 FUSE 写回调，分叉点只有 <code>DB.Writeable()</code> 这一处。注意下游两条失败分支的错误码不一样——这决定了应用看到的是 <code>SQLITE_READONLY</code> 还是 <code>SQLITE_IOERR</code>。</div>
+<svg id="flow" viewBox="0 0 760 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定、<b>红底</b>=被拒绝的出口。
+  判定节点的两条出边都标了条件，否则读者不知道该看哪条。
+</div>
+
+<script>
+// 节点：id / kind(box|dec|term|bad) / x,y,w,h / text 主文字 / sub 副文字
+var NODES = [
+  { id: "enter", kind: "term", x: 292, y: 12, w: 176, h: 40, text: "FUSE Write 回调" },
+  { id: "which", kind: "dec",  x: 288, y: 80, w: 184, h: 60, text: "哪个句柄？" },
+  { id: "dbw",   kind: "box",  x: 24,  y: 178, w: 190, h: 48, text: "DatabaseHandle.Write", sub: "WriteDatabaseAt" },
+  { id: "walw",  kind: "box",  x: 250, y: 178, w: 190, h: 48, text: "WALHandle.Write", sub: "WriteWALAt" },
+  { id: "shmw",  kind: "box",  x: 476, y: 178, w: 190, h: 48, text: "SHMHandle.Write", sub: "WriteSHMAt" },
+  { id: "gate",  kind: "dec",  x: 24,  y: 258, w: 190, h: 62, text: "Writeable()？", sub: "" },
+  { id: "gate2", kind: "dec",  x: 250, y: 258, w: 190, h: 62, text: "Writeable()？" },
+  { id: "shmgate", kind: "dec", x: 476, y: 258, w: 190, h: 62, text: "updatingSHM？" },
+  { id: "toerr", kind: "box",  x: 250, y: 356, w: 190, h: 46, text: "ToError(err)", sub: "errno = EACCES" },
+  { id: "sink",  kind: "bad",  x: 24,  y: 358, w: 190, h: 46, text: "原样返回", sub: "bazil 兜底 EIO" },
+  { id: "ok",    kind: "term", x: 476, y: 356, w: 190, h: 44, text: "写入底层文件", sub: "" },
+  { id: "skip",  kind: "term", x: 476, y: 416, w: 190, h: 40, text: "吞掉这次写，返回成功" }
+];
+
+// 边：from/to / label / kind(normal|yes|no) / curve 弯曲
+var EDGES = [
+  { from: "enter",  to: "which",  label: "", kind: "normal" },
+  { from: "which",  to: "dbw",    label: "database", kind: "yes", curve: -30 },
+  { from: "which",  to: "walw",   label: "wal", kind: "yes" },
+  { from: "which",  to: "shmw",   label: "shm", kind: "yes", curve: 30 },
+  { from: "dbw",    to: "gate",   label: "", kind: "normal" },
+  { from: "walw",   to: "gate2",  label: "", kind: "normal" },
+  { from: "shmw",   to: "shmgate", label: "", kind: "normal" },
+  { from: "gate",   to: "sink",   label: "否", kind: "no" },
+  { from: "gate",   to: "ok",     label: "是", kind: "yes", curve: 46 },
+  { from: "gate2",  to: "toerr",  label: "否", kind: "no" },
+  { from: "gate2",  to: "ok",     label: "是", kind: "yes", curve: 34 },
+  { from: "shmgate", to: "skip",  label: "是", kind: "no", curve: -20 },
+  { from: "shmgate", to: "ok",    label: "否", kind: "yes", curve: -34 }
+];
+
+// 每一步在哪个节点、说明什么
+var STEPS = [
+  { node: "enter", title: "① 回调进来了",
+    body: "内核把一次 pwrite 变成一个 WriteRequest，交给对应节点造出来的句柄。带底层文件的四个句柄各自持有 fsys 与 db，以及一个 os.File——那是底层真实文件的描述符；三个虚拟节点（-pos/.primary/.lag）则把节点本身当句柄。",
+    sym: "func (h *DatabaseHandle) Write(ctx, req, resp) error" },
+  { node: "which", title: "② 先看是哪种文件",
+    body: "同一个 pwrite 落到哪个句柄，取决于 SQLite 打开的是 app.db、app.db-wal 还是 app.db-shm。三种句柄的写方法完全独立，所以「只读保护」也是三处独立的判断，不是一个统一入口。",
+    sym: "DatabaseHandle / WALHandle / SHMHandle" },
+  { node: "gate", title: "③ 数据库页：先判角色，再判对齐",
+    body: "WriteDatabaseAt 第一行就是 if !db.Writeable()。Writeable 为真之后才校验 offset 页对齐、长度恰好一页——这两条不是为了安全，是为了让每页校验和能算出来，提交时能对账。",
+    sym: "if !db.Writeable() { return ErrReadOnlyReplica }" },
+  { node: "sink", title: "④ 数据库页这条分支不包装错误",
+    body: "返回的是 litefs 的原始 error，没有经过 ToError。bazil 只认实现了 Errno() 的错误，其余一律兜底成 EIO。所以回滚日志模式下应用看到 SQLITE_READONLY，是因为它卡在创建 journal 那一步，不是卡在这一步。",
+    sym: "return err  // 未经 ToError 包装" },
+  { node: "gate2", title: "⑤ WAL 与 journal 两条分支都包装",
+    body: "WALHandle.Write 与 JournalHandle.Write 都在写失败时调 ToError(err)，ErrReadOnlyReplica 因此变成 EACCES，SQLite 把它归成 SQLITE_READONLY。CreateJournal 也在建文件那一步自带一次 Writeable 判断，所以副本的第一笔事务根本走不到写页。",
+    sym: "return ToError(err)  // EACCES" },
+  { node: "shmgate", title: "⑥ SHM 故意不判角色",
+    body: "WriteSHMAt 没有 Writeable 检查，只判 updatingSHM：为真说明是 SQLite 用 mmap 触发的回写，直接吞掉并返回成功，因为拦住它会破坏 SQLite 自己的状态机。SHM 是本地 wal-index 缓存，副本必须能写才能读 WAL 模式的库——所以这一格是「放行」，不是漏洞。",
+    sym: "if db.updatingSHM.Load() { return len(data), nil }" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var hotEdge = {};
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function (e, i) {
+    if (e.from === curNode) hotEdge[i] = true;
+  });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (!hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y - 4,
+                           "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 18, y: n.y, width: n.w - 36, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: cx, y: cy + 20, "text-anchor": "middle",
+                                   "font-size": 9.5, fill: "#8a6a3a",
+                                   "font-family": "Consolas,monospace" }, n.sub));
+      }
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" || n.kind === "bad" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 3 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 15, "text-anchor": "middle",
+                                   "font-size": 9.5, fill: "#5d716e",
+                                   "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

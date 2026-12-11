@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>litefs 挂载分层</title>
+<!-- viz: project=litefs feature=f-u-s-e
+     source: fuse/file_system.go#NewFileSystem
+     source: fuse/root_node.go#lookupDBNode
+     source: db.go#Writeable
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:96px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>litefs 的四层：从应用的路径字符串到磁盘上的四个文件</h2>
+<div class="sub">应用只认识 <code>/litefs/app.db</code> 这个字符串；名字在哪一层被拆开、角色在哪一层被判断，是这张图要回答的问题。点任一模块看它的边界。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 调用只能向上（下层不依赖上层）</span>
+  <span class="down">↓ 数据流可以向下</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>关键在 L2 与 L1 的分工</b>：L2 只做名字解析、模式位、句柄生命周期与错误翻译，一个字节的磁盘布局都不碰；
+  角色判定（<code>Writeable()</code>）落在 L1 的写方法第一行。把这两件事混在一层，就会得出「权限位负责只读」的错误结论。
+</div>
+
+<script>
+// 四层：tag / name / desc / boxes[]
+// 每个 box: id,label,sub,title,meta,body,sym
+var LAYERS = [
+  { tag: "L3", name: "应用 / SQLite VFS", desc: "只认文件路径与 POSIX 调用，不知道下面是 FUSE", boxes: [
+    { id: "app", label: "应用", sub: "DSN 指向 /litefs",
+      title: "应用进程", meta: "L3 · 零改动",
+      body: "应用只是把数据库路径从 /data/app.db 换成 /litefs/app.db。没有任何 LiteFS 头文件、没有驱动参数、没有连接串选项——这条路径之外的一切都对它不可见。",
+      sym: "dsn = /litefs/app.db" },
+    { id: "vfs", label: "sqlite3 unix VFS", sub: "open/pread/pwrite/fcntl",
+      title: "SQLite unix VFS", meta: "L3 · 把 errno 归成 SQLITE_*",
+      body: "SQLite 打开库时拿 O_RDWR 并长期持有句柄；事务提交靠 ftruncate(journal,0) 或写 WAL 帧。EACCES 在这里被归成 SQLITE_READONLY，EIO 被归成 SQLITE_IOERR——所以同一个「只读」在两条写路径上会给出两个不同的应用层错误码。",
+      sym: "open(O_RDWR) / pwrite / EACCES -> SQLITE_READONLY" }
+  ]},
+  { tag: "L2", name: "litefs/fuse 包", desc: "名字、节点、模式位、errno 翻译", boxes: [
+    { id: "fsys", label: "FileSystem", sub: "挂载点 + 失效回调",
+      title: "FileSystem", meta: "L2 · 同时是 Invalidator 的实现",
+      body: "持有挂载点路径、Store、fuse.Conn、fs.Server 与根节点。Mount 时拼三个选项（FSName / LockingPOSIX / ExplicitInvalidateData）并起 goroutine Serve。它的另外五个方法是反向的：Store 与 DB 在状态推进时回调它去失效内核页缓存。",
+      sym: "Mount() / InvalidateDB() / InvalidateDBRange()" },
+    { id: "root", label: "RootNode", sub: "名字 -> 节点缓存",
+      title: "RootNode", meta: "L2 · 唯一的缓存表",
+      body: "一个 map[string]fs.Node 加一把互斥锁。Lookup 先查缓存再解析，Create 只放行 database/journal/wal/shm 四种（其余 ENOSYS），Remove 删库时要求 primary 并把派生文件的 NotifyDelete 丢进 goroutine。",
+      sym: "lookupDBNode(name) / ReadDirAll()" },
+    { id: "parse", label: "ParseFilename", sub: "后缀 -> FileType",
+      title: "ParseFilename / ToError", meta: "L2 · 两个纯函数",
+      body: "ParseFilename 把 app.db-wal 拆成 (app.db, FileTypeWAL)，兜底是 FileTypeDatabase。ToError 只认两种错误：IsNotExist 变 ENOENT、ErrReadOnlyReplica 变 EACCES，其余原样返回并被 bazil 兜底成 EIO。",
+      sym: "ParseFilename(name) / ToError(err)" },
+    { id: "node", label: "六类节点", sub: "Database/WAL/SHM...",
+      title: "六个 Node + 六个 Handle", meta: "L2 · 全部无状态",
+      body: "节点只存 fsys 与 db 两个指针，状态在句柄里。Attr 每次写 Valid=0 不缓存，Size 每次 os.Stat 底层文件。六个 Open 都塞 OpenKeepCache——与挂载时的 ExplicitInvalidateData 是一对。",
+      sym: "DatabaseNode / WALNode / SHMNode / PosNode / LockNode" }
+  ]},
+  { tag: "L1", name: "litefs.DB / Store", desc: "事务语义、角色判定、LTX", boxes: [
+    { id: "writeable", label: "Writeable()", sub: "只读的唯一判据",
+      title: "DB.Writeable", meta: "L1 · 每笔写重新问一次",
+      body: "返回 HasRemoteHaltLock() || store.IsPrimary()。IsPrimary 就是 lease != nil；远程锁是副本写事务的合法通道。用 || 且先读原子值，热路径上省一次 Store 加锁。四个写方法在自己的第一行调它，不是统一入口。",
+      sym: "return db.HasRemoteHaltLock() || db.store.IsPrimary()" },
+    { id: "writedb", label: "WriteDatabaseAt", sub: "页对齐 + 单页",
+      title: "DB.WriteDatabaseAt", meta: "L1 · 不包装错误",
+      body: "先判 Writeable，再要求 offset 页对齐、长度恰好一页（这样每页校验和才有意义），然后 writeDatabasePage 落盘并按区间失效内核缓存。返回的 ErrReadOnlyReplica 未经 ToError，所以在应用侧表现为 EIO 而不是 EACCES。",
+      sym: "if !db.Writeable() { return ErrReadOnlyReplica }" },
+    { id: "journal", label: "CreateJournal", sub: "事务第一跳",
+      title: "DB.CreateJournal", meta: "L1 · 建文件时就拦",
+      body: "回滚日志模式下事务的第一件事是创建 journal。这个函数自带 Writeable 检查，所以副本上第一笔写事务在「建文件」这一步就失败，根本走不到写页。句柄层的 Write 与 TruncateJournal 再各判一次。",
+      sym: "return nil, ErrReadOnlyReplica" },
+    { id: "pos", label: "setPos", sub: "TXID + 校验和",
+      title: "DB.setPos", meta: "L1 → L2 的反向调用",
+      body: "每应用一个事务就 push 一次 (TXID, PostApplyChecksum)，然后调 Invalidator.InvalidatePos 让 -pos 文件的内核缓存失效。这是「L2 依赖 L1」之外的那条反向边：状态变了要通知文件系统去失效。",
+      sym: "invalidator.InvalidatePos(db)" }
+  ]},
+  { tag: "L0", name: "数据目录与内核", desc: "四个真实文件 + 页缓存", boxes: [
+    { id: "layout", label: "<data>/<db>/", sub: "database/journal/wal/shm",
+      title: "数据目录布局", meta: "L0 · 挂载点之外的真实路径",
+      body: "默认 /var/lib/litefs，每个库一个子目录，里面是 database、journal、wal、shm 四个文件外加 ltx/ 目录。/litefs 上看到的六个名字里，-pos 与 -lock 没有对应的磁盘文件。",
+      sym: "DBPath / JournalPath / WALPath / SHMPath" },
+    { id: "pagecache", label: "内核页缓存", sub: "KeepCache + 显式失效",
+      title: "内核页缓存", meta: "L0 · 允许缓存，但必须显式失效",
+      body: "OpenKeepCache 让内核缓存数据页，ExplicitInvalidateData 声明失效由文件系统自己发起。两者缺一：允许缓存却不失效 -> 副本读到旧页；不允许缓存却发失效 -> 每次都 ErrNotCached 白跑一趟。",
+      sym: "server.InvalidateNodeData / InvalidateNodeDataRange" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) {
+  L.boxes.forEach(function (b) { boxes[b.id] = b; });
+});
+
+// 每一步：聚焦一组模块 + 一句结论
+var STEPS = [
+  { ids: ["app", "vfs"], title: "① L3 完全不知道下面发生了什么",
+    body: "应用用的是同一个 DSN 形式，SQLite 用的是同一套 unix VFS，系统调用还是 open/pread/pwrite。这一层看不到「库被复制」，也看不到「角色是主还是备」——它只看到路径。所以「应用零改动」不是承诺，是分层位置的直接结果。" },
+  { ids: ["fsys", "root", "parse"], title: "② L2 只做名字与节点，不做语义",
+    body: "Lookup(\"app.db-wal\") 先查缓存，没命中就 ParseFilename 拆成 (app.db, FileTypeWAL)，store.DB(\"app.db\") 拿库，os.Stat 确认 wal 文件存在，再 newWALNode 并写进缓存表。整条路径不判断主备——判断留给下游。" },
+  { ids: ["writeable", "writedb", "journal"], title: "③ L1 是角色判定的唯一位置",
+    body: "WriteDatabaseAt、WriteWALAt、WriteJournalAt、CreateJournal 四个入口各自在自己的第一行问一次 Writeable()。副本上返回 ErrReadOnlyReplica，经 ToError 变 EACCES（数据库页那条没包装，所以是 EIO）。只读保护就落在这四行里。" },
+  { ids: ["pos", "layout", "pagecache"], title: "④ 反向边：状态变了要失效缓存",
+    body: "L1 推进 TXID 之后回调 L2 去失效 -pos；L2 再去让内核丢掉那一页。这条边与调用方向相反，才是「允许缓存」能成立的前提。少了它，副本上 SQLite 会按旧长度读新数据。" }
+];
+
+var cur = 0;
+var curId = null;
+
+function render() {
+  var step = STEPS[cur];
+  var hotIds = {};
+  step.ids.forEach(function (id) { hotIds[id] = true; });
+
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return hotIds[b.id]; });
+    var dim = !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (hotIds[b.id] ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      showDetail();
+    });
+  });
+
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  showDetail();
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (curId && boxes[curId]) {
+    var b = boxes[curId];
+    d.innerHTML = '<div class="title">' + b.title + "</div>" +
+      '<div class="sym">' + b.meta + "</div>" +
+      '<div class="body">' + b.body + "</div>" +
+      (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+    return;
+  }
+  var s = STEPS[cur];
+  d.innerHTML = '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">第 ' + (cur + 1) + " / " + STEPS.length + " 步 · 点任一模块看细节</div>";
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; curId = null; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; curId = null; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; curId = null; render();
+});
+
+render();
+window.__viz = {
+  layers: LAYERS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); curId = null; render(); },
+  get: function () { return cur; },
+  open: function (id) { curId = id; showDetail(); }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预加载标志的两条出口</title>
+<!-- viz: project=pg_duckdb feature=shared-preload-libraries-p-g-init
+     source: src/pgduckdb.cpp#_PG_init
+     source: src/pgduckdb.cpp#process_shared_preload_libraries_in_progress
+     source: src/pgduckdb_hooks.cpp#DuckdbInitHooks
+     source: src/pgduckdb_xact.cpp#RegisterDuckdbXactCallback
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1a2530;--muted:#6f7f8c;--line:#dde6ec;--bg:#fff;--paper:#f6f9fb;
+    --accent:#1d6b8f;--good:#2f7d5c;--bad:#b4614a;--warm:#b8863f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:9px}
+  .ctl{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:9px;align-items:center}
+  .ctl button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:3px 9px;
+              font:11px/1.5 inherit;color:#3c505d;cursor:pointer;transition:all .12s}
+  .ctl button:hover{border-color:var(--accent);color:var(--accent)}
+  .ctl button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .ctl .sp{flex:1}
+  .ctl .cnt{font:10.5px/1 Consolas,monospace;color:var(--muted)}
+
+  .wrap{display:grid;grid-template-columns:1fr 258px;gap:10px}
+  @media (max-width:760px){ .wrap{grid-template-columns:1fr} }
+
+  svg{display:block;width:100%;height:auto;background:var(--paper);
+      border:1px solid var(--line);border-radius:8px}
+  .box rect{fill:#fff;stroke:#a9c3d2;stroke-width:1.2;transition:all .16s}
+  .box text{font-size:10.8px;fill:#28414f;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .box .sm{font-size:9px;fill:#8fa1ac;font-family:Consolas,monospace}
+  .box.hot rect{stroke:var(--accent);stroke-width:2.4;fill:#eef6fa}
+  .box.hot text{fill:#123c52;font-weight:700}
+  .box.done rect{stroke:#9cbcaa}
+  .box.off rect{opacity:.3}
+  .box.off text{opacity:.3}
+  .box.err.hot rect{stroke:var(--bad);stroke-width:2.4;fill:#fdf1ed}
+  .box.err.hot text{fill:#8a3722;font-weight:700}
+  .box.dia rect{fill:#fffdf6;stroke:#c8ae7c}
+  .box.dia.hot rect{stroke:var(--warm);fill:#fdf6e8}
+  .ed{stroke:#c1d1db;stroke-width:1.3;fill:none;transition:all .16s}
+  .ed.hot{stroke:var(--accent);stroke-width:2.2}
+  .ed.bad{stroke:var(--bad);stroke-width:2.2}
+  .ed.off{opacity:.22}
+  .lbl{font-size:9px;fill:#94a5af;font-family:Consolas,monospace}
+  .lbl.hot{fill:var(--accent);font-weight:700}
+  .lbl.bad{fill:var(--bad);font-weight:700}
+  .lbl.off{opacity:.25}
+
+  .side{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:9px 11px;font-size:11.5px;line-height:1.72}
+  .side .t{font-weight:700;color:#123c52;font-size:12px;margin-bottom:5px}
+  .side .row{display:flex;gap:6px;margin-bottom:4px;align-items:baseline}
+  .side .k{font:9.5px/1 Consolas,monospace;color:#7d909c;flex:0 0 74px}
+  .side .v{flex:1}
+  .side .note{margin-top:7px;padding-top:7px;border-top:1px dashed var(--line);color:#4f636e}
+  .side code{background:#fff;border:1px solid var(--line);border-radius:3px;padding:0 3px;
+             font:10px/1.4 Consolas,monospace}
+  .tagline{margin-top:6px;font-size:10px;color:var(--muted)}
+</style>
+</head>
+<body>
+
+<h2>预加载标志的两条出口</h2>
+<div class="sub">同一个 <code>_PG_init</code>，<code>process_shared_preload_libraries_in_progress</code> 为真走装配线，为假当场 ERROR。</div>
+
+<div class="ctl">
+  <button data-step="0" class="on">0 库被 dlopen</button>
+  <button data-step="1">1 判预加载标志</button>
+  <button data-step="2">2 真：六步装配</button>
+  <button data-step="3">3 假：ERROR 回滚</button>
+  <button data-step="4">4 装配完成后</button>
+  <span class="sp"></span>
+  <span class="cnt" id="cnt">step 0 / 4</span>
+</div>
+
+<div class="wrap">
+<svg id="g" viewBox="0 0 520 430" role="img" aria-label="预加载标志流程图">
+  <defs>
+    <marker id="m1" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#c1d1db"/>
+    </marker>
+    <marker id="mh" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#1d6b8f"/>
+    </marker>
+    <marker id="mb" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#b4614a"/>
+    </marker>
+  </defs>
+
+  <g class="box" data-id="dl">
+    <rect x="150" y="14" width="220" height="42" rx="6"/>
+    <text x="164" y="32">internal_load_library</text>
+    <text class="sm" x="164" y="47">dlopen → magic 校验 → dlsym("_PG_init")</text>
+  </g>
+
+  <g class="box dia" data-id="q">
+    <rect x="150" y="82" width="220" height="46" rx="6"/>
+    <text x="164" y="101">process_shared_preload_libraries</text>
+    <text class="sm" x="164" y="117">_in_progress 为真？</text>
+  </g>
+
+  <g class="box" data-id="ok">
+    <rect x="20" y="164" width="196" height="46" rx="6"/>
+    <text x="32" y="183">真 → 六步装配</text>
+    <text class="sm" x="32" y="199">GUC / 钩子 / 扫描 / shmem / xact</text>
+  </g>
+
+  <g class="box err" data-id="no">
+    <rect x="304" y="164" width="196" height="46" rx="6"/>
+    <text x="316" y="183">假 → ereport(ERROR)</text>
+    <text class="sm" x="316" y="199">hint: Add pg_duckdb to shared_preload_libraries</text>
+  </g>
+
+  <g class="box" data-id="s1">
+    <rect x="20" y="244" width="196" height="34" rx="5"/>
+    <text x="32" y="266">① InitGUC · 28 条 · ② InitGUCHooks</text>
+  </g>
+  <g class="box" data-id="s2">
+    <rect x="20" y="284" width="196" height="34" rx="5"/>
+    <text x="32" y="306">③ DuckdbInitHooks · 7 槽 · ④ InitNode</text>
+  </g>
+  <g class="box" data-id="s3">
+    <rect x="20" y="324" width="196" height="34" rx="5"/>
+    <text x="32" y="346">⑤ shmem 回调 · ⑥ xact 回调</text>
+  </g>
+
+  <g class="box" data-id="end1">
+    <rect x="20" y="378" width="196" height="40" rx="6"/>
+    <text x="32" y="397">_in_progress=false，集群继续启动</text>
+    <text class="sm" x="32" y="411">钩子对每个 fork 出来的后端生效</text>
+  </g>
+
+  <g class="box" data-id="end2">
+    <rect x="304" y="244" width="196" height="60" rx="6"/>
+    <text x="316" y="263">CREATE EXTENSION 事务回滚</text>
+    <text class="sm" x="316" y="279">扩展对象一个都没建出来</text>
+    <text class="sm" x="316" y="294">（代价：评估者卡在这一步）</text>
+  </g>
+
+  <g class="box" data-id="why">
+    <rect x="304" y="322" width="196" height="52" rx="6"/>
+    <text x="316" y="341">三条非法载入路径</text>
+    <text class="sm" x="316" y="356">LOAD / session_preload / local_preload</text>
+    <text class="sm" x="316" y="369">+ 语言校验器 dlopen</text>
+  </g>
+
+  <path class="ed" data-e="a" d="M260,56 L260,78" marker-end="url(#m1)"/>
+  <path class="ed" data-e="b" d="M230,128 L140,160" marker-end="url(#m1)"/>
+  <path class="ed" data-e="c" d="M296,128 L384,160" marker-end="url(#m1)"/>
+  <path class="ed" data-e="d" d="M118,210 L118,240" marker-end="url(#m1)"/>
+  <path class="ed" data-e="e" d="M118,278 L118,282" marker-end="url(#m1)"/>
+  <path class="ed" data-e="f" d="M118,318 L118,374" marker-end="url(#m1)"/>
+  <path class="ed" data-e="h" d="M384,210 L384,240" marker-end="url(#m1)"/>
+  <path class="ed" data-e="i" d="M384,304 L384,318" marker-end="url(#m1)"/>
+
+  <text class="lbl" x="266" y="74">加载完成</text>
+  <text class="lbl" x="150" y="148">是</text>
+  <text class="lbl" x="352" y="148">否</text>
+</svg>
+
+<div class="side">
+  <div class="t" id="side-t">此刻在做什么</div>
+  <div id="side-b"></div>
+  <div class="tagline">点上方按钮或图中任一节点切换。</div>
+</div>
+</div>
+
+<script>
+(function(){
+  var STEPS = [
+    {t:"第 0 步：库被 dlopen", body:
+      "<div class='row'><span class='k'>入口</span><span class='v'>internal_load_library</span></div>"+
+      "<div class='row'><span class='k'>条件</span><span class='v'>没有条件——预加载列表里写了名字就会走到这里</span></div>"+
+      "<div class='note'>三件事顺序固定：dlopen(RTLD_NOW|RTLD_GLOBAL) → 校验 PG_MODULE_MAGIC（新版是 PG_MODULE_MAGIC_EXT，带 name 与 version）→ dlsym(\"_PG_init\") 并调用。找不到 _PG_init 就什么都不做，但 pg_duckdb 有。</div>",
+      hot:['dl'], edges:['a'], side:""},
+    {t:"第 1 步：判预加载标志", body:
+      "<div class='row'><span class='k'>守卫</span><span class='v'>if (!process_shared_preload_libraries_in_progress)</span></div>"+
+      "<div class='row'><span class='k'>窗口</span><span class='v'>置真 → load_libraries → 置假，全程只有几行</span></div>"+
+      "<div class='note'>这是整个后端生命周期里这个布尔量唯一为真的时刻。为假等于宣告「不是预加载路径载入的」。</div>",
+      hot:['q'], edges:['a','b','c'], side:""},
+    {t:"第 2 步：真 → 六步装配（只登记，不干活）", body:
+      "<div class='row'><span class='k'>①</span><span class='v'>InitGUC · 28 条 duckdb.* 参数</span></div>"+
+      "<div class='row'><span class='k'>②</span><span class='v'>InitGUCHooks · 抢 TimeZone 赋值钩子</span></div>"+
+      "<div class='row'><span class='k'>③</span><span class='v'>DuckdbInitHooks · 7 个执行期槽位</span></div>"+
+      "<div class='row'><span class='k'>④</span><span class='v'>DuckdbInitNode · 注册 DuckDBScan</span></div>"+
+      "<div class='row'><span class='k'>⑤</span><span class='v'>InitBackgroundWorkersShmem · 申请附加共享内存</span></div>"+
+      "<div class='row'><span class='k'>⑥</span><span class='v'>RegisterDuckdbXactCallback · 事务/子事务</span></div>"+
+      "<div class='note'>六步全部只是「把位置占好」：不建 DuckDB 实例、不读 pg_extension、不 fork 进程。</div>",
+      hot:['ok','s1','s2','s3'], edges:['b','d','e','f'], side:""},
+    {t:"第 3 步：假 → ereport(ERROR)，事务回滚", body:
+      "<div class='row'><span class='k'>报错</span><span class='v'>pg_duckdb needs to be loaded via shared_preload_libraries</span></div>"+
+      "<div class='row'><span class='k'>hint</span><span class='v'>Add pg_duckdb to shared_preload_libraries.</span></div>"+
+      "<div class='note'>三条路径撞同一个错误：会话里 CREATE EXTENSION（语言校验器 fmgr_c_validator 触发 load_external_function）、会话里 LOAD、session_preload_libraries / local_preload_libraries。选 ERROR 而不是 return，是为了让「第一次有人碰它」就变成一次可见失败，而不是一个能装不能用、查询全走 Postgres 的半成品。</div>",
+      hot:['no','end2','why'], edges:['c','h','i'], side:""},
+    {t:"第 4 步：装配完成后，钩子对每个后端生效", body:
+      "<div class='row'><span class='k'>继承</span><span class='v'>钩子变量、GUC 表、UUID 全部随 fork 复制</span></div>"+
+      "<div class='row'><span class='k'>仍未发生</span><span class='v'>DuckDBManager 实例、pg_extension 读取</span></div>"+
+      "<div class='row'><span class='k'>下一步</span><span class='v'>第一条查询进 planner_hook 才建实例</span></div>"+
+      "<div class='note'>所以「预加载成功」离「能查 parquet」还差：CREATE EXTENSION 建对象、首次读 pg_extension 填缓存、目录权限校验、可选 MotherDuck 连接。这条链上任一环失败，报错都出现在第一条 SQL 里而不是启动时。</div>",
+      hot:['end1'], edges:['a','b','d','e','f'], side:""}
+  ];
+
+  var boxes = Array.prototype.slice.call(document.querySelectorAll('.box'));
+  var edges = Array.prototype.slice.call(document.querySelectorAll('.ed'));
+  var lbls  = Array.prototype.slice.call(document.querySelectorAll('.lbl'));
+  var sideT = document.getElementById('side-t');
+  var sideB = document.getElementById('side-b');
+  var cnt = document.getElementById('cnt');
+  var btns = Array.prototype.slice.call(document.querySelectorAll('.ctl button[data-step]'));
+  var cur = 0;
+
+  function apply(n){
+    cur = n;
+    var s = STEPS[n] || STEPS[0];
+    boxes.forEach(function(b){
+      b.classList.remove('hot','off','done');
+      if(s.hot.indexOf(b.dataset.id) >= 0) b.classList.add('hot');
+      else b.classList.add('off');
+    });
+    edges.forEach(function(e){
+      e.classList.remove('hot','off','bad');
+      var k = e.dataset.e;
+      if(s.edges.indexOf(k) < 0){ e.classList.add('off'); return; }
+      if(n===3 && (k==='c'||k==='h'||k==='i')) e.classList.add('bad');
+      else e.classList.add('hot');
+    });
+    lbls.forEach(function(l){ l.classList.remove('hot','off','bad');
+      if(n===0){ l.classList.add('off'); return; }
+      if(n===3 && (l.textContent==='否')) l.classList.add('bad');
+      else if(n===2 && (l.textContent==='是')) l.classList.add('hot');
+      else if(n===1) l.classList.add('hot');
+      else l.classList.add('hot');
+    });
+    sideT.textContent = s.t;
+    sideB.innerHTML = s.body;
+    btns.forEach(function(b){ b.classList.toggle('on', +b.dataset.step===n); });
+    cnt.textContent = 'step '+n+' / 4';
+  }
+
+  btns.forEach(function(b){ b.addEventListener('click', function(){ apply(+b.dataset.step); }); });
+  boxes.forEach(function(b){
+    b.addEventListener('click', function(){
+      var id = b.dataset.id;
+      if(id==='dl') apply(0);
+      else if(id==='q') apply(1);
+      else if(id==='no'||id==='end2'||id==='why') apply(3);
+      else if(id==='end1') apply(4);
+      else apply(2);
+    });
+  });
+
+  window.__viz = {
+    kind:'flow-chart',
+    steps:5,
+    current:function(){ return cur; },
+    goto:function(n){ apply(Math.max(0,Math.min(4,n|0))); return cur; },
+    boxes:function(){ return boxes.map(function(b){ return b.dataset.id; }); }
+  };
+
+  apply(0);
+})();
+</script>
+</body>
+</html>

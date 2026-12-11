@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>七个执行期钩子的 prev 指针链</title>
+<!-- viz: project=pg_duckdb feature=shared-preload-libraries-p-g-init
+     source: src/pgduckdb_hooks.cpp#DuckdbInitHooks
+     source: src/pgduckdb_hooks.cpp#prev_planner_hook
+     source: src/pgduckdb_hooks.cpp#DuckdbPlannerHook
+     source: src/pgduckdb_hooks.cpp#DuckdbEmitLogHook
+     source: src/pgduckdb_ddl.cpp#DuckdbInitUtilityHook
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1a2530;--muted:#6f7f8c;--line:#dde6ec;--bg:#fff;--paper:#f6f9fb;
+    --accent:#1d6b8f;--warm:#b4614a;--ok:#2f7d5c;--null:#9c8a6a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:9px}
+  .ctl{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:9px;align-items:center}
+  .ctl button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:3px 9px;
+              font:11px/1.5 inherit;color:#3c505d;cursor:pointer;transition:all .12s}
+  .ctl button:hover{border-color:var(--accent);color:var(--accent)}
+  .ctl button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .ctl .sp{flex:1}
+  .ctl .cnt{font:10.5px/1 Consolas,monospace;color:var(--muted)}
+
+  svg{display:block;width:100%;height:auto;background:var(--paper);
+      border:1px solid var(--line);border-radius:8px}
+  .nd rect{fill:#fff;stroke:#a9c3d2;stroke-width:1.2;transition:all .16s}
+  .nd text{font-size:11px;fill:#28414f;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .nd .sm{font-size:9px;fill:#8fa1ac;font-family:Consolas,monospace}
+  .nd.hot rect{fill:#1d6b8f;stroke:#1d6b8f}
+  .nd.hot text{fill:#fff;font-weight:700}
+  .nd.hot .sm{fill:#c9e2ee}
+  .nd.null rect{stroke-dasharray:4 3;stroke:#c4b393;fill:#fdfaf3}
+  .nd.null text{fill:#7d6f52}
+  .nd.null .sm{fill:#a4967c}
+  .nd.off rect{opacity:.34}
+  .nd.off text{opacity:.34}
+  .ed{stroke:#b9cbd6;stroke-width:1.3;fill:none;transition:all .16s}
+  .ed.hot{stroke:#1d6b8f;stroke-width:2.2}
+  .ed.nullline{stroke:#c4b393;stroke-dasharray:4 3}
+  .ed.off{opacity:.25}
+  .lbl{font-size:9px;fill:#8fa1ac;font-family:Consolas,monospace}
+  .lbl.hot{fill:#1d6b8f;font-weight:700}
+  .lbl.off{opacity:.3}
+
+  .detail{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:9px 12px;min-height:96px}
+  .detail .title{font-weight:700;color:#123c52;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.72}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:3px 7px;display:inline-block}
+  .legend{margin-top:8px;font-size:10px;color:var(--muted);display:flex;gap:15px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:14px;height:3px;margin-right:4px;vertical-align:3px;background:#b9cbd6}
+  .legend i.d{border-top:2px dashed #c4b393;background:none}
+</style>
+</head>
+<body>
+
+<h2>七个执行期钩子的 prev 指针链</h2>
+<div class="sub">钩子变量默认 NULL，不是指向标准实现。每条边上必须存旧值再覆盖，<code>prev</code> 可能在装的时候为 NULL。</div>
+
+<div class="ctl">
+  <button data-step="0" class="on">0 装之前：全是 NULL</button>
+  <button data-step="1">1 别的扩展先占一个</button>
+  <button data-step="2">2 pg_duckdb 存旧值</button>
+  <button data-step="3">3 覆盖成 Duckdb*Hook</button>
+  <span class="sp"></span>
+  <span class="cnt" id="cnt">step 0 / 3</span>
+</div>
+
+<svg id="g" viewBox="0 0 760 330" role="img" aria-label="钩子 prev 指针链">
+  <defs>
+    <marker id="ar" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#b9cbd6"/>
+    </marker>
+    <marker id="arhot" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#1d6b8f"/>
+    </marker>
+    <marker id="arnull" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#c4b393"/>
+    </marker>
+  </defs>
+
+  <!-- 列 1: 用户/内核调用点 -->
+  <g class="nd" data-id="kernel">
+    <rect x="14" y="24" width="128" height="48" rx="6"/>
+    <text x="24" y="43">内核 / 其他扩展</text>
+    <text class="sm" x="24" y="60">planner()</text>
+  </g>
+  <g class="nd" data-id="kernel2">
+    <rect x="14" y="86" width="128" height="48" rx="6"/>
+    <text x="24" y="105">ExecutorStart / Finish</text>
+    <text class="sm" x="24" y="122">ExplainOneQuery</text>
+  </g>
+  <g class="nd" data-id="kernel3">
+    <rect x="14" y="148" width="128" height="48" rx="6"/>
+    <text x="24" y="167">ProcessUtility</text>
+    <text class="sm" x="24" y="184">utility 钩子</text>
+  </g>
+  <g class="nd" data-id="kernel4">
+    <rect x="14" y="210" width="128" height="48" rx="6"/>
+    <text x="24" y="229">emit_log / parse</text>
+    <text class="sm" x="24" y="246">无 standard_* 兜底</text>
+  </g>
+
+  <!-- 列 2: prev 槽位 -->
+  <g class="nd" data-id="prev1">
+    <rect x="196" y="24" width="150" height="48" rx="6"/>
+    <text x="206" y="43">prev_planner_hook</text>
+    <text class="sm" x="206" y="60">默认 NULL</text>
+  </g>
+  <g class="nd" data-id="prev2">
+    <rect x="196" y="86" width="150" height="48" rx="6"/>
+    <text x="206" y="105">prev_executor_*_hook</text>
+    <text class="sm" x="206" y="122">默认 NULL</text>
+  </g>
+  <g class="nd" data-id="prev3">
+    <rect x="196" y="148" width="150" height="48" rx="6"/>
+    <text x="206" y="167">prev_process_utility</text>
+    <text class="sm" x="206" y="184">默认 NULL</text>
+  </g>
+  <g class="nd null" data-id="prev4">
+    <rect x="196" y="210" width="150" height="48" rx="6"/>
+    <text x="206" y="229">prev_emit_log_hook</text>
+    <text class="sm" x="206" y="246">可为 NULL，必须 if 守卫</text>
+  </g>
+
+  <!-- 列 3: 兜底 -->
+  <g class="nd" data-id="std1">
+    <rect x="396" y="24" width="160" height="48" rx="6"/>
+    <text x="406" y="43">standard_planner</text>
+    <text class="sm" x="406" y="60">三元表达式兜底</text>
+  </g>
+  <g class="nd" data-id="std2">
+    <rect x="396" y="86" width="160" height="48" rx="6"/>
+    <text x="406" y="105">standard_ExecutorStart</text>
+    <text class="sm" x="406" y="122">standard_ExecutorFinish</text>
+  </g>
+  <g class="nd" data-id="std3">
+    <rect x="396" y="148" width="160" height="48" rx="6"/>
+    <text x="406" y="167">standard_ProcessUtility</text>
+    <text class="sm" x="406" y="184">三元表达式兜底</text>
+  </g>
+  <g class="nd null" data-id="std4">
+    <rect x="396" y="210" width="160" height="48" rx="6"/>
+    <text x="406" y="229">（没有标准实现）</text>
+    <text class="sm" x="406" y="246">调用点写 if (prev)</text>
+  </g>
+
+  <!-- 列 4: 我们的实现 -->
+  <g class="nd" data-id="ours1">
+    <rect x="606" y="24" width="140" height="48" rx="6"/>
+    <text x="616" y="43">DuckdbPlannerHook</text>
+    <text class="sm" x="616" y="60">判断是否下推</text>
+  </g>
+  <g class="nd" data-id="ours2">
+    <rect x="606" y="86" width="140" height="48" rx="6"/>
+    <text x="616" y="105">DuckdbExecutor*Hook</text>
+    <text class="sm" x="616" y="122">命令号 / 嵌套层</text>
+  </g>
+  <g class="nd" data-id="ours3">
+    <rect x="606" y="148" width="140" height="48" rx="6"/>
+    <text x="616" y="167">DuckdbUtilityHook</text>
+    <text class="sm" x="616" y="184">DDL 前置/后置</text>
+  </g>
+  <g class="nd" data-id="ours4">
+    <rect x="606" y="210" width="140" height="48" rx="6"/>
+    <text x="616" y="229">DuckdbEmitLogHook</text>
+    <text class="sm" x="616" y="246">改 ErrorData</text>
+  </g>
+
+  <!-- 边 -->
+  <g id="edges">
+    <path class="ed" data-e="e1" d="M142,48 L192,48" marker-end="url(#ar)"/>
+    <path class="ed" data-e="e2" d="M142,110 L192,110" marker-end="url(#ar)"/>
+    <path class="ed" data-e="e3" d="M142,172 L192,172" marker-end="url(#ar)"/>
+    <path class="ed nullline" data-e="e4" d="M142,234 L192,234" marker-end="url(#arnull)"/>
+
+    <path class="ed" data-e="f1" d="M346,48 L392,48" marker-end="url(#ar)"/>
+    <path class="ed" data-e="f2" d="M346,110 L392,110" marker-end="url(#ar)"/>
+    <path class="ed" data-e="f3" d="M346,172 L392,172" marker-end="url(#ar)"/>
+    <path class="ed nullline" data-e="f4" d="M346,234 L392,234" marker-end="url(#arnull)"/>
+
+    <path class="ed" data-e="g1" d="M556,48 L602,48" marker-end="url(#ar)"/>
+    <path class="ed" data-e="g2" d="M556,110 L602,110" marker-end="url(#ar)"/>
+    <path class="ed" data-e="g3" d="M556,172 L602,172" marker-end="url(#ar)"/>
+    <path class="ed nullline" data-e="g4" d="M556,234 L602,234" marker-end="url(#arnull)"/>
+  </g>
+
+  <text class="lbl" x="150" y="16">装钩子</text>
+  <text class="lbl" x="352" y="16">调用 prev</text>
+  <text class="lbl" x="556" y="16">最终实现</text>
+
+  <text class="lbl" x="196" y="292">实线 = 有 standard_* 兜底，三元表达式保证非 NULL</text>
+  <text class="lbl" x="196" y="308">虚线 = prev 可能为 NULL，调用点必须写 if (prev_x)</text>
+</svg>
+
+<div class="detail" id="detail">
+  <div class="title">第 0 步：装之前，所有钩子变量都是 NULL</div>
+  <div class="body">
+    内核把这些钩子变量定义成文件级全局指针，初值全是 <code>NULL</code>——它们<b>不指向</b>标准实现。
+    所以「先存旧值再覆盖」不能写成 <code>prev = planner_hook; planner_hook = DuckdbPlannerHook;</code>：
+    在没有任何别的扩展装过钩子的干净环境里，<code>prev</code> 就是 NULL，之后每次规划都会空指针崩溃。
+    正确写法是三元表达式 <code>prev_planner_hook = planner_hook ? planner_hook : standard_planner;</code>。
+  </div>
+  <div class="sym">src/pgduckdb_hooks.cpp#DuckdbInitHooks</div>
+</div>
+
+<div class="legend">
+  <span><i></i>有 standard_* 兜底</span>
+  <span><i class="d"></i>prev 可为 NULL</span>
+  <span>点任一节点或上方按钮切换步骤</span>
+</div>
+
+<script>
+(function(){
+  var STEP_TEXT = [
+    {t:"第 0 步：装之前，所有钩子变量都是 NULL",
+     b:"内核把这些钩子变量定义成文件级全局指针，初值全是 NULL——它们不指向标准实现。"+
+       "所以「先存旧值再覆盖」不能写成 prev = planner_hook; planner_hook = DuckdbPlannerHook;："+
+       "在没有任何别的扩展装过钩子的干净环境里 prev 就是 NULL，之后每次规划都会空指针崩溃。"+
+       "正确写法是三元表达式 prev_planner_hook = planner_hook ? planner_hook : standard_planner;。",
+     s:"src/pgduckdb_hooks.cpp#DuckdbInitHooks"},
+    {t:"第 1 步：假设另一个扩展先装了 planner_hook",
+     b:"装钩子的顺序决定调用顺序：后来者在外层。如果 pg_stat_statements 之类的扩展先装了 planner_hook，"+
+       "那么 planner_hook 此刻指向它的实现，而 prev_planner_hook 还是 NULL。"+
+       "pg_duckdb 后预加载，就排在外层——它先决定「这条查询我管不管」，不管时才把控制权交回给内层。",
+     s:"src/pgduckdb_hooks.cpp#prev_planner_hook"},
+    {t:"第 2 步：pg_duckdb 先把旧值存进 prev_*",
+     b:"七行 prev_x = x ? x : standard_x 一次性把每个槽位的旧值抄下来。"+
+       "对 emit_log_hook 与 post_parse_analyze_hook 这两个没有 standard_* 的槽位，写法只能是 prev_x = x——"+
+       "所以它们的 prev 允许为 NULL，调用点前面必须有 if (prev_x) 守卫。"+
+       "把这七个槽位当成同一类写法，就会在干净环境里崩。",
+     s:"src/pgduckdb_hooks.cpp#prev_planner_hook"},
+    {t:"第 3 步：覆盖成 Duckdb*Hook，洋葱结构成型",
+     b:"钩子变量现在指向 DuckdbPlannerHook 等七个函数。每次规划都从最外层开始，逐层向内调 prev，"+
+       "最内层落到 standard_planner。这套结构没有中央调度，正确性完全依赖每个参与者老实保存并调用 prev；"+
+       "任何一个扩展忘了调 prev，内层所有扩展就全部失联，而且完全没有报错。",
+     s:"src/pgduckdb_hooks.cpp#DuckdbPlannerHook"}
+  ];
+
+  var NODE_STEP = {
+    kernel:0,kernel2:0,kernel3:0,kernel4:0,
+    prev1:0,prev2:0,prev3:0,prev4:0,
+    std1:0,std2:0,std3:0,std4:0,
+    ours1:0,ours2:0,ours3:0,ours4:0
+  };
+
+  var nodes = Array.prototype.slice.call(document.querySelectorAll('.nd'));
+  var edges = Array.prototype.slice.call(document.querySelectorAll('.ed'));
+  var lbls  = Array.prototype.slice.call(document.querySelectorAll('.lbl'));
+  var detail = document.getElementById('detail');
+  var cnt = document.getElementById('cnt');
+  var btns = Array.prototype.slice.call(document.querySelectorAll('.ctl button[data-step]'));
+  var cur = 0;
+
+  function apply(step){
+    cur = step;
+    /* 节点状态 */
+    nodes.forEach(function(n){
+      var id = n.dataset.id;
+      n.classList.remove('hot','off');
+      var isOurs = id.indexOf('ours')===0;
+      var isPrev = id.indexOf('prev')===0;
+      var isStd  = id.indexOf('std')===0;
+      if(step>=3 && isOurs) n.classList.add('hot');
+      if(step===2 && isPrev) n.classList.add('hot');
+      if(step===1 && id==='prev1') n.classList.add('hot');
+      if(step===1 && (isOurs||isStd)) n.classList.add('off');
+      if(step===0 && (isOurs||isStd)) n.classList.add('off');
+      if(step===0 && isPrev) n.classList.add('off');
+      if(step===1 && (id==='kernel2'||id==='kernel3'||id==='kernel4')) n.classList.add('off');
+      if(step===1 && (id==='prev2'||id==='prev3'||id==='prev4')) n.classList.add('off');
+      if(step===1 && (id==='std2'||id==='std3'||id==='std4')) n.classList.add('off');
+    });
+    /* 边状态 */
+    edges.forEach(function(e){
+      e.classList.remove('hot','off');
+      var k = e.dataset.e;
+      if(step===0){ e.classList.add('off'); return; }
+      if(step===1){
+        if(k==='e1'||k==='f1'||k==='g1'){ e.classList.add('hot'); }
+        else { e.classList.add('off'); }
+        return;
+      }
+      if(step===2){
+        if(k==='e1'||k==='f1'||k==='g1'){ e.classList.add('hot'); }
+        else { e.classList.add('off'); }
+        return;
+      }
+      if(step===3){ e.classList.add('hot'); }
+    });
+    lbls.forEach(function(l){ l.classList.remove('hot','off');
+      if(step===0) l.classList.add('off');
+      if(step>=1) l.classList.add('hot');
+    });
+    var d = STEP_TEXT[step] || STEP_TEXT[0];
+    detail.innerHTML = '<div class="title">'+d.t+'</div>'+
+      '<div class="body" style="font-size:11.5px;line-height:1.72">'+d.b+'</div>'+
+      '<div class="sym">'+d.s+'</div>';
+    btns.forEach(function(b){ b.classList.toggle('on', +b.dataset.step===step); });
+    cnt.textContent = 'step '+step+' / 3';
+  }
+
+  btns.forEach(function(b){
+    b.addEventListener('click', function(){ apply(+b.dataset.step); });
+  });
+  nodes.forEach(function(n){
+    n.addEventListener('click', function(){
+      var id = n.dataset.id;
+      if(id.indexOf('ours')===0){ apply(3); return; }
+      if(id.indexOf('prev')===0){ apply(2); return; }
+      if(id.indexOf('std')===0){ apply(3); return; }
+      apply(0);
+    });
+  });
+
+  window.__viz = {
+    kind:'graph-relate',
+    steps:4,
+    current:function(){ return cur; },
+    goto:function(n){ apply(Math.max(0,Math.min(3,n|0))); return cur; },
+    nodes:function(){ return nodes.map(function(n){ return n.dataset.id; }); }
+  };
+
+  apply(0);
+})();
+</script>
+</body>
+</html>

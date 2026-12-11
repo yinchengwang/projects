@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>init 写出的四页在文件里的固定位置</title>
+<!-- viz: project=boltdb feature=topic01
+     source: db.go#init
+     source: db.go#mmapSize
+     source: page.go#pageHeaderSize
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --meta:#b9d3e8;--free:#cfd9c8;--leaf:#e8d3b8;--gap:#f0f2f5;
+    --accent:#2f6f8f;--hot:#d98346;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:9px;align-items:center;margin-bottom:11px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3a4952;cursor:pointer}
+  select:hover,button:hover{border-color:#a9c8d9}
+
+  .filelabel{font-size:10.5px;color:var(--muted);margin-bottom:4px}
+  .track{position:relative;height:88px;border:1px solid #c6d1da;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2a3a44;border-right:1px solid #b6c3cd;
+       overflow:hidden;transition:flex-basis .2s ease,background .16s;text-align:center;padding:0 4px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:700;white-space:nowrap;font-size:10.5px}
+  .seg .num{font-size:9.5px;color:#5b6b76;white-space:nowrap}
+  .seg.meta{background:var(--meta)}
+  .seg.free{background:var(--free)}
+  .seg.leaf{background:var(--leaf)}
+  .seg.gap{background:repeating-linear-gradient(45deg,#f4f6f8,#f4f6f8 6px,#e9edf1 6px,#e9edf1 12px)}
+  .seg.hot{outline:2px solid var(--hot);outline-offset:-2px;z-index:2}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8b969f;margin-top:5px}
+
+  .strip{display:flex;gap:3px;margin-top:14px}
+  .pg{border:1px solid #c6d1da;border-radius:6px;padding:5px 0;text-align:center;
+      font:10px/1.4 Consolas,monospace;color:#33424c;background:#fff;flex:1;cursor:pointer}
+  .pg b{display:block;font-size:12px}
+  .pg.meta{background:#eef4fa}
+  .pg.free{background:#f1f5ec}
+  .pg.leaf{background:#fbf3e8}
+  .pg.cur{box-shadow:0 0 0 2px var(--accent) inset}
+  .pg .hi{color:#a2652f}
+
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:14px;color:#255d78}
+  .stat span{font-size:10.5px;color:var(--muted)}
+
+  .detail{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:74px}
+  .detail .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:12px;line-height:1.75}
+  .detail .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+             background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+             display:inline-block}
+
+  .legend{display:flex;gap:13px;margin-top:12px;font-size:11px;color:#5b6b76;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c6d1da}
+  .sw.meta{background:var(--meta)}.sw.free{background:var(--free)}.sw.leaf{background:var(--leaf)}
+  .sw.gap{background:repeating-linear-gradient(45deg,#f4f6f8,#f4f6f8 4px,#e9edf1 4px,#e9edf1 8px)}
+  .note{margin-top:11px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>四页初始化 —— 文件里每个页号固定是谁</h2>
+<div class="sub">点下方任一个页号看它 <code>flags</code> 与内容。虚线区是「映射长度 − 文件长度」的差值，文件上还不存在。</div>
+
+<div class="toolbar">
+  <label for="pageSize">页大小</label>
+  <select id="pageSize">
+    <option value="4096">4096（x86 默认）</option>
+    <option value="16384">16384（Apple Silicon）</option>
+    <option value="8192">8192</option>
+  </select>
+  <label for="mmap">映射</label>
+  <select id="mmap">
+    <option value="4">4 页（16384）</option>
+    <option value="8" selected>8 页（32768，mmapSize 起步档）</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="filelabel" id="filelabel">data.db —— init 之后</div>
+<div class="track" id="track"></div>
+<div class="axis"><span>偏移 0</span><span id="mid"></span><span id="end"></span></div>
+
+<div class="strip" id="strip"></div>
+
+<div class="stats" id="stats"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw meta"></i>meta 页（0x04）</span>
+  <span><i class="sw free"></i>freelist 页（0x10）</span>
+  <span><i class="sw leaf"></i>根叶页（0x02）</span>
+  <span><i class="sw gap"></i>已映射、文件上不存在</span>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么空库是四页而不是零字节。页 0/1 两个 meta 互为备份、
+  页 2 记空闲页、页 3 是根 bucket 的落脚点，<code>meta.pgid = 4</code> 从此起算。
+  注意「映射 8 页、文件 4 页」的差值——第一次提交要先 <code>grow</code> 把文件补齐。
+</div>
+
+<script>
+// 每个 pgid 的语义：与 db.go 的 init 里四段赋值一一对应。
+var PAGE_ROLES = [
+  { id: 0, cls: "meta", label: "meta 0", flags: "0x04", txid: 0,
+    title: "页 0 —— 备份 meta（txid = 0）",
+    body: "init 循环第一轮写它：id=0、flags=0x04，meta 里 magic=0xED0CDAED、version=2、freelist=2、root.root=3、pgid=4、txid=0，最后 checksum=sum64()。第一次提交（txid=2，偶数）会覆盖这一页，从此它变成「上上个一致点」。",
+    sym: "m.txid = txid(i)  // i = 0" },
+  { id: 1, cls: "meta", label: "meta 1", flags: "0x04", txid: 1,
+    title: "页 1 —— 备份 meta（txid = 1）",
+    body: "循环第二轮写它，内容与页 0 逐字段相同，只差 txid=1 与随之重算的 checksum。db.meta() 比 txid 取大者，所以 init 之后「当前 meta」是页 1 —— 这个答案有点反直觉。第一次提交 txid=2 落在页 0，页 1 仍指向 init 时的 freelist=2、root=3。",
+    sym: "m.txid = txid(i)  // i = 1" },
+  { id: 2, cls: "free", label: "freelist", flags: "0x10", txid: null,
+    title: "页 2 —— 空 freelist 表",
+    body: "只写了 id=2、flags=0x10、count=0，页头之后全是零。freelist.read 读到 count==0 时直接把 ids 置 nil，reindex 把 cache 清空 —— 「空库」在内存里就是一个三份集合都空的 freelist。第一次写事务 allocate 时 len(ids)==0 返回 0，于是走高水位。",
+    sym: "p.count = 0  // 空表" },
+  { id: 3, cls: "leaf", label: "根叶页", flags: "0x02", txid: null,
+    title: "页 3 —— 根 bucket 的根叶页",
+    body: "同样只有 id=3、flags=0x02、count=0。它就是根 bucket 的根节点，node.read 读它会得到 0 个 inode。根 bucket 的名字、结构都不在页里 —— 它们在 meta.root 那 16 个字节（root pgid 加 sequence）。",
+    sym: "m.root = bucket{root: 3}  // 指向这里" }
+];
+
+var state = { page: 4096, mmap: 8, cur: 0 };
+var track = document.getElementById("track");
+var strip = document.getElementById("strip");
+var stats = document.getElementById("stats");
+var detail = document.getElementById("detail");
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function render() {
+  var page = state.page;
+  var mmapPages = state.mmap;
+  var filePages = 4;
+  var fileBytes = filePages * page;
+  var mapBytes = mmapPages * page;
+
+  document.getElementById("mid").textContent = "";
+  document.getElementById("end").textContent = "偏移 " + mapBytes + "（映射尾）";
+  document.getElementById("filelabel").textContent =
+    "data.db —— init 之后：文件 " + fileBytes + " 字节（4 页），映射 " + mapBytes + " 字节（" + mmapPages + " 页）";
+
+  // 上条：文件里真实存在的四页 + 之后那段已映射但文件上不存在的空白
+  var segs = PAGE_ROLES.map(function (r) {
+    return { cls: r.cls, label: r.label, num: "pgid " + r.id + " · " + r.flags,
+             bytes: page, key: r.id, hot: r.id === state.cur };
+  });
+  if (mmapPages > filePages) {
+    segs.push({ cls: "gap", label: "已映射、未落盘",
+                num: (mmapPages - filePages) * page + " B", bytes: (mmapPages - filePages) * page,
+                key: "gap", hot: false });
+  }
+
+  track.innerHTML = segs.map(function (s) {
+    var pct = (s.bytes / mapBytes * 100).toFixed(4);
+    var on = s.hot ? " hot" : "";
+    var text = (s.bytes >= mapBytes * 0.07)
+      ? '<span class="lbl">' + esc(s.label) + '</span><span class="num">' + esc(s.num) + "</span>"
+      : "";
+    return '<div class="seg ' + s.cls + on + '" style="flex:0 0 ' + pct + '%" title="' +
+      esc(s.label) + " " + esc(s.num) + '">' + text + "</div>";
+  }).join("");
+
+  // 下条：逐页 index，点它切换详情
+  strip.innerHTML = PAGE_ROLES.map(function (r) {
+    var on = r.id === state.cur ? " cur" : "";
+    return '<div class="pg ' + r.cls + on + '" data-id="' + r.id + '"><b>' + r.id +
+      "</b>" + esc(r.label) + '<span class="hi">' + esc(r.flags) + "</span></div>";
+  }).join("");
+  strip.querySelectorAll(".pg").forEach(function (el) {
+    el.addEventListener("click", function () {
+      state.cur = parseInt(el.dataset.id, 10);
+      render();
+    });
+  });
+
+  stats.innerHTML =
+    '<div class="stat"><b>' + fileBytes + " B</b><span>init 落盘长度</span></div>" +
+    '<div class="stat"><b>' + mapBytes + " B</b><span>mmap 长度</span></div>" +
+    '<div class="stat"><b>4</b><span>meta.pgid（高水位）</span></div>' +
+    '<div class="stat"><b>不到 100 B</b><span>四页里非零字节</span></div>' +
+    '<div class="stat"><b>1 次</b><span>writeAt + fdatasync</span></div>';
+
+  var r = PAGE_ROLES[state.cur];
+  detail.innerHTML = '<div class="t">' + esc(r.title) + "</div>" +
+    '<div class="b">' + esc(r.body) + "</div>" +
+    '<div class="s">' + esc(r.sym) + "</div>";
+}
+
+document.getElementById("pageSize").addEventListener("change", function (e) {
+  state.page = parseInt(e.target.value, 10);
+  render();
+});
+document.getElementById("mmap").addEventListener("change", function (e) {
+  state.mmap = parseInt(e.target.value, 10);
+  render();
+});
+document.getElementById("reset").addEventListener("click", function () {
+  state = { page: 4096, mmap: 8, cur: 0 };
+  document.getElementById("pageSize").value = "4096";
+  document.getElementById("mmap").value = "8";
+  render();
+});
+
+render();
+window.__viz = {
+  roles: PAGE_ROLES,
+  state: state,
+  select: function (id) { state.cur = id; render(); return PAGE_ROLES[id]; }
+};
+</script>
+</body>
+</html>

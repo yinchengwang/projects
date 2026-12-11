@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>meta 的 64 字节字段与偏移</title>
+<!-- viz: project=boltdb feature=topic01
+     source: db.go#meta
+     source: db.go#sum64
+     source: db.go#validate
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --field:#dce8f1;--field2:#e7eef4;--sum:#f6e0c8;--cover:#c9dff0;--uncover:#f0f2f5;
+    --accent:#2f6f8f;--hot:#d98346;--ok:#3f8f6a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:9px;align-items:center;margin-bottom:11px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3a4952;cursor:pointer}
+  select:hover,button:hover{border-color:#a9c8d9}
+
+  .bar{display:flex;height:46px;border:1px solid #c6d1da;border-radius:6px;overflow:hidden;
+       background:var(--paper);font:9.5px/1.2 Consolas,monospace}
+  .cell{position:relative;display:flex;flex-direction:column;justify-content:center;align-items:center;
+        border-right:1px solid #b6c3cd;background:var(--field);color:#2a3a44;overflow:hidden;
+        transition:background .16s,box-shadow .16s;padding:0 2px}
+  .cell:last-child{border-right:0}
+  .cell .n{font-size:9.5px;font-weight:700;white-space:nowrap}
+  .cell .w{font-size:8.5px;color:#5b6b76}
+  .cell.c-sum{background:var(--sum)}
+  .cell.c-cover{background:var(--cover)}
+  .cell.c-uncover{background:var(--uncover);color:#9aa5ae}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);z-index:2}
+  .cell.off{opacity:.4}
+  .axis{position:relative;height:15px;font:9px/1 Consolas,monospace;color:#8b969f;margin-top:3px}
+  .axis span{position:absolute;transform:translateX(-50%)}
+
+  .rows{margin-top:15px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .row{display:grid;grid-template-columns:52px 78px 44px 1fr;font-size:11.5px;
+       border-bottom:1px solid var(--line);cursor:pointer}
+  .row:last-child{border-bottom:0}
+  .row>div{padding:6px 9px}
+  .row .off{color:var(--muted);font-family:Consolas,monospace;font-size:10.5px;background:var(--paper)}
+  .row .ty{font-family:Consolas,monospace;font-size:10.5px;color:#3a697f}
+  .row .sz{color:var(--muted);font-size:10.5px}
+  .row .vl{color:#33424c}
+  .row.hot{background:#fdf5ee}
+  .row.hot .off{background:#f8e8d8}
+
+  .detail{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:80px}
+  .detail .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:12px;line-height:1.75}
+  .detail .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+             background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+             display:inline-block}
+
+  .legend{display:flex;gap:13px;margin-top:11px;font-size:11px;color:#5b6b76;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c6d1da}
+  .sw.cover{background:var(--cover)}.sw.sum{background:var(--sum)}.sw.uncover{background:var(--uncover)}
+  .note{margin-top:11px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>meta 的 64 字节 —— 校验和恰好截在 56</h2>
+<div class="sub">点任一字段看它在 <code>init</code> 里被赋成什么。<b>蓝色</b>是被 <code>sum64</code> 覆盖的 56 字节，<b>橙色</b>是 checksum 自己。</div>
+
+<div class="toolbar">
+  <label for="mode">查看</label>
+  <select id="mode">
+    <option value="cover">sum64 覆盖范围</option>
+    <option value="page0">init 之后页 0 的值</option>
+    <option value="page1">init 之后页 1 的值</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="bar" id="bar"></div>
+<div class="axis" id="axis"></div>
+
+<div class="rows" id="rows"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw cover"></i>被 sum64 覆盖</span>
+  <span><i class="sw sum"></i>checksum 自身</span>
+  <span><i class="sw uncover"></i>不参与校验</span>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：<code>checksum</code> 为什么不能覆盖自己。
+  <code>unsafe.Offsetof(meta{}.checksum)</code> 算出 56，所以哈希只喂前 56 字节；
+  赋值顺序也因此被钉死 —— 凡是 sum64 覆盖到的字段都必须先写完。
+</div>
+
+<script>
+// 字段表与 db.go 里 meta 的声明顺序逐条对应。
+var FIELDS = [
+  { name: "magic",    ty: "uint32",  off: 0,  w: 4,
+    v0: "0xED0CDAED", v1: "0xED0CDAED",
+    t: "magic —— 文件指纹",
+    b: "常量 0xED0CDAED。validate 第一句就是 if m.magic != magic { return ErrInvalid }，它是「这是不是一个 boltdb 文件」的唯一判据。注意 Open 判空只看文件长度，不看 magic —— magic 的检查发生在 mmap 之后的 validate 里。",
+    s: "const magic uint32 = 0xED0CDAED" },
+  { name: "version",  ty: "uint32",  off: 4,  w: 4,
+    v0: "2", v1: "2",
+    t: "version —— 文件格式版本",
+    b: "常量 version = 2。validate 用它把「版本不兼容」与「文件坏了」分开报：前者 ErrVersionMismatch，后者 ErrInvalid 或 ErrChecksum。init 写 2，此后永不改。",
+    s: "const version = 2" },
+  { name: "pageSize", ty: "uint32",  off: 8,  w: 4,
+    v0: "os.Getpagesize()", v1: "os.Getpagesize()",
+    t: "pageSize —— 页大小，建库即冻结",
+    b: "init 第一行把 db.pageSize 设成 os.Getpagesize()，然后写进这里。此后所有 page(id) 都按它算地址。打开已有库时反向读它：db.pageSize = int(m.pageSize)，跟本机页大小无关。这是打破「读页需要页大小、页大小在页里」这个循环的那一环。",
+    s: "m.pageSize = uint32(db.pageSize)" },
+  { name: "flags",    ty: "uint32",  off: 12, w: 4,
+    v0: "0（保留）", v1: "0（保留）",
+    t: "flags —— 保留字段",
+    b: "init 不赋值，保持零。整个仓库里没有任何代码读这个字段 —— 它是一个占位，大概是给未来的「库级开关」留的位置。读代码时看到它被跳过是正常的。",
+    s: "// 无赋值，保持零值" },
+  { name: "root",     ty: "bucket",  off: 16, w: 16,
+    v0: "bucket{root:3}", v1: "bucket{root:3}",
+    t: "root —— 根 bucket 的 16 字节",
+    b: "不是 pgid 而是整个 bucket{root pgid, sequence uint64}。init 只给 root 赋值（复合字面量没写 sequence，所以是 0）。sequence 是 NextSequence() 的自增计数器，跟着 meta 一起持久化。tx.init 里 *tx.root.bucket = tx.meta.root 这一行才是用户看到的根 bucket 的来历。",
+    s: "m.root = bucket{root: 3}" },
+  { name: "freelist", ty: "pgid",    off: 32, w: 8,
+    v0: "2", v1: "2",
+    t: "freelist —— 空闲页表的页号",
+    b: "init 指向页 2。meta.write 里有一句守卫：if m.freelist >= m.pgid 就 panic —— 空闲页表的页号必须严格小于高水位，否则它指向一个还没分配的页。每次提交都会把这一项换成新分配的 freelist 页。",
+    s: "m.freelist = 2" },
+  { name: "pgid",     ty: "pgid",    off: 40, w: 8,
+    v0: "4", v1: "4",
+    t: "pgid —— 高水位",
+    b: "语义是「下一个从未被分配过的页号」，不是「页数」。init 之后页 0~3 都占了，所以是 4。db.allocate 走高水位分支时先读它当起点，mmap 成功后才 += count —— 失败时高水位不会白涨。",
+    s: "m.pgid = 4" },
+  { name: "txid",     ty: "txid",    off: 48, w: 8,
+    v0: "0", v1: "1",
+    t: "txid —— 事务号，页 0 与页 1 唯一的差别",
+    b: "init 循环里写 txid(i)，所以页 0 是 0、页 1 是 1。它不是随便挑的：meta.write 用 p.id = pgid(m.txid % 2) 选页，txid 的奇偶必须与页号一致，否则两份 meta 会写到同一个槽里。db.meta() 比 txid 取大者，所以 init 之后当前 meta 是页 1。",
+    s: "m.txid = txid(i)  // i = 0, 1" },
+  { name: "checksum", ty: "uint64",  off: 56, w: 8,
+    v0: "sum64()", v1: "sum64()",
+    t: "checksum —— 不覆盖自己的哈希",
+    b: "sum64 用 fnv.New64a 只喂前 56 字节（unsafe.Offsetof(meta{}.checksum)），所以它算不出自己。validate 里还有一条豁免：checksum == 0 时完全跳过校验 —— 这是兼容性让步，代价是一个把 checksum 清零的损坏能混过 validate。",
+    s: "m.checksum = m.sum64()" }
+];
+
+var state = { mode: "cover", cur: 6 };
+var bar = document.getElementById("bar");
+var axis = document.getElementById("axis");
+var rowsEl = document.getElementById("rows");
+var detail = document.getElementById("detail");
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function render() {
+  var mode = state.mode;
+
+  bar.innerHTML = FIELDS.map(function (f, i) {
+    var cls = "cell";
+    if (mode === "cover") {
+      cls += f.name === "checksum" ? " c-sum" : " c-cover";
+    } else {
+      cls += f.name === "checksum" ? " c-uncover" : " c-cover";
+    }
+    if (i === state.cur) cls += " hot";
+    var w = (f.w / 64 * 100).toFixed(4);
+    return '<div class="' + cls + '" style="flex:0 0 ' + w + '%" data-i="' + i + '" title="' +
+      esc(f.name) + " 偏移 " + f.off + " 宽 " + f.w + '">' +
+      '<span class="n">' + esc(f.name) + '</span><span class="w">' + f.w + "B</span></div>";
+  }).join("");
+
+  bar.querySelectorAll(".cell").forEach(function (el) {
+    el.addEventListener("click", function () {
+      state.cur = parseInt(el.dataset.i, 10);
+      render();
+    });
+  });
+
+  axis.innerHTML = FIELDS.map(function (f) {
+    var left = (f.off / 64 * 100).toFixed(3);
+    return '<span style="left:' + left + '%">' + f.off + "</span>";
+  }).join("") + '<span style="left:100%">64</span>';
+
+  rowsEl.innerHTML = FIELDS.map(function (f, i) {
+    var val = mode === "page1" ? f.v1 : f.v0;
+    if (mode === "cover") val = (f.name === "checksum" ? "不覆盖" : "覆盖");
+    return '<div class="row' + (i === state.cur ? " hot" : "") + '" data-i="' + i + '">' +
+      '<div class="off">' + f.off + "</div>" +
+      '<div class="ty">' + esc(f.name) + "</div>" +
+      '<div class="sz">' + f.w + " B</div>" +
+      '<div class="vl">' + esc(val) + "</div></div>";
+  }).join("");
+
+  rowsEl.querySelectorAll(".row").forEach(function (el) {
+    el.addEventListener("click", function () {
+      state.cur = parseInt(el.dataset.i, 10);
+      render();
+    });
+  });
+
+  var f = FIELDS[state.cur];
+  detail.innerHTML = '<div class="t">' + esc(f.t) + "</div>" +
+    '<div class="b">' + esc(f.b) + "</div>" +
+    '<div class="s">' + esc(f.s) + "</div>";
+}
+
+document.getElementById("mode").addEventListener("change", function (e) {
+  state.mode = e.target.value;
+  render();
+});
+document.getElementById("reset").addEventListener("click", function () {
+  state = { mode: "cover", cur: 6 };
+  document.getElementById("mode").value = "cover";
+  render();
+});
+
+render();
+window.__viz = {
+  fields: FIELDS,
+  state: state,
+  select: function (i) { state.cur = i; render(); return FIELDS[i]; },
+  setMode: function (m) { state.mode = m; render(); }
+};
+</script>
+</body>
+</html>

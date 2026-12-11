@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>0 字节文件与 init 之后的四页差异</title>
+<!-- viz: project=boltdb feature=topic01
+     source: db.go#init
+     source: page.go#page
+     source: db.go#meta
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --zero:#f0f2f5;--nonzero:#cfe3d4;--atnz:#f8dcc4;--accent:#2f6f8f;--hot:#d98346;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:9px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3a4952;cursor:pointer}
+  select:hover,button:hover{border-color:#a9c8d9}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .side{border:1px solid #c6d1da;border-radius:8px;background:var(--paper);padding:9px 10px}
+  .side h3{margin:0 0 7px;font-size:11.5px;color:#33424c;display:flex;gap:6px;align-items:baseline}
+  .side h3 .tag{font:9px/1 Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:3px;padding:2px 5px;color:#5b6b76}
+  .grid{display:grid;gap:3px}
+  .byte{height:22px;border-radius:3px;background:var(--zero);border:1px solid #dfe5ea;
+        display:flex;align-items:center;justify-content:center;
+        font:9px/1 Consolas,monospace;color:#9aa5ae;transition:background .16s,color .16s}
+  .byte.nz{background:var(--nonzero);color:#2f5c43;border-color:#a9cbb2}
+  .byte.nz.atnz{background:var(--atnz);color:#8a4f22;border-color:#e0b48c}
+  .byte.hot{outline:2px solid var(--hot);outline-offset:-1px;z-index:2}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3a4952;cursor:pointer}
+  .controls button:hover{border-color:#a9c8d9}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#255d78;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:82px}
+  .explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.75}
+  .explain .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+              background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+              display:inline-block}
+
+  .legend{display:flex;gap:13px;margin-top:11px;font-size:11px;color:#5b6b76;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #dfe5ea}
+  .sw.zero{background:var(--zero)}.sw.nz{background:var(--nonzero)}
+  .sw.atnz{background:var(--atnz)}
+  .note{margin-top:11px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>左右对比 —— 0 字节文件 ⇄ init 之后的四页</h2>
+<div class="sub">左边永远是「什么都没写」，右边按步累积。绿块是这一步被写成非零的 8 字节块，橙块是本步改动落在的块。</div>
+
+<div class="toolbar">
+  <label for="pageSize">页大小</label>
+  <select id="pageSize">
+    <option value="4096">4096（x86 默认）</option>
+    <option value="8192">8192</option>
+    <option value="16384">16384</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="pair">
+  <div class="side">
+    <h3>0 字节文件<span class="tag">before</span></h3>
+    <div class="grid" id="left"></div>
+  </div>
+  <div class="side">
+    <h3>init 之后<span class="tag">after</span></h3>
+    <div class="grid" id="right"></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" id="next">下一步 →</button>
+  <button type="button" id="skip">全部写完</button>
+  <span class="stepno">第 <b id="cur">0</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="legend">
+  <span><i class="sw zero"></i>零字节</span>
+  <span><i class="sw nz"></i>非零（本步及之前已写）</span>
+  <span><i class="sw atnz"></i>本步改动</span>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：四页 16384 字节里真正被写过的不到一百个。剩下全零这件事是设计的一部分
+  ——<code>make([]byte, n)</code> 保证全零，所以「空 freelist」「空叶页」不需要任何显式赋值就成立。
+</div>
+
+<script>
+// 每步写哪些 8 字节块（块号 = 字节偏移 / 8）。这些区间来自 init 里四段赋值的真实字段位置。
+var STEPS = [
+  { id: "p0", title: "第 1 步：写页 0 的页头与 meta",
+    body: "页 0 开头 16 字节是页头（id=0、flags=0x04、count=0、overflow=0），紧接着 64 字节 meta。meta 里 magic、version、pageSize 各占 4 字节，root 16 字节，freelist 与 pgid 各 8 字节，txid 8 字节，checksum 8 字节。合计约 80 字节非零。",
+    sym: "m.txid = txid(0); m.checksum = m.sum64()",
+    blocks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] },
+  { id: "p1", title: "第 2 步：写页 1 —— 与页 0 只差 txid",
+    body: "同样的 80 字节，唯一区别是 txid 从 0 变成 1，checksum 随之重算。两个 meta 完整地互为备份，所以任何一份写坏都能退回另一份。注意这一步不碰页 0。",
+    sym: "m.txid = txid(1)",
+    blocks: [] },
+  { id: "p2", title: "第 3 步：写页 2 的页头（空 freelist）",
+    body: "只写 id=2 与 flags=0x10。id 是 uint64，值 2 只占最低那个字节；flags 在偏移 8，值 0x10 也只占一个字节。count 与 overflow 都是零，等于没写。页头之后 4080 字节全是零 —— 空表不需要更多。",
+    sym: "p.id = pgid(2); p.flags = freelistPageFlag; p.count = 0",
+    blocks: [] },
+  { id: "p3", title: "第 4 步：写页 3 的页头（空根叶页）",
+    body: "同构，只差 flags=0x02。这一页就是根 bucket 的根节点：node.read 读它得到 0 个 inode，此后的 Put 会在这里插入第一个元素。",
+    sym: "p.flags = leafPageFlag; p.count = 0",
+    blocks: [] },
+  { id: "p4", title: "第 5 步：一次 writeAt 加一次 fdatasync",
+    body: "缓冲里四页齐了，一次性交给内核。到这里文件长度从 0 变成 pageSize*4，但注意「交给内核」不等于「到了盘上」—— fdatasync 才是后者。崩在这行的前后，区别只在字节有没有落到盘片，不在缓冲里有没有内容。",
+    sym: "db.ops.writeAt(buf, 0); fdatasync(db)",
+    blocks: [] }
+];
+
+var state = { page: 4096, step: 0 };
+
+var left = document.getElementById("left");
+var right = document.getElementById("right");
+var explain = document.getElementById("explain");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+// 每页的「页头 + 关键字段」非零块集合。块尺寸 8 字节。
+function nonZeroBlocks(page) {
+  var s = new Set();
+  // 页 0 / 页 1：页头 16 字节 = 块 0,1 的相对位置
+  [0, 1].forEach(function (pg) {
+    var base = pg * (page / 8);
+    s.add(base + 0);            // id 的低 8 字节（页 0 为 0，页 1 为 1）
+    s.add(base + 1);            // flags + count + overflow
+    s.add(base + 2);            // meta.magic + version
+    s.add(base + 3);            // pageSize + flags
+    s.add(base + 4); s.add(base + 5);  // root.root + root.sequence
+    s.add(base + 6);            // freelist
+    s.add(base + 7);            // pgid + txid 低
+    s.add(base + 8);            // txid 高 + checksum 低
+    s.add(base + 9);            // checksum 高
+  });
+  // 页 2：页头里的 id 与 flags
+  var b2 = 2 * (page / 8);
+  s.add(b2 + 0); s.add(b2 + 1);
+  // 页 3：同构
+  var b3 = 3 * (page / 8);
+  s.add(b3 + 0); s.add(b3 + 1);
+  return s;
+}
+
+// 每步新写哪一块：给「橙块」用。这里用简化的映射：第 i 步只点亮对应的页头/meta 块。
+function stepBlocks(step, page) {
+  var base = 0;
+  if (step === 0) base = 0;
+  else if (step === 1) base = page / 8;
+  else if (step === 2) base = 2 * (page / 8);
+  else if (step === 3) base = 3 * (page / 8);
+  else return new Set();
+  if (step <= 1) {
+    return new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(function (i) { return base + i; }));
+  }
+  return new Set([base + 0, base + 1]);
+}
+
+// 每个 8 字节块显示成一个格子；页大小 / 8 可能上千，只画「前若干块 + 每页尾块」以保证可读。
+function cellsFor(page) {
+  var perPage = page / 8;
+  var out = [];
+  for (var p = 0; p < 4; p++) {
+    out.push({ page: p, idx: 0, label: "p" + p + "·0" });
+    out.push({ page: p, idx: 1, label: "p" + p + "·1" });
+    out.push({ page: p, idx: 9, label: "p" + p + "·9" });
+    out.push({ page: p, idx: perPage - 1, label: "p" + p + "·末" });
+  }
+  return out;
+}
+
+function render() {
+  var page = state.page;
+  var step = state.step;
+  var nz = nonZeroBlocks(page);
+  var hot = stepBlocks(step, page);
+  var cells = cellsFor(page);
+
+  left.innerHTML = cells.map(function (c) {
+    return '<div class="byte">' + c.label + "</div>";
+  }).join("");
+
+  var perPage = page / 8;
+  right.innerHTML = cells.map(function (c) {
+    var abs = c.page * perPage + c.idx;
+    var isNz = (step >= 4) ? nz.has(abs) :
+      ((c.page === 0 && step >= 0) || (c.page === 1 && step >= 1) ||
+       (c.page === 2 && step >= 2) || (c.page === 3 && step >= 3)) && nz.has(abs);
+    var cls = "byte";
+    if (isNz) cls += " nz";
+    if (hot.has(abs)) cls += " atnz hot";
+    return '<div class="' + cls + '">' + c.label + "</div>";
+  }).join("");
+
+  var s = STEPS[step];
+  explain.innerHTML = '<div class="t">' + s.title + "</div>" +
+    '<div class="b">' + s.body + "</div>" +
+    '<div class="s">' + s.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(step);
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step >= STEPS.length - 1;
+}
+
+document.getElementById("pageSize").addEventListener("change", function (e) {
+  state.page = parseInt(e.target.value, 10);
+  render();
+});
+document.getElementById("prev").addEventListener("click", function () {
+  if (state.step > 0) { state.step -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (state.step < STEPS.length - 1) { state.step += 1; render(); }
+});
+document.getElementById("skip").addEventListener("click", function () {
+  state.step = STEPS.length - 1; render();
+});
+document.getElementById("reset").addEventListener("click", function () {
+  state = { page: 4096, step: 0 };
+  document.getElementById("pageSize").value = "4096";
+  render();
+});
+
+render();
+window.__viz = {
+  steps: STEPS, state: state,
+  go: function (i) { state.step = i; render(); },
+  nonzero: function () { return Array.from(nonZeroBlocks(state.page)).sort(function (a, b) { return a - b; }); }
+};
+</script>
+</body>
+</html>
