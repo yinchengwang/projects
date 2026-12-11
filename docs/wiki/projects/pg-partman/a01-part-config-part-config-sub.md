@@ -95,12 +95,14 @@ refs:
 
 必填情况同样更宽松：28 列里 14 个 `NOT NULL`，而且 `sub_parent` 反而不是 `NOT NULL`（它靠主键隐式保证非空）。这是 PostgreSQL 的常规写法，读表定义时容易误判成"外键列可以为空"。
 
-### 三个后置 CHECK 与两个后置约束
+### 五个后置约束，每个都在两张表上各来一遍
 
-`tables.sql` 的结构是"先建表、再建函数、最后补约束"，原因是**约束里要调用 PL/pgSQL 函数，函数必须先存在**。于是 `part_config` 定义完一百多行之后，又被追加了两类东西：
+`tables.sql` 的结构是"先建表、再建视图与函数、最后补约束"，原因是**约束里要调用 PL/pgSQL 函数，函数必须先存在**。于是两张表定义完之后，中间隔了一个 `table_privs` 视图和三个检查函数，才被追加了五对约束：
 
-1. **两个跨列 CHECK**：`control_constraint_col_chk` 用 `(constraint_cols @> ARRAY[control]) <> true` 禁止控制列同时出现在附加约束列里——否则 `apply_constraints()` 会给控制列再加一遍 min/max 检查，与声明式分区自带的边界检查重复，白白增加规划开销。`retention_schema_not_empty_chk` 挡的是 `retention_schema <> ''`。
-2. **三个值域 CHECK**：`check_automatic_maintenance_value()` 限定 `on` / `off`（刻意用 `text` 而不是 `boolean`，注释写明是为了将来能加新值）；`check_epoch_type()` 限定 `none` / `seconds` / `milliseconds` / `microseconds` / `nanoseconds` 五档；`check_partition_type()` 限定 `range` / `list`，源码里那行注释写着"Allow hash in future update"。三个函数都是 `IMMUTABLE`，所以可以被 CHECK 直接调用——这一点很关键，`IMMUTABLE` 不是性能修饰，而是**让函数能进约束的前提**。
+1. **两条跨列 CHECK**（各一对）：`control_constraint_col_chk` 用 `(constraint_cols @> ARRAY[control]) <> true` 禁止控制列同时出现在附加约束列里——否则 `apply_constraints()` 会给控制列再加一遍 min/max 检查，与声明式分区自带的边界检查重复，白白增加规划开销。`retention_schema_not_empty_chk` 挡的是 `retention_schema <> ''`。
+2. **三条值域 CHECK**（各一对）：`check_automatic_maintenance_value()` 限定 `on` / `off`（刻意用 `text` 而不是 `boolean`，注释写明是为了将来能加新值）；`check_epoch_type()` 限定 `none` / `seconds` / `milliseconds` / `microseconds` / `nanoseconds` 五档；`check_partition_type()` 限定 `range` / `list`，源码里那行注释写着"Allow hash in future update"。三个函数都是 `IMMUTABLE`，所以可以被 CHECK 直接调用——这一点很关键，`IMMUTABLE` 不是性能修饰，而是**让函数能进约束的前提**。
+
+两批加起来是五对、十条约束，每一条都在 `part_config` 与 `part_config_sub` 上各写一遍。这个"成对"不是冗余，而是因为两张表的列名不同（`retention_schema` 与 `sub_retention_schema`），函数不能直接复用同一行 DDL；但也正因为是逐字复制的两份，**它们之间没有任何机制保证同步**——加了一条新约束却只写父表那边，门禁查不出来。
 
 `retention_schema_not_empty_chk` 有个必须说清的细节：`NULL <> ''` 的结果是 `NULL`，而 CHECK 只在结果为 `false` 时拒绝。所以这条约束只管住了"写空字符串"这一种错误，**留 `NULL` 是合法的**。它不是"retention_schema 必须有值"的检查，写成后者会让人以为默认配置有错。
 
@@ -317,7 +319,7 @@ WHERE parent_table = %L;
 | `sql/functions/check_subpart_sameconfig.sql` | `sub_maintenance_order` | 25 列里有、23 列复制清单里没有的两列之一 |
 | `sql/functions/create_partition_time.sql` | `create_partition_time` | 建完子父表后回写 11 列到 `part_config` |
 | `sql/functions/create_partition_time.sql` | `sub_retention_keep_table` | 回写清单里的保留期分支列 |
-| `sql/functions/create_partition_time.sql` | `retention_keep_publication` | 回写清单里的发布相关列（5.4 起） |
+| `sql/functions/create_partition_time.sql` | `retention_keep_publication` | 回写清单里的发布相关列（5.1.0 随 `maintenance_order` 一起加） |
 | `sql/functions/run_maintenance.sql` | `v_tables_list_sql` | 拼出快照 SQL：只取 `on` 且未撤销，按 `maintenance_order` 升序 NULL 最后 |
 | `sql/functions/run_maintenance.sql` | `maintenance_order` | 维护顺序列，同时是排序键 |
 | `sql/functions/run_maintenance.sql` | `automatic_maintenance` | `on` / `off` 的扫描过滤条件 |
