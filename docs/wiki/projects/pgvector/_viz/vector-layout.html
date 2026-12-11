@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Vector 的四段布局：8 字节头之后才是 float 数组</title>
+<!-- viz: project=pgvector feature=vector-varlena
+     source: src/vector.h#Vector
+     source: src/vector.h#VECTOR_SIZE
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#f3d9a4;--dim:#bfe0d2;--unused:#e6e6e6;--data:#8fc9b6;--data2:#a8d5c3;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px}
+  .toolbar label{color:var(--muted)}
+  input[type=range]{width:150px;accent-color:#176b55}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;
+        color:#8a9a98;padding-left:3px;line-height:16px}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 5px;
+        overflow:hidden;cursor:pointer;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.head{background:var(--head)}
+  .cell.dim{background:var(--dim)}
+  .cell.unused{background:var(--unused)}
+  .cell.data{background:var(--data)}
+  .cell.data-alt{background:var(--data2)}
+  .cell.more{background:repeating-linear-gradient(45deg,#eef4f2,#eef4f2 5px,#e2ece9 5px,#e2ece9 10px);
+             color:#7b8f8b;font-size:10px;justify-content:center;align-items:center}
+  .cell:hover{outline:2px solid var(--hot);outline-offset:-2px;z-index:2}
+  .cell.hot{outline:2px solid var(--hot);outline-offset:-2px;z-index:2}
+  .hex{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+       padding:9px 11px;display:flex;flex-wrap:wrap;gap:3px;font:10px/1 Consolas,monospace}
+  .hb{width:28px;text-align:center;padding:4px 0;border-radius:3px;background:#fff;
+      border:1px solid var(--line);color:#3d5a55}
+  .hb.h{background:var(--head);border-color:#d9b98a}
+  .hb.d{background:var(--dim);border-color:#95c3b0;font-weight:700}
+  .hb.u{background:var(--unused);border-color:#c9c9c9}
+  .hb.x{background:var(--data);border-color:#7ab8a2}
+  .hexnote{font-size:10px;color:#8a9a98;margin-top:5px}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:66px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .legend{display:flex;gap:13px;margin-top:11px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.dim{background:var(--dim)}
+  .sw.unused{background:var(--unused)}.sw.data{background:var(--data)}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Vector —— 4 字节长度头 + 2 字节维数 + 2 字节保留位 + float 数组</h2>
+<div class="sub">拖动滑块改维数，看 <code>x[]</code> 怎么跟着长。点任一字段看它是什么、占几个字节、偏移多少。</div>
+
+<div class="toolbar">
+  <label for="dimR">维数</label>
+  <input type="range" id="dimR" min="1" max="12" value="3">
+  <b id="dimV">3</b>
+  <button type="button" data-dim="1">1</button>
+  <button type="button" data-dim="3">3</button>
+  <button type="button" data-dim="8">8</button>
+  <button type="button" data-dim="12">12</button>
+</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+
+<div class="hex" id="hex"></div>
+<div class="hexnote" id="hexnote"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw head"></i><code>vl_len_</code> 4 B（含头总长）</span>
+  <span><i class="sw dim"></i><code>dim</code> 2 B</span>
+  <span><i class="sw unused"></i><code>unused</code> 2 B</span>
+  <span><i class="sw data"></i><code>x[]</code> 4 B/维</span>
+</div>
+
+<div class="note">
+  <b>偏移 8 是算出来的，不是写死的</b>：<code>float</code> 要求 4 字节对齐，而 4+2+2 正好等于 8，
+  所以头尾之间<b>没有 padding</b>。<code>VECTOR_SIZE(dim)</code> 写成
+  <code>add_size(offsetof(Vector, x), mul_size(sizeof(float), dim))</code>，
+  起点让编译器自己算；位移推导见下方 hex 视图 —— 长度字是 <code>总长 &lt;&lt; 2</code>。
+</div>
+
+<script>
+// 真实字段：偏移由 C 对齐规则推出，不是猜的。
+var HEADER = [
+  { name: "vl_len_", type: "int32", size: 4, offset: 0, cls: "head",
+    note: "varlena 长度头。存的是含这 4 字节在内的总长，写之前左移两位（低两位是短头/压缩标志）。注释里写着 do not touch directly。" },
+  { name: "dim", type: "int16", size: 2, offset: 4, cls: "dim",
+    note: "维数。也是元素个数 —— vector 的维度与元素数恒等，所以不需要单独的 nnz 字段。上限 16000 由 VECTOR_MAX_DIM 卡，不是 int16 的 32767。" },
+  { name: "unused", type: "int16", size: 2, offset: 6, cls: "unused",
+    note: "保留位，永远 0。二进制格式里会被校验：vector_recv 读到非 0 直接报 expected unused to be 0。它挡的是协议错位，也是将来加版本号最自然的落点。" }
+];
+
+var dim = 3;
+
+var row = document.getElementById("row");
+var ruler = document.getElementById("ruler");
+var detail = document.getElementById("detail");
+var hexBox = document.getElementById("hex");
+var hexNote = document.getElementById("hexnote");
+
+function totalSize(d) { return 8 + 4 * d; }
+
+function render() {
+  var total = totalSize(dim);
+  row.innerHTML = "";
+
+  HEADER.forEach(function (f) {
+    var c = document.createElement("div");
+    c.className = "cell " + f.cls;
+    c.style.width = (f.size / total * 100) + "%";
+    c.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' +
+      f.type + " · " + f.size + "B</span>";
+    c.addEventListener("click", function () { show(f); });
+    c.addEventListener("mouseenter", function () { show(f); });
+    row.appendChild(c);
+  });
+
+  // x[] 每个元素一格；超过 6 个就把后面的折成一段省略
+  var showMax = 6;
+  var shown = Math.min(dim, showMax);
+  for (var i = 0; i < shown; i++) {
+    (function (idx) {
+      var c = document.createElement("div");
+      c.className = "cell " + (idx % 2 ? "data-alt" : "data");
+      c.style.width = (4 / total * 100) + "%";
+      c.innerHTML = '<span class="name">x[' + idx + ']</span><span class="type">4B</span>';
+      var f = { name: "x[" + idx + "]", type: "float", size: 4, offset: 8 + idx * 4, cls: "data",
+        note: "第 " + idx + " 个分量，单精度。偏移 " + (8 + idx * 4) + " 起 4 个字节。整段元素区永远是紧跟在头后面的 dim * 4 字节，中间没有分隔符、没有对齐填充。" };
+      c.addEventListener("click", function () { show(f); });
+      c.addEventListener("mouseenter", function () { show(f); });
+      row.appendChild(c);
+    })(i);
+  }
+  if (dim > showMax) {
+    var m = document.createElement("div");
+    m.className = "cell more";
+    m.style.width = ((dim - showMax) * 4 / total * 100) + "%";
+    m.textContent = "…还有 " + (dim - showMax) + " 个";
+    m.addEventListener("click", function () {
+      show({ name: "x[" + showMax + "…" + (dim - 1) + "]", type: "float", size: (dim - showMax) * 4,
+        offset: 8 + showMax * 4, cls: "data",
+        note: "省略的 " + (dim - showMax) + " 个分量，共 " + ((dim - showMax) * 4) + " 字节。它们与前面的元素完全同构，只是图上放不下。" });
+    });
+    row.appendChild(m);
+  }
+
+  // 刻度
+  ruler.innerHTML = "";
+  var step = total > 40 ? 16 : 4;
+  for (var off = 0; off <= total; off += step) {
+    var t = document.createElement("div");
+    t.className = "tick";
+    t.style.left = (off / total * 100) + "%";
+    t.textContent = off;
+    ruler.appendChild(t);
+  }
+
+  renderHex();
+  document.getElementById("hexnote").textContent =
+    "偏移 0–" + (total - 1) + "，共 " + total + " 字节 = 8 + 4 × " + dim +
+    "。头里的长度字存的是 " + total + "（左移两位后写进 32 位字）。";
+}
+
+function f32hex(v) {
+  var b = new ArrayBuffer(4);
+  new DataView(b).setFloat32(0, v, true);
+  var u = new Uint8Array(b), out = [];
+  for (var i = 0; i < 4; i++) out.push(u[i].toString(16).toUpperCase().padStart(2, "0"));
+  return out;
+}
+
+function renderHex() {
+  // 用 dim<=4 的真实值举例：0.5 / -1.5 / 2 / -0.25，其余补 0
+  var vals = [0.5, -1.5, 2, -0.25];
+  var total = totalSize(dim);
+  var bytes = [];
+  // 长度字是 (总长 << 2)：低两位留给"1 字节短头"与"行内压缩"标志
+  var word = (total << 2) >>> 0;
+  bytes.push({ v: (word & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "h" });
+  bytes.push({ v: ((word >>> 8) & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "h" });
+  bytes.push({ v: ((word >>> 16) & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "h" });
+  bytes.push({ v: ((word >>> 24) & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "h" });
+  bytes.push({ v: (dim & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "d" });
+  bytes.push({ v: ((dim >> 8) & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "d" });
+  bytes.push({ v: "00", c: "u" });
+  bytes.push({ v: "00", c: "u" });
+  for (var i = 0; i < Math.min(dim, 4); i++) {
+    f32hex(vals[i]).forEach(function (h) { bytes.push({ v: h, c: "x" }); });
+  }
+  if (dim > 4) {
+    for (var k = 4; k < dim; k++) {
+      f32hex(0).forEach(function (h) { bytes.push({ v: h, c: "x" }); });
+    }
+  }
+  hexBox.innerHTML = bytes.map(function (b) {
+    return '<span class="hb ' + b.c + '">' + b.v + "</span>";
+  }).join("");
+}
+
+function show(f) {
+  detail.innerHTML =
+    '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " – " + (f.offset + f.size - 1) + "</div>" +
+    "<div>" + f.note + "</div>";
+}
+
+document.getElementById("dimR").addEventListener("input", function (e) {
+  dim = parseInt(e.target.value, 10);
+  document.getElementById("dimV").textContent = dim;
+  render();
+  show(HEADER[1]);
+});
+Array.prototype.forEach.call(document.querySelectorAll("button[data-dim]"), function (b) {
+  b.addEventListener("click", function () {
+    dim = parseInt(b.dataset.dim, 10);
+    document.getElementById("dimR").value = dim;
+    document.getElementById("dimV").textContent = dim;
+    render();
+    show(HEADER[1]);
+  });
+});
+
+render();
+show(HEADER[0]);
+
+window.__viz = {
+  header: HEADER,
+  totalSize: totalSize,
+  sizes: { dim3: totalSize(3), dim1536: totalSize(1536), dim16000: totalSize(16000) },
+  setDim: function (d) {
+    dim = Math.max(1, Math.min(12, d));
+    document.getElementById("dimR").value = dim;
+    document.getElementById("dimV").textContent = dim;
+    render();
+  },
+  getDim: function () { return dim; }
+};
+</script>
+</body>
+</html>

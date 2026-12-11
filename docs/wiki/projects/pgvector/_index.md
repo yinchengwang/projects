@@ -7,6 +7,15 @@ license: NOASSERTION
 language: C
 stars: 23784
 stars_as_of: 2026-11-23
+refs:
+  - path: src/vector.c
+    symbols: [_PG_init]
+  - path: src/halfvec.c
+    symbols: [halfvec_in]
+  - path: src/sparsevec.c
+    symbols: [sparsevec_in]
+  - path: src/bitvec.c
+    symbols: [hamming_distance]
 ---
 
 # pgvector

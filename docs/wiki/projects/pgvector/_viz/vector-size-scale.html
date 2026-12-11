@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条 vector 占多少字节：与页、TOAST、varlena 上限的位置关系</title>
+<!-- viz: project=pgvector feature=vector-varlena
+     source: src/vector.h#VECTOR_MAX_DIM
+     source: src/vector.h#VECTOR_SIZE
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#f3d9a4;--data:#8fc9b6;--toast:#c9dcef;--page:#e5d9f2;
+    --over:#f5cfc6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .16s ease;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.data{background:var(--data)}
+  .seg.over{background:repeating-linear-gradient(45deg,#f7d9d2,#f7d9d2 5px,#f0c6bc 5px,#f0c6bc 10px)}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:8px;margin-top:13px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:14px;color:#14705a}
+  .stat span{font-size:10px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .stat.bad b{color:#b04a36}
+  .meters{margin-top:13px}
+  .meter{margin-bottom:8px}
+  .meter .cap{display:flex;justify-content:space-between;font-size:10.5px;color:#5d716e;margin-bottom:3px}
+  .meter .bar{position:relative;height:14px;border:1px solid #c9dcd6;border-radius:5px;
+              background:var(--paper);overflow:hidden}
+  .meter .fill{height:100%;background:linear-gradient(90deg,#8fc9b6,#4f9d78);
+               transition:width .18s ease}
+  .meter .fill.hi{background:linear-gradient(90deg,#f0c6bc,#d0604f)}
+  .meter .fill.mid{background:linear-gradient(90deg,#f7e2bd,#d9a24f)}
+  .meter .who{position:absolute;top:0;right:5px;font-size:9px;line-height:14px;color:#3c5250}
+  .legend{display:flex;gap:13px;margin-top:12px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.data{background:var(--data)}
+  .sw.over{background:repeating-linear-gradient(45deg,#f7d9d2,#f7d9d2 4px,#f0c6bc 4px,#f0c6bc 8px)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>单条 vector 的字节数，和三条上限比一比</h2>
+<div class="sub">换成不同维度，看 <code>8 + 4 × dim</code> 什么时候越过 8 KB 页、什么时候逼近 varlena 的 30 位长度上限。</div>
+
+<div class="toolbar">
+  <label for="dimSel">维数</label>
+  <select id="dimSel">
+    <option value="3">3（短头压缩区）</option>
+    <option value="30">30（短头临界）</option>
+    <option value="1536">1536（常见模型）</option>
+    <option value="2000">2000（索引上限）</option>
+    <option value="4000">4000（halfvec 索引上限）</option>
+    <option value="16000" selected>16000（VECTOR_MAX_DIM）</option>
+  </select>
+  <button type="button" id="cycle">换个维度</button>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>0 B</span><span id="mid"></span><span id="end"></span></div>
+
+<div class="stats" id="stats"></div>
+
+<div class="meters" id="meters"></div>
+
+<div class="legend">
+  <span><i class="sw head"></i>8 字节头</span>
+  <span><i class="sw data"></i>float 元素区</span>
+  <span><i class="sw over"></i>超出 8 KB 页的部分（要 TOAST 出行）</span>
+</div>
+
+<div class="note">
+  <b>三条上限别混成一个数</b>：值层面能到 16000 维（<code>VECTOR_MAX_DIM</code>，受 <code>int16 dim</code> 与
+  TOAST 切块成本双重约束）；HNSW / IVFFlat 只到 2000 维，因为「元素头 + 向量体」要塞进一个 8 KB 页；
+  varlena 的长度字有 30 位，能表示约 1 GB，64008 字节离它还有四个数量级。
+  图里超出 8192 的部分不是「存不下」，而是「必须搬到 TOAST 附属表」。
+</div>
+
+<script>
+var META = {
+  3:     { note: "1 字节短头区：20 B 会被压成 17 B" },
+  30:    { note: "短头临界：VARATT_CAN_MAKE_SHORT 恰好还成立" },
+  1536:  { note: "常见 embedding 维度，已超一页" },
+  2000:  { note: "HNSW/IVFFlat 的维度上限" },
+  4000:  { note: "halfvec 索引上限（每维 2 字节）" },
+  16000: { note: "VECTOR_MAX_DIM，值层面的上限" }
+};
+var BLCKSZ = 8192;
+var VARLENA_MAX = (1 << 30) - 1;   // 30 位长度字段
+var dim = 16000;
+
+var track = document.getElementById("track");
+
+function render() {
+  var size = 8 + 4 * dim;
+  var inPage = Math.min(size, BLCKSZ);
+  var over = Math.max(size - BLCKSZ, 0);
+
+  // 未标定前用「页尺度」画：0..max(size, 8192) 映射到整条
+  var scaleMax = Math.max(size, BLCKSZ);
+  var segs = [
+    { cls: "head", label: "头", num: "8 B", bytes: 8 },
+    { cls: size <= BLCKSZ ? "data" : "data", label: "float × " + dim,
+      num: (4 * dim) + " B", bytes: 4 * dim }
+  ];
+  if (over > 0) {
+    segs = [
+      { cls: "head", label: "头", num: "8 B", bytes: 8 },
+      { cls: "data", label: "页内部分", num: inPage + " B", bytes: inPage - 8 },
+      { cls: "over", label: "出行", num: over + " B", bytes: over }
+    ];
+  }
+
+  track.innerHTML = segs.map(function (s) {
+    var pct = (s.bytes / scaleMax * 100).toFixed(3);
+    var wide = s.bytes >= scaleMax * 0.08;
+    return '<div class="seg ' + s.cls + '" style="flex:0 0 ' + pct + '%" title="' +
+      s.label + " " + s.num + '">' +
+      (wide ? '<span class="lbl">' + s.label + '</span><span class="num">' + s.num + "</span>" : "") +
+      "</div>";
+  }).join("");
+
+  document.getElementById("mid").textContent = "8 KB 页边界 " + BLCKSZ + " B";
+  document.getElementById("end").textContent = "一条值 " + size + " B";
+
+  var toastChunks = Math.ceil(size / 1996);   // TOAST 单块约 2 KB 量级
+  var pageLoad = (inPage / BLCKSZ * 100).toFixed(1);
+  var stats = [
+    { v: size + " B", s: "单值总长", cls: size > BLCKSZ ? "warn" : "" },
+    { v: dim, s: "维数" },
+    { v: (4 * dim) + " B", s: "元素区" },
+    { v: size > BLCKSZ ? "要 TOAST" : "可内联", s: size > BLCKSZ ? "超过一个页" : "单页装得下",
+      cls: size > BLCKSZ ? "warn" : "" },
+    { v: toastChunks, s: "TOAST 块数（约）", cls: toastChunks > 32 ? "bad" : "" }
+  ];
+  document.getElementById("stats").innerHTML = stats.map(function (x) {
+    return '<div class="stat ' + (x.cls || "") + '"><b>' + x.v + "</b><span>" + x.s + "</span></div>";
+  }).join("");
+
+  // HNSW 元素元组 = MAXALIGN(72 字节元素头 + 向量体) + 4 字节 line pointer
+  var etup = Math.ceil((72 + size) / 8) * 8 + 4;
+  var meters = [
+    { name: "8 KB 页（BLCKSZ）", val: size, max: BLCKSZ },
+    { name: "HNSW 元素元组可用 8156 B", val: etup, max: 8156 },
+    { name: "varlena 30 位长度上限 (1 GB)", val: size, max: VARLENA_MAX }
+  ];
+  document.getElementById("meters").innerHTML = meters.map(function (m) {
+    var p = Math.min(100, m.val / m.max * 100);
+    var cls = p >= 98 ? "hi" : (p >= 70 ? "mid" : "");
+    return '<div class="meter"><div class="cap"><span>' + m.name + '</span><span>' +
+      (m.val > m.max ? "超出 " + (m.val - m.max) + " B" : (100 - p).toFixed(1) + "% 余量") +
+      '</span></div><div class="bar"><div class="fill ' + cls + '" style="width:' + p.toFixed(2) +
+      '%"></div><span class="who">' + p.toFixed(1) + '%</span></div></div>';
+  }).join("");
+}
+
+document.getElementById("dimSel").addEventListener("change", function (e) {
+  dim = parseInt(e.target.value, 10);
+  render();
+});
+
+var order = [3, 30, 1536, 2000, 4000, 16000];
+document.getElementById("cycle").addEventListener("click", function () {
+  var i = order.indexOf(dim);
+  dim = order[(i + 1) % order.length];
+  document.getElementById("dimSel").value = String(dim);
+  render();
+});
+
+render();
+
+window.__viz = {
+  sizes: {
+    dim3: 8 + 4 * 3,
+    dim30: 8 + 4 * 30,
+    dim1536: 8 + 4 * 1536,
+    dim2000: 8 + 4 * 2000,
+    dim16000: 8 + 4 * 16000
+  },
+  blcksz: BLCKSZ,
+  varlenaMax: VARLENA_MAX,
+  shortHeaderLimit: 30,
+  setDim: function (d) {
+    dim = d;
+    var sel = document.getElementById("dimSel");
+    var ok = false;
+    Array.prototype.forEach.call(sel.options, function (o) {
+      if (parseInt(o.value, 10) === d) { sel.value = String(d); ok = true; }
+    });
+    if (!ok) { sel.value = "16000"; dim = 16000; }
+    render();
+  },
+  getDim: function () { return dim; }
+};
+</script>
+</body>
+</html>

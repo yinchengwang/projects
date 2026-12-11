@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文本 '[1,2,3]' 到 InitVector 缓冲：谁写了哪一段</title>
+<!-- viz: project=pgvector feature=vector-varlena
+     source: src/vector.c#vector_in
+     source: src/vector.c#InitVector
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --stack:#e5d9f2;--head:#f3d9a4;--dim:#bfe0d2;--unused:#e6e6e6;--data:#8fc9b6;
+    --empty:#eef4f2;--hot:#d0604f;--done:#4f9d78;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .row{margin-bottom:10px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;transition:background .12s}
+  .cell.stack{background:var(--stack)}
+  .cell.head{background:var(--head)}
+  .cell.dim{background:var(--dim);font-weight:700}
+  .cell.unused{background:var(--unused)}
+  .cell.data{background:var(--data)}
+  .cell.empty{background:var(--empty);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell.zero{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}
+
+  .textarea{margin-top:4px;font:11px/1.5 Consolas,monospace;background:var(--paper);
+            border:1px solid var(--line);border-radius:6px;padding:7px 9px;color:#3d5a55}
+  .textarea .caret{background:#f8dfd7;box-shadow:inset 0 -2px 0 var(--hot);border-radius:2px}
+
+  .bar{display:flex;gap:12px;align-items:center;margin-top:9px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 vector_in：从文本到 20 字节的 Vector</h2>
+<div class="sub">五步看出两段式解析——先在栈上解析，再一次性搬进 <code>palloc0</code> 出来的缓冲。</div>
+
+<div class="row">
+  <div class="lbl">栈上的 float x[16000] —— 解析目标，只用到前 dim 个</div>
+  <div class="strip" id="stack"></div>
+</div>
+<div class="row">
+  <div class="lbl">InitVector 返回的缓冲 —— 8 字节头 + 3 × 4 字节元素</div>
+  <div class="strip" id="heap"></div>
+</div>
+<div class="row">
+  <div class="lbl">输入文本</div>
+  <div class="textarea" id="text">'[0.5, -1.5, 2]'</div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么不一边解析一边往堆里写</b>：解析时 <code>dim</code> 还不知道，<code>VECTOR_SIZE</code> 算不出来。
+  要么先扫一遍数逗号（解析两遍），要么 <code>repalloc</code> 反复扩（每次可能搬家）。
+  栈上定长数组 + 解析完一次分配，是这两条之外的第三条路——代价是每次调用固定吃 64 KB 栈。
+</div>
+
+<script>
+var VALUES = [0.5, -1.5, 2];
+var TOTAL_DIM = 3;
+var STEPS = [
+  { title: "第 1 步：在栈上开定长数组，准备解析",
+    body: "vector_in 的第一行是 float x[VECTOR_MAX_DIM]，即 16000 个 float，64 KB 栈空间。此刻 dim 是 0，缓冲里什么都没有——这一步只是把空间准备好，一个字节的场景内存都还没动。",
+    sym: "float x[VECTOR_MAX_DIM]; int dim = 0;",
+    caret: [0, 1], hotStack: [], hotHeap: [], fill: 0 },
+  { title: "第 2 步：跳过 '[', 用 strtof 逐个解数",
+    body: "游标 pt 先跳过空白，要求首字符是 '['，否则报 invalid input syntax。然后进循环：strtof(pt, &stringEnd) 解一个值、CheckElement 查 NaN 与 Inf、写进 x[dim++]，再把 pt 推到 stringEnd。三个数就是三轮。",
+    sym: "val = strtof(pt, &stringEnd); x[dim++] = val;",
+    caret: [1, 17], hotStack: [0, 1, 2], hotHeap: [], fill: 3 },
+  { title: "第 3 步：CheckDim 与 CheckExpectedDim 双重对账",
+    body: "解析完先 CheckDim(3)：小于 1 报错、大于 16000 报错。再 CheckExpectedDim(typmod, 3)：typmod 是 -1（列声明成 vector 无维度）就直接过；是 5 就报 expected 5 dimensions, not 3。这一层校验发生在分配之前，所以非法输入不会留下一块半成品内存。",
+    sym: "CheckDim(dim); CheckExpectedDim(typmod, dim);",
+    caret: [17, 18], hotStack: [0, 1, 2], hotHeap: [], fill: 3 },
+  { title: "第 4 步：InitVector 分配并写头",
+    body: "palloc0(20) 拿到 20 字节全零；SET_VARSIZE(result, 20) 把头写成 20 左移两位的结果；result->dim = 3 补上维数；unused 靠 palloc0 的零，一个字都没写。此刻头已完整，三个元素还是 0——值是一个合法的零向量。",
+    sym: "result = palloc0(20); SET_VARSIZE(result, 20); result->dim = 3;",
+    caret: [19, 20], hotStack: [0, 1, 2], hotHeap: [0, 1, 2, 3], fill: 0 },
+  { title: "第 5 步：把栈上三个值搬进 x[]",
+    body: "一个 for 循环把 x[0..2] 逐个写进 result->x[i]。到这一步值才真正成型。之后返回 Datum，堆层可能再把它压成 1 字节短头（17 字节），而任何读取都必须走 DatumGetVector 展开回来。",
+    sym: "for (int i = 0; i < dim; i++) result->x[i] = x[i];",
+    caret: [20, 21], hotStack: [0, 1, 2], hotHeap: [4, 5, 6], fill: 3 }
+];
+
+var cur = 0;
+
+function renderStack(hot) {
+  var el = document.getElementById("stack");
+  var items = [];
+  for (var i = 0; i < 8; i++) {
+    var cls = "cell ";
+    var txt = "";
+    if (i < 3) {
+      cls += "stack";
+      txt = String(VALUES[i]);
+    } else {
+      cls += "empty";
+      txt = "—";
+    }
+    if (hot.indexOf(i) >= 0) cls += " hot";
+    items.push('<div class="' + cls + '" title="x[' + i + ']">' + txt + "</div>");
+  }
+  // 再加一个「… 还有 15992 个」的尾巴
+  items.push('<div class="cell empty" style="flex:3" title="x[8..15999]">… 剩下 15992 个未用</div>');
+  el.innerHTML = items.join("");
+}
+
+function renderHeap(hot) {
+  var el = document.getElementById("heap");
+  var s = STEPS[cur];
+  var items = [];
+  // 头三格：vl_len_ / dim / unused。第 2 步之前整块都还没分配
+  var allocated = cur >= 3;
+  var headTxt = allocated ? ["20<<2", "3", "0"] : ["—", "—", "—"];
+  var headCls = ["head", "dim", "unused"];
+  for (var h = 0; h < 3; h++) {
+    var cls = "cell " + (allocated ? headCls[h] : "empty");
+    if (hot.indexOf(h) >= 0) cls += " hot";
+    items.push('<div class="' + cls + '" style="flex:2" title="' + headCls[h] + '">' +
+      (allocated ? headTxt[h] : "未分配") + "</div>");
+  }
+  // 三个元素格
+  var filled = s.fill;
+  for (var i = 0; i < TOTAL_DIM; i++) {
+    var cls2 = "cell ";
+    var txt;
+    if (!allocated) { cls2 += "empty"; txt = "—"; }
+    else if (i < filled) { cls2 += "data"; txt = String(VALUES[i]); }
+    else { cls2 += "zero"; txt = "0"; }
+    if (hot.indexOf(i + 3) >= 0) cls2 += " hot";
+    items.push('<div class="' + cls2 + '" style="flex:3" title="x[' + i + ']">' + txt + "</div>");
+  }
+  el.innerHTML = items.join("");
+}
+
+function renderText(s) {
+  var el = document.getElementById("text");
+  var raw = "  [0.5, -1.5, 2]";
+  var a = s.caret[0], b = Math.min(s.caret[1], raw.length);
+  el.innerHTML = "&nbsp;" + raw.slice(0, a) +
+    '<span class="caret">' + raw.slice(a, b) + "</span>" + raw.slice(b);
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderStack(s.hotStack);
+  renderHeap(s.hotHeap);
+  renderText(s);
+
+  document.getElementById("bar").innerHTML =
+    '<span>VECTOR_MAX_DIM = 16000</span><span>·</span>' +
+    '<span>VECTOR_SIZE(3) = 8 + 4×3 = 20 B</span><span>·</span>' +
+    '<span>栈上数组 = 64000 B</span>';
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  values: VALUES,
+  dim: TOTAL_DIM,
+  totalSize: 8 + 4 * TOTAL_DIM,
+  stackBytes: 16000 * 4,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

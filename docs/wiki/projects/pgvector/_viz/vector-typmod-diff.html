@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>vector 到 vector(3) 的显式转换：只校验，不复制</title>
+<!-- viz: project=pgvector feature=vector-varlena
+     source: src/vector.c#vector
+     source: src/vector.c#CheckExpectedDim
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --head:#f3d9a4;--dim:#bfe0d2;--data:#8fc9b6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:13px}
+  @media (max-width:740px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .ptr{font-size:10px;color:#5d716e;font-family:Consolas,monospace;margin-bottom:6px;
+       background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 6px;
+       overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{width:30px;height:32px;display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        position:relative}
+  .byte:last-child{border-right:0}
+  .byte.h{background:var(--head)}
+  .byte.d{background:var(--dim);font-weight:700}
+  .byte.x{background:var(--data)}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.u{background:#e9e9e9}
+  .byte.read{box-shadow:inset 0 0 0 2px #d0604f;z-index:2}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px;width:24px}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.h{background:var(--head)}.sw.d{background:var(--dim)}.sw.x{background:var(--data)}
+  .sw.u{background:#e9e9e9}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>CAST(embedding AS vector(3))：进入与返回的是同一个指针</h2>
+<div class="sub">左边是入参的 20 字节，右边是返回值。三步看完整条路径：校验通过、指针原样返回、一个字节都没改。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>入参 <code>vec</code></h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="ptr" id="beforePtr"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>返回值 <code>PG_RETURN_POINTER(vec)</code></h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="ptr" id="afterPtr"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw h"></i>vl_len_</span>
+  <span><i class="sw u"></i>unused</span>
+  <span><i class="sw d"></i>dim</span>
+  <span><i class="sw x"></i>x[]</span>
+  <span><i class="sw chg"></i>被改写</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>零拷贝的代价是生命周期</b>：返回的指针可能是 <code>PG_DETOAST_DATUM</code> 刚复制出来的副本，
+  它挂在当前内存上下文上。存下来跨表达式使用就是悬空指针，而这类问题不会立刻崩，
+  只会在上下文重置之后读到别的数据。
+</div>
+
+<script>
+var BYTES = [
+  { v: "50", off: 0, cls: "h" }, { v: "00", off: 1, cls: "h" },
+  { v: "00", off: 2, cls: "h" }, { v: "00", off: 3, cls: "h" },
+  { v: "03", off: 4, cls: "d" }, { v: "00", off: 5, cls: "d" },
+  { v: "00", off: 6, cls: "u" }, { v: "00", off: 7, cls: "u" },
+  { v: "00", off: 8, cls: "x" }, { v: "00", off: 9, cls: "x" },
+  { v: "00", off: 10, cls: "x" }, { v: "3F", off: 11, cls: "x" },
+  { v: "00", off: 12, cls: "x" }, { v: "00", off: 13, cls: "x" },
+  { v: "C0", off: 14, cls: "x" }, { v: "BF", off: 15, cls: "x" },
+  { v: "00", off: 16, cls: "x" }, { v: "00", off: 17, cls: "x" },
+  { v: "00", off: 18, cls: "x" }, { v: "40", off: 19, cls: "x" }
+];
+
+var STEPS = [
+  {
+    title: "第 1 步：进来两个参数，值与 typmod",
+    body: "PG_GETARG_VECTOR_P(0) 先把 Datum 展开成 4 字节头形态——如果磁盘上是 1 字节短头，这一步会复制一份 20 字节的副本。第二个参数 typmod 是 3，来自列定义 vector(3)。此刻两边的字节完全一样，因为返回值还没产生。",
+    body2: "入参指针可能指向刚 detoast 出来的新副本，也可能指向原值——取决于调用时值的形态。",
+    beforeCls: null, afterCls: null,
+    stat: "入参 20 B · typmod = 3 · 尚未校验"
+  },
+  {
+    title: "第 2 步：CheckExpectedDim 对账",
+    body: "CheckExpectedDim(3, vec->dim) 只做一件事：typmod 不是 -1 且与 dim 不等就 ereport。这里 3 == 3，静默通过。注意校验发生在返回之前、复制之外——它读的是头里那个 dim 字段，不进元素区，也不碰长度字。",
+    body2: "如果 typmod 是 5，这一行会报 expected 5 dimensions, not 3，整个 CAST 失败。",
+    beforeCls: [4, 5], afterCls: null,
+    stat: "读 dim 一处 · 比较一次 · 无内存操作"
+  },
+  {
+    title: "第 3 步：PG_RETURN_POINTER(vec) 原样返回",
+    body: "最后一行把同一个指针交出去。没有 palloc、没有 memcpy、没有 SET_VARSIZE。左右两侧二十个字节逐字节相同，因为右边就是左边的地址。这就是为什么显式转换几乎免费——它只是一次校验。",
+    body2: "对照 vector_out：那里必须新分配一块缓冲，因为它要把二进制变成文本。转换函数不需要，因为值的表示没变。",
+    beforeCls: null, afterCls: null,
+    stat: "改动 0 字节 · 分配 0 次 · 指针相同"
+  }
+];
+
+var cur = 0;
+
+function renderBytes(container, hot, mode) {
+  var items = BYTES.map(function (b, i) {
+    var cls = "byte " + b.cls;
+    if (hot && hot.indexOf(i) >= 0) cls += " read";
+    return '<div class="' + cls + '" title="偏移 ' + b.off + '">' +
+      '<span class="off">' + b.off + "</span>" + b.v + "</div>";
+  });
+  items.splice(8, 0, '<div class="byte gap" title="x[0..2] 共 12 字节">…</div>');
+  container.innerHTML = items.join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderBytes(document.getElementById("before"), s.beforeCls);
+  renderBytes(document.getElementById("after"), s.afterCls);
+
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · 入参";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · 返回";
+  document.getElementById("beforePtr").textContent = "0x7f3a2c10 (示意)";
+  document.getElementById("afterPtr").textContent =
+    cur < 2 ? "（尚未返回）" : "0x7f3a2c10 —— 同一地址";
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="body" style="color:#5d716e;margin-top:5px">' + s.body2 + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  bytes: BYTES,
+  totalSize: BYTES.length,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
