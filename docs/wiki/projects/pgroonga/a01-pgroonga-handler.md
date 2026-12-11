@@ -278,7 +278,13 @@ pgroonga 这四道门全过：`amcanunique`、`amcaninclude`、`amcanmulticol` �
 					tag);
 ```
 
-**声明"支持唯一索引"，实现里直接报错。** 为什么？因为 `amcanunique = true` 在内核侧还管着另一件事：**唯一约束的检查策略**。当 AM 声明自己支持唯一索引时，内核在插入时会把 `checkUnique` 传给 `aminsert`，让 AM 自己判断重复；如果声明不支持，内核会退回用 `INSERT` 前先 `SELECT` 一遍的保守策略，那对 pgroonga 这种外部存储的索引是灾难性的（每次插入多一次全索引探测）。所以 pgroonga 选择：**能力位填 `true` 以拿到"我自己检查"的路径，然后在建索引时明确拒绝，避免给出一个它检查不了的正确性承诺**。
+**声明"支持唯一索引"，实现里直接报错。** 这两句放在一起看像是自相矛盾，但拆开看各有各的用途。
+
+`amcanunique` 在内核里只被三处读：`indexcmds.c` 建索引前的统一检查（`if (stmt->unique && !amRoutine->amcanunique) ereport(ERROR, ...)`）、`tablecmds.c` 里把它设成 `REPLICA IDENTITY` 的门槛（`(!indexRel->rd_indam->amcanunique || !indexRel->rd_index->indisunique)` 就报 "cannot use non-unique index as replica identity"）、以及 `amutils.c` 里给 `pg_index_column_has_property` 之类的属性查询返回 `can_unique`。**它不决定插入时由谁做唯一性检查**——那件事在内核里看的是索引自己的 `pg_index.indisunique` 与 `indimmediate`（`execIndexing.c` 里 `UNIQUE_CHECK_NO` / `PARTIAL` / `YES` 三档就是按这两项选的），与 AM 的能力位无关。
+
+所以这个 `true` 的真实效果是：**让 `CREATE UNIQUE INDEX ... USING pgroonga` 通过 `indexcmds.c` 那道统一检查，进入 `pgroonga_build`**，然后在 `pgroonga_build` 里被明确拒绝。为什么不在 `indexcmds.c` 就让它失败？因为两者的报错信息差别很大——能力位填 `false` 时用户看到的是内核的通用文案 `access method "pgroonga" does not support unique indexes`，看不出 pgroonga 是"没实现"还是"实现了但这次不适用"；填 `true` 之后用户看到的是 `pgroonga: [build] unique index isn't supported`，一眼知道是扩展主动拒绝。
+
+代价是这份"主动拒绝"只在一个入口生效。`pgroonga_insert` 的签名里确实收了 `IndexUniqueCheck checkUnique`，但函数体从头到尾没用过它——**如果哪天 `pgroonga_build` 里那道检查被绕过或漏掉**（比如通过某种不走 `ambuild` 的路径建出唯一索引），插入端不会替你检查重复，唯一性就静默失效了。所以这个 `true` 本质上是一份"靠 build 阶段单点拦截"的承诺，而不是一份有实现支撑的能力声明。
 
 结果是：`CREATE UNIQUE INDEX ... USING pgroonga` 的失败点不在 `indexcmds.c` 那条统一报错（那句会告诉你"这种方式不支持唯一索引"），而在 `pgroonga_build` 里的 `GRN_FUNCTION_NOT_IMPLEMENTED`——错误码走 `PGrnGrnRCToPGErrorCode` 映射成 `ERRCODE_FEATURE_NOT_SUPPORTED`，报错文本是 `pgroonga: [build] unique index isn't supported`。**同一件事，报错文案不一样，排查方向就完全不同**。
 
@@ -446,7 +452,7 @@ PGrnIndexIsPGroonga(Relation index)
 
 代价是：每一个 `true` 都是一份对用户的承诺，而其中 `amcanunique` 这个承诺并没有兑现——它在 `pgroonga_build` 里被显式拒绝，用户拿到的是一个"建唯一索引失败"的运行时错误，而不是建索引前的清晰提示。
 
-为什么还要这么填：`amcanunique = true` 同时控制**插入时的唯一性检查由谁负责**。声明 `true`，内核会把 `checkUnique` 传给 `aminsert`，pgroonga 就能走"我自己知道没有唯一约束"的快路径；声明 `false`，内核会退回保守策略，pgroonga 的每次插入都可能多一次索引探测。**用一个能力位的"名义声明"换来插入路径的实际性能，代价是把错误从 DDL 阶段推迟到 build 阶段。**
+为什么还要这么填：`amcanunique` 只有三个消费点（`CREATE INDEX` 的统一前置检查、`REPLICA IDENTITY` 的门槛、`pg_index_column_has_property` 之类的属性查询），**它不管插入时的重复判断**——那由索引自身的 `indisunique` / `indimmediate` 决定，与 AM 能力位无关。所以填 `true` 换来的不是插入性能，而是**"让唯一索引请求能走到 `pgroonga_build`，由扩展自己用更具体的话拒绝"**。若填 `false`，用户拿到的是内核的通用文案，反而分不清是"这个 AM 压根没打算支持"还是"这次的具体场景不适用"。**用一个能力位的名义声明换来一条更可读的报错，代价是这份拒绝只有一个拦截点，`pgroonga_insert` 里的 `checkUnique` 参数从头到尾没被用过。**
 
 ### 取舍二：返回 palloc 出来的结构体，而不是静态结构体
 

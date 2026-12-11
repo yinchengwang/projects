@@ -386,7 +386,7 @@ pg_cron 在 `_PG_init` 里注册的是一个**静态后台工作进程**，它�
 - [pg_duckdb 官方文档：Getting Started](https://github.com/duckdb/pg_duckdb/blob/main/README.md)：`shared_preload_libraries = 'pg_duckdb'` 的安装要求与 `CREATE EXTENSION` 的顺序，与本文第零步的守卫逐条对得上。
 - [PostgreSQL 文档：Client Connection Defaults（含 shared_preload_libraries）](https://www.postgresql.org/docs/current/runtime-config-client.html)：`shared_preload_libraries` 的官方语义与"改后需重启"的说明。
 - [PostgreSQL 文档：Writing Custom Scan Providers](https://www.postgresql.org/docs/current/custom-scan.html)：`CustomScanMethods` 与 `CustomExecMethods` 的字段契约，对应本文第四步的两份结构体。
-- [PostgreSQL 文档：Transaction Callbacks](https://www.postgresql.org/docs/current/xact.html)：`RegisterXactCallback` 的事件枚举与"`PRE_COMMIT` 里提交、`COMMIT` 里只放非关键清理"的语义要求。
+- [PostgreSQL 源码：access/xact.h](https://github.com/postgres/postgres/blob/master/src/include/access/xact.h)：`RegisterXactCallback`/`RegisterSubXactCallback` 的声明与 `XactEvent` 枚举，以及"`PRE_COMMIT` 里提交、`COMMIT` 里只放非关键清理"的注释出处。
 - [PostgreSQL 文档：Shared Memory and LWLocks](https://www.postgresql.org/docs/current/xfunc-c.html)：`RequestAddinShmemSpace`、`ShmemInitStruct` 与 `shmem_request_hook`/`shmem_startup_hook` 的调用时序。
 
 ## 与主核 / AI 的关系
