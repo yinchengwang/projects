@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>uni_api.c 到三个 init 的调用层次</title>
+<!-- viz: project=pg_tle feature=shared-preload-libraries
+     source: src/uni_api.c#_PG_init
+     source: src/tleextension.c#pg_tle_init
+     source: src/passcheck.c#passcheck_init
+     source: src/clientauth.c#clientauth_init
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --accent:#176b55;--hot:#176b55;--warn:#c8705c;--gate:#c8a05c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub b{color:#5d716e}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s,opacity .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .bx.gate{border-style:dashed;border-color:var(--gate);color:#7a6231}
+  .bx.gate .sm{color:#a08c58}
+  .bx.gate.hot{background:#8a6c2c;border-color:#8a6c2c;color:#fff}
+  .bx.gate.hot .sm{color:#f0e2c4}
+
+  .arrows{display:flex;justify-content:center;gap:18px;margin:5px 0;font-size:10px;
+          color:#8a9a98;flex-wrap:wrap;text-align:center}
+  .arrows .yes{color:#3ba17f}
+  .arrows .no{color:var(--warn)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:104px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .meta{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;
+                padding:3px 7px;display:inline-block;margin-bottom:6px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+       padding:1px 4px;border-radius:3px;color:#2c4a44}
+</style>
+</head>
+<body>
+<h2>调用层次 —— 三行初始化，各自装了什么</h2>
+<div class="sub"><code>_PG_init</code> 只做一件事：按固定顺序调三个子系统的 init。点任一模块看它在这个窗口里能做什么、<b>虚线框</b>是"看起来该做但故意不做"的动作。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="yes">↓ 只有 L0 的预加载窗口能改写钩子指针、能登记静态 worker</span>
+  <span class="no">✗ L3 的会话里做同样的事，只影响当前这一个进程</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>LOAD 'pg_tle'</code> 会被拒、而 <code>CREATE EXTENSION pg_tle</code> 反而能让钩子生效。
+  答案在层次上——钩子是 postmaster 地址空间里的函数指针，只有 L0 装的那一份会被所有后端继承；
+  L3 装的只改写当前进程，别的连接看不见。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L0", name: "postmaster 预加载窗口", desc: "进程树还没分叉，共享内存还没定尺寸", boxes: [
+    { id: "cfg", label: "postgresql.conf", sub: "shared_preload_libraries = 'pg_tle'",
+      title: "配置里的一个名字", meta: "L0 · PGC_POSTMASTER 参数在这里定型",
+      body: "postmaster 把 shared_preload_libraries 读成字符串，process_shared_preload_libraries() 把 _in_progress 置真，再按逗号切分逐个 load_file。此刻 pgtle.* 这七个参数的值都已可读——这正是 clientauth_init 能在窗口里读到 enable_clientauth 是 on 还是 off 的前提。",
+      sym: "SelectConfigFiles() → process_shared_preload_libraries()" },
+    { id: "dlopen", label: "internal_load_library", sub: "dlopen + magic + _PG_init",
+      title: "库被载入的那一刻", meta: "L0 · 三件事顺序固定",
+      body: "先 dlopen(RTLD_NOW|RTLD_GLOBAL)，再校验 PG_MODULE_MAGIC 与内核编译期那份逐字段相等，最后 dlsym 找 _PG_init 并调用。找不到 _PG_init 就什么都不做——不是每个预加载库都有初始化函数。",
+      sym: "dlsym(handle, \"_PG_init\")" },
+    { id: "pg_tle_init", label: "pg_tle_init", sub: "守卫 + PU 钩子",
+      title: "第一行带闸", meta: "L0 · 唯一做预加载检查的地方",
+      body: "两道闸：static inited 做幂等保护（同进程重入会把 prev_hook 覆盖成自己，钩子链自环）；!_in_progress 直接 ereport。EXEC_BACKEND 下子进程的静态变量重置，_PG_init 会照常重跑。过了闸才 prev_hook = ProcessUtility_hook; ProcessUtility_hook = PU_hook。",
+      sym: "if (!process_shared_preload_libraries_in_progress) ereport(ERROR, ...)" },
+    { id: "passcheck_init", label: "passcheck_init", sub: "无条件装密码钩子",
+      title: "开关不在 init 里判", meta: "L0 · 2 个 GUC + 内存请求 + 2 条钩子",
+      body: "注释写得很直白：always load password check hook to avoid restarts。钩子无条件装，开关在钩子体内读——所以 pgtle.enable_password_check 才能是 PGC_SIGHUP，改完下一次改密码就生效。同一函数里还挂了 shmem_startup_hook，PG15+ 再挂 shmem_request_hook。",
+      sym: "next_check_password_hook = check_password_hook; check_password_hook = passcheck_check_password_hook;" },
+    { id: "clientauth_init", label: "clientauth_init", sub: "两道闸 + N 个 worker",
+      title: "第一行带两道早退", meta: "L0 · 5 个 GUC + 2 条钩子 + N 条 worker 记录",
+      body: "先把 5 个参数定义完（定义参数本身不受闸限制，所以即使功能关着 SHOW 也看得到它们），再判 IsBinaryUpgrade、再判 enable_clientauth_feature == FEATURE_OFF。两个 return 都在挂钩子与登记 worker 之前，默认配置下这个函数定义完参数就结束。",
+      sym: "if (IsBinaryUpgrade) return; if (enable_clientauth_feature == FEATURE_OFF) return;" },
+    { id: "reg", label: "RegisterBackgroundWorker", sub: "回读链表核对",
+      title: "登记后自证", meta: "L0 · 函数返回 void，名额超了只 LOG",
+      body: "循环登记 clientauth_num_parallel_workers 个，每个只改 bgw_name 与 bgw_main_arg，然后遍历 BackgroundWorkerList 数 bgw_type 吻合的条目。不足就报错并 hint 调大 max_worker_processes——这次自证是扩展自己补的，不是内核保证的。",
+      sym: "RegisterBackgroundWorker(&worker) → for BGW_LIST_FOREACH(...)" }
+  ]},
+  { tag: "L1", name: "共享内存定尺寸", desc: "preload 窗口关闭之后、fork 之前", boxes: [
+    { id: "req", label: "RequestAddinShmemSpace", sub: "只报尺寸，不建结构",
+      title: "预加载阶段唯一的动作", meta: "L1 · 三个 init 里没有一次 ShmemInitStruct",
+      body: "两个子系统都只报「我要一把命名锁」和「我要多少字节」。尺寸由 *_shared_memsize() 统一返回 MAXALIGN(sizeof(...))，startup 阶段建结构时调同一个函数——两边必须一致，这是共享内存布局最容易出错的地方。",
+      sym: "RequestNamedLWLockTranche(name, 1); RequestAddinShmemSpace(size);" },
+    { id: "startup", label: "shmem_startup_hook 链", sub: "逆序执行，两个结构先后建",
+      title: "真正建结构的地方", meta: "L1 · clientauth 先跑，它调前驱才轮到 passcheck",
+      body: "passcheck_init 先装、clientauth_init 后装，所以链头是 clientauth_shmem_startup。它调 prev_shmem_startup_hook 才进 passcheck 的。两个 ShmemInitStruct 都在 AddinShmemInitLock 保护下完成，条件变量也在这一刻初始化。",
+      sym: "ShmemInitStruct(clientauth_shmem_name, size, &found)" }
+  ]},
+  { tag: "L2", name: "常驻进程与会话", desc: "进程树分叉之后", boxes: [
+    { id: "launcher", label: "clientauth_launcher_main", sub: "静态 worker 入口",
+      title: "worker 起来之后", meta: "L2 · 每个进程自己 dlopen、自己 dlsym",
+      body: "装 SIGHUP/SIGTERM、BackgroundWorkerUnblockSignals、BackgroundWorkerInitializeConnection(clientauth_db_name, NULL, 0)，然后进主循环扫队列。入口地址来自库名加函数名两个字符串，因为 Windows 上中间隔着一次 exec，函数地址在另一个地址空间里没有意义。",
+      sym: "LookupBackgroundWorkerFunction(\"pg_tle\", \"clientauth_launcher_main\")" },
+    { id: "create", label: "CREATE EXTENSION pg_tle", sub: "建 schema / 表 / C 函数",
+      title: "建元数据不装钩子", meta: "L2 · 成功了也不代表钩子是它装的",
+      body: "这段 SQL 只写目录项。它建 LANGUAGE C 函数时语言校验器会 dlopen 这个库并调 _PG_init，而此刻 _in_progress 为假——所以真没配预加载的话，CREATE EXTENSION 自己就会失败。反过来说，能建出 pgtle schema，说明至少有一个进程在窗口里加载过它。",
+      sym: "fmgr_c_validator → load_external_function(probin, prosrc, true, ...)", gate: true },
+    { id: "load", label: "LOAD 'pg_tle'", sub: "会话级加载",
+      title: "手写 LOAD 的下场", meta: "L2 · 同一条守卫，换了个时机",
+      body: "在任何已跑起来的集群里 LOAD，pg_tle_init 走 ereport 分支，后面两个 init 根本轮不到执行。这恰好是好事：它挡住了「同一个 postmaster 里出现第二份钩子安装」这种灾难。",
+      sym: "ereport(ERROR, ... \"pg_tle must be loaded via shared_preload_libraries\")", gate: true },
+    { id: "reload", label: "pg_reload_conf()", sub: "只改值，不重跑安装",
+      title: "SIGHUP 能做到与做不到的", meta: "L2 · 参数可重载 ≠ 功能可热开",
+      body: "pgtle.enable_password_check 两个方向改完即生效，因为钩子常驻、开关在体内读。pgtle.enable_clientauth 只有「开→关」能靠 reload 生效（钩子体内也有同一条判断）；「关→开」不行，因为默认 off 时钩子根本没装。两个参数长得几乎一样，命运完全不同。",
+      sym: "ProcessConfigFile(PGC_SIGHUP)", gate: true }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + (b.gate ? " gate" : "") +
+          '" data-id="' + b.id + '">' + b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + esc(b.title) + "</div>" +
+    '<div class="meta">' + esc(b.meta) + "</div>" +
+    '<div class="body">' + esc(b.body) + "</div>" +
+    '<div class="sym">' + esc(b.sym) + "</div>";
+}
+
+render();
+curId = "pg_tle_init"; render(); showDetail();
+
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); return boxes[id] || null; },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

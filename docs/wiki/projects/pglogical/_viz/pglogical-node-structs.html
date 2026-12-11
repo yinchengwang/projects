@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PGLogicalNode 与 PGlogicalInterface 的字段排布</title>
+<!-- viz: project=pglogical feature=topic01
+     source: pglogical_node.h#PGLogicalNode
+     source: pglogical_node.h#PGlogicalInterface
+     source: pglogical_node.h#PGLogicalLocalNode
+     kind: struct-layout
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hot:#8fd0b6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .picker{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
+  .picker button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                 padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .picker button:hover{border-color:#bfe4d7}
+  .picker button.on{background:#176b55;border-color:#176b55;color:#fff}
+
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;
+        color:#8a9a98;padding-left:3px;line-height:16px}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 5px;
+        overflow:hidden;cursor:pointer;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px);cursor:help}
+  .cell.lit{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+
+  .meta{margin-top:9px;font-size:11px;color:#5d716e;font-family:Consolas,monospace}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:76px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+
+  .legend{display:flex;gap:13px;margin-top:11px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>三个结构体，一共 64 字节 —— 其中 12 字节是对齐空洞</h2>
+<div class="sub">上排按字节宽度画、下排点任一格看它的作用。所有偏移按 LP64 对齐规则推出来，不是量出来的。</div>
+
+<div class="picker" id="picker"></div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="meta" id="meta"></div>
+<div class="detail" id="detail"><span class="k">点一个字段</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>字段</span>
+  <span><i class="swatch pad"></i>对齐 padding（不发数据，但占空间）</span>
+</div>
+
+<div class="note">
+  <b>为什么要看这张图</b>：<code>Oid</code> 是 4 字节、指针是 8 字节，两者交替排列时编译器必须在
+  <code>Oid</code> 之后补 4 字节空洞。第 2 个结构体因此有 <b>两处</b> padding——这就是
+  「按字节 memcpy 比较两个接口」不可靠的原因：padding 里的内容是不确定的。
+</div>
+
+<script>
+// 三个结构体的真实字段。offset 由 size 与对齐规则累加得到（Oid 4 字节、指针 8 字节）。
+var STRUCTS = [
+  {
+    key: "PGLogicalNode",
+    title: "PGLogicalNode —— 只有身份",
+    total: 16,
+    note: "节点身份的全部内容。DSN 不在这里，所以它终身不变。",
+    fields: [
+      { name: "id", type: "Oid", size: 4, offset: 0,
+        note: "节点主键。create_node 里由 hash_any(name) 生成，或者由调用方传入（订阅端复用远端 id 时）。" },
+      { name: "name", type: "char *", size: 8, offset: 8,
+        note: "指向节点名的指针。名字本身在别处，这个结构体不持有它的存储。写到表里时是 name 定长类型（64 字节）。" }
+    ]
+  },
+  {
+    key: "PGlogicalInterface",
+    title: "PGlogicalInterface —— 身份 + 归属 + 连接串",
+    total: 32,
+    note: "注意大小写：接口结构体的 P 后面是小写 l。这个拼写在源码里是唯一的。",
+    fields: [
+      { name: "id", type: "Oid", size: 4, offset: 0,
+        note: "接口主键。create_node_interface 里由 hash({nodeid, hash(if_name)}) 二次哈希生成，所以同一节点同名接口在任何库算出来都相同。" },
+      { name: "name", type: "const char *", size: 8, offset: 8,
+        note: "接口名。pglogical_create_node 里固定成与节点同名，alter_node_add_interface 允许另起名字。" },
+      { name: "nodeid", type: "Oid", size: 4, offset: 16,
+        note: "所属节点。这个字段就是 node_interface 表里 if_nodeid 那一列，外键指向 node(node_id)。" },
+      { name: "dsn", type: "const char *", size: 8, offset: 24,
+        note: "连接串。整个扩展里唯一存 DSN 的地方。换机房时要动的是它所在的那一行，而不是节点行。" }
+    ]
+  },
+  {
+    key: "PGLogicalLocalNode",
+    title: "PGLogicalLocalNode —— 两个已解析的指针",
+    total: 16,
+    note: "不存 id、不存名字、不存 DSN：解析责任全在 get_local_node 里。",
+    fields: [
+      { name: "node", type: "PGLogicalNode *", size: 8, offset: 0,
+        note: "本地节点结构体。get_local_node 读到 local_node 行的 node_id 之后立刻 get_node(nodeid) 填进来。" },
+      { name: "node_if", type: "PGlogicalInterface *", size: 8, offset: 8,
+        note: "本地用于对外连接的接口。create_subscription 用它反向连自己一次做校验。" }
+    ]
+  }
+];
+
+var CUR = 0;
+
+function paddingOf(fields) {
+  var pads = [];
+  for (var i = 0; i < fields.length - 1; i++) {
+    var end = fields[i].offset + fields[i].size;
+    var gap = fields[i + 1].offset - end;
+    if (gap > 0) pads.push({ after: fields[i].name, offset: end, size: gap, before: fields[i + 1].name });
+  }
+  return pads;
+}
+
+function renderPicker() {
+  document.getElementById("picker").innerHTML = STRUCTS.map(function (s, i) {
+    return '<button type="button" data-i="' + i + '" class="' + (i === CUR ? "on" : "") + '">' +
+      s.key + " · " + s.total + " B</button>";
+  }).join("");
+  document.querySelectorAll("#picker button").forEach(function (b) {
+    b.addEventListener("click", function () { CUR = Number(b.dataset.i); render(); });
+  });
+}
+
+function render() {
+  var s = STRUCTS[CUR];
+  var pads = paddingOf(s.fields);
+  renderPicker();
+
+  // 刻度：按 4 字节一格
+  var ruler = document.getElementById("ruler");
+  ruler.innerHTML = "";
+  for (var off = 0; off <= s.total; off += 4) {
+    var t = document.createElement("div");
+    t.className = "tick";
+    t.style.left = (off / s.total * 100) + "%";
+    t.textContent = off;
+    ruler.appendChild(t);
+  }
+
+  var row = document.getElementById("row");
+  row.innerHTML = "";
+  s.fields.forEach(function (f, idx) {
+    var c = document.createElement("div");
+    c.className = "cell " + (idx % 2 ? "field-alt" : "field");
+    c.style.width = (f.size / s.total * 100) + "%";
+    c.innerHTML = '<span class="name">' + f.name + "</span>" +
+                  '<span class="type">' + f.type + " · " + f.size + "B</span>";
+    c.addEventListener("click", function () { light(f.name, c); });
+    c.addEventListener("mouseenter", function () { light(f.name, c); });
+    row.appendChild(c);
+
+    var pad = pads.filter(function (p) { return p.after === f.name; })[0];
+    if (pad) {
+      var pc = document.createElement("div");
+      pc.className = "cell pad";
+      pc.style.width = (pad.size / s.total * 100) + "%";
+      pc.innerHTML = '<span class="name">pad</span><span class="type">' + pad.size + "B</span>";
+      pc.addEventListener("mouseenter", function () {
+        document.getElementById("detail").innerHTML =
+          '<span class="k">padding ' + pad.size + " 字节</span>" +
+          '<div class="m">偏移 ' + pad.offset + " – " + (pad.offset + pad.size - 1) + "</div>" +
+          "<div>" + pad.after + " 占 " + s.fields.filter(function (x) { return x.name === pad.after; })[0].size +
+          " 字节，下一个 " + pad.before + " 是指针需要 8 字节对齐，编译器在中间补 " + pad.size +
+          " 字节。这 " + pad.size + " 字节不发数据，但确实占空间。</div>";
+      });
+      row.appendChild(pc);
+    }
+  });
+
+  document.getElementById("meta").textContent =
+    s.title + " · sizeof = " + s.total + " 字节 · " + s.fields.length + " 个字段 · " +
+    pads.length + " 处 padding";
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.key + "</span><div>" + s.note + "</div>";
+  window.__viz.state = { struct: s.key, total: s.total, pads: pads };
+}
+
+function light(name, cell) {
+  var s = STRUCTS[CUR];
+  var f = s.fields.filter(function (x) { return x.name === name; })[0];
+  document.querySelectorAll(".cell").forEach(function (c) { c.classList.remove("lit"); });
+  cell.classList.add("lit");
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + f.name + "</span>" +
+    '<div class="m">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " – " + (f.offset + f.size - 1) + "</div><div>" + f.note + "</div>";
+  window.__viz.state = { struct: s.key, field: f.name, offset: f.offset, size: f.size };
+}
+
+window.__viz = {
+  structs: STRUCTS,
+  state: {},
+  pick: function (i) { CUR = Math.max(0, Math.min(STRUCTS.length - 1, i)); render(); return STRUCTS[CUR].key; },
+  get: function () { return CUR; }
+};
+
+render();
+</script>
+</body>
+</html>

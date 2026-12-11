@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>archive 一次：八列里哪七列被搬走，archived_at 从哪来</title>
+<!-- viz: project=pgmq feature=topic01
+     source: pgmq-extension/sql/pgmq.sql#archive
+     source: pgmq-extension/sql/pgmq.sql#create_non_partitioned
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:760px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .cols{display:flex;flex-wrap:wrap;gap:4px}
+  .col{flex:1 1 58px;min-width:56px;border:1px solid var(--cell-line);border-radius:5px;
+       background:#fff;padding:5px 3px;text-align:center;position:relative}
+  .col .n{font-size:9.5px;font-weight:700;color:#3d5a55;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .col .v{font-size:8.5px;color:#7b8f8b;margin-top:2px;font-family:Consolas,monospace;
+          white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .col.chg{background:var(--chg);border-color:var(--chg-line);box-shadow:inset 0 -2px 0 var(--chg-line)}
+  .col.chg .n{color:#8a3a28}
+  .col.add{background:var(--add);border-color:var(--add-line);box-shadow:inset 0 -2px 0 var(--add-line)}
+  .col.add .n{color:#215c42}
+  .col.del{background:var(--del);border-color:var(--del-line);opacity:.75}
+  .col.del .n{color:#8f9f9b}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>archive 一条消息：列怎么搬</h2>
+<div class="sub">左右两栏的列名位置一一对应。注意归档表多出的一列不在末尾，它插在 last_read_at 与 vt 之间。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>q_&lt;name&gt;（DELETE ... RETURNING）</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="cols" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>a_&lt;name&gt;（INSERT ... SELECT）</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="cols" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>原样搬过去</span>
+  <span><i class="sw chg"></i>被改写 / 由默认值生成</span>
+  <span><i class="sw add"></i>新列</span>
+  <span><i class="sw del"></i>从队列表消失</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>INSERT 的列清单故意不含 archived_at</b>。这不是漏写：队列表里没有「归档时刻」这个值可以搬，
+  它必须由 a 表的 DEFAULT now() 在插入那一刻生成，否则「同一批归档的时间戳相等」这个性质就不成立了。
+</div>
+
+<script>
+var FIELDS = ["msg_id","read_ct","enqueued_at","last_read_at","vt","message","headers"];
+var AFIELDS = ["msg_id","read_ct","enqueued_at","last_read_at","archived_at","vt","message","headers"];
+
+var STEPS = [
+  {
+    title:"① archive 之前：一行七列，q 表里躺着",
+    before:["1","2","T0","T3","T3+30s","{...}","{g:a}"],
+    after:["—","—","—","—","—","—","—","—"],
+    beforeCls:["","","","","","",""],
+    afterCls:["del","del","del","del","del","del","del","del"],
+    body:"队列表里这条消息已经被读过两次（read_ct = 2），最后一次读是 T3，租约到期 T3+30s。七列全在这一行里，读它不需要 join 任何表。",
+    stat:"q 表 1 行 · a 表 0 行 · 改动 0 列"
+  },
+  {
+    title:"② DELETE ... RETURNING 交出七列",
+    before:["1","2","T0","T3","T3+30s","{...}","{g:a}"],
+    after:["1","2","T0","T3","?","T3+30s","{...}","{g:a}"],
+    beforeCls:["del","del","del","del","del","del","del"],
+    afterCls:["","","","","chg","","",""],
+    body:"CTE 里的 DELETE 把七列原样交出来，列序是 msg_id / vt / read_ct / enqueued_at / last_read_at / message / headers——注意这是 RETURNING 清单的顺序，与两张表的物理列序都不同。",
+    stat:"RETURNING 七列 · 列名对齐，不靠位置"
+  },
+  {
+    title:"③ INSERT 只给七列，archived_at 由默认值补上",
+    before:["—","—","—","—","—","—","—"],
+    after:["1","2","T0","T3","T4","T3+30s","{...}","{g:a}"],
+    beforeCls:["del","del","del","del","del","del","del"],
+    afterCls:["","","","","add","","",""],
+    body:"INSERT 的列清单是七列，archived_at 落到 DEFAULT now() 上——它是「归档这个动作发生的事务开始时刻」，不是从队列表搬来的任何值。msg_id 也没变：归档表没有 identity，id 是外来值。",
+    stat:"a 表 +1 行 · archived_at = now()（事务时间）· q 表 −1 行"
+  }
+];
+
+var cur = 0;
+
+function renderCols(container, names, values, classes) {
+  var html = [];
+  for (var i = 0; i < names.length; i++) {
+    html.push('<div class="col ' + (classes[i] || "") + '">' +
+      '<div class="n">' + names[i] + '</div>' +
+      '<div class="v">' + values[i] + '</div></div>');
+  }
+  container.innerHTML = html.join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderCols(document.getElementById("before"), FIELDS, s.before, s.beforeCls);
+  renderCols(document.getElementById("after"), AFIELDS, s.after, s.afterCls);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · 七列";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · 八列";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    (s.stat ? '<div class="stat">' + s.stat + '</div>' : '');
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  fields: FIELDS, archiveFields: AFIELDS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

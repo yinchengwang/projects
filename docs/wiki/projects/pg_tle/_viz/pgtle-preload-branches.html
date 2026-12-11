@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>pg_tle 装载路径的两条守卫链</title>
+<!-- viz: project=pg_tle feature=shared-preload-libraries
+     source: src/tleextension.c#pg_tle_init
+     source: src/tleextension.c#process_shared_preload_libraries_in_progress
+     source: src/clientauth.c#clientauth_init
+     source: src/clientauth.c#IsBinaryUpgrade
+     source: src/passcheck.c#passcheck_init
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;--ret:#f6efec;--ret-line:#cbb0a5;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .sub code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+            padding:1px 4px;border-radius:3px;color:#2c4a44}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-ret rect{fill:var(--ret);stroke:var(--ret-line);stroke-width:1.3;stroke-dasharray:4 3}
+  .n-ret text{font-size:11px;fill:#7a5347}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>装载路径 —— 四条出口，两道闸</h2>
+<div class="sub">节点类型：<b>圆角</b>=进入/结束、<b>方框</b>=动作、<b>菱形</b>=判定、<b>虚线框</b>=提前返回。四条离开路径里只有一条报错，另外三条都是安静地 return。</div>
+<svg id="flow" viewBox="0 0 770 540"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读法</b>：绿边是"继续往下"，红边是"提前离开"。三条安静的 return 正是"钩子没装上却查不出原因"最容易发生的地方——
+  它们都不写日志。
+</div>
+
+<script>
+var NODES = [
+  { id: "start",  kind: "term", x: 285, y: 6,   w: 190, h: 34, text: "进入 _PG_init" },
+  { id: "inited", kind: "dec",  x: 280, y: 56,  w: 200, h: 54, text: "inited 已为真？" },
+  { id: "idem",   kind: "ret",  x: 40,  y: 56,  w: 200, h: 54, text: "直接 return", sub: "EXEC_BACKEND 重入" },
+  { id: "prog",   kind: "dec",  x: 280, y: 130, w: 200, h: 54, text: "_in_progress 为真？" },
+  { id: "err",    kind: "ret",  x: 560, y: 130, w: 195, h: 54, text: "ereport(ERROR)", sub: "must be loaded via ..." },
+  { id: "hook",   kind: "box",  x: 280, y: 204, w: 200, h: 44, text: "装 PU 钩子", sub: "prev_hook / ProcessUtility_hook" },
+  { id: "pc",     kind: "box",  x: 280, y: 266, w: 200, h: 48, text: "passcheck_init", sub: "2 GUC + 密码钩子 + shmem" },
+  { id: "upg",    kind: "dec",  x: 280, y: 332, w: 200, h: 54, text: "IsBinaryUpgrade？" },
+  { id: "ret1",   kind: "ret",  x: 560, y: 332, w: 195, h: 54, text: "直接 return", sub: "升级中不登记 worker" },
+  { id: "off",    kind: "dec",  x: 280, y: 404, w: 200, h: 54, text: "enable_clientauth 为 off？" },
+  { id: "ret2",   kind: "ret",  x: 560, y: 404, w: 195, h: 54, text: "直接 return", sub: "默认路径：只有 5 个 GUC" },
+  { id: "reg",    kind: "box",  x: 280, y: 476, w: 200, h: 44, text: "登记 N 个静态 worker", sub: "回读 BackgroundWorkerList" }
+];
+
+var EDGES = [
+  { from: "start",  to: "inited", dir: "v",  label: "",   kind: "normal" },
+  { from: "inited", to: "idem",   dir: "h",  label: "是", kind: "no" },
+  { from: "inited", to: "prog",   dir: "v",  label: "否", kind: "yes" },
+  { from: "prog",   to: "err",    dir: "h",  label: "否", kind: "no" },
+  { from: "prog",   to: "hook",   dir: "v",  label: "是", kind: "yes" },
+  { from: "hook",   to: "pc",     dir: "v",  label: "",   kind: "normal" },
+  { from: "pc",     to: "upg",    dir: "v",  label: "",   kind: "normal" },
+  { from: "upg",    to: "ret1",   dir: "h",  label: "是", kind: "no" },
+  { from: "upg",    to: "off",    dir: "v",  label: "否", kind: "yes" },
+  { from: "off",    to: "ret2",   dir: "h",  label: "是", kind: "no" },
+  { from: "off",    to: "reg",    dir: "v",  label: "否", kind: "yes" }
+];
+
+var STEPS = [
+  { node: "start",  title: "库被载入，_PG_init 被调用", body: "只有一种调用方式算合法：postmaster 在处理 shared_preload_libraries 时通过 internal_load_library 找到并调用它。此刻 process_shared_preload_libraries_in_progress 为真，这是它全程唯一为真的时刻。", sym: "dlsym(handle, \"_PG_init\")" },
+  { node: "inited", title: "第一道闸：幂等保护", body: "inited 是函数内的 static 变量。同一个进程里第二次进 pg_tle_init 直接返回——没有它，第二次会把 prev_hook 覆盖成自己的 PU_hook，钩子链自环，一次建扩展就无限递归。注意它对 EXEC_BACKEND 不起作用：子进程是 exec 出来的，静态变量全部重置，_PG_init 会照常重跑一遍，而那一遍正是子进程需要的。", sym: "static bool inited = false; if (inited) return;" },
+  { node: "prog",   title: "第二道闸：预加载标志", body: "标志为假说明库是被别的路径载入的：会话里 CREATE EXTENSION（语言校验器 dlopen 这个库）、会话里 LOAD、或者配错成 session_preload_libraries。三条走同一个结论，报错并给出改配置的修法。这是整条链上唯一会响的失败。", sym: "if (!process_shared_preload_libraries_in_progress) ereport(ERROR, ...)" },
+  { node: "hook",   title: "接管 ProcessUtility", body: "两行，一条都不能省：先把链头存进 prev_hook，再把链头指向 PU_hook。省掉第一行就是覆盖别人的钩子，PU_hook 里的转发分支会变成空指针。通常这一刻 prev_hook 是 NULL——预加载列表里少有第二个扩展动这条链。", sym: "prev_hook = ProcessUtility_hook; ProcessUtility_hook = PU_hook;" },
+  { node: "pc",     title: "passcheck_init：无条件装", body: "注释写的是 always load password check hook to avoid restarts。它不在 init 里判开关，所以 pgtle.enable_password_check 可以是 PGC_SIGHUP——改完下一次改密码就生效。同一函数里还定义两个参数、挂 shmem_startup_hook（PG 15 及以上再挂 shmem_request_hook）。", sym: "next_check_password_hook = check_password_hook; check_password_hook = passcheck_check_password_hook;" },
+  { node: "upg",    title: "clientauth 的第三道闸：二进制升级", body: "pg_upgrade 期间新集群的配置是从旧集群抄来的，pgtle.enable_clientauth 很可能还是 on。若照常登记 worker，它们会连到一个人为制造出来的中间态数据库上跑用户函数。在最前面一刀切掉，比在 worker 里再加一层判断便宜。", sym: "if (IsBinaryUpgrade) return;" },
+  { node: "off",    title: "第四道闸：开关与开关的时机", body: "默认 off，所以默认配置下这个函数定义完 5 个参数就结束：没有认证钩子、没有 worker。文档里那句 restart the database 就是这件事的直白翻译。反向是能热改的——钩子体内也有一条相同的判断，改成 off 之后下一次连接立刻放行；但从 off 改成 on 必须重启，因为当初的安装动作已经过去了。", sym: "if (enable_clientauth_feature == FEATURE_OFF) return;" },
+  { node: "reg",    title: "登记 worker 并回读核对", body: "循环登记 clientauth_num_parallel_workers 个，每个只改 bgw_name 与 bgw_main_arg，再遍历 BackgroundWorkerList 数 bgw_type 吻合的条目。少一个就报错并 hint 两个动作。这一步是扩展自己补的——内核那个注册函数返回 void，名额超了只打一条 LOG。", sym: "for (int i = 0; i < clientauth_num_parallel_workers; i++) RegisterBackgroundWorker(&worker);" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function edgeGeom(a, b, dir) {
+  if (dir === "h") {
+    var right = (b.x + b.w / 2) > (a.x + a.w / 2);
+    var from = { x: right ? a.x + a.w : a.x, y: a.y + a.h / 2 };
+    var to = { x: right ? b.x : b.x + b.w, y: b.y + b.h / 2 };
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: from.y - 6 } };
+  }
+  var f = { x: a.x + a.w / 2, y: a.y + a.h };
+  var t = { x: b.x + b.w / 2, y: b.y };
+  return { d: "M" + f.x + "," + f.y + " L" + t.x + "," + t.y,
+           mid: { x: f.x + 16, y: (f.y + t.y) / 2 + 3 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var curNode = STEPS[cur].node;
+  var hotEdge = {}, hotSet = {};
+  EDGES.forEach(function (e, i) {
+    if (e.from === curNode) { hotEdge[i] = true; hotSet[e.to] = 1; }
+  });
+  hotSet[curNode] = 1;
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.dir);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (!hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y,
+                           "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var dim = !hotSet[n.id];
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") + (dim ? " n-dim" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 16, y: n.y, width: n.w - 32, height: n.h, rx: 9 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h,
+                                 rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 16, "text-anchor": "middle",
+                                   "font-size": 9.5, fill: "#5d716e",
+                                   "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

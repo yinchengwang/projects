@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>钩子安装前后：链头与前驱各自指向谁</title>
+<!-- viz: project=pg_tle feature=shared-preload-libraries
+     source: src/tleextension.c#prev_hook
+     source: src/passcheck.c#next_check_password_hook
+     source: src/clientauth.c#prev_clientauth_hook
+     source: src/tleextension.c#pg_tle_fini
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;--null:#b6c2bf;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+            padding:1px 4px;border-radius:3px;color:#2c4a44}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:760px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 3px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:7px}
+
+  .rows{display:flex;flex-direction:column;gap:4px}
+  .row{display:grid;grid-template-columns:1fr 14px 1fr;align-items:center;gap:5px;
+       background:#fff;border:1px solid var(--cell-line);border-radius:5px;padding:5px 7px;
+       transition:all .15s}
+  .row.chg{border-color:var(--chg-line);background:var(--chg)}
+  .row.add{border-color:var(--add-line);background:var(--add)}
+  .row.dim{opacity:.4}
+  .row .lhs{font:10px/1.4 Consolas,monospace;color:#3d5a55;word-break:break-all}
+  .row .lhs b{color:#123f39;font-size:10.5px}
+  .row .arrow{font:10px/1 Consolas,monospace;color:#9aa8a5;text-align:center}
+  .row .rhs{font:10px/1.4 Consolas,monospace;color:#2c4a44;word-break:break-all}
+  .row .rhs .null{color:var(--null)}
+  .row.chg .rhs{color:#8a3a28;font-weight:700}
+  .row.add .rhs{color:#215c42;font-weight:700}
+  .row .rn{font:8px/1 Consolas,monospace;color:#a8b6b3;align-self:start}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>钩子安装前后 —— 五个指针，四次改写，一次没还原</h2>
+<div class="sub">左右并排看同一批全局变量。<b>红</b>=这一步被改写，<b>绿</b>=这一步新挂上的钩子。<code>NULL</code> 是常态：预加载列表里少有第二个扩展动同一条链。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>这一步之前</h3>
+    <div class="when" id="whenA">—</div>
+    <div class="rows" id="rowsA"></div>
+  </div>
+  <div class="panel">
+    <h3>这一步之后</h3>
+    <div class="when" id="whenB">—</div>
+    <div class="rows" id="rowsB"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw chg"></i>被改写</span>
+  <span><i class="sw add"></i>新增/恢复</span>
+  <span><i class="sw"></i>未涉及</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么每个钩子都要先存一个前驱再挂自己。
+  答案在最后一步——<code>_PG_fini</code> 想还原的时候，手里只有 <code>prev_hook</code> 一个指针，
+  另外四条链没有对应的"还原备份"，因为它们存的前驱只在转发时用一次，不承担回滚职责。
+</div>
+
+<script>
+// 五行：全局钩子量 / 前驱变量 / 当前值 / 前驱值
+var ROWS = [
+  { id: "pu",   name: "ProcessUtility_hook", prev: "prev_hook" },
+  { id: "pc",   name: "check_password_hook", prev: "next_check_password_hook" },
+  { id: "ca",   name: "ClientAuthentication_hook", prev: "prev_clientauth_hook" },
+  { id: "ss",   name: "shmem_startup_hook", prev: "prev_shmem_startup_hook" },
+  { id: "sr",   name: "shmem_request_hook", prev: "prev_shmem_request_hook" }
+];
+
+// state: 每个 id 的 {cur, prev} 字符串；null 用 "NULL" 表示
+function mk(n) {
+  var s = {};
+  ROWS.forEach(function (r) { s[r.id] = { cur: "NULL", prev: "NULL" }; });
+  return s;
+}
+
+var S0 = mk();
+S0.pu.cur = "NULL";
+S0.pc.cur = "NULL";
+S0.ca.cur = "NULL";
+S0.ss.cur = "NULL";
+S0.sr.cur = "NULL";
+
+function clone(s) {
+  var o = {};
+  ROWS.forEach(function (r) { o[r.id] = { cur: s[r.id].cur, prev: s[r.id].prev }; });
+  return o;
+}
+
+var STEPS = [];
+
+// 步 1：pg_tle_init 装 PU 钩子
+(function () {
+  var a = clone(S0), b = clone(S0);
+  b.pu.prev = a.pu.cur;
+  b.pu.cur = "PU_hook";
+  STEPS.push({
+    a: a, b: b, chg: ["pu"], add: [],
+    whenA: "postmaster 启动，什么都没装", whenB: "pg_tle_init 返回之后",
+    title: "第一步：接管 ProcessUtility",
+    body: "两行：先把链头存进 prev_hook，再把链头指向自己。存下来的这个值接管了两种职责——PU_hook 转发时用它找到下游，pg_tle_fini 还原时用它找回原点。先存再改，顺序反了就永远丢失原来的链头。",
+    sym: "prev_hook = ProcessUtility_hook; ProcessUtility_hook = PU_hook;"
+  });
+})();
+
+// 步 2：passcheck_init 装密码钩子 + shmem_startup_hook
+(function () {
+  var a = clone(STEPS[0].b), b = clone(STEPS[0].b);
+  b.pc.prev = a.pc.cur;
+  b.pc.cur = "passcheck_check_password_hook";
+  b.ss.prev = a.ss.cur;
+  b.ss.cur = "passcheck_shmem_startup";
+  STEPS.push({
+    a: a, b: b, chg: ["pc", "ss"], add: [],
+    whenA: "pg_tle_init 之后", whenB: "passcheck_init 之后",
+    title: "第二步：无条件装密码钩子",
+    body: "注意两个前驱都是 NULL——pg_tle 通常是这条链上的第一个。这一步不看任何开关：注释说的是 always load to avoid restarts，开关的判断留在钩子体内部。所以这个钩子改配置就能生效，不用重启。",
+    sym: "next_check_password_hook = check_password_hook; check_password_hook = passcheck_check_password_hook;"
+  });
+})();
+
+// 步 3：clientauth_init 装认证钩子 + shmem_startup_hook（后装，成为新链头）
+(function () {
+  var a = clone(STEPS[1].b), b = clone(STEPS[1].b);
+  b.ca.prev = a.ca.cur;
+  b.ca.cur = "clientauth_hook";
+  b.ss.prev = a.ss.cur;              // 前驱从 NULL 变成 passcheck 的函数
+  b.ss.cur = "clientauth_shmem_startup";
+  STEPS.push({
+    a: a, b: b, chg: ["ca", "ss"], add: [],
+    whenA: "passcheck_init 之后", whenB: "clientauth_init 过两道闸之后",
+    title: "第三步：认证钩子与共享内存钩子",
+    body: "关键在那行 shmem_startup_hook：它的前驱从 NULL 变成了 passcheck_shmem_startup。两个子系统各有一份静态 prev_shmem_startup_hook，谁后装谁持有前一个。所以真正跑起来时先执行 clientauth 的版本，它调自己的前驱才轮到 passcheck——安装顺序的逆序。",
+    sym: "prev_shmem_startup_hook = shmem_startup_hook; shmem_startup_hook = clientauth_shmem_startup;"
+  });
+})();
+
+// 步 4：PG15+ 再挂 shmem_request_hook
+(function () {
+  var a = clone(STEPS[2].b), b = clone(STEPS[2].b);
+  b.sr.prev = a.sr.cur;
+  b.sr.cur = "clientauth_shmem_request";
+  STEPS.push({
+    a: a, b: b, chg: ["sr"], add: [],
+    whenA: "PG 15 及以上才有这一行", whenB: "两个 init 各挂一次之后",
+    title: "第四步：PG 15 的共享内存申请窗口",
+    body: "这一行在两个 init 里各出现一次，所以链上会有两个节点。低版本（< 15）没有这个钩子——那时直接在 _init 里调 RequestAddinShmemSpace。分支用 #if PG_VERSION_NUM >= 150000 圈起来，两份代码并存。",
+    sym: "prev_shmem_request_hook = shmem_request_hook; shmem_request_hook = *_shmem_request;"
+  });
+})();
+
+// 步 5：pg_tle_fini 只还原一条
+(function () {
+  var a = clone(STEPS[3].b), b = clone(STEPS[3].b);
+  b.pu.cur = a.pu.prev;   // 还原成 standard_ProcessUtility
+  b.pu.prev = "NULL";
+  STEPS.push({
+    a: a, b: b, chg: [], add: ["pu"],
+    whenA: "假设 _PG_fini 真的被调用", whenB: "pg_tle_fini 返回之后",
+    title: "第五步：只有一条链被还原",
+    body: "pg_tle_fini 全部内容就是 ProcessUtility_hook = prev_hook，而 prev_hook 当初存的是 NULL，所以还原的结果是「回到内核默认路径」。另外四条链一个都没动：密码钩子还挂着、认证钩子还挂着、两个 shmem 钩子还挂着。而且 inited 没有被重置，所以还原完再进 pg_tle_init 会因为 inited 为真直接返回，钩子再也装不上。何况内核根本不调 _PG_fini——它只 dlsym _PG_init。",
+    sym: "void pg_tle_fini(void) { ProcessUtility_hook = prev_hook; }"
+  });
+})();
+
+var cur = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function renderPanel(elId, st, chg, add) {
+  var wrap = document.getElementById(elId);
+  wrap.innerHTML = ROWS.map(function (r, i) {
+    var v = st[r.id];
+    var cls = "row";
+    if (chg.indexOf(r.id) >= 0) cls += " chg";
+    if (add.indexOf(r.id) >= 0) cls += " add";
+    var curTxt = v.cur === "NULL" ? '<span class="null">NULL</span>' : esc(v.cur);
+    var prevTxt = v.prev === "NULL" ? '<span class="null">NULL</span>' : esc(v.prev);
+    return '<div class="' + cls + '">' +
+      '<div class="lhs"><span class="rn">' + (i + 1) + '</span> <b>' + esc(r.name) + '</b><br>' +
+        r.prev + " = " + prevTxt + "</div>" +
+      '<div class="arrow">▸</div>' +
+      '<div class="rhs">' + curTxt + "</div></div>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderPanel("rowsA", s.a, s.chg, s.add);
+  renderPanel("rowsB", s.b, s.chg, s.add);
+  document.getElementById("whenA").textContent = s.whenA;
+  document.getElementById("whenB").textContent = s.whenB;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; render();
+});
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

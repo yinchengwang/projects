@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>part_config、part_config_sub 与两级分区集的拥有关系：sub_parent 既是主键也是延迟外键</title>
+<!-- viz: project=pg_partman feature=part-config-part-config-sub
+     source: sql/tables/tables.sql#part_config_sub_sub_parent_fkey
+     source: sql/tables/tables.sql#part_config
+     source: sql/tables/tables.sql#part_config_sub
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1c2b2e;--muted:#6f8183;--line:#e2eae8;--bg:#fff;--paper:#f7faf9;
+    --tblA:#cfe4dd;--tblB:#d8dff0;--rowA:#eef6f3;--rowB:#f0f2fa;
+    --accent:#12604c;--danger:#b04a3f;--ghost:#eef1f0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;align-items:center}
+  .btn{border:1px solid var(--line);background:#fff;color:#456;border-radius:6px;
+       padding:4px 11px;font-size:11.5px;cursor:pointer}
+  .btn:hover{background:#f2f7f5}
+  .btn.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .btn.warn.on{background:var(--danger);border-color:var(--danger)}
+  .stage{display:grid;grid-template-columns:1fr;gap:9px}
+  .level{display:grid;grid-template-columns:186px 1fr;gap:9px;align-items:stretch}
+  .lv{background:var(--paper);border:1px solid var(--line);border-radius:7px;
+      padding:7px 9px;font-size:11px;color:#4d6360;line-height:1.5}
+  .lv b{display:block;color:#1b3f39;font-size:11.5px;margin-bottom:2px}
+  .rowset{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:6px}
+  .node{border:1px solid var(--line);border-radius:7px;padding:6px 8px;cursor:pointer;
+        background:var(--rowA);position:relative;transition:filter .1s,opacity .15s}
+  .node.b{background:var(--rowB)}
+  .node:hover{filter:brightness(1.04)}
+  .node.sel{box-shadow:0 0 0 2px var(--accent) inset}
+  .node.gone{opacity:.32;text-decoration:line-through}
+  .node.hidden{background:var(--ghost);border-style:dashed}
+  .node .nm{font:10.5px/1.3 Consolas,monospace;font-weight:700;color:#1b3f39;word-break:break-all}
+  .node .meta{font:8.5px/1.35 Consolas,monospace;color:#5d716e;margin-top:2px}
+  .node .tag{position:absolute;top:5px;right:6px;font:8px/1 Consolas,monospace;
+             background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 3px;color:#7b8f8b}
+  .edge{height:12px;margin-left:96px;border-left:2px solid #c3d5d0;position:relative}
+  .edge span{position:absolute;left:8px;top:-3px;font:9.5px/1.4 Consolas,monospace;color:#7b8f8b;background:#fff;padding:0 4px}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:110px;font-size:12px}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 6px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:7px;font-size:10.5px;color:#7b8f8b}
+  code{font-family:Consolas,monospace;background:#eaf2f0;padding:0 3px;border-radius:3px}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条主线：parent_table ← sub_parent → 下一层的一堆 parent_table</h2>
+<div class="sub">点任一节点看它在两张表里的身份。<b>切「ON DELETE CASCADE」</b>看删掉顶层配置行时哪些行跟着消失、哪些子表变成孤儿。</div>
+
+<div class="bar">
+  <button class="btn on" id="bCascade">ON DELETE CASCADE：关</button>
+  <button class="btn" id="bDefer">INITIALLY DEFERRED：开</button>
+  <button class="btn warn" id="bDrop">模拟删除 public.orders 的配置行</button>
+  <button class="btn" id="bReset">复位</button>
+</div>
+
+<div class="stage">
+  <div class="level">
+    <div class="lv"><b>part_config（顶层行）</b>一行 = 一个分区集。主键 parent_table，31 列。</div>
+    <div class="rowset" id="lv1"></div>
+  </div>
+  <div class="edge"><span>parent_table = 'public.orders' 被 sub_parent 指向</span></div>
+  <div class="level">
+    <div class="lv"><b>part_config_sub（子配置行）</b>sub_parent 既是主键又是外键，于是主表与它是一对一。</div>
+    <div class="rowset" id="lv2"></div>
+  </div>
+  <div class="edge"><span>sub_partition_interval / sub_control 决定下一层怎么分</span></div>
+  <div class="level">
+    <div class="lv"><b>实际的子表（5 张日表）</b>它们同时又是下一层的 parent_table。</div>
+    <div class="rowset" id="lv3"></div>
+  </div>
+  <div class="edge"><span>create_partition() 为每个子父表再写一行 part_config</span></div>
+  <div class="level">
+    <div class="lv"><b>part_config（下一层行）</b>每张子表各一行，共 5 行；它们的任意一条想再往下分，就再插一行 part_config_sub。</div>
+    <div class="rowset" id="lv4"></div>
+  </div>
+</div>
+
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：既然 <code>part_config_sub</code> 的外键指向 <code>part_config.parent_table</code>，
+  为什么 <code>create_sub_partition()</code> 可以先把子配置插进去、后插主配置？
+  答案在两个修饰词上：<code>DEFERRABLE INITIALLY DEFERRED</code> 把校验推迟到事务结束，
+  而 <code>ON DELETE CASCADE</code> 保证反向（删主配置）时子配置不会变成孤儿。
+  <b>四个修饰词各挡一件事，删掉任何一个都会有一条路径立刻坏掉。</b>
+</div>
+
+<script>
+// 唯一数据源：结构与 sql/tables/tables.sql 的外键定义一一对应。
+var TOP = [
+  {id:"public.orders", tbl:"A", role:"父集主配置", note:"31 列，premake=4，retention 为 NULL（永不回收）。它是这条链的起点。"},
+  {id:"public.audit_log", tbl:"A", role:"另一个独立分区集", note:"与 public.orders 无任何配置关系。删 orders 的配置行不会碰它——这是排除项。"}
+];
+var SUBS = [
+  {id:"sub_parent = 'public.orders'", tbl:"B", role:"唯一一条子配置",
+   note:"sub_control = 'tenant_id'，sub_partition_interval = '1000'，sub_default_table = true。因为 sub_parent 是主键，这一行最多只有一份。"}
+];
+var CHILDREN = ["orders_2026_09_01","orders_2026_09_02","orders_2026_09_03","orders_2026_09_04","orders_2026_09_05"];
+var CHILDROWS = CHILDREN.map(function(n){ return {id:n, tbl:"A", role:"下一层的父集", note:"由 create_partition() 写入，31 列里 11 列随后被子配置回写。"}; });
+
+var state = {cascade:false, defer:true, dropped:false};
+var sel = null;
+var detail = document.getElementById("detail");
+
+function nodes(container, list, layer){
+  container.innerHTML = "";
+  list.forEach(function(n){
+    var d = document.createElement("div");
+    d.className = "node" + (n.tbl === "B" ? " b" : "");
+    d.dataset.id = n.id; d.dataset.layer = layer;
+    d.innerHTML = '<span class="tag">' + n.tbl + "</span>" +
+      '<div class="nm">' + n.id + "</div>" +
+      '<div class="meta">' + n.role + "</div>";
+    d.addEventListener("click", function(){ pick(n, d, layer); });
+    container.appendChild(d);
+  });
+}
+
+function paint(){
+  var gone = state.dropped;
+  document.querySelectorAll('#lv1 .node').forEach(function(el){
+    var isOrders = (el.dataset.id === "public.orders");
+    el.classList.toggle("gone", gone && isOrders && state.cascade);
+    el.classList.toggle("hidden", gone && isOrders && !state.cascade);
+  });
+  document.querySelectorAll('#lv2 .node').forEach(function(el){
+    el.classList.toggle("gone", gone && state.cascade);
+    el.classList.toggle("hidden", gone && !state.cascade);
+  });
+}
+
+function pick(n, el, layer){
+  document.querySelectorAll(".node").forEach(function(x){ x.classList.remove("sel"); });
+  el.classList.add("sel");
+  sel = n.id;
+  var rows = [];
+  rows.push('<span class="k">' + n.id + "</span>");
+  rows.push('<div class="meta">' + (n.tbl === "A" ? "part_config" : "part_config_sub") + " · " + n.role + "</div>");
+  rows.push("<div>" + n.note + "</div>");
+  if (n.tbl === "B"){
+    rows.push('<div class="grp">身份：主键 sub_parent + 外键 → part_config(parent_table)，ON DELETE CASCADE / ON UPDATE CASCADE / ' +
+      (state.defer ? "DEFERRABLE INITIALLY DEFERRED" : "NOT DEFERRABLE") + "</div>");
+    rows.push('<div class="grp">' + (state.defer
+      ? "延迟校验生效：先把这一行指到一个尚不存在的主配置上，同一事务内后面补上就合法。"
+      : "立刻校验：指向缺失的主配置会在此刻报 foreign key violation，create_sub_partition() 的顺序就不再可用。") + "</div>");
+  }
+  if (n.tbl === "A" && layer === "1"){
+    rows.push('<div class="grp">身份：主键 parent_table，被 part_config_sub.sub_parent 指向。' +
+      (state.cascade ? "删除它 → 子配置行级联消失。" : "删除它 → 子配置行变成孤儿（真实 DDL 里不会发生，因为 CASCADE 是硬编码的）。") + "</div>");
+  }
+  if (layer === "4"){
+    rows.push('<div class="grp">这一行是"下一个进化的入口"：给它再插一行 part_config_sub，它就开始往下分第三层。</div>');
+  }
+  detail.innerHTML = rows.join("");
+}
+
+function sync(){
+  var a = document.getElementById("bCascade");
+  var b = document.getElementById("bDefer");
+  a.textContent = "ON DELETE CASCADE：" + (state.cascade ? "开" : "关");
+  a.classList.toggle("on", state.cascade);
+  b.textContent = "INITIALLY DEFERRED：" + (state.defer ? "开" : "关");
+  b.classList.toggle("on", state.defer);
+  paint();
+}
+
+nodes(document.getElementById("lv1"), TOP, "1");
+nodes(document.getElementById("lv2"), SUBS, "2");
+nodes(document.getElementById("lv3"), CHILDREN.map(function(n){ return {id:n, tbl:"T", role:"已建出的子表", note:"这张表同时是下一层的父表。它本身不受 sub_parent 外键保护——删子配置不会删它。"}; }), "3");
+nodes(document.getElementById("lv4"), CHILDROWS, "4");
+
+document.getElementById("bCascade").addEventListener("click", function(){
+  state.cascade = !state.cascade; sync();
+  detail.innerHTML = '<span class="k">ON DELETE CASCADE ' + (state.cascade ? "已开" : "已关") + "</span>" +
+    '<div class="meta">外键修饰词之一</div><div>' +
+    (state.cascade
+      ? "删 <code>part_config</code> 的一行，<code>part_config_sub</code> 里 sub_parent 指向它的那一行自动删除。config_cleanup() 与两个 drop_partition_*() 都靠这条——它们的注释直接写着 \"should cascade due to FK\"。"
+      : "假设去掉这条：config_cleanup() 删完主配置行之后，子配置行还留着，sub_parent 悬空。此后 create_partition() 复制兄弟配置时可能读到一份已无主的策略，而库层面没有任何东西会报警。") +
+    "</div><div class=\"grp\">注意它管不到子表本身：CASCADE 只沿着外键走一层，<b>不会</b>顺手 DROP 那 5 张真实子表。</div>";
+});
+
+document.getElementById("bDefer").addEventListener("click", function(){
+  state.defer = !state.defer; sync();
+  detail.innerHTML = '<span class="k">DEFERRABLE INITIALLY DEFERRED ' + (state.defer ? "已开" : "已关") + "</span>" +
+    '<div class="meta">外键修饰词之二</div><div>' +
+    (state.defer
+      ? "校验推迟到事务结束。这就是 <code>create_sub_partition()</code> 能先 INSERT part_config_sub、再由循环里的 create_partition() 补上主配置的全部理由。"
+      : "立刻校验：第一次 INSERT 就会撞上 foreign key violation，因为被指向的那一行此刻还不存在。整条\"先子后父\"的顺序立刻不可用。") +
+    "</div><div class=\"grp\">它不是\"宽松校验\"，而是<b>把校验时机挪到事务边界</b>：事务结束仍缺主配置，一样会失败。</div>";
+});
+
+document.getElementById("bDrop").addEventListener("click", function(){
+  state.dropped = true; paint();
+  detail.innerHTML = '<span class="k">已删除 public.orders 的配置行</span>' +
+    '<div class="meta">观察 part_config_sub 那一行</div><div>' +
+    (state.cascade
+      ? "CASCADE 打开：<code>part_config_sub</code> 的 sub_parent 行跟着消失（划掉），public.audit_log 不受影响。"
+      : "CASCADE 关闭：子配置行留在原地、只是被标成虚线——这就是孤儿状态，真实的 DDL 里看不到它，因为它被 CASCADE 挡住。") +
+    '</div><div class="grp">两条路径都不会删那 5 张真实子表，也不会删下一层的 5 行 part_config。</div>';
+});
+
+document.getElementById("bReset").addEventListener("click", function(){
+  state.dropped = false; paint();
+  detail.innerHTML = '<span class="k">已复位</span>';
+});
+
+sync();
+
+window.__viz = {
+  top: TOP, subs: SUBS, children: CHILDREN, childRows: CHILDROWS,
+  state: function(){ return {cascade: state.cascade, defer: state.defer, dropped: state.dropped}; },
+  setCascade: function(v){ state.cascade = !!v; sync(); return state.cascade; },
+  setDefer: function(v){ state.defer = !!v; sync(); return state.defer; },
+  drop: function(){ state.dropped = true; paint(); return true; },
+  reset: function(){ state.dropped = false; paint(); return true; },
+  select: function(id){
+    var el = document.querySelector('.node[data-id="' + id + '"]');
+    if (el) { el.click(); return id; }
+    return null;
+  }
+};
+</script>
+</body>
+</html>

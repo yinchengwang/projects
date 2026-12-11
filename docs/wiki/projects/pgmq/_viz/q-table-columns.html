@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>q_name 的七列：类型、可空性、默认值、谁写它</title>
+<!-- viz: project=pgmq feature=topic01
+     source: pgmq-extension/sql/pgmq.sql#create_non_partitioned
+     source: pgmq-extension/sql/pgmq.sql#message_record
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --load:#cfe8de;--load2:#b8dcce;--lease:#f6e2c0;--lease2:#efd3a4;
+    --time:#d6e3f5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .row{display:flex;border:1px solid #c9dcd6;border-radius:7px;overflow:hidden;background:var(--paper)}
+  .cell{flex:1 1 0;min-width:0;padding:7px 6px;border-right:1px solid #b8ccc6;cursor:pointer;
+        transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:700;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .flag{font-size:8.5px;margin-top:2px;color:#7b8f8b}
+  .cell.load{background:var(--load)}
+  .cell.lease{background:var(--lease)}
+  .cell.time{background:var(--time)}
+  .cell:hover{outline:2px solid var(--accent);outline-offset:-2px}
+  .cell.on{outline:2px solid var(--accent);outline-offset:-2px;font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:11px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.load{background:var(--load)}.sw.lease{background:var(--lease)}.sw.time{background:var(--time)}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:96px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .detail .w{margin-top:6px;font-size:11.5px}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>q_&lt;name&gt; 的七列</h2>
+<div class="sub">点任一列看它的类型、可空性、默认值与谁写它。三块底色分别是负载、租约状态、时间锚。</div>
+
+<div class="row" id="row"></div>
+<div class="legend">
+  <span><i class="sw load"></i>负载（应用数据）</span>
+  <span><i class="sw lease"></i>租约状态（读一次就变）</span>
+  <span><i class="sw time"></i>时间锚（只写一次）</span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">
+  <b>整张表只有 vt 是「非空且无默认值」</b>。这一处空白把「忘记设置可见时刻」从运行期偶发问题变成插入时的立即报错。
+</div>
+
+<script>
+var COLS = [
+  { name:"msg_id", type:"BIGINT", nullable:false, def:"IDENTITY",
+    cls:"time", tag:"PK · 序列",
+    detail:"GENERATED ALWAYS AS IDENTITY PRIMARY KEY。ALWAYS 意味着不允许显式赋值——INSERT INTO q_x (msg_id, ...) 会被直接拒绝。分区路径改成 BY DEFAULT，那是唯一一处允许显式给 id 的地方。",
+    writers:"数据库（q_<name>_msg_id_seq 分配）" },
+  { name:"read_ct", type:"INT", nullable:false, def:"0",
+    cls:"lease", tag:"NOT NULL",
+    detail:"读取计数器，read / read_grouped* / read_grouped_rr 里都是 read_ct = read_ct + 1。给 0 做起点是必须的：可空列自增第一次就变 NULL，之后永久是 NULL。",
+    writers:"read 系列（+1），send 不碰" },
+  { name:"enqueued_at", type:"TIMESTAMPTZ", nullable:false, def:"now()",
+    cls:"time", tag:"事务时间",
+    detail:"now() 是 transaction_timestamp()，返回事务开始的时刻而不是这条 INSERT 执行的时刻。同一事务里入队的一批消息，这一列完全相同——这也是 metrics 里 newest/oldest age 会一起跳变的原因。",
+    writers:"默认值（调用方从不显式写）" },
+  { name:"last_read_at", type:"TIMESTAMPTZ", nullable:true, def:"（无）",
+    cls:"lease", tag:"可空",
+    detail:"唯一一个「可空且有语义」的列：NULL 表示从未被读过。read 的 UPDATE 里与 vt、read_ct 一起写。与 read_ct = 0 表达同一件事，冗余换来的是两条独立的排序路径。",
+    writers:"read 系列；send 不碰，所以新消息恒为 NULL" },
+  { name:"vt", type:"TIMESTAMPTZ", nullable:false, def:"（无）",
+    cls:"lease", tag:"非空无默认",
+    detail:"七列里唯一非空且没有默认值的列。send 的 INSERT 列清单是 (vt, message, headers)，第一个实参就是绝对时间戳。如果给了 DEFAULT now()，delay 参数就会与默认值形成两个真源，延迟投递的 bug 会变成偶发。",
+    writers:"send（写入时决定）与 read（推成 clock_timestamp()+interval）" },
+  { name:"message", type:"JSONB", nullable:true, def:"（无）",
+    cls:"load", tag:"可空",
+    detail:"消息体，没有任何 CHECK 约束。send('q', NULL) 会成功写入一行 message 为 NULL 的消息，read 照样读得出来——类型安全在 Rust 侧的 Message<T, H> 泛型，不在数据库侧。",
+    writers:"send / send_batch" },
+  { name:"headers", type:"JSONB", nullable:true, def:"（无）",
+    cls:"load", tag:"可空 · 1.5.0 新增",
+    detail:"1.4.5--1.5.0 的升级脚本遍历 pgmq.meta 给每个 q_ 与 a_ 表 ALTER TABLE ADD COLUMN headers JSONB，所以它是后加的列。FIFO 分组键 x-pgmq-group 就住在这里，而不是独立列。",
+    writers:"send / send_batch；create_fifo_index 在整列上建 GIN" }
+];
+
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+
+COLS.forEach(function (c) {
+  var el = document.createElement("div");
+  el.className = "cell " + c.cls;
+  el.innerHTML = '<div class="name">' + c.name + '</div>' +
+                 '<div class="type">' + c.type + '</div>' +
+                 '<div class="flag">' + c.tag + '</div>';
+  el.addEventListener("click", function () { show(c, el); });
+  el.addEventListener("mouseenter", function () { show(c, el); });
+  row.appendChild(el);
+});
+
+function show(c, el) {
+  var all = row.querySelectorAll(".cell");
+  for (var i = 0; i < all.length; i++) all[i].classList.remove("on");
+  el.classList.add("on");
+  detail.innerHTML =
+    '<span class="k">' + c.name + '</span>' +
+    '<div class="meta">' + c.type + ' · ' +
+      (c.nullable ? "NULL 允许" : "NOT NULL") + ' · 默认值 ' + c.def + '</div>' +
+    '<div class="w">' + c.detail + '</div>' +
+    '<div class="meta" style="font-family:inherit">谁写它：' + c.writers + '</div>';
+}
+
+show(COLS[4], row.querySelectorAll(".cell")[4]);
+
+window.__viz = {
+  columns: COLS,
+  show: function (name) {
+    for (var i = 0; i < COLS.length; i++) if (COLS[i].name === name) show(COLS[i], row.querySelectorAll(".cell")[i]);
+  },
+  current: function () { var e = row.querySelector(".cell.on"); return e ? e.querySelector(".name").textContent : null; }
+};
+</script>
+</body>
+</html>

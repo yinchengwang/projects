@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>节点、接口与本地节点的拥有关系</title>
+<!-- viz: project=pglogical feature=topic01
+     source: pglogical_node.h#PGLogicalLocalNode
+     source: pglogical_node.h#PGLogicalNode
+     source: pglogical_node.h#PGlogicalInterface
+     source: pglogical_node.c#get_local_node
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+
+  .steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .steps button:hover{border-color:#bfe4d7}
+  .steps button.on{background:#176b55;border-color:#176b55;color:#fff}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:92px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>四张表、三个结构体 —— 谁指向谁，边上的标签就是字段名</h2>
+<div class="sub">点节点看它的入边与出边；下面四个按钮按「声明顺序」走一遍。边标签全部是真实字段名，不是「关联」这种空话。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="steps" id="steps"></div>
+
+<div class="detail" id="detail"><span class="k">点一个节点，或按上面的步骤走</span></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>PGLogicalLocalNode</code> 只有两个指针就够用？
+  因为「本地身份」不是一个新的实体，而是<b>一条把已有节点与已有接口绑在一起的边</b>——
+  <code>local_node.node_id → node(node_id)</code> 与 <code>local_node.node_local_interface → node_interface(if_id)</code>。
+  两个外键恰好各指一张表，所以内存里也就只需要两个指针。
+</div>
+
+<script>
+// 坐标写死，不自动布局：读者记住的是位置。
+var W = 660, H = 340;
+
+var NODES = [
+  { id: "node",  label: "pglogical.node",            sub: "node_id PK / node_name UNIQUE", x: 30,  y: 34,  w: 168, h: 50,
+    detail: { title: "pglogical.node —— 身份表", meta: "node_id oid PK, node_name name UNIQUE",
+      lines: [
+        "只有两列。node_id 是 <code>hash_any(node_name)</code> 的结果，不是序列。",
+        "没有任何一列存放连接信息，所以这一行基本是终身的。",
+        "内存侧对应 <code>PGLogicalNode</code>（16 字节）。"
+      ] } },
+  { id: "iface", label: "pglogical.node_interface", sub: "if_id PK / if_nodeid FK / if_dsn", x: 30,  y: 210, w: 168, h: 50,
+    detail: { title: "pglogical.node_interface —— 连接方式表", meta: "if_id oid PK, if_nodeid → node(node_id), UNIQUE(if_nodeid, if_name)",
+      lines: [
+        "整个扩展里<b>唯一</b>存 DSN 的地方。",
+        "<code>if_id = hash({nodeid, hash(if_name)})</code>，同一节点同名接口在任何库算出来都一样。",
+        "一个节点可以挂多条接口行，这是「换 DSN 不必重建节点」的物理基础。"
+      ] } },
+  { id: "local", label: "pglogical.local_node",      sub: "node_id PK / node_local_interface", x: 250, y: 122, w: 176, h: 50,
+    detail: { title: "pglogical.local_node —— 一次性绑定", meta: "node_id oid PK → node(node_id), node_local_interface oid → node_interface(if_id)",
+      lines: [
+        "主键是 <code>node_id</code>，只能保证同一节点不被绑两次；「一个库只有一行」由代码维持——进门先查，有就报错。1.0.0 时代那句 <code>CREATE UNIQUE INDEX local_node_onlyone</code> 已在 1.2.1 被 DROP。",
+        "写入走 <code>AccessExclusiveLock</code>：先把「判空 + 插入」串行化，再写。",
+        "内存侧对应 <code>PGLogicalLocalNode</code>，只存两个已解析指针。"
+      ] } },
+  { id: "sub",   label: "pglogical.subscription",    sub: "sub_origin_if / sub_target_if FK", x: 476, y: 122, w: 168, h: 50,
+    detail: { title: "pglogical.subscription —— 引用接口而不引用 DSN", meta: "sub_origin → node, sub_origin_if → node_interface(if_id)",
+      lines: [
+        "订阅不存 DSN，只存「用哪个接口去连」。换地址时改的是这个指针。",
+        "<code>sub_origin</code> 与源端 <code>local_node.node_id</code> 应该相等，可以用来验证目录没被手工改过。",
+        "两个接口外键（源侧、目标侧）是删接口时的最后一道防线。"
+      ] } }
+];
+
+var EDGES = [
+  { from: "iface", to: "node",  label: "if_nodeid", curve: 0 },
+  { from: "local", to: "node",  label: "node_id",   curve: 0 },
+  { from: "local", to: "iface", label: "node_local_interface", curve: 0 },
+  { from: "sub",   to: "node",  label: "sub_origin", curve: -46 },
+  { from: "sub",   to: "iface", label: "sub_origin_if", curve: 0 }
+];
+
+// 四个步骤：每步点亮一个子图并给一段解释。
+var STEPS = [
+  { lit: ["node"], nodes: ["node"],
+    title: "① 先有身份：create_node 写一行",
+    body: "只写 node_id（名字哈希）与 node_name。此刻这个节点还不存在任何连接方式——它只是一个「名字被占住了」的事实。",
+    meta: "create_node(&node) · node.id 由函数回填" },
+  { lit: ["node", "iface"], nodes: ["node", "iface"],
+    title: "② 再给连接方式：create_node_interface 用父 id 算自己的 id",
+    body: "接口行的 if_nodeid 必须是一个已经存在的 node_id，所以这一步只能在第 ① 步之后。它也是「先建节点再建接口」这条顺序的唯一理由——不是风格，是数据依赖。",
+    meta: "create_node_interface(&nodeif) · nodeif.nodeid = node.id" },
+  { lit: ["node", "iface", "local"], nodes: ["local", "node", "iface"],
+    title: "③ 声明本地身份：local_node 把两者绑起来",
+    body: "local_node 不复制任何字段，只存两个 Oid：一个是节点，一个是接口。于是「本库是谁」和「本库从哪个地址对外」被固化成一对指针。「只能声明一次」由代码维持：进门先查、有就报错，并用排他锁把判定与插入串行化。",
+    meta: "create_local_node(node.id, nodeif.id)" },
+  { lit: ["node", "iface", "local", "sub"], nodes: ["sub", "node", "iface"],
+    title: "④ 订阅引用接口，而不是引用 DSN",
+    body: "订阅行里有 sub_origin 与 sub_origin_if 两列：前者说「连哪个节点」，后者说「走哪条路」。换机房时只动后者，前者不动——节点身份因此不会漂移。",
+    meta: "create_subscription(&sub) · sub.origin_if = &originif" }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var CUR = -1;
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgePath(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var cx = (from.x + to.x) / 2 + curve;
+  var cy = (from.y + to.y) / 2 - Math.abs(curve) * 0.4;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  var svg = document.getElementById("canvas");
+  svg.innerHTML = "";
+  var root = document.createElementNS(NS, "svg");
+  root.setAttribute("viewBox", "0 0 " + W + " " + H);
+  root.setAttribute("xmlns", NS);
+
+  var lit = {};
+  if (CUR >= 0) STEPS[CUR].lit.forEach(function (k) { lit[k] = true; });
+
+  EDGES.forEach(function (e) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var p = edgePath(a, b, e.curve);
+    var on = (CUR < 0) || (lit[e.from] && lit[e.to]);
+    var path = document.createElementNS(NS, "path");
+    path.setAttribute("d", p.d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", on ? "#8aa8a2" : "#dde5e3");
+    path.setAttribute("stroke-width", on ? 1.5 : 1.1);
+    if (on && CUR >= 0) { path.setAttribute("stroke", "#d0604f"); path.setAttribute("stroke-width", 2.2); }
+    root.appendChild(path);
+
+    var t = document.createElementNS(NS, "text");
+    t.setAttribute("x", p.mid.x);
+    t.setAttribute("y", p.mid.y - 5);
+    t.setAttribute("text-anchor", "middle");
+    t.setAttribute("font-size", 9);
+    t.setAttribute("font-family", "Consolas,monospace");
+    t.setAttribute("fill", (on && CUR >= 0) ? "#a8473a" : "#7b8f8b");
+    t.textContent = e.label;
+    root.appendChild(t);
+  });
+
+  NODES.forEach(function (n) {
+    var on = (CUR < 0) || lit[n.id];
+    var g = document.createElementNS(NS, "g");
+    g.setAttribute("data-node", n.id);
+    g.style.cursor = "pointer";
+
+    var r = document.createElementNS(NS, "rect");
+    r.setAttribute("x", n.x); r.setAttribute("y", n.y);
+    r.setAttribute("width", n.w); r.setAttribute("height", n.h);
+    r.setAttribute("rx", 8);
+    r.setAttribute("fill", on ? "#cfe8de" : "#f4f7f6");
+    r.setAttribute("stroke", on ? "#a9cfc2" : "#dde5e3");
+    r.setAttribute("stroke-width", on ? 1.4 : 1.1);
+    g.appendChild(r);
+
+    var t1 = document.createElementNS(NS, "text");
+    t1.setAttribute("x", n.x + n.w / 2); t1.setAttribute("y", n.y + 21);
+    t1.setAttribute("text-anchor", "middle");
+    t1.setAttribute("font-size", 11); t1.setAttribute("font-weight", 600);
+    t1.setAttribute("fill", on ? "#1b3f39" : "#b9c5c2");
+    t1.textContent = n.label;
+    g.appendChild(t1);
+
+    var t2 = document.createElementNS(NS, "text");
+    t2.setAttribute("x", n.x + n.w / 2); t2.setAttribute("y", n.y + 36);
+    t2.setAttribute("text-anchor", "middle");
+    t2.setAttribute("font-size", 8.5);
+    t2.setAttribute("fill", on ? "#5d716e" : "#c3cecb");
+    t2.textContent = n.sub;
+    g.appendChild(t2);
+
+    g.addEventListener("click", function () { pickNode(n); });
+    root.appendChild(g);
+  });
+
+  svg.appendChild(root);
+}
+
+function pickNode(n) {
+  CUR = -1;
+  render();
+  var into = EDGES.filter(function (e) { return e.to === n.id; });
+  var outof = EDGES.filter(function (e) { return e.from === n.id; });
+  var out = [];
+  out.push('<span class="k">' + n.detail.title + "</span>");
+  out.push('<div class="m">' + n.detail.meta + "</div>");
+  out.push("<ul>" + n.detail.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>");
+  if (into.length) {
+    out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被谁指向：" +
+      into.map(function (e) { return nodeById(e.from).label + " <span style='color:#8a9a98'>(" + e.label + ")</span>"; }).join("、") + "</div>");
+  }
+  if (outof.length) {
+    out.push("<div style='font-size:11px;color:#5d716e'>指向谁：" +
+      outof.map(function (e) { return nodeById(e.to).label + " <span style='color:#8a9a98'>(" + e.label + ")</span>"; }).join("、") + "</div>");
+  }
+  document.getElementById("detail").innerHTML = out.join("");
+  window.__viz.state = { picked: n.id };
+}
+
+function renderSteps() {
+  var box = document.getElementById("steps");
+  box.innerHTML = STEPS.map(function (s, i) {
+    return '<button type="button" data-i="' + i + '" class="' + (i === CUR ? "on" : "") + '">' +
+      (i + 1) + "·" + s.title.slice(2, 14) + "</button>";
+  }).join("");
+  box.querySelectorAll("button").forEach(function (b) {
+    b.addEventListener("click", function () { go(Number(b.dataset.i)); });
+  });
+}
+
+function go(i) {
+  CUR = i;
+  render();
+  renderSteps();
+  var s = STEPS[i];
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.title + "</span>" +
+    "<div>" + s.body + "</div>" +
+    '<div class="m">' + s.meta + "</div>";
+  window.__viz.state = { step: i + 1, title: s.title };
+}
+
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  state: {},
+  pick: function (id) { pickNode(nodeById(id)); return id; },
+  go: function (i) { go(Math.max(0, Math.min(STEPS.length - 1, i))); return i + 1; },
+  get: function () { return CUR; }
+};
+
+render();
+renderSteps();
+</script>
+</body>
+</html>

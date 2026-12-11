@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同节点加新接口再切订阅前后的目录记录</title>
+<!-- viz: project=pglogical feature=topic01
+     source: pglogical_node.c#create_node_interface
+     source: pglogical_functions.c#pglogical_alter_subscription_interface
+     source: pglogical_functions.c#pglogical_create_subscription
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:13px}
+  @media (max-width:760px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 5px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:7px}
+
+  .tbl{width:100%;border-collapse:collapse;font:11.5px/1.6 Consolas,monospace;margin-bottom:9px}
+  .tbl caption{caption-side:top;text-align:left;font:700 11px/1.6 "Segoe UI",sans-serif;
+               color:#4a615e;padding:6px 0 4px}
+  .tbl th{font:600 10px/1.5 "Segoe UI",sans-serif;color:#7b8f8b;text-align:left;
+          border-bottom:1px solid var(--cell-line);padding:5px 6px;background:#fff}
+  .tbl td{border-bottom:1px solid #e5eeec;padding:7px 6px;color:#3d5a55;white-space:nowrap;
+          overflow:hidden;text-overflow:ellipsis;max-width:150px}
+  .tbl tr:last-child td{border-bottom:0}
+  .tbl td.add{background:var(--add);box-shadow:inset 3px 0 0 var(--add-line);font-weight:700;color:#215c42}
+  .tbl td.chg{background:var(--chg);box-shadow:inset 3px 0 0 var(--chg-line);font-weight:700;color:#8a3a28}
+  .tbl td.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .tbl td.void{color:#c3cecb}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>换一次 DSN，四张表里到底动了哪几格</h2>
+<div class="sub">左右并排，同位置表示同一行。灰掉的行表示这一步它完全没被触碰——注意 <code>node</code> 表从头到尾一格都没变。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>操作前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>操作后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw add"></i>新增一行</span>
+  <span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw del"></i>已删除</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" id="next" class="primary">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么换连接串不必重建节点？因为所有变化都落在
+  <code>node_interface</code>（多一行）与 <code>subscription.sub_origin_if</code>（换指向）这两处，
+  而 <code>node</code> 与 <code>local_node</code> 两行一个字节都没动。
+  <b>节点身份不漂移，靠的就是这份「没动」</b>。
+</div>
+
+<script>
+// 每一步给两套表内容。schema: [{cap, head:[], rows:[[{v,cls}]]}]
+// cls: "" 未变 / add / chg / del / void（本步未触碰，用浅色）
+var STEPS = [
+  {
+    title: "① 起点：一个节点、一条接口、一条订阅",
+    body: "node_a 的 if_id 是 0x9f001122，DSN 指向 10.1.2.3。订阅 sub1 的 sub_origin_if 指向这条接口。四张表里 local_node 只占一行，指向同一个节点与同一条接口。",
+    stat: "node_interface 1 行 · subscription.sub_origin_if = 0x9f001122",
+    before: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"],
+        rows: [[{ v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }, { v: "10.1.2.3", cls: "" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"],
+        rows: [[{ v: "0x1a2b3c4d", cls: "" }, { v: "0x9f001122", cls: "" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "0x9f001122", cls: "" }]] }
+    ],
+    after: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"],
+        rows: [[{ v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }, { v: "10.1.2.3", cls: "" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"],
+        rows: [[{ v: "0x1a2b3c4d", cls: "" }, { v: "0x9f001122", cls: "" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "0x9f001122", cls: "" }]] }
+    ]
+  },
+  {
+    title: "② alter_node_add_interface：多一行，旧行保留",
+    body: "新接口的 if_id 由 hash({0x1a2b3c4d, hash('node_a_new')}) 算出，与旧接口完全不同。此刻两行并存，订阅还指着旧的——这个「新旧并存」的窗口是有意允许的，它让切换可以跨事务、可以回滚。",
+    stat: "node_interface 1 → 2 行 · 只有这一张表变了 · node 未动",
+    before: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "node_a", cls: "void" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }, { v: "10.1.2.3", cls: "" }],
+               [{ v: "—", cls: "void" }, { v: "—", cls: "void" }, { v: "—", cls: "void" }, { v: "—", cls: "void" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "void" }, { v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] }
+    ],
+    after: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "node_a", cls: "void" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }, { v: "10.1.2.3", cls: "" }],
+               [{ v: "0x7c4d0e11", cls: "add" }, { v: "0x1a2b3c4d", cls: "add" }, { v: "node_a_new", cls: "add" }, { v: "10.9.8.7", cls: "add" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "void" }, { v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] }
+    ]
+  },
+  {
+    title: "③ alter_subscription_interface：只把指针挪过去",
+    body: "sub->origin_if 换成新接口，alter_subscription 用 heap_modify_tuple 改写 sub_origin_if 这一列。sub_origin（连哪个节点）不变——这正是「节点身份不因连接串变化而漂移」的字节级证据。",
+    stat: "subscription.sub_origin_if 0x9f001122 → 0x7c4d0e11 · sub_origin 未动",
+    before: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "node_a", cls: "void" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }, { v: "10.1.2.3", cls: "" }],
+               [{ v: "0x7c4d0e11", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a_new", cls: "" }, { v: "10.9.8.7", cls: "" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "0x9f001122", cls: "" }]] }
+    ],
+    after: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "node_a", cls: "void" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }, { v: "10.1.2.3", cls: "" }],
+               [{ v: "0x7c4d0e11", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a_new", cls: "" }, { v: "10.9.8.7", cls: "" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "0x7c4d0e11", cls: "chg" }]] }
+    ]
+  },
+  {
+    title: "④ alter_node_drop_interface：旧接口终于可以删",
+    body: "只有订阅不再引用旧接口之后，这一步才走得通。如果顺序反过来，函数会报 cannot drop interface ... because subscription ... is using it，hint 写着 change the subscription interface first。",
+    stat: "node_interface 2 → 1 行 · node 与 local_node 全程未动",
+    before: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "node_a", cls: "void" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a", cls: "" }, { v: "10.1.2.3", cls: "" }],
+               [{ v: "0x7c4d0e11", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a_new", cls: "" }, { v: "10.9.8.7", cls: "" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "void" }, { v: "0x1a2b3c4d", cls: "void" }, { v: "0x7c4d0e11", cls: "void" }]] }
+    ],
+    after: [
+      { cap: "pglogical.node", head: ["node_id", "node_name"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "node_a", cls: "void" }]] },
+      { cap: "pglogical.node_interface", head: ["if_id", "if_nodeid", "if_name", "if_dsn"],
+        rows: [[{ v: "0x9f001122", cls: "del" }, { v: "0x1a2b3c4d", cls: "del" }, { v: "node_a", cls: "del" }, { v: "10.1.2.3", cls: "del" }],
+               [{ v: "0x7c4d0e11", cls: "" }, { v: "0x1a2b3c4d", cls: "" }, { v: "node_a_new", cls: "" }, { v: "10.9.8.7", cls: "" }]] },
+      { cap: "pglogical.local_node", head: ["node_id", "node_local_interface"], rows: [[{ v: "0x1a2b3c4d", cls: "void" }, { v: "0x9f001122", cls: "void" }]] },
+      { cap: "pglogical.subscription", head: ["sub_name", "sub_origin", "sub_origin_if"],
+        rows: [[{ v: "sub1", cls: "void" }, { v: "0x1a2b3c4d", cls: "void" }, { v: "0x7c4d0e11", cls: "void" }]] }
+    ]
+  }
+];
+
+var cur = 0;
+
+function renderTable(spec) {
+  var out = ['<table class="tbl"><caption>' + spec.cap + "</caption><thead><tr>"];
+  spec.head.forEach(function (h) { out.push("<th>" + h + "</th>"); });
+  out.push("</tr></thead><tbody>");
+  spec.rows.forEach(function (row) {
+    out.push("<tr>");
+    row.forEach(function (c) {
+      out.push('<td class="' + (c.cls || "") + '">' + c.v + "</td>");
+    });
+    out.push("</tr>");
+  });
+  out.push("</tbody></table>");
+  return out.join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("before").innerHTML = s.before.map(renderTable).join("");
+  document.getElementById("after").innerHTML = s.after.map(renderTable).join("");
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  window.__viz.state = { step: cur + 1, title: s.title };
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  state: {},
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return cur + 1; },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一行 part_config 的六段写入：INSERT 十五列、子配置回写十一列、运行时四列、手工两列</title>
+<!-- viz: project=pg_partman feature=part-config-part-config-sub
+     source: sql/functions/create_partition.sql#create_partition
+     source: sql/functions/create_partition_time.sql#create_partition_time
+     source: sql/functions/create_sub_partition.sql#create_sub_partition
+     source: sql/functions/run_maintenance.sql#maintenance_last_run
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1c2b2e;--muted:#6f8183;--line:#e2eae8;--bg:#fff;--paper:#f7faf9;
+    --ins:#cfe4dd;--prop:#d8dff0;--run:#f6e3cd;--man:#efd6d6;
+    --accent:#12604c;--dim:#c9d6d3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;gap:6px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+  .btn{border:1px solid var(--line);background:#fff;color:#456;border-radius:6px;
+       padding:4px 11px;font-size:11.5px;cursor:pointer}
+  .btn:hover{background:#f2f7f5}
+  .btn:disabled{opacity:.4;cursor:default}
+  .step{font:11.5px/1 Consolas,monospace;color:#7b8f8b;margin-left:auto}
+  .track{display:flex;gap:4px;margin-bottom:11px}
+  .tickcell{flex:1;height:5px;border-radius:3px;background:#e7eeec}
+  .tickcell.on{background:var(--accent)}
+  .panel{border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .head{padding:8px 11px;background:var(--paper);border-bottom:1px solid var(--line);
+        display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+  .head b{font-size:12.5px;color:#1b3f39}
+  .head span{font:10.5px/1.4 Consolas,monospace;color:#7b8f8b}
+  .body{padding:10px 11px}
+  .cols{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:5px}
+  .c{border:1px solid var(--line);border-radius:5px;padding:7px 8px;font:10.5px/1.35 Consolas,monospace;
+     background:#f1f4f3;color:#7d8c89;border-style:dashed;transition:all .18s;min-height:42px;
+     border-color:#cbd8d5}
+  .c.ins{background:var(--ins);color:#1b3f39;border-style:solid;font-weight:700}
+  .c.prop{background:var(--prop);color:#2b3552;border-style:solid;font-weight:700}
+  .c.run{background:var(--run);color:#6a4a1e;border-style:solid;font-weight:700}
+  .c.man{background:var(--man);color:#6d2f2a;border-style:solid;font-weight:700}
+  .c.now{box-shadow:0 0 0 2px var(--accent)}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:104px;font-size:12px}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 5px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:6px;font-size:10.5px;color:#7b8f8b}
+  .legend{display:flex;gap:13px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;
+      vertical-align:-1px;border:1px solid #c9d6d3}
+  code{font-family:Consolas,monospace;background:#eaf2f0;padding:0 3px;border-radius:3px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+
+  .bars{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .bars h3{font-size:11.5px;margin:0 0 3px;color:#1b3f39}
+  .bars .cap{font-size:10px;color:#7b8f8b;margin-bottom:8px}
+  .seg{display:flex;height:34px;border-radius:6px;overflow:hidden;border:1px solid var(--line)}
+  .seg div{display:flex;align-items:center;justify-content:center;font:10.5px/1 Consolas,monospace;
+           color:#22302e;border-right:1px solid #fff;transition:filter .12s;cursor:pointer}
+  .seg div:last-child{border-right:none}
+  .seg div:hover{filter:brightness(1.06)}
+  .seg .s-ins{background:var(--ins)}
+  .seg .s-prop{background:var(--prop)}
+  .seg .s-run{background:var(--run)}
+  .seg .s-man{background:var(--man)}
+  .seglegend{display:flex;gap:12px;margin-top:7px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .done{margin-top:8px;font-size:10.5px;color:#5d716e;min-height:32px;line-height:1.6}
+  .done b{color:#12604c}
+</style>
+</head>
+<body>
+<h2>一行 part_config 的 31 列，分四批被写</h2>
+<div class="sub">拖动或点「下一步」逐段推进。<b>灰虚线 = 还是列默认值</b>，染色 = 已被这一批写过。最后两步之间只有时间戳在变。</div>
+
+<div class="bar">
+  <button class="btn" id="prev">← 上一步</button>
+  <button class="btn on" id="next">下一步 →</button>
+  <button class="btn" id="reset">复位</button>
+  <div class="step" id="stepno">步骤 0 / 5</div>
+</div>
+<div class="track" id="track"></div>
+
+<div class="panel">
+  <div class="head"><b id="stTitle">起点：表里还没有这一行</b><span id="stMeta"></span></div>
+  <div class="body">
+    <div class="cols" id="cols"></div>
+  </div>
+</div>
+
+<div class="detail" id="detail"><span class="k">点「下一步」开始</span></div>
+
+<div class="legend">
+  <span><i class="sw" style="background:var(--ins)"></i>create_partition() 的 INSERT</span>
+  <span><i class="sw" style="background:var(--prop)"></i>子配置回写（11 列）</span>
+  <span><i class="sw" style="background:var(--run)"></i>运行时状态（4 列）</span>
+  <span><i class="sw" style="background:var(--man)"></i>无函数写入（2 列）</span>
+</div>
+
+<div class="bars" id="bars"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>create_partition()</code> 只写 15 列却"完成"了一次建集？
+  因为剩下 16 列分三批来：11 列等子配置回写、4 列是运行时状态、2 列任何函数都不写。
+  <b>四批加起来 32，比 31 多 1，多的是 <code>inherit_privileges</code>——唯一既在 INSERT 里、又在回写清单里的列。</b>
+</div>
+
+<script>
+// 唯一数据源：31 列，按 sql/tables/tables.sql 的声明顺序。
+var COLS = [
+  "parent_table","control","time_encoder","time_decoder","partition_interval",
+  "partition_type","premake","automatic_maintenance","template_table","retention",
+  "retention_schema","retention_keep_index","retention_keep_table","epoch","constraint_cols",
+  "optimize_constraint","infinite_time_partitions","datetime_string","jobmon","sub_partition_set_full",
+  "undo_in_progress","inherit_privileges","constraint_valid","ignore_default_data","date_trunc_interval",
+  "maintenance_order","retention_keep_publication","maintenance_last_run","detach_before_drop","maintenance_role",
+  "async_partitioning_in_progress"
+];
+
+var INSERT15 = ["parent_table","control","time_encoder","time_decoder","partition_interval",
+  "partition_type","premake","automatic_maintenance","template_table","epoch","constraint_cols",
+  "datetime_string","jobmon","inherit_privileges","date_trunc_interval"];
+
+var PROP11 = ["retention_schema","retention_keep_table","optimize_constraint","infinite_time_partitions",
+  "inherit_privileges","constraint_valid","ignore_default_data","maintenance_order",
+  "retention_keep_publication","detach_before_drop","maintenance_role"];
+
+var RUNTIME4 = ["maintenance_last_run","undo_in_progress","sub_partition_set_full","async_partitioning_in_progress"];
+var MANUAL2 = ["retention","retention_keep_index"];
+
+var STEPS = [
+  {t:"起点：表里还没有这一行", m:"31 列全靠列默认值与后续写入",
+   d:"<div>此刻 <code>part_config</code> 是空表。下面所有格子都是灰虚线，表示\"这一列还没有被任何代码写过\"。</div>" +
+     '<div class="grp">注意：灰虚线不等于 NULL——有 DEFAULT 的列在行被插入的那一刻就自动有值。</div>',
+   mark:{}},
+  {t:"第 1 步：create_partition() 的 INSERT 写 15 列", m:"时间分支；ID 分支只写 11 列",
+   d:"<div><code>create_partition()</code> 在算完边界、拼好预建数组之后插入这一行。<code>datetime_string</code> 是算出来的（由 <code>calculate_time_partition_info()</code>），不是传进来的。</div>" +
+     '<div class="grp">这 15 列里 <code>inherit_privileges</code> 是唯一会再次被改写的——见第 3 步。</div>',
+   mark:{ins:INSERT15}},
+  {t:"第 2 步：建子表，写什么都没动这一行", m:"create_partition_time() 建 5 张日表",
+   d:"<div>建表阶段不改配置行。<code>create_partition_time()</code> 进来第一件事是反查刚写的那行配置——查不到就直接 <code>RAISE EXCEPTION 'no config found for'</code>。</div>" +
+     '<div class="grp">所以第 1 步不是\"顺便写的\"，它是子表创建的前置条件。</div>',
+   mark:{ins:INSERT15}},
+  {t:"第 3 步：子配置回写 11 列到下一层那一行", m:"create_partition_time/id 的 UPDATE",
+   d:"<div>当 <code>p_parent_table</code> 自己也是子分区集的父集时，每建完一张子表，就对<b>刚写入的那一行</b>执行 11 列 UPDATE。</div>" +
+     '<div class="grp"><code>inherit_privileges</code> 在这里第二次被写——它是全表唯一的双写列。回写清单里没有 <code>retention</code> 与 <code>retention_keep_index</code>。</div>',
+   mark:{ins:INSERT15, prop:PROP11}},
+  {t:"第 4 步：run_maintenance() 写运行时 4 列", m:"只在特定条件下写",
+   d:"<div><code>maintenance_last_run</code> 每次处理完都写；<code>sub_partition_set_full</code> 只在\"子分区集最后一张子表已建出\"时置真；<code>undo_in_progress</code> 由 <code>undo_partition()</code> 置真；<code>async_partitioning_in_progress</code> 由 <code>partition_data_async()</code> 写。</div>" +
+     '<div class="grp">四列都是状态而不是策略：人改了会破坏状态机，尤其 <code>sub_partition_set_full</code> 没有任何代码路径把它改回假。</div>',
+   mark:{ins:INSERT15, prop:PROP11, run:RUNTIME4}},
+  {t:"第 5 步：剩下 2 列只能手工 UPDATE", m:"retention 与 retention_keep_index",
+   d:"<div>没有任何函数写这两列。默认 <code>retention</code> 是 NULL（永不回收）——不是 30 天；那个 30 属于 <code>optimize_constraint</code>。</div>" +
+     '<div class="grp">全仓唯一带这两列的 UPDATE 出现在 <code>dump_partitioned_table_definition()</code> 生成的字符串里：官方承认这两项得手工设，然后它帮你把它们抄进可重放的导出。</div>',
+   mark:{ins:INSERT15, prop:PROP11, run:RUNTIME4, man:MANUAL2}}
+];
+
+var idx = 0;
+var gridEl = document.getElementById("cols");
+var detailEl = document.getElementById("detail");
+var trackEl = document.getElementById("track");
+
+(function(){
+  for (var i = 0; i < STEPS.length; i++){
+    var d = document.createElement("div"); d.className = "tickcell"; trackEl.appendChild(d);
+  }
+})();
+
+// 比例条：四批各占多少列，按真实列数画，不按"应该均衡"画。
+var SEGS = [
+  {cls:"s-ins",  n:INSERT15.length, label:"INSERT 15",
+   tip:"create_partition() 的两个 INSERT：时间分支 15 列、ID 分支 11 列。这 15 列是四批里最大的一批，但只占 31 列的一半。",
+   done:"第 1 步之后，这 15 列有值了；其余 16 列仍停在列默认值。"},
+  {cls:"s-prop", n:PROP11.length - 1, label:"回写 10",
+   tip:"子配置回写的 UPDATE 名单有 11 列，其中 inherit_privileges 已在 INSERT 里写过，所以新增覆盖的是 10 列。",
+   done:"第 3 步之后，这 10 列改由上一层的子配置决定，不再由建集时传的参数决定。"},
+  {cls:"s-run",  n:RUNTIME4.length, label:"运行时 4",
+   tip:"maintenance_last_run / undo_in_progress / sub_partition_set_full / async_partitioning_in_progress。四个写入者各不相同。",
+   done:"第 4 步之后，这 4 列开始由维护、撤销、异步回填三条路径轮流改写。"},
+  {cls:"s-man",  n:MANUAL2.length, label:"手工 2",
+   tip:"retention 与 retention_keep_index。全仓唯一带它们的 UPDATE 是 dump_partitioned_table_definition() 生成的字符串。",
+   done:"第 5 步之后，31 列全部有归属；这 2 列只能靠人写。"}
+];
+
+(function(){
+  var host = document.getElementById("bars");
+  var seg = document.createElement("div"); seg.className = "seg";
+  SEGS.forEach(function(s){
+    var d = document.createElement("div");
+    d.className = s.cls;
+    d.style.width = (s.n / COLS.length * 100) + "%";
+    d.textContent = s.label;
+    d.title = s.tip;
+    d.addEventListener("click", function(){
+      document.getElementById("doneLine").innerHTML = "<b>" + s.label + "</b>：" + s.tip + s.done;
+    });
+    seg.appendChild(d);
+  });
+  host.appendChild(seg);
+  var lg = document.createElement("div"); lg.className = "seglegend";
+  lg.innerHTML = "<span>合计 15 + 10 + 4 + 2 = 31 列（<code>inherit_privileges</code> 在 INSERT 与回写里各算一次，故回写只新增 10 列）</span>";
+  host.appendChild(lg);
+  var done = document.createElement("div"); done.className = "done"; done.id = "doneLine";
+  done.innerHTML = "点上方任一段看这一批写的是什么。";
+  host.appendChild(done);
+})();
+
+function inList(list, name){ return list.indexOf(name) >= 0; }
+
+function render(){
+  var st = STEPS[idx];
+  document.getElementById("stTitle").textContent = st.t;
+  document.getElementById("stMeta").textContent = st.m;
+  document.getElementById("stepno").textContent = "步骤 " + idx + " / " + (STEPS.length - 1);
+  document.getElementById("prev").disabled = (idx === 0);
+  document.getElementById("next").disabled = (idx === STEPS.length - 1);
+
+  var ticks = trackEl.children;
+  for (var i = 0; i < ticks.length; i++) ticks[i].classList.toggle("on", i <= idx);
+
+  gridEl.innerHTML = "";
+  COLS.forEach(function(name){
+    var d = document.createElement("div");
+    var k = "c";
+    var tag = "默认";
+    if (st.mark.man && inList(st.mark.man, name)) { k += " man"; tag = "手工"; }
+    else if (st.mark.run && inList(st.mark.run, name)) { k += " run"; tag = "运行时"; }
+    else if (st.mark.prop && inList(st.mark.prop, name)) { k += " prop"; tag = "回写"; }
+    else if (st.mark.ins && inList(st.mark.ins, name)) { k += " ins"; tag = "INSERT"; }
+    d.className = k;
+    d.innerHTML = name + '<div style="font-weight:400;font-size:8.5px;margin-top:1px">' + tag + "</div>";
+    d.addEventListener("click", function(){ showCol(name); });
+    gridEl.appendChild(d);
+  });
+  detailEl.innerHTML = '<span class="k">' + st.t + "</span>" +
+    '<div class="meta">' + st.m + "</div>" + st.d;
+}
+
+function showCol(name){
+  var st = STEPS[idx];
+  var where = [];
+  if (inList(INSERT15, name)) where.push("create_partition() 的 INSERT（15 列之一）");
+  if (inList(PROP11, name)) where.push("子配置回写的 UPDATE（11 列之一）");
+  if (inList(RUNTIME4, name)) where.push("运行时状态（4 列之一）");
+  if (inList(MANUAL2, name)) where.push("无函数写入，只能手工 UPDATE（2 列之一）");
+  if (!where.length) where.push("当前步骤尚未写到这一列，仍是列默认值");
+  detailEl.innerHTML = '<span class="k">' + name + "</span>" +
+    '<div class="meta">当前显示第 ' + idx + " 步</div>" +
+    "<div>" + where.join("；") + "</div>" +
+    '<div class="grp">' + (inList(MANUAL2, name)
+      ? "这一列是"四批铺满 31 列"结论的关键证据：去掉它，剩下 29 列都能被代码路径覆盖。"
+      : "染色只表示\"这一步写过它\"，不代表写入的值一定非空——多数列的值来自列 DEFAULT 或子配置。") + "</div>";
+}
+
+document.getElementById("next").addEventListener("click", function(){ if (idx < STEPS.length - 1) { idx++; render(); } });
+document.getElementById("prev").addEventListener("click", function(){ if (idx > 0) { idx--; render(); } });
+document.getElementById("reset").addEventListener("click", function(){ idx = 0; render(); });
+
+render();
+
+window.__viz = {
+  cols: COLS, insert15: INSERT15, prop11: PROP11, runtime4: RUNTIME4, manual2: MANUAL2,
+  steps: STEPS.length - 1,
+  total: COLS.length,
+  sum: INSERT15.length + PROP11.length + RUNTIME4.length + MANUAL2.length,
+  overlap: ["inherit_privileges"],
+  step: function(){ return idx; },
+  go: function(n){ if (n >= 0 && n < STEPS.length) { idx = n; render(); } return idx; },
+  next: function(){ if (idx < STEPS.length - 1) idx++; render(); return idx; },
+  prev: function(){ if (idx > 0) idx--; render(); return idx; },
+  col: function(n){ showCol(n); return n; }
+};
+</script>
+</body>
+</html>

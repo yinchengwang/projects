@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>meta、队列表、归档表、序列的关系</title>
+<!-- viz: project=pgmq feature=topic01
+     source: pgmq-extension/sql/pgmq.sql#create_non_partitioned
+     source: pgmq-extension/sql/pgmq.sql#drop_queue
+     source: pgmq-extension/sql/pgmq.sql#metrics
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11px;font-weight:700;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.4}
+  .node-rect.hot{stroke:var(--hot);stroke-width:2}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:86px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一个队列在目录里留下的六个对象</h2>
+<div class="sub">点节点看它连到谁。边上的字只有三种：字段名、约束名、或基数——写「关联」等于没标。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="note">
+  <b>注意哪两条边是「数据库级联」、哪两条只是「函数手写」</b>：ON DELETE CASCADE 只从 meta 传向节流表与 topic 绑定；
+  q_ 与 a_ 两张表不是任何外键的目标，drop_queue 必须自己 DROP TABLE。
+</div>
+
+<script>
+var W = 720, H = 400;
+
+var NODES = [
+  { id:"meta", label:"pgmq.meta", sub:"queue_name VARCHAR UNIQUE", x:250, y:32, w:200, h:48,
+    detail:{ title:"pgmq.meta", meta:"queue_name UNIQUE NOT NULL · is_partitioned · is_unlogged · created_at",
+      lines:["四列里两个布尔位记录队的形态：普通 / unlogged / 分区，以及它们的两个组合。",
+             "queue_name 标的是 UNIQUE 而不是 PRIMARY KEY：Diesel 的 table! 宏要求一个主键列，queue_name 的 UNIQUE 索引被当成主键用。",
+             "唯一被外键引用的表：两个 FK 都是 ON DELETE CASCADE。"] } },
+  { id:"q", label:"pgmq.q_<name>", sub:"七列 · 消息 + 租约", x:40, y:190, w:200, h:52,
+    detail:{ title:"pgmq.q_<name>", meta:"msg_id · read_ct · enqueued_at · last_read_at · vt · message · headers",
+      lines:["表名由 format_table_name(name, 'q') 生成，结果是 lower('q_' || name)——所以 create('MyQueue') 建出 q_myqueue。",
+             "七列里只有 vt 非空且无默认值。",
+             "它没有指向 meta 的外键：队列表的存在与 meta 行之间只靠命名约定与 create 函数的顺序保证。"] } },
+  { id:"a", label:"pgmq.a_<name>", sub:"八列 · 多 archived_at", x:360, y:190, w:200, h:52,
+    detail:{ title:"pgmq.a_<name>", meta:"msg_id · read_ct · enqueued_at · last_read_at · archived_at · vt · message · headers",
+      lines:["archived_at 插在 last_read_at 与 vt 之间，不是追加在末尾——所以归档表行与 message_record（七字段）在结构上永久不同。",
+             "msg_id 没有 identity，只有 BIGINT PRIMARY KEY：id 必须从队列表原样搬来。",
+             "分区化之后连主键都保不住（唯一约束必须包含全部分区键）。"] } },
+  { id:"seq", label:"q_<name>_msg_id_seq", sub:"identity 序列", x:40, y:320, w:200, h:44,
+    detail:{ title:"q_<name>_msg_id_seq", meta:"last_value · is_called",
+      lines:["由 GENERATED ALWAYS AS IDENTITY 自动创建，并由列「拥有」（DEPENDENCY_AUTO），所以 DROP TABLE 会连带删掉它。",
+             "归档表没有 identity，因此没有 a_<name>_msg_id_seq。",
+             "metrics 直接读它的 last_value 当 total_messages——这个数是「累计分配过多少 id」，不是当前行数。"] } },
+  { id:"throttle", label:"notify_insert_throttle", sub:"UNLOGGED · FK → meta", x:530, y:32, w:170, h:48,
+    detail:{ title:"pgmq.notify_insert_throttle", meta:"queue_name UNIQUE → meta(queue_name) ON DELETE CASCADE",
+      lines:["建表时就是 UNLOGGED：节流状态允许崩溃后丢失，丢了只是多发几条通知。",
+             "FK 到 meta.queue_name，所以删 meta 行会连带删掉这一行——这是数据库级联，不需要函数手写。"] } },
+  { id:"topic", label:"topic_bindings", sub:"pattern → queue_name", x:530, y:110, w:170, h:48,
+    detail:{ title:"pgmq.topic_bindings", meta:"(pattern, queue_name) UNIQUE · FK → meta(queue_name) ON DELETE CASCADE",
+      lines:["compiled_regex 是 GENERATED ALWAYS ... STORED 生成列：pattern 里的 * 换成 [^.]+、# 换成 .*，再裹 ^$。",
+             "同样的 FK 级联：删 meta 行连带删绑定。"] } },
+  { id:"mon", label:"pg_monitor", sub:"只读监控角色", x:250, y:320, w:200, h:44,
+    detail:{ title:"pg_monitor 的三项授权", meta:"GRANT USAGE ON SCHEMA · SELECT ON meta · SELECT (vt, enqueued_at)",
+      lines:["能看到队列清单与指标，但拿不到 message / headers——授权精确到列，不是靠视图模拟。",
+             "还额外拿到队列表 msg_id 序列的 SELECT，那是算 total_messages 所必需的。",
+             "create 函数里用 has_column_privilege 跳过已有授权，所以重复 create() 不会反复改 catalog。"] } }
+];
+
+var EDGES = [
+  { from:"meta", to:"throttle", label:"queue_name (CASCADE)", curve:0 },
+  { from:"meta", to:"topic", label:"queue_name (CASCADE)", curve:0 },
+  { from:"q", to:"seq", label:"msg_id 拥有", curve:0 },
+  { from:"q", to:"a", label:"msg_id 1:1 搬迁", curve:0 },
+  { from:"meta", to:"q", label:"format_table_name", curve:-40 },
+  { from:"meta", to:"mon", label:"SELECT", curve:0 },
+  { from:"q", to:"mon", label:"(vt, enqueued_at)", curve:60 }
+];
+
+function nodeById(id){ return NODES.filter(function(n){ return n.id === id; })[0]; }
+function center(n, side){
+  if (side === "l") return { x:n.x, y:n.y + n.h/2 };
+  if (side === "r") return { x:n.x + n.w, y:n.y + n.h/2 };
+  if (side === "t") return { x:n.x + n.w/2, y:n.y };
+  return { x:n.x + n.w/2, y:n.y + n.h };
+}
+function edgePath(a, b, curve){
+  var dx = (b.x + b.w/2) - (a.x + a.w/2);
+  var dy = (b.y + b.h/2) - (a.y + a.h/2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) return { d:"M"+from.x+","+from.y+" L"+to.x+","+to.y, mid:{ x:(from.x+to.x)/2, y:(from.y+to.y)/2 } };
+  var cx = (from.x + to.x)/2 + curve;
+  var cy = (from.y + to.y)/2 - Math.abs(curve) * 0.4;
+  return { d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,
+           mid:{ x:(from.x + 2*cx + to.x)/4, y:(from.y + 2*cy + to.y)/4 } };
+}
+
+function render(){
+  var svg = ['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e, i){
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var p = edgePath(a, b, e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y - 5)+'" text-anchor="middle">'+e.label+'</text>');
+  });
+  NODES.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="7" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x + n.w/2)+'" y="'+(n.y + 20)+'" text-anchor="middle">'+n.label+'</text>');
+    svg.push('<text class="node-sub" x="'+(n.x + n.w/2)+'" y="'+(n.y + 34)+'" text-anchor="middle">'+n.sub+'</text>');
+    svg.push('</g>');
+  });
+  svg.push('</svg>');
+  document.getElementById("canvas").innerHTML = svg.join("");
+  bind();
+}
+
+function bind(){
+  var groups = document.querySelectorAll("[data-node]");
+  for (var i = 0; i < groups.length; i++) {
+    (function(g){
+      g.addEventListener("click", function(){
+        var n = nodeById(g.dataset.node);
+        highlight(n.id);
+        showNode(n);
+      });
+    })(groups[i]);
+  }
+}
+
+function highlight(id){
+  var lines = document.querySelectorAll(".edge-line");
+  for (var i = 0; i < lines.length; i++) {
+    var e = EDGES[Number(lines[i].dataset.edge)];
+    lines[i].classList.toggle("hot", e.from === id || e.to === id);
+  }
+  var groups = document.querySelectorAll("[data-node]");
+  for (var j = 0; j < groups.length; j++) {
+    var gid = groups[j].dataset.node;
+    var related = gid === id || EDGES.some(function(e){
+      return (e.from === id && e.to === gid) || (e.to === id && e.from === gid);
+    });
+    groups[j].querySelector(".node-rect").classList.toggle("hot", gid === id);
+    groups[j].style.opacity = related ? "1" : "0.5";
+  }
+}
+
+function showNode(n){
+  var out = [];
+  out.push('<span class="k">'+n.detail.title+'</span>');
+  out.push('<div class="meta">'+n.detail.meta+'</div>');
+  if (n.detail.lines && n.detail.lines.length) {
+    out.push('<ul>'+n.detail.lines.map(function(l){ return '<li>'+l+'</li>'; }).join('')+'</ul>');
+  }
+  var into = EDGES.filter(function(e){ return e.to === n.id; });
+  var outof = EDGES.filter(function(e){ return e.from === n.id; });
+  if (into.length) out.push('<div style="margin-top:6px;font-size:11px;color:#5d716e">被谁指向：'+into.map(function(e){ return nodeById(e.from).label+' <span style="color:#8a9a98">('+e.label+')</span>'; }).join('、')+'</div>');
+  if (outof.length) out.push('<div style="font-size:11px;color:#5d716e">指向谁：'+outof.map(function(e){ return nodeById(e.to).label+' <span style="color:#8a9a98">('+e.label+')</span>'; }).join('、')+'</div>');
+  document.getElementById("detail").innerHTML = out.join("");
+}
+
+render();
+showNode(nodeById("meta"));
+
+window.__viz = { nodes:NODES, edges:EDGES, show:function(id){ highlight(id); showNode(nodeById(id)); } };
+</script>
+</body>
+</html>
