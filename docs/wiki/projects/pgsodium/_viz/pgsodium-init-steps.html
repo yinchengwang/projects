@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从 dlopen 到根密钥落地：_PG_init 的九步</title>
+<!-- viz: project=pgsodium feature=p-g-init-libsodium
+     source: src/pgsodium.c#_PG_init
+     source: src/pgsodium.c#register_label_provider
+     source: src/pgsodium.h#PG_GETKEY_EXEC
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pre:#cfe8de;--post:#b8dcce;--skip:#eef4f2;--hot:#f3b8ac;--hotline:#d0604f;
+    --accent:#176b55;--ok:#3ba17f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .gate{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:11.5px;color:#5d716e}
+  .gate .flag{font-family:Consolas,monospace;font-size:10.5px;border:1px solid var(--line);
+              border-radius:4px;padding:2px 7px;background:var(--skip)}
+  .gate .flag.on{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+
+  .track{position:relative;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         overflow:hidden;padding:6px 0}
+  .row{display:flex;align-items:center;gap:6px;padding:3px 6px;font-size:10.5px}
+  .row .idx{width:18px;text-align:center;color:#8a9a98;font-family:Consolas,monospace;font-size:9.5px}
+  .row .bar{flex:0 0 auto;height:22px;border-radius:4px;display:flex;align-items:center;
+            padding:0 8px;border:1px solid #b8ccc6;background:#fff;color:#2c4a44;
+            white-space:nowrap;overflow:hidden;transition:background .18s,box-shadow .18s;font-size:10px}
+  .row .bar.pre{background:var(--pre);border-color:#a9d0c2}
+  .row .bar.post{background:var(--post);border-color:#94c4b3}
+  .row .bar.skip{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 5px,#eaf1ef 5px,#eaf1ef 10px);
+                 color:#93a5a2;border-color:#dbe6e3}
+  .row .bar.blk{background:#fbe9e5;border-color:#e2b3a8;color:#a8543f}
+  .row .bar.hot{box-shadow:inset 0 0 0 2px var(--hotline);background:var(--hot);color:#7a3120}
+  .row .tag{font-size:9px;color:#8a9a98;white-space:nowrap}
+  .row.dim{opacity:.42}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>_PG_init 的九步 —— 哪几步只在预加载期走</h2>
+<div class="sub">绿色 = 预加载期与普通后端都会执行；斜纹 = 预加载判断为假时被跳过；橙色 = 这一步动了外部世界或密钥。</div>
+
+<div class="gate">
+  <span>此刻 <code>process_shared_preload_libraries_in_progress</code></span>
+  <span class="flag" id="flag">false</span>
+</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">9</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  判据来自源码而非推测：<b>sodium_init</b> 与 <b>register_label_provider</b> 在 <code>if (!process_shared_preload_libraries_in_progress) return;</code>
+  这一行<b>之前</b>，两个 GUC、取钥脚本、密钥落地全在<b>之后</b>。所以非预加载部署里根密钥一定是 NULL，
+  <code>*_by_id</code> 系列会在 <code>pgsodium_derive_helper</code> 的 ERRORIF 上失败。
+</div>
+
+<script>
+var STEPS = [
+  { label: "dlopen + PG_MODULE_MAGIC 校验", side: "pre", gate: false,
+    title: "第 1 步：库被加载器拉进来，先对 ABI",
+    body: "internal_load_library 先 dlopen，再 dlsym 找 Pg_magic_func，逐字段比对 PG_VERSION_NUM、FUNC_MAX_ARGS、NAMEDATALEN、FLOAT8PASSBYVAL。对不上就 dlclose 加报错，_PG_init 根本不会被调用。",
+    sym: "PG_MODULE_MAGIC;  →  Pg_magic_struct" },
+
+  { label: "sodium_init()", side: "pre", gate: true,
+    title: "第 2 步：无条件初始化 libsodium",
+    body: "函数体第一句，前面没有任何进程身份判断。返回 -1 就 elog(ERROR)——在 postmaster 里 PG_exception_stack 为空，errstart 会把它提升成 FATAL，于是服务器拒绝启动。后面那行 return 是死代码。",
+    sym: "if (sodium_init () == -1) elog (ERROR, ...)" },
+
+  { label: "register_label_provider", side: "pre", gate: true,
+    title: "第 3 步：把标签钩子挂进 provider 链表",
+    body: "pgsodium_object_relabel 被登记进 label_provider_list，节点活在 TopMemoryContext。它在预加载判断之前，所以只要库加载过，SECURITY LABEL FOR pgsodium 的语法校验就已生效——哪怕扩展还没 CREATE。",
+    sym: "register_label_provider (\"pgsodium\", pgsodium_object_relabel)" },
+
+  { label: "预加载判断", side: "pre", gate: true,
+    title: "第 4 步：这一个布尔量把函数体劈成两半",
+    body: "miscinit.c 里它只在 load_libraries 那一层调用栈内为真：置真、加载、置假。所以普通后端第一次解析 $libdir/pgsodium 时读到的永远是假，走到这里就 return 了。Windows 的 EXEC_BACKEND 例外：每个后端 exec 后都要重跑一遍 process_shared_preload_libraries，标志又变真。",
+    sym: "if (!process_shared_preload_libraries_in_progress) return;" },
+
+  { label: "DefineCustomBoolVariable", side: "post", gate: true,
+    title: "第 5 步：定义 pgsodium.enable_event_trigger",
+    body: "context 是 PGC_USERSET，默认 true。C 侧那个 static bool 只被写入、从不被读——SQL 里的 trg_mask_update() 用的是 current_setting('pgsodium.enable_event_trigger')。变量存在的唯一理由是 API 需要一个存储地址。",
+    sym: "DefineCustomBoolVariable(\"pgsodium.enable_event_trigger\", ..., PGC_USERSET)" },
+
+  { label: "算默认路径 + 定义 getkey_script", side: "post", gate: true,
+    title: "第 6 步：先算默认值，再注册 GUC",
+    body: "get_share_path(my_exec_path) 拼出 $SHAREDIR/extension/pgsodium_getkey 当作 bootValue。注册动作会把 postgresql.conf 里的占位符值重放到真变量上，所以 DefineCustomStringVariable 返回之后 getkey_script 已经是配置值——后面的 access 必须排在它之后才能读到配置。",
+    sym: "DefineCustomStringVariable (\"pgsodium.getkey_script\", ..., PGC_POSTMASTER)" },
+
+  { label: "access(script, X_OK)", side: "post", gate: true,
+    title: "第 7 步：脚本存在且可执行吗",
+    body: "三条出口按 errno 分流：ENOENT 带 errdetail 与 errhint（唯一\"用户能自己修好\"的情况），EACCES 只说 permission denied，其余归到 Can not access。检查的是 X_OK 而不是 R_OK，比 popen 实际需要更严。",
+    sym: "if (access (getkey_script, X_OK) == -1) { ... proc_exit (1); }" },
+
+  { label: "popen + getline + 剥换行 + 判 64", side: "blk", gate: true,
+    title: "第 8 步：唯一有阻塞的地方",
+    body: "popen 起子 shell 读脚本标准输出，getline 只读第一行。剥一个 \\n 之后用 strlen 量长度，必须恰好 64 个十六进制字符（= 32 字节 = crypto_kdf_KEYBYTES）。CRLF 会留一个 \\r，strlen 得 65，报 invalid secret key——消息里没有任何提示。",
+    sym: "getline (&secret_buf, &secret_len, fp);  if (secret_len != 64) ..." },
+
+  { label: "sodium_malloc(68) + hex_decode + memzero", side: "blk", gate: true,
+    title: "第 9 步：32 字节密钥进受保护堆",
+    body: "sodium_malloc 分配 68 字节（crypto_sign_SECRETKEYBYTES + VARHDRSZ），hex_decode 只往 VARDATA 写 32 字节：4 字节头从未 SET_VARSIZE，后 32 字节从未被写。临时串 sodium_memzero 后 free，最后 elog(LOG) 是唯一成功信号。",
+    sym: "hex_decode (secret_buf, secret_len, VARDATA (pgsodium_secret_key));" }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var gateOn = STEPS[index].gate;
+  var flag = document.getElementById("flag");
+  flag.textContent = gateOn ? "true" : "false";
+  flag.className = "flag" + (gateOn ? " on" : "");
+
+  track.innerHTML = STEPS.map(function (s, i) {
+    var cls = "bar " + s.side;
+    if (i === index) cls += " hot";
+    var dim = i > index ? " dim" : "";
+    return '<div class="row' + dim + '">' +
+      '<span class="idx">' + (i + 1) + '</span>' +
+      '<span class="' + cls + '">' + s.label + '</span>' +
+      '<span class="tag">' + (s.side === "pre" ? "两种身份都走" : "只有预加载期走") + '</span>' +
+      '</div>';
+  }).join("");
+
+  var s = STEPS[index];
+  explain.innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    '<div class="sym">' + s.sym + '</div>';
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>create_immv 的五层：从 SQL 函数到 DefineRelation</title>
+<!-- viz: project=pg_ivm feature=create-immv-s-q-l
+     source: pg_ivm.c#create_immv
+     source: createas.c#ExecCreateImmv
+     source: createas.c#create_immv_internal
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l4:#c3e3d6;--l3:#d8ecdf;--l2:#e6f2ea;--l1:#eff6f2;--l0:#f7faf9;
+    --accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;
+         transition:background .15s,box-shadow .15s}
+  .layer.L4{background:var(--l4)}
+  .layer.L3{background:var(--l3)}
+  .layer.L2{background:var(--l2)}
+  .layer.L1{background:var(--l1)}
+  .layer.L0{background:var(--l0)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.40}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:5px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:5px 0;font-size:10px;color:#8a9a98}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:82px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .meta{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;
+                padding:3px 7px;display:inline-block;margin-bottom:5px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 create_immv 跨了五层</h2>
+<div class="sub">点任一模块看它在这次创建里到底做了什么。上三层是 pg_ivm 自己的代码，下两层全是 PostgreSQL 已有设施。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span>↑ 上层调用下层；下层返回后不再回头</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>这张图的信息量在边界上</b>：从 L2 往下，每一层都是内核已有的函数（<code>DefineRelation</code>、
+  <code>NewRelationCreateToastTable</code>、<code>CatalogTupleInsert</code>）。pg_ivm 只造了上面三层，
+  它真正做的事是「把扩展没有的 DDL 语法，翻译成内核已有的几次调用」。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L4", name: "SQL 函数入口", desc: "只有两个 text 参数", boxes: [
+    { id: "parse", label: "parseNameAndColumns", sub: "拆名字与列名",
+      meta: "L4 · pg_ivm.c",
+      body: "手写引号状态机：遇 \" 翻转 in_quote，遇不带引号的 ( 就切开。前半段交给 stringToQualifiedNameList，后半段跳过尾部空白后要求以 ) 结尾，再 SplitIdentifierString 按逗号拆列名。引号里的括号不算分隔符，这是状态机存在的唯一理由。",
+      sym: "pg_ivm.c#parseNameAndColumns" },
+    { id: "ctas", label: "create_immv", sub: "造 CTAS 节点",
+      meta: "L4 · pg_ivm.c",
+      body: "pg_parse_query 只认恰好一条语句且必须是 SelectStmt，然后手工拼一个 CreateTableAsStmt：objtype 填 OBJECT_MATVIEW（借物化视图身份换内核四条检查），into 里填目标关系、列名、onCommit、skipData=false。",
+      sym: "pg_ivm.c#create_immv" }
+  ]},
+  { tag: "L3", name: "两阶段调度", desc: "定义阶段与数据阶段的分界", boxes: [
+    { id: "exec", label: "ExecCreateImmv", sub: "总调度",
+      meta: "L3 · createas.c",
+      body: "create_immv 与 restore_immv 的共用入口，靠 matviewOid 是否有效分叉。依次做：查重、do_refresh = !skipData、mutable 函数检查、restriction 检查、rewriteQueryForIMMV、建表、RefreshImmvByOid、建索引、装防改触发器。",
+      sym: "createas.c#ExecCreateImmv" },
+    { id: "refreshbyoid", label: "RefreshImmvByOid", sub: "数据阶段",
+      meta: "L3 · matview.c",
+      body: "只拿一个 relid 就能干活：从目录读 viewdef、stringToNode 还原、再改写一次、装基表触发器、make_new_heap 建临时堆、灌数据、finish_heap_swap 换文件。is_create 为真时跳过并发冲突检测。",
+      sym: "matview.c#RefreshImmvByOid" }
+  ]},
+  { tag: "L2", name: "对象构造", desc: "把目标列变成表、把定义变成目录行", boxes: [
+    { id: "nodata", label: "create_immv_nodata", sub: "targetList → ColumnDef",
+      meta: "L2 · createas.c",
+      body: "名字叫 nodata 但它对 create_immv 是必经的：建表阶段永远先建空表。遍历 rewritten->targetList，跳过 resjunk，为每项造 ColumnDef，列名优先取 into->colNames。传进来的是改写后的目标列，所以 __ivm_count__ 在这里成为表的真列。",
+      sym: "createas.c#create_immv_nodata" },
+    { id: "internal", label: "create_immv_internal", sub: "假 DDL",
+      meta: "L2 · createas.c",
+      body: "把 IntoClause 搬进一个临时 CreateStmt，交给 DefineRelation，硬编码 relkind = RELKIND_RELATION。然后 CommandCounterIncrement、NewRelationCreateToastTable，最后 StoreImmvQuery。三步顺序是依赖决定的，不是风格。",
+      sym: "createas.c#create_immv_internal" },
+    { id: "store", label: "StoreImmvQuery", sub: "写目录",
+      meta: "L2 · createas.c",
+      body: "nodeToString 之后 heap_form_tuple + CatalogTupleInsert，写 immvrelid / viewdef / ispopulated=false，lastivmupdate 置 NULL。末尾 recordDependencyOnExpr 把定义里出现的所有对象登记成依赖——DROP 基表被拒就是它。",
+      sym: "createas.c#StoreImmvQuery" }
+  ]},
+  { tag: "L1", name: "内核 API", desc: "pg_ivm 只是调用方", boxes: [
+    { id: "transform", label: "transformStmt", sub: "分析 + 写 viewQuery",
+      meta: "L1 · 内核 parser",
+      body: "transformCreateTableAsStmt 先把 SelectStmt 分析成 Query，再在 OBJECT_MATVIEW 分支里做四条检查（数据修改型 CTE、临时对象、绑定参数、unlogged），最后把 analyzed Query 副本写进 into->viewQuery。create_immv 先前塞的原始 SelectStmt 在这里被覆盖。",
+      sym: "createas.c#ExecCreateImmv" },
+    { id: "define", label: "DefineRelation", sub: "真的建表",
+      meta: "L1 · 内核 commands",
+      body: "内核建表函数。扩展不能自己写 heap 文件头，只能把 CreateStmt 交给它。relkind 传 RELKIND_RELATION，所以建出来的是普通表——这就是「IMMV 不是物化视图」的落点。",
+      sym: "createas.c#create_immv_internal" },
+    { id: "swap", label: "finish_heap_swap", sub: "整文件交换",
+      meta: "L1 · 内核 cluster",
+      body: "把 IMMV 与临时堆的物理文件整体交换，reindex=true 让索引重建。用交换而不是 DELETE+INSERT 的理由：旧数据对读者一直可见到提交那一刻，且不产生海量死元组。",
+      sym: "matview.c#refresh_by_heap_swap" }
+  ]},
+  { tag: "L0", name: "共享缓冲与目录", desc: "落到页和系统表行", boxes: [
+    { id: "catrow", label: "CatalogTupleInsert", sub: "系统表行",
+      meta: "L0 · 内核 catalog",
+      body: "直接往 pgivm.pg_ivm_immv 的一页里插一行元组，绕开 SPI 与权限检查。索引 pg_ivm_immv_pkey 同步更新，所以后续 isImmv / get_immv_query 都能一次 systable_beginscan 命中。",
+      sym: "createas.c#StoreImmvQuery" },
+    { id: "toast", label: "NewRelationCreateToastTable", sub: "TOAST",
+      meta: "L0 · 内核 access",
+      body: "建 TOAST 表并建一个它自己的索引。多数 IMMV 用不到，但宽表视图会。函数结尾自带 CommandCounterIncrement，让 TOAST 表对后续插入可见。",
+      sym: "createas.c#create_immv_internal" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = (curId === el.dataset.id) ? null : el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.label + " —— " + b.sub + "</div>" +
+    '<div class="meta">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    '<div class="meta" style="margin-top:7px;margin-bottom:0">' + b.sym + "</div>";
+}
+
+render();
+showDetail();
+
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id || null; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

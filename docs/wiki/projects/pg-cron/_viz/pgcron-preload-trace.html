@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从配置项到 launcher 打日志的十六个落点</title>
+<!-- viz: project=pg_cron feature=p-g-init-shared-preload-libraries
+     source: src/pg_cron.c#_PG_init
+     source: src/pg_cron.c#PgCronLauncherMain
+     source: src/pg_cron.c#BackgroundWorkerInitializeConnection
+     source: src/job_metadata.c#MarkPendingRunsAsFailed
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pm:#cfe8de;--lib:#d8ecdf;--lch:#f6e2c8;--accent:#176b55;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .who{display:flex;gap:8px;margin-bottom:11px;flex-wrap:wrap}
+  .chip{font-size:10.5px;border:1px solid var(--line);border-radius:20px;padding:3px 10px;
+        background:#fff;color:#5d716e}
+  .chip b{color:#123f39}
+  .chip.on{background:#176b55;border-color:#176b55;color:#fff}
+  .chip.on b{color:#fff}
+
+  table{width:100%;border-collapse:collapse;font-size:11.5px}
+  thead th{text-align:left;font-size:10.5px;color:#7b8f8b;font-weight:600;
+           border-bottom:1px solid var(--line);padding:5px 6px;white-space:nowrap}
+  tbody td{border-bottom:1px solid #f0f4f3;padding:5px 6px;vertical-align:top}
+  tbody tr.step-done td{color:#5d716e}
+  tbody tr.step-now{background:#f2faf6}
+  tbody tr.step-now td{color:#123f39;font-weight:600}
+  td.num{text-align:right;font-family:Consolas,monospace;white-space:nowrap}
+  td.proc{white-space:nowrap;font-size:10.5px}
+  .tag{display:inline-block;font-size:9.5px;border-radius:4px;padding:1px 6px;font-weight:600}
+  .tag.pm{background:var(--pm);color:#14513f}
+  .tag.lib{background:var(--lib);color:#14513f}
+  .tag.lch{background:var(--lch);color:#7a5228}
+  .tag.err{background:#f3d3cb;color:#8d3a28}
+
+  .controls{display:flex;align-items:center;gap:7px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>从配置项到 launcher 打日志 —— 十六个落点，四种身份</h2>
+<div class="sub">每一行是一次真实落点。<b>proc</b> 列是执行它的进程身份，切换点就是「fork」那一行。点 <b>下一步</b> 逐段展开。</div>
+
+<div class="who" id="who"></div>
+
+<table>
+  <thead>
+    <tr><th>步</th><th>落点</th><th>proc</th><th>整条链上发生了什么</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" id="next" class="primary">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 段</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：<code>PostgreSQL</code> 什么时候才第一次「知道 pg_cron 存在」。
+  答案在第 3 行——此前 postmaster 只是把配置读成了一个字符串，一个字节的扩展代码都还没执行。
+  <b>而 proc 列的第一次变化（第 13 行）就是分界线</b>：从那一刻起，后面的每一步都跑在另一个进程里，
+  与任何客户端连接无关。
+</div>
+
+<script>
+// proc: pm=postmaster / lib=同一个 postmaster 进程里但在扩展代码中 / lch=launcher 子进程
+var ROWS = [
+  { hop: 1,  proc: "pm",  what: "读 postgresql.conf，shared_preload_libraries 变成一个字符串",
+    sym: "SelectConfigFiles()" },
+  { hop: 2,  proc: "pm",  what: "读 cron.database_name、cron.use_background_workers 等参数值",
+    sym: "PGC_POSTMASTER 值在此时已可读" },
+  { hop: 3,  proc: "lib", what: "process_shared_preload_libraries 置 _in_progress = true，开始切分列表",
+    sym: "SplitDirectoriesString(shared_preload_libraries_string, ',')" },
+  { hop: 4,  proc: "lib", what: "dlopen(\"pg_cron\", RTLD_NOW | RTLD_GLOBAL)",
+    sym: "internal_load_library()" },
+  { hop: 5,  proc: "lib", what: "校验 PG_MODULE_MAGIC，ABI 字段逐字节 memcmp",
+    sym: "incompatible_module_error() 若不匹配" },
+  { hop: 6,  proc: "lib", what: "dlsym 找 _PG_init 并调用；IsBinaryUpgrade 为假",
+    sym: "if (IsBinaryUpgrade) return;" },
+  { hop: 7,  proc: "lib", what: "_in_progress 为真，通过第二道判断",
+    sym: "if (!process_shared_preload_libraries_in_progress)" },
+  { hop: 8,  proc: "lib", what: "登记 relcache 失效回调",
+    sym: "CacheRegisterRelcacheCallback(InvalidateJobCacheCallback, 0)" },
+  { hop: 9,  proc: "lib", what: "定义 cron.* 参数族（11 个参数、12 次 DefineCustom 调用），绑定到各自全局变量",
+    sym: "DefineCustom*Variable(..., PGC_POSTMASTER / PGC_SIGHUP, ...)" },
+  { hop: 10, proc: "lib", what: "填 BackgroundWorker 描述体并注册",
+    sym: "RegisterBackgroundWorker(&worker)" },
+  { hop: 11, proc: "lib", what: "_PG_init 返回，load_libraries 结束，_in_progress = false",
+    sym: "process_shared_preload_libraries_done = true" },
+  { hop: 12, proc: "pm",  what: "定共享内存尺寸、BackgroundWorkerShmemInit，worker 槽位定死",
+    sym: "InitializeMaxBackends() → BackgroundWorkerShmemInit()" },
+  { hop: 13, proc: "pm",  what: "startup 进程做完恢复，pmState 推进到 PM_RUN，fork 出 launcher",
+    sym: "maybe_start_bgworkers() → bgworker_should_start_now()" },
+  { hop: 14, proc: "lch", what: "装 SIGHUP/SIGINT/SIGTERM，然后解屏蔽信号",
+    sym: "pqsignal(...) → BackgroundWorkerUnblockSignals()" },
+  { hop: 15, proc: "lch", what: "连上 cron.database_name 指定的库，报 appname",
+    sym: "BackgroundWorkerInitializeConnection(CronTableDatabaseName, NULL, 0)" },
+  { hop: 16, proc: "lch", what: "把历史 starting/running 记录改成 failed，然后打一行 LOG",
+    sym: "MarkPendingRunsAsFailed(); ereport(LOG, \"pg_cron scheduler started\")" }
+];
+
+var STEPS = [
+  { title: "段 1：配置文件被读成字符串（1–2）",
+    body: "postmaster 把 shared_preload_libraries 读成一个普通字符串，同时 cron.* 的值也进了各自的 C 变量。此刻还没有任何扩展代码被执行——但 UseBackgroundWorkers 已经可读，这正是 _PG_init 里能拿它去分叉 cron.max_running_jobs 上下界的前提。",
+    sym: "shared_preload_libraries_string = \"pg_cron\"", proc: "pm", cut: 2 },
+  { title: "段 2：库被真正加载（3–6）",
+    body: "切分列表、逐个 load_file。对 pg_cron 来说依次是 dlopen、magic 校验、dlsym 找 _PG_init。走到第 6 行时扩展代码第一次执行，而 _PG_init 的第一件事是判断自己是不是在二进制升级里。",
+    sym: "dlopen → PG_MODULE_MAGIC → (_PG_init)()", proc: "lib", cut: 6 },
+  { title: "段 3：预加载窗口里做完所有登记（7–11）",
+    body: "回调、GUC、worker 三样东西都在这几行里登记完。窗口的边界由内核把守：PGC_POSTMASTER 参数晚了是 FATAL，worker 注册晚了是 ERROR。第 11 行 _in_progress 变假，从此任何到 _PG_init 的路径都会走 ereport(ERROR)。",
+    sym: "_in_progress = false; _done = true", proc: "lib", cut: 11 },
+  { title: "段 4：注册不等于启动（12–13）",
+    body: "第 12 行共享内存定尺寸，worker 槽位数组按注册数量算好，此后注册一律被拒。第 13 行才是真正 fork——而它要等 startup 进程把崩溃恢复做完、pmState 推到 PM_RUN。从注册到启动，中间隔着整个恢复过程。",
+    sym: "maybe_start_bgworkers()", proc: "pm", cut: 13 },
+  { title: "段 5：launcher 自己接信号、自己连库（14–15）",
+    body: "新进程走 BackgroundWorkerMain：装信号处理器（必须早于解屏蔽，否则那个窗口里的信号会丢）、InitProcess、BaseInit，然后 LookupBackgroundWorkerFunction 在子进程里再 dlsym 一次 PgCronLauncherMain。库名加函数名两个字符串能跨 exec 传，函数指针不能。",
+    sym: "BackgroundWorkerInitializeConnection(CronTableDatabaseName, NULL, 0)", proc: "lch", cut: 15 },
+  { title: "段 6：清算历史，进主循环（16）",
+    body: "MarkPendingRunsAsFailed 把上次遗留在 starting/running 的记录无条件改成 failed 并写上 server restarted——这是 pg_cron 全部的崩溃恢复逻辑。然后一行 LOG 表示调度器就位，进入 for(;;)。",
+    sym: "MarkPendingRunsAsFailed()", proc: "lch", cut: 16 }
+];
+
+var cur = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+var PROC_META = {
+  pm:  { label: "postmaster", cls: "pm",  desc: "主进程本体，未进入任何扩展代码" },
+  lib: { label: "pg_cron.so", cls: "lib", desc: "仍在 postmaster 进程里，但已进扩展代码" },
+  lch: { label: "launcher",   cls: "lch", desc: "fork 出来的后台工作进程" }
+};
+
+function renderWho(step) {
+  var order = ["pm", "lib", "lch"];
+  document.getElementById("who").innerHTML = order.map(function (k) {
+    var m = PROC_META[k];
+    return '<span class="chip' + (step.proc === k ? " on" : "") + '">' +
+      "<b>" + m.label + "</b> · " + m.desc + "</span>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("rows").innerHTML = ROWS.slice(0, s.cut).map(function (r) {
+    var cls = r.hop === s.cut ? "step-now" : "step-done";
+    var m = PROC_META[r.proc];
+    return '<tr class="' + cls + '">' +
+      "<td class=\"num\">" + r.hop + "</td>" +
+      "<td>" + esc(r.what) + '<div style="font:10px/1.5 Consolas,monospace;color:#8a9a98">' + esc(r.sym) + "</div></td>" +
+      '<td class="proc"><span class="tag ' + m.cls + '">' + m.label + "</span></td>" +
+      "<td>" + (r.hop === s.cut ? "← 本段结束在这里" : "") + "</td></tr>";
+  }).join("");
+
+  renderWho(s);
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + esc(s.title) + "</div>" +
+    '<div class="body">' + esc(s.body) + "</div>" +
+    '<div class="sym">' + esc(s.sym) + "</div>";
+
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return cur; },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

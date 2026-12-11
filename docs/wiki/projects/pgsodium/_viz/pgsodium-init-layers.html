@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SQL、C 扩展与 libsodium 的三层</title>
+<!-- viz: project=pgsodium feature=p-g-init-libsodium
+     source: extension/pgsodium--1.0.0.sql#pgsodium_crypto_secretbox_keygen
+     source: src/pgsodium.c#_PG_init
+     source: src/pgsodium.h#pgsodium_derive_helper
+     kind: arch-layers
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l3:#e6f2ea;--l2:#d8ecdf;--l1:#c3e3d6;--l0:#aed9c9;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L3{background:var(--l3)}
+  .layer.L2{background:var(--l2)}
+  .layer.L1{background:var(--l1)}
+  .layer.L0{background:var(--l0)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:5px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:5px 0;font-size:10px;color:#8a9a98;flex-wrap:wrap}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:84px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>pgsodium 的三层：SQL 只做符号映射，算法全在 libsodium</h2>
+<div class="sub">点任一模块看它的职责边界。<b>没有的那条边同样重要</b>：SQL 层没有任何一行实现密码学，C 层也没有任何一行实现算法。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 调用只能向下（上层依赖下层）</span>
+  <span class="down">↓ 密钥与密文以 bytea 形态在层间流动</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  关键事实：<b>换 libsodium 版本不需要改任何 SQL 签名</b>，因为 <code>AS '$libdir/pgsodium', 'pgsodium_xxx'</code>
+  这一层映射只认 C 函数名；反过来，C 入口全是 <code>bytea → bytea</code> 变换，没有定时、没有重试、没有自己的算法实现。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "SQL 层（extension/*.sql）", desc: "CREATE FUNCTION 与权限，不含算法", boxes: [
+    { id: "bind", label: "CREATE FUNCTION", sub: "符号映射",
+      title: "CREATE FUNCTION ... AS '$libdir/pgsodium'",
+      meta: "L3 · 只声明签名与符号名",
+      body: "每个 SQL 函数体只有两样东西：参数/返回类型，以及一个 C 符号名。它不写算法、不写长度校验、不碰密钥——所有这些都在 C 层。所以 SQL 签名是稳定的对外契约，而实现可以随 C 代码一起演进。",
+      sym: "AS '$libdir/pgsodium', 'pgsodium_randombytes_random'" },
+    { id: "guc", label: "current_setting", sub: "GUC 读取",
+      title: "current_setting('pgsodium.enable_event_trigger')",
+      meta: "L3 · 读 GUC 的文本表示",
+      body: "SQL 侧读 GUC 走的是 current_setting，而不是那个同名 C 变量。C 里的 static bool enable_event_trigger 只被 DefineCustomBoolVariable 写入、从不被读——两条路径各走各的。",
+      sym: "ELSIF current_setting('pgsodium.enable_event_trigger') <> 'on' THEN" },
+    { id: "trg", label: "trg_mask_update", sub: "事件触发器",
+      title: "pgsodium.trg_mask_update()",
+      meta: "L3 · plpgsql，不是 C",
+      body: "掩码视图重建整个跑在 plpgsql 里：判 in_extension、判 GUC、扫 pg_seclabel、再 PERFORM update_mask。它调 C 函数，但自己不实现任何密码学。",
+      sym: "CREATE OR REPLACE FUNCTION pgsodium.trg_mask_update()" }
+  ]},
+  { tag: "L2", name: "C 扩展层（src/*.c）", desc: "bytea 变换与状态管理", boxes: [
+    { id: "init", label: "_PG_init", sub: "加载期初始化",
+      title: "_PG_init",
+      meta: "L2 · 唯一有 I/O 的地方",
+      body: "sodium_init、挂标签提供者、定义两个 GUC、popen 取根密钥。整段代码只有这一处会和外部世界打交道（子进程与文件），其余函数都是纯粹的内存变换。",
+      sym: "void _PG_init (void)" },
+    { id: "guard", label: "ERRORIF", sub: "长度与空值检查",
+      title: "ERRORIF(B, msg)",
+      meta: "L2 · 在每个入口做参数校验",
+      body: "所有入口的第一步：判 NULL、判 VARSIZE_ANY_EXHDR 是否等于期望长度。检查完才调 libsodium。这层校验是 pgsodium 自己写的，libsodium 不会替它做。",
+      sym: "ERRORIF (VARSIZE_ANY_EXHDR (key) != crypto_secretbox_KEYBYTES, ...)" },
+    { id: "zero", label: "_pgsodium_zalloc_bytea", sub: "零化分配",
+      title: "_pgsodium_zalloc_bytea",
+      meta: "L2 · palloc + 内存上下文回调",
+      body: "每次分配都注册一个 MemoryContextCallback，上下文重置时把缓冲区清零。密钥与明文都在这类缓冲里，所以\"用完即清\"是靠上下文生命周期保证的，不是靠每处手写 memset。",
+      sym: "MemoryContextRegisterResetCallback (CurrentMemoryContext, ctxcb)" },
+    { id: "derive", label: "pgsodium_derive_helper", sub: "子密钥派生",
+      title: "pgsodium_derive_helper",
+      meta: "L2 · 根密钥的唯一消费者",
+      body: "所有 *_by_id 系列的共同落点：检查根密钥非空、检查长度区间、检查 context 恰好 8 字节，然后调 crypto_kdf_derive_from_key。根密钥从这里进、子密钥从这里出，SQL 拿不到根密钥。",
+      sym: "crypto_kdf_derive_from_key (..., PGSODIUM_UCHARDATA (pgsodium_secret_key))" }
+  ]},
+  { tag: "L1", name: "libsodium", desc: "算法与受保护内存", boxes: [
+    { id: "kdf", label: "crypto_kdf_*", sub: "密钥派生",
+      title: "crypto_kdf_derive_from_key",
+      meta: "L1 · 32 字节根密钥、8 字节 context",
+      body: "从单一根密钥派生任意子密钥。给定根密钥 + key_id + context 结果确定，反过来推不出根密钥也推不出别的子密钥。pgsodium 的托管理钥模型整个建立在这个性质上。",
+      sym: "crypto_kdf_derive_from_key(subkey, size, id, ctx, master)" },
+    { id: "mem", label: "sodium_malloc", sub: "受保护堆",
+      title: "sodium_malloc / sodium_memzero",
+      meta: "L1 · 哨兵页与不可优化清零",
+      body: "根密钥放在 sodium_malloc 分配的内存里：前后有不可访问的哨兵页，越界读写更容易直接崩。sodium_memzero 不会被编译器以\"马上就 free 了\"为由优化掉，普通 memset 会。",
+      sym: "sodium_memzero (secret_buf, secret_len)" },
+    { id: "algo", label: "crypto_* 全族", sub: "真实算法",
+      title: "crypto_secretbox / crypto_aead / crypto_sign ...",
+      meta: "L1 · 只有这一层实现密码学",
+      body: "pgsodium 一个算法都没实现。它的每个 C 入口都是\"取出参数 → 校验长度 → 调对应 crypto_* → 打包成 bytea\"。这也解释了为什么换 libsodium 版本不需要改 SQL。",
+      sym: "crypto_secretbox_easy (c, m, mlen, n, k)" }
+  ]},
+  { tag: "L0", name: "宿主 PostgreSQL", desc: "加载器、GUC、内存上下文", boxes: [
+    { id: "loader", label: "internal_load_library", sub: "dlopen + magic",
+      title: "internal_load_library",
+      meta: "L0 · 决定 _PG_init 何时被调",
+      body: "dlopen、校验 Pg_magic_struct、dlsym 找 _PG_init 并调用。它还按文件名与 inode 双层比对，已加载的库不再重复初始化——这是\"_PG_init 只跑一次\"的实际来源。",
+      sym: "PG_init = (PG_init_t) dlsym(file_scanner->handle, \"_PG_init\")" },
+    { id: "preload", label: "process_shared_preload_libraries", sub: "标志置真",
+      title: "process_shared_preload_libraries()",
+      meta: "L0 · 提供那个布尔量",
+      body: "置真、load_libraries、置假，三行。pgsodium 靠它区分\"服务器启动期\"与\"运行期\"。Windows 的 EXEC_BACKEND 下每个后端都会重新调一次，于是 _PG_init 也重跑。",
+      sym: "process_shared_preload_libraries_in_progress = true;" },
+    { id: "seclabel", label: "register_label_provider", sub: "provider 链表",
+      title: "register_label_provider",
+      meta: "L0 · 把钩子存进 TopMemoryContext",
+      body: "palloc_object 一个 LabelProvider、pstrdup 名字、lappend 到静态链表。钩子在 SECURITY LABEL 执行时被回调，拿到的 seclabel 可能是 NULL（表示删除标签）。",
+      sym: "label_provider_list = lappend(label_provider_list, provider)" },
+    { id: "gucs", label: "DefineCustom*Variable", sub: "GUC 注册",
+      title: "DefineCustomBoolVariable / StringVariable",
+      meta: "L0 · PGC_POSTMASTER 只能在启动期注册",
+      body: "context 为 PGC_POSTMASTER 时，若非预加载期会 elog(FATAL, cannot create PGC_POSTMASTER variables after startup)。这条约束就是 pgsodium 把两个 GUC 定义写在预加载判断之后的直接理由。",
+      sym: "if (context == PGC_POSTMASTER && !process_shared_preload_libraries_in_progress)" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

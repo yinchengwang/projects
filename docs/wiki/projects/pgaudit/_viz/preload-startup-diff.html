@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预加载成功与失败两种启动状态</title>
+<!-- viz: project=pgaudit feature=shared-preload-libraries
+     source: pgaudit.c#_PG_init
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;--same:#eef4f2;--same-line:#c9dcd6;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:760px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 2px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:8px}
+
+  .rows{display:flex;flex-direction:column;gap:5px}
+  .row{display:grid;grid-template-columns:118px 1fr;gap:7px;align-items:center}
+  .row .k{font-size:10px;color:#5d716e;font-family:Consolas,monospace;text-align:right}
+  .row .v{font-size:10.5px;font-family:Consolas,monospace;padding:5px 8px;border-radius:5px;
+          border:1px solid var(--same-line);background:var(--same);color:#33524c;
+          overflow-wrap:anywhere}
+  .row .v.chg{background:var(--chg);border-color:var(--chg-line);color:#8a3a28;font-weight:700}
+  .row .v.add{background:var(--add);border-color:var(--add-line);color:#215c42;font-weight:700}
+  .row .v.del{background:var(--del);border-color:var(--del-line);color:#8f9f9b;
+              text-decoration:line-through}
+  .row .v.empty{color:#a8b6b3;font-style:italic}
+
+  .legend{display:flex;gap:11px;margin-top:10px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>失败启动不留半个 pgaudit：三样状态逐项对照</h2>
+<div class="sub">左=预加载成功，右=门禁失败（库名拼错 / LOAD / 未配预加载就 CREATE EXTENSION）。看的是 <b>GUC 表</b>、<b>五个 hook 指针</b>、<b>file_list</b> 这三样。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>成功：shared_preload_libraries = 'pgaudit'</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="rows" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>失败：门禁拒绝</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="rows" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>保持原值</span>
+  <span><i class="sw add"></i>新增/已装</span>
+  <span><i class="sw chg"></i>被改写</span>
+  <span><i class="sw del"></i>不存在/未执行</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>三样都干净</b>是这张图的重点：失败路径上没有任何清理代码，也没有任何"回滚"——
+  因为所有副作用都排在唯一那个判断之后，判断失败就真的什么都没发生。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "门禁就在 GUC 定义与 hook 安装之前",
+    before: [
+      { k: "in_progress", v: "true" },
+      { k: "inited", v: "false（还没到那一行）" },
+      { k: "pgaudit.* GUC", v: "尚未定义", cls: "del" },
+      { k: "五个 hook", v: "全指向内建实现" },
+      { k: "file_list", v: "NULL（节点还没落链）" }
+    ],
+    after: [
+      { k: "in_progress", v: "true" },
+      { k: "inited", v: "false" },
+      { k: "pgaudit.* GUC", v: "一个都没定义", cls: "del" },
+      { k: "五个 hook", v: "全指向内建实现", cls: "" },
+      { k: "file_list", v: "NULL" }
+    ],
+    body: "_PG_init 的顺序是 inited → 窗口标志 → 十一个 GUC → 五个 hook → ereport(LOG) → inited = true。门禁排在所有副作用之前，所以此刻两侧的状态一模一样：都还没动任何东西。",
+    stat: "两侧差异 0 项 · 判断发生在赋值之前"
+  },
+  {
+    title: "成功：十一个 GUC 进哈希表",
+    before: [
+      { k: "in_progress", v: "true" },
+      { k: "pgaudit.* GUC", v: "尚未定义", cls: "del" },
+      { k: "auditLog 等 11 个全局", v: "编译期初值", cls: "del" },
+      { k: "五个 hook", v: "全指向内建实现" },
+      { k: "file_list", v: "NULL" }
+    ],
+    after: [
+      { k: "in_progress", v: "true" },
+      { k: "pgaudit.* GUC", v: "11 个，全部 PGC_SUSET", cls: "add" },
+      { k: "auditLog 等 11 个全局", v: "被 DefineCustom* 接管", cls: "add" },
+      { k: "五个 hook", v: "仍指向内建实现" },
+      { k: "file_list", v: "NULL" }
+    ],
+    body: "十一个 DefineCustom*Variable 只是让变量在 GUC 系统里可见可设，它们不安装任何行为。此刻 SHOW pgaudit.log 已经能出值（默认 none），但审计还完全没有接入语句处理链。",
+    stat: "GUC 表 +11 项 · hook 链 0 变化 · 这就是「变量存在 ≠ 扩展在工作」"
+  },
+  {
+    title: "成功：五个 hook 指针被替换",
+    before: [
+      { k: "ExecutorStart_hook", v: "standard_ExecutorStart", cls: "chg" },
+      { k: "ExecutorCheckPerms_hook", v: "内建实现", cls: "chg" },
+      { k: "ExecutorEnd_hook", v: "standard_ExecutorEnd", cls: "chg" },
+      { k: "ProcessUtility_hook", v: "内建实现", cls: "chg" },
+      { k: "object_access_hook", v: "内建实现", cls: "chg" },
+      { k: "next_* 五个", v: "NULL（尚未赋值）", cls: "del" }
+    ],
+    after: [
+      { k: "ExecutorStart_hook", v: "pgaudit_ExecutorStart_hook", cls: "add" },
+      { k: "ExecutorCheckPerms_hook", v: "pgaudit_ExecutorCheckPerms_hook", cls: "add" },
+      { k: "ExecutorEnd_hook", v: "pgaudit_ExecutorEnd_hook", cls: "add" },
+      { k: "ProcessUtility_hook", v: "pgaudit_ProcessUtility_hook", cls: "add" },
+      { k: "object_access_hook", v: "pgaudit_object_access_hook", cls: "add" },
+      { k: "next_* 五个", v: "保存原链头", cls: "chg" }
+    ],
+    body: "五组赋值没有任何条件：要么五个全装，要么一个都不装。next_* 先保存旧链头再替换，这就是全部「链」的实现——单向栈，没有优先级，也没有卸载。",
+    stat: "5 个指针改写 · 5 个 next_* 由 NULL 变有效 · 链上出现 pgaudit"
+  },
+  {
+    title: "失败：三样东西一个字节都没变",
+    before: [
+      { k: "pgaudit.* GUC", v: "一个都没定义", cls: "del" },
+      { k: "五个 hook", v: "全指向内建实现" },
+      { k: "next_* 五个", v: "NULL" },
+      { k: "file_list", v: "NULL" },
+      { k: "postmaster", v: "运行中" }
+    ],
+    after: [
+      { k: "pgaudit.* GUC", v: "仍然一个都没有", cls: "del" },
+      { k: "五个 hook", v: "仍全指向内建实现", cls: "" },
+      { k: "next_* 五个", v: "仍然 NULL", cls: "" },
+      { k: "file_list", v: "仍然 NULL", cls: "" },
+      { k: "postmaster", v: "已退出（ERROR 在此升为 FATAL）", cls: "chg" }
+    ],
+    body: "失败路径上没有清理代码，因为不需要：所有副作用都在判断之后。后果分两种宿主——postmaster 里 PG_exception_stack 为 NULL，ERROR 被 errstart 升成 FATAL，进程退出；backend 里（LOAD 或 CREATE EXTENSION 的校验器）有异常栈，ERROR 被 PG_CATCH 接住，事务回滚，连接继续可用。两侧唯一的差异是宿主进程的存活状态。",
+    stat: "GUC 表 0 项 · hook 链 0 变化 · file_list 0 节点 · 只死宿主进程"
+  }
+];
+
+var FIELDS = ["in_progress", "inited", "pgaudit.* GUC", "auditLog 等 11 个全局",
+              "ExecutorStart_hook", "ExecutorCheckPerms_hook", "ExecutorEnd_hook",
+              "ProcessUtility_hook", "object_access_hook", "next_* 五个", "file_list", "postmaster"];
+
+var cur = 0;
+
+function renderRows(container, items) {
+  container.innerHTML = items.map(function (it) {
+    var cls = "v" + (it.cls ? " " + it.cls : "");
+    return '<div class="row"><div class="k">' + it.k + '</div>' +
+           '<div class="' + cls + '">' + it.v + "</div></div>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderRows(document.getElementById("before"), s.before);
+  renderRows(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · 成功路径";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · 失败路径";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  fields: FIELDS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

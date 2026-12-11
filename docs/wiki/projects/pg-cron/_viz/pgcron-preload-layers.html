@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>postmaster、扩展库与 launcher 的加载层次</title>
+<!-- viz: project=pg_cron feature=p-g-init-shared-preload-libraries
+     source: src/pg_cron.c#_PG_init
+     source: src/pg_cron.c#RegisterBackgroundWorker
+     source: src/pg_cron.c#PgCronLauncherMain
+     source: src/pg_cron.c#process_shared_preload_libraries_in_progress
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --accent:#176b55;--hot:#176b55;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.45}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .bx.no{border-style:dashed;color:#9aa8a5}
+  .bx.no .sm{color:#b8c4c1}
+
+  .arrows{display:flex;justify-content:center;gap:22px;margin:5px 0;font-size:10px;color:#8a9a98}
+  .arrows .yes{color:#3ba17f}
+  .arrows .no{color:var(--warn)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:92px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>加载层次 —— 哪一层能注册工作进程，哪一层只能建表</h2>
+<div class="sub">点任一模块看它的权限边界。<b>虚线框</b>是「看起来能做、实际做不到」的位置，这正是新手最容易误判的地方。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="yes">↓ 只有 L0 的预加载窗口能调 RegisterBackgroundWorker</span>
+  <span class="no">✗ L3 的会话里调同一个函数会被静默忽略</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>CREATE EXTENSION</code> 建得出表却起不了调度器。
+  答案在层次上——<code>cron.job</code> 这类对象在任何会话里都能建（L3 只写目录），
+  而 launcher 是 postmaster 的静态编制（L0 的预加载窗口才有资格登记）。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L0", name: "postmaster 启动期", desc: "进程树还没分叉，共享内存还没定尺寸", boxes: [
+    { id: "cfg", label: "postgresql.conf", sub: "shared_preload_libraries 字符串",
+      title: "配置文件的读取", meta: "L0 · PGC_POSTMASTER 参数在这里定型",
+      body: "postmaster 先把 shared_preload_libraries 读成一个字符串，再调 process_shared_preload_libraries()。此刻任何扩展都还没被加载，但所有 PGC_POSTMASTER 参数的值已经可读——这正是 _PG_init 里能拿 UseBackgroundWorkers 去分叉 max_running_jobs 上下界的前提。",
+      sym: "SelectConfigFiles() → shared_preload_libraries_string" },
+    { id: "preload", label: "load_libraries", sub: "dlopen + magic + _PG_init",
+      title: "预加载窗口", meta: "L0 · process_shared_preload_libraries_in_progress 唯一为真的几行",
+      body: "切分字符串后逐项 load_file，最终 internal_load_library 做三件事：dlopen（RTLD_NOW|RTLD_GLOBAL）、校验 PG_MODULE_MAGIC、dlsym 找 _PG_init 并调用。这个窗口里能定义 PGC_POSTMASTER 参数，也能注册静态后台工作进程——窗口一关，这两件事都变成 FATAL 或 ERROR。",
+      sym: "process_shared_preload_libraries() → load_file() → internal_load_library()" },
+    { id: "reg", label: "RegisterBackgroundWorker", sub: "BackgroundWorkerList",
+      title: "静态 worker 登记", meta: "L0 · 四道门：进程身份 / 共享内存 / sanity / 名额",
+      body: "把描述体拷进 PostmasterContext，头插入 BackgroundWorkerList。必须在 BackgroundWorkerShmemInit 之前调用，因为共享内存里的槽位数组按注册数量算大小。名额超了只打一条 LOG，函数返回 void，调用方拿不到任何反馈。",
+      sym: "RegisterBackgroundWorker(&worker)" },
+    { id: "shmem", label: "BackgroundWorkerShmemInit", sub: "此后不再接受注册",
+      title: "共享内存定尺寸", meta: "L0 · 注册窗口的硬边界",
+      body: "BackgroundWorkerData 一旦非空，再调 RegisterBackgroundWorker 就是 elog(ERROR)。这条约束把「什么时候能注册」钉死在预加载窗口里，扩展没有别的入口。",
+      sym: "BackgroundWorkerShmemInit()" }
+  ]},
+  { tag: "L1", name: "启动与恢复", desc: "startup 进程做完崩溃恢复，才轮到 worker", boxes: [
+    { id: "pmstate", label: "pmState", sub: "PM_STARTUP → PM_RUN",
+      title: "postmaster 状态机", meta: "L1 · bgworker_should_start_now 唯一看的东西",
+      body: "bgw_start_time 取 BgWorkerStart_RecoveryFinished，只在 pmState == PM_RUN 时为真。PM_HOT_STANDBY 只满足 ConsistentState，所以备库上 launcher 根本不会被 fork——README 里「hot standby 不跑任务」的全部实现就是这一个字段。",
+      sym: "bgworker_should_start_now(BgWorkerStart_RecoveryFinished)" },
+    { id: "fork", label: "maybe_start_bgworkers", sub: "按 bgw_start_time 判",
+      title: "真正 fork 的时机", meta: "L1 · 从注册到启动隔着整个恢复过程",
+      body: "每轮 ServerLoop 检查一遍待启动列表。崩溃过的 worker 还要等 bgw_restart_time 秒；正常状态下直接 fork，新进程走 BackgroundWorkerMain。",
+      sym: "maybe_start_bgworkers()" }
+  ]},
+  { tag: "L2", name: "launcher 进程", desc: "自己的 PGPROC、自己的连接、自己读任务表", boxes: [
+    { id: "main", label: "PgCronLauncherMain", sub: "信号 / 连库 / 清算",
+      title: "launcher 入口", meta: "L2 · 经 LookupBackgroundWorkerFunction 在子进程里 dlsym 得到",
+      body: "先装 SIGHUP/SIGINT/SIGTERM 再 BackgroundWorkerUnblockSignals，然后连 CronTableDatabaseName、报 appname、MarkPendingRunsAsFailed 清算历史，最后进主循环。入口地址不来自函数指针，而是库名加函数名两个字符串——因为 Windows 上中间隔着一次 exec。",
+      sym: "LookupBackgroundWorkerFunction(\"pg_cron\", \"PgCronLauncherMain\")" },
+    { id: "fb", label: "_PG_init（第二次）", sub: "EXEC_BACKEND 下的重入",
+      title: "同一个函数的第二次运行", meta: "L2 · 在子进程里再跑一遍，且必须什么都不做",
+      body: "Windows 的每个子进程都要重新加载库，于是 _PG_init 又跑一遍。这次它满足「正在预加载」但被 IsUnderPostmaster 挡住，RegisterBackgroundWorker 静默 return。内核注释承认这有点 sloppy，但为了兼容不区分自己跑在哪的扩展只能容忍。",
+      sym: "if (IsUnderPostmaster || !IsPostmasterEnvironment) { if (in_progress) return; }" }
+  ]},
+  { tag: "L3", name: "普通会话", desc: "能建元数据，不能登记常驻进程", boxes: [
+    { id: "create", label: "CREATE EXTENSION", sub: "建 schema / 表 / C 函数",
+      title: "扩展脚本执行", meta: "L3 · 成功了也不代表调度器存在",
+      body: "这段 SQL 只写目录项。它建 C 函数时会让语言校验器 dlopen 这个库并调 _PG_init，而此时 in_progress 为假——所以真没配预加载的话，CREATE EXTENSION 自己就会失败并给出 hint。",
+      sym: "fmgr_c_validator → load_external_function(probin, prosrc, true, ...)" },
+    { id: "load", label: "LOAD 'pg_cron'", sub: "会话级加载",
+      title: "手写 LOAD 的下场", meta: "L3 · 同样是 in_progress 为假",
+      body: "在任何已跑起来的集群里 LOAD 这个库，_PG_init 会走 ereport(ERROR) 分支。这恰好是好事：它挡住了「同一个集群里出现第二份 launcher」这种灾难。",
+      sym: "ereport(ERROR, errmsg(\"pg_cron can only be loaded via shared_preload_libraries\"))", no: true },
+    { id: "sessionpreload", label: "session_preload_libraries", sub: "每建会话加载一遍",
+      title: "选错预加载变量", meta: "L3 · 语义上完全不适合常驻进程",
+      body: "session_preload_libraries 与 local_preload_libraries 都是「每个会话加载一次」，in_progress 一样为假。写错变量的运维会发现每个新连接都报同一个错，而 launcher 永远不会出现。",
+      sym: "process_session_preload_libraries()", no: true }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + (b.no ? " no" : "") +
+          '" data-id="' + b.id + '">' + b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + esc(b.title) + "</div>" +
+    '<div class="sym">' + esc(b.meta) + "</div>" +
+    '<div class="body">' + esc(b.body) + "</div>" +
+    '<div class="sym">' + esc(b.sym) + "</div>";
+}
+
+render();
+curId = "preload"; render(); showDetail();
+
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); return boxes[id] || null; },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

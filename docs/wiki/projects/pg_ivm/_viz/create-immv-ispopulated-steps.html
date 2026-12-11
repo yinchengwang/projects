@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ispopulated 在创建路径上的推进：false → true</title>
+<!-- viz: project=pg_ivm feature=create-immv-s-q-l
+     source: createas.c#StoreImmvQuery
+     source: matview.c#RefreshImmvByOid
+     source: matview.c#AtPreCommit_IVM
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .rail{display:flex;gap:6px;margin-bottom:12px}
+  .ph{flex:1;border:1px solid var(--line);border-radius:7px;background:var(--paper);
+      padding:7px 9px;transition:all .16s}
+  .ph .n{font:9.5px/1 Consolas,monospace;color:#7b8f8b}
+  .ph .t{font-size:11.5px;font-weight:700;color:#123f39;margin-top:3px}
+  .ph .d{font-size:9.5px;color:#7b8f8b;margin-top:2px}
+  .ph.on{background:var(--head);box-shadow:0 0 0 2px var(--accent) inset}
+  .ph.done{background:#e6f2ea}
+
+  .track{position:relative;height:78px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 4px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.data{background:var(--slot)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.none{background:#f0efee;color:#9aaba7}
+
+  .flags{display:flex;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .flag{flex:1;min-width:132px;border:1px solid var(--line);border-radius:7px;
+        background:#fff;padding:7px 9px}
+  .flag .k{font:9.5px/1 Consolas,monospace;color:#7b8f8b}
+  .flag .v{font-size:13px;font-weight:700;margin-top:3px;color:#123f39}
+  .flag .v.no{color:#9aaba7;font-weight:400}
+  .flag .v.yes{color:#14705a}
+  .flag.chg{border-color:var(--hot-line);box-shadow:0 0 0 1px var(--hot) inset}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>ispopulated 从 false 走到 true，中间谁在动</h2>
+<div class="sub">这条轨道只画目录里那一行的状态位。橙色是这一步改了的地方——每步只改一处。</div>
+
+<div class="rail" id="rail"></div>
+<div class="track" id="track"></div>
+<div class="flags" id="flags"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">9</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  关键一步在<b>第 5 步</b>：<code>RefreshImmvByOid</code> 读到的 <code>oldPopulated</code> 是第一章写下的
+  false，目标状态是 true，条件 <code>skipData != !oldPopulated</code> 成立才写目录。
+  换句话说，<b>「先写 false」是让这句条件成立的前提</b>，不是随手填的初值。
+</div>
+
+<script>
+var PHASES = [
+  { n: "P0", t: "无目录行", d: "表还不存在" },
+  { n: "P1", t: "定义阶段", d: "建空表 + 写目录" },
+  { n: "P2", t: "数据阶段", d: "装触发器 + 换堆" },
+  { n: "P3", t: "配套阶段", d: "索引 + 防改闸门" },
+  { n: "P4", t: "首次维护", d: "写 lastivmupdate" }
+];
+
+// 每一步：phase 索引 / 该帧的四个状态 / 哪一格是这一步改的 / 说明
+var STEPS = [
+  { phase: 0, rows: 0, pop: null, last: null, trig: 0, mv: 0, pt: 0, hot: "row",
+    title: "第 1 步：起点，表与目录都还没有行",
+    body: "create_immv 还没开始干活。immvrelid 都还没有——目录主键是 regclass，指向一个不存在的 relid 是没意义的。",
+    sym: "（尚未进入 create_immv）" },
+
+  { phase: 1, rows: 0, pop: null, last: null, trig: 0, mv: 0, pt: 0, hot: "none",
+    title: "第 2 步：DefineRelation 建出空表，目录还没动",
+    body: "create_immv_internal 调 DefineRelation（relkind = RELKIND_RELATION），再 NewRelationCreateToastTable。此刻表存在、0 行，但目录里仍然没有这一行的主键。",
+    sym: "createas.c#create_immv_internal" },
+
+  { phase: 1, rows: 0, pop: false, last: null, trig: 0, mv: 0, pt: 0, hot: "row",
+    title: "第 3 步：StoreImmvQuery 写下 ispopulated = false",
+    body: "values[] 填 immvrelid、viewdef = nodeToString(analyzed Query)、ispopulated = false；isNulls[] 把 lastivmupdate 置真，所以它是 NULL。CatalogTupleInsert 直接往系统表塞行，绕过 SPI 与权限检查。",
+    sym: "createas.c#StoreImmvQuery" },
+
+  { phase: 1, rows: 0, pop: false, last: null, trig: 0, mv: 0, pt: 0, hot: "none",
+    title: "第 4 步：rewriteQueryForIMMV 第二次改写，不碰目录",
+    body: "RefreshImmvByOid 读到 oldPopulated = false。get_immv_query 把 viewdef 文本 stringToNode 还原，再调一次 rewriteQueryForIMMV（colNames 传 NIL，列名以表定义为准）。这一步一列都没写。",
+    sym: "matview.c#get_immv_query" },
+
+  { phase: 2, rows: 0, pop: true, last: null, trig: 8, mv: 0, pt: 0, hot: "pop",
+    title: "第 5 步：ispopulated 翻成 true，同时装基表触发器",
+    body: "skipData（false）!= !oldPopulated（true），条件成立，于是 CatalogTupleUpdate 把 ispopulated 改成 true，CommandCounterIncrement 让它本事务可见。紧接着 CreateIvmTriggersOnBaseTables 在每张基表上装 8 个触发器（4 事件 × 前后）。",
+    sym: "matview.c#RefreshImmvByOid" },
+
+  { phase: 2, rows: 0, pop: true, last: null, trig: 8, mv: 0, pt: 0, hot: "mv",
+    title: "第 6 步：数据灌进临时堆，目标表仍是 0 行",
+    body: "make_new_heap 复制出临时堆，refresh_immv_datafill 把 100 行灌进临时堆。目标 IMMV 一行都没变——这是整条链上唯一一个「已经算完但还没生效」的窗口，外部读者看不到它。",
+    sym: "matview.c#refresh_immv_datafill" },
+
+  { phase: 2, rows: 100, pop: true, last: null, trig: 8, mv: 0, pt: 0, hot: "mv",
+    title: "第 7 步：finish_heap_swap 换文件，100 行一次性出现",
+    body: "物理文件整体交换，reindex = true 让索引重建。可见性在这里突变：之前 0 行、之后 100 行，中间没有「看到一半」的状态。",
+    sym: "matview.c#refresh_by_heap_swap" },
+
+  { phase: 3, rows: 100, pop: true, last: null, trig: 8, mv: 100, pt: 4, hot: "pt",
+    title: "第 8 步：索引与防改闸门，目录一位都没改",
+    body: "回到 ExecCreateImmv，CreateIndexOnIMMV 建 mv_index（推得出唯一键时）并发 NOTICE；CreateChangePreventTrigger 给 IMMV 自身装 4 个语句级 BEFORE 触发器。注意后面这 4 个与基表上的 8 个是两套东西：一套维护、一套挡人。",
+    sym: "createas.c#CreateIndexOnIMMV + CreateChangePreventTrigger" },
+
+  { phase: 4, rows: 100, pop: true, last: "xid8", trig: 8, mv: 100, pt: 4, hot: "last",
+    title: "第 9 步：首次增量维护提交，lastivmupdate 才被写入",
+    body: "这一步已经不属于创建了：基表第一次 INSERT 并提交时，AtPreCommit_IVM 遍历哈希表，把顶层事务号写进 lastivmupdate，再把条目从内存里摘掉。创建路径不经过这里，所以刚建好的视图这一列恒为 NULL——而 getLastUpdateXid 读到 NULL 会返回 InvalidFullTransactionId，让并发检查自动放行。",
+    sym: "matview.c#AtPreCommit_IVM + setLastUpdateXid" }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+var flags = document.getElementById("flags");
+var rail = document.getElementById("rail");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function renderRail() {
+  var curPhase = STEPS[index].phase;
+  rail.innerHTML = PHASES.map(function (p, i) {
+    var cls = i === curPhase ? "ph on" : (i < curPhase ? "ph done" : "ph");
+    return '<div class="' + cls + '"><div class="n">' + p.n + "</div>" +
+      '<div class="t">' + p.t + "</div>" +
+      '<div class="d">' + p.d + "</div></div>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[index];
+  renderRail();
+
+  var segs = [
+    { cls: "head", label: "目录行", num: s.pop === null ? "0 行" : "1 行", key: "row" },
+    { cls: s.mv > 0 ? "data" : "free", label: "IMMV 数据", num: s.mv + " 行", key: "mv" },
+    { cls: "free", label: "基表触发器", num: s.trig + " 个", key: "trig" },
+    { cls: "free", label: "防改触发器", num: s.pt + " 个", key: "pt" }
+  ];
+
+  track.innerHTML = segs.map(function (seg) {
+    var total = 100;
+    var weight = seg.key === "row" ? (s.pop === null ? 10 : 22)
+      : seg.key === "mv" ? (s.mv > 0 ? 30 : 14)
+      : seg.key === "trig" ? (s.trig > 0 ? 26 : 14)
+      : (s.pt > 0 ? 20 : 12);
+    var on = s.hot === seg.key ? " hot" : "";
+    if (seg.key === "row" && s.pop === null) on += " none";
+    return '<div class="seg ' + seg.cls + on + '" style="flex:0 0 ' + weight + '%" title="' +
+      seg.label + " " + seg.num + '"><span class="lbl">' + seg.label +
+      '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+
+  var popCls = s.pop === null ? "no" : (s.pop ? "yes" : "no");
+  var popTxt = s.pop === null ? "无此行" : (s.pop ? "true" : "false");
+  flags.innerHTML =
+    '<div class="flag' + (s.hot === "row" || s.hot === "pop" ? " chg" : "") + '">' +
+      '<div class="k">immvrelid</div><div class="v' + (s.pop === null ? " no" : "") + '">' +
+      (s.pop === null ? "—" : "有效 relid") + "</div></div>" +
+    '<div class="flag' + (s.hot === "row" || s.hot === "pop" ? " chg" : "") + '">' +
+      '<div class="k">ispopulated</div><div class="v ' + popCls + '">' + popTxt + "</div></div>" +
+    '<div class="flag' + (s.hot === "last" ? " chg" : "") + '">' +
+      '<div class="k">lastivmupdate</div><div class="v ' +
+      (s.last === null ? "no" : "yes") + '">' + (s.last === null ? "NULL" : "xid8 有值") + "</div></div>" +
+    '<div class="flag">' +
+      '<div class="k">viewdef</div><div class="v' + (s.pop === null ? " no" : "") + '">' +
+      (s.pop === null ? "—" : "nodeToString") + "</div></div>";
+
+  var step = STEPS[index];
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto();
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto();
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+render();
+window.__viz = { steps: STEPS, phases: PHASES, go: function (i) { index = i; render(); }, get: function () { return index; } };
+</script>
+</body>
+</html>

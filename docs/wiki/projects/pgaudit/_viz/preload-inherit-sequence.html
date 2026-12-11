@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>postmaster 预加载与 backend 继承 hook 的时序</title>
+<!-- viz: project=pgaudit feature=shared-preload-libraries
+     source: pgaudit.c#_PG_init
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+    --back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.self{stroke-dasharray:4 3;marker-end:none}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>装载只发生一次，hook 指针随 fork 复制到每个 backend</h2>
+<div class="sub">实线向右 = 调用；虚线向左 = 返回；自环 = 进程内动作。灰掉的参与者在这一步没参与。</div>
+<svg id="seq" viewBox="0 0 720 440">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/>
+    </marker>
+  </defs>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  这张图要回答的是：<b>为什么改 GUC 不需要重启，而改 shared_preload_libraries 必须重启</b>。
+  关键在第 4 步——backend 里 _PG_init 一次都不跑，所以任何"初始化时才算一次"的东西都不是运行期可改的。
+</div>
+
+<script>
+var ACTORS = [
+  { id: "pm",   label: "postmaster" },
+  { id: "ldr",  label: "库加载器 dfmgr" },
+  { id: "so",   label: "pgaudit.so" },
+  { id: "be",   label: "backend (fork)" }
+];
+
+var MSGS = [
+  { from: "pm",  to: "ldr", label: "process_shared_preload_libraries()", kind: "fwd", step: 0 },
+  { from: "ldr", to: "ldr", label: "窗口标志置真 · dlopen · magic 比对", kind: "self", step: 1 },
+  { from: "ldr", to: "so",  label: "_PG_init()", kind: "fwd", step: 2 },
+  { from: "so",  to: "so",  label: "门禁通过 → 11 个 GUC + 5 个 hook", kind: "self", step: 2 },
+  { from: "so",  to: "ldr", label: "返回，节点挂进 file_list 链尾", kind: "back", step: 3 },
+  { from: "ldr", to: "pm",  label: "窗口标志置假 · _done 置真", kind: "back", step: 3 },
+  { from: "pm",  to: "be",  label: "fork()：地址空间整份复制", kind: "fwd", step: 4 },
+  { from: "be",  to: "be",  label: "继承 file_list / hook 指针 / bitmap", kind: "self", step: 4 },
+  { from: "be",  to: "be",  label: "SET pgaudit.log='all' → assign 改 bitmap", kind: "self", step: 4 }
+];
+
+var STEPS = [
+  { title: "postmaster 走到预加载这一步",
+    body: "位置很具体：CreateDataDirLockFile、LocalProcessControlFile、RegisterBuiltinShmemCallbacks 之后，InitializeMaxBackends 与 process_shmem_requests 之前。配置文件已经读过两遍，所以 shared_preload_libraries_string 是最终值，dynamic_library_path 也已经可用——加载器要靠它去找库文件。",
+    sym: "process_shared_preload_libraries();" },
+  { title: "窗口打开，逐个 dlopen",
+    body: "置真之后遍历列表，每个库名走 load_file → internal_load_library。后者先按字符串比一遍 file_list，再按 inode+device 比一遍（挡住符号链接造成的重复加载），两遍都没命中才 dlopen(RTLD_NOW|RTLD_GLOBAL)。此刻 file_list 还是空的——_PG_init 里遍历已加载模块的代码会看到空表。",
+    sym: "file_scanner->handle = dlopen(..., RTLD_NOW | RTLD_GLOBAL);" },
+  { title: "_PG_init：门禁通过，装 GUC 与 hook",
+    body: "magic block 比对在前（ABI 不一致就 dlclose + incompatible_module_error），然后是 _PG_init。门禁看到窗口为真，放行；接着十一个 DefineCustom*Variable（全 PGC_SUSET）与五组 next_* 保存 + 替换。注意节点还没挂进 file_list——顺序是失败安全的：_PG_init 中途失败，链表干净。",
+    sym: "next_ProcessUtility_hook = ProcessUtility_hook; ProcessUtility_hook = pgaudit_ProcessUtility_hook;" },
+  { title: "窗口关闭，加载记录落链",
+    body: "_PG_init 返回之后才 file_tail->next = file_scanner。然后 load_libraries 返回，调用方把窗口标志置假、_done 置真。从这一刻起 in_progress 永远是假：LOAD、CREATE EXTENSION 校验器加载、函数惰性加载全部被门禁拦住，错误文本一模一样。",
+    sym: "process_shared_preload_libraries_in_progress = false; process_shared_preload_libraries_done = true;" },
+  { title: "backend fork：什么都没重跑",
+    body: "非 EXEC_BACKEND（Linux）下 fork 复制整个地址空间：.so 的映射、file_list 链表、五个 hook 指针、auditLogBitmap 全部原样继承，backend 里 _PG_init 一次都不跑。EXEC_BACKEND（Windows）下子进程是新进程，launch_backend.c 显式再调一次 process_shared_preload_libraries()，那时 inited 已经为真，直接返回。这就是「改 GUC 不用重启、改预加载列表必须重启」的全部原因。",
+    sym: "process_shared_preload_libraries();  /* launch_backend.c，仅 EXEC_BACKEND */" }
+];
+
+var X0 = 92, DX = 180, TOP = 14, ACTOR_H = 34, Y0 = 74, DY = 42;
+var svg = document.getElementById("seq");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function actorX(i) { return X0 + i * DX; }
+
+function render() {
+  var defs = svg.querySelector("defs");
+  while (svg.lastChild && svg.lastChild !== defs) svg.removeChild(svg.lastChild);
+
+  var H = Y0 + MSGS.length * DY + 40;
+  svg.setAttribute("viewBox", "0 0 720 " + H);
+
+  var rows = MSGS.map(function (m, i) { return { m: m, y: Y0 + i * DY, i: i }; })
+                 .filter(function (r) { return r.m.step === cur; });
+  rows.forEach(function (r) {
+    svg.appendChild(el("rect", { x: 18, y: r.y - 20, width: 684, height: 38,
+                                 "class": "focus-band" }));
+  });
+
+  ACTORS.forEach(function (a, i) {
+    var x = actorX(i);
+    svg.appendChild(el("line", { x1: x, y1: TOP + ACTOR_H, x2: x, y2: H - 18, "class": "life" }));
+  });
+
+  ACTORS.forEach(function (a, i) {
+    var x = actorX(i), w = 158;
+    var involved = rows.some(function (r) { return r.m.from === a.id || r.m.to === a.id; });
+    var g = el("g", { "class": "actor" + (rows.length && !involved ? " dim" : "") });
+    g.appendChild(el("rect", { x: x - w / 2, y: TOP, width: w, height: ACTOR_H, rx: 5 }));
+    g.appendChild(el("text", { x: x, y: TOP + 22, "text-anchor": "middle" }, a.label));
+    svg.appendChild(g);
+  });
+
+  MSGS.forEach(function (m, i) {
+    var y = Y0 + i * DY;
+    var ia = ACTORS.findIndex(function (a) { return a.id === m.from; });
+    var ib = ACTORS.findIndex(function (a) { return a.id === m.to; });
+    var hot = m.step === cur;
+
+    if (m.kind === "self") {
+      var x = actorX(ia);
+      svg.appendChild(el("path", {
+        d: "M" + x + "," + (y - 12) + " h50 v22 h-50",
+        "class": "msg self" + (hot ? " hot" : "")
+      }));
+      var t = el("text", { x: x + 58, y: y + 2, "class": "msg-lab" + (hot ? " hot" : "") }, m.label);
+      svg.appendChild(t);
+    } else {
+      var xa = actorX(ia), xb = actorX(ib);
+      var back = m.kind === "back";
+      var cls = "msg" + (back ? " back" : "") + (hot ? " hot" : "");
+      svg.appendChild(el("line", { x1: xa, y1: y, x2: xb, y2: y, "class": cls }));
+      var mid = (xa + xb) / 2;
+      var lab = el("text", { x: mid, y: y - 6, "text-anchor": "middle",
+                             "class": "msg-lab" + (back ? " back" : "") }, m.label);
+      svg.appendChild(lab);
+    }
+
+    var dotX = m.kind === "back" ? actorX(ib) + 20 : actorX(ia) + 20;
+    if (m.kind === "self") dotX = actorX(ia) + 62;
+    var g2 = el("g", {});
+    g2.appendChild(el("circle", { cx: dotX, cy: y, r: 8,
+                                  "class": "num-bg" + (hot ? " hot" : "") }));
+    g2.appendChild(el("text", { x: dotX, y: y + 3.5, "text-anchor": "middle",
+                               "class": "num" }, String(i + 1)));
+    svg.appendChild(g2);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  actors: ACTORS, msgs: MSGS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

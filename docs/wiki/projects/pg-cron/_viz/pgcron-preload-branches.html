@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>_PG_init 的两条出口：哪个分支 return、哪个分支 ereport</title>
+<!-- viz: project=pg_cron feature=p-g-init-shared-preload-libraries
+     source: src/pg_cron.c#IsBinaryUpgrade
+     source: src/pg_cron.c#process_shared_preload_libraries_in_progress
+     source: src/pg_cron.c#RegisterBackgroundWorker
+     source: src/pg_cron.c#CacheRegisterRelcacheCallback
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#d8ecdf;--dec:#f6e2c8;--term:#cfe8de;--bad:#f3d3cb;
+    --accent:#176b55;--hot:#176b55;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;border:1px solid var(--line);
+      border-radius:10px;background:var(--paper)}
+
+  .controls{display:flex;align-items:center;gap:7px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--accent)}
+
+  .note{margin-top:12px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>_PG_init 的两条出口 —— 全流程里只有两处能提前离开</h2>
+<div class="sub">方框是动作、菱形是判定、圆角是出入口。<b>红色</b>是「此路不通」的出口，绿色是「继续」。每一步会点亮当前节点。</div>
+
+<svg id="flow" viewBox="0 0 760 470" xmlns="http://www.w3.org/2000/svg"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" id="next" class="primary">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么忘了配 <code>shared_preload_libraries</code> 时，<code>CREATE EXTENSION</code> 会失败而不是静默成功。
+  答案在第一个菱形：库是被会话里的语言校验器加载的，<code>process_shared_preload_libraries_in_progress</code> 为假，
+  于是走红色出口 <code>ereport(ERROR)</code>——<b>那条 hint 就是给这个场景写的</b>。
+</div>
+
+<script>
+// kind: term 圆角 / box 动作 / dec 菱形 / bad 红色出口
+var NODES = [
+  { id: "in",     kind: "term", x: 300, y: 12,  w: 160, h: 38, text: "0. 库被载入", sub: "dlsym 找到 _PG_init" },
+  { id: "binup",  kind: "dec",  x: 288, y: 78,  w: 184, h: 58, text: "IsBinaryUpgrade ?" },
+  { id: "ret1",   kind: "bad",  x: 556, y: 88,  w: 184, h: 40, text: "1. return", sub: "整库不工作，但不报错" },
+  { id: "inprog", kind: "dec",  x: 268, y: 166, w: 224, h: 64, text: "预加载窗口内 ?" },
+  { id: "err",    kind: "bad",  x: 556, y: 178, w: 184, h: 44, text: "1'. ereport(ERROR)", sub: "带 hint 指向 conf" },
+  { id: "cb",     kind: "box",  x: 288, y: 262, w: 184, h: 46, text: "2. 登记 relcache 回调", sub: "InvalidateJobCacheCallback" },
+  { id: "guc",    kind: "box",  x: 288, y: 330, w: 184, h: 46, text: "3. 定义 cron.* 参数族", sub: "11 个参数 / 12 次调用" },
+  { id: "bgw",    kind: "box",  x: 288, y: 398, w: 184, h: 46, text: "4. 注册静态 worker", sub: "RegisterBackgroundWorker" },
+  { id: "done",   kind: "term", x: 300, y: 456, w: 160, h: 12, text: "", sub: "" }
+];
+
+var EDGES = [
+  { from: "in",     to: "binup",  label: "",    kind: "normal" },
+  { from: "binup",  to: "ret1",   label: "真",  kind: "no" },
+  { from: "binup",  to: "inprog", label: "假",  kind: "yes" },
+  { from: "inprog", to: "err",    label: "假",  kind: "no" },
+  { from: "inprog", to: "cb",     label: "真",  kind: "yes" },
+  { from: "cb",     to: "guc",    label: "",    kind: "normal" },
+  { from: "guc",    to: "bgw",    label: "",    kind: "normal" },
+  { from: "bgw",    to: "done",   label: "交给 postmaster", kind: "normal" }
+];
+
+var STEPS = [
+  { node: "in",
+    title: "① 库被 dlopen 进来", cut: ["in"],
+    body: "internal_load_library 做完 dlopen、magic 校验之后，dlsym 找 _PG_init。找到就调用，找不到就什么都不做。此刻 process_shared_preload_libraries_in_progress 的真假还没被判断——这个判断在函数体里。",
+    sym: "PG_init = dlsym(handle, \"_PG_init\"); if (PG_init) (*PG_init)();" },
+  { node: "binup",
+    title: "② 第一个岔路：是不是二进制升级", cut: ["in", "binup"],
+    body: "IsBinaryUpgrade 由 postmaster 的 -b 开关置真，pg_upgrade 启动新旧集群时都会带。带这个标志意味着数据库正处在一个被人为制造出来的中间态里，任何用户任务都不该执行。",
+    sym: "if (IsBinaryUpgrade) return;" },
+  { node: "ret1",
+    title: "③ 升级场景：直接返回", cut: ["in", "binup", "ret1"],
+    body: "返回而不是报错，因为预加载列表里可能还有别的库——这一个库的「我不该工作」不该变成「整个 postmaster 起不来」。代价是 cron.* 参数在这一轮里一个都没被定义，它们会退化成 GUC 占位符。",
+    sym: "return;  /* 后面 8 个 DefineCustom*Variable 全被跳过 */" },
+  { node: "inprog",
+    title: "④ 第二个岔路：是不是预加载窗口", cut: ["in", "binup", "inprog"],
+    body: "这个布尔量在 process_shared_preload_libraries() 里被置真，调完 load_libraries 立刻置假，全程只有几行。它为假就等于说：这个库是被别的路径载入的。",
+    sym: "if (!process_shared_preload_libraries_in_progress)" },
+  { node: "err",
+    title: "⑤ 非预加载：报错并给 hint", cut: ["in", "binup", "inprog", "err"],
+    body: "三条路径都落在这里：会话里 CREATE EXTENSION（语言校验器 dlopen）、手写 LOAD、以及把库名写进 session_preload_libraries。错误信息里直接点名 shared_preload_libraries，并在 hint 里写出该往 postgresql.conf 加哪一行。",
+    sym: "ereport(ERROR, errmsg(\"pg_cron can only be loaded via shared_preload_libraries\"), errhint(...));" },
+  { node: "cb",
+    title: "⑥ 登记 relcache 失效回调", cut: ["in", "binup", "inprog", "cb"],
+    body: "InvalidateJobCacheCallback 会把 CronJobCacheValid 置假。launcher 主循环每轮开头检查这个布尔量，假就重读整张 cron.job 表。launcher 是 postmaster 的子进程，fork 时把这份回调登记一起继承走了。",
+    sym: "CacheRegisterRelcacheCallback(InvalidateJobCacheCallback, (Datum) 0);" },
+  { node: "guc",
+    title: "⑦ 定义 cron.* 参数族", cut: ["in", "binup", "inprog", "cb", "guc"],
+    body: "十二次 DefineCustom*Variable（十一个参数，max_running_jobs 因为要按 use_background_workers 换默认值与上下界，写成了互斥两支）。八个 PGC_POSTMASTER 只能在预加载窗口里定义——内核在这里挡了一句 elog(FATAL)；三个 PGC_SIGHUP 可以之后改，但真正让它们生效的是 launcher 循环里那段 ProcessConfigFile。",
+    sym: "DefineCustomStringVariable(\"cron.database_name\", ..., PGC_POSTMASTER, ...)" },
+  { node: "bgw",
+    title: "⑧ 填描述体并注册 worker", cut: ["in", "binup", "inprog", "cb", "guc", "bgw"],
+    body: "bgw_flags 两个位、bgw_start_time 取 RecoveryFinished、bgw_restart_time 填 1，库名与函数名两个字符串填好，然后 RegisterBackgroundWorker。此后要等恢复完成、pmState 走到 PM_RUN，postmaster 才会真的 fork 它。",
+    sym: "RegisterBackgroundWorker(&worker);" }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("flow");
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dy) >= Math.abs(dx)) {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  } else {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  }
+  return { from: from, to: to, d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y };
+}
+
+function shapeFor(n, fill, stroke, sw) {
+  var g = el("g", { "data-node": n.id });
+  if (n.kind === "dec") {
+    var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+    g.appendChild(el("polygon", {
+      points: (cx + "," + n.y) + " " + (n.x + n.w) + "," + cy + " " + cx + "," + (n.y + n.h) + " " + n.x + "," + cy,
+      fill: fill, stroke: stroke, "stroke-width": sw || 1.2
+    }));
+  } else if (n.kind === "term") {
+    g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.h / 2,
+      fill: fill, stroke: stroke, "stroke-width": sw || 1.2 }));
+  } else {
+    g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 7,
+      fill: fill, stroke: stroke, "stroke-width": sw || 1.2 }));
+  }
+  if (n.text) {
+    g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4),
+      "text-anchor": "middle", "font-size": 11.5, "font-weight": 600, fill: "#1b3f39" }, n.text));
+  }
+  if (n.sub) {
+    g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 11,
+      "text-anchor": "middle", "font-size": 9, fill: "#5d716e" }, n.sub));
+  }
+  return g;
+}
+
+function fillFor(n) {
+  if (n.kind === "dec") return "#f6e2c8";
+  if (n.kind === "term") return "#cfe8de";
+  if (n.kind === "bad") return "#f3d3cb";
+  return "#d8ecdf";
+}
+
+function render() {
+  var step = STEPS[cur];
+  var lit = {};
+  for (var i = 0; i < step.cut.length; i++) lit[step.cut[i]] = true;
+
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  EDGES.forEach(function (e) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var geom = edgeGeom(a, b);
+    var on = lit[e.from] && lit[e.to];
+    var stroke = e.kind === "no" ? "#c8705c" : (e.kind === "yes" ? "#3ba17f" : "#9ab3ae");
+    svg.appendChild(el("path", {
+      d: geom.d, fill: "none", stroke: on ? stroke : "#dde5e3",
+      "stroke-width": on ? 2 : 1.2
+    }));
+    if (e.label) {
+      svg.appendChild(el("text", {
+        x: (geom.from.x + geom.to.x) / 2 + 6, y: (geom.from.y + geom.to.y) / 2 - 3,
+        "font-size": 9.5, fill: on ? stroke : "#b9c5c2"
+      }, e.label));
+    }
+  });
+
+  NODES.forEach(function (n) {
+    if (n.id === "done") return;
+    var active = lit[n.id];
+    var isNow = step.node === n.id;
+    svg.appendChild(shapeFor(n, active ? fillFor(n) : "#f4f7f6",
+      isNow ? "#176b55" : "#d7e0dd", isNow ? 2.4 : 1.2));
+  });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+
+  var dots = document.getElementById("dots");
+  dots.innerHTML = STEPS.map(function (s, i) {
+    return '<span class="dot ' + (i < cur ? "done" : (i === cur ? "cur" : "")) +
+      '" data-i="' + i + '"></span>';
+  }).join("");
+  dots.querySelectorAll(".dot").forEach(function (d) {
+    d.addEventListener("click", function () { cur = Number(d.dataset.i); render(); });
+  });
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return cur; },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

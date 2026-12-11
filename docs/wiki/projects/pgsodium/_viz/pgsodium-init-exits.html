@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预加载与否两条出口，以及取钥阶段的四条失败路径</title>
+<!-- viz: project=pgsodium feature=p-g-init-libsodium
+     source: src/pgsodium.c#_PG_init
+     source: src/pgsodium.c#register_label_provider
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#b8ccc6;--dec:#fdf3e7;--decline:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4}
+  .n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.4}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-fail rect{fill:#fbe9e5;stroke:#e2b3a8;stroke-width:1.4}
+  .n-box text,.n-dec text{font-size:10.5px;fill:#173d37}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-fail text{font-size:10px;fill:#8e4230}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两条出口 + 四条失败路径</h2>
+<div class="sub">圆角 = 进入/结束，方框 = 动作，菱形 = 判定，红框 = 失败出口。每条判定出边都标了条件。</div>
+<svg id="flow" viewBox="0 0 1060 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  预加载判断为假时走的是<b>成功出口</b>——静默 return，不报错。这是有意降级：根密钥为 NULL，
+  <code>*_by_id</code> 系列会在第一次调用时由 <code>pgsodium_derive_helper</code> 报错。
+  四条失败路径在预加载期全部被 errstart 提升成 FATAL，所以它们实际上都是"服务器起不来"。
+</div>
+
+<script>
+var NODES = [
+  { id: "start",   kind: "term", x: 440, y: 8,   w: 180, h: 34, text: "_PG_init 被调用" },
+  { id: "sodium",  kind: "dec",  x: 425, y: 60,  w: 210, h: 52, text: "sodium_init() == -1 ?" },
+  { id: "f1",      kind: "fail", x: 700, y: 66,  w: 220, h: 42, text: "elog(ERROR) → FATAL", sub: "" },
+  { id: "reg",     kind: "box",  x: 435, y: 130, w: 190, h: 38, text: "register_label_provider" },
+  { id: "pre",     kind: "dec",  x: 420, y: 188, w: 220, h: 55, text: "preload_in_progress ?" },
+  { id: "ret",     kind: "term", x: 735, y: 196, w: 175, h: 38, text: "静默 return（成功）" },
+  { id: "gucs",    kind: "box",  x: 150, y: 264, w: 200, h: 45, text: "定义两个 GUC", sub: "bool + string(PGC_POSTMASTER)" },
+  { id: "access",  kind: "dec",  x: 150, y: 328, w: 200, h: 52, text: "access(X_OK) == -1 ?" },
+  { id: "f2",      kind: "fail", x: 388, y: 334, w: 230, h: 42, text: "ENOENT / EACCES / 其它" },
+  { id: "pipe",    kind: "dec",  x: 150, y: 396, w: 200, h: 52, text: "popen + getline 成功?" },
+  { id: "f3",      kind: "fail", x: 388, y: 402, w: 230, h: 42, text: "ERROR + proc_exit(1)" },
+  { id: "len",     kind: "dec",  x: 655, y: 396, w: 190, h: 52, text: "strlen() == 64 ?" },
+  { id: "f4",      kind: "fail", x: 862, y: 402, w: 185, h: 42, text: "invalid secret key" },
+  { id: "done",    kind: "term", x: 655, y: 330, w: 190, h: 42, text: "密钥落地 + elog(LOG)" }
+];
+
+var EDGES = [
+  { from: "start",  to: "sodium", kind: "normal" },
+  { from: "sodium", to: "f1",     kind: "yes", label: "是（-1）" },
+  { from: "sodium", to: "reg",    kind: "no",  label: "否（0）" },
+  { from: "reg",    to: "pre",    kind: "normal" },
+  { from: "pre",    to: "ret",    kind: "no",  label: "否", curve: 30 },
+  { from: "pre",    to: "gucs",   kind: "yes", label: "是（预加载期）", curve: 40 },
+  { from: "gucs",   to: "access", kind: "normal" },
+  { from: "access", to: "f2",     kind: "yes", label: "是" },
+  { from: "access", to: "pipe",   kind: "no",  label: "否" },
+  { from: "pipe",   to: "f3",     kind: "yes", label: "否（失败）" },
+  { from: "pipe",   to: "len",    kind: "no",  label: "是" },
+  { from: "len",    to: "f4",     kind: "no",  label: "否" },
+  { from: "len",    to: "done",   kind: "yes", label: "是", curve: 30 }
+];
+
+var STEPS = [
+  { node: "start", title: "第 1 步：加载器已经校验过 magic",
+    body: "走到这里说明 dlopen 成功、Pg_magic_struct 逐字段对上。对不上的情况根本进不来——那是 incompatible library 或 missing magic block，不是段错误。",
+    sym: "internal_load_library → (*PG_init)()" },
+  { node: "sodium", title: "第 2 步：sodium_init 是第一道闸",
+    body: "无条件调用，不判进程身份。返回 -1 表示这份平台/构建不可用。注意后面那行 return 是死代码：elog(ERROR) 不返回，而在 postmaster 里它会被提升成 FATAL。",
+    sym: "if (sodium_init () == -1) elog (ERROR, ...)" },
+  { node: "f1", title: "第 2 步（失败支）：等价于拒绝启动",
+    body: "errstart 里那条判断：elevel == ERROR 且 PG_exception_stack == NULL 时提升成 FATAL。postmaster 跑预加载时栈里没有异常处理器，所以这条 ERROR 直接带走进程。",
+    sym: "if (PG_exception_stack == NULL) elevel = FATAL;" },
+  { node: "reg", title: "第 3 步：挂标签提供者（两种身份都做）",
+    body: "register_label_provider 把 pgsodium_object_relabel 追加进 label_provider_list，节点活在 TopMemoryContext。它在预加载判断之前，所以非预加载部署里标签语法校验照样生效。",
+    sym: "register_label_provider (\"pgsodium\", pgsodium_object_relabel)" },
+  { node: "pre", title: "第 4 步：岔路口",
+    body: "miscinit.c 里这个标志只在 load_libraries 那层调用栈内为真。预加载模式下 postmaster 走\"是\"；普通后端第一次解析 $libdir/pgsodium 时走\"否\"。Windows 的 EXEC_BACKEND 让每个后端重新走一次\"是\"。",
+    sym: "if (!process_shared_preload_libraries_in_progress) return;" },
+  { node: "ret", title: "第 4 步（非预加载出口）：静默成功",
+    body: "不报错、不打日志。这个状态完全合法——README 说 server managed keys 可选。代价是错误延迟到第一次调用 *_by_id 时才由 pgsodium_derive_helper 的 ERRORIF 报出来。",
+    sym: "return;" },
+  { node: "gucs", title: "第 5、6 步：两个 GUC，顺序有硬约束",
+    body: "先 bool（PGC_USERSET），再算默认路径、再 string（PGC_POSTMASTER）。PGC_POSTMASTER 只能在预加载期注册，否则 guc.c 会 FATAL。而 access 必须排在 DefineCustomStringVariable 之后，否则读到的是配置前的值。",
+    sym: "DefineCustomStringVariable (..., PGC_POSTMASTER)" },
+  { node: "access", title: "第 7 步：脚本探路",
+    body: "检查 X_OK 而不是 R_OK，比 popen 实际需要的更严。三条出边按 errno 分流，只有 ENOENT 带 errdetail 与 errhint。默认路径 $SHAREDIR/extension/pgsodium_getkey 在全新安装上几乎必然不存在。",
+    sym: "if (access (getkey_script, X_OK) == -1)" },
+  { node: "f2", title: "第 7 步（失败支）：三条 errno 出口",
+    body: "ENOENT 报 does not exists 加提示；EACCES 报 Permission denied；其余归到 Can not access。三条都跟 proc_exit(1)，而那个 proc_exit 在预加载期同样是死代码。",
+    sym: "if (errno == ENOENT) ... else if (errno == EACCES) ..." },
+  { node: "pipe", title: "第 8 步：唯一阻塞的地方",
+    body: "popen 起子 shell，getline 只读第一行。脚本里若有网络请求（KMS 类示例都是），postmaster 就要等它返回。失败覆盖\"脚本崩了\"与\"什么都没输出\"两种情况，错误消息不可区分。",
+    sym: "getline (&secret_buf, &secret_len, fp)" },
+  { node: "f3", title: "第 8 步（失败支）：popen / getline / pclose",
+    body: "三条出口各一句话：could not launch shell command、unable to read secret key、could not close shell command。注意 pclose 的检查排在长度检查之后，所以\"输出 64 字符但退出码非零\"会先过长度再失败。",
+    sym: "if (pclose (fp) != 0) ..." },
+  { node: "len", title: "第 9 步：64 个十六进制字符",
+    body: "剥一个 \\n 之后用 strlen 量。用 strlen 而不是 char_read - 1，因为 getline 的返回值含不含换行取决于脚本。CRLF 会留下 \\r，strlen 得 65，报 invalid secret key 且消息里没有任何提示。",
+    sym: "if (secret_len != 64) { ereport(ERROR, errmsg(\"invalid secret key\")); }" },
+  { node: "f4", title: "第 9 步（失败支）：最含糊的一条",
+    body: "invalid secret key 同时覆盖\"长度不对\"、\"多了 \\r\"、\"脚本输出了别的东西\"。排查只能手工跑一遍脚本看输出。长度对但字符非十六进制的输入会走到 hex_decode 里报 invalid hexadecimal digit。",
+    sym: "errmsg(\"invalid secret key\")" },
+  { node: "done", title: "第 9 步（成功支）：密钥落地",
+    body: "sodium_malloc 68 字节，hex_decode 只写 VARDATA 起 32 字节，临时串 sodium_memzero 后 free，最后 elog(LOG) 是唯一成功信号——没有它，从外部无法区分\"读到了\"与\"根本没跑完\"。",
+    sym: "hex_decode (secret_buf, secret_len, VARDATA (pgsodium_secret_key))" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node;
+  var hotEdge = {};
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var p = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) p.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(p);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y - 4,
+        "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+        "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var cls = "n-" + n.kind + (n.id === curNode ? " n-cur" : " n-dim");
+    var g = el("g", { "class": cls });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("polygon", {
+        points: (n.x + 22) + "," + cy + " " + cx + "," + n.y + " " +
+                (n.x + n.w - 22) + "," + cy + " " + cx + "," + (n.y + n.h)
+      }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      var rx = n.kind === "term" ? 14 : 6;
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: rx }));
+      var ty = n.sub ? n.y + n.h / 2 - 3 : n.y + n.h / 2 + 4;
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 13, "text-anchor": "middle",
+          "font-size": 8.5, fill: "#5d716e", "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

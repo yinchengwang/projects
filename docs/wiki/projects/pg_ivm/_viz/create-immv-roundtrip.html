@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>create_immv 的一次往返：建空表、写目录、换文件、建索引</title>
+<!-- viz: project=pg_ivm feature=create-immv-s-q-l
+     source: createas.c#ExecCreateImmv
+     source: createas.c#StoreImmvQuery
+     source: matview.c#RefreshImmvByOid
+     source: matview.c#refresh_by_heap_swap
+     kind: sequence-diagram
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+    --back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3}
+  .actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+  .actor .sm{font-size:8.5px;fill:#7b8f8b;font-weight:400}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .msg-lab.hot{fill:var(--hot);font-weight:700}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 create_immv 的往返：定义阶段在左，数据阶段在右</h2>
+<div class="sub">实线向右 = 请求，虚线向左 = 返回，自环 = 落在自己身上。着重看第 10 步之前，表一直是 0 行。</div>
+
+<svg id="seq" viewBox="0 0 740 460">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/>
+    </marker>
+  </defs>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  最后两步（索引与防改触发器）画在返回之后，因为它们发生在 <code>RefreshImmvByOid</code>
+  <b>已经返回、数据已经换进去</b>之后。索引必须等数据灌完才建——否则每插一行都要维护一次 B+ 树。
+</div>
+
+<script>
+var ACTORS = [
+  { id: "entry", label: "create_immv", sub: "SQL 函数" },
+  { id: "exec", label: "ExecCreateImmv", sub: "createas.c" },
+  { id: "cat", label: "pg_ivm_immv", sub: "目录行" },
+  { id: "refresh", label: "RefreshImmvByOid", sub: "matview.c" },
+  { id: "heap", label: "堆（目标 / 临时）", sub: "物理文件" }
+];
+
+var MSGS = [
+  { from: "entry", to: "exec",   label: "交出 CreateTableAsStmt", kind: "fwd",  step: 0 },
+  { from: "exec",  to: "exec",   label: "三道检查 + rewriteQueryForIMMV", kind: "self", step: 1 },
+  { from: "exec",  to: "heap",   label: "DefineRelation 建空表（0 行）", kind: "fwd",  step: 2 },
+  { from: "exec",  to: "cat",    label: "StoreImmvQuery(ispopulated=false)", kind: "fwd", step: 2 },
+  { from: "exec",  to: "refresh", label: "RefreshImmvByOid(relid, is_create=true)", kind: "fwd", step: 3 },
+  { from: "refresh", to: "cat",  label: "读 viewdef → stringToNode", kind: "fwd", step: 3 },
+  { from: "refresh", to: "cat",  label: "ispopulated → true", kind: "fwd", step: 4 },
+  { from: "refresh", to: "refresh", label: "CreateIvmTriggersOnBaseTables ×8", kind: "self", step: 4 },
+  { from: "refresh", to: "heap", label: "make_new_heap + datafill（进临时堆）", kind: "fwd", step: 5 },
+  { from: "refresh", to: "heap", label: "finish_heap_swap(reindex)", kind: "fwd", step: 6 },
+  { from: "exec",  to: "heap",   label: "CreateIndexOnIMMV", kind: "fwd", step: 6 },
+  { from: "exec",  to: "exec",   label: "CreateChangePreventTrigger ×4", kind: "self", step: 6 },
+  { from: "exec",  to: "entry",  label: "return nprocessed", kind: "back", step: 6 }
+];
+
+var STEPS = [
+  { title: "第 1 步：SQL 入口交出一个自己拼的 CTAS 节点",
+    body: "create_immv 已经把名字拆好、把 SELECT 字符串解析成恰好一条 SelectStmt、把这个 SelectStmt 包进 CreateTableAsStmt（objtype = OBJECT_MATVIEW）、再交给 transformStmt 得到 analyzed Query。此刻表还不存在，目录里也没有行。",
+    sym: "pg_ivm.c#create_immv → ExecCreateImmv" },
+  { title: "第 2 步：三道检查，然后改写目标列",
+    body: "contain_mutable_functions 挡易变函数，check_ivm_restriction 挡不支持的查询形态，rewriteQueryForIMMV 补隐藏列（EXISTS 转 LATERAL、DISTINCT 转 GROUP BY、聚合补 __ivm_count_*、最后补 __ivm_count__）。这一步不碰磁盘，也不碰目录。",
+    sym: "createas.c#rewriteQueryForIMMV" },
+  { title: "第 3 步：建空表 + 写目录，ispopulated=false",
+    body: "create_immv_internal 用假 CreateStmt 调 DefineRelation（relkind = RELKIND_RELATION），再建 TOAST 表，然后 StoreImmvQuery 写一行：viewdef = nodeToString(analyzed Query)，ispopulated = false，lastivmupdate = NULL。注意这一行写的是没有隐藏列的那份定义——表上有隐藏列，目录里没有。",
+    sym: "createas.c#create_immv_internal + StoreImmvQuery" },
+  { title: "第 4 步：第二阶段只拿到一个 relid",
+    body: "ExecCreateImmv 调 RefreshImmvByOid(relid, is_create=true, skipData=false, ...)。穿过这条边界的只有 relid——没有内存里的 Query、没有 rewritten 目标列。RefreshImmvByOid 从目录读出 viewdef、stringToNode 还原、再调一次 rewriteQueryForIMMV 把隐藏列算回来。",
+    sym: "matview.c#get_immv_query" },
+  { title: "第 5 步：翻 ispopulated，装基表触发器",
+    body: "oldPopulated 为 false、skipData 为 false，条件 skipData != !oldPopulated 成立，于是把 ispopulated 翻成 true 并推进命令计数器。紧接着 CreateIvmTriggersOnBaseTables 在每张基表上装 8 个触发器——位置在灌数据之前，因为要等并发事务结束再取快照，中间不留空窗。",
+    sym: "matview.c#RefreshImmvByOid" },
+  { title: "第 6 步：数据灌进临时堆，目标表还是 0 行",
+    body: "make_new_heap 复制出临时堆，refresh_immv_datafill 把 100 行灌进去。目标 IMMV 一行都没变。这是整条链上唯一一个「已经算完但还没生效」的窗口，而外部读者看不到它——因为写入落在临时堆，目标表的文件还没被换。",
+    sym: "matview.c#refresh_immv_datafill" },
+  { title: "第 7 步：整文件交换，然后才建索引与闸门",
+    body: "finish_heap_swap 把物理文件整体换过来，reindex=true 重建索引，100 行在这一刻一次性出现。回到 ExecCreateImmv 之后才 CreateIndexOnIMMV（推得出唯一键就建 mv_index）与 CreateChangePreventTrigger（四个语句级 BEFORE 触发器）。最后返回 es_processed。",
+    sym: "matview.c#refresh_by_heap_swap" }
+];
+
+var X0 = 76, DX = 152, TOP = 14, ACTOR_H = 40, Y0 = 88, DY = 27;
+var svg = document.getElementById("seq");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function actorX(i) { return X0 + i * DX; }
+
+function render() {
+  var defs = svg.querySelector("defs");
+  while (svg.lastChild && svg.lastChild !== defs) svg.removeChild(svg.lastChild);
+
+  var H = Y0 + MSGS.length * DY + 40;
+  svg.setAttribute("viewBox", "0 0 740 " + H);
+
+  var rows = MSGS.map(function (m, i) { return { m: m, y: Y0 + i * DY, i: i }; })
+                 .filter(function (r) { return r.m.step === cur; });
+
+  rows.forEach(function (r) {
+    if (r.m.step === cur) {
+      svg.appendChild(el("rect", { x: 22, y: r.y - 15, width: 696, height: 26, "class": "focus-band" }));
+    }
+  });
+
+  ACTORS.forEach(function (a, i) {
+    var x = actorX(i);
+    svg.appendChild(el("line", { x1: x, y1: TOP + ACTOR_H, x2: x, y2: H - 16, "class": "life" }));
+  });
+
+  ACTORS.forEach(function (a, i) {
+    var x = actorX(i), w = 122;
+    var involved = rows.some(function (r) { return r.m.from === a.id || r.m.to === a.id; });
+    var g = el("g", { "class": "actor" + (rows.length && !involved ? " dim" : "") });
+    g.appendChild(el("rect", { x: x - w / 2, y: TOP, width: w, height: ACTOR_H, rx: 5 }));
+    g.appendChild(el("text", { x: x, y: TOP + 17, "text-anchor": "middle" }, a.label));
+    g.appendChild(el("text", { x: x, y: TOP + 31, "text-anchor": "middle", "class": "sm" }, a.sub));
+    svg.appendChild(g);
+  });
+
+  MSGS.forEach(function (m, i) {
+    var y = Y0 + i * DY;
+    var ia = ACTORS.findIndex(function (a) { return a.id === m.from; });
+    var ib = ACTORS.findIndex(function (a) { return a.id === m.to; });
+    var hot = m.step === cur;
+
+    if (m.kind === "self") {
+      var x = actorX(ia);
+      svg.appendChild(el("path", {
+        d: "M" + x + "," + (y - 8) + " h34 v14 h-34",
+        "class": "msg" + (hot ? " hot" : "")
+      }));
+      svg.appendChild(el("text", { x: x + 42, y: y + 1,
+        "class": "msg-lab" + (hot ? " hot" : "") }, m.label));
+    } else {
+      var xa = actorX(ia), xb = actorX(ib);
+      var back = m.kind === "back";
+      var cls = "msg" + (back ? " back" : "") + (hot ? " hot" : "");
+      svg.appendChild(el("line", { x1: xa, y1: y, x2: xb, y2: y, "class": cls }));
+      var mid = (xa + xb) / 2;
+      svg.appendChild(el("text", { x: mid, y: y - 5, "text-anchor": "middle",
+        "class": "msg-lab" + (back ? " back" : "") + (hot ? " hot" : "") }, m.label));
+    }
+
+    var dotX = m.kind === "back" ? actorX(ib) + 20 : actorX(ia) + 20;
+    var g2 = el("g", {});
+    g2.appendChild(el("circle", { cx: dotX, cy: y, r: 7,
+      "class": "num-bg" + (hot ? " hot" : "") }));
+    g2.appendChild(el("text", { x: dotX, y: y + 3, "text-anchor": "middle",
+      "class": "num" }, String(i + 1)));
+    svg.appendChild(g2);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  actors: ACTORS, msgs: MSGS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

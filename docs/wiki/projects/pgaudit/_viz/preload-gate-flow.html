@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>_PG_init 的装载门禁与拒绝分支</title>
+<!-- viz: project=pgaudit feature=shared-preload-libraries
+     source: pgaudit.c#_PG_init
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-err rect{fill:#f8dfd7;stroke:#d0604f;stroke-width:1.5}
+  .n-err text{font-size:11px;fill:#8a3a28;font-weight:600}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>_PG_init 的判断链：两道拒绝口都排在所有副作用之前</h2>
+<div class="sub">圆角=进入/离开；方框=动作；菱形=判定。红色框是两条拒绝分支，走到那里之后十一个 GUC 与五个 hook 一行都不执行。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  顺序即契约：<b>inited</b> 判重 → <b>窗口标志</b> 判时机 → 十一个 GUC → 五个 hook。
+  把门禁放在最前面，是为了让失败路径上 GUC 表、hook 链、file_list 三样东西一个字节都没变。
+</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 285, y: 14,  w: 150, h: 40, text: "postmaster 调 _PG_init" },
+  { id: "dinit", kind: "dec",  x: 262, y: 78,  w: 196, h: 58, text: "inited 已为真？" },
+  { id: "ret",   kind: "term", x: 556, y: 88,  w: 148, h: 38, text: "立刻 return", sub: "EXEC_BACKEND 第二次" },
+  { id: "dwin",  kind: "dec",  x: 256, y: 160, w: 208, h: 62, text: "预加载窗口为真？" },
+  { id: "err",   kind: "err",  x: 528, y: 170, w: 182, h: 52, text: "ereport(ERROR)", sub: "postmaster 里升级为 FATAL" },
+  { id: "guc",   kind: "box",  x: 272, y: 250, w: 176, h: 46, text: "定义十一个 GUC", sub: "全部 PGC_SUSET" },
+  { id: "hook",  kind: "box",  x: 268, y: 320, w: 184, h: 46, text: "替换五个 hook 指针", sub: "next_* 先保存旧链头" },
+  { id: "log",   kind: "box",  x: 276, y: 390, w: 168, h: 44, text: "ereport(LOG)", sub: "pgaudit extension initialized" },
+  { id: "fin",   kind: "term", x: 292, y: 452, w: 136, h: 34, text: "inited = true" }
+];
+
+var EDGES = [
+  { from: "start", to: "dinit", label: "",     kind: "normal" },
+  { from: "dinit", to: "ret",   label: "是",   kind: "yes", curve: 34 },
+  { from: "dinit", to: "dwin",  label: "否",   kind: "no" },
+  { from: "dwin",  to: "err",   label: "否",   kind: "no", curve: 34 },
+  { from: "dwin",  to: "guc",   label: "是",   kind: "yes" },
+  { from: "guc",   to: "hook",  label: "",     kind: "normal" },
+  { from: "hook",  to: "log",   label: "",     kind: "normal" },
+  { from: "log",   to: "fin",   label: "",     kind: "normal" }
+];
+
+var STEPS = [
+  { node: "dinit", title: "第一道：这个进程里初始化过了吗",
+    body: "静态变量 inited 为真就直接返回。它不是缓存，是防重复：EXEC_BACKEND 模式下子进程会重跑一遍 process_shared_preload_libraries()，于是 _PG_init 会被再调一次；重定义 GUC 会报 attempt to redefine parameter，而那个错误在 postmaster 里是 FATAL。",
+    sym: "static bool inited = false; if (inited) return;" },
+  { node: "dwin", title: "第二道：现在是不是预加载窗口",
+    body: "process_shared_preload_libraries_in_progress 是一个时间窗口标志，不是持久属性。它只在 load_libraries 的调用期间为真，所以 LOAD、CREATE EXTENSION 校验器的首次加载、函数惰性加载看到的都是假值——三种加载方式被同一行代码拦住。",
+    sym: "if (!process_shared_preload_libraries_in_progress) ereport(ERROR, ...)" },
+  { node: "err", title: "拒绝：两个宿主，两种后果",
+    body: "errstart 里有一句 if (elevel == ERROR) { if (PG_exception_stack == NULL || ExitOnAnyError || proc_exit_inprogress) elevel = FATAL; }。postmaster 没有 setjmp 处理器，ERROR 无条件升级成 FATAL，postmaster 退出；backend 里有异常栈，ERROR 被 PG_CATCH 接住，事务回滚、连接可用。",
+    sym: "errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)  → 55000" },
+  { node: "guc", title: "定义十一个 GUC",
+    body: "十一个 DefineCustom*Variable 全是 PGC_SUSET：只有超级用户或持有 SET 权限的角色能改，避免被审计者自己 SET pgaudit.log = 'none' 把审计关掉。没有一个是 PGC_POSTMASTER——pgaudit 不需要「启动后不可改」，它需要的是「定义必须发生在这一刻」。",
+    sym: "pgaudit.log / log_catalog / log_client / log_level / log_parameter / ... / role" },
+  { node: "hook", title: "替换五个 hook 指针",
+    body: "五组一模一样的赋值，没有条件判断：要么五个全装，要么一个都不装。next_* 五个静态指针初值 NULL 表示链尾，这就是全部「链」的实现——单向栈，装进来的顺序就是执行顺序的逆序，没有优先级也没有卸载。",
+    sym: "next_ExecutorStart_hook = ExecutorStart_hook; ExecutorStart_hook = pgaudit_ExecutorStart_hook;" },
+  { node: "fin", title: "收尾：日志与 inited",
+    body: "非 EXEC_BACKEND 编译下打 LOG 级「pgaudit extension initialized」，EXEC_BACKEND 下降到 DEBUG1（因为 Windows 上每个 backend 都会重跑一遍，LOG 会刷屏）。inited 置真是最后一行——它必须在所有副作用之后，否则失败就会被下一次调用误认为「已经装好了」。",
+    sym: "#ifndef EXEC_BACKEND  ereport(LOG, ...)  #else  ereport(DEBUG1, ...)" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy) * 1.4) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var hotEdge = {};
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function (e, i) {
+    if (e.from === curNode) hotEdge[i] = true;
+  });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y - 4,
+                           "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 20, y: n.y, width: n.w - 40, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 2 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 14, "text-anchor": "middle",
+                                    "font-size": 9, fill: "#5d716e",
+                                    "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

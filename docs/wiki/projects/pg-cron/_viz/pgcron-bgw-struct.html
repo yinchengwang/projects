@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BackgroundWorker 的字段与偏移：96、1024、8 三种宽度怎么拼出 1472 字节</title>
+<!-- viz: project=pg_cron feature=p-g-init-shared-preload-libraries
+     source: src/pg_cron.c#bgw_start_time
+     source: src/pg_cron.c#bgw_library_name
+     source: src/pg_cron.c#bgw_function_name
+     source: src/pg_cron.c#BGW_MAXLEN
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#bfdfd2;--pad:#f0d9c9;--tail:#eceeee;
+    --accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .ruler{position:relative;height:16px;margin:0 0 3px;border-bottom:1px solid var(--line)}
+  .tick{position:absolute;top:0;font:9px/1 Consolas,monospace;color:#9aa8a5;
+        transform:translateX(-50%);padding-top:4px}
+  .tick::before{content:"";position:absolute;left:50%;top:0;width:1px;height:6px;background:#dbe4e2}
+
+  .row{display:flex;align-items:stretch;height:76px;border:1px solid var(--line);
+       border-radius:8px;overflow:hidden;background:var(--paper)}
+  .cell{position:relative;border-right:1px solid #fff;cursor:pointer;
+        display:flex;flex-direction:column;justify-content:center;align-items:center;
+        padding:2px 3px;transition:filter .12s;overflow:hidden}
+  .cell:last-child{border-right:none}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:var(--pad);cursor:help}
+  .cell.tail{background:var(--tail);cursor:help}
+  .cell:hover{filter:brightness(1.06)}
+  .cell.sel{box-shadow:0 0 0 2px var(--hot) inset}
+  .cell .name{font:9.5px/1.25 Consolas,monospace;color:#1b3f39;font-weight:700;
+              text-align:center;word-break:break-all}
+  .cell .type{font:8.5px/1.3 Consolas,monospace;color:#5d716e;margin-top:3px}
+  .cell.pad .name,.cell.tail .name{color:#8a6a4f;font-weight:400}
+  .cell.pad .type,.cell.tail .type{color:#a08a75}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:96px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 5px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:6px;font-size:10.5px;color:#7b8f8b}
+
+  .legend{display:flex;gap:16px;margin-top:11px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;
+          vertical-align:-1px;border:1px solid #c9d6d3}
+  .swatch.field{background:var(--field)}
+  .swatch.pad{background:var(--pad)}
+  .swatch.tail{background:var(--tail)}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>BackgroundWorker 的字段与偏移 —— 1472 字节是怎么拼出来的</h2>
+<div class="sub">横向条按真实字节比例排（小字段给了最小可见宽度）。<b>点任一格</b>看它的真实宽度与读取者；橙色是编译器插入的 padding，不是字段。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>字段（有名字、被 postmaster 读）</span>
+  <span><i class="swatch pad"></i>编译器插入的 padding（不传数据、占空间）</span>
+  <span><i class="swatch tail"></i>结构体尾部对齐 padding</span>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>bgw_library_name</code> 后面紧跟着 <code>bgw_function_name</code>，
+  但 <code>bgw_main_arg</code> 前面要空 4 字节。答案就在 <code>MAXPGPATH</code> = 1024 这个常数上——
+  两个字符数组把游标推到 1324，而 <code>Datum</code> 要求 8 字节对齐，只能补到 1328。
+  <b>一旦有人改这里的字段顺序，后面全平移，而 <code>_PG_init</code> 里按字段名赋值的代码一个字都不用改。</b>
+</div>
+
+<script>
+// FIELDS 是唯一数据源。offset 必须是算出来的：C 结构体按最大成员对齐。
+var FIELDS = [
+  { name: "bgw_name", type: "char[96]", size: 96, offset: 0,
+    reader: "日志与进程标题",
+    note: "pg_cron 填 \"pg_cron launcher\"。这个名字会出现在 postmaster 的日志行里，也会进 ps 的进程标题。" },
+  { name: "bgw_type", type: "char[96]", size: 96, offset: 96,
+    reader: "pg_stat_activity.backend_type",
+    note: "PG 11 才有的字段。为空时内核会回落成 bgw_name（SanityCheckBackgroundWorker 里那句 strcpy）。pg_cron 显式再填一次，不依赖回落。" },
+  { name: "bgw_flags", type: "int", size: 4, offset: 192,
+    reader: "SanityCheckBackgroundWorker / InitProcess",
+    note: "pg_cron 填 BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION。前者现在是必填（内核已不支持不挂共享内存的 worker），后者表示会调 BackgroundWorkerInitializeConnection。" },
+  { name: "bgw_start_time", type: "BgWorkerStartTime", size: 4, offset: 196,
+    reader: "bgworker_should_start_now",
+    note: "枚举按 int 存。pg_cron 填 BgWorkerStart_RecoveryFinished：只在 pmState == PM_RUN 返回真，所以 hot standby 上不会被 fork。带库连接的 worker 不允许填 PostmasterStart。" },
+  { name: "bgw_restart_time", type: "int", size: 4, offset: 200,
+    reader: "maybe_start_bgworkers",
+    note: "秒数，或 BGW_NEVER_RESTART(-1)。pg_cron 填 1。注意只在退出码非 0 时才走重启路径——干净退出会让 postmaster 永久忘记这个 worker。" },
+  { name: "bgw_library_name", type: "char[1024]", size: 1024, offset: 204,
+    reader: "LookupBackgroundWorkerFunction",
+    note: "MAXPGPATH = 1024。填 \"pg_cron\"，worker 起来后据此 load_external_function 加载库。这两个字符数组是整个结构体宽度的来源。" },
+  { name: "bgw_function_name", type: "char[96]", size: 96, offset: 1228,
+    reader: "LookupBackgroundWorkerFunction",
+    note: "填 \"PgCronLauncherMain\"。PG 10 起替代了旧的函数指针 bgw_main——因为 Windows 上父子进程之间隔着一次 exec，地址在另一个地址空间里没有意义。" },
+  { name: "bgw_main_arg", type: "Datum", size: 8, offset: 1328,
+    reader: "入口函数的第一个参数",
+    note: "填 Int32GetDatum(0)。Datum 是指针宽度，这是全结构体对齐最严的成员，前面那 4 字节 padding 就是为它让路。" },
+  { name: "bgw_extra", type: "char[128]", size: 128, offset: 1336,
+    reader: "扩展自用",
+    note: "BGW_EXTRALEN = 128。静态 worker 里基本不用；动态 worker 用它传启动参数。" },
+  { name: "bgw_notify_pid", type: "pid_t", size: 4, offset: 1464,
+    reader: "RegisterBackgroundWorker 的校验",
+    note: "pg_cron 填 0。非零会被拒绝：\"only dynamic background workers can request notification\"。静态 worker 是固定编制，没有注册者可以通知。" }
+];
+
+var TOTAL = 1472;
+
+// padding 由相邻字段的 offset 与 size 推出来，不硬编码
+var PADDING = [];
+for (var i = 0; i < FIELDS.length - 1; i++) {
+  var end = FIELDS[i].offset + FIELDS[i].size;
+  var gap = FIELDS[i + 1].offset - end;
+  if (gap > 0) PADDING.push({ after: FIELDS[i].name, offset: end, size: gap, before: FIELDS[i + 1].name });
+}
+var tailStart = FIELDS[FIELDS.length - 1].offset + FIELDS[FIELDS.length - 1].size;
+var TAIL_PAD = TOTAL - tailStart;
+
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+
+function pct(bytes) { return (bytes / TOTAL * 100) + "%"; }
+
+FIELDS.forEach(function (f, idx) {
+  var cell = document.createElement("div");
+  cell.className = "cell " + (idx % 2 ? "field-alt" : "field");
+  cell.style.width = pct(f.size);
+  cell.style.minWidth = "34px";
+  cell.dataset.name = f.name;
+  cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + "</span>";
+  cell.addEventListener("mouseenter", function () { showField(f, cell); });
+  cell.addEventListener("click", function () { showField(f, cell); });
+  row.appendChild(cell);
+
+  var pad = PADDING.filter(function (p) { return p.after === f.name; })[0];
+  if (pad) {
+    var pc = document.createElement("div");
+    pc.className = "cell pad";
+    pc.style.width = pct(pad.size);
+    pc.style.minWidth = "14px";
+    pc.innerHTML = '<span class="name">pad</span><span class="type">' + pad.size + "B</span>";
+    pc.title = f.name + " 之后补 " + pad.size + " 字节，使 " + pad.before + " 对齐";
+    pc.addEventListener("mouseenter", function () { showPad(pad); });
+    pc.addEventListener("click", function () { showPad(pad); });
+    row.appendChild(pc);
+  }
+});
+
+(function () {
+  var tc = document.createElement("div");
+  tc.className = "cell tail";
+  tc.style.width = pct(TAIL_PAD);
+  tc.style.minWidth = "14px";
+  tc.innerHTML = '<span class="name">tail</span><span class="type">' + TAIL_PAD + "B</span>";
+  tc.title = "结构体整体对齐到最大成员宽度（8 字节）的余数";
+  tc.addEventListener("mouseenter", showTail);
+  tc.addEventListener("click", showTail);
+  row.appendChild(tc);
+})();
+
+function clearSel() {
+  var all = row.querySelectorAll(".cell");
+  for (var i = 0; i < all.length; i++) all[i].classList.remove("sel");
+}
+
+function showField(f, cell) {
+  clearSel();
+  if (cell) cell.classList.add("sel");
+  detail.innerHTML =
+    '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " – " + (f.offset + f.size - 1) + " · 占结构体 " + (f.size / TOTAL * 100).toFixed(1) + "%</div>" +
+    "<div>" + f.note + "</div>" +
+    '<div class="grp">读它的地方：' + f.reader + "</div>";
+}
+
+function showPad(pad) {
+  clearSel();
+  detail.innerHTML =
+    '<span class="k">padding ' + pad.size + " 字节</span>" +
+    '<div class="meta">偏移 ' + pad.offset + " – " + (pad.offset + pad.size - 1) + "</div>" +
+    "<div>" + pad.after + " 占 " + FIELDS.filter(function (x) { return x.name === pad.after; })[0].size +
+    " 字节，到 " + pad.before + " 的起点之间差 " + pad.size +
+    " 字节。编译器为了让 " + pad.before + " 落在自身宽度的整数倍上，把这 " + pad.size +
+    " 字节空着——它不传任何数据，但确实占空间。</div>" +
+    '<div class="grp">这类 padding 是 ABI 的一部分：换平台、换编译器、改字段顺序，它都会变。</div>';
+}
+
+function showTail() {
+  clearSel();
+  detail.innerHTML =
+    '<span class="k">尾部对齐 ' + TAIL_PAD + " 字节</span>" +
+    '<div class="meta">偏移 ' + tailStart + " – " + (TOTAL - 1) + " · sizeof = " + TOTAL + "</div>" +
+    "<div>结构体的对齐要求取所有成员里最严的那个（这里是 <code>Datum</code> 的 8 字节），" +
+    "所以整个大小必须是 8 的倍数。最后一个字段结束于 1468，补到 1472 才满足。</div>" +
+    '<div class="grp">这就是为什么 sizeof 不能靠"把字段宽度加起来"算——1468 和 1472 差了 4。</div>';
+}
+
+// 刻度尺：每 128 字节一格，1472 下共 12 格
+var ruler = document.getElementById("ruler");
+for (var off = 0; off <= TOTAL; off += 128) {
+  var tick = document.createElement("div");
+  tick.className = "tick";
+  tick.style.left = pct(off);
+  tick.textContent = off;
+  ruler.appendChild(tick);
+}
+
+showField(FIELDS[0], row.querySelector(".cell"));
+
+window.__viz = {
+  fields: FIELDS,
+  padding: PADDING,
+  total: TOTAL,
+  tail: TAIL_PAD,
+  set: function (name) {
+    for (var i = 0; i < FIELDS.length; i++) {
+      if (FIELDS[i].name === name) { showField(FIELDS[i], null); return FIELDS[i]; }
+    }
+    return null;
+  },
+  get: function () { return TOTAL; }
+};
+</script>
+</body>
+</html>
