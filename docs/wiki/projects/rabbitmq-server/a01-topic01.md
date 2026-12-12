@@ -461,7 +461,7 @@ handle_session_frame(Channel, Body, #v1{tracked_channels = Channels} = State) ->
 
 **第三，第 7 步之前 `frame_max` 一直是 8192。** 客户端在 `tune_ok` 里报的值如果大于服务端配置，`validate_negotiated_integer_value` 直接拒绝；报 0 则用服务端的值。这一步之后超长检查才换成协商值。
 
-**第四，第 9 步的 `create_channel` 是**在 `channel.open` 这一帧的处理过程中**发生的，不是之前。** `process_frame` 先 `create_channel` 拿到 `{ChPid, AState}`，再用 `AState` 去 `process` 这一帧。也就是说信道进程先存在、`channel.open` 方法后投递。`rabbit_channel` 的 `init` 要等到方法到达才真正跑——这也解释了为什么 `create_channel` 的返回值里带 `AState`：assembler 的初始状态是 `{ok, method}`，由 `rabbit_command_assembler:init/0` 给出，和信道进程无关。
+**第四，第 9 步的 `create_channel` 是在 `channel.open` 这一帧的处理过程中发生的，不是之前。** `process_frame` 先 `create_channel` 拿到 `{ChPid, AState}`，再用 `AState` 去 `process` 这一帧。所以顺序是：先起进程（`rabbit_channel_sup:start_link` 会一并拉起 limiter 与 writer，再由 `rabbit_channel:start_link` 起信道本体，`init` 里把 `#ch.cfg.state` 设成 `starting`），再把 `channel.open` 投过去。`create_channel` 返回值里那个 `AState` 不是信道进程给的，是 `rabbit_channel_sup` 在 `start_child` 成功之后调 `rabbit_command_assembler:init()` 拿到 `{ok, method}`，跟着 `{ChannelPid, AState}` 一起返回的。
 
 **第五，第 12 到 14 步之间没有任何投递。** 三步的 `process` 返回值分别是「不完整」「不完整」「完整」，前两步只 `put(ChKey, {ChPid, NewAState})`。所以一个 `basic.publish` 在 reader 里表现为「三帧进、一次投递出」，中间的累积状态活在 reader 的进程字典里。
 
@@ -561,9 +561,9 @@ handle_session_frame(Channel, Body, #v1{tracked_channels = Channels} = State) ->
 
 ## 与主核 / AI 的关系
 
-主核的协议入口是「一个连接一个线程 + 一把读锁」，帧边界由调用方自己保证；这一页讲的这套东西说明另一条路。四条工程启示：
+主核（`engine/db/`）没有网络层，协议入口这一层根本不存在——它从 `db_*` 公开 API 直接被调用，没有帧、没有握手、没有信道。这一页讲的这套东西说明「一旦要接网络，入口层会长成什么样」。四条工程启示：
 
 1. **字节流的切分需要一个显式的「我在等什么」字段。** `callback` 加 `recv_len` 只有两个字段，却完整描述了握手、帧头、payload 三个阶段。任何需要从流里切记录的代码，如果靠「读了多少字节」的裸计数器，很快会写成一堆偏移量；显式的目标状态能让每条分支自解释。
 2. **状态检查要放在能用 `when` 写出来的那一层。** `handle_frame` 只在信道 0 与非 0 这一层做状态判断，具体到「`tune_ok` 只在 `tuning` 合法」下推给 `handle_method0` 的子句。集中检查在状态多、方法多的时候写不出来，分层检查才能既严格又可读。
 3. **惰性创建比显式登记表更省。** 信道存不存在，就是进程字典里有没有那个键；不需要一张「已开信道号」的集合。省掉的不只是内存，还有「建表与用表不一致」这类 bug 的来源。
-4. **宽容要有明确的上界。** `frame_max` 检查放宽容差、`checksum == 0` 跳过校验这类做法在协议实现里很常见，但它们必须写成显式条件并注释原因。否则下一个人会把它当 bug「修复」，然后一批客户端连不上。
+4. **宽容要有明确的上界。** `frame_max` 检查放宽容差就是这种宽容：它必须写成显式条件并注释原因（注释里写的是「不少客户端把 frame_max 理解成 payload 上限」）。否则下一个人会把它当 bug「修复」，然后一批客户端连不上。
