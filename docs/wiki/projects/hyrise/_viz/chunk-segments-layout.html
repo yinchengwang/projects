@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Chunk 的成员声明顺序与段容器</title>
+<!-- viz: project=hyrise feature=chunk-d-e-f-a-u-l-t--s-i-z-e
+     source: src/lib/storage/chunk.hpp#_segments
+     source: src/lib/storage/chunk.hpp#Segments
+     source: src/lib/storage/chunk.cpp#Chunk::column_count
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --alloc:#dbe9f6;--seg:#f0d9a8;--mvcc:#e4f3ed;--idx:#eee9fb;--atom:#f6dfe0;
+    --meta:#eef4f2;--accent:#3ba17f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .layout{display:grid;grid-template-columns:1fr 330px;gap:16px;align-items:start}
+  .stack{border:1px solid #c9dcd6;border-radius:8px;overflow:hidden;background:var(--paper)}
+  .row{display:flex;align-items:center;border-bottom:1px solid #d6e3df;cursor:pointer;transition:background .12s}
+  .row:last-child{border-bottom:0}
+  .row:hover{background:#eff7f4}
+  .row.sel{background:#e4f3ed;box-shadow:inset 3px 0 0 var(--accent)}
+  .row .idx{width:32px;text-align:center;font-size:10px;color:#8a9a98;flex:none}
+  .row .name{flex:1 1 auto;padding:5px 8px;font-size:12px;font-weight:600;
+             overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row .type{flex:0 0 250px;padding:5px 8px;font-size:10.5px;color:#5d716e;
+             overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row .off{flex:0 0 62px;font-size:10px;color:#7c8b89;text-align:right;padding-right:9px}
+  .g-alloc{background:var(--alloc)}
+  .g-seg{background:repeating-linear-gradient(45deg,#f8eed7,#f8eed7 6px,#f4e3bf 6px,#f4e3bf 12px)}
+  .g-mvcc{background:var(--mvcc)}
+  .g-idx{background:var(--idx)}
+  .g-atom{background:var(--atom)}
+  .g-meta{background:var(--meta)}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:12px 14px;min-height:230px;font-size:12px;line-height:1.75}
+  .detail .k{font-weight:700;color:#14705a;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;word-break:break-all}
+  .detail code{background:#eef4f2;padding:0 3px;border-radius:3px;font-size:11px}
+  .detail .why{margin-top:7px;padding-top:7px;border-top:1px dashed #d6e3df;color:#3d5250}
+  .legend{display:flex;gap:12px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .bar{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  .bar button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 9px;
+              background:#fff;color:#3c5250;cursor:pointer}
+  .bar button:hover{border-color:#bfe4d7}
+  .bar button.on{background:#e4f3ed;border-color:var(--accent);color:#14705a;font-weight:600}
+</style>
+</head>
+<body>
+<h2>Chunk 的成员声明顺序：段容器排在第二，前面只有分配器</h2>
+<div class="sub">点任一行看它的语义。顺序同时是构造函数初始化列表必须遵守的顺序；<code>_segments</code> 是唯一的数据入口。</div>
+
+<div class="bar" id="bar">
+  <button data-f="seg" class="on">只看段容器</button>
+  <button data-f="all">看全部成员</button>
+  <button data-f="state">只看状态位</button>
+</div>
+
+<div class="layout">
+  <div>
+    <div class="stack" id="stack"></div>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--alloc)"></i>分配器</span>
+      <span><i class="sw" style="background:repeating-linear-gradient(45deg,#f8eed7,#f8eed7 4px,#f4e3bf 4px,#f4e3bf 8px)"></i>段容器</span>
+      <span><i class="sw" style="background:var(--mvcc)"></i>MVCC</span>
+      <span><i class="sw" style="background:var(--idx)"></i>索引与统计</span>
+      <span><i class="sw" style="background:var(--atom)"></i>原子状态</span>
+      <span><i class="sw" style="background:var(--meta)"></i>元数据</span>
+    </div>
+    <div class="note">「偏移」一栏只是<b>序数</b>，不是字节偏移——成员大小依赖 <code>pmr_vector</code> / <code>shared_ptr</code> /
+    <code>std::atomic</code> 的实现，这一页要讲的是<b>顺序与类型</b>，不假装能算出 <code>sizeof(Chunk)</code>。</div>
+  </div>
+  <div class="detail" id="detail"></div>
+</div>
+
+<script>
+var MEMBERS = [
+  { n: "_alloc", t: "PolymorphicAllocator<Chunk>", g: "g-alloc", k: "分配器", f: "all",
+    why: "块自身的内存来源。它排在第一位不是风格问题：<code>_segments</code> 是 <code>pmr_vector</code>，" +
+         "它的分配器由这个成员的资源派生，所以必须先初始化。" },
+  { n: "_segments", t: "Segments = pmr_vector<shared_ptr<AbstractSegment>>", g: "g-seg", k: "段容器（核心）", f: "seg",
+    why: "整页的核心。<b>下标即 ColumnID、长度即列数</b>，行数不在这里存——" +
+         "<code>size()</code> 每次回读第 0 个段。元素是 <code>shared_ptr</code> 而非段本体，" +
+         "于是编码可以原子换槽、旧读者手里的引用不会悬空、段还能在块之间共享。" },
+  { n: "_mvcc_data", t: "std::shared_ptr<MvccData>", g: "g-mvcc", k: "可见性", f: "all",
+    why: "可为空。引用块<b>必须</b>为空：它隐式使用被引用表的 MVCC 信息。" +
+         "构造函数里那条断言正是把「引用段 + MvccData」判成非法组合。" },
+  { n: "_indexes", t: "Indexes = pmr_vector<shared_ptr<AbstractChunkIndex>>", g: "g-idx", k: "块级索引", f: "all",
+    why: "只在不可变块上建。它也是 <code>migrate</code> 的硬门槛——带索引的块不能迁，" +
+         "因为索引持有着段指针，段被复制成新对象后它就指错了地方。" },
+  { n: "_pruning_statistics", t: "std::shared_ptr<ChunkPruningStatistics>", g: "g-idx", k: "剪枝统计", f: "all",
+    why: "创建后只读，所以容器用普通 <code>std::vector</code> 而不是 <code>pmr_vector</code>；" +
+         "写入走 <code>atomic_store</code>，设置前断言块已不可变。" },
+  { n: "_is_mutable", t: "std::atomic_bool", g: "g-atom", k: "状态位", f: "state",
+    why: "回答「还能不能写」。翻转只有两条路：<code>set_immutable()</code> 的 CAS，" +
+         "或 <code>try_set_immutable()</code> 的三段式判断。" },
+  { n: "_reached_target_size", t: "std::atomic_bool", g: "g-atom", k: "状态位", f: "state",
+    why: "回答「是否已到目标行数」。它与上一个<b>是两个独立状态</b>：" +
+         "<code>mark_as_full()</code> 只允许设置一次，真正封块还要等在途插入归零。" },
+  { n: "_sorted_by", t: "std::vector<SortColumnDefinition>", g: "g-meta", k: "元数据", f: "all",
+    why: "「按这几列各自有序」而不是「按这几列字典序有序」。设置前断言块已不可变，并且只能设一次。" },
+  { n: "_invalid_row_count", t: "mutable std::atomic<ChunkOffset::base_type>", g: "g-atom", k: "状态位", f: "state",
+    why: "<code>mutable</code> 不是随手加的：<code>increase_invalid_row_count</code> 是 const 方法，" +
+         "因为删算子拿的是 <code>shared_ptr&lt;const Chunk&gt;</code>。" },
+  { n: "_cleanup_commit_id", t: "std::atomic<CommitID>", g: "g-atom", k: "状态位", f: "state",
+    why: "两段式清理的标记，<code>exchange</code> 之后断言旧值是 <code>UNSET_COMMIT_ID</code>，" +
+         "也就是只允许设置一次。默认值 0 表示「未设置」。" }
+];
+
+var stack = document.getElementById("stack");
+var detail = document.getElementById("detail");
+var current = "seg";
+
+function render(filter) {
+  stack.innerHTML = "";
+  var shown = MEMBERS.filter(function (m) { return filter === "all" || m.f === filter; });
+  shown.forEach(function (m) {
+    var row = document.createElement("div");
+    row.className = "row " + m.g;
+    var seq = String(MEMBERS.indexOf(m)).padStart(2, "0");
+    row.innerHTML = '<span class="idx">' + seq + "</span>" +
+                    '<span class="name">' + m.n + "</span>" +
+                    '<span class="type">' + m.t + "</span>" +
+                    '<span class="off">' + m.k + "</span>";
+    row.addEventListener("click", function () { pick(m, row); });
+    stack.appendChild(row);
+  });
+  if (shown.length) { pick(shown[0], stack.children[0]); }
+}
+
+function pick(m, row) {
+  Array.prototype.forEach.call(stack.children, function (c) { c.classList.remove("sel"); });
+  row.classList.add("sel");
+  detail.innerHTML = '<span class="k">' + m.n + "</span>" +
+    '<div class="meta">' + m.t + " ｜ " + m.k + "</div>" +
+    '<div class="why">' + m.why + "</div>";
+}
+
+Array.prototype.forEach.call(document.querySelectorAll("#bar button"), function (b) {
+  b.addEventListener("click", function () {
+    Array.prototype.forEach.call(document.querySelectorAll("#bar button"), function (x) { x.classList.remove("on"); });
+    b.classList.add("on");
+    current = b.dataset.f;
+    render(current);
+  });
+});
+
+render(current);
+
+window.__viz = {
+  members: MEMBERS,
+  count: MEMBERS.length,
+  segmentIndex: 1,
+  segmentType: MEMBERS[1].t,
+  rowCountSource: "size() 回读 _segments[0]，不存 _size 字段",
+  show: function (f) { render(f); }
+};
+</script>
+</body>
+</html>

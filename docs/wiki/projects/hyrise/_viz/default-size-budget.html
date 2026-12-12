@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>65535 与 uint16 字典宽度的预算算术</title>
+<!-- viz: project=hyrise feature=chunk-d-e-f-a-u-l-t--s-i-z-e
+     source: src/lib/storage/chunk.hpp#DEFAULT_SIZE
+     source: src/lib/storage/dictionary_segment/dictionary_encoder.hpp#null_value_id
+     source: src/lib/storage/vector_compression/fixed_width_integer/fixed_width_integer_compressor.cpp#_compress_using_max_value
+     kind: space-scale
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#8fc9b6;--ok2:#68b79e;--warn:#f0d9a8;--bad:#e8b4b0;--null:#cbb6e6;--cap:#eef4f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  input[type=range]{width:260px}
+  button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:4px 9px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button:hover{border-color:#bfe4d7}
+  button.on{background:#e4f3ed;border-color:#3ba17f;color:#14705a;font-weight:600}
+  .big{font-size:22px;font-weight:700;color:#14705a;font-variant-numeric:tabular-nums}
+  .cells{display:grid;grid-template-columns:repeat(20,1fr);gap:2px;margin:10px 0 4px}
+  .cell{height:20px;border-radius:2px;background:var(--cap);transition:background .12s}
+  .cell.real{background:var(--ok2)}
+  .cell.null{background:var(--null)}
+  .cell.over{background:var(--bad)}
+  .legend{display:flex;gap:13px;font-size:11px;color:#5d716e;flex-wrap:wrap;margin-top:6px}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;font-size:12px}
+  .card h3{font-size:12px;margin:0 0 7px;color:#3d5250}
+  .kv{display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px dashed #e4ebe9;font-size:11.5px}
+  .kv:last-child{border-bottom:0}
+  .kv b{font-variant-numeric:tabular-nums}
+  .verdict{margin-top:12px;border:1px solid var(--line);border-radius:8px;padding:11px 13px;font-size:12px;
+           line-height:1.75;background:var(--paper)}
+  .verdict .ok{color:#14705a;font-weight:700}
+  .verdict .no{color:#a8443c;font-weight:700}
+  code{background:#eef4f2;padding:0 3px;border-radius:3px;font-size:11px}
+  .steps{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+  .steps div{font-size:11px;padding:4px 9px;border:1px solid var(--line);border-radius:20px;background:#fff;color:#5d716e;cursor:pointer}
+  .steps div.on{background:#e4f3ed;border-color:#3ba17f;color:#14705a;font-weight:600}
+</style>
+</head>
+<body>
+<h2>一条不等式：d 个真值 id 加 1 个 NULL id，要塞进 16 位</h2>
+<div class="sub">拖滑块改「这一块的行数」（最坏情况：全不相同的唯一列，字典长度等于行数）。看 NULL id 怎么把属性向量顶到下一档宽度。</div>
+
+<div class="toolbar">
+  <label for="n">块行数 n</label>
+  <input id="n" type="range" min="1" max="131072" step="1" value="65535">
+  <span class="big" id="nv">65535</span>
+</div>
+<div class="toolbar">
+  <button data-v="255">255</button>
+  <button data-v="256">256</button>
+  <button data-v="65535" class="on">65535 = DEFAULT_SIZE</button>
+  <button data-v="65536">65536</button>
+  <button data-v="100000">100000</button>
+</div>
+
+<div class="cells" id="cells"></div>
+<div class="legend">
+  <span><i class="sw" style="background:var(--ok2)"></i>真实值的 id（0 到 d-1）</span>
+  <span><i class="sw" style="background:var(--null)"></i>NULL 的 id（= d）</span>
+  <span><i class="sw" style="background:var(--bad)"></i>越过 uint16 上限的部分</span>
+  <span><i class="sw" style="background:var(--cap)"></i>16 位空间里剩下的位置</span>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h3>字典侧（编码时定下来的）</h3>
+    <div class="kv"><span>去重后的真值个数 d</span><b id="d">65535</b></div>
+    <div class="kv"><span>null_value_id = dictionary->size()</span><b id="nid">65535</b></div>
+    <div class="kv"><span>max_value_id（传给压缩器）</span><b id="maxv">65535</b></div>
+    <div class="kv"><span>id 空间占用 / 16 位容量</span><b id="addr">65536 / 65536</b></div>
+  </div>
+  <div class="card">
+    <h3>属性向量侧（压缩器选的）</h3>
+    <div class="kv"><span>压缩宽度</span><b id="w">2 字节</b></div>
+    <div class="kv"><span>每行字节数</span><b id="bpr">2</b></div>
+    <div class="kv"><span>65535 行时属性向量体积</span><b id="vol">131070 B</b></div>
+    <div class="kv"><span>行数取 65535 的对照</span><b id="ratio">1.00 ×</b></div>
+  </div>
+</div>
+
+<div class="verdict" id="verdict"></div>
+
+<div class="steps" id="steps"></div>
+
+<script>
+var MAXV = 131072;
+var cells = document.getElementById("cells");
+var NCELL = 100;
+
+function fmt(x) { return x.toLocaleString("en-US"); }
+
+function widthFor(v) {
+  if (v <= 255) return 1;
+  if (v <= 65535) return 2;
+  return 4;
+}
+
+function render(n) {
+  document.getElementById("nv").textContent = fmt(n);
+  var d = n;                 // 最坏情况：全不相同
+  var nullId = d;
+  var maxValueId = nullId;
+  var w = widthFor(maxValueId);
+
+  document.getElementById("d").textContent = fmt(d);
+  document.getElementById("nid").textContent = fmt(nullId);
+  document.getElementById("maxv").textContent = fmt(maxValueId);
+  document.getElementById("addr").textContent = fmt(Math.min(d + 1, MAXV)) + " / 65,536";
+
+  document.getElementById("w").textContent = w + " 字节";
+  document.getElementById("bpr").textContent = w;
+  var vol = 65535 * w;
+  document.getElementById("vol").textContent = fmt(vol) + " B";
+  document.getElementById("ratio").textContent =
+    (w / 2).toFixed(2) + " ×";
+
+  // 100 格代表 16 位 id 空间（65536 个位置）
+  var total = 65536;
+  cells.innerHTML = "";
+  for (var i = 0; i < NCELL; i++) {
+    var c = document.createElement("div");
+    c.className = "cell";
+    var lo = Math.floor(i * total / NCELL);
+    var hi = Math.floor((i + 1) * total / NCELL);
+    // 这一格里被「真实值 id + NULL id」占掉的比例
+    var usedReal = Math.max(0, Math.min(hi, d) - lo);
+    var usedNull = (d >= lo && d < hi) ? 1 : 0;
+    var span = hi - lo;
+    if (usedReal >= span) { c.className = "cell real"; }
+    else if (usedNull && usedReal > 0) { c.className = "cell real"; c.style.background = "var(--null)"; }
+    else if (usedReal > 0) { c.style.background = "linear-gradient(90deg,var(--ok2) " + (usedReal / span * 100) + "%,var(--cap) " + (usedReal / span * 100) + "%)"; }
+    if (lo >= total) { c.className = "cell over"; }
+    cells.appendChild(c);
+  }
+
+  var v = document.getElementById("verdict");
+  if (d + 1 <= 65536) {
+    v.innerHTML = '<span class="ok">塞得下。</span> ' + fmt(d) + ' 个真值 id（0 到 ' + fmt(d - 1) +
+      '）加 1 个 NULL id（' + fmt(nullId) + '），共 ' + fmt(d + 1) + ' 个 id，正好装进 16 位的 ' +
+      '65,536 个位置。属性向量用 <b>' + w + ' 字节</b> 一行。' +
+      (d === 65535 ? ' <b>这就是 DEFAULT_SIZE 取 65535 的全部理由</b>：它是这道不等式唯一的整数解。' : '');
+  } else {
+    v.innerHTML = '<span class="no">溢出了。</span> max_value_id = ' + fmt(maxValueId) +
+      ' 超过 <code>uint16_t</code> 上限 65,535，压缩器的三级分支掉到最后一档，属性向量变成 <b>' +
+      w + ' 字节</b> 一行——<b>一个值都没多存，宽度翻倍</b>。对照 65535 行，同样的 65535 行数据要多付 ' +
+      (w / 2).toFixed(0) + ' 倍体积。';
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll(".steps div"), function (s, i) {
+    s.classList.toggle("on", MINI[i].n === n);
+  });
+}
+
+var MINI = [
+  { n: 255, t: "255：刚好 1 字节（NULL id 256 会顶到 2 字节）" },
+  { n: 256, t: "256：NULL id 257，越过 uint8 上限" },
+  { n: 65535, t: "65535：DEFAULT_SIZE，16 位刚好填满" },
+  { n: 65536, t: "65536：越界，跳到 4 字节" },
+  { n: 100000, t: "100000：注释里点名的那种块大小" }
+];
+var steps = document.getElementById("steps");
+MINI.forEach(function (s) {
+  var d = document.createElement("div");
+  d.textContent = s.t;
+  d.addEventListener("click", function () {
+    document.getElementById("n").value = s.n;
+    render(s.n);
+  });
+  steps.appendChild(d);
+});
+
+Array.prototype.forEach.call(document.querySelectorAll("[data-v]"), function (b) {
+  b.addEventListener("click", function () {
+    Array.prototype.forEach.call(document.querySelectorAll("[data-v]"), function (x) { x.classList.remove("on"); });
+    b.classList.add("on");
+    var n = parseInt(b.dataset.v, 10);
+    document.getElementById("n").value = n;
+    render(n);
+  });
+});
+
+document.getElementById("n").addEventListener("input", function (e) {
+  render(parseInt(e.target.value, 10));
+});
+
+render(65535);
+
+window.__viz = {
+  defaultSize: 65535,
+  maxSize: 4294967294,
+  nullIdOf: function (n) { return n; },
+  widthFor: widthFor,
+  set: function (n) { document.getElementById("n").value = n; render(n); },
+  state: function () { return { defaultValue: 65535, uint16Limit: 65535 }; }
+};
+</script>
+</body>
+</html>
