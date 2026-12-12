@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 put_new 到计数落盘的推进：三个键各自在哪一步动</title>
+<!-- viz: project=ejdb feature=metadb-nrecdb
+     source: src/ejdb2.c#_jb_meta_nrecs_update
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --doc:#b8dcce;--doc-line:#3ba17f;--idx:#e7d8ea;--idx-line:#8a5f97;
+    --cnt:#f0dcc0;--cnt-line:#b08a4a;--meta:#cfe0ea;--meta-line:#5b87a3;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--skip:#f0f2f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .tbl{border:1px solid #d6e3df;border-radius:9px;overflow:hidden;background:#fff}
+  .r{display:flex;border-bottom:1px solid #e8f0ee;transition:background .16s}
+  .r:last-child{border-bottom:0}
+  .r.head{background:#f7faf9;font-size:10.5px;color:#5d716e}
+  .r .c0{flex:0 0 148px;padding:7px 9px;font-family:Consolas,monospace;font-size:11px;
+         color:#123f39;border-right:1px solid #eef4f2;font-weight:600}
+  .r .c1{flex:1;padding:7px 10px;font-family:Consolas,monospace;font-size:11px;color:#3c5250}
+  .r.hot{background:#fdf3f0}
+  .r.hot .c0{color:#7a2418}
+  .r.src{background:#fbfdfc}
+  .badge{display:inline-block;font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+         font-size:10px;border-radius:4px;padding:0 6px;margin-left:6px;color:#7a2418;
+         background:#f7dcd5;border:1px solid #e4b3a6}
+  .badge.silent{color:#5d716e;background:#eef4f2;border-color:#d6e3df}
+  .chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
+  .chip{font-family:Consolas,monospace;font-size:10.5px;padding:2px 7px;border-radius:5px;
+        border:1px solid #cfdedb;background:#fff;color:#3c5250}
+  .chip.doc{border-color:var(--doc-line);background:var(--doc)}
+  .chip.idx{border-color:var(--idx-line);background:var(--idx)}
+  .chip.cnt{border-color:var(--cnt-line);background:var(--cnt)}
+  .chip.meta{border-color:var(--meta-line);background:var(--meta)}
+  .explain{margin-top:11px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+           padding:9px 12px;min-height:92px}
+  .explain .title{font-size:12.5px;font-weight:700;color:#123f39}
+  .explain .body{font-size:11.5px;color:#3f5855;margin-top:3px}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:#728182;margin-top:5px}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.45;cursor:default}
+  .stepno{font-size:11px;color:var(--muted)}
+  .dots{display:flex;gap:5px;margin-top:9px}
+  .dot{width:16px;height:5px;border-radius:3px;background:#dbe7e3;cursor:pointer}
+  .dot.done{background:#9ec9bb}.dot.cur{background:#176b55}
+</style>
+</head>
+<body>
+<h2>一次新增：文档键、索引键、两条计数键各在哪一步动</h2>
+<div class="sub">场景：notes（库号 3，1200 篇）新增一篇，id=1208，/title 唯一索引库号 5。点「下一步」逐步推进。</div>
+
+<div class="tbl" id="tbl"></div>
+<div class="chips" id="chips"></div>
+
+<div class="explain" id="explain"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="dots" id="dots"></div>
+
+<script>
+var ROWS = [
+  { k: "cdb[1208]", cls: "doc", note: "文档库（库号 3）" },
+  { k: "idx5[/title]", cls: "idx", note: "索引库（库号 5）" },
+  { k: "nrecdb[5]", cls: "cnt", note: "索引计数" },
+  { k: "nrecdb[3]", cls: "cnt", note: "集合计数" },
+  { k: "metadb", cls: "meta", note: "c.3 / i.3.5" }
+];
+
+var STEPS = [
+  {
+    hot: [], chips: ["ux->id_seq 1207 → 1208"],
+    title: "第 0 步：只在内存里取号",
+    body: "id = jbc->id_seq + 1，此时文件里什么都没写。注意 id_seq 在这时候还不回写——只有整条链成功之后才更新，所以失败不会留下一个被用掉的水位。",
+    sym: "_jb_put_new_lw: int64_t oid = jbc->id_seq + 1"
+  },
+  {
+    hot: ["cdb[1208]"], chips: ["iwkv_puth(cdb, key={1208})"],
+    title: "第 1 步：写文档键，顺带记录旧值",
+    body: "iwkv_puth 先调 _jb_put_handler 把 oldval 抄进 ctx（本次是新增，oldval 为空），再真正写入文档键。metadb 与 nrecdb 在这一步都没有被碰。",
+    sym: "iwkv_puth(jbc->cdb, &key, &val, 0, _jb_put_handler, ctx)"
+  },
+  {
+    hot: ["idx5[/title]"], chips: ["_jb_idx_record_add(idx, 1208, …)"],
+    title: "第 2 步：_jb_put_handler_after 遍历索引链写索引项",
+    body: "对每个索引取字段值、构造 ikey、iwkv_put 到索引库。唯一索引写的是「键=字段值、值=编码后的 id」；非唯一索引写的是「键条目 + compound 后缀」。任一条失败就把已写的撤掉。",
+    sym: "for (idx = jbc->idx; idx; idx = idx->next) { _jb_idx_record_add(...); }"
+  },
+  {
+    hot: ["nrecdb[5]"], chips: ["nrecdb[5]: 1200 → 1201"],
+    title: "第 3 步：索引计数 +1（在一次 iwkv_put 里完成）",
+    body: "delta 累加的是本次索引项的净增数，写回走 _jb_meta_nrecs_update —— 一次带 IWKV_VAL_INCREMENT 的 put，不需要先读后写。写成功之后 idx->rnum 才前进。",
+    sym: "if (delta && !_jb_meta_nrecs_update(idx->jbc->db, idx->dbid, delta)) { idx->rnum += delta; }"
+  },
+  {
+    hot: ["nrecdb[3]"], chips: ["nrecdb[3]: 1200 → 1201"],
+    title: "第 4 步：集合计数 +1，条件是「之前不存在」",
+    body: "只有 prev 为空（纯新增）才加一。覆盖写走同一个函数但不加计数——所以反复覆盖同一条 id 不会把计数累加成假数字。注意这句在索引链跑完之后才执行，失败时两个计数都还没动。",
+    sym: "if (!prev) { _jb_meta_nrecs_update(jbc->db, jbc->dbid, 1); jbc->rnum += 1; }"
+  },
+  {
+    hot: [], chips: ["metadb 未写一个字节"],
+    title: "第 5 步：metadb 全程没有参与",
+    body: "集合定义与索引定义早就写好了，新增文档不需要碰它们。这就是「计数搬到另一个库」的收益：写路径上没有元数据反序列化、没有元数据重写、没有元数据写锁竞争。",
+    sym: "（本步无 metadb 写入）"
+  },
+  {
+    hot: ["cdb[1208]", "idx5[/title]", "nrecdb[5]", "nrecdb[3]"], chips: ["返回 id=1208"],
+    title: "第 6 步：整条链成功后才返回值",
+    body: "三处写入 + 两条计数全部成功，才把 1208 返回给调用方，并推进内存里的 id_seq。任何一步失败都走回滚：删掉已写的索引项、删掉文档键，两个计数都不会前进。",
+    sym: "return EJDB_OK / id"
+  }
+];
+
+var index = 0;
+var tbl = document.getElementById("tbl");
+var chipsEl = document.getElementById("chips");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var step = STEPS[index];
+  var html = '<div class="r head"><span class="c0">键</span><span class="c1">这一步的动作</span></div>';
+  for (var i = 0; i < ROWS.length; i++) {
+    var r = ROWS[i];
+    var on = step.hot.indexOf(r.k) >= 0 ? " hot" : "";
+    var badge = step.hot.indexOf(r.k) >= 0
+      ? '<span class="badge">本步动这里</span>'
+      : '<span class="badge silent">未动</span>';
+    html += '<div class="r' + on + '">' +
+      '<span class="c0">' + r.k + "</span>" +
+      '<span class="c1">' + r.note + badge + "</span></div>";
+  }
+  tbl.innerHTML = html;
+
+  chipsEl.innerHTML = step.chips.map(function (c) {
+    return '<span class="chip cnt">' + c + "</span>";
+  }).join("");
+
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  index = 0; render();
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  go: function (i) { index = i; render(); },
+  current: function () { return index; }
+};
+</script>
+</body>
+</html>

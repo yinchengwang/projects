@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>metadb 里两类键按真实降序排列：全扫怎么分拣、GE 加 PREV 怎么只捞一个集合的索引</title>
+<!-- viz: project=ejdb feature=metadb-nrecdb
+     source: src/ejdb2.c#_jb_db_meta_load
+     source: src/ejdb2.c#_jb_coll_load_indexes_lr
+     source: src/ejdb2_internal.h#KEY_PREFIX_COLLMETA
+     kind: collection-state
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cmeta:#b8dcce;--cmeta2:#d7ece3;--imeta:#e7d8ea;--imeta2:#f2e9f4;
+    --cur:#f3b8ac;--curline:#d0604f;--hit:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .wrap{display:grid;grid-template-columns:320px 1fr;gap:13px;align-items:start}
+  .list{border:1px solid #d6e3df;border-radius:9px;overflow:hidden;background:#fff}
+  .list .cap{padding:6px 10px;background:var(--paper);border-bottom:1px solid #e2ece9;
+             font-size:10.5px;color:#5d716e}
+  .row{display:flex;align-items:center;border-bottom:1px solid #eef4f2;
+       font-family:Consolas,monospace;font-size:11.5px;transition:background .16s,opacity .16s;
+       position:relative}
+  .row:last-child{border-bottom:0}
+  .row .pos{flex:0 0 26px;text-align:center;color:#9aaba8;font-size:9.5px}
+  .row .key{flex:0 0 84px;padding:5px 6px;font-weight:700;color:#123f39}
+  .row .act{flex:1;padding:5px 6px;font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+            font-size:10.5px;color:#4a615e}
+  .row.c{background:var(--cmeta)}
+  .row.i{background:var(--imeta)}
+  .row.seen{background:#f6faf8}
+  .row.hit{background:#d7ece3}
+  .row.miss{background:#f5f2f4;opacity:.7}
+  .row.cur{outline:2px solid var(--curline);outline-offset:-2px;background:var(--cur);z-index:2}
+  .row.cur .key{color:#7a2418}
+  .row.cur .act{color:#7a2418}
+  .cursor{position:absolute;left:-11px;color:var(--curline);font-size:12px}
+
+  .panel{border:1px solid #d6e3df;border-radius:9px;background:var(--paper);padding:11px 13px;
+         min-height:150px}
+  .panel .h{font-size:12.5px;font-weight:700;color:#123f39;margin-bottom:5px}
+  .panel .b{font-size:12px;line-height:1.72;color:#33484a}
+  .panel .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);
+            background:#fff;border:1px solid var(--line);border-radius:5px;padding:5px 8px;
+            margin-top:7px;display:inline-block;max-width:100%;overflow-wrap:anywhere}
+  .stats{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .stat{flex:1 1 88px;border:1px solid #d6e3df;border-radius:7px;background:#fff;
+        padding:5px 8px;font-size:10px;color:#5d716e}
+  .stat b{display:block;font-size:14px;color:#14705a;font-family:Consolas,monospace}
+  .stat.hot{border-color:var(--curline);background:#fdf3f0}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--hit)}
+
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .lg{display:flex;align-items:center;gap:5px}
+  .sw{width:11px;height:11px;border-radius:3px;border:1px solid #cfdedb}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>判序靠首字节，区间靠 GE + PREV —— 同一张表上的两种走法</h2>
+<div class="sub">左列是 metadb 里的<b>真实物理顺序</b>（降序字典序，不是 dbid 升序）。点「下一步」看全扫如何分拣、单集合装载如何定位。</div>
+
+<div class="wrap">
+  <div>
+    <div class="list">
+      <div class="cap">iwkv 游标视角 · 所有 i. 键排在所有 c. 键之前</div>
+      <div id="list"></div>
+    </div>
+    <div class="legend">
+      <span class="lg"><i class="sw" style="background:#e7d8ea"></i>i. 索引元数据</span>
+      <span class="lg"><i class="sw" style="background:#b8dcce"></i>c. 集合元数据</span>
+      <span class="lg"><i class="sw" style="background:#f3b8ac"></i>游标当前位置</span>
+    </div>
+  </div>
+  <div class="panel" id="panel"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <button type="button" id="dimBtn">弱化无关</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>这张图要回答的两个反直觉点</b>：① 全扫必须先走完整段 <code>i.</code> 才碰到第一条 <code>c.</code>，
+  所以只能「跳过非 c.」不能「遇到非 c. 就停」；② <code>GE</code> 在降序表里落在区间的<b>下边界</b>，
+  必须配 <code>PREV</code> 朝键值更大的方向回溯，靠前缀过滤 + 走到尽头痛收敛，不是靠前缀不匹配就停。
+</div>
+
+<script>
+// 真实物理顺序：字节降序。i 段在前（'i'=0x69 > 'c'=0x63），段内按文本降序。
+// 这一份顺序决定了全扫的装载次序，也决定了 GE 落点在哪。
+var ROWS = [
+  { k: "i.4.8", fam: "i", note: "tags 的索引，前缀 i.3. 不匹配" },
+  { k: "i.4.7", fam: "i", note: "同上，前缀不匹配" },
+  { k: "i.3.6", fam: "i", note: "notes 的第三个索引" },
+  { k: "i.3.5", fam: "i", note: "notes 的第二个索引" },
+  { k: "i.3.4", fam: "i", note: "notes 的第一个索引 · GE 落点" },
+  { k: "c.9",  fam: "c", note: "库号 9 的集合" },
+  { k: "c.4",  fam: "c", note: "tags（库号 4）" },
+  { k: "c.3",  fam: "c", note: "notes（库号 3）" }
+];
+
+// STEPS 是唯一数据源。row 是游标所在行（-1 表示还没走到任何键）。
+var STEPS = [
+  { row: -1, mode: "open",
+    title: "① 先看这张表的物理顺序",
+    body: "metadb 用默认标志打开，文本分支的比较是逐字节相减，符号方向使得键值大的排在前面 —— 于是物理顺序是降序字典序。'i'(0x69) 大于 'c'(0x63)，所以整段 i. 键排在整段 c. 键之前；段内按文本降序，c.9 在 c.4 前面，c.4 在 c.3 前面。这个顺序既不是 dbid 升序，也不是创建顺序。",
+    sym: "iwkv_db(db->iwkv, METADB_ID, 0, &db->metadb)",
+    stats: { i: 4, c: 3, note: "装载顺序" } },
+
+  { row: -1, mode: "open",
+    title: "② 全扫前：BEFORE_FIRST 只是把游标放在序首之前",
+    body: "iwkv_cursor_open(…, IWKV_CURSOR_BEFORE_FIRST, 0) 不读任何键，只定位到「第一个元素之前」。紧接着一次 NEXT 才会落到 i.4.8。这一步不产生任何 jbcoll。",
+    sym: "iwkv_cursor_open(db->metadb, &cur, IWKV_CURSOR_BEFORE_FIRST, 0)",
+    stats: { i: 4, c: 3, note: "尚未读取" } },
+
+  { row: 0, mode: "scan",
+    title: "③ NEXT 到 i.4.8：前缀不匹配，只释放值",
+    body: "分拣规则就是 strncmp 比两个字节。不命中 c. 就把值 iwkv_val_dispose(&val) 跳过，键在循环末尾统一释放。注意这里不能「遇到 i. 就收工」—— 序首全是 i. 键，那样一条集合都装不上。",
+    sym: "if (!strncmp(key.data, KEY_PREFIX_COLLMETA, sizeof(KEY_PREFIX_COLLMETA) - 1)) { … } else { iwkv_val_dispose(&val); }",
+    stats: { i: 3, c: 3, note: "跳过第 1 条" } },
+
+  { row: 4, mode: "scan",
+    title: "④ 走完全部 4 条 i. 键，才轮到第一条 c. 键",
+    body: "四条 i. 键被逐个过滤掉 —— 这就是「一张表混装两类元数据」的代价：打开时每个 i. 键都要过一次前缀比对。跳到 c.9 时全扫才开始真正装集合：把这个值交给 _jb_coll_init。",
+    sym: "strncmp 只比 sizeof(\"c.\") - 1 = 2 个字节，且没有先检查 key.size >= 2",
+    stats: { i: 0, c: 3, note: "开始装集合" } },
+
+  { row: 7, mode: "scan",
+    title: "⑤ c. 段走完：c.9 → c.4 → c.3，装载顺序到此定死",
+    body: "三条 c. 键按字节降序装载，库号跨十位时会看到 c.9 排在 c.12 前面（'9' > '1'）。每个集合装的时候，它自己的索引并不在这里读 —— 由 _jb_coll_load_indexes_lr 另外按前缀定位一遍，也就是说 i. 键被碰了两次。",
+    sym: "while (!(rc = iwkv_cursor_to(cur, IWKV_CURSOR_NEXT))) { … } if (rc == IWKV_ERROR_NOTFOUND) rc = 0;",
+    stats: { i: 0, c: 0, note: "3 个集合已装" } },
+
+  { row: 4, mode: "ge",
+    title: "⑥ 换一段代码：GE i.3. 落在 i.3.4，区间的下边界",
+    body: "装 notes（库号 3）的索引时前缀是 i.3.。GE 在降序表里的落点不是「第一个不小于前缀的键」，而是「所有不小于前缀的键里键值最小的那一个」—— 也就是该集合索引区间的下边界。这里落在 i.3.4。",
+    sym: 'int sz = snprintf(buf, sizeof(buf), KEY_PREFIX_IDXMETA "%u.", jbc->dbid); iwkv_cursor_open(…, IWKV_CURSOR_GE, &kval)',
+    stats: { i: 4, c: 3, note: "落点 i.3.4" } },
+
+  { row: 0, mode: "prev",
+    title: "⑦ PREV 回溯：走完 i.3.5、i.3.6，再过滤掉 i.4.*，直到 NOTFOUND",
+    body: "PREV 在降序表里朝键值更大的方向走，所以从 i.3.4 出发依次经过 i.3.5、i.3.6（前缀匹配，装载），再往前走碰到 i.4.7、i.4.8（不匹配，释放后继续），一直走到游标返回 NOTFOUND 才停。它靠「前缀过滤 + 走到尽头痛」收敛。另外 GE 打开游标这一步自己也可能返回 NOTFOUND（metadb 是空库时），代码把这一步单独归一成 0 并直接跳到出口 —— 所以这段有两个 NOTFOUND 归一化，不是一个。",
+    sym: "} while (!(rc = iwkv_cursor_to(cur, IWKV_CURSOR_PREV))); if (rc == IWKV_ERROR_NOTFOUND) rc = 0;",
+    stats: { i: 2, c: 3, note: "只装 3 个索引" } }
+];
+
+var state = { step: 0, dim: false };
+var listEl = document.getElementById("list");
+var panelEl = document.getElementById("panel");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function rowClass(i, r) {
+  var s = STEPS[state.step];
+  var cls = "row " + r.fam;
+  var inScope = true;
+  if (state.dim && s.mode === "ge" || state.dim && s.mode === "prev") {
+    inScope = r.fam === "i";
+  }
+  if (state.dim && s.mode === "scan") inScope = true;
+  if (!inScope) cls += " seen";
+  if (i === s.row) cls += " cur";
+  else if (s.mode === "scan" && s.row >= 0 && i < s.row && r.fam === "i") cls += " miss";
+  else if (s.mode === "prev" && s.row >= 0 && i < s.row) cls += " hit";
+  return cls;
+}
+
+function actText(i, r) {
+  var s = STEPS[state.step];
+  if (i === s.row) {
+    if (s.mode === "scan") return r.fam === "c" ? "命中 c. 前缀 → 装一个集合" : "不命中 c. → 释放值跳过";
+    if (s.mode === "ge") return "GE 落点：不小于 i.3. 的键里最小的那个";
+    return "PREV 回溯到此：按前缀过滤";
+  }
+  if (s.mode === "prev" && s.row >= 0 && i < s.row) return r.note;
+  return "";
+}
+
+function render() {
+  var s = STEPS[state.step];
+  listEl.innerHTML = ROWS.map(function (r, i) {
+    var cls = rowClass(i, r);
+    var cur = (i === s.row) ? '<span class="cursor">▶</span>' : "";
+    return '<div class="' + cls + '">' + cur +
+      '<span class="pos">' + i + '</span>' +
+      '<span class="key">' + r.k + '</span>' +
+      '<span class="act">' + actText(i, r) + '</span></div>';
+  }).join("");
+
+  var statsHtml = '<div class="stats">' +
+    '<div class="stat' + (s.stats.i === 0 ? "" : " hot") + '">剩余未过 i. 键<b>' + s.stats.i + '</b></div>' +
+    '<div class="stat' + (s.stats.c === 0 ? "" : " hot") + '">剩余未装 c. 键<b>' + s.stats.c + '</b></div>' +
+    '<div class="stat">当前动作<b style="font-size:11px">' + s.stats.note + '</b></div>' +
+    '</div>';
+
+  panelEl.innerHTML =
+    '<div class="h">' + s.title + '</div>' +
+    '<div class="b">' + s.body + '</div>' +
+    '<div class="s">' + s.sym + '</div>' + statsHtml;
+
+  document.getElementById("cur").textContent = String(state.step + 1);
+  document.getElementById("prev").disabled = state.step === 0;
+  document.getElementById("next").disabled = state.step === STEPS.length - 1;
+  document.getElementById("dimBtn").textContent = state.dim ? "恢复全部" : "弱化无关";
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < state.step ? "dot done" : (i === state.step ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+function setStep(i) {
+  state.step = Math.max(0, Math.min(STEPS.length - 1, i));
+  render();
+}
+
+document.getElementById("prev").addEventListener("click", function () { setStep(state.step - 1); });
+document.getElementById("next").addEventListener("click", function () { setStep(state.step + 1); });
+document.getElementById("reset").addEventListener("click", function () { setStep(0); });
+document.getElementById("dimBtn").addEventListener("click", function () {
+  state.dim = !state.dim; render();
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  setStep(parseInt(go, 10));
+});
+
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: setStep,
+  get: function () { return state.step; },
+  setDim: function (on) { state.dim = !!on; render(); },
+  current: function () { return state.step; }
+};
+
+render();
+</script>
+</body>
+</html>

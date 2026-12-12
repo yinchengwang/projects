@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>metadb、nrecdb 与集合库、索引库的指向</title>
+<!-- viz: project=ejdb feature=metadb-nrecdb
+     source: src/ejdb2.c#_jb_db_meta_load
+     kind: graph-relate
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --meta:#cfe0ea;--meta-line:#5b87a3;--nrec:#e6dcc6;--nrec-line:#a8894a;
+    --data:#b8dcce;--data-line:#3ba17f;--idx:#e7d8ea;--idx-line:#8a5f97;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .stage{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .col{display:flex;flex-direction:column;gap:9px}
+  .box{border:1px solid #d6e3df;border-radius:8px;background:var(--paper);
+       padding:9px 11px;transition:box-shadow .18s,transform .18s,border-color .18s}
+  .box.hot{box-shadow:inset 0 0 0 2px var(--hot-line);background:#fdf3f0;transform:translateY(-1px)}
+  .box .t{font-family:Consolas,monospace;font-size:11.5px;font-weight:700;color:#123f39}
+  .box .d{font-size:11px;color:#4a615e;margin-top:2px}
+  .box .k{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+  .tag{font-family:Consolas,monospace;font-size:10px;border-radius:4px;padding:1px 6px;
+       border:1px solid #cfdedb;background:#fff;color:#3c5250}
+  .m{background:var(--meta);border-color:var(--meta-line)}
+  .n{background:var(--nrec);border-color:var(--nrec-line)}
+  .c{background:var(--data);border-color:var(--data-line)}
+  .i{background:var(--idx);border-color:var(--idx-line)}
+  .band{grid-column:1 / -1;border-top:1px dashed #cfdedb;margin:2px 0}
+  .edge{grid-column:1 / -1;font-family:Consolas,monospace;font-size:10.5px;
+        color:#5d716e;background:#fbfdfc;border:1px solid #e6efec;border-radius:6px;
+        padding:5px 9px}
+  .edge b{color:#123f39}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.45;cursor:default}
+  .stepno{font-size:11px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+           padding:9px 12px;min-height:88px}
+  .explain .title{font-size:12.5px;font-weight:700;color:#123f39}
+  .explain .body{font-size:11.5px;color:#3f5855;margin-top:3px}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:#728182;margin-top:5px}
+  .dots{display:flex;gap:5px;margin-top:9px}
+  .dot{width:16px;height:5px;border-radius:3px;background:#dbe7e3;cursor:pointer}
+  .dot.done{background:#9ec9bb}.dot.cur{background:#176b55}
+</style>
+</head>
+<body>
+<h2>四样东西怎么互相指：两个保留库、两种逻辑库</h2>
+<div class="sub">实线是"元数据里记着的库号"，虚线是"按库号去 nrecdb 取计数"。点「下一步」看每一步点亮哪条边。</div>
+
+<div class="stage" id="stage"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+var NODES = [
+  { id: "iwkv", cls: "", title: "struct iwkv *iwkv", desc: "整个单文件存储的句柄，所有库都在它里面",
+    keys: ["iwkv_open(&opts, &iwkv)", "一个文件一把文件锁"] },
+  { id: "metadb", cls: "m", title: "metadb  ·  库号 1  ·  flags 0", desc: "键是变长文本，按字节比较",
+    keys: ["c.<dbid>  → {name, id}", "i.<coldbid>.<idxdbid>  → {ptr, mode, idbf, dbid}"] },
+  { id: "nrecdb", cls: "n", title: "nrecdb  ·  库号 2  ·  IWDB_VNUM64_KEYS", desc: "键是数值 dbid（落盘变长编码）",
+    keys: ["key = dbid", "val = int64 增量"] },
+  { id: "cdb3", cls: "c", title: "文档库  ·  库号 3  ·  IWDB_VNUM64_KEYS", desc: "notes 的文档，键是文档 id",
+    keys: ["int64 id → binn 文档"] },
+  { id: "cdb4", cls: "c", title: "文档库  ·  库号 4  ·  IWDB_VNUM64_KEYS", desc: "tags 的文档，键是文档 id",
+    keys: ["int64 id → binn 文档"] },
+  { id: "idx5", cls: "i", title: "索引库  ·  库号 5  ·  VNUM64+COMPOUND", desc: "notes 的 /title 索引",
+    keys: ["ikey + compound id", "值 = 编码后的文档 id"] }
+];
+
+var EDGES = [
+  { id: "e1", text: "<b>metadb[c.3]</b> 的值里 id=3  →  指向文档库 3" },
+  { id: "e2", text: "<b>metadb[c.4]</b> 的值里 id=4  →  指向文档库 4" },
+  { id: "e3", text: "<b>metadb[i.3.5]</b> 的键里 3=集合库号、值里 dbid=5  →  指向索引库 5" },
+  { id: "e4", text: "<b>nrecdb[3]</b> = notes 的条数；<b>nrecdb[4]</b> = tags 的条数；<b>nrecdb[5]</b> = 索引项条数" }
+];
+
+var STEPS = [
+  { hot: ["iwkv", "metadb", "nrecdb"], title: "第 1 步：先有两个保留库",
+    body: "iwkv_open 之后立刻用 iwkv_db 按写死的库号取两个库：1 用标志 0（文本键），2 用 IWDB_VNUM64_KEYS（数值键）。标志决定比较器，不是性能开关。",
+    sym: "_jb_db_meta_load → iwkv_db(iwkv, 1, 0, &metadb) / iwkv_db(iwkv, 2, IWDB_VNUM64_KEYS, &nrecdb)" },
+  { hot: ["metadb", "cdb3"], title: "第 2 步：c. 键把库号指出去",
+    body: "metadb 里 c.3 的值只有两个字段：name=notes、id=3。这个 id 就是文档库的库号，装载时用它去 iwkv_db 取 cdb。键与值是同一个号码的两次出现。",
+    sym: "jbl_set_string(meta, \"name\", coll) + jbl_set_int64(meta, \"id\", dbid)" },
+  { hot: ["metadb", "cdb4"], title: "第 3 步：第二个集合只是另一条 c. 键",
+    body: "c.4 与 c.3 结构完全一样，区别只在值里的 name 与 id。两个集合不靠目录分开、不靠键的层级分开，只靠库号。",
+    sym: "KEY_PREFIX_COLLMETA \"c.\"  →  c.3 / c.4" },
+  { hot: ["metadb", "idx5"], title: "第 4 步：i. 键里塞两个库号",
+    body: "i.3.5 的 3 是集合库号、5 是索引库号；值里还有 idbf 与 dbid。重开时 iwkv_db 要用 idbf 校验索引库的标志，不一致就 IWKV_ERROR_INCOMPATIBLE_DB_MODE。",
+    sym: "KEY_PREFIX_IDXMETA \"i.\"  →  i.<coldbid>.<idxdbid>" },
+  { hot: ["nrecdb", "cdb3", "cdb4", "idx5"], title: "第 5 步：计数只认库号，不认名字",
+    body: "nrecdb 的三个键分别是 3、4、5——两个文档库加一个索引库，全都在同一张表里。所以改名完全不动 nrecdb，删集合要按库号逐条删。",
+    sym: "_jb_meta_nrecs_update(db, dbid, delta) → iwkv_put(nrecdb, …, IWKV_VAL_INCREMENT)" }
+];
+
+var ORDER = ["iwkv", "metadb", "nrecdb", "cdb3", "cdb4", "idx5"];
+var index = 0;
+var stage = document.getElementById("stage");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var step = STEPS[index];
+  var html = "";
+  for (var i = 0; i < ORDER.length; i++) {
+    if (i === 3) {
+      html += '<div class="band" style="grid-column:1 / -1;font-size:10.5px;color:#728182">' +
+              '下面三个是普通逻辑库（由 iwkv_new_db 顺序分配库号，不复用空洞）</div>';
+    }
+    var n = null;
+    for (var j = 0; j < NODES.length; j++) { if (NODES[j].id === ORDER[i]) n = NODES[j]; }
+    var on = step.hot.indexOf(n.id) >= 0 ? " hot" : "";
+    var keys = n.keys.map(function (k) { return '<span class="tag ' + n.cls + '">' + k + "</span>"; }).join("");
+    html += '<div class="box ' + n.cls + on + '">' +
+      '<div class="t">' + n.title + "</div>" +
+      '<div class="d">' + n.desc + "</div>" +
+      '<div class="k">' + keys + "</div></div>";
+  }
+  var edges = EDGES.map(function (e) {
+    return '<div class="edge">' + e.text + "</div>";
+  }).join("");
+  stage.innerHTML = html + edges;
+
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  index = 0; render();
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  go: function (i) { index = i; render(); },
+  current: function () { return index; }
+};
+</script>
+</body>
+</html>
