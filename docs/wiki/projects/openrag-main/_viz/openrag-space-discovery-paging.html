@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤条件到 composite 聚合分页的往返</title>
+<!-- viz: project=openrag_main feature=embedding
+     source: src/services/search_service.py#_discover_embedding_spaces
+     source: src/utils/embedding_fields.py#build_embedding_space_aggregation
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2a2c;--muted:#6c7f81;--line:#dde7e5;--bg:#fff;--paper:#f5faf9;
+    --i:#cfe6de;--iline:#7fb3a2;--o:#e2e9f4;--oline:#8aa4c8;
+    --hit:#1f7a5c;--warn:#b07a28;--dead:#c6cfd0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .lanes{display:grid;grid-template-columns:104px 1fr;gap:8px;align-items:start}
+  .lanehd{font:11px/1.5 Consolas,monospace;color:#2b4a52;background:var(--paper);
+          border:1px solid var(--line);border-radius:7px;padding:5px 7px;text-align:center}
+  .lanehd.rag{background:var(--i);border-color:var(--iline)}
+  .lanehd.os{background:var(--o);border-color:var(--oline)}
+  .track{position:relative;min-height:230px;border-left:2px solid var(--line);
+         border-right:2px solid var(--line);padding:6px 12px;background:#fcfefe;border-radius:7px}
+  .msg{position:relative;margin:7px 0;border:1px solid var(--line);border-radius:7px;
+       background:#fff;padding:6px 10px;font-size:11.5px;line-height:1.5;
+       opacity:.26;transition:opacity .18s,box-shadow .18s}
+  .msg.on{opacity:1;box-shadow:0 0 0 2px var(--hit) inset}
+  .msg .who{font:10px/1.4 Consolas,monospace;color:#7b8d8f;margin-bottom:2px}
+  .msg.req{border-left:4px solid var(--iline)}
+  .msg.res{border-left:4px solid var(--oline);background:var(--paper)}
+  .msg .code{font:10.5px/1.5 Consolas,monospace;color:#26505a;white-space:pre-wrap;word-break:break-all;margin-top:3px}
+  .panel{margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:11px}
+  .box{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 12px;min-height:96px}
+  .box .hd{font-size:10.5px;color:var(--muted);letter-spacing:.04em;margin-bottom:6px}
+  .box .bd{font-size:11.5px;line-height:1.62;color:#33514f}
+  .box .bd b{color:#175d47}
+  .buckets{display:flex;flex-wrap:wrap;gap:5px;margin-top:4px}
+  .bk{font:10px/1.5 Consolas,monospace;border:1px solid var(--iline);background:var(--i);
+      color:#164a3d;border-radius:5px;padding:1px 6px}
+  .bk.new{border-color:var(--hit);background:#d6ecdf;font-weight:700}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .tabs{display:flex;gap:8px;margin-bottom:11px;flex-wrap:wrap}
+  .tab{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+       padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .tab.on{background:#176b55;border-color:#176b55;color:#fff}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.68}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>发现一次空间要发几趟请求：qualified 一趟、legacy 一趟</h2>
+<div class="sub">每趟各自翻页到 <code>after_key</code> 不再前进为止。切通道看游标怎么在请求与响应之间往返。</div>
+
+<div class="tabs">
+  <button type="button" class="tab on" data-ch="qualified">qualified 通道（embedding_space_id）</button>
+  <button type="button" class="tab" data-ch="legacy">legacy 通道（embedding_model）</button>
+</div>
+
+<div class="lanes">
+  <div>
+    <div class="lanehd rag">_search<br>→ _discover</div>
+    <div class="lanehd" style="visibility:hidden">x</div>
+    <div class="lanehd" style="visibility:hidden">x</div>
+  </div>
+  <div class="track" id="track"></div>
+</div>
+
+<div class="panel">
+  <div class="box">
+    <div class="hd">本趟请求体（节选）</div>
+    <div class="bd"><pre id="reqBody" style="margin:0;font:10.5px/1.55 Consolas,monospace;color:#26505a;white-space:pre-wrap;word-break:break-all"></pre></div>
+  </div>
+  <div class="box">
+    <div class="hd">已经收进 available_spaces 的桶</div>
+    <div class="bd" id="acc"></div>
+  </div>
+</div>
+
+<div class="box" style="margin-top:11px">
+  <div class="hd">这一步在做什么</div>
+  <div class="bd" id="why"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="note">
+  <b>为什么两趟而不是一次开两路</b>：两路的翻页进度互不相干，塞进同一个请求体就要处理「一路还有下一页、另一路已到底」这种混合状态。分两趟之后，每趟的出口只剩两条判据：<code>not next_after</code>（到底了）与 <code>next_after == after</code>（游标没动，防死循环）。
+</div>
+
+<script>
+// 每一步只推进一件事：发请求 / 收响应 / 判游标 / 解析桶。
+// 两趟通道共用同一套步法，差别只在聚合名、字段与被过滤的文档集。
+var CHANNELS = {
+  qualified: {
+    label: "qualified",
+    aggName: "embedding_spaces",
+    field: "embedding_space_id",
+    sourceKey: "space_id",
+    extra: null,
+    pageSize: 100,
+    buckets: [
+      "openai:text-embedding-3-small",
+      "ollama:nomic-embed-text",
+      "watsonx:ibm/slate-125m-english-rtrvr"
+    ],
+    // 三个桶装得下一页，所以第 2 页就是最后一页。
+    pages: [
+      { count: 3, after: {"space_id": "openai:text-embedding-3-small"}, note: "这一页只有 3 个桶" }
+    ]
+  },
+  legacy: {
+    label: "legacy",
+    aggName: "legacy_embedding_models",
+    field: "embedding_model",
+    sourceKey: "model",
+    extra: {"bool": {"must_not": [{"exists": {"field": "embedding_space_id"}}]}},
+    pageSize: 100,
+    buckets: ["nomic-embed-text"],
+    pages: [
+      { count: 1, after: null, note: "只有 1 个桶，且没有 after_key" }
+    ]
+  }
+};
+
+var STEPS = [
+  {ch: "qualified", rows: [], after: false, title: "第 1 步：算完过滤子句，先查缓存",
+   why: "缓存键是 (user_id, fingerprint(filter_clauses))。指纹里带着记录类型排除与样本排除两条 must_not —— 发现口径必须等于检索口径，否则会为一个当前范围里没有可检索分块的空间白付一次 provider 调用。命中就直接用，不命中才往下发请求。"},
+  {ch: "qualified", rows: [0], after: false, title: "第 2 步：size: 0 的聚合请求发出去",
+   why: "size: 0 表示一条 hit 都不要，只走聚合路径；terminate_after: 0 声明不按文档数提前终止。第一页不带 after —— 这就是 why 里那句「首查的 after 是 None」的来源。"},
+  {ch: "qualified", rows: [1], after: false, title: "第 3 步：收响应，解析桶",
+   why: "embedding_spaces_from_aggregation 先解析 qualified 桶，再顺手解析 legacy 桶（本次响应里没有那一路，返回空）。每个桶换成一个 EmbeddingSpace，route_model 在这一步被加上 space: 前缀。"},
+  {ch: "qualified", rows: [1], after: false, title: "第 4 步：判游标 —— 本例 after_key 为空，直接 break",
+   why: "真实语料的空间是个位数，一页 100 装不满，所以 after_key 是 null，not next_after 成立，这一趟到此结束。若桶数真的超过一页，after_key 会带值回来，循环就继续 —— 下一步演示的正是那种情形。"},
+  {ch: "qualified", rows: [2, 3], after: true, title: "第 5 步：假如有下一页，带 after 重发并读到 after_key 为空",
+   why: "第二页把上一页的 after_key 原样放进 composite.after，回来的是空游标 → break。另一条出口 next_after == after 防的是游标原地踏步：没有它，一个不回游标的实现会让这个 while True 永远转下去。"},
+  {ch: "legacy", rows: [0], after: false, title: "第 6 步：切到 legacy 通道，多一条 must_not exists",
+   why: "不带这条 must_not，凡是写了 embedding_model 的新文档也会在这一路出现一次，同一个空间被算成两条（space: 与 legacy: 前缀不同，seen 集合去不掉）。去重必须发生在查询侧。after 变量在两趟之间被重置为 None，两趟进度天然隔离。"}
+];
+
+var ch = "qualified";
+var step = 0;
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var c = CHANNELS[ch];
+  var st = STEPS[step];
+  var afterKey = {}; afterKey[c.sourceKey] = c.buckets[0];
+  var rows = [
+    {cls: "req", who: "RAG → OpenSearch",
+     code: "POST /_search  size=" + c.pageSize + (st.after ? "  after=" + JSON.stringify(afterKey) : "  （首查不带 after）")},
+    {cls: "res", who: "OpenSearch → RAG",
+     code: "after_key = " + (st.after ? "null" : JSON.stringify(afterKey)) + "   buckets = [...]"},
+    {cls: "req", who: "RAG → OpenSearch",
+     code: "POST /_search  size=" + c.pageSize + "  after=" + JSON.stringify(afterKey)},
+    {cls: "res", who: "OpenSearch → RAG",
+     code: "after_key = null   buckets = [...]  →  break"}
+  ];
+
+  document.getElementById("track").innerHTML = rows.map(function (r, i) {
+    var on = st.rows.indexOf(i) >= 0;
+    return '<div class="msg ' + r.cls + (on ? " on" : "") + '">' +
+      '<div class="who">' + r.who + '</div>' + r.code + '</div>';
+  }).join("");
+
+  // 请求体节选：通道切换时字段名与聚合名跟着变。
+  var srcKey = c.sourceKey;
+  var body = {
+    "size": 0,
+    "aggs": {}
+  };
+  body.aggs[c.aggName] = {
+    "composite": {
+      "size": c.pageSize,
+      "sources": [{}]
+    }
+  };
+  body.aggs[c.aggName].composite.sources[0][srcKey] = {"terms": {"field": c.field}};
+  if (st.after) {
+    body.aggs[c.aggName].composite.after = afterKey;
+  }
+  if (c.extra) body.query = c.extra;
+  document.getElementById("reqBody").textContent = JSON.stringify(body, null, 2);
+
+  // 累积桶：第 3 步之后才出现，第 5 步之后 qualified 全部到位。
+  var shown = 0;
+  if (step >= 2) shown = c.buckets.length;
+  var html = shown
+    ? '<div class="buckets">' + c.buckets.slice(0, shown).map(function (b, i) {
+        return '<span class="bk' + (step === 2 && i === 0 ? " new" : "") + '">' + b + '</span>';
+      }).join("") + '</div>'
+    : '<span style="color:#98a7a6">（还没有收到任何桶）</span>';
+  html += '<div style="margin-top:6px;font-size:10.5px;color:#7b8d8f">通道 ' + c.label +
+          ' · route_model 会在解析时加上 ' +
+          (c.label === "qualified" ? 'space:' : 'legacy:') + ' 前缀</div>';
+  document.getElementById("acc").innerHTML = html;
+
+  document.getElementById("why").textContent = st.why;
+  document.getElementById("cur").textContent = String(step + 1);
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step >= STEPS.length - 1;
+  document.querySelectorAll(".tab").forEach(function (t) {
+    t.classList.toggle("on", t.dataset.ch === ch);
+  });
+}
+
+document.querySelectorAll(".tab").forEach(function (t) {
+  t.addEventListener("click", function () {
+    ch = t.dataset.ch;
+    step = ch === "qualified" ? 0 : 5;
+    render();
+  });
+});
+document.getElementById("prev").addEventListener("click", function () {
+  if (step > 0) { step -= 1; ch = STEPS[step].ch; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (step < STEPS.length - 1) { step += 1; ch = STEPS[step].ch; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  ch = "qualified"; step = 0; render();
+});
+
+render();
+
+window.__viz = {
+  channels: CHANNELS,
+  steps: STEPS,
+  go: function (i) { step = i; ch = STEPS[i].ch; render(); },
+  get: function () { return {channel: ch, step: step}; }
+};
+</script>
+</body>
+</html>

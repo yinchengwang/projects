@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三层检查点：各不相同的位置、后端与键空间</title>
+<!-- viz: project=kag_master feature=builder-chain-runner
+     source: kag/common/checkpointer/base.py#CheckpointerManager
+     kind: arch-layers
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#e8f1ee;--l1:#d9ebe3;--l2:#c7e2d7;--l3:#b3d8c9;--l4:#9bcbb8;
+    --hot:#e08a72;--accent:#176b55;--warn:#a8752a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .wrap{display:grid;grid-template-columns:minmax(420px,1.35fr) minmax(280px,1fr);gap:16px}
+  .layers{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px}
+  .layer{border-radius:8px;padding:9px 12px;margin-bottom:9px;cursor:pointer;
+         border:1px solid #c9ded5;transition:transform .12s,box-shadow .12s,border-color .12s}
+  .layer:hover{transform:translateX(2px)}
+  .layer.sel{border-color:var(--hot);box-shadow:0 0 0 2px rgba(224,138,114,.22)}
+  .layer:last-child{margin-bottom:0}
+  .layer .nm{font-weight:700;font-size:12.5px;color:#123f39}
+  .layer .ds{font-size:11px;color:#5d716e;margin-top:2px}
+  .layer .badge{float:right;font-size:9.5px;color:#6b807d;background:#fff;
+                border:1px solid var(--line);border-radius:20px;padding:1px 8px;margin-left:8px}
+  .side{border:1px solid var(--line);border-radius:10px;padding:12px;background:#fff}
+  .side h3{font-size:12.5px;margin:0 0 8px;color:#123f39}
+  .kv{display:grid;grid-template-columns:86px 1fr;gap:3px 8px;font-size:11.5px;margin-bottom:10px}
+  .kv dt{color:var(--muted)}
+  .kv dd{margin:0;font-family:Consolas,monospace;font-size:11px;color:#254a44;word-break:break-all}
+  .note{font-size:11.5px;line-height:1.7;color:#3c5250;border-top:1px dashed var(--line);padding-top:9px}
+  .note b{color:#123f39}
+  .keys{margin-top:10px;font-size:11px;color:#5d716e}
+  .keys code{background:var(--paper);border:1px solid var(--line);border-radius:4px;
+             padding:1px 5px;font-size:10.5px;display:inline-block;margin:2px 3px 0 0}
+  .bar{margin-top:12px;font-size:11px;color:#8a9a98}
+  .bar b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三层检查点 —— 位置不同、后端不同、键空间也不同</h2>
+<div class="sub">点任一层看它的字段。三层互不引用：runner 的 item 级、组件的 chunk 级、流式版的 processed_chunks。任意两层对不上是正常的，因为它们回答的是不同的问题。</div>
+
+<div class="wrap">
+  <div class="layers" id="layers"></div>
+  <div class="side">
+    <h3 id="nm">—</h3>
+    <dl class="kv" id="kv"></dl>
+    <div class="keys" id="keys"></div>
+    <div class="note" id="note"></div>
+    <div class="bar" id="bar"></div>
+  </div>
+</div>
+
+<script>
+var LAYERS = [
+  { id:"item", nm:"item 级检查点", ds:"BuilderChainRunner 构造期建的那一个",
+    implies:"txt", path:"{ckpt_dir}/kag_checkpoint_{rank}_{world_size}.ckpt",
+    owner:"BuilderChainRunner.checkpointer",
+    write:"一条记录整体跑完之后写一次",
+    keys:"item_id = sha256(str(sorted(dict.items())))",
+    val:'{"abstract": ..., "graph_stat": {"num_nodes":N, "num_edges":M, "num_subgraphs":K}}',
+    read:"同步 invoke 不读（判断被注释）；异步 ainvoke 用 exists 做跳过",
+    note:"这是<b>完成日志</b>：在文件里 = 成功过一次。没有进度、没有游标，不能回答「读到哪了」。行是追加的，同一条成功两次就有两行，内存字典以后写的覆盖先写的。",
+    bar:"写盘频率：每条记录 1 次 · 消费者：人（grep / 对账）" },
+  { id:"chunk", nm:"chunk 级检查点", ds:"每个组件各一个，懒初始化",
+    implies:"diskcache", path:"{ckpt_dir}/{ckpt_subdir}/",
+    owner:"BuilderComponent.checkpointer（property）",
+    write:"每个组件对每个输入跑完 _invoke 之后写一次",
+    keys:"input.hash_key，通常是 Chunk.hash_key = sha256(id+name+content)",
+    val:"组件的输出列表（序列化后存进 diskcache）",
+    read:"BuilderComponent.invoke 开头查 exists，命中直接 read_from_ckpt 返回",
+    note:"这才是<b>断点续跑</b>真正生效的地方：重跑时逐 chunk 命中，跳过的是抽取而不是整条记录。目录名默认取 <code>type(self).__name__</code>，所以两个同名类会撞目录。",
+    bar:"写盘频率：每组件每输入 1 次 · 消费者：程序（下一次 invoke）" },
+  { id:"stream", nm:"processed_chunks", ds:"仅 BuilderChainStreamRunner",
+    implies:"diskcache", path:"{ckpt_dir}/chain/",
+    owner:"BuilderChainStreamRunner.processed_chunks",
+    write:"主进程收到子进程结果后，对结果 dict 的每个键写一次",
+    keys:"k（chunk 的 hash_key），值也是 k，不做任何包装",
+    val:"k 自身——这层只关心「这个键出现过没有」",
+    read:"提交任务时把 keys() 整个传给子进程，链内据此过滤 chunk",
+    note:"它<b>不记录图统计</b>。子类把父类的 <code>checkpointer</code> 构造整段注释掉了，换成这一个，于是 item 级的 graph_stat 在这条路径上根本不存在。",
+    bar:"写盘频率：每 chunk 1 次（主进程串行）· 消费者：子进程的链" }
+];
+
+var sel = 0;
+var layersEl = document.getElementById("layers");
+
+function render(){
+  layersEl.innerHTML = LAYERS.map(function(l, i){
+    return '<div class="layer'+(i===sel?" sel":"")+'" data-i="'+i+'">'+
+           '<span class="badge">'+l.implies+'</span>'+
+           '<div class="nm">'+l.nm+'</div><div class="ds">'+l.ds+'</div></div>';
+  }).join("");
+  var l = LAYERS[sel];
+  document.getElementById("nm").textContent = l.nm;
+  document.getElementById("kv").innerHTML =
+    '<dt>后端</dt><dd>'+l.implies+'</dd>'+
+    '<dt>落点</dt><dd>'+l.path+'</dd>'+
+    '<dt>持有者</dt><dd>'+l.owner+'</dd>'+
+    '<dt>写入时机</dt><dd>'+l.write+'</dd>'+
+    '<dt>键</dt><dd>'+l.keys+'</dd>'+
+    '<dt>值</dt><dd>'+l.val+'</dd>'+
+    '<dt>谁读它</dt><dd>'+l.read+'</dd>';
+  document.getElementById("note").innerHTML = l.note;
+  document.getElementById("bar").innerHTML = '<b>规模</b> · ' + l.bar;
+}
+
+layersEl.addEventListener("click", function(e){
+  var node = e.target.closest(".layer");
+  if(!node) return;
+  sel = parseInt(node.dataset.i, 10);
+  render();
+});
+
+render();
+window.__viz = { layers: LAYERS, select: function(i){ sel=i; render(); } };
+</script>
+</body>
+</html>

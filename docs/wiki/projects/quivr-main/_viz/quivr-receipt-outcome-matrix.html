@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Receipt 四种 outcome 的对照格</title>
+<!-- viz: project=quivr_main feature=receipt-withdraw
+     source: internal/content/content.go#Receipt
+     source: internal/adapters/postgres/submissions.go#acceptAttempt
+     source: internal/adapters/postgres/submissions.go#acceptGeneral
+     source: internal/adapters/postgres/submissions.go#withdrawAttempt
+     source: internal/adapters/postgres/content.go#preparePublication
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --created:#dff0e3;--createdL:#6fa87d;--dup:#dbe9f4;--dupL:#7ba7c4;
+    --wd:#f7e6d6;--wdL:#c58f5d;--conf:#f6dede;--confL:#c05a5a;
+    --accent:#2f6f8f;--hot:#d98346;--dead:#eceff2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:9px;font-size:11px;color:#5b6b76}
+  .chip{display:inline-flex;align-items:center;gap:5px}
+  .sw{width:11px;height:11px;border-radius:3px;border:1px solid #b9c3cc;display:inline-block}
+  table{border-collapse:collapse;width:100%;font-size:11.5px;table-layout:fixed}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:700;color:#3a4952;font-size:11px}
+  td.oc{font:700 11px/1.3 Consolas,monospace;cursor:pointer}
+  td.sc{cursor:pointer;color:#3a4952}
+  tr.rowh td{padding:0}
+  tr.rowh .rb{background:var(--paper);font-weight:700;color:#22303a}
+  tbody tr{cursor:pointer}
+  tbody tr:hover td{background:#fcfdfe}
+  tbody tr.sel td{outline:2px solid var(--hot);outline-offset:-2px}
+  .m-created{background:var(--created)}
+  .m-duplicate{background:var(--dup)}
+  .m-withdrawal{background:var(--wd)}
+  .m-conflict{background:var(--conf)}
+  .none{background:var(--dead);color:#96a0a8}
+  .code{font:10.5px/1.4 Consolas,monospace;color:#5b6b76}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:124px}
+  .explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.75}
+  .explain .g{display:flex;gap:8px;flex-wrap:wrap;margin-top:7px}
+  .explain .s{font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+              background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>六种输入，四种结论：哪把闸先命中，就决定 outcome 是什么</h2>
+<div class="sub">点任一行看它命中哪把闸。<b>灰格</b>表示这条路径根本不产生 Receipt——冲突与拒绝都不落库。</div>
+
+<div class="legend">
+  <span class="chip"><i class="sw m-created"></i>created</span>
+  <span class="chip"><i class="sw m-duplicate"></i>duplicate</span>
+  <span class="chip"><i class="sw m-withdrawal"></i>withdrawal_applied</span>
+  <span class="chip"><i class="sw m-conflict"></i>conflict</span>
+  <span class="chip"><i class="sw none"></i>无 Receipt</span>
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width:19%">输入的形状</th>
+      <th style="width:16%">先命中的闸</th>
+      <th style="width:12%">outcome</th>
+      <th style="width:9%">状态码</th>
+      <th style="width:22%">新增写入</th>
+      <th style="width:22%">客户端该做什么</th>
+    </tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：四种 outcome 不是四种「处理结果的好坏」，而是<b>四把不同的闸</b>在四层上拦下的东西。
+  <code>created</code> 与 <code>duplicate</code> 是同一把闸（内容身份）的两种结论；<code>conflict</code> 来自两把完全不同的闸，
+  一个是「同 key 不同字节」，一个是「身份已被围栏」——它们状态码相同、语义相反。
+</div>
+
+<script>
+var DATA = [
+  {
+    k: "created",
+    input: "新 key + 新内容 + 未围栏身份",
+    gate: "无闸命中，走完四段校验",
+    outcome: "created",
+    status: "202",
+    writes: "records（可能新增）+ accepted_revisions + ingestion_receipts + outbox + 两条事件",
+    act: "正常。用返回的 receipt_id 轮询；它会是 pending。",
+    t: "created：真的预约了一个新的 revision",
+    b: "判据在存储层：accepted_revisions 的 ON CONFLICT DO NOTHING 影响了 1 行，reservation.RowsAffected()==1 才为真。这个布尔值被塞进 Receipt.NewRevision（json:\"-\"，不外发），只用来决定要不要调 Received 回调。所以「created」这个词的准确含义是「这条 Record 上多了一个此前没有的预约」，不是「这条命令是新的」——后者由 receipt_id 区分。",
+    s: "reservation.RowsAffected() == 1 → NewRevision"
+  },
+  {
+    k: "duplicate",
+    input: "新 key + 旧内容（同一份字节）",
+    gate: "无闸命中；内容身份（slot）撞上已有预约",
+    outcome: "duplicate",
+    status: "202",
+    writes: "accepted_revisions 一行（DO NOTHING，实际没插入）+ 自己的 Receipt + outbox",
+    act: "正常。这是「换了个 key 重发同一份内容」，不是错误。",
+    t: "duplicate：两条 Receipt，一个 Version",
+    b: "关键是 digest 与 key 是两把不同的尺子。receiptID 来自 key，versionID 来自 slot（默认 digest:<内容哈希>）。所以新 key 会得到新 Receipt，但 slot 相同会让 version_id 撞在 record_versions 的主键上。发布阶段 preparePublication 的 guard 读 EXISTS(SELECT 1 FROM record_versions ...)，为真就把 outcome 记成 duplicate 而不是 created，且不追加 record.materialized 事件。这条路径在 a01 页讲过一半：那里讲「内容身份怎么收敛」，这里讲「为什么它不产生第二个 Version」。",
+    s: "if exists { outcome = \"duplicate\" } else { outcome = \"created\" }"
+  },
+  {
+    k: "conflict",
+    input: "同 key + 改了任一字段（含 Reason / Position）",
+    gate: "requestMatchesDigest 字节比较失败",
+    outcome: "无（冲突不落库）",
+    status: "409",
+    writes: "一个字节都不写",
+    act: "别重试。要么换 key 当新命令发，要么把请求体改回原样。",
+    t: "冲突一：同 key 不同字节",
+    b: "requestMatchesDigest 只有两条路：request_digest 列非空就比 32 字节哈希，为空就比 canonical_request 原文。后者是给没做过 compact 迁移的历史行用的，所以这是一个向前兼容的判决器。注意 canonical 的构成是 json.Marshal(c)，而 Command 上有两个 json:\"-\" 字段（ConnectorInstanceID 与 SourceMediaType）——它们的差异不产生冲突，这是刻意的：把引擎元数据放进 canonical，会让一次「同一命令、不同路由」的重放被判成冲突。",
+    s: "if len(digest) > 0 { return bytes.Equal(digest, sum[:]) }; return bytes.Equal(previous, canonical)"
+  },
+  {
+    k: "conflict",
+    input: "新 key + 身份已被 Withdraw 围栏",
+    gate: "acceptGeneral 里的 withdrawn 判断",
+    outcome: "无（冲突不落库）",
+    status: "409",
+    writes: "一个字节都不写",
+    act: "这条身份已死。想要内容重新可搜，只能用新的 record_key 提交（那在语义上是另一篇文章）。",
+    t: "冲突二：身份已被围栏",
+    b: "acceptGeneral 那句 if withdrawn || len(c.ACL) > 0 && !slices.Equal(c.ACL, acl) 是本页最关键的三个字符。withdrawn 来自同一事务里 UPDATE records ... RETURNING withdrawn 读到的旧值。这条拒绝发生在任何写之前，所以被围栏的身份没有幂等 Receipt——客户端拿同一个 key 重试，会再算一遍、再返回一次 409，永远不会变成成功。这与冲突一共享状态码 409 与错误码 idempotency_conflict，但语义完全不同：一个是「你搞混了 key」，一个是「这条身份不接受写入了」。",
+    s: "if withdrawn || len(c.ACL) > 0 && !slices.Equal(c.ACL, acl) { return Receipt{}, content.ErrConflict }"
+  },
+  {
+    k: "withdrawal",
+    input: "撤稿命令（自有 route family）",
+    gate: "route_family='withdrawal' 的 key 空间，与提交互不干扰",
+    outcome: "withdrawal_applied",
+    status: "202（直接 resolved）",
+    writes: "records（可选新增/翻标记）+ tombstones + 一条 resolved Receipt + 一条 record.withdrawn 事件（仅首次）",
+    act: "拿到了终态。不需要轮询——它一落库就是 resolved。",
+    t: "withdrawal_applied：唯一一个「一落地就 resolved」的 outcome",
+    b: "提交的 Receipt 从 pending 开始，要等 worker 发布才变 resolved；撤稿的 Receipt 在同一个事务里直接写成 state='resolved'、outcome='withdrawal_applied'、processing='idle'。原因是撤稿不派发任何工作——注释写死了「No projection work is dispatched; stale projection objects are hidden by canonical hydration」。所以它没有「等」的阶段。它也复用 buildAcceptLookupQuery，只是 route family 参数换成 withdrawal：同一个函数，两套身份。",
+    s: "INSERT INTO ingestion_receipts(...,'withdrawal',...,'resolved','withdrawal_applied','idle','',...)"
+  },
+  {
+    k: "conflict",
+    input: "晚到的 worker 发布一个已被围栏的预约",
+    gate: "preparePublication 的 guard 读到 withdrawn=true",
+    outcome: "conflict",
+    status: "（发布侧，不是 HTTP）",
+    writes: "提交 Receipt 被改写成 resolved/conflict，version_id 置空，processing='blocked'；无 Version 行",
+    act: "不用管，这是服务端的竞态收敛。",
+    t: "冲突三：围栏之后晚到的发布",
+    b: "guard 一次读四个值：Receipt 状态、预约时记下的 digest、Record 是否已撤稿、这个 version_id 是否已存在。*reserved != w.Digest || withdrawn 就把 outcome 记成 conflict、versionID 置空、code 记 source_revision_conflict、processing 记 blocked，并且不追加 record.materialized 事件。hydrateReceipt 之后会把那个 code 折成一条 Diagnostic，Retryable=false（因为 processing 是 blocked 不是 retrying）。",
+    s: "if *reserved != w.Digest || withdrawn { outcome = \"conflict\"; versionID = \"\"; code = \"source_revision_conflict\" }"
+  }
+];
+
+var rows = document.getElementById("rows");
+DATA.forEach(function (d, i) {
+  var tr = document.createElement("tr");
+  var cls = d.outcome === "created" ? "m-created"
+          : d.outcome === "duplicate" ? "m-duplicate"
+          : d.outcome === "withdrawal_applied" ? "m-withdrawal"
+          : "none";
+  tr.innerHTML =
+    '<td>' + d.input + '</td>' +
+    '<td class="code">' + d.gate + '</td>' +
+    '<td class="oc ' + (d.outcome.indexOf("无") === 0 ? "none" : cls) + '">' + d.outcome + '</td>' +
+    '<td class="sc ' + (d.outcome.indexOf("无") === 0 ? "none" : cls) + '">' + d.status + '</td>' +
+    '<td>' + d.writes + '</td>' +
+    '<td>' + d.act + '</td>';
+  tr.addEventListener("click", function () { select(i); });
+  rows.appendChild(tr);
+});
+
+var sel = 0;
+function select(i) {
+  sel = i;
+  var d = DATA[i];
+  Array.prototype.forEach.call(rows.children, function (tr, j) {
+    tr.classList.toggle("sel", j === i);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="t">' + d.t + '</div><div class="b">' + d.b + '</div>' +
+    '<div class="g"><span class="s">outcome: ' + d.outcome +
+    '   status: ' + d.status + '</span><span class="s">' + d.s + '</span></div>';
+}
+
+select(0);
+window.__viz = {
+  rows: DATA.length,
+  pick: function (i) { select(Math.max(0, Math.min(DATA.length - 1, i))); return DATA[sel].outcome; },
+  current: function () { return sel; },
+  outcomes: DATA.map(function (d) { return d.outcome; })
+};
+</script>
+</body>
+</html>

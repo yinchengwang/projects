@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Accept 的推进：从清引擎身份到 reveal 裁剪</title>
+<!-- viz: project=quivr_main feature=receipt-withdraw
+     source: internal/content/content.go#Accept
+     source: internal/content/content.go#accept
+     source: internal/adapters/postgres/submissions.go#acceptAttempt
+     source: internal/adapters/postgres/submissions.go#acceptGeneral
+     source: internal/adapters/postgres/first_revision.go#acceptFirstRevision
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --accept:#dbe9f4;--acceptL:#7ba7c4;--store:#e6f0e2;--storeL:#7fa671;
+    --fence:#f7e6d6;--fenceL:#c58f5d;--ret:#ece7f5;--retL:#9382b8;
+    --accent:#2f6f8f;--hot:#d98346;--ok:#3f8f6a;--bad:#c05a5a;--dead:#eceff2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .toolbar{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 9px;background:#fff;color:#3a4952;cursor:pointer}
+  button:hover{border-color:#a9c8d9;color:var(--accent)}
+  button.on{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  .hint{margin-left:auto;font-size:10.5px;color:#8b969f}
+  svg{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:9px;background:var(--paper)}
+  .box{stroke-width:1.5}
+  .b-a{fill:var(--accept);stroke:var(--acceptL)}
+  .b-s{fill:var(--store);stroke:var(--storeL)}
+  .b-f{fill:var(--fence);stroke:var(--fenceL)}
+  .b-r{fill:var(--ret);stroke:var(--retL)}
+  .b-dead{fill:var(--dead);stroke:#c6ced6}
+  .b-on{fill:#fdf1e6;stroke:var(--hot);stroke-width:2.4}
+  .lbl{font:11px/1.2 Consolas,monospace;fill:#22303a}
+  .lbl-b{font-weight:700}
+  .sm{font:9.5px/1.2 Consolas,monospace;fill:#5b6b76}
+  .step-n{font:700 10px/1 Consolas,monospace;fill:#fff}
+  .edge{stroke:#9fb0bd;stroke-width:1.4;fill:none}
+  .edge-dash{stroke:#b9c3cc;stroke-width:1.2;fill:none;stroke-dasharray:4 3}
+  .etag{font:9px/1 Consolas,monospace;fill:#8b969f}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:112px}
+  .explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.75}
+  .explain .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+              background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>Accept 一共九步，五步在碰存储之前</h2>
+<div class="sub">点任一步或「自动播放」看它改什么。<b>橙色</b>是当前步，<b>灰色</b>是这一步不走的分支。</div>
+
+<div class="toolbar">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next">下一步</button>
+  <button type="button" id="play">自动播放</button>
+  <button type="button" id="reset">回到起点</button>
+  <span class="hint">step <span id="idx">0</span> / 8</span>
+</div>
+
+<svg id="canvas" viewBox="0 0 960 430" role="img" aria-label="Accept 九步推进图">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#9fb0bd"/>
+    </marker>
+  </defs>
+
+  <!-- row 1: transport -->
+  <g id="s0" class="st">
+    <rect class="box b-a" x="16" y="24" width="212" height="76" rx="8"></rect>
+    <circle cx="34" cy="44" r="9" fill="#7ba7c4"></circle><text class="step-n" x="31" y="47.5">0</text>
+    <text class="lbl lbl-b" x="50" y="48">Service.Accept</text>
+    <text class="sm" x="30" y="66">c.ConnectorInstanceID = ""</text>
+    <text class="sm" x="30" y="80">scope.Require(ActionContentAccept)</text>
+    <text class="sm" x="30" y="94">reveal = scope.Allows("content:read")</text>
+  </g>
+
+  <g id="s1" class="st">
+    <rect class="box b-a" x="268" y="24" width="212" height="76" rx="8"></rect>
+    <circle cx="286" cy="44" r="9" fill="#7ba7c4"></circle><text class="step-n" x="283" y="47.5">1</text>
+    <text class="lbl lbl-b" x="302" y="48">accept：scope 与 ACL</text>
+    <text class="sm" x="282" y="66">!scope.Contains(corpus) → NotFound</text>
+    <text class="sm" x="282" y="80">visibility.Normalize(c.ACL)</text>
+    <text class="sm" x="282" y="94">显式空 ACL → ErrInvalid</text>
+  </g>
+
+  <g id="s2" class="st">
+    <rect class="box b-a" x="520" y="24" width="212" height="76" rx="8"></rect>
+    <circle cx="538" cy="44" r="9" fill="#7ba7c4"></circle><text class="step-n" x="535" y="47.5">2</text>
+    <text class="lbl lbl-b" x="554" y="48">accept：引擎专属字段</text>
+    <text class="sm" x="534" y="66">provenance["normalization"] → 拒</text>
+    <text class="sm" x="534" y="80">SourceMediaType 定初值</text>
+    <text class="sm" x="534" y="94">json:"-"，不进 canonical</text>
+  </g>
+
+  <g id="s3" class="st">
+    <rect class="box b-a" x="772" y="24" width="176" height="76" rx="8"></rect>
+    <circle cx="790" cy="44" r="9" fill="#7ba7c4"></circle><text class="step-n" x="787" y="47.5">3</text>
+    <text class="lbl lbl-b" x="806" y="48">四条 Kind 分支</text>
+    <text class="sm" x="786" y="66">text / blob(routed)</text>
+    <text class="sm" x="786" y="80">blob(plain) / manifest</text>
+    <text class="sm" x="786" y="94">出分支后 c.Content 已改写</text>
+  </g>
+
+  <!-- row 2 -->
+  <g id="s4" class="st">
+    <rect class="box b-a" x="772" y="140" width="176" height="76" rx="8"></rect>
+    <circle cx="790" cy="160" r="9" fill="#7ba7c4"></circle><text class="step-n" x="787" y="163.5">4</text>
+    <text class="lbl lbl-b" x="806" y="160">完备性 + 归一化</text>
+    <text class="sm" x="786" y="178">Key/Source 四非空</text>
+    <text class="sm" x="786" y="192">Position → big.Int.String()</text>
+    <text class="sm" x="786" y="206">长度 &gt; 1000 → ErrInvalid</text>
+  </g>
+
+  <g id="s5" class="st">
+    <rect class="box b-s" x="520" y="140" width="212" height="76" rx="8"></rect>
+    <circle cx="538" cy="160" r="9" fill="#7fa671"></circle><text class="step-n" x="535" y="163.5">5</text>
+    <text class="lbl lbl-b" x="554" y="160">acceptAttempt：四个 id</text>
+    <text class="sm" x="534" y="178">canonical = json.Marshal(c)</text>
+    <text class="sm" x="534" y="192">recordID / receiptID 派生</text>
+    <text class="sm" x="534" y="206">slot + digest（内容身份）</text>
+  </g>
+
+  <g id="s6" class="st">
+    <rect class="box b-s" x="268" y="140" width="212" height="76" rx="8"></rect>
+    <circle cx="286" cy="160" r="9" fill="#7fa671"></circle><text class="step-n" x="283" y="163.5">6</text>
+    <text class="lbl lbl-b" x="302" y="160">一次往返查重</text>
+    <text class="sm" x="282" y="178">VALUES(1) seed 保证必返一行</text>
+    <text class="sm" x="282" y="192">replay? visible? 存在?</text>
+    <text class="sm" x="282" y="206">replayID 为 nil 表示没重放</text>
+  </g>
+
+  <g id="s7" class="st">
+    <rect class="box b-f" x="16" y="140" width="212" height="76" rx="8"></rect>
+    <circle cx="34" cy="160" r="9" fill="#c58f5d"></circle><text class="step-n" x="31" y="163.5">7</text>
+    <text class="lbl lbl-b" x="50" y="160">写：栅栏 → 闸 → 五个写</text>
+    <text class="sm" x="30" y="178">2 共享锁 + 2 claim + 1 行锁</text>
+    <text class="sm" x="30" y="192">UPDATE ... NOT EXISTS(receipt)</text>
+    <text class="sm" x="30" y="206">withdrawn / ACL → 409</text>
+  </g>
+
+  <!-- row 3 -->
+  <g id="s8" class="st">
+    <rect class="box b-r" x="268" y="266" width="212" height="84" rx="8"></rect>
+    <circle cx="286" cy="286" r="9" fill="#9382b8"></circle><text class="step-n" x="283" y="289.5">8</text>
+    <text class="lbl lbl-b" x="302" y="286">收尾：Received 与 reveal</text>
+    <text class="sm" x="282" y="304">if result.NewRevision → Received</text>
+    <text class="sm" x="282" y="318">if !reveal → 清 id 与 availability</text>
+    <text class="sm" x="282" y="332">返回 pending Receipt</text>
+  </g>
+
+  <g id="dead-conflict" class="st">
+    <rect class="box b-dead" x="520" y="266" width="212" height="84" rx="8"></rect>
+    <text class="lbl lbl-b" x="534" y="288">第 7 步的两条拒绝</text>
+    <text class="sm" x="534" y="306">withdrawn=true → 409</text>
+    <text class="sm" x="534" y="320">len(ACL)&gt;0 且与存量不同 → 409</text>
+    <text class="sm" x="534" y="334">不落任何行，不可重放</text>
+  </g>
+
+  <g id="dead-replay" class="st">
+    <rect class="box b-dead" x="772" y="266" width="176" height="84" rx="8"></rect>
+    <text class="lbl lbl-b" x="786" y="288">第 6 步的重放岔</text>
+    <text class="sm" x="786" y="306">digest 不符 → 409</text>
+    <text class="sm" x="786" y="320">不可见 → NotFound</text>
+    <text class="sm" x="786" y="334">否则 hydrateReceipt</text>
+  </g>
+
+  <!-- edges -->
+  <path class="edge" d="M228,62 L268,62" marker-end="url(#arw)"></path>
+  <path class="edge" d="M480,62 L520,62" marker-end="url(#arw)"></path>
+  <path class="edge" d="M732,62 L772,62" marker-end="url(#arw)"></path>
+  <path class="edge" d="M860,100 L860,140" marker-end="url(#arw)"></path>
+  <path class="edge" d="M772,178 L732,178" marker-end="url(#arw)"></path>
+  <path class="edge" d="M520,178 L480,178" marker-end="url(#arw)"></path>
+  <path class="edge" d="M268,178 L228,178" marker-end="url(#arw)"></path>
+  <path class="edge-dash" d="M122,216 L122,266 L268,300" marker-end="url(#arw)"></path>
+  <path class="edge-dash" d="M374,216 L374,266" marker-end="url(#arw)"></path>
+  <text class="etag" x="382" y="246">审计锚点</text>
+  <path class="edge-dash" d="M626,178 L626,266" marker-end="url(#arw)"></path>
+  <text class="etag" x="634" y="246">被围栏时</text>
+  <path class="edge-dash" d="M374,178 L860,250" marker-end="url(#arw)"></path>
+  <text class="etag" x="452" y="240">同 key 重放时</text>
+</svg>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么确认（<code>Received</code>）发生在最后一步而不是写完之后立刻——因为只有第 7 步的
+  <code>RowsAffected() == 1</code> 才能证明「这条命令真的预约了一个新的 revision」，而重放永远是 0 行。
+</div>
+
+<script>
+var STEPS = [
+  { t: "第 0 步：摘掉引擎身份，查动作表",
+    b: "c.ConnectorInstanceID 被清空——客户端永远不能自称是某个采集实例，只有可信采集路径能在进 accept 之前设上它。然后 scope.Require(ActionContentAccept)：这个动作要求 content:write 且 allCorpora=false，所以「能读所有 Corpus」的 key 一个也写不了。最后算出 reveal，它是一个布尔值，一路传到第 8 步。",
+    s: "c.ConnectorInstanceID = \"\"; scope.Require(corpus.ActionContentAccept)" },
+  { t: "第 1 步：scope 越界是 NotFound，不是 Forbidden",
+    b: "!scope.Contains(c.Source.CorpusID) 返回 corpus.ErrNotFound。这与第 0 步的 ErrForbidden 是两件事：写权限缺失 → Forbidden，Corpus 不在授权列表 → NotFound。ACL 归一化失败也是 ErrInvalid，但只有「显式传了非 nil 却归一化成空」才算非法——没传是合法的。",
+    s: "if !scope.Contains(c.Source.CorpusID) { return Receipt{}, corpus.ErrNotFound }" },
+  { t: "第 2 步：引擎专属字段不许伪造",
+    b: "provenance[\"normalization\"] 只有发布环节能写，客户端带上就 ErrInvalid。SourceMediaType 在 accept 里按 Content.Kind 定初值，但它是 json:\"-\"——不进 canonical，也不参与重放判定，所以「同一命令不同路由」不会被误判成冲突。",
+    s: "if _, forged := c.Provenance[\"normalization\"]; forged { return Receipt{}, ErrInvalid }" },
+  { t: "第 3 步：四条 Kind 分支，出分支后 c.Content 已被改写",
+    b: "text 分支禁止 companion 与 source_blob_ids；blob 命中路由时只校验不读取（Version 身份来自提交时那份字节）；blob 未命中路由时读字节降维成 text；manifest 走 validateManifest。四条路的共同后果：进 Submissions.Accept 之前，Content 已经是引擎认得的形态。",
+    s: "switch c.Content.Kind { case \"text\": ... case \"blob\": ... case \"manifest\": ... }" },
+  { t: "第 4 步：字段完备性，以及一处归一化",
+    b: "Key 与 Source 三元组都必须非空。Position 不是校验而是归一化：big.Int.SetString 之后再 n.String() 写回，于是 \"007\" 与 \"7\" 收敛成同一个字符串——这一步发生在 canonical 序列化之前，所以也影响重放判定。len > 1000 的上限是反 DoS。",
+    s: "n, ok := new(big.Int).SetString(c.Position, 10); ... c.Position = n.String()" },
+  { t: "第 5 步：四个 id 全是纯计算",
+    b: "canonical = json.Marshal(c)，requestDigest = sha256(canonical)。recordID 来自 Source 三元组，receiptID 来自 idempotency_key，slot 与 digest 来自内容。四个 id 都没有随机成分——同一组输入在任何进程、任何重启之后都算出同一个值。这是幂等能成立的前提：不是靠去重，而是两次调用本来就指向同一行。",
+    s: 'receiptID := content.StableID("receipt", scope.Organization, "ingestion", c.Key)' },
+  { t: "第 6 步：一次往返回答三个问题",
+    b: "FROM (VALUES(1)) seed(n) 是关键：它保证永远有一行返回，于是 replayID（*string，nil 表示没重放）、visible、corpusExists、recordExists 全在一条 SQL 里拿到。重放先比 digest 再判可见性——所以「同 key 换内容」在任何情况下都是 409，不会因为 Corpus 状态变化而变成 NotFound。",
+    s: "FROM (VALUES(1)) seed(n) LEFT JOIN ingestion_receipts rc ON ..." },
+  { t: "第 7 步：先把栅栏拿齐，再读，再写",
+    b: "两把共享 advisory 锁（投影路由 + journal 模式）、两处行级 claim（key 与 record）、一处 journal 行锁，然后才发查重读。锁与读必须分语句发，否则快照还是加锁前的。随后那条 UPDATE ... AND NOT EXISTS(ingestion_receipts ...) 是第二道幂等闸；withdrawn=true 或 ACL 不一致都是 409，且都在写之前。",
+    s: "UPDATE records SET acceptance_order=acceptance_order+1 WHERE ... AND NOT EXISTS(SELECT 1 FROM ingestion_receipts ...)" },
+  { t: "第 8 步：确认只对真实新增触发",
+    b: "result.NewRevision 为真才调 Received，而 NewRevision 来自 reservation.RowsAffected() == 1 —— 重放永远是假。然后 reveal 裁剪：没有 content:read 权限的调用方拿到的 record_id / version_id 是空字符串、availability 是 nil，但 state / outcome / processing / diagnostics 都保留。",
+    s: "if err == nil && result.NewRevision && s.Received != nil { s.Received(...) }" }
+];
+
+var FOCUS = [
+  ["s0"], ["s1"], ["s2"], ["s3"], ["s4"], ["s5"], ["s6", "dead-replay"],
+  ["s7", "dead-conflict"], ["s8"]
+];
+
+var cur = 0, timer = null;
+function paint(n) {
+  cur = n;
+  document.querySelectorAll(".st rect").forEach(function (r) {
+    r.classList.remove("b-on");
+  });
+  FOCUS.forEach(function (ids, i) {
+    ids.forEach(function (id) {
+      if (i !== n) return;
+      var r = document.querySelector("#" + id + " rect");
+      if (r) r.classList.add("b-on");
+    });
+  });
+  var d = STEPS[n];
+  document.getElementById("explain").innerHTML =
+    '<div class="t">' + d.t + '</div><div class="b">' + d.b + '</div>' +
+    '<div class="s">' + d.s + '</div>';
+  document.getElementById("idx").textContent = String(n);
+}
+function step(d) { paint((cur + d + STEPS.length) % STEPS.length); }
+function stop() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("play").classList.remove("on"); }
+
+document.getElementById("prev").addEventListener("click", function () { stop(); step(-1); });
+document.getElementById("next").addEventListener("click", function () { stop(); step(1); });
+document.getElementById("reset").addEventListener("click", function () { stop(); paint(0); });
+document.getElementById("play").addEventListener("click", function () {
+  if (timer) { stop(); return; }
+  this.classList.add("on");
+  paint(0);
+  timer = setInterval(function () { step(1); }, 1500);
+});
+document.querySelectorAll(".st").forEach(function (g) {
+  g.style.cursor = "pointer";
+  g.addEventListener("click", function () {
+    var m = /^s([0-8])$/.exec(g.id);
+    if (m) { stop(); paint(Number(m[1])); }
+    else if (g.id === "dead-conflict") { stop(); paint(7); }
+    else if (g.id === "dead-replay") { stop(); paint(6); }
+  });
+});
+
+paint(0);
+window.__viz = {
+  steps: STEPS.length,
+  go: function (n) { stop(); paint(Math.max(0, Math.min(STEPS.length - 1, n))); return cur; },
+  current: function () { return cur; },
+  labels: STEPS.map(function (s) { return s.t; })
+};
+</script>
+</body>
+</html>

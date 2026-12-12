@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两层并发的真实重叠：记录级与 chunk 级</title>
+<!-- viz: project=kag_master feature=builder-chain-runner
+     source: kag/interface/builder/builder_chain_abc.py#KAGBuilderChain
+     kind: timeline-gantt
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#2f7f68;--c2:#3f8fa8;--c3:#b06b2a;--c4:#8a5aa8;--idle:#eef3f1;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .panel{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px 12px 4px}
+  svg{display:block}
+  .row-label{font-size:10.5px;fill:#3c5250}
+  .row-sub{font-size:9px;fill:#8a9a98}
+  .axis{stroke:#dbe4e2;stroke-width:1}
+  .grid{stroke:#e9f0ee;stroke-width:1}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:#176b55}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 14px;min-height:104px;font-size:12px;line-height:1.75}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;color:#5d716e;margin-top:9px}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;
+            vertical-align:-1px}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两层并发的真实重叠 —— 外层记录级，内层 chunk 级</h2>
+<div class="sub">条形长度是示意时间。步进看每加一层池子发生了什么：这里刻意让一条记录的第二跳很慢，好让你看到「外层并发救不了它」。</div>
+
+<div class="panel"><div id="canvas"></div>
+  <div class="legend">
+    <span><i style="background:#2f7f68"></i>记录内串行等待（抽第一跳）</span>
+    <span><i style="background:#3f8fa8"></i>记录内 chunk 并行（第二跳）</span>
+    <span><i style="background:#b06b2a"></i>记录内串行等待（第三跳）</span>
+    <span><i style="background:#eef3f1;border:1px solid #dbe4e2"></i>空等（节点边界或池子未满）</span>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步 · <b id="peak">—</b> 线程</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  骨架说明：<b>num_chains</b> 决定同时有几条记录在跑，<b>num_threads_per_chain</b> 决定每条记录内部同时处理几个 chunk。
+  两者相乘才是在世线程的上限；而节点之间永远串行，所以一条记录的总时长取决于它最慢的那一跳，不取决于池子多大。
+</div>
+
+<script>
+var NW = 780, X0 = 132, ROWH = 26, BARH = 15;
+
+// 每条记录三个阶段：stage1（读+切+首跳）、stage2（慢跳，chunk 并行）、stage3（收尾写）
+var STEPS = [
+  { title:"第 1 步：只用 num_chains=2，链内 max_workers=1",
+    body:"外层两条记录并发。每条记录内部只有一个工作线程，chunk 逐个处理。总时长 = 2 × (3 个阶段之和)，两条记录恰好同时结束。此刻在世线程 2 条。",
+    rows:[
+      {label:"记录 #0", sub:"num_chains 槽位 1", segs:[[0,26,"#2f7f68"],[26,58,"#3f8fa8"],[58,80,"#b06b2a"]]},
+      {label:"记录 #1", sub:"num_chains 槽位 2", segs:[[0,26,"#2f7f68"],[26,58,"#3f8fa8"],[58,80,"#b06b2a"]]}
+    ], pool:"2", per:"1" },
+
+  { title:"第 2 步：把 num_threads_per_chain 提到 8 —— 只有慢跳变短",
+    body:"第二跳（chunk 级并行）从 32 格压到 12 格，因为 8 个 chunk 同时跑。但第一跳与第三跳一格都没变：它们在链内是串行的节点，池子只作用于节点内部的输入列表。总时长从 80 降到 60。",
+    rows:[
+      {label:"记录 #0", sub:"外层槽位 1 · 内层 8", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #1", sub:"外层槽位 2 · 内层 8", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]}
+    ], pool:"2", per:"8" },
+
+  { title:"第 3 步：把 num_chains 提到 4 —— 交错的不是阶段，是记录",
+    body:"四条记录同时进入。注意四条的第一跳几乎重叠：它们挤在同一个 GIL 上，抽取的 HTTP 等待确实能重叠，但节点边界的 CPU 段（脱壳、判类型、写盘）开始互相排队。在世线程上限变成 4 × 8 = 32。",
+    rows:[
+      {label:"记录 #0", sub:"外层槽位 1", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #1", sub:"外层槽位 2", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #2", sub:"外层槽位 3", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #3", sub:"外层槽位 4", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]}
+    ], pool:"4", per:"8" },
+
+  { title:"第 4 步：某一跳特别慢 —— 天花板就在这里",
+    body:"记录 #2 的第二跳因为下游限流被拖长（38 到 74）。它自己后面的第三跳只能等，而外层其他三条已经跑了。这个形态说明：吞吐上限由「慢节点 × 记录数」决定，加大池子只会让更多人一起排队等同一个慢节点。",
+    rows:[
+      {label:"记录 #0", sub:"已结束", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #1", sub:"已结束", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #2", sub:"第二跳被拖长", segs:[[0,26,"#2f7f68"],[26,74,"#3f8fa8"],[74,86,"#b06b2a"]]},
+      {label:"记录 #3", sub:"已结束", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]}
+    ], pool:"4", per:"8" },
+
+  { title:"第 5 步：池子未满的空等 —— 短记录吃不饱",
+    body:"记录 #3 只有 2 个 chunk。内层池子开 8 个线程，实际只用到 2 个，剩下 6 个在 shutdown 时立刻回收。每个节点都要新建再销毁一次池子——链上有几个节点就建几次池、销毁几次，这是逐节点执行的结构性开销。",
+    rows:[
+      {label:"记录 #0", sub:"6 chunk", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #1", sub:"5 chunk", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #2", sub:"1 chunk · 内层池几乎空转",
+              segs:[[0,26,"#2f7f68"],[26,30,"#3f8fa8"],[30,32,"#eef3f1"],[32,44,"#b06b2a"]]},
+      {label:"记录 #3", sub:"2 chunk", segs:[[0,26,"#2f7f68"],[26,31,"#3f8fa8"],[31,33,"#eef3f1"],[33,45,"#b06b2a"]]}
+    ], pool:"4", per:"8" },
+
+  { title:"第 6 步：GIL 之下，线程不是进程",
+    body:"两条记录的抽取等待（网络）真的重叠了，这是线程池有效的部分。但如果某一跳是纯 CPU（图合并、正则、JSON 序列化），两个线程会互相排队，条形看起来并发、实际串行。进程池版本才有真并行，代价是每个 worker 重建一条链。",
+    rows:[
+      {label:"记录 #0", sub:"网络等待：真重叠", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"记录 #1", sub:"纯 CPU 段：假重叠", segs:[[0,26,"#2f7f68"],[26,38,"#3f8fa8"],[38,60,"#b06b2a"]]},
+      {label:"GIL", sub:"同一时刻只有一个在跑", segs:[[0,60,"#eef3f1"]]}
+    ], pool:"4", per:"8" }
+];
+
+var index = 0;
+var canvas = document.getElementById("canvas");
+var explain = document.getElementById("explain");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render(){
+  var st = STEPS[index];
+  var rows = st.rows, H = rows.length * ROWH + 34;
+  var svg = ['<svg viewBox="0 0 '+NW+' '+H+'" width="'+NW+'" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  var scale = (NW - X0 - 16) / 100;
+
+  for(var g=0; g<=100; g+=20){
+    var gx = X0 + g*scale;
+    svg.push('<line class="grid" x1="'+gx+'" y1="18" x2="'+gx+'" y2="'+(H-14)+'"></line>');
+    svg.push('<text x="'+gx+'" y="13" font-size="9" fill="#a9b8b5" text-anchor="middle">'+g+'</text>');
+  }
+  svg.push('<line class="axis" x1="'+(X0-6)+'" y1="18" x2="'+(X0-6)+'" y2="'+(H-14)+'"></line>');
+
+  rows.forEach(function(r, ri){
+    var y = 22 + ri*ROWH;
+    var ty = y + 13;
+    svg.push('<text class="row-label" x="0" y="'+ty+'" fill="#3c5250">'+r.label+'</text>');
+    svg.push('<text class="row-sub" x="0" y="'+(ty+10)+'">'+r.sub+'</text>');
+    svg.push('<rect x="'+X0+'" y="'+(y+2)+'" width="'+(NW-X0-16)+'" height="'+BARH+'" fill="#f7faf9"></rect>');
+    r.segs.forEach(function(s){
+      var x = X0 + s[0]*scale, w = Math.max(2,(s[1]-s[0])*scale);
+      svg.push('<rect x="'+x+'" y="'+(y+2)+'" width="'+w+'" height="'+BARH+'" rx="2" fill="'+s[2]+
+               '" stroke="'+(s[2]==="#eef3f1"?"#dbe4e2":"none")+'"></rect>');
+    });
+  });
+  svg.push('<text x="'+(NW-16)+'" y="'+(H-2)+'" font-size="9" fill="#a9b8b5" text-anchor="end">示意时间 →</text>');
+  svg.push('</svg>');
+  canvas.innerHTML = svg.join("");
+
+  explain.innerHTML = '<div class="title">'+st.title+'</div><div>'+st.body+'</div>';
+  document.getElementById("peak").textContent = String(parseInt(st.pool,10)*parseInt(st.per,10));
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index===0;
+  document.getElementById("next").disabled = index>=STEPS.length-1;
+}
+
+document.getElementById("prev").addEventListener("click", function(){ if(index>0){index-=1;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(index<STEPS.length-1){index+=1;render();} });
+document.getElementById("reset").addEventListener("click", function(){ index=0; render(); });
+render();
+window.__viz = { steps: STEPS, go: function(i){ index=i; render(); } };
+</script>
+</body>
+</html>

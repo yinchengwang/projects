@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SPACES_CACHE 里此刻装着什么</title>
+<!-- viz: project=openrag_main feature=embedding
+     source: src/services/search_cache.py#SPACES_CACHE
+     source: src/services/search_cache.py#SingleflightTTLCache
+     source: src/services/search_cache.py#invalidate_corpus_caches
+     source: src/services/search_service.py#_search
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2a2c;--muted:#6c7f81;--line:#dde7e5;--bg:#fff;--paper:#f5faf9;
+    --ok:#cfe6de;--okline:#7fb3a2;--hold:#e8e2f2;--holdline:#a794c4;
+    --warn:#f2e2cd;--warnline:#c9a06c;--dead:#e7ecec;--deadline:#c8d2d3;
+    --hit:#1f7a5c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .slots{display:grid;grid-template-columns:repeat(auto-fit,minmax(228px,1fr));gap:9px}
+  .slot{border:1px solid var(--line);border-radius:9px;background:#fff;padding:8px 11px;
+        min-height:92px;transition:opacity .18s,box-shadow .18s}
+  .slot .k{font:10.5px/1.45 Consolas,monospace;color:#3a5d64;word-break:break-all;margin-bottom:4px}
+  .slot .v{font-size:11px;color:#4d6663;line-height:1.55}
+  .slot .v em{font-style:normal;color:#8a9a98}
+  .slot.filled{border-color:var(--okline);background:var(--ok)}
+  .slot.inflight{border-color:var(--holdline);background:var(--hold)}
+  .slot.empty{border-color:var(--deadline);background:var(--dead);color:#93a1a2}
+  .slot.gone{border-color:var(--warnline);background:var(--warn);opacity:.55;text-decoration:line-through}
+  .slot.hit{box-shadow:0 0 0 2px var(--hit) inset}
+  .slot .tag{display:inline-block;font:9.5px/1.4 "Segoe UI",sans-serif;border-radius:4px;
+             padding:0 5px;margin-top:4px;border:1px solid}
+  .slot .tag.q{background:#fff;border-color:var(--okline);color:#15614a}
+  .slot .tag.r{background:#fff;border-color:var(--holdline);color:#5b4780}
+  .slot .tag.b{background:#fff;border-color:var(--warnline);color:#8a5a17}
+
+  .bar{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+       padding:8px 12px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:11px;color:#4d6663}
+  .bar b{color:#175d47}
+  .bar .gen{font:10.5px/1.5 Consolas,monospace;background:#fff;border:1px solid var(--line);
+            border-radius:5px;padding:1px 7px;color:#26505a}
+
+  .panel{margin-top:11px;display:grid;grid-template-columns:1.2fr 1fr;gap:11px}
+  .box{border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 12px}
+  .box .hd{font-size:10.5px;color:var(--muted);letter-spacing:.04em;margin-bottom:6px}
+  .box .bd{font-size:11.5px;line-height:1.62;color:#33514f}
+  .box .bd b{color:#175d47}
+  .box pre{margin:0;font:10.5px/1.55 Consolas,monospace;color:#26505a;white-space:pre-wrap;word-break:break-all}
+
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.68}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>SPACES_CACHE 的分槽：第一位是用户，第二位是过滤指纹</h2>
+<div class="sub">容量 256、TTL 60 秒、单飞。逐步看写入、命中、bulk 清空、单用户失效与在途计算被 generation 拦住。</div>
+
+<div class="slots" id="slots"></div>
+
+<div class="bar">
+  <span><b>容量</b> 256</span>
+  <span><b>TTL</b> 60s</span>
+  <span><b>generation</b> <span class="gen" id="gen">0</span></span>
+  <span><b>在途</b> <span id="inflight">0</span></span>
+  <span><b>已缓存</b> <span id="cached">0</span></span>
+</div>
+
+<div class="panel">
+  <div class="box">
+    <div class="hd">这一步发生了什么</div>
+    <div class="bd" id="why"></div>
+  </div>
+  <div class="box">
+    <div class="hd">对应的失效入口</div>
+    <div class="bd"><pre id="call"></pre></div>
+  </div>
+</div>
+
+<div class="note">
+  <b>为什么不复用 QUERY_EMBEDDING_CACHE 的键</b>：查询向量的键是 <code>(route_model, 归一化文本)</code>，不含用户 —— 一份向量只取决于模型与文本。空间列表不同，它取决于「这个用户在当前过滤范围内能看见哪些文档」，而 OpenSearch 客户端是 per-user 的（带 DLS 的 JWT）。所以两个缓存的键结构差异，正是「结果是否随用户可见范围变化」这条判据。
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<script>
+// 六个槽位：三个真实键 + 两个同用户不同过滤 + 一个空槽。
+// state: empty / filled / inflight / gone
+var KEYS = [
+  {uid: "u-17", fp: '["{term:{connector_type:url}}"]', note: "带连接器过滤，两种空间"},
+  {uid: "u-17", fp: "[]", note: "无过滤，全库三种空间"},
+  {uid: "u-42", fp: "[]", note: "另一个用户，客户端带自己的 DLS"},
+  {uid: "u-42", fp: '["{bool:{must_not:[{term:{is_sample_data:true}}]}}"]', note: "排样本后的范围"},
+  {uid: "u-63", fp: "[]", note: "第三个用户，尚未查询"},
+  {uid: "—", fp: "—", note: "空槽"}
+];
+
+var STEPS = [
+  {
+    states: ["empty", "empty", "empty", "empty", "empty", "empty"],
+    gen: 0, inflight: 0, hit: -1,
+    why: "空缓存。第一位 key 是 user_id，第二位是 filter_clauses 的保序 JSON 指纹；指纹里含记录类型排除与样本排除。注意指纹保留列表顺序 —— 同一组过滤条件换个键序就是一次未命中。",
+    call: "SPACES_CACHE.get_or_compute((user_id, fingerprint(filter_clauses)), …)"
+  },
+  {
+    states: ["filled", "filled", "filled", "empty", "empty", "empty"],
+    gen: 0, inflight: 0, hit: 0,
+    why: "三个键被写进去。写入前都经过 cacheable=bool：发现结果非空才存，空列表不存 —— 刚灌完第一批文档时下一次搜索就该看到空间，不必等 60 秒 TTL。此刻 u-17 用带过滤的键再查一次，直接命中，且因为单飞，并发的十个相同请求只算一次。",
+    call: "cacheable=bool  → 空列表不进缓存"
+  },
+  {
+    states: ["gone", "gone", "gone", "gone", "empty", "empty"],
+    gen: 1, inflight: 1, hit: -1,
+    why: "一次 bulk 写入结束（哪怕是部分失败，finally 里也照跑）调 invalidate_corpus_caches：clear() 把 generation 从 0 抬到 1，全部条目作废。同时有一个在清空前就启动的聚合还在飞 —— 它记下的 generation 是 0。",
+    call: "invalidate_corpus_caches()\n  → SPACES_CACHE.clear()\n  → SUGGEST_CACHE.clear()\n  → 保留 QUERY_EMBEDDING_CACHE"
+  },
+  {
+    states: ["filled", "empty", "empty", "empty", "empty", "empty"],
+    gen: 1, inflight: 0, hit: 0,
+    why: "那个在途计算回来了，但它记的 generation=0 与当前 1 不符，于是只把结果返回给等待者、不写缓存。接着 u-17 重新发起：发现结果非空，写进槽位。这一条 gen 校验防的正是「失效之后被旧值写回」。",
+    call: "if generation == self._generation and cacheable(value):\n    self._cache[key] = value"
+  },
+  {
+    states: ["gone", "empty", "empty", "empty", "empty", "empty"],
+    gen: 2, inflight: 0, hit: -1,
+    why: "u-17 的 DLS principal 列表变了（群组角色变了、或被移出某个组），dls_principal_service._drop_stale_suggestions 发现 previous != current，于是调 invalidate_user_spaces。discard_where 的 predicate 只看 key[0] == 'u-17'，于是这个用户的**所有**槽位一起被摘掉，不管过滤指纹是什么。别的用户的条目一个字节没动 —— 失效粒度是用户级。注意触发条件不是「删文档」：写入与删除走的是 invalidate_corpus_caches 全清那条路，因为那改变的是语料本身，而这里改变的是「这个用户能看见什么」。",
+    call: "invalidate_user_spaces(user_id)\n  → discard_where(lambda key: key[0] == user_id)"
+  }
+];
+
+var step = 0;
+document.getElementById("total").textContent = String(STEPS.length);
+
+function renderSlots() {
+  var st = STEPS[step];
+  document.getElementById("slots").innerHTML = KEYS.map(function (k, i) {
+    var s = st.states[i];
+    var cls = "slot " + (s === "empty" ? "empty" : s);
+    if (i === st.hit) cls += " hit";
+    var tag = "";
+    if (s === "filled") tag = '<span class="tag q">已缓存 · TTL 60s</span>';
+    if (s === "inflight") tag = '<span class="tag r">在途计算 · generation 已过期</span>';
+    if (s === "gone") tag = '<span class="tag b">已失效</span>';
+    return '<div class="' + cls + '">' +
+      '<div class="k">key = ("' + k.uid + '", ' + k.fp + ')</div>' +
+      '<div class="v">' + (s === "empty" ? '<em>（空槽）</em>' : k.note) + '</div>' +
+      tag + '</div>';
+  }).join("");
+}
+
+function render() {
+  var st = STEPS[step];
+  renderSlots();
+  document.getElementById("gen").textContent = String(st.gen);
+  document.getElementById("inflight").textContent = String(st.inflight);
+  document.getElementById("cached").textContent = String(
+    st.states.filter(function (s) { return s === "filled"; }).length
+  );
+  document.getElementById("why").textContent = st.why;
+  document.getElementById("call").textContent = st.call;
+  document.getElementById("cur").textContent = String(step + 1);
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step >= STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (step > 0) { step -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (step < STEPS.length - 1) { step += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  step = 0; render();
+});
+
+render();
+
+window.__viz = {
+  keys: KEYS, steps: STEPS,
+  go: function (i) { step = i; render(); },
+  get: function () { return step; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条记录的推进：从 scanner item 到检查点</title>
+<!-- viz: project=kag_master feature=builder-chain-runner
+     source: kag/builder/runner.py#BuilderChainRunner
+     kind: step-machine
+     steps: 10 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--nodeline:#a9cfc2;--skip:#f3eeec;--skipline:#e2cfc9;
+    --hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55;--warn:#c88a2e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow-x:auto;min-height:150px;padding:8px 0}
+  svg{display:block}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none}
+  .node-sub{font-size:9px;pointer-events:none;fill:#6b807d}
+  .edge-line{stroke:#8aa8a2;stroke-width:1.5;fill:none}
+  .edge-new{stroke:var(--hotline);stroke-width:2.2;fill:none}
+  .tag{font-size:9.5px;fill:#8a9a98}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:120px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .fail{fill:#f3eeec;stroke:#d8b3a8}
+</style>
+</head>
+<body>
+<h2>一条记录的推进 —— 失败分支停在不写盘那一步</h2>
+<div class="sub">橙框是本步新增或本步改动的东西。第 7 步起分成两条支路：成功落盘与失败跳过，检查点只在上面那条支路上出现。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">10</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  骨架说明：<b>item_id 在提交之前就算好</b>，但写检查点在链整体返回之后；中间这段时间这条记录在磁盘上不存在。
+  失败分支不是"写一条 failed"，而是<b>什么都不写</b>——所以检查点里"没有"这件事同时表示"没跑过"和"跑砸了"。
+</div>
+
+<script>
+var SLOTS = [
+  {id:"item",   t:"scanner item", s:"路径 / dict"},
+  {id:"hid",    t:"item_id",      s:"sha256"},
+  {id:"fut",    t:"Future",       s:"提交入池"},
+  {id:"inner",  t:"链内线程",      s:"max_workers"},
+  {id:"out",    t:"chain_output", s:"List[数据]"},
+  {id:"stat",   t:"graph_stat",   s:"三计数"},
+  {id:"ckpt",   t:"写 ckpt",      s:"一行 JSON"}
+];
+var NW = 128, NH = 44, GAP = 30, X0 = 26, Y = 46;
+var W = X0*2 + SLOTS.length*NW + (SLOTS.length-1)*GAP, H = 148;
+
+var STEPS = [
+  {title:"第 1 步：scanner 吐出一条记录",
+   body:"for item in self.scanner.generate(input) 是惰性的：ScannerABC.generate 先调 load_data 拿到全量列表，再按分片范围 [start, end) 逐条 yield。所以提交线程与扫描是交错的，但 load_data 那一次是阻塞的、发生在第一条 yield 之前。",
+   sym:"for item in self.scanner.generate(input):",
+   on:["item"], hot:["item"]},
+  {title:"第 2 步：算 item_id 与 abstract",
+   body:"generate_hash_id 对 dict 走 str(sorted(value.items()))、其它走 str(value)，再取 sha256 十六进制；abstract 对路径取 basename、对 dict 每字段截十字。注意 os.path.exists 这一句是在提交线程上串行执行的 stat。",
+   sym:"item_id, item_abstract = generate_hash_id_and_abstract(item)",
+   on:["item","hid"], hot:["hid"]},
+  {title:"第 3 步：submit 进外层线程池",
+   body:"ThreadPoolExecutor(self.num_chains) 的内部队列没有上限。submit 不会因为池子满了而阻塞——它把任务塞进队列就返回，真正限制同时执行个数的只有那 num_chains 个工作线程。于是 futures 列表随 scanner 输出线性增长。",
+   sym:"fut = executor.submit(process, item, item_id, item_abstract)",
+   on:["item","hid","fut"], hot:["fut"]},
+  {title:"第 4 步：process 里进链，链内再开池",
+   body:"process 调 self.chain.invoke(data, max_workers=self.num_threads_per_chain)。data 按位置绑到形参 file_path 上——形参名是历史遗留，实际装的是 item。链内部对每个节点新建一个 ThreadPoolExecutor(max_workers)，把该节点的全部输入并发喂进去。",
+   sym:"result = self.chain.invoke(data, max_workers=self.num_threads_per_chain)",
+   on:["item","hid","fut","inner"], hot:["inner"]},
+  {title:"第 5 步：链整体返回一串输出",
+   body:"返回值是 List，元素通常被包成 BuilderComponentData（组件统一用包装类型输出，带 hash_key 与 suffix）。也可能有裸的 SubGraph。这里没有任何「部分完成」的表示——链要么整体返回，要么抛异常。",
+   sym:"return data, data_id, data_abstract, result",
+   on:["item","hid","fut","inner","out"], hot:["out"]},
+  {title:"第 6 步：as_completed 取到完成的 future",
+   body:"完成序不是提交序。future.result() 返回四元组，主循环只用到后三个（data 也被带回来了但没再用）。这条记录此刻已经跑完，但磁盘上还没有任何痕迹。",
+   sym:"for future in tqdm(as_completed(futures), ...):\n    result = future.result()",
+   on:["item","hid","fut","inner","out"], hot:["out"]},
+  {title:"第 7 步：脱壳并统计三个数",
+   body:"先 isinstance(item, BuilderComponentData) 脱壳，再 isinstance(item, SubGraph) 才计数。因此出口不返回 SubGraph 的链，三个数恒为 0 却仍然算 success——num_nodes=0 不等于抽取失败。",
+   sym:"if isinstance(item, SubGraph):\n    num_nodes += len(item.nodes)",
+   on:["item","hid","fut","inner","out","stat"], hot:["stat"]},
+  {title:"第 8 步：成功支路写一行检查点",
+   body:"TxtCheckPointer.write_to_ckpt 两步：先写内存字典 self._ckpt[key]，再追加一行 JSON 到文件并 flush。不 fsync。写完这一行，「这条记录成功过」这件事才有磁盘证据。",
+   sym:'self.checkpointer.write_to_ckpt(item_id, {"abstract": ..., "graph_stat": info})',
+   on:["item","hid","fut","inner","out","stat","ckpt"], hot:["ckpt"], fail:false},
+  {title:"第 9 步：失败支路 —— 什么都不写",
+   body:"链抛异常时 process 打 traceback 到 stderr 再 return None；主循环的 if result is not None 不成立，整段写盘跳过。检查点里因此没有这条 id，而消息里的 len(futures)-success 把这类失败与「还没提交的」混成一个数。",
+   sym:"except Exception:\n    traceback.print_exc()\n    return None",
+   on:["item","hid","fut","inner"], hot:[], fail:true},
+  {title:"第 10 步：收尾关掉全部检查点",
+   body:"CheckpointerManager.close() 遍历 _CKPT_OBJS 逐个 close 再 clear。它关的是这个进程里所有检查点，包括组件通过 BuilderComponent.checkpointer 拿到的那批；而组件上的 _checkpointer_initialized 不会复位，所以同一进程第二次跑会拿到已关闭的句柄。",
+   sym:"CheckpointerManager.close()",
+   on:["item","hid","fut","inner","out","stat","ckpt"], hot:[], fail:false}
+];
+
+var index = 0;
+var canvas = document.getElementById("canvas");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function slotX(i){ return X0 + i*(NW+GAP); }
+
+function render(){
+  var step = STEPS[index];
+  var svg = ['<svg viewBox="0 0 '+W+' '+H+'" width="'+W+'" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  SLOTS.forEach(function(sl, i){
+    var on = step.on.indexOf(sl.id) >= 0;
+    var isHot = step.hot.indexOf(sl.id) >= 0;
+    var isFailSlot = step.fail && sl.id === "ckpt";
+    var fill = on ? (isHot ? "#f3b8ac" : "#cfe8de") : (isFailSlot ? "#f3eeec" : "#fafcfb");
+    var stroke = isHot ? "#d0604f" : (on ? "#a9cfc2" : "#e2eae8");
+    var dash = on ? "" : ' stroke-dasharray="4 3"';
+    svg.push('<rect x="'+slotX(i)+'" y="'+Y+'" width="'+NW+'" height="'+NH+'" rx="8" fill="'+fill+
+             '" stroke="'+stroke+'" stroke-width="'+(isHot?2.2:1)+'"'+dash+'></rect>');
+    svg.push('<text class="node-label" x="'+(slotX(i)+NW/2)+'" y="'+(Y+18)+'" text-anchor="middle" fill="'+
+             (on?"#1b3f39":"#a9b8b5")+'">'+sl.t+'</text>');
+    svg.push('<text class="node-sub" x="'+(slotX(i)+NW/2)+'" y="'+(Y+33)+'" text-anchor="middle">'+sl.s+'</text>');
+  });
+  var onIdx = [];
+  SLOTS.forEach(function(sl,i){ if(step.on.indexOf(sl.id)>=0) onIdx.push(i); });
+  for(var k=1;k<onIdx.length;k++){
+    var a=onIdx[k-1], b=onIdx[k];
+    var x1=slotX(a)+NW, y1=Y+NH/2, x2=slotX(b), y2=Y+NH/2;
+    var isNew = step.hot.indexOf(SLOTS[b].id)>=0;
+    svg.push('<path class="edge-line'+(isNew?" edge-new":"")+'" d="M'+x1+','+y1+' L'+x2+','+y2+'"></path>');
+  }
+  if(step.fail){
+    var xi = slotX(6)+NW/2;
+    svg.push('<path class="edge-line" stroke="#d8b3a8" stroke-dasharray="4 3" d="M'+(slotX(4)+NW)+','+(Y+NH/2)+
+             ' Q'+((slotX(4)+NW+xi)/2)+','+(Y+NH+34)+' '+xi+','+(Y+NH+2)+'"></path>');
+    svg.push('<text class="tag" x="'+xi+'" y="'+(Y+NH+48)+'" text-anchor="middle" fill="#b5543f">这一支不写盘</text>');
+  }
+  svg.push('<text class="tag" x="'+X0+'" y="26" fill="#5d716e">已推进 '+step.on.length+' / '+SLOTS.length+' 个环节'+
+           (step.fail?'  ·  失败支路':'  ·  成功支路')+'</text>');
+  svg.push('</svg>');
+  canvas.innerHTML = svg.join("");
+  explain.innerHTML = '<div class="title">'+step.title+'</div><div class="body">'+step.body+
+                      '</div><div class="sym">'+step.sym+'</div>';
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index===0;
+  document.getElementById("next").disabled = index>=STEPS.length-1;
+  dots.innerHTML = STEPS.map(function(_,i){
+    var cls = i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+
+document.getElementById("prev").addEventListener("click", function(){ if(index>0){index-=1;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(index<STEPS.length-1){index+=1;render();} });
+document.getElementById("reset").addEventListener("click", function(){ index=0; render(); });
+dots.addEventListener("click", function(e){
+  var go = e.target.dataset.go;
+  if(go===undefined) return;
+  index = parseInt(go,10); render();
+});
+render();
+window.__viz = { steps: STEPS, slots: SLOTS.map(function(s){return s.id;}),
+                 go: function(i){ index=i; render(); } };
+</script>
+</body>
+</html>

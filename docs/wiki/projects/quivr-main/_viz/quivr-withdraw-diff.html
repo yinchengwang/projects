@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Withdraw 前后：翻一个布尔值，其余一个字节不动</title>
+<!-- viz: project=quivr_main feature=receipt-withdraw
+     source: internal/adapters/postgres/submissions.go#withdrawAttempt
+     source: internal/adapters/postgres/eligibility.go#recordGoneSQL
+     source: internal/adapters/postgres/receipts.go#hydrateReceipt
+     source: internal/adapters/postgres/content.go#preparePublication
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --rec:#e6f0e2;--recL:#7fa671;--ver:#f7e6d6;--verL:#c58f5d;--tomb:#ece7f5;--tombL:#9382b8;
+    --hot:#d98346;--ok:#3f8f6a;--bad:#c05a5a;--accent:#2f6f8f;--dead:#eceff2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .toolbar{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  button:hover{border-color:#a9c8d9;color:var(--accent)}
+  button.on{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  .hint{margin-left:auto;font-size:10.5px;color:#8b969f}
+  .panes{display:flex;gap:12px;align-items:stretch}
+  .pane{flex:1;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 11px}
+  .pane h3{font-size:11.5px;margin:0 0 7px;color:#3a4952;letter-spacing:.3px}
+  .pane .tag{font:9.5px/1 Consolas,monospace;color:var(--muted);float:right;font-weight:400}
+  table{border-collapse:collapse;width:100%;font-size:11px;table-layout:fixed}
+  th,td{border:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top;
+        background:#fff;word-break:break-all}
+  th{background:#f0f4f7;font-weight:700;font-size:10px;color:#3a4952}
+  td.f{font:10px/1.35 Consolas,monospace;color:#465864;width:31%}
+  td.v{font:10px/1.35 Consolas,monospace;color:#22303a}
+  tr.chg td{background:#fdf1e6}
+  tr.chg td.v{color:#a8622c;font-weight:700}
+  tr.same td.v{color:#7c8890}
+  tr.new td{background:#f1ecf9}
+  .bool{display:inline-block;padding:0 5px;border-radius:4px;font-weight:700}
+  .t{background:#dff0e3;color:#2f6b46}
+  .f{background:#f0f2f4;color:#78838b;font-weight:400}
+  .arrow{display:flex;align-items:center;justify-content:center;font-size:18px;color:#b9c3cc;
+         padding:0 2px;flex:0 0 22px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:110px}
+  .explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.75}
+  .explain .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+              background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>撤稿只翻一个布尔值：其余四张表一个字节都没动</h2>
+<div class="sub">左右并排看同一批行在撤稿前后的差异。<b>橙色</b>=变了，<b>紫色</b>=新增，<b>灰</b>=没动。</div>
+
+<div class="toolbar">
+  <button type="button" data-mode="all" class="on">全部行</button>
+  <button type="button" data-mode="chg">只看变了的</button>
+  <button type="button" data-mode="same">只看没动的</button>
+  <span class="hint">tip: 点任一行看它为什么（没）变</span>
+</div>
+
+<div class="panes">
+  <div class="pane" id="pane-before">
+    <h3>Withdraw 之前 <span class="tag">t0</span></h3>
+    <table>
+      <thead><tr><th>字段</th><th>值</th></tr></thead>
+      <tbody id="tb-before"></tbody>
+    </table>
+  </div>
+  <div class="arrow">&#8594;</div>
+  <div class="pane" id="pane-after">
+    <h3>Withdraw 之后 <span class="tag">t1</span></h3>
+    <table>
+      <thead><tr><th>字段</th><th>值</th></tr></thead>
+      <tbody id="tb-after"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：撤稿为什么不是删除。因为「可见性」在这套系统里<b>不是存量事实，而是读取时的谓词</b>——
+  只要把 <code>withdrawn</code> 翻成真，所有带 <code>recordGoneSQL</code> 的读路径就自动看不见它，
+  而 <code>record_versions</code> 的字节、<code>accepted_revisions</code> 的预约、对象存储里的 blob 全都不需要动。
+</div>
+
+<script>
+var ROWS = [
+  { g: "records", f: "withdrawn",
+    before: 'false', after: 'true', cls: "chg", kind: "bool",
+    t: "唯一需要翻的东西",
+    b: "这条 UPDATE 同时做三件事：acceptance_order=acceptance_order+1、withdrawn=true、withdrawn_at=CASE WHEN withdrawn THEN withdrawn_at ELSE clock_timestamp() END。CASE 的两个分支读的都是这一行被 UPDATE 之前的旧值，所以第二次撤稿会把 withdrawn_at 重写成本行的旧值——等价于不变。所以 withdrawn_at 只能当「首次撤稿时刻」用。",
+    s: "UPDATE records SET withdrawn=true, withdrawn_at=CASE WHEN withdrawn THEN withdrawn_at ELSE clock_timestamp() END" },
+  { g: "records", f: "acceptance_order",
+    before: "1", after: "2", cls: "chg",
+    t: "序号推进：撤稿也是一个写操作",
+    b: "提交路径与撤稿路径共用同一个计数器，所以一次撤稿会占掉一个序号。这解释了为什么「提交一次、撤一次、再撤一次」之后序号是 3 而不是 2：seq 是按「对这条 Record 的写操作次数」发的。这个序号还参与 digest slot 的 @order 后缀（相邻页讲过），所以撤稿占号会让后续回退的 slot 后缀跟着变。",
+    s: "acceptance_order=acceptance_order+1 ... RETURNING acceptance_order" },
+  { g: "records", f: "withdrawn_at",
+    before: "NULL", after: "clock_timestamp()", cls: "chg",
+    t: "只记第一次",
+    b: "第一次撤稿时 CASE 走 ELSE 分支取当前时间；后续撤稿走 THEN 分支保持旧值。注意这不是 coalesce(withdrawn_at, now()) 的等价物——coalesce 在 SET 表达式里也读旧值，两种写法结果一样，但 CASE 更直白地表达了「无条件重写成本行旧值」这个意图。",
+    s: "withdrawn_at=CASE WHEN withdrawn THEN withdrawn_at ELSE clock_timestamp() END" },
+  { g: "records", f: "current_version_id",
+    before: "v_A", after: "v_A", cls: "same",
+    t: "一个字节都不动",
+    b: "这是本页最重要的一格。撤稿不移动 current_version_id，也不清空它。所以在数据库层面，「当前版本是谁」这个事实在撤稿之后仍然成立——它只是被读取路径二次否决了。hydrateReceipt 里那句 a.Current = a.Current && !row.withdrawn && !row.quarantined 就是那个否决点：is_current 会被算成 false，哪怕这个等式仍然为真。",
+    s: "a.Current = a.Current && !row.withdrawn && !row.quarantined" },
+  { g: "records", f: "desired_version_id",
+    before: "v_A", after: "v_A", cls: "same",
+    t: "desired 也不动",
+    b: "withdrawn 是一个独立的吸收态标志，不通过 desired 表达。这一点与「回退」不同：回退是通过推进 desired 实现的（并且要铸新 slot），撤稿完全不碰 desired。所以一条被撤稿的 Record 可能同时有「desired 指向 A」与「withdrawn=true」，两个事实并存且不矛盾。",
+    s: "records.desired_version_id 保持不变" },
+  { g: "records", f: "record_acl",
+    before: "[team-a]", after: "[team-a]", cls: "same",
+    t: "ACL 不参与撤稿",
+    b: "acceptGeneral 里有一条 len(c.ACL) > 0 && !slices.Equal(c.ACL, acl) 的 ACL 冲突判断，但 withdrawAttempt 完全没有对应的检查——它连 ACL 都不读。原因是撤稿不需要「谁能看这份内容」这个信息，它只需要「这条身份存在」。所以撤稿的唯一前置是 scope.Contains(corpus)。",
+    s: "withdrawAttempt 不读 record_acl" },
+  { g: "tombstones", f: "(organization, record_id)",
+    before: "无行", after: "1 行", cls: "new",
+    t: "墓碑是新增的，不是修改的",
+    b: "INSERT INTO tombstones ... ON CONFLICT DO NOTHING。第二次撤稿时这行已经存在，影响 0 行——所以墓碑永远只有一行，且它没有「撤稿次数」这种字段。这与 records.withdrawn_at 的分工很清晰：时间在 records 上，存在性在 tombstones 上。两次撤稿之间唯一的痕迹是 acceptance_order 与两条 Receipt。",
+    s: "INSERT INTO tombstones(organization,record_id) VALUES($1,$2) ON CONFLICT DO NOTHING" },
+  { g: "record_versions", f: "v_A 行",
+    before: "1 行（baseline_ready=true）", after: "1 行（不变）", cls: "same",
+    t: "Version 一行都不动",
+    b: "撤稿不删 Version、不改 baseline_ready、不改 quarantined、不改 processing。可见性由读取谓词 recordGoneSQL（r.withdrawn OR EXISTS(tombstones)）在每次读上现判。所以「历史版本仍然读得到」这句话的准确含义是：行还在，但经过 visibleCorpus + recordGoneSQL 之后，普通读取路径拿不到它了。",
+    s: "recordGoneSQL = (r.withdrawn OR EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id))" },
+  { g: "record_versions", f: "processing / error_code",
+    before: "idle / ''", after: "idle / ''", cls: "same",
+    t: "撤稿不是一种处理状态",
+    b: "这一点很容易看错：Receipt 的 processing 与 Version 的 processing 是两列不同的东西。撤稿 Receipt 直接写 processing='idle'，因为它没有要做的事。而晚到的发布会把「提交 Receipt」改写成 processing='blocked'、error_code='source_revision_conflict'——那时被写的是另一条 Receipt，不是撤稿这条。",
+    s: "撤稿 Receipt: processing='idle'；晚到发布: processing='blocked'" },
+  { g: "accepted_revisions", f: "v_A 预约行",
+    before: "1 行", after: "1 行（不变）", cls: "same",
+    t: "预约记录保留",
+    b: "撤稿不删预约，也不新增预约——它根本不碰这张表。所以一条被撤稿的 Record 仍然有它的「历史提交记录」，只是那些记录指向的 Version 不再对普通读取可见。这也是为什么 Work 查询（join accepted_revisions）对撤稿 Receipt 返回 ErrNoRows：撤稿 Receipt 的 slot 是 withdrawal:<key>，在 accepted_revisions 里找不到对应行。",
+    s: "MaterializationStore.Work 的 JOIN 对撤稿 Receipt 天然落空" },
+  { g: "ingestion_receipts", f: "撤稿 Receipt",
+    before: "无行", after: "1 行 resolved", cls: "new",
+    t: "新增一条终态 Receipt",
+    b: "state='resolved'、outcome='withdrawal_applied'、processing='idle'、error_code=''、slot='withdrawal:<key>'、digest=Hash(canonical)。它一落库就是终态，没有 pending 阶段——因为撤稿不派发工作。route_family 列是 'withdrawal'，与提交的 Receipt 在同一个表里但互不干扰（唯一约束是三元组）。",
+    s: "state='resolved', outcome='withdrawal_applied', processing='idle'" },
+  { g: "change_events", f: "record.withdrawn",
+    before: "0 条", after: "1 条（仅首次）", cls: "new",
+    t: "事件只发一次，且身份不含 key",
+    b: "条件写 if !priorWithdrawn，而 priorWithdrawn 是同一事务内 SELECT ... FOR UPDATE 读到的旧值。更硬的保证来自事件身份：MutationID = StableID(\"withdrawal\", recordID)，只含 recordID 不含 key，所以同一个 Record 的这条事件在任何次撤稿里都算出同一个 event_id。用不同 key 撤五次 → 五条 Receipt、一条事件。",
+    s: 'MutationID: content.StableID("withdrawal", recordID)' }
+];
+
+function render(mode) {
+  var tb = document.getElementById("tb-before"), ta = document.getElementById("tb-after");
+  tb.innerHTML = ""; ta.innerHTML = "";
+  ROWS.forEach(function (r, i) {
+    if (mode === "chg" && r.cls !== "chg" && r.cls !== "new") return;
+    if (mode === "same" && r.cls !== "same") return;
+    var cls = r.cls === "chg" ? "chg" : (r.cls === "new" ? "new" : "same");
+    var tr1 = document.createElement("tr");
+    tr1.className = cls; tr1.dataset.i = i;
+    var bv = r.before, av = r.after;
+    if (r.kind === "bool") {
+      bv = '<span class="bool f">false</span>';
+      av = '<span class="bool t">true</span>';
+    }
+    tr1.innerHTML = '<td class="f">' + r.g + '<br>.' + r.f + '</td><td class="v">' + bv + '</td>';
+    var tr2 = document.createElement("tr");
+    tr2.className = cls; tr2.dataset.i = i;
+    tr2.innerHTML = '<td class="f">' + r.g + '<br>.' + r.f + '</td><td class="v">' + av + '</td>';
+    [tr1, tr2].forEach(function (tr) {
+      tr.addEventListener("click", function () { select(Number(tr.dataset.i)); });
+    });
+    tb.appendChild(tr1); ta.appendChild(tr2);
+  });
+}
+
+var cur = 0;
+function select(i) {
+  cur = i;
+  var r = ROWS[i];
+  document.getElementById("explain").innerHTML =
+    '<div class="t">' + r.g + '.' + r.f + '：' + r.t + '</div>' +
+    '<div class="b">' + r.b + '</div>' +
+    '<div class="s">' + r.s.replace(/</g, "&lt;") + '</div>';
+  document.querySelectorAll(".panes tbody tr").forEach(function (tr) {
+    tr.style.outline = (Number(tr.dataset.i) === i) ? "2px solid #d98346" : "";
+    tr.style.outlineOffset = "-2px";
+  });
+}
+
+document.querySelectorAll("[data-mode]").forEach(function (b) {
+  b.addEventListener("click", function () {
+    document.querySelectorAll("[data-mode]").forEach(function (x) { x.classList.remove("on"); });
+    b.classList.add("on");
+    render(b.dataset.mode);
+    select(cur);
+  });
+});
+
+render("all");
+select(0);
+window.__viz = {
+  rows: ROWS.length,
+  changed: ROWS.filter(function (r) { return r.cls === "chg"; }).length,
+  added: ROWS.filter(function (r) { return r.cls === "new"; }).length,
+  untouched: ROWS.filter(function (r) { return r.cls === "same"; }).length,
+  filter: function (m) { render(m); return m; },
+  pick: function (i) { select(Math.max(0, Math.min(ROWS.length - 1, i))); return ROWS[cur].f; },
+  current: function () { return cur; }
+};
+</script>
+</body>
+</html>
