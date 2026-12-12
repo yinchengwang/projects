@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>from_blob 再 narrow：lb_storage 在整段 buffer 中的偏移</title>
+<!-- viz: project=deepep feature=e-p-buffer
+     source: csrc/buffers/ep.hpp#from_blob
+     source: csrc/buffers/ep.hpp#narrow
+     source: deep_ep/buffers/allocator.py#materialize
+     source: deep_ep/buffers/allocator.py#allocate
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2a33;--muted:#6b7d88;--line:#dde7ed;--paper:#f7fafc;
+    --buf:#d5ecd9;--buf-l:#3f8a5c;--lb:#f6e2c8;--lb-l:#b1793a;
+    --meta:#e8e8f2;--meta-l:#6f6f9a;--accent:#1f5d7a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+
+  .range{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 12px;margin-bottom:11px}
+  .range .lbl{font-size:10.5px;color:#546873;font-family:Consolas,monospace;margin-bottom:5px}
+  .track{position:relative;height:42px;border-radius:5px;overflow:hidden;border:1px solid #c8d8e2;display:flex}
+  .cell{position:relative;display:flex;align-items:center;justify-content:center;font-size:10px;
+        color:#22404a;border-right:1px dashed rgba(34,64,74,.25);transition:flex-basis .18s}
+  .cell:last-child{border-right:0}
+  .cell.buf{background:linear-gradient(180deg,#e7f4ea,var(--buf))}
+  .cell.lb{background:linear-gradient(180deg,#fbf1e0,var(--lb))}
+  .cell.win{background:linear-gradient(180deg,#e4eef4,#cfe0ea)}
+  .cell.sel{box-shadow:inset 0 0 0 2.5px var(--accent)}
+  .cell .t{font-weight:700}
+
+  table{width:100%;border-collapse:collapse;font-size:11.5px;margin-top:4px}
+  th,td{border:1px solid var(--line);padding:5px 8px;text-align:left}
+  th{background:var(--paper);font-weight:700;color:#3c5250;white-space:nowrap}
+  td.n{font-family:Consolas,monospace;font-size:10.5px;white-space:nowrap}
+  tr.hl td{background:#fffdf3}
+
+  .ctl{display:flex;gap:8px;margin:12px 0;flex-wrap:wrap;align-items:center}
+  .ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+      padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctl button:hover{border-color:#a9cfdd;color:var(--accent)}
+  .ctl button.primary{background:#1f5d7a;border-color:#1f5d7a;color:#fff}
+  .ctl button:disabled{opacity:.4;cursor:default}
+  .ctl .pos{margin-left:auto;font-size:11px;color:var(--muted)}
+
+  .detail{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:96px}
+  .detail .t{font-weight:700;color:#123f52;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:11.5px;line-height:1.72}
+  .detail code{font-family:Consolas,monospace;background:#eef4f8;padding:0 3px;border-radius:3px;font-size:10.5px}
+  .note{margin-top:10px;font-size:10.5px;color:#8798a2;line-height:1.6}
+  .note b{color:#5d716e}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;border:1px solid #c8d8e2;vertical-align:-1px}
+  .sw.buf{background:var(--buf);border-color:var(--buf-l)}
+  .sw.lb{background:var(--lb);border-color:var(--lb-l)}
+  .sw.win{background:#cfe0ea;border-color:#8fb2c6}
+</style>
+</head>
+<body>
+<h2>lb_storage 是尾段视图 —— 偏移与长度怎么算</h2>
+<div class="sub">示例：<code>num_buffer_bytes = 16 MiB</code>、<code>num_lb_buffer_bytes = 4 MiB</code>，于是 <code>Context</code> 收到的 <code>num_gpu_buffer_bytes</code> 是 20 MiB。<code>from_blob</code> 先覆盖整整 20 MiB，再 <code>narrow(0, 16 MiB, 4 MiB)</code> 截出尾部。</div>
+
+<div class="range">
+  <div class="lbl">① 窗口内偏移（相对 workspace 基址）—— <code>from_blob</code> 覆盖 [0, 20 MiB)</div>
+  <div class="track" id="track1"></div>
+</div>
+<div class="range">
+  <div class="lbl" id="lbl2">② lb_storage 的视图范围 —— <code>narrow(0, offset, length)</code></div>
+  <div class="track" id="track2"></div>
+</div>
+
+<table>
+  <thead><tr><th>段 / 视图</th><th>起点偏移</th><th>长度</th><th>谁算的</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="ctl">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="pos">第 <b id="cur">1</b> / <span id="tot">4</span> 步 · 图例
+    <i class="sw buf"></i> 数据区 <i class="sw lb"></i> LB 区 <i class="sw win"></i> 窗口覆盖</span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>为什么先 <code>from_blob</code> 到 20 MiB 再 <code>narrow</code>，不直接 <code>from_blob(buf + 16 MiB, 4 MiB)</code>？</b>
+  因为 <code>narrow</code> 需要一个真实存在的父张量来承担尺寸语义，而父张量的所有权靠删除器表达。
+  直接指到中间的话，"这块 4 MiB 之前还有 16 MiB 属于别人"这件事在张量里就没有痕迹了。
+  <b>注意 <code>narrow</code> 出来的是视图，<code>data_ptr</code> 比父张量多 16 MiB，写它就是写对称内存的尾部。</b>
+</div>
+
+<script>
+var MB = 1024 * 1024;
+var BUFLEN = 16 * MB, LBLEN = 4 * MB;
+
+var STEPS = [
+  { sel1: [], sel2: [],
+    t: "第 1 步：Context 只认一个合并长度",
+    b: "C++ <code>EPBuffer</code> 传给 <code>Context</code> 的是 <code>num_buffer_bytes + num_lb_buffer_bytes</code> 这一个数。此后 <code>Context</code> 里没有 \"数据区\" 与 \"LB 区\" 的区分，只有 <code>num_gpu_buffer_bytes = 20 MiB</code>。<b>段的概念只活在 <code>EPBuffer</code> 的两个成员里</b>，离开它之后只剩偏移算术。" },
+  { sel1: ["buf", "lb"], sel2: [],
+    t: "第 2 步：from_blob 覆盖整段 20 MiB",
+    b: "<code>torch::from_blob(context->buffer, {16 MiB + 4 MiB}, deleter, kByte·kCUDA)</code>。删除器是 <code>[context = context](void*) {}</code>——<b>函数体为空</b>，真正的动作是它捕获了一份 <code>shared_ptr&lt;comm::Context&gt;</code>，让引用计数在张量存活期间不归零。这一步不拷贝一个字节。" },
+  { sel1: ["buf", "lb"], sel2: ["lb"],
+    t: "第 3 步：narrow 只挪起点，不动内存",
+    b: "<code>.narrow(0, 16 MiB, 4 MiB)</code> 把视图的起点推到父张量偏移 16 MiB 处、长度改成 4 MiB。<code>narrow</code> 不分配、不拷贝，返回的张量与父张量共享同一块存储。<b>所以 <code>lb_storage.data_ptr()</code> 恰好等于 <code>context-&gt;buffer + 16 MiB</code></b>，也就是数据区的结束处、LB 区的开始处。" },
+  { sel1: ["lb"], sel2: ["lb", "meta"],
+    t: "第 4 步：materialize 在视图里再切",
+    b: "<code>BufferAllocator</code> 的偏移是相对 <code>lb_storage</code> 起点的：每块先按 2 MB 对齐记 offset，累计值再对齐。materialize 时逐块 <code>storage.narrow(0, offset, nbytes).view(dtype).view(shape)</code>，然后 <code>swap_tensors</code> 把 meta 占位原地换掉。<b>于是三层偏移叠在一起</b>：window 基址 + 16 MiB（数据区）+ 块 offset（计划内）。" }
+];
+
+var cur = 0;
+
+function pct(x) { return (x / (BUFLEN + LBLEN)) * 100; }
+
+function render() {
+  var st = STEPS[cur];
+  var t1 = [];
+  var segs1 = [
+    { k: "buf", t: "数据区 16 MiB", len: BUFLEN },
+    { k: "lb", t: "LB 区 4 MiB", len: LBLEN }
+  ];
+  for (var i = 0; i < segs1.length; i++) {
+    var s = segs1[i];
+    var on = st.sel1.indexOf(s.k) >= 0;
+    t1.push('<div class="cell ' + s.k + (on ? " sel" : "") +
+      '" style="flex:0 0 ' + pct(s.len).toFixed(4) + '%"><span class="t">' + s.t + '</span></div>');
+  }
+  document.getElementById("track1").innerHTML = t1.join("");
+
+  var t2 = [];
+  if (st.sel2.length === 0) {
+    t2.push('<div class="cell win" style="flex:1 1 100%">（尚未截取视图：父张量覆盖 [0, 20 MiB)）</div>');
+  } else {
+    var hasMeta = st.sel2.indexOf("meta") >= 0;
+    var parts = [];
+    if (hasMeta) {
+      parts.push({ k: "buf", t: "（父张量：数据区 16 MiB，不在视图内）", len: BUFLEN, ghost: true });
+      parts.push({ k: "lb", t: "块 A @0 · 2 MiB", len: 2 * MB });
+      parts.push({ k: "lb", t: "块 B @2 MiB · 2 MiB", len: 2 * MB });
+    } else {
+      parts.push({ k: "buf", t: "（父张量：数据区，不在视图内）", len: BUFLEN, ghost: true });
+      parts.push({ k: "lb", t: "lb_storage 4 MiB（视图）", len: LBLEN });
+    }
+    for (var j = 0; j < parts.length; j++) {
+      var p = parts[j];
+      t2.push('<div class="cell ' + (p.ghost ? "buf" : p.k) +
+        '" style="flex:0 0 ' + pct(p.len).toFixed(4) + '%;opacity:' + (p.ghost ? ".45" : "1") + '">' +
+        '<span class="t">' + p.t + '</span></div>');
+    }
+  }
+  document.getElementById("track2").innerHTML = t2.join("");
+  document.getElementById("lbl2").innerHTML = st.sel2.length === 0
+    ? "② 尚未截取 —— <code>from_blob</code> 之后、<code>narrow</code> 之前"
+    : (st.sel2.indexOf("meta") >= 0
+        ? "② materialize 之后：lb_storage 内部再切出计划里的两块"
+        : "② lb_storage 的视图范围 —— <code>narrow(0, 16 MiB, 4 MiB)</code>");
+
+  var rows = [
+    { n: "Context 的 num_gpu_buffer_bytes", o: 0, l: BUFLEN + LBLEN, w: "EPBuffer: num_buffer_bytes + num_lb_buffer_bytes" },
+    { n: "数据区（dispatch/combine）", o: 0, l: BUFLEN, w: "calculate_buffer_size → 2 MB 对齐" },
+    { n: "lb_storage 视图", o: BUFLEN, l: LBLEN, w: "narrow(0, num_buffer_bytes, num_lb_buffer_bytes)" }
+  ];
+  if (st.sel2.indexOf("meta") >= 0) {
+    rows.push({ n: "lb 块 A", o: BUFLEN, l: 2 * MB, w: "allocator offset 0" });
+    rows.push({ n: "lb 块 B", o: BUFLEN + 2 * MB, l: 2 * MB, w: "allocator offset 2 MiB" });
+  }
+  var rh = [];
+  for (var r = 0; r < rows.length; r++) {
+    var w = rows[r];
+    rh.push('<tr' + (r === rows.length - 1 ? ' class="hl"' : '') + '><td>' + w.n + '</td>' +
+      '<td class="n">' + w.o.toLocaleString("en-US") + '</td>' +
+      '<td class="n">' + w.l.toLocaleString("en-US") + '</td><td>' + w.w + '</td></tr>');
+  }
+  document.getElementById("rows").innerHTML = rh.join("");
+
+  document.getElementById("detail").innerHTML =
+    '<div class="t">' + st.t + '</div><div class="b">' + st.b + '</div>';
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("tot").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  bufferBytes: BUFLEN,
+  lbBytes: LBLEN,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

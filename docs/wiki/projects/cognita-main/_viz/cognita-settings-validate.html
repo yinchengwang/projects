@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>_validate_values 的三条出口</title>
+<!-- viz: project=cognita_main feature=settings
+     source: backend/settings.py#_validate_values
+     source: backend/settings.py#Settings
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-err rect{fill:#f9e2dc;stroke:#c8705c;stroke-width:1.5}
+  .n-err text{font-size:10.5px;fill:#8a3a28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block;white-space:pre-wrap}
+  .explain .out{margin-top:6px;font-size:10.5px}
+  .explain .out.err{color:#8a3a28}
+  .explain .out.ok{color:#14705a}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>_validate_values —— 五段代码、三条出口</h2>
+<div class="sub">按「下一步」走一遍：从非字典拦截一直走到字段校验。红色节点是唯一会抛的建议位置，绿色是继续。</div>
+<svg id="flow" viewBox="0 0 760 560"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么只有一个校验器：</b>五段检查全在同一个 <code>mode="before"</code> 函数里顺序执行，
+  所以一次只报第一个错——修掉一个才会露出下一个。<b>after 校验器</b>在这里做不到，因为它拿到的已经是解析过的模型。
+</div>
+
+<script>
+// 节点：id / kind(box|dec|err|term) / x,y,w,h / text / sub
+var NODES = [
+  { id:"entry",  kind:"term", x:280, y:8,   w:200, h:38, text:"Settings(...) 构造，before 阶段" },
+  { id:"isdict", kind:"dec",  x:280, y:66,  w:200, h:54, text:"values 是 dict 吗" },
+  { id:"errtyp", kind:"err",  x:540, y:70,  w:200, h:44, text:"ValueError: Unexpected Pydantic v2 Validation" },
+  { id:"path",   kind:"dec",  x:270, y:140, w:220, h:54, text:"MODELS_CONFIG_PATH 非空吗" },
+  { id:"errpath",kind:"err",  x:20,  y:144, w:220, h:44, text:"ValueError: MODELS_CONFIG_PATH is not set" },
+  { id:"abs",    kind:"box",  x:270, y:214, w:220, h:44, text:"abspath 后写回 values", sub:"不查文件是否存在" },
+  { id:"derive", kind:"dec",  x:250, y:286, w:260, h:56, text:"TFY_HOST 有值 且 网关地址为空？" },
+  { id:"seturl", kind:"box",  x:540, y:292, w:200, h:44, text:"拼 <host>/api/llm 写回", sub:'rstrip("/") 后拼接' },
+  { id:"local",  kind:"dec",  x:250, y:364, w:260, h:56, text:"非本地 且 ML_REPO_NAME 为空？" },
+  { id:"errrepo",kind:"err",  x:20,  y:368, w:200, h:44, text:"ValueError: ML_REPO_NAME is not set" },
+  { id:"done",   kind:"term", x:280, y:448, w:200, h:38, text:"return values → 进字段校验" },
+  { id:"post",   kind:"box",  x:270, y:508, w:220, h:44, text:"pydantic 解析类型与嵌套模型", sub:"str→bool、JSON→MetadataStoreConfig" }
+];
+
+// 边：from/to / label / kind(normal|yes|no) / curve
+var EDGES = [
+  { from:"entry",  to:"isdict", label:"", kind:"normal" },
+  { from:"isdict", to:"path",   label:"是", kind:"yes" },
+  { from:"isdict", to:"errtyp", label:"否", kind:"no", curve:26 },
+  { from:"path",   to:"abs",    label:"是", kind:"yes" },
+  { from:"path",   to:"errpath",label:"否", kind:"no", curve:30 },
+  { from:"abs",    to:"derive", label:"", kind:"normal" },
+  { from:"derive", to:"seturl", label:"是", kind:"yes", curve:20 },
+  { from:"seturl", to:"local",  label:"", kind:"normal", curve:22 },
+  { from:"derive", to:"local",  label:"否", kind:"no" },
+  { from:"local",  to:"done",   label:"否", kind:"yes" },
+  { from:"local",  to:"errrepo",label:"是", kind:"no", curve:30 },
+  { from:"done",   to:"post",   label:"", kind:"normal" }
+];
+
+// 每一步：当前节点、说明、对应的源码片段、这一步的出口
+var STEPS = [
+  { node:"entry", title:"进入 before 校验器",
+    body:"pydantic 在字段校验之前把原始输入字典交给这个函数。此刻 METADATA_STORE_CONFIG 还是一串 JSON 文本，PROCESS_POOL_WORKERS 还是字符串 \"2\"，LOCAL 还是 \"true\"。所以这里只能用字典语义，不能假设任何类型。",
+    sym:"@model_validator(mode=\"before\")\n@classmethod\ndef _validate_values(cls, values: Dict[str, Any]) -> Dict[str, Any]:",
+    out:"", outKind:"" },
+  { node:"isdict", title:"第一段：只收 dict",
+    body:"守的不是业务，是构造入口。某些构造路径会传进来模型实例或别的对象，那时 values.get(...) 直接 AttributeError；这个检查把它换成一句能读的 ValueError。报错文本里那半句 Unexpected Pydantic v2 Validation 是留给搜索的关键词。",
+    sym:"if not isinstance(values, dict):\n    raise ValueError(f\"Unexpected Pydantic v2 Validation: values are of type {type(values)}\")",
+    out:"出口①：非字典 → ValueError", outKind:"err" },
+  { node:"path", title:"第二段：配置路径非空",
+    body:"判据是 not values.get(...)，所以空串与缺键走同一条路——这与 compose.env 里 ML_REPO_NAME='' 被当成「没填」是同一套判据。注意只用 not，没有做任何存在性检查。",
+    sym:"if not values.get(\"MODELS_CONFIG_PATH\"):\n    raise ValueError(\"MODELS_CONFIG_PATH is not set in the environment\")",
+    out:"出口②：没填 → ValueError（进程死在这里）", outKind:"err" },
+  { node:"abs", title:"第三段：转绝对路径并写回",
+    body:"abspath 对任何非空字符串都返回非空字符串，所以紧随其后的 if not models_config_path 恒假——那段写着 does not exist 的提示永远打不出来。真正的存在性失败在下游 open() 上以 FileNotFoundError 出现。",
+    sym:"models_config_path = os.path.abspath(values.get(\"MODELS_CONFIG_PATH\"))\nif not models_config_path:   # 恒假\n    raise ValueError(...)\nvalues[\"MODELS_CONFIG_PATH\"] = models_config_path",
+    out:"无出口：这是唯一一段纯转换", outKind:"" },
+  { node:"derive", title:"第四段：TFY_HOST 派生",
+    body:"两个条件都必须成立才派生：host 为空时不能拼（否则得到 /api/llm 这种没有主机的地址），已有值时不覆盖。rstrip('/') 只剥右边，所以 https://host/ 与 https://host 得到同一个结果。",
+    sym:"if tfy_host and not tfy_llm_gateway_url:\n    tfy_llm_gateway_url = f\"{tfy_host.rstrip('/')}/api/llm\"\n    values[\"TFY_LLM_GATEWAY_URL\"] = tfy_llm_gateway_url",
+    out:"无出口：派生键靠 extra=allow 存活", outKind:"" },
+  { node:"local", title:"第五段：本地模式豁免",
+    body:"一个 and 把两种失败并成一条消息。但这一半读的是原始字典，LOCAL 此时可能是字符串 \"false\"——非空字符串判真，于是整个 and 为假，检查被绕过；随后字段校验把它正确解析成 False。同一变量在流程两端有两种语义。",
+    sym:"if not values.get(\"LOCAL\", False) and not values.get(\"ML_REPO_NAME\", None):\n    raise ValueError(\"ML_REPO_NAME is not set in the environment\")",
+    out:"出口③：非本地且没填 → ValueError", outKind:"err" },
+  { node:"done", title:"return values，交给字段校验",
+    body:"校验器只管「有没有填」，剩下全是 pydantic 的事：字符串 \"true\" 转布尔、\"2\" 转整数、JSON 转 MetadataStoreConfig、缺失的可选字段取默认值。这一步才是类型错误的报错点。",
+    sym:"return values\n\n# 字段校验阶段：\n#   str \"true\"  → bool True\n#   JSON 文本   → MetadataStoreConfig(provider=\"prisma\")\n#   missing     → 取默认值 / 报 missing",
+    out:"进入 post：类型与嵌套模型在这里成形", outKind:"ok" },
+  { node:"post", title:"post 之后：settings 绑定完毕",
+    body:"模块级 settings = Settings() 这一行执行完，全局名才绑定。任何 from backend.settings import settings 的模块都会在 import 链上撞到这次构造——十一个导入点，没有任何一条路径能绕开。",
+    sym:"settings = Settings()   # backend/settings.py 最后一行",
+    out:"成功：进程带着完整配置继续启动", outKind:"ok" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+function anchor(n, side) {
+  if (side === "l") return { x:n.x, y:n.y + n.h / 2 };
+  if (side === "r") return { x:n.x + n.w, y:n.y + n.h / 2 };
+  if (side === "t") return { x:n.x + n.w / 2, y:n.y };
+  return { x:n.x + n.w / 2, y:n.y + n.h };
+}
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) return { d:"M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+                       mid:{ x:(from.x + to.x) / 2, y:(from.y + to.y) / 2 } };
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d:"M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid:{ x:(from.x + 2 * cx + to.x) / 4, y:(from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node;
+  var hotEdge = {};
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d:g.d, "class":"edge" + (hotEdge[i] ? " hot" : "") });
+    if (!hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x:g.mid.x, y:g.mid.y - 4,
+                           "class":"edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor":"middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var cls = "n-" + n.kind + (n.id === curNode ? " n-cur" : "");
+    var g = el("g", { "class":cls });
+    if (n.kind === "dec") {
+      g.appendChild(el("rect", { x:n.x + 16, y:n.y, width:n.w - 32, height:n.h, rx:8 }));
+      g.appendChild(el("text", { x:n.x + n.w / 2, y:n.y + n.h / 2 + 4, "text-anchor":"middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x:n.x, y:n.y, width:n.w, height:n.h, rx:n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      var tx = n.x + n.w / 2;
+      if (n.w > 210) {
+        // 长文本折两行：按空格切一半
+        var words = n.text.split(" ");
+        var half = Math.ceil(words.length / 2);
+        g.appendChild(el("text", { x:tx, y:n.y + n.h / 2 - 2, "text-anchor":"middle" }, words.slice(0, half).join(" ")));
+        g.appendChild(el("text", { x:tx, y:n.y + n.h / 2 + 12, "text-anchor":"middle" }, words.slice(half).join(" ")));
+      } else {
+        g.appendChild(el("text", { x:tx, y:ty, "text-anchor":"middle" }, n.text));
+      }
+      if (n.sub) {
+        g.appendChild(el("text", { x:tx, y:n.y + n.h - 7, "text-anchor":"middle",
+                                   "font-size":9, fill:"#5d716e",
+                                   "font-family":"Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "") +
+    (s.out ? '<div class="out ' + (s.outKind || "") + '">' + s.out + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一块对称内存里的三段：workspace / 数据区 / LB 区</title>
+<!-- viz: project=deepep feature=e-p-buffer
+     source: csrc/buffers/ep.hpp#num_workspace_bytes
+     source: csrc/buffers/ep.hpp#num_buffer_bytes
+     source: csrc/kernels/comm/context.cpp#buffer
+     source: deep_ep/include/deep_ep/layout/ep/workspace.cuh#EPSignals
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2a33;--muted:#6b7d88;--line:#dbe6ec;--paper:#f6fafc;
+    --c-ws:#cfe3f2;--c-ws-l:#3b7ea8;
+    --c-buf:#d5ecd9;--c-buf-l:#3f8a5c;
+    --c-lb:#f6e2c8;--c-lb-l:#b1793a;
+    --accent:#1f5d7a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px;line-height:1.6}
+
+  .presets{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
+  .presets button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+      padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .presets button:hover{border-color:#a9cfdd;color:var(--accent)}
+  .presets button.on{background:#1f5d7a;border-color:#1f5d7a;color:#fff}
+
+  .barwrap{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 12px 8px}
+  .bar{display:flex;height:78px;border-radius:6px;overflow:hidden;border:1px solid #c8d8e2;
+       box-shadow:inset 0 0 0 1px #fff}
+  .seg{position:relative;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       color:#1f3843;font-size:11px;line-height:1.35;transition:flex-basis .18s ease;cursor:pointer;
+       border-right:1px dashed rgba(31,56,67,.28)}
+  .seg:last-child{border-right:0}
+  .seg .nm{font-weight:700;font-size:11.5px}
+  .seg .sz{font-family:Consolas,monospace;font-size:10px;opacity:.85}
+  .seg.ws{background:linear-gradient(180deg,#e2eff8,var(--c-ws))}
+  .seg.buf{background:linear-gradient(180deg,#e6f4ea,var(--c-buf))}
+  .seg.lb{background:linear-gradient(180deg,#fbf0df,var(--c-lb))}
+  .seg.off{opacity:.45}
+  .seg.sel{box-shadow:inset 0 0 0 2.5px var(--accent)}
+  .seg.zero{flex:0 0 26px;background:repeating-linear-gradient(45deg,#fbf0df,#fbf0df 4px,#f4e6d2 4px,#f4e6d2 8px);
+            font-size:9.5px;color:#a17f55;cursor:default}
+  .axis{position:relative;height:22px;margin-top:5px;font-family:Consolas,monospace;font-size:9px;color:#7b8d97}
+  .tick{position:absolute;top:2px;transform:translateX(-50%);white-space:nowrap}
+  .tick::before{content:"";position:absolute;left:50%;top:-4px;width:1px;height:4px;background:#c3d5df}
+
+  table{width:100%;border-collapse:collapse;margin-top:13px;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:700;color:#3c5250;white-space:nowrap}
+  td.num{font-family:Consolas,monospace;font-size:10.5px;white-space:nowrap}
+  tr.hl td{background:#fffdf3}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:88px}
+  .detail .t{font-weight:700;color:#123f52;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:11.5px;line-height:1.72}
+  .detail code{font-family:Consolas,monospace;background:#eef4f8;padding:0 3px;border-radius:3px;font-size:10.5px}
+  .note{margin-top:10px;font-size:10.5px;color:#8698a2;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一块对称内存里的三段 —— 地址边界由谁决定</h2>
+<div class="sub">三段的长度来自三次独立计算：workspace = <code>sizeof(EPSignals)</code> 向 2 MB 取整；数据区 = <code>max(dispatch, combine)</code> 向 2 MB 取整；LB 区 = 计划字节数（可为 0）。C++ 侧只把它们加成一个长度去申请一块对称内存，之后靠指针算术切段。</div>
+
+<div class="presets" id="presets"></div>
+
+<div class="barwrap">
+  <div class="bar" id="bar"></div>
+  <div class="axis" id="axis"></div>
+</div>
+
+<table>
+  <thead><tr><th>段</th><th>起点偏移</th><th>长度（字节）</th><th>长度来源</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  点任意一段看它的长度怎么来的。总长度 = 三段之和，示例 2 的 8 卡配置下是 <b>38 MiB</b>：
+  22 MiB workspace + 16 MiB 数据区，没有 LB 区。<b>workspace 与小配置下的数据区同一个量级</b>——
+  它按 <code>kNumMaxChannels = 8 × 160 = 1280</code>、<code>kNumMaxRanks = 1024</code> 的上限预留，
+  不随实际 rank 数变。EPSignals 的字节数是按字段宽度手算的（无法在此编译 CUDA），
+  对齐后的结论 22 MiB 留有近 0.9 MiB 余量。
+</div>
+
+<script>
+var MB = 1024 * 1024;
+function align(x, g) { return Math.ceil(x / g) * g; }
+function fmt(n) {
+  if (n === 0) return "0";
+  if (n % MB === 0) return (n / MB) + " MiB";
+  return n.toLocaleString("en-US") + " B";
+}
+
+// ---- sizeof(EPSignals)：按字段宽度手算 ----
+// BarrierSignals(alignas 64) 16 → 64；notify_reduction int64[3072]；
+// scaleup_rank_expert_count int64[2][3072]；scaleup_atomic_sender_count int[1024]；
+// scaleout_rank_expert_count int[2][3072]；scaleout_channel_signaled_tail int64[1280][1024]；
+// channel_scaleup_tail int[1280][1024]；lb_chunk_idx_counter int；
+// lb_prepare_signals：BarrierSignals 64 + rdma_arrival_counter int64[1024]
+//   + num_tokens_per_rank_expert int[2][262144] + num_tokens_per_expert int[2048]
+//   + expert_token_offset int[2048] + physical_expert_idx int[262144]
+//   + psum int[262144] + block_expert_histogram int[262144] + ordinal int[262144]
+var MAXR = 1024, MAXE = 2048, MAXC = 1280, MAXP = 262144;
+var sig = 0;
+sig += 16;                                   // barrier_signals
+sig += 8 * (MAXR + MAXE);                    // notify_reduction
+sig += 8 * 2 * (MAXR + MAXE);                // scaleup_rank_expert_count
+sig += 4 * MAXR;                             // scaleup_atomic_sender_count
+sig += 4 * 2 * (MAXR + MAXE);                // scaleout_rank_expert_count
+sig = align(sig, 8);
+sig += 8 * MAXC * MAXR;                      // scaleout_channel_signaled_tail
+sig += 4 * MAXC * MAXR;                      // channel_scaleup_tail
+sig += 4;                                    // lb_chunk_idx_counter
+var lbprep = align(16, 64) + 8 * MAXR + 4 * 2 * MAXP + 4 * MAXE + 4 * MAXE + 4 * 4 * MAXP;
+sig = align(sig, 64) + lbprep;
+var WS_RAW = sig;
+var WS = align(WS_RAW, 2 * MB);
+
+// ---- TokenLayout 与 BufferLayout ----
+var TMA = 32, RDMA = 64;
+function tokenBytes(hiddenBytes, sfBytes, metaBytes) {
+  return align(align(hiddenBytes, TMA) + align(sfBytes, TMA) + align(metaBytes, TMA), RDMA);
+}
+function dispatchPerToken(c) {
+  var hb = c.hidden * (c.fp8 ? 1 : 2);
+  var sf = c.fp8 ? Math.ceil(c.hidden / 32) * 4 : 0;
+  var meta = c.topk * (4 + 4) + (1 + c.topk) * 4;
+  return tokenBytes(hb, sf, meta);
+}
+function combinePerToken(c) {
+  var hb = c.hidden * 2;
+  var meta = c.topk * (4 + 4);
+  return tokenBytes(hb, 0, meta);
+}
+function dispatchBytes(c) {
+  var mt = c.mt, per = dispatchPerToken(c);
+  var so = c.scaleout, su = c.scaleup, nvl = c.scaleup === c.nvlRanks;
+  if (so === 1) {
+    var sendR = nvl ? 0 : 1;
+    return sendR * mt * per + (su * so) * mt * per;
+  }
+  return su * (so * mt) * per + 1 * mt * per + so * (mt + MAXC) * per;
+}
+function combineBytes(c) {
+  var mt = c.mt, per = combinePerToken(c), so = c.scaleout, su = c.scaleup;
+  var nvl = c.scaleup === c.nvlRanks;
+  if (so === 1) {
+    var tokIn = Math.min(su * so, c.topk);
+    var sendR = nvl ? 0 : (su * so);
+    return sendR * mt * per + tokIn * mt * per;
+  }
+  return Math.min(su, c.topk) * (so * mt) * per
+       + 1 * (so * (mt + MAXC)) * per
+       + Math.min(so, c.topk) * mt * per;
+}
+function bufferBytes(c) {
+  var d = dispatchBytes(c), k = combineBytes(c);
+  return { disp: d, comb: k, raw: Math.max(d, k), aligned: align(Math.max(d, k), 2 * MB) };
+}
+
+var CONFIGS = [
+  { name: "单机 8 卡 · hidden 7168 · bf16 · topk 8 · 128 tok",
+    c: { hidden: 7168, mt: 128, topk: 8, fp8: false, scaleout: 1, scaleup: 8, nvlRanks: 8 },
+    lb: 4 * MB },
+  { name: "单机 8 卡 · 同上但关掉 LB 区",
+    c: { hidden: 7168, mt: 128, topk: 8, fp8: false, scaleout: 1, scaleup: 8, nvlRanks: 8 },
+    lb: 0 },
+  { name: "双节点 16 卡 · hybrid · scaleout 2 × scaleup 8",
+    c: { hidden: 7168, mt: 128, topk: 8, fp8: false, scaleout: 2, scaleup: 8, nvlRanks: 8 },
+    lb: 2 * MB },
+  { name: "单机 8 卡 · 开 FP8 dispatch",
+    c: { hidden: 7168, mt: 128, topk: 8, fp8: true, scaleout: 1, scaleup: 8, nvlRanks: 8 },
+    lb: 4 * MB }
+];
+
+var SEGS = [
+  { key: "ws", cls: "ws", nm: "workspace", src: "sizeof(EPSignals) → 2 MB 对齐" },
+  { key: "buf", cls: "buf", nm: "dispatch/combine", src: "max(dispatch, combine) → 2 MB 对齐" },
+  { key: "lb", cls: "lb", nm: "LB 区", src: "计划字节数或调用方直给（可为 0）" }
+];
+
+var cur = 0, sel = 0;
+
+function state(i) {
+  var cfg = CONFIGS[i];
+  var b = bufferBytes(cfg.c);
+  var lengths = { ws: WS, buf: b.aligned, lb: cfg.lb };
+  var offsets = { ws: 0, buf: WS, lb: WS + b.aligned };
+  return { cfg: cfg, b: b, lengths: lengths, offsets: offsets,
+           total: WS + b.aligned + cfg.lb };
+}
+
+function renderPresets() {
+  var out = [];
+  for (var i = 0; i < CONFIGS.length; i++) {
+    out.push('<button type="button" data-i="' + i + '"' +
+      (i === cur ? ' class="on"' : '') + '>' + CONFIGS[i].name + '</button>');
+  }
+  document.getElementById("presets").innerHTML = out.join("");
+  var btns = document.getElementById("presets").getElementsByTagName("button");
+  for (var k = 0; k < btns.length; k++) {
+    btns[k].addEventListener("click", (function (idx) {
+      return function () { cur = idx; sel = 0; render(); };
+    })(k));
+  }
+}
+
+function render() {
+  var s = state(cur), out = [];
+  var pxPerByte = 100 / s.total;
+  for (var i = 0; i < SEGS.length; i++) {
+    var seg = SEGS[i], len = s.lengths[seg.key];
+    if (len === 0) {
+      out.push('<div class="seg zero" data-k="' + seg.key + '" title="长度为 0，这一段不存在">—</div>');
+      continue;
+    }
+    var pct = (len / s.total) * 100;
+    out.push('<div class="seg ' + seg.cls + (i === sel ? " sel" : "") +
+      '" data-k="' + seg.key + '" style="flex:0 0 ' + pct.toFixed(4) + '%">' +
+      '<span class="nm">' + seg.nm + '</span><span class="sz">' + fmt(len) + '</span></div>');
+  }
+  document.getElementById("bar").innerHTML = out.join("");
+
+  // 刻度：段边界 + 总量
+  var marks = [0, s.offsets.buf, s.offsets.lb, s.total];
+  var ax = [];
+  for (var m = 0; m < marks.length; m++) {
+    var p = (marks[m] / s.total) * 100;
+    if (m > 0 && marks[m] === marks[m - 1]) continue;
+    ax.push('<span class="tick" style="left:' + p.toFixed(4) + '%">' +
+      (marks[m] === 0 ? "0" : fmt(marks[m])) + '</span>');
+  }
+  document.getElementById("axis").innerHTML = ax.join("");
+
+  var rows = [];
+  for (var r = 0; r < SEGS.length; r++) {
+    var g = SEGS[r];
+    rows.push('<tr' + (r === sel ? ' class="hl"' : '') + '><td>' + g.nm + '</td>' +
+      '<td class="num">' + s.offsets[g.key].toLocaleString("en-US") + '</td>' +
+      '<td class="num">' + s.lengths[g.key].toLocaleString("en-US") + '</td>' +
+      '<td>' + g.src + '</td></tr>');
+  }
+  rows.push('<tr><td><b>合计（num_sym_bytes）</b></td><td class="num">0</td>' +
+    '<td class="num"><b>' + s.total.toLocaleString("en-US") + '</b></td>' +
+    '<td>一次 ncclMemAlloc + 一次窗口注册</td></tr>');
+  document.getElementById("rows").innerHTML = rows.join("");
+
+  var segs = document.getElementById("bar").getElementsByClassName("seg");
+  for (var q = 0; q < segs.length; q++) {
+    segs[q].addEventListener("click", (function (node) {
+      return function () {
+        var k = node.getAttribute("data-k");
+        if (k === "lb" && s.lengths.lb === 0) return;
+        for (var z = 0; z < SEGS.length; z++) if (SEGS[z].key === k) sel = z;
+        render();
+      };
+    })(segs[q]));
+  }
+
+  document.getElementById("detail").innerHTML = explain(SEGS[sel].key, s);
+}
+
+function explain(key, s) {
+  var c = s.cfg.c;
+  if (key === "ws") {
+    return '<div class="t">workspace：' + fmt(s.lengths.ws) + '，由结构体大小唯一决定</div>' +
+      '<div class="b"><code>num_workspace_bytes = align(sizeof(EPSignals), 2 MB)</code>。' +
+      '手算的原始大小是 ' + WS_RAW.toLocaleString("en-US") + ' 字节（约 ' +
+      (WS_RAW / MB).toFixed(2) + ' MiB），2 MB 对齐后 ' + fmt(WS) + '。' +
+      '体积主力是两张 <code>[1280][1024]</code> 表：<code>int64</code> 的 ' +
+      '<code>scaleout_channel_signaled_tail</code> 占 10 MiB，<code>int</code> 的 ' +
+      '<code>channel_scaleup_tail</code> 占 5 MiB；<code>LBPrepareSignals</code> 里五张 ' +
+      '<code>262144</code> 项的表再加 6 MiB。<b>它不是配置项</b>——改 rank 数、改专家数都不会让它变，' +
+      '因为它按 <code>kNumMaxRanks = 1024</code> 与 <code>kNumMaxChannels = 1280</code> 的上限预留。</div>';
+  }
+  if (key === "buf") {
+    return '<div class="t">数据区：' + fmt(s.lengths.buf) + '，取两阶段布局的较大者</div>' +
+      '<div class="b">dispatch 布局 ' + s.b.disp.toLocaleString("en-US") + ' B，combine 布局 ' +
+      s.b.comb.toLocaleString("en-US") + ' B，取大者 ' + s.b.raw.toLocaleString("en-US") +
+      ' B 再向 2 MB 对齐成 ' + fmt(s.b.aligned) + '。单 token 的 dispatch 布局是 ' +
+      dispatchPerToken(c) + ' B、combine 是 ' + combinePerToken(c) + ' B（含 TMA 32 B 与 RDMA 64 B 两级抹平）。' +
+      '注意 <b>两个阶段只差 ' + Math.abs(s.b.disp - s.b.comb).toLocaleString("en-US") +
+      ' 字节，却因为对齐要多占整整一个 2 MB 台阶</b>——有效槽位只占 ' +
+      ((Math.max(s.b.disp, s.b.comb) / s.lengths.buf) * 100).toFixed(1) + '%。' +
+      '这条布局里 <code>scaleout = ' + c.scaleout + ' / scaleup = ' + c.scaleup + '</code>' +
+      (c.scaleout === 1 ? '，直连模式' + (c.scaleup === c.nvlRanks ? '且 scaleup 域就是 NVLink 域，发送段长度为 0' : '') : '，混合模式三段首尾相接') + '。</div>';
+  }
+  return '<div class="t">LB 区：' + fmt(s.lengths.lb) + '，负载均衡的交换场地</div>' +
+    '<div class="b"><code>num_lb_buffer_bytes</code> 单独传，与数据区解耦，可以是 0（表示关掉 LB）。' +
+    '它同样要 2 MB 对齐——所以一个只需要 100 KB 的计划也要占 2 MiB。' +
+    'C++ 侧它根本不是独立一段：<code>Context</code> 收到的是 <code>num_buffer_bytes + num_lb_buffer_bytes</code> ' +
+    '这一个合并长度，LB 区只是 <code>from_blob</code> 之后 <code>narrow(0, num_buffer_bytes, num_lb_buffer_bytes)</code> ' +
+    '截出来的尾段视图，偏移恰好是数据区长度。</div>';
+}
+
+renderPresets();
+render();
+window.__viz = {
+  configs: CONFIGS,
+  setConfig: function (i) { cur = Math.max(0, Math.min(CONFIGS.length - 1, i)); sel = 0; render(); },
+  setSegment: function (i) { sel = Math.max(0, Math.min(2, i)); render(); },
+  state: function () { var s = state(cur); return { lengths: s.lengths, offsets: s.offsets, total: s.total, workspaceRaw: WS_RAW }; }
+};
+</script>
+</body>
+</html>

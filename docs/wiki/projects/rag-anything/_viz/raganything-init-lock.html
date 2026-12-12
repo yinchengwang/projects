@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>初始化锁下的推进：检查 → 建实例 → 建缓存 → 装处理器</title>
+<!-- viz: project=rag_anything feature=r-a-g-anything
+     source: raganything/raganything.py#_initialize_lightrag
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;--bad:#b3563f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .rail{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:10px}
+  .chip{border:1px solid var(--line);border-radius:5px;background:#fff;padding:3px 7px;
+        font:10px/1.5 Consolas,monospace;color:#6c807c;cursor:pointer;transition:all .12s}
+  .chip:hover{border-color:#bfe4d7;color:var(--accent)}
+  .chip.done{background:#e8f3ee;border-color:#a8cfbb;color:#2f7a5e}
+  .chip.cur{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .chip.bad{background:#fbe9e4;border-color:#dba898;color:#8a3a28}
+
+  .fields{border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);overflow:hidden}
+  .frow{display:flex;align-items:stretch;border-bottom:1px solid #dbe8e4}
+  .frow:last-child{border-bottom:0}
+  .fname{flex:0 0 210px;padding:5px 9px;font:10.5px/1.5 Consolas,monospace;color:#3d5a55;
+         background:#eef4f2;border-right:1px solid #dbe8e4;display:flex;align-items:center}
+  .fval{flex:1;padding:5px 9px;font:11px/1.5 Consolas,monospace;color:#25423c;
+        display:flex;align-items:center;gap:7px;transition:background .18s,box-shadow .18s}
+  .fval .v{color:#123f39}
+  .fval .nil{color:#a8b6b3;font-style:italic}
+  .fval .ok{color:#2f7a5e;font-weight:700}
+  .fval .err{color:var(--bad);font-weight:700}
+  .frow.hot{background:#fdf1ec}
+  .frow.hot .fval{background:#fdf1ec;box-shadow:inset 3px 0 0 var(--hot-line)}
+  .tag{font:9px/1 Consolas,monospace;border-radius:3px;padding:2px 4px;border:1px solid var(--line);
+       background:#fff;color:#7b8f8b}
+  .tag.w{background:#fbe9e4;border-color:#e0b9ab;color:#8a3a28}
+  .tag.g{background:#e8f3ee;border-color:#a8cfbb;color:#2f7a5e}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .explain .ret{margin-top:6px;font-size:10.5px;font-family:Consolas,monospace;color:#25423c}
+  .explain .ret b{color:#8a3a28}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>锁里发生了什么：九步，每步只改一处</h2>
+<div class="sub">橙色行是这一步动过的字段。注意<b>赋值永远发生在 await 之后</b>——失败才能被重试。</div>
+
+<div class="rail" id="rail"></div>
+<div class="fields" id="fields"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" id="next" class="primary">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">9</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  九步全部在 <code>_initialization_lock</code> 内完成。第 5 步到第 8 步之间，对象里能看到「lightrag 已建、存储未就绪」的
+  中间态——锁的作用就是不让别人看见它。<b>自建路径在第 3 步之后若失败，下一轮会改走预置分支</b>，
+  靠 <code>_storages_status</code> 补完剩下的部分。
+</div>
+
+<script>
+var INIT = {
+  parser_flag: "False",
+  lightrag: null,
+  storages: "—",
+  parse_cache: null,
+  mm_cache: null,
+  processors: 0,
+  result: null
+};
+
+var STEPS = [
+  { title: "起点：没人进来过",
+    body: "对象刚构造完。解析器实例有了（doc_parser），但安装没验过；lightrag 字段是 None（除非调用方预置了）；两个缓存与处理器都还没有。锁空闲。",
+    sym: "RAGAnything.__post_init__", ret: null, hot: [],
+    patch: {} },
+
+  { title: "第 1 步：拿锁",
+    body: "_ensure_lightrag_initialized 的两行里第一行生效：async with self._initialization_lock。第二个并发调用方会在这里阻塞，而不是进去各跑一遍。",
+    sym: "async with self._initialization_lock:", ret: null, hot: ["parser_flag"],
+    patch: {} },
+
+  { title: "第 2 步：验解析器，成功才置真",
+    body: "check_installation() 返回 True，紧接着才把 _parser_installation_checked 置真。这两行的顺序是整页最关键的一处：写在检查之前，一次「没装」就会被永久记住，装完也起不来。",
+    sym: "self._parser_installation_checked = True", ret: null, hot: ["parser_flag"],
+    patch: { parser_flag: "True" } },
+
+  { title: "第 3 步：必需函数闸门",
+    body: "llm_model_func 与 embedding_func 两条 is None 检查。任一为空就立刻 return {\"success\": False, \"error\": ...}——注意是返回字典，不是抛异常。所以调用方必须每次检查返回值。",
+    sym: "if self.llm_model_func is None: return {...}", ret: null, hot: [] ,
+    patch: {} },
+
+  { title: "第 4 步：建 LightRAG 实例",
+    body: "lightrag_params 先装 working_dir / llm_model_func / embedding_func 三个默认值，再 update(lightrag_kwargs)——所以用户透传的参数可以覆盖它们，包括 working_dir。字段在这一步变成非 None。",
+    sym: "self.lightrag = LightRAG(**lightrag_params)", ret: null, hot: ["lightrag"],
+    patch: { lightrag: "LightRAG(未初始化)", storages: "CREATED" } },
+
+  { title: "第 5 步：初始化存储（最脆的窗口）",
+    body: "await self.lightrag.initialize_storages() 再 await initialize_pipeline_status(workspace=...)。这一步要连后端，可能几十毫秒到几十秒，期间锁一直被持有。此刻字段里是「有 lightrag、没就绪存储」——锁保证别人看不见。",
+    sym: "await self.lightrag.initialize_storages()", ret: null, hot: ["storages"],
+    patch: { storages: "INITIALIZED" } },
+
+  { title: "第 6 步：建 parse_cache，先 initialize 再赋值",
+    body: "用 lightrag.key_string_value_json_storage_cls 开 namespace=parse_cache，await initialize() 成功之后才写进 self.parse_cache。这一步失败时字段仍是 None，下一轮会重跑——仓库里有测试钉住「失败一次后调用计数变成 2」。",
+    sym: "await parse_cache.initialize(); self.parse_cache = parse_cache",
+    ret: null, hot: ["parse_cache"],
+    patch: { parse_cache: "KV(namespace=parse_cache)" } },
+
+  { title: "第 7 步：建 multimodal_status_cache",
+    body: "同构，namespace=multimodal_status。它排在后面，所以第 6 步失败时它连创建机会都没有。两个缓存都挂在门面上而不是 LightRAG 上，因为它们是编排层的状态。",
+    sym: "await multimodal_status_cache.initialize(); self.multimodal_status_cache = ...",
+    ret: null, hot: ["mm_cache"],
+    patch: { mm_cache: "KV(namespace=multimodal_status)" } },
+
+  { title: "第 8 步：装处理器（先清空再逐个填）",
+    body: "_initialize_processors 开头就 self.modal_processors = {}，之后按 config 逐个塞 image/table/equation/audio/video，最后无条件塞 generic，并把 _instance_prompts 分发给每个处理器。这一步若抛异常，字典可能已经部分填充——下一轮预置分支的 if not self.modal_processors 会为假，不再重装。",
+    sym: "self._initialize_processors()", ret: null, hot: ["processors"],
+    patch: { processors: 6 } },
+
+  { title: "第 9 步：返回成功并释放锁",
+    body: "return {\"success\": True}，async with 退出时释放锁。排队的第二个调用方醒来，走预置分支：_storages_status 已是 INITIALIZED、两个缓存非 None、modal_processors 非空，四组条件全为假，只做几次属性访问就返回成功。",
+    sym: "return {\"success\": True}", ret: "{\"success\": True}", hot: ["result"],
+    patch: { result: "success" } }
+];
+
+var index = 0;
+
+function stateAt(i) {
+  var s = JSON.parse(JSON.stringify(INIT));
+  for (var k = 0; k <= i; k++) {
+    var p = STEPS[k].patch || {};
+    for (var key in p) { if (Object.prototype.hasOwnProperty.call(p, key)) s[key] = p[key]; }
+  }
+  return s;
+}
+
+var FIELDS = [
+  { k: "parser_flag", label: "_parser_installation_checked" },
+  { k: "lightrag", label: "lightrag" },
+  { k: "storages", label: "lightrag._storages_status.name" },
+  { k: "parse_cache", label: "parse_cache" },
+  { k: "mm_cache", label: "multimodal_status_cache" },
+  { k: "processors", label: "len(modal_processors)" },
+  { k: "result", label: "返回值" }
+];
+
+function cell(k, v) {
+  if (v === null) return '<span class="nil">None</span>';
+  if (k === "parser_flag") return v === "True" ? '<span class="v">True</span><span class="tag g">已验</span>'
+                                               : '<span class="v">False</span><span class="tag w">未验</span>';
+  if (k === "lightrag") return '<span class="v">' + v + "</span>";
+  if (k === "storages") return v === "INITIALIZED" ? '<span class="ok">INITIALIZED</span>'
+                                                   : '<span class="v">' + v + "</span>";
+  if (k === "parse_cache" || k === "mm_cache") return '<span class="v">' + v + "</span>";
+  if (k === "processors") return '<span class="v">' + v + "</span>" + (v > 0 ? '<span class="tag g">已装</span>' : '<span class="tag w">空</span>');
+  if (k === "result") return v === "success" ? '<span class="ok">{"success": True}</span>' : '<span class="v">' + v + "</span>";
+  return '<span class="v">' + v + "</span>";
+}
+
+function render() {
+  var s = stateAt(index);
+  var hot = STEPS[index].hot || [];
+  document.getElementById("fields").innerHTML = FIELDS.map(function (f) {
+    var on = hot.indexOf(f.k) >= 0 ? " hot" : "";
+    return '<div class="frow' + on + '"><div class="fname">' + f.label + "</div>" +
+      '<div class="fval">' + cell(f.k, s[f.k]) + "</div></div>";
+  }).join("");
+
+  document.getElementById("rail").innerHTML = STEPS.map(function (st, i) {
+    var cls = i < index ? "chip done" : (i === index ? "chip cur" : "chip");
+    return '<span class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步：' + st.title + '">' +
+      (i + 1) + "</span>";
+  }).join("");
+
+  var step = STEPS[index];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>" +
+    (step.ret ? '<div class="ret">→ ' + step.ret + "</div>" : "");
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+
+var timer = null;
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1500);
+});
+document.getElementById("rail").addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+render();
+window.__viz = {
+  steps: STEPS,
+  go: function (i) { index = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  state: function (i) { return stateAt(i === undefined ? index : i); }
+};
+</script>
+</body>
+</html>

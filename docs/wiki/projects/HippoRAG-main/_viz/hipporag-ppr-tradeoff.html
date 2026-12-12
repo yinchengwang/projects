@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两个已校验参数的取舍：passage_node_weight 与 damping</title>
+<!-- viz: project=hipporag_main feature=base-config
+     source: src/hipporag/HippoRAG.py#get_top_k_weights
+     source: src/hipporag/HippoRAG.py#run_ppr
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panes{display:flex;gap:14px;flex-wrap:wrap}
+  .pane{flex:1 1 320px;min-width:300px}
+  .pane h3{font-size:12px;margin:0 0 2px;color:#123f39}
+  .pane .cap{font-size:10.5px;color:var(--muted);margin-bottom:4px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9px;fill:#123f39;font-weight:700}
+  .cursor{stroke:#d0604f;stroke-width:1;stroke-dasharray:3 3}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block;white-space:pre-wrap}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.7}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两个被 validate 检查的参数，各自让步给谁</h2>
+<div class="sub">左：passage_node_weight 抬高会把 PPR 的种子质量从实体推向段落。右：damping 抬高会让质量在图上多走几跳。两条曲线都由代码里的算式直接推出，不是基准测出来的数。</div>
+
+<div class="panes">
+  <div class="pane">
+    <h3>passage_node_weight：种子质量怎么分</h3>
+    <div class="cap">横轴 w ∈ [0, 0.5]，默认 0.05。纵轴是归一化后的份额。</div>
+    <svg id="plotA" viewBox="0 0 340 220"></svg>
+    <div class="legend">
+      <span class="l1"><i></i>段落种子份额 w/(1+w)</span>
+      <span class="l2"><i></i>实体/事实种子份额 1/(1+w)</span>
+    </div>
+  </div>
+  <div class="pane">
+    <h3>damping：质量能在图上走多远</h3>
+    <div class="cap">横轴 d ∈ (0, 1)，默认 0.5。纵轴是两个由 d 直接算出的量。</div>
+    <svg id="plotB" viewBox="0 0 340 220"></svg>
+    <div class="legend">
+      <span class="l1"><i></i>期望传播跳数 1/(1-d)</span>
+      <span class="l2"><i></i>3 跳后残留种子质量 d³</span>
+    </div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么这两个参数值得画</b>：它们都被 <code>validate()</code> 检查（w 不能为负、d 必须落在开区间），
+  但检查只保证「不违法」，不保证「好用」。真正决定效果的是<b>份额</b>与<b>跳数</b>这两个单调关系——
+  用文字写「调大更依赖图结构」等于没说，读者需要看到 default 落在曲线的哪个位置。
+</div>
+
+<script>
+var NS = "http://www.w3.org/2000/svg";
+var W = 340, H = 220;
+var PAD = { l: 42, r: 16, t: 16, b: 40 };
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+// —— 左图：passage_node_weight ——
+var W_MAX = 0.5;
+function sharePassage(w) { return w / (1 + w); }
+function sharePhrase(w)  { return 1 / (1 + w); }
+
+// —— 右图：damping ——
+var D_MIN = 0.01, D_MAX = 0.99;
+function expectedHops(d) { return 1 / (1 - d); }
+function residual(d)     { return Math.pow(d, 3); }
+
+function axX(v, lo, hi) { return PAD.l + (v - lo) / (hi - lo) * (W - PAD.l - PAD.r); }
+function axY(v, lo, hi) { return H - PAD.b - (v - lo) / (hi - lo) * (H - PAD.t - PAD.b); }
+
+function drawFrame(svg, xTicks, yTicks, xLab, yLab, xlo, xhi, ylo, yhi, xfmt) {
+  for (var g = 0; g <= 4; g++) {
+    var y = PAD.t + g * (H - PAD.t - PAD.b) / 4;
+    svg.appendChild(el("line", { x1: PAD.l, y1: y, x2: W - PAD.r, y2: y, "class": "grid" }));
+  }
+  yTicks.forEach(function (v) {
+    svg.appendChild(el("text", { x: PAD.l - 5, y: axY(v, ylo, yhi) + 3,
+                                 "class": "axis-lab", "text-anchor": "end" }, String(v)));
+  });
+  xTicks.forEach(function (v) {
+    svg.appendChild(el("text", { x: axX(v, xlo, xhi), y: H - PAD.b + 13,
+                                 "class": "axis-lab", "text-anchor": "middle" },
+                       xfmt ? xfmt(v) : String(v)));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: (PAD.l + W - PAD.r) / 2, y: H - 6,
+                               "class": "axis-lab", "text-anchor": "middle" }, xLab));
+  svg.appendChild(el("text", { x: 10, y: PAD.t + 9, "class": "axis-lab" }, yLab));
+}
+
+function plotA(hiW) {
+  var svg = document.getElementById("plotA");
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  drawFrame(svg, [0, 0.1, 0.2, 0.3, 0.4, 0.5], [0, 0.25, 0.5, 0.75, 1],
+            "w = passage_node_weight", "份额", 0, W_MAX, 0, 1,
+            function (v) { return v.toFixed(1); });
+
+  function path(fn, cls) {
+    var d = [];
+    for (var i = 0; i <= 60; i++) {
+      var w = W_MAX * i / 60;
+      d.push((i ? "L" : "M") + axX(w, 0, W_MAX) + "," + axY(fn(w), 0, 1));
+    }
+    svg.appendChild(el("path", { d: d.join(" "), "class": cls }));
+  }
+  path(sharePassage, "line1");
+  path(sharePhrase, "line2");
+
+  // 默认值 0.05 与当前步高亮值
+  var marks = [{ w: 0.05, lab: "默认 0.05 → 段落 " + (sharePassage(0.05) * 100).toFixed(1) + "%" }];
+  if (hiW != null && Math.abs(hiW - 0.05) > 1e-9) {
+    marks.push({ w: hiW, lab: "本步 w=" + hiW.toFixed(2) + " → 段落 " + (sharePassage(hiW) * 100).toFixed(1) + "%" });
+  }
+  marks.forEach(function (m, idx) {
+    var x = axX(m.w, 0, W_MAX);
+    svg.appendChild(el("line", { x1: x, y1: PAD.t, x2: x, y2: H - PAD.b, "class": "cursor" }));
+    svg.appendChild(el("circle", { cx: x, cy: axY(sharePassage(m.w), 0, 1), r: 4,
+                                   "class": "marker" }));
+    svg.appendChild(el("text", { x: Math.min(x + 6, W - PAD.r - 4), y: PAD.t + 12 + idx * 13,
+                                 "class": "marker-lab",
+                                 "text-anchor": x > W / 2 ? "end" : "start" }, m.lab));
+  });
+}
+
+function plotB(hiD) {
+  var svg = document.getElementById("plotB");
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  drawFrame(svg, [0, 0.25, 0.5, 0.75, 1], ["0", "2", "4", "6", "8"],
+            "d = damping", "跳数 / 份额 ×8", D_MIN, D_MAX, 0, 8,
+            function (v) { return v.toFixed(2); });
+
+  // 期望跳数 1/(1-d) 在 d→1 时发散，截到 8 跳
+  var d1 = [];
+  var d2 = [];
+  for (var i = 0; i <= 80; i++) {
+    var d = D_MIN + (D_MAX - D_MIN) * i / 80;
+    var hops = Math.min(expectedHops(d), 8);
+    d1.push((i ? "L" : "M") + axX(d, D_MIN, D_MAX) + "," + axY(hops, 0, 8));
+    d2.push((i ? "L" : "M") + axX(d, D_MIN, D_MAX) + "," + axY(residual(d) * 8, 0, 8));
+  }
+  svg.appendChild(el("path", { d: d1.join(" "), "class": "line1" }));
+  svg.appendChild(el("path", { d: d2.join(" "), "class": "line2" }));
+
+  var marks = [{ d: 0.5, lab: "默认 0.5 → " + expectedHops(0.5).toFixed(1) + " 跳" }];
+  if (hiD != null && Math.abs(hiD - 0.5) > 1e-9) {
+    marks.push({ d: hiD, lab: "本步 d=" + hiD.toFixed(2) + " → " +
+                 expectedHops(hiD).toFixed(1) + " 跳，残留 " + (residual(hiD) * 100).toFixed(0) + "%" });
+  }
+  marks.forEach(function (m, idx) {
+    var x = axX(m.d, D_MIN, D_MAX);
+    svg.appendChild(el("line", { x1: x, y1: PAD.t, x2: x, y2: H - PAD.b, "class": "cursor" }));
+    svg.appendChild(el("circle", { cx: x, cy: axY(Math.min(expectedHops(m.d), 8), 0, 8), r: 4, "class": "marker" }));
+    svg.appendChild(el("circle", { cx: x, cy: axY(residual(m.d) * 8, 0, 8), r: 4, "class": "marker2" }));
+    svg.appendChild(el("text", { x: Math.min(x + 6, W - PAD.r - 4), y: PAD.t + 12 + idx * 13,
+                                 "class": "marker-lab",
+                                 "text-anchor": x > W / 2 ? "end" : "start" }, m.lab));
+  });
+}
+
+var STEPS = [
+  { w: null, d: null,
+    title: "① 两个参数的默认值：w=0.05、d=0.5",
+    body: "w=0.05 意味着段落种子的份额只有 4.8%——PPR 的重心几乎全在实体与事实节点上。d=0.5 意味着平均走 2 跳。这两个默认值共同表达了一个立场：HippoRAG 相信图结构，只用稠密检索的结果做一点点纠偏。",
+    sym: "passage_weights[i] = normalized_dpr_score * passage_node_weight\npagerank(..., damping=damping, reset=node_weights)" },
+  { w: 0.05, d: null,
+    title: "② w 抬到 0.2：段落份额 16.7%，仍是少数",
+    body: "份额按 w/(1+w) 走，不是线性。w 从 0.05 抬到 0.2（4 倍）只把份额从 4.8% 抬到 16.7%。要过半必须 w>1，而 validate 只拦「负数」，不拦大值——所以这个参数真正的护栏是效果而不是校验。抬高它等于更信任 DPR、更少依赖事实链，在多跳问题上会掉分。",
+    sym: "w/(1+w) 在 w=0.2 时为 0.167" },
+  { w: null, d: 0.8,
+    title: "③ d 抬到 0.8：期望 5 跳，但种子残留只剩 51%",
+    body: "1/(1-d) 是几何分布的期望跳数，d=0.8 时是 5 跳——质量能在图上跑得更远，这对多跳有好处。但同一个 d 也让「回到种子」的概率变成 d³=51%（3 跳后），超过 5 跳就只剩 33%。所以 damping 不是越大越好：它把「扩散」和「聚焦」绑在同一个旋钮上。",
+    sym: "expected_hops = 1/(1-d)；residual_after_k = d^k" },
+  { w: null, d: 0.99,
+    title: "④ d=0.99：期望 100 跳，曲线已经发散",
+    body: "validate 允许 0.99（只要严格小于 1），但 1/(1-d) 已经跳到 100 跳。igraph 的 prpack 会算到收敛，代价是迭代次数暴涨，而且结果会退化成近似全局 PageRank——种子分布被冲淡，个性化消失。这就是「开区间只保证数学上有定义，不保证工程上可用」的典型：护栏在 validate，责任在调用者。",
+    sym: "if not 0 < self.damping < 1:  # 0.99 合法，但期望 100 跳" }
+];
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  plotA(s.w);
+  plotB(s.d);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  sharePassage: sharePassage,
+  sharePhrase: sharePhrase,
+  expectedHops: expectedHops,
+  residual: residual,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

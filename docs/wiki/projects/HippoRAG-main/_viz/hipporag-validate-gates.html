@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BaseConfig.validate 的 20 道门</title>
+<!-- viz: project=hipporag_main feature=base-config
+     source: src/hipporag/utils/config_utils.py#validate
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;--dead:#b9c7c3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{fill:#14513f;font-weight:600}
+  .n-box text,.n-dec text{fill:#173d37}
+  .n-box text,.n-dec text,.n-term text{font-size:11px}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.34}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block;white-space:pre-wrap}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.7}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>validate() 的 20 道门：四类规则在哪一步分叉</h2>
+<div class="sub">每一步高亮一条规则类别。走到「不通过」就往右拐成 ValueError，走完 20 道才轮到末尾的 save_dir 派生。</div>
+
+<svg id="flow" viewBox="0 0 720 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么有的配置错误在构造期就炸、有的要等联网？
+  答案在节点形状上——<b>方框</b>是「看字段自己就能判」的规则（枚举、区间），
+  <b>菱形</b>是「要看两个字段的关系」的依赖判定（Azure 的存在性），
+  而<b>虚线灰框</b>是本函数<b>不</b>负责的协议层校验，它在 llm/openai_utils.py 里。
+</div>
+
+<script>
+var NODES = [
+  { id: "start",  kind: "term", x: 250, y: 12,  w: 220, h: 42, text: "BaseConfig 构造 / 二次 validate()", sub: "__post_init__ 或 HippoRAG" },
+  { id: "enum",   kind: "box",  x: 250, y: 84,  w: 220, h: 46, text: "枚举白名单（2 条）", sub: "openie_mode · embedding_provider" },
+  { id: "num",    kind: "box",  x: 250, y: 158, w: 220, h: 46, text: "数值下界 / 开闭区间（13 条）", sub: "damping 开区间 · temperature [0,2]" },
+  { id: "azure",  kind: "dec",  x: 240, y: 232, w: 240, h: 64, text: "有 Azure 版本/部署名？" },
+  { id: "hasEpt", kind: "dec",  x: 240, y: 324, w: 240, h: 64, text: "对应 endpoint 存在？" },
+  { id: "single", kind: "box",  x: 250, y: 420, w: 220, h: 44, text: "单值强制：num_gen_choices == 1", sub: "其余消费方假设一次一答" },
+  { id: "derive", kind: "term", x: 500, y: 420, w: 196, h: 44, text: "派生 save_dir（仅 None 时）", sub: "outputs / outputs/<dataset>" },
+  { id: "fail",   kind: "box",  x: 512, y: 152, w: 190, h: 46, text: "raise ValueError", sub: "消息里带字段名与期望", dim: true },
+  { id: "later",  kind: "box",  x: 512, y: 240, w: 190, h: 46, text: "协议层校验（不在本函数）", sub: "openai_utils.resolve_azure_*", dim: true }
+];
+
+var EDGES = [
+  { from: "start",  to: "enum",   label: "", kind: "normal" },
+  { from: "enum",   to: "num",    label: "", kind: "normal" },
+  { from: "num",    to: "azure",  label: "", kind: "normal" },
+  { from: "azure",  to: "hasEpt", label: "是", kind: "yes" },
+  { from: "azure",  to: "single", label: "否", kind: "no", curve: -46 },
+  { from: "hasEpt", to: "single", label: "是", kind: "yes" },
+  { from: "hasEpt", to: "fail",   label: "否", kind: "no", curve: 26 },
+  { from: "enum",   to: "fail",   label: "不在白名单", kind: "no", curve: 30 },
+  { from: "num",    to: "fail",   label: "越界", kind: "no", curve: 30 },
+  { from: "single", to: "derive", label: "通过", kind: "yes" },
+  { from: "azure",  to: "later",  label: "endpoint 长什么样", kind: "normal", curve: 22 }
+];
+
+var STEPS = [
+  { node: "start",
+    title: "① 两个触发点，同一个函数",
+    body: "第一次是 dataclass 生成的 __init__ 在赋完字段后调 __post_init__；第二次是 HippoRAG / StandardRAG 用裸赋值覆盖了十四项之后显式调。两次都跑同一份规则，但 save_dir 的派生只在值为 None 时生效，所以第二次不会冲掉用户传的目录。",
+    sym: "def __post_init__(self):\n    self.validate()" },
+  { node: "enum",
+    title: "② 枚举白名单：拼错就立刻死",
+    body: "openie_mode 决定 HippoRAG 造哪个 OpenIE 类（online→OpenIE、offline→VLLMOfflineOpenIE、Transformers-offline→TransformersOfflineOpenIE），拼成 'Online' 就没有类可造。embedding_provider 拼错更阴：它会静默回落到按模型名推断的路径，把本地模型名发到一个不存在的 HTTP 端点。所以这两个必须精确匹配，且 None 只在 embedding_provider 的白名单里。",
+    sym: "if self.openie_mode not in {\"online\", \"offline\", \"Transformers-offline\"}:\n    raise ValueError(...)" },
+  { node: "num",
+    title: "③ 区间规则：13 条里只有一个用开区间",
+    body: "damping 是唯一不许取端点的：0 会让 PPR 完全没有传播、1 会让随机游走不返回种子，两者都是数学上退化而不是「关闭」。temperature 用闭区间 [0,2]，synonymy_edge_sim_threshold 用 [-1,1]（余弦能取到端点）。linking_top_k 允许 0——消息里写明 'use 0 to disable graph fact linking'，那是开关不是非法值。",
+    sym: "if not 0 < self.damping < 1:\n    raise ValueError(\"damping must be strictly between 0 and 1.\")" },
+  { node: "azure",
+    title: "④ 存在性依赖：填了部署名就必须有 endpoint",
+    body: "两条对称规则，chat 与 embedding 各一条。判据是 (api_version or deployment) and not endpoint——只看「有没有」，不看 endpoint 长什么样。这是刻意的分层：BaseConfig 是纯数据，让它去 urlsplit 就把配置层和协议层粘在一起了。",
+    sym: "if (self.azure_api_version or self.azure_chat_deployment) and not self.azure_endpoint:\n    raise ValueError(\"azure_endpoint is required ...\")" },
+  { node: "hasEpt",
+    title: "⑤ 分叉：缺 endpoint 就在门口死",
+    body: "缺 endpoint → ValueError，栈里连 HippoRAG 的组件构造都没进。有 endpoint → 放行，进入协议层。注意只填 endpoint 而不填 api_version 是能过这一关的：本函数没有「endpoint 必须配套 api_version」的规则，那条在 resolve_azure_openai_settings 里。",
+    sym: "# 回归测试守这一行：\nself.assertRaisesRegex(ValueError, \"azure_endpoint is required\")" },
+  { node: "single",
+    title: "⑥ 单值强制与派生：20 道门走完之后才动字段",
+    body: "num_gen_choices 必须等于 1，因为下游 infer 会在响应 choice 数不为 1 时直接抛错——与其让远端返回两个候选再死，不如在构造期拦住。全部规则通过之后才执行 save_dir 的三行派生：值为 None 时按 dataset 是否存在填 outputs 或 outputs/<dataset>。派生是 validate 唯一的写操作，也是它不纯的原因。",
+    sym: "if self.num_gen_choices != 1:\n    raise ValueError(\"num_gen_choices must be 1 ...\")\nif self.save_dir is None:\n    self.save_dir = 'outputs' if self.dataset is None else os.path.join('outputs', self.dataset)" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node;
+  var hotEdge = {};
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      svg.appendChild(el("text", {
+        x: g.mid.x, y: g.mid.y - 4,
+        "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+        "text-anchor": "middle" }, e.label));
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var cls = "n-" + n.kind + (n.id === curNode ? " n-cur" : "") + (n.dim ? " n-dim" : "");
+    var g = el("g", { "class": cls });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("polygon", {
+        points: (cx) + "," + n.y + " " + (n.x + n.w) + "," + cy + " " +
+                (cx) + "," + (n.y + n.h) + " " + n.x + "," + cy,
+        fill: "#fdf3e7", stroke: "#d9b98a", "stroke-width": 1.4 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h,
+                                 rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 15, "text-anchor": "middle",
+                                   "font-size": 9, fill: "#5d716e",
+                                   "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

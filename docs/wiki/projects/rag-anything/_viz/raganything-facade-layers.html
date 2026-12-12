@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RAGAnything 门面、Mixin 与 LightRAG 的依赖层</title>
+<!-- viz: project=rag_anything feature=r-a-g-anything
+     source: raganything/raganything.py#RAGAnything
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l3:#c3e3d6;--l2:#d8ecdf;--l1:#e6f2ea;--l0:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L3{background:var(--l3)}
+  .layer.L2{background:var(--l2)}
+  .layer.L1{background:var(--l1)}
+  .layer.L0{background:var(--l0)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.45}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s;text-align:left}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block;font-weight:400}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:5px 0;font-size:10px;color:#8a9a98;flex-wrap:wrap}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:86px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .no{margin-top:6px;font-size:11px;color:#9b4a37}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>门面很薄：方法在 Mixin，状态只在 lightrag</h2>
+<div class="sub">点任一模块看它的职责边界、它持有的字段，以及它<b>不</b>依赖谁。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 方法调用只向下（门面调 Mixin，Mixin 调 LightRAG）</span>
+  <span class="down">↓ 状态引用只向下（存储句柄全部落在 L0）</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  这张图的核心信息是<b>哪些字段不存在</b>：三个 Mixin 都没有存储字段，向量库、图库、文档状态全部挂在
+  <code>self.lightrag</code> 上。所以「门面」这个词在这里是可验证的——它只做编排，不做存储。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "门面层", desc: "dataclass 字段 + 一把协程锁", boxes: [
+    { id: "facade", label: "RAGAnything", sub: "唯一的类",
+      title: "RAGAnything（dataclass）",
+      meta: "L3 · 自身只有字段与同步准备，没有一个 await",
+      body: "四组字段：外部依赖（lightrag 与四个模型函数）、配置（config 与 lightrag_kwargs）、运行期状态（modal_processors、context_extractor、两个缓存）、初始化簿记（_parser_installation_checked 与 _initialization_lock）。__post_init__ 只做同步事：读配置、取解析器、注册 atexit、建工作目录、拼提示词链。",
+      no: "不含：向量索引、图节点、文档状态、任何文件句柄。" },
+    { id: "lock", label: "_initialization_lock", sub: "asyncio.Lock",
+      title: "_initialization_lock",
+      meta: "L3 · field(default_factory=asyncio.Lock, init=False, repr=False)",
+      body: "每个实例一把，只在初始化期间被持有，范围从进入 _initialize_lightrag 到它返回，中间跨了若干 await。用 default_factory 而不是默认值，是为了让锁按实例分配——这正是「不跨实例互斥」那条边界的来源。",
+      no: "不保证：多线程安全、跨进程互斥。asyncio.Lock 绑定事件循环，跨 asyncio.run 复用同一实例会抛 bound to a different event loop。" }
+  ]},
+  { tag: "L2", name: "编排方法层（三个 Mixin）", desc: "几十个方法，零存储字段", boxes: [
+    { id: "query", label: "QueryMixin", sub: "aquery / 多模态查询",
+      title: "QueryMixin",
+      meta: "L2 · 方法来源，自身不声明任何存储字段",
+      body: "文本查询与多模态查询共用同一道初始化闸门：方法体第一件事就是 await self._ensure_lightrag_initialized()，拿不到 success 就抛 RuntimeError。检索参数（top_k、mode 等）不在这里，在 lightrag_kwargs 与 QueryParam 里。",
+      no: "不含：向量库句柄、chunks_vdb、实体表。这些只经 self.lightrag 访问。" },
+    { id: "processor", label: "ProcessorMixin", sub: "文档处理",
+      title: "ProcessorMixin",
+      meta: "L2 · 继承四个子 Mixin（缓存、状态同步、多模态、删除）",
+      body: "负责把解析结果拆成文本流与多模态流，文本直送 LightRAG，多模态交给模态处理器写描述。初始化失败时有专门分支：调 mark_initialization_failed 把 doc_status 标成 FAILED，而不是只抛异常。",
+      no: "不含：解析器的解析逻辑（那是 parser.py 的事），也不含存储。" },
+    { id: "batch", label: "BatchMixin", sub: "批量与目录",
+      title: "BatchMixin",
+      meta: "L2 · 声明了两条类型占位：_ensure_lightrag_initialized 与 process_document_complete",
+      body: "目录批量处理只是并发调 process_document_complete（用 asyncio.Semaphore 限流），自己不做初始化细节。初始化失败时它选择直接抛 RuntimeError，而不是返回失败结构——这是九个调用点里四种处理方式之一。",
+      no: "不含：任何自己的初始化逻辑，只有一处占位类型声明。" }
+  ]},
+  { tag: "L1", name: "模态编排层", desc: "六个处理器与上下文抽取器", boxes: [
+    { id: "procs", label: "modal_processors", sub: "image/table/equation/audio/video/generic",
+      title: "modal_processors（dict）",
+      meta: "L1 · 由 _initialize_processors 填充，无条件带 generic",
+      body: "按 config 的开关逐个塞键。audio 与 video 有依赖门控：缺 faster-whisper / scenedetect 时只打 warning、不塞这个键，对应的块落到 generic 上。收尾时把 _instance_prompts 分发给每个处理器，实例级提示词覆盖由此生效。",
+      no: "不含：模型本身。处理器只持有可调用对象与 lightrag 引用，调用时才知道后端连不连得上。" },
+    { id: "ctx", label: "context_extractor", sub: "ContextExtractor",
+      title: "context_extractor",
+      meta: "L1 · 依赖 self.lightrag.tokenizer，所以必须排在存储初始化之后",
+      body: "把「当前项前后各几页」这段上下文切出来喂给模态处理器。构造时要求 lightrag 非空（否则抛 ValueError），tokenizer 直接从 lightrag 取——这是一条硬顺序依赖，也是处理器初始化不能提前的原因。",
+      no: "不含：自己的分词器实例。" },
+    { id: "prompts", label: "_instance_prompts", sub: "ChainMap",
+      title: "_instance_prompts（ChainMap）",
+      meta: "L1 · ChainMap(_custom_prompts, base_prompts)",
+      body: "两层：第一层是实例级覆盖字典（update_prompts 就地改它，立刻生效）；第二层在 prompt_language 为 None 时是模块级 PROMPTS 对象本身（会被全局切换影响），否则是 prompt_templates_for_language 返回的私有快照。",
+      no: "不含：新字典拷贝。ChainMap 只做查找转发，两层都是引用。" }
+  ]},
+  { tag: "L0", name: "LightRAG（真正的存储层）", desc: "四类存储与两套初始化原语", boxes: [
+    { id: "storages", label: "四类存储", sub: "KV / 向量 / 图 / doc_status",
+      title: "LightRAG 的四类存储",
+      meta: "L0 · 由 lightrag.initialize_storages() 建立",
+      body: "本仓从不直接构造它们，全部经 self.lightrag 访问。判断「就绪没就绪」靠读私有属性 lightrag._storages_status.name 是否等于 INITIALIZED——这是全页最典型的一处跨库耦合。",
+      no: "不含：解析缓存与多模态状态缓存。那两个是本仓在 LightRAG 的 KV 上另开 namespace 建的。" },
+    { id: "kvcls", label: "key_string_value_json_storage_cls", sub: "存储类工厂",
+      title: "key_string_value_json_storage_cls",
+      meta: "L0 · 用哪个后端（内存/JSON/Redis/PG）由 LightRAG 配置决定",
+      body: "RAGAnything 用它建两个 KV：namespace=parse_cache 与 namespace=multimodal_status，workspace 跟随 lightrag.workspace，global_config 直接递 lightrag.__dict__。本仓不知道也不关心后端实现。",
+      no: "不含：后端实现细节。所以本仓无法回答「这两个缓存存在哪个进程/哪个库」。" },
+    { id: "pipeline", label: "initialize_pipeline_status", sub: "lightrag.kg.shared_storage",
+      title: "initialize_pipeline_status",
+      meta: "L0 · 在函数内部才 import 的延迟导入",
+      body: "两条初始化路径都要调它，参数只有 workspace。延迟 import 是刻意的：让 raganything 模块加载期不强制依赖 lightrag.kg.shared_storage 一定存在。",
+      no: "不含：模块顶层的 import。所以这个子包缺失只在第一次初始化时报错。" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) {
+  L.boxes.forEach(function (b) { boxes[b.id] = b; });
+});
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hotL = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hotL;
+    return '<div class="layer ' + L.tag + (hotL ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  Array.prototype.forEach.call(wrap.querySelectorAll(".bx"), function (el) {
+    el.addEventListener("click", function () {
+      curId = (curId === el.dataset.id) ? null : el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块（再点一次取消）</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.no ? '<div class="no">' + b.no + "</div>" : "") +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; },
+  ids: Object.keys(boxes)
+};
+</script>
+</body>
+</html>

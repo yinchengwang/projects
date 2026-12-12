@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>构造期往返：communicator → runtime → 窗口 → barrier</title>
+<!-- viz: project=deepep feature=e-p-buffer
+     source: deep_ep/buffers/ep.py#get_nccl_comm_handle
+     source: deep_ep/buffers/ep.py#torch.cuda.synchronize
+     source: csrc/kernels/comm/context.cpp#ncclCommWindowRegister
+     source: csrc/kernels/comm/context.cpp#cudaMemset
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2a33;--muted:#6b7d88;--line:#dde7ed;--paper:#f7fafc;
+    --py:#3a6ea8;--cpp:#3f8558;--nccl:#a97b39;--pt:#8a4f8a;
+    --accent:#1f5d7a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+
+  .stage{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+         padding:0;overflow:hidden}
+  .heads{display:flex;border-bottom:1px solid var(--line);background:#fff}
+  .head{flex:1;text-align:center;padding:7px 4px;font-size:11px;font-weight:700;border-right:1px dashed var(--line)}
+  .head:last-child{border-right:0}
+  .head span{display:block;font-family:Consolas,monospace;font-size:9px;font-weight:400;color:#8496a0}
+
+  .lanes{display:flex;position:relative}
+  .lane{flex:1;position:relative;border-right:1px dashed #d6e3ea;min-height:300px}
+  .lane:last-child{border-right:0}
+  .msg{position:absolute;left:0;right:0;height:0;border-top:1.6px solid #b9cbd6}
+  .msg.pending{border-top-style:dashed;opacity:.35}
+  .msg.hot{border-top-color:var(--accent);border-top-width:2.4px}
+  .msg .cap{position:absolute;top:-16px;font-size:9.5px;color:#5f7280;background:var(--paper);
+            padding:0 4px;white-space:nowrap;font-family:Consolas,monospace}
+  .msg.hot .cap{color:var(--accent);font-weight:700}
+  .msg .arrow{position:absolute;top:-5px;width:0;height:0;border-top:4px solid transparent;
+              border-bottom:4px solid transparent}
+  .msg .arrow.r{right:-1px;border-left:7px solid #b9cbd6}
+  .msg.hot .arrow.r{border-left-color:var(--accent)}
+  .msg .arrow.l{left:-1px;border-right:7px solid #b9cbd6}
+  .msg.hot .arrow.l{border-right-color:var(--accent)}
+
+  .barrierline{position:absolute;left:0;right:0;border-top:2px solid #c98f3f;opacity:.55}
+  .barrierline .cap{position:absolute;left:6px;top:-15px;font-size:9.5px;color:#a97b39;
+                    background:var(--paper);padding:0 4px;font-family:Consolas,monospace}
+
+  .ctl{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  .ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+      padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctl button:hover{border-color:#a9cfdd;color:var(--accent)}
+  .ctl button.primary{background:#1f5d7a;border-color:#1f5d7a;color:#fff}
+  .ctl button:disabled{opacity:.4;cursor:default}
+  .ctl .pos{margin-left:auto;font-size:11px;color:var(--muted)}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:100px}
+  .detail .t{font-weight:700;color:#123f52;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:11.5px;line-height:1.72}
+  .detail code{font-family:Consolas,monospace;background:#eef4f8;padding:0 3px;border-radius:3px;font-size:10.5px}
+  .note{margin-top:10px;font-size:10.5px;color:#8798a2;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>构造期一次往返 —— 最后那三行才是可见性</h2>
+<div class="sub">四个参与者：Python 侧 <code>EPBuffer</code>、C++ 侧 <code>EPBuffer</code>、<code>comm::Context</code>、NCCL。同一条横线上相邻的两条消息之间没有时间刻度，只表顺序；虚线是本次还没走到的那几步。</div>
+
+<div class="stage">
+  <div class="heads">
+    <div class="head">Python<span>EPBuffer.__init__</span></div>
+    <div class="head">C++<span>_C.EPBuffer</span></div>
+    <div class="head">Context<span>comm::Context</span></div>
+    <div class="head">NCCL<span>comm / window / barrier</span></div>
+  </div>
+  <div class="lanes" id="lanes"></div>
+</div>
+
+<div class="ctl">
+  <button type="button" id="prev" class="primary">上一步</button>
+  <button type="button" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="pos">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>最后一步为什么必须用 PyTorch 的 <code>group.barrier()</code></b>：C++ 侧注释写着「do not call our barrier, as the workspace is not ready yet」——
+  此刻 <code>EPSignals.barrier_signals</code> 还全是零，用 DeepEP 自己的 barrier 会让所有 rank 卡到 GPU 超时。
+  <b>为什么是两次 synchronize 夹一次 barrier</b>：前一次保证本 rank 的窗口注册与 memset 在设备上真的完成了，
+  后一次保证 barrier 返回后本 rank 看到的信号是最新的。
+</div>
+
+<script>
+var SX = [0.125, 0.375, 0.625, 0.875];   // 四条生命线的 x 中心（比例）
+
+var MSGS = [
+  { y: 34, from: 0, to: 1, cap: "① _C.EPBuffer(13 个参数)", step: 1 },
+  { y: 64, from: 1, to: 2, cap: "② make_shared<Context>(ws, 数据区+LB)", step: 1 },
+  { y: 94, from: 2, to: 3, cap: "③ ncclDevCommCreate", step: 2 },
+  { y: 122, from: 3, to: 2, cap: "④ lsaTeam → num_nvl_ranks", step: 2 },
+  { y: 152, from: 2, to: 3, cap: "⑤ ncclMemAlloc(22 + 16 + 4 MiB)", step: 3 },
+  { y: 182, from: 2, to: 3, cap: "⑥ ncclCommWindowRegister", step: 4 },
+  { y: 212, from: 2, to: 2, cap: "⑦ cudaMemset(workspace)", step: 4, self: 2 },
+  { y: 240, from: 1, to: 0, cap: "⑧ 返回 runtime，构造结束", step: 5 },
+  { y: 270, from: 0, to: 0, cap: "⑨ plan.materialize(lb_storage)", step: 5, self: 0 }
+];
+
+var BARRIER_Y = 300;
+
+var STEPS = [
+  { hot: [],
+    t: "第 1 步：Python 把 13 个参数交给 C++",
+    b: "<code>super().__init__(explicitly_destroy)</code> 先把基类的生命周期开关记下，然后 <code>_C.EPBuffer(rank_idx, num_ranks, comm, num_bytes, num_lb_bytes, allow_hybrid_mode, allow_multiple_reduction, prefer_overlap_with_compute, sl_idx, num_allocated_qps, num_cpu_timeout_secs, num_gpu_timeout_secs, explicitly_destroy)</code>。<b>LB 计划在这一步还只是两个数字</b>（长度与 \"未 materialize\" 的断言），真正的张量要等 runtime 回来。" },
+  { hot: [2, 3],
+    t: "第 2 步：Context 先问拓扑，再决定内存",
+    b: "<code>ncclCommQueryProperties</code> 查属性、<code>ncclDevCommCreate</code> 建 device communicator（GIN 信号数按 <code>num_ranks + 2 × 2</code> 预留，多出来的 4 个给自定义 RDMA barrier）。然后从 <code>ncclTeamLsa</code> 读出 NVLink 域大小，推出 <code>num_rdma_ranks = num_ranks / num_nvl_ranks</code>，并断言 <code>rank_idx == rdma_rank_idx × num_nvl_ranks + nvl_rank_idx</code>。<b>拓扑没定下来之前，连 \"scaleup 有几份\" 都算不出来。</b>" },
+  { hot: [4],
+    t: "第 3 步：一次申请，三段同址",
+    b: "<code>symmetric::alloc(num_workspace_bytes + num_buffer_bytes + num_lb_buffer_bytes, 0, true, ...)</code>。RDMA storage 长度是 0，所以走 <code>GPUSymmetricMemory</code> 分支，底层就是 <code>ncclMemAlloc</code>。<b>注意这三个长度已经在 Python 侧全部算完了</b>，Context 只是把它们加起来——所以任何一段算错，这里不会报错，只会在内核越界时炸。" },
+  { hot: [5, 6],
+    t: "第 4 步：注册窗口，然后切段",
+    b: "<code>ncclCommWindowRegister</code> 是集体的（内部自带 bootstrap barrier，注释特意说明不需要额外显式 barrier）。取基址用 <code>ncclGetLsaDevicePointer(window, 0, nvl_rank_idx, &amp;workspace)</code>，随后 <code>buffer = advance_ptr(workspace, num_workspace_bytes)</code>。<b>只有 <code>main_context == nullptr</code> 的分支才 <code>cudaMemset(workspace, 0, ...)</code></b>——共享别人 Context 的内存时清零会把对方的信号抹掉。" },
+  { hot: [7, 8],
+    t: "第 5 步：runtime 回来，LB 计划落地",
+    b: "<code>self.context = self.runtime.context</code> 取出 Context 代理；然后 <code>lb_allocation_plan.materialize(self.runtime.lb_storage)</code> 把 meta 占位换成真张量。接下来两个 <code>get_*_domain_size()</code> 直接读 Context 字段（填 <code>num_scaleout_ranks</code> 等），不再查集合通信。<b>顺序不能反</b>：materialize 需要 <code>lb_storage</code>，而它只在 runtime 建好之后才存在。" },
+  { hot: [],
+    t: "第 6 步：两次 synchronize 夹一次 barrier",
+    b: "<code>torch.cuda.synchronize()</code> → <code>group.barrier()</code> → <code>torch.cuda.synchronize()</code>。第一次同步保证本 rank 的设备侧动作（memset、窗口注册）确实完成；barrier 保证所有 rank 都完成；第二次同步保证返回后看到的是新状态。<b>这三行是整个构造函数里唯一与\"其他 rank\"有关的部分，也是唯一能被超时卡住的地方。</b>" }
+];
+
+var cur = 0;
+
+function render() {
+  var st = STEPS[cur];
+  var lanes = document.getElementById("lanes");
+  var html = [];
+  for (var i = 0; i < 4; i++) html.push('<div class="lane"></div>');
+  lanes.innerHTML = html.join("");
+
+  var laneEls = lanes.getElementsByClassName("lane");
+  var visible = st.hot;
+
+  function addMsg(m, idx) {
+    var lane = laneEls[m.from];
+    var total = (m.to > m.from) ? (m.to - m.from) : (m.from - m.to);
+    var isRight = m.to > m.from;
+    var isHot = visible.indexOf(idx) >= 0;
+
+    if (m.self === m.from) {
+      var d = document.createElement("div");
+      d.className = "msg" + (isHot ? " hot" : " pending");
+      d.style.top = m.y + "px";
+      d.style.left = "55%";
+      d.style.right = "18%";
+      d.innerHTML = '<span class="cap">' + m.cap + '</span>';
+      lane.appendChild(d);
+      return;
+    }
+
+    if (!isHot) {
+      var pend = document.createElement("div");
+      pend.className = "msg pending";
+      pend.style.top = m.y + "px";
+      pend.style.left = "30%";
+      pend.style.right = "30%";
+      lane.appendChild(pend);
+      var pc = document.createElement("span");
+      pc.className = "cap";
+      pc.textContent = m.cap.split(" ")[0] + " …";
+      pc.style.top = "-16px";
+      pc.style.left = "50%";
+      pend.appendChild(pc);
+      return;
+    }
+
+    // 终点所在 lane
+    var destLane = laneEls[m.to];
+    var start = isRight ? 28 : 72;   // 百分比
+    var end = isRight ? 155 : -55;   // 跨 lane 的相对百分比
+    var leftPct = start;
+    var widthPct = 100 - start + (isRight ? (100 * (total - 1) + 0) : 0);
+    // 简化：从本条 lane 的 30%（右）或 70%（左）起，跨 total*100 个百分点
+    var l = isRight ? 22 : 78;
+    var w = total * 100 + (isRight ? 56 : -56);
+    var el = document.createElement("div");
+    el.className = "msg hot";
+    el.style.top = m.y + "px";
+    if (isRight) {
+      el.style.left = l + "%";
+      el.style.width = w + "%";
+    } else {
+      el.style.left = (l - 100 * total + 0) + "%";
+      el.style.width = (100 * total + 56) + "%";
+    }
+    el.innerHTML = '<span class="cap" style="left:12px">' + m.cap + '</span>' +
+      '<span class="arrow ' + (isRight ? "r" : "l") + '"></span>';
+    lane.appendChild(el);
+  }
+
+  for (var m = 0; m < MSGS.length; m++) addMsg(MSGS[m], m);
+
+  // barrier 竖线
+  var bl = document.createElement("div");
+  bl.className = "barrierline";
+  bl.style.top = BARRIER_Y + "px";
+  var blOn = cur >= 5;
+  bl.style.opacity = blOn ? "0.85" : "0.2";
+  bl.innerHTML = '<span class="cap">group.barrier()（集体）</span>';
+  laneEls[0].appendChild(bl);
+  laneEls[0].style.minHeight = (BARRIER_Y + 34) + "px";
+
+  document.getElementById("detail").innerHTML =
+    '<div class="t">' + st.t + '</div><div class="b">' + st.b + '</div>';
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("tot").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  msgs: MSGS.map(function (m) { return { y: m.y, from: m.from, to: m.to, step: m.step }; }),
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
