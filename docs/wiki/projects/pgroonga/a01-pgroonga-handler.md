@@ -167,7 +167,9 @@ CREATE ACCESS METHOD pgroonga
 
 三件事按顺序发生。`DROP ... CASCADE` 是为了让 `CREATE EXTENSION` 可以重入——如果库里已经有一个同名 AM（比如从旧版本升级上来），先拆掉，连带依赖它的 opclass 一起拆，后面会重建。`CREATE FUNCTION` 建出一个 C 函数，`'MODULE_PATHNAME'` 会被 `pgroonga.control` 里的 `module_pathname = '$libdir/pgroonga'` 替换，指向真正编译出来的动态库。`CREATE ACCESS METHOD` 往 `pg_am` 写一条：名字 `pgroonga`、类型 `AMTYPE_INDEX`、处理函数 OID 指向刚建的函数。
 
-`RETURNS index_am_handler` 用的是伪类型（`typtype = 'p'`，OID 3310 附近那一批）。伪类型的意义是"这个值只在 C 层有意义"：它没有输入函数，SQL 层拿不到它的字面量，也没法把它存进表。**这条类型约束本身就是一道保护**——handler 的返回值不是数据，是内核内部对象的地址，它绝不该出现在任何 SQL 表达式里。
+`RETURNS index_am_handler` 用的是伪类型（`pg_type.dat` 里 OID 325，`typtype = 'p'`）。它的输入/输出函数是 `pseudotypes.c` 里由 `PSEUDOTYPE_DUMMY_IO_FUNCS(index_am_handler)` 生成的桩函数，两个都直接 `ereport(ERROR, "cannot accept a value of type %s")` / `"cannot display a value of type %s"`——**这个类型在 SQL 层完全不可进出**：拿不到字面量，也没法存进表，连 `SELECT` 出来都会报错。
+
+这条约束是真的被用上的：`amcmds.c` 的 `lookup_am_handler_func` 要求 handler 函数**恰好一个 `internal` 参数**（`LookupFuncName(handler_name, 1, funcargtypes, false)`，`funcargtypes[0] = INTERNALOID`），并且返回值必须**精确等于** `INDEX_AM_HANDLEROID`，否则报 `function %s must return type index_am_handler`。所以伪类型在这里起的是双向门禁的作用：**它挡住了 SQL 层的误用，同时给了内核一个可以严格核对的签名**——handler 的返回值不是数据，是内核内部对象地址，绝不该出现在任何 SQL 表达式里。
 
 `data/pgroonga--1.2.3--2.0.0.sql` 里的升级脚本包了一层 `DO LANGUAGE plpgsql`，逻辑更绕：先 `EXECUTE 'DROP ACCESS METHOD IF EXISTS pgroonga'`，再建函数、建 AM；如果撞上 `dependent_objects_still_exist`（有对象还依赖着这个 AM），就退而求其次——只建函数，然后直接 `UPDATE pg_catalog.pg_am SET amhandler = 'pgroonga_handler' WHERE amname = 'pgroonga'`。**这是从"没有 pg_am 目录项的旧内核"迁移过来时唯一可行的路子**：AM 的壳子是内核预置的，扩展只能改它的处理函数指向。
 
@@ -210,7 +212,7 @@ CREATE ACCESS METHOD pgroonga
 
 **建索引组**：`ambuild = pgroonga_build`（扫堆表建索引）、`ambuildempty = pgroonga_buildempty`（给 `UNLOGGED` 表建空索引）、`ambulkdelete`（删失效项）、`amvacuumcleanup`（收尾统计）。这四个名字对任何 AM 都一样，区别全在实现里。
 
-**扫描组**：`ambeginscan` → `amrescan` → `amgettuple` / `amgetbitmap` → `amendscan`。注意 `amgettuple` 和 `amgetbitmap` **两个都填了**，这在 AM 里不常见：填了 `amgetbitmap` 意味着执行器可以对 pgroonga 索引做 bitmap index scan（适合命中很多行的场景），填了 `amgettuple` 意味着也可以做普通 index scan（适合 `LIMIT 20` 这种只要少量行的场景）。两个都填，优化器就能按代价二选一。
+**扫描组**：`ambeginscan` → `amrescan` → `amgettuple` / `amgetbitmap` → `amendscan`。`amgettuple` 与 `amgetbitmap` **两个都填了**（内核 `amapi.h` 里这两个槽位的注释都标着 `can be NULL`）：填了 `amgetbitmap` 意味着执行器可以对 pgroonga 索引做 bitmap index scan（适合命中很多行的场景），填了 `amgettuple` 意味着也可以做普通 index scan（适合 `LIMIT 20` 这种只要少量行的场景）。两个都填，优化器就能按代价二选一。对照内核自带的六个 AM：nbtree、gist、hash、spgist 都是两个都填，只有 gin 与 brin 是纯 bitmap（`amgettuple = NULL`）——所以"两个都填"在这套接口里是主流做法，不是特例。
 
 **规划组**：`amcostestimate`、`amoptions`、`amvalidate`、`ambuildphasename`、`amcanreturn`，外加上并行三件套。这一组不参与"取数据"，但决定了有没有机会被选中、`EXPLAIN` 里显示什么、`CREATE INDEX` 的进度条怎么走。
 
@@ -226,7 +228,15 @@ CREATE ACCESS METHOD pgroonga
 	...
 ```
 
-`pgroonga.c` 顶部定义了 `PROGRESS_PGROONGA_PHASE_*` 一组子阶段号（2–8）：`IMPORT`、`INDEX`、`INDEX_LOAD`、`INDEX_COMMIT`、`DONE`、`INDEX_VECTORIZE`、`INDEX_CLUSTER`。但 `pgroonga_buildphrasename` 的 `switch` 只覆盖前五个 —— `INDEX_VECTORIZE`（7）与 `INDEX_CLUSTER`（8）虽然在 `PGrnBuildCallback` 里会通过 `PGrnUpdateProgressCreateIndexSubphase` 更新进度，名字却落到 `default` 分支返回 `NULL`，此时内核回落到显示通用阶段名。所以在大表上 `CREATE INDEX` 时，`pg_stat_progress_create_index.phase` 会真的从 `initializing` 走到 `indexing (committing)`，而不是一直显示 `building index`；只有向量化与聚类这两个子阶段看不到中文/英文自定名。**这是把内部阶段暴露给运维的最便宜方式：不新增视图、不改协议，只填一个字符串回调** —— 而它没覆盖全这件事，也顺带说明这类"字符串回调"的维护成本就是"加了阶段号别忘了加 case"。
+`pgroonga.c` 顶部定义了 `PROGRESS_PGROONGA_PHASE_*` 一组子阶段号（2–8）：`IMPORT`、`INDEX`、`INDEX_LOAD`、`INDEX_COMMIT`、`DONE`、`INDEX_VECTORIZE`、`INDEX_CLUSTER`。但 `pgroonga_buildphrasename` 的 `switch` 只覆盖前五个 —— `INDEX_VECTORIZE`（7）与 `INDEX_CLUSTER`（8）虽然在 `PGrnBuildCallback` 里会通过 `pgstat_progress_update_param(PROGRESS_CREATEIDX_SUBPHASE, ...)` 更新子阶段号，名字却落到 `default` 分支返回 `NULL`。
+
+回调的消费点在视图定义里：`pg_stat_progress_create_index` 的 `phase` 列在 `param10 = 2` 那一支写的是
+
+```sql
+'building index' || COALESCE((': ' || pg_indexam_progress_phasename(S.param9::oid, S.param11)), '')
+```
+
+也就是说这个回调的返回值**不替换 `building index`，而是拼在它后面**。所以大表上 `CREATE INDEX` 的 `phase` 会显示成 `building index: importing` → `building index: indexing` → … → `building index: indexing (committing)`，最后落到 `building index: done`；向量化与聚类两个子阶段则只剩 `building index`（`NULL` 被 `COALESCE` 吃掉）。**这是把内部阶段暴露给运维的最便宜方式：不新增视图、不改协议，只填一个返回字符串的回调** —— 而它没覆盖全这件事，也顺带说明这类回调的维护成本就是"加了阶段号别忘了加 case"。
 
 ### 第五步：relcache 把 routine 缓存起来
 
@@ -478,7 +488,7 @@ PGrnIndexIsPGroonga(Relation index)
 
 **误解五：以为 `pgroonga_handler` 需要 `shared_preload_libraries`。** 不需要。它是普通 SQL 函数，`CREATE EXTENSION` 时由语言校验器按需加载动态库并跑 `_PG_init`，之后每个会话用过 pgroonga 就带着这个库。真正需要预加载的是"要在 postmaster 阶段注册常驻进程"那一类扩展（比如 pg_cron），pgroonga 只需要 WAL 资源管理器在特定场景下介入，走的是另一套机制。
 
-**误解六：以为 `amcaninclude = true` 意味着 `INCLUDE` 列能加速 index-only scan。** 相关性有，但不能直接推。`pgroonga_canreturn` 会逐个属性检查：只要索引里任一属性对应的表列是 nullable，或者该属性是 `jsonb` 类型，或者该列走的是前缀检索索引（`PGrnIsForPrefixSearchIndex`），就直接 `can_return = false`，整个索引失去 index-only scan 资格。所以 `amcaninclude` 只决定"能不能建带 INCLUDE 的索引"，能不能真的只读索引还要看这份逐列检查。
+**误解六：以为 `amcaninclude = true` 意味着 `INCLUDE` 列能加速 index-only scan。** 相关性有，但不能直接推。`pgroonga_canreturn` 会逐个属性检查：只要索引里任一属性对应的表列是 nullable，或者该属性是 `jsonb` 类型，或者该列走的是前缀检索索引（`PGrnIsForPrefixSearchIndex`），就直接 `can_return = false`，整个索引失去 index-only scan 资格。逐列检查全过之后还有最后一道：`PGrnIndexStatusGetMaxRecordSize(index) < PGRN_INDEX_ONLY_SCAN_THRESHOLD_SIZE`（即 Groonga 的 `INDEX_SIZE_MASK * 0.9`）——记录太大也放弃。所以 `amcaninclude` 只决定"能不能建带 INCLUDE 的索引"，能不能真的只读索引还要看这份逐列加一条总闸的检查。
 
 **误解七：以为 `_PG_init` 和 `pgroonga_handler` 是同一层的两个入口，随便哪个都能初始化。** 分工是硬的：`_PG_init` 负责 `grn_init`、上下文、GUC、reloption 种类、custom scan hook、资源释放回调；`pgroonga_handler` 只填一张函数指针表，一行 Groonga 调用都没有。反过来也不能把 `_PG_init` 里的事搬到 handler 里——handler 可能在 relcache 初始化时才跑，而 `_PG_init` 必须早于第一次 Groonga 调用，两者时机不同。
 
