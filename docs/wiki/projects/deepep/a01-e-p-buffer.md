@@ -186,7 +186,9 @@ const auto num_tokens_in_layout = allow_multiple_reduction ? std::min(num_ranks,
 
 关闭多次归约时，一个 rank 最多可能收到 `num_ranks × num_topk × max_tokens` 条，所以发送布局的槽数乘上 `num_topk`。打开多次归约时按 `min(num_ranks, num_topk)` 份算。**这就是"允许多次归约"这个词的真实含义：它牺牲一点精度（同一份贡献被分几次归约），换回一块小得多的缓冲。**
 
-对典型配置（八 rank、hidden 7168、bf16、top-k 8、每 rank 128 token、单机 NVLink），单 token 的 dispatch 布局是 `14464` 字节（14336 数据 + 128 元数据，向 64 对齐），combine 是 `14400` 字节。dispatch 总计 `8 × 128 × 14464 = 14811136`，combine 总计 `8 × 128 × 14400 = 14745600`，取大者再向 2 MB 对齐得到 `16 MiB`。**两者只差 65536 字节，却因为对齐吃掉了一整个 2 MB 台阶**——这是容量估算里最容易被忽略的浪费。
+对典型配置（八 rank、hidden 7168、bf16、top-k 8、每 rank 128 token、单机 NVLink），单 token 的 dispatch 布局是 `14464` 字节（14336 数据 + 128 元数据，向 64 对齐），combine 是 `14400` 字节。dispatch 总计 `8 × 128 × 14464 = 14811136`，combine 总计 `8 × 128 × 14400 = 14745600`，取大者再向 2 MB 对齐得到 `16 MiB`。
+
+这里有一个容易被误读的地方，值得单独拆开：**两阶段只差 65536 字节，但对齐吃掉了 1966080 字节**。14811136 之外那一个 2 MB 台阶不能算到"两个阶段不一样大"头上——就算两者完全相等，只要它们的值不落在 2 MB 网格上，照样要补齐到下一个边界。**真正的浪费来自"槽位粒度太粗 + 2 MB 网格"这两件事叠加，而不是来自 dispatch 与 combine 的差异**。反过来说，如果你把 `max_tokens` 调小一档、让总量刚好跌破 2 MB 边界，那一个台阶就省下来了——这才是容量调优时唯一值得动的旋钮。
 
 ### 第六步：进 C++，先断言再对齐
 
@@ -315,7 +317,9 @@ torch.cuda.synchronize()
 4. `lb_storage = torch::Tensor()` 把最后一个张量视图放掉；
 5. `destroyed = true`。
 
-第 3 步在第 4 步之前是有意的：`finalize()` 释放的是 `Context` 持有的对称内存，而 `lb_storage` 只是视图，它的删除器捕获的 `shared_ptr` 会在第 4 步之后把引用计数降到零、进而触发 `Context` 析构。如果反过来先清 `lb_storage`，`Context` 的引用计数会先掉下去，`finalize()` 就可能在一个已经被释放的对象上跑。**"先注销资源、后放视图"与直觉相反，但它是引用计数语义下的唯一安全顺序。**
+第 3 步在第 4 步之前是必须的：`finalize()` 注销窗口并释放对称内存，而 `lb_storage` 正是这块内存上的视图——先放视图、后释放内存，中间那一瞬这个张量指着已释放的显存，任何还在用它的人都会踩空。干净的顺序是"先让内存消失，再让视图失效"。
+
+不过这里要说清一件容易被过度解读的事：**顺序的安全边界不是靠 `lb_storage` 的删除器撑住的**。即使先清 `lb_storage`，`EPBuffer` 自己的 `context` 成员仍持有一份 `shared_ptr`，`Context` 也不会提前析构，`finalize()` 照样安全。删除器捕获 `shared_ptr` 真正防的是另一种情形：调用方把 `lb_storage` 传出去、buffer 先被销毁——那时视图还活着，靠的就是它手里那份引用。**两处护栏管的是两条不同的路径，别把它们混成一条。**
 
 还有一处兜底：如果调用方没在析构前调 `destroy()`，`destroy_on_destruction` 会自己调一次，然后打一行「`destroy()` is not called before DeepEP EP buffer destruction, which can leak resources.」——**它仍然会释放，只是要骂你一句。** `explicitly_destroy=True` 时那行警告换成了"你得自己负责"的语义，因为析构不再自动调用 `destroy()`。
 
@@ -386,7 +390,7 @@ torch.cuda.synchronize()
 
 **误解五：以为构造函数结束时调用的 barrier 是 DeepEP 自己的 barrier。** 不是，是 PyTorch 的 `group.barrier()`。C++ 侧注释明确说「do not call our barrier, as the workspace is not ready yet」——此刻 `EPSignals` 里的 barrier 信号还没被任何 rank 写过，用它做同步会把所有 rank 卡在超时里。真正的 DeepEP barrier 要等到第一次 dispatch 或显式 `barrier()` 调用才可用。
 
-**误解六：以为 `num_topk` 传 0 表示"没有 top-k"。** 它表示"我不知道，按最坏情况算"，于是按 32 预留。这条兜底会显著放大容量：top-k 从 8 变成 32，单 token 的 metadata 从 100 字节涨到 `32 × 8 + 33 × 4 = 388` 字节，再向 32 对齐成 416 字节。**传 0 不会省内存，只会多要内存。**
+**误解六：以为 `num_topk` 传 0 表示"没有 top-k"。** 它表示"我不知道，按最坏情况算"，于是按 32 预留。这条兜底会显著放大单 token 布局：top-k 从 8 变成 32，dispatch 的 metadata 从 100 字节涨到 `32 × 8 + 33 × 4 = 388` 字节，再向 32 对齐成 416 字节，单 token 从 14464 涨到 14784。**它不保证一定把对齐后的总量顶高一档**——上例里两档都落在 16 MiB 内；但配置越大、越接近台阶边界，这条兜底就越容易多花 2 MB。传 0 是"用内存换不知道自己想要什么"。
 
 **误解七：以为算出来的 `num_bytes` 是"够用的最小值"。** 它是上界加 2 MB 对齐。上界来自"假设每个 rank 都可能收到 `max_tokens × topk` 条"这种最坏分布，对齐又可能再吃掉接近 2 MB。上例里 dispatch 与 combine 只差 65536 字节，对齐后仍然占 16 MiB，实际有效利用率不到 89%。
 

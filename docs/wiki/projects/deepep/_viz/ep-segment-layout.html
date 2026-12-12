@@ -84,8 +84,9 @@
 <div class="detail" id="detail"></div>
 
 <div class="note">
-  点任意一段看它的长度怎么来的。总长度 = 三段之和，示例 2 的 8 卡配置下是 <b>38 MiB</b>：
-  22 MiB workspace + 16 MiB 数据区，没有 LB 区。<b>workspace 与小配置下的数据区同一个量级</b>——
+  点任意一段看它的长度怎么来的，顶部的预设按钮换配置。<b>第二个预设（关掉 LB 区）合计 38 MiB</b>：
+  22 MiB workspace + 16 MiB 数据区，LB 区长度为 0 时那一段在图上只剩一个细条。
+  <b>workspace 与小配置下的数据区同一个量级</b>——
   它按 <code>kNumMaxChannels = 8 × 160 = 1280</code>、<code>kNumMaxRanks = 1024</code> 的上限预留，
   不随实际 rank 数变。EPSignals 的字节数是按字段宽度手算的（无法在此编译 CUDA），
   对齐后的结论 22 MiB 留有近 0.9 MiB 余量。
@@ -111,7 +112,7 @@ function fmt(n) {
 //   + psum int[262144] + block_expert_histogram int[262144] + ordinal int[262144]
 var MAXR = 1024, MAXE = 2048, MAXC = 1280, MAXP = 262144;
 var sig = 0;
-sig += 16;                                   // barrier_signals
+sig += 64;                                   // barrier_signals（BarrierSignals 自身 alignas 64，sizeof = 64）
 sig += 8 * (MAXR + MAXE);                    // notify_reduction
 sig += 8 * 2 * (MAXR + MAXE);                // scaleup_rank_expert_count
 sig += 4 * MAXR;                             // scaleup_atomic_sender_count
@@ -120,7 +121,7 @@ sig = align(sig, 8);
 sig += 8 * MAXC * MAXR;                      // scaleout_channel_signaled_tail
 sig += 4 * MAXC * MAXR;                      // channel_scaleup_tail
 sig += 4;                                    // lb_chunk_idx_counter
-var lbprep = align(16, 64) + 8 * MAXR + 4 * 2 * MAXP + 4 * MAXE + 4 * MAXE + 4 * 4 * MAXP;
+var lbprep = 64 + 8 * MAXR + 4 * 2 * MAXP + 4 * MAXE + 4 * MAXE + 4 * 4 * MAXP;
 sig = align(sig, 64) + lbprep;
 var WS_RAW = sig;
 var WS = align(WS_RAW, 2 * MB);
@@ -216,28 +217,39 @@ function renderPresets() {
 
 function render() {
   var s = state(cur), out = [];
-  var pxPerByte = 100 / s.total;
+  // 长度为 0 的段留一条细缝标记，其余按比例缩放到剩余宽度
+  var zeroCount = 0;
+  for (var z = 0; z < SEGS.length; z++) if (s.lengths[SEGS[z].key] === 0) zeroCount++;
+  var reserve = zeroCount * 1.6;
+  var scale = (100 - reserve) / 100;
   for (var i = 0; i < SEGS.length; i++) {
     var seg = SEGS[i], len = s.lengths[seg.key];
     if (len === 0) {
-      out.push('<div class="seg zero" data-k="' + seg.key + '" title="长度为 0，这一段不存在">—</div>');
+      out.push('<div class="seg zero" data-k="' + seg.key +
+        '" style="flex:0 0 ' + (reserve / zeroCount) + '%" title="长度为 0，这一段不存在">0</div>');
       continue;
-    }
-    var pct = (len / s.total) * 100;
+    var pct = (len / s.total) * 100 * scale;
     out.push('<div class="seg ' + seg.cls + (i === sel ? " sel" : "") +
       '" data-k="' + seg.key + '" style="flex:0 0 ' + pct.toFixed(4) + '%">' +
       '<span class="nm">' + seg.nm + '</span><span class="sz">' + fmt(len) + '</span></div>');
   }
   document.getElementById("bar").innerHTML = out.join("");
 
-  // 刻度：段边界 + 总量
-  var marks = [0, s.offsets.buf, s.offsets.lb, s.total];
+  // 刻度：段边界 + 总量（与上方的压缩比例保持一致）
+  var dispPct = [];
+  var acc = 0, zeroAcc = 0;
+  for (var z2 = 0; z2 < SEGS.length; z2++) {
+    var L = s.lengths[SEGS[z2].key];
+    dispPct.push(acc + zeroAcc);
+    if (L === 0) zeroAcc += (reserve / zeroCount);
+    else acc += (L / s.total) * 100 * scale;
+  }
+  dispPct.push(acc + zeroAcc);
+  var labels = ["0", fmt(s.offsets.buf), fmt(s.offsets.lb), fmt(s.total)];
   var ax = [];
-  for (var m = 0; m < marks.length; m++) {
-    var p = (marks[m] / s.total) * 100;
-    if (m > 0 && marks[m] === marks[m - 1]) continue;
-    ax.push('<span class="tick" style="left:' + p.toFixed(4) + '%">' +
-      (marks[m] === 0 ? "0" : fmt(marks[m])) + '</span>');
+  for (var m = 0; m < dispPct.length; m++) {
+    if (m > 0 && dispPct[m] - dispPct[m - 1] < 0.01) continue;
+    ax.push('<span class="tick" style="left:' + dispPct[m].toFixed(4) + '%">' + labels[m] + '</span>');
   }
   document.getElementById("axis").innerHTML = ax.join("");
 
@@ -283,16 +295,25 @@ function explain(key, s) {
       '因为它按 <code>kNumMaxRanks = 1024</code> 与 <code>kNumMaxChannels = 1280</code> 的上限预留。</div>';
   }
   if (key === "buf") {
+    var slack = s.lengths.buf - Math.max(s.b.disp, s.b.comb);
     return '<div class="t">数据区：' + fmt(s.lengths.buf) + '，取两阶段布局的较大者</div>' +
       '<div class="b">dispatch 布局 ' + s.b.disp.toLocaleString("en-US") + ' B，combine 布局 ' +
       s.b.comb.toLocaleString("en-US") + ' B，取大者 ' + s.b.raw.toLocaleString("en-US") +
       ' B 再向 2 MB 对齐成 ' + fmt(s.b.aligned) + '。单 token 的 dispatch 布局是 ' +
       dispatchPerToken(c) + ' B、combine 是 ' + combinePerToken(c) + ' B（含 TMA 32 B 与 RDMA 64 B 两级抹平）。' +
-      '注意 <b>两个阶段只差 ' + Math.abs(s.b.disp - s.b.comb).toLocaleString("en-US") +
-      ' 字节，却因为对齐要多占整整一个 2 MB 台阶</b>——有效槽位只占 ' +
+      '两个阶段只差 ' + Math.abs(s.b.disp - s.b.comb).toLocaleString("en-US") +
+      ' 字节，但<b>对齐本身吃掉了 ' + slack.toLocaleString("en-US") +
+      ' 字节（' + (slack / MB).toFixed(2) + ' MiB）</b>——有效槽位只占 ' +
       ((Math.max(s.b.disp, s.b.comb) / s.lengths.buf) * 100).toFixed(1) + '%。' +
       '这条布局里 <code>scaleout = ' + c.scaleout + ' / scaleup = ' + c.scaleup + '</code>' +
       (c.scaleout === 1 ? '，直连模式' + (c.scaleup === c.nvlRanks ? '且 scaleup 域就是 NVLink 域，发送段长度为 0' : '') : '，混合模式三段首尾相接') + '。</div>';
+  }
+  if (s.lengths.lb === 0) {
+    return '<div class="t">LB 区：长度为 0，这一段不存在</div>' +
+      '<div class="b"><code>num_lb_buffer_bytes</code> 允许为 0，表示关掉负载均衡交换。' +
+      '此时 <code>Context</code> 收到的 <code>num_gpu_buffer_bytes</code> 就等于数据区长度，' +
+      '<code>from_blob</code> 之后 <code>narrow(0, num_buffer_bytes, 0)</code> 得到一个空张量——' +
+      '它不是 null，而是一个长度为零的合法视图，<code>data_ptr</code> 仍然指向数据区末尾。</div>';
   }
   return '<div class="t">LB 区：' + fmt(s.lengths.lb) + '，负载均衡的交换场地</div>' +
     '<div class="b"><code>num_lb_buffer_bytes</code> 单独传，与数据区解耦，可以是 0（表示关掉 LB）。' +

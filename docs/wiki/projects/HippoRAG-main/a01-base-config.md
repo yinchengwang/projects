@@ -59,7 +59,7 @@ rag = HippoRAG(global_config=config)
 
 3. **让"数值区间"不靠注释约束。** `damping` 是 PPR 的阻尼系数，`0` 会让随机游走立刻停在种子上、`1` 会让它永不回跳（等价于不再使用种子分布）。数学上它必须在开区间 `(0, 1)` 内。`validate()` 写的是 `not 0 < self.damping < 1`——注意是开区间，`0` 和 `1` 都拒绝，这是本页唯一一个"边界值也不许"的规则。同类还有 `temperature`（闭区间 `[0, 2]`）、`synonymy_edge_sim_threshold`（闭区间 `[-1, 1]`，因为余弦相似度可以取到端点）。
 
-4. **让下游不必各自判断"目录在哪"。** `save_dir` 是唯一一个"校验函数顺手改写"的字段：`None` 时按 `dataset` 是否存在派生成 `outputs` 或 `outputs/<dataset>`。这条派生的价值在于**下游只用读、不用问**：整个包里有 11 处直接把 `global_config.save_dir` 拼进路径（`HippoRAG` 两处、`StandardRAG` 一处、六个 LLM 后端各自的 `llm_cache`、`vector_stores/naming.py` 一处），没有一处判断 `None`。
+4. **让下游不必各自判断"目录在哪"。** `save_dir` 是唯一一个"校验函数顺手改写"的字段：`None` 时按 `dataset` 是否存在派生成 `outputs` 或 `outputs/<dataset>`。这条派生的价值在于**下游只用读、不用问**：整个包里有 11 处直接把 `global_config.save_dir` 拼进路径（`HippoRAG` 两处、`StandardRAG` 一处、七个 LLM 后端各自的 `llm_cache`、`vector_stores/naming.py` 一处），没有一处判断 `None`。
 
 ### 它不解决什么
 
@@ -73,7 +73,7 @@ rag = HippoRAG(global_config=config)
 ### 上下游是谁
 
 - **上游**：`BaseConfig()` 的构造者。四条真实入口：用户脚本直接构造；`main.py` 用 argparse 结果构造（并显式传 `retrieval_top_k=200`、`linking_top_k=5`、`qa_top_k=5`）；`mcp_server.build_config` 从 CLI 的 `--config KEY=VALUE` 与一组一键参数构造；`StandardRAG` / `HippoRAG` 在 `global_config=None` 时自己造一个全默认实例。
-- **下游**：`HippoRAG.__init__` 与 `StandardRAG.__init__` 是仅有的两处显式 `validate()` 调用点。之后配置被当作只读快照使用：LLM 路由（`_get_llm_class`）、embedding 路由（`_get_embedding_model_class`）、三个嵌入库的路径与批量、图构建的 KNN 参数、PPR 的 `damping`、QA 的 `qa_top_k`。
+- **下游**：显式调 `validate()` 的只有三处——`HippoRAG.__init__`、`StandardRAG.__init__`、以及 `mcp_server.build_config`（它把 CLI 合并出来的 `BaseConfig(**overrides)` 再校验一遍，因为那些 overrides 可能是 `--config` 传进来的字符串）。之后配置被当作只读快照使用：LLM 路由（`_get_llm_class`）、embedding 路由（`_get_embedding_model_class`）、三个嵌入库的路径与批量、图构建的 KNN 参数、PPR 的 `damping`、QA 的 `qa_top_k`。
 - **邻居**：`state_utils.embedding_index_identity` 把配置的**一个子集**抄成索引身份，写进 `index_manifest.json`；`logging_utils.redact_config` 把配置抄一份用于打日志，顺手把密钥类字段抹成 `***REDACTED***`。两个函数都是"只读配置"的下游，但一个决定索引兼容性，一个决定日志泄露面。
 
 <figure class="wiki-viz" data-viz="hipporag-baseconfig-segments" data-kind="struct-layout" data-title="BaseConfig 的 68 个字段按用途分十段共居一个 dataclass，validate 在末尾汇总检查并派生 save_dir"></figure>
@@ -155,9 +155,12 @@ def __post_init__(self):
 | 类 | 条数 | 例子 | 判据形态 |
 |---|---|---|---|
 | 枚举白名单 | 2 | `openie_mode`、`embedding_provider` | `not in {...}`，`None` 在 `embedding_provider` 的白名单里 |
-| 数值下界 / 开闭区间 | 13 | `openie_max_workers >= 1`、`damping` 开区间、`temperature` 闭区间 `[0,2]` | `x < 1`、`not 0 < x < 1`、`not 0 <= x <= 2` |
+| 数值下界 / 开闭区间 | 14 | `openie_max_workers >= 1`、`damping` 开区间、`temperature` 闭区间 `[0,2]` | `x < 1`、`not 0 < x < 1`、`not 0 <= x <= 2` |
 | 字段间存在性依赖 | 2 | 有 Azure 部署名就必须有 endpoint（chat / embedding 各一条） | `(a or b) and not c` |
+| 字符串形态 | 1 | `vector_store_namespace` 非 `None` 时必须是非空白字符串 | `not isinstance(x, str) or not x.strip()` |
 | 单值强制 | 1 | `num_gen_choices != 1` | 消息里明说理由："HippoRAG consumes one response per inference call." |
+
+算一下：2 + 14 + 2 + 1 + 1 = 20，与源码里的 `raise ValueError` 条数正好对齐。其中数值类里有一半是"至少 1"（`openie_max_workers`、`openie_ner_max_tokens` / `openie_triple_max_tokens`、`embedding_batch_size`、`synonymy_edge_topk` / 两个 batch size、`retrieval_top_k` / `qa_top_k`、`max_qa_steps`），一半是区间与符号（`max_new_tokens`、`max_retry_attempts`、`temperature`、`embedding_request_timeout`、`synonymy_edge_sim_threshold`、`passage_node_weight`、`linking_top_k`、`damping`）。
 
 还有两条容易被忽视的：`linking_top_k < 0` 被拒但 `linking_top_k == 0` 被**允许**，消息里写明 `use 0 to disable graph fact linking`——这是一个"关闭开关"而不是"非法值"；`vector_store_namespace` 只在非 `None` 时要求"非空白字符串"，因为 `None` 表示"用工作目录指纹自动生成"。
 
@@ -252,7 +255,7 @@ if self.save_dir is None:
 | 11 | 路由 LLM：`_get_llm_class` 看前缀，都没命中 → `CacheOpenAI.from_experiment_config` | `my_idx` | 在 `save_dir/llm_cache` 建 sqlite | — |
 | 12 | 路由 embedding：`_get_embedding_model_class` 看模型名 → NV-Embed-v2 分支 | `my_idx` | 本地加载 | — |
 | 13 | 造三个嵌入库（chunk / entity / fact），路径都在 `working_dir` 下 | `my_idx` | — | — |
-| 14 | `embedding_index_identity(config)` → 写 `index_manifest.json`（schema 4） | `my_idx` | 14 个字段的指纹落盘 | 配置变索引身份 |
+| 14 | `embedding_index_identity(config)` → 写 `index_manifest.json`（schema 4） | `my_idx` | 13 个键的指纹落盘 | 配置变索引身份 |
 | 15 | 日志打印 `redact_config(asdict(config))`，68 个字段全出现 | `my_idx` | 密钥字段被抹 | — |
 
 四点值得留意。
@@ -263,7 +266,7 @@ if self.save_dir is None:
 
 **第三，第 9 步的拼接顺序继承了配置的字段名。** `f"{llm_label}_{embedding_label}"` 里 `llm_label` 在前——这个顺序刚好等于 dataclass 里 `llm_name` 与 `embedding_model_name` 的声明顺序（第 1 与第 28 位）。改字段顺序不会改目录名，但如果有人把目录名逻辑改成 `embedding_llm`，所有旧索引都会"消失"（其实是找不到了）。目录名是隐式契约。
 
-**第四，第 14 步把配置钉死在磁盘上。** `index_manifest.json` 里存的是 `embedding_index_identity` 的 14 个字段，不是全部 68 个。这意味着改 `retrieval_top_k`、`damping`、`qa_top_k`、`linking_top_k` 不会触发 `StateConsistencyError`（它们不影响向量空间），而改 `embedding_model_name`、`embedding_base_url`、`normalized` 一定会。这条边界是"哪些字段算索引身份"的唯一答案，而它不在 `validate()` 里——在 `state_utils` 里。
+**第四，第 14 步把配置钉死在磁盘上。** `index_manifest.json` 里存的是 `embedding_index_identity` 的 13 个键（provider、模型名、base_url、两个 Azure embedding 字段解析后的结果、normalized、max_sequence_length、dtype、vector_store_type、namespace 及其指纹、远端 endpoint 指纹），不是全部 68 个字段。这意味着改 `retrieval_top_k`、`damping`、`qa_top_k`、`linking_top_k` 不会触发 `StateConsistencyError`（它们不影响向量空间），而改 `embedding_model_name`、`embedding_base_url`、`normalized` 一定会。这条边界是"哪些字段算索引身份"的唯一答案，而它不在 `validate()` 里——在 `state_utils` 里。
 
 ### 为什么校验必须在构造期，而不是第一次推理时
 
@@ -277,13 +280,13 @@ if self.save_dir is None:
 
 ### 为什么 68 个字段只碰了 30 个
 
-一个自然的疑问：20 条规则、68 个字段，剩下 38 个字段在 `validate()` 里一次都没出现。这 38 个分三种情况：
+一个自然的疑问：20 条规则、68 个字段，`validate()` 正文里到底提到了几个？答案是 **30 个**，剩下 38 个一次都没出现。这 38 个分三类，边界很清楚：
 
-- **默认值本身就是"合法"的全部取值**：`is_directed_graph`、`save_openie`、`skip_graph`、`force_openie_from_scratch`、`force_index_from_scratch`、`embedding_return_as_normalized` 这六个布尔，以及 `vector_store_type="parquet"`、`bedrock_mantle_auth="api_key"`、`preprocess_chunk_func="by_token"`——它们没有"错误形态"可写，你没法给一个布尔配一条区间规则。
-- **由 provider 构造负责**：`llm_name`、`embedding_model_name`、`llm_base_url`、`embedding_base_url`、`embedding_max_seq_len`、`embedding_model_dtype`、`rerank_dspy_file_path`——它们的合法性取决于远端服务或本地模型库，`BaseConfig` 无从判断，硬判只会把合法的新模型名拦下来。
-- **确实没人管**：那 9 个零引用字段 + `corpus_len` + 后端连接参数（`qdrant_url`、`chroma_host`、`milvus_uri` 等 8 个）——前者没有消费者，后者由各自的 store 构造函数在连不上时报错。
+- **布尔与封闭枚举，默认值就是全部合法取值（10 个）**：`force_openie_from_scratch`、`force_index_from_scratch`、`save_openie`、`skip_graph`、`embedding_return_as_normalized`、`is_directed_graph` 六个布尔，加 `bedrock_mantle_auth`、`preprocess_chunk_func`、`vector_store_type`、`llm_supports_max_completion_tokens`。它们没有"错误形态"可写——你没法给一个布尔配一条区间规则；而 `Literal` 在运行时只是注解，写一条 `not in {...}` 也只是把注解抄一遍。
+- **判定依赖外部世界，只能交给下游（21 个）**：`llm_name` / `embedding_model_name`（模型存不存在）、`llm_base_url` / `embedding_base_url`（URL 合不合法）、`seed` / `response_format` / `bedrock_aws_profile` / `bedrock_region` / `rerank_dspy_file_path` / `embedding_max_seq_len` / `embedding_model_dtype`（取决于远端接口与本地权重），以及向量后端的九个连接参数（`qdrant_url`、`chroma_host`、`chroma_port`、`milvus_uri`、`milvus_token`…）与两个 `*_api_key_env`。它们的错误要在 SDK、模型加载或 store 连接时才会以真实形态出现。
+- **确实没人管（7 个）**：`text_preprocessor_class_name`、`preprocess_encoder_name`、`preprocess_chunk_overlap_token_size`、`preprocess_chunk_max_token_size`、`information_extraction_model_name`、`graph_type`、`corpus_len`。它们既没有默认值约束，也没有下游消费者。加上第一类里同样零引用的 `preprocess_chunk_func` 与 `skip_graph`，全项目"零消费者"的字段正好是 9 个。
 
-这个分布说明 `validate()` 的设计原则是"**只校验那些错误形态可枚举、并且判定不依赖外部世界的字段**"，不是"全覆盖"。指望它拦住所有配置错误会失望。
+10 + 21 + 7 = 38，与"30 个被提到"加起来正好 68。这个分布说明 `validate()` 的设计原则是"**只校验那些错误形态可枚举、并且判定不依赖外部世界的字段**"，不是"全覆盖"。指望它拦住所有配置错误会失望。
 
 ## 关键取舍
 
@@ -303,7 +306,7 @@ if self.save_dir is None:
 
 代价就是前面说的两件事：`validate()` 必须被手动调第二次，且窗口期存在；同时 `config.llm_nmae = "x"` 这种拼写错误静默成功。没有 `__slots__`、没有 `__setattr__` 钩子，事后改任何一个字段都不会自动重新校验。
 
-换成 `frozen=True` + `dataclasses.replace` 会怎样：`HippoRAG.__init__` 里那十四个覆盖块要改写成一次 `replace(config, save_dir=..., llm_name=...)`，每次都产出一个新对象并触发一次 `__post_init__` + `validate()`，非法状态根本无法存在，第二次手动 `validate()` 也不需要了。代价是**测试与用户脚本里所有 `rag.global_config = BaseConfig(...)`、`config.damping = 0.8` 的写法全部失效**——实测这类直接赋值在 `test_regressions.py` 里出现多次（`rag.global_config = BaseConfig(linking_top_k=5)`、`rag.global_config.is_directed_graph = True` 之类）。**用"可变 + 手动重校验"换掉"不可变 + 自动校验"**，代价是纪律，收益是兼容。
+换成 `frozen=True` + `dataclasses.replace` 会怎样：`HippoRAG.__init__` 里那十四个覆盖块要改写成一次 `replace(config, save_dir=..., llm_name=...)`，每次都产出一个新对象并触发一次 `__post_init__` + `validate()`，非法状态根本无法存在，第二次手动 `validate()` 也不需要了。代价是**测试与用户脚本里所有"先拿到实例再改字段"的写法全部失效**——`test_regressions.py` 里至少有三处：`rag.global_config.linking_top_k = 0`、`first_config.vector_store_namespace = "portable-index"` 与紧随其后的 `second_config.vector_store_namespace = ...`。**用"可变 + 手动重校验"换掉"不可变 + 自动校验"**，代价是纪律，收益是兼容。
 
 ### 取舍四：密钥只存环境变量名，而不是存值
 
@@ -315,7 +318,7 @@ if self.save_dir is None:
 
 **误解一：以为 `BaseConfig` 定义在 `HippoRAG.py` 里。** 它在 `src/hipporag/utils/config_utils.py`，`HippoRAG.py` 只是 `from .utils.config_utils import BaseConfig`。找配置字段时去 `HippoRAG.py` 里翻会一无所获——这个文件有 2200 多行，但配置定义一行都不在里面。
 
-**误解二：以为 `validate()` 只跑一次。** 至少两次：`BaseConfig()` 构造时由 `__post_init__` 触发，`HippoRAG.__init__` / `StandardRAG.__init__` 覆盖字段之后再显式调一次。而且这两次的行为**不完全相同**——`save_dir` 的派生只在第一次（值为 `None` 时）生效。所以"同一个 validate 跑两遍结果一样"这个假设，在 `save_dir` 上是错的。
+**误解二：以为 `validate()` 只跑一次。** 至少两次：`BaseConfig()` 构造时由 `__post_init__` 触发，`HippoRAG.__init__` / `StandardRAG.__init__` 覆盖字段之后再显式调一次；走 MCP 命令行时还有第三次——`mcp_server.build_config` 把 `--config KEY=VALUE` 合并进 `overrides`、构造完再 `config.validate()`。而且这几次的行为**不完全相同**——`save_dir` 的派生只在第一次（值为 `None` 时）生效。所以"同一个 validate 跑两遍结果一样"这个假设，在 `save_dir` 上是错的。
 
 **误解三：以为 `validate()` 会检查类型。** 不会。`azure_endpoint=123`、`chroma_port=70000`、`milvus_consistency_level="Bogus"` 全部通过（实测）。`Literal` 与 `str` 在运行时不产生任何约束，唯一有真校验的是那 20 条手写规则里出现的字段。类型错误的暴露点在 provider 构造函数或 SDK 里。
 
@@ -341,8 +344,8 @@ if self.save_dir is None:
 | `src/hipporag/utils/config_utils.py` | `__post_init__` | 构造末尾自动调 `validate()`，四条入口全部受益 |
 | `src/hipporag/utils/config_utils.py` | `validate` | 20 条 `raise ValueError` + `save_dir` 一次性派生 |
 | `src/hipporag/HippoRAG.py` | `HippoRAG` | 十四个覆盖块 + 显式二次 `validate()`，校验必须在建目录之前 |
-| `src/hipporag/StandardRAG.py` | `StandardRAG` | 与 `HippoRAG` 镜像的覆盖清单与二次校验 |
-| `src/hipporag/utils/state_utils.py` | `embedding_index_identity` | 把配置子集抄成向量空间指纹（14 个字段） |
+| `src/hipporag/StandardRAG.py` | `StandardRAG` | 同样的覆盖 + 二次校验，但覆盖块只有十二个（缺两个 `*_api_key_env`） |
+| `src/hipporag/utils/state_utils.py` | `embedding_index_identity` | 把配置子集抄成向量空间指纹（13 个键） |
 | `src/hipporag/utils/state_utils.py` | `validate_or_create_index_manifest` | 指纹不一致就拒用旧索引，配置变索引身份的执行点 |
 | `src/hipporag/utils/logging_utils.py` | `redact_config` | 日志安全的配置快照，按字段名后缀抹密钥 |
 | `src/hipporag/mcp_server.py` | `build_config` | 第三条构造入口，CLI 参数与 `--config KEY=VALUE` 合并后再校验 |

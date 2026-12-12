@@ -103,7 +103,7 @@ await parse_cache.initialize()
 self.parse_cache = parse_cache
 ```
 
-这段是理解「门面不持有存储」的关键。`parse_cache` 的类型来自 `lightrag` 实例上的**类属性** `key_string_value_json_storage_cls`——用哪个后端（内存字典、JSON 文件、Redis、Postgres）由 LightRAG 的配置决定，本仓不知道也不关心。它只知道：需要一个 KV，namespace 叫 `parse_cache`，工作区跟随 `lightrag.workspace`，`global_config` 直接把 `lightrag.__dict__` 递进去，嵌入函数用当前实例的 `embedding_func`。
+这段是理解「门面不持有存储」的关键。`parse_cache` 的**类型**来自 `lightrag` 实例上的 `key_string_value_json_storage_cls`——用哪个后端（内存字典、JSON 文件、Redis、Postgres）由 LightRAG 的配置决定，本仓不知道也不关心。它只知道：需要一个 KV，namespace 叫 `parse_cache`，工作区跟随 `lightrag.workspace`，`global_config` 直接把 `lightrag.__dict__` 递进去，嵌入函数用当前实例的 `embedding_func`。
 
 `multimodal_status_cache` 同构，只是 namespace 换成 `multimodal_status`。两个缓存的用途完全不同：前者存「这个文件解析过的结果」以跳过重复解析，后者存「这个文档的多模态部分处理到哪了」。它们都挂在 `RAGAnything` 上而不是 `LightRAG` 上，因为它们是**编排层**的状态，LightRAG 不该知道解析缓存这种东西。
 
@@ -184,7 +184,7 @@ async def _ensure_lightrag_initialized(self):
 
 外层还包了一个 `try/except Exception`，兜住任何没被内层捕获的意外，转成 `"Unexpected error during LightRAG initialization: ..."`。
 
-<figure class="wiki-viz" data-viz="raganything-init-lock" data-kind="step-machine" data-title="锁里的九步：每步只改一个字段，赋值永远发生在 await 之后"></figure>
+<figure class="wiki-viz" data-viz="raganything-init-lock" data-kind="step-machine" data-title="锁里的十步：每步只改一个字段，赋值永远发生在 await 之后"></figure>
 
 ### 第五步：预置分支先补存储，再补缓存
 
@@ -241,7 +241,7 @@ if (not hasattr(self.lightrag, "_storages_status")
 | 处理器 | `not modal_processors` 才装 | 无条件装 |
 | 失败返回文案 | `Failed to initialize pre-provided LightRAG instance` | `Failed to initialize LightRAG instance` |
 
-**失败点的差异值得说透。** 预置分支的失败只可能来自「存储初始化」这一步——模型函数缺失是可以继承的，所以它不会因为「没传 llm」而失败；它的错误文案里写的是 `pre-provided`，排查时应该去看那个外部传进来的 `LightRAG` 配置。自建分支的失败可能是缺函数（早期返回）、也可能是 `LightRAG(...)` 构造炸、也可能是 `initialize_storages()` 连不上后端；它的文案不带 `pre-provided`。
+**失败点的差异值得说透。** 预置分支不会因为「没传模型函数」而失败——那两个值可以从 `lightrag` 身上继承；它的 `try` 从存储初始化一直包到处理器安装，所以失败可能来自存储连不上、两个缓存的 `initialize()` 抛异常、或者处理器初始化炸。它的文案里写着 `pre-provided`，排查时应该去看那个外部传进来的 `LightRAG` 配置和它所连的后端。自建分支的失败面更宽：可能缺函数（早期返回，连 `try` 都没进）、可能 `LightRAG(...)` 构造炸、可能 `initialize_storages()` 连不上、也可能后面几步出问题；它的文案不带 `pre-provided`。
 
 两个错误文案的差别不是措辞洁癖，是**排查方向的分岔**：看到 `pre-provided` 就去查调用方传进来的那个实例；看不到就去查 `lightrag_kwargs` 和 `working_dir`。
 
@@ -306,7 +306,7 @@ self.multimodal_status_cache = multimodal_status_cache
 
 **注意最后一行**：`_initialize_processors()` 在自建分支里是**无条件**调用的，而预置分支里是 `if not self.modal_processors`。所以「处理器装到一半抛异常」这件事会留下一个**部分填充**的字典——`self.modal_processors = {}` 是在函数开头就赋的，之后逐个 `if` 往里塞。抛异常时字典里可能已经有 `image`、`table` 但没有 `generic`。下一轮预置分支看到 `modal_processors` 非空，就**不会**重装。
 
-这是本页唯一一处「重试语义不完整」的地方，也是最容易被忽略的：其余五个失败点都能被 `is None` 补救，只有这一个会因为「字典非空」被判为已完成。真要修，得把赋值也挪到函数末尾，或者用一个独立的 `_processors_ready` 布尔。
+这是本页唯一一处「重试语义不完整」的地方，也是最容易被忽略的：其余几处失败留下的痕迹都能被 `is None` 或 `_storages_status` 判出来，只有这一个会因为「字典非空」被判为已完成。真要修，得把赋值也挪到函数末尾（先攒一个局部字典再整体赋给字段），或者用一个独立的 `_processors_ready` 布尔。
 
 ### 第十一步：`close()` 的三条分支与 `atexit`
 
@@ -416,9 +416,9 @@ else:
 
 **误解二：以为构造 `RAGAnything` 就等于连上了存储。** 构造期只做同步准备：读配置、`get_parser`、注册 `atexit`、建工作目录、拼提示词链。`lightrag` 字段在构造完成后仍然是 `None`（除非你传了一个）。任何「构造完就查 `rag.parse_cache`」的代码都会拿到 `None`。
 
-**误解三：以为解析器名字错和解析器没装是同一个错误。** 名字错是构造期 `ValueError`（`get_parser` 抛的），因为它在 `__post_init__` 里；没装是第一次 `_ensure_lightrag_initialized()` 返回的 `{"success": False}`，因为 `check_installation()` 只在那个方法里调。两者的排查方向完全不同：前者改配置字符串，后者装依赖。
+**误解三：以为解析器名字错和解析器没装是同一个错误。** 名字错是构造期 `ValueError`（`get_parser` 抛的），因为它在 `__post_init__` 里；没装是第一次 `_ensure_lightrag_initialized()` 返回的 `{"success": False}`，因为 `check_installation()` 由 `_initialize_lightrag` 调。两者的排查方向完全不同：前者改配置字符串，后者装依赖。另外有两个**只读/强制**入口也能摸到同一个探测：`check_parser_installation()` 返回布尔而不改标志位，`verify_parser_installation_once()` 失败时抛 `RuntimeError`——三个口子对同一个事实给出三种失败形态，别把它们混成一套错误处理。
 
-**误解四：以为初始化失败一次，这个对象就废了。** 五个失败点里四个都可以重试，靠的是「先完成再赋值」（`_parser_installation_checked` 在检查之后置真、两个缓存在 `initialize()` 之后才赋给字段）。**但有一处例外**：`_initialize_processors()` 在自建分支里是无条件调用，`self.modal_processors = {}` 在函数开头清空后逐个填；如果填到一半抛异常，字典非空，下一轮预置分支的 `if not self.modal_processors` 就为假，不会重装。这是唯一一个「部分状态被判为完成」的地方。
+**误解四：以为初始化失败一次，这个对象就废了。** 大多数失败点都可以重试，靠的是「先完成再赋值」（`_parser_installation_checked` 在检查之后置真、两个缓存在 `initialize()` 之后才赋给字段）。**但有一处例外**：`_initialize_processors()` 在自建分支里是无条件调用，`self.modal_processors = {}` 在函数开头清空后逐个填；如果填到一半抛异常，字典非空，下一轮预置分支的 `if not self.modal_processors` 就为假，不会重装。这是唯一一个「部分状态被判为完成」的地方。
 
 **误解五：以为「预置 lightrag」和「自建 lightrag」走同一段代码。** 两条路径是两段并列的代码，共用两个缓存的构造方式（复制而非抽取），但检查项、失败文案、初始化顺序都不同。最实际的差别在失败文案：带 `pre-provided` 的错误来自外部传进来的实例，不带的是本仓自建时炸的。
 
@@ -439,7 +439,7 @@ else:
 | `raganything/raganything.py` | `RAGAnything` | dataclass 门面：四组字段、三个 Mixin、`__post_init__` 的同步准备 |
 | `raganything/raganything.py` | `_initialization_lock` | 实例级 `asyncio.Lock`，整个初始化期间持有 |
 | `raganything/raganything.py` | `_ensure_lightrag_initialized` | 两行：拿锁、进 `_initialize_lightrag` |
-| `raganything/raganything.py` | `_initialize_lightrag` | 四道闸门、两条路径、五种失败返回 |
+| `raganything/raganything.py` | `_initialize_lightrag` | 四道闸门、两条路径、六处失败返回 |
 | `raganything/raganything.py` | `close` | `create_task` / `asyncio.run` 两条分支与兜底 `except` |
 | `raganything/config.py` | `RAGAnythingConfig` | 每个字段的 `default_factory` 在实例化时读环境变量 |
 | `raganything/config.py` | `custom_prompts` | 实例级提示词覆盖的第一层，不进环境变量 |
