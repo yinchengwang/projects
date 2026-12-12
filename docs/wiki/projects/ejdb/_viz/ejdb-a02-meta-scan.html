@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>metadb 里两类键按真实降序排列：全扫怎么分拣、GE 加 PREV 怎么只捞一个集合的索引</title>
+<title>metadb 里并存的两类键按真实降序排列：全扫怎么分拣、GE 加 PREV 怎么只捞一个集合的索引</title>
 <!-- viz: project=ejdb feature=metadb-nrecdb
      source: src/ejdb2.c#_jb_db_meta_load
      source: src/ejdb2.c#_jb_coll_load_indexes_lr
@@ -105,16 +105,16 @@
 
 <div class="note">
   <b>这张图要回答的两个反直觉点</b>：① 全扫必须先走完整段 <code>i.</code> 才碰到第一条 <code>c.</code>，
-  所以只能「跳过非 c.」不能「遇到非 c. 就停」；② <code>GE</code> 在降序表里落在区间的<b>下边界</b>，
+  所以只能「跳过非 c.」不能「遇到非 c. 就停」；② <code>GE</code> 在降序表里落在区间的<b>一端</b>，
   必须配 <code>PREV</code> 朝键值更大的方向回溯，靠前缀过滤 + 走到尽头痛收敛，不是靠前缀不匹配就停。
 </div>
 
 <script>
 // 真实物理顺序：字节降序。i 段在前（'i'=0x69 > 'c'=0x63），段内按文本降序。
 // 这一份顺序决定了全扫的装载次序，也决定了 GE 落点在哪。
+// i.4.1 是库号 4 那个集合的索引（正文「会碰到 i.4.1」那一句）；i.3.4/5/6 是 notes 的三个索引。
 var ROWS = [
-  { k: "i.4.8", fam: "i", note: "tags 的索引，前缀 i.3. 不匹配" },
-  { k: "i.4.7", fam: "i", note: "同上，前缀不匹配" },
+  { k: "i.4.1", fam: "i", note: "库号 4 那个集合的索引，前缀 i.3. 不匹配" },
   { k: "i.3.6", fam: "i", note: "notes 的第三个索引" },
   { k: "i.3.5", fam: "i", note: "notes 的第二个索引" },
   { k: "i.3.4", fam: "i", note: "notes 的第一个索引 · GE 落点" },
@@ -123,47 +123,55 @@ var ROWS = [
   { k: "c.3",  fam: "c", note: "notes（库号 3）" }
 ];
 
-// STEPS 是唯一数据源。row 是游标所在行（-1 表示还没走到任何键）。
+// 每步的标记：cur = 游标所在行，done = 已经走过的行，act = 给某行写一句动作说明。
+// 这些字段直接驱动左侧列表的着色，避免用 index 大小去猜「走没走过」。
 var STEPS = [
-  { row: -1, mode: "open",
+  { cur: -1, mode: "open", done: [], act: {},
     title: "① 先看这张表的物理顺序",
     body: "metadb 用默认标志打开，文本分支的比较是逐字节相减，符号方向使得键值大的排在前面 —— 于是物理顺序是降序字典序。'i'(0x69) 大于 'c'(0x63)，所以整段 i. 键排在整段 c. 键之前；段内按文本降序，c.9 在 c.4 前面，c.4 在 c.3 前面。这个顺序既不是 dbid 升序，也不是创建顺序。",
     sym: "iwkv_db(db->iwkv, METADB_ID, 0, &db->metadb)",
     stats: { i: 4, c: 3, note: "装载顺序" } },
 
-  { row: -1, mode: "open",
+  { cur: -1, mode: "open", done: [], act: {},
     title: "② 全扫前：BEFORE_FIRST 只是把游标放在序首之前",
-    body: "iwkv_cursor_open(…, IWKV_CURSOR_BEFORE_FIRST, 0) 不读任何键，只定位到「第一个元素之前」。紧接着一次 NEXT 才会落到 i.4.8。这一步不产生任何 jbcoll。",
+    body: "iwkv_cursor_open(…, IWKV_CURSOR_BEFORE_FIRST, 0) 不读任何键，只定位到「第一个元素之前」。紧接着一次 NEXT 才会落到 i.4.1。这一步不产生任何 jbcoll。",
     sym: "iwkv_cursor_open(db->metadb, &cur, IWKV_CURSOR_BEFORE_FIRST, 0)",
     stats: { i: 4, c: 3, note: "尚未读取" } },
 
-  { row: 0, mode: "scan",
-    title: "③ NEXT 到 i.4.8：前缀不匹配，只释放值",
+  { cur: 0, mode: "scan", done: [], act: { 0: "前缀不匹配 c. → 释放值跳过" },
+    title: "③ NEXT 到 i.4.1：前缀不匹配，只释放值",
     body: "分拣规则就是 strncmp 比两个字节。不命中 c. 就把值 iwkv_val_dispose(&val) 跳过，键在循环末尾统一释放。注意这里不能「遇到 i. 就收工」—— 序首全是 i. 键，那样一条集合都装不上。",
     sym: "if (!strncmp(key.data, KEY_PREFIX_COLLMETA, sizeof(KEY_PREFIX_COLLMETA) - 1)) { … } else { iwkv_val_dispose(&val); }",
     stats: { i: 3, c: 3, note: "跳过第 1 条" } },
 
-  { row: 4, mode: "scan",
+  { cur: 4, mode: "scan", done: [0, 1, 2, 3],
+    act: { 0: "前缀不匹配 → 跳过", 1: "前缀不匹配 → 跳过", 2: "前缀不匹配 → 跳过", 3: "前缀不匹配 → 跳过",
+           4: "命中 c. 前缀 → 装一个集合" },
     title: "④ 走完全部 4 条 i. 键，才轮到第一条 c. 键",
     body: "四条 i. 键被逐个过滤掉 —— 这就是「一张表混装两类元数据」的代价：打开时每个 i. 键都要过一次前缀比对。跳到 c.9 时全扫才开始真正装集合：把这个值交给 _jb_coll_init。",
     sym: "strncmp 只比 sizeof(\"c.\") - 1 = 2 个字节，且没有先检查 key.size >= 2",
     stats: { i: 0, c: 3, note: "开始装集合" } },
 
-  { row: 7, mode: "scan",
+  { cur: 6, mode: "scan", done: [0, 1, 2, 3, 4, 5],
+    act: { 4: "命中 → 装集合", 5: "命中 → 装集合", 6: "命中 → 装集合（最后一条）" },
     title: "⑤ c. 段走完：c.9 → c.4 → c.3，装载顺序到此定死",
     body: "三条 c. 键按字节降序装载，库号跨十位时会看到 c.9 排在 c.12 前面（'9' > '1'）。每个集合装的时候，它自己的索引并不在这里读 —— 由 _jb_coll_load_indexes_lr 另外按前缀定位一遍，也就是说 i. 键被碰了两次。",
     sym: "while (!(rc = iwkv_cursor_to(cur, IWKV_CURSOR_NEXT))) { … } if (rc == IWKV_ERROR_NOTFOUND) rc = 0;",
     stats: { i: 0, c: 0, note: "3 个集合已装" } },
 
-  { row: 4, mode: "ge",
-    title: "⑥ 换一段代码：GE i.3. 落在 i.3.4，区间的下边界",
-    body: "装 notes（库号 3）的索引时前缀是 i.3.。GE 在降序表里的落点不是「第一个不小于前缀的键」，而是「所有不小于前缀的键里键值最小的那一个」—— 也就是该集合索引区间的下边界。这里落在 i.3.4。",
+  { cur: 3, mode: "ge", done: [], act: { 3: "GE 落点：不小于 i.3. 的键里键值最小的那个" },
+    title: "⑥ 换一段代码：GE i.3. 落在 i.3.4，区间的这一端",
+    body: "装 notes（库号 3）的索引时前缀是 i.3.。iwkv 的定位函数在「找不到精确匹配」时往回退一格（*oidx = idx ? idx - 1 : idx），而这张表是降序的，往回退就是往键值更大的方向走一格 —— 所以 GE 的落点是「所有不小于前缀的键里键值最小的那一个」，也就是该集合索引区间的一端。这里落在 i.3.4。",
     sym: 'int sz = snprintf(buf, sizeof(buf), KEY_PREFIX_IDXMETA "%u.", jbc->dbid); iwkv_cursor_open(…, IWKV_CURSOR_GE, &kval)',
     stats: { i: 4, c: 3, note: "落点 i.3.4" } },
 
-  { row: 0, mode: "prev",
-    title: "⑦ PREV 回溯：走完 i.3.5、i.3.6，再过滤掉 i.4.*，直到 NOTFOUND",
-    body: "PREV 在降序表里朝键值更大的方向走，所以从 i.3.4 出发依次经过 i.3.5、i.3.6（前缀匹配，装载），再往前走碰到 i.4.7、i.4.8（不匹配，释放后继续），一直走到游标返回 NOTFOUND 才停。它靠「前缀过滤 + 走到尽头痛」收敛。另外 GE 打开游标这一步自己也可能返回 NOTFOUND（metadb 是空库时），代码把这一步单独归一成 0 并直接跳到出口 —— 所以这段有两个 NOTFOUND 归一化，不是一个。",
+  { cur: 0, mode: "prev", done: [3], act: {
+      3: "起点：这里装着第一个索引",
+      2: "PREV 到 i.3.5：前缀匹配 → 装一个索引",
+      1: "PREV 到 i.3.6：前缀匹配 → 装一个索引",
+      0: "PREV 到 i.4.1：前缀不匹配 → 释放后继续，直到 NOTFOUND" },
+    title: "⑦ PREV 回溯：走完 i.3.5、i.3.6，再过滤掉 i.4.1，直到 NOTFOUND",
+    body: "PREV 在降序表里朝键值更大的方向走，所以从 i.3.4 出发依次经过 i.3.5、i.3.6（前缀匹配，装载），再往前走碰到 i.4.1（不匹配，释放后继续），一直走到游标返回 NOTFOUND 才停。它靠「前缀过滤 + 走到尽头痛」收敛。另外 GE 打开游标这一步自己也可能返回 NOTFOUND（metadb 是空库时），代码把这一步单独归一成 0 并直接跳到出口 —— 所以这段有两个 NOTFOUND 归一化，不是一个。",
     sym: "} while (!(rc = iwkv_cursor_to(cur, IWKV_CURSOR_PREV))); if (rc == IWKV_ERROR_NOTFOUND) rc = 0;",
     stats: { i: 2, c: 3, note: "只装 3 个索引" } }
 ];
@@ -178,33 +186,26 @@ function rowClass(i, r) {
   var s = STEPS[state.step];
   var cls = "row " + r.fam;
   var inScope = true;
-  if (state.dim && s.mode === "ge" || state.dim && s.mode === "prev") {
+  // 弱化模式：GE/PREV 两步只关心 i. 段，其余行淡出。
+  if (state.dim && (s.mode === "ge" || s.mode === "prev")) {
     inScope = r.fam === "i";
   }
-  if (state.dim && s.mode === "scan") inScope = true;
   if (!inScope) cls += " seen";
-  if (i === s.row) cls += " cur";
-  else if (s.mode === "scan" && s.row >= 0 && i < s.row && r.fam === "i") cls += " miss";
-  else if (s.mode === "prev" && s.row >= 0 && i < s.row) cls += " hit";
+  if (i === s.cur) cls += " cur";
+  else if (s.done.indexOf(i) >= 0) cls += (r.fam === "c" ? " hit" : " miss");
   return cls;
 }
 
 function actText(i, r) {
   var s = STEPS[state.step];
-  if (i === s.row) {
-    if (s.mode === "scan") return r.fam === "c" ? "命中 c. 前缀 → 装一个集合" : "不命中 c. → 释放值跳过";
-    if (s.mode === "ge") return "GE 落点：不小于 i.3. 的键里最小的那个";
-    return "PREV 回溯到此：按前缀过滤";
-  }
-  if (s.mode === "prev" && s.row >= 0 && i < s.row) return r.note;
-  return "";
+  return s.act[i] || "";
 }
 
 function render() {
   var s = STEPS[state.step];
   listEl.innerHTML = ROWS.map(function (r, i) {
     var cls = rowClass(i, r);
-    var cur = (i === s.row) ? '<span class="cursor">▶</span>' : "";
+    var cur = (i === s.cur) ? '<span class="cursor">▶</span>' : "";
     return '<div class="' + cls + '">' + cur +
       '<span class="pos">' + i + '</span>' +
       '<span class="key">' + r.k + '</span>' +

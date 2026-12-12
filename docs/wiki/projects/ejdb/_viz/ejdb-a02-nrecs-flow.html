@@ -2,68 +2,101 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>一次 put_new 到计数落盘的推进：三个键各自在哪一步动</title>
+<title>一次 put_new 到计数落盘的推进：文档键、索引键、计数键各自在哪一步动</title>
 <!-- viz: project=ejdb feature=metadb-nrecdb
+     source: src/ejdb2.c#_jb_put_new_lw
+     source: src/ejdb2.c#_jb_put_handler_after
      source: src/ejdb2.c#_jb_meta_nrecs_update
      kind: step-machine
      steps: 7 -->
 <style>
   :root{
     --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
-    --doc:#b8dcce;--doc-line:#3ba17f;--idx:#e7d8ea;--idx-line:#8a5f97;
-    --cnt:#f0dcc0;--cnt-line:#b08a4a;--meta:#cfe0ea;--meta-line:#5b87a3;
-    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--skip:#f0f2f2;
+    --doc:#b8dcce;--docline:#3ba17f;--idx:#e7d8ea;--idxline:#8a5f97;
+    --cnt:#f0dcc0;--cntline:#b08a4a;--meta:#cfe8ea;--metaline:#5b87a3;
+    --mem:#e9eef0;--memline:#7b9098;
+    --hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55;
   }
   *{box-sizing:border-box}
   body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
        font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
   h2{font-size:14px;margin:0 0 3px}
   .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .rail{display:flex;height:30px;border:1px solid #cddbd8;border-radius:8px;overflow:hidden;
+        background:#fff;font-size:10px;margin-bottom:11px}
+  .rail .seg{flex:1 1 0;display:flex;align-items:center;justify-content:center;
+             border-right:1px solid #dde8e5;color:#5d716e;transition:background .16s,color .16s;
+             cursor:pointer;white-space:nowrap;overflow:hidden}
+  .rail .seg:last-child{border-right:0}
+  .rail .seg .n{font-family:Consolas,monospace;margin-right:5px;color:#93a3a0}
+  .rail .seg.now{background:#176b55;color:#fff;font-weight:700}
+  .rail .seg.now .n{color:#cfe8de}
+  .rail .seg.done{background:#e7f1ec;color:#3f6d5d}
+
   .tbl{border:1px solid #d6e3df;border-radius:9px;overflow:hidden;background:#fff}
-  .r{display:flex;border-bottom:1px solid #e8f0ee;transition:background .16s}
+  .r{display:flex;border-bottom:1px solid #eef4f2;align-items:stretch;transition:background .16s}
   .r:last-child{border-bottom:0}
-  .r.head{background:#f7faf9;font-size:10.5px;color:#5d716e}
-  .r .c0{flex:0 0 148px;padding:7px 9px;font-family:Consolas,monospace;font-size:11px;
-         color:#123f39;border-right:1px solid #eef4f2;font-weight:600}
-  .r .c1{flex:1;padding:7px 10px;font-family:Consolas,monospace;font-size:11px;color:#3c5250}
-  .r.hot{background:#fdf3f0}
-  .r.hot .c0{color:#7a2418}
-  .r.src{background:#fbfdfc}
-  .badge{display:inline-block;font-family:"Segoe UI","Microsoft YaHei",sans-serif;
-         font-size:10px;border-radius:4px;padding:0 6px;margin-left:6px;color:#7a2418;
-         background:#f7dcd5;border:1px solid #e4b3a6}
-  .badge.silent{color:#5d716e;background:#eef4f2;border-color:#d6e3df}
-  .chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
-  .chip{font-family:Consolas,monospace;font-size:10.5px;padding:2px 7px;border-radius:5px;
-        border:1px solid #cfdedb;background:#fff;color:#3c5250}
-  .chip.doc{border-color:var(--doc-line);background:var(--doc)}
-  .chip.idx{border-color:var(--idx-line);background:var(--idx)}
-  .chip.cnt{border-color:var(--cnt-line);background:var(--cnt)}
-  .chip.meta{border-color:var(--meta-line);background:var(--meta)}
-  .explain{margin-top:11px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
-           padding:9px 12px;min-height:92px}
-  .explain .title{font-size:12.5px;font-weight:700;color:#123f39}
-  .explain .body{font-size:11.5px;color:#3f5855;margin-top:3px}
-  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:#728182;margin-top:5px}
-  .controls{display:flex;align-items:center;gap:8px;margin-top:11px;flex-wrap:wrap}
+  .r.hd{background:var(--paper);font-size:10px;color:#8a9a98;border-bottom:1px solid #e2ece9}
+  .r .c0{flex:0 0 150px;padding:6px 9px;font-family:Consolas,monospace;font-size:10.5px;
+         font-weight:700;border-right:1px solid #eef4f2;display:flex;align-items:center;
+         overflow-wrap:anywhere}
+  .r .c1{flex:1;padding:6px 10px;font-family:Consolas,monospace;font-size:10.5px;
+         display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:#3c5250;min-width:0}
+  .r .c2{flex:0 0 78px;padding:6px 8px;font-size:9.5px;display:flex;align-items:center;
+         justify-content:center;border-left:1px solid #eef4f2;color:#8a9a98}
+  .r.doc .c0{background:var(--doc)}   .r.doc.touch{background:#eefaf3}
+  .r.idx .c0{background:var(--idx)}   .r.idx.touch{background:#faf3fc}
+  .r.cnt .c0{background:var(--cnt)}   .r.cnt.touch{background:#fdf6e9}
+  .r.meta .c0{background:var(--meta)} .r.meta.touch{background:#eff7fb}
+  .r.mem .c0{background:var(--mem)}   .r.mem.touch{background:#f4f8f9}
+  .r.touch{box-shadow:inset 3px 0 0 var(--hotline)}
+  .r.touch .c0{color:#7a2418}
+  .r.touch .c2{background:#fdf3f0;color:#a6483a;font-weight:700}
+  .pill{font-family:Consolas,monospace;font-size:9.5px;border-radius:4px;padding:0 5px;
+        border:1px solid #d6e3df;background:#fff;color:#5d716e}
+  .pill.old{color:#a0aeab;text-decoration:line-through}
+  .pill.new{color:#14705a;border-color:#bfe4d7;background:#f2fbf7;font-weight:700}
+  .pill.no{color:#c0ccc9;border-style:dashed}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:98px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 8px;
+                display:inline-block;max-width:100%;overflow-wrap:anywhere}
+  .counter{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .cb{flex:1 1 120px;border:1px solid #d6e3df;border-radius:6px;background:#fff;padding:4px 8px;
+      font-size:9.5px;color:#5d716e}
+  .cb b{display:block;font-family:Consolas,monospace;font-size:13px;color:#14705a}
+  .cb.hot{border-color:var(--hotline);background:#fdf3f0}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
   .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
                    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
   .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
-  .controls button:disabled{opacity:.45;cursor:default}
-  .stepno{font-size:11px;color:var(--muted)}
-  .dots{display:flex;gap:5px;margin-top:9px}
-  .dot{width:16px;height:5px;border-radius:3px;background:#dbe7e3;cursor:pointer}
-  .dot.done{background:#9ec9bb}.dot.cur{background:#176b55}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
 </style>
 </head>
 <body>
 <h2>一次新增：文档键、索引键、两条计数键各在哪一步动</h2>
-<div class="sub">场景：notes（库号 3，1200 篇）新增一篇，id=1208，/title 唯一索引库号 5。点「下一步」逐步推进。</div>
+<div class="sub">场景：notes（库号 3，1200 篇，最大 id 1207）新增一篇，引擎分配 id=1208；/title 唯一索引的库号是 5。点「下一步」逐步推进。</div>
 
+<div class="rail" id="rail"></div>
 <div class="tbl" id="tbl"></div>
-<div class="chips" id="chips"></div>
 
 <div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
 
 <div class="controls">
   <button type="button" id="prev">← 上一步</button>
@@ -72,124 +105,183 @@
   <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
 </div>
 
-<div class="dots" id="dots"></div>
+<div class="note">
+  <b>四点值得留意</b>：① 一次新增只动 nrecdb 的两条键，metadb 一个字节都不写；
+  ② 索引计数在前、集合计数在后，所以中途失败时两个计数都还没前进，回滚是干净的；
+  ③ 覆盖写（id 换成已存在的 1207）第 4、5 步都不发生；
+  ④ <code>IWKV_SYNC</code> 不出现在这条路径上 —— 持久性等级按「丢了能不能重建」分，不按「重要不重要」分。
+</div>
 
 <script>
-var ROWS = [
-  { k: "cdb[1208]", cls: "doc", note: "文档库（库号 3）" },
-  { k: "idx5[/title]", cls: "idx", note: "索引库（库号 5）" },
-  { k: "nrecdb[5]", cls: "cnt", note: "索引计数" },
-  { k: "nrecdb[3]", cls: "cnt", note: "集合计数" },
-  { k: "metadb", cls: "meta", note: "c.3 / i.3.5" }
-];
+// 场景常量：全部来自正文「一次操作里数据怎么变」那张表
+var SCENE = {
+  coll: "notes", collDb: 3, before: 1200, after: 1201,
+  idSeqBefore: 1207, idSeqAfter: 1208,
+  idxPath: "/title", idxDb: 5, otherColl: "tags", otherDb: 4, otherRnum: 37
+};
 
+// 每一步：title / body / sym / touch（这一步动了哪几行）/ write（本步写了几次键）
 var STEPS = [
-  {
-    hot: [], chips: ["ux->id_seq 1207 → 1208"],
-    title: "第 0 步：只在内存里取号",
-    body: "id = jbc->id_seq + 1，此时文件里什么都没写。注意 id_seq 在这时候还不回写——只有整条链成功之后才更新，所以失败不会留下一个被用掉的水位。",
-    sym: "_jb_put_new_lw: int64_t oid = jbc->id_seq + 1"
-  },
-  {
-    hot: ["cdb[1208]"], chips: ["iwkv_puth(cdb, key={1208})"],
-    title: "第 1 步：写文档键，顺带记录旧值",
-    body: "iwkv_puth 先调 _jb_put_handler 把 oldval 抄进 ctx（本次是新增，oldval 为空），再真正写入文档键。metadb 与 nrecdb 在这一步都没有被碰。",
-    sym: "iwkv_puth(jbc->cdb, &key, &val, 0, _jb_put_handler, ctx)"
-  },
-  {
-    hot: ["idx5[/title]"], chips: ["_jb_idx_record_add(idx, 1208, …)"],
-    title: "第 2 步：_jb_put_handler_after 遍历索引链写索引项",
-    body: "对每个索引取字段值、构造 ikey、iwkv_put 到索引库。唯一索引写的是「键=字段值、值=编码后的 id」；非唯一索引写的是「键条目 + compound 后缀」。任一条失败就把已写的撤掉。",
-    sym: "for (idx = jbc->idx; idx; idx = idx->next) { _jb_idx_record_add(...); }"
-  },
-  {
-    hot: ["nrecdb[5]"], chips: ["nrecdb[5]: 1200 → 1201"],
-    title: "第 3 步：索引计数 +1（在一次 iwkv_put 里完成）",
-    body: "delta 累加的是本次索引项的净增数，写回走 _jb_meta_nrecs_update —— 一次带 IWKV_VAL_INCREMENT 的 put，不需要先读后写。写成功之后 idx->rnum 才前进。",
-    sym: "if (delta && !_jb_meta_nrecs_update(idx->jbc->db, idx->dbid, delta)) { idx->rnum += delta; }"
-  },
-  {
-    hot: ["nrecdb[3]"], chips: ["nrecdb[3]: 1200 → 1201"],
-    title: "第 4 步：集合计数 +1，条件是「之前不存在」",
-    body: "只有 prev 为空（纯新增）才加一。覆盖写走同一个函数但不加计数——所以反复覆盖同一条 id 不会把计数累加成假数字。注意这句在索引链跑完之后才执行，失败时两个计数都还没动。",
-    sym: "if (!prev) { _jb_meta_nrecs_update(jbc->db, jbc->dbid, 1); jbc->rnum += 1; }"
-  },
-  {
-    hot: [], chips: ["metadb 未写一个字节"],
-    title: "第 5 步：metadb 全程没有参与",
-    body: "集合定义与索引定义早就写好了，新增文档不需要碰它们。这就是「计数搬到另一个库」的收益：写路径上没有元数据反序列化、没有元数据重写、没有元数据写锁竞争。",
-    sym: "（本步无 metadb 写入）"
-  },
-  {
-    hot: ["cdb[1208]", "idx5[/title]", "nrecdb[5]", "nrecdb[3]"], chips: ["返回 id=1208"],
-    title: "第 6 步：整条链成功后才返回值",
-    body: "三处写入 + 两条计数全部成功，才把 1208 返回给调用方，并推进内存里的 id_seq。任何一步失败都走回滚：删掉已写的索引项、删掉文档键，两个计数都不会前进。",
-    sym: "return EJDB_OK / id"
-  }
+  { title: "第 0 步 · 起点：四个库都已有内容，内存里也有一份计数",
+    body: "文件里已经摆好了这些账：metadb 有 c.3（notes,id=3）、c.4（tags,id=4）、i.3.5（/title 索引）；nrecdb 有键 3→1200、键 4→37、键 5→1200。内存里 jbc->rnum=1200、idx->rnum=1200、id_seq=1207 —— 后三个都是打开时从 nrecdb 读回来或从文档库最大键推出的副本。",
+    sym: "jbc->rnum = _jb_meta_nrecs_get(jbc->db, jbc->dbid)  // 装载时读一次",
+    touch: [], writes: 0, writesCnt: 0 },
+
+  { title: "第 1 步 · _jb_put_new_lw 取号：只在内存里 +1",
+    body: "oid = jbc->id_seq + 1 = 1208。这一步文件里一个字节都没写。注意 id_seq 此时还不回写 —— 只有整条链成功之后才更新，所以失败不会留下一个被用掉的水位。",
+    sym: "static iwrc _jb_put_new_lw(...) { int64_t oid = jbc->id_seq + 1; ... }",
+    touch: ["mem"], writes: 0, writesCnt: 0 },
+
+  { title: "第 2 步 · iwkv_puth 写文档键：库 3 多一条 1208",
+    body: "iwkv_puth(jbc->cdb, key={oid}, val=序列化后的文档, opflags=0, handler) 把文档写进集合库。opflags 是 0，不是 IWKV_SYNC。同时 handler 把旧值抄进 ctx->oldval：本次是新增，所以 oldval 为空 —— 这是后面 !prev 判断成立的依据。",
+    sym: "iwkv_puth(jbc->cdb, &key, &val, 0, _jb_put_handler, &pctx)",
+    touch: ["doc"], writes: 1, writesCnt: 0 },
+
+  { title: "第 3 步 · _jb_put_handler_after 遍历索引链：库 5 多一条 /title 键",
+    body: "_jb_put_handler_after 拿到 oldval 为空的上下文，遍历 jbc->idx 链逐条 _jb_idx_record_add。唯一索引写的是「键=字段值、值=编码后的 id」；非唯一索引写的是「键条目 + compound 后缀」。写到哪条失败就记下 fail_idx，后面的回滚从链头删到它为止。",
+    sym: "for (struct jbidx *idx = jbc->idx; idx; idx = idx->next) { rc = _jb_idx_record_add(idx, ctx->id, ctx->jbl, prev); }",
+    touch: ["idx"], writes: 2, writesCnt: 0 },
+
+  { title: "第 4 步 · 索引计数 +1：nrecdb 键 5 从 1200 变 1201",
+    body: "索引项写完立即更新计数：一次带 IWKV_VAL_INCREMENT 的 iwkv_put，不需要先读后写。这里有个不对称要记住：索引的 rnum 只在计数写成功时才在内存里前进（! 判的是返回值 0），而集合的 rnum 完全不看返回值。",
+    sym: "if (delta && !_jb_meta_nrecs_update(idx->jbc->db, idx->dbid, delta)) { idx->rnum += delta; }",
+    touch: ["cnt5", "mem"], writes: 2, writesCnt: 1 },
+
+  { title: "第 5 步 · 集合计数 +1：nrecdb 键 3 从 1200 变 1201（条件 !prev）",
+    body: "整个索引链跑完之后才轮到集合计数。条件 !prev 只有「这条 id 之前不存在」才成立 —— 覆盖写走同一个函数但不加计数，所以反复 ejdb_put 同一条 id 不会把计数累加成假数字。放在最后一行也是为了让中途失败时两个计数都还没动。",
+    sym: "if (!prev) { _jb_meta_nrecs_update(jbc->db, jbc->dbid, 1); jbc->rnum += 1; }",
+    touch: ["cnt3", "mem"], writes: 2, writesCnt: 2 },
+
+  { title: "第 6 步 · 返回 id=1208；metadb 全程未写一个字节",
+    body: "三处写入 + 两条计数全部成功后才返回 id，并推进内存里的 id_seq=1208。整个过程 metadb 一次都没碰：集合定义与索引定义早就写好了，新增文档不需要反序列化、改写、重写任何元数据。这就是把计数搬出元数据的全部收益。",
+    sym: "jbc->id_seq = oid; if (id) { *id = oid; }",
+    touch: ["mem"], writes: 2, writesCnt: 2 }
 ];
 
-var index = 0;
+// 行：cls 决定配色，vals 是每一步显示的值（与 STEPS 等长，7 项）
+var ROWS = [
+  { id: "meta-c3", cls: "meta", key: "metadb c.3", note: "{name:notes, id:3}",
+    vals: ["未动", "未动", "未动", "未动", "未动", "未动", "未动"] },
+  { id: "meta-c4", cls: "meta", key: "metadb c.4", note: "{name:tags, id:4}",
+    vals: ["未动", "未动", "未动", "未动", "未动", "未动", "未动"] },
+  { id: "meta-i35", cls: "meta", key: "metadb i.3.5", note: "{ptr:/title, mode, idbf, dbid:5}",
+    vals: ["未动", "未动", "未动", "未动", "未动", "未动", "未动"] },
+  { id: "doc", cls: "doc", key: "集合库 3 · 文档键", note: "键 = int64 文档 id",
+    vals: ["1207 条", "1207 条", "多一条 1208", "含 1208", "含 1208", "含 1208", "含 1208"] },
+  { id: "idx", cls: "idx", key: "索引库 5 · /title", note: "唯一索引：键=字段值，值=id",
+    vals: ["1200 项", "1200 项", "1200 项", "多一条 1208", "多一条 1208", "多一条 1208", "多一条 1208"] },
+  { id: "cnt5", cls: "cnt", key: "nrecdb 键 5", val2: "→ 1201", note: "索引 /title 的条数",
+    vals: ["1200", "1200", "1200", "1200", "1201", "1201", "1201"] },
+  { id: "cnt4", cls: "cnt", key: "nrecdb 键 4", note: "索引/集合 tags 的条数",
+    vals: ["37", "37", "37", "37", "37", "37", "37"] },
+  { id: "cnt3", cls: "cnt", key: "nrecdb 键 3", val2: "→ 1201", note: "集合 notes 的条数",
+    vals: ["1200", "1200", "1200", "1200", "1200", "1201", "1201"] },
+  { id: "mem", cls: "mem", key: "内存副本", note: "id_seq / jbc->rnum / idx->rnum",
+    vals: ["1207 / 1200 / 1200", "id_seq=1208", "id_seq=1208", "id_seq=1208",
+           "idx->rnum=1201", "jbc->rnum=1201", "id_seq 回写 1208"] }
+];
+
+var state = { step: 0 };
 var tbl = document.getElementById("tbl");
-var chipsEl = document.getElementById("chips");
-var explain = document.getElementById("explain");
+var rail = document.getElementById("rail");
 var dots = document.getElementById("dots");
+
 document.getElementById("total").textContent = String(STEPS.length);
 
-function render() {
-  var step = STEPS[index];
-  var html = '<div class="r head"><span class="c0">键</span><span class="c1">这一步的动作</span></div>';
-  for (var i = 0; i < ROWS.length; i++) {
-    var r = ROWS[i];
-    var on = step.hot.indexOf(r.k) >= 0 ? " hot" : "";
-    var badge = step.hot.indexOf(r.k) >= 0
-      ? '<span class="badge">本步动这里</span>'
-      : '<span class="badge silent">未动</span>';
-    html += '<div class="r' + on + '">' +
-      '<span class="c0">' + r.k + "</span>" +
-      '<span class="c1">' + r.note + badge + "</span></div>";
-  }
-  tbl.innerHTML = html;
+function railLabel(i) {
+  if (i === 0) return { n: "0", t: "起点" };
+  if (i === 1) return { n: "1", t: "取号" };
+  if (i === 2) return { n: "2", t: "文档键" };
+  if (i === 3) return { n: "3", t: "索引键" };
+  if (i === 4) return { n: "4", t: "索引计数 +1" };
+  if (i === 5) return { n: "5", t: "集合计数 +1" };
+  return { n: "6", t: "返回 id" };
+}
 
-  chipsEl.innerHTML = step.chips.map(function (c) {
-    return '<span class="chip cnt">' + c + "</span>";
+function render() {
+  var s = STEPS[state.step];
+
+  rail.innerHTML = STEPS.map(function (_, i) {
+    var L = railLabel(i);
+    var cls = "seg" + (i === state.step ? " now" : (i < state.step ? " done" : ""));
+    return '<div class="' + cls + '" data-go="' + i + '"><span class="n">' + L.n + "</span>" + L.t + "</div>";
   }).join("");
 
-  explain.innerHTML =
-    '<div class="title">' + step.title + "</div>" +
-    '<div class="body">' + step.body + "</div>" +
-    '<div class="sym">' + step.sym + "</div>";
+  var html = '<div class="r hd"><span class="c0">键 / 库</span>' +
+             '<span class="c1">此刻的值</span><span class="c2">本步</span></div>';
+  ROWS.forEach(function (r) {
+    var touch = s.touch.indexOf(r.id) >= 0;
+    var val = r.vals[state.step];
+    var bits = [];
+    if (touch && r.val2) {
+      var prev = state.step > 0 ? r.vals[state.step - 1] : val;
+      bits.push('<span class="pill old">' + prev + '</span>');
+      bits.push('<span class="pill new">' + val + '</span>');
+    } else if (val === "未动") {
+      bits.push('<span class="pill no">未动</span>');
+    } else {
+      bits.push('<span class="pill' + (touch ? " new" : "") + '">' + val + '</span>');
+    }
+    bits.push('<span style="color:#a0aeab;font-size:9.5px">' + r.note + '</span>');
+    html += '<div class="r ' + r.cls + (touch ? " touch" : "") + '">' +
+      '<span class="c0">' + r.key + '</span>' +
+      '<span class="c1">' + bits.join("") + '</span>' +
+      '<span class="c2">' + (touch ? "改动" : "不动") + '</span></div>';
+  });
+  tbl.innerHTML = html;
 
-  document.getElementById("cur").textContent = String(index + 1);
-  document.getElementById("prev").disabled = index === 0;
-  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  var cntHot = s.touch.indexOf("cnt3") >= 0 || s.touch.indexOf("cnt5") >= 0;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    '<div class="sym">' + s.sym + '</div>' +
+    '<div class="counter">' +
+      '<div class="cb' + (s.writes ? " hot" : "") + '">累计键写入<b>' + s.writes + '</b></div>' +
+      '<div class="cb' + (cntHot ? " hot" : "") + '">其中 nrecdb 计数写<b>' + s.writesCnt + '</b></div>' +
+      '<div class="cb">metadb 写入<b style="color:#14705a">0</b></div>' +
+    '</div>';
+
+  document.getElementById("cur").textContent = String(state.step + 1);
+  document.getElementById("prev").disabled = state.step === 0;
+  document.getElementById("next").disabled = state.step === STEPS.length - 1;
 
   dots.innerHTML = STEPS.map(function (_, i) {
-    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    var cls = i < state.step ? "dot done" : (i === state.step ? "dot cur" : "dot");
     return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
   }).join("");
 }
 
-document.getElementById("prev").addEventListener("click", function () {
-  if (index > 0) { index -= 1; render(); }
-});
-document.getElementById("next").addEventListener("click", function () {
-  if (index < STEPS.length - 1) { index += 1; render(); }
-});
-document.getElementById("reset").addEventListener("click", function () {
-  index = 0; render();
-});
+function setStep(i) {
+  state.step = Math.max(0, Math.min(STEPS.length - 1, i));
+  render();
+}
+
+document.getElementById("prev").addEventListener("click", function () { setStep(state.step - 1); });
+document.getElementById("next").addEventListener("click", function () { setStep(state.step + 1); });
+document.getElementById("reset").addEventListener("click", function () { setStep(0); });
 dots.addEventListener("click", function (e) {
   var go = e.target.dataset.go;
   if (go === undefined) return;
-  index = parseInt(go, 10); render();
+  setStep(parseInt(go, 10));
+});
+rail.addEventListener("click", function (e) {
+  var seg = e.target.closest(".seg");
+  if (!seg) return;
+  setStep(parseInt(seg.dataset.go, 10));
 });
 
-render();
 window.__viz = {
-  rows: ROWS, steps: STEPS,
-  go: function (i) { index = i; render(); },
-  current: function () { return index; }
+  scene: SCENE, rows: ROWS, steps: STEPS,
+  set: setStep,
+  get: function () { return state.step; },
+  setDim: function (on) {
+    // step-machine 没有次要元素可弱化：参数存在是为了与其它图共用同一套调用口。
+    document.body.style.opacity = on ? "1" : "1";
+    return !!on;
+  }
 };
+
+render();
 </script>
 </body>
 </html>
