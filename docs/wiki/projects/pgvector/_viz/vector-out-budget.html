@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>输出缓冲预算：16 × dim + 3 怎么被分掉</title>
+<!-- viz: project=pgvector feature=vector-in
+     source: src/vector.c#vector_out
+     source: src/vector.c#AppendFloat
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --elem:#8fc9b6;--sep:#f3d9a4;--punct:#bfe0d2;--slack:#e5d9f2;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .pick{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:10px}
+  .pick button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;
+               padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .pick button.on{background:#176b55;border-color:#176b55;color:#fff}
+
+  .barouter{border:1px solid var(--line);border-radius:6px;overflow:hidden;background:#fff;
+            height:46px;display:flex;position:relative}
+  .seg{display:flex;align-items:center;justify-content:center;font:10px/1.2 Consolas,monospace;
+       color:#20423b;border-right:1px solid rgba(255,255,255,.7);overflow:hidden;
+       white-space:nowrap;transition:flex-basis .18s,opacity .18s}
+  .seg.elem{background:var(--elem)}
+  .seg.sep{background:var(--sep)}
+  .seg.punct{background:var(--punct)}
+  .seg.slack{background:var(--slack)}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28}
+  .scale{display:flex;justify-content:space-between;font:9.5px/1 Consolas,monospace;
+         color:#b8c8c4;margin-top:3px}
+
+  .ledger{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:10px 13px}
+  .ledger .row{display:flex;justify-content:space-between;font:11.5px/1.9 Consolas,monospace;
+               border-bottom:1px dashed #e6efec;padding:1px 0}
+  .ledger .row:last-child{border-bottom:0}
+  .ledger .row.sum{border-top:1px solid var(--line);margin-top:3px;padding-top:5px;font-weight:700}
+  .ledger .k{color:#3d5a55}
+  .ledger .v{color:var(--accent);font-weight:700}
+  .ledger .v.warn{color:#a34a38}
+
+  .real{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:9px 11px}
+  .real .h{font-size:10.5px;color:#5d716e;font-family:Consolas,monospace;margin-bottom:5px}
+  .real .s{font:11.5px/1.7 Consolas,monospace;color:#20423b;word-break:break-all}
+  .real .s b{color:#a34a38}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>vector_out 的缓冲预算：palloc(16 × dim + 3)</h2>
+<div class="sub">换维数看分段怎么伸缩。紫条是那块「恰好富余 1 字节」——它从来没被写过，但少了它公式就不成立。</div>
+
+<div class="pick" id="pick"></div>
+
+<div class="barouter" id="bar"></div>
+<div class="scale"><span>0</span><span id="mid"></span><span id="tail"></span></div>
+
+<div class="ledger" id="ledger"></div>
+
+<div class="real">
+  <div class="h">同一维数下实际写出的文本（假设每个元素都顶到 15 字节上限，这是最坏情况）</div>
+  <div class="s" id="real"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么能按最坏情况一次算足</b>：<code>float_to_shortest_decimal_bufn</code> 的返回值有硬上界 15
+  （<code>FLOAT_SHORTEST_DECIMAL_LEN - 1</code>），这个上界在 <code>shortest_dec.h</code> 里用两个极端用例论证过。
+  「写了多少」是运行时的，「最多能写多少」是编译期的——只要后者的加总正确，前者再怎么变都不会溢出。
+</div>
+
+<script>
+var DIMS = [3, 8, 1536, 16000];
+
+var STEPS = [
+  { dim: 3, label: "第 1 步：元素区 dim × 15",
+    body: "每个元素最多 15 字节。注意用的是 FLOAT_SHORTEST_DECIMAL_LEN - 1 那个减过的值——减掉的正是常量里包含的结尾 NUL，bufn 版本不写 NUL。dim=3 时元素区是 45 字节。",
+    sym: "dim * (FLOAT_SHORTEST_DECIMAL_LEN - 1)  /* 3 * 15 = 45 */", hot: "elem" },
+  { dim: 3, label: "第 2 步：分隔符 dim - 1",
+    body: "第一个元素前没有逗号，所以最多 dim - 1 个逗号。dim=3 时是 2 字节。这是唯一一处「按 dim 减 1」的加数，也是最容易被顺手写成 dim 的地方——写大了只是浪费，写小了才是灾难。",
+    sym: "max(dim - 1, 0)  /* 3 - 1 = 2 */", hot: "sep" },
+  { dim: 3, label: "第 3 步：三个标点 [ ] \\0",
+    body: "左括号、右括号、结尾 NUL，三个字节与维数无关。到这里实际需要的总量是 45 + 2 + 3 = 50，而分配的是 16 × 3 + 3 = 51。",
+    sym: "3  /* '[', ']', and '\\0' */", hot: "punct" },
+  { dim: 3, label: "第 4 步：那多出来的 1 字节",
+    body: "最坏情况展平是 15d + (d-1) + 3 = 16d + 2，分配的是 16d + 3，永远恰好富余 1 字节。这笔余量的来历是把常量 16 当成 15 + 1 来用：那个「1」本来是 NUL 的位置，改成逗号的预算，于是多出 1 字节。",
+    sym: "add_size(mul_size(FLOAT_SHORTEST_DECIMAL_LEN, dim), 3)  /* 51 */", hot: "slack" }
+];
+
+var cur = 0;
+
+function budget(dim) {
+  return { alloc: 16 * dim + 3, elem: 15 * dim, sep: Math.max(dim - 1, 0), punct: 3, slack: 1 };
+}
+
+function renderPick() {
+  var el = document.getElementById("pick");
+  var h = [];
+  for (var i = 0; i < DIMS.length; i++) {
+    h.push('<button type="button" data-dim="' + DIMS[i] + '"' +
+      (DIMS[i] === STEPS[cur].dim ? ' class="on"' : "") + ">dim = " + DIMS[i] + "</button>");
+  }
+  el.innerHTML = h.join("");
+  var btns = el.getElementsByTagName("button");
+  for (var j = 0; j < btns.length; j++) {
+    btns[j].addEventListener("click", function () {
+      var d = parseInt(this.getAttribute("data-dim"), 10);
+      for (var k = 0; k < STEPS.length; k++) STEPS[k].dim = d;
+      render();
+    });
+  }
+}
+
+function pct(x, total) { return (x / total * 100).toFixed(3) + "%"; }
+
+function renderBar(dim) {
+  var b = budget(dim);
+  var el = document.getElementById("bar");
+  var hot = STEPS[cur].hot;
+  var h = [];
+  h.push('<div class="seg elem' + (hot === "elem" ? " hot" : "") + '" style="flex:0 0 ' + pct(b.elem, b.alloc) + '">元素 ' + b.elem + " B</div>");
+  h.push('<div class="seg sep' + (hot === "sep" ? " hot" : "") + '" style="flex:0 0 ' + pct(b.sep, b.alloc) + '">, ' + b.sep + " B</div>");
+  h.push('<div class="seg punct' + (hot === "punct" ? " hot" : "") + '" style="flex:0 0 ' + pct(b.punct, b.alloc) + '">[]\\0 ' + b.punct + " B</div>");
+  h.push('<div class="seg slack' + (hot === "slack" ? " hot" : "") + '" style="flex:1 1 auto">富余 ' + b.slack + " B</div>");
+  el.innerHTML = h.join("");
+  document.getElementById("mid").textContent = "分配总量 " + b.alloc + " B";
+  document.getElementById("tail").textContent = "16 × " + dim + " + 3";
+}
+
+function renderLedger(dim) {
+  var b = budget(dim);
+  var rows = [
+    ["元素区 dim × 15", b.elem],
+    ["分隔符 max(dim-1, 0)", b.sep],
+    ["标点 [ ] \\0", b.punct],
+    ["富余（从未被写）", b.slack]
+  ];
+  var h = "";
+  var sum = 0;
+  for (var i = 0; i < rows.length; i++) {
+    sum += rows[i][1];
+    h += '<div class="row"><span class="k">' + rows[i][0] + '</span><span class="v">' + rows[i][1] + " B</span></div>";
+  }
+  h += '<div class="row sum"><span class="k">合计 = 16d + 3</span><span class="v">' + sum + " B</span></div>";
+  var need = b.elem + b.sep + b.punct;
+  h += '<div class="row"><span class="k">最坏情况实际需要 16d + 2</span><span class="v">' + need + " B</span></div>";
+  document.getElementById("ledger").innerHTML = h;
+
+  var s = "[";
+  for (var j = 0; j < Math.min(dim, 6); j++) {
+    if (j > 0) s += ",";
+    s += '<b>-9.99999999e+29</b>';
+  }
+  if (dim > 6) s += ",…（再 " + (dim - 6) + " 个）";
+  s += "]";
+  document.getElementById("real").innerHTML = s +
+    ' <span style="color:#728182">—— 每个元素 15 字节，加 2 个逗号与一对括号，共 ' + need + " 字节，未越界</span>";
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderPick();
+  renderBar(s.dim);
+  renderLedger(s.dim);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.label + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  maxDecimalLen: 16,
+  steps: STEPS,
+  total: STEPS.length,
+  dims: DIMS,
+  budget: budget,
+  at: function (dim) { return budget(dim); },
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

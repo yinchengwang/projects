@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>支持与拒绝的形态对照格：每条拒绝落在哪个判据上</title>
+<!-- viz: project=pg_ivm feature=topic02
+     source: createas.c#check_ivm_restriction_walker
+     source: createas.c#check_aggregate_supports_ivm
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#dcebe4;--okline:#8fbfa8;--no:#f8dfd7;--noline:#d0604f;
+    --warn:#fdf3e7;--warnline:#d9b98a;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .filters{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+  .filters button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:14px;
+                  padding:4px 11px;background:#fff;color:#4a615e;cursor:pointer}
+  .filters button.on{background:#176b55;border-color:#176b55;color:#fff}
+
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:7px}
+  .cell{border:1px solid var(--line);border-radius:8px;padding:7px 9px;cursor:pointer;
+        background:#fff;transition:box-shadow .12s,border-color .12s,transform .08s}
+  .cell:hover{border-color:#a8c4be}
+  .cell.ok{background:var(--ok);border-color:var(--okline)}
+  .cell.no{background:var(--no);border-color:var(--noline)}
+  .cell.warn{background:var(--warn);border-color:var(--warnline)}
+  .cell.sel{box-shadow:0 0 0 2px var(--hot) inset;transform:translateY(-1px)}
+  .cell .tag{font:9px/1 Consolas,monospace;padding:2px 5px;border-radius:3px;
+             background:rgba(255,255,255,.8);color:#4a615e;display:inline-block;margin-bottom:4px}
+  .cell .q{font-size:10.5px;color:#33403e;font-family:Consolas,monospace;
+           line-height:1.5;word-break:break-word;min-height:30px}
+  .cell .v{font-size:9.5px;margin-top:4px;font-weight:700}
+  .cell.ok .v{color:#17603f}
+  .cell.no .v{color:#8d3626}
+  .cell.warn .v{color:#7a5a1e}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:12px 14px;min-height:110px}
+  .detail .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .detail .msg{font:10.5px/1.6 Consolas,monospace;background:#fff;border:1px solid var(--line);
+               border-radius:6px;padding:6px 9px;margin:6px 0;color:#5a3a2e;white-space:pre-wrap}
+  .detail .b{font-size:11.5px;line-height:1.75}
+  .detail .why{margin-top:7px;font-size:11.5px;color:#2f4a44;background:#eef6f2;
+               border-left:3px solid #8fbfa8;padding:6px 10px;border-radius:0 6px 6px 0}
+
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#6b7f7c;flex-wrap:wrap}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;
+            vertical-align:-1px;border:1px solid}
+  .lg-ok{background:var(--ok);border-color:var(--okline)}
+  .lg-no{background:var(--no);border-color:var(--noline)}
+  .lg-warn{background:var(--warn);border-color:var(--warnline)}
+
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>什么能进 IMMV，什么被拦下，各自落在哪条判据上</h2>
+<div class="sub">点任一格看它对应的源码分支与真实报错文本。全部拒绝都发生在 DefineRelation 之前。</div>
+
+<div class="filters" id="filters">
+  <button type="button" data-f="all" class="on">全部 24 条</button>
+  <button type="button" data-f="ok">放行</button>
+  <button type="button" data-f="no">拒绝</button>
+  <button type="button" data-f="warn">条件放行</button>
+</div>
+
+<div class="grid" id="grid"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="lg-ok"></i>通过全部检查</span>
+  <span><i class="lg-warn"></i>通过检查但依赖额外条件</span>
+  <span><i class="lg-no"></i>被 walker 或改写函数拒绝</span>
+</div>
+
+<div class="note">
+  三格「条件放行」值得注意：<b>普通 DISTINCT</b> 之所以过，是因为检查跑在改写之前（改写后才转成 GROUP BY）；
+  <b>EXISTS</b> 要求外层引用列必须出现在目标列里；<b>外连接</b>要过四条附加检查。
+  换句话说「放行」不等于「无条件」。
+</div>
+
+<script>
+var ROWS = [
+  { q:"SELECT i, j FROM t", v:"ok", tag:"内连接/单表",
+    msg:"", why:"没有任何子句级禁用形态，rtable 里只有普通表，目标列类型可进 btree。最基础的形态。",
+    sym:"check_ivm_restriction" },
+
+  { q:"SELECT a.i, b.k FROM a JOIN b ON a.i = b.i", v:"ok", tag:"内连接",
+    msg:"", why:"内连接不产生补 NULL 的行，delta 可以按两侧分别算再合并，不需要 dangling 元组那套机制。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT DISTINCT i FROM t", v:"warn", tag:"DISTINCT",
+    msg:"（通过）改写后 → groupClause + __ivm_count__",
+    why:"检查器读 hasDistinctOn（DISTINCT ON 才置真），普通 DISTINCT 只填 distinctClause 且顶层不限。rewriteQueryForIMMV 会把它转成 GROUP BY 并补一列 count(*)。关键前提是检查发生在改写之前——顺序反了就会撞上「GROUP BY 必须配聚合」。",
+    sym:"rewriteQueryForIMMV" },
+
+  { q:"SELECT DISTINCT ON (i) i, j FROM t", v:"no", tag:"T_Query 第 5 条",
+    msg:"ERROR:  DISTINCT ON is not supported on incrementally maintainable materialized view",
+    why:"语义依赖 ORDER BY（每组取第一行），而 ORDER BY 本身被拒，转不出等价形态。判据是 hasDistinctOn 而非 distinctClause。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, count(*) FROM t GROUP BY i", v:"ok", tag:"聚合",
+    msg:"", why:"count 在白名单里，GROUP BY 键在目标列里。改写会补 __ivm_count__ 用于记录多重度。",
+    sym:"check_aggregate_supports_ivm" },
+
+  { q:"SELECT count(*) FROM t", v:"ok", tag:"聚合无 GROUP BY",
+    msg:"", why:"视图恒一行。CreateIndexOnIMMV 对 hasAggs && groupClause == NIL 直接 return，不建索引——因为按行定位不需要键。",
+    sym:"CreateIndexOnIMMV" },
+
+  { q:"SELECT i, count(*) FROM t GROUP BY i HAVING count(*) > 3", v:"no", tag:"T_Query 第 2 条",
+    msg:"ERROR:  HAVING clause is not supported on incrementally maintainable materialized view",
+    why:"增量维护只能修正聚合值，没法在「某行不再满足 HAVING」时把它从视图里删掉——那要重新扫全组。判据只有一句 havingQual != NULL。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, j FROM t GROUP BY i, j", v:"no", tag:"T_Query 第 1 条",
+    msg:"ERROR:  GROUP BY clause without aggregate is not supported on incrementally maintainable materialized view",
+    why:"没有聚合的 GROUP BY 等价于 DISTINCT，但它没被改写成带 count(*) 的形态，维护时无法定位多重度。这条排在第一条，因为它最容易与普通 DISTINCT 混淆。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, j FROM t ORDER BY i", v:"no", tag:"T_Query 第 3 条",
+    msg:"ERROR:  ORDER BY clause is not supported on incrementally maintainable materialized view",
+    why:"视图行序无语义，但排序会产生 resjunk 目标列与「哪一行先」的不确定性。源码注释承认：There is a possibility that we don't need to return an error。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, j FROM t LIMIT 10 OFFSET 5", v:"no", tag:"T_Query 第 4 条",
+    msg:"ERROR:  LIMIT/OFFSET clause is not supported on incrementally maintainable materialized view",
+    why:"最难增量的一条：新行进来可能把末尾行挤出窗口，而「被挤掉的是谁」需要全局排序信息，维护代码只看得到转换表里的那几行。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, rank() OVER (ORDER BY j) FROM t", v:"no", tag:"T_Query 第 6 条",
+    msg:"ERROR:  window functions are not supported on incrementally maintainable materialized view",
+    why:"窗口值依赖整个分区，一行变化会让整分区的输出都变，不存在只修正几行的公式。判据是 hasWindowFuncs，子查询里的窗口同样命中。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, sum(j) FROM t GROUP BY GROUPING SETS ((i), ())", v:"no", tag:"T_Query 第 7 条",
+    msg:"ERROR:  GROUPING SETS, ROLLUP, or CUBE clauses is not supported on incrementally maintainable materialized view",
+    why:"一个查询产出多组粒度，每组都要独立记账，而隐藏列只有一套。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i FROM a UNION ALL SELECT i FROM b", v:"no", tag:"T_Query 第 8 条",
+    msg:"ERROR:  UNION/INTERSECT/EXCEPT statements are not supported on incrementally maintainable materialized view",
+    why:"UNION ALL 理论上可用 bag union 处理，但 INTERSECT/EXCEPT 与去重 UNION 的多重度语义没法用一列计数表达。判据是 setOperations 非 NULL，一律拒。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, j, xmin FROM t", v:"no", tag:"系统列",
+    msg:"ERROR:  system column is not supported on incrementally maintainable materialized view",
+    why:"判据是 pull_vars_of_level 出来的 Var 的 varattno < 0。xmin 被解析成 varattno = -2 的 Var，所以 xmin::text、xidsend(xmin) 这些包了一层的写法照样命中——拦的是引用而不是输出。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT * FROM t_json   -- j json", v:"no", tag:"目标列类型",
+    msg:"ERROR:  data type json has no default operator class for access method \"btree\"",
+    why:"判据是 GetDefaultOpClass(atttype, BTREE_AM_OID) 无效。CreateIndexOnIMMV 要建唯一 btree 索引，而 json 没有默认 btree 操作符类、没有等值比较。错误码是 42704 而不是 0A000——这是「你缺一个东西」，不是「形态不支持」。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, j->>'label' AS label FROM t_json", v:"ok", tag:"目标列类型",
+    msg:"", why:"->> 的输出类型是 text，能进 btree。同一张表、同一个 json 列，换个表达式就通过了——说明这条判据看的是目标列类型，不是表结构。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT * FROM (SELECT DISTINCT i FROM t) s", v:"no", tag:"嵌套 DISTINCT",
+    msg:"ERROR:  DISTINCT clause in nested query are not supported on incrementally maintainable materialized view",
+    why:"顶层 DISTINCT 能被改写，子查询里的不能（改写函数只处理顶层 distinctClause）。判据是 sublevels_up > 0 && distinctClause != NIL。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT * FROM (SELECT count(*) c FROM t) s", v:"no", tag:"嵌套聚合",
+    msg:"ERROR:  aggregate functions in nested query are not supported on incrementally maintainable materialized view",
+    why:"外层一行可能对应内层任意多行，delta 要跨两层聚合传递。判据 sublevels_up > 0 && hasAggs。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT * FROM t TABLESAMPLE SYSTEM (50)", v:"no", tag:"rtable",
+    msg:"ERROR:  TABLESAMPLE clause is not supported on incrementally maintainable materialized view",
+    why:"采样比例固定，但样本集合随数据变，前态与后态不可比。判据 rte->tablesample != NULL。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"values (1)", v:"no", tag:"rtable RTE_VALUES",
+    msg:"ERROR:  VALUES is not supported on incrementally maintainable materialized view",
+    why:"这条最容易被误读：values(1) 在语法上就是 SelectStmt，所以 create_immv 里那道 !IsA(stmt, SelectStmt) 闸门放它过去。真正拦下它的是 rtable 的 rtekind == RTE_VALUES 判据。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT a.i FROM a, v   -- v 是视图", v:"no", tag:"rtable",
+    msg:"ERROR:  VIEW or MATERIALIZED VIEW is not supported on incrementally maintainable materialized view",
+    why:"视图是规则展开，维护触发器装不到它背后的基表；嵌套 IMMV 同理，维护顺序无法拓扑排序。判据 relkind 为 VIEW 或 MATVIEW。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT a.i, a.j FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.i = b.i)", v:"warn", tag:"EXISTS",
+    msg:"（通过）但若目标列只写 a.j，则：\nERROR:  this query is not allowed on incrementally maintainable materialized view\nHINT:  targetlist must contain vars that are referred to in EXISTS subquery",
+    why:"EXISTS 本身允许（只在 WHERE 的直接子节点上，靠 allow_exists 一次性令牌传递），但子查询里引用的外层列 a.i 必须出现在目标列里，且必须是裸 Var。把目标列写成 a.j 就会失败，写成 a.i, a.j 才通过。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT i, j FROM a WHERE i IN (SELECT i FROM b)", v:"no", tag:"T_SubLink 第 1 道",
+    msg:"ERROR:  this query is not allowed on incrementally maintainable materialized view\nHINT:  sublink only supports subquery with EXISTS clause in WHERE clause",
+    why:"IN、= ANY、标量子查询全被这一个判据拦住（!allow_exists || subLinkType != EXISTS_SUBLINK）。标量子查询还额外缺「按行定位」的计数列。",
+    sym:"check_ivm_restriction_walker" },
+
+  { q:"SELECT a.i, b.k FROM a LEFT JOIN b ON a.i > b.k", v:"no", tag:"外连接第（一）步",
+    msg:"ERROR:  this query is not allowed on incrementally maintainable materialized view\nHINT:  Only simple equijoin is supported with outer join",
+    why:"外连接归一化要把 ON 条件当等值键来分组，非等值条件切不开。is_equijoin_condition 还要求两侧各恰好引用一张表（先剔掉外连接自身的 rtindex）。这条之外还有三条附加检查：join 列必须在目标列、WHERE 不能含非空值拒绝谓词、目标列不能含非 strict 函数。",
+    sym:"is_equijoin_condition" }
+];
+
+var FILTER = "all";
+var SEL = 1;
+
+var grid = document.getElementById("grid");
+var detail = document.getElementById("detail");
+
+function msgBlock(r){
+  if (!r.msg) return null;
+  var d = document.createElement("div");
+  d.className = "msg";
+  d.textContent = r.msg;
+  return d;
+}
+
+function renderDetail(){
+  var r = ROWS[SEL];
+  detail.innerHTML = "";
+  var t = document.createElement("div");
+  t.className = "t";
+  t.textContent = r.tag + " · " + (r.v === "ok" ? "放行" : r.v === "warn" ? "条件放行" : "拒绝");
+  detail.appendChild(t);
+  var q = document.createElement("div");
+  q.className = "b";
+  q.style.fontFamily = "Consolas,monospace";
+  q.style.fontSize = "11px";
+  q.textContent = r.q;
+  detail.appendChild(q);
+  var m = msgBlock(r);
+  if (m) detail.appendChild(m);
+  var why = document.createElement("div");
+  why.className = "why";
+  why.textContent = r.why;
+  detail.appendChild(why);
+  var s = document.createElement("div");
+  s.className = "b";
+  s.style.marginTop = "7px";
+  s.style.color = "#7b8f8b";
+  s.style.fontFamily = "Consolas,monospace";
+  s.style.fontSize = "10.5px";
+  s.textContent = "createas.c#" + r.sym;
+  detail.appendChild(s);
+}
+
+function render(){
+  grid.innerHTML = "";
+  ROWS.forEach(function(r, i){
+    if (FILTER !== "all" && r.v !== FILTER) return;
+    var c = document.createElement("div");
+    c.className = "cell " + r.v + (i === SEL ? " sel" : "");
+    var tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = r.tag;
+    c.appendChild(tag);
+    var q = document.createElement("div");
+    q.className = "q";
+    q.textContent = r.q;
+    c.appendChild(q);
+    var v = document.createElement("div");
+    v.className = "v";
+    v.textContent = r.v === "ok" ? "✓ 通过" : (r.v === "warn" ? "! 有条件" : "✗ 拒绝");
+    c.appendChild(v);
+    c.addEventListener("click", function(){ SEL = i; render(); });
+    grid.appendChild(c);
+  });
+  renderDetail();
+}
+
+Array.prototype.forEach.call(document.querySelectorAll("#filters button"), function(b){
+  b.addEventListener("click", function(){
+    FILTER = b.getAttribute("data-f");
+    Array.prototype.forEach.call(document.querySelectorAll("#filters button"), function(x){
+      x.className = (x === b) ? "on" : "";
+    });
+    render();
+  });
+});
+
+render();
+
+window.__viz = {
+  rows: ROWS,
+  filter: function(f){ FILTER = f; render(); return FILTER; },
+  select: function(i){ SEL = Math.max(0, Math.min(ROWS.length - 1, i)); render(); return ROWS[SEL].q; },
+  get: function(){ return SEL; }
+};
+</script>
+</body>
+</html>

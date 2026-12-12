@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>'all, -misc, misc_set' 的六步推进</title>
+<!-- viz: project=pgaudit feature=pgaudit-log
+     source: pgaudit.c#check_pgaudit_log
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --set:#176b55;--setbg:#d9ece4;--clr:#b4573f;--clrbg:#f8e3db;
+    --idle:#eef2f1;--hot:#c8a04a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ladder{display:flex;flex-direction:column;gap:5px}
+  .rung{display:flex;gap:10px;align-items:center;padding:5px 8px;border-radius:5px;
+        border:1px solid transparent;transition:.16s}
+  .rung.on{background:#f4faf7;border-color:#cfe3da}
+  .rung.cur{background:#e9f5ef;border-color:var(--set);box-shadow:0 1px 5px rgba(23,107,85,.15)}
+  .idx{flex:0 0 22px;font-family:Consolas,monospace;font-size:10.5px;color:#9aaba8;text-align:right}
+  .lab{flex:0 0 190px;font-size:11.5px}
+  .lab b{font-family:Consolas,monospace;font-size:11px}
+  .cells{display:flex;gap:3px}
+  .c{width:26px;height:26px;border-radius:4px;border:1px solid var(--line);background:var(--idle);
+     display:flex;align-items:center;justify-content:center;font-family:Consolas,monospace;
+     font-size:10.5px;color:#b7c6c2;transition:.16s}
+  .c.one{background:var(--setbg);border-color:#8fbfa8;color:var(--set);font-weight:700}
+  .c.zero{background:var(--clrbg);border-color:#dcae9d;color:var(--clr);font-weight:700}
+  .c.pop{box-shadow:0 0 0 2px var(--hot)}
+  .hex{flex:0 0 120px;font-family:Consolas,monospace;font-size:11.5px;color:#45605e;text-align:right}
+  .hex b{color:var(--set)}
+  .op{flex:0 0 210px;font-family:Consolas,monospace;font-size:10.5px;color:#7c908d}
+  .op em{font-style:normal;color:var(--hot);font-weight:700}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{border:1px solid #8fbfa8;background:#fff;color:var(--ink);
+      font:12px/1 inherit;padding:6px 12px;border-radius:5px;cursor:pointer}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .controls button.pri{background:var(--set);border-color:var(--set);color:#fff;font-weight:600}
+  .pill{font-family:Consolas,monospace;font-size:11.5px;color:#54696b}
+  .explain{margin-top:11px;border-left:3px solid var(--set);padding:8px 11px;
+           background:#f2f8f5;border-radius:0 5px 5px 0;min-height:74px}
+  .explain .t{font-weight:700;font-size:12.5px}
+  .explain .b{font-size:12px;color:#3c5250;margin-top:3px}
+  .head{display:flex;gap:10px;font-size:10.5px;color:#9aaba8;padding-left:32px;margin-bottom:2px}
+  .head span{width:26px;text-align:center;font-family:Consolas,monospace}
+  code{font-family:Consolas,monospace;font-size:11.5px;background:#eef4f2;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2><code>SET pgaudit.log = 'all, -misc, misc_set'</code> 的七步推进</h2>
+<div class="sub">每一行是累加器 <code>*flags</code> 的一个中间值。列从左到右是 bit 6 … bit 0（MISC_SET、WRITE、ROLE、READ、MISC、FUNCTION、DDL）。
+绿=该位为 1，红=在这一步被清成 0，灰=尚未确定（仍为初值）。</div>
+
+<div class="head" id="head"></div>
+<div class="ladder" id="ladder"></div>
+
+<div class="controls">
+  <button id="prev">← 上一步</button>
+  <button id="next" class="pri">下一步 →</button>
+  <button id="reset">重来</button>
+  <span class="pill"><span id="cur">1</span>/<span id="total">7</span></span>
+</div>
+
+<div class="explain">
+  <div class="t" id="e-t"></div>
+  <div class="b" id="e-b"></div>
+</div>
+
+<script>
+var COLS = [
+  {bit:6, name:"MISC_SET"},
+  {bit:5, name:"WRITE"},
+  {bit:4, name:"ROLE"},
+  {bit:3, name:"READ"},
+  {bit:2, name:"MISC"},
+  {bit:1, name:"FUNCTION"},
+  {bit:0, name:"DDL"}
+];
+
+var STEPS = [
+  {v:0x00, cleared:[], pop:[], hex:"0x00000000",
+   op:"*flags = 0", lab:"累加器初始化",
+   t:"第 0 步：从零起",
+   b:"guc_malloc 之后执行 *flags = 0。所有位都是 0 —— 这一步定了整套语义的基调：后面每一个 token 都是在这个零上做加法或减法。"},
+
+  {v:0xFFFFFFFF, cleared:[], pop:[0,1,2,3,4,5,6], hex:"0xFFFFFFFF",
+   op:"*flags |= LOG_ALL", lab:"token 「all」",
+   t:"第 1 步：all 写满三十二位",
+   b:"LOG_ALL 是 0xFFFFFFFF，不是七个位全 1 的 0x7F。写满的好处是将来加第 8 个 class 时 all 不用跟着改；代价是位图在 int 上变成 -1。"},
+
+  {v:0xFFFFFFBB, cleared:[2,6], pop:[2,6], hex:"0xFFFFFFBB",
+   op:"*flags &= ~0x44", lab:"token 「-misc」",
+   t:"第 2 步：-misc 一次清两位",
+   b:"MISC 这个 token 编译出来的 class 是 LOG_MISC | LOG_MISC_SET = 0x44，所以 ~0x44 一次性清掉第 2 位与第 6 位。低字节从 0xFF 变成 0xBB。这就是 'all, -misc' 之后 SET 语句也不再被记的原因。"},
+
+  {v:0xFFFFFFFB, cleared:[], pop:[6], hex:"0xFFFFFFFB",
+   op:"*flags |= LOG_MISC_SET", lab:"token 「misc_set」",
+   t:"第 3 步：补回 misc_set",
+   b:"没有负号，走 |= LOG_MISC_SET，第 6 位重新变成 1。低字节 0xBB → 0xFB。净效果是相对全开只少了 LOG_MISC（第 2 位）这一位。"},
+
+  {v:0xFFFFFFFB, cleared:[], pop:[], hex:"0xFFFFFFFB",
+   op:"*extra = flags", lab:"交给 GUC",
+   t:"第 4 步：位图离开 check 函数",
+   b:"三个释放（pfree rawVal、list_free flagRawList）之后，*extra = flags。check 函数不改任何全局变量 —— 这是它能被安全地重复调用（自省、改配置文件校验）的原因。"},
+
+  {v:0xFFFFFFFB, cleared:[], pop:[], hex:"0xFFFFFFFB",
+   op:"push_old_value()", lab:"旧位图压栈",
+   t:"第 5 步：旧值进 GUC 栈",
+   b:"set_config_option 在调 assign 之前把当前生效值（含旧的 extra）复制进 GucStack。所以事务回滚能还原位图 —— 还原靠的是这次压栈，不是 assign 自己会回滚。"},
+
+  {v:0xFFFFFFFB, cleared:[], pop:[], hex:"0xFFFFFFFB",
+   op:"auditLogBitmap = *(int*)extra", lab:"整体替换",
+   t:"第 6 步：assign 整体替换",
+   b:"auditLogBitmap 被整个换成 0xFFFFFFFB。不是按位累加，所以上一次配置里开着的位不会残留。下一条语句立刻用这个新位图判断 —— 包括这条 SET 语句自己（位图非零，且 MISC_SET 位开着，于是它自己被记进日志）。"}
+];
+
+var cur = 0;
+
+function buildHead(){
+  var h = document.getElementById("head");
+  h.innerHTML = "<span style=\"width:190px;text-align:left\">步骤</span>";
+  COLS.forEach(function(c){
+    var s = document.createElement("span");
+    s.textContent = "b" + c.bit;
+    h.appendChild(s);
+  });
+}
+
+function build(){
+  var box = document.getElementById("ladder");
+  STEPS.forEach(function(s, i){
+    var r = document.createElement("div");
+    r.className = "rung";
+    r.id = "r" + i;
+    var a = document.createElement("div");
+    a.className = "idx"; a.textContent = i;
+    r.appendChild(a);
+    var l = document.createElement("div");
+    l.className = "lab"; l.innerHTML = "<b>" + s.lab + "</b>";
+    r.appendChild(l);
+    var cells = document.createElement("div");
+    cells.className = "cells";
+    COLS.forEach(function(c, j){
+      var d = document.createElement("div");
+      d.className = "c";
+      d.id = "c" + i + "-" + j;
+      cells.appendChild(d);
+    });
+    r.appendChild(cells);
+    var hx = document.createElement("div");
+    hx.className = "hex"; hx.innerHTML = "<b>" + s.hex + "</b>";
+    r.appendChild(hx);
+    var op = document.createElement("div");
+    op.className = "op"; op.innerHTML = s.op;
+    r.appendChild(op);
+    box.appendChild(r);
+  });
+}
+
+function render(){
+  STEPS.forEach(function(s, i){
+    var r = document.getElementById("r" + i);
+    r.className = "rung" + (i === cur ? " cur" : (i < cur ? " on" : ""));
+    COLS.forEach(function(c, j){
+      var d = document.getElementById("c" + i + "-" + j);
+      var bitVal = (s.v >>> c.bit) & 1;
+      var cls = "c";
+      var txt = "";
+      if (i === 0){ txt = "0"; }
+      else if (s.cleared.indexOf(c.bit) >= 0){ cls += " zero"; txt = "0"; }
+      else if (bitVal){ cls += " one"; txt = "1"; }
+      else { txt = "0"; }
+      if (i === cur && s.pop.indexOf(c.bit) >= 0) cls += " pop";
+      d.className = cls;
+      d.textContent = txt;
+    });
+  });
+  var s = STEPS[cur];
+  document.getElementById("e-t").textContent = s.t;
+  document.getElementById("e-b").textContent = s.b;
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").onclick = function(){ if (cur > 0){ cur--; render(); } };
+document.getElementById("next").onclick = function(){ if (cur < STEPS.length - 1){ cur++; render(); } };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+
+buildHead();
+build();
+render();
+
+window.__viz = {
+  cols: COLS, steps: STEPS,
+  set: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function(){ return cur; }
+};
+</script>
+</body>
+</html>

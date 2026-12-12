@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>create_immv 的六道关口：限制检查站在建表之前</title>
+<!-- viz: project=pg_ivm feature=topic02
+     source: createas.c#ExecCreateImmv
+     source: createas.c#check_ivm_restriction
+     source: pg_ivm.c#create_immv
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#b8ccc6;--dec:#fdf3e7;--decline:#d9b98a;
+    --ok:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.30}
+  .n-red rect{fill:#f8dfd7;stroke:#d0604f;stroke-width:1.6}
+  .n-red text{fill:#8d3626}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge.dim{opacity:.28}
+  .elab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .elab.hot{fill:var(--hot);font-weight:700}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .explain .warn{margin-top:7px;font-size:11.5px;color:#8d3626;background:#fdf1ee;
+                 border:1px solid #f0cec6;border-radius:6px;padding:5px 9px}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .note code{font-family:Consolas,monospace;background:#f2f7f5;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>create_immv 的六道关口，限制检查站在第四道</h2>
+<div class="sub">每一步点开看重放细节。关键：第三道（可变函数）与第四道（限制检查）都在 DefineRelation 之前，失败时库里没有任何残留。</div>
+
+<svg id="chart" viewBox="0 0 760 470" role="img" aria-label="create_immv 的检查链路">
+  <g id="edges"></g>
+  <g id="nodes"></g>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">↑ 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  第四道关口就是<b>本页的主题</b>：<code>check_ivm_restriction</code> 全仓只有一个调用点，位置在
+  <code>ExecCreateImmv</code> 里、<code>create_immv_nodata</code> 之前。第五道 <code>rewriteQueryForIMMV</code>
+  里还藏了两条前置校验（列名超量、GROUP BY 键不在目标列），所以"限制检查"其实是
+  <b>一次 walker + 改写函数里两段校验</b>的组合。
+</div>
+
+<script>
+// 节点：id, 标题, 副标题, 类型, 坐标, 该步说明
+var NODES = [
+  { id:"n1", t:"create_immv", s:"SQL 函数入口", k:"term", x:300, y:22,  w:160, h:44 },
+  { id:"n2", t:"pg_parse_query", s:"语法分析：必须恰好一条 SelectStmt", k:"box", x:250, y:88, w:260, h:44 },
+  { id:"n3", t:"transformStmt", s:"语义分析：产出 analyzed Query", k:"box", x:250, y:154, w:260, h:44 },
+  { id:"n4", t:"contain_mutable_functions", s:"第三道：易变函数拒（独立一行）", k:"box", x:250, y:220, w:260, h:44 },
+  { id:"n5", t:"check_ivm_restriction", s:"第四道：本页主题，四十余条拒绝", k:"box", x:250, y:286, w:260, h:44 },
+  { id:"n6", t:"rewriteQueryForIMMV", s:"第五道：列名超量 / GROUP BY 键缺失", k:"box", x:250, y:352, w:260, h:44 },
+  { id:"n7", t:"DefineRelation", s:"第六道：此刻起库里才有对象", k:"term", x:300, y:418, w:160, h:44 },
+  { id:"r1", t:"ELOG", s:"多语句 / 非 SELECT", k:"dec", x:568, y:88,  w:150, h:40 },
+  { id:"r2", t:"0A000", s:"mutable function", k:"dec", x:568, y:220, w:150, h:40 },
+  { id:"r3", t:"0A000 ×40", s:"四十种形态", k:"dec", x:568, y:286, w:150, h:40 },
+  { id:"r4", t:"22023 / 0A000", s:"再两条", k:"dec", x:568, y:352, w:150, h:40 }
+];
+
+var EDGES = [
+  ["n1","n2",""], ["n2","n3",""], ["n3","n4",""], ["n4","n5",""], ["n5","n6",""],
+  ["n6","n7",""], ["n2","r1","error"], ["n4","r2","error"], ["n5","r3","error"],
+  ["n6","r4","error"]
+];
+
+// 每一步：点亮哪些节点、哪条边是本步主动作、说明
+var STEPS = [
+  { hot:["n1"], edge:["n1","n2"],
+    title:"第 1 步：两个 text 参数进 C 函数",
+    body:"create_immv(immv, view_definition) 是 STRICT 的普通函数——扩展没有语法层入口，所以定义只能是一段字符串。名字部分先由 parseNameAndColumns 手写状态机拆出限定名与括号里的列名。",
+    sym:"pg_ivm.c#create_immv", warn:null },
+
+  { hot:["n2","r1"], edge:["n2","r1"],
+    title:"第 2 步：语法闸门只认「恰好一条 SELECT」",
+    body:"pg_parse_query 产出 RawStmt 列表，两道判据：list_length != 1 用 elog 挡多语句与空串；!IsA(stmt, SelectStmt) 用 ereport 挡 CREATE/INSERT/UPDATE/DELETE/DROP。注意 values(1) 在这里是放行的——它在语法上就是一个 SelectStmt，真正拦它的是后面 rtable 的 RTE_VALUES 判据。",
+    sym:"pg_ivm.c#create_immv", warn:"这一层看不到类型，也看不到 rtable，所以它爱莫能助。" },
+
+  { hot:["n3"], edge:["n2","n3"],
+    title:"第 3 步：transformStmt 把 raw 换成语义树",
+    body:"transformCreateTableAsStmt 走内核分析路径：目标列已解析、RTE 已建好、hasAggs / hasWindowFuncs / sortClause / hasDistinctOn / groupingSets / setOperations 这些标志位全部填对。检查器完全不解析 SQL 文本，它读的就是这些字段。",
+    sym:"createas.c#ExecCreateImmv", warn:null },
+
+  { hot:["n4","r2"], edge:["n4","r2"],
+    title:"第 4 步：第三道关口是可变函数检查（不是限制检查）",
+    body:"contain_mutable_functions 单独一行，判据与限制检查完全不同：它问「这个函数在维护时能不能给出同一个值」，报 ERRCODE_FEATURE_NOT_SUPPORTED 并带 hint「functions must be marked IMMUTABLE」。因为它排在前面，一条同时含 random() 与 LIMIT 的定义先报的是 mutable。",
+    sym:"createas.c#ExecCreateImmv", warn:"别把这道关口算进 check_ivm_restriction——它们是两个独立调用。" },
+
+  { hot:["n5","r3"], edge:["n5","r3"],
+    title:"第 5 步：第四道关口，本页主题",
+    body:"check_ivm_restriction 初始化九个上下文字段（sublevels_up 从 0 起），调一次 check_ivm_restriction_walker，然后什么都不返回。四十余条 ereport 全在 walker 里，按 nodeTag 分成九个分支：Query / CommonTableExpr / FromExpr / JoinExpr / TargetEntry / BoolExpr / SubLink / Aggref / Var。",
+    sym:"createas.c#check_ivm_restriction_walker",
+    warn:"全部失败都发生在 DefineRelation 之前——库里不会留下空表、目录行或触发器。" },
+
+  { hot:["n6","r4"], edge:["n6","r4"],
+    title:"第 6 步：第五道关口在改写函数里",
+    body:"rewriteQueryForIMMV 开头两条前置校验：list_length(colNames) > list_length(targetList) 报 too many column names were specified（22023）；GROUP BY 的 SortGroupClause 对应 TargetEntry 若 resjunk 则报 GROUP BY expression not appearing in select list（0A000）。两条都必须发生在「追加隐藏列」之前。",
+    sym:"createas.c#rewriteQueryForIMMV", warn:null },
+
+  { hot:["n7"], edge:["n6","n7"],
+    title:"第 7 步：到这一步才开始动库",
+    body:"create_immv_nodata 从改写后的目标列造 ColumnDef，create_immv_internal 调 DefineRelation 建空表、建 TOAST、StoreImmvQuery 写目录行（ispopulated = false）。此后 RefreshImmvByOid 才灌数据、换堆、建索引、装防改触发器。前五道关口全过，才有这一串动作。",
+    sym:"createas.c#ExecCreateImmv", warn:null }
+];
+
+var svgNS = "http://www.w3.org/2000/svg";
+var gEdges = document.getElementById("edges");
+var gNodes = document.getElementById("nodes");
+var byId = {};
+var cur = 0, timer = null;
+
+function el(name, attrs){
+  var e = document.createElementNS(svgNS, name);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+
+function buildNodes(){
+  NODES.forEach(function(n){
+    var g = el("g", { "class":"n " + n.k === "dec" ? "n-dec" : ("n-" + n.k) });
+    g.setAttribute("class", "n n-" + n.k);
+    g.setAttribute("data-id", n.id);
+    var r = el("rect", { x:n.x, y:n.y, width:n.w, height:n.h, rx: n.k === "term" ? 14 : 6 });
+    g.appendChild(r);
+    var t1 = el("text", { x:n.x + n.w/2, y:n.y + 18, "text-anchor":"middle" });
+    t1.textContent = n.t;
+    g.appendChild(t1);
+    var t2 = el("text", { x:n.x + n.w/2, y:n.y + 33, "text-anchor":"middle" });
+    t2.textContent = n.s;
+    t2.setAttribute("style","font-size:9.5px;fill:#7b8f8b");
+    g.appendChild(t2);
+    g.style.cursor = "pointer";
+    g.addEventListener("click", function(){
+      for (var i = 0; i < STEPS.length; i++){
+        if (STEPS[i].hot.indexOf(n.id) >= 0) { cur = i; render(); return; }
+      }
+    });
+    gNodes.appendChild(g);
+    byId[n.id] = g;
+  });
+}
+
+function buildEdges(){
+  EDGES.forEach(function(e){
+    var a = NODES.filter(function(x){ return x.id === e[0]; })[0];
+    var b = NODES.filter(function(x){ return x.id === e[1]; })[0];
+    if (!a || !b) return;
+    var x1, y1, x2, y2;
+    if (e[2] === "error"){
+      x1 = a.x + a.w; y1 = a.y + a.h/2;
+      x2 = b.x; y2 = b.y + b.h/2;
+    } else {
+      x1 = a.x + a.w/2; y1 = a.y + a.h;
+      x2 = b.x + b.w/2; y2 = b.y;
+    }
+    var path = el("path", { d:"M" + x1 + " " + y1 + " L" + x2 + " " + y2, "class":"edge" });
+    path.setAttribute("data-e", e[0] + ">" + e[1]);
+    gEdges.appendChild(path);
+    if (e[2] === "error"){
+      var lab = el("text", { x:(x1+x2)/2 + 2, y:(y1+y2)/2 - 3, "class":"elab" });
+      lab.textContent = "reject";
+      lab.setAttribute("data-l", e[0] + ">" + e[1]);
+      gEdges.appendChild(lab);
+    }
+  });
+}
+
+function render(){
+  var step = STEPS[cur];
+  NODES.forEach(function(n){
+    var g = byId[n.id];
+    g.setAttribute("class", "n n-" + n.k);
+    if (step.hot.indexOf(n.id) >= 0) g.setAttribute("class", g.getAttribute("class") + " n-cur");
+    else if (n.id.charAt(0) === "r") g.setAttribute("class", g.getAttribute("class") + " n-dim");
+    else {
+      // 未到达的主链节点淡出，已到达的保持
+      var mainIdx = NODES.filter(function(x){ return x.id.charAt(0) === "n"; }).indexOf(n);
+      var reached = NODES.filter(function(x){ return step.hot.indexOf(x.id) >= 0 && x.id.charAt(0) === "n"; });
+      var maxN = 0;
+      reached.forEach(function(r){
+        var i = NODES.filter(function(x){ return x.id.charAt(0) === "n"; }).indexOf(r);
+        if (i > maxN) maxN = i;
+      });
+      if (mainIdx > maxN) g.setAttribute("class", g.getAttribute("class") + " n-dim");
+      else if (n.id.charAt(0) !== "r") g.setAttribute("class", g.getAttribute("class") + " n-hotin");
+    }
+    if (n.id.charAt(0) === "r" && step.hot.indexOf(n.id) >= 0)
+      g.setAttribute("class", "n n-dec n-red");
+  });
+  Array.prototype.forEach.call(gEdges.childNodes, function(p){
+    var key = p.getAttribute("data-e") || p.getAttribute("data-l");
+    if (!key) return;
+    var isHot = (key === step.edge[0] + ">" + step.edge[1]);
+    p.setAttribute("class", p.tagName === "path" ? ("edge" + (isHot ? " hot" : "")) : ("elab" + (isHot ? " hot" : "")));
+  });
+  document.getElementById("cur").textContent = cur + 1;
+  var box = document.getElementById("explain");
+  box.innerHTML = "";
+  var h = document.createElement("div");
+  h.className = "title"; h.textContent = step.title; box.appendChild(h);
+  var b = document.createElement("div");
+  b.className = "body"; b.textContent = step.body; box.appendChild(b);
+  if (step.sym){
+    var s = document.createElement("div");
+    s.className = "sym"; s.textContent = step.sym; box.appendChild(s);
+  }
+  if (step.warn){
+    var w = document.createElement("div");
+    w.className = "warn"; w.textContent = step.warn; box.appendChild(w);
+  }
+  document.getElementById("prev").disabled = (cur === 0);
+  document.getElementById("next").disabled = (cur === STEPS.length - 1);
+}
+
+document.getElementById("prev").addEventListener("click", function(){
+  if (cur > 0){ cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function(){
+  if (cur < STEPS.length - 1){ cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function(){
+  cur = 0; if (timer){ clearInterval(timer); timer = null; document.getElementById("auto").textContent = "自动播放"; }
+  render();
+});
+document.getElementById("auto").addEventListener("click", function(){
+  var btn = this;
+  if (timer){ clearInterval(timer); timer = null; btn.textContent = "自动播放"; return; }
+  btn.textContent = "暂停";
+  timer = setInterval(function(){
+    if (cur >= STEPS.length - 1){ clearInterval(timer); timer = null; btn.textContent = "自动播放"; return; }
+    cur++; render();
+  }, 1800);
+});
+
+buildNodes();
+buildEdges();
+render();
+
+window.__viz = {
+  nodes: NODES, steps: STEPS,
+  go: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return cur; },
+  get: function(){ return cur; },
+  node: function(id){ return byId[id] || null; }
+};
+</script>
+</body>
+</html>

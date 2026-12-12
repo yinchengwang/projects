@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 pg_reload_conf 前后：谁被改写、谁只拿到待重启标记</title>
+<!-- viz: project=pg_cron feature=cron-g-u-c
+     source: src/pg_cron.c#ConfigReloadPending
+     source: src/pg_cron.c#cron_error_severity
+     source: src/task_states.c#RefreshTaskHash
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --accent:#176b55;--warn:#c8705c;--dim:#f0f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .steps{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .st{border:1px solid var(--line);background:#fff;border-radius:6px;padding:4px 10px;
+      font-size:11px;cursor:pointer;color:#3c5b56;transition:all .13s}
+  .st:hover{border-color:var(--accent)}
+  .st.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .st .no{font:9px/1 Consolas,monospace;opacity:.6;margin-right:4px}
+  .nav{display:flex;gap:6px;margin-bottom:10px}
+  .btn{border:1px solid var(--line);background:#fff;border-radius:6px;
+       padding:4px 12px;font-size:11px;cursor:pointer;color:#3c5b56}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
+  .btn:disabled{opacity:.35;cursor:default}
+
+  .cols{display:flex;gap:10px;flex-wrap:wrap}
+  .col{flex:1 1 320px;min-width:290px;border:1px solid var(--line);border-radius:8px;
+       background:var(--paper);padding:9px 11px}
+  .col h3{font-size:11px;margin:0 0 7px;color:#3c5b56;font-weight:700;
+          border-bottom:1px dashed var(--line);padding-bottom:4px}
+  .kv{display:flex;justify-content:space-between;gap:8px;padding:3px 0;
+      border-bottom:1px dotted #e8efed;font-size:11px}
+  .kv:last-child{border-bottom:none}
+  .kv .k{font-family:Consolas,monospace;font-size:10px;color:#5d716e}
+  .kv .v{font-family:Consolas,monospace;font-size:10px;color:#123f39;font-weight:700;
+         text-align:right;max-width:56%}
+  .kv.chg{background:#fff9e6}
+  .kv.chg .v{color:#a5691b}
+  .kv.stay .v{color:#9aa8a5;font-weight:400}
+  .kv.pend .v{color:#c8705c}
+  .kv .badge{font:8.5px/1 Consolas,monospace;border-radius:3px;padding:1px 4px;
+             background:#fff3cd;color:#8a6d1d;border:1px solid #efdfa8;margin-left:4px}
+  .kv .badge.p{background:#fbeee9;color:#9d4a35;border-color:#efd6cc}
+
+  .his{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:#fff;
+       padding:9px 12px;min-height:74px}  .his .t{font-weight:700;color:#123f39;font-size:12px;margin-bottom:3px}
+  .his .b{font-size:11.5px;line-height:1.75;color:#3c5b56}
+  .his code{font-family:Consolas,monospace;font-size:10.5px;background:var(--paper);
+            border:1px solid var(--line);border-radius:3px;padding:0 3px}
+
+  .trail{border-collapse:collapse;width:100%;margin-top:10px;font-size:11px}
+  .trail th,.trail td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  .trail th{background:var(--paper);font-size:10px;color:#5d716e;white-space:nowrap}
+  .trail td.c{font-family:Consolas,monospace;font-size:10px;color:#5d716e}
+  .trail tr.cur{background:#eaf5f0;box-shadow:inset 3px 0 0 var(--accent)}
+  .trail tr.cur td.c{color:#123f39;font-weight:700}
+  .trail tr.fut{opacity:.42}
+  .trail td.p{font-family:Consolas,monospace;font-size:10px;color:#c8705c;font-weight:700}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>reload 前后：十一步，只有三步真的改了内存</h2>
+<div class="sub">按 <b>下一步</b> 逐格看。黄色 = 本步被改写，红色 = 只拿到待重启标记但赋值被放弃，灰色 = 本步没动。</div>
+
+<div class="steps" id="steps"></div>
+<div class="nav">
+  <button class="btn" id="prev">← 上一步</button>
+  <button class="btn" id="next">下一步 →</button>
+  <button class="btn" id="reset">回到起点</button>
+</div>
+
+<div class="cols">
+  <div class="col">
+    <h3>配置文件里写的（磁盘）</h3>
+    <div id="left"></div>
+  </div>
+  <div class="col">
+    <h3>进程里的变量（内存）</h3>
+    <div id="right"></div>
+  </div>
+</div>
+
+<table class="trail" id="trail">
+  <thead><tr>
+    <th>步</th><th>事件</th><th>cron.database_name</th><th>cron.log_min_messages</th><th>内核 log_min_messages</th><th>pending_restart</th>
+  </tr></thead>
+  <tbody id="trb"></tbody>
+</table>
+
+<div class="his" id="his"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：<code>pg_reload_conf()</code> 返回 <code>t</code> 之后，为什么有的参数改了、有的没改、而且两者都没有明显报错。
+  关键在第 3 步：<code>PGC_POSTMASTER</code> 参数在 reload 路径上落进 <code>prohibitValueChange</code> 分支，
+  <b>先算出新值再比</b>（因为存在规范化与检查钩子，不能直接比字符串），值真的变了就置
+  <code>GUC_PENDING_RESTART</code> 并放弃赋值。<code>pg_settings.pending_restart</code> 就是从这个状态位翻出来的。
+</div>
+
+<script>
+var STEPS = [
+  { t:"起点：配置文件已改，尚未 reload",
+    note:"磁盘上 cron.database_name 是 ops、cron.log_min_messages 是 debug1；但没有任何进程读过新值，内存里全是旧值。这是「改了配置文件不等于改了任何东西」的最干净状态。",
+    disk:{ db:"ops", lv:"debug1" },
+    mem:{ db:"postgres", lv:"WARNING", km:"warning", active:"true", cache:"valid", pend:false },
+    chg:[] },
+  { t:"会话执行 pg_reload_conf()",
+    note:"它给 postmaster 发一个 SIGHUP，返回 t 只代表信号发出去了。此刻内存里一个字节都没变——连 postmaster 自己的 ConfigReloadPending 都还没被处理。",
+    disk:{ db:"ops", lv:"debug1" },
+    mem:{ db:"postgres", lv:"WARNING", km:"warning", active:"true", cache:"valid", pend:false },
+    chg:[] },
+  { t:"postmaster 处理 SIGHUP：cron.database_name 被放弃",
+    note:"ProcessConfigFile(PGC_SIGHUP) 走到 case PGC_POSTMASTER，落进 prohibitValueChange。新值 ops 走完检查钩子、与当前值 postgres 不等，于是置 GUC_PENDING_RESTART 并 erport 一条日志，然后 return 0——赋值被放弃。elevel 在 postmaster 里是 LOG，在普通后端里是 DEBUG3，所以从会话看日志很可能什么都没有。",
+    disk:{ db:"ops", lv:"debug1" },
+    mem:{ db:"postgres", lv:"WARNING", km:"warning", active:"true", cache:"valid", pend:true },
+    chg:["pend"] },
+  { t:"postmaster 处理同一个文件：cron.log_min_messages 真的改了",
+    note:"同一份配置、同一个函数、相邻的两次调用，这次走 case PGC_SIGHUP，直接赋值成功。绑定的 CronLogMinMessages 从 WARNING 变成 DEBUG1。区别只来自定义期传的那个 context——运行期没有任何额外判断。",
+    disk:{ db:"ops", lv:"debug1" },
+    mem:{ db:"postgres", lv:"debug1", km:"warning", active:"true", cache:"valid", pend:true },
+    chg:["lv"] },
+  { t:"launcher 在主循环里重读配置并灌 log_min_messages",
+    note:"launcher 收到自己那份 SIGHUP，下一轮开头发现 ConfigReloadPending，调 ProcessConfigFile(PGC_SIGHUP)，然后 SetConfigOption(\"log_min_messages\", cron_error_severity(CronLogMinMessages), PGC_POSTMASTER, PGC_S_OVERRIDE)。源用 PGC_S_OVERRIDE 是为了绕过优先级比较，确保盖过全局设置。",
+    disk:{ db:"ops", lv:"debug1" },
+    mem:{ db:"postgres", lv:"debug1", km:"debug1", active:"true", cache:"valid", pend:true },
+    chg:["km"] },
+  { t:"launcher 置缓存失效，下一轮重算 isActive",
+    note:"ConfigReloadPending = false 之后还有一句 CronJobCacheValid = false。下一轮 RefreshTaskHash 重算 task->isActive = LaunchActiveJobs && job->active。没有这一句，cron.launch_active_jobs 会退化成「改得进去、要等下一次别人改表才生效」。",
+    disk:{ db:"ops", lv:"debug1" },
+    mem:{ db:"postgres", lv:"debug1", km:"debug1", active:"true", cache:"refreshed", pend:true },
+    chg:["cache"] }
+];
+
+var KEYS = [
+  { k:"cron.database_name", key:"db" },
+  { k:"cron.log_min_messages", key:"lv" },
+  { k:"内核 log_min_messages", key:"km" },
+  { k:"cron.launch_active_jobs", key:"active" },
+  { k:"CronJobCacheValid", key:"cache" }
+];
+
+var cur = 0;
+
+function renderSteps(){
+  var el = document.getElementById("steps");
+  el.innerHTML = STEPS.map(function(s, i){
+    return '<span class="st' + (i === cur ? " on" : "") + '" data-i="' + i + '">' +
+      '<span class="no">' + i + "</span>" + s.t.split("：")[0].slice(0, 14) + "</span>";
+  }).join("");
+  el.querySelectorAll(".st").forEach(function(node){
+    node.addEventListener("click", function(){ cur = parseInt(node.dataset.i, 10); render(); });
+  });
+}
+
+function renderPanels(){
+  var s = STEPS[cur];
+  document.getElementById("left").innerHTML =
+    '<div class="kv"><span class="k">cron.database_name</span><span class="v">' + s.disk.db + "</span></div>" +
+    '<div class="kv"><span class="k">cron.log_min_messages</span><span class="v">' + s.disk.lv + "</span></div>";
+
+  var right = KEYS.map(function(item){
+    var cls = "kv";
+    if (s.chg.indexOf(item.key) >= 0) cls += " chg";
+    else if (item.key === "db" && s.pend) cls += " pend";
+    else cls += " stay";
+    var badge = "";
+    if (item.key === "db" && s.pend) badge = '<span class="badge p">待重启</span>';
+    return '<div class="' + cls + '"><span class="k">' + item.k + "</span>" +
+      '<span class="v">' + s.mem[item.key] + badge + "</span></div>";
+  }).join("");
+  right += '<div class="kv ' + (s.pend ? "pend" : "stay") + '">' +
+    '<span class="k">pg_settings.pending_restart</span><span class="v">' +
+    (s.pend ? "t" : "f") + "</span></div>";
+  document.getElementById("right").innerHTML = right;
+
+  document.getElementById("his").innerHTML =
+    '<div class="t">' + (cur + 1) + "/" + STEPS.length + "　" + s.t + "</div>" +
+    '<div class="b">' + s.note + "</div>";
+
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+function renderTrail(){
+  document.getElementById("trb").innerHTML = STEPS.map(function(s, i){
+    var cls = i === cur ? "cur" : (i > cur ? "fut" : "");
+    return '<tr class="' + cls + '">' +
+      '<td class="c">' + i + "</td>" +
+      '<td class="c">' + s.t.split("：")[0] + "</td>" +
+      '<td class="c">' + s.mem.db + "</td>" +
+      '<td class="c">' + s.mem.lv + "</td>" +
+      '<td class="c">' + s.mem.km + "</td>" +
+      '<td class="p">' + (s.pend ? "t" : "f") + "</td></tr>";
+  }).join("");
+}
+
+function render(){ renderSteps(); renderPanels(); renderTrail(); }
+
+document.getElementById("prev").addEventListener("click", function(){ if (cur > 0){ cur--; render(); } });
+document.getElementById("next").addEventListener("click", function(){ if (cur < STEPS.length - 1){ cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function(){ cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  go: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return STEPS[cur]; },
+  next: function(){ if (cur < STEPS.length - 1){ cur++; render(); } return STEPS[cur]; },
+  get: function(){ return { index: cur, step: STEPS[cur] }; }
+};
+</script>
+</body>
+</html>

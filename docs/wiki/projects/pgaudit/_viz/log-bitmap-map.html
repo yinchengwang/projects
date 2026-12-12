@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>七个 class 到七个位的分配</title>
+<!-- viz: project=pgaudit feature=pgaudit-log
+     source: pgaudit.c#check_pgaudit_log
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;
+    --set:#176b55;--setbg:#d9ece4;--clr:#b4573f;--clrbg:#f8e3db;
+    --off:#f2f5f4;--hi:#c8a04a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .mode{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+  .mode button{border:1px solid var(--box-line);background:var(--paper);color:var(--ink);
+      font:12px/1 inherit;padding:6px 11px;border-radius:5px;cursor:pointer}
+  .mode button.on{background:var(--set);border-color:var(--set);color:#fff;font-weight:600}
+  .wrap{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
+  table{border-collapse:collapse;font-size:12px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:center}
+  th{background:var(--paper);font-weight:600;font-size:11px;color:#47605d}
+  th.rot{font-family:Consolas,monospace;font-size:10.5px}
+  td.tok{font-family:Consolas,monospace;text-align:left;font-weight:600;cursor:pointer;
+         background:#fbfdfc;white-space:nowrap}
+  td.tok:hover{background:#eef6f2}
+  td.tok.sel{background:var(--setbg);box-shadow:inset 0 0 0 2px var(--set)}
+  td.cell{width:38px;color:#c9d6d2;background:var(--off);font-family:Consolas,monospace;font-size:11px}
+  td.cell.set{background:var(--setbg);color:var(--set);font-weight:700}
+  td.cell.clr{background:var(--clrbg);color:var(--clr);font-weight:700}
+  td.cell.dim{opacity:.35}
+  td.bit{font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;background:var(--paper)}
+  .panel{flex:1;min-width:260px;border:1px solid var(--line);border-radius:6px;
+         background:var(--paper);padding:11px 12px}
+  .panel .t{font-weight:700;font-size:12.5px;margin-bottom:5px}
+  .panel .b{font-size:12px;color:#3c5250}
+  .panel .v{margin-top:8px;font-family:Consolas,monospace;font-size:11.5px;color:#176b55}
+  .strip{margin-top:12px}
+  .strip .lab{font-size:11px;color:var(--muted);margin-bottom:4px}
+  .bits{display:flex;gap:2px;flex-wrap:nowrap;overflow-x:auto;padding-bottom:3px}
+  .bit{flex:0 0 22px;height:34px;border:1px solid var(--line);border-radius:3px;
+       background:#fff;display:flex;flex-direction:column;align-items:center;
+       justify-content:center;font-family:Consolas,monospace;font-size:9px;color:#9aaba8}
+  .bit i{font-style:normal;font-size:10px;font-weight:700;color:#c3d1cd}
+  .bit.on{background:var(--setbg);border-color:#8fbfa8}
+  .bit.on i{color:var(--set)}
+  .bit.off{opacity:.45}
+  .bit.touch{box-shadow:0 0 0 2px var(--hi)}
+  .legend{margin-top:9px;font-size:11px;color:var(--muted)}
+  .legend b{color:var(--set)}
+  code{font-family:Consolas,monospace;font-size:11.5px;background:#eef4f2;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>七个 class 到七个位的分配，外加一个"全家桶"</h2>
+<div class="sub">行是 <code>check_pgaudit_log</code> 认的九个 token，列是 <code>auditLogBitmap</code> 的七位与上方 25 个空闲位。
+点一行看它到底置起（或清掉）哪几位。切到"负号 token"可以看清 <code>-misc</code> 为什么一次清两位。</div>
+
+<div class="mode">
+  <button id="m-set" class="on">普通 token（|= 置位）</button>
+  <button id="m-clr">负号 token（&amp;= ~ 清位）</button>
+  <span class="sub" style="margin:0">当前模式：<b id="mode-lab">置位</b></span>
+</div>
+
+<div class="wrap">
+<table id="grid"></table>
+<div class="panel">
+  <div class="t" id="p-title">点一行</div>
+  <div class="b" id="p-body">九个 token 里有八个各占一位；<code>MISC</code> 是唯一的例外，它一次置两位。</div>
+  <div class="v" id="p-val"></div>
+  <div class="strip">
+    <div class="lab">token 对应的位模式（bit 31 … bit 0）</div>
+    <div class="bits" id="bits"></div>
+  </div>
+</div>
+</div>
+
+<div class="legend">
+  <b>MISC</b> = <code>LOG_MISC | LOG_MISC_SET</code> = <code>0x44</code>；<b>ALL</b> = <code>0xFFFFFFFF</code>；<b>NONE</b> = <code>0</code>。
+  所以 <code>-misc</code> 清掉两位，而 <code>none</code> 既不置位也不清位。
+</div>
+
+<script>
+var BITS = [
+  {bit:0,  name:"LOG_DDL",      hex:"0x01"},
+  {bit:1,  name:"LOG_FUNCTION", hex:"0x02"},
+  {bit:2,  name:"LOG_MISC",     hex:"0x04"},
+  {bit:3,  name:"LOG_READ",     hex:"0x08"},
+  {bit:4,  name:"LOG_ROLE",     hex:"0x10"},
+  {bit:5,  name:"LOG_WRITE",    hex:"0x20"},
+  {bit:6,  name:"LOG_MISC_SET", hex:"0x40"}
+];
+
+var TOKENS = [
+  {tok:"NONE",     classes:[],                      note:"位模式是 0。它既不是清空指令也不是减法，只贡献零个位。"},
+  {tok:"ALL",      classes:["ALL"],                 note:"0xFFFFFFFF，写满三十二位。将来加第 8 个 class 时它不用改。"},
+  {tok:"DDL",      classes:[0],                     note:"非 ROLE 的 CREATE/DROP/ALTER。"},
+  {tok:"FUNCTION", classes:[1],                     note:"DO 块与函数调用。"},
+  {tok:"MISC",     classes:[2,6],                   note:"唯一的「全家桶」：一位 token 置两位，所以 -misc 会连带清掉 MISC_SET。"},
+  {tok:"MISC_SET", classes:[6],                     note:"只置一位。misc 含 misc_set，misc_set 不含 misc —— 这个不对称只能读代码看出来。"},
+  {tok:"READ",     classes:[3],                     note:"SELECT、COPY TO、DECLARE CURSOR、PREPARE。"},
+  {tok:"ROLE",     classes:[4],                     note:"GRANT/REVOKE、CREATE/ALTER/DROP ROLE、用户映射。"},
+  {tok:"WRITE",    classes:[5],                     note:"INSERT/UPDATE/DELETE/TRUNCATE、COPY FROM。"}
+];
+
+var mode = "set";
+var sel = -1;
+
+function pattern(idx){
+  var t = TOKENS[idx];
+  var v = 0;
+  t.classes.forEach(function(c){
+    if (c === "ALL") v = 0xFFFFFFFF;
+    else v |= (1 << c);
+  });
+  return v >>> 0;
+}
+
+function buildGrid(){
+  var g = document.getElementById("grid");
+  var head = "<tr><th>token</th>";
+  BITS.forEach(function(b){ head += '<th class="rot">b' + b.bit + "</th>"; });
+  head += '<th class="rot">其它 25 位</th><th>结果</th></tr>';
+  g.innerHTML = head;
+
+  TOKENS.forEach(function(t, i){
+    var tr = document.createElement("tr");
+    var td = document.createElement("td");
+    td.className = "tok";
+    td.textContent = t.tok;
+    td.onclick = function(){ sel = (sel === i ? -1 : i); render(); };
+    tr.appendChild(td);
+
+    BITS.forEach(function(b){
+      var c = document.createElement("td");
+      c.className = "cell";
+      c.dataset.bit = b.bit;
+      tr.appendChild(c);
+    });
+    var other = document.createElement("td");
+    other.className = "cell other";
+    tr.appendChild(other);
+    var res = document.createElement("td");
+    res.className = "bit res";
+    tr.appendChild(res);
+    g.appendChild(tr);
+  });
+}
+
+function render(){
+  var rows = document.getElementById("grid").querySelectorAll("tr");
+  TOKENS.forEach(function(t, i){
+    var tr = rows[i + 1];
+    var cells = tr.querySelectorAll("td.cell");
+    var pat = pattern(i);
+    var cellsArr = [];
+    cells.forEach(function(c){ if (!c.classList.contains("other")) cellsArr.push(c); });
+
+    cellsArr.forEach(function(c, j){
+      var bit = BITS[j].bit;
+      var inPat = (pat >>> bit) & 1;
+      var isAll = (pat === 0xFFFFFFFF);
+      var hit = inPat || isAll;
+      var isOtherHit = isAll;
+      c.className = "cell";
+      c.textContent = "";
+      if (hit){
+        c.classList.add(mode === "set" ? "set" : "clr");
+        c.textContent = mode === "set" ? "1" : "0";
+      } else if (mode === "clr" && t.classes.length){
+        c.classList.add("dim");
+      }
+    });
+    var oc = tr.querySelector("td.other");
+    oc.className = "cell other";
+    oc.textContent = "";
+    if (isAllPat(pat)){
+      oc.classList.add(mode === "set" ? "set" : "clr");
+      oc.textContent = mode === "set" ? "全部 1" : "全部 0";
+    }
+    var rc = tr.querySelector("td.res");
+    rc.className = "bit res";
+    rc.textContent = i === 4 ? "0x44" : (pat === 0xFFFFFFFF ? "0xFFFF…" : "0x" + pat.toString(16).toUpperCase().padStart(2, "0"));
+    if (i === sel) tr.firstChild.classList.add("sel");
+    else tr.firstChild.classList.remove("sel");
+  });
+  renderBits();
+  renderPanel();
+}
+
+function isAllPat(p){ return p === 0xFFFFFFFF; }
+
+function renderBits(){
+  var box = document.getElementById("bits");
+  box.innerHTML = "";
+  for (var b = 31; b >= 0; b--){
+    var d = document.createElement("div");
+    d.className = "bit off";
+    d.innerHTML = "<i>" + b + "</i>" + (b < 7 ? "" : "·");
+    if (b < 7) d.title = BITS[b].name + " = " + BITS[b].hex;
+    if (sel >= 0){
+      var pat = pattern(sel);
+      var on = pat === 0xFFFFFFFF || (((pat >>> b) & 1) === 1);
+      if (on){
+        d.className = "bit on" + (b < 7 ? " touch" : "");
+        d.innerHTML = "<i>" + b + "</i>" + (b < 7 ? "1" : "1");
+      } else if (b < 7 && TOKENS[sel].classes.length){
+        d.className = "bit off touch";
+        d.innerHTML = "<i>" + b + "</i>0";
+      }
+    }
+    box.appendChild(d);
+  }
+}
+
+function renderPanel(){
+  var t = document.getElementById("p-title");
+  var b = document.getElementById("p-body");
+  var v = document.getElementById("p-val");
+  if (sel < 0){
+    t.textContent = "点一行";
+    b.textContent = "九个 token 里有八个各占一位；MISC 是唯一的例外，它一次置两位。";
+    v.textContent = "";
+    return;
+  }
+  var tk = TOKENS[sel];
+  var pat = pattern(sel);
+  t.textContent = tk.tok + (mode === "clr" ? "（负号写法：" + "-" + tk.tok.toLowerCase() + "）" : "");
+  b.textContent = tk.note;
+  if (mode === "set"){
+    v.textContent = "*flags |= 0x" + (pat >>> 0).toString(16).toUpperCase().replace(/^(.{8})$/, "$1");
+  } else {
+    v.textContent = "*flags &= ~0x" + (pat >>> 0).toString(16).toUpperCase();
+  }
+}
+
+document.getElementById("m-set").onclick = function(){
+  mode = "set";
+  this.classList.add("on");
+  document.getElementById("m-clr").classList.remove("on");
+  document.getElementById("mode-lab").textContent = "置位";
+  render();
+};
+document.getElementById("m-clr").onclick = function(){
+  mode = "clr";
+  this.classList.add("on");
+  document.getElementById("m-set").classList.remove("on");
+  document.getElementById("mode-lab").textContent = "清位";
+  render();
+};
+
+buildGrid();
+sel = 4;
+render();
+
+window.__viz = {
+  tokens: TOKENS, bits: BITS,
+  select: function(i){ sel = (i >= 0 && i < TOKENS.length) ? i : -1; render(); },
+  get: function(){ return sel; },
+  mode: function(m){ if (m === "set" || m === "clr"){ document.getElementById(m === "set" ? "m-set" : "m-clr").click(); } },
+  pattern: function(i){ return pattern(i); }
+};
+</script>
+</body>
+</html>

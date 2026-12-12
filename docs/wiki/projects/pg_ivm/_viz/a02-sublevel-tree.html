@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>sublevels_up 在嵌套查询上的下切：哪些规则管顶层、哪些只管嵌套层</title>
+<!-- viz: project=pg_ivm feature=topic02
+     source: createas.c#check_ivm_restriction_walker
+     source: createas.c#check_ivm_restriction
+     kind: tree-ops
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lvl0:#dcebe4;--lvl1:#e9f3ee;--lvl2:#f3f8f5;
+    --top:#fdf3e7;--topline:#d9b98a;--hot:#176b55;--no:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .tree{display:flex;flex-direction:column;gap:5px}
+  .row{display:flex;align-items:center;gap:9px}
+  .node{flex:1;border:1px solid var(--line);border-radius:7px;padding:6px 10px;
+        font-size:11px;transition:all .14s;cursor:pointer}
+  .node .k{font:9px/1 Consolas,monospace;color:#5d716e;background:#fff;
+           border:1px solid var(--line);border-radius:3px;padding:2px 5px;margin-right:6px}
+  .node .q{font-family:Consolas,monospace;font-size:10.5px;color:#33403e}
+  .node .d{display:block;color:#7b8f8b;font-size:10px;margin-top:2px}
+  .node.l0{background:var(--lvl0)}
+  .node.l1{background:var(--lvl1);margin-left:26px}
+  .node.l2{background:var(--lvl2);margin-left:52px}
+  .node.cur{box-shadow:0 0 0 2px var(--hot) inset}
+  .node.dim{opacity:.34}
+
+  .lvl{width:52px;flex:0 0 52px;font:10px/1 Consolas,monospace;color:#8a9a98;text-align:right}
+
+  .rules{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+         padding:10px 12px}
+  .rules .h{font-size:11px;color:#6b7f7c;margin-bottom:7px}
+  .rule{display:flex;align-items:flex-start;gap:8px;padding:4px 0;border-bottom:1px dashed #e6eeeb;
+        font-size:11px}
+  .rule:last-child{border-bottom:none}
+  .rule .when{flex:0 0 96px;font:10px/1.5 Consolas,monospace;color:#4a615e}
+  .rule .what{flex:1}
+  .rule.on{background:#eef6f2;border-radius:5px}
+  .rule.on .when{color:#14705a;font-weight:700}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:#fff;
+           padding:11px 13px;min-height:92px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.75}
+  .explain .s{margin-top:7px;font-size:10.5px;color:#7b8f8b;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>sublevels_up 怎么下切，四条规则的生效范围由此分开</h2>
+<div class="sub">点任一节点跳到它被访问的那一步。橙黄色块只在 sublevels_up == 0 时生效，绿色块只在 > 0 时生效。</div>
+
+<div class="tree" id="tree"></div>
+
+<div class="rules" id="rules"></div>
+
+<div class="controls">
+  <button type="button" id="prev">↑ 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">9</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>成对增减是硬约束</b>：<code>T_Query</code> 进 <code>RTE_SUBQUERY</code>、<code>T_SubLink</code> 进子查询、
+  <code>T_CommonTableExpr</code> 进 CTE 时各 <code>++</code> 一次，返回时 <code>--</code> 一次。漏一次 <code>--</code>
+  的症状不是崩溃，而是「某些顶层规则莫名不生效」——因为后面的节点带着错的层级继续走。
+</div>
+
+<script>
+var NODES = [
+  { id:0, lvl:0, k:"T_Query", q:"SELECT a.i, b.k FROM a LEFT JOIN b ON a.i = b.k",
+    d:"顶层查询，sublevels_up = 0。外连接的整套附加检查与目标列 btree 检查只在这一层生效。" },
+  { id:1, lvl:1, k:"RTE_SUBQUERY", q:"FROM (SELECT DISTINCT i, j FROM t) s",
+    d:"rtable 里遇到 RTE_SUBQUERY：记 has_subquery，sublevels_up++ 后手工递归子查询。" },
+  { id:2, lvl:1, k:"T_Query", q:"SELECT DISTINCT i, j FROM t",
+    d:"sublevels_up = 1：DISTINCT 在这里命中拒绝（顶层能过是因为改写函数会把它转成 GROUP BY）。" },
+  { id:3, lvl:1, k:"T_Query", q:"SELECT count(*) c FROM t",
+    d:"sublevels_up = 1：hasAggs 命中嵌套聚合拒绝。外层一行可能对应内层任意多行。" },
+  { id:4, lvl:1, k:"T_CommonTableExpr", q:"WITH x AS (SELECT ...) SELECT * FROM x",
+    d:"CTE 也 ++ 一次：CTE 体内同样受嵌套规则约束，否则它对顶层就透明了。" },
+  { id:5, lvl:1, k:"T_SubLink", q:"WHERE EXISTS (SELECT 1 FROM b WHERE a.i = b.i)",
+    d:"sublevels_up = 1，同时置 in_exists_subquery = true，让 T_Var 收集外层引用列。" },
+  { id:6, lvl:0, k:"T_FromExpr", q:"WHERE 的直接子节点",
+    d:"回到顶层：先把 fromlist 走完，再单独把 allow_exists 置真，然后才走 quals。" },
+  { id:7, lvl:0, k:"T_BoolExpr(AND)", q:"a AND EXISTS (...) AND ...",
+    d:"AND 逐项续牌：allow_exists 为真时给每个合取项重新置真，所以 EXISTS 能挂在多级 AND 下。" },
+  { id:8, lvl:0, k:"T_Var", q:"a.i / b.k 的裸 Var",
+    d:"克隆到顶层才收敛：exists_qual_vars 与 join_quals 在这里统一与目标列比对。" }
+];
+
+var RULES = [
+  { when:"sublevels_up == 0", what:"目标列类型必须能进 btree（GetDefaultOpClass(BTREE_AM_OID)）" },
+  { when:"sublevels_up == 0", what:"外连接四条附加检查（等值连接 / join 列在目标列 / WHERE 空值拒绝 / 非 strict 函数）" },
+  { when:"sublevels_up == 0", what:"exists_qual_vars 收敛比对：外层引用列必须出现在目标列里" },
+  { when:"sublevels_up > 0", what:"DISTINCT clause in nested query 拒绝" },
+  { when:"sublevels_up > 0", what:"aggregate functions in nested query 拒绝" },
+  { when:"sublevels_up > 0", what:"nested sublink 拒绝" }
+];
+
+var STEPS = [
+  { node:0, rules:[0,1,2],
+    t:"第 1 步：从顶层 T_Query 进，sublevels_up = 0",
+    b:"check_ivm_restriction 把九个字段初始化，sublevels_up 从 0 起。三条只认顶层的规则此刻全部有效：目标列类型、外连接附加检查、exists_qual_vars 收敛。",
+    s:"createas.c#check_ivm_restriction" },
+  { node:0, rules:[0,1,2],
+    t:"第 2 步：T_Query 先走十二条整句拒绝",
+    b:"groupClause 无聚合 / HAVING / ORDER BY / LIMIT / DISTINCT ON / 窗口 / GROUPING SETS / 集合运算 / 空目标列 / FOR UPDATE / 递归，十一条 if 连着排。它们读的全是分析器已经填好的字段，一句 SQL 文本都不用再解析。",
+    s:"createas.c#check_ivm_restriction_walker" },
+  { node:0, rules:[0],
+    t:"第 3 步：系统列与目标列类型（顶层才查类型）",
+    b:"pull_vars_of_level(qry, 0) 拿到本层 Var，varattno < 0 即系统列，拒。紧接着的目标列类型检查带 sublevels_up == 0 的前置条件——嵌套层的类型不需要能进 btree，因为它不直接成为 IMMV 的列。",
+    s:"createas.c#check_ivm_restriction_walker" },
+  { node:1, rules:[],
+    t:"第 4 步：遍历 rtable，遇到 RTE_SUBQUERY 就下切",
+    b:"foreach (qry->rtable) 里十道判据逐项过；遇到 RTE_SUBQUERY 先记 has_subquery（若已有外连接则当场拒），然后 sublevels_up++、手工递归子查询、再 --。注意 query_tree_walker 调用时带 QTW_IGNORE_RT_SUBQUERIES，否则子查询会被走两遍，且第二遍的层级是错的。",
+    s:"createas.c#check_ivm_restriction_walker" },
+  { node:2, rules:[3,4],
+    t:"第 5 步：sublevels_up = 1，嵌套 DISTINCT 与嵌套聚合开始生效",
+    b:"顶层 DISTINCT 能过、子查询 DISTINCT 不能过，差别只在这一个计数器上。同一条 if 里还有 hasAggs：嵌套聚合要被拒，因为外层一行可能对应内层任意多行，delta 传递要跨两层。",
+    s:"createas.c#check_ivm_restriction_walker" },
+  { node:4, rules:[3,4],
+    t:"第 6 步：CTE 也 ++ 一次",
+    b:"T_CommonTableExpr 分支除了查 ctename 是否占用 __ivm_ 前缀、cterefcount 是否为 0，还要 sublevels_up++ 之后才递归 ctequery。若不加这一层计数，WITH x AS (SELECT DISTINCT i FROM t) SELECT * FROM x 就会被当成顶层放行——它其实等价于一个子查询。",
+    s:"createas.c#check_ivm_restriction_walker" },
+  { node:5, rules:[5],
+    t:"第 7 步：SubLink 四道门，最后一道是嵌套子链接",
+    b:"!allow_exists 或非 EXISTS 类型拒；sublevels_up > 0 拒（nested sublink）；子查询自带 cteList 拒；已有外连接拒。全过后置 in_exists_subquery = true 再递归，让 T_Var 开始收集外层引用列。",
+    s:"createas.c#check_ivm_restriction_walker" },
+  { node:6, rules:[],
+    t:"第 8 步：回到顶层，FromExpr 发一次性令牌",
+    b:"T_FromExpr 先走 fromlist（表与 JOIN 树），然后单独把 allow_exists 置真，才走 quals。令牌只在 WHERE 的直接子节点上有效——任何中间节点进来都会先读出再清零。T_BoolExpr 的 AND 分支负责逐项续牌，OR 与 NOT 不但不续牌，遇到任何子链接还直接拒。",
+    s:"createas.c#check_ivm_restriction_walker" },
+  { node:8, rules:[0,1,2],
+    t:"第 9 步：顶层统一收敛两个收集箱",
+    b:"join_quals 与 exists_qual_vars 都要等整层走完、目标列齐了才能比对。EXISTS 那条只比原始 varno/varattno；外连接那条必须先 flatten_join_alias_vars 化到基表。两处判据不同，因为要回答的问题不同：一个问「是不是同一列」，一个问「属于哪张基表」。",
+    s:"createas.c#check_ivm_restriction_walker" }
+];
+
+var treeEl = document.getElementById("tree");
+var rulesEl = document.getElementById("rules");
+var cur = 0;
+var nodeEls = [];
+
+function buildTree(){
+  NODES.forEach(function(n, i){
+    var row = document.createElement("div");
+    row.className = "row";
+    var lvl = document.createElement("div");
+    lvl.className = "lvl";
+    lvl.textContent = "L" + n.lvl;
+    row.appendChild(lvl);
+    var d = document.createElement("div");
+    d.className = "node l" + n.lvl;
+    var k = document.createElement("span");
+    k.className = "k"; k.textContent = n.k;
+    d.appendChild(k);
+    var q = document.createElement("span");
+    q.className = "q"; q.textContent = n.q;
+    d.appendChild(q);
+    var dd = document.createElement("span");
+    dd.className = "d"; dd.textContent = n.d;
+    d.appendChild(dd);
+    d.addEventListener("click", function(){
+      for (var s = 0; s < STEPS.length; s++){
+        if (STEPS[s].node === i){ cur = s; render(); return; }
+      }
+    });
+    row.appendChild(d);
+    treeEl.appendChild(row);
+    nodeEls.push(d);
+  });
+}
+
+function buildRules(){
+  RULES.forEach(function(r, i){
+    var d = document.createElement("div");
+    d.className = "rule";
+    var w = document.createElement("div");
+    w.className = "when"; w.textContent = r.when;
+    d.appendChild(w);
+    var t = document.createElement("div");
+    t.className = "what"; t.textContent = r.what;
+    d.appendChild(t);
+    rulesEl.appendChild(d);
+  });
+  var h = document.createElement("div");
+  h.className = "h";
+  h.textContent = "当前步骤下生效的规则：";
+  rulesEl.insertBefore(h, rulesEl.firstChild);
+}
+
+function render(){
+  var s = STEPS[cur];
+  nodeEls.forEach(function(d, i){
+    d.className = "node l" + NODES[i].lvl;
+    if (i === s.node) d.className += " cur";
+  });
+  var rules = rulesEl.querySelectorAll(".rule");
+  Array.prototype.forEach.call(rules, function(d, i){
+    d.className = "rule" + (s.rules.indexOf(i) >= 0 ? " on" : "");
+  });
+  document.getElementById("cur").textContent = cur + 1;
+  var box = document.getElementById("explain");
+  box.innerHTML = "";
+  var t = document.createElement("div");
+  t.className = "t"; t.textContent = s.t; box.appendChild(t);
+  var b = document.createElement("div");
+  b.className = "b"; b.textContent = s.b; box.appendChild(b);
+  var sy = document.createElement("div");
+  sy.className = "s"; sy.textContent = s.s; box.appendChild(sy);
+  document.getElementById("prev").disabled = (cur === 0);
+  document.getElementById("next").disabled = (cur === STEPS.length - 1);
+}
+
+document.getElementById("prev").addEventListener("click", function(){ if (cur > 0){ cur--; render(); } });
+document.getElementById("next").addEventListener("click", function(){ if (cur < STEPS.length - 1){ cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function(){ cur = 0; render(); });
+
+buildTree();
+buildRules();
+render();
+
+window.__viz = {
+  nodes: NODES, rules: RULES, steps: STEPS,
+  go: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return cur; },
+  get: function(){ return cur; },
+  activeRules: function(){ return STEPS[cur].rules.map(function(i){ return RULES[i].when + " → " + RULES[i].what; }); }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>_PG_init 到 getkey 脚本的一次 popen 往返</title>
+<!-- viz: project=pgsodium feature=getkey
+     source: src/pgsodium.c#_PG_init
+     source: src/pgsodium.c#getkey_script
+     source: src/pgsodium.c#getline
+     source: getkey_scripts/pgsodium_getkey_urandom.sh#KEY_FILE
+     kind: sequence-diagram
+     steps: 9 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#dde7e4;--bg:#fff;--paper:#f6faf9;
+        --post:#cfe4f2;--sh:#e3ddf2;--script:#d6ecd9;--pipe:#f6e2c0;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .lanes{display:grid;grid-template-columns:repeat(4,1fr);gap:0;
+         border:1px solid #cfdedb;border-radius:7px;overflow:hidden}
+  .lane{padding:7px 8px;font-size:11px;text-align:center;font-weight:600;
+        border-right:1px solid #cfdedb}
+  .lane:last-child{border-right:0}
+  .lane.l0{background:var(--post)} .lane.l1{background:var(--sh)}
+  .lane.l2{background:var(--script)} .lane.l3{background:var(--pipe)}
+  .lane small{display:block;font-weight:400;color:#57696a;font-size:10px}
+  .track{position:relative;border:1px solid #cfdedb;border-top:0;border-radius:0 0 7px 7px;
+         background:var(--paper);padding:10px 0 6px;min-height:330px}
+  .grid{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr)}
+  .col{border-right:1px dashed #d9e5e2}
+  .col:last-child{border-right:0}
+  .steps{position:relative;padding:0 8px}
+  .step{position:relative;display:grid;grid-template-columns:repeat(4,1fr);align-items:center;
+        margin:0 0 6px;opacity:.22;transition:opacity .2s}
+  .step.on{opacity:1}
+  .step .box{grid-column:1/-1;border:1px solid #c9dcd6;border-radius:6px;background:#fff;
+             padding:6px 9px;font-size:11.5px;display:flex;gap:8px;align-items:flex-start;
+             cursor:pointer;box-shadow:0 1px 0 #eef4f2}
+  .step.on .box{border-color:#7fc0a8}
+  .step.cur .box{border-color:var(--hot);box-shadow:0 0 0 2px #d7ece4}
+  .n{flex:0 0 auto;width:17px;height:17px;border-radius:50%;background:#e6efec;color:#3c5c55;
+     font-size:10px;font-weight:700;display:flex;align-items:center;justify-content:center;margin-top:1px}
+  .step.cur .n{background:var(--hot);color:#fff}
+  .who{font-size:10px;color:#7d8f8d;margin-left:auto;white-space:nowrap}
+  .bar{position:absolute;left:8px;right:8px;bottom:0;height:3px;background:#eaf1ef;border-radius:2px}
+  .fill{height:100%;width:0;background:var(--hot);border-radius:2px;transition:width .25s}
+  .ctl{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;font-size:11.5px}
+  button{border:1px solid #bcd2cc;background:#fff;color:#22453e;border-radius:5px;
+         padding:4px 11px;font:inherit;cursor:pointer}
+  button:hover{background:#eef6f3}
+  button:disabled{opacity:.4;cursor:default}
+  .pos{color:var(--muted);margin-left:auto}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:7px;background:var(--paper);
+          padding:9px 11px;font-size:11.5px;line-height:1.68;min-height:66px}
+  .detail b{color:var(--hot)}
+  .note{margin-top:9px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次 popen 往返：四个参与者、九个时刻</h2>
+<div class="sub">点步骤或按「下一步」逐格推进。<b>postmaster</b> 里跑着 <code>_PG_init</code>，它 fork 出 <code>/bin/sh</code>，shell 再执行脚本，密钥通过一根匿名管道单向回流。</div>
+
+<div class="lanes">
+  <div class="lane l0">postmaster<small>_PG_init 所在进程</small></div>
+  <div class="lane l1">/bin/sh<small>popen 起的子 shell</small></div>
+  <div class="lane l2">getkey 脚本<small>工作目录 = 数据目录</small></div>
+  <div class="lane l3">匿名管道<small>只走单向字节</small></div>
+</div>
+<div class="track">
+  <div class="grid"><div class="col"></div><div class="col"></div><div class="col"></div><div class="col"></div></div>
+  <div class="steps" id="steps"></div>
+  <div class="bar"><div class="fill" id="fill"></div></div>
+</div>
+
+<div class="ctl">
+  <button id="prev">上一步</button>
+  <button id="next">下一步</button>
+  <button id="reset">回到起点</button>
+  <span class="pos" id="pos"></span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">
+  子 shell 继承 postmaster 的<b>工作目录</b>——而 postmaster 在调 <code>process_shared_preload_libraries()</code> 之前已经 <code>chdir</code> 进数据目录，所以脚本里的 <code>pwd</code> 就是 <code>$PGDATA</code>。示例脚本用 <code>HERE=`pwd`</code> 定位密钥文件，靠的就是这个继承关系。
+</div>
+
+<script>
+var STEPS = [
+  { who:"postmaster", text:"<code>DefineCustomStringVariable(\"pgsodium.getkey_script\", ..., &amp;getkey_script, path, PGC_POSTMASTER, ...)</code> 返回：<code>getkey_script</code> 从此等于配置值或默认路径。",
+    detail:"这一行<b>返回之后</b>指针才有值。之前读它是 NULL；配了 postgresql.conf 的话，占位符里堆着的值在这一行内部被重放到真变量上。默认值 <code>path</code> 是 <code>$SHAREDIR/extension/pgsodium_getkey</code>——没有后缀，而仓库里的脚本都带 <code>.sh</code>。" },
+  { who:"postmaster", text:"<code>access(getkey_script, X_OK)</code> 查执行位：<code>-1</code> 就按 <code>errno</code> 分三条出口报错，成功则继续。",
+    detail:"查的是 <b>X_OK</b> 而不是 R_OK，比 <code>popen</code> 实际需要更严：一个有 shebang 的脚本只要能读就能被 <code>sh</code> 执行。反过来，目录、二进制、空文件都能通过这条检查。" },
+  { who:"postmaster → /bin/sh", text:"<code>popen(getkey_script, \"r\")</code>：<code>pipe()</code> + <code>fork()</code> + 子进程把写端 <code>dup2</code> 到 stdout + <code>execl(\"/bin/sh\", \"sh\", \"-c\", command)</code>。",
+    detail:"子进程继承父进程的<b>全部</b>环境：环境变量、已打开 fd、信号掩码、以及工作目录。返回 NULL 表示 fork 或管道建立不起来，报 <code>could not launch shell command from</code>——注意这条消息的 <code>%s</code> 已经用在路径上，句子以介词结尾，缺了宾语。" },
+  { who:"/bin/sh → 脚本", text:"shell 按路径打开脚本。shebang 在 <code>sh -c</code> 这条路里<b>不起决定作用</b>，它只是一行注释。",
+    detail:"脚本能用 <code>[[ ]]</code> 与 <code>${VAR:-x}</code>，是因为目标系统的 <code>/bin/sh</code> 恰好指向一个支持它们的实现（bash 或 dash 的兼容面），不是因为 <code>#!/bin/bash</code> 生效了。" },
+  { who:"脚本", text:"<code>KEY_FILE=$PGDATA/pgsodium_root.key</code> 不存在 → <code>head -c 32 /dev/urandom | od -A n -t x1 | tr -d ' \\n' &gt; $KEY_FILE</code>。",
+    detail:"这里的 <code>$PGDATA</code> 不是 postmaster 设的——服务端源码里没有任何 <code>setenv(\"PGDATA\", ...)</code>。设它的是 <code>pg_ctl -D</code> 分支和容器镜像里的 <code>ENV PGDATA=...</code>。直接 <code>postgres -D /data</code> 启动时它是空的，路径会变成 <code>/pgsodium_root.key</code>。" },
+  { who:"脚本 → 管道", text:"<code>cat $KEY_FILE</code> 把 64 个十六进制字符写进管道。<code>od ... | tr -d ' \\n'</code> 的产物<b>不带尾换行</b>。",
+    detail:"这一行决定走哪条分支：不带换行（64 字节）就跳过剥换行那一步；带换行（65 字节）就先砍掉 <code>\\n</code> 再量。GCP 那条 <code>gcloud kms decrypt --plaintext-file -</code> 输出通常带尾换行，走的是另一条。" },
+  { who:"postmaster", text:"<code>getline(&amp;secret_buf, &amp;secret_len, fp)</code> 返回 64。传 NULL + 0 表示「你自己 malloc」，所以这块内存<b>属于 libc 堆</b>，不能用 <code>pfree</code>。",
+    detail:"<code>getline</code> 的返回值类型是 <code>ssize_t</code>，赋给了 <code>size_t char_read</code>：失败时的 <code>-1</code> 被转成 <code>SIZE_MAX</code>，与 <code>-1</code> 比较仍为真。这段代码靠 C 的隐式转换规则工作，不是靠「返回值是负数」这个语义。" },
+  { who:"postmaster", text:"尾字节不是 <code>\\n</code> → <b>不剥</b>；<code>strlen</code> 得 64，长度检查通过。<code>pclose(fp)</code> 返回 0，回收子进程。",
+    detail:"顺序是「剥换行 → strlen → 判等 64 → pclose」。如果脚本吐对 64 字符但退出码非零，长度检查先过，然后 <code>pclose</code> 报 <code>could not close shell command</code>；如果它什么都没吐就 <code>exit 1</code>，<code>getline</code> 先失败、<code>pclose</code> 根本不会执行。" },
+  { who:"postmaster", text:"<code>sodium_malloc(68)</code> → <code>hex_decode</code> 写 <code>VARDATA</code> 32 字节 → <code>sodium_memzero(secret_buf, 64)</code> → <code>free</code> → <code>elog(LOG, ...)</code>。",
+    detail:"管的终点不是 <code>secret_buf</code> 而是另一块内存：运输工具被零化释放，密钥进受保护堆。成功信号只有那一行固定字符串 <code>pgsodium primary server secret key loaded</code>——它是唯一能区分「读到了」与「根本没跑到」的外部证据。" }
+];
+
+var cur = -1;
+var stepsEl = document.getElementById("steps");
+var detailEl = document.getElementById("detail");
+var posEl = document.getElementById("pos");
+var fillEl = document.getElementById("fill");
+var prev = document.getElementById("prev");
+var next = document.getElementById("next");
+var reset = document.getElementById("reset");
+
+STEPS.forEach(function (s, i) {
+  var row = document.createElement("div");
+  row.className = "step";
+  row.innerHTML = '<div class="box"><span class="n">' + (i + 1) + '</span><span>' +
+    s.text + '</span><span class="who">' + s.who + '</span></div>';
+  row.addEventListener("click", function () { go(i); });
+  stepsEl.appendChild(row);
+});
+var rows = Array.prototype.slice.call(stepsEl.children);
+
+function go(i) {
+  cur = Math.max(-1, Math.min(STEPS.length - 1, i));
+  rows.forEach(function (r, k) {
+    r.classList.toggle("on", k <= cur);
+    r.classList.toggle("cur", k === cur);
+  });
+  fillEl.style.width = ((cur + 1) / STEPS.length * 100) + "%";
+  prev.disabled = cur <= 0;
+  next.disabled = cur >= STEPS.length - 1;
+  posEl.textContent = cur < 0 ? "未开始" : ("第 " + (cur + 1) + " / " + STEPS.length + " 步");
+  if (cur < 0) {
+    detailEl.innerHTML = "点任意一步或按「下一步」开始。";
+  } else {
+    detailEl.innerHTML = '<b>第 ' + (cur + 1) + ' 步 · ' + STEPS[cur].who + '</b><div>' +
+      STEPS[cur].detail + '</div>';
+  }
+}
+
+prev.addEventListener("click", function () { go(cur - 1); });
+next.addEventListener("click", function () { go(cur + 1); });
+reset.addEventListener("click", function () { go(-1); });
+document.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowRight") go(cur + 1);
+  if (e.key === "ArrowLeft") go(cur - 1);
+});
+
+go(4);
+window.__viz = {
+  steps: STEPS,
+  get index() { return cur; },
+  go: go,
+  next: function () { go(cur + 1); },
+  reset: function () { go(-1); }
+};
+</script>
+</body>
+</html>

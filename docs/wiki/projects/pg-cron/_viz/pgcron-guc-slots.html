@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>十一个全局槽位与十二次 DefineCustom*Variable 的绑定关系</title>
+<!-- viz: project=pg_cron feature=cron-g-u-c
+     source: src/pg_cron.c#_PG_init
+     source: src/pg_cron.c#MaxRunningTasks
+     source: src/task_states.c#LaunchActiveJobs
+     source: src/job_metadata.c#EnableSuperuserJobs
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --static:#d8ecdf;--extern:#c3e3d6;--accent:#176b55;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .stage{display:flex;gap:10px;flex-wrap:wrap}
+  .col{flex:1 1 300px;min-width:270px}
+  .col h3{font-size:11.5px;margin:0 0 6px;color:#3c5b56;font-weight:700;
+          border-bottom:1px dashed var(--line);padding-bottom:4px}
+
+  .call{border:1px solid var(--line);border-radius:7px;background:#fff;
+        padding:5px 8px;margin-bottom:5px;cursor:pointer;transition:all .13s;
+        display:flex;align-items:baseline;gap:6px;font-size:11px}
+  .call:hover{border-color:var(--accent)}
+  .call.hot{border-color:var(--accent);background:#eaf5f0;box-shadow:inset 3px 0 0 var(--accent)}
+  .call.dim{opacity:.4}
+  .call .idx{font:9.5px/1 Consolas,monospace;color:#8a9a98;min-width:14px}
+  .call .fn{font-family:Consolas,monospace;font-size:10px;color:#2c4a44}
+  .call .nm{font-family:Consolas,monospace;font-size:10px;color:#176b55;margin-left:auto}
+  .call.dup{border-style:dashed}
+  .call .tag{font:8.5px/1 Consolas,monospace;padding:1px 3px;border-radius:3px;
+             background:#fbeee9;color:#9d4a35;border:1px solid #efd6cc}
+
+  .slot{border:1px solid var(--line);border-radius:7px;background:var(--paper);
+        padding:5px 8px;margin-bottom:5px;cursor:pointer;transition:all .13s;font-size:11px}
+  .slot:hover{border-color:var(--accent)}
+  .slot.hot{background:var(--extern);border-color:var(--accent)}
+  .slot.dim{opacity:.4}
+  .slot .vn{font-family:Consolas,monospace;font-size:10.5px;font-weight:700;color:#123f39}
+  .slot .meta{font-size:9.5px;color:#7b8f8b;margin-top:1px}
+  .slot .meta .ext{background:#fff;border:1px solid var(--line);border-radius:3px;
+                   padding:0 3px;color:#176b55;font-family:Consolas,monospace}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:88px}
+  .detail .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:11.5px;line-height:1.75}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#fff;
+       border:1px solid var(--line);border-radius:3px;padding:0 3px}
+</style>
+</head>
+<body>
+<h2>十二次登记落进十一个槽位</h2>
+<div class="sub">左边是按源码顺序的十二次 <code>DefineCustom*Variable</code>，右边是它们写的十一个全局变量。点任一格看这一对的关系。<b>虚线边框</b>是那个被 <code>if / else</code> 劈成两半的重复定义。</div>
+
+<div class="stage">
+  <div class="col">
+    <h3>登记顺序（src/pg_cron.c 的 _PG_init）</h3>
+    <div id="calls"></div>
+  </div>
+  <div class="col">
+    <h3>被绑定的全局槽位</h3>
+    <div id="slots"></div>
+  </div>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点左侧任一次登记</div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 a01 页说「十二次调用、十一个参数」。
+  第 8、9 次是两个互斥的 <code>DefineCustomIntVariable</code>，都绑 <code>&amp;MaxRunningTasks</code>、都叫
+  <code>cron.max_running_jobs</code>，但默认值与上下界不同。每次启动只有一支执行——另一支的代码根本没跑过。
+  右侧 <span class="meta"><span class="ext">extern</span></span> 标记的四个槽位进了头文件，其余七个是 <code>static</code>。
+</div>
+
+<script>
+var CALLS = [
+  { i:1,  fn:"DefineCustomStringVariable", name:"cron.database_name",        v:"CronTableDatabaseName", where:"src/pg_cron.c" },
+  { i:2,  fn:"DefineCustomBoolVariable",   name:"cron.log_statement",        v:"CronLogStatement",      where:"src/pg_cron.c" },
+  { i:3,  fn:"DefineCustomBoolVariable",   name:"cron.log_run",              v:"CronLogRun",            where:"src/pg_cron.c" },
+  { i:4,  fn:"DefineCustomBoolVariable",   name:"cron.enable_superuser_jobs", v:"EnableSuperuserJobs",  where:"src/job_metadata.c" },
+  { i:5,  fn:"DefineCustomStringVariable", name:"cron.host",                 v:"CronHost",              where:"src/job_metadata.c" },
+  { i:6,  fn:"DefineCustomBoolVariable",   name:"cron.use_background_workers", v:"UseBackgroundWorkers", where:"src/pg_cron.c" },
+  { i:7,  fn:"DefineCustomBoolVariable",   name:"cron.launch_active_jobs",   v:"LaunchActiveJobs",      where:"src/task_states.c" },
+  { i:8,  fn:"DefineCustomIntVariable",    name:"cron.max_running_jobs",     v:"MaxRunningTasks",       where:"src/pg_cron.c", dup:true, branch:"if (!UseBackgroundWorkers)" },
+  { i:9,  fn:"DefineCustomIntVariable",    name:"cron.max_running_jobs",     v:"MaxRunningTasks",       where:"src/pg_cron.c", dup:true, branch:"else" },
+  { i:10, fn:"DefineCustomEnumVariable",   name:"cron.log_min_messages",     v:"CronLogMinMessages",    where:"src/pg_cron.c" },
+  { i:11, fn:"DefineCustomStringVariable", name:"cron.timezone",             v:"cron_timezone",         where:"src/pg_cron.c" },
+  { i:12, fn:"DefineCustomBoolVariable",   name:"cron.match_dom_and_dow",    v:"CronDomDowAndLogic",    where:"src/pg_cron.c" }
+];
+
+var SLOTS = [
+  { v:"CronTableDatabaseName", meta:"char * · 初值 \"postgres\" · extern", ext:true,  calls:[1] },
+  { v:"CronLogStatement",      meta:"bool · 初值 true · static" },
+  { v:"CronLogRun",            meta:"bool · 初值 true · static" },
+  { v:"EnableSuperuserJobs",   meta:"bool · 初值 true · extern", ext:true,  calls:[4] },
+  { v:"CronHost",              meta:"char * · 初值 \"localhost\" · extern", ext:true, calls:[5] },
+  { v:"UseBackgroundWorkers",  meta:"bool · 初值 false · static" },
+  { v:"LaunchActiveJobs",      meta:"bool · 初值 true · extern", ext:true,  calls:[7] },
+  { v:"MaxRunningTasks",       meta:"int · 初值 0（靠 int 类型的 0 豁免过 check_GUC_init）· static", calls:[8,9] },
+  { v:"CronLogMinMessages",    meta:"int · 初值 WARNING · static" },
+  { v:"cron_timezone",         meta:"char * · 初值 NULL（靠 string 类型的 NULL 豁免）· static" },
+  { v:"CronDomDowAndLogic",    meta:"bool · 初值 false · static" }
+];
+
+var NOTE = {
+  1:"绑定的变量声明在 include/pg_cron.h，因为 src/job_metadata.c 的 ScheduleCronJob 也要读它（用户没给 database 参数时的默认值）。它是唯一被 SQL 层用过的一个——pg_cron.sql 开头的 DO 块拿 current_setting('cron.database_name') 拒绝在错误的库里建扩展。",
+  8:"会话路径：默认 min(MaxConnections, 32)，范围 0..MaxConnections。理由是这条路径每个并发任务开一个 libpq 连接，占一个 max_connections 槽位。",
+  9:"bgworker 路径：默认 min(max_worker_processes - 1, 5)，范围 0..max_worker_processes - 1。理由是每个任务占一个后台进程槽位。两支互斥，靠第 6 次登记刚写进 UseBackgroundWorkers 的值分叉——而那个值是配置文件里的真实值，说明配置文件在预加载之前就被读完了。"
+};
+
+var curCall = null, curSlot = null;
+
+function callSlot(c){
+  if (c.v) return c.v;
+  for (var i = 0; i < SLOTS.length; i++){
+    var s = SLOTS[i];
+    var order = SLOTS.slice(0, i + 1);
+    if (s.v === CALLS[c.i - 1].v) return s.v;
+  }
+  return CALLS[c.i - 1].v;
+}
+
+function slotOfCall(c){
+  var v = CALLS[c.i - 1].v;
+  for (var i = 0; i < SLOTS.length; i++) if (SLOTS[i].v === v) return i;
+  return -1;
+}
+
+function renderCalls(){
+  var el = document.getElementById("calls");
+  el.innerHTML = CALLS.map(function(c){
+    var si = slotOfCall(c);
+    var hot = curCall === c.i;
+    var cls = "call" + (hot ? " hot" : "") + (c.dup ? " dup" : "") +
+              (curCall !== null && !hot ? " dim" : "");
+    return '<div class="' + cls + '" data-i="' + c.i + '">' +
+      '<span class="idx">' + c.i + "</span>" +
+      '<span class="fn">' + c.fn.replace("DefineCustom", "").replace("Variable", "") + "</span>" +
+      '<span class="nm">' + c.name + "</span>" +
+      (c.tag || "") + "</div>";
+  }).join("");
+  el.querySelectorAll(".call").forEach(function(node){
+    node.addEventListener("click", function(){
+      curCall = parseInt(node.dataset.i, 10);
+      curSlot = slotOfCall(CALLS[curCall - 1]);
+      render();
+    });
+  });
+}
+
+function renderSlots(){
+  var el = document.getElementById("slots");
+  el.innerHTML = SLOTS.map(function(s, i){
+    var hot = curSlot === i;
+    var cls = "slot" + (hot ? " hot" : "") + (curSlot !== null && !hot ? " dim" : "");
+    return '<div class="' + cls + '" data-i="' + i + '">' +
+      '<div class="vn">' + s.v + "</div>" +
+      '<div class="meta">' + (s.ext ? '<span class="ext">extern</span> ' : "") + s.meta + "</div></div>";
+  }).join("");
+  el.querySelectorAll(".slot").forEach(function(node){
+    node.addEventListener("click", function(){
+      curSlot = parseInt(node.dataset.i, 10);
+      render();
+    });
+  });
+}
+
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+function renderDetail(){
+  var d = document.getElementById("detail");
+  if (curCall === null && curSlot === null){ d.innerHTML = '<div class="empty">点左侧任一次登记</div>'; return; }
+  if (curCall !== null){
+    var c = CALLS[curCall - 1];
+    var body = NOTE[c.i] || ("第 " + c.i + " 次登记把 " + c.name + " 绑到 &" + c.v + "。绑定方式是传变量地址——GUC 系统拿到这个地址后直接写内存，所以「改 GUC」与「改变量」是同一个动作，不存在同步问题。");
+    d.innerHTML = '<div class="t">#' + c.i + "  " + esc(c.name) + " → &" + esc(c.v) + "</div>" +
+      '<div class="b">' + esc(body) + "</div>";
+    return;
+  }
+  var s = SLOTS[curSlot];
+  d.innerHTML = '<div class="t">' + esc(s.v) + "</div>" +
+    '<div class="b">' + esc(s.meta + "。" + (s.ext ? "这个槽位进了头文件，因为还有别的 .c 文件要读它。" : "这个槽位是 static，只有本文件读写——「谁跨文件读」精确决定了「谁进头文件」，没有一个是为了整齐而多暴露的。")) + "</div>";
+}
+
+function render(){ renderCalls(); renderSlots(); renderDetail(); }
+
+render();
+curCall = 8; curSlot = slotOfCall(CALLS[7]); render();
+
+window.__viz = {
+  calls: CALLS, slots: SLOTS,
+  pick: function(i){ curCall = i; curSlot = slotOfCall(CALLS[i - 1]); render(); return CALLS[i - 1]; },
+  pickSlot: function(i){ curSlot = i; curCall = null; render(); return SLOTS[i]; },
+  get: function(){ return { call: curCall, slot: curSlot }; }
+};
+</script>
+</body>
+</html>

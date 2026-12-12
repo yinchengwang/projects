@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读回前后两块内存的归属：一行文本的终点与 32 字节的起点</title>
+<!-- viz: project=pgsodium feature=getkey
+     source: src/pgsodium.c#getline
+     source: src/pgsodium.c#hex_decode
+     source: src/pgsodium.c#sodium_memzero
+     source: src/pgsodium.h#pgsodium_secret_key
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#dde7e4;--bg:#fff;--paper:#f6faf9;
+        --live:#d9efe4;--dead:#f0f2f1;--warn:#f8e9c6;--hot:#176b55;--key:#b8dcce}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media (max-width:760px){.pair{grid-template-columns:1fr}}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .card h3{font-size:12px;margin:0 0 2px}
+  .card .src{font-size:10.5px;color:var(--muted);margin-bottom:8px}
+  .strip{display:flex;border:1px solid #c9dcd6;border-radius:5px;overflow:hidden;height:40px}
+  .cell{display:flex;flex-direction:column;justify-content:center;padding:0 5px;font-size:9.5px;
+        border-right:1px solid #b8ccc6;overflow:hidden;transition:background .25s}
+  .cell:last-child{border-right:0}
+  .cell .nm{font-weight:600;font-size:10px;white-space:nowrap;overflow:hidden}
+  .cell .vl{font-family:ui-monospace,Consolas,monospace;font-size:9px;color:#4a605c;
+            white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .live{background:var(--live)} .dead{background:repeating-linear-gradient(45deg,#f2f4f3,#f2f4f3 5px,#eaeceb 5px,#eaeceb 10px)}
+  .zero{background:repeating-linear-gradient(45deg,#dfe9f6,#dfe9f6 5px,#cfdcee 5px,#cfdcee 10px)}
+  .key{background:var(--key)} .pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .meta{margin-top:7px;font-size:10.5px;color:#5d716e;line-height:1.55;min-height:30px}
+  .ctl{display:flex;gap:7px;flex-wrap:wrap;margin-top:12px;align-items:center;font-size:11.5px}
+  button{border:1px solid #bcd2cc;background:#fff;color:#22453e;border-radius:5px;
+         padding:4px 11px;font:inherit;cursor:pointer}
+  button:hover{background:#eef6f3}
+  button.on{background:#e3f1ea;border-color:#7fc0a8}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;font-size:11.5px;line-height:1.7;min-height:92px}
+  .detail b{color:var(--hot)}
+  .detail .stage{font-size:10.5px;color:var(--muted);margin-bottom:4px}
+  .legend{display:flex;gap:13px;flex-wrap:wrap;margin-top:10px;font-size:10.5px;color:#5d716e}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .note{margin-top:9px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两块内存，五种状态：谁分配、谁写、谁清、谁活到最后</h2>
+<div class="sub">左右两个卡片在所有阶段逐步演进。<b>黄斜纹</b> = 从未被写过的填充；<b>蓝斜纹</b> = 被 <code>sodium_memzero</code> 抹过；<b>灰斜纹</b> = 已 <code>free</code>，不再属于你。</div>
+
+<div class="pair">
+  <div class="card">
+    <h3>secret_buf：一行十六进制文本</h3>
+    <div class="src">libc 堆 · 由 getline 的 malloc 分配 · 属于调用方</div>
+    <div class="strip" id="stripA"></div>
+    <div class="meta" id="metaA"></div>
+  </div>
+  <div class="card">
+    <h3>pgsodium_secret_key：32 字节根密钥</h3>
+    <div class="src">sodium 受保护堆 · sodium_malloc(68) · 从不释放</div>
+    <div class="strip" id="stripB"></div>
+    <div class="meta" id="metaB"></div>
+  </div>
+</div>
+
+<div class="ctl" id="ctl"></div>
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw" style="background:var(--live)"></i>运输中的明文文本</span>
+  <span><i class="sw" style="background:repeating-linear-gradient(45deg,#dfe9f6,#dfe9f6 4px,#cfdcee 4px,#cfdcee 8px)"></i>已零化</span>
+  <span><i class="sw" style="background:repeating-linear-gradient(45deg,#f2f4f3,#f2f4f3 4px,#eaeceb 4px,#eaeceb 8px)"></i>已释放 / 未分配</span>
+  <span><i class="sw" style="background:var(--key)"></i>根密钥（已写入）</span>
+  <span><i class="sw" style="background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)"></i>0xdb 填充（未写）</span>
+</div>
+<div class="note">
+  <b>零化范围只有 <code>secret_len</code> = 64 字节。</b><code>getline</code> 分配的容量可能比 64 大（它会为整行扩容），超出部分没有被抹——如果脚本在密钥前面打了一大段日志的第一行，那段的尾部会留在堆里。
+</div>
+
+<script>
+var STAGES = [
+  { name:"① 读回后",
+    a:[{cls:"live",nm:"64 字符 + \\n",vl:"'a'..'f','0'..'9','\\n'",w:65},
+       {cls:"dead",nm:"未用容量",vl:"malloc 的余量",w:35}],
+    aMeta:"getline 自己 malloc 的一块：64 个十六进制字符加一个尾换行，共 65 字节被写入。char_read = 65，secret_len 仍等于 getline 写回的容量约数。",
+    b:[{cls:"pad",nm:"（未分配）",vl:"pgsodium_secret_key == NULL",w:100}],
+    bMeta:"指针还是 BSS 归零的 NULL。这一步里根密钥只存在于文本形态。",
+    detail:"<b>所有权：</b>getline 传 NULL + 0 表示「你自己分配」，返回后这块内存的释放责任转移到调用方——所以末尾必须 free，而且不能用 pfree（它不是 palloc 出来的）。" },
+  { name:"② 剥换行",
+    a:[{cls:"live",nm:"64 字符",vl:"尾字节 \\n → \\0",w:64},
+       {cls:"dead",nm:"未用容量",vl:"malloc 的余量",w:36}],
+    aMeta:"只看最后一个字节：是 \\n 就改写成 \\0，然后 strlen 重新量。得到 64，恰好等于要求的字符数。",
+    b:[{cls:"pad",nm:"（未分配）",vl:"仍为 NULL",w:100}],
+    bMeta:"仍未分配。",
+    detail:"<b>为什么要 strlen 而不是 char_read - 1：</b>getline 的返回值可能包含换行也可能不含（脚本最后一行没换行时）。一次减法算不准，strlen 是唯一可靠的量法——前提是串里没有内嵌的 \\0。" },
+  { name:"③ 分配 68",
+    a:[{cls:"live",nm:"64 字符",vl:"内容不变",w:64},
+       {cls:"dead",nm:"未用容量",vl:"内容不变",w:36}],
+    aMeta:"运输工具原地不动，等解码把它搬走。",
+    b:[{cls:"pad",nm:"vl_len_ 4B",vl:"未写 SET_VARSIZE",w:6},
+       {cls:"pad",nm:"32B 根密钥位",vl:"0xdb…",w:47},
+       {cls:"pad",nm:"32B 余量",vl:"0xdb…（从头到尾没人读）",w:47}],
+    bMeta:"sodium_malloc(crypto_sign_SECRETKEYBYTES + VARHDRSZ) = 64 + 4 = 68 字节。整块先被 sodium_malloc 的填充值 0xdb 铺满。",
+    detail:"<b>为什么是 68 而不是 36：</b>真正需要的是 crypto_kdf_KEYBYTES(32) + VARHDRSZ(4) = 36。用 crypto_sign_SECRETKEYBYTES 这个常量是历史遗留，多出来的 32 字节从来没人读——不影响正确性，但读代码时容易误以为根密钥是 64 字节。" },
+  { name:"④ hex_decode",
+    a:[{cls:"live",nm:"64 字符",vl:"只读，内容不变",w:64},
+       {cls:"dead",nm:"未用容量",vl:"内容不变",w:36}],
+    aMeta:"secret_buf 是源，只被读。64 个字符 → 32 字节，长度减半。",
+    b:[{cls:"pad",nm:"vl_len_ 4B",vl:"未写",w:6},
+       {cls:"key",nm:"32B 根密钥",vl:"由 VARDATA 起写入",w:47},
+       {cls:"pad",nm:"32B 余量",vl:"仍是 0xdb",w:47}],
+    bMeta:"写入口是 VARDATA(pgsodium_secret_key)，也就是跳过 4 字节头之后的位置。hex_decode 完全不知道自己在往什么结构里写。",
+    detail:"<b>两个口径对不上：</b>hex_decode 遇到空格/换行/制表符/回车会跳过并继续，而长度检查数的是 strlen——空白也算一个字符。63 个十六进制数字加 1 个空格能过 64 的检查，然后只解出 31 字节，第 32 字节留在 0xdb 填充上，被 crypto_kdf_derive_from_key 当成密钥的一部分读走。" },
+  { name:"⑤ 零化 + free",
+    a:[{cls:"zero",nm:"前 64 字节已零化",vl:"sodium_memzero(64)",w:64},
+       {cls:"dead",nm:"已 free",vl:"归还给分配器",w:36}],
+    aMeta:"先零化再释放。反过来的话那块内存已经还给分配器，零化它是在写不属于你的内存。",
+    b:[{cls:"pad",nm:"vl_len_ 4B",vl:"未写",w:6},
+       {cls:"key",nm:"32B 根密钥",vl:"留在这里，直到进程结束",w:47},
+       {cls:"pad",nm:"32B 余量",vl:"仍是 0xdb",w:47}],
+    bMeta:"真正的副本在这块受保护内存里——它本来就不该被清。之后 elog(LOG) 打一行固定字符串，不含密钥。",
+    detail:"<b>用 sodium_memzero 而不是 memset：</b>memset 之后紧跟 free，编译器完全可以把这次写当成「不可观察」而删掉。libsodium 用一个编译器无法证明无效的写法强制保留，这就是它的全部价值。" }
+];
+
+var stripA = document.getElementById("stripA");
+var stripB = document.getElementById("stripB");
+var metaA = document.getElementById("metaA");
+var metaB = document.getElementById("metaB");
+var detail = document.getElementById("detail");
+var ctl = document.getElementById("ctl");
+var buttons = [];
+
+STAGES.forEach(function (s, i) {
+  var b = document.createElement("button");
+  b.textContent = s.name;
+  b.addEventListener("click", function () { go(i); });
+  ctl.appendChild(b);
+  buttons.push(b);
+});
+
+function render(strip, cells) {
+  strip.innerHTML = "";
+  cells.forEach(function (c) {
+    var d = document.createElement("div");
+    d.className = "cell " + c.cls;
+    d.style.width = c.w + "%";
+    d.innerHTML = '<span class="nm">' + c.nm + '</span><span class="vl">' + c.vl + '</span>';
+    strip.appendChild(d);
+  });
+}
+
+var cur = 0;
+function go(i) {
+  cur = Math.max(0, Math.min(STAGES.length - 1, i));
+  var s = STAGES[cur];
+  render(stripA, s.a); render(stripB, s.b);
+  metaA.textContent = s.aMeta; metaB.textContent = s.bMeta;
+  detail.innerHTML = '<div class="stage">阶段 ' + s.name + ' · ' + (cur + 1) + ' / ' + STAGES.length + '</div>' + s.detail;
+  buttons.forEach(function (b, k) { b.classList.toggle("on", k === cur); });
+}
+
+document.addEventListener("keydown", function (e) {
+  if (e.key === "ArrowRight") go(cur + 1);
+  if (e.key === "ArrowLeft") go(cur - 1);
+});
+
+go(0);
+window.__viz = {
+  stages: STAGES,
+  get index() { return cur; },
+  go: go
+};
+</script>
+</body>
+</html>

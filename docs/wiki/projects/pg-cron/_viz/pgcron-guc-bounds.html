@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四个上限谁先撞：max_running_jobs 的两次收敛</title>
+<!-- viz: project=pg_cron feature=cron-g-u-c
+     source: src/pg_cron.c#MaxRunningTasks
+     source: src/pg_cron.c#PgCronLauncherMain
+     source: src/pg_cron.c#CanStartTask
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --want:#9c8ea8;--conn:#c8705c;--fd:#c9a227;--wrk:#176b55;--real:#123f39;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .ctrl{display:flex;gap:14px;flex-wrap:wrap;align-items:center;
+        border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:8px 12px;margin-bottom:10px}
+  .grp{display:flex;flex-direction:column;gap:2px;min-width:180px}
+  .grp label{font-size:10px;color:#7b8f8b}
+  .grp .val{font:11px/1 Consolas,monospace;color:var(--ink);font-weight:700}
+  input[type=range]{width:170px;accent-color:#176b55}
+  .toggle{display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;
+          border:1px solid var(--line);border-radius:14px;padding:4px 11px;background:#fff}
+  .toggle.on{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+
+  svg{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:#fff}
+  .axis{stroke:#cfdad7;stroke-width:1}
+  .grid{stroke:#eef4f2;stroke-width:1}
+  .lbl{font:9.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#8a9a98}
+  .lbl.b{fill:#5d716e;font-weight:700}
+  .line{fill:none;stroke-width:2}
+  .legend{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:10.5px;color:#5d716e}
+  .legend i{display:inline-block;width:16px;height:3px;border-radius:2px;
+            vertical-align:middle;margin-right:4px}
+
+  .out{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap}
+  .card{flex:1 1 210px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:8px 11px}
+  .card .k{font-size:10px;color:#7b8f8b}
+  .card .v{font:15px/1.3 Consolas,monospace;font-weight:700;color:#123f39}
+  .card .d{font-size:10.5px;color:#5d716e;margin-top:2px}
+  .card.hi{background:#eaf5f0;border-color:#b8d8cc}
+  .card.warn{background:#fbeee9;border-color:#efd6cc}
+  .card.warn .v{color:#9d4a35}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#fff;
+       border:1px solid var(--line);border-radius:3px;padding:0 3px}
+</style>
+</head>
+<body>
+<h2>你想要 100，机器给你 min(四个上限)</h2>
+<div class="sub">拖 <b>cron.max_running_jobs</b> 看四个容量上限哪一条先把它压下来。打开 <b>use_background_workers</b> 会换掉一条曲线与定义期的上界口径。</div>
+
+<div class="ctrl">
+  <div class="grp">
+    <label>cron.max_running_jobs（配置值）</label>
+    <input type="range" id="want" min="0" max="120" value="32">
+    <div class="val" id="wantV">32</div>
+  </div>
+  <div class="grp">
+    <label>max_connections</label>
+    <input type="range" id="conn" min="4" max="200" value="100">
+    <div class="val" id="connV">100</div>
+  </div>
+  <div class="grp">
+    <label>max_worker_processes</label>
+    <input type="range" id="wrk" min="4" max="64" value="8">
+    <div class="val" id="wrkV">8</div>
+  </div>
+  <div class="grp">
+    <label>文件描述符上限（RLIMIT_NOFILE / _getmaxstdio）</label>
+    <input type="range" id="fd" min="16" max="256" value="96" step="16">
+    <div class="val" id="fdV">96</div>
+  </div>
+  <span class="toggle" id="bgw">use_background_workers</span>
+</div>
+
+<svg id="plot" viewBox="0 0 720 300" role="img" aria-label="四个上限与配置值的关系曲线"></svg>
+
+<div class="legend">
+  <span><i style="background:#9c8ea8"></i>配置值（你要的）</span>
+  <span><i style="background:#c8705c"></i>max_connections</span>
+  <span><i style="background:#c9a227"></i>文件描述符上限</span>
+  <span><i style="background:#176b55"></i>max_worker_processes − 1</span>
+  <span><i style="background:#123f39"></i>最终生效值</span>
+</div>
+
+<div class="out">
+  <div class="card" id="c0"><div class="k">定义期上界</div><div class="v" id="v0">–</div><div class="d" id="d0"></div></div>
+  <div class="card" id="c1"><div class="k">配置值</div><div class="v" id="v1">–</div><div class="d">cron.max_running_jobs</div></div>
+  <div class="card" id="c2"><div class="k">launcher 夹逼后</div><div class="v" id="v2">–</div><div class="d" id="d2"></div></div>
+  <div class="card" id="c3"><div class="k">先撞谁</div><div class="v" id="v3">–</div><div class="d" id="d3"></div></div>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：<code>pg_settings.setting</code> 显示 100，为什么同时只跑得起 8 个任务。
+  两次收敛：定义期按 <code>MaxConnections</code> 或 <code>max_worker_processes − 1</code> 卡上界（超界值在占位符重放阶段被降级成默认值，只留 WARNING）；
+  launcher 起来后再按连接数、<code>max_files_per_process</code>、文件描述符上限各夹一次，最后还有一句
+  <code>if (MaxRunningTasks &lt;= 0) MaxRunningTasks = 1;</code> —— 所以设 0 不等于停调度。
+</div>
+
+<script>
+var S = { want: 32, conn: 100, wrk: 8, fd: 96, bgw: false };
+
+var W = 720, H = 300, PAD = { l: 46, r: 14, t: 14, b: 34 };
+var MAXV = 120;
+
+function x(v){ return PAD.l + (v / MAXV) * (W - PAD.l - PAD.r); }
+function y(v){ return H - PAD.b - (v / MAXV) * (H - PAD.t - PAD.b); }
+
+function defBound(){
+  if (S.bgw) return Math.max(0, S.wrk - 1);
+  return Math.min(S.conn, 200);
+}
+
+function effective(){
+  var want = S.want;
+  var defMax = defBound();
+  // 定义期：超界 -> 降级成默认值（这里用「被夹到上界」表现同一后果）
+  var afterDef = Math.min(want, defMax);
+  var causes = [];
+  if (want > defMax) causes.push("定义期上界 " + defMax);
+  var m = afterDef;
+  if (S.conn < m) { m = S.conn; causes.push("max_connections"); }
+  if (S.fd < m)   { m = S.fd;   causes.push("文件描述符"); }
+  if (S.bgw && S.wrk - 1 < m) { m = S.wrk - 1; causes.push("max_worker_processes−1"); }
+  if (m <= 0)     m = 1;
+  return { afterDef: afterDef, final: m, causes: causes, defMax: defMax };
+}
+
+function line(x1, y1, x2, y2, cls, extra){
+  return '<line x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 +
+    '" class="' + cls + '"' + (extra || "") + "/>";
+}
+
+function draw(){
+  var svg = document.getElementById("plot");
+  var g = [];
+  var i;
+
+  // 网格 + 坐标
+  for (i = 0; i <= MAXV; i += 20){
+    g.push(line(x(i), y(0), x(i), y(MAXV), "grid"));
+    g.push('<text class="lbl" x="' + x(i) + '" y="' + (H - PAD.b + 13) + '" text-anchor="middle">' + i + "</text>");
+    g.push(line(x(0), y(i), x(MAXV), y(i), "grid"));
+    g.push('<text class="lbl" x="' + (PAD.l - 6) + '" y="' + (y(i) + 3) + '" text-anchor="end">' + i + "</text>");
+  }
+  g.push(line(x(0), y(0), x(MAXV), y(0), "axis"));
+  g.push(line(x(0), y(0), x(0), y(MAXV), "axis"));
+  g.push('<text class="lbl b" x="' + (W / 2) + '" y="' + (H - 4) + '" text-anchor="middle">配置值 max_running_jobs（横） vs 各上限（纵）</text>');
+
+  // 恒等线
+  g.push(line(x(0), y(0), x(MAXV), y(MAXV), "line", ' stroke="#9c8ea8" stroke-dasharray="5 4"'));
+
+  // 各上限的水平线
+  g.push(line(x(0), y(S.conn), x(MAXV), y(S.conn), "line", ' stroke="#c8705c"'));
+  g.push(line(x(0), y(S.fd), x(MAXV), y(S.fd), "line", ' stroke="#c9a227"'));
+  if (S.bgw) g.push(line(x(0), y(S.wrk - 1), x(MAXV), y(S.wrk - 1), "line", ' stroke="#176b55"'));
+
+  // 实际生效曲线：min(配置值, 各上限)
+  var pts = [];
+  for (var v = 0; v <= MAXV; v += 2){
+    var m = v;
+    if (S.conn < m) m = S.conn;
+    if (S.fd < m) m = S.fd;
+    if (S.bgw && S.wrk - 1 < m) m = S.wrk - 1;
+    if (m <= 0) m = 1;
+    pts.push(x(v) + "," + y(m));
+  }
+  g.push('<polyline class="line" stroke="#123f39" points="' + pts.join(" ") + '"/>');
+
+  // 当前点
+  var e = effective();
+  g.push('<circle cx="' + x(S.want) + '" cy="' + y(e.final) + '" r="5" fill="#123f39"/>');
+  g.push('<text class="lbl b" x="' + (x(S.want) + 8) + '" y="' + (y(e.final) - 6) + '">生效 ' + e.final + "</text>");
+
+  svg.innerHTML = g.join("");
+
+  document.getElementById("wantV").textContent = S.want;
+  document.getElementById("connV").textContent = S.conn;
+  document.getElementById("wrkV").textContent = S.wrk;
+  document.getElementById("fdV").textContent = S.fd;
+
+  document.getElementById("v0").textContent = e.defMax;
+  document.getElementById("d0").textContent = S.bgw
+    ? "max_worker_processes − 1 = " + e.defMax
+    : "min(MaxConnections, 32) 的上界口径是 MaxConnections = " + e.defMax;
+  document.getElementById("v1").textContent = S.want;
+
+  document.getElementById("v2").textContent = e.final;
+  document.getElementById("d2").textContent = e.afterDef !== S.want
+    ? "配置值超定义期上界，已被降级到 " + e.afterDef
+    : "配置值在界内，launcher 夹逼后为 " + e.final;
+
+  var c3v = document.getElementById("v3"), c3d = document.getElementById("d3");
+  var c2 = document.getElementById("c2");
+  if (e.causes.length){
+    c3v.textContent = e.causes[0];
+    c3d.textContent = "依次压过：" + e.causes.join(" → ");
+    c2.className = "card warn";
+  } else {
+    c3v.textContent = "没人撞";
+    c3d.textContent = "配置值就是生效值";
+    c2.className = "card hi";
+  }
+}
+
+function bind(id, key, fmt){
+  var el = document.getElementById(id);
+  el.addEventListener("input", function(){
+    S[key] = parseInt(el.value, 10);
+    draw();
+  });
+}
+bind("want", "want"); bind("conn", "conn"); bind("wrk", "wrk"); bind("fd", "fd");
+
+var bg = document.getElementById("bgw");
+bg.addEventListener("click", function(){
+  S.bgw = !S.bgw;
+  bg.className = "toggle" + (S.bgw ? " on" : "");
+  draw();
+});
+
+draw();
+
+window.__viz = {
+  state: S,
+  set: function(patch){ for (var k in patch) if (k in S) S[k] = patch[k];
+    var m = { want: "want", conn: "conn", wrk: "wrk", fd: "fd" };
+    for (var key in m) if (key in patch) document.getElementById(m[key]).value = S[key];
+    bg.className = "toggle" + (S.bgw ? " on" : "");
+    draw(); return effective(); },
+  get: function(){ return effective(); }
+};
+</script>
+</body>
+</html>

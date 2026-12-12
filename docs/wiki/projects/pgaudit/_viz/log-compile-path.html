@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从 GUC 字符串到 auditLogBitmap 的一次往返</title>
+<!-- viz: project=pgaudit feature=pgaudit-log
+     source: pgaudit.c#assign_pgaudit_log
+     kind: trace-path
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --guc:#e7eef4;--guc-line:#9db6c9;--pg:#f6efe2;--pg-line:#d3b98c;
+    --au:#e2f0e9;--au-line:#8fbfa8;--hot:#176b55;--warn:#b4573f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .stage{position:relative;border:1px solid var(--line);border-radius:7px;padding:12px;background:var(--paper)}
+  .lane{display:flex;gap:10px;align-items:stretch;margin-bottom:10px}
+  .who{flex:0 0 96px;font-size:11px;color:#54696b;display:flex;align-items:center;
+       justify-content:flex-end;text-align:right;padding-right:4px}
+  .rail{flex:1;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .node{flex:0 0 auto;border:1px solid var(--guc-line);background:var(--guc);
+        border-radius:6px;padding:7px 10px;font-size:11.5px;opacity:.32;transition:.18s}
+  .node .n{font-family:Consolas,monospace;font-size:11px;font-weight:700;display:block}
+  .node .d{font-size:10.5px;color:#4d6664}
+  .node.on{opacity:1;box-shadow:0 1px 4px rgba(23,107,85,.18)}
+  .node.cur{opacity:1;box-shadow:0 0 0 2px var(--hot);border-color:var(--hot)}
+  .node.pg{border-color:var(--pg-line);background:var(--pg)}
+  .node.au{border-color:var(--au-line);background:var(--au)}
+  .arrow{color:#b9cbc6;font-size:12px}
+  .val{margin-top:4px;display:flex;gap:14px;flex-wrap:wrap;font-family:Consolas,monospace;font-size:11.5px}
+  .val div{padding:6px 9px;border-radius:5px;border:1px solid var(--line);background:#fff}
+  .val b{color:var(--hot)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .controls button{border:1px solid var(--au-line);background:#fff;color:var(--ink);
+      font:12px/1 inherit;padding:6px 12px;border-radius:5px;cursor:pointer}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .controls button.pri{background:var(--hot);border-color:var(--hot);color:#fff;font-weight:600}
+  .pill{font-family:Consolas,monospace;font-size:11.5px;color:#54696b}
+  .explain{margin-top:11px;border-left:3px solid var(--hot);padding:8px 11px;background:#f2f8f5;border-radius:0 5px 5px 0}
+  .explain .t{font-weight:700;font-size:12.5px}
+  .explain .b{font-size:12px;color:#3c5250;margin-top:3px}
+  .explain .s{font-family:Consolas,monospace;font-size:11px;color:#6d8480;margin-top:5px}
+  code{font-family:Consolas,monospace;font-size:11.5px;background:#eef4f2;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>从 <code>SET pgaudit.log = 'read, -misc'</code> 到 <code>auditLogBitmap</code> 的一次往返</h2>
+<div class="sub">三段：PostgreSQL 的 GUC 机器、pgaudit 的 check 函数、pgaudit 的 assign 函数。中间只有一个 <code>int *</code> 通过 <code>extra</code> 槽传递。
+单步推进，看 <code>extra</code> 与位图在每一步的值。</div>
+
+<div class="stage">
+  <div class="lane">
+    <div class="who">客户端 SQL</div>
+    <div class="rail" id="r-sql"></div>
+  </div>
+  <div class="lane">
+    <div class="who">GUC 系统</div>
+    <div class="rail" id="r-guc"></div>
+  </div>
+  <div class="lane">
+    <div class="who">pgaudit</div>
+    <div class="rail" id="r-au"></div>
+  </div>
+  <div class="val">
+    <div>newVal = <b id="v-str">—</b></div>
+    <div>extra = <b id="v-extra">—</b></div>
+    <div>auditLogBitmap = <b id="v-bmp">0x10</b></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button id="prev">← 上一步</button>
+  <button id="next" class="pri">下一步 →</button>
+  <button id="reset">重来</button>
+  <span class="pill"><span id="cur">1</span>/<span id="total">7</span></span>
+</div>
+
+<div class="explain">
+  <div class="t" id="e-t"></div>
+  <div class="b" id="e-b"></div>
+  <div class="s" id="e-s"></div>
+</div>
+
+<script>
+var NODES = [
+  {id:"sql",  who:"sql",  n:"SET pgaudit.log", d:"字符串 'read, -misc'"},
+  {id:"flat", who:"guc",  n:"flatten_set_variable_args", d:"AST → 文本，GUC_LIST_INPUT 允许多参数","pg":1},
+  {id:"sco",  who:"guc",  n:"set_config_option", d:"newextra = NULL","pg":1},
+  {id:"pv",   who:"guc",  n:"parse_and_validate_value", d:"guc_strdup → newval","pg":1},
+  {id:"chk",  who:"guc",  n:"call_string_check_hook", d:"PG_TRY + 重置三个 hook 变量","pg":1},
+  {id:"check",who:"au",   n:"check_pgaudit_log", d:"切词、判负号、累加","au":1},
+  {id:"extra",who:"au",   n:"*extra = flags", d:"位图交给 GUC","au":1},
+  {id:"push", who:"guc",  n:"push_old_value", d:"旧 extra 压进 GUC 栈","pg":1},
+  {id:"assign",who:"au",  n:"assign_pgaudit_log", d:"auditLogBitmap = *(int*)extra","au":1},
+  {id:"setf", who:"guc",  n:"set_string_field / set_extra_field", d:"字符串与 extra 一起落到记录上","pg":1}
+];
+
+var STEPS = [
+  {on:["sql"], cur:"sql", str:"read, -misc", extra:"NULL", bmp:"0x10",
+   t:"起点：位图是上一次 SET 的结果",
+   b:"会话当前 pgaudit.log 是 'role'，位图 0x10。现在要改成 'read, -misc'。字符串还只在客户端手里，GUC 与 pgaudit 都还没看到它。",
+   s:"static int auditLogBitmap = LOG_NONE;  /* 已被上一次赋值改成 0x10 */"},
+
+  {on:["sql","flat"], cur:"flat", str:"read, -misc", extra:"NULL", bmp:"0x10",
+   t:"第一步：AST 变文本",
+   b:"var_value 拿到的是字符串常量节点。带 GUC_LIST_INPUT 的变量允许多个参数，用 ', ' 拼起来；不带这个标志的字符串变量写两个参数会直接报 takes only one argument。",
+   s:"flatten_set_variable_args() → \"read, -misc\""},
+
+  {on:["flat","sco","pv"], cur:"pv", str:"read, -misc", extra:"NULL", bmp:"0x10",
+   t:"第二步：进 set_config_option，extra 初始化为 NULL",
+   b:"关键的一行是 void *newextra = NULL。它保证进入 check 函数时 *extra 一定是 NULL —— check 要么不写，要么写一个 guc_malloc 出来的指针，不需要考虑清理旧值。",
+   s:"void *newextra = NULL;  →  parse_and_validate_value(record, value, source, elevel, &newval_union, &newextra)"},
+
+  {on:["pv","chk","check"], cur:"check", str:"\"read, -misc\"", extra:"NULL", bmp:"0x10",
+   t:"第三步：check_pgaudit_log 开始编译",
+   b:"先 pstrdup 一份可写副本（SplitIdentifierString 会就地改写），切出两个 token：read 与 -misc。再 guc_malloc 一个 int，*flags = 0。累加器从零起 —— 这一点决定了单独写负号项等于关掉一切。",
+   s:"rawVal = pstrdup(*newVal);  SplitIdentifierString(rawVal, ',', &flagRawList);  *flags = 0;"},
+
+  {on:["check","extra"], cur:"extra", str:"\"read, -misc\"", extra:"int*(0x08)", bmp:"0x10",
+   t:"第四步：两个 token 走完，位图写进 extra",
+   b:"read：没有负号，*flags |= LOG_READ，累加器 0x08。-misc：token[0] 是 '-'，token++ 后比对 MISC，得到 class = LOG_MISC | LOG_MISC_SET = 0x44，执行 *flags &= ~0x44 —— 结果还是 0x08，因为 0x44 里那两位本来就没置。最后 *extra = flags。",
+   s:"*flags |= LOG_READ → 0x08;  *flags &= ~(LOG_MISC|LOG_MISC_SET) → 0x08;  *extra = flags"},
+
+  {on:["extra","push","assign"], cur:"assign", str:"\"read, -misc\"", extra:"int*(0x08)", bmp:"0x08",
+   t:"第五步：压旧值、调 assign、位图整体替换",
+   b:"push_old_value 把当前的 (val, extra, source, scontext, srole) 复制进一个 GucStack 节点 —— 旧的 0x10 被栈持有。然后 assign_pgaudit_log 用新 extra 整体覆盖：auditLogBitmap = *(int *) extra。不是按位累加，所以 0x10 的 ROLE 位不会残留。",
+   s:"push_old_value(record, action);  assign_pgaudit_log(newval, newextra);  →  auditLogBitmap = 0x08"},
+
+  {on:["assign","setf"], cur:"setf", str:"read, -misc", extra:"int*(0x08)", bmp:"0x08",
+   t:"第六步：字符串与 extra 一起落到记录上",
+   b:"set_string_field 把 'read, -misc' 存进 auditLog（SHOW 读的就是它），set_extra_field 把 0x08 存进 record->extra 并负责释放不再被引用的旧 extra。此后位图是 0x08，字符串是 'read, -misc'，两者由同一次赋值一起更新。",
+   s:"set_string_field(record, conf->variable, newval);  set_extra_field(record, &record->extra, newextra);"}
+];
+
+var cur = 0;
+
+function nodeEl(n){
+  var d = document.createElement("div");
+  d.className = "node" + (n.pg ? " pg" : "") + (n.au ? " au" : "");
+  d.id = "n-" + n.id;
+  d.innerHTML = '<span class="n">' + n.n + "</span><span class=\"d\">" + n.d + "</span>";
+  return d;
+}
+
+function build(){
+  NODES.forEach(function(n){
+    var rail = document.getElementById("r-" + n.who);
+    rail.appendChild(nodeEl(n));
+  });
+}
+
+function render(){
+  var s = STEPS[cur];
+  NODES.forEach(function(n){
+    var e = document.getElementById("n-" + n.id);
+    e.className = "node" + (n.pg ? " pg" : "") + (n.au ? " au" : "")
+      + (n.id === s.cur ? " cur" : "") + (s.on.indexOf(n.id) >= 0 ? " on" : "");
+  });
+  document.getElementById("v-str").textContent = s.str;
+  document.getElementById("v-extra").textContent = s.extra;
+  document.getElementById("v-bmp").textContent = s.bmp;
+  document.getElementById("e-t").textContent = s.t;
+  document.getElementById("e-b").textContent = s.b;
+  document.getElementById("e-s").textContent = s.s;
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").onclick = function(){ if (cur > 0){ cur--; render(); } };
+document.getElementById("next").onclick = function(){ if (cur < STEPS.length - 1){ cur++; render(); } };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+
+build();
+render();
+
+window.__viz = {
+  nodes: NODES, steps: STEPS,
+  set: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function(){ return cur; }
+};
+</script>
+</body>
+</html>

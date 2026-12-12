@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>十一个 cron.* 参数的 context、绑定变量与读取点</title>
+<!-- viz: project=pg_cron feature=cron-g-u-c
+     source: src/pg_cron.c#_PG_init
+     source: src/pg_cron.c#cron_error_severity
+     source: src/job_metadata.c#CronHost
+     source: src/task_states.c#LaunchActiveJobs
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pm:#c8705c;--pmbg:#fbeee9;--sh:#176b55;--shbg:#e6f2ee;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .bar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .chip{border:1px solid var(--line);background:#fff;border-radius:14px;padding:3px 11px;
+        font-size:11px;cursor:pointer;color:#3c5b56;transition:all .13s}
+  .chip:hover{border-color:var(--accent)}
+  .chip.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .chip .n{color:#8a9a98;font-size:10px}
+  .chip.on .n{color:#c9e6db}
+
+  table{border-collapse:collapse;width:100%;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-size:10.5px;color:#5d716e;font-weight:700;white-space:nowrap}
+  td.name{font-family:Consolas,monospace;font-size:10.5px;white-space:nowrap}
+  td.name .star{color:var(--pm);font-weight:700}
+  td.v{font-family:Consolas,monospace;font-size:10.5px;color:#2c4a44}
+  td.ctx{white-space:nowrap;font-size:10px;font-family:Consolas,monospace}
+  td.ctx.pm{background:var(--pmbg);color:#9d4a35}
+  td.ctx.sh{background:var(--shbg);color:#0f5a47}
+  tr.row{cursor:pointer;transition:background .12s}
+  tr.row:hover{background:#f3f8f6}
+  tr.row.hot{background:#eaf5f0;box-shadow:inset 3px 0 0 var(--accent)}
+  tr.row.dim{opacity:.42}
+  .badge{display:inline-block;font:9px/1 Consolas,monospace;border:1px solid var(--line);
+         border-radius:3px;padding:1px 4px;background:#fff;color:#7b8f8b;margin-left:4px}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:96px}
+  .detail .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .m{font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;
+             border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+             display:inline-block;margin-bottom:5px}
+  .detail .b{font-size:11.5px;line-height:1.75}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#fff;
+       border:1px solid var(--line);border-radius:3px;padding:0 3px}
+</style>
+</head>
+<body>
+<h2>十一次登记 · 十一个参数 · 三个 SIGHUP</h2>
+<div class="sub">点任一行看它的下游读取点。<b>红</b>是 <code>PGC_POSTMASTER</code>（重启才生效），<b>绿</b>是 <code>PGC_SIGHUP</code>（<code>pg_reload_conf()</code> 即生效）。<code>cron.max_running_jobs</code> 带 <span class="badge">×2</span> 表示源码里两次互斥定义。</div>
+
+<div class="bar" id="bar"></div>
+<table id="tbl">
+  <thead><tr>
+    <th>#</th><th>参数</th><th>类型</th><th>绑定变量</th><th>默认值</th><th>context</th><th>下游读取点</th>
+  </tr></thead>
+  <tbody id="tb"></tbody>
+</table>
+
+<div class="detail" id="detail"><div class="empty">点表格任一行</div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么同一份 <code>postgresql.conf</code> 里相邻的两行，一行 reload 就生效、一行必须重启。
+  答案不在运行期——两行都是普通赋值，区别只来自 <code>DefineCustom*Variable</code> 第 6 个参数传的那个枚举值。
+  <code>GucContext</code> 的枚举定义在 <code>utils/guc.h</code>，顺序是 INTERNAL / POSTMASTER / SIGHUP / SU_BACKEND / BACKEND / SUSET / USERSET，
+  而 pg_cron 只用了中间两个。
+</div>
+
+<script>
+var PARAMS = [
+  { n:1, name:"cron.database_name", type:"string", var:"CronTableDatabaseName",
+    def:"\"postgres\"", ctx:"PGC_POSTMASTER",
+    read:"PgCronLauncherMain → BackgroundWorkerInitializeConnection；ScheduleCronJob 里也读（用户没给 database 参数时的默认值）",
+    body:"决定 launcher 连哪个库去读 cron.job。它被两个地方读：launcher 启动时的 BackgroundWorkerInitializeConnection，以及建任务时 ScheduleCronJob 的默认 database。后者读的是当前会话的 GUC 表，前者读的是 launcher 自己那份全局变量——两个进程、两份内存，靠 PGC_POSTMASTER 保证它们在进程树建好时是同一个值。" },
+  { n:2, name:"cron.log_statement", type:"bool", var:"CronLogStatement",
+    def:"true", ctx:"PGC_POSTMASTER",
+    read:"ManageCronTask 的 CRON_TASK_START 分支，发查询前 ereport(LOG, \"cron job N starting: <command>\")",
+    body:"控制是否把待执行语句打进日志。注意它只管 launcher 自己那条 LOG，不管任务内部 SQL 的日志——那由任务执行的会话或 worker 的 log_min_messages 管。因为这一行在发 PQconnectStartParams 之前打，所以它是十条路径里最早能看到「任务确实被调度了」的证据。" },
+  { n:3, name:"cron.log_run", type:"bool", var:"CronLogRun",
+    def:"true", ctx:"PGC_POSTMASTER",
+    read:"ManageCronTask 里每一处插入/更新 cron.job_run_details 之前都判它，共十余处",
+    body:"控制审计表写入。关掉它不等于「不记录」——runId 仍然由 NextRunId() 从 cron.runid_seq 取，只是不写进表；所以序列会继续涨，而表里出现空洞。要彻底关掉审计的写入负担，得连 cron.log_run 与建表一起考虑，单关这一项只是省掉 SPI 调用。" },
+  { n:4, name:"cron.enable_superuser_jobs", type:"bool", var:"EnableSuperuserJobs",
+    def:"true", ctx:"PGC_POSTMASTER",
+    read:"ScheduleCronJob（建任务时拒）、cron_alter_job（改任务时拒）、TupleToCronJob（读表时跳过并 WARNING）",
+    body:"三个作用点，方向不同：前两个是「不许新建/改成超级用户任务」，第三个是「已有的超级用户任务直接跳过不调度」。第三个最容易被忽略——关掉这个开关会让历史上以超级用户建的任务立即停摆，而不是「新任务不让建、老任务照跑」，而且证据只有读表时那条 WARNING。" },
+  { n:5, name:"cron.host", type:"string", var:"CronHost",
+    def:"\"localhost\"", ctx:"PGC_POSTMASTER",
+    read:"ScheduleCronJob 写进 cron.job.nodename 列；libpq 路径执行任务时读 cronJob->nodeName 当 host",
+    body:"long_desc 明写「bgworker 模式下无效」。要注意它是「建任务时写一次」的：值被固化进 nodename 列，之后再改 GUC 不会回溯更新已有任务。所以换 host 的正确做法是改 GUC + 重启 + 对已有任务逐条 UPDATE nodename，或删了重建。" },
+  { n:6, name:"cron.use_background_workers", type:"bool", var:"UseBackgroundWorkers",
+    def:"false", ctx:"PGC_POSTMASTER",
+    read:"定义期决定 cron.max_running_jobs 走哪一支；运行期决定 WAITING 进 CRON_TASK_START 还是 CRON_TASK_BGW_START",
+    body:"这是唯一一个被两期读取的参数：定义期它刚从配置文件读进来，紧接着的 if 用它挑 max_running_jobs 的默认值与上下界；运行期它再决定每个任务走 libpq 会话还是动态后台工作进程。因为是 PGC_POSTMASTER，切换执行路径必须重启——这也合理，重启本来就是切换执行模型的自然边界。" },
+  { n:7, name:"cron.launch_active_jobs", type:"bool", var:"LaunchActiveJobs",
+    def:"true", ctx:"PGC_SIGHUP",
+    read:"RefreshTaskHash 里：task->isActive = LaunchActiveJobs && job->active",
+    body:"它的生效需要三跳：ProcessConfigFile 改变量、代码置 CronJobCacheValid = false、RefreshTaskHash 重算 isActive。少了第二跳就退化成「改得进去、用不上」。它不删任务、不改 cron.job.active 列，只是让 isActive 全为假，主循环随后 RemoveTask 清掉内存状态——所以是可逆的暂停。" },
+  { n:8, name:"cron.max_running_jobs", type:"int", var:"MaxRunningTasks",
+    def:"min(MaxConnections, 32)", ctx:"PGC_POSTMASTER", twice:true,
+    read:"CanStartTask 里 RunningTaskCount < MaxRunningTasks；launcher 启动时还会被四个上限各夹一次",
+    body:"会话路径（use_background_workers = off）的这一支：默认 min(MaxConnections, 32)、范围 0..MaxConnections。理由很直接——这条路径每个并发任务开一个 libpq 连接，占一个连接槽位。" },
+  { n:9, name:"cron.max_running_jobs", type:"int", var:"MaxRunningTasks",
+    def:"min(max_worker_processes - 1, 5)", ctx:"PGC_POSTMASTER", twice:true,
+    read:"同上；bgworker 模式在 launcher 里再加一道 max_worker_processes - 1 的夹逼",
+    body:"bgworker 路径的这一支：默认 min(max_worker_processes - 1, 5)、范围 0..max_worker_processes - 1。两次定义互斥执行，靠上一行 cron.use_background_workers 已经读成真实值这件事分叉——而它能读到真实值，前提是配置文件在预加载之前就被解析完了。" },
+  { n:10, name:"cron.log_min_messages", type:"enum", var:"CronLogMinMessages",
+    def:"WARNING", ctx:"PGC_SIGHUP",
+    read:"cron_error_severity 翻成字符串，再 SetConfigOption(\"log_min_messages\", ...) 灌进内核参数",
+    body:"十一个里唯一的枚举型，需要一个 config_enum_entry 表。19 之前内核不导出 server_message_level_options，只能逐条手抄十三项。它不是「被读的参数」，而是「往内核 log_min_messages 灌值的指令」——所以它只影响 launcher 这一个进程的日志，不影响别的后端。" },
+  { n:11, name:"cron.timezone", type:"string", var:"cron_timezone",
+    def:"\"GMT\"", ctx:"PGC_POSTMASTER",
+    read:"ShouldRunTask 里两次 pg_localtime(..., pg_tzset(cron_timezone))：一次算今天、一次算明天（判月末）",
+    body:"唯一带 check 钩子的参数，复用内核的 check_timezone。它只影响调度判定（把时间戳换算成「该时区现在几分几号」），不影响任务里 SQL 的 now()——那是任务所在会话自己的 TimeZone。写 0 9 * * * 是 cron.timezone 的 9 点，SQL 里 now() 却是会话时区的 now。" },
+  { n:12, name:"cron.match_dom_and_dow", type:"bool", var:"CronDomDowAndLogic",
+    def:"false", ctx:"PGC_SIGHUP",
+    read:"ShouldRunTask 里：((CronDomDowAndLogic || flags 含 DOM_STAR/DOW_STAR) ? 与 : 或)",
+    body:"Vixie cron 的老语义是「日与周至少命中一个就跑」，打开这个开关改成「两个都得命中」。它和 cron.timezone 都在 ShouldRunTask 里、都每轮现读，但一个能热改、一个不能——差别只在定义期传的 context，代码里找不到别的理由。也就是说 cron.timezone 技术上完全可以做成 SIGHUP，只是没做；反过来 cron.match_dom_and_dow 做成 SIGHUP 之后，热改它不需要任何额外的失效动作，因为下一轮 ShouldRunTask 就会用新值。" }
+];
+
+var KINDS = [
+  { id:"all", label:"全部", n:12 },
+  { id:"pm",  label:"PGC_POSTMASTER", n:9 },
+  { id:"sh",  label:"PGC_SIGHUP", n:3 }
+];
+
+var curKind = "all", curRow = null;
+
+function kindOf(p){ return p.ctx === "PGC_SIGHUP" ? "sh" : "pm"; }
+
+function renderBar(){
+  document.getElementById("bar").innerHTML = KINDS.map(function(k){
+    return '<span class="chip' + (curKind === k.id ? " on" : "") + '" data-k="' + k.id + '">' +
+      k.label + ' <span class="n">' + k.n + "</span></span>";
+  }).join("");
+  document.querySelectorAll(".chip").forEach(function(el){
+    el.addEventListener("click", function(){ curKind = el.dataset.k; render(); });
+  });
+}
+
+function shown(p){
+  if (curKind === "all") return true;
+  return kindOf(p) === curKind;
+}
+
+function renderTable(){
+  var tb = document.getElementById("tb");
+  tb.innerHTML = PARAMS.map(function(p, i){
+    var vis = shown(p);
+    var hot = curRow === i;
+    var cls = "row" + (hot ? " hot" : "") + (vis ? "" : " dim");
+    var ctxCls = kindOf(p) === "sh" ? "sh" : "pm";
+    return '<tr class="' + cls + '" data-i="' + i + '">' +
+      "<td>" + p.n + "</td>" +
+      '<td class="name">' + p.name + (p.twice ? ' <span class="star">×2</span>' : "") + "</td>" +
+      "<td>" + p.type + "</td>" +
+      '<td class="v">' + p.var + "</td>" +
+      '<td class="v">' + p.def + "</td>" +
+      '<td class="ctx ' + ctxCls + '">' + p.ctx + "</td>" +
+      "<td>" + p.read + "</td></tr>";
+  }).join("");
+  tb.querySelectorAll("tr").forEach(function(el){
+    el.addEventListener("click", function(){
+      curRow = parseInt(el.dataset.i, 10); render();
+    });
+  });
+}
+
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+function renderDetail(){
+  var d = document.getElementById("detail");
+  if (curRow === null){ d.innerHTML = '<div class="empty">点表格任一行</div>'; return; }
+  var p = PARAMS[curRow];
+  d.innerHTML = '<div class="t">' + esc(p.name + "（" + p.ctx + "）") + "</div>" +
+    '<div class="m">' + esc("&" + p.var + "  boot_val=" + p.def) + "</div>" +
+    '<div class="b">' + esc(p.body) + "</div>";
+}
+
+function render(){ renderBar(); renderTable(); renderDetail(); }
+
+render();
+curRow = 10; render();
+
+window.__viz = {
+  params: PARAMS,
+  setFilter: function(k){ curKind = k; render(); return k; },
+  pick: function(i){ curRow = i; render(); return PARAMS[i]; },
+  get: function(){ return { filter: curKind, row: curRow }; }
+};
+</script>
+</body>
+</html>

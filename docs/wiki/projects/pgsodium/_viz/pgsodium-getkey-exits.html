@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>取钥路径的七个出口：三条看 errno，两条看管道，一条看长度</title>
+<!-- viz: project=pgsodium feature=getkey
+     source: src/pgsodium.c#_PG_init
+     source: src/pgsodium.c#popen
+     source: src/pgsodium.c#getline
+     source: src/pgsodium.c#hex_decode
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#dde7e4;--bg:#fff;--paper:#f6faf9;
+        --ok:#d9efe4;--bad:#f6dcd6;--warn:#f8e9c6;--hot:#176b55;--edge:#c9dcd6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .wrap{display:grid;grid-template-columns:1fr 300px;gap:12px;align-items:start}
+  @media (max-width:760px){.wrap{grid-template-columns:1fr}}
+  .chain{display:flex;flex-direction:column;gap:0}
+  .row{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:8px;align-items:center}
+  .row.solo{grid-template-columns:1fr}
+  .node{border:1px solid var(--edge);border-radius:7px;background:var(--paper);
+        padding:7px 10px;font-size:11.5px;cursor:pointer;transition:.15s;position:relative}
+  .node:hover{background:#eef6f3}
+  .node.sel{border-color:var(--hot);box-shadow:0 0 0 2px #d7ece4;background:#fff}
+  .node .q{font-weight:600}
+  .node .m{color:var(--muted);font-size:10.5px}
+  .node.ok{background:var(--ok);border-color:#a9d6c2}
+  .node.bad{background:var(--bad);border-color:#e2b3a6}
+  .node.warn{background:var(--warn);border-color:#e0ca95}
+  .node.sel.ok,.node.sel.bad,.node.sel.warn{background:#fff}
+  .link{height:10px;margin-left:22px;border-left:2px solid #cfdedb;position:relative}
+  .link::after{content:"";position:absolute;left:-4px;bottom:-1px;width:6px;height:6px;
+       border-right:2px solid #cfdedb;border-bottom:2px solid #cfdedb;transform:rotate(45deg)}
+  .link .t{position:absolute;left:9px;top:-3px;font-size:10px;color:#7d8f8d;white-space:nowrap}
+  .branch{display:flex;flex-direction:column;gap:4px;margin:0}
+  .leaf{border:1px solid #e2b3a6;border-radius:6px;background:var(--bad);padding:4px 7px;
+        font-size:10.5px;cursor:pointer;line-height:1.4;overflow:hidden}
+  .leaf:hover{filter:brightness(.98)}
+  .leaf.sel{outline:2px solid #b4533c;outline-offset:-2px}
+  .leaf b{display:block;font-size:10px;color:#8c3a26}
+  .leaf .lm{font-family:ui-monospace,Consolas,monospace;font-size:9.5px;color:#7a4436;
+            display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:10px 12px;font-size:11.5px;line-height:1.7;min-height:220px}
+  .panel h3{font-size:12px;margin:0 0 6px;color:var(--hot)}
+  .panel .msg{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;background:#fff;
+              border:1px solid #e2ecea;border-radius:5px;padding:5px 7px;margin:5px 0;
+              word-break:break-all;color:#25443d}
+  .panel .k{color:#7d8f8d;font-size:10.5px}
+  .panel ul{margin:5px 0 0 16px;padding:0}
+  .panel li{margin:2px 0}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center;font-size:11.5px}
+  button{border:1px solid #bcd2cc;background:#fff;color:#22453e;border-radius:5px;
+         padding:4px 11px;font:inherit;cursor:pointer}
+  button:hover{background:#eef6f3}
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>七个出口：探路三条、管道两条、长度一条、收尾两条</h2>
+<div class="sub">点任一判定节点或失败叶看详细。<b>红</b> = 有专属消息但不带 detail/hint；<b>黄</b> = 唯一带 <code>errdetail</code>+<code>errhint</code> 的一条；<b>绿</b> = 成功路径。</div>
+
+<div class="wrap">
+  <div>
+    <div class="chain" id="chain"></div>
+    <div class="ctl">
+      <button id="prev">上一步</button>
+      <button id="next">下一步</button>
+      <button id="reset">看全部</button>
+      <span id="pos" style="color:#6d7f80;margin-left:auto"></span>
+    </div>
+  </div>
+  <div class="panel" id="panel"></div>
+</div>
+
+<div class="note">
+  七处 <code>ereport(ERROR)</code> <b>全都没有 <code>errcode()</code></b>——<code>errstart</code> 在 <code>elevel &gt;= ERROR</code> 时把 SQLSTATE 默认设成 <code>XX000</code>（internal_error）。预加载期它们都被提升成 <code>FATAL</code>，SQLSTATE 不会到客户端；但这也说明这段代码没考虑过被 <code>PG_TRY</code> 捕获。
+</div>
+
+<script>
+var NODES = [
+  { id:"access", kind:"gate", q:"access(getkey_script, X_OK) == -1 ?",
+    m:"查的是执行位，不是可读位",
+    exits:[
+      { id:"enoent", tag:"ENOENT", msg:'The getkey script "%s" does not exists.',
+        extra:["带 errdetail：The getkey script fetches the primary server secret key.",
+               "带 errhint：You might want to create it and/or set \"pgsodium.getkey_script\" to the correct path.",
+               "唯一「用户大概率能自己修好」的分支；消息里印的是真实的 getkey_script。"],
+        why:"默认路径 $SHAREDIR/extension/pgsodium_getkey 没有后缀，而 make install 只装 extension/*--*.sql，getkey_scripts/ 一个都不装——所以全新安装几乎必然命中这一条。" },
+      { id:"eacces", tag:"EACCES", msg:'Permission denied for the getkey script "%s"',
+        extra:["没有 errdetail、没有 errhint。","检查的是 X_OK：chmod 644 的脚本用 sh 能跑，但会被这条拒掉。"],
+        why:"access 比 popen 实际需要更严——sh -c 执行一个有 shebang 的脚本只需读权限。这条是「宁可错杀」。" },
+      { id:"eother", tag:"其它 errno", msg:'Can not access getkey script "%s"',
+        extra:["没有 errdetail、没有 errhint。","覆盖路径中间某个目录不存在、路径过长、符号链接断开等所有情况。"],
+        why:"最含糊的一条：任何不属于 ENOENT/EACCES 的失败都归到这里，消息不说是哪种。" }
+    ]},
+  { id:"popen", kind:"gate", q:'(fp = popen(getkey_script, "r")) == NULL ?',
+    m:"fork 或 pipe 建立不起来",
+    exits:[
+      { id:"launch", tag:"popen 失败", msg:'%s: could not launch shell command from',
+        extra:["没有 errdetail、没有 errhint。","%s 已经是路径，句子以介词结尾——它想说的应该是 from <path>。"],
+        why:"几乎只在 fork 失败（进程数上限、内存不足）时触发。一条语法不完整的消息，但至少印了真实路径。" }
+    ]},
+  { id:"read", kind:"gate", q:'(char_read = getline(...)) == -1 ?',
+    m:"脚本什么都没输出，或管道读不到",
+    exits:[
+      { id:"noread", tag:"无输出", msg:'unable to read secret key',
+        extra:["没有路径、没有 errno、没有长度。","同时覆盖「脚本崩了」与「脚本正常退出但没输出」。","fp 在这条路径上没有被 pclose——预加载期 FATAL 会回收，换到别处就是 fd 泄漏。"],
+        why:"最常见的现场：$PGDATA 为空导致脚本往 /pgsodium_root.key 写、失败、cat 一个不存在的文件、输出空。而 stderr 上的帮助文本落在日志前几行，不在消息里。" }
+    ]},
+  { id:"len", kind:"gate", q:"strlen(secret_buf) != 64 ?",
+    m:"剥一个 \\n 之后重新量",
+    exits:[
+      { id:"badlen", tag:"长度不符", msg:'invalid secret key',
+        extra:["不打印实际长度、不打印内容。","只剥 \\n 不剥 \\r：CRLF 输入得到 65，报这一条。","hex_decode 会跳过空格，所以「63 个十六进制数字 + 1 个空格」也能过这条检查。"],
+        why:"65 与 64 只差一个不可见字符。排查只能手工跑一遍脚本加 | od -c 看末尾。" }
+    ]},
+  { id:"close", kind:"gate", q:"pclose(fp) != 0 ?",
+    m:"回收子进程状态；会等它退出",
+    exits:[
+      { id:"exitcode", tag:"退出码非零", msg:'%s: could not close shell command',
+        extra:["%s 用的是宏 PG_GETKEY_EXEC，也就是字面量 \"pgsodium_getkey\"，不是真实的 getkey_script。","配到 /opt/getkey.sh 并在这里失败时，报错会印一个可能不存在的文件名。","排在长度检查之后：脚本吐对 64 字符再 exit 1，才会走到这一条。"],
+        why:"pclose 的返回值是子进程终止状态的编码。「脚本失败了」这个事实在日志里表现为两种不同消息，取决于它失败前有没有输出。" }
+    ]},
+  { id:"alloc", kind:"gate", q:"sodium_malloc(68) == NULL ?",
+    m:"受保护堆分配失败",
+    exits:[
+      { id:"nomem", tag:"分配失败", msg:'%s: sodium_malloc() failed',
+        extra:["同样印 PG_GETKEY_EXEC 而不是真实路径。","68 字节的分配几乎不可能失败——但它被当成一等公民写出来了。"],
+        why:"这一步同时依赖 sodium_init 已经调用过：libsodium 文档写明 guarded heap 的分配函数必须先初始化。_PG_init 的第一句保证了这一点。" }
+    ]},
+  { id:"done", kind:"ok", q:"hex_decode 写 32 字节 → sodium_memzero → free → elog(LOG)",
+    m:"唯一的成功出口", exits:[] }
+];
+
+var chainEl = document.getElementById("chain");
+var panelEl = document.getElementById("panel");
+var posEl = document.getElementById("pos");
+var visible = NODES.length;
+
+function build() {
+  chainEl.innerHTML = "";
+  NODES.forEach(function (n, i) {
+    if (i > 0) {
+      var l = document.createElement("div");
+      l.className = "link";
+      l.innerHTML = '<span class="t">通过</span>';
+      chainEl.appendChild(l);
+    }
+    var row = document.createElement("div");
+    row.className = "row" + (n.exits && n.exits.length ? "" : " solo");
+
+    var d = document.createElement("div");
+    d.className = "node " + (n.kind === "ok" ? "ok" : "warn");
+    d.innerHTML = '<div class="q">' + n.q + '</div><div class="m">' + n.m + '</div>';
+    d.addEventListener("click", function () { sel("node" + i); });
+    d.dataset.key = "node" + i;
+    row.appendChild(d);
+
+    if (n.exits && n.exits.length) {
+      var b = document.createElement("div");
+      b.className = "branch";
+      n.exits.forEach(function (e) {
+        var f = document.createElement("div");
+        f.className = "leaf";
+        f.dataset.key = e.id;
+        f.innerHTML = "<b>✗ " + e.tag + "</b><span class=\"lm\">" +
+          e.msg.replace(/</g, "&lt;") + "</span>";
+        f.addEventListener("click", function () { sel(e.id); });
+        b.appendChild(f);
+      });
+      row.appendChild(b);
+    }
+    chainEl.appendChild(row);
+  });
+}
+
+var INDEX = {};
+NODES.forEach(function (n, i) {
+  INDEX["node" + i] = { type:"node", node:n, idx:i };
+  (n.exits || []).forEach(function (e) { INDEX[e.id] = { type:"exit", exit:e, node:n, idx:i }; });
+});
+
+function sel(key) {
+  var it = INDEX[key];
+  if (!it) return;
+  Array.prototype.forEach.call(chainEl.querySelectorAll("[data-key]"), function (el) {
+    el.classList.toggle("sel", el.dataset.key === key);
+  });
+  if (it.type === "exit") {
+    var e = it.exit;
+    panelEl.innerHTML = '<h3>' + e.tag + '</h3>' +
+      '<div class="msg">' + e.msg + '</div>' +
+      '<div class="k">触发条件</div><div>' + it.node.q + '</div>' +
+      '<div class="k" style="margin-top:6px">消息特征</div><ul>' +
+      e.extra.map(function (x) { return "<li>" + x + "</li>"; }).join("") +
+      '</ul><div class="k" style="margin-top:6px">为什么会碰到</div><div>' + e.why + '</div>';
+  } else {
+    var n = it.node;
+    panelEl.innerHTML = '<h3>判定 ' + (it.idx + 1) + ' / ' + NODES.length + '</h3>' +
+      '<div class="msg">' + n.q + '</div>' +
+      '<div class="k">这一格在问什么</div><div>' + n.m + '</div>' +
+      (n.exits && n.exits.length
+        ? '<div class="k" style="margin-top:6px">失败分支</div><ul>' +
+          n.exits.map(function (x) { return "<li><b>" + x.tag + "</b>：" + x.msg + "</li>"; }).join("") + "</ul>"
+        : '<div class="k" style="margin-top:6px">没有失败分支</div><div>走到这里意味着根密钥已经进了受保护堆，唯一的输出是日志里那行 elog(LOG)。</div>');
+  }
+  posEl.textContent = key;
+}
+
+function show(upTo) {
+  Array.prototype.forEach.call(chainEl.querySelectorAll("[data-key]"), function (el) {
+    var it = INDEX[el.dataset.key];
+    var on = it && it.idx <= upTo;
+    el.style.opacity = on ? "1" : ".2";
+  });
+  Array.prototype.forEach.call(chainEl.querySelectorAll(".node"), function (el, k) {
+    el.style.opacity = k <= upTo ? "1" : ".2";
+  });
+  posEl.textContent = upTo >= NODES.length - 1 ? "已走完全部判定" : ("判定 " + (upTo + 1) + " / " + NODES.length);
+  var target = (upTo >= NODES.length - 1) ? "node" + (NODES.length - 1) : "node" + upTo;
+  sel(target);
+}
+
+var cur = 0;
+document.getElementById("next").addEventListener("click", function () { cur = Math.min(NODES.length - 1, cur + 1); show(cur); });
+document.getElementById("prev").addEventListener("click", function () { cur = Math.max(0, cur - 1); show(cur); });
+document.getElementById("reset").addEventListener("click", function () { cur = NODES.length - 1; show(cur); });
+
+build();
+show(0);
+
+window.__viz = {
+  nodes: NODES,
+  get index() { return cur; },
+  select: sel,
+  step: function (i) { cur = Math.max(0, Math.min(NODES.length - 1, i)); show(cur); }
+};
+</script>
+</body>
+</html>

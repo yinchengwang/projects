@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三种写法前后 auditLogBitmap 的差异</title>
+<!-- viz: project=pgaudit feature=pgaudit-log
+     source: pgaudit.c#auditLogBitmap
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --bad:#b4573f;--badbg:#f8e3db;--good:#176b55;--goodbg:#d9ece4;--mid:#6b7f9b;--midbg:#e6ebf3;
+    --idle:#f1f4f3;--hot:#c8a04a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .tabs{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .tabs button{border:1px solid var(--line);background:var(--paper);color:var(--ink);
+      font:11.5px/1.35 inherit;padding:7px 10px;border-radius:5px;cursor:pointer;text-align:left;
+      font-family:Consolas,monospace}
+  .tabs button.on{background:var(--good);border-color:var(--good);color:#fff;font-weight:600}
+  .cmp{display:flex;gap:14px;align-items:stretch;flex-wrap:wrap}
+  .side{flex:1;min-width:250px;border:1px solid var(--line);border-radius:7px;
+        padding:11px;background:var(--paper)}
+  .side h3{margin:0 0 7px;font-size:11.5px;color:#54696b;font-weight:600;
+           text-transform:uppercase;letter-spacing:.04em}
+  .row{display:flex;align-items:center;gap:7px;margin-bottom:5px}
+  .row .nm{flex:0 0 88px;font-family:Consolas,monospace;font-size:10.5px;color:#5d716e}
+  .row .dots{display:flex;gap:3px}
+  .d{width:23px;height:23px;border-radius:4px;border:1px solid var(--line);background:var(--idle);
+     display:flex;align-items:center;justify-content:center;font-family:Consolas,monospace;
+     font-size:10px;color:#c0cecb;transition:.16s}
+  .d.one{background:var(--goodbg);border-color:#8fbfa8;color:var(--good);font-weight:700}
+  .d.diff{box-shadow:0 0 0 2px var(--hot)}
+  .hexline{font-family:Consolas,monospace;font-size:12.5px;margin-top:8px;padding-top:7px;
+           border-top:1px dashed var(--line);color:#45605e}
+  .hexline b{color:var(--good);font-size:13.5px}
+  .arrow{align-self:center;font-size:24px;color:#c3d1cd;padding:0 2px}
+  .verdict{margin-top:12px;border-left:3px solid var(--good);padding:9px 11px;
+           background:#f2f8f5;border-radius:0 5px 5px 0;min-height:80px}
+  .verdict.bad{border-left-color:var(--bad);background:#fdf4f1}
+  .verdict.mid{border-left-color:var(--mid);background:#f4f6fa}
+  .verdict .t{font-weight:700;font-size:12.5px}
+  .verdict .b{font-size:12px;color:#3c5250;margin-top:3px}
+  .verdict .n{font-family:Consolas,monospace;font-size:11.5px;margin-top:6px;color:#54696b}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px}
+  .controls button{border:1px solid #8fbfa8;background:#fff;color:var(--ink);
+      font:12px/1 inherit;padding:6px 12px;border-radius:5px;cursor:pointer}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .pill{font-family:Consolas,monospace;font-size:11.5px;color:#54696b}
+  code{font-family:Consolas,monospace;font-size:11.5px;background:#eef4f2;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>三种写法：<code>'-misc'</code> / <code>'all, -misc'</code> / <code>'all, -misc, misc_set'</code></h2>
+<div class="sub">左边是执行 <code>SET</code> 之前的位图，右边是编译结果。左右同一列上会变的位用金圈标出。
+反复点上面三个写法按钮，看清"只写负号项"为什么会把位图压成 0。</div>
+
+<div class="tabs" id="tabs"></div>
+
+<div class="cmp">
+  <div class="side">
+    <h3>SET 之前（会话当前位图）</h3>
+    <div id="before"></div>
+    <div class="hexline">auditLogBitmap = <b id="hb">0x10</b></div>
+  </div>
+  <div class="arrow">→</div>
+  <div class="side">
+    <h3>SET 之后（编译结果）</h3>
+    <div id="after"></div>
+    <div class="hexline">auditLogBitmap = <b id="ha">0x10</b></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button id="prev">← 上一个写法</button>
+  <button id="next">下一个写法 →</button>
+  <span class="pill" id="idx">1/3</span>
+</div>
+
+<div class="verdict" id="verdict">
+  <div class="t" id="v-t"></div>
+  <div class="b" id="v-b"></div>
+  <div class="n" id="v-n"></div>
+</div>
+
+<script>
+var COLS = [
+  {bit:6, name:"MISC_SET"},
+  {bit:5, name:"WRITE"},
+  {bit:4, name:"ROLE"},
+  {bit:3, name:"READ"},
+  {bit:2, name:"MISC"},
+  {bit:1, name:"FUNCTION"},
+  {bit:0, name:"DDL"}
+];
+
+var BEFORE = 0x10;   /* 会话当前是 'role' */
+
+var CASES = [
+  {label:"'-misc'", expr:"SET pgaudit.log = '-misc';", result:0x00,
+   verdict:"bad",
+   t:"只写负号项 = 关掉一切",
+   b:"累加器从 *flags = 0 起，第一个 token 就是 -misc，于是执行 0 &= ~0x44 —— 结果还是 0。减法只能在已经置起来的位上生效，而此刻一位都没置。所以这条语句的净效果是「把审计全关」，不是「在全开基础上减掉杂项」。",
+   n:"0x10 → 0x00   （ROLE 位被整体替换掉，MISC/MISC_SET 从未置起）"},
+
+  {label:"'all, -misc'", expr:"SET pgaudit.log = 'all, -misc';", result:0xFFFFFFFB,
+   verdict:"mid",
+   t:"语义正确的减法，但 SET 语句也一起被关掉了",
+   b:"先 all 写满三十二位，再 &= ~0x44 清掉第 2、6 位。低字节 0xBB。这是 README 给的标准写法，但它同时关掉了 MISC 与 MISC_SET 两类 —— 因为 MISC 这个 token 编译出来是两位。之后执行 SET search_path 不会留下 AUDIT 行。",
+   n:"0x10 → 0xFFFFFFFB   （低字节 0xFB，第 2 位为 0）"},
+
+  {label:"'all, -misc, misc_set'", expr:"SET pgaudit.log = 'all, -misc, misc_set';", result:0xFFFFFFFB,
+   verdict:"good",
+   t:"把 SET 记录补回来",
+   b:"顺序很重要：-misc 清两位之后再加 misc_set，第 6 位重新置 1。低字节 0xFB，与上一种写法的结果在数值上完全一样 —— 差别只在「我要不要 SET 记录」这个意图上。要保留 SET 就必须显式补回，因为没有别的 token 能只关 MISC 不关 MISC_SET。",
+   n:"0x10 → 0xFFFFFFFB   （低字节 0xFB，第 2 位为 0，第 6 位为 1）"}
+];
+
+var cur = 0;
+
+function buildTabs(){
+  var t = document.getElementById("tabs");
+  CASES.forEach(function(c, i){
+    var b = document.createElement("button");
+    b.textContent = c.label;
+    b.onclick = function(){ cur = i; render(); };
+    t.appendChild(b);
+  });
+}
+
+function makeRows(host, value, otherValue){
+  host.innerHTML = "";
+  COLS.forEach(function(c){
+    var r = document.createElement("div");
+    r.className = "row";
+    var n = document.createElement("div");
+    n.className = "nm"; n.textContent = "b" + c.bit + " " + c.name.slice(0, 8);
+    r.appendChild(n);
+    var dots = document.createElement("div");
+    dots.className = "dots";
+    var d = document.createElement("div");
+    d.className = "d";
+    var on = (value >>> c.bit) & 1;
+    var changed = ((value >>> c.bit) & 1) !== ((otherValue >>> c.bit) & 1);
+    if (on){ d.className = "d one"; d.textContent = "1"; }
+    else { d.textContent = "0"; }
+    if (changed) d.className += " diff";
+    dots.appendChild(d);
+    r.appendChild(dots);
+    host.appendChild(r);
+  });
+}
+
+function hex(v){
+  return "0x" + (v >>> 0).toString(16).toUpperCase().padStart(8, "0");
+}
+
+function render(){
+  var c = CASES[cur];
+  document.querySelectorAll("#tabs button").forEach(function(b, i){
+    b.className = i === cur ? "on" : "";
+  });
+  makeRows(document.getElementById("before"), BEFORE, c.result);
+  makeRows(document.getElementById("after"), c.result, BEFORE);
+  document.getElementById("hb").textContent = hex(BEFORE);
+  document.getElementById("ha").textContent = hex(c.result);
+  var v = document.getElementById("verdict");
+  v.className = "verdict" + (c.verdict === "bad" ? " bad" : (c.verdict === "mid" ? " mid" : ""));
+  document.getElementById("v-t").textContent = c.t;
+  document.getElementById("v-b").textContent = c.b;
+  document.getElementById("v-n").textContent = c.n;
+  document.getElementById("idx").textContent = (cur + 1) + "/" + CASES.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === CASES.length - 1;
+}
+
+document.getElementById("prev").onclick = function(){ if (cur > 0){ cur--; render(); } };
+document.getElementById("next").onclick = function(){ if (cur < CASES.length - 1){ cur++; render(); } };
+
+buildTabs();
+render();
+
+window.__viz = {
+  cols: COLS, before: BEFORE, cases: CASES,
+  set: function(i){ cur = Math.max(0, Math.min(CASES.length - 1, i)); render(); },
+  get: function(){ return cur; }
+};
+</script>
+</body>
+</html>
