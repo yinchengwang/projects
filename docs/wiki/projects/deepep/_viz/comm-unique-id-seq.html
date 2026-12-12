@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>自建 communicator 的 unique id 分发</title>
+<!-- viz: project=deepep feature=n-c-c-l-communicator
+     source: deep_ep/comm/handle.py#get_nccl_comm_handle
+     source: csrc/kernels/comm/context.cpp#get_local_unique_id
+     source: csrc/kernels/comm/context.cpp#ncclCommInitRank
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1c2b33;--muted:#6d7f8a;--line:#dde7ed;--paper:#f7fafc;--accent:#1f5d7a;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px;line-height:1.6}
+  .sub code,.detail code,.note code{font-family:Consolas,monospace;font-size:10.5px;
+       background:#eef4f8;padding:0 3px;border-radius:3px}
+  .stage{position:relative;border:1px solid #cddde7;border-radius:10px;background:var(--paper);
+         height:462px;overflow:hidden}
+  svg.wire{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  svg.wire line.life{stroke:#cbd9e2;stroke-width:1.2;stroke-dasharray:4 5}
+  svg.wire path{fill:none;stroke:#b3c6d2;stroke-width:1.3}
+  svg.wire path.hot{stroke:var(--accent);stroke-width:2.4}
+  svg.wire text{font-family:Consolas,monospace;font-size:9px;fill:#7b909c}
+  svg.wire text.hot{fill:var(--accent);font-weight:700}
+  .actor{position:absolute;border-radius:7px;border:1px solid #aac4e0;background:#e8f0f9;
+         padding:5px 7px;font-size:10.5px;line-height:1.35;text-align:center;overflow:hidden}
+  .actor .t{font-weight:700;display:block;font-size:11px}
+  .actor .f{font-family:Consolas,monospace;font-size:8.5px;color:#5f7480;display:block;
+            white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .actor.rank1{background:#e9f4ec;border-color:#a6cbb2}
+  .actor.rankN{background:#f7e9ef;border-color:#d9aebf}
+  .actor.sel{box-shadow:0 0 0 2.5px var(--accent)}
+  .ctl{display:flex;gap:8px;margin-top:11px;flex-wrap:wrap;align-items:center}
+  .ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+      padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctl button:hover{border-color:#a9cfdd;color:var(--accent)}
+  .ctl button.primary{background:#1f5d7a;border-color:#1f5d7a;color:#fff}
+  .ctl button:disabled{opacity:.4;cursor:default}
+  .ctl .pos{margin-left:auto;font-size:11px;color:var(--muted)}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:100px}
+  .detail .t{font-weight:700;color:#123f52;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:11.5px;line-height:1.72}
+  .note{margin-top:9px;font-size:10.5px;color:#8798a2;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>unique id 怎么到每个 rank —— <code>all_gather_object</code> 之后只取 0 号</h2>
+<div class="sub">四条生命线：组内 0 号、1 号、N-1 号，以及 C++ 侧的 <code>_C</code>。高亮段是当前这一步真正执行的那一段。<code>ncclCommInitRank</code> 是集合且阻塞的。</div>
+
+<div class="stage" id="stage">
+  <svg class="wire" id="wire"></svg>
+</div>
+
+<div class="ctl">
+  <button id="prev">上一步</button>
+  <button id="next" class="primary">下一步</button>
+  <button id="reset">回到起点</button>
+  <span class="pos">第 <b id="cur">1</b> / <b id="tot">5</b> 步</span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">竖虚线是各 rank 的生命线；横箭头上的文字是源码里真实出现的调用。第 4 步那条<b>必须所有 rank 同时进入</b>，否则先到的就停在这里等 NCCL 超时。</div>
+
+<script>
+var COL = [118, 452, 786, 1040];
+var NODES = {
+  r0:{x:18,y:12,w:200,h:52,cls:"",t:"组内 rank 0",f:"group.rank() == 0"},
+  r1:{x:352,y:12,w:200,h:52,cls:"rank1",t:"组内 rank 1",f:"group.rank() == 1"},
+  rN:{x:686,y:12,w:200,h:52,cls:"rankN",t:"组内 rank N-1",f:"group.rank() == size - 1"},
+  cc:{x:940,y:12,w:200,h:52,cls:"rankN",t:"C++ 侧 _C",f:"pybind11 module"}
+};
+
+var EDGES = [
+  {kind:"note",y:100,text:"nccl_unique_ids = [None, ] * group.size()"},
+  {kind:"msg",from:3,to:0,y:132,text:"_C.get_local_nccl_unique_id()"},
+  {kind:"msg",from:3,to:1,y:162,text:"_C.get_local_nccl_unique_id()"},
+  {kind:"msg",from:3,to:2,y:190,text:"_C.get_local_nccl_unique_id()"},
+  {kind:"note",y:224,text:"三张 id 各自不同：每 rank 都调了一次 ncclGetUniqueId"},
+  {kind:"msg",from:0,to:1,y:258,text:"dist.all_gather_object(...)"},
+  {kind:"msg",from:0,to:2,y:282,text:"按组内 rank 顺序填满列表"},
+  {kind:"msg",from:1,to:2,y:306,text:"..."},
+  {kind:"note",y:340,text:"root_unique_id = nccl_unique_ids[0]    其余 size - 1 个直接扔掉"},
+  {kind:"msg",from:3,to:0,y:374,text:"ncclCommInitRank(..., root_unique_id, 0)"},
+  {kind:"msg",from:3,to:1,y:396,text:"ncclCommInitRank(..., root_unique_id, 1)"},
+  {kind:"msg",from:3,to:2,y:418,text:"ncclCommInitRank(..., root_unique_id, N-1)"}
+];
+
+var STEPS = [
+ {sel:"r1",hot:[1],dim:[],
+  t:"第 1 步：每个 rank 各生成一个 id",
+  b:"<code>_C.get_local_nccl_unique_id()</code> 在<b>每张卡</b>上都执行，也就是每张卡都调了一次 <code>ncclGetUniqueId</code>。这一步不建立任何连接，只是让 NCCL 生成一段会话标识，代价很低。C++ 侧把它 <code>memcpy</code> 成 <code>bytearray</code> 交回 Python，长度由 <code>sizeof(ncclUniqueId)</code> 决定。"},
+ {sel:"rN",hot:[5,6,7],dim:[],
+  t:"第 2 步：all_gather_object 收齐，按组内 rank 排序",
+  b:"<code>nccl_unique_ids</code> 先被摆成 <code>[None, ] * group.size()</code> 当输出缓冲，再被 <code>dist.all_gather_object</code> 填满。<b>下标就是组内 rank 号</b>，不是全局 rank——对非默认组这一点尤其重要。收集完的列表里有 <code>size</code> 个互不相同的 id。"},
+ {sel:"r0",hot:[8],dim:[],
+  t:"第 3 步：只取 0 号，其余扔掉",
+  b:"<code>root_unique_id = nccl_unique_ids[0]</code>。一致性不需要协商：<code>ncclCommInitRank</code> 要求所有 rank 用同一个 id，而\"用组内 0 号生成的那个\"是一条写死的规则。代价是另外 <code>size - 1</code> 个 id 白生成了——但生成本身不建连接，这部分是纯粹的代码简洁性收益。"},
+ {sel:"cc",hot:[9,10,11],dim:[],
+  t:"第 4 步：ncclCommInitRank 是集合且阻塞的",
+  b:"<code>NCCL_CHECK(ncclCommInitRank(&amp;comm, num_ranks, root_unique_id, rank_idx))</code> 返回时，组内所有 rank 都已经进来过。<b>这是整条路径最脆的一处</b>：任何一张卡没走到（崩了、卡在上一个 barrier、<code>num_ranks</code> 与组大小不符），其余卡全部停在这一行等 NCCL 超时。失败表现是超时而不是一个明确的错误码。"},
+ {sel:"r0",hot:[8],dim:[],
+  t:"第 5 步：返回的是一个没有类型的整数",
+  b:"<code>return reinterpret_cast&lt;int64_t&gt;(comm)</code>。从这一刻起 Python 侧持有一个裸地址，它的全部语义都由 <code>NCCLCommHandle.managed</code> 承载。同一个号会被传给 <code>Context</code> 做 <code>ncclCommWindowRegister</code> 与 <code>ncclDevCommCreate</code>，而 <code>Context::finalize</code> 从不销毁它。"}
+];
+
+var cur = 0;
+var TOP = 74;
+
+function buildSvg(st) {
+  var out = [];
+  var i;
+  for (i = 0; i < COL.length; i++) {
+    out.push('<line class="life" x1="' + COL[i] + '" y1="' + TOP + '" x2="' + COL[i] + '" y2="450"/>');
+  }
+  for (i = 0; i < EDGES.length; i++) {
+    var e = EDGES[i], isHot = st.hot.indexOf(i) >= 0;
+    if (e.kind === "note") {
+      out.push('<text x="150" y="' + e.y + '"' + (isHot ? ' class="hot"' : '') + '>' + e.text + '</text>');
+      continue;
+    }
+    var x1 = COL[e.from], x2 = COL[e.to];
+    var cls = isHot ? ' class="hot"' : '';
+    var mk = isHot ? ' marker-end="url(#ar)"' : '';
+    out.push('<path d="M' + x1 + ',' + e.y + ' L' + x2 + ',' + e.y + '"' + cls + mk + '/>');
+    var mx = (x1 + x2) / 2, my = e.y - 6;
+    out.push('<text paint-order="stroke" stroke="#f7fafc" stroke-width="3.4" ' +
+             'stroke-linejoin="round" x="' + mx + '" y="' + my + '" text-anchor="middle"' +
+             (isHot ? ' class="hot"' : '') + '>' + e.text + '</text>');
+  }
+  return out.join("");
+}
+
+function render() {
+  var st = STEPS[cur];
+  var stage = document.getElementById("stage");
+  var old = stage.getElementsByClassName("actor");
+  for (var o = old.length - 1; o >= 0; o--) old[o].parentNode.removeChild(old[o]);
+
+  for (var key in NODES) {
+    var nd = NODES[key];
+    var el = document.createElement("div");
+    el.className = "actor " + nd.cls + (key === st.sel ? " sel" : "");
+    el.style.cssText += "left:" + nd.x + "px;top:" + nd.y + "px;width:" + nd.w + "px;height:" + nd.h + "px";
+    el.innerHTML = '<span class="t">' + nd.t + '</span><span class="f">' + nd.f + '</span>';
+    stage.appendChild(el);
+  }
+
+  document.getElementById("wire").innerHTML =
+    '<defs><marker id="ar" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="5.5" markerHeight="5.5" ' +
+    'orient="auto"><path d="M0,0.5 L9,4.5 L0,8.5 z" fill="#1f5d7a" stroke="none"/></marker></defs>' +
+    buildSvg(st);
+
+  document.getElementById("detail").innerHTML =
+    '<div class="t">' + st.t + '</div><div class="b">' + st.b + '</div>';
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("tot").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function(){ if (cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if (cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  edges: EDGES.length,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

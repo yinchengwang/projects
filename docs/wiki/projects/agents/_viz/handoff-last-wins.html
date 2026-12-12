@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三个工具调用落在 partial_response.agent 单槽上的覆盖过程</title>
+<!-- viz: project=agents feature=handoff-active-agent
+     source: swarm/swarm/core.py#handle_tool_calls
+     source: swarm/swarm/types.py#Response
+     source: swarm/README.md#Handoffs
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#fff;--slot-line:#cddcd8;--fill:#cfe8de;--fill-line:#4f9d78;
+    --warn:#f8e2dd;--warn-line:#c96a56;--accent:#176b55;--ghost:#f2f5f4;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .board{display:flex;gap:12px;align-items:flex-start}
+  .col{flex:1;min-width:0}
+  .col-title{font-size:11px;color:#6d8380;margin-bottom:6px;letter-spacing:.03em}
+  .calls{display:flex;flex-direction:column;gap:6px}
+  .call{border:1px solid var(--line);border-radius:8px;background:#fff;padding:7px 9px;
+        font:10.5px/1.6 Consolas,monospace;color:#2c4644;position:relative}
+  .call .ord{position:absolute;top:-7px;left:8px;font:700 9px Consolas,monospace;color:#fff;
+             background:#8fada6;border-radius:20px;padding:0 6px}
+  .call.pending{opacity:.42;filter:grayscale(.6)}
+  .call.done{border-color:#bcd6cd}
+  .call.failed{border-color:var(--warn-line);background:var(--warn)}
+  .call .nm{font-weight:700;color:#123f39}
+
+  .slot-wrap{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px}
+  .slot{border:2px dashed var(--slot-line);border-radius:9px;background:var(--slot);
+         min-height:74px;display:flex;flex-direction:column;align-items:center;
+         justify-content:center;text-align:center;padding:10px;transition:all .18s}
+  .slot .empty{color:#a9b8b5;font-size:11px}
+  .slot .who{font:700 13px Consolas,monospace;color:#14705a}
+  .slot .meta{font:10px Consolas,monospace;color:#6d8380;margin-top:3px}
+  .slot.filled{border-style:solid;border-color:var(--fill-line);background:var(--fill)}
+  .slot.flash{box-shadow:0 0 0 3px #d0604f inset;border-color:#d0604f}
+  .slot.denied{border-color:var(--warn-line);background:var(--ghost)}
+
+  .lane{margin-top:9px;border-top:1px solid var(--line);padding-top:9px}
+  .lane .lbl{font-size:10.5px;color:#6d8380;margin-bottom:5px}
+  .msgs{display:flex;flex-direction:column;gap:4px}
+  .msg{border:1px solid var(--line);border-radius:6px;background:#fff;padding:5px 8px;
+       font:10px/1.55 Consolas,monospace;color:#3c5250;word-break:break-all}
+  .msg.act{border-color:#d0604f;box-shadow:0 0 0 1px #d0604f inset}
+  .cv{font:10px/1.6 Consolas,monospace;color:#3c5250;background:#fff;border:1px solid var(--line);
+      border-radius:6px;padding:5px 8px}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:10px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .body b{color:#14705a}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>单槽覆盖：三条 tool 消息全留下，只有最后一个 agent 生效</h2>
+<div class="sub">模型一次请求三个工具调用。右边是 <code>partial_response</code> 这轮归并出的三块内容：消息列表会全收，<code>agent</code> 只有一个位置。</div>
+
+<div class="board">
+  <div class="col">
+    <div class="col-title">tool_calls 批次（按请求顺序执行）</div>
+    <div class="calls">
+      <div class="call pending" id="c-1"><span class="ord">1</span><span class="nm">transfer_to_sales()</span><br>return sales_agent</div>
+      <div class="call pending" id="c-2"><span class="ord">2</span><span class="nm">transfer_to_refunds()</span><br>return refunds_agent</div>
+      <div class="call pending" id="c-3"><span class="ord">3</span><span class="nm">log_reason()</span><br>return Result(context_variables={"reason": "…"})</div>
+    </div>
+  </div>
+
+  <div class="col">
+    <div class="col-title">partial_response.agent（单槽）</div>
+    <div class="slot-wrap">
+      <div class="slot" id="slot">
+        <div class="empty" id="slot-empty">（初始 None，本轮还没人交接）</div>
+        <div class="who" id="slot-who" style="display:none"></div>
+        <div class="meta" id="slot-meta" style="display:none"></div>
+      </div>
+      <div class="lane">
+        <div class="lbl">partial_response.messages（只增，三条都会留下）</div>
+        <div class="msgs" id="msgs"><div class="msg">（暂无）</div></div>
+      </div>
+      <div class="lane">
+        <div class="lbl">partial_response.context_variables（update 合并）</div>
+        <div class="cv" id="cv">{}</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>为什么不存在第二个位置</b>：<code>Response.agent</code> 声明成 <code>Optional[Agent] = None</code>，就一个字段。
+  <b>为什么覆盖是静默的</b>：赋值那行没有日志、没有断言、没有"已经设过"的检查——
+  <code>if result.agent: partial_response.agent = result.agent</code>，来一个盖一个。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "第 1 步：单槽初始为 None，消息列表为空",
+    agent: null,
+    done: [],
+    msgs: [],
+    cv: {},
+    flash: false,
+    body: "<code>handle_tool_calls</code> 开头建一个空壳：<code>Response(messages=[], agent=None, context_variables={})</code>。注意它<b>不是</b>把当前 <code>active_agent</code> 放进去——这个槽装的是「本轮要不要换角色」，不是「当前是谁」。没换就是留空，空的含义是「沿用上一轮的 <code>active_agent</code>」。"
+  },
+  {
+    title: "第 2 步：第一次交接写进槽里",
+    agent: "sales_agent",
+    done: [1],
+    msgs: ['tool: {"assistant": "Sales Agent"}'],
+    cv: {},
+    flash: true,
+    body: "<code>transfer_to_sales</code> 返回 <code>sales_agent</code>，<code>handle_function_result</code> 把它包成 <code>Result(agent=sales_agent)</code>，<code>if result.agent:</code> 为真，槽被填上。<b>此刻已经「交接完成」了</b>——但本轮还没结束，剩下的两个调用照样继续跑，用的仍是旧角色的 <code>function_map</code>。"
+  },
+  {
+    title: "第 3 步：第二次交接直接盖掉第一次",
+    agent: "refunds_agent",
+    done: [1, 2],
+    msgs: ['tool: {"assistant": "Sales Agent"}',
+           'tool: {"assistant": "Refunds Agent"}'],
+    cv: {},
+    flash: true,
+    body: "同一个槽，第二次赋值把 <code>sales_agent</code> 挤掉。代码里没有任何「已经有值了怎么办」的判断——这就是 README 那句「只有一个交接会被使用」的全部实现。<b>历史里两条 tool 消息都在</b>：模型读到的证据是「你可以去找销售、也可以去找退款」，而下一轮它其实已经是退款角色。"
+  },
+  {
+    title: "第 4 步：不交接的调用只改上下文，槽保持原样",
+    agent: "refunds_agent",
+    done: [1, 2, 3],
+    msgs: ['tool: {"assistant": "Sales Agent"}',
+           'tool: {"assistant": "Refunds Agent"}',
+           'tool: Done'],
+    cv: {reason: "too expensive"},
+    flash: false,
+    body: "第三个调用返回 <code>Result(context_variables={...})</code>，<code>agent</code> 是默认的 <code>None</code>。<code>if result.agent:</code> 为假，<b>槽一个字都没动</b>——<code>None</code> 在这里不是「清空」的意思，是「这次调用没打算换人」。想退回上一个角色只能显式返回那个对象（<code>triage_agent</code> 示例里三个下游都挂着 <code>transfer_back_to_triage</code>）。"
+  }
+];
+
+var cur = 0;
+
+function callsState(done) {
+  for (var i = 1; i <= 3; i++) {
+    var el = document.getElementById("c-" + i);
+    el.classList.remove("pending", "done", "failed");
+    if (done.indexOf(i) >= 0) el.classList.add("done");
+    else el.classList.add("pending");
+  }
+}
+
+function render() {
+  var s = STEPS[cur];
+  callsState(s.done);
+
+  var slot = document.getElementById("slot");
+  var who = document.getElementById("slot-who");
+  var meta = document.getElementById("slot-meta");
+  var empty = document.getElementById("slot-empty");
+  slot.classList.remove("filled", "flash", "denied");
+  if (s.agent) {
+    slot.classList.add("filled");
+    empty.style.display = "none";
+    who.style.display = "block";
+    meta.style.display = "block";
+    who.textContent = s.agent;
+    meta.textContent = "active_agent = partial_response.agent";
+  } else {
+    empty.style.display = "block";
+    who.style.display = "none";
+    meta.style.display = "none";
+  }
+  if (s.flash) slot.classList.add("flash");
+
+  var box = document.getElementById("msgs");
+  if (!s.msgs.length) {
+    box.innerHTML = '<div class="msg">（暂无）</div>';
+  } else {
+    var html = "";
+    for (var i = 0; i < s.msgs.length; i++) {
+      var cls = (i === s.msgs.length - 1 && s.flash) ? "msg act" : "msg";
+      html += '<div class="' + cls + '">' + s.msgs[i] + "</div>";
+    }
+    box.innerHTML = html;
+  }
+
+  var keys = Object.keys(s.cv);
+  document.getElementById("cv").textContent = keys.length
+    ? "{" + keys.map(function (k) { return '"' + k + '": "' + s.cv[k] + '"'; }).join(", ") + "}"
+    : "{}";
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
