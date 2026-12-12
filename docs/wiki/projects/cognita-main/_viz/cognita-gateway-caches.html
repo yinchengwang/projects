@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四个 Cache 在运行一段时间后的占用</title>
+<!-- viz: project=cognita_main feature=topic02
+     source: backend/modules/model_gateway/model_gateway.py#create_cache
+     source: backend/modules/model_gateway/model_gateway.py#ModelGateway
+     kind: collection-state
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --emb:#cfe3e8;--emb-l:#4f8b9d;
+    --llm:#f3c9b8;--llm-l:#c8705c;
+    --rer:#dcd6ea;--rer-l:#7b6a9c;
+    --aud:#d9e8c8;--aud-l:#6b8f3f;
+    --accent:#176b55;--warn:#8a3a28;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+       border:1px solid var(--line);border-radius:8px;background:var(--paper);
+       padding:8px 11px;margin-bottom:12px;font-size:11.5px}
+  .bar label{display:flex;align-items:center;gap:5px;color:#3c5250}
+  .bar input[type=range]{width:150px}
+  .bar b{color:var(--accent);font-family:Consolas,monospace}
+  .bar button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;
+              padding:4px 9px;background:#fff;color:#3c5250;cursor:pointer}
+  .bar button:hover{border-color:#bfe4d7;color:var(--accent)}
+
+  .caches{display:flex;gap:9px;flex-wrap:wrap}
+  .cache{flex:1 1 210px;min-width:190px;border:1px solid var(--line);border-radius:8px;
+         background:#fff;overflow:hidden}
+  .chd{padding:6px 9px;font-size:11px;font-weight:600;display:flex;
+       justify-content:space-between;align-items:baseline;border-bottom:1px solid var(--line)}
+  .chd span:last-child{font-weight:400;font-size:10px;color:var(--muted);
+                       font-family:Consolas,monospace}
+  .slots{padding:6px;display:flex;flex-direction:column;gap:3px;min-height:150px}
+  .slot{height:15px;border-radius:3px;border:1px solid;font-size:9px;line-height:13px;
+        padding:0 5px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
+        font-family:Consolas,monospace;cursor:pointer;position:relative;
+        transition:opacity .15s}
+  .slot.new{animation:pop .4s ease-out}
+  @keyframes pop{from{transform:scale(.88);opacity:.2}to{transform:scale(1);opacity:1}}
+  .slot.evicted{opacity:.3;text-decoration:line-through}
+  .slot.hit{box-shadow:0 0 0 2px #176b55 inset}
+  .c-emb .slot{background:var(--emb);border-color:var(--emb-l)}
+  .c-llm .slot{background:var(--llm);border-color:var(--llm-l)}
+  .c-rer .slot{background:var(--rer);border-color:var(--rer-l)}
+  .c-aud .slot{background:var(--aud);border-color:var(--aud-l)}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:100px;font-size:12px;line-height:1.75}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;word-break:break-all}
+  .detail .m{color:var(--muted);font-size:11px;font-family:Consolas,monospace}
+  .detail em{font-style:normal;color:var(--warn);font-weight:600}
+  .detail code{background:#eef5f3;padding:1px 4px;border-radius:3px;
+               font-family:Consolas,monospace;font-size:11px}
+  .log{margin-top:10px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace;
+       line-height:1.7;max-height:96px;overflow:auto}
+  .log div{border-bottom:1px dotted #e0e9e7;padding:1px 0}
+</style>
+</head>
+<body>
+<h2>四个 Cache、各 50 格、各管一类 —— 装满第 51 个键时谁被挤掉</h2>
+<div class="sub">拖动滑块模拟「新模型不断进来」。观察被挤掉的是哪一个：不是最久未用的，而是最早插入的。</div>
+
+<div class="bar">
+  <label>已请求的模型数 <input type="range" id="n" min="3" max="60" value="12"><b id="nv">12</b></label>
+  <label><input type="checkbox" id="touch" checked> 模拟 LLM 高频命中</label>
+  <button type="button" id="reset">重置</button>
+  <span style="margin-left:auto;color:#8a9a98" id="stat"></span>
+</div>
+
+<div class="caches" id="caches"></div>
+
+<div class="detail" id="detail"></div>
+<div class="log" id="log"></div>
+
+<script>
+var MAX = 50;
+
+// 四个缓存各自独立的模型池。名字带序号，插入顺序就是它们的编号顺序。
+var SPECS = [
+  { id:"emb", cls:"c-emb", title:"_embedder_cache", type:"embedding", prefix:"local-infinity/embed", kind:"模型名" },
+  { id:"llm", cls:"c-llm", title:"_llm_cache",      type:"chat",      prefix:"local-ollama/llm",  kind:"(模型名, stream)" },
+  { id:"rer", cls:"c-rer", title:"_reranker_cache",  type:"reranking", prefix:"local-infinity/rer", kind:"(模型名, top_k)" },
+  { id:"aud", cls:"c-aud", title:"_audio_cache",     type:"audio",     prefix:"faster-whisper/asr",kind:"模型名" }
+];
+
+var state = {};   // id -> { keys:[], evicted:[], hits:Set, lastNew }
+var hits = {};    // id -> 命中次数映射
+
+function reset() {
+  SPECS.forEach(function (s) {
+    state[s.id] = { keys:[], evicted:null, hits:{}, lastNew:null };
+  });
+  document.getElementById("log").innerHTML = "";
+  render();
+}
+
+function keyOf(s, i) {
+  if (s.type === "chat") return s.prefix + "-" + i + " | stream=False";
+  if (s.type === "reranking") return s.prefix + "-" + i + " | top_k=3";
+  return s.prefix + "-" + i;
+}
+
+function build(n, touchTop) {
+  reset();
+  SPECS.forEach(function (s) {
+    var st = state[s.id];
+    for (var i = 1; i <= n; i++) {
+      var k = keyOf(s, i);
+      if (st.keys.length >= MAX) {
+        // Cache.__setitem__: while currsize+1 > maxsize: popitem()
+        // popitem 取 next(iter(__data))，即最早插入的键
+        var gone = st.keys.shift();
+        st.evicted = gone;
+        logLine(s.title + " 满 → popitem() 挤掉最早插入的 " + gone);
+      }
+      st.keys.push(k);
+    }
+    if (touchTop) {
+      // 模拟高频命中：前三个键被访问很多次
+      st.keys.slice(0, 3).forEach(function (k, idx) { st.hits[k] = 800 - idx * 100; });
+      st.lastNew = st.keys[st.keys.length - 1];
+    }
+  });
+  render();
+}
+
+function logLine(t) {
+  var el = document.getElementById("log");
+  var d = document.createElement("div");
+  d.textContent = t;
+  el.appendChild(d);
+  el.scrollTop = el.scrollHeight;
+}
+
+var cachesEl = document.getElementById("caches");
+
+function render() {
+  cachesEl.innerHTML = "";
+  var total = 0;
+  SPECS.forEach(function (s) {
+    var st = state[s.id];
+    total += st.keys.length;
+    var box = document.createElement("div");
+    box.className = "cache " + s.cls;
+
+    var hd = document.createElement("div");
+    hd.className = "chd";
+    hd.innerHTML = "<span>" + s.title + "</span><span>" + st.keys.length + "/50 · " +
+      s.kind + "</span>";
+
+    var slots = document.createElement("div");
+    slots.className = "slots";
+    st.keys.forEach(function (k, idx) {
+      var sl = document.createElement("div");
+      sl.className = "slot" + (k === st.lastNew ? " new" : "") +
+        (st.hits[k] ? " hit" : "");
+      sl.textContent = (idx + 1) + ". " + k;
+      sl.title = st.hits[k]
+        ? "命中 " + st.hits[k] + " 次 —— 但 FIFO 不看这个\n插入序号 " + (idx + 1)
+        : "插入序号 " + (idx + 1);
+      sl.addEventListener("click", function () { showSlot(s, k, idx, st); });
+      slots.appendChild(sl);
+    });
+    if (!st.keys.length) {
+      slots.innerHTML = '<span style="font-size:10.5px;color:#a9b7b5;font-style:italic">空</span>';
+    }
+
+    box.appendChild(hd);
+    box.appendChild(slots);
+    cachesEl.appendChild(box);
+  });
+
+  var shell = (MAX - 0) * 4;
+  document.getElementById("stat").textContent =
+    "总占用 " + total + " / 200 个客户端 · 上限 4×50";
+
+  showDefault(total);
+}
+
+function showDefault(total) {
+  document.getElementById("detail").innerHTML =
+    '<span class="k">四个缓存互不共享</span>' +
+    '<div style="margin-top:4px">' +
+    'embedder 满了不会碰 LLM，reranker 满了不会碰 audio。这是四个 <code>Cache</code> 而不是一个共享缓存的唯一理由：' +
+    '一类模型的容量压力不该传染到另一类。代价是总上限变成 <code>4 × MAX_CACHE_SIZE</code>，' +
+    '而且没有任何跨类型去重——同一段 <code>base_url</code> 被四个不同的客户端各解析一遍。</div>' +
+    '<div class="m">带绿框的条目表示「被高频命中过」。它们的格子仍在最前面，' +
+    '因为 <code>Cache.__getitem__</code> 不做访问重排。</div>' +
+    '<div class="m">总占用 ' + total + ' / 200。滑到 50 以下时不会发生任何淘汰；超过 50 才开始挤出最早插入的键。</div>';
+}
+
+function showSlot(s, k, idx, st) {
+  var n = st.hits[k] || 0;
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + k + "</span>" +
+    '<div class="m">' + s.title + " · 第 " + (idx + 1) + " 个插入的位置</div>" +
+    '<div style="margin-top:4px">命中次数（模拟）：<b>' + n + "</b>" +
+    (n ? '；即使被命中这么多轮，它<em>仍然排在最前面</em>——因为基类 <code>Cache.__getitem__</code> ' +
+         '只做 <code>self.__data[key]</code>，不调用 <code>move_to_end</code>。' +
+         '换成 <code>LRUCache</code> 才会重排。' :
+         '；没被命中过。') + "</div>" +
+    '<div class="m">容量 50 满后再插入新键，<code>__setitem__</code> 的 ' +
+    '<code>while currsize+1 &gt; maxsize</code> 会调 <code>popitem()</code>，' +
+    '而基类没有自己的 <code>popitem</code>，用的 <code>MutableMapping</code> 版本取 ' +
+    '<code>next(iter(__data))</code>——最早插入的那个。</div>' +
+    '<div class="m">被挤掉的客户端不报错、不关闭连接、不打日志；下次取它会静默重建。</div>';
+}
+
+var nEl = document.getElementById("n");
+var touchEl = document.getElementById("touch");
+
+function rebuild() {
+  var n = parseInt(nEl.value, 10);
+  document.getElementById("nv").textContent = n;
+  build(n, touchEl.checked);
+}
+
+nEl.addEventListener("input", rebuild);
+touchEl.addEventListener("change", rebuild);
+document.getElementById("reset").addEventListener("click", function () {
+  nEl.value = 12; rebuild();
+});
+
+rebuild();
+
+window.__viz = {
+  max: MAX,
+  specs: SPECS,
+  state: state,
+  setModels: function (n) { nEl.value = n; rebuild(); },
+  setTouch: function (v) { touchEl.checked = !!v; rebuild(); },
+  get: function () { return state; }
+};
+</script>
+</body>
+</html>

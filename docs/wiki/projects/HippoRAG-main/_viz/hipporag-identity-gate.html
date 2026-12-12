@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两次构造的状态差异：缺 identity 时零副作用失败，改 identity 后旧 manifest 拒用</title>
+<!-- viz: project=hipporag_main feature=index-identity
+     source: src/hipporag/HippoRAG.py#_validate_or_create_index_manifest
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --before:#fdf3e7;--before-line:#d9b98a;--after:#eaf1fb;--after-line:#9db8d9;
+    --ok:#3ba17f;--bad:#c8705c;--accent:#176b55;--hot:#176b55;--dim:#b9c7c3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .lane-lab{font-size:11px;font-weight:700;fill:#3c5250}
+  .col-lab{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .cell rect{stroke-width:1.3}
+  .cell-before rect{fill:var(--before);stroke:var(--before-line)}
+  .cell-after rect{fill:var(--after);stroke:var(--after-line)}
+  .cell-ok rect{fill:#dcebe4;stroke:#8fbfa8}
+  .cell-bad rect{fill:#f7ded7;stroke:#d99a86}
+  .cell text{font-size:10.5px;fill:#173d37}
+  .cell .sub2{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .cell.hot rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 2px rgba(23,107,85,.3))}
+  .cell.dim{opacity:.28}
+  .arrow{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .arrow.hot{stroke:var(--hot);stroke-width:2.3}
+  .arrow-lab{font-size:9px;fill:#7b8f8b}
+  .arrow-lab.hot{fill:var(--hot);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block;white-space:pre-wrap}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.7}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一个 save_dir，两次构造的状态差异</h2>
+<div class="sub">上排是「注入却没给 identity」，下排是「给了 identity 但与旧 manifest 不同」。两条路径都失败，但残留的东西完全不同。</div>
+
+<svg id="diff" viewBox="0 0 780 400"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>这张图要回答的问题</b>：同样是「identity 有问题」，为什么有时目录干净、有时留下一堆空库？
+  答案在两段代码的位置——<b>identity 判据</b>在 <code>os.makedirs</code> 之前，
+  <b>manifest 校验</b>在三个嵌入库造完之后。失败点越靠后，残留越多。
+</div>
+
+<script>
+// 每一行 = 一次构造尝试；列 = 副作用发生的先后阶段
+var STAGES = [
+  { id:"s0", label:"构造函数入口", sub:"形参绑定" },
+  { id:"s1", label:"identity 判据", sub:"两条 ValueError" },
+  { id:"s2", label:"os.makedirs", sub:"working_dir" },
+  { id:"s3", label:"造 llm / graph", sub:"_construct_or_cleanup" },
+  { id:"s4", label:"三个嵌入库", sub:"chunk/entity/fact" },
+  { id:"s5", label:"manifest 比对", sub:"全字典 !=" }
+];
+
+var LANES = [
+  { id:"laneA", label:"A：注入 embedding_model，identity = None", cls:"before" },
+  { id:"laneB", label:"B：后续重试，identity = \"v2\"（旧 manifest 是 v1）", cls:"after" }
+];
+
+var STEPS = [
+  { hl:["s0","s1","laneA"],
+    t:"A 在第 1 阶段就死了",
+    b:"两条判据都在 <code>self.global_config.validate()</code> 之后、<code>os.makedirs</code> 之前。一个变量赋值 <code>self.index_identity = index_identity</code> 加一次 <code>text_preprocessor</code> 兜底，没有任何磁盘写入。所以这次失败是<b>零副作用</b>的。",
+    s:"if index_identity is None and injected_index_producer:\n    raise ValueError(\"index_identity is required when injecting an embedding model, extraction LLM, or text preprocessor.\")" },
+  { hl:["laneA","s2","s3","s4","s5"],
+    t:"A 的后续阶段全部没发生",
+    b:"把灰掉的格子连起来看：working_dir 没建、模型没造、三个库没建、manifest 没比对。删掉这段判断、把 identity 检查挪到 os.makedirs 之后，灰格子就会全部变成实心——所以「位置」这件事本身就是设计的一部分。",
+    s:"self.working_dir = os.path.join(self.global_config.save_dir, f\"{llm_label}_{embedding_label}\")\nif not os.path.exists(self.working_dir): os.makedirs(self.working_dir, exist_ok=True)" },
+  { hl:["laneB","s2","s3","s4"],
+    t:"B 一路走到第 5 阶段才失败",
+    b:"identity 合法，所以 s1 通过；目录被建（已存在则跳过）、LLM 与 graph 造好、三个嵌入库造好并挂到实例上。此时 <code>has_derived_state</code> 可能为真（旧索引有向量），也可能为假（全新目录），这决定了下一个阶段的两条分支。",
+    s:"self.chunk_embedding_store = self._construct_or_cleanup(lambda: get_embedding_store(...))\nself.entity_embedding_store = ...\nself.fact_embedding_store = ..." },
+  { hl:["laneB","s5"],
+    t:"s5 失败：StateConsistencyError，目录不回收",
+    b:"<code>_validate_or_create_index_manifest()</code> 被 try/except 包住，except 里只调 <code>self.close()</code>——<b>close 只关对象，不删目录</b>。所以 B 的门禁比 A 更晚、更脏：working_dir 与三个空子目录都留下了，下次启动还会读到它们。这就是「最便宜的失败放最前面」的实际价值。",
+    s:"try:\n    self._validate_or_create_index_manifest()\nexcept Exception:\n    self.close()\n    raise" }
+];
+
+var svg = document.getElementById("diff");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+var COL_X0 = 176, COL_W = 96, COL_GAP = 4;
+var LANE_Y = { laneA: 78, laneB: 236 };
+var LANE_H = 62;
+
+function colX(i){ return COL_X0 + i * (COL_W + COL_GAP); }
+
+function drawLaneLabel(lane, active){
+  var g = document.createElementNS(NS,"g");
+  var t = document.createElementNS(NS,"text");
+  t.setAttribute("class","lane-lab");
+  t.setAttribute("x","6");
+  t.setAttribute("y", LANE_Y[lane.id] + LANE_H/2 - 6);
+  t.textContent = lane.id === "laneA" ? "A 缺 identity" : "B identity 不一致";
+  if (active.indexOf(lane.id) < 0) t.setAttribute("opacity","0.3");
+  g.appendChild(t);
+  var t2 = document.createElementNS(NS,"text");
+  t2.setAttribute("class","sub2");
+  t2.setAttribute("x","6");
+  t2.setAttribute("y", LANE_Y[lane.id] + LANE_H/2 + 12);
+  t2.setAttribute("font-size","9");
+  t2.setAttribute("fill","#7b8f8b");
+  t2.setAttribute("font-family","Consolas,monospace");
+  t2.textContent = lane.id === "laneA" ? "identity = None" : "identity = \"v2\"";
+  if (active.indexOf(lane.id) < 0) t2.setAttribute("opacity","0.3");
+  g.appendChild(t2);
+  svg.appendChild(g);
+}
+
+function outcome(laneId, stageId){
+  // 返回 {txt, cls, sub}
+  if (laneId === "laneA"){
+    if (stageId === "s0") return { txt:"进入", cls:"cell-before", sub:"20 形参" };
+    if (stageId === "s1") return { txt:"ValueError", cls:"cell-bad", sub:"is required" };
+    return { txt:"未发生", cls:"cell-before", sub:"—" };
+  }
+  if (laneId === "laneB"){
+    if (stageId === "s0") return { txt:"进入", cls:"cell-after", sub:"identity=\"v2\"" };
+    if (stageId === "s1") return { txt:"通过", cls:"cell-ok", sub:"非空 str" };
+    if (stageId === "s2") return { txt:"目录已存在", cls:"cell-after", sub:"exist_ok" };
+    if (stageId === "s3") return { txt:"已造", cls:"cell-after", sub:"_owns_* 置位" };
+    if (stageId === "s4") return { txt:"已造三个", cls:"cell-after", sub:"chunk/entity/fact" };
+    return { txt:"StateConsistencyError", cls:"cell-bad", sub:"mismatch" };
+  }
+  return { txt:"", cls:"", sub:"" };
+}
+
+function drawGrid(active){
+  STAGES.forEach(function(s, i){
+    var t = document.createElementNS(NS,"text");
+    t.setAttribute("class","col-lab");
+    t.setAttribute("x", colX(i) + 4);
+    t.setAttribute("y", 52);
+    t.textContent = s.label;
+    svg.appendChild(t);
+    var t2 = document.createElementNS(NS,"text");
+    t2.setAttribute("class","col-lab");
+    t2.setAttribute("x", colX(i) + 4);
+    t2.setAttribute("y", 64);
+    t2.setAttribute("fill","#a9b7b4");
+    t2.textContent = s.sub;
+    svg.appendChild(t2);
+  });
+
+  LANES.forEach(function(lane){
+    var y = LANE_Y[lane.id];
+    drawLaneLabel(lane, active);
+    STAGES.forEach(function(s, i){
+      var o = outcome(lane.id, s.id);
+      var g = document.createElementNS(NS,"g");
+      var hot = active.indexOf(s.id) >= 0 && active.indexOf(lane.id) >= 0;
+      var cls = "cell " + o.cls + (hot ? " hot" : "");
+      if (active.indexOf(lane.id) < 0) cls += " dim";
+      g.setAttribute("class", cls);
+      var r = document.createElementNS(NS,"rect");
+      r.setAttribute("x", colX(i));
+      r.setAttribute("y", y);
+      r.setAttribute("width", COL_W);
+      r.setAttribute("height", LANE_H);
+      r.setAttribute("rx", 6);
+      g.appendChild(r);
+      var t = document.createElementNS(NS,"text");
+      t.setAttribute("x", colX(i) + 7);
+      t.setAttribute("y", y + 26);
+      t.textContent = o.txt;
+      g.appendChild(t);
+      var s2 = document.createElementNS(NS,"text");
+      s2.setAttribute("class","sub2");
+      s2.setAttribute("x", colX(i) + 7);
+      s2.setAttribute("y", y + 44);
+      s2.textContent = o.sub;
+      g.appendChild(s2);
+      svg.appendChild(g);
+
+      if (i > 0 && o.txt !== "未发生"){
+        var arrow = document.createElementNS(NS,"path");
+        var ax = colX(i - 1) + COL_W, ay = y + LANE_H/2;
+        var bx = colX(i), by = y + LANE_H/2;
+        arrow.setAttribute("class","arrow");
+        arrow.setAttribute("d","M" + ax + "," + ay + " L" + (bx - 3) + "," + by);
+        arrow.setAttribute("stroke","#a8c4be");
+        svg.appendChild(arrow);
+        var tri = document.createElementNS(NS,"path");
+        tri.setAttribute("d","M" + bx + "," + by + " l-5,-3 l0,6 z");
+        tri.setAttribute("fill","#a8c4be");
+        svg.appendChild(tri);
+      }
+    });
+  });
+
+  // 残留行
+  var resid = document.createElementNS(NS,"text");
+  resid.setAttribute("x", 6);
+  resid.setAttribute("y", 360);
+  resid.setAttribute("font-size","10.5");
+  resid.setAttribute("fill","#7b8f8b");
+  resid.textContent = "失败后磁盘残留：A = 无；B = working_dir + chunk/entity/fact_embeddings 三个空目录（close 只关对象，不删目录）";
+  svg.appendChild(resid);
+}
+
+function render(){
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  drawGrid(s.hl);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.t + '</div>' +
+    '<div class="body">' + s.b + '</div>' +
+    '<div class="sym">' + s.s.replace(/&/g,"&amp;").replace(/</g,"&lt;") + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").onclick = function(){ if (cur>0){ cur--; render(); } };
+document.getElementById("next").onclick = function(){ if (cur<STEPS.length-1){ cur++; render(); } };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+
+render();
+window.__viz = {
+  stages: STAGES, lanes: LANES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

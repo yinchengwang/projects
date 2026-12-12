@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两处拒绝发生在两个时刻：启动期缺 key 与取实例期未注册</title>
+<!-- viz: project=cognita_main feature=topic02
+     source: backend/modules/model_gateway/model_gateway.py#_initialize_models
+     source: backend/modules/model_gateway/model_gateway.py#get_embedder_from_model_config
+     kind: flow-chart
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d9e8c8;--ok-l:#6b8f3f;
+    --no:#f3c9b8;--no-l:#c8705c;
+    --q:#f4dfae;--q-l:#c49a3f;
+    --step:#cfe3e8;--step-l:#4f8b9d;
+    --accent:#176b55;--warn:#8a3a28;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .tabs{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .tabs button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+               padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .tabs button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .tabs button.act{background:#176b55;border-color:#176b55;color:#fff}
+
+  .canvas{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:12px 10px}
+  .row{display:flex;gap:9px;align-items:stretch;margin-bottom:9px;flex-wrap:wrap}
+  .node{flex:1 1 190px;min-width:165px;border:1px solid;border-radius:7px;padding:7px 9px;
+        font-size:11px;line-height:1.55;position:relative}
+  .node .t{font-family:Consolas,monospace;font-size:10.5px;font-weight:700;
+           word-break:break-all;display:block;margin-bottom:2px}
+  .node .d{color:#42595a;font-size:10.5px}
+  .n-step{background:var(--step);border-color:var(--step-l)}
+  .n-q{background:var(--q);border-color:var(--q-l)}
+  .n-ok{background:var(--ok);border-color:var(--ok-l)}
+  .n-no{background:var(--no);border-color:var(--no-l)}
+  .node.dim{opacity:.3}
+  .node.on{box-shadow:0 0 0 2px var(--accent)}
+  .arrow{flex:0 0 22px;align-self:center;text-align:center;color:#a9b7b5;font-size:14px}
+  .badge{position:absolute;top:5px;right:7px;font-size:9px;color:#8a9a98;
+         font-family:"Segoe UI",sans-serif}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:#fff;
+          padding:11px 13px;min-height:108px;font-size:12px;line-height:1.75}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;word-break:break-all}
+  .detail .m{color:var(--muted);font-size:11px;font-family:Consolas,monospace}
+  .detail em{font-style:normal;color:var(--warn);font-weight:600}
+  .detail code{background:#eef5f3;padding:1px 4px;border-radius:3px;
+               font-family:Consolas,monospace;font-size:11px}
+
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两条拒绝路径不在一起：一个在 import 期，一个在调用点</h2>
+<div class="sub">切一条路径看它经过哪些判定。虚线框表示这条路径上<em>没有</em>的检查——它们是最容易以为存在的东西。</div>
+
+<div class="tabs">
+  <button type="button" data-p="boot" class="act">① 启动：provider 缺 key</button>
+  <button type="button" data-p="miss" >② 取实例：名字未注册</button>
+  <button type="button" data-p="hit"  >③ 取实例：命中缓存</button>
+  <button type="button" data-p="empty">④ 不需要 key 的 provider</button>
+</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="legend">
+  <span><i class="sw" style="background:#cfe3e8;border-color:#4f8b9d"></i>步骤</span>
+  <span><i class="sw" style="background:#f4dfae;border-color:#c49a3f"></i>判定</span>
+  <span><i class="sw" style="background:#d9e8c8;border-color:#6b8f3f"></i>通过</span>
+  <span><i class="sw" style="background:#f3c9b8;border-color:#c8705c"></i>抛异常</span>
+</div>
+
+<div class="note">
+  <b>最容易混的一点：</b>「缺 API key」与「模型名没注册」是两种完全不同的失败，发生在生命周期的两端。
+  前者的判据是<em>环境变量</em>，后者的判据是<em>配置里的列表</em>；前者让进程起不来，后者让一个请求 500。
+  把这两件事当成一件事，排查时会去翻错的文件。
+</div>
+
+<div class="detail" id="detail"></div>
+
+<script>
+var PATHS = {
+  boot: [
+    { c:"step", t:"model_gateway = ModelGateway()", d:"模块最后一行。任何 import 都触发。", id:"b1" },
+    { c:"step", t:"open(settings.MODELS_CONFIG_PATH)", d:"yaml.safe_load，文件不存在则 FileNotFoundError（不是 ValueError）。", id:"b2" },
+    { c:"step", t:"ModelProviderConfig.model_validate(item)", d:"逐条校验：provider_name / api_format / api_key_env_var 三个必填。", id:"b3" },
+    { c:"q",    t:"api_key_env_var 是真值？", d:"空串 → 整段跳过，不查环境。", id:"b4" },
+    { c:"q",    t:"os.environ.get(name) 真值？", d:"取不到返回 None，取到空串返回 ''；两者都假。", id:"b5" },
+    { c:"no",   t:"raise ValueError(...)", d:"「Environment variable X not set. Cannot initialize the model gateway.」进程死，任何模型都不可用。", id:"b6" },
+    { c:"ok",   t:"_register_models(provider_config)", d:"全名入映射、ModelConfig 入四个列表之一。", id:"b7" }
+  ],
+  miss: [
+    { c:"step", t:"get_embedder_from_model_config(name)", d:"四个取实例方法骨架相同，这里以 embedder 为例。", id:"m1" },
+    { c:"q",    t:"name in self._embedder_cache ?", d:"只查缓存字典，没有锁。", id:"m2" },
+    { c:"q",    t:"name in model_name_to_provider_config ?", d:"这才是「注册过没有」的唯一判据。", id:"m3" },
+    { c:"no",   t:"raise ValueError(f\"Model {name} not registered in the model gateway.\")", d:"在调用点抛，不是启动期。此时进程一直活着、前端模型列表照常返回。", id:"m4" },
+    { c:"step", t:"api_key = self._get_api_key(provider_config)", d:"此时再读环境变量——但启动期已经保证过它非空，所以这一步不可能失败。", id:"m5" },
+    { c:"step", t:"model_id = \"/\".join(name.split(\"/\")[1:])", d:"把 provider 前缀切掉，剩下的全留下。", id:"m6" },
+    { c:"step", t:"self._embedder_cache[name] = OpenAIEmbeddings(...)", d:"构造客户端；miss 路径的开销全在这一行。", id:"m7" }
+  ],
+  hit: [
+    { c:"step", t:"get_llm_from_model_config(model_config, stream)", d:"以 LLM 为例，键是二元组。", id:"h1" },
+    { c:"step", t:"cache_key = (model_config.name, stream)", d:"stream 进键，所以流式与非流式是两个实例。", id:"h2" },
+    { c:"q",    t:"cache_key in self._llm_cache ?", d:"Cache.__contains__ 就是 key in self.__data。", id:"h3" },
+    { c:"ok",   t:"return self._llm_cache[cache_key]", d:"命中路径到此结束：不读注册表、不读环境变量、不碰 YAML。", id:"h4" },
+    { c:"step", t:"（对照）不命中时才会走 ③ 那条完整路径", d:"所以「进程起来后改环境里的 key」是无效操作——对象已经建好了。", id:"h5" }
+  ],
+  empty: [
+    { c:"step", t:"api_key_env_var: \"\"", d:"YAML 里显式写成空串。缺键不是这个意思——缺键是 pydantic 报 Field required。", id:"e1" },
+    { c:"q",    t:"if provider_config.api_key_env_var:", d:"空串为假，整段跳过。", id:"e2" },
+    { c:"ok",   t:"不需要任何环境变量，直接注册", d:"faster-whisper 与 local-ollama 走这条路。", id:"e3" },
+    { c:"step", t:"_get_api_key 返回字面量 \"EMPTY\"", d:"注意：不是空串、不是 None，是一个看起来像密钥的非空字符串。", id:"e4" },
+    { c:"step", t:"Authorization: Bearer EMPTY", d:"InfinityRerankerSvc 的 if self.api_key: 判真；ChatOpenAI 原样放进请求头。", id:"e5" },
+    { c:"q",    t:"服务端会忽略这个假密钥吗？", d:"网关无法知道。它把这个决定交给 api_key_env_var 写不写。", id:"e6" }
+  ]
+};
+
+var EXTRA = {
+  boot: { id:"b8", c:"dim", t:"（这条路径上没有「模型名是否注册」的检查）",
+          d:"启动期只验 key 与字段形状，不验模型名是否被供应商支持。" },
+  miss: { id:"m8", c:"dim", t:"（这条路径上没有「key 是否还在」的检查）",
+          d:"启动期验过一次，之后再不验。吊销的 key 只会表现为一次 401。" },
+  hit:  { id:"h6", c:"dim", t:"（这条路径上没有淘汰策略的可见痕迹）",
+          d:"FIFO 淘汰静默发生，不报错、不打日志。" },
+  empty:{ id:"e7", c:"dim", t:"（这条路径上没有「假密钥会失败」的保证）",
+          d:"EMPTY 可能被接受、也可能被拒，取决于服务端实现。" }
+};
+
+var DETAIL = {
+  b1:"<span class='k'>import 期就是校验期</span><div class='m'>没有 get_model_gateway() 工厂，所以也没有「按用例隔离」的入口。</div>",
+  b2:"<span class='k'>open() 是唯一真实读盘的地方</span><div class='m'>路径由 Settings 转成绝对路径，但存在性从来没人查过。</div>",
+  b3:"<span class='k'>三个必填字段</span><div class='m'>api_format 必填但全仓无人读取；api_key_env_var 必填且决定启动成败。</div>",
+  b4:"<span class='k'>空串才是「不需要钥匙」的写法</span><div class='m'>缺键会先在 model_validate 阶段炸掉，走不到这个判定。</div>",
+  b5:"<span class='k'>「存在但为空」与「不存在」同一件事</span><div class='m'>docker-compose 的 ${VAR} 在宿主机未设时传入空串，同样触发。</div>",
+  b6:"<span class='k'>一个用不上的 provider 也能拦住整个进程</span><div class='m'>不要某个 provider 的唯一表达方式是从 YAML 里删掉它。</div>",
+  b7:"<span class='k'>全名拼接发生在这里</span><div class='m'>provider_name + '/' + model_id；同名时后写覆盖先写，但两个 ModelConfig 都留在列表里。</div>",
+  m1:"<span class='k'>四个方法骨架相同</span><div class='m'>区别只在缓存键形状与构造参数。</div>",
+  m2:"<span class='k'>先查缓存再查注册表</span><div class='m'>顺序决定了「已缓存的实例不会因为注册表变化而失效」。</div>",
+  m3:"<span class='k'>第二道判据是配置里的名单</span><div class='m'>这个字典在 __init__ 里定型，之后只读。</div>",
+  m4:"<span class='k'>运行期异常，不是启动期</span><div class='m'>用户拼错模型名时，报错出现在这次请求上，而模型列表接口照常 200。</div>",
+  m5:"<span class='k'>这里读 key 只是取值</span><div class='m'>启动期已保证它非空，所以运行期不会因为缺 key 抛错。</div>",
+  m6:"<span class='k'>斜杠在这里被切开</span><div class='m'>三段名（truefoundry/openai-main/gpt-4o）切完是 openai-main/gpt-4o。</div>",
+  m7:"<span class='k'>miss 路径的全部开销</span><div class='m'>解析 base_url、装配认证头、建 httpx 客户端。</div>",
+  h1:"<span class='k'>LLM 是唯一吃 ModelConfig.parameters 的一类</span><div class='m'>temperature 缺省 0.1、max_tokens 缺省 1024。</div>",
+  h2:"<span class='k'>streaming 是构造参数，改不了</span><div class='m'>所以它必须进键，一个模型因此可能占两格。</div>",
+  h3:"<span class='k'>命中判定只碰一次字典</span><div class='m'>基类 Cache 的 __contains__ 没有副作用。</div>",
+  h4:"<span class='k'>命中路径的三不碰</span><div class='m'>不碰配置、不碰环境变量、不碰注册表。这是缓存的意义，也是「改环境无效」的原因。</div>",
+  h5:"<span class='k'>对照价值</span><div class='m'>把命中路径与 miss 路径并排看，才知道缓存的边界在哪。</div>",
+  e1:"<span class='k'>空串 vs 缺键</span><div class='m'>两种写法在 YAML 里长得像，行为差一个异常类型。</div>",
+  e2:"<span class='k'>真值判定</span><div class='m'>api_key_env_var 在真值位置，空串为假。</div>",
+  e3:"<span class='k'>不需要 key 的 provider</span><div class='m'>内网推理服务常是这一类。</div>",
+  e4:"<span class='k'>EMPTY 是哨兵不是空值</span><div class='m'>它会被原样放进 Authorization 头。</div>",
+  e5:"<span class='k'>假密钥真的发出去了</span><div class='m'>四类客户端都不做特殊处理。</div>",
+  e6:"<span class='k'>这个不确定性是设计上的</span><div class='m'>网关把「服务端要不要钥匙」这件事推给了配置作者。</div>"
+};
+
+var cur = "boot";
+var sel = null;
+
+function render() {
+  var canvas = document.getElementById("canvas");
+  canvas.innerHTML = "";
+  var rows = PATHS[cur];
+
+  // 按 step/q 与 ok/no 分层：这里简单地每两三个一行
+  var i = 0;
+  while (i < rows.length) {
+    var row = document.createElement("div");
+    row.className = "row";
+    // 一行放 2 个（判定节点单独成行更清楚）
+    var take = (rows[i].c === "q" || rows[i].c === "no" || rows[i].c === "ok") ? 1 : 2;
+    for (var j = 0; j < take && i < rows.length; j++, i++) {
+      var n = rows[i];
+      var d = document.createElement("div");
+      d.className = "node n-" + n.c + (sel === n.id ? " on" : "");
+      d.innerHTML = "<span class='t'>" + n.t + "</span><span class='d'>" + n.d + "</span>";
+      d.setAttribute("data-id", n.id);
+      d.addEventListener("click", function (ev) { sel = ev.currentTarget.getAttribute("data-id"); renderDetail(); syncOn(); });
+      row.appendChild(d);
+      if (j === 0 && take > 1 && i + 1 < rows.length) {
+        var a = document.createElement("div");
+        a.className = "arrow"; a.textContent = "\u2192";
+        row.appendChild(a);
+      }
+    }
+    canvas.appendChild(row);
+  }
+
+  var ex = EXTRA[cur];
+  var er = document.createElement("div");
+  er.className = "row";
+  var ed = document.createElement("div");
+  ed.className = "node n-step dim";
+  ed.style.flex = "1 1 100%";
+  ed.innerHTML = "<span class='t'>" + ex.t + "</span><span class='d'>" + ex.d + "</span>";
+  ed.addEventListener("click", function () { sel = ex.id; renderDetail(); syncOn(); });
+  er.appendChild(ed);
+  canvas.appendChild(er);
+
+  document.querySelectorAll(".tabs button").forEach(function (b) {
+    b.className = (b.getAttribute("data-p") === cur ? "act" : "");
+  });
+  syncOn();
+  if (!sel) showDefault();
+}
+
+function syncOn() {
+  document.querySelectorAll(".node").forEach(function (n) {
+    var id = n.getAttribute("data-id");
+    if (id === sel) n.classList.add("on"); else n.classList.remove("on");
+  });
+}
+
+function showDefault() {
+  var txt = {
+    boot: "启动期只回答一个问题：这份 YAML 的每个 provider 都拿到钥匙了吗？它不回答「模型名对不对」「服务通不通」「模型支持什么能力」。",
+    miss: "取实例期只回答一个问题：这个名字在映射里吗？它不回答「缓存还在不在」「key 还有效吗」「供应商认不认这个模型」。",
+    hit:  "命中路径短到只有两行有效代码。理解它的最好方式是记住它不碰什么。",
+    empty:"空串 api_key_env_var 这条路上，唯一值得记的是返回值不是空值而是一个哨兵字符串。"
+  }[cur];
+  document.getElementById("detail").innerHTML =
+    "<span class='k'>点任一节点看细节</span><div style='margin-top:4px'>" + txt + "</div>";
+}
+
+function renderDetail() {
+  var el = document.getElementById("detail");
+  if (!sel) { showDefault(); return; }
+  el.innerHTML = DETAIL[sel] || "<span class='k'>" + sel + "</span>";
+}
+
+document.querySelectorAll(".tabs button").forEach(function (b) {
+  b.addEventListener("click", function () {
+    cur = b.getAttribute("data-p");
+    sel = null;
+    render();
+  });
+});
+
+render();
+
+window.__viz = {
+  paths: PATHS,
+  extra: EXTRA,
+  setPath: function (p) { cur = p; sel = null; render(); },
+  select: function (id) { sel = id; renderDetail(); syncOn(); },
+  get: function () { return { path: cur, sel: sel }; }
+};
+</script>
+</body>
+</html>

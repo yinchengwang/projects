@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>index_manifest.json 的四类生产者身份与 13 键向量空间指纹</title>
+<!-- viz: project=hipporag_main feature=index-identity
+     source: src/hipporag/utils/state_utils.py#validate_or_create_index_manifest
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --auto:#eaf1fb;--auto-line:#9db8d9;--human:#fdf3e7;--human-line:#d9b98a;
+    --null:#f4f5f7;--null-line:#cfd6e0;--ok:#3ba17f;--bad:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .wrap{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+  .pane{flex:1 1 340px;min-width:300px}
+  .pane h3{font-size:12px;margin:0 0 6px;color:#3c5250;font-weight:700}
+  .json{background:#20302e;color:#d7e6e1;border-radius:9px;padding:11px 13px;
+        font:11px/1.65 Consolas,"Courier New",monospace;white-space:pre;overflow-x:auto}
+  .json .k{color:#8fd2b8}
+  .json .s{color:#e7c98a}
+  .json .n{color:#9fb8d9}
+  .json .nullv{color:#8a9a98}
+  .json .hit{background:#3c6b58;border-radius:3px;padding:0 2px}
+  .json .grp{color:#7fbfa5;font-weight:700}
+  table{border-collapse:collapse;width:100%;font-size:10.5px}
+  td,th{border:1px solid var(--line);padding:3px 6px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:700;color:#3c5250}
+  tr.rowhi td{background:#eef7f2}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.7}
+  .note b{color:#5d716e}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#7b8f8b;margin-bottom:8px;flex-wrap:wrap}
+  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+</style>
+</head>
+<body>
+<h2>manifest 里的四格人/机分工与 13 键向量指纹</h2>
+<div class="sub">左栏是 working_dir/index_manifest.json 的真实结构，右栏是 13 个 embedding 键。逐格高亮，看清哪一格是系统算的、哪一格必须人填。</div>
+
+<div class="legend">
+  <span><i class="sw" style="background:#eaf1fb;border:1px solid #9db8d9"></i>系统自动算（类身份）</span>
+  <span><i class="sw" style="background:#fdf3e7;border:1px solid #d9b98a"></i>人填（index_identity）</span>
+  <span><i class="sw" style="background:#f4f5f7;border:1px solid #cfd6e0"></i>条件下为 null</span>
+</div>
+
+<div class="wrap">
+  <div class="pane">
+    <h3>index_manifest.json（schema_version = 4）</h3>
+    <div class="json" id="json"></div>
+  </div>
+  <div class="pane">
+    <h3>embedding 身份的 13 个键</h3>
+    <table id="tbl"></table>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>这张图要回答的问题</b>：既然有 13 键自动指纹，为什么还必须人填 index_identity？
+  因为 13 键全部来自 <b>BaseConfig 字段</b>，而注入的组件绕开了配置——它既不在 13 键里，
+  类身份又只剩一个类名。<b>橙色那一格</b>就是唯一的兜底。
+</div>
+
+<script>
+var ROWS = [
+  ["provider","config.embedding_provider","换 provider 等于换实现"],
+  ["model_name","config.embedding_model_name","最直觉的一格"],
+  ["base_url","config.embedding_base_url","换端点等于换服务"],
+  ["azure_endpoint","config.azure_embedding_endpoint","仅 Azure 路径有值"],
+  ["azure_api_version","azure_embedding_api_version 或回落 azure_api_version","函数内回落"],
+  ["azure_deployment","azure_embedding_deployment 或回落 embedding_model_name","有专门回归测试"],
+  ["normalized","config.embedding_return_as_normalized","直接改余弦相似度"],
+  ["max_sequence_length","config.embedding_max_seq_len","截断长度变则长文向量变"],
+  ["dtype","config.embedding_model_dtype","fp16 与 fp32 不逐位相等"],
+  ["vector_store_type","config.vector_store_type","决定下面两个指纹是否计算"],
+  ["vector_store_namespace","config.vector_store_namespace","显式命名空间原样进指纹"],
+  ["vector_store_namespace_fingerprint","resolve_vector_store_namespace() 的 SHA256","parquet 下为 null"],
+  ["vector_store_endpoint_fingerprint","qdrant/chroma/milvus 连接串的 SHA256","parquet 下为 null"]
+];
+
+var STEPS = [
+  { grp:"components", rows:[0],
+    t:"components 四格：三格机器算，一格人填",
+    b:"embedding_model 那格有 <code>if ... is not None</code> 守卫，离线模式下写 null；extraction_llm 与 text_preprocessor 没有守卫，因为任何模式下都非 None（预处理器永远兜底成 TextPreprocessor）。第四格 explicit_identity 原样抄构造参数，可能是 null。",
+    hi:["components","explicit_identity"] },
+  { grp:"components", rows:[1,2,3],
+    t:"类身份只有 __module__ + __qualname__",
+    b:"component_class_identity 两行实现，不读实例状态。同一个类名下的两种实例（不同维度、不同权重版本）class identity 完全相同——这正是显式 identity 存在的理由。用 __qualname__ 而不是 __name__，是为了让嵌套类也能区分。",
+    hi:["embedding_model","extraction_llm","text_preprocessor"] },
+  { grp:"embedding", rows:[0,1,2],
+    t:"13 键全部来自 BaseConfig",
+    b:"这 13 格描述「向量空间」。注意 azure_api_version 与 azure_deployment 两格有回落逻辑：只有当 azure_embedding_endpoint 非 None 时才算，且分别回落到 azure_api_version 与 embedding_model_name。所以不下 Azure 时这两格是 null。",
+    hi:["embedding"] },
+  { grp:"tail", rows:[3,4,5,6,7,8,9,10,11,12],
+    t:"两个 SHA256 指纹与后端相关的 null",
+    b:"vector_store_namespace_fingerprint 只在 store_type != \"parquet\" 时计算，因为 parquet 把文件放 working_dir 下、目录即命名空间；endpoint_fingerprint 按后端拼不同元组再 sort_keys 哈希。所以 13 格里有两格在后端不同时为 null——manifest 的「相等」判断是在同一后端内成立的。",
+    hi:["vector_store_namespace_fingerprint","vector_store_endpoint_fingerprint","graph_construction"] }
+];
+
+var JSON_TMPL = [
+  '<span class="grp">{</span>',
+  '  <span class="k">"schema_version"</span>: <span class="n">4</span>,',
+  '  <span class="k">"rag_type"</span>: <span class="s">"hipporag"</span>,',
+  '  <span class="k">"text_normalization"</span>: <span class="s">"unicode_alnum_casefold_v1"</span>,',
+  '  <span class="k">"embedding"</span>: { <span class="nullv">… 13 键，见右栏 …</span> },',
+  '  <span class="k">"components"</span>: {',
+  '    <span class="k">"embedding_model"</span>: <span class="s">"…ConfigurableEmbeddingModel"</span>,   <span class="nullv">// 离线为 null</span>',
+  '    <span class="k">"extraction_llm"</span>: <span class="s">"…CloseTracker"</span>,',
+  '    <span class="k">"text_preprocessor"</span>: <span class="s">"hipporag.preprocessing.TextPreprocessor"</span>,',
+  '    <span class="k">"explicit_identity"</span>: <span class="s">"components-v1"</span>          <span class="nullv">// ← 人填的那一格</span>',
+  '  },',
+  '  <span class="k">"openie"</span>: { <span class="nullv">identity + producer，也带 explicit_identity</span> },',
+  '  <span class="k">"graph_construction"</span>: { <span class="nullv">synonymy_edge_topk / sim_threshold / schema</span> },',
+  '  <span class="k">"is_directed_graph"</span>: <span class="n">true</span>',
+  '}'
+];
+
+var cur = 0;
+
+function renderJson(hi){
+  var out = JSON_TMPL.join("\n");
+  // mark the JSON line hosting a highlighted key
+  var lines = out.split("\n");
+  lines = lines.map(function(ln){
+    for (var i=0;i<hi.length;i++){
+      if (ln.indexOf('"' + hi[i] + '"') >= 0){
+        return '<span class="hit">' + ln + '</span>';
+      }
+    }
+    return ln;
+  });
+  document.getElementById("json").innerHTML = lines.join("\n");
+}
+
+function renderTable(activeRows){
+  var html = '<tr><th style="width:30%">键</th><th style="width:34%">取值来源</th><th>含义</th></tr>';
+  ROWS.forEach(function(r, i){
+    var cls = activeRows.indexOf(i) >= 0 ? ' class="rowhi"' : '';
+    var style = '';
+    if (activeRows.indexOf(i) >= 0) style = ' style="background:#eaf1fb"';
+    if (activeRows.indexOf(i) >= 0 && r[0].indexOf('fingerprint') >= 0) style = ' style="background:#f4f5f7"';
+    html += '<tr' + cls + '><td' + style + '><code>' + r[0] + '</code></td><td' + style + '>' + r[1] + '</td><td' + style + '>' + r[2] + '</td></tr>';
+  });
+  document.getElementById("tbl").innerHTML = html;
+}
+
+function render(){
+  var s = STEPS[cur];
+  renderJson(s.hi);
+  renderTable(s.rows);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.t + '</div><div class="body">' + s.b + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").onclick = function(){ if (cur>0){ cur--; render(); } };
+document.getElementById("next").onclick = function(){ if (cur<STEPS.length-1){ cur++; render(); } };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
