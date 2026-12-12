@@ -35,7 +35,7 @@ Artemis 的解法是**在重载链上注水**：每一个旧重载在委托给"�
 
 ## 一句话职责
 
-`ActiveMQServerImpl` 用一个 21 个方法的 `createQueue` 家族，把"调用者只说了六个参数"和"队列有二十多个可配置字段"这两件事接起来：18 个旧重载各自从 `AddressSettings` 直读一批字段并向下补参数，1 个桥接重载把 25 个参数折成 `QueueConfiguration`，2 个入口方法接收现成的 `QueueConfiguration`；终端方法 `createQueue(QueueConfiguration, boolean)` 负责查重、补动态默认、必要时建地址、生成 ID、造队列、落绑定、注册管理、触发插件与回调——**默认值按"来源"分三层注入（重载层直读、动态默认按地址匹配、静态默认按常量），每层只填空值，越靠后越兜底**。
+`ActiveMQServerImpl` 用一个 21 个方法的 `createQueue` 家族，把"调用者只说了六个参数"和"队列有二十多个可配置字段"这两件事接起来：18 个旧重载里 11 个从 `AddressSettings` 直读一批字段并向下补参数、7 个只做参数搬移，1 个 26 参桥接重载把参数表折成 `QueueConfiguration`，2 个入口方法接收现成的 `QueueConfiguration`；终端方法 `createQueue(QueueConfiguration, boolean)` 负责查重、补动态默认、必要时建地址、生成 ID、造队列、落绑定、注册管理、触发插件与回调——**默认值按"来源"分三层注入（重载层直读、动态默认按地址匹配、静态默认按常量），每层只填空值，越靠后越兜底**。
 
 ## 机制是什么
 
@@ -68,7 +68,7 @@ Artemis 的解法是**在重载链上注水**：每一个旧重载在委托给"�
 
 ### 一个字段一格：可空的三态
 
-`QueueConfiguration` 有 26 个可空字段（`Long id`、`SimpleString name`、`SimpleString address`、`RoutingType routingType`、`SimpleString filterString`、`Boolean durable`、`SimpleString user`、`Integer maxConsumers`、`Boolean exclusive`、`Boolean groupRebalance`、`Boolean groupRebalancePauseDispatch`、`Integer groupBuckets`、`SimpleString groupFirstKey`、`Boolean lastValue`、`SimpleString lastValueKey`、`Boolean nonDestructive`、`Boolean purgeOnNoConsumers`、`Boolean enabled`、`Integer consumersBeforeDispatch`、`Long delayBeforeDispatch`、`Integer consumerPriority`、`Boolean autoDelete`、`Long autoDeleteDelay`、`Long autoDeleteMessageCount`、`Long ringSize`、`Boolean configurationManaged`、`Boolean temporary`、`Boolean autoCreateAddress`、`Boolean internal`、`Boolean _transient`、`Boolean autoCreated`、`Boolean fqqn`），全部用包装类型而不是基本类型。这不是风格问题，是这套机制的地基：**`null` 表示"调用方没说"，`false`/`0` 表示"调用方说了，就是不要"**。
+`QueueConfiguration` 有 32 个可空字段（`Long id`、`SimpleString name`、`SimpleString address`、`RoutingType routingType`、`SimpleString filterString`、`Boolean durable`、`SimpleString user`、`Integer maxConsumers`、`Boolean exclusive`、`Boolean groupRebalance`、`Boolean groupRebalancePauseDispatch`、`Integer groupBuckets`、`SimpleString groupFirstKey`、`Boolean lastValue`、`SimpleString lastValueKey`、`Boolean nonDestructive`、`Boolean purgeOnNoConsumers`、`Boolean enabled`、`Integer consumersBeforeDispatch`、`Long delayBeforeDispatch`、`Integer consumerPriority`、`Boolean autoDelete`、`Long autoDeleteDelay`、`Long autoDeleteMessageCount`、`Long ringSize`、`Boolean configurationManaged`、`Boolean temporary`、`Boolean autoCreateAddress`、`Boolean internal`、`Boolean _transient`、`Boolean autoCreated`、`Boolean fqqn`），全部用包装类型而不是基本类型。这不是风格问题，是这套机制的地基：**`null` 表示"调用方没说"，`false`/`0` 表示"调用方说了，就是不要"**。
 
 `QueueConfigurationUtils.applyStaticDefaults` 的 javadoc 把理由写得很直白：静态默认值不直接写在 `QueueConfiguration` 的字段初始化里，因为 `null` 是"判断字段有没有被显式设置过"的唯一手段，管理操作序列化 JSON 时靠它决定哪些字段要省略。
 
@@ -80,13 +80,13 @@ Artemis 的解法是**在重载链上注水**：每一个旧重载在委托给"�
 |---|---|---|---|---|
 | 重载层 | 18 个旧 `createQueue` | `AddressSettings` 直读 | 进参数表之前 | 17 个字段（见下） |
 | 动态层 | `applyDynamicDefaults` | `getMatch(地址)` 的 `AddressSettings` | 终端方法查重之后 | 18 个字段，只填 null |
-| 静态层 | `applyStaticDefaults` | `ActiveMQDefaultConfiguration` 常量 | `QueueImpl` 构造与日志解码 | 18 个字段，只填 null |
+| 静态层 | `applyStaticDefaults` | `ActiveMQDefaultConfiguration` 常量 | `QueueImpl` 构造与日志解码 | 19 个字段，只填 null |
 
 重载层补的 17 个字段是：`maxConsumers`、`purgeOnNoConsumers`、`autoCreateAddress`、`routingType`、`exclusive`、`groupRebalance`、`groupBuckets`、`groupFirstKey`、`lastValue`、`lastValueKey`、`nonDestructive`、`consumersBeforeDispatch`、`delayBeforeDispatch`、`ringSize`、`autoDelete`、`autoDeleteDelay`、`autoDeleteMessageCount`。
 
 动态层补的 18 个字段多一个 `groupRebalancePauseDispatch`（重载层从不补它，所以短签名重载建出来的队列，`groupRebalancePauseDispatch` 永远走动态层），并且 `autoDelete` 那条判断比重载层复杂——它多了 `!config.isConfigurationManaged()` 这一项短路条件。
 
-静态层补的 18 个字段里，有 `enabled` 与 `internal` 是动态层完全不碰的：`AddressSettings` 里没有"默认启用"这种配置项，一个队列启不启用只由代码决定。
+静态层补的 19 个字段与动态层那 18 个大面积重叠，两处不对称值得记：`enabled` 与 `internal` 只有静态层补，`AddressSettings` 里没有"默认启用"这种配置项；反过来 `autoCreateAddress` 只有动态层补，`ActiveMQDefaultConfiguration` 里没有对应的常量，所以它一旦遗漏就会在终端方法的自动拆箱处炸掉。
 
 ### 落到常量上的具体数值
 
@@ -118,21 +118,23 @@ Artemis 的解法是**在重载链上注水**：每一个旧重载在委托给"�
 
 ## 怎么实现的
 
-### 第一步：18 个旧重载各自决定补哪几个洞
+### 第一步：18 个旧重载里，11 个补值、7 个只搬参数
 
-重载链不是自动生成的，是手写出来的 18 个方法体。它们的共同骨架只有两句：
+重载链不是自动生成的，是手写出来的 18 个方法体。其中 11 个的共同骨架是两句：
 
 ```java
 AddressSettings as = getAddressSettingsRepository().getMatch(address == null ? queueName.toString() : address.toString());
 return createQueue(/* 原参数 + 从 as 读出来的一串 */);
 ```
 
-差别在于"从 as 读几项"以及"往下调哪个重载"。按补齐的字段数排序，可以分成四档：
+另 7 个（九参、二十参、二十一/二十二参的 `SimpleString` 版、十一参、二十三参的 `AddressInfo` 版、26 参 `SimpleString` 版）没有 `getMatch` 调用，是纯适配器：补 `null`、补 `false`、补 `user`，或者把散装参数按顺序重排后往下传。所以"18 个重载"听起来像 18 处注水，实际注水点只有 11 处。按每个注水点读了几项排序，可以分成四档，实测分布是 **1 / 1 / 2 / 2 / 3 / 3 / 8 / 10 / 10 / 12** 项：
 
-- **只补 3 项**：最老的两个（六参数与七参数版本）只读 `as.getDefaultMaxConsumers()`、`as.isDefaultPurgeOnNoConsumers()`、`as.isAutoCreateAddresses()`，然后调"九参数 + user"的那个重载。注意这两个方法**不补 `routingType`**——它们的 `routingType` 是调用方传进来的，所以旧代码里那个 `RoutingType.ANYCAST` 就是最终值，地址策略里的 `default-queue-routing-type` 对它们无效。
-- **只补 1 项**：`createQueue(address, queueName, filter, durable, temporary)` 这个五参数版本只读 `as.getDefaultQueueRoutingType()`，用来填 `routingType`，然后调回上面那个六参数版本。也就是说这条路上 `routingType` 来自地址策略，`maxConsumers` 等三项来自第二次 `getMatch`——**同一个地址被匹配了两次**。这是链式注水的直接痕迹：每一环只负责自己那一批字段，不试图一次补全。
-- **补 5 到 12 项**：中段的几个重载逐步把 `exclusive`、`groupRebalance`、`groupBuckets`、`groupFirstKey`、`lastValue`、`lastValueKey`、`nonDestructive`、`consumersBeforeDispatch`、`delayBeforeDispatch`、`autoDelete`、`autoDeleteDelay`、`autoDeleteMessageCount` 加进来。每加一个字段就多一个重载版本，这是 Java 没有命名参数与默认参数的代价。
-- **补 17 项**：`createQueue(AddressInfo, ...)` 系列与三个 `SimpleString address` 全参数版本（分别在最后多一个 `ringSize`）把整套字段补齐，然后交给桥接重载。
+- **只补 3 项**：最老的两个（六参数与七参数版本）只读 `as.getDefaultMaxConsumers()`、`as.isDefaultPurgeOnNoConsumers()`、`as.isAutoCreateAddresses()`。六参版本往下调九参版本；七参版本把 `user` 一起带上、调十一参版本（第 8 个参数 `autoCreated` 传 `false`）。注意这两个方法**不补 `routingType`**——它们的 `routingType` 是调用方传进来的，所以旧代码里那个 `RoutingType.ANYCAST` 就是最终值，地址策略里的 `default-queue-routing-type` 对它们无效。
+- **只补 1 项**：`createQueue(address, queueName, filter, durable, temporary)` 这个五参数版本只读 `as.getDefaultQueueRoutingType()`（链式调在 `getMatch(...)` 的返回值上，没有先赋给局部变量 `as`），用来填 `routingType`，然后调回上面那个六参数版本。也就是说这条路上 `routingType` 来自地址策略，`maxConsumers` 等三项来自第二次 `getMatch`——**同一个地址被匹配了两次**。这是链式注水的直接痕迹：每一环只负责自己那一批字段，不试图一次补全。
+- **补 8 到 12 项**：中段的四个重载（十三参、十五参、十参与十二参的 `AddressInfo` 版）把 `exclusive`、`groupRebalance`、`groupBuckets`、`lastValue`、`lastValueKey`、`nonDestructive`、`consumersBeforeDispatch`、`delayBeforeDispatch`、`autoDelete`、`autoDeleteDelay`、`autoDeleteMessageCount` 逐步加进来。每加一个字段就多一个重载版本，这是 Java 没有命名参数与默认参数的代价。
+- **补 1 到 2 项但参数表已经接近最长**：二十一到二十五参的四个重载只补 `groupFirstKey` 与 `ringSize` 这两项里的一到两项，其余字段全靠调用方。这是整个链上最反直觉的一点——**参数表长度与注水项数没有关系**：26 参的 `SimpleString` 版一项都不补，24 参的反倒补两项。所以"参数最多 = 默认值最全"这个直觉在这里是错的。
+
+把 11 个注水点读过的字段去重，一共 17 个，正好覆盖 `applyDynamicDefaults` 那 18 项里除 `groupRebalancePauseDispatch` 之外的全部——`groupRebalancePauseDispatch` 是后来加的字段，重载层没有对应的旧签名，只能靠动态层补。
 
 这里有个容易读漏的分叉：`SimpleString address` 的全参数重载不是直接调另一个全参数重载，它先 `new AddressInfo(address).addRoutingType(routingType)`，再调 `AddressInfo` 版本。所以"地址对象"是在这一层被造出来的，而 `AddressInfo` 版本又会把 `addrInfo.getName()` 与 `addrInfo.getRoutingType()` 拆回两个字段交给桥接重载。绕这一圈的原因写在桥接重载的签名里——它收的是 `AddressInfo`，因为它要同时覆盖"地址已存在（带 id 与路由类型集合）"与"地址待创建（只有一个名字）"两种情形。
 
@@ -146,9 +148,9 @@ return createQueue(/* 原参数 + 从 as 读出来的一串 */);
 
 另外注意 `getMatch` 的入参是 `String`，重载层从 `SimpleString` 转一次、桥接层又从 `AddressInfo` 转一次，中间没有任何规范化。`HierarchicalObjectRepository.getMatch` 内部会先跑 `matchModifier.modify(match)` 再查缓存，地址策略的 modifier 负责把匹配键规范化——这一层是地址通配匹配的地盘，不是默认值注入的。
 
-### 第三步：桥接重载把 25 个参数折成 QueueConfiguration
+### 第三步：桥接重载把 26 个参数折成 QueueConfiguration
 
-`createQueue(AddressInfo addrInfo, SimpleString queueName, ..., boolean configurationManaged, long ringSize)` 这个方法是全链唯一的"参数表 → 对象"转换点。它的方法体是一个 25 行的链式 `QueueConfiguration.of(queueName).setAddress(...).setRoutingType(...)...`，最后以 `setRingSize(ringSize), ignoreIfExists);` 收尾，把对象交给 `createQueue(QueueConfiguration, boolean)`。
+`createQueue(AddressInfo addrInfo, SimpleString queueName, ..., boolean configurationManaged, long ringSize)` 这个 26 参方法是全链唯一的"参数表 → 对象"转换点。它的方法体是一条 25 个 `set` 的链式调用 `QueueConfiguration.of(queueName).setAddress(...).setRoutingType(...)...`，最后以 `setRingSize(ringSize), ignoreIfExists);` 收尾，把对象交给 `createQueue(QueueConfiguration, boolean)`。26 个入参对应 25 个 `set`，差的那一个是 `ignoreIfExists`——它不是队列属性，而是终端方法的第二个参数。
 
 三个细节值得单独看：
 
@@ -227,7 +229,7 @@ return autoCreated ? addressSettings.isAutoDeleteQueues() : addressSettings.isAu
 
 `QueueImpl` 构造函数第一件事是 `this.queueConfiguration = QueueConfiguration.of(queueConfiguration)`——**复制一份**，然后在新副本上 `QueueConfigurationUtils.applyStaticDefaults(this.queueConfiguration)`。复制这一步很重要：终端方法手里的对象、插件拿到的对象、队列内部持有的对象是三个不同的实例，队列内部的静态填充不会污染调用方的配置。这也解释了为什么 `applyStaticDefaults` 能安全地在 `QueueImpl` 里调——它只动自己的副本。
 
-静态填充覆盖 18 个字段，其中 `enabled`、`internal`、`groupRebalancePauseDispatch` 是动态层不管的；`maxConsumers`、`routingType`、`exclusive` 等在动态层已经填过的字段，到这里全是非 null，`applyStaticDefaults` 全部跳过——**两层方法可以叠加调用而不冲突，因为它们用同一套"只补 null"规则**。
+静态填充覆盖 19 个字段，其中 `enabled` 与 `internal` 是动态层不管的；`maxConsumers`、`routingType`、`exclusive` 等在动态层已经填过的字段，到这里全是非 null，`applyStaticDefaults` 全部跳过——**两层方法可以叠加调用而不冲突，因为它们用同一套"只补 null"规则**。
 
 还有第四个调用点：`PersistentQueueBindingEncoding.decode` 在从日志里读回一条绑定记录之后也调 `applyStaticDefaults(config)`。原因是日志编码是按版本演进的，老版本写下的记录缺少后加的字段，读回来是 null。这里是"向后兼容的填空"——注意它补的是**静态**默认值，不是动态的：重启之后地址策略可能已经改了，但一条已经落盘的队列不应该因为配置变更而改变行为。
 
@@ -301,7 +303,7 @@ final QueueBinding localQueueBinding = new LocalQueueBinding(queue.getAddress(),
 
 | 阶段 | 变化 |
 |---|---|
-| `QueueConfiguration.of("q")` | 全部 26 个字段为 null |
+| `QueueConfiguration.of("q")` | 全部 32 个字段为 null |
 | 查重通过 | 无变化 |
 | `applyDynamicDefaults` | 18 个字段从 null 变成 `AddressSettings` 的值 |
 | 地址判定 | `AddressInfo` 可能新建或更新，配置对象不变 |
@@ -314,6 +316,8 @@ final QueueBinding localQueueBinding = new LocalQueueBinding(queue.getAddress(),
 
 还有一处时序细节容易看漏：`setId` 发生在 `applyDynamicDefaults` **之后**、`createQueueWith` **之前**。这个位置不是随意的——分页订阅在 `getPageSubscription` 里用 `queueConfiguration.getId()` 作为游标标识，如果 ID 还没生成就去取订阅，会拿一个 null 去建游标。而 ID 又必须在查重之后才发，否则每次"命中已存在"的调用都会白烧一个存储 ID。两个约束夹出来的窗口只有一行宽，写法上却没有任何注释提醒。
 
+<figure class="wiki-viz" data-viz="artemis-autodelete-branch" data-kind="state-diff" data-title="autoDelete 的三项输入：自动建与手工建走不同分支"></figure>
+
 ## 关键取舍
 
 ### 取舍一：用 18 个手写重载换二进制兼容
@@ -324,9 +328,9 @@ final QueueBinding localQueueBinding = new LocalQueueBinding(queue.getAddress(),
 
 ### 取舍二：默认值分三层，可追溯性在第二层就丢了
 
-代价是"这个队列的 `maxConsumers` 为什么是 20"这个问题在运行期几乎无法回答。`applyDynamicDefaults` 把 null 填成具体值之后，配置对象里已经看不出"这是调用方传的 20"还是"地址策略给的 20"。`QueueConfiguration` 的 `toString` 会把 26 个字段全打出来，但没有任何字段标注来源。
+代价是"这个队列的 `maxConsumers` 为什么是 20"这个问题在运行期几乎无法回答。`applyDynamicDefaults` 把 null 填成具体值之后，配置对象里已经看不出"这是调用方传的 20"还是"地址策略给的 20"。`QueueConfiguration` 的 `toString` 会把 32 个字段全打出来，但没有任何字段标注来源。
 
-换成"每个字段记一个来源枚举"会怎样：可诊断性大幅提升，管理接口能直接告诉运维"这一项来自 address-setting orders.#"。但 26 个字段 × 来源枚举 = 26 个额外字段，`QueueConfiguration` 要进 journal 编码、要序列化进管理响应、要做 `equals`/`hashCode`，全是成本。而且来源只在创建那一刻有意义——重启后从日志读回的配置已经没有"来源"这个概念了。**用一个不可追溯的平坦结构，换掉了 26 个伴随字段与它们的编码兼容问题。**
+换成"每个字段记一个来源枚举"会怎样：可诊断性大幅提升，管理接口能直接告诉运维"这一项来自 address-setting orders.#"。但 32 个字段 × 来源枚举 = 32 个额外字段，`QueueConfiguration` 要进 journal 编码、要序列化进管理响应、要做 `equals`/`hashCode`，全是成本。而且来源只在创建那一刻有意义——重启后从日志读回的配置已经没有"来源"这个概念了。**用一个不可追溯的平坦结构，换掉了 26 个伴随字段与它们的编码兼容问题。**
 
 ### 取舍三：动态默认在创建时快照，不跟随地址策略热更新
 
@@ -360,7 +364,7 @@ final QueueBinding localQueueBinding = new LocalQueueBinding(queue.getAddress(),
 
 | 路径 | 符号 | 本文对应作用 |
 |---|---|---|
-| `artemis-server/.../core/server/impl/ActiveMQServerImpl.java` | `createQueue` | 21 个方法体：18 个旧重载注水、1 个桥接折对象、2 个入口，以及终端方法的查重与落盘 |
+| `artemis-server/.../core/server/impl/ActiveMQServerImpl.java` | `createQueue` | 21 个方法体：18 个旧重载（11 个注水、7 个搬参数）、1 个 26 参桥接折对象、2 个 `QueueConfiguration` 入口，以及终端方法的查重与落盘 |
 | `artemis-server/.../core/server/impl/ActiveMQServerImpl.java` | `isAutoDelete` | 重载层专用的 `autoDelete` 推导，比重载动态层少 `configurationManaged` 一项 |
 | `artemis-server/.../core/server/impl/QueueConfigurationUtils.java` | `applyDynamicDefaults` | 18 个 `if (null)`，按地址策略补值；`autoDelete` 的三输入表达式在此 |
 | `artemis-server/.../core/server/impl/QueueConfigurationUtils.java` | `applyStaticDefaults` | 18 个 `if (null)`，用 `ActiveMQDefaultConfiguration` 常量兜底 |

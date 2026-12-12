@@ -16,7 +16,7 @@ refs:
   - path: src/lib/storage/dictionary_segment/dictionary_encoder.hpp
     symbols: [null_value_id, max_value_id, uncompressed_attribute_vector]
   - path: src/lib/storage/vector_compression/fixed_width_integer/fixed_width_integer_compressor.cpp
-    symbols: [_compress_using_max_value, uint16_t]
+    symbols: [_compress_using_max_value, _compress_using_uint_type]
 ---
 
 # Chunk 的段容器与 DEFAULT_SIZE 预算
@@ -120,7 +120,7 @@ DebugAssert(!_segments.empty(),
 
 这句断言的理由写得比大多数注释都清楚：**没有段的块，行数无从确定**。这不是防御性编程的空话——`size()` 的实现就是回读第 0 个段，如果没有第 0 个段，这个函数连返回值都给不出来。所以"空块"在类型层面是非法状态，而不是一种需要处理的边界情况。
 
-注意它是 `DebugAssert` 而不是 `Assert`：Release 构建下这段检查不存在。这意味着如果有人绕开构造函数造出一个空段列表的块（比如通过 `migrate` 之后的状态），Release 里会静默地返回 0 行。`size()` 里那句 `if (_segments.empty())` 就是给这种"裸构造的半成品"留的兜底——它在正常构造下永远不成立。
+注意它是 `DebugAssert` 而不是 `Assert`：Release 构建下这段检查不存在。这意味着任何人绕开构造函数手造一个空段列表的块，Release 里 `size()` 会静默返回 0 行。`size()` 里那句 `if (_segments.empty())` 就是给这种"裸构造的半成品"留的兜底——它在正常构造下永远不成立。
 
 ### 第二步：三条 Debug 断言把引用段与数据段分开
 
@@ -226,7 +226,7 @@ if (nullable) { _null_values = pmr_vector<bool>(); _null_values->reserve(capacit
 
 `reserve` 只把内存要过来，`size()` 仍然是 0。所以"块造好了"与"块里有行"是两个状态：前者容量已满额、后者长度为零。这个区别是后面所有并发设计的前提——段的内存地址在造段那一刻就定死了，追加只是把 `size` 推上去，不会触发重分配，也就不会让别的线程手里的裸指针失效。
 
-可空列还要多要一份 `pmr_vector<bool>` 的容量。这份容量按位分配，`memory_usage` 里算它的时候用 `capacity() / CHAR_BIT`；而构造函数末尾有一条 Debug 断言，只说"值向量容量不超过空值向量容量"，注释解释了为什么不判等：`vector<bool>` 的容量语义与普通向量不同，判等会误伤。
+可空列还要多要一份 `pmr_vector<bool>` 的容量。这份容量按位分配，`memory_usage` 里算它的时候用 `capacity() / CHAR_BIT`。注意"两个向量的容量要对得上"这条检查不在这个构造函数里，而在另一个"直接收现成两个向量"的构造函数末尾；那里的断言只写"值向量容量不超过空值向量容量"，注释解释了为什么不判等：`vector<bool>` 的容量语义与普通向量不同，判等会误伤。用默认预算造段这条路径上，两者都由同一个 `capacity` 调 `reserve`，天然对齐。
 
 ### 第十一步：`resize` 的断言把"预算"变成"能力"
 
@@ -331,7 +331,7 @@ _segments = std::move(new_segments);
 
 **误解二：以为 65535 是 65536 的笔误。** 不是。65536 会让最坏情况下的 `null_value_id` 等于 65536，超出 `uint16_t` 上限，属定长整数向量从 2 字节跳到 4 字节。65535 是"行数不超过 65535"这道不等式唯一的整数解，差一就翻倍。
 
-**误解三：以为 `MAX_SIZE` 就是 `uint32_t` 的最大值。** 不是。它是最大值减一（4294967294）。少掉的那个偏移不是浪费，而是 `RowID` 的空值标记：`INVALID_CHUNK_OFFSET` 取 `uint32_t` 最大值，`RowID::is_null()` 只比较偏移那一位。如果允许一个块长到 4294967295 行，最后一个合法偏移就会与空值标记撞车。
+**误解三：以为 `MAX_SIZE` 是"偏移的上限"。** 它是**行数**的上限（4294967294，即 `uint32_t` 最大值减一）。行数取到这个数时，最大合法偏移是 4294967293，而 `uint32_t` 最大值那个位置由 `INVALID_CHUNK_OFFSET` 占着，它是 `RowID` 的空值标记——`RowID::is_null()` 只比较偏移这一位，比整体比较便宜。如果允许行数逼近 4294967295，合法偏移就会与这个哨兵撞车。
 
 **误解四：以为 `_segments` 是 `std::vector<std::shared_ptr<AbstractSegment>>`。** 不是。它是 `pmr_vector`，分配器绑在内存资源上；正是这层让 `migrate` 能把整块搬到另一块 NUMA 内存而不惊动任何持有者。另外，"元素是 `shared_ptr`"这件事本身也不是随手写的：它同时支撑了编码替换、读者存活与段共享。
 
