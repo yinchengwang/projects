@@ -60,16 +60,18 @@
 
 <script>
 var SCEN = [
-  { id: "k-laion", name: "LAION k=1000001", trace: [0, 0, 0, 0, 0, 2],
-    note: "老分档 case 不走 validate_case_k，一路到 resolve_search_files 才被真值宽度挡下。此时 init_db 还没被调用。" },
-  { id: "k-perf", name: "Performance k=1000001", trace: [0, 1, 0, 0, 0, 0],
-    note: "统一入口 CaseType.Performance 会走 validate_case_k，构造期就被拒。" },
-  { id: "rate", name: "流式 rate=250 / batch=100", trace: [0, 0, 0, 0, 1, 0],
-    note: "insert_rate 在裸字典里、insert_batch_size 在外层，所以只有 TaskConfig 最末那道校验能判。" },
-  { id: "warm", name: "Warm 跑流式用例", trace: [0, 0, 0, 1, 2, 0],
-    note: "db is DB.Warm 才进这道门；supports_case_label 在该分支退化成 label == Performance。" },
-  { id: "payload", name: "容量用例带 payload_profile", trace: [0, 2, 1, 2, 2, 0],
-    note: "CapacityCase 不是 PerformanceCase 子类，issubclass 一判就拒。" },
+  { id: "k-laion", name: "LAION k=1000001", trace: [0, 2, 0, 0, 0, 1],
+    note: "老分档 case 不走 validate_case_k（第 2 道直接不进），一路到 _pre_run 第 6 道的 resolve_search_files 才被真值宽度挡下。此时 init_db 还没被调用，库里干净。" },
+  { id: "k-cohere", name: "Cohere k=1000001", trace: [0, 2, 0, 0, 0, 0],
+    note: "Cohere 的 max_search_k 返回 None，resolve_search_files 也不判 k，所以六道全过——真正的拒绝发生在更后面的 prepare() 里，而那时 init_db 已经建过集合了。" },
+  { id: "k-perf", name: "Performance + LAION", trace: [0, 1, 2, 2, 2, 2],
+    note: "统一入口 CaseType.Performance 且数据集报得出上界（LAION 报 1000000），构造期就被拒。这是唯一一条能在第二步死掉的场景——换成 Cohere 就漏过去了。" },
+  { id: "rate", name: "流式 rate=250 / batch=100", trace: [0, 2, 0, 0, 1, 2],
+    note: "insert_rate 在裸字典里、insert_batch_size 在外层，所以只有 TaskConfig 最末那道校验能判。250 不整除 100，构造期就拒。" },
+  { id: "warm", name: "Warm 跑流式用例", trace: [0, 2, 0, 1, 2, 2],
+    note: "db is DB.Warm 才进这道门；supports_case_label 在该分支退化成 label == Performance，流式用例的 label 是 Streaming，必拒。" },
+  { id: "payload", name: "容量用例带 payload_profile", trace: [0, 2, 1, 2, 2, 2],
+    note: "CapacityCase 直接继承 Case，issubclass(CapacityCase, PerformanceCase) 为假，第三个出口就拒；后面四道都走不到。" },
   { id: "ok", name: "一切合法", trace: [0, 0, 0, 0, 0, 0],
     note: "全部放行后进入 init_db；Assembler 还会把数据集的 metric_type 写进 db_case_config。" }
 ];
@@ -88,14 +90,14 @@ var STEPS = [
     detail: "两个条件是冗余的：supports_case_label 在 db is DB.Warm 分支里退化成 label == Performance，而 unsupported 里那四个 case 的 label 全是 Load/Streaming，已被覆盖。集合是文档性的。",
     code: "unsupported = {CapacityDim128, CapacityDim960,\n               StreamingPerformanceCase, StreamingCustomDataset}\nif self.db is DB.Warm and (self.case_config.case_id in unsupported\n        or not self.db.supports_case_label(self.case_config.case.label)): ..." },
   { nm: "validate_streaming_insert_rate", why: "case_id 属于两个流式项才进", rs: "", sym: "model_validator(after)",
-    detail: "唯一读 custom_case 的校验。三个类型条件必须排在比较之前，否则 \"500\" < 100 抛 TypeError 而不是给出人话。然后才是“太小”与“不整除”，两条文案不同、改法不同。",
+    detail: "唯一从 custom_case 里取算术量做判定的校验。三个类型条件必须排在比较之前，否则 \"500\" < 100 抛 TypeError 而不是给出人话。然后才是“太小”与“不整除”，两条文案不同、改法不同。",
     code: "insert_rate = custom_case.get(\"insert_rate\", config.DEFAULT_STREAMING_INSERT_RATE)\nif not isinstance(insert_rate, int) or isinstance(insert_rate, bool) or insert_rate <= 0:\n    raise ValueError(\"streaming insert_rate must be a positive integer\")\nif insert_rate < self.insert_batch_size: ...\nif insert_rate % self.insert_batch_size != 0: ..." },
   { nm: "_pre_run", why: "要 import 后端类或读真值文件", rs: "", sym: "CaseRunner._pre_run",
     detail: "四个检查：_validate_nq 看 supports_batch_search、_validate_vector_payload_profile 看 supports_payload_profile、云冷延迟必须不清旧数据不装载、以及 resolve_search_files 再做一次 k > ground_truth_width 的拒绝。都在 init_db 之前，所以库里不会留下半个集合。",
     code: "requested_k = self.config.case_config.k or config.K_DEFAULT\nground_truth_k = (requested_k\n    if self.ca.label == CaseLabel.Performance\n    and getattr(self.ca, \"measure_recall\", True)\n    else config.K_DEFAULT)\nself.ca.dataset.resolve_search_files(k=ground_truth_k, filters=self.ca.filters)" }
 ];
 
-var cur = null;
+var cur = "k-laion";
 
 function paint() {
   var ctl = document.getElementById("ctl");
@@ -147,6 +149,7 @@ window.__viz = {
   scenes: SCEN.map(function (s) { return s.id; }),
   steps: STEPS.map(function (s) { return s.nm; }),
   set: function (id) { cur = id; paint(); },
+  reset: function () { cur = null; paint(); },
   trace: function (id) {
     var s = SCEN.filter(function (x) { return x.id === id; })[0];
     return s ? s.trace.slice() : null;

@@ -23,11 +23,11 @@ refs:
 
 ## 先讲个场景
 
-你在 Streamlit 页面上勾了一条流式用例，把 Streaming Insert Rate 拖到 250，Insert Batch Size 保持默认的 100。还没点 Run，页面底下已经出现一行红字：`Streaming Insert Rate (250) must be divisible by Insert Batch Size (100)`。你把速率改成 200，红字消失，点下去，任务正常提交。
+你在 Streamlit 页面上勾了一条流式用例，把 Streaming Insert Rate 拖到 250，Insert Batch Size 保持默认的 100。还没点 Run，页面底下已经出现一行红字：`StreamingCustomDataset: Streaming Insert Rate (250) must be divisible by Insert Batch Size (100).` 你把速率改成 200，红字消失，点下去，任务正常提交。
 
-同一天下午，你换了一条路：直接给 REST 服务 `POST /run` 一段 JSON，里面 `case_config` 写了 `{"case_id": 3, "k": 1000001}`——你想在 LAION 100M 上把 TopK 顶到一百万零一。请求返回的是 `invalid tasks: 1 validation error ...`。你回头去看 LAION 的真值文件到底有多宽，发现最大只有 `neighbors_top1m_nq200.parquet` 那一份，宽度正好一百万。
+同一天下午，你换了一条路：直接给 REST 服务 `POST /run` 一段 JSON，`case_config` 写成 `{"case_id": 501, "custom_case": {"dataset_name": "Large LAION (768dim, 100M)"}, "k": 1000001}`——你想在 LAION 100M 上把 TopK 顶到一百万零一。请求在构造 `CaseConfig` 的那一刻就被 pydantic 挡回来，返回 `invalid tasks: 1 validation error ...`，任务根本没进队列。你回头去看 LAION 的真值文件到底有多宽，发现最大只有 `neighbors_top1m_nq200.parquet` 那一份，宽度正好一百万。
 
-这两次拒绝都发生在**一个连接都还没建、一行数据都还没下**的时刻。它们不是同一种拒绝：前一次是"这批参数自己不自洽"，后一次是"这条用例声明的 k 超出了它那份数据集能提供的真值宽度"。而它们又都不是同一个人判的——第一次是 `TaskConfig` 的一个模型校验器，第二次在 Streamlit 那条路上由 `CaseConfig` 的模型校验器判，在你手动 POST 的这条路上却根本没被那条校验器拦住（因为它只对 `CaseType.Performance` 生效），最后是 `_pre_run` 里解析真值文件时才炸的。
+这两次拒绝都发生在**一个连接都还没建、一行数据都还没下**的时刻。但它们不是同一个人判的，也不是同一个机制：前一次根本还没走到 pydantic——页面在 `generate_tasks` 之前就把 `isAllValid` 定成了假，`TaskConfig` 连构造都没发生；后一次是 `CaseConfig` 的 `validate_case_k` 在构造那一刻把 k 顶到了真值宽度上。而同一个 k 换一种写法就完全不一样。写成 `case_id: 3`（老分档用例 `Performance768D100M`，数据集固定是 LAION 100M）时 `validate_case_k` 直接跳过，但 `_pre_run` 里的 `resolve_search_files` 还会兜住，仍然死在 `init_db` 之前。写成 `case_id: 501` + `custom_case: {"dataset_name": "Medium Cohere (768dim, 1M)"}` 才是真正难查的那种：`validate_case_k` 跳过了（Cohere 报不出上界）、`resolve_search_files` 也不判 k，任务照常提交、`init_db` 照常建集合，直到 `prepare()` 逐行读真值发现宽度只有 100 才抛——而那时异常已经被 `CaseRunner.run` 循环里的兜底 `except` 吞成一条 `label=FAILED` 的结果。三个入口、三个落点、三种用户看到的现象，这就是这一页想讲清的那条线。
 
 于是有五个很自然的问题。第一，`k` 这个字段有上界吗，上界是谁定的？第二，代码里到底有没有一个叫 `topk` 的字段，`k` 和它是两回事还是一回事？第三，为什么"流式速率必须能被批大小整除"这种明显属于用例参数的规则，写在 `TaskConfig` 而不是 `CaseConfig` 里？第四，`payload_profile` 在顶层写一遍、在 `custom_case` 里再写一遍，两边打架时谁赢？第五，哪些校验是构造对象时就拦下来的，哪些要等到跑起来才拦——这个区别对一个半夜跑长任务的人意味着什么？
 
@@ -61,7 +61,7 @@ refs:
 
 - **上游有三个构造点**：Streamlit 的 `generateTasks` 在双层循环里拼 `TaskConfig(db=..., db_config=..., case_config=case, db_case_config=..., insert_batch_size=batch_size)`；REST 的 `/run` 先把请求体里的 `case_config` 重新塞进 `CaseConfig(**...)` 再拼 `TaskConfig`；CLI 在 `run` 命令里把 click 参数摊成 `CaseConfig(...)` 与 `TaskConfig(...)`。三条路径都**先建 `CaseConfig` 再建 `TaskConfig`**，因为后者持有前者——顺序反了就不可能有交叉校验。
 - **下游是两个消费者**：`Assembler.assemble` 读 `task.case_config.case` 拿到用例实例、读 `task.db.init_cls` 判 FTS 支持、并把数据集的 `metric_type` **写回** `task.db_case_config`；`CaseRunner._pre_run` 读 `stages`、`case_config.k`、`case_config.nq`、`case_config.custom_case`，补齐 pydantic 判不了的那部分。
-- **校验失败的落点不同**：Streamlit 路径上 `ValidationError` 直接冒到页面（`generateTasks` 在提交前就被调用）；REST 路径上被 `except Exception` 兜住并返回 `failed_res(message=f"invalid tasks: {e}")`，`benchmark_runner.run` 根本没有被调用，所以 `latest_error` 不会被写、`has_running()` 一直为假；CLI 路径上 click 的 `IntRange(min=1)` 会先把 `--k 0` 拦掉，测试断言输出里有 `range` 字样——也就是说同一个非法值在三条入口上由三层不同的代码拦。
+- **校验失败的落点不同，而且 Streamlit 那条路比想象中更"早"**。页面主流程是 `run_test.py` 里的四步：`dbConfigSettings` 给出 `isAllValid`、`caseSelector` 给出 `activedCaseList`、`runSettings` 给出 `(batch_size, areRunSettingsValid)`，然后 `isAllValid = isAllValid and areRunSettingsValid`。**关键在下一行**：`tasks = generate_tasks(...) if isAllValid else []`——前端自己的校验一旦说不行，`generate_tasks` 根本不会被调用，于是那些 `TaskConfig` 连构造都不会发生，pydantic 的 `ValidationError` 也就不会出现；`submitTask` 拿到空列表与 `isAllValid=False`，渲染 `st.error("Make sure all config is valid.")` 并把 Run 按钮 `disabled=True`。反过来说，凡是能走到 `generate_tasks` 的提交，前端那几道检查已经放行了，剩下的 `ValidationError` 只会来自前端不检查的维度（比如 Warm 与流式的组合——那条在 UI 里是靠 `supports_dbs` 把选项藏掉，而不是靠 `runSettings` 报错）。REST 路径上则被 `except Exception` 兜住并返回 `failed_res(message=f"invalid tasks: {e}")`，`benchmark_runner.run` 根本没有被调用，所以 `latest_error` 不会被写、`has_running()` 一直为假；CLI 路径上 click 的 `IntRange(min=1)` 会先把 `--k 0` 拦掉，测试断言输出里有 `range` 字样——也就是说同一个非法值在三条入口上由三层不同的代码拦。
 
 <figure class="wiki-viz" data-viz="vdb-taskcase-struct-layout" data-kind="struct-layout" data-title="TaskConfig 的七个字段与 CaseConfig 的六个字段，以及五个校验器各自读哪几个字段"></figure>
 
@@ -110,7 +110,7 @@ refs:
 
 后三个都是 `mode="after"`，意味着它们跑在字段级校验全部通过之后——所以"`k` 是负数"和"`k` 超出真值宽度"永远不会同时出现在同一次报错里，前者先炸。
 
-`validate_case_k` 是这张表里唯一**有副作用**的一行：它为了拿上界，会真的 `self.case_id.case_cls(self.custom_case)` 构造一个完整的 `Case` 实例，而 `Case` 的构造又会建出 `DatasetManager`、算出 `filters`。UI 一次刷新可能构造上百个 `CaseConfig`（每个 payload profile、每个过滤率一条），每个都走一遍这条链——这也解释了为什么这条校验只对 `CaseType.Performance` 开口，见「关键取舍」。
+`validate_case_k` 是这张表里唯一**为了取一个数值而构造 `Case`** 的一行：它为了拿上界，会真的 `self.case_id.case_cls(self.custom_case)` 构造一个完整的 `Case` 实例，而 `CaseType.Performance` 这条路径上的 `Case` 构造会调 `get_dataset_manager`，那里对注册表里那份单例做 `model_copy(deep=True)`——**每次构造都深拷贝一份 `DatasetManager`**。这正是它只对 `CaseType.Performance` 开口的直接原因，见「关键取舍」。
 
 <figure class="wiki-viz" data-viz="vdb-taskcase-validate-flow" data-kind="flow-chart" data-title="三次拒绝的出口：validate_k 判符号、validate_case_k 判真值宽度、validate_streaming_insert_rate 判整除，以及 pydantic 够不到的那些"></figure>
 
@@ -150,13 +150,17 @@ def validate_case_k(self) -> Self:
 
 三层数据流：`case_id` → `Case` 实例 → `dataset.max_search_k(filters)`。上界不是常量，是**数据集自己算出来的**：
 
-- `ParquetDatasetManager.max_search_k` 对普通 Parquet 数据集直接返回 `data.ground_truth_width`，对 LAION 走 `LAION_INT_FILTER_SEARCH_WIDTHS`（按过滤率查表，取该档最大宽度），无过滤时返回 `LAION_SEARCH_DATASET_FILES[-1][0]`（一百万）。
-- `Hdf5DatasetManager.max_search_k` 返回 `data.ground_truth_width`（HDF5 数据集默认 100）。
+- `ParquetDatasetManager.max_search_k` 对 `ParquetDataset`（多模态那 3 条）直接返回 `data.ground_truth_width`，对 LAION 走 `LAION_INT_FILTER_SEARCH_WIDTHS`（按过滤率查表，取该档最大宽度），无过滤时返回 `LAION_SEARCH_DATASET_FILES[-1][0]`（一百万）；**对其余一切数据集返回 `None`**——判定只有 `isinstance(self.data, ParquetDataset)` 与 `isinstance(self.data, LAION)` 两个分支，而 `Cohere` / `OpenAI` / `Bioasq` / `GIST` / `SIFT` / `Glove` 都是 `BaseDataset` 的直接子类，既不是前者也不是后者，于是 `max_search_k` 直接返回 `None`。
+- `Hdf5DatasetManager.max_search_k` 返回 `data.ground_truth_width`，而 `Hdf5Dataset` 的这个字段默认 100。于是 VIBE 那 24 条数据集在构造期就有硬上界 100。
 - 基类 `DatasetManager.max_search_k` 返回 `None`——于是"没注册上界的"数据集自动跳过校验，而不是被当成上界 0 全拒。
 
-所以"k 超了"的确切含义是：**k 超过了这份数据集发布的真值文件能提供的邻居宽度**。不是后端 TopK 限制，也不是内存限制。这也顺带回答了"k 与 topk 是不是两个字段"：**代码里没有 `topk` 这个配置字段**，`k` 是唯一的查询深度；`topk` 只以两种形式出现在别处——Milvus/Zilliz 的 `query_mode=large_topk` 集合属性字符串（由 `_collection_properties` 在 `k > MILVUS_DEFAULT_TOPK_LIMIT`（16384）时返回），以及 LAION 真值文件名里的 `top1m` / `top100k` 后缀。前者是**后端集合创建参数**，后者是**文件名片段**，都不是 `TaskConfig` 或 `CaseConfig` 的字段。
+这条不对称很值得记：**同样是 `CaseType.Performance`，配 VIBE 数据集时 k=101 在构造期就死，配 Cohere 时 k=1000001 也能构造成功**。而且它绕过的还不止一道门——`_pre_run` 里那句 `resolve_search_files(k=..., filters=...)` 对 Cohere 同样不判 k（它落到函数末尾那句"用数据集自带的 test/gt 文件"的兜底返回，`width` 填的是 `None`）。真正拦住它的是再往下的 `prepare()`：`ParquetGroundTruth.from_file(..., minimum_width=requested_k)` 在逐行读真值时发现 `width < minimum_width`，抛 `ValueError("Ground truth width ... is smaller than requested K=...")`。
 
-`if max_k is not None` 那个判断还藏着一个反直觉点：`max_search_k` 内部对 Parquet 数据集会调 `_validate_registered_filters(filters)`，而那个函数在 `filters.type != NonFilter` 时直接抛 `ValueError("Parquet dataset does not contain scalar fields or filtered ground truth")`。也就是说这条"k 上界"校验在带过滤的 Parquet 用例上会先因为**过滤器**而炸，而不是因为 k。不过 `CaseType.Performance` 的用例构造函数本身拒绝 `filter_rate` 与 `label_percentage`（`Performance.__init__` 里那三行 `supplied_filters` 检查），所以这个分支在 `CaseType.Performance` 上实际走不到——两条规则恰好互相封住了对方的边缘。
+这就带出第三个落点，而且它的位置比前两个都靠后：`_pre_run` 的顺序是 **`resolve_search_files` → `init_db(drop_old)` → … → `prepare(...)`**。所以 LAION 的非法 k 死在 `init_db` 之前（库里干净），而 Cohere 的非法 k 死在 `init_db` **之后**——集合已经被建出来（`drop_old` 为真时旧集合已经被删掉）才失败。这也是为什么值得把"这条上界在哪一层被拒"当成分类型的知识记住：同一个用户操作，在两种数据集上留下的现场完全不同。
+
+所以"k 超了"的确切含义是：**k 超过了这份数据集发布的真值文件能提供的邻居宽度**。不是后端 TopK 限制，也不是内存限制。这也顺带回答了"k 与 topk 是不是两个字段"：**代码里没有 `topk` 这个配置字段**，`k` 是唯一的查询深度；`topk` 这两个字在仓里另有几处落点，但都不是配置字段：Milvus/Zilliz 的 `query_mode=large_topk` 集合属性字符串（由 `_collection_properties` 在 `k > MILVUS_DEFAULT_TOPK_LIMIT`（16384）时返回），LAION 真值文件名里的 `top1m` / `top100k` 后缀，以及各后端客户端自己把 `k` 转成 `topK` / `topk` 关键字实参的调用点。前两者分别是**后端集合创建参数**与**文件名片段**，后者是**客户端方法的形参名**——没有一处是 `TaskConfig` 或 `CaseConfig` 的字段。
+
+`if max_k is not None` 那个判断还藏着一个反直觉点：`max_search_k` 内部对 Parquet 数据集会调 `_validate_registered_filters(filters)`，而那个函数在 `filters.type != NonFilter` 时直接抛 `ValueError("Parquet dataset does not contain scalar fields or filtered ground truth")`。也就是说这条"k 上界"校验在带过滤的 Parquet 用例上会先因为**过滤器**而炸，而不是因为 k。不过 `CaseType.Performance` 的用例构造函数本身拒绝 `filter_rate` 与 `label_percentage`（`Performance.__init__` 里那段 `supplied_filters` 检查），所以这个分支在 `CaseType.Performance` 上实际走不到——两条规则恰好互相封住了对方的边缘。
 
 ### 第三步：validate_payload_profile 的三个出口
 
@@ -176,7 +180,7 @@ def validate_payload_profile(self) -> Self:
 
 三个出口分别是"没给就放过"、"给了但这条用例不是 `PerformanceCase` 的子类就拒"、"两处都给了且不相等就拒"。三个细节值得单说：
 
-**第一，`issubclass` 的对象是类而不是实例。** `type2case[self.case_id]` 拿到的是用例的**类**，所以这条校验不需要构造 `Case`，比 `validate_case_k` 便宜得多。`CapacityCase` 与 `CloudColdLatencyCase` / `CloudInsertCase` 都不是 `PerformanceCase` 的子类，因此顶层 `payload_profile` 在这三类上必被拒；`CloudPayloadSearchCase`、`Performance`、`FTSBm25Performance` 都是 `PerformanceCase` 的子类，放行。
+**第一，`issubclass` 的对象是类而不是实例。** `type2case[self.case_id]` 拿到的是用例的**类**，所以这条校验不需要构造 `Case`，比 `validate_case_k` 便宜得多。`CapacityCase`、`CloudInsertCase`、`CloudColdLatencyCase` 都直接继承 `Case`，因此顶层 `payload_profile` 在这三类上必被拒；`Performance`、`CloudPayloadSearchCase`、`CloudMultiTenantSearchCase` 继承 `PerformanceCase`，放行。FTS 那两类继承的是 `FtsPerformanceCase(Case)`——**不是** `PerformanceCase`，所以 FTS 用例也不能写顶层 `payload_profile`；它们的 `payload_profile` 只能从 `custom_case` 里进（CLI 的 `get_case_payload_profile` 正是先 `issubclass(type2case[case_type], PerformanceCase)`，为假就返回 `None`，让这个值只走 `custom_case` 那条路）。
 
 **第二，`legacy_profile` 只做相等比较，不做写入。** 两处都给了且相等时什么也不发生——`custom_case` 里的那份保持原样，顶层的这份也保持原样，直到有人读 `case` 属性。`CaseConfig.case` 才是真正的合并点：
 
@@ -208,7 +212,7 @@ if self.db is DB.Warm and (
 
 这条校验也解释了为什么它必须写在 `TaskConfig` 上而不是 `CaseConfig` 上：判断依据里有一半是 `db`，而 `CaseConfig` 根本不知道自己要跑在哪个库上。`CaseConfig` 可以脱离 `TaskConfig` 单独存在（UI 的用例列表里就是一堆裸 `CaseConfig`），所以任何需要 `db` 的规则都只能上移。
 
-### 第五步：validate_streaming_insert_rate 是唯一读 custom_case 的校验
+### 第五步：validate_streaming_insert_rate 是唯一从 custom_case 里取算术量做判定的校验
 
 ```
 if self.case_config.case_id not in streaming_case_types:
@@ -233,7 +237,7 @@ if not rate_is_divisible: raise ValueError(...)
 
 `CaseRunner._pre_run` 里有四个检查，共同特点是"需要先 import 某个后端的客户端类"或"需要先解析真值文件"：
 
-1. `_validate_nq`：`nq == 1` 直接返回；否则要求 `label == Performance`、非多租户、且 `db.init_cls.supports_batch_search`。最后一项是类属性，得先把那个后端的模块 import 进来——这就是它不能放在 pydantic 里的根本原因，`TaskConfig` 在构造时不该触发任何后端 import。
+1. `_validate_nq`：`nq == 1` 直接返回；否则要求 `label == Performance`、非多租户、且 `db.init_cls.supports_batch_search`。最后一项是**具体后端客户端的类属性**，`init_cls` 这个 property 会当场 `from .milvus.milvus import Milvus` 之类的延迟导入把那个模块拉进来。这就是它不能放在 pydantic 里的原因：`TaskConfig` 的构造只要读 `db` 这个枚举值，不需要任何后端的实现类；而 `nq` 的合法性必须读那个类。
 2. `_validate_vector_payload_profile`：非 FTS 的 `Performance` 用例要求 `db.init_cls.supports_payload_profile(profile)` 为真。基类实现只认 `IDS_ONLY`，所以"选了 `vector` 但后端不支持"要到这一步才报 `NotImplementedError`。
 3. `_validate_cloud_cold_latency_config`：云冷延迟用例必须"不清旧数据、不装载"，即 `drop_old` 为假且 `LOAD` 不在 `stages` 里。它读的是 `stages` 这个 `TaskConfig` 字段，但判断依据里还有 `drop_old` 这个运行时参数（`CaseRunner.run(drop_old)` 传进来的），所以构造期判不了。
 4. 真值宽度的**第二次**校验：`requested_k = case_config.k or K_DEFAULT`，然后 `ground_truth_k` 在"是 Performance 且 `measure_recall` 为真"时取 `requested_k`，否则退回 `K_DEFAULT`；接着 `resolve_search_files(k=ground_truth_k, filters=...)` 再做一次 `k > ground_truth_width` 的拒绝。
@@ -285,13 +289,15 @@ if not rate_is_divisible: raise ValueError(...)
 
 **第四，`payload_profile` 的合并发生在读取时而不是构造时。** 上表两条路径都没碰它；一旦碰了，`CaseConfig.custom_case` 依然是原来的字典，`case` 属性每次调用都会重新复制并注入。这意味着同一个 `CaseConfig` 多次读 `case` 得到的是多个不同的 `Case` 实例（也意味着 `case` 不是廉价的缓存属性，别在循环里反复读）。
 
+**第五，第二张表如果在 Streamlit 页面上走，第 2 步永远到不了。** 页面那边 `runSettings` 会先算出 `areRunSettingsValid=False`，于是 `tasks` 是空列表、`generate_tasks` 不被调用，`TaskConfig` 根本不构造，pydantic 那句 `must be divisible by insert_batch_size` 也就不会出现——用户在控件下面看到的是 `runSettings` 自己渲染的那句（措辞不同：`Streaming Insert Rate (250) must be divisible by Insert Batch Size (100).`，带句点、带大小写差异）。两张表里的第二张实际上只对应 REST 或 CLI 那条路。这也是"同一套规则写两遍"这个取舍最容易被误读的地方：**pydantic 那份不是给页面用的，是给绕过页面的入口用的。**
+
 <figure class="wiki-viz" data-viz="vdb-taskcase-payload-diff" data-kind="state-diff" data-title="payload_profile 的三种写法：只写 custom_case、只写顶层、两处都写，分别落到什么状态"></figure>
 
 ## 关键取舍
 
 ### 取舍一：k 的上界校验留在最便宜的位置，只覆盖 CaseType.Performance
 
-`validate_case_k` 为了拿上界必须构造一个完整 `Case`，而 `Case` 的构造会建出 `DatasetManager` 并算 `filters`。UI 一次刷新要构造上百个 `CaseConfig`（每个 payload profile、每个过滤率一条），如果每条都走这条链，页面会明显变慢。所以代码给这条校验加了一个精确的开关：只对 `CaseType.Performance`（编号 501，那个"用注册数据集名跑标准性能用例"的统一入口）生效。放弃的是覆盖面——`Performance768D100M` 这类老分档 case 的非法 k 只能等 `_pre_run`。换来的是"UI 构造用例列表"这条最热的路径上没有一次多余的对象构造。代价在排查体验上：同一个错误在两种 case 上出现在两个位置，日志里一句 `ValueError` 在装配前还是装配后，需要读者记得这个分支。
+`validate_case_k` 为了拿上界必须构造一个完整 `Case`。而 `CaseType.Performance` 的构造函数走 `get_dataset_manager(name)`，那里对注册表里的单例做 `model_copy(deep=True)`——所以这条校验每跑一次，就深拷贝一份 `DatasetManager`。UI 侧的量级是可数的：`UI_CASE_CLUSTERS` 是模块级列表，"VIBE Search Performance" 与 "VDBBench Multimodal Search Performance" 两个簇里的每个条目都是 `CaseConfig(case_id=CaseType.Performance, custom_case={"dataset_name": ...})`，而 `_HDF5_DATASETS` 有 24 条（`_hdf5_manager` 把 `family` 一律写成 `"VIBE"`）、`_PARQUET_DATASETS` 有 3 条（`family="VDBBench"`）。也就是说**光 import 这个配置模块就要付 27 次 `CaseConfig` 构造**，而每次构造之前 `get_registered_datasets` 已经深拷贝过一份、构造时 `get_dataset_manager` 又深拷贝一份——合计 54 份。所以代码给这条校验加了一个精确的开关：只对 `CaseType.Performance`（编号 501，那个"用注册数据集名跑标准性能用例"的统一入口）生效。放弃的是覆盖面——`Performance768D100M` 这类老分档 case 的非法 k 只能等 `_pre_run`。换来的是"UI 构造用例列表"这条最热的路径上没有一次多余的对象构造。代价在排查体验上：同一个错误在两种 case 上出现在两个位置，日志里一句 `ValueError` 在装配前还是装配后，需要读者记得这个分支。
 
 ### 取舍二：custom_case 用裸 dict，不用一层 pydantic 模型
 
@@ -307,9 +313,9 @@ if not rate_is_divisible: raise ValueError(...)
 
 ## 边界与常见误解
 
-**误解一：以为所有 case 的 k 上界都在构造期被 pydantic 拦住。** `validate_case_k` 的第一句 `if self.case_id == CaseType.Performance and self.k is not None` 把绝大多数 case 排除在外。`CaseConfig(case_id=Performance768D100M, k=1_000_001)` 构造成功，直到 `_pre_run` 里 `resolve_search_files` 才抛。仓库测试就是这个断言的形状：非法 k 在 `parametrize` 里先被构造出来，`pytest.raises` 圈住的是 `runner._pre_run(...)`。
+**误解一：以为所有 case 的 k 上界都在构造期被 pydantic 拦住。** 两层漏斗都在漏。第一层是 case 类型：`validate_case_k` 的第一句 `if self.case_id == CaseType.Performance and self.k is not None` 把绝大多数 case 排除在外，`CaseConfig(case_id=Performance768D100M, k=1_000_001)` 构造成功——仓库测试就是这个断言的形状：非法 k 在 `parametrize` 里先被构造出来，`pytest.raises` 圈住的是 `runner._pre_run(...)`。第二层是数据集：即便 `case_id` 真是 `CaseType.Performance`，`max_search_k` 对那些只有 `BaseDataset` 的老数据集（Cohere / OpenAI / Bioasq / GIST / SIFT / Glove）返回 `None`，校验照样跳过，最后是 `prepare()` 读真值文件时才炸，而那时 `init_db` 已经跑过了。
 
-**误解二：以为有个叫 `topk` 的配置字段，和 `k` 是两个东西。** 两个类里都没有 `topk`。`k` 是唯一的查询深度。`topk` 只出现在两处字符串里：Milvus/Zilliz 的集合属性 `{"query_mode": "large_topk"}`（`k > 16384` 且库属于这两个时才加），以及 LAION 真值文件名后缀 `top100k` / `top1m`。前者是建集合时传给后端的开关，后者是文件名片段，都不是可配置字段。
+**误解二：以为有个叫 `topk` 的配置字段，和 `k` 是两个东西。** `TaskConfig` 与 `CaseConfig` 两个类里都没有 `topk` 字段，`k` 是唯一的查询深度。`topk` 只在三处出现，且都不是配置字段：Milvus/Zilliz 的集合属性 `{"query_mode": "large_topk"}`（`k > 16384` 且库属于这两个时才加）、LAION 真值文件名后缀 `top100k` / `top1m`、以及各后端客户端把 `k` 转成 `topK` / `topk` 关键字实参的调用点。
 
 **误解三：以为"关掉召回"就能少下一份真值。** 代码里没有 `with_recall` 字段。是否要真值由数据集的 `with_gt` 与用例的 `measure_recall` 决定，而 `TaskConfig` 一个都不校验。真正生效的是 `_pre_run` 里那句 `getattr(self.ca, "measure_recall", True)`：为假时 `ground_truth_k` 退回 `K_DEFAULT`（100），于是只需要那份 100 宽的真值。所以"不测召回"确实降低了真值宽度要求，但不是通过一个开关字段，而是通过一个 `getattr` 的三元表达式。
 
@@ -327,6 +333,8 @@ if not rate_is_divisible: raise ValueError(...)
 
 **误解十：以为 `Assembler.assemble` 只读不写。** 它会把数据集的 `metric_type` 赋给 `task.db_case_config.metric_type`（前提是非 `EmptyDBCaseConfig`、非 FTS）。这是这条链上唯一一处"校验之外的写"，会把用户原始输入覆盖掉。要读用户到底填了什么 `metric_type`，得在 `assemble` 之前读。
 
+**误解十一：以为页面上看到的那句红字就是 pydantic 抛的。** 页面的 `runSettings` 在 `generate_tasks` 之前就把 `isAllValid` 定下来了，不合法时 `tasks` 是空列表，`TaskConfig` 根本不构造。所以页面上那句 `Streaming Insert Rate (250) must be divisible by Insert Batch Size (100).` 是 `validate_streaming_insert_rates` 自己拼的字符串，不是 `validate_streaming_insert_rate` 那条 pydantic 错误的转发。两者措辞不同（大小写与末尾句点），正好可以用作分辨依据。
+
 ## 源码落点
 
 | 路径 | 符号 | 本文对应作用 |
@@ -337,11 +345,12 @@ if not rate_is_divisible: raise ValueError(...)
 | `vectordb_bench/models.py` | `validate_case_k` | k 上界校验，仅 `CaseType.Performance`；会构造完整 `Case` |
 | `vectordb_bench/models.py` | `validate_payload_profile` | 三个出口；相等放行、不等抛错、非性能用例拒绝 |
 | `vectordb_bench/models.py` | `validate_supported_workload` | `DB.Warm` 分支；`unsupported` 集合与 `supports_case_label` 冗余 |
-| `vectordb_bench/models.py` | `validate_streaming_insert_rate` | 唯一读 `custom_case` 的校验；三条件类型检查 + 两条整除规则 |
-| `vectordb_bench/backend/dataset.py` | `max_search_k` | 上界的唯一来源；基类返回 `None` 表示不设界 |
-| `vectordb_bench/backend/dataset.py` | `resolve_search_files` | 第二次 k 拒绝；LAION 按过滤率选真值档 |
-| `vectordb_bench/backend/dataset.py` | `ground_truth_width` | Parquet/HDF5 数据集的实际真值宽度 |
+| `vectordb_bench/models.py` | `validate_streaming_insert_rate` | 唯一从 `custom_case` 取算术量的校验；三条件类型检查 + 两条整除规则 |
+| `vectordb_bench/backend/dataset.py` | `max_search_k` | 上界的唯一来源；基类与老 `BaseDataset` 走 `None` 分支表示不设界 |
+| `vectordb_bench/backend/dataset.py` | `resolve_search_files` | 第二次 k 拒绝（只对 LAION 与 Parquet 多模态生效）；LAION 按过滤率选真值档 |
+| `vectordb_bench/backend/dataset.py` | `ground_truth_width` | Parquet/HDF5 数据集的实际真值宽度；`ParquetGroundTruth.from_file` 拿它当 `minimum_width` |
 | `vectordb_bench/backend/dataset.py` | `LAION_INT_FILTER_SEARCH_WIDTHS` | 过滤率 → 已发布宽度的对照表 |
+| `vectordb_bench/frontend/components/run_test/runSettings.py` | `validate_streaming_insert_rates` | 页面侧闸门：为假时 `run_test.py` 不会调 `generate_tasks`，`TaskConfig` 不构造 |
 | `vectordb_bench/backend/task_runner.py` | `_pre_run` | `ground_truth_k` 三元表达式 + 四个运行期校验的入口 |
 | `vectordb_bench/backend/task_runner.py` | `_validate_nq` | nq>1 需要 `supports_batch_search`，必须 import 后端类 |
 | `vectordb_bench/backend/task_runner.py` | `_validate_vector_payload_profile` | 后端是否支持该 payload profile |
