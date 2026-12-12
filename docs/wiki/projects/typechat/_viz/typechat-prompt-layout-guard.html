@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>promptLayout 的两道闸：构造期白名单与翻译期身份检查</title>
+<!-- viz: project=typechat feature=create-json-translator
+     source: typescript/src/typechat.ts#createJsonTranslator
+     source: typescript/src/typechat.ts#TypeChatTranslatorOptions
+     source: typescript/src/typechat.ts#translate
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#cfe8de;--ok-line:#a9cfc2;--bad:#f2d3c9;--bad-line:#dcae9e;
+    --ask:#d8e6f2;--ask-line:#b6cde0;--warn:#f5ecd7;--warn-line:#e0cba4;
+    --accent:#176b55;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .tabs{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+  .tabs button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+               padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .tabs button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .tabs button.on{background:#176b55;border-color:#176b55;color:#fff}
+
+  .stage{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px 14px}
+  .stage svg{display:block;width:100%}
+  .n rect{transition:stroke-width .15s,filter .15s}
+  .n:hover rect{filter:brightness(1.04)}
+  .n text{pointer-events:none}
+  .n-t{font-size:10.5px;font-weight:600;fill:#1b3f39}
+  .n-s{font-size:8.8px;fill:#5b716e}
+  .lbl{font-size:9px;fill:#7b8f8b}
+  .lbl.bad{fill:#a5563a;font-weight:600}
+  .lbl.ok{fill:#1c6b53;font-weight:600}
+
+  .path{margin-top:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+  .step{background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:11px;line-height:1.6}
+  .step b{display:block;color:#176b55;font-size:10.5px;margin-bottom:2px}
+  .step code{font:10px Consolas,monospace;color:#4a625e}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:#fff;
+          padding:10px 12px;min-height:86px;font-size:12px;line-height:1.72}
+  .detail .t{font-weight:700;color:#125c48;font-size:12.5px}
+  .detail .m{font:10.5px/1.5 Consolas,monospace;color:var(--muted);margin-top:2px}
+  .detail ul{margin:6px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>promptLayout 的两道闸 —— 一道在构造期，一道在翻译期</h2>
+<div class="sub">两个 tab 分别是两道闸的分叉。点任一框看它为什么在这里、拒绝时返回什么。</div>
+
+<div class="tabs" id="tabs">
+  <button type="button" data-view="build" class="on">① 构造期：白名单</button>
+  <button type="button" data-view="translate">② 翻译期：身份检查</button>
+</div>
+
+<div class="stage" id="stage"></div>
+
+<div class="path" id="path"></div>
+
+<div class="detail" id="detail"><span class="t">点一个框</span></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么拼错布局名不会静默走默认。构造期用<b>白名单</b>（必须等于两个合法值之一）而不是黑名单，
+  于是任何拼写错误、大小写差异、从配置文件读进来的未知值都在 <code>createJsonTranslator</code> 那一瞬间 <code>throw</code>；
+  翻译期再用函数身份比较拦住「schema-first 下还在覆写 createRequestPrompt」这条 0.3 迁移遗漏。
+</div>
+
+<script>
+var VIEWS = {
+  build: {
+    w: 760, h: 268,
+    nodes: [
+      { id: "call", x: 18, y: 104, w: 150, h: 52, fill: "#d8e6f2", stroke: "#b6cde0",
+        t: "createJsonTranslator(model, validator, opts)", s: "解构 { promptLayout = \"schema-first\" }",
+        d: { title: "入口：两层默认值", m: "{ promptLayout = \"schema-first\" }: TypeChatTranslatorOptions = {}",
+          lines: [
+            "外层 = {} 管「第三个参数整个没传」，否则解构 undefined 会抛 TypeError。",
+            "内层 = \"schema-first\" 管「传了选项对象但没有这个字段」，以及显式传 undefined 的情况。",
+            "所以 { promptLayout: undefined } 与 {} 行为完全相同——这是误解最集中的一处。"
+          ] } },
+      { id: "ask1", x: 220, y: 96, w: 150, h: 66, fill: "#d8e6f2", stroke: "#b6cde0",
+        t: "promptLayout 是合法值？", s: "=== \"schema-first\" 或 === \"legacy\"",
+        d: { title: "白名单比较", m: "promptLayout !== \"schema-first\" && promptLayout !== \"legacy\"",
+          lines: [
+            "两个等值比较串成与：只要不等于两个合法值中的任何一个，就判非法。",
+            "白名单的代价是多一次比较，收益是任何未知值都在这里暴露，包括未来新加的布局名大小写写错。",
+            "这道闸防的不是类型错误（TS 已经约束成联合类型），是 JSON 配置、as any、以及不走 TS 的 JS 调用方。"
+          ] } },
+      { id: "throw", x: 424, y: 16, w: 176, h: 66, fill: "#f2d3c9", stroke: "#dcae9e",
+        t: "throw Error", s: "Unknown promptLayout: <值>",
+        d: { title: "拒绝：构造期唯一可能抛错的地方", m: "throw new Error(`Unknown promptLayout: ${promptLayout}. Expected ...`)",
+          lines: [
+            "错误消息里带上非法值本身，比一句「布局非法」更容易定位到配置文件的哪一行。",
+            "这是整个工厂里唯一的提前退出，也是唯一的 throw——其余路径都是正常构造。",
+            "抛在构造期而不是第一次 translate，意味着配置错误在启动时就被发现，而不是等第一个用户请求进来。"
+          ] } },
+      { id: "ok", x: 424, y: 200, w: 176, h: 62, fill: "#cfe8de", stroke: "#a9cfc2",
+        t: "继续装九个字段", s: "对象字面量 + return",
+        d: { title: "通过：进入装配", m: "const typeChat = { model, validator, attemptRepair: true, ... }; return typeChat;",
+          lines: [
+            "布局检查通过之后，函数体只剩两件事：装对象、返回。",
+            "此后 promptLayout 被闭包捕获，translate 里读的是这个捕获值。",
+            "注意它不在实例字段里——你无法在构造之后改布局，这对应「布局是构造期决定的一次性选择」。"
+          ] } }
+    ],
+    edges: [
+      { a: "call", b: "ask1", label: "读解构后的值", dir: "r" },
+      { a: "ask1", b: "throw", label: "否 · 非 undefined 且非合法值", dir: "tr", bad: true },
+      { a: "ask1", b: "ok", label: "是 · 含 undefined 走默认", dir: "br", ok: true }
+    ],
+    steps: [
+      { b: "第 1 步 · 解构", c: "外层 { } = 空对象，内层 promptLayout = \"schema-first\"" },
+      { b: "第 2 步 · 白名单", c: "必须 === \"schema-first\" 或 === \"legacy\"" },
+      { b: "第 3 步 · 非法即抛", c: "throw，消息里带上非法值本身" },
+      { b: "第 4 步 · 装配", c: "九字段一次摆好，五个函数声明提升" }
+    ]
+  },
+
+  translate: {
+    w: 760, h: 300,
+    nodes: [
+      { id: "start", x: 16, y: 116, w: 140, h: 56, fill: "#d8e6f2", stroke: "#b6cde0",
+        t: "translate(request, preamble)", s: "进入闭包",
+        d: { title: "入口：一次翻译", m: "async function translate(request: PromptContent, promptPreamble?)",
+          lines: [
+            "先做可选 preflight（校验器实现唯一符号方法才跑）。",
+            "再检查 request 是字符串还是数组。",
+            "然后归一 promptPreamble：字符串变一条 user 段，数组原样保留角色与顺序。",
+            "这些都跑完之后才轮到布局分叉。"
+          ] } },
+      { id: "layout", x: 196, y: 116, w: 136, h: 56, fill: "#d8e6f2", stroke: "#b6cde0",
+        t: "promptLayout === legacy ?", s: "闭包捕获的构造期值",
+        d: { title: "布局分叉", m: "if (promptLayout === \"legacy\") { ... } else { ... }",
+          lines: [
+            "legacy 分支：request 是字符串就走 createRequestPrompt，是数组就走前后缀拼装。",
+            "schema-first 分支：system 段由 createSystemPrompt() 产出，请求单独作 user 段。",
+            "两条分支都要做同一类检查：调用方是不是覆写了不该覆写的钩子。"
+          ] } },
+      { id: "idcheck", x: 368, y: 100, w: 158, h: 88, fill: "#f5ecd7", stroke: "#e0cba4",
+        t: "createRequestPrompt 被覆写？", s: "身份比较 !== 默认实现",
+        d: { title: "身份比较：能力探测", m: "typeChat.createRequestPrompt !== createRequestPrompt",
+          lines: [
+            "右边是闭包里那个默认实现函数；左边是实例上此刻的字段值。",
+            "只要调用方赋过新函数，比较就成立——不需要维护 isCustomized 布尔位，状态可从对象本身推出。",
+            "schema-first 分支命中即 return error(...)，一次模型请求都不发。",
+            "legacy 分支的规则不同：字符串请求允许自定义钩子，多部分数组则不允许（签名只收字符串）。"
+          ] } },
+      { id: "err", x: 560, y: 16, w: 184, h: 78, fill: "#f2d3c9", stroke: "#dcae9e",
+        t: "return error(...)", s: "迁移提示写进 message",
+        d: { title: "拒绝：翻译期返回 Error，而不是抛错", m: "return error('A custom createRequestPrompt requires { promptLayout: \"legacy\" }. ...')",
+          lines: [
+            "schema-first 命中：提示把应用指令搬进 createSystemPrompt()、把上下文走 promptPreamble。",
+            "legacy + 多部分数组命中：提示用 getLegacyPromptParts，或把图片放进 promptPreamble。",
+            "注意这里是 return 而不是 throw：translate 从不 reject，所有失败都是 Result 的 Error 分支。"
+          ] } },
+      { id: "go", x: 560, y: 206, w: 184, h: 72, fill: "#cfe8de", stroke: "#a9cfc2",
+        t: "拼 prompt 并发请求", s: "进入最多两轮循环",
+        d: { title: "通过：开始真正的翻译", m: "prompt = [{ role: \"system\", ... }, ...preamble, { role: \"user\", content: request }]",
+          lines: [
+            "schema-first 的 prompt 至少两段：system 含 schema 文本，user 是原始请求。",
+            "legacy 的 prompt 是 preamble 加一条 user，schema 与请求被拼进同一条消息。",
+            "布局一旦确定，后续的截取、校验、修复循环两条分支完全共用。"
+          ] } }
+    ],
+    edges: [
+      { a: "start", b: "layout", label: "预检 + 归一", dir: "r" },
+      { a: "layout", b: "idcheck", label: "按布局各自检查覆写", dir: "r" },
+      { a: "idcheck", b: "err", label: "schema-first 且覆写", dir: "tr", bad: true },
+      { a: "idcheck", b: "go", label: "未覆写或 legacy 字符串", dir: "br", ok: true }
+    ],
+    steps: [
+      { b: "第 1 步 · 预检", c: "可选唯一符号方法，坏 schema 不浪费请求" },
+      { b: "第 2 步 · 归一", c: "request 形态 + promptPreamble 变 PromptSection[]" },
+      { b: "第 3 步 · 身份比较", c: "!== 默认实现即视为覆写过" },
+      { b: "第 4 步 · 分叉", c: "命中 return error；未命中才 model.complete" }
+    ]
+  }
+};
+
+var state = { view: "build", sel: null };
+var stage = document.getElementById("stage");
+var detail = document.getElementById("detail");
+var pathEl = document.getElementById("path");
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function nodeOf(v, id) { return v.nodes.filter(function (n) { return n.id === id; })[0]; }
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function pick(n, dir, isFrom) {
+  if (dir === "r") return anchor(n, isFrom ? "r" : "l");
+  if (dir === "tr") return isFrom ? anchor(n, "t") : anchor(n, "l");
+  if (dir === "br") return isFrom ? anchor(n, "b") : anchor(n, "l");
+  return anchor(n, isFrom ? "r" : "l");
+}
+
+function render() {
+  var v = VIEWS[state.view];
+  var svg = ['<svg viewBox="0 0 ' + v.w + " " + v.h + '" xmlns="http://www.w3.org/2000/svg">'];
+  svg.push('<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">' +
+    '<path d="M0,0 L10,5 L0,10 z" fill="#8aa8a2"></path></marker>' +
+    '<marker id="arB" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">' +
+    '<path d="M0,0 L10,5 L0,10 z" fill="#c07a5e"></path></marker>' +
+    '<marker id="arG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">' +
+    '<path d="M0,0 L10,5 L0,10 z" fill="#5f9d84"></path></marker></defs>');
+
+  v.edges.forEach(function (e, i) {
+    var a = nodeOf(v, e.a), b = nodeOf(v, e.b);
+    var from = pick(a, e.dir, true), to = pick(b, e.dir, false);
+    var midX = (from.x + to.x) / 2, midY = (from.y + to.y) / 2;
+    var d;
+    if (e.dir === "r") {
+      d = "M" + from.x + "," + from.y + " L" + (to.x - 6) + "," + to.y;
+    } else if (e.dir === "tr") {
+      d = "M" + from.x + "," + from.y + " C" + from.x + "," + (from.y - 46) + " " +
+          (to.x - 26) + "," + to.y + " " + (to.x - 6) + "," + to.y;
+    } else {
+      d = "M" + from.x + "," + from.y + " C" + from.x + "," + (from.y + 46) + " " +
+          (to.x - 26) + "," + to.y + " " + (to.x - 6) + "," + to.y;
+    }
+    var stroke = e.bad ? "#c07a5e" : e.ok ? "#5f9d84" : "#8aa8a2";
+    var mk = e.bad ? "url(#arB)" : e.ok ? "url(#arG)" : "url(#ar)";
+    svg.push('<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="1.6" marker-end="' + mk + '"></path>');
+    var lx = e.dir === "r" ? midX : from.x + 8;
+    var ly = e.dir === "r" ? midY - 7 : (from.y + to.y) / 2 + (e.dir === "tr" ? -6 : 14);
+    svg.push('<text class="lbl ' + (e.bad ? "bad" : e.ok ? "ok" : "") + '" x="' + lx + '" y="' + ly +
+      '" text-anchor="' + (e.dir === "r" ? "middle" : "middle") + '">' + esc(e.label) + "</text>");
+  });
+
+  v.nodes.forEach(function (n) {
+    var hot = state.sel === n.id;
+    svg.push('<g class="n" data-node="' + n.id + '">');
+    svg.push('<rect x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" rx="9" fill="' +
+      n.fill + '" stroke="' + (hot ? "#d0604f" : n.stroke) + '" stroke-width="' + (hot ? "2" : "1") + '"></rect>');
+    svg.push('<text class="n-t" data-max="' + (n.w - 12) + '" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 26) +
+      '" text-anchor="middle">' + esc(n.t) + "</text>");
+    svg.push('<text class="n-s" data-max="' + (n.w - 12) + '" x="' + (n.x + n.w / 2) + '" y="' + (n.y + n.h - 13) +
+      '" text-anchor="middle">' + esc(n.s) + "</text>");
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  stage.innerHTML = svg.join("");
+  fitTexts();
+
+  stage.querySelectorAll("[data-node]").forEach(function (g) {
+    g.addEventListener("click", function () {
+      state.sel = g.dataset.node;
+      showDetail(nodeOf(v, g.dataset.node));
+      render();
+    });
+  });
+
+  pathEl.innerHTML = v.steps.map(function (s) {
+    return '<div class="step"><b>' + esc(s.b) + "</b><code>" + esc(s.c) + "</code></div>";
+  }).join("");
+}
+
+function fitTexts() {
+  // SVG 文字不会自动换行/截断：按实测宽度逐步缩小字号，直到塞进方框。
+  // 用 getComputedTextLength 而不是估算字符数，中文与等宽混排才不会算错。
+  stage.querySelectorAll("text[data-max]").forEach(function (t) {
+    var max = parseFloat(t.getAttribute("data-max"));
+    if (!max || !t.getComputedTextLength) return;
+    var cur = t.classList.contains("n-t") ? 10.5 : 8.8;
+    var guard = 0;
+    while (t.getComputedTextLength() > max && cur > 6.5 && guard < 24) {
+      cur -= 0.4;
+      t.style.fontSize = cur + "px";
+      guard++;
+    }
+  });
+}
+
+function showDetail(n) {
+  detail.innerHTML = '<div class="t">' + esc(n.d.title) + "</div>" +
+    '<div class="m">' + esc(n.d.m) + "</div>" +
+    "<ul>" + n.d.lines.map(function (l) { return "<li>" + esc(l) + "</li>"; }).join("") + "</ul>";
+}
+
+document.querySelectorAll("#tabs button").forEach(function (b) {
+  b.addEventListener("click", function () {
+    state.view = b.dataset.view;
+    state.sel = null;
+    document.querySelectorAll("#tabs button").forEach(function (x) {
+      x.classList.toggle("on", x.dataset.view === state.view);
+    });
+    detail.innerHTML = '<span class="t">点一个框</span>';
+    render();
+  });
+});
+
+render();
+window.__viz = {
+  views: VIEWS,
+  state: state,
+  show: function (v) {
+    state.view = v; state.sel = null;
+    document.querySelectorAll("#tabs button").forEach(function (x) {
+      x.classList.toggle("on", x.dataset.view === v);
+    });
+    render();
+    return VIEWS[v];
+  },
+  pick: function (id) {
+    var v = VIEWS[state.view];
+    state.sel = id; showDetail(nodeOf(v, id)); render();
+    return nodeOf(v, id);
+  }
+};
+</script>
+</body>
+</html>

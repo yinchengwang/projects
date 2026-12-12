@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三条入口汇到同一个 benchmark_runner</title>
+<!-- viz: project=vectordbbench feature=bench-mark-runner
+     source: vectordb_bench/interface.py#BenchMarkRunner
+     kind: arch-layers
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s;text-align:left}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;
+          color:#8a9a98;text-align:center;flex-wrap:wrap}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三条入口，一个门面</h2>
+<div class="sub">Streamlit 页面、REST 服务、命令行都只调 <code>benchmark_runner</code> 的同一组方法；点任一模块看它的边界。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↓ 调用只向下一层（上层不实现进度逻辑）</span>
+  <span class="down">↑ 回报只走管道（子进程从不下发命令）</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>这张图的核心是「哪些边不存在」</b>：三条入口之间没有共享状态（它们共享的是同一个进程里的单例对象），
+  父进程没有向子进程下发指令的通道，装配层不知道任何界面。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "入口层", desc: "三种提交方式，都是薄壳", boxes: [
+    { id: "st", label: "Streamlit 页面", sub: "run_test/submitTask",
+      title: "Streamlit 页面", meta: "L3 · 唯一的进度轮询者",
+      body: "runHandler 里依次调 set_drop_old、set_download_address、run。进度靠一个 run_every 定时重跑的 fragment：每次重跑先调 has_running()（顺手抽干管道），再调 get_current_task_id() 与 get_tasks_count() 渲染进度条。",
+      sym: "benchmark_runner.run(tasks, taskLabel)" },
+    { id: "rest", label: "REST 服务", sub: "restful/app.py",
+      title: "REST 服务", meta: "L3 · 先 has_running 再 run",
+      body: "/run 在读请求体之前先调 has_running()，所以它顺手把管道抽干了一次，绕过了 run() 那道「不抽管道就判在跑」的空窗。/get_status 一次请求连调三个方法，/stop 无条件调 stop_running()。",
+      sym: "GET /get_status · POST /run · GET /stop" },
+    { id: "cli", label: "命令行", sub: "cli/cli.py",
+      title: "命令行", meta: "L3 · 不看 run 的返回值",
+      body: "run 之后直接 while benchmark_runner.has_running(): sleep(1)。捕获 KeyboardInterrupt 时调 stop_running()。它不检查 run() 的布尔返回，所以被闸门拒掉的提交表现为「卡着等一个旧任务」。",
+      sym: "while benchmark_runner.has_running(): time.sleep(1)" }
+  ]},
+  { tag: "L2", name: "门面层", desc: "唯一持有运行状态的地方", boxes: [
+    { id: "single", label: "benchmark_runner", sub: "模块级单例",
+      title: "benchmark_runner 单例", meta: "L2 · import 即构造，一进程一份",
+      body: "interface.py 最后一行 new 出来。三个入口拿到的是同一个对象，所以「已经有一个在跑」这个判断只需要读一次字段。进程边界就是应用边界：多 worker 部署时每个 worker 各有一份。",
+      sym: "benchmark_runner = BenchMarkRunner()" },
+    { id: "state", label: "运行状态", sub: "四个字段 + 一个动态字段",
+      title: "运行状态字段", meta: "L2 · running_task 是唯一权威",
+      body: "running_task、latest_error、drop_old、dataset_source 在 __init__ 里设；receive_conn 只在 run() 里被创建，所以第一次 run 之前调 stop_running() 会抛 AttributeError。模块级还有 global_result_future。",
+      sym: "self.running_task · self.receive_conn" },
+    { id: "pump", label: "has_running", sub: "唯一抽水机",
+      title: "has_running：抽管道再回答", meta: "L2 · 没人问就不前进",
+      body: "它先 if self.running_task 再调 _try_get_signal()，最后返回 running_task is not None。没有任何后台线程或定时器在做这件事——子进程可以早就发完 SUCCESS，只要没人调 has_running()，状态就一直停在「在跑」。",
+      sym: "def has_running(self) -> bool" }
+  ]},
+  { tag: "L1", name: "装配与执行", desc: "把配置变成列表，把列表跑成结果", boxes: [
+    { id: "asm", label: "Assembler", sub: "assemble_all",
+      title: "Assembler.assemble_all", meta: "L1 · 决定执行顺序",
+      body: "把每个 TaskConfig 包成 status=PENDING 的 CaseRunner，然后按固定顺序拼列表：Load → Streaming → CloudInsert → 按库分组的性能用例 → FTS。同一个库内按数据集规模升序。这个列表顺序就是执行顺序。",
+      sym: "Assembler.assemble_all(run_id, task_label, tasks, source)" },
+    { id: "pool", label: "spawn 池", sub: "max_workers=1",
+      title: "ProcessPoolExecutor", meta: "L1 · 一次只跑一条",
+      body: "max_workers=1 保证一批任务串行，避免互相抢 CPU 与连接池；mp_context=\"spawn\" 让子进程从干净状态重新 import，不继承父进程的锁与连接。提交的是绑定方法，所以 self 被 pickle 一份进子进程。",
+      sym: "mp.get_context(\"spawn\")" },
+    { id: "case", label: "CaseRunner.run", sub: "逐条执行",
+      title: "CaseRunner.run(drop_old)", meta: "L1 · drop_old 三段式判定",
+      body: "每条用例先判 drop_old：stages 里有 DROP_OLD、load_reuse_key 与上一条不同、父进程总开关为真，三者都成立才删旧集合。失败与超时在循环内被 continue 吞掉，只改 label 不中断整批。",
+      sym: "case_res.metrics = runner.run(drop_old)" }
+  ]},
+  { tag: "L0", name: "跨进程通道", desc: "一条单向管道 + 一组信号", boxes: [
+    { id: "pipe", label: "mp.Pipe", sub: "收端留父，发端给子",
+      title: "单向管道", meta: "L0 · 方向永远是子 → 父",
+      body: "run() 里 mp.Pipe() 拆成两半，收端存进 self.receive_conn，发端只作为参数传给子进程的 _async_task_v2。父进程此后拿不到发端，所以它要表达「停」只能走信号。",
+      sym: "self.receive_conn, send_conn = mp.Pipe()" },
+    { id: "sig", label: "SIGNAL 三值", sub: "WIP / SUCCESS / ERROR",
+      title: "信号与载荷", meta: "L0 · 靠载荷类型区分",
+      body: "WIP 带用例下标（在每条用例的 finally 里发，失败也发）；SUCCESS 带 None；ERROR 带错误串。父进程用一个 if/elif/else 三分支处理完，不需要任何协议解析。",
+      sym: "send_conn.send((SIGNAL.WIP, idx))" },
+    { id: "kill", label: "kill_proc_tree", sub: "SIGTERM → SIGKILL",
+      title: "停止路径", meta: "L0 · 不接受协商",
+      body: "stop_running() 关收端并对当前进程的全部后代发 SIGTERM，等两秒，对还活着的发 SIGKILL，再等三秒。这一步之前先对每条 CaseRunner 调 stop()，但那只停并发搜索池，不停插入。",
+      sym: "kill_proc_tree()  # pids=None → 全部后代" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) {
+  L.boxes.forEach(function (b) { boxes[b.id] = b; });
+});
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<button type="button" class="bx' + (b.id === curId ? " hot" : "") +
+          '" data-id="' + b.id + '">' + b.label +
+          '<span class="sm">' + b.sub + "</span></button>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  Array.prototype.forEach.call(wrap.querySelectorAll(".bx"), function (el) {
+    el.addEventListener("click", function () {
+      curId = el.getAttribute("data-id");
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    '<div class="sym">' + b.sym + "</div>";
+}
+
+render();
+showDetail();
+
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; },
+  ids: function () { return Object.keys(boxes); }
+};
+</script>
+</body>
+</html>

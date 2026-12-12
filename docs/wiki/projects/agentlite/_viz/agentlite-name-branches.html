@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>name_checking 的三条判定分支</title>
+<!-- viz: project=agentlite feature=a-b-c-agent
+     source: agentlite/agents/agent_utils.py#name_checking
+     source: agentlite/agents/ABCAgent.py#ABCAgent
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pass:#cfe8de;--fail:#f6d5ce;--scan:#dcecf7;--leak:#f7ecd2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px;line-height:1.6}
+  .ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:11px}
+  input{font:12px/1.5 ui-monospace,Consolas,monospace;padding:5px 8px;border:1px solid #c9dcd6;
+        border-radius:6px;width:230px;background:var(--paper)}
+  button{font:12px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;padding:5px 11px;border-radius:6px;
+         border:1px solid #a9d3c2;background:var(--pass);color:#12503f;cursor:pointer}
+  button:hover{background:#bfe0d2}
+  button.ghost{background:#fff;color:#536663;border-color:#c9dcd6}
+  .stepbar{display:flex;gap:6px;margin-bottom:12px}
+  .chip{flex:1;text-align:center;font-size:11px;padding:4px 2px;border-radius:5px;border:1px solid #d6e5e0;
+        background:#f4f8f7;color:#7b8b89}
+  .chip.on{background:var(--scan);border-color:#b7d3e8;color:#1b4b6b;font-weight:600}
+  .chip.hit{background:var(--fail);border-color:#e2b3a8;color:#7a2f1e;font-weight:600}
+  .chip.ok{background:var(--pass);border-color:#a9d3c2;color:#12503f;font-weight:600}
+  .lane{display:flex;flex-direction:column;gap:9px}
+  .node{border:1px solid #c9dcd6;border-radius:7px;background:var(--paper);padding:9px 12px;
+        display:flex;gap:10px;align-items:flex-start;transition:all .15s}
+  .node .pin{flex:0 0 22px;height:22px;border-radius:50%;background:#eef5f2;border:1px solid #cfe0da;
+             display:flex;align-items:center;justify-content:center;font:600 10.5px/1 ui-monospace,Consolas,monospace;
+             color:#536663}
+  .node .txt{flex:1;min-width:0}
+  .node .h{font-weight:700;font-size:12.5px}
+  .node .d{font-size:11.5px;color:#5d716e;margin-top:2px}
+  .node code{background:#eef5f2;padding:0 4px;border-radius:3px;font-size:11px}
+  .node.active{border-color:#8fbfae;background:#f0f8f5;box-shadow:0 0 0 2px #cfe8de inset}
+  .node.hit{border-color:#e2b3a8;background:#fdf1ee;box-shadow:0 0 0 2px #f6d5ce inset}
+  .node.pass{border-color:#8fbfae;background:#f0f8f5;box-shadow:0 0 0 2px #cfe8de inset}
+  .arrow{align-self:center;color:#b8ccc6;font-size:13px;line-height:1;margin:-4px 0 -4px 20px}
+  .verdict{margin-top:12px;border-radius:8px;padding:10px 13px;font-size:12.5px;line-height:1.7;
+           border:1px solid var(--line);background:var(--paper);min-height:70px}
+  .verdict.ok{border-color:#a9d3c2;background:#f2faf7}
+  .verdict.bad{border-color:#e2b3a8;background:#fdf3f1}
+  .verdict .k{font-weight:700}
+  .verdict .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  table.leak{width:100%;border-collapse:collapse;margin-top:13px;font-size:11.5px}
+  table.leak th,table.leak td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  table.leak th{background:#eef5f2;color:#3f5451;font-weight:600}
+  table.leak td.y{background:var(--leak);color:#6b4c11}
+  table.leak td.n{background:#f4f8f7;color:#7b8b89}
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .mono{font-family:ui-monospace,Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>name_checking：三次子串判断，命中哪个字符就出局</h2>
+<div class="sub">输入一个名字，逐格看扫到哪个字符在哪一步被拦。三个字符扫完都没命中就 <code>return True</code>——包括全角空格这类「看起来像空格」的字符。</div>
+
+<div class="ctl">
+  <input id="nameInput" value="Wiki Search Agent" spellcheck="false">
+  <button id="runBtn">跑一遍</button>
+  <button id="leakBtn" class="ghost">换成全角空格</button>
+  <button id="tabBtn" class="ghost">换成制表符</button>
+</div>
+
+<div class="stepbar" id="stepbar"></div>
+<div class="lane" id="lane"></div>
+<div class="verdict" id="verdict"></div>
+
+<table class="leak">
+  <thead><tr><th>字符</th><th>码位</th><th>在名单里？</th><th>结果</th></tr></thead>
+  <tbody id="leakBody"></tbody>
+</table>
+
+<div class="note">名单是字面量 <code>[" ", "\n", "\t"]</code>，不是 <code>str.isspace()</code>。所以下面这些「空白」全部放行——现实中中文输入法的空格键打出的正是 U+3000。</div>
+
+<script>
+var WHITELIST = [
+  { ch: " ",  label: "半角空格",  code: "U+0020" },
+  { ch: "\n", label: "换行",      code: "U+000A" },
+  { ch: "\t", label: "制表符",    code: "U+0009" }
+];
+
+var LEAKS = [
+  { ch: "\u3000", label: "全角空格",   code: "U+3000" },
+  { ch: "\u00a0", label: "不换行空格", code: "U+00A0" },
+  { ch: "\r",     label: "回车",       code: "U+000D" },
+  { ch: "\u000b", label: "垂直制表",   code: "U+000B" }
+];
+
+var lane = document.getElementById("lane");
+var stepbar = document.getElementById("stepbar");
+var verdict = document.getElementById("verdict");
+var input = document.getElementById("nameInput");
+
+var timer = null;
+
+function renderLeakTable() {
+  var body = document.getElementById("leakBody");
+  var rows = "";
+  WHITELIST.forEach(function (w) {
+    rows += "<tr><td>" + w.label + "</td><td class='mono'>" + w.code + "</td>" +
+            "<td class='y'>是</td><td>返回 False</td></tr>";
+  });
+  LEAKS.forEach(function (w) {
+    rows += "<tr><td>" + w.label + "</td><td class='mono'>" + w.code + "</td>" +
+            "<td class='n'>否</td><td class='n'>放行</td></tr>";
+  });
+  body.innerHTML = rows;
+}
+
+function buildNodes(name) {
+  var src = 'name = ' + JSON.stringify(name);
+  var nodes = [
+    { pin: "0", h: "进入 name_checking", d: "<code>white_space = [\" \", \"\\n\", \"\\t\"]</code>，循环从第一个字符开始扫 · " + src }
+  ];
+  WHITELIST.forEach(function (w, i) {
+    var hit = name.indexOf(w.ch) >= 0;
+    nodes.push({
+      pin: (i + 1),
+      h: '第 ' + (i + 1) + ' 次判断：<code>"' + (w.ch === " " ? "空格" : w.ch === "\n" ? "\\n" : "\\t") + '" in name</code>',
+      d: label(w) + "（" + w.code + "）" + (hit ? " · <b>命中</b> → return False" : " · 未命中 → 继续下一次判断"),
+      hit: hit
+    });
+  });
+  nodes.push({ pin: "4", h: "三次都没命中 → return True", d: "断言通过，继续赋值 self.name / self.role / self.join_time / self.id", ok: true });
+  return nodes;
+}
+
+function label(w) {
+  return w.label;
+}
+
+function draw(name, upto) {
+  var nodes = buildNodes(name);
+  lane.innerHTML = "";
+  stepbar.innerHTML = "";
+  nodes.forEach(function (n, i) {
+    var chip = document.createElement("div");
+    chip.className = "chip";
+    chip.textContent = "步 " + i;
+    stepbar.appendChild(chip);
+
+    if (i > 0) {
+      var a = document.createElement("div");
+      a.className = "arrow";
+      a.textContent = "▼";
+      lane.appendChild(a);
+    }
+    var el = document.createElement("div");
+    el.className = "node";
+    if (i === upto) el.classList.add("active");
+    if (i < upto) {
+      if (n.hit) el.classList.add("hit");
+      else if (n.ok) el.classList.add("pass");
+    }
+    if (n.hit && i <= upto) el.classList.add("hit");
+    el.innerHTML = '<div class="pin">' + n.pin + '</div>' +
+                   '<div class="txt"><div class="h">' + n.h + '</div><div class="d">' + n.d + '</div></div>';
+    el.addEventListener("mouseenter", function () { highlight(i); });
+    lane.appendChild(el);
+  });
+  updateChips(name, upto);
+  showVerdict(name, upto, nodes);
+}
+
+function highlight(i) {
+  Array.prototype.forEach.call(lane.querySelectorAll(".node"), function (el, k) {
+    el.classList.toggle("active", k === i);
+  });
+  var chips = stepbar.children;
+  Array.prototype.forEach.call(chips, function (c, k) { c.classList.toggle("on", k === i); });
+}
+
+function updateChips(name, upto) {
+  var chips = stepbar.children;
+  var hitIdx = -1;
+  WHITELIST.forEach(function (w, i) { if (hitIdx < 0 && name.indexOf(w.ch) >= 0) hitIdx = i + 1; });
+  Array.prototype.forEach.call(chips, function (c, k) {
+    c.classList.remove("on");
+    if (k === upto) c.classList.add("on");
+    if (k > 0 && k <= upto && k < WHITELIST.length + 1) {
+      if (hitIdx === k) { c.classList.remove("on"); c.classList.add("hit"); }
+      else if (hitIdx < 0 || k < hitIdx) { if (k !== upto) c.classList.add("ok"); }
+    }
+    if (k === 4 && upto === 4 && hitIdx < 0) { c.classList.add("ok"); }
+  });
+}
+
+function showVerdict(name, upto, nodes) {
+  var failStep = -1;
+  for (var i = 1; i <= 3; i++) {
+    if (nodes[i].hit) { failStep = i; break; }
+  }
+  var done = upto === nodes.length - 1;
+  if (!done) {
+    var cur = nodes[upto];
+    verdict.className = "verdict";
+    verdict.innerHTML = '<span class="k">步 ' + upto + "：" + cur.h.replace(/<[^>]+>/g, "") + "</span>" +
+      '<div class="meta">' + cur.d.replace(/<[^>]+>/g, "") + "</div>";
+    return;
+  }
+  if (failStep >= 0) {
+    verdict.className = "verdict bad";
+    verdict.innerHTML = '<span class="k">返回 False → AssertionError</span>' +
+      '<div>名字里含 ' + WHITELIST[failStep - 1].label + "，断言消息是 <code>only one term should be given for the name. No white space.</code></div>" +
+      '<div class="meta">对象一个字段都没建出来——断言排在所有赋值之前。</div>';
+  } else {
+    verdict.className = "verdict ok";
+    verdict.innerHTML = '<span class="k">返回 True → 构造继续</span>' +
+      '<div>四个字段依次写入，<code>id = name + "_" + repr(join_time)</code>。</div>' +
+      '<div class="meta">注意：这里放行不代表名字「没有空白」，只代表没有那三个字符。全角空格 U+3000 就在这一类。</div>';
+  }
+}
+
+function run() {
+  var name = input.value;
+  var nodes = buildNodes(name);
+  var total = nodes.length;
+  var k = 0;
+  if (timer) clearInterval(timer);
+  draw(name, 0);
+  timer = setInterval(function () {
+    k += 1;
+    if (k >= total) {
+      clearInterval(timer); timer = null;
+      draw(name, total - 1);
+      return;
+    }
+    draw(name, k);
+    // 命中即停：命中之后不再往下扫
+    if (k >= 1 && k <= 3 && nodes[k].hit) {
+      clearInterval(timer); timer = null;
+      draw(name, k);
+    }
+  }, 620);
+}
+
+document.getElementById("runBtn").addEventListener("click", run);
+document.getElementById("leakBtn").addEventListener("click", function () {
+  input.value = "Wiki\u3000SearchAgent";
+  run();
+});
+document.getElementById("tabBtn").addEventListener("click", function () {
+  input.value = "Wiki\tSearchAgent";
+  run();
+});
+
+renderLeakTable();
+draw(input.value, buildNodes(input.value).length - 1);
+
+window.__viz = {
+  whitelist: WHITELIST,
+  leaks: LEAKS,
+  steps: 4,
+  check: function (name) {
+    for (var i = 0; i < WHITELIST.length; i++) {
+      if (name.indexOf(WHITELIST[i].ch) >= 0) {
+        return { ok: false, hitAt: i + 1, ch: WHITELIST[i] };
+      }
+    }
+    return { ok: true, hitAt: -1, ch: null };
+  },
+  run: run
+};
+</script>
+</body>
+</html>

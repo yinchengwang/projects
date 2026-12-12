@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>构造前后字段差异与 id 撞车</title>
+<!-- viz: project=agentlite feature=a-b-c-agent
+     source: agentlite/agents/ABCAgent.py#ABCAgent
+     source: agentlite/agents/agent_utils.py#name_checking
+     source: agentlite/agents/BaseAgent.py#BaseAgent
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --before:#f2f4f3;--after:#cfe8de;--added:#f0d9a8;--same:#dcecf7;--bad:#f6d5ce;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px;line-height:1.6}
+  .ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+  button{font:12px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;padding:5px 11px;border-radius:6px;
+         border:1px solid #a9d3c2;background:var(--after);color:#12503f;cursor:pointer}
+  button:hover{background:#bfe0d2}
+  button.ghost{background:#fff;color:#536663;border-color:#c9dcd6}
+  .steps{display:flex;gap:6px;margin-bottom:12px}
+  .chip{flex:1;text-align:center;font-size:11px;padding:4px 2px;border-radius:5px;border:1px solid #d6e5e0;
+        background:#f4f8f7;color:#7b8b89;cursor:pointer}
+  .chip.on{background:var(--after);border-color:#8fbfae;color:#12503f;font-weight:600}
+  .panes{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .pane{border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);overflow:hidden}
+  .pane h3{margin:0;padding:7px 11px;font-size:12px;font-weight:600;background:#eef5f2;
+           border-bottom:1px solid #d6e5e0;color:#3f5451}
+  .pane .rows{padding:9px 11px;display:flex;flex-direction:column;gap:6px;min-height:196px}
+  .row{display:flex;align-items:baseline;gap:8px;padding:5px 8px;border-radius:5px;
+       background:#fff;border:1px solid #e3ebe8;font-size:11.5px;transition:all .18s}
+  .row .k{flex:0 0 82px;font:11px/1.5 ui-monospace,Consolas,monospace;color:#536663}
+  .row .v{flex:1;min-width:0;font:11.5px/1.5 ui-monospace,Consolas,monospace;word-break:break-all}
+  .row.empty{opacity:.42;border-style:dashed}
+  .row.new{background:#f2faf7;border-color:#a9d3c2}
+  .row.frozen{background:#fdf7e8;border-color:#dcc38c}
+  .row.hit{background:#fdf3f1;border-color:#e2b3a8}
+  .row .badge{font-size:10px;padding:0 6px;border-radius:999px;background:#eef5f2;color:#536663;
+              border:1px solid #d6e5e0;white-space:nowrap}
+  .verdict{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 13px;font-size:12.5px;line-height:1.75;min-height:74px}
+  .verdict .k{font-weight:700;color:#14705a}
+  .verdict code{background:#eef5f2;padding:0 4px;border-radius:3px;font-size:11.5px}
+  .verdict .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .collide{margin-top:13px;border:1px solid #e2b3a8;border-radius:8px;background:#fdf7f5;padding:10px 13px}
+  .collide .h{font-size:12.5px;font-weight:700;color:#7a2f1e;margin-bottom:6px}
+  .collide .pair{display:flex;flex-direction:column;gap:5px;font:11.5px/1.6 ui-monospace,Consolas,monospace}
+  .collide .pair div{padding:4px 8px;background:#fff;border:1px solid #edd8d2;border-radius:5px;word-break:break-all}
+  .collide .same{color:#7a2f1e;font-weight:700}
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>构造前 → 构造后：两个字段来自入参，两个字段由框架补齐</h2>
+<div class="sub">点步进器看每一步多出哪个字段。第 4 步会额外跑一次「同一时钟粒度内两次同名构造」，看 id 是否相同。</div>
+
+<div class="ctl">
+  <button id="prev">上一步</button>
+  <button id="next">下一步</button>
+  <button id="reset" class="ghost">重置</button>
+  <span class="sub" style="margin:0">name = <code class="mono">WeatherAgent</code></span>
+</div>
+
+<div class="steps" id="steps"></div>
+
+<div class="panes">
+  <div class="pane">
+    <h3>构造前：调用方手上的东西</h3>
+    <div class="rows" id="before"></div>
+  </div>
+  <div class="pane">
+    <h3>构造后：agent 实例上的四个字段</h3>
+    <div class="rows" id="after"></div>
+  </div>
+</div>
+
+<div class="verdict" id="verdict"></div>
+<div class="collide">
+  <div class="h">第 4 步：同一时钟粒度内的两次同名构造</div>
+  <div class="pair" id="pair"></div>
+</div>
+<div class="note">本机型 <code>time.get_clock_info("time").resolution</code> = 0.015625 秒（64 Hz）。两次构造若落在同一格，<code>join_time</code> 完全相同，f-string 拼出的 id 也就完全相同。</div>
+
+<script>
+var NAME = "WeatherAgent";
+var ROLE = "Using weather API to get weather information.";
+
+var STEPS = [
+  { n: 0, label: "构造前", note: "只有两个入参在调用方手里，实例还不存在。",
+    fields: [] },
+  { n: 1, label: "断言通过", note: "name_checking 扫完三个字符都没命中，返回 True；这一步不写任何字段。",
+    fields: [] },
+  { n: 2, label: "写 name / role", note: "两个来自入参的字段落地。BaseAgent 继承时会把它们再赋一遍同值。",
+    fields: ["name", "role"] },
+  { n: 3, label: "写 join_time", note: "挂钟读一次，写进 float 字段，此后再不重算。",
+    fields: ["name", "role", "join_time"] },
+  { n: 4, label: "写 id", note: "f-string 把 name 与 join_time 拼成字符串，四个字段齐了。",
+    fields: ["name", "role", "join_time", "id"] }
+];
+
+var ALL = [
+  { k: "name", v: '"' + NAME + '"', tag: "来自入参" },
+  { k: "role", v: '"' + ROLE.slice(0, 34) + '…"', tag: "来自入参" },
+  { k: "join_time", v: "1797035433.5156858", tag: "框架补齐 · 冻结" },
+  { k: "id", v: NAME + "_1797035433.5156858", tag: "框架拼出 · 冻结" }
+];
+
+var cur = 4;
+
+function render() {
+  var step = STEPS[cur];
+  // 步进器
+  var box = document.getElementById("steps");
+  box.innerHTML = "";
+  STEPS.forEach(function (s) {
+    var c = document.createElement("div");
+    c.className = "chip" + (s.n === cur ? " on" : "");
+    c.textContent = s.n + " " + s.label;
+    c.addEventListener("click", function () { cur = s.n; render(); });
+    box.appendChild(c);
+  });
+
+  // 左：调用方手上的东西，永远只有两个
+  var lb = document.getElementById("before");
+  lb.innerHTML = "";
+  [
+    { k: "name", v: '"' + NAME + '"', show: true },
+    { k: "role", v: '"' + ROLE.slice(0, 34) + '…"', show: true },
+    { k: "join_time", v: "—", show: false },
+    { k: "id", v: "—", show: false }
+  ].forEach(function (r) {
+    var el = document.createElement("div");
+    el.className = "row" + (r.show ? "" : " empty");
+    el.innerHTML = '<span class="k">' + r.k + '</span><span class="v">' + r.v + "</span>" +
+      '<span class="badge">' + (r.show ? "入参" : "不存在") + "</span>";
+    lb.appendChild(el);
+  });
+
+  // 右：实例字段，按步逐条点亮
+  var rb = document.getElementById("after");
+  rb.innerHTML = "";
+  ALL.forEach(function (f) {
+    var on = step.fields.indexOf(f.k) >= 0;
+    var el = document.createElement("div");
+    var cls = "row";
+    if (!on) cls += " empty";
+    else if (f.k === "id") cls += " frozen";
+    else if (f.k === "join_time") cls += " frozen";
+    else cls += " new";
+    el.className = cls;
+    el.innerHTML = '<span class="k">self.' + f.k + '</span><span class="v">' +
+      (on ? f.v : "—") + '</span><span class="badge">' + (on ? f.tag : "未赋值") + "</span>";
+    rb.appendChild(el);
+  });
+
+  // 结论
+  var v = document.getElementById("verdict");
+  if (cur <= 1) {
+    v.innerHTML = '<span class="k">' + step.label + "</span><div>" + step.note + "</div>" +
+      '<div class="meta">此刻实例上一个字段都没有——断言排在所有赋值之前。</div>';
+  } else if (cur < 4) {
+    var got = step.fields.map(function (k) { return "self." + k; }).join("、");
+    v.innerHTML = '<span class="k">' + step.label + "</span><div>" + step.note + "</div>" +
+      '<div class="meta">已写入：' + got + " · 还缺：" +
+      ALL.filter(function (f) { return step.fields.indexOf(f.k) < 0; })
+         .map(function (f) { return "self." + f.k; }).join("、") + "</div>";
+  } else {
+    v.innerHTML = '<span class="k">四个字段齐了</span>' +
+      "<div><code>id = name + \"_\" + repr(join_time)</code>。之后改 <code>agent.name</code>，<code>id</code> 不会跟着变。</div>" +
+      '<div class="meta">name/role 可被后续改写，join_time/id 在整条继承链上只写一次（BaseAgent 不重设它们）。</div>';
+  }
+
+  renderPair();
+}
+
+function renderPair() {
+  var pair = document.getElementById("pair");
+  var showHit = cur === 4;
+  var t = "1797035433.5156858";
+  pair.innerHTML =
+    "<div>#1 &nbsp;ABCAgent(\"WeatherAgent\", r) → id = " + NAME + "_" + t +
+      (showHit ? ' &nbsp;<span class="same">← 相同</span>' : "") + "</div>" +
+    "<div>#2 &nbsp;ABCAgent(\"WeatherAgent\", r) → id = " + NAME + "_" + t +
+      (showHit ? ' &nbsp;<span class="same">← 相同</span>' : "") + "</div>";
+  pair.style.opacity = showHit ? 1 : 0.35;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  cur = Math.max(0, cur - 1); render();
+});
+document.getElementById("next").addEventListener("click", function () {
+  cur = Math.min(STEPS.length - 1, cur + 1); render();
+});
+document.getElementById("reset").addEventListener("click", function () { cur = 4; render(); });
+
+render();
+
+window.__viz = {
+  steps: STEPS.length,
+  fields: ALL,
+  step: function (n) { cur = n; render(); },
+  collision: { name: NAME, clockResolution: 0.015625, ids: [
+    NAME + "_1797035433.5156858",
+    NAME + "_1797035433.5156858"
+  ], identical: true }
+};
+</script>
+</body>
+</html>

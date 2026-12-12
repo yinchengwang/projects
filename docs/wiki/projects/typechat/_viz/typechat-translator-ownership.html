@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>翻译器、模型、校验器与结果四者的拥有关系</title>
+<!-- viz: project=typechat feature=create-json-translator
+     source: typescript/src/typechat.ts#createJsonTranslator
+     source: typescript/src/modelTypes.ts#TypeChatLanguageModel
+     source: typescript/src/typechat.ts#TypeChatJsonValidator
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--param:#bcd9ea;--ret:#e8d8b8;--edge:#8aa8a2;--hot:#e8b3a6;
+    --accent:#176b55;--warn:#b0603f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto}
+  svg{display:block}
+
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5b6b76;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c6d1da}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:96px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .detail .tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:4px;
+               background:#e7f2ec;color:#176b55;margin-right:5px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>翻译器、模型、校验器与结果 —— 谁拥有谁</h2>
+<div class="sub">点任一节点看它「从哪来、被谁读」。边上的字都是真实字段名或方法名，不是「关联」这种空话。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="legend">
+  <span><i class="sw" style="background:#bcd9ea"></i>构造参数（外部给的能力）</span>
+  <span><i class="sw" style="background:#cfe8de"></i>工厂与实例</span>
+  <span><i class="sw" style="background:#e8d8b8"></i>返回值</span>
+</div>
+
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么换模型不用改校验器。<code>model</code> 与 <code>validator</code> 是两个互不相识的构造参数，
+  翻译器只是把它们塞进同一个对象；<code>attemptRepair</code> / <code>stripNulls</code> 是实例上可以随时赋值的两个布尔位，
+  所以「换实现」与「调行为」是两条不同的路，互不牵连。
+</div>
+
+<script>
+var W = 760, H = 400;
+
+var NODES = [
+  { id: "app", label: "应用代码", sub: "调用方", x: 20, y: 60, w: 118, h: 46, cls: "node",
+    detail: { title: "应用代码", meta: "调用方 / 不在库内",
+      tags: ["持有一个 translator 引用"],
+      lines: [
+        "它只做两件事：构造时给两个参数，运行期调 translate。",
+        "它能改的三个东西全在实例上：attemptRepair（默认 true）、stripNulls（默认 false）、validateInstance（默认 success）。",
+        "它拿不到 model 的私有状态，也拿不到 validator 的 schema 文本——除非自己再存一份。"
+      ] } },
+  { id: "factory", label: "createJsonTranslator", sub: "工厂函数（同步、无 IO）", x: 190, y: 60, w: 176, h: 52, cls: "node",
+    detail: { title: "createJsonTranslator", meta: "typescript/src/typechat.ts",
+      tags: ["发 0 次请求", "碰 0 次 schema"],
+      lines: [
+        "函数体只有四件事：白名单检查 promptLayout、装九个字段、return、五个提升的函数声明。",
+        "唯一可能抛错的地方是布局名非法；除此之外它永不失败。",
+        "它不改写 model 与 validator，原样存进对象字面量——所以它们是活引用，不是配置的拷贝。"
+      ] } },
+  { id: "model", label: "TypeChatLanguageModel", sub: "只有 complete()", x: 430, y: 20, w: 186, h: 46, cls: "param",
+    detail: { title: "model", meta: "构造参数一 / modelTypes.ts",
+      tags: ["不含 T", "不会判对错"],
+      lines: [
+        "必填面只有一个方法：complete(prompt): Promise<Result<string>>。",
+        "四个可选调参字段：retryMaxAttempts、retryPauseMs、timeoutMs、maxResponseBytes。",
+        "它的类型里没有 T——这就是「换模型不改类型」的根据。"
+      ] } },
+  { id: "validator", label: "TypeChatJsonValidator<T>", sub: "schema + validate", x: 430, y: 118, w: 186, h: 46, cls: "param",
+    detail: { title: "validator", meta: "构造参数二 / 唯一的 T 来源",
+      tags: ["getSchemaText", "getTypeName", "validate"],
+      lines: [
+        "validate 收的是「已 JSON.parse 的对象」，不是模型原文——文本层问题在翻译器里就分流出去了。",
+        "可选的第四个方法用 Symbol.for(\"typechat.schemaValidation\") 做键，翻译器可选调用它做 preflight。",
+        "自定义校验器不实现那个符号也能用，只是少一次「坏 schema 不浪费模型请求」的优化。"
+      ] } },
+  { id: "options", label: "TypeChatTranslatorOptions", sub: "只要 promptLayout", x: 430, y: 216, w: 186, h: 46, cls: "param",
+    detail: { title: "options", meta: "第三个参数 / 只有一个字段",
+      tags: ["\"schema-first\" | \"legacy\""],
+      lines: [
+        "解构写法 { promptLayout = \"schema-first\" } = {}，两层默认值分别管「没传选项」与「传了但没这个字段」。",
+        "非 undefined 又不是两个合法值 → 构造期直接 throw，报错带上非法值本身。",
+        "白名单而不是黑名单：拼错、大小写差异、从配置文件读进来的未知值全都在构造瞬间暴露。"
+      ] } },
+  { id: "translator", label: "TypeChatJsonTranslator<T>", sub: "九个字段的普通对象", x: 170, y: 300, w: 200, h: 54, cls: "ret",
+    detail: { title: "translator", meta: "工厂返回值 / 闭包而非 class",
+      tags: ["attemptRepair=true", "stripNulls=false", "validateInstance=success"],
+      lines: [
+        "没有原型链方法、没有 this：函数是内部声明，闭包抓到 model / validator / typeChat 三个名字。",
+        "钩子写成 typeChat.createSystemPrompt() 读实例字段再调用，所以赋个新函数就真换掉了行为——createProgramTranslator 就这么覆写。",
+        "但 model 与 validator 走的是闭包捕获值（model.complete / validator.validate），给字段赋新对象不生效；改那个对象自己的方法才生效。",
+        "代价是没有继承：要给 translate 加日志只能在外面包一层，或替换 model.complete。"
+      ] } },
+  { id: "result", label: "Result<T>", sub: "Success | Error", x: 470, y: 306, w: 170, h: 46, cls: "ret",
+    detail: { title: "Result<T>", meta: "translate 的唯一返回形状",
+      tags: ["五种失败收敛成一种"],
+      lines: [
+        "成功：success=true + data 是已校验对象，可能有 metadata。",
+        "失败：success=false + message，可选 data（最近一次被拒值）与 responseText（最新模型原文）。两者可能来自不同轮次。",
+        "translate 永不 reject——只有构造期 promptLayout 非法才 throw。"
+      ] } }
+];
+
+var EDGES = [
+  { from: "model", to: "factory", label: "model", curve: 0 },
+  { from: "validator", to: "factory", label: "validator", curve: 0 },
+  { from: "options", to: "factory", label: "promptLayout", curve: 0 },
+  { from: "factory", to: "translator", label: "返回实例", curve: 0 },
+  { from: "app", to: "translator", label: "attemptRepair / stripNulls", curve: 0 },
+  { from: "translator", to: "model", label: "translate → model.complete()", curve: -70 },
+  { from: "translator", to: "validator", label: "translate → validator.validate()", curve: -40 },
+  { from: "translator", to: "result", label: "translate()", curve: 0 }
+];
+
+function nodeById(id) { return NODES.filter(function (n) { return n.id === id; })[0]; }
+
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgePath(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var cx = (from.x + to.x) / 2 + curve;
+  var cy = (from.y + to.y) / 2 - Math.abs(curve) * 0.4;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+var FILL = {
+  node: { f: "#cfe8de", s: "#a9cfc2" },
+  param: { f: "#bcd9ea", s: "#9dc2d8" },
+  ret: { f: "#e8d8b8", s: "#cdbb98" }
+};
+
+function render() {
+  var svg = ['<svg viewBox="0 0 ' + W + " " + H + '" width="100%" height="' + H + '" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var p = edgePath(a, b, e.curve);
+    svg.push('<path class="edge-line" data-edge="' + i + '" d="' + p.d + '"></path>');
+    svg.push('<text class="edge-label" x="' + p.mid.x + '" y="' + (p.mid.y - 5) +
+             '" text-anchor="middle">' + esc(e.label) + "</text>");
+  });
+  NODES.forEach(function (n) {
+    var col = FILL[n.cls] || FILL.node;
+    svg.push('<g data-node="' + n.id + '">');
+    svg.push('<rect class="node-rect" x="' + n.x + '" y="' + n.y + '" width="' + n.w +
+             '" height="' + n.h + '" rx="8" fill="' + col.f + '" stroke="' + col.s + '"></rect>');
+    svg.push('<text class="node-label" data-max="' + (n.w - 12) + '" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 21) +
+             '" text-anchor="middle">' + esc(n.label) + "</text>");
+    svg.push('<text class="node-sub" data-max="' + (n.w - 12) + '" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 36) +
+             '" text-anchor="middle">' + esc(n.sub) + "</text>");
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML = svg.join("");
+  fitTexts();
+  bind();
+}
+
+function fitTexts() {
+  // SVG 文字不自动截断：按实测宽度缩字号，避免长类型名戳出方框。
+  document.querySelectorAll("#canvas text[data-max]").forEach(function (t) {
+    var max = parseFloat(t.getAttribute("data-max"));
+    if (!max || !t.getComputedTextLength) return;
+    var cur = t.classList.contains("node-label") ? 11.5 : 9.5;
+    var guard = 0;
+    while (t.getComputedTextLength() > max && cur > 7 && guard < 20) {
+      cur -= 0.4;
+      t.style.fontSize = cur + "px";
+      guard++;
+    }
+  });
+}
+
+function bind() {
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    g.addEventListener("click", function () {
+      var n = nodeById(g.dataset.node);
+      highlight(n.id);
+      showNode(n);
+    });
+  });
+}
+
+function highlight(id) {
+  document.querySelectorAll(".edge-line").forEach(function (line) {
+    var e = EDGES[Number(line.dataset.edge)];
+    line.classList.toggle("hot", e.from === id || e.to === id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    var related = g.dataset.node === id || EDGES.some(function (e) {
+      return (e.from === id && e.to === g.dataset.node) || (e.to === id && e.from === g.dataset.node);
+    });
+    var rect = g.querySelector(".node-rect");
+    if (rect) rect.classList.toggle("hot", g.dataset.node === id);
+    g.style.opacity = related ? "1" : "0.55";
+  });
+}
+
+function showNode(n) {
+  var out = [];
+  out.push('<span class="k">' + esc(n.detail.title) + "</span>");
+  out.push('<div class="meta">' + esc(n.detail.meta) + "</div>");
+  if (n.detail.tags && n.detail.tags.length) {
+    out.push('<div style="margin-top:5px">' + n.detail.tags.map(function (t) {
+      return '<span class="tag">' + esc(t) + "</span>";
+    }).join("") + "</div>");
+  }
+  out.push("<ul>" + n.detail.lines.map(function (l) { return "<li>" + esc(l) + "</li>"; }).join("") + "</ul>");
+  var into = EDGES.filter(function (e) { return e.to === n.id; });
+  var outof = EDGES.filter(function (e) { return e.from === n.id; });
+  if (into.length) {
+    out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被谁指向：" +
+      into.map(function (e) { return nodeById(e.from).label + " <span style='color:#8a9a98'>(" + esc(e.label) + ")</span>"; }).join("、") + "</div>");
+  }
+  if (outof.length) {
+    out.push("<div style='font-size:11px;color:#5d716e'>指向谁：" +
+      outof.map(function (e) { return nodeById(e.to).label + " <span style='color:#8a9a98'>(" + esc(e.label) + ")</span>"; }).join("、") + "</div>");
+  }
+  document.getElementById("detail").innerHTML = out.join("");
+}
+
+render();
+window.__viz = {
+  nodes: NODES,
+  edges: EDGES,
+  show: function (id) { highlight(id); showNode(nodeById(id)); return nodeById(id); }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>running_task / future / 管道里的信号：四个时刻的实况</title>
+<!-- viz: project=vectordbbench feature=bench-mark-runner
+     source: vectordb_bench/interface.py#_try_get_signal
+     kind: collection-state
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#dbe7e4;--bg:#f4f8f7;--paper:#ffffff;
+    --slot:#eef4f2;--slotline:#bcd6cf;--used:#b6ded0;--best:#176b55;
+    --hot:#d0604f;--empty:#f2f6f5;--warn:#c98a2f;--ink2:#14513f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:0;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  .wrap{padding:14px 16px 18px}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;grid-column:span 1}
+  .panel.wide{grid-column:span 2}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:7px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+
+  .slots{display:flex;gap:5px;flex-wrap:wrap}
+  .slot{flex:1 1 0;min-width:74px;height:54px;border:1px solid var(--slotline);border-radius:6px;
+        background:var(--slot);display:flex;flex-direction:column;padding:0 6px;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#4d6a63;position:relative}
+  .slot .id{font-size:12px;font-weight:700;color:var(--ink2)}
+  .slot.empty{background:var(--empty);color:#a8b8b4;border-style:dashed}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f6dcd4}
+  .slot.warn{box-shadow:inset 0 0 0 2px var(--warn);background:#f8eedb}
+  .slot.sum{background:#dcefe6;border-color:#93c7b6}
+  .meter{margin-top:7px;font-size:10.5px;color:#4d6a63;font-family:Consolas,monospace}
+  .meter b{color:var(--ink2)}
+
+  .kv{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px;font-family:Consolas,monospace;
+      font-size:10.5px;color:#4d6a63}
+  .kv span{padding:3px 6px;background:#f0f5f4;border:1px solid var(--line);border-radius:5px}
+  .kv i{font-style:normal;color:var(--ink2);font-weight:700}
+  .kv .on{background:#dcefe6;border-color:#93c7b6}
+  .kv .off{background:#f3f6f5}
+
+  .log{font-family:Consolas,monospace;font-size:10.5px;color:#4d6a63;line-height:1.75;
+       background:#f0f5f4;border:1px solid var(--line);border-radius:6px;padding:6px 8px;
+       min-height:64px;white-space:pre-wrap}
+
+  .bar{display:flex;height:26px;border:1px solid var(--line);border-radius:6px;overflow:hidden;
+       background:#fff}
+  .bar div{display:flex;align-items:center;justify-content:center;font-size:9.5px;
+           font-family:Consolas,monospace;color:#28524a;border-right:1px solid var(--line)}
+  .bar div:last-child{border-right:0}
+  .bar .done{background:#b6ded0}
+  .bar .wip{background:#f6dcd4;color:#8a3f30}
+  .bar .todo{background:#f2f6f5;color:#9aa8a5}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#f0f5f4;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#7d8f8c;line-height:1.6}
+  .note b{color:#4d6a63}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h2>三个容器此刻装了什么</h2>
+<div class="sub">case_runners 的每格状态、管道里积压的信号、门面的四个字段——点「下一步」看它们怎么一起变。</div>
+
+<div class="grid">
+  <div class="panel wide">
+    <div class="hd"><b>case_runners</b><span>TaskRunner 里的 N 条用例，每格一个 RunningStatus</span></div>
+    <div class="slots" id="cases"></div>
+    <div class="meter" id="caseMeter"></div>
+  </div>
+
+  <div class="panel wide">
+    <div class="hd"><b>管道收端</b><span>mp.Pipe 里积压的 (SIGNAL, payload)，只在父进程 poll() 时被消化</span></div>
+    <div class="slots" id="pipe"></div>
+    <div class="meter" id="pipeMeter"></div>
+  </div>
+
+  <div class="panel">
+    <div class="hd"><b>门面字段</b><span>has_running 只看第一个</span></div>
+    <div class="kv" id="kv"></div>
+  </div>
+
+  <div class="panel">
+    <div class="hd"><b>进度条</b><span>get_current_task_id / get_tasks_count</span></div>
+    <div class="bar" id="bar"></div>
+    <div class="meter" id="barMeter"></div>
+  </div>
+
+  <div class="panel wide">
+    <div class="hd"><b>已收到的信号</b><span>_try_get_signal 的消化记录</span></div>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：进度不是子进程推过来的，是父进程<em>抽</em>出来的。子进程 send 完继续跑，
+  父进程只要没人调 <code>has_running()</code>，状态就停在原地——哪怕子进程早就发完 <code>SUCCESS</code>。
+</div>
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 提交之前：什么都没有",
+    running: false, future: false, conn: null,
+    cases: null, pipe: [], log: [],
+    body: "running_task 是 None，global_result_future 是 None，连 receive_conn 这个属性都还不存在——它只在 run() 里被创建。所以此刻调 stop_running() 会抛 AttributeError。",
+    sym: "__init__: running_task=None; latest_error=None; drop_old=True",
+    hot: { cases: [], pipe: [] }, warn: []
+  },
+  {
+    title: "② 闸门放行、管道建好、任务已装配",
+    running: true, future: false, conn: "open",
+    cases: ["PENDING", "PENDING", "PENDING"], pipe: [], log: [],
+    body: "assemble_all 返回三条 PENDING 的 CaseRunner。管道两端刚拆开：收端进了字段，发端还在局部变量里、马上要随 submit 送进子进程。此时 num_finished() = 0，不是 -1。",
+    sym: "self.receive_conn, send_conn = mp.Pipe()",
+    hot: { cases: [], pipe: [] }, warn: []
+  },
+  {
+    title: "③ submit 之后：future 有值，子进程在跑第 0 条",
+    running: true, future: true, conn: "open",
+    cases: ["PENDING", "PENDING", "PENDING"], pipe: [], log: [],
+    body: "global_result_future 拿到 submit 的返回值，但没有任何代码会对它调 result() 或 cancel()。子进程里的 self 是提交那一刻的快照：此刻改父进程的 drop_old 对这批不生效。",
+    sym: "global_result_future = executor.submit(self._async_task_v2, ...)",
+    hot: { cases: [], pipe: [] }, warn: []
+  },
+  {
+    title: "④ 第 0 条跑完：WIP 进了管道，还没人抽",
+    running: true, future: true, conn: "open",
+    cases: ["PENDING", "PENDING", "PENDING"], pipe: ["WIP 0"], log: [],
+    body: "子进程在 finally 里 send 了 WIP 0，然后继续跑第 1 条。父进程还没调过 has_running()，所以管道里那条消息躺着不动，三条用例全是 PENDING——「在跑」为真，进度仍是 0。",
+    sym: "send_conn.send((SIGNAL.WIP, idx))",
+    hot: { cases: [0], pipe: [0] }, warn: []
+  },
+  {
+    title: "⑤ has_running() 抽干管道：点亮第 0 格",
+    running: true, future: true, conn: "open",
+    cases: ["FINISHED", "PENDING", "PENDING"], pipe: [], log: ["WIP 0 → set_finished(0)"],
+    body: "while poll() 把积压的消息全部消化：WIP 0 → set_finished(0)。这一步是幂等的，同一条 WIP 抽两次结果一样。之后查询进度得到 1 / 3。",
+    sym: "while self.receive_conn and self.receive_conn.poll(): sig, received = recv()",
+    hot: { cases: [0], pipe: [] }, warn: []
+  },
+  {
+    title: "⑥ 第 1 条超时：label 改 OUTOFRANGE，WIP 照样发、照样点亮",
+    running: true, future: true, conn: "open",
+    cases: ["FINISHED", "FINISHED", "PENDING"], pipe: [],
+    log: ["WIP 0 → set_finished(0)", "WIP 1 → set_finished(1)  # label=OUTOFRANGE"],
+    body: "超时被循环内的 except 接住，只改 case_res.label，然后 continue。但 finally 依然执行，所以 WIP 1 照发。这就是为什么进度条走满不等于三条都成功：num_finished() 数的是「处理过」。",
+    sym: "case_res.label = ResultLabel.OUTOFRANGE; continue  # finally 仍发 WIP",
+    hot: { cases: [1], pipe: [] }, warn: [1]
+  },
+  {
+    title: "⑦ SUCCESS 发出并抽走：三样一起清空，转去读结果",
+    running: false, future: false, conn: null,
+    cases: ["FINISHED", "FINISHED", "FINISHED"], pipe: [],
+    log: ["WIP 0 → set_finished(0)", "WIP 1 → set_finished(1)  # label=OUTOFRANGE",
+          "WIP 2 → set_finished(2)", "SUCCESS → 清 future / task / conn"],
+    body: "子进程先 flush 落盘再 send(SUCCESS, None) 并 close。父进程下一次抽管道时清空 future、running_task、receive_conn 三样，has_running() 从此返回 False，界面转去 get_results() 读结果目录——结果读取与运行状态完全解耦。",
+    sym: "elif sig == SIGNAL.SUCCESS: global_result_future = None; self.running_task = None",
+    hot: { cases: [2], pipe: [] }, warn: []
+  }
+];
+
+var cur = 0;
+
+function renderCases(s) {
+  var el = document.getElementById("cases");
+  if (!s.cases) {
+    el.innerHTML = '<div class="slot empty"><span>无</span></div>';
+    document.getElementById("caseMeter").textContent =
+      "running_task 为 None · num_cases() = 0 · get_current_task_id() = -1";
+    return;
+  }
+  el.innerHTML = s.cases.map(function (st, i) {
+    var cls = "slot used";
+    if (s.hot.cases.indexOf(i) >= 0) cls += " hot";
+    if (s.warn.indexOf(i) >= 0) cls += " warn";
+    var short = st === "FINISHED" ? "FINISHED" : "PENDING";
+    return '<div class="' + cls + '"><span class="id">#' + i + "</span><span>" + short + "</span></div>";
+  }).join("");
+  var fin = s.cases.filter(function (x) { return x === "FINISHED"; }).length;
+  document.getElementById("caseMeter").innerHTML =
+    "num_finished() = <b>" + fin + "</b> · num_cases() = <b>" + s.cases.length + "</b>";
+}
+
+function renderPipe(s) {
+  var el = document.getElementById("pipe");
+  if (!s.pipe.length) {
+    el.innerHTML = '<div class="slot empty"><span>空</span></div>';
+  } else {
+    el.innerHTML = s.pipe.map(function (m, i) {
+      var cls = "slot used" + (s.hot.pipe.indexOf(i) >= 0 ? " hot" : "");
+      var parts = m.split(" ");
+      return '<div class="' + cls + '"><span class="id">' + parts[0] + "</span><span>payload=" +
+        parts[1] + "</span></div>";
+    }).join("");
+  }
+  document.getElementById("pipeMeter").innerHTML =
+    "积压 <b>" + s.pipe.length + "</b> 条 · 父进程不 poll() 就永远不动";
+}
+
+function renderKV(s) {
+  var items = [
+    ["running_task", s.running ? "TaskRunner" : "None", s.running],
+    ["result_future", s.future ? "Future" : "None", s.future],
+    ["receive_conn", s.conn ? "open" : "不存在", !!s.conn],
+    ["has_running()", s.running ? "True" : "False", s.running]
+  ];
+  document.getElementById("kv").innerHTML = items.map(function (it) {
+    return '<span class="' + (it[2] ? "on" : "off") + '">' + it[0] +
+      " = <i>" + it[1] + "</i></span>";
+  }).join("");
+}
+
+function renderBar(s) {
+  var total = s.cases ? s.cases.length : 3;
+  var fin = s.cases ? s.cases.filter(function (x) { return x === "FINISHED"; }).length : 0;
+  var html = "";
+  for (var i = 0; i < total; i++) {
+    var cls = i < fin ? "done" : (s.warn.indexOf(i) >= 0 ? "wip" : "todo");
+    html += '<div class="' + cls + '" style="flex:1 1 0">' +
+      (i < fin ? "done " + i : "todo " + i) + "</div>";
+  }
+  document.getElementById("bar").innerHTML = html;
+  document.getElementById("barMeter").innerHTML =
+    "Running Task <b>" + fin + "</b> / " + total + (s.running ? "" : " · 无任务时返回 -1 / 0");
+}
+
+function renderLog(s) {
+  var el = document.getElementById("log");
+  el.textContent = s.log.length ? s.log.join("\n") : "（还没有任何信号被消化）";
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderCases(s);
+  renderPipe(s);
+  renderKV(s);
+  renderBar(s);
+  renderLog(s);
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
