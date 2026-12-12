@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>空列表与单值多值三种过滤的生成格</title>
+<!-- viz: project=openrag_main feature=open-search-d-s-l
+     source: src/services/search_service.py#_build_search_filter_clauses
+     source: src/utils/opensearch_queries.py#build_filter_clauses
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1c2b2e;--muted:#6d7f81;--line:#dfe8e6;--bg:#fff;--paper:#f6faf9;
+    --empty:#f8dfd7;--emptyline:#d0604f;--one:#d8ecdf;--oneline:#8fbfa8;
+    --many:#d3e3f0;--manyline:#7fa8bd;--skip:#eef1f2;--skipline:#c9d2d4;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:11px;width:100%}
+  th{background:var(--paper);border:1px solid var(--line);padding:6px 8px;
+     font-weight:600;color:#3c5250;white-space:nowrap;text-align:center}
+  th.rowh{text-align:left;min-width:132px}
+  td{border:1px solid var(--line);padding:7px 8px;vertical-align:top;text-align:left;
+     font:10.5px/1.5 Consolas,monospace;color:#33505a;cursor:pointer}
+  td:hover{outline:2px solid #b8cfd4;outline-offset:-2px}
+  td.empty{background:var(--empty);color:#8a3a28}
+  td.one{background:var(--one);color:#14513f}
+  td.many{background:var(--many);color:#1d4a5e}
+  td.skip{background:var(--skip);color:#68787a}
+  td.sel{box-shadow:inset 0 0 0 2px var(--hot)}
+  td .t{font-weight:700}
+  th.rowh small{display:block;font-weight:400;color:var(--muted);font-size:9.5px}
+
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:2px;border:1px solid;margin-right:4px}
+  .legend i.e{background:var(--empty);border-color:var(--emptyline)}
+  .legend i.o{background:var(--one);border-color:var(--oneline)}
+  .legend i.m{background:var(--many);border-color:var(--manyline)}
+  .legend i.s{background:var(--skip);border-color:var(--skipline)}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;
+           background:var(--paper);padding:10px 13px;min-height:96px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain pre{margin:0 0 6px;font:11px/1.55 Consolas,monospace;color:#26464d;
+               white-space:pre-wrap;word-break:break-all}
+  .explain .b{font-size:11.5px;line-height:1.7;color:#3f5b58}
+  .explain .w{margin-top:6px;font-size:11.5px;color:#7c3f2c;border-left:3px solid #b4614a;
+              padding-left:9px}
+
+  .controls{display:flex;gap:9px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一张表：六行维度 × 四种输入形态</h2>
+<div class="sub">点格看子句。绿=精确匹配一条，蓝=属于集合，红=匹配不到，灰=子句都不产。三种颜色的差别不在「筛多少」，而在「语义是什么」。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+
+<div class="legend">
+  <span><i class="e"></i>空列表 → 哨兵（全不匹配）</span>
+  <span><i class="o"></i>单值 → term</span>
+  <span><i class="m"></i>多值 → terms</span>
+  <span><i class="s"></i>非列表 → 丢弃</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="note">
+  <b>一张表两套语义</b>：搜索链路（本图）空列表走哨兵；聊天链路调的是
+  <code>build_filter_clauses</code>，它的 <code>empty_list_matches_nothing</code> 默认
+  <code>False</code>，空列表被跳过。所以 <code>native_nudges</code> 才要在边界上先跑一遍
+  <code>_without_empty_lists</code>。
+</div>
+
+<script>
+// 六个公开维度，每一行都对四种输入形态给出一个格子。
+// 每格 = { cls, t: 单元格短文本, dsl: 完整子句, why: 这一格为什么长这样, warn: 可选的坑 }
+var DIMS = [
+  { key: "data_sources", field: "filename" },
+  { key: "document_types", field: "mimetype" },
+  { key: "owners", field: "owner" },
+  { key: "connector_types", field: "connector_type" },
+  { key: "document_ids", field: "document_id" },
+  { key: "web_source_ids", field: "web_source_id", special: true }
+];
+
+var COLS = ["空列表 []", "单值 [v]", "多值 [v1, v2]", "非列表 null"];
+
+function cellFor(dim, colIdx) {
+  var f = dim.field;
+  if (colIdx === 0) {
+    return {
+      cls: "empty",
+      t: "term · 哨兵",
+      dsl: JSON.stringify({term: (function () { var o = {}; o[f] = "__IMPOSSIBLE_VALUE__"; return o; })()}),
+      why: "空列表被翻译成打在主字段上的一个不可能值。匹配零条文档 —— 这不是 bug，是「键存在但为空 = 明确筛了个空集」的表达。",
+      warn: "「不限」在协议里的表达是键缺席，不是空数组。前端 buildSearchPayloadFilters 只在数组非空时才写这个键，所以正常 UI 路径发不出空数组。"
+    };
+  }
+  if (colIdx === 1) {
+    var c1 = {}; c1[f] = "v1";
+    if (dim.special) {
+      var k1 = {}; k1[f + ".keyword"] = "v1";
+      var sh = [ {term: c1}, {term: k1} ];
+      return {
+        cls: "one",
+        t: "bool.should · 两支",
+        dsl: JSON.stringify({bool: {should: sh, minimum_should_match: 1}}),
+        why: "web_source_id 在 _MAPPING_COMPATIBLE_FILTER_FIELDS 里，单值也要展开成两支：主字段与 .keyword 子域。",
+        warn: "两支必定有一支恒零：新索引上 .keyword 子域不存在，老索引上主字段是 text。minimum_should_match 让整体退化成「至少一支」。"
+      };
+    }
+    return {
+      cls: "one",
+      t: "term",
+      dsl: JSON.stringify({term: c1}),
+      why: "单值走 term：直接倒排查表，不用展开集合。六个映射字段在 INDEX_BODY 里全是 keyword，精确匹配成立。",
+      warn: null
+    };
+  }
+  if (colIdx === 2) {
+    var c2 = {}; c2[f] = ["v1", "v2"];
+    if (dim.special) {
+      var k2 = {}; k2[f + ".keyword"] = ["v1", "v2"];
+      return {
+        cls: "many",
+        t: "bool.should · terms ×2",
+        dsl: JSON.stringify({bool: {should: [{terms: c2}, {terms: k2}], minimum_should_match: 1}}),
+        why: "多值时两支各自变成 terms，形状与单值分支严格对称 —— 对称是有意维持的，日志里一眼能看出这是同一个维度。",
+        warn: null
+      };
+    }
+    return {
+      cls: "many",
+      t: "terms",
+      dsl: JSON.stringify({terms: c2}),
+      why: "多值走 terms：属于集合即命中。注意这不是「或」在打分层的叠加 —— filter 只要布尔真值。",
+      warn: null
+    };
+  }
+  return {
+    cls: "skip",
+    t: "不产出",
+    dsl: "（无子句）",
+    why: "第一个判断是 if not isinstance(values, list): continue。null、字符串、数字都在这里被安静丢掉，不报错也不产生子句。",
+    warn: "宽容是有意的（过滤字典来自 JSON 请求体），代价是这条路径完全没有类型校验。{\"owners\": None} 会被当成「没提这个维度」。"
+  };
+}
+
+var STEPS = [
+  { cells: [[0,0],[1,0],[2,0],[3,0],[4,0],[5,0]], title: "第 1 步：先看空列表这一列",
+    text: "六个维度的空列表都走同一个哨兵分支：term 打映射后的字段、值是 __IMPOSSIBLE_VALUE__。整列红，代表「全不匹配」。" },
+  { cells: [[0,1],[1,1],[2,1],[3,1],[4,1],[5,1]], title: "第 2 步：再看单值这一列",
+    text: "单值是 term。唯一例外是最后一行 web_source_ids：它展开成 bool.should 的双分支，形状从「一个 term」变成「两个 term 加 minimum_should_match」。" },
+  { cells: [[0,2],[1,2],[2,2],[3,2],[4,2],[5,2]], title: "第 3 步：多值这一列只把 term 换成 terms",
+    text: "多值把 term 换成 terms，其余不变；web_source_ids 则两支各自变成 terms。三列合起来看：同一维度在三种输入下的子句形状是机械对应的，没有隐藏分支。" },
+  { cells: [[0,3],[1,3],[2,3],[3,3],[4,3],[5,3]], title: "第 4 步：第四列不是过滤，是丢弃",
+    text: "非列表值在循环的第一步被 continue 掉。灰列没有子句 —— 它和红列的区别是：红列产生了一个「匹配不到」的条件，灰列什么都没产生。" }
+];
+
+var index = 0;
+var selected = { r: 0, c: 0 };
+var gridEl = document.getElementById("grid");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function cellId(r, c) { return "c" + r + "-" + c; }
+
+function renderGrid() {
+  var st = STEPS[index];
+  var inStep = {};
+  st.cells.forEach(function (rc) { inStep[cellId(rc[0], rc[1])] = true; });
+
+  var head = '<tr><th class="rowh">公开键 / 索引字段</th>' +
+    COLS.map(function (c, i) {
+      var dimmed = st.cells.every(function (rc) { return rc[1] !== i; });
+      return '<th' + (dimmed ? ' style="opacity:.45"' : '') + '>' + c + '</th>';
+    }).join("") + '</tr>';
+
+  var body = DIMS.map(function (d, r) {
+    var rowHead = '<th class="rowh">' + d.key + '<small>' + d.field + '</small></th>';
+    var cells = COLS.map(function (_, c) {
+      var info = cellFor(d, c);
+      var sid = cellId(r, c);
+      var cls = info.cls;
+      if (selected.r === r && selected.c === c) cls += " sel";
+      var faded = inStep[sid] ? "" : ' style="opacity:.42"';
+      return '<td class="' + cls + '" id="' + sid + '"' + faded + ' data-r="' + r +
+        '" data-c="' + c + '"><span class="t">' + info.t + '</span></td>';
+    }).join("");
+    return '<tr>' + rowHead + cells + '</tr>';
+  }).join("");
+
+  gridEl.innerHTML = head + body;
+  gridEl.querySelectorAll("td").forEach(function (td) {
+    td.addEventListener("click", function () {
+      selected = { r: parseInt(td.dataset.r, 10), c: parseInt(td.dataset.c, 10) };
+      renderGrid();
+      renderExplain();
+    });
+  });
+}
+
+function renderExplain() {
+  var d = DIMS[selected.r];
+  var info = cellFor(d, selected.c);
+  var el = document.getElementById("explain");
+  el.innerHTML = '<div class="t">' + d.key + ' · ' + COLS[selected.c] +
+    ' → ' + d.field + '</div>' +
+    '<pre>' + info.dsl + '</pre>' +
+    '<div class="b">' + info.why + '</div>' +
+    (info.warn ? '<div class="w">' + info.warn + '</div>' : "");
+}
+
+function renderControls() {
+  var st = STEPS[index];
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  document.getElementById("explain").dataset.step = String(index);
+}
+
+function render() {
+  renderGrid();
+  renderExplain();
+  renderControls();
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (index > 0) { index -= 1; selected = { r: 0, c: STEPS[index].cells[0][1] }; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (index < STEPS.length - 1) { index += 1; selected = { r: 0, c: STEPS[index].cells[0][1] }; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  index = 0; selected = { r: 0, c: 0 }; render();
+});
+
+render();
+
+window.__viz = {
+  dims: DIMS, cols: COLS, steps: STEPS,
+  go: function (i) { index = i; selected = { r: 0, c: STEPS[i].cells[0][1] }; render(); },
+  get: function () { return index; },
+  cell: function (r, c) { return cellFor(DIMS[r], c); }
+};
+</script>
+</body>
+</html>

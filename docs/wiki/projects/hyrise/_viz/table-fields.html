@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Table 的字段声明顺序与块容器类型</title>
+<!-- viz: project=hyrise feature=table-chunk
+     source: src/lib/storage/table.hpp#Table
+     source: src/lib/memory/zero_allocator.hpp#ZeroAllocator
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --meta:#cfe8de;--meta2:#b8dcce;--vec:#f0d9a8;--cons:#eee9fb;--idx:#e4f3ed;--misc:#f2f4f3;
+    --accent:#3ba17f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:16px;transform:translateX(-1px)}
+  .stack{border:1px solid #c9dcd6;border-radius:8px;overflow:hidden;background:var(--paper)}
+  .row{display:flex;align-items:center;border-bottom:1px solid #d6e3df;cursor:pointer;
+       transition:background .12s}
+  .row:last-child{border-bottom:0}
+  .row:hover{background:#eff7f4}
+  .row.sel{background:#e4f3ed}
+  .row .idx{width:34px;text-align:center;font-size:10px;color:#8a9a98;flex:none}
+  .row .name{flex:1 1 auto;padding:5px 8px;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row .type{flex:0 0 240px;padding:5px 8px;font-size:11px;color:#5d716e;
+             overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row .tag{flex:0 0 84px;font-size:10px;color:#7c8b89;text-align:right;padding-right:9px}
+  .g-meta{background:var(--meta)}
+  .g-meta2{background:var(--meta2)}
+  .g-vec{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 6px,#f3e2bd 6px,#f3e2bd 12px)}
+  .g-cons{background:var(--cons)}
+  .g-idx{background:var(--idx)}
+  .g-misc{background:var(--misc)}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:88px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .detail code{background:#eef4f2;padding:0 3px;border-radius:3px;font-size:11px}
+  .legend{display:flex;gap:13px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>Table 的字段声明顺序：元数据在前，块容器在第五位</h2>
+<div class="sub">点任一行看它的语义。这个顺序同时是构造函数初始化列表必须遵守的顺序。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="stack" id="stack"></div>
+<div class="detail" id="detail"><span class="k">点一个字段</span></div>
+
+<div class="legend">
+  <span><i class="sw" style="background:var(--meta)"></i>表元数据</span>
+  <span><i class="sw" style="background:var(--meta2)"></i>类型与 MVCC 开关</span>
+  <span><i class="sw" style="background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)"></i>块容器</span>
+  <span><i class="sw" style="background:var(--cons)"></i>软约束</span>
+  <span><i class="sw" style="background:var(--idx)"></i>索引与统计</span>
+  <span><i class="sw" style="background:var(--misc)"></i>锁与缓存</span>
+</div>
+<div class="note">宽度一栏不是字节数——这些成员的大小依赖具体实现（<code>pmr_vector</code>、<code>concurrent_vector</code>、共享指针）。
+这一页要说明的是<b>声明顺序与类型选择</b>，不假装能算出 <code>sizeof(Table)</code>。</div>
+
+<script>
+var FIELDS = [
+  { name: "_column_definitions", type: "TableColumnDefinitions", g: "g-meta", tag: "元数据",
+    note: "列名、数据类型、是否可空，按列顺序存。它的下标就是 ColumnID，也是每个 Chunk 里 <code>_segments</code> 的下标——两个顺序必须永远一致。" },
+  { name: "_type", type: "TableType", g: "g-meta2", tag: "元数据",
+    note: "<code>Data</code> 还是 <code>References</code>。这一位决定 Chunk 里装的是数据段还是引用段，也决定 <code>_target_chunk_size</code> 取哪种默认值。" },
+  { name: "_use_mvcc", type: "UseMvcc", g: "g-meta2", tag: "元数据",
+    note: "开启时每个数据 Chunk 必须配一份 <code>MvccData</code>；<code>append_chunk</code> 里有一条断言强制这两者同真同假。" },
+  { name: "_target_chunk_size", type: "ChunkOffset", g: "g-meta2", tag: "元数据",
+    note: "构造函数里被消解成确定值：数据表取传入值或 <code>Chunk::DEFAULT_SIZE</code>，引用表取 <code>Chunk::MAX_SIZE</code>。<b>此后全类不再判空</b>，也不再有「未设置」这个状态。" },
+  { name: "_chunks", type: "tbb::concurrent_vector<shared_ptr<Chunk>, ZeroAllocator<shared_ptr<Chunk>>>", g: "g-vec", tag: "块容器",
+    note: "整页的核心。为什么不是 <code>std::vector</code>：扩容会搬移元素，而物理删除正是把某个槽位置空，读者可能正在读它。清零分配器让未初始化槽位等于空指针。" },
+  { name: "_table_key_constraints", type: "TableKeyConstraints", g: "g-cons", tag: "软约束",
+    note: "「软」是因为它们<b>不被强制执行</b>，只用于优化规则推导。源码注释专门提醒了这一点。" },
+  { name: "_table_order_constraints", type: "TableOrderConstraints", g: "g-cons", tag: "软约束",
+    note: "记录表在列上的顺序依赖，供排序相关算子复用。" },
+  { name: "_foreign_key_constraints", type: "ForeignKeyConstraints", g: "g-cons", tag: "软约束",
+    note: "本表指向外表的引用关系。" },
+  { name: "_referenced_foreign_key_constraints", type: "ForeignKeyConstraints", g: "g-cons", tag: "软约束",
+    note: "别的表指向本表的引用。翻译成包含依赖后要在主键表这一侧维护，所以必须单独存一份反向关系。" },
+  { name: "_value_clustered_by", type: "std::vector<ColumnID>", g: "g-cons", tag: "聚簇",
+    note: "值聚簇的列。它不意味着有序：同一个值只出现在一个块里，但块内可以乱序。" },
+  { name: "_table_statistics", type: "std::shared_ptr<TableStatistics>", g: "g-idx", tag: "统计",
+    note: "供基数估算用的表级统计，由优化器侧写入。" },
+  { name: "_append_mutex", type: "std::mutex", g: "g-misc", tag: "锁",
+    note: "只在 <code>acquire_append_mutex()</code> 里被拿到。它保护的是「算区间、占位、resize」这段逻辑的串行化，<b>不保护 <code>_chunks</code> 本身的读写</b>——那是原子操作负责的。" },
+  { name: "_chunk_indexes_statistics", type: "std::vector<ChunkIndexStatistics>", g: "g-idx", tag: "索引",
+    note: "块级索引的元数据，实际索引对象挂在各个 Chunk 的 <code>_indexes</code> 上。" },
+  { name: "_table_indexes_statistics", type: "std::vector<TableIndexStatistics>", g: "g-idx", tag: "索引",
+    note: "跨块索引（例如部分哈希索引）的元数据。" },
+  { name: "_table_indexes", type: "pmr_vector<std::shared_ptr<PartialHashIndex>>", g: "g-idx", tag: "索引",
+    note: "表级索引对象本体。它索引的是「一批不可变块」，所以建索引前必须确认块都封好了。" },
+  { name: "_cached_row_count", type: "mutable std::optional<uint64_t>", g: "g-misc", tag: "缓存",
+    note: "只对引用表有意义：引用表建成后不再变化，行数算一次就够。它是 <code>mutable</code> 的，因为 <code>row_count()</code> 是 const 方法。" }
+];
+
+var stack = document.getElementById("stack");
+var detail = document.getElementById("detail");
+
+FIELDS.forEach(function (f, i) {
+  var row = document.createElement("div");
+  row.className = "row " + f.g;
+  row.innerHTML = '<span class="idx">' + String(i).padStart(2, "0") + "</span>" +
+                  '<span class="name">' + f.name + "</span>" +
+                  '<span class="type">' + f.type + "</span>" +
+                  '<span class="tag">' + f.tag + "</span>";
+  row.addEventListener("click", function () { pick(f, row); });
+  stack.appendChild(row);
+});
+
+function pick(f, row) {
+  Array.prototype.forEach.call(stack.children, function (c) { c.classList.remove("sel"); });
+  row.classList.add("sel");
+  detail.innerHTML = '<span class="k">' + f.name + '</span>' +
+    '<div class="meta">' + f.type + " ｜ " + f.tag + "</div><div>" + f.note + "</div>";
+}
+
+var ruler = document.getElementById("ruler");
+for (var k = 0; k < FIELDS.length; k++) {
+  var t = document.createElement("div");
+  t.className = "tick";
+  t.style.left = (k / FIELDS.length * 100) + "%";
+  t.textContent = k;
+  ruler.appendChild(t);
+}
+
+pick(FIELDS[4], stack.children[4]);
+
+window.__viz = { fields: FIELDS, count: FIELDS.length,
+  chunkContainer: FIELDS[4].type,
+  pick: function (i) { pick(FIELDS[i], stack.children[i]); } };
+</script>
+</body>
+</html>

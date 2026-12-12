@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>可选组件的四种组合</title>
+<!-- viz: project=kag_master feature=topic01
+     source: kag/builder/default_chain.py#DefaultUnstructuredBuilderChain
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--off:#f4f7f6;--offline:#e4ebe9;
+    --hot:#176b55;--warn:#f8dfd7;--warnline:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:11px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px;min-width:186px}
+  th.colh{font-size:10.5px;vertical-align:bottom;height:46px}
+  td{border:1px solid var(--line);width:66px;height:28px;text-align:center;
+     font:10px/1 Consolas,monospace;color:#9aa8a6;background:var(--off)}
+  td.on{background:var(--ok);color:#14513f;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  td.miss{background:var(--warn);color:#8a3a28;font-weight:700}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700;background:#eef7f3}
+
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.on{background:var(--ok);border-color:var(--okline)}
+  .sw.off{background:var(--off);border-color:var(--offline)}
+  .sw.miss{background:var(--warn);border-color:var(--warnline)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .code{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#5d716e;
+                 background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 8px;
+                 white-space:pre-wrap}
+  .explain .warnline{color:#a4543f}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>可选组件的四种组合 —— 每一行都是一条真实可构造的链</h2>
+<div class="sub">行是配置组合，列是组件。绿色 = 这一跳真的接在链上，灰色 = 落回 <code>None</code> 被跳过。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw on"></i>配了，接在链上</span>
+  <span><i class="sw off"></i>没配（<code>None</code>），build() 跳过</span>
+  <span><i class="sw miss"></i>这一行特有的缺省陷阱</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>矩阵读法</b>：<code>vectorizer</code> 与 <code>post_processor</code> 是两个独立开关，四种组合全部合法，
+  所以「有向量无后处理」与「有后处理无向量」都能装配，不需要新增链类。但 <code>splitter</code> 那一列不一样——
+  它属于<b>两种宽容度并存</b>的那一格，见第 4 步。
+</div>
+
+<script>
+// 列：非结构化链上的六个位置，顺序与 build() 的拼接顺序一致
+var COLS = ["reader", "splitter", "extractor", "vectorizer", "post_processor", "writer"];
+
+// 行：四种真实配置组合。present 列出这一行里真的被配置的组件。
+// miss 标出这一行里"能构造但跑不通"的那一格。
+var ROWS = [
+  {
+    id: "plain",
+    label: "最小：只配 reader + splitter + extractor + writer",
+    present: ["reader", "splitter", "extractor", "writer"],
+    miss: [],
+    code: "chain = reader >> splitter\nchain = chain >> extractor\nchain = chain >> writer",
+    title: "① 两个可选都缺省",
+    body: "vectorizer 与 post_processor 都是 None，两段 if 不成立，链停在 reader→splitter→extractor→writer。缺省没有在中间留洞，因为 build() 从来不是「先摆好位置再填空」，而是「非空才接」。"
+  },
+  {
+    id: "vec",
+    label: "只加 vectorizer（有向量、无后处理）",
+    present: ["reader", "splitter", "extractor", "vectorizer", "writer"],
+    miss: [],
+    code: "if self.vectorizer:\n    chain = chain >> self.vectorizer\nif self.post_processor:  # 不成立",
+    title: "② 有向量无后处理",
+    body: "vectorizer 的输入输出都是 SubGraph，inherit_input_key 为 True，所以它插在 extractor 之后、writer 之前，key 一路不变。post_processor 缺省时整段 if 不执行，链的终点仍然是 writer。"
+  },
+  {
+    id: "post",
+    label: "只加 post_processor（有后处理、无向量）",
+    present: ["reader", "splitter", "extractor", "post_processor", "writer"],
+    miss: [],
+    code: "if self.vectorizer:      # 不成立\nif self.post_processor:\n    chain = chain >> self.post_processor",
+    title: "③ 有后处理无向量",
+    body: "这一行证明两件事是正交的：post_processor 直接接在 extractor 后面，不需要先有向量。如果后处理依赖向量（比如按相似度合并节点），那它会在运行时报错，而不是在组装时——build() 不校验组件间的类型契约。"
+  },
+  {
+    id: "none",
+    label: "把 splitter 也省掉（build() 允许，invoke() 不允许）",
+    present: ["reader", "extractor", "writer"],
+    miss: ["splitter"],
+    code: "chain = self.reader >> self.splitter   # 右侧为 None，返回 reader 本身\n# 之后 chain >> extractor 又落回 Component.__rshift__",
+    title: "④ 两种宽容度并存的那一格",
+    body: "build() 里 reader >> splitter 是无条件执行的，splitter 为 None 时 Component.__rshift__ 第一行 return self，把裸 reader 返回，下一段再重新起手建图——所以这张图是完整的。但重写版 invoke() 里写的是 self.splitter.invoke(chunk)，None 没有这个方法，直接 AttributeError。同一份配置，两种结论。"
+  }
+];
+
+var cur = 0;
+
+function render() {
+  var row = ROWS[cur];
+
+  var head = "<thead><tr><th></th>" + COLS.map(function (c, j) {
+    return '<th class="colh">' + c + "</th>";
+  }).join("") + "</tr></thead>";
+
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rowCls = i === cur ? ' class="row-hot"' : "";
+    var cells = COLS.map(function (c, j) {
+      var on = r.present.indexOf(c) >= 0;
+      var cls = on ? "on" : "off";
+      if (r.miss.indexOf(c) >= 0 && i === cur) cls = "miss";
+      var hot = (i === cur) ? " cell-hot" : "";
+      return '<td class="' + cls + hot + '" title="' + r.label + " · " + c + '">' +
+        (cls === "miss" ? "!" : (on ? "✓" : "·")) + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r.label + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+
+  document.getElementById("grid").innerHTML = head + body;
+
+  var warn = row.miss.length
+    ? '<div class="warnline">注意：' + row.miss.join("、") + " 在 build() 里可缺省，在 invoke() 里不可缺省。</div>"
+    : "";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + row.title + "</div>" +
+    '<div class="body">' + row.body + "</div>" +
+    '<div class="code">' + row.code + "</div>" + warn;
+
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = ROWS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === ROWS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < ROWS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  cols: COLS, rows: ROWS,
+  set: function (i) { cur = Math.max(0, Math.min(ROWS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

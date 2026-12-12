@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三条构图链的组件指向</title>
+<!-- viz: project=kag_master feature=topic01
+     source: kag/builder/default_chain.py#DefaultStructuredBuilderChain
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .tabs{display:flex;gap:7px;margin-bottom:11px;flex-wrap:wrap}
+  .tabs button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+               padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .tabs button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .tabs button.on{background:#176b55;border-color:#176b55;color:#fff}
+
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:280px}
+  svg{display:block}
+
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .node-rect.dim{opacity:.45}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .detail .who{font-size:11px;color:#5d716e;margin-top:6px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三条构图链的组件指向</h2>
+<div class="sub">切换链看它的组件顺序。点节点看它为什么在那个位置——边的标签是真实的拼接语句。</div>
+
+<div class="tabs" id="tabs"></div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">先选一条链</span></div>
+
+<div class="note">
+  骨架说明：<code>CHAINS</code> 是唯一数据源，每条链给出自己的组件序列与每段拼接的真实写法。
+  <b>三条链共用同一套 <code>&gt;&gt;</code> 语法，但组件清单不同</b>：结构化链没有 reader/splitter，
+  注入链以 <code>external_graph</code> 起手。<b>只有非结构化链重写了 <code>invoke()</code></b>，
+  它在默认 runner 路径上根本不会调用 <code>build()</code>，图只存在于纸面。
+</div>
+
+<script>
+// 坐标系：三条链共用同一个横向画布，切换时位置不变，便于对比。
+var W = 860, H = 300;
+
+// 每条链：id / tab 名 / type 字符串 / 组件序列 / 结论
+var CHAINS = [
+  {
+    id: "structured",
+    tab: "结构化链",
+    type: "structured_builder_chain",
+    cls: "DefaultStructuredBuilderChain",
+    nodes: [
+      { key: "mapping", label: "mapping", sub: "MappingABC" },
+      { key: "vectorizer", label: "vectorizer", sub: "可选 · VectorizerABC" },
+      { key: "writer", label: "writer", sub: "SinkWriterABC" }
+    ],
+    edges: ["mapping >> (vectorizer) >> writer"],
+    verdict: "只有两到三跳。结构化数据已经规整，reader 与 splitter 的活在进链之前就干完了。"
+  },
+  {
+    id: "unstructured",
+    tab: "非结构化链",
+    type: "unstructured_builder_chain",
+    cls: "DefaultUnstructuredBuilderChain",
+    nodes: [
+      { key: "reader", label: "reader", sub: "ReaderABC · 必填" },
+      { key: "splitter", label: "splitter", sub: "可选 · SplitterABC" },
+      { key: "extractor", label: "extractor", sub: "可选 · 可传列表" },
+      { key: "vectorizer", label: "vectorizer", sub: "可选 · VectorizerABC" },
+      { key: "writer", label: "writer", sub: "可选 · SinkWriterABC" }
+    ],
+    edges: [
+      "reader >> splitter（无条件，splitter 为空则原样返回 reader）",
+      "chain >> extractor / vectorizer / post_processor / writer（逐段判空）"
+    ],
+    verdict: "五到六跳，中间三段各自可选。build() 与 invoke() 各存了一份顺序，这是全页最该警惕的重复。"
+  },
+  {
+    id: "inject",
+    tab: "注入链",
+    type: "domain_kg_inject_chain",
+    cls: "DomainKnowledgeInjectChain",
+    nodes: [
+      { key: "external_graph", label: "external_graph", sub: "ExternalGraphLoaderABC" },
+      { key: "vectorizer", label: "vectorizer", sub: "可选 · VectorizerABC" },
+      { key: "writer", label: "writer", sub: "SinkWriterABC" }
+    ],
+    edges: ["external_graph >> (vectorizer) >> writer"],
+    verdict: "注册名只有一个字符串：domain_kg_inject_chain。写成 domain_kg_inject 会直接报未注册。"
+  }
+];
+
+// 每个组件的说明：点节点时显示
+var DETAIL = {
+  reader: { title: "reader", lines: [
+      "把 scanner 送来的 item 读成 List[Chunk]。",
+      "input_types = str，output_types = Chunk，inherit_input_key = False。",
+      "这是非结构化链唯一的必填项。"], meta: "ReaderABC · output_types = Chunk" },
+  splitter: { title: "splitter", lines: [
+      "把 Chunk 切小。outline_splitter 用 LLM 出目录树再按 chunk_size 合并。",
+      "build() 里对它宽容（空则跳过），invoke() 里对它强硬（None.invoke 直接 AttributeError）。",
+      "两种宽容度并存，是这一跳最容易踩的地方。"], meta: "SplitterABC · inherit_input_key = False" },
+  extractor: { title: "extractor", lines: [
+      "Chunk → SubGraph。schema_free_extractor 走 NER + 标准化 + 三元组三步。",
+      "标注是 Union[ExtractorABC, List[ExtractorABC]]，传列表会形成扇出扇入。",
+      "列表形态只在走 DAG 的路径有效——重写版 invoke() 里它被当单对象用。"], meta: "ExtractorABC · 可为列表" },
+  external_graph: { title: "external_graph", lines: [
+      "从外部 JSON 装载现成的 nodes/edges，构造时按 schema 校验类型与属性。",
+      "它是注入链的起手式，替代了 reader 的位置。",
+      "注册名 base，默认构造器 from_json_file。"], meta: "ExternalGraphLoaderABC · output_types = SubGraph" },
+  mapping: { title: "mapping", lines: [
+      "Dict → SubGraph。spg_type_mapping 按 schema 把字段映射成类型与属性。",
+      "它是结构化链的起手式：输入是 dict 而不是文件路径。",
+      "所以结构化链没有 reader——读表格的活在进链之前。"], meta: "MappingABC · input_types = Dict" },
+  vectorizer: { title: "vectorizer", lines: [
+      "给 SubGraph 补向量。三条链都可以带它，都是可选的。",
+      "SubGraph → SubGraph，inherit_input_key = True，所以 key 一路不变。",
+      "「有向量无后处理」与「有后处理无向量」都能装配。"], meta: "VectorizerABC · SubGraph → SubGraph" },
+  writer: { title: "writer", lines: [
+      "把 SubGraph 写到图存储。kg_writer 会先给 label 补 namespace 再 upsert。",
+      "结构化链与注入链里它是必填，非结构化链里它是可选。",
+      "它是链的收尾，也是唯一真正产生副作用的节点。"], meta: "SinkWriterABC · input_types = SubGraph" }
+};
+
+var cur = 0;
+
+function nodeById(chain, key) {
+  return chain.nodes.filter(function (n) { return n.key === key; })[0];
+}
+
+function render() {
+  var chain = CHAINS[cur];
+
+  document.getElementById("tabs").innerHTML = CHAINS.map(function (c, i) {
+    return '<button type="button" data-chain="' + i + '" class="' +
+      (i === cur ? "on" : "") + '">' + c.tab + '<br><span style="font-size:9.5px;opacity:.75">' +
+      c.type + "</span></button>";
+  }).join("");
+
+  var svg = ['<svg viewBox="0 0 ' + W + " " + H + '" width="100%" height="' + H +
+             '" xmlns="http://www.w3.org/2000/svg">'];
+
+  // 顶部：这条链的 type 字符串与类名，图上留住最容易被抄错的那两个字符串
+  svg.push('<text x="60" y="34" font-size="12.5" font-weight="700" fill="#123f39">' +
+           chain.cls + "</text>");
+  svg.push('<text x="60" y="52" font-size="10.5" fill="#7b8f8b">type: ' + chain.type +
+           "  ·  " + chain.nodes.length + " 跳</text>");
+  svg.push('<line x1="60" y1="64" x2="' + (W - 60) + '" y2="64" stroke="#e0e9e7"></line>');
+
+  // 边：按链上顺序横向连，节点宽度固定，x 依次递增
+  var NW = 120, NH = 38, X0 = 60;
+  // 链最长 5 个节点，步长按节点数压缩，保证 860 的 viewBox 装得下
+  var step = chain.nodes.length > 4 ? 132 : 190;
+  chain.nodes.forEach(function (n, i) { n._x = X0 + i * step; n._y = 84; n._w = NW; n._h = NH; });
+
+  chain.nodes.forEach(function (n, i) {
+    if (i === 0) return;
+    var a = chain.nodes[i - 1], b = n;
+    var x1 = a._x + a._w, y1 = a._y + a._h / 2;
+    var x2 = b._x, y2 = b._y + b._h / 2;
+    var mid = (x1 + x2) / 2;
+    svg.push('<path class="edge-line" d="M' + x1 + "," + y1 + " L" + x2 + "," + y2 + '"></path>');
+    svg.push('<text class="edge-label" x="' + mid + '" y="' + (y1 - 12) +
+             '" text-anchor="middle">&gt;&gt;</text>');
+  });
+
+  chain.nodes.forEach(function (n) {
+    svg.push('<g data-node="' + n.key + '">');
+    svg.push('<rect class="node-rect" x="' + n._x + '" y="' + n._y + '" width="' + n._w +
+             '" height="' + n._h + '" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="' + (n._x + n._w / 2) + '" y="' + (n._y + 16) +
+             '" text-anchor="middle">' + n.label + "</text>");
+    svg.push('<text class="node-sub" x="' + (n._x + n._w / 2) + '" y="' + (n._y + 29) +
+             '" text-anchor="middle">' + n.sub + "</text>");
+    svg.push("</g>");
+  });
+
+  // 被这条链省掉的组件：在下方列出
+  var all = ["reader", "splitter", "extractor", "external_graph", "mapping", "vectorizer", "writer"];
+  var here = chain.nodes.map(function (n) { return n.key; });
+  var missing = all.filter(function (k) { return here.indexOf(k) < 0; });
+  svg.push('<text class="edge-label" x="60" y="' + (H - 54) + '" fill="#8a9a98">' +
+           chain.cls + " 里没有的组件：" + (missing.length ? missing.join("、") : "无") + "</text>");
+  svg.push('<text class="edge-label" x="60" y="' + (H - 34) + '" fill="#5d716e">' +
+           chain.verdict + "</text>");
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML = svg.join("");
+
+  showChain(chain);
+  bind(chain);
+}
+
+function bind(chain) {
+  document.querySelectorAll("[data-chain]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      cur = Number(b.dataset.chain);
+      render();
+    });
+  });
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    g.addEventListener("click", function () { showNode(g.dataset.node); });
+  });
+}
+
+function showChain(chain) {
+  var out = [];
+  out.push('<span class="k">' + chain.tab + " · " + chain.cls + "</span>");
+  out.push('<div class="meta">type: ' + chain.type + "</div>");
+  out.push("<ul>" + chain.edges.map(function (e) { return "<li>" + e + "</li>"; }).join("") + "</ul>");
+  out.push('<div class="who">' + chain.verdict + "</div>");
+  document.getElementById("detail").innerHTML = out.join("");
+}
+
+function showNode(key) {
+  var d = DETAIL[key];
+  if (!d) return;
+  var out = ['<span class="k">' + d.title + "</span>"];
+  out.push('<div class="meta">' + d.meta + "</div>");
+  out.push("<ul>" + d.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>");
+
+  var where = [];
+  CHAINS.forEach(function (c) {
+    var i = c.nodes.map(function (n) { return n.key; }).indexOf(key);
+    if (i >= 0) where.push(c.tab + " 第 " + (i + 1) + " 跳");
+  });
+  out.push('<div class="who">出现在：' + (where.length ? where.join("、") : "没有任何一条链") + "</div>");
+  document.getElementById("detail").innerHTML = out.join("");
+}
+
+render();
+window.__viz = {
+  chains: CHAINS, detail: DETAIL,
+  select: function (id) {
+    for (var i = 0; i < CHAINS.length; i++) {
+      if (CHAINS[i].id === id) { cur = i; render(); return; }
+    }
+  },
+  show: function (key) { showNode(key); },
+  get: function () { return CHAINS[cur].id; }
+};
+</script>
+</body>
+</html>

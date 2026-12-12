@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Command 的字段布局与哪些进 Digest</title>
+<!-- viz: project=quivr_main feature=corpus-record
+     source: internal/content/content.go#Command
+     source: internal/content/content.go#Digest
+     source: internal/content/content.go#ManifestFor
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --ident:#f6dfc8;--identL:#cf8f52;--engine:#dfe3e8;--engineL:#a6b0ba;
+    --identity:#dbe9f4;--identityL:#7ba7c4;--accent:#2f6f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:11px;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  button:hover{border-color:#a9c8d9;color:var(--accent)}
+  button.on{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+
+  .grid{border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .hdr,.row{display:grid;grid-template-columns:132px 118px 1fr 96px;align-items:center}
+  .hdr{background:#eef2f6;font-size:10.5px;color:#5b6b76;font-weight:700}
+  .hdr>div,.row>div{padding:5px 9px}
+  .row{font-size:11.5px;border-top:1px solid var(--line);cursor:pointer;transition:background .14s}
+  .row:hover{background:#fafcfd}
+  .row .fn{font:11px/1.3 Consolas,monospace;color:#22303a;font-weight:700}
+  .row .ft{font:10.5px/1.3 Consolas,monospace;color:#3a697f}
+  .row .fj{font:10px/1.3 Consolas,monospace;color:#7b6a56}
+  .row .fy{font-size:10.5px;text-align:center;border-radius:5px;padding:2px 0;font-weight:700}
+  .fy.yes{background:var(--ident);color:#8a5a24;border:1px solid var(--identL)}
+  .fy.no{background:var(--engine);color:#5b6670;border:1px solid var(--engineL)}
+  .fy.slot{background:var(--identity);color:#2a5b78;border:1px solid var(--identityL)}
+  .row.hot{background:#fdf5ee;box-shadow:inset 3px 0 0 #d98346}
+  .row.hide{display:none}
+
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:11px;color:#5b6b76;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c6d1da}
+  .sw.ident{background:var(--ident)}.sw.eng{background:var(--engine)}.sw.slot{background:var(--identity)}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:88px}
+  .detail .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:12px;line-height:1.75}
+  .detail .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+             background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>Command 的字段：哪些进 Version 身份，哪些只是引擎元数据</h2>
+<div class="sub">点任一行看它为什么不进（或进）<code>Digest</code>。橙色 = 进哈希，蓝色 = 改为接管 slot，灰色 = <code>json:"-"</code> 的引擎元数据。</div>
+
+<div class="toolbar">
+  <button type="button" data-filter="all" class="on">全部字段</button>
+  <button type="button" data-filter="yes">只看进身份的</button>
+  <button type="button" data-filter="no">只看不进身份的</button>
+</div>
+
+<div class="grid">
+  <div class="hdr"><div>字段</div><div>类型</div><div>json 标签 / 作用</div><div>进 Digest</div></div>
+  <div id="rows"></div>
+</div>
+
+<div class="legend">
+  <span><i class="sw ident"></i>经 ManifestFor 进 Digest</span>
+  <span><i class="sw slot"></i>接管 slot（替代 digest）</span>
+  <span><i class="sw eng"></i>不进身份 / 引擎元数据</span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么「换一个幂等键提交同样的内容」不产生新 Version。
+  因为 <code>Key</code> 只决定 Receipt id，而 Version 身份只看 <code>slot</code>，<code>slot</code> 只看 Manifest 与 Extensions。
+</div>
+
+<script>
+var FIELDS = [
+  { f: "Key", t: "string", j: 'idempotency_key', v: "no", act: "仅决定 Receipt",
+    b: "只进 StableID(\"receipt\", org, \"ingestion\", key)。所以不同 key 提交同样内容 = 两条 Receipt、一个 Version，第二条 outcome 是 duplicate。" },
+  { f: "Source", t: "Source", j: "source", v: "no", act: "决定 Record id",
+    b: "三元组 (corpus_id, namespace, record_key) 派生出稳定的 Record id。它不进 Digest，因为改它等于换一条 Record，而不是给同一条 Record 出一个新版本。" },
+  { f: "Revision", t: "string", j: "source_revision", v: "slot", act: "接管 slot",
+    b: "非空时 slot 变成 revision:<值>，digest: 整个不用。这是权威声明而非提示：两个字节不同但 Revision 相同的提交会算出同一个 Version id，后者被 ON CONFLICT DO NOTHING 无声丢弃。" },
+  { f: "Position", t: "string", j: "source_position", v: "no", act: "推进 desired",
+    b: "接受时经 content.NewerPosition 决定 desired_version_id 要不要前进，并在 accepted_revisions.predecessor_id 里挑「来源顺序上的前一条」。它不进 Digest —— 所以纯位置变化不产生新 Version，要用 revision 才触发重新发布。" },
+  { f: "Content", t: "Text", j: "content", v: "yes", act: "折成 Part",
+    b: "ManifestFor 把它折成单个 Part：text 变成 {\"body\", \"body\"}，blob 变成 {\"source\", \"source\"}。所以正文变化必然改 Digest。" },
+  { f: "Manifest", t: "*Manifest", j: "manifest", v: "yes", act: "原样进 Digest",
+    b: "显式结构直接进 Digest（Kind 为空时补成 \"manifest\"）。Parts 的顺序、Key、Role、ParentKey 与每个 Part 的正文都在哈希里。" },
+  { f: "Companions", t: "[]Part", j: "companions", v: "yes", act: "附加进 Part 列表",
+    b: "manifestFor 对 blob 命令把 companions 追加在 source Part 之后。源码注释写得很明确：Companions are submitted input too: they belong to the identity。给同一个 PDF 加一个 companion，Version id 就变。" },
+  { f: "Extensions", t: "Extensions", j: "extensions", v: "yes", act: "直接进 Digest",
+    b: "Digest 的第二个哈希输入。每个 namespace 的 SchemaVersion 与 Data 都在里面，所以扩展数据的任何变化都是新 Version。" },
+  { f: "Provenance", t: "map[string]any", j: "provenance", v: "no", act: "落库但不进哈希",
+    b: "这是真实的空档：同一 Manifest、不同 Provenance 的两次提交收敛到同一个 Version，后一次的 Provenance 因 ON CONFLICT DO NOTHING 不会覆盖前一次。另外 normalization 键被显式禁写（ErrInvalid），它是引擎拥有的。" },
+  { f: "ACL", t: "[]string", j: "record_acl", v: "no", act: "写到 Record 上",
+    b: "归一化后写到 records.record_acl。改了 ACL 的提交不是新版本而是冲突：withdrawn || len(c.ACL) > 0 && !slices.Equal(c.ACL, acl) 直接返回 ErrConflict。" },
+  { f: "ConnectorInstanceID", t: "string", j: '-', v: "no", act: "json:\"-\"",
+    b: "只有可信采集能设，且 Service.Accept 第一行就清空它。json:\"-\" 的理由是 canonical 字节要进 ingestion_receipts 并参与重放判定 —— 把引擎元数据放进去会让「同一命令、不同路由」的重放被判成冲突。" },
+  { f: "SourceMediaType", t: "string", j: '-', v: "no", act: "json:\"-\"",
+    b: "引擎自己的路由元数据，由 Content.Kind 与 Content.MediaType 推出来（text → text/plain）。注释：stored apart from the canonical command so existing receipt replays keep their identity。" }
+];
+
+var rows = document.getElementById("rows");
+rows.innerHTML = FIELDS.map(function (x, i) {
+  var cls = x.v === "yes" ? "yes" : (x.v === "slot" ? "slot" : "no");
+  var mark = x.v === "yes" ? "是" : (x.v === "slot" ? "接管" : "否");
+  return '<div class="row" data-i="' + i + '" data-v="' + x.v + '">' +
+    '<div class="fn">' + x.f + '</div>' +
+    '<div class="ft">' + x.t + '</div>' +
+    '<div class="fj">' + x.j + ' · ' + x.act + '</div>' +
+    '<div class="fy ' + cls + '">' + mark + '</div></div>';
+}).join("");
+
+function show(i) {
+  document.querySelectorAll(".row").forEach(function (r) {
+    r.classList.toggle("hot", parseInt(r.dataset.i, 10) === i);
+  });
+  var x = FIELDS[i];
+  document.getElementById("detail").innerHTML =
+    '<div class="t">' + x.f + '&nbsp; <span style="font-weight:400;color:#75808c">' + x.j + '</span></div>' +
+    '<div class="b">' + x.b + '</div>' +
+    '<div class="s">' + x.act + '</div>';
+}
+
+rows.querySelectorAll(".row").forEach(function (r) {
+  r.addEventListener("click", function () { show(parseInt(r.dataset.i, 10)); });
+});
+
+document.querySelectorAll("[data-filter]").forEach(function (b) {
+  b.addEventListener("click", function () {
+    var f = b.dataset.filter;
+    document.querySelectorAll("[data-filter]").forEach(function (o) { o.classList.remove("on"); });
+    b.classList.add("on");
+    rows.querySelectorAll(".row").forEach(function (r) {
+      r.classList.toggle("hide", f !== "all" && r.dataset.v === "no" && f === "yes"
+        || f === "no" && r.dataset.v !== "no");
+    });
+  });
+});
+
+show(0);
+window.__viz = {
+  fields: FIELDS.map(function (x) { return x.f; }),
+  show: function (i) { show(i); return FIELDS[i].f; },
+  digestInputs: FIELDS.filter(function (x) { return x.v === "yes"; }).map(function (x) { return x.f; })
+};
+</script>
+</body>
+</html>

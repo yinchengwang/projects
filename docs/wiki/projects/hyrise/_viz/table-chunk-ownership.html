@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Table 到 Chunk 到 Segment 的拥有关系</title>
+<!-- viz: project=hyrise feature=table-chunk
+     source: src/lib/storage/table.hpp#_chunks
+     source: src/lib/storage/chunk.hpp#_segments
+     kind: graph-relate
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --tbl:#cfe8de;--vec:#b8dcce;--chunk:#f0d9a8;--seg:#d9d2f0;--dead:#f2f4f3;
+    --accent:#3ba17f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+  button{font:inherit;font-size:12px;padding:5px 11px;border:1px solid #c9dcd6;border-radius:6px;
+         background:var(--paper);color:var(--ink);cursor:pointer}
+  button:hover{border-color:var(--accent);color:#14705a}
+  button.on{background:#e4f3ed;border-color:var(--accent);color:#14705a;font-weight:600}
+  .stage{display:grid;grid-template-columns:1fr 240px;gap:14px;align-items:start}
+  svg{width:100%;height:auto;display:block;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;font-size:12px;line-height:1.7;min-height:190px}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .detail code{background:#eef4f2;padding:0 3px;border-radius:3px;font-size:11px}
+  .legend{display:flex;gap:12px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .node{cursor:pointer}
+  .node:hover rect{stroke:var(--accent);stroke-width:2.2}
+  .node.sel rect{stroke:var(--accent);stroke-width:2.6}
+  text{font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+</style>
+</head>
+<body>
+<h2>Table 到 Chunk 到 Segment：三层拥有关系</h2>
+<div class="sub">点任一节点看它存什么；点「物理删除块 1」看空槽出现后块号为什么不缩水。</div>
+
+<div class="toolbar">
+  <button id="btnDel">物理删除块 1</button>
+  <button id="btnReset" class="on">恢复</button>
+  <span style="font-size:11.5px;color:#8a9a98">块容器是 tbb::concurrent_vector，槽位只置空、从不搬移</span>
+</div>
+
+<div class="stage">
+  <svg id="svg" viewBox="0 0 720 430" role="img" aria-label="Table Chunk Segment 关系图"></svg>
+  <div class="detail" id="detail"><span class="k">点一个方框</span><div>左边是 Table 自身字段，中间是 <code>_chunks</code> 的槽位，右边是每个 Chunk 的段。删除块 1 后再点一次中间的槽位。</div></div>
+</div>
+
+<div class="legend">
+  <span><i class="sw" style="background:var(--tbl)"></i>Table 元数据</span>
+  <span><i class="sw" style="background:var(--vec)"></i>块容器槽位</span>
+  <span><i class="sw" style="background:var(--chunk)"></i>Chunk</span>
+  <span><i class="sw" style="background:var(--seg)"></i>Segment</span>
+  <span><i class="sw" style="background:var(--dead)"></i>空槽（已物理删除）</span>
+</div>
+<div class="note">箭头方向是"拥有"：Table 拥有块容器的槽位，槽位拥有 Chunk，Chunk 拥有段。反向不成立——段不知道自己属于哪张表，块也不知道自己的块号。</div>
+
+<script>
+var alive = true;
+var NODES = {
+  meta: {
+    title: "Table 元数据四件套",
+    meta: "_column_definitions / _type / _use_mvcc / _target_chunk_size",
+    body: "列定义决定列的<b>顺序</b>，而这个顺序就是 ColumnID；<code>_target_chunk_size</code> 在构造函数里被消解成确定值（数据表默认 Chunk::DEFAULT_SIZE，引用表填 Chunk::MAX_SIZE），此后全类不再判空。"
+  },
+  vec: {
+    title: "tbb::concurrent_vector<shared_ptr<Chunk>, ZeroAllocator>",
+    meta: "块容器：并发追加、逐槽原子读写、分配即清零",
+    body: "用并发向量而不是 <code>std::vector</code>，是为了让两个 Insert 能同时加块、并且能单独把某个槽位置空。<code>ZeroAllocator</code> 把新分配的内存 memset 成零，于是「未初始化槽位」和「已删除槽位」都是空指针，读者一条判空规则通吃。"
+  },
+  slot0: {
+    title: "槽位 0 → Chunk 0",
+    meta: "chunk_id = 0",
+    body: "槽里装的是 <code>shared_ptr&lt;Chunk&gt;</code>，读写走 <code>std::atomic_load</code> / <code>std::atomic_store</code>。块一旦装上就不再搬移，所以块号可以长期当标识用。"
+  },
+  slot1: {
+    title: "槽位 1 → Chunk 1",
+    meta: "chunk_id = 1",
+    body: "这块是最后一个可变块——新行只会追加到它，前面的块一旦 <code>set_immutable()</code> 就只读。"
+  },
+  segs: {
+    title: "Segments：每列一个段",
+    meta: "pmr_vector<shared_ptr<AbstractSegment>>，长度等于列数",
+    body: "<code>Chunk::size()</code> 只看第 0 个段，所以同一块里所有段长度必须相等。段的具体类型决定值怎么被读出来：造块时是 <code>ValueSegment</code>，后台压缩任务会用 <code>replace_segment</code> 把它原子换成编码段。"
+  },
+  mvcc: {
+    title: "MvccData（可选）",
+    meta: "只有数据块在启用 MVCC 时非空",
+    body: "引用块必须是空——它隐式使用被引用表的 MVCC 信息。<code>MvccData</code> 的三组向量按同一个 <code>_target_chunk_size</code> 分配，和段的 capacity 对齐。"
+  },
+  flags: {
+    title: "两个独立的原子布尔量",
+    meta: "_is_mutable 与 _reached_target_size",
+    body: "<code>mark_as_full()</code> 只打「到达目标行数」，<code>try_set_immutable()</code> 才真正封块，而且要求「已满 + 仍可变 + 没有在途插入」三条同时成立。满了不等于能封，中间隔着 <code>pending_inserts</code>。"
+  }
+};
+
+var sel = null;
+
+function box(x, y, w, h, fill, label, sub, id) {
+  var g = '<g class="node' + (sel === id ? ' sel' : '') + '" data-id="' + id + '">' +
+    '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="7" fill="' + fill + '" stroke="#b8ccc6"/>' +
+    '<text x="' + (x + 12) + '" y="' + (y + 22) + '" font-size="12.5" font-weight="600" fill="#1b2f31">' + label + '</text>' +
+    (sub ? '<text x="' + (x + 12) + '" y="' + (y + 39) + '" font-size="10.5" fill="#5d716e">' + sub + '</text>' : '') +
+    '</g>';
+  return g;
+}
+
+function arrow(x1, y1, x2, y2) {
+  return '<line x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '" stroke="#9db5af" stroke-width="1.3" marker-end="url(#ah)"/>';
+}
+
+function render() {
+  var s = '<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">' +
+          '<path d="M0,0 L7,3 L0,6 z" fill="#9db5af"/></marker></defs>';
+  s += '<text x="16" y="24" font-size="11" fill="#8a9a98">Table</text>';
+  s += box(16, 32, 180, 52, 'var(--tbl)', '元数据四件套', '列定义 · 类型 · MVCC · 块预算', 'meta');
+  s += box(16, 100, 180, 62, 'var(--vec)', '_chunks', 'concurrent_vector + ZeroAllocator', 'vec');
+  s += arrow(196, 58, 300, 200);
+  s += arrow(196, 120, 300, 200);
+
+  s += '<text x="292" y="24" font-size="11" fill="#8a9a98">槽位（块号即下标）</text>';
+  s += box(292, 32, 178, 46, 'var(--vec)', '槽位 0 → 块 0', 'chunk_id 0', 'slot0');
+  s += box(292, 86, 178, 46, alive ? 'var(--vec)' : 'var(--dead)', alive ? '槽位 1 → 块 1' : '槽位 1 → 空',
+           alive ? 'chunk_id 1（最后一块）' : '已物理删除，槽位保留', 'slot1');
+
+  s += arrow(470, 55, 548, 130);
+  if (alive) { s += arrow(470, 109, 548, 200); }
+
+  s += '<text x="540" y="24" font-size="11" fill="#8a9a98">Chunk</text>';
+  s += box(540, 100, 164, 54, alive ? 'var(--chunk)' : 'var(--chunk)', alive ? 'Chunk 1（可变）' : 'Chunk 1（唯一活块）',
+           'size 只看第 0 段', 'segs');
+  if (alive) {
+    s += box(540, 176, 164, 54, 'var(--chunk)', 'Chunk 0（不可变）', '已封块，只读', 'flags');
+  } else {
+    s += box(540, 176, 164, 54, 'var(--dead)', 'Chunk 0 已删除', '块号不回收、不重排', 'flags');
+  }
+
+  s += arrow(548, 127, 470, 55);
+  s += box(540, 262, 164, 54, '#eee9fb', 'Segments × 列数', '每列一个段，长度相等', 'mvcc');
+  s += arrow(622, 230, 622, 262);
+
+  s += '<text x="16" y="270" font-size="11" fill="#8a9a98">不变量</text>';
+  s += '<text x="16" y="290" font-size="11.5" fill="#3d5250">1. 同一块内所有段长度相等</text>';
+  s += '<text x="16" y="310" font-size="11.5" fill="#3d5250">2. 任何时刻最多一个可变块</text>';
+  s += '<text x="16" y="330" font-size="11.5" fill="#3d5250">3. chunk_count() = 槽位数，含空槽</text>';
+  s += '<text x="16" y="350" font-size="11.5" fill="#3d5250">4. 块号稳定，删除不搬移</text>';
+  s += '<text x="16" y="382" font-size="11" fill="#8a9a98">删除块 1 之后：chunk_count() 仍是 2，row_count() 少掉它的行</text>';
+
+  document.getElementById('svg').innerHTML = s;
+  Array.prototype.forEach.call(document.querySelectorAll('.node'), function (g) {
+    g.addEventListener('click', function () { show(g.dataset.id); });
+  });
+}
+
+function show(id) {
+  sel = id;
+  var n = NODES[id];
+  document.getElementById('detail').innerHTML =
+    '<span class="k">' + n.title + '</span>' +
+    '<div class="meta">' + n.meta + '</div><div>' + n.body + '</div>';
+  render();
+}
+
+document.getElementById('btnDel').addEventListener('click', function () { alive = false; sel = 'slot1'; show('slot1'); });
+document.getElementById('btnReset').addEventListener('click', function () { alive = true; sel = 'vec'; show('vec'); });
+
+render();
+show('vec');
+
+window.__viz = { nodes: NODES, isAlive: function () { return alive; },
+  remove: function () { alive = false; render(); }, reset: function () { alive = true; render(); } };
+</script>
+</body>
+</html>

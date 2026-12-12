@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>build() 的逐段追加</title>
+<!-- viz: project=kag_master feature=topic01
+     source: kag/builder/default_chain.py#DefaultUnstructuredBuilderChain
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--nodeline:#a9cfc2;--skip:#f0f4f3;--skipline:#dbe4e2;
+    --hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow-x:auto;min-height:150px;padding:8px 0}
+  svg{display:block}
+
+  .node-rect{transition:fill .18s,stroke .18s}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#6b807d}
+  .edge-line{stroke:#8aa8a2;stroke-width:1.5;fill:none}
+  .edge-new{stroke:var(--hotline);stroke-width:2.2;fill:none}
+  .tag{font-size:9.5px;fill:#8a9a98}
+  .tag-hot{font-size:9.5px;fill:#b5543f;font-weight:700}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:110px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block;white-space:pre-wrap}
+
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>build() 的逐段追加 —— 每一步只多接一跳</h2>
+<div class="sub">橙框是这一步新加进来的节点与边，灰框是这一步被判空跳过的位置。步序与页面「怎么实现的」第四步一致。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  骨架说明：<code>STEPS</code> 是唯一数据源，每步给出「此刻图上有哪些节点」「哪几个位置被判空跳过」与对应的源码行。
+  <b>每步只多接一跳</b>——同时接两跳就看不出是哪个 <code>if</code> 起的作用了。
+  注意第 1 步是无条件执行的：<code>reader >> splitter</code> 即便 splitter 为空也会跑，只是它会原样返回裸 reader。
+</div>
+
+<script>
+// 六个位置固定横坐标，跳过时也留位，这样"跳过"是可见的而不是消失
+var SLOTS = ["reader", "splitter", "extractor", "vectorizer", "post_processor", "writer"];
+var NW = 116, NH = 42, GAP = 26, X0 = 24, Y = 44;
+var W = X0 * 2 + SLOTS.length * NW + (SLOTS.length - 1) * GAP, H = 130;
+
+// mode: "add" 这一步新接入一个节点；"skip" 这一步判空跳过；"start" 起手
+var STEPS = [
+  {
+    title: "第 0 步：进 build()，手上只有组件，没有图",
+    body: "六个组件实例都已经在 self 上（第 0 步之前由 create_kwargs 装配完）。此时还不存在任何 Chain 对象——build() 的第一行才是图的诞生点。",
+    sym: "def build(self, **kwargs):",
+    drawn: [], hot: [], skipped: [], skipNow: null
+  },
+  {
+    title: "第 1 步：无条件的起手式 reader >> splitter",
+    body: "这一行不管 splitter 有没有配都会执行。左侧是裸组件，走 Component.__rshift__：新建一张 DiGraph，加两个节点加一条边，包成 Chain 返回。如果 splitter 是 None，它第一行 if not other: return self 直接返回 reader 本身，图上就只有一个节点。",
+    sym: "chain = self.reader >> self.splitter",
+    drawn: ["reader", "splitter"], hot: ["reader", "splitter"], skipped: [], skipNow: null
+  },
+  {
+    title: "第 2 步：extractor 非空才接",
+    body: "此刻 chain 可能已经是 Chain，也可能是裸 reader。两种情况下 chain >> extractor 都能工作：前者走 Chain.__rshift__（复制旧图、从叶子连边），后者走 Component.__rshift__（新建图）。这是这套写法的容错点。",
+    sym: "if self.extractor:\n    chain = chain >> self.extractor",
+    drawn: ["reader", "splitter", "extractor"], hot: ["extractor"], skipped: [], skipNow: null
+  },
+  {
+    title: "第 3 步：vectorizer 判空 —— 这一步不成立",
+    body: "配置里没写 vectorizer，create_kwargs 连这个 kwarg 都没传，__init__ 用默认值 None。if 不成立，整段跳过，链的形状一个字节都不变。这正是「缺省不留断点」的实现方式：不是接一个空实现，而是不接。",
+    sym: "if self.vectorizer:\n    chain = chain >> self.vectorizer",
+    drawn: ["reader", "splitter", "extractor"], hot: [], skipped: ["vectorizer"], skipNow: "vectorizer"
+  },
+  {
+    title: "第 4 步：post_processor 判空 —— 同样不成立",
+    body: "第二段可选组件也缺省。两段连续跳过之后仍然没有洞，因为上一跳的叶子（extractor）就是下一步的接入点，跳过不改变叶子的身份。",
+    sym: "if self.post_processor:\n    chain = chain >> self.post_processor",
+    drawn: ["reader", "splitter", "extractor"], hot: [], skipped: ["vectorizer", "post_processor"],
+    skipNow: "post_processor"
+  },
+  {
+    title: "第 5 步：writer 非空，收尾",
+    body: "writer 配了 kg_writer，接上之后图有了终点。此时 end_nodes 就是 writer 一个，出度 0。注意 writer 在非结构化链里是可选的（默认 None），在结构化链与注入链里是必填——同一个组件，三种链里的地位不同。",
+    sym: "if self.writer:\n    chain = chain >> self.writer",
+    drawn: ["reader", "splitter", "extractor", "writer"], hot: ["writer"], skipped: ["vectorizer", "post_processor"],
+    skipNow: null
+  },
+  {
+    title: "第 6 步：返回 Chain，但默认路径不会走到这里",
+    body: "build() 返回的是 Chain(dag)。可是 DefaultUnstructuredBuilderChain 重写了 invoke()，里面没有调 build()——默认 runner 路径上，这张图从头到尾没有被创建过。它只在有人显式调 KAGBuilderChain.invoke 时才存在。",
+    sym: "return chain   # 但 invoke() 不调它",
+    drawn: ["reader", "splitter", "extractor", "writer"], hot: [], skipped: ["vectorizer", "post_processor"],
+    skipNow: null
+  }
+];
+
+var index = 0;
+var canvas = document.getElementById("canvas");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function slotX(i) { return X0 + i * (NW + GAP); }
+
+function render() {
+  var step = STEPS[index];
+  var svg = ['<svg viewBox="0 0 ' + W + " " + H + '" width="' + W + '" height="' + H +
+             '" xmlns="http://www.w3.org/2000/svg">'];
+
+  // 先画槽位底纹（未接入的位置也留一个淡框，标出它被跳过了）
+  SLOTS.forEach(function (name, i) {
+    var drawn = step.drawn.indexOf(name) >= 0;
+    var isHot = step.hot.indexOf(name) >= 0;
+    var isSkipped = step.skipped.indexOf(name) >= 0;
+    var fill = drawn ? "#cfe8de" : (isSkipped ? "#f0f4f3" : "#fafcfb");
+    var stroke = isHot ? "#d0604f" : (drawn ? "#a9cfc2" : "#e2eae8");
+    var sw = isHot ? 2.2 : 1;
+    var dash = drawn ? "" : ' stroke-dasharray="4 3"';
+    svg.push('<rect class="node-rect" x="' + slotX(i) + '" y="' + Y + '" width="' + NW +
+             '" height="' + NH + '" rx="8" fill="' + fill + '" stroke="' + stroke +
+             '" stroke-width="' + sw + '"' + dash + "></rect>");
+    var label = drawn ? name : (isSkipped ? name : name);
+    svg.push('<text class="node-label" x="' + (slotX(i) + NW / 2) + '" y="' + (Y + 19) +
+             '" text-anchor="middle" fill="' + (drawn ? "#1b3f39" : "#a9b8b5") + '">' + label + "</text>");
+    var sub = drawn ? (isHot ? "本步接入" : "已在链上") : (isSkipped ? "判空跳过" : "未接入");
+    svg.push('<text class="node-sub" x="' + (slotX(i) + NW / 2) + '" y="' + (Y + 33) +
+             '" text-anchor="middle" fill="' + (isHot ? "#b5543f" : "#6b807d") + '">' + sub + "</text>");
+  });
+
+  // 再画边：只连"已经接入"的相邻槽位，中间有跳过时画一条跨过去的弧
+  var drawnIdx = [];
+  SLOTS.forEach(function (name, i) { if (step.drawn.indexOf(name) >= 0) drawnIdx.push(i); });
+  for (var k = 1; k < drawnIdx.length; k++) {
+    var a = drawnIdx[k - 1], b = drawnIdx[k];
+    var x1 = slotX(a) + NW, y1 = Y + NH / 2;
+    var x2 = slotX(b), y2 = Y + NH / 2;
+    var isNew = step.hot.indexOf(SLOTS[b]) >= 0;
+    if (b - a === 1) {
+      svg.push('<path class="edge-line' + (isNew ? " edge-new" : "") + '" d="M' + x1 + "," + y1 +
+               " L" + x2 + "," + y2 + '"></path>');
+    } else {
+      // 跨过被跳过的槽位：从下方绕一条弧，长度直观体现"跳过几格"
+      var mx = (x1 + x2) / 2, my = Y + NH + 26;
+      svg.push('<path class="edge-line' + (isNew ? " edge-new" : "") + '" d="M' + x1 + "," + y1 +
+               " Q" + mx + "," + my + " " + x2 + "," + y2 + '"></path>');
+      svg.push('<text class="tag' + (isNew ? " tag-hot" : "") + '" x="' + mx + '" y="' + (my + 12) +
+               '" text-anchor="middle">跳过 ' + (b - a - 1) + " 格</text>");
+    }
+  }
+
+  // 顶部状态行
+  svg.push('<text class="tag" x="' + X0 + '" y="26" fill="#5d716e">' +
+           "图上节点数 " + step.drawn.length + " / 6  ·  已跳过 " + step.skipped.length + " 个可选组件</text>");
+  svg.push("</svg>");
+  canvas.innerHTML = svg.join("");
+
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () { index = 0; render(); });
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  index = parseInt(go, 10);
+  render();
+});
+
+render();
+window.__viz = { steps: STEPS, slots: SLOTS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

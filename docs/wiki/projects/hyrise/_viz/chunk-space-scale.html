@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>target_chunk_size 与段的预留容量</title>
+<!-- viz: project=hyrise feature=table-chunk
+     source: src/lib/storage/chunk.hpp#DEFAULT_SIZE
+     source: src/lib/storage/table.cpp#Table::append_mutable_chunk
+     source: src/lib/storage/value_segment.cpp#ValueSegment
+     kind: space-scale
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cap:#eef4f2;--used:#8fc9b6;--used2:#68b79e;--warn:#f0d9a8;--over:#e8b4b0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  input[type=range]{width:180px}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  button:hover{border-color:#bfe4d7}
+  .blockrow{display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+  .bwrap{flex:1 1 320px;min-width:280px}
+  .blabel{font-size:11px;color:#5d716e;margin-bottom:4px}
+  .binside{font-size:10.5px;color:#7c8b89;margin-top:4px}
+  .track{position:relative;height:72px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .cell{flex:1 1 0;min-width:0;height:100%;border-right:1px solid #d6e3df;transition:width .15s ease,background .15s ease;
+        position:relative;overflow:hidden}
+  .cell:last-child{border-right:0}
+  .cell.used{background:var(--used)}
+  .cell.used.last{background:var(--used2)}
+  .cell.full{background:var(--warn)}
+  .cell.empty{background:var(--cap)}
+  .nullv{background:repeating-linear-gradient(45deg,#efe9f7,#efe9f7 5px,#e6ddf3 5px,#e6ddf3 10px)}
+  .row{display:grid;grid-template-columns:1fr 300px;gap:14px;align-items:start;margin-top:12px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;font-size:12px;line-height:1.7;min-height:150px}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .stat{font-size:11.5px;color:#3d5250;line-height:1.9}
+  .stat b{color:#14705a}
+  .legend{display:flex;gap:12px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .steps{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+  .steps div{font-size:11px;padding:4px 9px;border:1px solid var(--line);border-radius:20px;
+             background:#fff;color:#5d716e}
+  .steps div.on{background:#e4f3ed;border-color:#3ba17f;color:#14705a;font-weight:600}
+</style>
+</head>
+<body>
+<h2>target_chunk_size 决定段的预留容量</h2>
+<div class="sub">容量在造块那一刻就要过来，占用随插入增长；满了就封块换下一块。拖滑块或点步骤看两者怎么分家。</div>
+
+<div class="toolbar">
+  <label for="cap">块大小预算</label>
+  <input id="cap" type="range" min="4" max="65535" step="1" value="65535">
+  <span id="capv" style="font-weight:600;color:#14705a">65535</span>
+  <button id="dflt">用 DEFAULT_SIZE</button>
+  <button id="small">设成 8 行便于观察</button>
+</div>
+
+<div class="blockrow" id="blocks"></div>
+
+<div class="row">
+  <div>
+    <div class="stat" id="stat"></div>
+    <div class="steps" id="steps"></div>
+  </div>
+  <div class="detail" id="detail"></div>
+</div>
+
+<div class="legend">
+  <span><i class="sw" style="background:var(--used)"></i>已写入的行</span>
+  <span><i class="sw" style="background:var(--used2)"></i>本块最后一行</span>
+  <span><i class="sw" style="background:var(--warn)"></i>已满（capacity 到顶）</span>
+  <span><i class="sw" style="background:var(--cap)"></i>预留但未写</span>
+  <span><i class="sw nullv"></i>NULL 位图（可空列才有）</span>
+</div>
+<div class="note">条形长度按"行"计，不是按字节：<code>reserve</code> 只把容量要过来，<code>size()</code> 仍然是零。滑块上限取 65535，即 <code>Chunk::DEFAULT_SIZE</code> 的真实取值。</div>
+
+<script>
+var CAP_DEFAULT = 65535;
+var state = { cap: 10, rows: 64, step: 0 };
+
+var STEPS = [
+  { label: "造块：reserve(cap)", detail: "append_mutable_chunk 按列定义逐个造 ValueSegment，构造里只调 reserve(capacity)。此刻 size() 为 0，但内存已经要过来了——这段预算就是 target_chunk_size。" },
+  { label: "写满第 1 块", detail: "每次 append 都断言 size() < capacity()，所以不会有任何一次重分配。写满 10 行之后块里还有 capacity - 16 行的空位，但这块不该再接收新行。" },
+  { label: "满了先封块", detail: "Table::append 发现 size >= target_chunk_size，先对旧块 set_immutable()，再 append_mutable_chunk()。顺序反了就会出现两个可变块。" },
+  { label: "造第 2 块", detail: "新块的段同样按同一个 target_chunk_size 预留。所以每块的 capacity 恒定，表的物理占用随块数线性增长，而不是随行数。" },
+  { label: "尾块未满", detail: "最后一个块通常留着一大截空位——这正是 chunk_count() 与实际行数不成比例的原因，也是 memory_usage() 会把预留算进去的原因。" }
+];
+
+function cells(count, used, cap) {
+  var out = "";
+  for (var i = 0; i < count; i++) {
+    var cls = i < used ? "cell used" + (i === used - 1 ? " last" : "") : "cell empty";
+    out += '<div class="' + cls + '"></div>';
+  }
+  return out;
+}
+
+function render() {
+  var cap = state.cap;
+  document.getElementById("capv").textContent = cap;
+  var rows = state.rows;
+  var blocks = [];
+  var left = rows;
+  while (left > 0) {
+    var take = Math.min(cap, left);
+    blocks.push(take);
+    left -= take;
+  }
+  if (blocks.length === 0) { blocks.push(0); }
+
+  var html = "";
+  for (var b = 0; b < blocks.length; b++) {
+    var used = blocks[b];
+    var isFull = used >= cap;
+    html += '<div class="bwrap"><div class="blabel">块 ' + b + " · " + used + " / " + cap + " 行" +
+            (isFull ? ' <span style="color:#a5762a">已满，已封块</span>' : ' <span style="color:#14705a">可变（尾块）</span>') +
+            '</div><div class="track">' + cells(cap, used, cap) + "</div>" +
+            '<div class="binside">段 a：capacity ' + cap + " · size " + used +
+            " ｜ 段 b（可空）：capacity " + cap + " · size " + used + " ｜ MvccData 向量长度 " + cap + "</div></div>";
+  }
+  document.getElementById("blocks").innerHTML = html;
+
+  document.getElementById("stat").innerHTML =
+    "行数 <b>" + rows + "</b> ｜ 块数 <b>" + blocks.length + "</b> ｜ 块大小预算 <b>" + cap + "</b><br>" +
+    "预留总容量 <b>" + (blocks.length * cap) + "</b> 行 ｜ 实际占用 <b>" + rows + "</b> 行 ｜ 浪费 <b>" +
+    (blocks.length * cap - rows) + "</b> 行<br>" +
+    "chunk_count() = <b>" + blocks.length + "</b>（槽位数，含可能存在的空槽）";
+
+  var sh = "";
+  for (var i = 0; i < STEPS.length; i++) {
+    sh += '<div class="' + (i === state.step ? "on" : "") + '" data-i="' + i + '">' + STEPS[i].label + "</div>";
+  }
+  document.getElementById("steps").innerHTML = sh;
+  Array.prototype.forEach.call(document.querySelectorAll("#steps div"), function (d) {
+    d.addEventListener("click", function () { state.step = +d.dataset.i; render(); });
+  });
+
+  var s = STEPS[state.step];
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.label + '</span><div>' + s.detail + "</div>" +
+    '<div class="meta">Chunk::DEFAULT_SIZE = 65535，不是 65536：字典编码给 NULL 单独留了一个值 id，' +
+    "多一行就把定长整数向量顶到 32 位。</div>";
+}
+
+document.getElementById("cap").addEventListener("input", function (e) {
+  state.cap = +e.target.value;
+  render();
+});
+document.getElementById("dflt").addEventListener("click", function () {
+  state.cap = CAP_DEFAULT; document.getElementById("cap").value = CAP_DEFAULT; state.rows = 65536 + 1; render();
+});
+document.getElementById("small").addEventListener("click", function () {
+  state.cap = 8; document.getElementById("cap").value = 8; state.rows = 26; render();
+});
+
+state.cap = 10;
+render();
+
+window.__viz = {
+  state: state,
+  setCap: function (c) { state.cap = c; render(); },
+  setRows: function (r) { state.rows = r; render(); },
+  step: function (i) { state.step = i; render(); },
+  layout: function () {
+    var blocks = [], left = state.rows, cap = state.cap;
+    while (left > 0) { var t = Math.min(cap, left); blocks.push(t); left -= t; }
+    return { cap: cap, rows: state.rows, blocks: blocks, capacityTotal: blocks.length * cap };
+  }
+};
+</script>
+</body>
+</html>

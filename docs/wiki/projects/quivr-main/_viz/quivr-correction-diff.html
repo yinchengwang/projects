@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>更正前后 Record 的 current_version_id 与 Version 集合</title>
+<!-- viz: project=quivr_main feature=corpus-record
+     source: internal/adapters/postgres/submissions.go#resolveDigestSlot
+     source: internal/adapters/postgres/serving_projection.go#current_version_id
+     source: internal/content/content.go#Digest
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;
+    --old:#eceff2;--oldL:#c6ced6;--new:#f7e6d6;--newL:#c58f5d;
+    --live:#e6f0e2;--liveL:#7fa671;--accent:#2f6f8f;--hot:#d98346;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:11px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 11px;background:#fff;color:#3a4952;cursor:pointer}
+  button:hover{border-color:#a9c8d9;color:var(--accent)}
+  button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  button.primary:hover{background:#275b76}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#255d78;font-size:13px}
+
+  .rail{display:flex;gap:4px;margin-bottom:12px}
+  .tick{flex:1;height:5px;border-radius:3px;background:#e6ebef;cursor:pointer}
+  .tick.done{background:#b9d3e8}
+  .tick.cur{background:var(--liveL)}
+
+  .panes{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+  .pane{border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#fff}
+  .pane .ph{padding:6px 10px;background:#eef2f6;font-size:11px;font-weight:700;color:#42525e}
+  .pane .pb{padding:9px 10px;min-height:196px}
+  .kv{display:grid;grid-template-columns:112px 1fr;gap:2px 8px;font-size:11px;margin-bottom:9px}
+  .kv .k{color:var(--muted);font-family:Consolas,monospace;font-size:10px}
+  .kv .v{font-family:Consolas,monospace;font-size:10.5px;color:#2a3a44;word-break:break-all}
+  .kv .v.chg{background:#fdf0e2;box-shadow:inset 0 -2px 0 var(--hot);border-radius:2px;padding:0 2px}
+
+  .vh{font-size:10px;color:var(--muted);margin:9px 0 4px;font-family:Consolas,monospace}
+  .vrow{display:flex;align-items:center;gap:7px;font-size:10.5px;font-family:Consolas,monospace;
+        border:1px solid var(--oldL);background:var(--old);border-radius:6px;padding:4px 8px;margin-bottom:4px}
+  .vrow.cur{border-color:var(--liveL);background:var(--live)}
+  .vrow.fresh{border-color:var(--newL);background:var(--new)}
+  .vrow .id{font-weight:700;color:#2a3a44}
+  .vrow .tag{margin-left:auto;font-size:9.5px;color:#5b6b76}
+  .vrow .slot{font-size:9.5px;color:#7b8a94}
+  .vrow.reserved{border-style:dashed;border-color:#b9c3cc;background:#f4f6f8}
+  .vres{font-size:10px;color:#8b969f;margin:9px 0 4px;font-family:Consolas,monospace}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:98px}
+  .explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.75}
+  .explain .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+              background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>一次更正、一次回退 —— Record 上到底改了什么</h2>
+<div class="sub">左栏是提交 <b>正文 B</b> 之前的 Record，右栏是每步之后的状态。<b>只改了两个指针</b>：desired_version_id 在「接受」时前进，current_version_id 在「基线就绪」时追上去。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="jumpRevert">跳到回退那一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="panes">
+  <div class="pane">
+    <div class="ph">提交前（v1 = 正文 A）</div>
+    <div class="pb" id="before"></div>
+  </div>
+  <div class="pane">
+    <div class="ph">这一步之后</div>
+    <div class="pb" id="after"></div>
+  </div>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么「历史可读取」和「回退也是新版本」不矛盾。
+  因为 Version 行从来没有被改过 —— 变的只有 Record 上那一个指针。想让它指回旧内容，唯一的路是再造一个新 Version 再把指针挪过去。
+</div>
+
+<script>
+var BASE = {
+  id: "record_9f3c…",
+  source: 'corpus="news" ns="wire" key="2026-0312-a"',
+  desired: "v1",
+  current: "v1",
+  withdrawn: "false",
+  versions: [
+    { id: "v1", slot: "digest:hashA", tag: "正文 A", state: "current" }
+  ]
+};
+
+var STEPS = [
+  {
+    title: "第 1 步：提交正文 B —— 接受，预约一个新 slot",
+    before: BASE,
+    after: {
+      id: BASE.id, source: BASE.source, desired: "v2", current: "v1", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A", state: "current" }
+      ],
+      reserved: [
+        { id: "v2", slot: "digest:hashB", tag: "正文 B（预约，未发布）" }
+      ]
+    },
+    changed: ["desired"],
+    body: "acceptGeneral 在同一个事务里递增 acceptance_order、插 accepted_revisions（slot=digest:hashB、version_id=v2、predecessor_id=v1）、插 Receipt、写 outbox 与两条事件。因为 content.NewerPosition(position) 成立，它顺手把 desired_version_id 推到 v2。此时 record_versions 里还没有 v2 这一行 —— 这只是一次预约。",
+    sym: 'slot := "digest:" + content.Digest(c)   // v2 = StableID("version", org, recordID, slot)'
+  },
+  {
+    title: "第 2 步：worker 发布 —— 写入不可变的 Version 行",
+    before: {
+      id: BASE.id, source: BASE.source, desired: "v2", current: "v1", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A", state: "current" }
+      ],
+      reserved: [
+        { id: "v2", slot: "digest:hashB", tag: "正文 B（预约，未发布）" }
+      ]
+    },
+    after: {
+      id: BASE.id, source: BASE.source, desired: "v2", current: "v1", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A", state: "current" },
+        { id: "v2", slot: "digest:hashB", tag: "正文 B（已发布）", state: "fresh" }
+      ],
+      reserved: []
+    },
+    changed: [],
+    body: "preparePublication 先读 guard（Receipt 状态、预约时记下的 digest、是否撤稿、这个 Version id 是否已存在），确认 reserved == 本次 digest、未撤稿、不存在，然后 insertPublicationVersion 用 ON CONFLICT DO NOTHING RETURNING 写入 v2 与它的 version_parts，同一事务里写 record.materialized 事件。注意 current_version_id 仍然指着 v1 —— 发布不等于可见。",
+    sym: "INSERT INTO record_versions(…) ON CONFLICT(organization,id) DO NOTHING RETURNING id"
+  },
+  {
+    title: "第 3 步：基线就绪 —— current_version_id 追上 desired",
+    before: {
+      id: BASE.id, source: BASE.source, desired: "v2", current: "v1", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A", state: "old" },
+        { id: "v2", slot: "digest:hashB", tag: "正文 B（已发布）", state: "fresh" }
+      ]
+    },
+    after: {
+      id: BASE.id, source: BASE.source, desired: "v2", current: "v2", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A（历史）", state: "old" },
+        { id: "v2", slot: "digest:hashB", tag: "正文 B", state: "current" }
+      ]
+    },
+    changed: ["current"],
+    body: "切分、嵌入、投影全部成功之后，同一条 batch 里写 baseline_ready=true，并且只在 guard.desired == seg.VersionID 成立时才推 current_version_id。records.current_accepted_at 由触发器在 UPDATE OF current_version_id 时重算 —— 目录分页只查 records 一张表就能拿到当前版本的接受时间。",
+    sym: "UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2   // if guard.desired == seg.VersionID"
+  },
+  {
+    title: "第 4 步：再提交正文 A 做回退 —— resolveDigestSlot 铸新 slot",
+    before: {
+      id: BASE.id, source: BASE.source, desired: "v2", current: "v2", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A（历史）", state: "old" },
+        { id: "v2", slot: "digest:hashB", tag: "正文 B", state: "current" }
+      ]
+    },
+    after: {
+      id: BASE.id, source: BASE.source, desired: "v3", current: "v2", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A（历史）", state: "old" },
+        { id: "v2", slot: "digest:hashB", tag: "正文 B", state: "current" },
+      ],
+      reserved: [
+        { id: "v3", slot: "digest:hashA@3", tag: "正文 A（回退，新 slot，未发布）" }
+      ]
+    },
+    changed: ["desired"],
+    body: "这次 Digest 又算出 hashA，但 resolveDigestSlot 发现 latest = digest:hashA 对应的那次预约已经不是 desired（desired 已指向 v2），且本次 position 更新 —— 于是走第三分支，slot 变成 digest:hashA@3，order 是新的 acceptance_order。如果不加这个 @ 后缀，INSERT 会撞上 v1 已存在的行、ON CONFLICT DO NOTHING 让 created=false，回退就变成一次无操作。",
+    sym: 'return base + "@" + strconv.FormatInt(order, 10)   // 回退到更早字节'
+  },
+  {
+    title: "第 5 步：回退的版本就绪 —— 三个 Version 同时在，只有一个 current",
+    before: {
+      id: BASE.id, source: BASE.source, desired: "v3", current: "v2", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A（历史）", state: "old" },
+        { id: "v2", slot: "digest:hashB", tag: "正文 B", state: "current" }
+      ],
+      reserved: [
+        { id: "v3", slot: "digest:hashA@3", tag: "正文 A（回退，新 slot，未发布）" }
+      ]
+    },
+    after: {
+      id: BASE.id, source: BASE.source, desired: "v3", current: "v3", withdrawn: "false",
+      versions: [
+        { id: "v1", slot: "digest:hashA", tag: "正文 A（历史）", state: "old" },
+        { id: "v2", slot: "digest:hashB", tag: "正文 B（历史）", state: "old" },
+        { id: "v3", slot: "digest:hashA@3", tag: "正文 A", state: "current" }
+      ]
+    },
+    changed: ["current"],
+    body: "v3 的基线就绪，current 指到 v3。v1 与 v2 都还在 record_versions 里，按 id 仍然读得到 —— eligibleVersionSQL 只要求 baseline_ready 且未隔离、Record 未撤稿、无 Tombstone，它刻意不含 current 性。purge 那套 deadVersionSQL 才会回收「既不是 current 也不是 desired」的 Version，而且带 grace period。",
+    sym: "v.baseline_ready AND NOT v.quarantined AND NOT r.withdrawn AND NOT EXISTS(tombstones)"
+  }
+];
+
+var index = 0;
+var rail = document.getElementById("rail");
+var before = document.getElementById("before");
+var after = document.getElementById("after");
+var explain = document.getElementById("explain");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function renderPane(root, s, changed, prior) {
+  var kvs = [
+    ["record_id", s.id, false],
+    ["source", s.source, false],
+    ["desired_version_id", s.desired, changed.indexOf("desired") >= 0],
+    ["current_version_id", s.current, changed.indexOf("current") >= 0],
+    ["withdrawn", s.withdrawn, false]
+  ];
+  var html = '<div class="kv">' + kvs.map(function (kv) {
+    return '<div class="k">' + kv[0] + '</div><div class="v' + (kv[2] ? " chg" : "") + '">' + kv[1] + "</div>";
+  }).join("") + "</div>";
+  html += '<div class="vh">record_versions（' + s.versions.length + ' 行，已发布，一行都没被改过）</div>';
+  html += s.versions.map(function (v) {
+    var cls = v.state === "current" ? "vrow cur" : (v.state === "fresh" ? "vrow fresh" : "vrow");
+    return '<div class="' + cls + '"><span class="id">' + v.id + '</span>' +
+      '<span class="slot">' + v.slot + '</span><span class="tag">' + v.tag + "</span></div>";
+  }).join("");
+  var res = s.reserved || [];
+  if (res.length) {
+    html += '<div class="vres">accepted_revisions 里已预约、record_versions 里还没有</div>';
+    html += res.map(function (v) {
+      return '<div class="vrow reserved"><span class="id">' + v.id + '</span>' +
+        '<span class="slot">' + v.slot + '</span><span class="tag">' + v.tag + "</span></div>";
+    }).join("");
+  }
+  root.innerHTML = html;
+}
+
+function render() {
+  var s = STEPS[index];
+  var priorScene = s.before;
+  renderPane(before, priorScene, [], null);
+  renderPane(after, s.after, s.changed, priorScene);
+
+  rail.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "tick done" : (i === index ? "tick cur" : "tick");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+  rail.querySelectorAll(".tick").forEach(function (el) {
+    el.addEventListener("click", function () { index = parseInt(el.dataset.go, 10); render(); });
+  });
+
+  explain.innerHTML = '<div class="t">' + s.title + "</div>" +
+    '<div class="b">' + s.body + "</div>" +
+    '<div class="s">' + s.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (index > 0) { index -= 1; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (index < STEPS.length - 1) { index += 1; render(); } });
+document.getElementById("reset").addEventListener("click", function () { index = 0; render(); });
+document.getElementById("jumpRevert").addEventListener("click", function () { index = 3; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS.map(function (s) { return s.title; }),
+  go: function (i) { index = i; render(); return i; },
+  get: function () { return index; },
+  pointerOf: function (i) {
+    return { desired: STEPS[i].after.desired, current: STEPS[i].after.current };
+  }
+};
+</script>
+</body>
+</html>
