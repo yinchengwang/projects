@@ -33,11 +33,11 @@ set pgaudit.log = 'all, -misc';
 
 第一件：你后来改主意，只想先关掉 `SET` 这类命令，顺手写了 `set pgaudit.log = '-misc_set'`。你以为这是"在 all 的基础上减掉 misc_set"。结果是一条审计日志都不出了——`SELECT`、`INSERT`、`CREATE TABLE` 全静默。你甚至会怀疑扩展坏了。
 
-第二件：你想确认"减法真的生效了"，于是 `set pgaudit.log = 'all, -misc'` 之后马上 `SET search_path TO public`。按 `-misc` 的语义，`SET` 属于 MISC，这条不该记。可日志里它明明在。你把 `-misc` 改成 `-misc_set` 才安静下来。
+第二件：噪音主要来自 `VACUUM`，你想只把它一类关掉、把 `SET` 留着——审计最该看的就是会话参数变更。于是你写 `set pgaudit.log = 'all, -misc'`，跑 `SET search_path TO public`，居然也没记。你翻文档，找到的修法是 `set pgaudit.log = 'all, -misc, misc_set'`——**刚减掉 misc，又要把它补回来**，看起来像自己跟自己打架。
 
-第三件：你在事务里试配置，`BEGIN; set pgaudit.log = 'read'; ROLLBACK;`，然后执行 `INSERT`。日志里没有 INSERT——位图确实回退了。可你同时又发现 `SHOW pgaudit.log` 显示的是 `read`。字符串和位图，一个回退了、一个没回退，看起来自相矛盾。
+第三件：你在事务里试配置。`BEGIN; set pgaudit.log = 'none'; ROLLBACK;`，回滚之后位图确实回到原值。可你注意到另一件更奇怪的事：`SET pgaudit.log = 'all'` 这条语句自己在日志里有一行，而 `SET pgaudit.log = 'none'` 那条一行都没有。**同一类语句，改配置的动作一个留痕一个不留痕**，差别只在它把位图改成了什么。
 
-三件事指向同一个事实：**`pgaudit.log` 的字符串只是输入格式，扩展真正用的是七个二进制位拼出来的一个 `int`**。`SHOW` 显示的是那个字符串，判断走的是那个 `int`，两者只在赋值成功的那一瞬间同步过一次。这一页讲的就是这次编译：逗号怎么切、负号怎么读、`MISC` 为什么一次置两位、`ALL` 为什么写满三十二位、未知 token 为什么让整条 `SET` 失败、以及编译结果怎么在事务回滚时被换回去。
+三件事指向同一个事实：**`pgaudit.log` 的字符串只是输入格式，扩展真正用的是七个二进制位拼出来的一个 `int`**。`SHOW` 显示的是那个字符串，判断走的是那个 `int`；`MISC` 一个 token 置两位、`ALL` 写满三十二位、负号是减法不是赋值、未知 token 让整条 `SET` 失败。这一页讲的就是这次编译。
 
 ## 一句话职责
 
@@ -65,7 +65,7 @@ set pgaudit.log = 'all, -misc';
 
 - **不校验位图与其它 GUC 的搭配。** `pgaudit.log = 'read'` 配上 `pgaudit.role = 'auditor'` 是否合理、`log_rows` 在 `ddl` 下有没有意义，`check_pgaudit_log` 一概不看。它只认 token，不看上下文，也不看 `source`（第三个参数完全没用）。
 
-- **不负责让字符串与位图保持同步。** 字符串变量 `auditLog` 在整个文件里只出现两次：一次声明、一次作为 `DefineCustomStringVariable` 的 `valueAddr`。**pgaudit 从不读它**。所以 `SHOW pgaudit.log` 看到的是 GUC 系统维护的文本，而实际行为由位图决定；两者在正常路径上一致，在失败路径与回滚路径上可以不一致。
+- **不负责让字符串与位图保持同步。** 字符串变量 `auditLog` 在整个文件里只出现两次：一次声明、一次作为 `DefineCustomStringVariable` 的 `valueAddr`。**pgaudit 从不读它**。所以 `SHOW pgaudit.log` 看到的是 GUC 系统维护的文本，而实际行为由位图决定。正常路径（`SET`、`RESET`、事务回滚）上两者由同一次赋值一起更新，看起来一致；**只有一条路上可以不一致**：配置文件里的坏 token 在占位变量回填时被拒，位图退回 0，而字符串仍然是那个坏值。
 
 ### 上下游是谁
 
@@ -171,9 +171,13 @@ assign_pgaudit_log,
 NULL);
 ```
 
-`flatten_set_variable_args` 里对带这个标志的变量做两件事。第一，允许 `SET` 后面跟多个参数：`SET pgaudit.log = read, write`（不带引号、写成两个参数）会被拼成 `read, write`；不带这个标志的字符串变量会直接报 `SET pgaudit.log takes only one argument`。第二，拼接多个参数时用 `", "` 作分隔符，所以 `SET pgaudit.log = read,write`（这里 `read,write` 是一个**不带引号的标识符**，逗号是语法里的列表分隔符）与 `SET pgaudit.log = read, write` 都会变成同一个字符串。
+`flatten_set_variable_args` 里对带这个标志的变量做两件事。第一，允许 `SET` 后面跟多个值：语法是 `var_list: var_value | var_list ',' var_value`，所以 `SET pgaudit.log = read, write` 被解析成两个 `var_value`，不带 `GUC_LIST_INPUT` 的字符串变量在这里会直接报 `SET pgaudit.log takes only one argument`。第二，拼接多个值时用 `", "` 作分隔符，于是 `SET pgaudit.log = read,write` 与 `SET pgaudit.log = read, write` 都变成同一个字符串 `read, write`。
 
-**这是一个不显眼但很实用的宽容**：README 里写 `set pgaudit.log = 'write, ddl'`，用户完全可以去掉引号写成 `SET pgaudit.log = write, ddl`，效果一样，因为分隔与切词全在 pgaudit 这一侧完成，GUC 那边只是拼串。反过来说，**如果整串被引号包住**（`SET pgaudit.log = 'read,write'`），GUC 看到的就是一个参数、`flatten` 原样搬过去、连空格都不会补——此时切词完全由 `SplitIdentifierString` 负责，所以两种写法才都能成立。
+**但"能不能不加引号"取决于 token 是不是保留字**，这条比读上去要细。`var_value` 的本体是 `opt_boolean_or_string`，它接受 `TRUE` / `FALSE` / `ON` 三个字面量加 `NonReservedWord_or_Sconst`，而 `NonReservedWord` 只收 `IDENT` 与三类非保留关键字（`unreserved_keyword`、`col_name_keyword`、`type_func_name_keyword`）。对照 `kwlist.h`：`read`、`write`、`function`、`role`、`set` 都是 `UNRESERVED_KEYWORD`，`none` 是 `COL_NAME_KEYWORD`，`ddl` / `misc` / `misc_set` 根本不是关键字——这八个裸写都能过。**`all` 是 `RESERVED_KEYWORD`**，裸写 `SET pgaudit.log = all` 在语法分析阶段就被拒，报的是 `syntax error at or near "all"`。
+
+负号更不用说：`-` 不是标识符的合法字符，`SET pgaudit.log = all, -misc` 同样在词法阶段失败。**合起来看，只要列表里出现 `all` 或任何负号项，就必须整串加单引号**；纯由非保留关键字组成的短列表（如 `SET pgaudit.log = read, write`、`= ddl`）可以裸写，但这也只是在"碰巧全是非保留字"时才成立，换个 token 就翻车。README、`sql/pgaudit.sql`、`expected/pgaudit.out` 里的每一处赋值都用单引号，没有一处裸写——这不是风格偏好，是唯一处处成立的形态。
+
+这也给了排查一条明确的分界线：拿到 `syntax error at or near "-"` 或 `at or near "all"` 说明问题在引号，拿到 `invalid value for parameter "pgaudit.log"` 才说明问题在 token 拼写——两者永远不会混淆，因为前者连 check 函数都到不了。
 
 拼好的字符串进 `set_config_option`，再进 `parse_and_validate_value`，那里先 `guc_strdup` 一份，然后调 `call_string_check_hook`。后者的职责是包一层 `PG_TRY`、重置 `GUC_check_errcode_value` / `GUC_check_errmsg_string` / `GUC_check_errdetail_string` 三个钩子专用变量，然后调真正的 check 函数。
 
@@ -205,7 +209,7 @@ if (!SplitIdentifierString(rawVal, ',', &flagRawList))
 - **不带引号的 token 会被就地转小写**，带引号的不会。
 - **token 会被截断到 `NAMEDATALEN - 1`（63 字节）**。这一条对 pgaudit 影响不大——合法的 token 最长 8 个字符，超长的一定是垃圾，截断后仍然匹配不上，照样拒绝。
 
-最后一条规则解释了一个细节：既然不带引号的 token 已经被转成小写，为什么 `check_pgaudit_log` 还用 `pg_strcasecmp` 而不是 `strcmp`？因为**带引号的 token 没被转过**。`SET pgaudit.log = '"MISC"'`（字符串里再嵌一层双引号）进来的是一个未被小写的 `MISC`，用 `strcmp` 就匹配不上。`pg_strcasecmp` 把两种情况统一了。
+最后一条规则解释了一个容易看漏的细节：既然宏定义全是全大写（`"READ"`），为什么 `check_pgaudit_log` 用 `pg_strcasecmp` 而不是 `strcmp`？因为**切词时已经把不带引号的 token 就地转成小写了**——`read` 进来、`read` 留下，跟 `"READ"` 用 `strcmp` 比必然不等。而带引号的 token（`'"READ"'`，即字符串里再嵌一层双引号）保留原样大写。`pg_strcasecmp` 一个函数同时覆盖"被转过"与"没被转过"两种形态，这就是它的理由；反过来，如果哪天把宏改成小写，带引号的那条路就会失效。
 
 ### 第三步：负号只在 token 的首字符上判定
 
@@ -280,11 +284,11 @@ else
 - `|=` 是**置位**，把 `class` 里的 1 位写进 `flags`，其余位不动。重复置同一位是幂等的。
 - `&= ~` 是**清位**，把 `class` 里的 1 位从 `flags` 抹掉，其余位不动。重复清同一位也是幂等的。
 
-**两者都不是"赋值"。** 位图从 `*flags = 0` 起，逐 token 演化。所以 `'read, write'` 的结果是 `0x08 | 0x20 = 0x28`，与顺序无关；而 `'all, -misc'` 是 `0xFFFFFFFF & ~0x04 = 0xFFFFFFFB`，与 `'-misc, all'` 的结果 `0xFFFFFFFF` **不同**。
+**两者都不是"赋值"。** 位图从 `*flags = 0` 起，逐 token 演化。所以 `'read, write'` 的结果是 `0x08 | 0x20 = 0x28`，与顺序无关；而 `'all, -misc'` 是 `0xFFFFFFFF & ~0x44 = 0xFFFFFFBB`，与 `'-misc, all'` 的结果 `0xFFFFFFFF` **不同**。
 
 后一件事定义了这套语法的真正模型：**它是一条从左到右求值的指令序列，不是一个集合表达式。** README 说"classes can be subtracted by prefacing the class with a `-` sign"，读起来像是在描述一个集合，实际是三条指令的缩写。
 
-`-misc` 清两位这一点也在这里落地：`class` 已经是 `LOG_MISC | LOG_MISC_SET = 0x44`，`&= ~0x44` 一次清掉两位。所以 `'all, -misc'` 的结果 `0xFFFFFFFB` 里，第 2 位（MISC）和第 6 位（MISC_SET）都是 0。这就是场景里第二件事的答案：`SET search_path` 在 `'all, -misc'` 下不记；要保留 `SET` 记录得写 `'all, -misc, misc_set'`——先用 `-misc` 清两位，再补回 `misc_set` 那一位。
+`-misc` 清两位这一点也在这里落地：`class` 已经是 `LOG_MISC | LOG_MISC_SET = 0x44`，`&= ~0x44` 一次清掉两位。所以 `'all, -misc'` 的结果 `0xFFFFFFBB` 里，第 2 位（MISC）和第 6 位（MISC_SET）都是 0。这就是场景里第二件事的答案：`SET search_path` 在 `'all, -misc'` 下不记；要保留 `SET` 记录得写 `'all, -misc, misc_set'`——先用 `-misc` 清两位，再补回 `misc_set` 那一位，结果 `0xFFFFFFFB`。
 
 顺带解释一个验证细节：累积过程中 `flags` 可能是 `0xFFFFFFFF`（即 -1）。执行 `*flags &= ~class` 时，`~class` 是高位置 1 的负数，按位与之后高位仍是 1，结果还是负数。**整个减法过程在 `int` 上做，不涉及无符号转换**，所以在补码机器上没有意外。
 
@@ -427,7 +431,13 @@ assign_pgaudit_log(const char *newVal, void *extra)
 
 **`ExecutorCheckPerms` 的 `auditLogBitmap != 0`**：与 audit role 的有效性做或判断，决定要不要做 DML 审计。
 
-**两个事件触发器**：`pgaudit_ddl_command_end` 用 `if (~auditLogBitmap & LOG_DDL && ~auditLogBitmap & LOG_ROLE) PG_RETURN_NULL();`——DDL 与 ROLE 任一位开着就继续；`pgaudit_sql_drop` 用 `if (~auditLogBitmap & LOG_DDL) PG_RETURN_NULL();`——**只认 DDL，不认 ROLE**。这个非对称是真实的：`DROP ROLE` 在 `sql_drop` 里被跳过，它的对象信息由 `ddl_command_end` 补。也就是说 `pgaudit.log = 'role'` 时，`DROP ROLE` 的日志里对象字段来自另一个触发器。
+**两个事件触发器**：`pgaudit_ddl_command_end` 用 `if (~auditLogBitmap & LOG_DDL && ~auditLogBitmap & LOG_ROLE) PG_RETURN_NULL();`——DDL 与 ROLE 任一位开着就继续；`pgaudit_sql_drop` 用 `if (~auditLogBitmap & LOG_DDL) PG_RETURN_NULL();`——**只认 DDL，不认 ROLE**。
+
+这个非对称有一个可以直接推出来的后果：`pgaudit.log = 'role'` 时 `sql_drop` 整个空转，被删对象的信息一个都不收集；而 `ddl_command_end` 虽然因为 `LOG_ROLE` 位继续跑，它查的 `pg_event_trigger_ddl_commands()` 却拿不到东西——`utility.c` 里 `T_DropStmt` 那条分支明确写着 `/* no commands stashed for DROP */`，DROP 的对象不进 `commandList`。两件事叠加，`'role'` 配置下 DROP 类语句不会有对象类型与对象名。**位图决定的不只是"记不记"，还决定"补不补得上对象字段"**——这是位图所有读者里唯一一对会改变日志内容完整性的。
+
+顺带把另一件容易被赖到位图头上的事分清：`expected/pgaudit.out` 中段那批 `DDL,DROP TABLE,,,` 的空对象列**不是位图造成的**，而是那段用例跑在 `DROP EXTENSION pgaudit` 之后——事件触发器随扩展一起消失，任何 DDL 都补不出对象信息。同一个 `DROP TABLE` 在扩展装着的区域（如 `DDL,DROP TABLE,TABLE,test.test2,...`）字段是齐的。**同一个现象两种成因：位图关了触发器，或者触发器压根没装。**
+
+还有一条与位图无关但常被一起记错的：`DROP ROLE` 的对象列永远是空的，因为 `EventTriggerSupportsObjectType(OBJECT_ROLE)` 返回 false，`utility.c` 里 `T_DropStmt` 分支直接走 `ExecDropStmt` 快路径，事件触发器根本不会被调。所以 `expected/pgaudit.out` 里每一行 `ROLE,DROP ROLE,,,...` 的双逗号都不是配置问题。
 
 <figure class="wiki-viz" data-viz="log-bitmap-steps" data-kind="step-machine" data-title="'all, -misc' 的六步推进：从零起、置满、清两位、再把 misc_set 补回来"></figure>
 
@@ -455,7 +465,13 @@ if (*conf->variable != newval ||
 
 于是 `assign_pgaudit_log` 被以旧 `extra` 调用，`auditLogBitmap` 被整体写回旧值。**还原之所以是一次赋值，全靠"位图是自包含的整数"这个性质**：如果 `auditLogBitmap` 是某种增量状态（比如一个 `List` 或一堆布尔标志的集合），还原就得逐个字段处理。
 
-场景里第三件事的另一半——`SHOW pgaudit.log` 显示 `read` 而位图已回退——来自另一个方向：`SHOW` 读的是 `config_generic` 的 `val.stringval`，而回滚路径里 `set_string_field` 也在同一个 `if` 里被调用了，所以字符串其实也回退了。真正会不一致的是**回滚之前**的那一小段时间：`assign` 已经把位图改了，字符串也是新值——那一刻两者一致。不一致出现在"提交前被错误打断"的路径上（`PG_CATCH` 里 `AtEOXact_GUC` 还没跑完的时候），那是可观测但极短的窗口。所以更准确的结论是：**字符串与位图在稳态下一致，因为它们由同一次回滚动作一起还原；这两者不是两份独立状态，而是同一份状态的两个投影。**
+有一个细节值得核对：回滚后 `SHOW pgaudit.log` 显示的也是旧字符串。原因是 `set_string_field(gconf, conf->variable, newval)` 就在同一个 `if` 块里、紧挨着 `assign_hook` 那一行——两者一起被还原。所以"字符串回退、位图没回退"这种分裂在稳态下不存在。**这条路径的不变量是：位图与字符串总是由同一个 if 块一起改，要么都前进要么都回退。** 真正能打破它的只有配置文件的回填路径——那条路上 `set_config_option_ext` 用的是 `WARNING` 级别，失败了照样往下走，字符串被写进去而 check 从未产出位图（`reset_extra` 那边的 0 生效）。
+
+### 第十步半：`SHOW` 为什么不能当状态检查用
+
+由上面的不变量可以推出一条运维结论：`SHOW pgaudit.log` 回显的是**你写过什么**，不是**现在开出什么**。日常路径上两者等价，所以它能当检查用；唯一不等价的时刻恰好是最需要检查的时刻——配置文件里 token 拼错、启动只打了一条 `WARNING`、审计实际全关。这时 `SHOW pgaudit.log` 会理直气壮地回显那个拼错的串。
+
+要真正看位图，只能靠行为反推：在测试库上跑一句已知 class 的语句，看有没有 `AUDIT:` 行。这也是 `sql/pgaudit.sql` 的做法——它不检查位图，它检查日志行。
 
 ### 第十四步：测试侧怎么把位图钉住
 
@@ -489,7 +505,9 @@ if (*conf->variable != newval ||
 
 反过来，`SET pgaudit.log = 'NONE'` 之后位图是 0，那条 `SET` 自己不记——同一个文件末尾 `SET pgaudit.log = 'NONE';` 后面没有任何 `AUDIT:` 行，也是实证。**"关掉审计"这个动作本身是否留痕，取决于它把位图改成什么**，这是个很容易被忽略的可观测性缺口。
 
-第 4 步到第 6 步的中间值也值得看清。执行完第 4 步，累加器是 `0xFFFFFFFF`，此时如果 `SET` 的字符串到 `all` 就结束了，位图就是全开；第 5 步把它压到 `0xFFFFFFBB`——注意低字节是 `0xBB = 1011 1011`，第 2 位与第 6 位是 0，第 0、1、3、4、5、7 位是 1；第 6 步补回第 6 位，低字节变成 `0xFB = 1111 1011`。所以"清两位再补一位"这个动作在数值上的净效果是：与 `0xFFFFFFFF` 相比只少了 `LOG_MISC` 那一位。**三段式写法的结果恰好等于 `'all, -misc, misc_set'` 所表达的"全开除了 MISC"**，而这两个写法在位图层面并不相同于更简单的 `'all'`——差的就是那一位 0x04。
+最能说明"用新位图判断自己"的一对证据在同一个文件里紧挨着：`SET pgaudit.log = 'ALL, -MISC, MISC_SET';` 之后紧跟 `NOTICE: AUDIT: SESSION,82,1,MISC,SET,...`（新位图开着 `MISC_SET`，于是这条 `SET` 被记）；而末尾那句 `SET pgaudit.log = 'all,-misc_set';` 之后**什么都没有**（新位图恰好把 `MISC_SET` 清掉，于是这条 `SET` 自己落不进日志）。同一个命令、同样改的是 `MISC_SET` 位，一条留痕一条不留——差别全在赋值之后那一刻的位图值。
+
+第 4 步到第 6 步的中间值也值得看清。执行完第 4 步，累加器是 `0xFFFFFFFF`，此时如果 `SET` 的字符串到 `all` 就结束了，位图就是全开；第 5 步把它压到 `0xFFFFFFBB`——注意低字节是 `0xBB = 1011 1011`，第 2 位与第 6 位是 0，其余七位是 1；第 6 步补回第 6 位，低字节变成 `0xFB = 1111 1011`。所以"清两位再补一位"的净效果是：与 `0xFFFFFFFF` 相比只少了 `LOG_MISC` 那一位（`0x04`）。**这就是 `'all, -misc, misc_set'` 与 `'all'` 在位图上的全部差别**——一个 `0x04`。它看着微不足道，却正好是"`VACUUM` 记不记"与"`SET` 记不记"之间唯一能调的旋钮。
 
 再看一次事务回滚的完整数据流，起点设为事务前位图是 `0x28`（`read, write`）：
 
@@ -556,7 +574,7 @@ if (*conf->variable != newval ||
 
 **误解四：以为 `all` 之后再写 `none` 会关掉全部。** 不是。`'all, none'` 是 `0xFFFFFFFF | 0`，还是全开。**这条语法里没有"清零令牌"**，唯一的归零方式是单独的 `none` 或 `RESET`。这一点与某些配置系统里 `all` / `none` 互为开关的直觉相反。
 
-**误解五：以为 `SHOW pgaudit.log` 回显的就是位图。** 不是。`SHOW` 读的是 GUC 的 `val.stringval`，`auditLogBitmap` 是另一个变量。正常路径上两者由同一次赋值一起更新（check 算位图、assign 写入、set_string_field 写字符串），所以看起来一致；但**字符串可以存在而位图为 0**（配置文件里写错 token，回填时只打 WARNING、位图退回 0、字符串却仍然是那个坏值），也可以存在而位图非 0 的部分class 不在字符串里（不可能，因为位图完全由字符串编译而来）。真正会误导人的是第一种：`SHOW pgaudit.log` 显示 `raed`，位图是 0，审计静默。
+**误解五：以为 `SHOW pgaudit.log` 回显的就是位图。** 不是。`SHOW` 读的是 GUC 的 `val.stringval`，`auditLogBitmap` 是另一个变量。正常路径上两者由同一次赋值一起更新（check 算位图、assign 写入、`set_string_field` 写字符串），所以看起来一致。**唯一能分裂它们的是配置文件回填路径**：坏 token 让 check 返回 false，`set_config_option_ext` 只打 `WARNING` 就继续，位图退回 `reset_extra`（0），字符串却已经存进了那个坏值。于是 `SHOW pgaudit.log` 显示 `raed`、位图 0、审计全关——这是最危险的一种配置错误，因为它与"配了 `none`"在外部表现上完全一样（a01 页把它列在边界里，这里补上位图侧的后果）。
 
 **误解六：以为 `pgaudit.log` 改了要重启。** 不需要。位图是进程内的 `int`，`SET` 当场通过 assign 整体替换，下一条语句立即用新值。`pgaudit.log` 的上下文是 `PGC_SUSET` 而不是 `PGC_POSTMASTER`，所以 `ALTER ROLE ... SET pgaudit.log`、`ALTER DATABASE ... SET pgaudit.log` 都有效，且各自在会话开始时生效一次。需要重启的是 `shared_preload_libraries`，那是另一件事。
 

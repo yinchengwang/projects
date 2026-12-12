@@ -54,29 +54,31 @@ pgsodium 想要的东西很明确：32 字节，进程级，只读，SQL 不可�
 
 - **不验证密钥的质量**。长度对、字符合法，它就收。全部 64 个字符都是 `0` 也能过——那是 32 个零字节的根密钥，之后每个派生密钥都是可预测的。这不是疏漏，而是协议边界：pgsodium 无法区分"随机"与"看起来像随机"。
 - **不做持久化、不做一致性检查**。两次启动拿到两把不同的根密钥，pgsodium 不会警告。历史密文解不开时你看到的是 `invalid message`（MAC 校验失败），看起来像数据损坏。保持一致是脚本的责任——`pgsodium_getkey_urandom.sh` 靠"文件已存在就不覆盖"来做到这点。
-- **不管脚本用什么解释器**。`popen` 一律走 `/bin/sh -c`，`#!/bin/bash` 那一行在这里不起决定作用。用 bash 专有语法（`[[ ]]`、`${VAR:-default}`）的脚本能跑，是因为 `/bin/sh` 在多数发行版上指向 bash 或 dash 的兼容实现，不是因为 shebang 生效了。
+- **不管脚本用什么解释器**。在 Unix 上 `popen` 一律走 `/bin/sh -c`，`#!/bin/bash` 那一行在这里不起决定作用。用 bash 专有语法（`[[ ]]`、`${VAR:-default}`）的脚本能跑，是因为 `/bin/sh` 在多数发行版上指向 bash 或 dash 的兼容实现，不是因为 shebang 生效了。
 - **没有重试、没有超时、没有并发控制**。脚本卡在网络上，postmaster 就卡在那里等，没有超时保护。这是同步设计（见"关键取舍"）。
 
 ### 上下游是谁
 
 - **上游**：`pgsodium.getkey_script` 这个 `PGC_POSTMASTER` 级 GUC 决定跑哪个文件；`postgresql.conf` 或命令行 `-c pgsodium.getkey_script=...` 提供值；不配则用 `$SHAREDIR/extension/pgsodium_getkey`。
 - **上游之上游**：`process_shared_preload_libraries()` 把 `process_shared_preload_libraries_in_progress` 置真，才让这段代码有机会执行；`ChangeToDataDir()` 在它之前把 postmaster 的工作目录切进数据目录，这决定了子 shell 的 `pwd` 是什么。
-- **下游**：`pgsodium_secret_key` 被 `pgsodium_derive_helper` 读走，进而服务 26 处 `*_by_id` 调用点（`aead.c`、`secretbox.c`、`hash.c`、`hmac.c`、`auth.c`、`stream.c`、`ipcrypt.c`、`derive.c` 各有若干）。
+- **下游**：`pgsodium_secret_key` 被 `pgsodium_derive_helper` 读走，进而服务 26 处调用点——25 个 `*_by_id` 函数加 `pgsodium_derive` 本身，分布在 `aead.c`（4）、`ipcrypt.c`（8）、`hmac.c`（4）、`secretbox.c`（2）、`hash.c`（2）、`auth.c`（2）、`stream.c`（3）、`derive.c`（1）。
 - **不受控的一侧**：`getkey_scripts/` 下的六个示例脚本。它们不参与编译、不进 `DATA`、`make install` 一个都不装。它们只是六份"协议该怎么守"的范本。
 
 <figure class="wiki-viz" data-viz="pgsodium-getkey-sequence" data-kind="sequence-diagram" data-title="从 _PG_init 到脚本标准输出的一次 popen 往返：谁在哪个进程里"></figure>
 
 ## 数据结构长什么样
 
-这条路径上没有结构体，只有四个变量和三块内存，它们的归属各不相同——这是理解整段代码的关键。
+只看与取钥有关的六个局部变量、两个文件级变量和三块内存，它们的归属各不相同——这是理解整段代码的关键。
 
 | 名字 | 类型 | 谁分配 | 谁释放 | 存活到哪一刻 |
 |---|---|---|---|---|
-| `path` | `char[MAXPGPATH]` 的堆副本 | `palloc0(MAXPGPATH)` | 从不释放 | 进程生命周期（GUC 的 `boot_val` 指着它） |
+| `path` | `char *`（指向 `MAXPGPATH` 字节） | `palloc0(MAXPGPATH)` | 从不释放 | 进程生命周期（GUC 的 `boot_val` 指着它） |
+| `sharepath` | `char[MAXPGPATH]`（栈上数组） | 栈 | 函数返回时自动 | `_PG_init` 返回之前 |
 | `getkey_script` | `static char *` | GUC 机制 | 从不释放 | 进程生命周期 |
 | `secret_buf` | `char *` | `getline`（libc `malloc`） | 代码里的 `free` | 从 `getline` 返回到 `sodium_memzero` 之后 |
 | `secret_len` | `size_t` | 栈 | — | 函数返回 |
 | `char_read` | `size_t` | 栈 | — | 函数返回 |
+| `fp` | `FILE *` | `popen` | `pclose` | 从 `popen` 到 `pclose`（失败分支上不关） |
 | `pgsodium_secret_key` | `bytea *` | `sodium_malloc` | 从不释放 | 进程生命周期 |
 
 `path` 与 `getkey_script` 常常指向同一块内存（没配 GUC 时，`bootValue` 就是 `path`），但这是巧合不是设计：配了 `postgresql.conf` 之后 `getkey_script` 指向 GUC 自己 `guc_strdup` 出来的副本，`path` 那块 1 KB 就变成了纯粹的垃圾。它不能 `pfree`，因为 GUC 的 `boot_val` 指针还指着它。
@@ -95,9 +97,9 @@ pgsodium 想要的东西很明确：32 字节，进程级，只读，SQL 不可�
 
 三个数字对应三种计量单位：字节、字符、半字节对。`od -A n -t x1 | tr -d ' \n'` 出来的串**不带尾换行**（`tr` 把换行删了），所以走的是 64 那条路；`gcloud kms decrypt --plaintext-file -` 输出的明文通常带尾换行，走的是 65 那条路。两条路都必须能过，这也是为什么剥换行那一步是"有条件执行"的（`if (secret_buf[char_read - 1] == '\n')`），而不是无条件砍掉最后一个字节。
 
-### 七个失败点与它们的消息
+### 八个失败点与它们的消息
 
-这段代码有七处 `ereport(ERROR)`，消息长度全都只有一行，但带的信息量差别很大：
+`_PG_init` 里有八处 `ereport(ERROR)`（另有 `sodium_init` 失败时的一处 `elog(ERROR)`，不在取钥路径上），消息长度全都只有一行，但带的信息量差别很大：
 
 | 触发条件 | 消息 | 带 `errdetail`/`errhint` | 消息里印的是哪个路径 |
 |---|---|---|---|
@@ -114,7 +116,7 @@ pgsodium 想要的东西很明确：32 字节，进程级，只读，SQL 不可�
 
 `popen` 那条还漏了宾语：`"%s: could not launch shell command from"` 以介词结尾，句子没说完。它想说的应该是 "from <path>"，但 `%s` 已经被 `getkey_script` 用掉了。
 
-<figure class="wiki-viz" data-viz="pgsodium-getkey-exits" data-kind="flow-chart" data-title="七个出口：探路三条、管道两条、长度一条、收尾两条"></figure>
+<figure class="wiki-viz" data-viz="pgsodium-getkey-exits" data-kind="flow-chart" data-title="八个出口：探路三条、管道两条、长度一条、收尾两条"></figure>
 
 ## 怎么实现的
 
@@ -151,7 +153,7 @@ snprintf (path, MAXPGPATH, "%s/extension/%s", sharepath, PG_GETKEY_EXEC);
 
 这一条最容易误解，也最能解释示例脚本为什么那么写。
 
-`popen(getkey_script, "r")` 在 glibc 上的实现是：`pipe`、`fork`、子进程 `dup2` 把写端接到 stdout、`execl("/bin/sh", "sh", "-c", command)`。子进程继承父进程的**全部**环境，包括工作目录。
+`popen(getkey_script, "r")` 的语义是：起一个 `/bin/sh -c <command>` 子进程、把它的标准输出接到一个 `FILE *` 上（glibc 的实现会尽量走 `posix_spawn`，退化成 `fork` + `dup2` + `execl`，但克隆重定向这一套动作是一样的）。子进程继承父进程的**全部**环境，包括工作目录。
 
 而 postmaster 在调 `process_shared_preload_libraries()` 之前已经做过 `ChangeToDataDir()`——`chdir(DataDir)`。所以：
 
@@ -160,7 +162,7 @@ snprintf (path, MAXPGPATH, "%s/extension/%s", sharepath, PG_GETKEY_EXEC);
 
 这解释了一个看起来很奇怪的设计：`pgsodium_getkey_gcp.sh` 用 `pwd` 而不是 `$PGDATA` 来定位加密密钥文件。它之所以能work，靠的是**另一个仓里另一个函数的调用顺序**（`postmaster.c` 里 `ChangeToDataDir()` 在 `process_shared_preload_libraries()` 之前）。这是跨仓库的隐式契约，读 pgsodium 源码永远看不出来。
 
-同一件事的另一面是 `$PGDATA` 这个环境变量**不是 postmaster 设的**。PostgreSQL 服务端源码里没有任何一处 `setenv("PGDATA", ...)`；`postgres -D /data` 只是把路径存进 `DataDir` 全局变量。设这个环境变量的是 `pg_ctl`：它的 `-D` 分支里有 `setenv("PGDATA", pgdata_D, 1)`。所以：
+同一件事的另一面是 `$PGDATA` 这个环境变量**不是 postmaster 设的**。PostgreSQL 服务端源码里没有任何一处 `setenv("PGDATA", ...)`；`postgres -D /data` 只是把路径存进 `DataDir` 全局变量。设这个环境变量的两处都在前端工具里：`pg_ctl` 的 `-D` 分支（`setenv("PGDATA", pgdata_D, 1)`）和 `initdb`。所以：
 
 - 用 `pg_ctl -D ... start` 启动 → `$PGDATA` 有值，`pgsodium_getkey_urandom.sh` 的 `KEY_FILE=$PGDATA/pgsodium_root.key` 正常；
 - 直接在 shell 里 `postgres -D /data` 且环境里没有 `PGDATA` → `$PGDATA` 为空，`KEY_FILE` 变成 `/pgsodium_root.key`，脚本会往**根目录**写文件，通常因为权限失败而 `head` 的输出重定向失败，`cat` 一个不存在的文件，标准输出为空，最终报 `unable to read secret key`；
@@ -172,7 +174,7 @@ snprintf (path, MAXPGPATH, "%s/extension/%s", sharepath, PG_GETKEY_EXEC);
 
 `getline(&secret_buf, &secret_len, fp)` 的语义是"读到下一个换行或 EOF"，而不是"读一行"——它会把换行一起放进缓冲区。所以脚本可以输出任意多行，只有第一行被看见，其余留在管道里，随 `pclose` 一起丢弃。
 
-这个选择带来一个不明显的后果：**脚本的其余输出不会被读取，可能导致子进程在写管道时收到 `SIGPIPE`**。如果脚本在第二行之后还要写很多（比如 `gcloud` 的冗长输出、一段 `aws` 的 JSON），而 pgsodium 已经 `pclose` 了读端，子进程会因为写一个没有读端的管道而被杀掉。对"输出 64 个字符然后退出"的脚本无影响；对"边解密边打日志到 stdout"的脚本会静默截断。
+这个选择带来一个不明显的后果：**脚本的其余输出没人读**。管道的内核缓冲区通常只有 64 KB，脚本在前 64 KB 之内可以随便写（写完就返回，数据躺在缓冲区里）；一旦超过，`write` 就会阻塞——而读端只有一个从不开读的 `FILE *`。真正的转折在 `pclose`：它先关掉读端再 `wait` 子进程，于是那个还在阻塞的 `write` 会拿到 `EPIPE`（默认动作是 `SIGPIPE` 杀掉子进程），`pclose` 的返回值就不再是 0。对"输出 64 个字符然后退出"的脚本无影响；对"边解密边把大段 JSON 打到 stdout"的脚本，失败点会跑到 `could not close shell command` 上。
 
 `getline` 的失败返回是 `-1`，但 `char_read` 声明成了 `size_t`。比较 `(char_read = getline(...)) == -1` 里，`-1` 被转换成 `SIZE_MAX` 再比，结果仍然为真——这段代码靠的是 C 的隐式转换规则，而不是"返回值是负数"这个语义。读的时候容易以为这里有个类型 bug，其实没有。
 
@@ -185,9 +187,13 @@ snprintf (path, MAXPGPATH, "%s/extension/%s", sharepath, PG_GETKEY_EXEC);
 这段替身和 POSIX 契约有两处不一致，但都恰好无害：
 
 1. **`*n` 的语义反了**。POSIX 的 `getline` 里 `*n` 是"缓冲区容量"，返回后可能被更新成 `realloc` 之后的新容量；这段替身把 `*n` 写成"读到的字节数"。pgsodium 在 `getline` 返回后立刻用 `strlen(secret_buf)` 覆盖 `secret_len`，所以这个不一致从未被观察到。
-2. **上限是 1023 字节**。`fgets` 在读满 `n - 1` 个字符时会停下来，不管理论上有没有换行。所以一个输出超过 1023 字符的单行脚本在 Windows 上会被截断，长度检查报 `invalid secret key`，而在 Unix 上 `getline` 会自动扩容、读到整行、同样报 `invalid secret key`——两条路径的失败表现一致，但原因不同。
+2. **上限比缓冲区小一截**。`malloc(1024)` 之后调用的是 `fgets(buffer, BUFFERSIZE - 1, stream)`，也就是 `fgets(buffer, 1023, ...)`——而 `fgets` 自己又只读 `n - 1` 个字符，所以实际上限是 **1022 字节**，不是 1024 也不是 1023。一个输出超过 1022 字符的单行脚本在 Windows 上会被截断，长度检查报 `invalid secret key`；在 Unix 上 `getline` 会自动扩容、读到整行、同样报 `invalid secret key`——两条路径的失败表现一致，但原因不同。
 
 真正的差异在别处：这段替身不检查 `malloc` 是否成功，而 `fgets` 返回 NULL 时它会 `free(buffer)` 再返回 -1，走"读不到"那条。也就是说 Windows 上的 `malloc` 失败会被误报成 `unable to read secret key`。
+
+还有一条不在 pgsodium 里、但会改变行为的：Windows 上 `popen` 这个符号根本到不了 CRT。`postgres.h` 会带进 `port.h`，而 `port.h` 在 `WIN32` 分支里 `#undef popen` 之后重新定义了它——`#define popen(a,b) pgwin32_popen(a,b)`，`pclose` 则直接映射成 `_pclose`。`pgwin32_popen` 做的事只有一件：**把整条命令用一对额外的双引号包起来**，再交给 `_popen`（也就是 `cmd.exe /c`）。所以 Windows 上 `getkey_script` 不能带参数、也不能是 `sh -c` 那种复合命令，它必须是一个能直接被 `cmd.exe` 执行的文件名。
+
+这层转发还顺手解释了 `.bat` 示例为什么能跑：`openssl rand -hex 32 > %KEY_FILE%` 写出来的是 CRLF 文件，`type` 原样吐 64 个字符加 CRLF，而 `_popen` 返回的 `FILE *` 处于**文本模式**，CRT 会把 `\r\n` 翻成 `\n`，于是剥 `\n` 之后正好 64。同一个动作在 POSIX 的 `popen` 上没有这层翻译：`\r` 会被留下，`strlen` 变 65，报 `invalid secret key`。**"同一份脚本在 Windows 上能过、在 Linux 上过不了"，根子就在这一层模式差异上。**
 
 ### 第七步：剥一个换行，为什么不够
 
@@ -203,12 +209,12 @@ secret_len = strlen (secret_buf);
 
 **只剥一个 `\n`，不剥 `\r`。** 这是这条检查最常咬人的地方。如果脚本输出 CRLF：
 
-- `getline`（glibc，文本模式读管道）读到 `\n` 为止，缓冲区里是 64 个十六进制字符加 `\r\n`；
+- `getline` 读到 `\n` 为止，缓冲区里是 64 个十六进制字符加 `\r\n`；
 - 尾字节是 `\n`，被改写成 `\0`；
 - `strlen` 得到 65（`\r` 还在）；
 - `65 != 64`，报 `invalid secret key`。
 
-65 与 64 只差一个不可见字符，消息里没有长度也没有内容，你只能手工跑一遍脚本、`| od -c` 看末尾。`Dockerfile` 里那句 `sed -i 's/exit//g'` 说明作者踩过另一类坑（脚本里的 `exit` 让 `popen` 早退），但没有任何地方处理 `\r`。
+65 与 64 只差一个不可见字符，消息里没有长度也没有内容，你只能手工跑一遍脚本、`| od -c` 看末尾。pgsodium 自己没有任何地方处理 `\r`；`Dockerfile` 里那句 `sed -i 's/exit//g'` 是在**去掉脚本里的 `exit`**（大概是怕它让 `popen` 提前收尾），而它作用在 `pgsodium_getkey_urandom.sh` 上其实是个空操作——那份脚本里一个 `exit` 都没有，写 `exit 1` 的是 gcp 与 zmk 两个示例。
 
 注意 `char_read - 1` 这个下标本身没有下界检查。`getline` 的返回值为 0 时（`fgets` 替身读到空行会产生这种情形之外的 0 几乎不可能），`char_read - 1` 在 `size_t` 下变成 `SIZE_MAX`，`secret_buf[SIZE_MAX]` 是一次越界读。代码没防，只因为 `getline` 与 `fgets` 的返回值在实际输入下都不可能是 0。
 
@@ -224,24 +230,32 @@ secret_len = strlen (secret_buf);
 
 检查放在解码**之前**，所以长度不对的输入根本不会进入 `hex_decode`。这个顺序是对的：先做便宜的检查，再让可能抛异常的解码函数接手。
 
-### 第九步：`hex_decode` 会跳过空白，而长度检查不会
+### 第九步：`hex_decode` 只在取第一个 nibble 前跳过空白
 
 这是整条路径里唯一一处"两个检查的计数口径不一致"，值得单独拆开看。
 
-PostgreSQL 的 `hex_decode` 在遇到空格、换行、制表符、回车时会**跳过**它们继续处理，不带任何报错：
+PostgreSQL 的 `hex_decode` 在遇到空格、换行、制表符、回车时会**跳过**它们继续处理，不带任何报错——但这段跳过只出现在"取一对 nibble 的第一个"之前：
 
 ```c
 if (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r') { s++; continue; }
 ```
 
-而 pgsodium 的长度检查数的是 `strlen(secret_buf)`，**空白也算一个字符**。两者一叠加，就有一个空洞：一个 63 个十六进制字符加 1 个空格的串，`strlen` 是 64，长度检查通过；`hex_decode` 跳过那个空格，只解出 31 字节写进 `VARDATA`。**返回值（写入字节数）被丢弃了**，所以没人发现少了 1 字节。
+而 pgsodium 的长度检查数的是 `strlen(secret_buf)`，**空白也算一个字符**。两者一叠加，就有一个空洞：一个 **62 个十六进制字符加 2 个空白**的串，`strlen` 是 64，长度检查通过；`hex_decode` 跳过那 2 个空白，只解出 31 字节写进 `VARDATA`。**返回值（写入字节数）被丢弃了**，所以没人发现少了 1 字节。
 
-后果不是崩溃，而是更隐蔽的东西：`pgsodium_secret_key` 的 `VARDATA` 里前 31 字节是真密钥、第 32 字节是分配时留下的填充。`pgsodium_derive_helper` 调 `crypto_kdf_derive_from_key` 时传的长度是固定的 32（`subkey_size` 由调用方给），所以它会把那 1 个填充字节当成密钥的一部分读进去。结果是一把**确定但错误**的根密钥：同一份坏脚本每次启动都得到同一把坏密钥，历史密文照样能解开，你不会发现任何异常，直到某天换了个脚本、那 1 个字节变了，所有密文一起失效。
+这个空洞有明确的形状，不是"随便塞空白都行"。`hex_decode` 的主循环是"跳空白 → 取 `v1` → 取 `v2` → 写一字节"，**只在取 `v1` 之前跳空白，取 `v2` 之前不跳**。所以：
+
+- 空白落在**一对 nibble 的交界处**（例如整个串前面、或者每两个字符之间）会被跳过，剩下的十六进制字符数仍是偶数 → 静默少解若干字节；
+- 空白落在**一对 nibble 的内部**（比如 `63 个十六进制字符 + 1 个尾空格`，此时第 63 个字符是某一对的 `v1`、空格被当成 `v2`）→ 报 `invalid hexadecimal digit: " "`；
+- 十六进制字符总数是奇数（`1 个前导空格 + 63 个字符`，跳掉空格后剩 63 个）→ 报 `invalid hexadecimal data: odd number of digits`。
+
+也就是说 **62 个十六进制字符加 2 个前导空格** 这种输入能一路走到 `hex_decode` 成功返回 31，而 63 字符加 1 个空格则在解码阶段就报错了。同一句"长度是 64"底下藏着三种完全不同的结局。
+
+后果不是崩溃，而是更隐蔽的东西：`pgsodium_secret_key` 的 `VARDATA` 里只有前 31 字节是真密钥，**第 32 字节留在分配时的填充上**。`pgsodium_derive_helper` 调 `crypto_kdf_derive_from_key` 时传的长度是固定的 32（`subkey_size` 由调用方给），所以它会把那个填充字节当成密钥的一部分读进去。结果是一把**确定但错误**的根密钥：同一份坏脚本每次启动都得到同一把坏密钥，历史密文照样能解开，你不会发现任何异常，直到某天换了个脚本、那个字节变了，所有密文一起失效。
 
 `hex_decode` 的另外两条错误路径也会在预加载期变成 `FATAL`：
 
 - `invalid hexadecimal digit: "%s"`——遇到非十六进制字符（大小写都接受，`hexlookup` 表覆盖 `0-9a-fA-F`）；
-- `invalid hexadecimal data: odd number of digits`——输入长度为奇数。但长度已经被限定成 64（偶数），所以这条在 pgsodium 这条路径上永远触发不到。
+- `invalid hexadecimal data: odd number of digits`——跳过空白后剩下的十六进制字符数是奇数。长度检查限定的是 `strlen` = 64，而空白会被跳过，所以**这条在 pgsodium 这条路径上是能触发的**：一个前导空格加 63 个十六进制字符，`strlen` 是 64、检查通过，解码时跳掉空格、剩 63 个字符（奇数），报这一条。
 
 ### 第十步：`pclose` 排在长度检查之后
 
@@ -293,7 +307,7 @@ elog (LOG, "pgsodium primary server secret key loaded");
 
 ### 第十四步：为什么错误没有 `errcode`
 
-七处 `ereport(ERROR)` **全都没有调 `errcode()`**。PostgreSQL 的 `errstart` 在 `elevel >= ERROR` 时会把 `sqlerrcode` 默认设成 `ERRCODE_INTERNAL_ERROR`（也就是 `XX000`）。
+八处 `ereport(ERROR)` **全都没有调 `errcode()`**。PostgreSQL 的 `errstart` 在 `elevel >= ERROR` 时会把 `sqlerrcode` 默认设成 `ERRCODE_INTERNAL_ERROR`（也就是 `XX000`）。
 
 在预加载期这没有区别——`ERROR` 被提升成 `FATAL`，SQLSTATE 不会出现在任何客户端。但它意味着：**如果这段代码将来在能捕获异常的上下文里被调用**，客户端看到的会是 `XX000`，而不是一个能查文档的错误码。`ERRCODE_INVALID_PARAMETER_VALUE`（`22023`）或 `ERRCODE_CONFIG_FILE_ERROR` 会更合适，但作者没写。
 
@@ -343,7 +357,7 @@ elog (LOG, "pgsodium primary server secret key loaded");
 
 读完整个输出需要处理"多大算够"这个问题。`getline` 的自动扩容没有上限，一个死循环输出的脚本会把 postmaster 的内存吃光。只读一行把上界压成"一行有多长"——而一行的长度由 `getline` 的扩容策略决定，在 Windows 替身里还被硬编码成 1023 字节。
 
-只读第一行还有一个隐性好处：**协议变简单**。"标准输出第一行是密钥"比"标准输出的全部内容是密钥"更容易写对——脚本可以往后面打日志、打诊断，只要保证第一行干净。`pgsodium_getkey_awd.sh` 那类把 `aws` 的诊断写到 stdout 的脚本会破坏这个假设，所以正确写法是把诊断转到 stderr。
+只读第一行还有一个隐性好处：**协议变简单**。"标准输出第一行是密钥"比"标准输出的全部内容是密钥"更容易写对——脚本可以往后面打日志、打诊断，只要保证第一行干净。反过来说，一个把 `aws`/`gcloud` 的诊断打到 stdout 的脚本会破坏这个假设：只要诊断出现在密钥之前，第一行就不是密钥；出现在之后则被完全忽略。所以正确写法一律是把诊断转到 stderr。
 
 ## 关键取舍
 
@@ -361,7 +375,7 @@ elog (LOG, "pgsodium primary server secret key loaded");
 
 ### 取舍三：把"读取脚本输出"这件事的容错做到最小
 
-放弃的是诊断质量。七个失败点里五个只有一句话、两个还印错了路径名；长度检查不告诉你是 63 还是 65；`hex_decode` 的失败会原样抛 PostgreSQL 的 `invalid hexadecimal digit`，那条消息里的 `%s` 是出错的**那个字符**而不是整个串。
+放弃的是诊断质量。八个失败点里七个只有一句话、两个还印错了路径名；长度检查不告诉你是 63 还是 65；`hex_decode` 的失败会原样抛 PostgreSQL 的 `invalid hexadecimal digit`，那条消息里的 `%s` 是出错的**那个字符**而不是整个串。
 
 换来的是代码短到可以逐行审计。整段 `_PG_init` 的取钥部分不到 60 行，没有任何辅助函数、没有回退路径、没有"尽力而为"的分支。对一个只在启动期跑一次、失败就必须拒绝启动的路径来说，**可审计性比诊断友好度更重要**——因为诊断可以在运维侧用"手工跑一遍脚本"补上，而一段复杂的容错逻辑没法在事故现场被简化。
 
@@ -385,7 +399,7 @@ elog (LOG, "pgsodium primary server secret key loaded");
 
 **误解五：以为脚本的报错信息会出现在 `ereport` 里。** 不会。pgsodium 只读脚本的 **stdout 第一行**，stderr 原样落到 postmaster 的 stderr（即服务器日志）。所以 `pgsodium_getkey_gcp.sh` 那一大段帮助文本你能看到，但它出现在错误消息的**前面几行**，不在消息体里。排查时先把日志往前翻几十行。
 
-**误解六：以为长度 64 就意味着"密钥是 64 字节"。** 64 是十六进制**字符**数，解码后是 32 字节。而 `hex_decode` 会跳过空白，所以"64 个字符"不等于"64 个十六进制数字"：63 个数字加 1 个空格也能过长度检查，然后只解出 31 字节，第 32 字节留在分配的填充里被当成密钥的一部分。**长度检查数的是字符，解码数的是半字节对，两个口径对不上**。
+**误解六：以为长度 64 就意味着"密钥是 64 字节"。** 64 是十六进制**字符**数，解码后是 32 字节。而 `hex_decode` 只在取每对的第一个 nibble 之前跳过空白，所以"64 个字符"不等于"64 个十六进制数字"：两个前导空格加 62 个数字也能过长度检查，然后只解出 31 字节，第 32 字节留在分配的填充里被当成密钥的一部分。**长度检查数的是字符，解码数的是半字节对，两个口径对不上**。
 
 **误解七：以为 `invalid secret key` 是"密钥内容不合法"。** 它只表示 `strlen` 不等于 64。覆盖"脚本没输出"（其实那条走 `unable to read secret key`）、"输出多了个 `\r`"、"输出了一大段日志"、"输出被人加了引号"这几种情况。消息里既没有长度也没有内容，`strlen` 的结果没有被打印。
 
@@ -435,4 +449,4 @@ elog (LOG, "pgsodium primary server secret key loaded");
 
 4. **报错消息里的标识符要用运行时值，不要用编译期常量。** `pclose` 失败时印的是宏 `PG_GETKEY_EXEC` 而不是 `getkey_script`，于是配置了自定义脚本的人会在日志里找一个不存在的文件名。这是一个用"复制粘贴上一行"就能造出来的 bug，也是一个用"报错里提到的每个名字都必须是运行时值"这条规则就能防住的 bug。
 
-5. **"成功"要有可观测的信号，"失败"要有可区分的出口。** 这里成功有一行 `elog(LOG)`，失败有七个不同消息——但其中五个不告诉你是哪里错。对一个只在启动期跑一次的路径，这已经是可接受的权衡；但对 agent 生成的、会被反复调用的代码，必须把"每条失败路径都能从消息定位到分支"当成硬要求，否则故障排查的成本会随分支数指数上升。
+5. **"成功"要有可观测的信号，"失败"要有可区分的出口。** 这里成功有一行 `elog(LOG)`，失败有八个不同消息——但其中七个不告诉你是哪里错。对一个只在启动期跑一次的路径，这已经是可接受的权衡；但对 agent 生成的、会被反复调用的代码，必须把"每条失败路径都能从消息定位到分支"当成硬要求，否则故障排查的成本会随分支数指数上升。
