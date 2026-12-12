@@ -58,7 +58,7 @@ AssertionError: only one term should be given for the name. No white space.
 
 三个具体问题，每一个都能在代码里指到对应的一行：
 
-1. **让 agent 有一个能进 prompt、又能被程序引用的名字。** 在 agentlite 里，`name` 不是日志标签，它是**协议的一部分**：`ManagerPromptGen` 会把 `{名字: 角色}` 这个字典塞进 `[Team_Doc]` 段交给语言模型；prompt 的最后一行就停在 `Action:` 上，模型要接着吐出「名字 + 参数」；这段补全被 `parse_action` 用 `^(\w+)\[(.+)\]$` 抠出名字，再拿 `agent_match` 跟 `agent.name` 做 `==` 比较。这条链上任何一环都对名字的字符集有要求——白名单只留三个字符不拦，是因为这三个是**最容易从键盘上误输入**的。
+1. **让 agent 有一个能进 prompt、又能被程序引用的名字。** 在 agentlite 里，`name` 不是日志标签，它是**协议的一部分**：`ManagerPromptGen` 会把 `{名字: 角色}` 这个字典塞进 `[Team_Doc]` 段交给语言模型；prompt 的最后一行就停在 `Action:` 上，模型要接着吐出「名字 + 参数」；这段补全被 `parse_action` 用 `^(\w+)\[(.+)\]$` 抠出名字，再拿 `agent_match` 跟 `agent.name` 做 `==` 比较。这条链上任何一环都对名字的字符集有要求——名单里只列这三个字符，是因为这三个是最常见的误输入。
 2. **给「同一个 agent」一个跨任务不变的标识。** `BaseAgent` 在装配短期记忆时写 `DictAgentSTMemory(agent_id=self.id)`，`ManagerAgent` 派活时写 `task_creator=self.id`，调用成员时又把 `agent.id` 当 `executor`。这些地方要的是「这个东西是谁」而不是「它叫什么」——`name` 可能重复（你可以建两个都叫 `SearchAgent` 的实例），`id` 至少在意图上应该能区分。
 3. **把「出生时刻」变成可追溯信息。** `join_time` 单独存了一份 `time.time()`，`id` 里又把它拼了一遍。这不是冗余：`join_time` 是浮点，可以比较大小、可以算存活时长；`id` 是字符串，可以进日志、进任务包的 `creator` 字段。同一个事实用两种类型各存一份，是因为下游要的东西不一样。
 
@@ -144,7 +144,7 @@ self.id = f"{self.name}_{self.join_time}"
 |---|---|---|---|
 | `BaseAgent.__add_st_memory__` | `self.id` | 传给 `DictAgentSTMemory(agent_id=...)` | 只存不用，写错也不报错 |
 | `ManagerAgent.create_TP` | `self.id` | 作为 `task_creator=` 传给 `TaskPackage` | pydantic 忽略这个关键字，`creator` 仍是空串 |
-| `ManagerAgent.forward` | `agent.id` | 作为 `task_executor=` 传给 `task_creator` 的同胞 | 同上，`executor` 仍是空串 |
+| `ManagerAgent.forward` | `agent.id` | 作为 `create_TP` 的 `executor` 入参，最终落到 `task_executor=` | 同上，`executor` 仍是空串 |
 | `ManagerAgent.agent_match` | `agent.name` | 与模型输出的名字做 `==` 比较 | 成员永远调不到，落进「动作未命中」兜底 |
 | `ManagerPromptGen` 的 `[Team_Doc]` 段 | `agent.name` + `agent.role` | 交给语言模型选择委派对象 | 模型选错或选不到人 |
 | `AgentLogger` 的每次回调 | `self.name` | 日志前缀 | 只影响可读性 |
@@ -218,7 +218,7 @@ self.role = role
 说「三个消费点」其实不太准确——`agent_id`、`creator`、`executor` 三处都是**把 id 写进某个字段**，没有任何一处拿它反过来查东西。
 
 - `DictAgentSTMemory` 收到 `agent_id` 后存成属性，之后 `add_new_task` 用 `task.task_id` 当外层键、`get_action_chain` 也用 `task.task_id` 取。**`agent_id` 全程没参与索引。**
-- `TaskPackage(instruction=..., task_creator=self.id, task_executor=executor)`。这里还有个额外事实：`TaskPackage` 是 pydantic 模型，字段名是 `creator` 与 `executor`，而 `create_TP` 传的关键字是 `task_creator` 与 `task_executor`——**两个关键字都不匹配任何字段，会被 pydantic 静默忽略**，所以 `creator` 与 `executor` 实际保持默认空串。这是 id 在本仓里最接近「落地」的地方，而它连落地都没成功。（这属于任务包的字段契约，本页只需要记住「id 在这里被期望写进去」这个意图。）
+- `TaskPackage(instruction=..., task_creator=self.id, task_executor=executor)`。这里还有个额外事实：`TaskPackage` 是 pydantic 模型，字段名是 `creator` 与 `executor`，而 `create_TP` 传的关键字是 `task_creator` 与 `task_executor`——**两个关键字都不匹配任何字段，会被 pydantic 静默忽略**（实测传 `TaskPackage(instruction="x", task_creator="C", task_executor="E")` 后，`creator` 与 `executor` 都是 `''`）。这是 id 在本仓里最接近「落地」的地方，而它连落地都没成功。（这属于任务包的字段契约，本页只需要记住「id 在这里被期望写进去」这个意图。）
 
 这条观察对理解设计意图很重要：id 目前是一个**预留的区分手段**——作者想到了「同名 agent 需要区分」，把字段铺到位了，但消费侧还没接上。
 
@@ -339,7 +339,7 @@ self.role = role
 
 **误解三：以为 `ABCAgent` 是抽象基类。** 实际它是普通类，没有继承 `abc.ABC`，没有 `@abstractmethod`，`__call__` 里手写 `raise NotImplementedError`。`ABCAgent("x", "y")` 能顺利实例化，只有调用时才抛异常——所以「忘了实现 `__call__`」这个错误会推迟到第一次调用才暴露。
 
-**误解四：以为 `assert` 一定会执行。** 实际 `python -O` 会把它整条抹掉，`name_checking` 不会被调用。实测 `py -3 -O` 下带空格的名字照样能建出 agent，id 前缀里就带着空格。改用 `-O` 跑生产是一个真实存在的开关，这条校验不是运行时不变量。
+**误解四：以为 `assert` 一定会执行。** 实际 `python -O` 会把它整条抹掉，`name_checking` 不会被调用。实测用 `py -3 -O` 跑同一段构造代码，`ABCAgent("Wiki Search Agent", "r")` 直接建出来了，`id` 就是 `'Wiki Search Agent_1797037486.2516665'`；不带 `-O` 的同一脚本则抛 `AssertionError`。
 
 **误解五：以为 `name` 必须是字符串。** 实际 `name_checking` 的实现是 `if w in name`，行为完全由 `in` 决定：传 `None` 或整数抛 `TypeError`（错误信息是「`argument of type 'NoneType' is not iterable`」，不是那句「no white space」），传列表反而返回 `True`（`" " in ["a"]` 只是成员判断，没命中就当通过）。
 
