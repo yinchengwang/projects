@@ -100,7 +100,7 @@ refs:
 
 ### 节点里存什么，句柄里存什么
 
-六类节点里，`DatabaseNode`、`JournalNode`、`WALNode`、`SHMNode`、`LockNode`、`PosNode` 的字段全是 `fsys *FileSystem` + `db *litefs.DB` 这两个指针（`PosNode` 顺序反过来，语义一样）。**节点里没有一个字节的事务状态**：库的页数、位置、校验和都在 `litefs.DB` 里，文件的读写位置和描述符在句柄里。
+六类节点里，`DatabaseNode`、`JournalNode`、`WALNode`、`SHMNode`、`LockNode`、`PosNode` 的字段全是 `fsys *FileSystem` + `db *litefs.DB` 这两个指针（`PosNode` 的声明顺序是 `fsys` 在前、`db` 在后，与另外五个一样，只是构造时写的字面量顺序不同）。**节点里没有一个字节的事务状态**：库的页数、位置、校验和都在 `litefs.DB` 里，文件的读写位置和描述符在句柄里。
 
 句柄分三种形态，这是“虚拟文件”和“真实文件”的分界线：
 
@@ -114,7 +114,7 @@ refs:
 这一节的三个字段，读代码时最容易“想当然”，实际三处都不统一：
 
 - **`Inode` 只有根节点填**。`RootNode.Attr` 写 `attr.Inode = RootInode`，其余七个节点一个都不填，留给 bazil 分配。所以 `RootInode = 1` 不是“根 inode 的约定值”这么简单，它是**全文件系统里唯一被显式写死的 inode**。
-- **`Mtime` 只有两个节点填**：`PosNode` 用 `db.Timestamp()`（最近一次应用 LTX 的时间），`LagNode` 按三态填（主节点用 `time.Now()`、未完成初次复制用 `time.UnixMilli(0)`、其余用主节点时间戳）。`DatabaseNode`、`JournalNode`、`WALNode`、`SHMNode`、`LockNode`、`PrimaryNode` **都不填**——它们明明 `os.Stat` 到了真实文件，却只取 `fi.Size()` 就丢掉其余字段。后果是 `ls -l /litefs` 上这些文件的时间显示成 1970-01-01。
+- **`Mtime` 只有两个节点填**：`PosNode` 用 `db.Timestamp()`（最近一次应用 LTX 的时间），`LagNode` 按三态填（主节点用 `time.Now()`、未完成初次复制用 `time.UnixMilli(0)`、其余用主节点时间戳）。`DatabaseNode`、`JournalNode`、`WALNode`、`SHMNode`、`LockNode`、`PrimaryNode` **都不填**——它们明明 `os.Stat` 到了真实文件，却只取 `fi.Size()` 就丢掉其余字段。所以这些文件在 `ls -l` 上的时间**不是底层文件的 `mtime`**，判断“这个库最近被写过没有”要看 `-pos` 的第一段 TXID，不能看时间列。
 - **`Valid = 0` 除根节点外每个节点都写**。`RootNode.Attr` 不写这个字段，于是它保留 bazil 的预设值（一分钟），也就是说**目录项属性被内核缓存，文件属性不缓存**。这个差别是有道理的：目录内容会随库的增删变化，但变化频率远低于文件大小；而文件大小必须每次重取，否则副本上的读会被陈旧长度截断。
 
 <figure class="wiki-viz" data-viz="litefs-node-cache-layout" data-kind="struct-layout" data-title="RootNode 的字段与 nodes 缓存表：键是完整文件名，值是无状态节点，句柄另存"></figure>
@@ -253,7 +253,7 @@ n.nodes[req.Name] = node
 
 1. **只有 `Database` 分支会 `store.CreateDB`，其余三个分支必须库已存在**。副本上想凭空建一个 `foo-wal` 是建不出来的——`store.DB("foo")` 返回 `nil`，直接 `ENOENT`。这与“副本能建库”（`CreateDB` 里没有任何角色检查）形成对比：**建库可以，建派生文件必须先有库**。
 2. **重名给的是 `EEXIST`，而且没走 `ToError`**。`createDatabase` 里 `err == litefs.ErrDatabaseExists` 时直接 `fuse.Errno(syscall.EEXIST)`；这条路径不是“文件已存在”那么简单——`store.CreateDB` 里对已存在且 `PageN() > 0` 的库返回 `ErrDatabaseExists`，对零页的旧库则复用对象继续（见第三步）。
-3. **`default` 分支的 `ENOSYS` 是“这个操作我永久不支持”的意思**。bazil 会把它记住，后续同类请求不再下发到文件系统。所以 `-pos`、`-lock` 与任何未知后缀的创建，内核只会问一次。
+3. **`default` 分支用 `ENOSYS`，而不是 `EINVAL` 或 `EACCES`**。`ENOSYS` 在 FUSE 里是“这个操作我根本不支持”的约定值，与“操作支持但你没权限”是两件事。**但要注意别过度解读它**：源码里引用 libfuse 注释的那句“会被记住、后续同类请求不再下发”，上下文是 **xattr 请求**，`lock_node.go` 与 `root_node.go` 的 xattr 方法都用它；`Create` 的 `default` 只是沿用同一个 errno 约定，源码没有为 create 承诺“问一次就不再问”。排查时应当把它读成“这一类名字不支持创建”，而不是“内核不会再试了”。
 
 `Create` 成功之后**不检查 `req.Flags`**——不管应用传的是 `O_RDONLY` 还是 `O_RDWR`，创建出来的句柄都是可读写的。这在 FUSE 语义下是合理的（`CREATE` 本身就意味着写），但它意味着“创建时声明的打开模式”在这一层被丢掉了。
 
@@ -316,13 +316,13 @@ if fileType == litefs.FileTypeDatabase {
 
 | 维度 | `Lookup` | `Create` |
 |---|---|---|
-| 保留名 | `.primary` / `.lag` 提前拦下 | 不拦，`.primary` 会走 `default` 得到 `ENOSYS` |
+| 保留名 | `.primary` / `.lag` 走专用分支 | 不拦；两个名字都不带后缀，于是回落成 `database` 走 `createDatabase` |
 | 库不存在 | `ENOENT` | `Database` 分支会建；其余分支 `ENOENT` |
 | 派生文件不存在 | `journal`/`wal`/`shm` 给 `ENOENT` | `journal`/`wal`/`shm` 会被创建 |
 | `pos` / `lock` | 造节点（不检查磁盘） | `ENOSYS` |
 | 缓存 | 成功才写 | 无条件覆盖 |
 
-最后一列的差异是必须记住的：**“能 `Lookup` 到的”不等于“能 `Create` 出来的”**。`-pos` 与 `-lock` 在 `Lookup` 里是一等公民，在 `Create` 里是 `ENOSYS`；`.lag` 在 `Lookup` 里是无条件存在的，在 `Create` 里是 `ENOSYS`。任何“先 `touch` 一下再读”的脚本在这三类名字上都会失败，而失败形态是 `ENOSYS` 而不是权限或不存在。
+最后一列的差异是必须记住的：**“能 `Lookup` 到的”不等于“能 `Create` 出来的”，反过来也不成立**。`-pos` 与 `-lock` 在 `Lookup` 里是一等公民，在 `Create` 里是 `ENOSYS`；而 `.lag` 与 `.primary` 在 `Lookup` 里被特殊对待，在 `Create` 里却**因为不带后缀而回落成普通数据库**——`store.CreateDB(".lag")` 会真的建出一个叫 `.lag` 的库。任何“先 `touch` 一下再读”的脚本在前两类名字上会拿到 `ENOSYS`，在后两类名字上会拿到一个永远打不开的库。
 
 ### 第十二步：保留名与后缀的冲突面
 
@@ -426,7 +426,7 @@ var _ fs.NodeListxattrer = (*PosNode)(nil)
 
 **误解五：以为库名可以随便起。** 以 `-pos`、`-lock`、`-journal`、`-wal`、`-shm` 结尾的名字会被截成“库名 + 派生类型”，那个库永远打不开；叫 `.primary` 或 `.lag` 的库能被 `CreateDB` 建成、进得了 `Store.dbs`，但 `Lookup` 永远走保留名分支，也是打不开。**保留名没有任何防护**。
 
-**误解六：以为文件时间戳来自底层文件。** `DatabaseNode`、`JournalNode`、`WALNode`、`SHMNode`、`LockNode`、`PrimaryNode` 的 `Attr` 里都没有 `Mtime`，虽然它们大多 `os.Stat` 过真实文件，却只取 `fi.Size()`。于是 `ls -l /litefs` 上这些文件显示 1970-01-01；只有 `-pos`（`db.Timestamp()`）与 `.lag`（三态）有真实时间。
+**误解六：以为文件时间戳来自底层文件。** `DatabaseNode`、`JournalNode`、`WALNode`、`SHMNode`、`LockNode`、`PrimaryNode` 的 `Attr` 里都没有 `Mtime`，虽然它们大多 `os.Stat` 过真实文件，却只取 `fi.Size()`。所以这些文件的时间不是底层 `mtime`；只有 `-pos`（`db.Timestamp()`）与 `.lag`（三态）有真实时间。判断“这个库最近被写过没有”要读 `-pos` 的第一段 TXID，不要看 `ls -l` 的时间列。
 
 **误解七：以为 `lookupDBNode` 的 `default` 分支会被走到。** `ParseFilename` 只会返回 `Database`/`Journal`/`WAL`/`SHM`/`Pos`/`Lock` 六个值，而 `switch` 为这六个各写了一支，`default` 的 `ENOSYS` 因此不可达。它是防御性代码，不是真实分支——**别在排查 `ENOSYS` 时把它当线索**，真实的 `ENOSYS` 来自 `Create` 与 `Remove` 的 `default`。
 

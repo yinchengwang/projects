@@ -39,7 +39,7 @@ refs:
 
 ### 它解决什么
 
-**第一，把"PG 的行"翻译成 Groonga 能检索的记录。** Groonga 不认识 heap tuple，也不认识 `Datum`。它只认识"表 + 记录 ID + 列"。所以要检索 PG 的表，必须先在 Groonga 里造一张**影子表**，把每一行的列值抄一份进去，让 Groonga 在这份副本上建倒排。这份影子表就是 sources 表，它的每一行对应 PG 堆表的一行，映射关系靠**打包后的 ctid**（块号左移 16 位或上行内偏移）当主键。检索命中之后，pgroonga 从记录里取出 packed ctid，解包成 `ItemPointerData` 去回表——本页最后一节会走一遍这条回程。
+**第一，把"PG 的行"翻译成 Groonga 能检索的记录。** Groonga 不认识 heap tuple，也不认识 `Datum`。它只认识"表 + 记录 ID + 列"。所以要检索 PG 的表，必须先在 Groonga 里造一张**影子表**，把每一行的列值抄一份进去，让 Groonga 在这份副本上建倒排。这份影子表就是 sources 表，它的每一行对应 PG 堆表的一行，映射关系靠**打包后的 ctid**（块号左移 16 位、再按位或上行内偏移）当主键。检索命中之后，pgroonga 从记录里取出 packed ctid，解包成 `ItemPointerData` 去回表——本页最后一节会走一遍这条回程。
 
 **第二，把"一种列用途"翻译成"一套 Groonga 对象组合"。** PostgreSQL 只告诉 AM 一件事：这一列的 opclass 是什么。pgroonga 用 `get_opfamily_member` 反查策略号来判断用途：这个 opfamily 里有没有 9 号（`@@`）或 28 号（`&@~`）或 15 号（`` &` ``）决定是不是全文检索用途，有没有 10 号（`@~`）或 22 号（`&~`）决定是不是正则用途，有没有 16 号（`&^`）或 20 号（`&^|`）决定是不是前缀用途，opfamily 名字是不是 `pgroonga_text_semantic_search_ops_v2` 决定是不是语义用途。而不同的用途需要**不同的对象组合**：全文检索需要一个带 `TokenBigram` 的词典加一个带 `WITH_POSITION` 的索引列；前缀检索需要数据列直接以词典为 range（键就是词典里的词条 ID）；纯比较用途（`int4`、`timestamp`）只需要一个 `PAT_KEY` 词典和一个不带位置的索引列。这套"用途 → 对象组合"的映射全在 `PGrnCreate` 的那个 `for` 循环里。
 
@@ -109,7 +109,11 @@ typedef struct PGrnCreateData
 - `PGrnInsert` 里那句 `if (sourcesTable->header.type == GRN_TABLE_NO_KEY)` 分支才是"无键表 + 写 ctid 列"的老路，而新建的表是 `HASH_KEY`，永远走 `else` 分支——直接 `grn_table_add(ctx, sourcesTable, &packedCtid, sizeof(uint64_t), NULL)`，**把 packed ctid 当键**；
 - 于是 `Sources16384._key` 就是 packed ctid，`Sources16384.ctid` 这个列名在新建的索引里根本不存在。
 
-`PGrnCtidPack` 的两行代码说明了打包格式：`((uint64_t) blockNumber << 16) | offsetNumber`。块号占高 48 位，行内偏移占低 16 位。这样打包的好处是**键里保留了堆表的物理顺序**：哈希表虽然是哈希，但键本身是有序的，遍历键时能按堆顺序走。解包是 `PGrnCtidUnpack`，右移 16 位加上掩码 0xFFFF。
+`PGrnCtidPack` 的两行代码说明了打包格式：`((uint64_t) blockNumber << 16) | offsetNumber`。块号是 `BlockNumber`（32 位），左移 16 位后落在 64 位的第 16–47 位；行内偏移 `OffsetNumber`（16 位）占低 16 位。解包是 `PGrnCtidUnpack`，反着算：`ItemPointerSet(&ctid, (packedCtid >> 16) & 0xFFFFFFFF, packedCtid & 0xFFFF)`。
+
+打包带来的第一个好处是**类型对齐**：`GRN_DB_UINT64` 是 Groonga 的内建标量，比较、哈希、序列化都是现成的；而 `ItemPointerData` 是 6 字节结构体，Groonga 没有对应类型，硬塞只能当二进制 blob。第二个好处是**唯一性天然成立**：一个 ctid 在一张堆表里唯一，所以它可以直接当哈希键，不需要额外加一个自增 ID。第三个好处是**少一列**——老布局要单独建一个 `ctid` 列存这个值，新布局把它提升成 `_key`，省掉了一次列写入与一次列读取。
+
+代价是**它把 6 字节的 ctid 塞进 8 字节，抬高了词典的键开销**：真正用到的只有低 48 位（块号 32 位 + 偏移 16 位），**高 16 位永远是 0**，那 2 个字节在每条记录上都白白占着。选 `UINT64` 而不是更窄的类型，是因为 Groonga 的内建整数类型只有 8/16/32/64 四档，而 ctid 的 48 位超出 32 位——这一档没有别的选择。
 
 为什么键要打包而不是直接把 6 字节的 `ItemPointerData` 塞进去？因为 `GRN_DB_UINT64` 是 Groonga 的内建标量类型，比较、哈希、序列化都是现成的；而 `ItemPointerData` 是一个 6 字节的结构体，Groonga 没有对应的类型。
 
@@ -178,7 +182,7 @@ sources 表的列名不是 PG 的列名。`PGrnCreateDataColumn` 里：
 
 **三是非 UTF-8 编码直接不支持**：`PGrnColumnNameEncodeWithSize` 里，如果 `GRN_CTX_GET_ENCODING(ctx)` 不是 UTF-8，那么多字节字符会被判成 `multibyte character isn't supported for column name except UTF-8 encoding`。所以 pgroonga 的数据库编码必须是 UTF-8 才能用非 ASCII 列名。
 
-<figure class="wiki-viz" data-viz="pgroonga-create-roles" data-kind="graph-relate" data-title="四种用途判定与列角色：同一列可以同时命中多个用途，INCLUDE 列有例外"></figure>
+<figure class="wiki-viz" data-viz="pgroonga-create-roles" data-kind="graph-relate" data-title="四种用途判定各自换来什么对象：策略号、词典类型、数据列 range、索引列 flags 逐项对照"></figure>
 
 ## 怎么实现的
 
@@ -467,9 +471,13 @@ sources 表的列名不是 PG 的列名。`PGrnCreateDataColumn` 里：
 
 两件事。**改名**：`BuildingSources16384` → `Sources16384`，走 `grn_table_rename` + `PGrnWALRenameTable`。**加 alias**：`PGrnAliasAdd` 往 `Aliases` 表里插一条，键是 `Sources16384.ctid`，值（`Aliases.real_name` 列）是 `Sources16384._key`。
 
-这条 alias 是为老版本索引准备的兼容垫片：老版本的 sources 表是**无键表 + 一个 `ctid` 列**，新版本改成**哈希表 + 键就是 ctid**。查询路径上如果还按 `Sources%u.ctid` 找列，Groonga 的别名解析会把 `ctid` 映射到 `_key` 上，于是老代码不用改也能取到 ctid。而这条别名解析本身要靠 Groonga 的一个 config 项启用——`PGrnInitializeAliasUpdateConfig` 把 `alias.column` 设成 `Aliases.real_name`，也就是告诉 Groonga"去这张表的这一列查真实名字"。
+这条 alias 是为**Groonga 侧的旧名字**准备的兼容垫片。老版本的 sources 表是**无键表 + 一个 `ctid` 列**，新版本改成**哈希表 + 键就是 ctid**，于是 `Sources16384.ctid` 这个名字在新布局里不存在了——但外部还可能有东西按旧名找它。仓库里那次改动（"Use _key for ctid instead of column"）的说明写得很直白：加别名是为了保持 `pgroonga_tuple_is_alive(ctid)` 的向后兼容。
+
+别名解析本身要靠 Groonga 的一个 config 项启用：`PGrnInitializeAliasUpdateConfig` 把 `alias.column` 设成 `Aliases.real_name`，也就是告诉 Groonga「要解析别名时，去这张表的这一列查真实名字」。设之前先比一次现值（`PGrnInitializeAliasUpdateConfigNeeded`），不一致才写——所以这个 config 项是幂等的、每个库里只写一次。
 
 `if (!data->sourcesCtidColumn)` 这个条件是恒真的（第二步已经把它设成 `NULL`），所以**每个新建索引都会写一条 alias**。
+
+顺带一个对照组：读取路径其实并不依赖 alias。`pgrn-groonga-tuple-is-alive.c` 里自己判了一次表类型——`if (table->header.type == GRN_TABLE_NO_KEY) ctid_column_name = PGrnSourcesCtidColumnName; else ctid_column_name = GRN_COLUMN_NAME_KEY;`——新布局走 `_key`，根本不查 `ctid` 这个名字。**所以 alias 是给"我们控制不到的访问者"留的，不是给 pgroonga 自己用的。**
 
 ### 第十步：失败回滚与"下一次创建来收拾"
 
@@ -492,7 +500,7 @@ sources 表的列名不是 PG 的列名。`PGrnCreateDataColumn` 里：
 
 `WITH (tokenizer='TokenMecab,TokenBigram')` 这种字符串要走三段才能变成词典属性。
 
-**第一段在 reloption 注册期**（`_PG_init` 里的 `PGrnInitializeOptions`）：每个选项名通过 `add_string_reloption` 登记，同时绑定一个校验函数。`PGrnOptionValidateTokenizer` 会真的去 `PGrnLookup` 那个 tokenizer（`PGrnOptionEnsureLexicon` 保证上下文里有临时词典可用），并检查逗号分隔的多个名字是否都能查到。**所以写错 tokenizer 名字在建索引之前就会报错，而不是等到装配。**
+**第一段在 reloption 注册期**（`_PG_init` 里的 `PGrnInitializeOptions`）：每个选项名通过 `add_string_reloption` 登记，同时绑定一个校验函数。`PGrnOptionValidateTokenizer` 的做法是建一张临时词典（`PGrnOptionEnsureLexicon`），把用户写的名字设进它的 `GRN_INFO_DEFAULT_TOKENIZER`——Groonga 找不到这个模块就会返回失败，`PGrnCheck` 随即抛出 `invalid tokenizer: <...>`。**所以写错 tokenizer 名字在建索引之前就会报错，而不是等到装配。** 顺带一个短路：如果名字恰好等于 `PGRN_DEFAULT_TOKENIZER`，校验函数直接 `return`，连临时词典都不建。
 
 **第二段在 reloption 解析期**（`pgroonga_options` → `build_reloptions`）：字符串被塞进 `PGrnOptions` 的尾部数据区，`tokenizerOffset` 记住偏移。这一步只做搬运，不解释语义。
 
@@ -508,7 +516,7 @@ sources 表的列名不是 PG 的列名。`PGrnCreateDataColumn` 里：
 						   value.val.string.len) == 0);
 ```
 
-第一层是 `tokenizer_mapping` / `normalizers_mapping` 这种**按列名覆盖**的 JSONB；命中就 `PGrnStringSubstituteVariables` 做变量替换（支持 `%{column_name}` 之类）并直接返回，不再看别的。第二层是**用途决定默认值**：正则检索强制 `TokenRegexp`、前缀检索强制 `NULL`（前缀检索不分词）、语义检索拼一个 `TokenLanguageModelKNN("model", ..., "code_column", ...)` 的参数串。第三层是**用户显式写的值**，其中 `'none'` 有两档语义：`PGrnIsExplicitNoneValue` 认空串与 `none` → 彻底不设；`PGrnIsNoneValue` 认 `NULL`、空串、`none` → 用默认值。第四层是**兜底默认**：`PGRN_DEFAULT_TOKENIZER`（`TokenBigram`）与 `PGRN_DEFAULT_NORMALIZERS`（`NormalizerAuto`）。
+第一层是 `tokenizer_mapping` / `normalizers_mapping` 这种**按列名覆盖**的 JSONB；命中就 `PGrnStringSubstituteVariables` 做变量替换并直接返回，不再看别的。变量语法只有 `${table:<索引名>}` 这一种（`pgrn-string.c` 里 `VARIABLE_TYPE_TABLE` 唯一实现，`${index_column:...}` 只留了注释掉的 TODO），作用是把索引名换成它的 sources 表名——这是给"同一个 tokenizer 参数要引用自己那张 sources 表"的场景准备的。第二层是**用途决定默认值**，这一层**完全忽略用户写的 `tokenizer=`**：正则检索直接 `PGrnLookup(defaultTokenizer)`（即硬编码的 `TokenRegexp`）、前缀检索直接 `NULL`、语义检索直接拼 `TokenLanguageModelKNN("model", ..., "code_column", ...)`。第三层才是**用户显式写的值**，但它只在前两种用途都没命中时才被读到——也就是只有 `useCase == PGRN_OPTION_USE_CASE_FULL_TEXT_SEARCH` 或 `UNKNOWN` 时 `rawTokenizer` 才参与，其中 `'none'` 有两档语义：`PGrnIsExplicitNoneValue` 认空串与 `none` → 彻底不设（词典不带 tokenizer，等价于整串当键）；`PGrnIsNoneValue` 认 `NULL`、空串、`none` → 用默认值。第四层是**兜底默认**：`PGRN_DEFAULT_TOKENIZER`（`TokenBigram`）与 `PGRN_DEFAULT_NORMALIZERS`（`NormalizerAuto`）。
 
 如果整个索引**没有任何 reloption**（`index->rd_options` 为空），`PGrnResolveOptionValues` 走一条极短的快路：tokenizer 直接 lookup 默认名、normalizers 直接设默认名、`lexiconType |= GRN_OBJ_TABLE_PAT_KEY`，然后 `return`。**这条快路是整个函数里唯一不读 `PGrnOptions` 的分支**，也是绝大多数索引走的路。
 
@@ -533,7 +541,7 @@ sources 表的列名不是 PG 的列名。`PGrnCreateDataColumn` 里：
 | 4 | `PGrnCreateIndexColumn` | 在 `Lexicon16384_0` 上建列 `index`（INDEX + WITH_POSITION，range=BuildingSources16384） | **空索引列，未挂 source** |
 | 5 | `PGrnProgressCallback` | 无 | 子阶段 `import` |
 | 6 | `PGrnBuildCallback` ×3 | `BuildingSources16384` 多三条记录，键是三个 packed ctid | 记录 ID 1/2/3，数据列有值 |
-| 7 | `PGrnSetSources` | `index` 列的 `GRN_INFO_SOURCE` 被设成 `content` 列 ID | **倒排在这一步建出来**：三个词条 `東京`/`京都`/`東京都`（bigram 切分） |
+| 7 | `PGrnSetSources` | `index` 列的 `GRN_INFO_SOURCE` 被设成 `content` 列 ID | **倒排在这一步建出来**：`TokenBigram` 把三条文本切成二元组入词典 |
 | 8 | `PGrnCreateSourcesTableFinish` | `BuildingSources16384` 改名成 `Sources16384` | WAL 里多一条 rename |
 | 9 | `PGrnAliasAdd` | `Aliases` 表多一条 `Sources16384.ctid` → `Sources16384._key` | 老代码可继续按 `ctid` 列名访问 |
 | 10 | `pgroonga_build` 收尾 | 无 | `IndexBuildResult` 里 `heap_tuples=3`、`index_tuples=3` |
@@ -548,7 +556,7 @@ sources 表的列名不是 PG 的列名。`PGrnCreateDataColumn` 里：
 
 **第四，`max_record_size` 不在这条链上。** 它在 `bs.maxRecordSize` 里逐行累加最大值，但要到 `PGrnUpdateMaxRecordSize` 才写进 `IndexStatuses` 表，而且只有当最大值超过 `INDEX_SIZE_MASK * 0.9` 才真的写。三行小文本永远触发不了。
 
-**第五，`heap_tuples` 与 `index_tuples` 可能不相等。** 前者是 `table_index_build_scan` 扫过的堆行总数，后者是回调真正写进 Groonga 的行数。二者相等需要三个条件同时成立：没有 `!tupleIsAlive` 的行被跳过、没有 `isnull` 的列被整行跳过（`PGrnInsert` 里 `if (isnull[i]) continue;` 只跳列不跳行，所以这一条不破相等）、且没有 JSONB 路径下的额外记录。真正会让两个数字分家的是快照：扫描用的是一个固定快照，扫描期间被别的事务删掉的行按"看不见"处理，不进 `heap_tuples`；而 HOT 链上被重定向的行会被算成同一行。**这两个数字只用于 `EXPLAIN` 与统计，不参与任何正确性判断**——这一点在排查"索引里行数比表少"时很重要，差值通常来自并发删除，而不是漏建。
+**第五，`heap_tuples` 与 `index_tuples` 是两个不同的计数器。** 前者是 `table_index_build_scan` 的返回值，即扫过的堆行总数；后者是 `bs.nIndexedTuples`，只在 `PGrnBuildCallback` 里 `++`，而回调对 `if (!tupleIsAlive) return;` 的行直接跳过。所以**只要表里存在不可见行（已删除、未 VACUUM），`index_tuples` 就会小于 `heap_tuples`**。这不是 bug，是定义差异：PG 内核自己的 `index_build` 也这么算，两者最终都写进 `pg_class.reltuples` 与 `relpages` 的估算里。`pgroonga_build` 结尾把这两个值原样塞进 `IndexBuildResult`，之后的统计与 `EXPLAIN` 都由内核消费——**它们不参与任何正确性判断**，所以排查"索引里行数比表少"时先看 VACUUM，而不是先怀疑漏建。
 
 **第六，失败点不同，清理覆盖面也不同。** `PG_TRY()` 的范围是 `PGrnCreate` 到 `PGrnCreateSourcesTableFinish` 这一整段，所以第 1–9 步里任何一步失败都走同一个 `PG_CATCH`：先恢复 worker 数与 WAL role、`PGrnWALAbort`（若开着批量记录）、遍历 `lexicons` 删词典、遍历 `supplementaryTables` 删 JSONB 三表、最后 `grn_obj_remove(data.sourcesTable)`。**顺序是先词典后 sources 表**，因为 `index` 列长在词典上、range 指向 sources 表；反过来删会先留下悬空引用再靠 `GRN_OBJ_REMOVE_DEPENDENT` 兜。所以第 7 步（建倒排）失败时清理其实是最完整的——删词典就把它上面的半成品倒排一起删了。
 
@@ -580,7 +588,9 @@ sources 表的列名不是 PG 的列名。`PGrnCreateDataColumn` 里：
 
 **误解一：以为 sources 表是"无键表 + 一个 ctid 列"。** 那是老版本的布局，代码里还留着兼容分支（`PGrnInsert` 里 `if (sourcesTable->header.type == GRN_TABLE_NO_KEY)` 那一支，以及 `PGrnLookupSourcesCtidColumn`），但新建的索引一律是 `GRN_OBJ_TABLE_HASH_KEY` + `GRN_DB_UINT64` 键，**packed ctid 就是键**，`Sources%u.ctid` 这个列根本不存在。你如果在 `pgroonga_index_column_name` 之外的地方看到 `Sources16384.ctid` 这个名字，那是 alias 造出来的假象——`Aliases` 表把它映射到 `_key` 上。判据在运行期也有：`if (sourcesTable->header.type == GRN_TABLE_NO_KEY)` 这一句在扫描、插入、vacuum 三条路径上都出现，说明两条布局真的要并存。
 
-**误解二：以为 `WITH (tokenizer=...)` 是在建索引那一刻才校验的。** 不是，`PGrnOptionValidateTokenizer` 在 reloption 注册时就绑上了，任何一次带这个选项的 `CREATE INDEX` / `ALTER INDEX SET` 都会先跑校验函数去 `PGrnLookup`。所以你写错 tokenizer 名字，报错发生在解析 reloption 的时候，装配阶段根本还没开始。同理 `lexicon_type` 只接受三个字符串：`hash_table`、`patricia_trie`、`double_array_trie`，写别的直接报错。
+**误解二：以为 `WITH (tokenizer=...)` 是在建索引那一刻才校验的。** 不是，`PGrnOptionValidateTokenizer` 在 reloption 注册时就绑上了，任何一次带这个选项的 `CREATE INDEX` / `ALTER INDEX SET` 都会先跑校验函数：建一张临时词典，把名字设进它的 `GRN_INFO_DEFAULT_TOKENIZER`，Groonga 认不出模块就 `PGrnCheck` 抛 `invalid tokenizer: <...>`。所以你写错 tokenizer 名字，报错发生在解析 reloption 的时候，装配阶段根本还没开始。同理 `lexicon_type` 只接受三个字符串：`hash_table`、`patricia_trie`、`double_array_trie`，写别的由 `PGrnOptionValidateLexiconType` 直接报错。
+
+但**校验通过不等于真的用了**。这是本页最容易被忽略的一处：正则用途与语义用途的 tokenizer 由 `PGrnResolveOptionValuesTokenizer` 里的 `useCase` 分支**强行指定**，那两条分支不读 `options->tokenizerOffset`。所以 `WITH (tokenizer='TokenMecab')` 在一个正则用途的索引上会通过校验、然后被静默丢掉。
 
 **误解三：以为四个用途位是互斥的枚举。** 它们在代码里是四个独立布尔量，`PGrnCreateLexicon` 里用的是 `if / else if` 链：`forFullTextSearch` 优先，其次 `forRegexpSearch`，其次 `forPrefixSearch`，最后 `forSemanticSearch`。但**在随附的 31 个 opclass 上，一个列不会同时点亮两位**——我逐个抽策略号验过，全文 opclass 只有 9/28/13/15 那组，term_search 只有 16/17/20/21/36/37/44 那组，regexp 只有 10/22/35，互不交叉。所以"一列一用途"这条性质是**由 opclass 的写法保证的，不是由代码强制的**：自己写一个同时登记 28 与 16 的 opclass，这一列会走全文分支拿到 `WITH_POSITION`，前缀检索看上去也能用，但它拿到的词典是 `TokenBigram` 分过词的——前缀匹配会以"词"为单位而不是以"字符前缀"为单位，结果静默偏移。
 

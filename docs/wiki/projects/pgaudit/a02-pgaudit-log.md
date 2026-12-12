@@ -384,7 +384,7 @@ assign_pgaudit_log(const char *newVal, void *extra)
 
 **第一，`newVal` 完全没用。** 注释写得很直白："Set pgaudit_log from extra (ignoring newVal, which has already been converted to a bitmap above)"。这就是"编译一次、用很多次"的落点：字符串在这里已经是历史，位图才是结果。如果哪天有人想在 assign 里"顺便"读一下 `newVal` 做点什么，就会引入一条与 check 函数平行的第二套解析逻辑——这正是这个拆分要避免的。
 
-**第二，`if (extra)` 的守卫不是防御性编程。** GUC 系统的注释明确写了"extra may not be set if the assignment is to be suppressed"。三种情况下 assign 会被以 `extra == NULL` 调用：`changeVal` 为假（值被更高优先级的来源压制）、`prohibitValueChange`（`PGC_POSTMASTER` 变量在重载配置时的路径）、以及 `reset_val` 回填路径里 `reset_extra` 恰好为 NULL 的场合。这些情况下正确的行为是**保持当前位图不变**，而不是把它置 0。少了这个守卫，一次被压制的赋值就会把审计静默关掉。
+**第二，`if (extra)` 的守卫不是防御性编程。** GUC 系统的注释明确写了"extra may not be set if the assignment is to be suppressed"：`set_config_option` 里 `newextra` 可能一路保持 NULL（check 未被调用、或被 `prohibitValueChange` 那条支路提前 `guc_free` 掉），此时 assign 仍会被调用。正确的行为是**保持当前位图不变**，而不是把它置 0。少了这个守卫，一次被压制的赋值就会把审计静默关掉——而 `auditLogBitmap` 是 0 与"审计在工作"在外部几乎无法区分。
 
 **第三（隐含），是整体赋值而不是按位累加。** `auditLogBitmap = *(int *) extra` 把整个 `int` 换掉。所以：
 
@@ -507,7 +507,7 @@ if (*conf->variable != newval ||
 
 最能说明"用新位图判断自己"的一对证据在同一个文件里紧挨着：`SET pgaudit.log = 'ALL, -MISC, MISC_SET';` 之后紧跟 `NOTICE: AUDIT: SESSION,82,1,MISC,SET,...`（新位图开着 `MISC_SET`，于是这条 `SET` 被记）；而末尾那句 `SET pgaudit.log = 'all,-misc_set';` 之后**什么都没有**（新位图恰好把 `MISC_SET` 清掉，于是这条 `SET` 自己落不进日志）。同一个命令、同样改的是 `MISC_SET` 位，一条留痕一条不留——差别全在赋值之后那一刻的位图值。
 
-第 4 步到第 6 步的中间值也值得看清。执行完第 4 步，累加器是 `0xFFFFFFFF`，此时如果 `SET` 的字符串到 `all` 就结束了，位图就是全开；第 5 步把它压到 `0xFFFFFFBB`——注意低字节是 `0xBB = 1011 1011`，第 2 位与第 6 位是 0，其余七位是 1；第 6 步补回第 6 位，低字节变成 `0xFB = 1111 1011`。所以"清两位再补一位"的净效果是：与 `0xFFFFFFFF` 相比只少了 `LOG_MISC` 那一位（`0x04`）。**这就是 `'all, -misc, misc_set'` 与 `'all'` 在位图上的全部差别**——一个 `0x04`。它看着微不足道，却正好是"`VACUUM` 记不记"与"`SET` 记不记"之间唯一能调的旋钮。
+第 4 步到第 6 步的中间值也值得看清。执行完第 4 步，累加器是 `0xFFFFFFFF`，此时如果 `SET` 的字符串到 `all` 就结束了，位图就是全开；第 5 步把它压到 `0xFFFFFFBB`——注意低字节是 `0xBB = 1011 1011`，第 2 位与第 6 位是 0，其余七位是 1；第 6 步补回第 6 位，低字节变成 `0xFB = 1111 1011`。所以"清两位再补一位"的净效果是：与 `0xFFFFFFFF` 相比只少了 `LOG_MISC` 那一位（`0x04`）。**这就是 `'all, -misc, misc_set'` 与 `'all'` 在位图上的全部差别**——一个 `0x04`。而这一位恰好只控制 `VACUUM`、`RESET`、`DISCARD` 这些"真·杂项"，`SET` 由第 6 位（`0x40`）控制、已被第三个 token 补回。所以那串看着自相矛盾的写法其实是精确的：**先清掉整个杂项家族，再单独把 `SET` 这一支要回来**——这是在只有九个 token 的前提下，表达"要 `SET` 记录、不要 `VACUUM` 噪音"的唯一方式。
 
 再看一次事务回滚的完整数据流，起点设为事务前位图是 `0x28`（`read, write`）：
 
