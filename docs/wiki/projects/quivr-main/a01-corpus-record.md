@@ -68,7 +68,7 @@ resp, err := client.Accept(ctx, quivr.Command{
 
 ### 上下游是谁
 
-- **上游**：`corpus.Service` 负责在提交之前确认 Corpus 存在、未归档、且 scope 覆盖它。`Service.accept` 第一件事就是 `scope.Require(corpus.ActionContentAccept)`，第二件是 `scope.Contains(c.Source.CorpusID)`，失败直接返回 `corpus.ErrNotFound`——注意是 NotFound 而不是 Forbidden，越界与不存在对调用方是同一个答案。之后才轮到 `s.Submissions.Accept`。
+- **上游**：提交路径上，`Service.accept` 第一件事是 `scope.Contains(c.Source.CorpusID)`，失败直接返回 `corpus.ErrNotFound`——注意是 NotFound 而不是 Forbidden，越界与不存在对调用方是同一个答案。单条提交走 `Service.Accept`（那里先 `scope.Require(corpus.ActionContentAccept)`），批量提交走 `Submitter.Accept`（动作检查在 `Service.Submit` 里对整批做一次）。**注意 `accept` 不检查 `archived`**：归档挡的是读、目录与投影授权，不是写。
 - **下游**：`SubmissionStore.acceptAttempt` 把命令落成 `accepted_revisions`（一次「预约」，此时还不是 Version）与 `ingestion_receipts`（Receipt），并往 outbox 里塞一条待派发记录。真正产出 Version 的是后台的 `Materialize`/`PreparePublication` → `MaterializationStore.Publish` → `preparePublication`。
 - **邻居**：`Withdrawal` 共用 `Source` 这套身份词汇，但走自己的 route family（`ingestion_receipts.route_family='withdrawal'`），并且**从不发布 Version**。它只把 `records.withdrawn` 置真并写一条 Tombstone。
 
@@ -83,7 +83,7 @@ resp, err := client.Accept(ctx, quivr.Command{
 | 字段 | json 标签 | 在哈希里 | 说明 |
 |---|---|---|---|
 | `CorpusID` | `corpus_id` | 是 | 同时是 `records.corpus_id` 外键，决定可见性边界 |
-| `Namespace` | `namespace` | 是 | 来源命名空间，`Record` 与 `LookupEntry` 都带着它 |
+| `Namespace` | `namespace` | 是 | 来源命名空间，落到 `records.namespace`，也参与可见性 grant 的键 |
 | `RecordKey` | `record_key` | 是 | 来源侧的主键，改了它等于换了一条 Record |
 
 `StableID(prefix, values...)` 的实现是把 `values` 做 `json.Marshal` 再 SHA-256，然后拼成 `prefix + "_" + hex`。它对参数顺序敏感——`(org, corpus, namespace, key)` 与 `(org, corpus, key, namespace)` 是两个不同的 id。所以全仓所有 `StableID("record", …)` 的调用点必须用同一套实参顺序，而它们确实只有两处：`submissions.go` 的 `acceptAttempt` 与 `withdrawAttempt`。这个「两处必须完全一致」的约束是隐式的，靠代码评审而不是类型系统维持。
@@ -164,7 +164,7 @@ if err := scope.Require(corpus.ActionContentAccept); err != nil { return Receipt
 return s.accept(ctx, scope, c, scope.Allows("content:read"))
 ```
 
-第一行清空连接器身份——**客户端永远不能自称是某个采集实例**，只有可信采集路径能在进 Service 之前把它设上。第二行查动作表：`ActionContentAccept` 要求 `content:write` 权限且 `allCorpora: false`，所以一个「能读所有 Corpus」的 key 不能往任何一个 Corpus 写。第三行算出 `reveal`，它决定返回的 Receipt 里带不带 `RecordID` 与 `VersionID`。
+第一行清空连接器身份——**客户端永远不能自称是某个采集实例**，只有可信采集路径能在进 `accept` 之前把它设上（`Submitter.Accept` 同样第一行清空它）。第二行查动作表：`ActionContentAccept` 要求 `content:write` 权限且 `allCorpora: false`，所以一个「能读所有 Corpus」的 key 不能往任何一个 Corpus 写。第三行算出 `reveal`，它决定返回的 Receipt 里带不带 `RecordID` 与 `VersionID`。
 
 `reveal` 这件事值得多说一句。它在 `accept` 的最后一段生效：
 
@@ -183,11 +183,11 @@ if !reveal { result.RecordID = ""; result.VersionID = ""; result.Availability = 
 - **`blob` + 未路由**：`resolveBlob` 真的把字节读进来，逐个校验：media type 必须是 `text/` 前缀、`BlobSource` 与 `Blobs` 都非 nil、读取后 `len(data)` 与 `verified.Blob.Size` 相等且 `Hash(data)` 与 `verified.Blob.SHA256` 相等。全部通过之后 `c.Content` 被替换成 `Text{Kind:"text", Text: string(verified)}`，同时 `Provenance["source_blob_ids"]` 记下原始 Blob id。这一步把「Blob 提交」降维成「文本提交」，后续路径完全一致。
 - **`manifest`**：`c.Manifest` 必须非空，然后 `validateManifest` → `CheckManifest` 逐 Part 检查，Blob Part 同样走 `verifyPartBlob` 并把校验和写回 `m.Parts[i].Content.BlobSHA256`（注释：「Preserve the verified checksum in the immutable canonical Manifest」）。
 
-四条路的共同点：**进 `Submissions.Accept` 之前，`c.Content` 一定是 `text` 或 `blob`，且任何 `blob` 都带着已核验的 `BlobSHA256`**。这条不变量让下游的 Version 身份不必再关心来源形态。
+四条路的共同点：**进 `Submissions.Accept` 之前，任何 `blob` 都已经带着已核验的 `BlobSHA256`，且 `Provenance["source_blob_ids"]` 已经记好了来源**。`manifest` 那条路的 `c.Content.Kind` 仍是 `"manifest"`（不降维），它靠 `c.Manifest` 承载全部 Part。这条不变量让下游的 Version 身份不必再关心「字节是从哪来的」。
 
 ### 第三步：CheckManifest 是结构规则的唯一权威
 
-`CheckManifest` 被两处调用：`validateManifest`（提交时）与插件契约运行器（`Plugin Contract Runner` 复用它，所以「过了 runner」等于「引擎会接受」）。它检查的东西按顺序是：
+`CheckManifest` 是这套结构规则的**唯一权威**，代价是它被四处复用：`Service.validateManifest`（提交时）、`plugins/connector.go`（校验采集侧声明的 Manifest 加附件）、`plugins/output.go`（校验归一化插件返回的 Manifest）、`plugins/protocol.go`（`ValidateNormalizerResponse` 里只做结构校验，`part` 回调传 nil）。它在 content.go 的注释里写明了这个意图：「The Plugin Contract Runner reuses this function so "passes the runner" means "the engine accepts it"」。它检查的东西按顺序是：
 
 1. `len(m.Parts) == 0` → `ErrInvalid`；
 2. `len(m.Parts) > maxManifestParts`（256）→ `ErrUnsupported`；
@@ -457,7 +457,7 @@ UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2 AND (de
 
 **误解八：以为越界的 Record 会返回 `Forbidden`。** `scope.Contains` 失败时返回的是 `corpus.ErrNotFound`。单条读（`scopedRecord`、`scopedVersion`）、批量读（`Lookup`）、提交（`accept` 的第一个检查）全都一样。这是刻意的：越权与不存在对调用方必须是同一个答案，否则 id 本身就成了信息泄漏。
 
-**误解九：以为归档的 Corpus 里的 Record 还是可读的。** `visibleCorpus` 在 `Record` 与 `Version` 的读路径上都会调，`c.Archived` 为真就返回 `ErrNotFound`。但注释也说了「Trusted workers still read retained content」——可信 worker 不走这条检查，否则归档会把在途工作卡死。
+**误解九：以为「归档的 Corpus」在每条路径上都返回同一个错误。** 三条路各不相同：`Record` 与 `Version` 的读路径走 `visibleCorpus`，`c.Archived` 为真返回 **`ErrNotFound`**（注释：「Public content reads respect archive visibility. Trusted workers still read retained content」）；目录路径走 `authorizeCatalog`，返回的是 **`corpus.ErrArchived`**（`publicerr.CorpusArchived`）；而 `accept` 的候选查重只看 `EXISTS(SELECT 1 FROM corpora …)`，**根本不看 `archived`**。所以向一个已归档的 Corpus 提交是能成功的——归档挡的是读与目录，不是写。
 
 **误解十：以为 `source_blob_ids` 是自由字段。** 内联正文路径**禁止**它非空（`ErrUnsupported`），manifest 路径要求每个 id 都经 `BlobSource.VerifiedBlob` 验过且 `verified.ID == id`，否则 `ErrUnverifiedBlob`。所以一个 manifest 不能凭空声称自己源自某个 Blob——那正是内联文本路径会拒绝的事，两条路必须一致。
 

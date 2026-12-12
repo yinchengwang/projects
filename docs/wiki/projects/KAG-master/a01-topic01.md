@@ -184,7 +184,7 @@ return chain
 
 这条路径与 `build()` 产出的 DAG 在语义上等价，但实现上毫无关系：它不读 `dag`，也不看 `_last`，组件顺序来自那个硬编码列表而不是 `>>` 的连接关系。**你如果自定义了一个类、想让它在非结构化链里"插到 vectorizer 前面"，只能靠这个列表的顺序，而不是靠你写 `>>` 的顺序**。两个地方各有一份顺序真相，这是这套设计里最需要小心的重复。
 
-<figure class="wiki-viz" data-viz="kag-chains-build-steps" data-kind="step-machine" data-title="build() 的逐段追加：起手 reader>>splitter，再按 extractor/vectorizer/post_processor/writer 是否为空逐段接上"></figure>
+<figure class="wiki-viz" data-viz="kag-chains-build-steps" data-kind="step-machine" data-title="build() 的逐段追加：起手 reader 与 splitter 无条件相接，再按 extractor/vectorizer/post_processor/writer 是否为空逐段接上"></figure>
 
 ## 一次操作里数据怎么变
 

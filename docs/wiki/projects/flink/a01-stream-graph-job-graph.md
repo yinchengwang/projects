@@ -65,7 +65,7 @@ refs:
 ### 上下游是谁
 
 - **上游**：`StreamGraphGenerator.generate()` 遍历用户注册的 `Transformation`，调 `transform(transformation)` 把每个变换翻译成 `StreamNode` 加 `StreamEdge`，写进 `StreamGraph.streamNodes` 与 `sources` 集合。`StreamGraph` 自己实现 `Pipeline` 接口，所以 `StreamGraph.getJobGraph(...)` 就是这一页的入口，它只有一行：`StreamingJobGraphGenerator.createJobGraph(userClassLoader, this, jobId, applicationId)`。
-- **下游**：`JobGraph` 被 `PackagedProgramUtils.createJobGraph` 补上 jar、classpath、savepoint 设置，然后交给 `ClusterClient` 提交。JobManager 拿到后由 `ExecutionGraphBuilder`/`DefaultExecutionGraphBuilder` 展开成 `ExecutionGraph`。
+- **下游**：`JobGraph` 被 `PackagedProgramUtils.createJobGraph` 补上 jar、classpath、savepoint 设置，然后交给 `ClusterClient` 提交。JobManager 拿到后由 `DefaultExecutionGraphBuilder` 展开成 `ExecutionGraph`。
 - **邻居**：`StreamGraphHasherV2` 是编译期的**第二个关键角色**。它沿 `StreamGraph` 做一次遍历，为每个 `StreamNode` 算一个确定性哈希；这个哈希同时是 `JobVertexID` 和每个算子的 `OperatorID` 的来源。没有它，同一个作业重启两次会得到两套 ID，savepoint 就对不上了。
 
 <figure class="wiki-viz" data-viz="flink-stream-graph-layers" data-kind="arch-layers" data-title="同一份程序在三层图里逐步具体化：StreamGraph 的节点与边、JobGraph 的顶点与产物、ExecutionGraph 的并发实例"></figure>
@@ -88,9 +88,9 @@ refs:
 | `jobVertexClass` | `Class<? extends TaskInvokable>` | `createJobVertex` | 决定 Task 类型（`SourceStreamTask` 还是 `OneInputStreamTask`） |
 | `minResources` / `preferredResources` | `ResourceSpec` | `createChainedMinResources` | 沿链合并成顶点的资源声明 |
 
-`jobVertexClass` 这个字段的名字有点误导：它不是 `JobVertex` 的类，而是**运行这个算子的 `TaskInvokable` 实现类**。`StreamGraph.addOperator` 里那个三参数重载会根据 `operatorFactory.isStreamSource()` 二选一：是源就给 `SourceStreamTask`，否则给 `OneInputStreamTask`。这个类最终通过 `jobVertex.setInvokableClass(...)` 落到 `JobVertex` 上，JobManager 靠它反射出真正要跑的 Task。
+`jobVertexClass` 这个字段的名字有点误导：它不是 `JobVertex` 的类，而是**运行这个算子的 `TaskInvokable` 实现类**。`StreamGraph.addOperator` 里接收 `StreamOperatorFactory` 的那个公开重载会根据 `operatorFactory.isStreamSource()` 二选一：是源就给 `SourceStreamTask`，否则给 `OneInputStreamTask`。这个类最终通过 `jobVertex.setInvokableClass(...)` 落到 `JobVertex` 上，JobManager 靠它反射出真正要跑的 Task。
 
-`StreamNode` 里还有两个容易看漏的编译期字段：`transformationUID` 和 `userHash`。它们不参与链合并，但当用户调过 `.uid(...)` 时，`StreamGraphUserHashHasher` 会用 `userHash` 生成一份**兼容旧版本**的哈希，跟 `StreamGraphHasherV2` 的主哈希一起塞进 `OperatorIDPair`。这就是「改了作业拓扑但没改 uid，savepoint 还能恢复」的技术底子。
+`StreamNode` 里还有两个容易看漏的编译期字段：`transformationUID` 和 `userHash`。它们不参与链合并，但当用户调过 `.uid(...)` 时，`StreamGraphUserHashHasher` 会把 `userHash` 里那段十六进制串直接反序列化成 `byte[]` 填进 `hashes`，跟 `StreamGraphHasherV2` 的主哈希一起塞进 `OperatorIDPair`。这就是「改了作业拓扑但没改 uid，savepoint 还能恢复」的技术底子。
 
 ### StreamEdge：一条有方向的、带交换语义的线
 
@@ -160,13 +160,13 @@ final Map<Integer, byte[]> hashes =
 this.jobVertexBuildContext = new JobVertexBuildContext(jobGraph, streamGraph, ...);
 ```
 
-`createAndInitializeJobGraph` 先把 `JobGraph` 的「作业级外壳」填好：作业名、`JobType`、`isDynamic`、近似本地恢复开关、`JobCheckpointingSettings`、savepoint 恢复设置、用户 artifact、用户 jar blob key、classpath、序列化的 `ExecutionConfig`、`JobConfiguration`、`JobStatusHook` 列表。这些字段全部是**从 `StreamGraph` 平移到 `JobGraph`**，一个都不改语义。
+`createAndInitializeJobGraph` 先把 `JobGraph` 的「作业级外壳」填好：作业名、`JobType`、`isDynamic`、近似本地恢复开关、`JobCheckpointingSettings`、savepoint 恢复设置、用户 artifact、用户 jar blob key、classpath、序列化的 `ExecutionConfig`、`jobConfiguration`、`JobStatusHook` 列表。这些字段全部是**从 `StreamGraph` 平移到 `JobGraph`**，一个都不改语义。
 
 然后算哈希。`StreamGraphHasherV2.traverseStreamGraphAndGenerateHashes` 返回 `Map<Integer, byte[]>`，键是 `StreamNode.id`、值是 16 字节。这个映射之后被 `JobVertexBuildContext.getHash(streamNodeId)` 反复取用：`createJobVertex` 拿它造 `JobVertexID`，`OperatorChainInfo.addNodeToChain` 拿它造 `OperatorID`。**一个哈希，两处消费**——这是顶点 ID 与算子 ID 天然对齐的原因。
 
 最后造 `JobVertexBuildContext`。这个类是整个编译过程的「黑板」：`jobGraph`、`streamGraph`、`chainInfosInOrder`、`chainedConfigs`、`jobVerticesInOrder`、`physicalEdgesInOrder`、`hashes`、`legacyHashes`、`defaultSlotSharingGroup` 全挂它身上，然后作为参数一路往下传。用黑板而不是成员变量，是为了让 `createChain` 这类静态方法也能参与——`StreamingJobGraphGenerator` 里有一半关键方法是 `static` 的，就是为了让 `AdaptiveGraphGenerator` 能复用同一套链构建逻辑。
 
-### 第二步：createJobGraph 的十二步是有依赖顺序的
+### 第二步：createJobGraph 的十三步是有依赖顺序的
 
 实例方法 `createJobGraph()` 从头到尾就是一个调用序列：
 
@@ -448,7 +448,7 @@ if (sourceNodeAttribute.isNoOutputUntilEndOfInput()) {
 }
 ```
 
-「输入结束前不产出」这个属性一旦置位，分区必然是阻塞的，而且**顺手把 `bufferTimeout` 改成 -1**——这是一个有副作用的判定函数，不只是查表。属性没置位才去看全局交换模式：`ALL_EDGES_BLOCKING` 全阻塞、`FORWARD_EDGES_PIPELINED` 只让 `ForwardPartitioner` 走流水线、`POINTWISE_EDGES_PIPELINED` 只让点对点走、`ALL_EDGES_PIPELINED` 全流水线、`ALL_EDGES_PIPELINED_APPROXIMATE` 走 `PIPELINED_APPROXIMATE`、两个 `HYBRID` 分支走混合。
+「输入结束前不产出」这个属性一旦置位，分区必然是阻塞的，而且**顺手把 `bufferTimeout` 改成 -1**——这是一个有副作用的判定函数，不只是查表。属性没置位才去看全局交换模式：`ALL_EDGES_BLOCKING` 全阻塞、`FORWARD_EDGES_PIPELINED` 只让 `ForwardPartitioner` 走流水线、`POINTWISE_EDGES_PIPELINED` 只让点对点走、`ALL_EDGES_PIPELINED` 全流水线、`ALL_EDGES_PIPELINED_APPROXIMATE` 走 `PIPELINED_APPROXIMATE`、两个 `ALL_EDGES_HYBRID_*` 分支走混合。
 
 这就是「批与流共享同一条编译链」的落点：`StreamGraph` 上带着 `JobType`（`STREAMING` 或 `BATCH`），它影响的是 `GlobalStreamExchangeMode` 的值，而后者只在这一个 switch 里被读。整条递归、整个 `createChain`、整个 `createJobVertex` 都不看 `JobType`。
 
@@ -570,14 +570,14 @@ if (sourceNodeAttribute.isNoOutputUntilEndOfInput()) {
 - [Apache Flink 官方仓库](https://github.com/apache/flink)：本文所有符号的出处。`StreamingJobGraphGenerator` 在 `flink-runtime` 模块的 `org.apache.flink.streaming.api.graph` 包下，与 `StreamGraph`、`StreamConfig`、`StreamNode`、`StreamEdge` 同包。
 - [Flink 官方文档：Operators / Chaining](https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/operators/overview/)：`ChainingStrategy` 的 `ALWAYS`/`NEVER`/`HEAD`/`HEAD_WITH_SOURCES` 四档语义，以及「算子链能减少序列化与线程切换」这条动机的官方表述。
 - [Flink 官方文档：Execution Configuration](https://nightlies.apache.org/flink/flink-docs-stable/docs/deployment/config/)：`ExecutionConfig.PARALLELISM_DEFAULT`、`bufferTimeout`、`GlobalStreamExchangeMode` 相关的配置项，本文第九步那个 switch 的输入来源。
-- [JIRA FLINK-30426 与 FLINK-29808 的讨论](https://issues.apache.org/jira/browse/FLINK-30426)：混合分区（`HYBRID_FULL` / `HYBRID_SELECTIVE`）与 `BLOCKING_PERSISTENT` 的引入动机，对应本文第七步的去重与降级逻辑。
+- [Flink 官方文档：Savepoints](https://nightlies.apache.org/flink/flink-docs-stable/docs/ops/state/savepoints/)：savepoint 靠稳定的算子 ID 定位状态，这正是本文「顶点 ID 用内容哈希」那条取舍的现实依据——哈希一变，历史 savepoint 就全部对不上位置。
 
 ## 与主核 / AI 的关系
 
 主核里也有「把用户写的逻辑编译成可调度单元」这件事，但没有一层显式的中间图。对照这一页，五条工程启示：
 
 1. **编译的产物要能被「只读地反查」。** `IntermediateDataSet` 存 `producer`、`JobVertex` 存 `results`、`JobEdge` 存 `source` 和 `target`——三个方向全通，所以拓扑排序、去重、UI 渲染都不需要全表扫描。给 agent 设计任何「编译产物」时，先问「下游要反查什么」，把反查指针提前放进结构里，比事后加索引便宜。
-2. **合并规则要写成可逐条核对的布尔表达式，不要写成「看起来相邻就合」。** `isChainableInput` 里那五个 `&&` 每一条都对应一个具体的失败场景。规则一旦变成「启发式」，调试就从「看哪个条件不满足」退化成「猜」。
+2. **合并规则要写成可逐条核对的布尔表达式，不要写成「看起来相邻就合」。** `isChainableInput` 里那四个条件每一条都对应一个具体的失败场景。规则一旦变成「启发式」，调试就从「看哪个条件不满足」退化成「猜」。
 3. **ID 的可复现性要在最上游就锁死。** `IntermediateDataSetID` 由「生产者 ID + 边 ID 哈希」拼成，`JobVertexID` 由内容哈希得到，两者都不含随机量。任何一处引入 `UUID.randomUUID()`，整条恢复链就废了。让 agent 生成这类代码时，要显式要求「所有 ID 必须由确定性输入派生」。
 4. **排序是为了可复现，不是为了正确。** `setChaining` 里那句 `sorted(Comparator.comparing(Map.Entry::getKey))` 对结果正确性毫无影响，但少了它，顶点顺序会随 JVM 变。凡是遍历 `HashMap` 之后要把结果写进有序结构的地方，都该显式排序——这不是洁癖，是让两次运行可比。
-5. **副作用的判定函数要标出来。** `determineUndefinedResultPartitionType` 一边返回分区类型、一边改 `edge.setBufferTimeout(...)`，名字里完全看不出它会写。这类函数是后来者的陷阱。写代码时要么把副作用拆出去，要么在名字里带上动词（`determineAndDisableBufferTimeout`），别让一个看起来纯的函数偷偷改状态。
+5. **副作用的判定函数要标出来。** `determineUndefinedResultPartitionType` 一边返回分区类型、一边改 `edge.setBufferTimeout(...)`，名字里完全看不出它会写。这类函数是后来者的陷阱。写代码时要么把副作用拆出去，要么在名字里带上动词，别让一个看起来纯的函数偷偷改状态。
