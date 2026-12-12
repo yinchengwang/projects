@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>StreamGraph、JobGraph 与 ExecutionGraph 的分层</title>
+<!-- viz: project=flink feature=stream-graph-job-graph
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#createJobGraph
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#setChaining
+     kind: arch-layers
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;
+    --l1:#2f6f8f;--l2:#8a5a2b;--l3:#3f7a52;--hot:#c2410c;--hots:#fff1e8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);
+       font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px;line-height:1.6}
+
+  .rail{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  .pill{font:11.5px/1 inherit;border:1px solid var(--line);border-radius:20px;
+        padding:7px 12px;background:#fff;color:#3d4b56;cursor:pointer;
+        font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .pill:hover{border-color:#a9c8d9}
+  .pill.on{background:#1b2430;border-color:#1b2430;color:#fff}
+
+  .band{border:1px solid var(--line);border-radius:9px;background:#fff;margin-bottom:9px;
+        overflow:hidden;transition:box-shadow .16s,border-color .16s}
+  .band.focus{border-color:#f0b48c;box-shadow:0 0 0 2px var(--hots) inset}
+  .bhead{display:flex;align-items:baseline;gap:8px;padding:6px 11px 4px;background:var(--paper);
+         border-bottom:1px solid var(--line)}
+  .bhead .nm{font:700 11.5px/1.2 Consolas,monospace}
+  .bhead .cn{font-size:11.5px;color:#4a5763}
+  .bhead .tag{margin-left:auto;font-size:10px;color:var(--muted)}
+  .b1 .nm{color:var(--l1)} .b2 .nm{color:var(--l2)} .b3 .nm{color:var(--l3)}
+  svg{display:block;width:100%;height:auto}
+
+  .ex{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+      padding:11px 13px;min-height:92px;margin-top:2px}
+  .ex .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .ex .b{font-size:12px;line-height:1.7}
+  .ex .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);
+         background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 8px;
+         display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#88939d;line-height:1.6}
+  .note b{color:#5b6b76}
+  .dim{opacity:.32}
+  .hl{filter:url(#glow)}
+</style>
+</head>
+<body>
+<h2>同一份程序，在三种图里各自长什么样</h2>
+<div class="sub">下三层是<b>同一段代码</b>的三次具体化。点上面的视角按钮，看哪一层多了东西、哪一层少了东西。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="band b1" id="band1">
+  <div class="bhead"><span class="nm">StreamGraph</span><span class="cn">节点是算子，边是带交换语义的线</span><span class="tag">7 个 StreamNode / 6 条 StreamEdge</span></div>
+  <svg viewBox="0 0 960 128" role="img" aria-label="StreamGraph 七个节点">
+    <defs>
+      <marker id="a1" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#8d9aa5"></path>
+      </marker>
+    </defs>
+    <g id="sgEdges" stroke="#8d9aa5" stroke-width="1.4" fill="none" marker-end="url(#a1)">
+      <path d="M116,52 L152,52"></path>
+      <path d="M250,52 L286,52"></path>
+      <path d="M384,52 L420,52" stroke="#c2410c" stroke-width="2.1" stroke-dasharray="5 3"></path>
+      <path d="M518,52 L554,52"></path>
+      <path d="M652,52 L688,52"></path>
+      <path d="M786,52 L822,52" stroke="#c2410c" stroke-width="2.1" stroke-dasharray="5 3"></path>
+    </g>
+    <g id="sgEdgeLbl" font-family="Consolas,monospace" font-size="9.5" fill="#7b8794">
+      <text x="398" y="34" text-anchor="middle" fill="#c2410c">hash</text>
+      <text x="800" y="34" text-anchor="middle" fill="#c2410c">p 4→8</text>
+    </g>
+    <g id="sgNodes"></g>
+    <g font-family="Consolas,monospace" font-size="9" fill="#98a4af">
+      <text x="20" y="112">chainIndex 1</text>
+      <text x="422" y="112">chainIndex 1</text>
+      <text x="824" y="112">chainIndex 1</text>
+    </g>
+  </svg>
+</div>
+
+<div class="band b2" id="band2">
+  <div class="bhead"><span class="nm">JobGraph</span><span class="cn">节点是链，边是产物加消费者</span><span class="tag">3 个 JobVertex / 2 个 IntermediateDataSet / 2 个 JobEdge</span></div>
+  <svg viewBox="0 0 960 128" role="img" aria-label="JobGraph 三个顶点">
+    <defs>
+      <marker id="a2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#8d9aa5"></path>
+      </marker>
+    </defs>
+    <g id="jgEdges" stroke="#8d9aa5" stroke-width="1.8" fill="none" marker-end="url(#a2)">
+      <path d="M330,52 L414,52"></path>
+      <path d="M730,52 L816,52"></path>
+    </g>
+    <g id="jgNodes"></g>
+    <g font-family="Consolas,monospace" font-size="9" fill="#98a4af">
+      <text x="338" y="96">ALL_TO_ALL · PIPELINED_BOUNDED</text>
+      <text x="738" y="96">POINTWISE · PIPELINED_BOUNDED</text>
+    </g>
+  </svg>
+</div>
+
+<div class="band b3" id="band3">
+  <div class="bhead"><span class="nm">ExecutionGraph</span><span class="cn">顶点按并行度展开，边展开成 N×M 份分区</span><span class="tag">1 + 4 + 8 = 13 个 ExecutionVertex</span></div>
+  <svg viewBox="0 0 960 128" role="img" aria-label="ExecutionGraph 并发实例">
+    <g id="egNodes"></g>
+    <g font-family="Consolas,monospace" font-size="9" fill="#98a4af">
+      <text x="20" y="112">并行度 1</text>
+      <text x="300" y="112">并行度 4</text>
+      <text x="700" y="112">并行度 8</text>
+    </g>
+  </svg>
+</div>
+
+<div class="ex" id="ex"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么同一份拓扑要有三张图。答案在「每一层多解决了什么」：
+  <code>StreamGraph</code> 保留你的对象，<code>JobGraph</code> 压成可序列化的调度单元，
+  <code>ExecutionGraph</code> 才把它按并行度摊成能被调度器逐个派发的实例。
+  三层之间是<b>单调减信息、单调加实例</b>。
+</div>
+
+<script>
+var L1 = [
+  {id:1,nm:"Source1",p:1},{id:2,nm:"Map",p:1},{id:3,nm:"Filter",p:1},
+  {id:4,nm:"Window",p:4},{id:5,nm:"Aggregate",p:4},{id:6,nm:"Map2",p:4},{id:7,nm:"Sink",p:8}
+];
+var CHAINS = [
+  {name:"Source1 -> Map -> Filter", nodes:[1,2,3], x:20,  w:300, par:1, chainIdx:"1 / 2 / 3"},
+  {name:"Window -> Aggregate -> Map2", nodes:[4,5,6], x:422, w:300, par:4, chainIdx:"1 / 2 / 3"},
+  {name:"Sink", nodes:[7], x:824, w:96, par:8, chainIdx:"1"}
+];
+
+var STEPS = [
+  { label:"三层全景", focus:0,
+    t:"三层不是三张不同的图，是同一份拓扑的三个投影",
+    b:"<b>StreamGraph</b>：7 个节点、6 条边，边上带着分区器与交换模式。<b>JobGraph</b>：3 个顶点、2 条跨链边。顶点数变少是因为链合并，边数变少是因为链内边消失了——它们退化成了同一个 StreamConfig 里的 chainedTaskConfig_ 条目。<b>ExecutionGraph</b>：13 个实例，是 JobGraph 按并行度展开的结果。",
+    s:"StreamGraph.getJobGraph() -> StreamingJobGraphGenerator.createJobGraph(...)" },
+  { label:"链内边去哪了", focus:1,
+    t:"链内边没有变成 JobEdge，它们变成了配置键",
+    b:"Source1→Map→Filter 这三条边在 JobGraph 里<b>一条都没有</b>。它们被 setOperatorChainedOutputsConfig 写成链头的 <code>chainedOutputs</code>，被 setTransitiveChainedTaskConfigs 写成链头的 <code>chainedTaskConfig_&lt;id&gt;</code>。运行时由 StreamTask 自己按 chainIndex 顺序调算子，不经过网络栈。",
+    s:"config.setChainedOutputs(chainableOutputs)  // 链内边在这里落地" },
+  { label:"跨链边变成什么", focus:2,
+    t:"一条跨链边 = 一份 IntermediateDataSet + 一条 JobEdge",
+    b:"Filter→Window 不可链（并行度 1≠4，且 keyBy 后分区器是 HashPartitioner）。它走 connect()：先在<b>生产者</b>身上 getOrCreateResultDataSet 造数据集，再在<b>消费者</b>身上 connectNewDataSetAsInput 造 JobEdge，最后 dataSet.addConsumer(edge) 把两边缝起来。同一条边在内存里有两份引用。",
+    s:"jobEdge = downStreamVertex.connectNewDataSetAsInput(headVertex, ALL_TO_ALL, ...)" },
+  { label:"并行度在哪层展开", focus:3,
+    t:"JobGraph 只记一个整数，ExecutionGraph 才把它摊成实例",
+    b:"createJobVertex 里 <code>jobVertex.setParallelism(parallelism)</code> 只写一个 int。真正的展开在 ExecutionGraph 构建时：每个 JobVertex 变 N 个 ExecutionVertex，每条 JobEdge 变 N×M 条 IntermediateResultPartition。所以 JobGraph 可以跨并行度复用，ExecutionGraph 不能。",
+    s:"jobVertex.setParallelism(streamNode.getParallelism());  // 只搬一个数" },
+  { label:"哪些东西没跟着走", focus:0,
+    t:"算子工厂、序列化器、闭包，全部压进 Configuration",
+    b:"StreamGraph 握着 StreamOperatorFactory、TypeSerializer 数组、用户闭包——这些不能跨进程传。编译期把它们序列化进每个 JobVertex 的 Configuration，JobManager 拿到的是一堆字节。这也是为什么 createJobGraph 要专门开一个名为 flink-operator-serialization-io 的线程池并行序列化，然后阻塞等全部完成。",
+    s:"serializeOperatorCoordinatorsAndStreamConfig(serializationExecutor, jobVertexBuildContext)" }
+];
+
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;");}
+
+function drawStreamGraph(focus){
+  var g = document.getElementById("sgNodes");
+  var out = [];
+  L1.forEach(function(n){
+    var x = 20 + (n.id - 1) * 134;
+    var inFocus = focus === 0 || focus === 4 ||
+      (focus === 1 && n.id <= 3) || (focus === 2 && (n.id === 3 || n.id === 4)) ||
+      (focus === 3 && n.id >= 4);
+    var col = n.id <= 3 ? "#2f6f8f" : (n.id <= 6 ? "#3f7a52" : "#8a5a2b");
+    out.push('<g class="' + (inFocus ? "" : "dim") + '">');
+    out.push('<rect x="' + x + '" y="30" width="96" height="44" rx="6" fill="' + (inFocus ? "#eef4f8" : "#f4f6f8") +
+      '" stroke="' + col + '" stroke-width="' + (inFocus ? 1.8 : 1) + '"></rect>');
+    out.push('<text x="' + (x + 48) + '" y="49" text-anchor="middle" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="' + col + '">' + esc(n.nm) + '</text>');
+    out.push('<text x="' + (x + 48) + '" y="65" text-anchor="middle" font-family="Consolas,monospace" font-size="9" fill="#7b8794">p=' + n.p + ' · id=' + n.id + '</text>');
+    out.push('</g>');
+  });
+  g.innerHTML = out.join("");
+}
+
+function drawJobGraph(focus){
+  var g = document.getElementById("jgNodes");
+  var out = [];
+  CHAINS.forEach(function(c, i){
+    var inFocus = focus === 0 || focus === 2 || focus === 3 || focus === 4;
+    var col = i === 0 ? "#2f6f8f" : (i === 1 ? "#3f7a52" : "#8a5a2b");
+    out.push('<g class="' + (inFocus ? "" : "dim") + '">');
+    out.push('<rect x="' + c.x + '" y="26" width="' + c.w + '" height="52" rx="7" fill="#eef4f8" stroke="' + col + '" stroke-width="1.8"></rect>');
+    out.push('<text x="' + (c.x + 10) + '" y="47" font-family="Consolas,monospace" font-size="10" font-weight="700" fill="' + col + '">' + esc(c.name) + '</text>');
+    out.push('<text x="' + (c.x + 10) + '" y="66" font-family="Consolas,monospace" font-size="9" fill="#7b8794">JobVertex p=' + c.par + ' · chainIndex ' + c.chainIdx + '</text>');
+    out.push('</g>');
+  });
+  g.innerHTML = out.join("");
+}
+
+function drawExecutionGraph(focus){
+  var g = document.getElementById("egNodes");
+  var out = [];
+  // 并行度 1
+  out.push('<rect x="20" y="40" width="70" height="30" rx="5" fill="' + (focus === 3 || focus === 0 ? "#eef4f8" : "#f4f6f8") + '" stroke="#2f6f8f"></rect>');
+  out.push('<text x="55" y="59" text-anchor="middle" font-family="Consolas,monospace" font-size="9.5" fill="#2f6f8f">v0</text>');
+  // 并行度 4
+  for (var i = 0; i < 4; i++) {
+    var x = 300 + i * 62;
+    out.push('<rect x="' + x + '" y="36" width="52" height="38" rx="5" fill="' + (focus === 3 || focus === 0 ? "#eef7ef" : "#f4f6f8") + '" stroke="#3f7a52"></rect>');
+    out.push('<text x="' + (x + 26) + '" y="60" text-anchor="middle" font-family="Consolas,monospace" font-size="9.5" fill="#3f7a52">v' + i + '</text>');
+  }
+  // 并行度 8
+  for (var j = 0; j < 8; j++) {
+    var x2 = 700 + j * 29;
+    out.push('<rect x="' + x2 + '" y="38" width="24" height="34" rx="4" fill="' + (focus === 3 || focus === 0 ? "#fbf1e6" : "#f4f6f8") + '" stroke="#8a5a2b"></rect>');
+    out.push('<text x="' + (x2 + 12) + '" y="59" text-anchor="middle" font-family="Consolas,monospace" font-size="8" fill="#8a5a2b">' + j + '</text>');
+  }
+  // 展开线
+  out.push('<g stroke="#c9d3db" stroke-width="1" fill="none">');
+  out.push('<path d="M90,55 L296,55"></path>');
+  out.push('<path d="M550,55 L696,55"></path>');
+  out.push('</g>');
+  g.innerHTML = out.join("");
+}
+
+var index = 0;
+function render(){
+  var s = STEPS[index];
+  drawStreamGraph(s.focus);
+  drawJobGraph(s.focus);
+  drawExecutionGraph(s.focus);
+  document.getElementById("band1").className = "band b1" + (s.focus <= 2 || s.focus === 4 ? " focus" : "");
+  document.getElementById("band2").className = "band b2" + (s.focus === 2 || s.focus === 3 || s.focus === 0 || s.focus === 4 ? " focus" : "");
+  document.getElementById("band3").className = "band b3" + (s.focus === 3 ? " focus" : "");
+  document.getElementById("ex").innerHTML =
+    '<div class="t">' + esc(s.t) + '</div>' +
+    '<div class="b">' + s.b + '</div>' +
+    '<div class="s">' + esc(s.s) + '</div>';
+  var rail = document.getElementById("rail");
+  Array.prototype.forEach.call(rail.children, function(el, i){
+    el.className = "pill" + (i === index ? " on" : "");
+  });
+}
+
+var rail = document.getElementById("rail");
+STEPS.forEach(function(s, i){
+  var b = document.createElement("button");
+  b.type = "button";
+  b.className = "pill";
+  b.textContent = s.label;
+  b.addEventListener("click", function(){ index = i; render(); });
+  rail.appendChild(b);
+});
+
+render();
+window.__viz = {
+  layers: ["StreamGraph", "JobGraph", "ExecutionGraph"],
+  chains: CHAINS, nodes: L1, steps: STEPS,
+  go: function(i){ index = i; render(); },
+  get: function(){ return index; }
+};
+</script>
+</body>
+</html>

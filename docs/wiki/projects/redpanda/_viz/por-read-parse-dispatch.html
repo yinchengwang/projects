@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次读事务的往返：parse_size 先于 parse_header</title>
+<!-- viz: project=redpanda feature=process-one-request
+     source: src/v/kafka/server/connection_context.cc#process_one_request
+     source: src/v/kafka/protocol/flex_versions.cc#parse_size
+     source: src/v/kafka/server/protocol_utils.cc#parse_header
+     source: src/v/kafka/server/connection_context.cc#dispatch_method_once
+     kind: sequence-diagram
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#12222b;--muted:#5d7480;--line:#dde7ec;--bg:#fff;--paper:#f6fafb;
+    --life:#b9d2dc;--act:#eaf3f7;--act-line:#a9c6d3;--accent:#0d6b7a;--hot:#0d6b7a;
+    --back:#c25a45;--warn:#b0762a;--ok:#1f7a52;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px;letter-spacing:.2px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .sub code{background:var(--paper);padding:0 3px;border-radius:3px;font-size:11px}
+
+  .wrap{display:flex;gap:14px;align-items:flex-start}
+  .stage{flex:1 1 auto;min-width:0;background:var(--paper);border:1px solid var(--line);
+         border-radius:8px;padding:8px 6px}
+  svg{display:block;width:100%;height:auto}
+
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.2}
+  .actor text{font-size:10.5px;fill:#12414b;font-weight:600}
+  .actor.on rect{fill:#d3e9f0;stroke:var(--accent);stroke-width:1.8}
+  .actor.dim{opacity:.4}
+  .msg{stroke:#7fa3ae;stroke-width:1.3;fill:none;marker-end:url(#ar)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#ar-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.6}
+  .msg.dim{opacity:.22}
+  .msg-lab{font-size:9.5px;fill:#3f6069}
+  .msg-lab.back{fill:var(--back)}
+  .msg-lab.hot{fill:#0a5561;font-weight:600}
+  .num-bg{fill:#849aa2}
+  .num-bg.hot{fill:var(--hot)}
+  .num{font-size:8.5px;fill:#fff}
+  .band{fill:rgba(13,107,122,.055)}
+
+  .panel{flex:0 0 268px;background:var(--paper);border:1px solid var(--line);
+         border-radius:8px;padding:10px 12px}
+  .step-no{font-size:10.5px;color:var(--muted);letter-spacing:.6px}
+  .step-t{font-size:13px;font-weight:600;margin:2px 0 6px;color:#0a4a55}
+  .kv{display:grid;grid-template-columns:66px 1fr;gap:3px 8px;font-size:11.5px;margin-bottom:8px}
+  .kv b{color:var(--muted);font-weight:500}
+  .kv code{font-size:11px;background:#fff;border:1px solid var(--line);border-radius:3px;
+           padding:0 3px;word-break:break-all}
+  .note{font-size:11.5px;color:#2b4a53;line-height:1.55;border-left:2px solid var(--accent);
+        padding-left:8px;margin-top:6px}
+  .tag{display:inline-block;font-size:10px;padding:0 5px;border-radius:9px;
+       background:#e3eef2;color:#0a4a55;margin-right:4px}
+  .tag.warn{background:#f7ecd9;color:#7a5117}
+  .tag.ok{background:#e0f0e7;color:#175f3f}
+
+  .ctl{display:flex;gap:6px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;padding:3px 9px;border-radius:5px;cursor:pointer;
+         border:1px solid var(--act-line);background:#fff;color:#12414b}
+  button:hover{background:#eaf3f7}
+  button.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.pri:hover{background:#0a5a67}
+  .dots{display:flex;gap:4px;margin-left:2px}
+  .dot{width:15px;height:15px;border-radius:50%;background:#cfdee4;cursor:pointer;
+       font-size:8.5px;color:#fff;display:flex;align-items:center;justify-content:center}
+  .dot.on{background:var(--accent)}
+  .dot:hover{outline:1.5px solid #9cc3ce}
+</style>
+</head>
+<body>
+<h2>一次读事务的往返：parse_size 先于 parse_header</h2>
+<div class="sub">同一份不可信输入，被三段读拆开消费：<code>read_exactly(4)</code> 判上限、<code>read_exactly(10)</code> 开头、剩余量减法才读 body。点步骤看每步读了多少字节、连接是否还活着。</div>
+
+<div class="wrap">
+  <div class="stage"><svg id="svg" viewBox="0 0 720 470" role="img" aria-label="请求读取时序"></svg></div>
+  <div class="panel">
+    <div class="step-no" id="sno">STEP 1 / 9</div>
+    <div class="step-t" id="stitle">—</div>
+    <div class="kv" id="skv"></div>
+    <div class="note" id="snote"></div>
+    <div class="ctl">
+      <button id="prev">上一步</button>
+      <button id="next" class="pri">下一步</button>
+      <button id="reset">重置</button>
+      <div class="dots" id="dots"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var ACTORS = [
+    { id: "ctx",  label: "process_one_request", x: 82 },
+    { id: "size", label: "protocol::parse_size", x: 240 },
+    { id: "hdr",  label: "parse_header", x: 400 },
+    { id: "disp", label: "dispatch_method_once", x: 570 }
+  ];
+
+  // 每条 msg: from/to 是 actor 索引, dir 0=向右 1=向左(回执), label, note 行
+  var STEPS = [
+    {
+      t: "process() 先问还该不该读",
+      msgs: [ { f: 0, t: 0, self: "is_finished_parsing()", label: "eof || abort_requested" } ],
+      kv: [["读入累计", "0 字节"], ["sz", "—"], ["连接", "存活"]],
+      note: "循环入口。条件为真就 break，所以退出读循环不需要任何异常。"
+    },
+    {
+      t: "parse_size 读 4 字节长度前缀",
+      msgs: [ { f: 0, t: 1, label: "read_exactly(4)", hot: true },
+              { f: 1, t: 0, back: true, label: "optional<size_t> 41" } ],
+      kv: [["读入累计", "4 字节"], ["sz", "41"], ["分配", "4 字节栈缓冲"]],
+      note: "读到 0 字节返回 nullopt；读到不足 4 字节则由 consume_to 抛 out_of_range。"
+    },
+    {
+      t: "超限判断发生在解析之前",
+      msgs: [ { f: 0, t: 0, self: "sz > 100 MiB ?", label: "41 < 100 MiB", hot: true } ],
+      kv: [["读入累计", "4 字节"], ["sz", "41"], ["判定", "通过"]],
+      note: "这一步只用那 4 个字节里的值。换成 200 MiB 就在这里抛 invalid_request_error，body 一字节没碰。"
+    },
+    {
+      t: "SASL v0 三条件判断为假",
+      msgs: [ { f: 0, t: 0, self: "sasl && authenticate && handshake_v0", label: "sasl() 为空" } ],
+      kv: [["读入累计", "4 字节"], ["sz", "41"], ["分支", "走正常路径"]],
+      note: "三条件全真才会掉头去 handle_auth_v0。这里连接没启用 SASL，第一项就短路了。"
+    },
+    {
+      t: "parse_header 读定长 10 字节",
+      msgs: [ { f: 0, t: 2, label: "parse_header(input, 41)", hot: true },
+              { f: 2, t: 1, label: "read_exactly(10)" },
+              { f: 2, t: 0, back: true, label: "key 3 / ver 1 / corr 42" } ],
+      kv: [["读入累计", "14 字节"], ["sz", "41"], ["固定区", "10 字节已解"]],
+      note: "read_exactly 不看 sz，固定读 request_header_size。读空则 src.eof() 为真、返回 nullopt。"
+    },
+    {
+      t: "client_id 按长度读第二段",
+      msgs: [ { f: 2, t: 1, label: "read_exactly(7)" },
+              { f: 2, t: 2, self: "validate_utf8 / validate_no_control", label: "rdkafka 通过" } ],
+      kv: [["读入累计", "21 字节"], ["sz", "41"], ["client_id", "7 字节"]],
+      note: "长度字段三分支：-1 缺席、0 空串、正数读字节、其他负数额抛 malformed_header_exception。"
+    },
+    {
+      t: "flexible 判定决定要不要读 tag 段",
+      msgs: [ { f: 2, t: 2, self: "is_api_in_schema / is_flexible_request", label: "version 1 < min_flexible" } ],
+      kv: [["读入累计", "21 字节"], ["sz", "41"], ["tags_size_bytes", "0"]],
+      note: "非 flexible 就完全不动输入流。tags_size_bytes 保持 0，后面的减法靠它对齐。"
+    },
+    {
+      t: "dispatch 里算剩余量，才读 body",
+      msgs: [ { f: 0, t: 3, label: "dispatch_method_once(hdr, 41)", hot: true },
+              { f: 3, t: 3, self: "remaining = 41-10-7-0", label: "= 24" },
+              { f: 3, t: 1, label: "read_iobuf_exactly(24)" } ],
+      kv: [["读入累计", "45 字节"], ["sz", "41"], ["body", "24 字节"]],
+      note: "三个被减项各自是解析阶段实际消费的字节数。算错一个，body 就读到下一条请求的地盘上。"
+    },
+    {
+      t: "构造 request_context，交给协议处理",
+      msgs: [ { f: 3, t: 3, self: "request_context(self, rres, hdr, iobuf, delay)", label: "header 移动进去" },
+              { f: 3, t: 0, back: true, label: "co_return" } ],
+      kv: [["读入累计", "45 字节"], ["sz", "41"], ["连接", "存活"]],
+      note: "至此一次读事务结束。header 被 move 进 request_context，输入流交还给下一轮 process()。"
+    }
+  ];
+
+  var Y0 = 92, GAP = 40;
+  var svg = document.getElementById("svg");
+  var idx = 0;
+
+  function arrowDefs() {
+    return '<defs>'
+      + '<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">'
+      + '<path d="M0,0 L10,5 L0,10 z" fill="#7fa3ae"/></marker>'
+      + '<marker id="ar-back" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">'
+      + '<path d="M0,0 L10,5 L0,10 z" fill="#c25a45"/></marker>'
+      + '</defs>';
+  }
+
+  function render() {
+    var active = {};
+    STEPS[idx].msgs.forEach(function (m) { active[m.f] = 1; active[m.t] = 1; });
+
+    var out = [arrowDefs()];
+
+    // 激活带
+    out.push('<rect class="band" x="0" y="0" width="720" height="' + (Y0 + (idx + 1) * GAP + 6) + '"/>');
+
+    // actor 头
+    ACTORS.forEach(function (a, i) {
+      var cls = "actor" + (active[i] ? " on" : (idx >= 0 ? "" : " dim"));
+      out.push('<g class="' + cls + '">');
+      out.push('<rect x="' + (a.x - 62) + '" y="14" width="124" height="34" rx="5"/>');
+      out.push('<text x="' + a.x + '" y="35" text-anchor="middle">' + a.label + '</text>');
+      out.push('</g>');
+      out.push('<line class="life" x1="' + a.x + '" y1="48" x2="' + a.x + '" y2="' + (Y0 + 9 * GAP) + '"/>');
+    });
+
+    // 消息
+    STEPS.forEach(function (st, si) {
+      var y = Y0 + si * GAP;
+      var done = si <= idx;
+      st.msgs.forEach(function (m, mi) {
+        var cls = "msg" + (m.back ? " back" : "") + (m.hot && done ? " hot" : "") + (done ? "" : " dim");
+        var lab = "msg-lab" + (m.back ? " back" : "") + (m.hot && done ? " hot" : "");
+        var yy = y + (m.self ? 0 : (mi * 9));
+
+        if (m.self) {
+          var a = ACTORS[m.f];
+          out.push('<path class="' + cls + '" d="M' + (a.x - 16) + ',' + yy
+            + ' h46 v13 h-46" stroke-dasharray="3 2"/>');
+          out.push('<text class="' + lab + '" x="' + (a.x + 34) + '" y="' + (yy - 3) + '">' + m.label + '</text>');
+        } else {
+          var f = ACTORS[m.f], t = ACTORS[m.t];
+          var x1 = f.x, x2 = t.x;
+          if (x2 < x1) { var tmp = x1; x1 = x2; x2 = tmp; }
+          out.push('<line class="' + cls + '" x1="' + x1 + '" y1="' + yy + '" x2="' + (x2 - 3) + '" y2="' + yy + '"/>');
+          out.push('<text class="' + lab + '" x="' + ((x1 + x2) / 2) + '" y="' + (yy - 4)
+            + '" text-anchor="middle">' + m.label + '</text>');
+        }
+      });
+
+      // 序号圆
+      out.push('<circle class="num-bg' + (si === idx ? " hot" : "") + '" cx="22" cy="' + y + '" r="9"/>');
+      out.push('<text class="num" x="22" y="' + (y + 3) + '" text-anchor="middle">' + (si + 1) + '</text>');
+    });
+
+    svg.innerHTML = out.join("");
+    paint();
+  }
+
+  function paint() {
+    var st = STEPS[idx];
+    document.getElementById("sno").textContent = "STEP " + (idx + 1) + " / " + STEPS.length;
+    document.getElementById("stitle").textContent = st.t;
+    document.getElementById("skv").innerHTML = st.kv.map(function (r) {
+      return "<b>" + r[0] + "</b><code>" + r[1] + "</code>";
+    }).join("");
+    document.getElementById("snote").textContent = st.note;
+
+    var dots = document.getElementById("dots");
+    dots.innerHTML = "";
+    STEPS.forEach(function (_, i) {
+      var d = document.createElement("div");
+      d.className = "dot" + (i === idx ? " on" : "");
+      d.textContent = i + 1;
+      d.setAttribute("data-go", i);
+      dots.appendChild(d);
+    });
+  }
+
+  function go(i) {
+    idx = Math.max(0, Math.min(STEPS.length - 1, i));
+    render();
+  }
+
+  document.getElementById("prev").addEventListener("click", function () { go(idx - 1); });
+  document.getElementById("next").addEventListener("click", function () { go(idx + 1); });
+  document.getElementById("reset").addEventListener("click", function () { go(0); });
+  document.getElementById("dots").addEventListener("click", function (e) {
+    var g = e.target.getAttribute("data-go");
+    if (g !== null) { go(parseInt(g, 10)); }
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowRight") { go(idx + 1); }
+    if (e.key === "ArrowLeft") { go(idx - 1); }
+  });
+
+  window.__viz = {
+    steps: STEPS.length,
+    go: go,
+    get: function () { return idx; },
+    state: function () { return { step: idx + 1, title: STEPS[idx].t, bytesRead: STEPS[idx].kv[0][1] }; }
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Transformation 到 StreamNode 到 JobVertex 的指向</title>
+<!-- viz: project=flink feature=stream-graph-job-graph
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#createChain
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#isChainable
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamGraph.java#addEdge
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;
+    --keep:#2f6f8f;--cut:#c2410c;--chain:#3f7a52;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);
+       font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+  .rail{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .pill{font:11.5px/1 "Segoe UI","Microsoft YaHei",sans-serif;border:1px solid var(--line);
+        border-radius:20px;padding:7px 12px;background:#fff;color:#3d4b56;cursor:pointer}
+  .pill:hover{border-color:#a9c8d9}
+  .pill.on{background:#1b2430;border-color:#1b2430;color:#fff}
+  .stage{border:1px solid var(--line);border-radius:9px;background:#fff;padding:4px 0 0}
+  svg{display:block;width:100%;height:auto}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;color:#6b7883;
+          padding:6px 12px 9px}
+  .legend i{display:inline-block;width:22px;height:0;border-top:2px solid;vertical-align:middle;
+            margin-right:4px}
+  .ex{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+      padding:11px 13px;min-height:96px;margin-top:10px}
+  .ex .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .ex .b{font-size:12px;line-height:1.7}
+  .ex .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;
+         border:1px solid var(--line);border-radius:5px;padding:4px 8px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#88939d;line-height:1.6}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>七个 StreamNode 怎么折成三个 JobVertex</h2>
+<div class="sub">同一张 StreamGraph，逐条边判 <code>isChainable</code>。蓝色实线是可链边（链内边，最终消失），橙色虚线是不可链边（变成 IntermediateDataSet + JobEdge）。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="stage">
+  <svg viewBox="0 0 960 300" role="img" aria-label="StreamNode 到 JobVertex 的折叠">
+    <defs>
+      <marker id="mk" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#8d9aa5"></path>
+      </marker>
+      <marker id="mkc" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#c2410c"></path>
+      </marker>
+    </defs>
+
+    <g font-family="Consolas,monospace" font-size="9.5" fill="#98a4af">
+      <text x="14" y="20">StreamGraph（7 节点 / 6 边）</text>
+    </g>
+
+    <g id="edges" fill="none" stroke-width="1.6" marker-end="url(#mk)"></g>
+    <g id="edgeLbl" font-family="Consolas,monospace" font-size="9" fill="#7b8794"></g>
+    <g id="nodes"></g>
+
+    <g id="chainBoxes" fill="none"></g>
+    <g id="chainLbl" font-family="Consolas,monospace" font-size="9.5"></g>
+
+    <g font-family="Consolas,monospace" font-size="9.5" fill="#98a4af">
+      <text x="14" y="274">JobGraph（3 顶点 / 2 数据集 / 2 边）</text>
+    </g>
+    <g id="jv"></g>
+    <g id="jvEdges" fill="none" stroke="#c2410c" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#mkc)"></g>
+    <g id="dsLbl" font-family="Consolas,monospace" font-size="9" fill="#c2410c"></g>
+  </svg>
+  <div class="legend">
+    <span><i style="border-color:#2f6f8f"></i>可链边 → 写进 chainedOutputs</span>
+    <span><i style="border-color:#c2410c;border-top-style:dashed"></i>不可链边 → connect()</span>
+    <span><i style="border-color:#3f7a52"></i>链边界（一个 JobVertex）</span>
+  </div>
+</div>
+
+<div class="ex" id="ex"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：合并的边界在哪里。答案不是「相邻就能合」，而是
+  <code>isChainableInput</code> 里五个条件全真：下游单输入、槽共享组相同、
+  两个算子的 <code>ChainingStrategy</code> 允许、并行度与 <code>maxParallelism</code> 相等、
+  分区器是 <code>ForwardPartitioner</code> 且交换模式不是 <code>BATCH</code>。
+  任何一条不满足，那条边就从「链内边」变成「跨链边」。
+</div>
+
+<script>
+// 七个 StreamNode，坐标与三条链的分组
+var NODES = [
+  {id:1, nm:"Source",   x:30,  y:56, p:1, chain:0},
+  {id:2, nm:"Map",      x:164, y:56, p:1, chain:0},
+  {id:3, nm:"Filter",   x:298, y:56, p:1, chain:0},
+  {id:4, nm:"Window",   x:432, y:56, p:4, chain:1},
+  {id:5, nm:"Aggregate",x:566, y:56, p:4, chain:1},
+  {id:6, nm:"Map2",     x:700, y:56, p:4, chain:1},
+  {id:7, nm:"Sink",     x:834, y:56, p:8, chain:2}
+];
+var W = 108, H = 44;
+
+var EDGES = [
+  {from:1,to:2, chainable:true,  why:"Forward, p 1=1"},
+  {from:2,to:3, chainable:true,  why:"Forward, p 1=1"},
+  {from:3,to:4, chainable:false, why:"Hash, p 1≠4"},
+  {from:4,to:5, chainable:true,  why:"Forward, p 4=4"},
+  {from:5,to:6, chainable:true,  why:"Forward, p 4=4"},
+  {from:6,to:7, chainable:false, why:"p 4≠8"}
+];
+
+var CHAINS = [
+  {x:20,  w:394, nm:"JobVertex#1", name:"Source -> Map -> Filter", par:1},
+  {x:422, w:394, nm:"JobVertex#2", name:"Window -> Aggregate -> Map2", par:4},
+  {x:824, w:118, nm:"JobVertex#3", name:"Sink", par:8}
+];
+
+var STEPS = [
+  { cut:6,
+    t:"全景：先看折完之后的样子",
+    b:"上面是七个 <code>StreamNode</code> 与六条 <code>StreamEdge</code>，下面是三个 <code>JobVertex</code> 与两条跨链边。三条绿色虚线框是链的边界，它们直接决定了 <code>JobGraph</code> 里有几个顶点。<b>链内边一条都没有留下</b>，它们退化成了链头的 <code>chainedOutputs</code> 与 <code>chainedTaskConfig_&lt;id&gt;</code> 配置项；只有两条跨链边变成了 <code>IntermediateDataSet</code> 加 <code>JobEdge</code>。接下来四步逐条说明那三条边界是怎么判出来的。",
+    s:"JobGraph: 3 个 JobVertex / 2 个 IntermediateDataSet / 2 个 JobEdge" },
+  { cut:0,
+    t:"第 1 步：先问「下游是不是只有一个输入」",
+    b:"<code>isChainable</code> 的第一句是 <code>downStreamVertex.getInEdges().size() == 1</code>。这一条在 <code>isChainableInput</code> 之前，读代码时最容易漏——一个有两条输入的 <code>TwoInputStreamTask</code>，它的主输入边永远不可链，因为合并之后两个上游得跑同一个线程，而 StreamConfig 的输入模型表达不了「这个输入来自同线程的另一个算子」。本例七个节点都是单输入，这一关全过。",
+    s:"return downStreamVertex.getInEdges().size() == 1 && isChainableInput(edge, streamGraph, ...)" },
+  { cut:2,
+    t:"第 2 步：Filter→Window 断链，因为并行度变了",
+    b:"第 3 条边被切成不可链：<code>keyBy</code> 之后分区器是 <code>HashPartitioner</code>（不是 Forward），而且并行度从 1 变成 4。<code>areOperatorsChainable</code> 最后一句是 <code>isChainable &= upStreamVertex.getParallelism() == downStreamVertex.getParallelism()</code>，一假全假。这条边于是进 <code>nonChainableOutputs</code> 那一堆。",
+    s:"isChainable &= upStreamVertex.getParallelism() == downStreamVertex.getParallelism()" },
+  { cut:4,
+    t:"第 3 步：Map2→Sink 也断链，这次只因为并行度",
+    b:"第 6 条边的分区器是 Forward、交换模式是流式，前四条全过，栽在并行度 4≠8。注意这里断链的判据是「并行度相等」而不是「并行度是 1」——两个并行度 4 的算子照样能合，只要它们相等。合并的前提是「同一份槽里的同一个线程处理同一对 subtask」，并行度不同就配不出这个对应关系。",
+    s:"isChainableInput: upstream.isSameSlotSharingGroup(downstream) && areOperatorsChainable(...) && arePartitionerAndExchangeModeChainable(...)" },
+  { cut:6,
+    t:"第 4 步：两条跨链边各变成一份数据集",
+    b:"跨链边在 <code>setAllVertexNonChainedOutputsConfigs</code> 里走 <code>connect</code>：<code>getOrCreateResultDataSet</code> 在<b>生产者</b>身上建 <code>IntermediateDataSet</code>，<code>connectNewDataSetAsInput</code> 在<b>消费者</b>身上建 <code>JobEdge</code>，<code>dataSet.addConsumer(edge)</code> 把两边缝起来。数据集 ID 是 <code>new IntermediateDataSetID(jobVertexId, edgeId.hashCode())</code>——确定性拼出来的，不含随机量。",
+    s:"IntermediateDataSetID dataSetId = new IntermediateDataSetID(jobVertexId, consumerEdge.getEdgeId().hashCode())" }
+];
+
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+function render(){
+  var s = STEPS[index];
+  var edges = [], lbl = [], nodes = [];
+
+  EDGES.forEach(function(e, i){
+    var a = NODES[e.from - 1], b = NODES[e.to - 1];
+    var x1 = a.x + W, x2 = b.x;
+    var hot = (i < s.cut);
+    if (e.chainable) {
+      edges.push('<path d="M' + x1 + ',' + (a.y + H / 2) + ' L' + x2 + ',' + (b.y + H / 2) +
+        '" stroke="' + (hot ? "#2f6f8f" : "#cfd8df") + '" stroke-width="' + (hot ? 2 : 1.4) + '"></path>');
+    } else {
+      edges.push('<path d="M' + x1 + ',' + (a.y + H / 2) + ' L' + x2 + ',' + (b.y + H / 2) +
+        '" stroke="' + (hot ? "#c2410c" : "#e5cfc2") + '" stroke-width="' + (hot ? 2.2 : 1.4) +
+        '" stroke-dasharray="5 3" marker-end="url(#' + (hot ? "mkc" : "mk") + ')"></path>');
+    }
+    lbl.push('<text x="' + ((x1 + x2) / 2) + '" y="' + (a.y - 5) + '" text-anchor="middle" fill="' +
+      (hot ? (e.chainable ? "#2f6f8f" : "#c2410c") : "#b3bec7") + '">' + esc(e.why) + '</text>');
+  });
+
+  NODES.forEach(function(n){
+    var inChain = CHAINS[n.chain];
+    var lit = s.cut > 0;
+    var col = n.chain === 0 ? "#2f6f8f" : (n.chain === 1 ? "#3f7a52" : "#8a5a2b");
+    nodes.push('<rect x="' + n.x + '" y="' + n.y + '" width="' + W + '" height="' + H +
+      '" rx="6" fill="' + (lit ? "#eef4f8" : "#f6f8fa") + '" stroke="' + col + '" stroke-width="1.6"></rect>');
+    nodes.push('<text x="' + (n.x + W / 2) + '" y="' + (n.y + 20) + '" text-anchor="middle" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="' + col + '">' + esc(n.nm) + '</text>');
+    nodes.push('<text x="' + (n.x + W / 2) + '" y="' + (n.y + 35) + '" text-anchor="middle" font-family="Consolas,monospace" font-size="9" fill="#7b8794">id=' + n.id + ' · p=' + n.p + '</text>');
+  });
+
+  var boxes = [], clbl = [];
+  if (s.cut >= 2) {
+    var upto = s.cut >= 4 ? 3 : 2;
+    for (var k = 0; k < upto; k++) {
+      var c = CHAINS[k];
+      boxes.push('<rect x="' + c.x + '" y="30" width="' + c.w + '" height="' + (H + 12) +
+        '" rx="9" stroke="#3f7a52" stroke-width="1.6" stroke-dasharray="6 4"></rect>');
+      clbl.push('<text x="' + (c.x + 6) + '" y="' + 24 + '" fill="#3f7a52">' + esc(c.nm) + '</text>');
+    }
+  }
+
+  var jv = [], jve = [], dsl = [];
+  if (s.cut >= 2) {
+    var upto2 = s.cut >= 4 ? 3 : 2;
+    for (var k2 = 0; k2 < upto2; k2++) {
+      var c2 = CHAINS[k2];
+      var y2 = 196;
+      jv.push('<rect x="' + c2.x + '" y="' + y2 + '" width="' + c2.w + '" height="46" rx="7" fill="#eef4f8" stroke="#2f6f8f" stroke-width="1.8"></rect>');
+      jv.push('<text x="' + (c2.x + 10) + '" y="' + (y2 + 20) + '" font-family="Consolas,monospace" font-size="10.5" font-weight="700" fill="#2f6f8f">' + esc(c2.name) + '</text>');
+      jv.push('<text x="' + (c2.x + 10) + '" y="' + (y2 + 36) + '" font-family="Consolas,monospace" font-size="9" fill="#7b8794">' + esc(c2.nm) + ' · p=' + c2.par + ' · JobVertexID = hash(链头)</text>');
+    }
+    if (s.cut >= 4) {
+      jve.push('<path d="M414,219 L422,219" stroke="#c2410c" stroke-width="2.2" stroke-dasharray="5 3" marker-end="url(#mkc)"></path>');
+      jve.push('<path d="M816,219 L824,219" stroke="#c2410c" stroke-width="2.2" stroke-dasharray="5 3" marker-end="url(#mkc)"></path>');
+      dsl.push('<text x="418" y="188" text-anchor="middle">IntermediateDataSet + JobEdge（ALL_TO_ALL）</text>');
+      dsl.push('<text x="820" y="176" text-anchor="middle">数据集 + JobEdge（POINTWISE）</text>');
+    }
+  }
+
+  document.getElementById("edges").innerHTML = edges.join("");
+  document.getElementById("edgeLbl").innerHTML = lbl.join("");
+  document.getElementById("nodes").innerHTML = nodes.join("");
+  document.getElementById("chainBoxes").innerHTML = boxes.join("");
+  document.getElementById("chainLbl").innerHTML = clbl.join("");
+  document.getElementById("jv").innerHTML = jv.join("");
+  document.getElementById("jvEdges").innerHTML = jve.join("");
+  document.getElementById("dsLbl").innerHTML = dsl.join("");
+
+  document.getElementById("ex").innerHTML =
+    '<div class="t">' + esc(s.t) + '</div>' +
+    '<div class="b">' + s.b + '</div>' +
+    '<div class="s">' + esc(s.s) + '</div>';
+
+  Array.prototype.forEach.call(document.getElementById("rail").children, function(el, i){
+    el.className = "pill" + (i === index ? " on" : "");
+  });
+}
+
+var index = 0;
+STEPS.forEach(function(s, i){
+  var b = document.createElement("button");
+  b.type = "button";
+  b.className = "pill";
+  b.textContent = "第 " + (i + 1) + " 步";
+  b.addEventListener("click", function(){ index = i; render(); });
+  document.getElementById("rail").appendChild(b);
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, chains: CHAINS, steps: STEPS,
+  go: function(i){ index = i; render(); },
+  get: function(){ return index; }
+};
+</script>
+</body>
+</html>

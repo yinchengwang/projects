@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>request_header 的字节布局：固定 10 字节、client_id 长度前缀、可选 tagged fields</title>
+<!-- viz: project=redpanda feature=process-one-request
+     source: src/v/kafka/server/request_context.h#request_header_size
+     source: src/v/kafka/server/request_context.h#request_header
+     source: src/v/kafka/server/protocol_utils.cc#parse_v1_header
+     source: src/v/kafka/protocol/flex_versions.cc#parse_tags
+     kind: struct-layout
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#12222b;--muted:#5d7480;--line:#dde7ec;--bg:#fff;--paper:#f6fafb;
+    --fixed:#cfe6ee;--fixed-l:#8fb8c6;--var:#f3ddc4;--var-l:#cfa670;
+    --tags:#dcdfef;--tags-l:#a3a9cc;--body:#e6ece9;--body-l:#a9bdb4;
+    --accent:#0d6b7a;--warn:#b0762a;--ok:#1f7a52;--bad:#c25a45;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .sub code,td code{background:var(--paper);border:1px solid var(--line);border-radius:3px;
+       padding:0 3px;font-size:10.5px}
+
+  .grid{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+  .left{flex:1 1 460px;min-width:340px}
+  .right{flex:0 0 300px}
+
+  .lane{background:var(--paper);border:1px solid var(--line);border-radius:8px;
+        padding:10px 10px 6px;margin-bottom:10px}
+  .lane h3{font-size:11.5px;margin:0 0 7px;color:#0a4a55;letter-spacing:.3px;font-weight:600}
+  .lane h3 span{color:var(--muted);font-weight:400;letter-spacing:0}
+
+  .bytes{display:flex;height:38px;border-radius:5px;overflow:hidden;border:1px solid var(--line)}
+  .bseg{display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font-size:10px;border-right:1px solid rgba(255,255,255,.75);cursor:pointer;
+        transition:filter .12s;position:relative;overflow:hidden}
+  .bseg:last-child{border-right:none}
+  .bseg b{font-size:10.5px;font-weight:600;line-height:1.15}
+  .bseg i{font-style:normal;font-size:8.5px;opacity:.72;line-height:1.15}
+  .bseg:hover{filter:brightness(.955)}
+  .bseg.on{box-shadow:inset 0 0 0 2px var(--accent)}
+  .bseg.fixed{background:var(--fixed);color:#123b47}
+  .bseg.var{background:var(--var);color:#6b4614}
+  .bseg.tags{background:var(--tags);color:#343a63}
+  .bseg.body{background:var(--body);color:#2c443a}
+  .bseg.opt{opacity:.42}
+
+  .legend{display:flex;gap:10px;flex-wrap:wrap;font-size:10.5px;color:var(--muted);margin-top:6px}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:3px;
+            vertical-align:-1px}
+
+  table{width:100%;border-collapse:collapse;font-size:11.5px;margin-top:2px}
+  th,td{text-align:left;padding:3px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--muted);font-weight:500;font-size:10.5px}
+  tr.on td{background:#eef7fa}
+  td.mono{font-family:Consolas,"Courier New",monospace;font-size:10.5px}
+
+  .card{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+  .card .t{font-size:12.5px;font-weight:600;color:#0a4a55;margin-bottom:4px}
+  .card .d{font-size:11.5px;color:#2b4a53;line-height:1.55}
+  .card .d code{background:#fff;border:1px solid var(--line);border-radius:3px;padding:0 3px;font-size:10.5px}
+  .state{display:flex;gap:8px;flex-wrap:wrap;margin-top:7px}
+  .chip{font-size:10px;padding:1px 7px;border-radius:9px;background:#e3eef2;color:#0a4a55}
+  .chip.bad{background:#f8e3de;color:#8a3626}
+  .chip.ok{background:#e0f0e7;color:#175f3f}
+  .chip.warn{background:#f7ecd9;color:#7a5117}
+
+  .ctl{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;padding:3px 9px;border-radius:5px;cursor:pointer;
+         border:1px solid #a9c6d3;background:#fff;color:#12414b}
+  button:hover{background:#eaf3f7}
+  button.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.pri:hover{background:#0a5a67}
+</style>
+</head>
+<body>
+<h2>request_header 的字节布局：固定 10 字节、client_id 长度前缀、可选 tagged fields</h2>
+<div class="sub">点任意字节段看它在源码里由谁读、读多少、失败会抛什么。注意 <code>client_id</code> 长度字段的 -1 / 0 / 正数三种编码落在同一格里却是三种语义。</div>
+
+<div class="grid">
+  <div class="left">
+    <div class="lane">
+      <h3>线上字节流 <span>— 左侧 4 字节长度前缀不属于 header，它是 parse_size 的返回值</span></h3>
+      <div class="bytes" id="bytes"></div>
+      <div class="legend">
+        <span><i style="background:var(--fixed)"></i>定长固定区 10 B</span>
+        <span><i style="background:var(--var)"></i>变长 client_id</span>
+        <span><i style="background:var(--tags)"></i>tagged fields</span>
+        <span><i style="background:var(--body)"></i>请求体</span>
+        <span><i style="background:var(--body);opacity:.42"></i>可能不存在</span>
+      </div>
+    </div>
+
+    <div class="lane">
+      <h3>固定区字段逐个解 <span>— 全部大端，由 protocol::decoder 逐字段 consume</span></h3>
+      <table id="flds">
+        <thead><tr><th>偏移</th><th>宽度</th><th>字段</th><th>读取者</th><th>取值范围</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div class="lane">
+      <h3>client_id 长度字段的四条路 <span>— 同一格，四种命运</span></h3>
+      <table id="cid">
+        <thead><tr><th>长度值</th><th>client_id</th><th>client_id_buffer</th><th>后果</th></tr></thead>
+        <tbody>
+          <tr data-k="0"><td class="mono">-1</td><td class="mono">nullopt</td><td>空</td><td>客户端明说没有 client_id</td></tr>
+          <tr data-k="1"><td class="mono">0</td><td class="mono">string_view()</td><td>空</td><td>带了一个空串，与 nullopt 不同</td></tr>
+          <tr data-k="2"><td class="mono">正数 n</td><td class="mono">指向缓冲的视图</td><td>n 字节</td><td>读 n 字节，过 UTF-8 与控制字符校验</td></tr>
+          <tr data-k="3"><td class="mono">其他负数</td><td>—</td><td>—</td><td>抛 malformed_header_exception</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="right">
+    <div class="card">
+      <div class="t" id="ct">—</div>
+      <div class="d" id="cd"></div>
+      <div class="state" id="cs"></div>
+    </div>
+    <div class="card" style="margin-top:10px">
+      <div class="t">剩余量减法</div>
+      <div class="d">
+        <code>remaining = size − 10 − client_id.size() − tags_size_bytes</code><br>
+        三个被减项各自是解析阶段实际消费的字节数。<code>size</code> 是客户端声明的总数（<b>不含</b>那 4 字节前缀），差值才是要读的 body 长度。算错一个字节，body 就整体错位。
+      </div>
+      <div class="state"><span class="chip">无符号</span><span class="chip warn">无下限断言</span></div>
+    </div>
+    <div class="ctl">
+      <button id="prev">上一段</button>
+      <button id="next" class="pri">下一段</button>
+      <button id="reset">重置</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var SEGS = [
+    {
+      k: "prefix", cls: "body", w: 0.9, name: "4 B 长度前缀", sub: "不在 header 内",
+      t: "4 字节长度前缀（不属于 request_header）",
+      d: "由 protocol::parse_size 读，落到 parse_size_buffer 解成 int32。负数抛 invalid_buffer_size_exception；读到 0 字节返回 nullopt。这个值随后被拿去和 kafka_request_max_bytes 比较，超限抛 invalid_request_error——此时 body 一字节没读。",
+      chips: [["optional<size_t>", ""], ["默认上限 100 MiB", ""], ["解析前拒绝", "ok"]]
+    },
+    {
+      k: "k", cls: "fixed", w: 0.62, name: "key", sub: "int16",
+      t: "api key（偏移 0，2 字节）",
+      d: "parse_v1_header 里第一个 read_int16()。它和 version 是连着读出来的，因为这个绑定关系决定了后面 is_flexible_request(key, version) 能不能判——这个函数要两个参数同时在场。",
+      chips: [["read_int16", ""], ["2 字节大端", ""]]
+    },
+    {
+      k: "v", cls: "fixed", w: 0.62, name: "version", sub: "int16",
+      t: "api version（偏移 2，2 字节）",
+      d: "第二个 read_int16()。它决定同一 api 用哪一代头部和哪一代请求体：版本不小于该 api 的 min_flexible 就还要读 tag 段。",
+      chips: [["read_int16", ""], ["决定头部世代", "warn"]]
+    },
+    {
+      k: "c", cls: "fixed", w: 0.9, name: "correlation", sub: "int32",
+      t: "correlation id（偏移 4，4 字节）",
+      d: "read_int32()。响应侧 response_as_scattered 会把这个值原样写回响应头；client_protocol_state 也拿它做响应匹配的一部分。头解析失败时它可能已经解出来了——所以坏头日志能带上它。",
+      chips: [["read_int32", ""], ["回写给客户端", ""]]
+    },
+    {
+      k: "n", cls: "fixed", w: 0.62, name: "cid 长度", sub: "int16",
+      t: "client_id 长度（偏移 8，2 字节）",
+      d: "第三个 read_int16()。这是整个头部最关键的一个字段：-1 表示缺席、0 表示空串、正数表示后面跟这么多字节、其他负数抛 malformed_header_exception。它在偏移 8，也就是固定区的最后 2 字节——加起来正好 request_header_size = 10。",
+      chips: [["-1 缺席", "warn"], ["0 空串", "warn"], ["负数抛异常", "bad"]]
+    },
+    {
+      k: "cid", cls: "var", w: 1.15, name: "client_id", sub: "n 字节",
+      t: "client_id 字节（变长）",
+      d: "长度为正数时才读。read_exactly(client_id_size) 之后若 src.eof() 为真，说明声明了长度却没发够，抛 malformed_header_exception 并把已解出的 header 打进消息。读全之后过两道校验：validate_utf8 与 validate_no_control，各自抛 invalid_utf8_exception 与 control_character_present_exception。",
+      chips: [["read_exactly(n)", ""], ["UTF-8 校验", ""], ["控制字符校验", ""]]
+    },
+    {
+      k: "tags", cls: "tags", w: 0.95, name: "tagged fields", sub: "仅 flexible",
+      t: "tagged fields（仅 flexible 请求）",
+      d: "parse_tags 先读 tag 数量 varint；数量为 0 就返回 nullopt，此时 tags 为空但 tags_size_bytes 是 1——这一字节就是那个 0。逐个 tag 读 id 与长度两个 varint，然后过三道检查：超出剩余预算、单个超过 128 KiB、tag id 重复。",
+      chips: [["is_flexible_request", "warn"], ["tags_size_bytes 记字节数", ""], ["重复 id 抛异常", "bad"]]
+    },
+    {
+      k: "body", cls: "body", w: 1.35, name: "请求体", sub: "remaining 字节",
+      t: "请求体（remaining 字节）",
+      d: "由 dispatch_method_once 用减法算出长度后 read_iobuf_exactly 读入，不在 parse_header 里。注意 read_iobuf_exactly 短读不报错，只返回不足长度的 iobuf；短读的后果推迟到 handler 的 decode 抛 out_of_range。",
+      chips: [["read_iobuf_exactly", ""], ["短读不抛", "warn"], ["由 decode 报错", ""]]
+    }
+  ];
+
+  var box = document.getElementById("bytes");
+  var tbodyEl = document.querySelector("#flds tbody");
+  var idx = 0;
+
+  function build() {
+    box.innerHTML = "";
+    SEGS.forEach(function (s, i) {
+      var d = document.createElement("div");
+      d.className = "bseg " + (s.cls === "tags" ? "tags" : s.cls) + (i === idx ? " on" : "");
+      d.style.flex = s.w + " 1 0";
+      d.setAttribute("data-i", i);
+      d.innerHTML = "<b>" + s.name + "</b><i>" + s.sub + "</i>";
+      box.appendChild(d);
+    });
+
+    var rows = [
+      ["0 – 1", "2 B", "api key", "parse_v1_header → read_int16", "0 – 32767"],
+      ["2 – 3", "2 B", "api version", "parse_v1_header → read_int16", "按 api 而定"],
+      ["4 – 7", "4 B", "correlation id", "parse_v1_header → read_int32", "int32 全域"],
+      ["8 – 9", "2 B", "client_id 长度", "parse_v1_header → read_int16", "-1 / 0 / 正数 / 负数"]
+    ];
+    tbodyEl.innerHTML = rows.map(function (r, i) {
+      return '<tr data-i="' + (i + 1) + '"><td class="mono">' + r[0] + '</td><td>' + r[1]
+        + '</td><td>' + r[2] + '</td><td class="mono">' + r[3] + '</td><td class="mono">' + r[4] + '</td></tr>';
+    }).join("");
+  }
+
+  function paint() {
+    var s = SEGS[idx];
+    document.getElementById("ct").textContent = s.t;
+    document.getElementById("cd").textContent = s.d;
+    document.getElementById("cs").innerHTML = s.chips.map(function (c) {
+      return '<span class="chip ' + c[1] + '">' + c[0] + '</span>';
+    }).join("");
+
+    Array.prototype.forEach.call(box.children, function (el, i) {
+      el.className = "bseg " + SEGS[i].cls + (i === idx ? " on" : "");
+      if (i !== idx && (i === 6 || i === 7)) { el.classList.add("opt"); }
+    });
+    Array.prototype.forEach.call(tbodyEl.children, function (tr) {
+      tr.className = (parseInt(tr.getAttribute("data-i"), 10) === idx) ? "on" : "";
+    });
+  }
+
+  function go(i) {
+    idx = Math.max(0, Math.min(SEGS.length - 1, i));
+    paint();
+  }
+
+  box.addEventListener("click", function (e) {
+    var el = e.target.closest("[data-i]");
+    if (el) { go(parseInt(el.getAttribute("data-i"), 10)); }
+  });
+  tbodyEl.addEventListener("click", function (e) {
+    var el = e.target.closest("[data-i]");
+    if (el) { go(parseInt(el.getAttribute("data-i"), 10)); }
+  });
+  document.getElementById("prev").addEventListener("click", function () { go(idx - 1); });
+  document.getElementById("next").addEventListener("click", function () { go(idx + 1); });
+  document.getElementById("reset").addEventListener("click", function () { go(0); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowRight") { go(idx + 1); }
+    if (e.key === "ArrowLeft") { go(idx - 1); }
+  });
+
+  window.__viz = {
+    steps: SEGS.length,
+    go: go,
+    get: function () { return idx; },
+    state: function () { return { seg: idx, key: SEGS[idx].k, title: SEGS[idx].t }; },
+    segments: SEGS.map(function (s) { return s.k; })
+  };
+
+  build();
+  paint();
+})();
+</script>
+</body>
+</html>

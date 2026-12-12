@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条边如何落到 ResultPartitionType</title>
+<!-- viz: project=flink feature=stream-graph-job-graph
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#getResultPartitionType
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#determineUndefinedResultPartitionType
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#isPersistentIntermediateDataset
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;
+    --q:#eef4f8;--qs:#2f6f8f;--yes:#3f7a52;--no:#a1552b;--hit:#c2410c;--hits:#fff3e9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);
+       font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+  .rail{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .pill{font:11.5px/1 "Segoe UI","Microsoft YaHei",sans-serif;border:1px solid var(--line);
+        border-radius:20px;padding:7px 12px;background:#fff;color:#3d4b56;cursor:pointer}
+  .pill:hover{border-color:#a9c8d9}
+  .pill.on{background:#1b2430;border-color:#1b2430;color:#fff}
+  .stage{border:1px solid var(--line);border-radius:9px;background:#fff;padding:4px 0 0}
+  svg{display:block;width:100%;height:auto}
+  .ex{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+      padding:11px 13px;min-height:96px;margin-top:10px}
+  .ex .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .ex .b{font-size:12px;line-height:1.7}
+  .ex .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;
+         border:1px solid var(--line);border-radius:5px;padding:4px 8px;display:inline-block}
+  .ex .w{margin-top:7px;font-size:11px;color:#a1552b}
+  .note{margin-top:10px;font-size:10.5px;color:#88939d;line-height:1.6}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>一条边的交换模式怎么落到 ResultPartitionType</h2>
+<div class="sub">前四支是显式映射（边自己声明了交换模式），第五支 UNDEFINED 才需要推断。橙色是当前这步命中的那条路径。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="stage">
+  <svg viewBox="0 0 960 372" role="img" aria-label="ResultPartitionType 判定流程">
+    <defs>
+      <marker id="fa" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#9aa7b2"></path>
+      </marker>
+      <marker id="fh" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto">
+        <path d="M0,0 L8,4 L0,8 z" fill="#c2410c"></path>
+      </marker>
+    </defs>
+
+    <!-- 入口 -->
+    <rect x="360" y="12" width="240" height="34" rx="6" fill="#eef4f8" stroke="#2f6f8f" stroke-width="1.8"></rect>
+    <text x="480" y="34" text-anchor="middle" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#2f6f8f">edge.getExchangeMode()</text>
+
+    <!-- 第一层：显式四支 -->
+    <g id="explicit"></g>
+
+    <!-- UNDEFINED 分支 -->
+    <g id="undef"></g>
+
+    <g id="wires" fill="none" stroke="#9aa7b2" stroke-width="1.5" marker-end="url(#fa)"></g>
+    <g id="wiresHot" fill="none" stroke="#c2410c" stroke-width="2.2" marker-end="url(#fh)"></g>
+    <g id="wireLbl" font-family="Consolas,monospace" font-size="9.5" fill="#8b979f"></g>
+  </svg>
+</div>
+
+<div class="ex" id="ex"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：批与流到底在哪里分叉。答案是——<b>只在这一个 switch 里</b>。
+  <code>JobType</code> 影响的是 <code>GlobalStreamExchangeMode</code> 的取值，
+  后者只在 <code>UNDEFINED</code> 这一支被读。整条 <code>createChain</code> 递归、
+  整个 <code>createJobVertex</code> 都不看 <code>JobType</code>。
+  这就是「批与流共享同一条编译链」的全部内容。
+</div>
+
+<script>
+// 第一层：四个显式分支
+var EXPLICIT = [
+  {k:"PIPELINED",        v:"PIPELINED_BOUNDED",   x:56,  d:"流式边，逐缓冲往下游推"},
+  {k:"BATCH",            v:"BLOCKING",            x:288, d:"批式边，上游写完下游才读"},
+  {k:"HYBRID_FULL",      v:"HYBRID_FULL",         x:520, d:"全量溢写混合"},
+  {k:"HYBRID_SELECTIVE", v:"HYBRID_SELECTIVE",    x:752, d:"按需溢写混合"}
+];
+
+// UNDEFINED 分支：先看属性，再看全局模式
+var UNDEF = [
+  {k:"isNoOutputUntilEndOfInput()", v:"BLOCKING",            y:224, d:"顺手把 bufferTimeout 改成 -1"},
+  {k:"ALL_EDGES_BLOCKING",          v:"BLOCKING",            y:268},
+  {k:"FORWARD_EDGES_PIPELINED",     v:"PIPELINED_BOUNDED 或 BLOCKING", y:308, d:"看分区器是不是 ForwardPartitioner"},
+  {k:"POINTWISE_EDGES_PIPELINED",   v:"PIPELINED_BOUNDED 或 BLOCKING", y:344, d:"看 partitioner.isPointwise()"}
+];
+
+var STEPS = [
+  { hit:"explicit-0",
+    t:"第 1 步：PIPELINED → PIPELINED_BOUNDED",
+    b:"流式作业里绝大多数边走这条。它意味着上游每写满一个缓冲就往下游推，不等输入结束。<code>PIPELINED_BOUNDED</code> 的 bounded 说的是缓冲区总量有上限，不是「有界流」——这两个 bounded 是完全不同的概念，很容易混。",
+    s:"case PIPELINED: return ResultPartitionType.PIPELINED_BOUNDED;", w:null },
+  { hit:"explicit-1",
+    t:"第 2 步：BATCH → BLOCKING",
+    b:"批式边。上游把结果全写完、落盘之后下游才能开始读。<code>checkBufferTimeout</code> 会在这里挡一道：阻塞分区不支持缓冲超时，如果边的 <code>bufferTimeout</code> 不是 <code>DISABLED_NETWORK_BUFFER_TIMEOUT</code>（-1），直接抛 <code>UnsupportedOperationException</code>。",
+    s:"case BATCH: return ResultPartitionType.BLOCKING;", w:"阻塞分区根本不发缓冲，设了超时等于设了个永远不会生效的值。" },
+  { hit:"undef-attr",
+    t:"第 3 步：UNDEFINED 先看「输入结束前不产出」",
+    b:"这一支是唯一有副作用的判定。<code>determineUndefinedResultPartitionType</code> 一进去先读源节点的 <code>Attribute</code>：如果它 <code>isNoOutputUntilEndOfInput()</code> 为真，就把边的 <code>bufferTimeout</code> 改成 -1，然后返回 <code>BLOCKING</code>。函数名看起来是纯查询，实际会写 <code>edge</code>——这类「查表顺手改状态」的写法是后来者的陷阱。",
+    s:"edge.setBufferTimeout(ExecutionOptions.DISABLED_NETWORK_BUFFER_TIMEOUT); return ResultPartitionType.BLOCKING;", w:"名字是 determine，行为是 determine-and-mutate。" },
+  { hit:"undef-global",
+    t:"第 4 步：属性没置位，才看全局交换模式",
+    b:"<code>switch (streamGraph.getGlobalStreamExchangeMode())</code> 有七个分支。<code>ALL_EDGES_BLOCKING</code> 全阻塞；<code>FORWARD_EDGES_PIPELINED</code> 只让 <code>ForwardPartitioner</code> 走流水线；<code>POINTWISE_EDGES_PIPELINED</code> 只让点对点走；<code>ALL_EDGES_PIPELINED</code> 全流水线；<code>ALL_EDGES_PIPELINED_APPROXIMATE</code> 走近似；两个 HYBRID 分支走混合。<b>这就是批与流的分叉点</b>。",
+    s:"switch (streamGraph.getGlobalStreamExchangeMode()) { ... }", w:"七个分支里没有 default 的兜底语义——不认识就抛 RuntimeException。" },
+  { hit:"persist",
+    t:"第 5 步：持久化数据集之前还有一道改写",
+    b:"<code>mayReuseNonChainedOutputs</code> 里，分区类型算完之后还会被改：如果这个数据集是可持久化的（阻塞型 + 边声明了 <code>intermediateDatasetIdToProduce</code>），分区类型强制升级成 <code>BLOCKING_PERSISTENT</code>，数据集 ID 也换成边声明的那一个。所以 <code>getResultPartitionType</code> 的返回值不是终值。",
+    s:"if (isPersistentDataSet) { partitionType = ResultPartitionType.BLOCKING_PERSISTENT; dataSetId = consumerEdge.getIntermediateDatasetIdToProduce(); }", w:"POLICY：想读懂最终分区类型，必须看两处，不能只看 switch。" }
+];
+
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+function drawBox(x, y, w, h, title, sub, hot, fill){
+  var s = '<g>' +
+    '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="6" fill="' +
+    (hot ? "#fff3e9" : (fill || "#f6f8fa")) + '" stroke="' + (hot ? "#c2410c" : "#c6d1da") +
+    '" stroke-width="' + (hot ? 2.1 : 1.3) + '"></rect>' +
+    '<text x="' + (x + w / 2) + '" y="' + (y + (sub ? 17 : h / 2 + 4)) +
+    '" text-anchor="middle" font-family="Consolas,monospace" font-size="10" font-weight="700" fill="' +
+    (hot ? "#c2410c" : "#3a4952") + '">' + esc(title) + '</text>';
+  if (sub) {
+    s += '<text x="' + (x + w / 2) + '" y="' + (y + 31) +
+      '" text-anchor="middle" font-family="Consolas,monospace" font-size="8.5" fill="#8b979f">' + esc(sub) + '</text>';
+  }
+  return s + '</g>';
+}
+
+function render(){
+  var step = STEPS[index];
+  var hit = step.hit;
+
+  // ----. 显式四支
+  var ex = [];
+  EXPLICIT.forEach(function(e, i){
+    var hot = hit === "explicit-" + i;
+    ex.push(drawBox(e.x, 76, 152, 40, e.k, e.v, hot));
+    if (e.d) {
+      ex.push('<text x="' + (e.x + 76) + '" y="130" text-anchor="middle" font-family="Consolas,monospace" font-size="8.5" fill="#98a4af">' + esc(e.d) + '</text>');
+    }
+  });
+  document.getElementById("explicit").innerHTML = ex.join("");
+
+  // UNDEFINED 分支
+  var un = [];
+  var undefHot = hit.indexOf("undef") === 0 || hit === "persist";
+  un.push(drawBox(80, 168, 200, 40, "UNDEFINED", "determineUndefined...", undefHot));
+  UNDEF.forEach(function(u, i){
+    var hot = (hit === "undef-attr" && i === 0) || (hit === "undef-global" && i > 0);
+    un.push(drawBox(360, u.y - 16, 330, 30, u.k, u.v, hot));
+    if (u.d) {
+      un.push('<text x="700" y="' + (u.y - 1) + '" font-family="Consolas,monospace" font-size="8.5" fill="#98a4af">' + esc(u.d) + '</text>');
+    }
+  });
+  // 持久化改写
+  var pHot = hit === "persist";
+  un.push(drawBox(360, 320, 330, 34, "isPersistentIntermediateDataset", "→ BLOCKING_PERSISTENT", pHot));
+  document.getElementById("undef").innerHTML = un.join("");
+
+  // 连线
+  var wires = [], hotWires = [], lbls = [];
+  // 入口 → 显式四支 / UNDEFINED
+  wires.push('<path d="M480,46 L480,58"></path>');
+  wires.push('<path d="M132,58 L828,58"></path>');
+  EXPLICIT.forEach(function(e, i){
+    var hot = hit === "explicit-" + i;
+    var d = 'M' + (e.x + 76) + ',58 L' + (e.x + 76) + ',76';
+    (hot ? hotWires : wires).push('<path d="' + d + '"></path>');
+  });
+  var undefHot2 = (hit.indexOf("undef") === 0 || hit === "persist");
+  (undefHot2 ? hotWires : wires).push('<path d="M180,58 L180,168"></path>');
+  lbls.push('<text x="186" y="66">UNDEFINED 走这里</text>');
+  // UNDEFINED → 属性 → 全局 → 持久化
+  wires.push('<path d="M280,188 L360,188"></path>');
+  if (hit === "undef-attr") hotWires.push('<path d="M280,188 L360,188"></path>');
+  for (var k = 1; k < 4; k++) {
+    var y1 = UNDEF[k - 1].y, y2 = UNDEF[k].y;
+    var hot2 = (hit === "undef-global");
+    (hot2 ? hotWires : wires).push('<path d="M525,' + y1 + ' L525,' + (y2 - 16) + '"></path>');
+  }
+  var hot3 = (hit === "undef-attr");
+  (hot3 ? hotWires : wires).push('<path d="M525,212 L525,320"></path>');
+  if (hit === "persist") hotWires.push('<path d="M525,212 L525,320"></path>');
+  lbls.push('<text x="534" y="272">属性为假则落到全局模式</text>');
+
+  document.getElementById("wires").innerHTML = wires.join("");
+  document.getElementById("wiresHot").innerHTML = hotWires.join("");
+  document.getElementById("wireLbl").innerHTML = lbls.join("");
+
+  document.getElementById("ex").innerHTML =
+    '<div class="t">' + esc(step.t) + '</div>' +
+    '<div class="b">' + step.b + '</div>' +
+    '<div class="s">' + esc(step.s) + '</div>' +
+    (step.w ? '<div class="w">注意：' + esc(step.w) + '</div>' : '');
+
+  Array.prototype.forEach.call(document.getElementById("rail").children, function(el, i){
+    el.className = "pill" + (i === index ? " on" : "");
+  });
+}
+
+var index = 0;
+STEPS.forEach(function(s, i){
+  var b = document.createElement("button");
+  b.type = "button";
+  b.className = "pill";
+  b.textContent = "第 " + (i + 1) + " 步";
+  b.addEventListener("click", function(){ index = i; render(); });
+  document.getElementById("rail").appendChild(b);
+});
+
+render();
+window.__viz = {
+  explicit: EXPLICIT, undefinedBranch: UNDEF, steps: STEPS,
+  go: function(i){ index = i; render(); },
+  get: function(){ return index; }
+};
+</script>
+</body>
+</html>

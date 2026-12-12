@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>长度超限、SASL v0 拦截与坏头三条分叉各走哪条出口</title>
+<!-- viz: project=redpanda feature=process-one-request
+     source: src/v/kafka/server/connection_context.cc#process_one_request
+     source: src/v/kafka/server/connection_context.cc#handle_auth_v0
+     source: src/v/kafka/server/protocol_utils.cc#parse_v1_header
+     source: src/v/kafka/server/protocol_utils.h#malformed_header_exception
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#12222b;--muted:#5d7480;--line:#dde7ec;--bg:#fff;--paper:#f6fafb;
+    --accent:#0d6b7a;--ok:#1f7a52;--warn:#b0762a;--bad:#c25a45;--dim:#96aeb7;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .sub code{background:var(--paper);border:1px solid var(--line);border-radius:3px;padding:0 3px;font-size:10.5px}
+
+  .grid{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+  .left{flex:1 1 500px;min-width:360px}
+  .right{flex:0 0 292px}
+
+  .stage{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px}
+  svg{display:block;width:100%;height:auto}
+
+  .node rect{fill:#fff;stroke:#b7cdd6;stroke-width:1.3;rx:6}
+  .node text{font-size:10.5px;fill:#1a3b45}
+  .node .ttl{font-size:11px;font-weight:600;fill:#0a4a55}
+  .node.cur rect{stroke:var(--accent);stroke-width:2.4;fill:#e9f5f8}
+  .node.once rect{fill:#f7fafb}
+  .node.far{opacity:.45}
+  .edge{stroke:#a8c2cd;stroke-width:1.4;fill:none}
+  .edge.cur{stroke:var(--accent);stroke-width:2.6}
+  .edge.far{opacity:.28}
+  .elab{font-size:9.5px;fill:#436a75}
+  .elab.yes{fill:var(--ok)}
+  .elab.no{fill:var(--bad)}
+
+  .term rect{stroke-width:1.4;rx:5}
+  .term.t-ok rect{fill:#e3f2ea;stroke:#7fb99c}
+  .term.t-warn rect{fill:#fbf0dc;stroke:#d3ac6e}
+  .term.t-bad rect{fill:#f9e5e0;stroke:#d69b8c}
+  .term text{font-size:10.5px;fill:#2a3f46;font-weight:600}
+
+  .card{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+  .card .no{font-size:10px;color:var(--muted);letter-spacing:.6px}
+  .card .t{font-size:12.5px;font-weight:600;color:#0a4a55;margin:2px 0 5px}
+  .card .d{font-size:11.5px;color:#2b4a53;line-height:1.55}
+  .card .d code{background:#fff;border:1px solid var(--line);border-radius:3px;padding:0 3px;font-size:10.5px}
+  .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+  .chip{font-size:10px;padding:1px 7px;border-radius:9px;background:#e3eef2;color:#0a4a55}
+  .chip.bad{background:#f8e3de;color:#8a3626}
+  .chip.ok{background:#e0f0e7;color:#175f3f}
+  .chip.warn{background:#f7ecd9;color:#7a5117}
+
+  .ctl{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;padding:3px 9px;border-radius:5px;cursor:pointer;
+         border:1px solid #a9c6d3;background:#fff;color:#12414b}
+  button:hover{background:#eaf3f7}
+  button.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.pri:hover{background:#0a5a67}
+
+  .tbl{width:100%;border-collapse:collapse;font-size:11px;margin-top:10px}
+  .tbl th,.tbl td{text-align:left;padding:3px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+  .tbl th{color:var(--muted);font-weight:500;font-size:10.5px}
+  .tbl tr.on td{background:#eef7fa}
+  .tbl td.m{font-family:Consolas,"Courier New",monospace;font-size:10px}
+</style>
+</head>
+<body>
+<h2>长度超限、SASL v0 拦截与坏头三条分叉各走哪条出口</h2>
+<div class="sub">同一个入口，三种失败强度：<b>安静收场</b>（空 optional）、<b>关读方向</b>（shutdown_input）、<b>掀整条连接</b>（abort 源）。点节点或按方向键逐步走。</div>
+
+<div class="grid">
+  <div class="left">
+    <div class="stage"><svg id="svg" viewBox="0 0 620 460" role="img" aria-label="process_one_request 的分叉"></svg></div>
+    <table class="tbl" id="tbl">
+      <thead><tr><th>#</th><th>节点</th><th>出口</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="right">
+    <div class="card">
+      <div class="no" id="no">STEP 1 / 8</div>
+      <div class="t" id="tt">—</div>
+      <div class="d" id="dd"></div>
+      <div class="chips" id="cc"></div>
+    </div>
+    <div class="ctl">
+      <button id="prev">上一步</button>
+      <button id="next" class="pri">下一步</button>
+      <button id="reset">重置</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // 节点：id, 类型(proc/dec/term), x,y,w,h, 标题, 副标题
+  var N = {
+    start:  { k: "proc", x: 190, y: 14,  w: 240, h: 34, t: "process_one_request", s: "读循环里的一次事务" },
+    psize:  { k: "proc", x: 190, y: 66,  w: 240, h: 34, t: "protocol::parse_size", s: "read_exactly(4) → optional<size_t>" },
+    eof:    { k: "dec",  x: 462, y: 66,  w: 140, h: 34, t: "读到 0 字节？", s: "返回 nullopt" },
+    tEof:   { k: "term", x: 462, y: 118, w: 140, h: 30, t: "安静收场", s: "co_return", tone: "ok" },
+    limit:  { k: "dec",  x: 190, y: 118, w: 240, h: 34, t: "sz > max_request_size ？", s: "默认 100 MiB，tunable" },
+    tBig:   { k: "term", x: 30,  y: 118, w: 140, h: 30, t: "掀整条连接", s: "invalid_request_error", tone: "bad" },
+    sasl:   { k: "dec",  x: 190, y: 170, w: 240, h: 42, t: "SASL v0 三条件全真 ？", s: "sasl() && authenticate && handshake_v0" },
+    authv0: { k: "proc", x: 30,  y: 170, w: 140, h: 42, t: "handle_auth_v0", s: "256 KiB 独立上限" },
+    parseh: { k: "proc", x: 190, y: 230, w: 240, h: 34, t: "parse_header", s: "10 B 固定区 → client_id → tags" },
+    hpNil:  { k: "dec",  x: 462, y: 230, w: 140, h: 34, t: "返回空 optional ？", s: "头都没拼出来" },
+    tCorr:  { k: "term", x: 462, y: 282, w: 140, h: 30, t: "安静收场", s: "header_corrupted++", tone: "ok" },
+    probes: { k: "proc", x: 190, y: 282, w: 240, h: 34, t: "探针与连接属性落账", s: "字节数 / client_id / 在途请求 +1" },
+    disp:   { k: "proc", x: 190, y: 334, w: 240, h: 34, t: "dispatch_method_once", s: "限流 → 算 remaining → 读 body" },
+    catchd: { k: "dec",  x: 190, y: 386, w: 240, h: 34, t: "catch 白名单命中 ？", s: "版本/会话/虚拟连接/bad_alloc" },
+    tShut:  { k: "term", x: 30,  y: 386, w: 140, h: 30, t: "关读方向", s: "shutdown_input", tone: "warn" },
+    tOk:    { k: "term", x: 462, y: 386, w: 140, h: 30, t: "正常返回", s: "co_return", tone: "ok" }
+  };
+
+  var LIST = ["start", "psize", "eof", "limit", "tBig", "sasl", "authv0", "parseh", "hpNil", "tCorr", "probes", "disp", "catchd", "tShut", "tOk", "tEof"];
+
+  var STEPS = [
+    {
+      node: "start",
+      t: "入口：一次读事务",
+      d: "process() 的 while 循环每轮先问 is_finished_parsing()，没结束才调这个函数。整个读路径已经切到 request_handler_sg 这个调度组。",
+      chips: [["循环体", ""], ["调度组已切换", ""]]
+    },
+    {
+      node: "psize",
+      t: "先只读 4 个字节",
+      d: "read_exactly(sizeof(int32_t))。拿到 4 字节后 parse_size_buffer 解成 int32 并判负——负数抛 invalid_buffer_size_exception，因为长度为负是协议违规而不是 EOF。",
+      chips: [["read_exactly(4)", ""], ["负数额抛异常", "bad"]]
+    },
+    {
+      node: "eof",
+      t: "EOF 与半条前缀是两件事",
+      d: "读不到 4 字节时 read_exactly 返回空缓冲，!buf 成立，返回 nullopt——调用方看到就 co_return，什么都不记。而读到一半走的是 consume_to 的 out_of_range，最后被连接层归成 short read。",
+      chips: [["nullopt = 安静收场", "ok"], ["out_of_range = short read", "warn"]]
+    },
+    {
+      node: "limit",
+      t: "上限判断必须在这里",
+      d: "sz > _max_request_size() 就抛 net::invalid_request_error。此刻读入量停在 4 字节、没有任何变长字段被碰过、更没有分配。上限是 config::binding，绑在 kafka_request_max_bytes 上，默认 100 MiB，改了不用重连。",
+      chips: [["解析前拒绝", "ok"], ["零分配", "ok"], ["living binding", ""]]
+    },
+    {
+      node: "sasl",
+      t: "SASL v0 在入口掉头",
+      d: "三条件全真才进 handle_auth_v0：启用了 SASL、状态是 authenticate、握手版本是 v0。它先把裸字节包成合成的 sasl_authenticate 请求，再走同一个 kafka::process_request——例外只在入口存在。",
+      chips: [["unlikely(...)", ""], ["伪造信封", "warn"], ["认证上限 256 KiB", ""]]
+    },
+    {
+      node: "parseh",
+      t: "头分三段读，不是一段",
+      d: "10 字节定长区 → client_id 变长 → flexible 请求的 tagged fields。三段长度来源完全不同：常量、已解字段、编译期表。第三段读不读，取决于前两段解出的 key 与 version。",
+      chips: [["request_header_size = 10", ""], ["三段长度来源不同", "warn"]]
+    },
+    {
+      node: "hpNil",
+      t: "头拼不出来时不关连接",
+      d: "parse_header 返回空 optional 只记一条 debug 日志、给 header_corrupted 探针加一，然后 co_return。语义是「客户端发完长度就断了」，属于可安静收场的断连。而头能读但内容非法（坏 client_id 长度、坏 UTF-8、控制字符）走的是抛异常，结局完全不同。",
+      chips: [["debug 级别", "ok"], ["不 shutdown", "ok"], ["抛异常才掀连接", "bad"]]
+    },
+    {
+      node: "disp",
+      t: "剩余量减法才读到 body",
+      d: "remaining = size − 10 − client_id.size() − tags_size_bytes。减法里没有「size 至少 10」的断言，全是无符号运算，小值会下溢。算对之后 read_iobuf_exactly 读入 body——它短读不抛错，短读后果推迟到 handler 的 decode。",
+      chips: [["无符号减法", "warn"], ["无下限断言", "bad"], ["短读不抛", "warn"]]
+    }
+  ];
+
+  var svg = document.getElementById("svg");
+  var idx = 0;
+
+  function defs() {
+    return '<defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">'
+      + '<path d="M0,0 L10,5 L0,10 z" fill="#a8c2cd"/></marker>'
+      + '<marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">'
+      + '<path d="M0,0 L10,5 L0,10 z" fill="#0d6b7a"/></marker></defs>';
+  }
+
+  var EDGES = [
+    ["start", "psize", "", 0],
+    ["psize", "eof", "读不满 4 / 读到 0", 0],
+    ["eof", "tEof", "是", 0],
+    ["psize", "limit", "sz 已就绪", 0],
+    ["limit", "tBig", "超限", 0],
+    ["limit", "sasl", "未超限", 0],
+    ["sasl", "authv0", "三条件全真", 0],
+    ["sasl", "parseh", "否则", 0],
+    ["parseh", "hpNil", "返回 optional", 0],
+    ["hpNil", "tCorr", "空", 0],
+    ["parseh", "probes", "有值", 0],
+    ["probes", "disp", "", 0],
+    ["disp", "catchd", "抛异常", 0],
+    ["catchd", "tShut", "命中", 0],
+    ["disp", "tOk", "正常完成", 0]
+  ];
+
+  function cx(id) { var n = N[id]; return { x: n.x + n.w / 2, y: n.y + n.h }; }
+  function cy(id) { var n = N[id]; return { x: n.x + n.w / 2, y: n.y }; }
+
+  function render() {
+    var cur = STEPS[idx].node;
+    var out = [defs()];
+
+    // 边
+    EDGES.forEach(function (e) {
+      var a = N[e[0]], b = N[e[1]];
+      var p1, p2;
+      if (Math.abs(a.x - b.x) < 6) { p1 = cx(e[0]); p2 = cy(e[1]); }
+      else if (b.x > a.x) { p1 = { x: a.x + a.w, y: a.y + a.h / 2 }; p2 = { x: b.x, y: b.y + b.h / 2 }; }
+      else { p1 = { x: a.x, y: a.y + a.h / 2 }; p2 = { x: b.x + b.w, y: b.y + b.h / 2 }; }
+
+      var active = (e[0] === cur || e[1] === cur);
+      var cls = "edge" + (active ? " cur" : "");
+      out.push('<path class="' + cls + '" d="M' + p1.x + ',' + p1.y
+        + ' C' + p1.x + ',' + ((p1.y + p2.y) / 2) + ' ' + p2.x + ',' + ((p1.y + p2.y) / 2)
+        + ' ' + p2.x + ',' + (p2.y - 3) + '" marker-end="url(#' + (active ? "a2" : "a1") + ')"/>');
+      if (e[2]) {
+        var mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
+        var lc = "elab";
+        if (e[2] === "是" || e[2] === "超限" || e[2] === "命中" || e[2] === "空") { lc += " yes"; }
+        if (e[2] === "否则" || e[2] === "未超限" || e[2] === "有值") { lc += " no"; }
+        out.push('<text class="' + lc + '" x="' + mx + '" y="' + (my - 3) + '" text-anchor="middle">' + e[2] + '</text>');
+      }
+    });
+
+    // 节点
+    LIST.forEach(function (id) {
+      var n = N[id];
+      var cls = n.k === "term" ? ("term t-" + n.tone) : "node";
+      if (id === cur) { cls += " cur"; }
+      else if (n.k === "term") { cls += " once"; }
+      out.push('<g class="' + cls + '">');
+      out.push('<rect x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '"/>');
+      var tcls = n.k === "term" ? "" : ' class="ttl"';
+      var ty = n.s ? (n.y + 15) : (n.y + n.h / 2 + 4);
+      out.push('<text' + tcls + ' x="' + (n.x + n.w / 2) + '" y="' + ty + '" text-anchor="middle">' + n.t + '</text>');
+      if (n.s) {
+        out.push('<text x="' + (n.x + n.w / 2) + '" y="' + (n.y + 27) + '" text-anchor="middle" opacity="0.72" style="font-size:9px">' + n.s + '</text>');
+      }
+      out.push('</g>');
+    });
+
+    svg.innerHTML = out.join("");
+
+    var st = STEPS[idx];
+    document.getElementById("no").textContent = "STEP " + (idx + 1) + " / " + STEPS.length;
+    document.getElementById("tt").textContent = st.t;
+    document.getElementById("dd").textContent = st.d;
+    document.getElementById("cc").innerHTML = st.chips.map(function (c) {
+      return '<span class="chip ' + (c[1] || "") + '">' + c[0] + '</span>';
+    }).join("");
+
+    var body = document.querySelector("#tbl tbody");
+    body.innerHTML = STEPS.map(function (s, i) {
+      var n = N[s.node];
+      return '<tr class="' + (i === idx ? "on" : "") + '"><td class="m">' + (i + 1) + '</td><td>'
+        + n.t + '</td><td class="m">' + n.s + '</td></tr>';
+    }).join("");
+  }
+
+  function go(i) {
+    idx = Math.max(0, Math.min(STEPS.length - 1, i));
+    render();
+  }
+
+  document.getElementById("prev").addEventListener("click", function () { go(idx - 1); });
+  document.getElementById("next").addEventListener("click", function () { go(idx + 1); });
+  document.getElementById("reset").addEventListener("click", function () { go(0); });
+  document.querySelector("#tbl tbody").addEventListener("click", function (e) {
+    var tr = e.target.closest("tr");
+    if (!tr) { return; }
+    var rows = Array.prototype.indexOf.call(tr.parentNode.children, tr);
+    if (rows >= 0) { go(rows); }
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowRight") { go(idx + 1); }
+    if (e.key === "ArrowLeft") { go(idx - 1); }
+  });
+
+  window.__viz = {
+    steps: STEPS.length,
+    go: go,
+    get: function () { return idx; },
+    state: function () { return { step: idx + 1, node: STEPS[idx].node, title: STEPS[idx].t }; },
+    nodes: LIST
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>
