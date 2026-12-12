@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>默认布局与 legacy 布局的消息序列差异</title>
+<!-- viz: project=typechat feature=schema-first
+     source: typescript/src/typechat.ts#translate
+     source: typescript/src/typechat.ts#legacyPromptParts
+     source: typescript/src/typechat.ts#createRequestPrompt
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --sys:#cfe8de;--sys-s:#a9cfc2;--usr:#e8d8b8;--usr-s:#cdbb98;
+    --pre:#bcd9ea;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .bar{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;padding:4px 11px;border-radius:6px;cursor:pointer;
+         border:1px solid #c6d6d1;background:#fff;color:#25564b}
+  button:hover{background:#eef6f3}
+  button:disabled{opacity:.42;cursor:default}
+  .step{font-size:11.5px;color:var(--muted);min-width:120px}
+  .step b{color:var(--accent)}
+  .pane{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .col{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px}
+  .col h3{margin:0 0 8px;font-size:12px;letter-spacing:.3px;color:#2b4f47}
+  .col h3 span{font-size:10px;font-weight:400;color:var(--muted);margin-left:5px}
+  .msg{border:1px solid #dbe6e3;border-radius:7px;padding:6px 9px;margin-bottom:7px;background:#fff;
+       opacity:.28;transition:opacity .22s,border-color .22s,box-shadow .22s}
+  .msg.on{opacity:1}
+  .msg.now{border-color:var(--hot);box-shadow:0 0 0 2px rgba(208,96,79,.13)}
+  .msg .tag{font-size:10px;font-weight:700;padding:1px 6px;border-radius:4px;margin-right:6px;color:#22423a}
+  .msg.system .tag{background:var(--sys)}
+  .msg.user .tag{background:var(--usr)}
+  .msg.assistant .tag{background:var(--pre)}
+  .msg .txt{font-size:10.5px;font-family:Consolas,"Microsoft YaHei",monospace;color:#42605b;
+            margin-top:4px;white-space:pre-wrap;line-height:1.5}
+  .msg .badge{float:right;font-size:9.5px;color:#b0603f;font-weight:700}
+  .note{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:10px 12px;font-size:12px;line-height:1.7;min-height:92px}
+  .note b{color:var(--accent)}
+  .note code,.foot code{background:#eef4f2;padding:0 3px;border-radius:3px;color:#25564b}
+  .foot{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>同一请求，两种布局 —— 消息序列差在哪</h2>
+<div class="sub">左右并排，逐步点亮。schema 的位置变了，校验与修复一个字没变。</div>
+
+<div class="bar">
+  <button id="prev">上一步</button>
+  <button id="next">下一步</button>
+  <button id="reset">重来</button>
+  <span class="step">第 <b id="cur">1</b> / 5 步</span>
+</div>
+
+<div class="pane">
+  <div class="col" id="left"></div>
+  <div class="col" id="right"></div>
+</div>
+
+<div class="note" id="note"></div>
+<div class="foot">
+  两处细节：<code>legacyPromptParts()</code> 的内置模板里 schema 与收尾围栏之间没有换行，schema-first 的模板有；
+  legacy 多部分请求会新建一个 content 数组，schema-first 的请求 content 是共享引用。
+</div>
+
+<script>
+var SF = [
+  { id: "sf1", cls: "system", role: "system", src: "createSystemPrompt()",
+    txt: 'Translate user requests into JSON objects of type "Reply" using the following TypeScript definitions:\n```\nexport type Reply = { value: number };\n```\nReturn only the JSON object with 2 spaces of indentation and no properties with the value undefined.',
+    on: 1 },
+  { id: "sf2", cls: "user", role: "user", src: "promptPreamble[0]（若有）",
+    txt: "before", on: 2 },
+  { id: "sf3", cls: "user", role: "user", src: "request（原样）",
+    txt: '  CURRENT_MARKER\n""" \r\n☕', on: 3 }
+];
+
+var LG = [
+  { id: "lg1", cls: "user", role: "user", src: "promptPreamble[0]（若有）",
+    txt: "before", on: 2 },
+  { id: "lg2", cls: "user", role: "user", src: "createRequestPrompt(request)",
+    txt: 'You are a service that translates user requests into JSON objects of type "Reply" according to the following TypeScript definitions:\n```\nexport type Reply = { value: number };```\nThe following is a user request:\n"""\n  CURRENT_MARKER\n""" \r\n☕\n"""\nThe following is the user request translated into a JSON object with 2 spaces of indentation and no properties with the value undefined:\n',
+    on: 3 }
+];
+
+var STEPS = [
+  { n: 1, now: "sf1",
+    text: "<b>step 1：schema 落位。</b>schema-first 的 <code>prompt</code> 第一个元素就是 <code>{role:\"system\", content: createSystemPrompt()}</code>；legacy 此时还没有任何元素——它<b>根本不生成 system 段</b>，<code>createSystemPrompt()</code> 一次都不会被调用。" },
+  { n: 2, now: "sf2",
+    text: "<b>step 2：preamble 落位。</b>两条腿走法一致：preamble 都在中间。差别只是 schema-first 前面已经有 system，legacy 的 preamble 就是数组开头。<code>legacy + preamble</code> 时数组首段的 role 是 user，不是 system。" },
+  { n: 3, now: "sf3",
+    text: "<b>step 3：请求落位。</b>schema-first 把 request 原样塞进一条独立 user——带空格、带 <code>\"\"\"</code>、带 <code>\\r\\n</code> 都不动。legacy 把 schema、前导句、请求、收尾句拼成<b>一条</b> user 字符串：请求靠三引号包在中间，schema 与它在同一段文本里。" },
+  { n: 4, now: "sf3",
+    text: "<b>step 4：修复轮。</b>两种布局到这里合流：同样 push <code>{role:\"assistant\", content: responseText}</code> 与 <code>{role:\"user\", content: createRepairPrompt(...)}</code>。从这一步往后代码完全共用——所以迁移 layout 不会改变校验、修复、元数据行为。" },
+  { n: 5, now: "sf1",
+    text: "<b>step 5：迁移要搬什么。</b>把 0.2 的 <code>createRequestPrompt</code> 覆写原样带过来会怎样？schema-first 下身份比较立刻命中，返回 error，一次 <code>complete</code> 都不发。要搬的是<b>指令文案</b>（进 <code>createSystemPrompt</code>）与<b>上下文</b>（进 <code>promptPreamble</code>），校验逻辑与修复开关不用动。" }
+];
+
+var idx = 0;
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function pane(title, sub, list, now, maxN) {
+  var out = ["<h3>" + title + "<span>" + sub + "</span></h3>"];
+  if (!list.length || maxN < 1) {
+    out.push('<div style="font-size:11px;color:#8a9a98;padding:8px 2px">（空数组：还没有任何消息）</div>');
+  }
+  list.forEach(function (m) {
+    var on = m.on <= maxN ? " on" : "";
+    var cur = m.id === now ? " now" : "";
+    out.push('<div class="msg ' + m.cls + on + cur + '">' +
+      '<span class="tag">' + m.role + "</span>" +
+      '<span style="font-size:10px;color:#8a9a98;font-family:Consolas,monospace">' + esc(m.src) + "</span>" +
+      (m.on === maxN && maxN > 1 ? '<span class="badge">本步</span>' : "") +
+      '<div class="txt">' + esc(m.txt) + "</div></div>");
+  });
+  return out.join("");
+}
+
+function render() {
+  var st = STEPS[idx];
+  document.getElementById("left").innerHTML = pane("schema-first（默认）", "有 system 段", SF, st.now, st.n);
+  document.getElementById("right").innerHTML = pane("legacy（0.2）", "无 system 段", LG, st.now, st.n);
+  document.getElementById("note").innerHTML = st.text;
+  document.getElementById("cur").textContent = String(st.n);
+  document.getElementById("prev").disabled = idx === 0;
+  document.getElementById("next").disabled = idx === STEPS.length - 1;
+}
+
+document.getElementById("next").addEventListener("click", function () {
+  if (idx < STEPS.length - 1) { idx++; render(); }
+});
+document.getElementById("prev").addEventListener("click", function () {
+  if (idx > 0) { idx--; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () { idx = 0; render(); });
+
+render();
+
+window.__viz = {
+  schemaFirst: SF,
+  legacy: LG,
+  steps: STEPS,
+  kind: "state-diff",
+  current: function () { return STEPS[idx]; },
+  goto: function (n) {
+    var i = STEPS.findIndex(function (s) { return s.n === n; });
+    if (i >= 0) { idx = i; render(); }
+    return STEPS[idx];
+  },
+  rolesAt: function (n) {
+    return {
+      "schema-first": SF.filter(function (m) { return m.on <= n; }).map(function (m) { return m.role; }),
+      legacy: LG.filter(function (m) { return m.on <= n; }).map(function (m) { return m.role; })
+    };
+  }
+};
+</script>
+</body>
+</html>

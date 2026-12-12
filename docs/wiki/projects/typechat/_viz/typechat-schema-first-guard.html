@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>createRequestPrompt 覆写的五种去向</title>
+<!-- viz: project=typechat feature=schema-first
+     source: typescript/src/typechat.ts#createRequestPrompt
+     source: typescript/src/typechat.ts#getLegacyPromptParts
+     source: typescript/src/typechat.ts#translate
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#cfe8de;--ok-s:#a9cfc2;--bad:#eccfc8;--bad-s:#d99f93;
+    --dec:#bcd9ea;--dec-s:#9dc2d8;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .bar{display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:12px;padding:4px 11px;border-radius:6px;cursor:pointer;
+         border:1px solid #c6d6d1;background:#fff;color:#25564b}
+  button:hover{background:#eef6f3}
+  button:disabled{opacity:.42;cursor:default}
+  .step{font-size:11.5px;color:var(--muted);min-width:120px}
+  .step b{color:var(--accent)}
+
+  .choices{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  .ch{font-size:11.5px;padding:5px 10px;border-radius:6px;border:1px solid #c6d6d1;background:#fff;
+      cursor:pointer;color:#25564b}
+  .ch.on{background:#e7f2ec;border-color:#8fbcaa;font-weight:700}
+  .ch:hover{background:#eef6f3}
+
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto}
+  svg{display:block}
+  .node-rect{transition:filter .12s}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s,opacity .15s}
+  .edge-line.dim{opacity:.26}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-label.hot{fill:#b0603f;font-weight:700}
+
+  .note{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:10px 12px;font-size:12px;line-height:1.7;min-height:104px}
+  .note b{color:var(--accent)}
+  .note code,.foot code{background:#eef4f2;padding:0 3px;border-radius:3px;color:#25564b}
+  .note .err{display:block;margin-top:6px;padding:7px 9px;background:#fbf1ee;border-left:3px solid var(--bad-s);
+             border-radius:4px;font-size:10.5px;font-family:Consolas,monospace;color:#8b4634;white-space:pre-wrap}
+  .foot{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>覆写了 createRequestPrompt 会怎样 —— 五种去向</h2>
+<div class="sub">身份比较是 <code>typeChat.createRequestPrompt !== createRequestPrompt</code>，右边是闭包里那个默认实现。点下面的组合看它走哪条路。</div>
+
+<div class="choices" id="choices"></div>
+
+<div class="bar">
+  <button id="prev">上一步</button>
+  <button id="next">下一步</button>
+  <button id="reset">重来</button>
+  <span class="step">第 <b id="cur">1</b> / 5 步</span>
+</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="note" id="note"></div>
+<div class="foot">
+  最值得记的一条：<b>legacy 的字符串分支根本不做身份比较</b>——它直接把 <code>createRequestPrompt(request)</code> 的返回值当 user 的 content，
+  覆写因此被尊重。身份比较只在「legacy 多部分」与「schema-first 任意形态」两处出现。
+</div>
+
+<script>
+var W = 900, H = 470;
+
+var NODES = [
+  { id: "start", label: "translate(request, preamble)", sub: "预检、形态检查、preamble 归一之后",
+    x: 20, y: 12, w: 232, h: 40, cls: "dec" },
+  { id: "layout", label: "promptLayout === \"legacy\" ?", sub: "闭包里捕获的构造参数",
+    x: 310, y: 12, w: 214, h: 40, cls: "dec" },
+  { id: "str", label: "typeof request === \"string\" ?", sub: "legacy 才问这一句",
+    x: 588, y: 84, w: 226, h: 40, cls: "dec" },
+  { id: "okLegacy", label: "createRequestPrompt(request)", sub: "直接取返回值，不比身份",
+    x: 20, y: 84, w: 232, h: 40, cls: "ok" },
+  { id: "cmpMulti", label: "createRequestPrompt 被覆写 ?", sub: "legacy 多部分才比",
+    x: 588, y: 168, w: 226, h: 40, cls: "dec" },
+  { id: "errMulti", label: "error(...) 只收字符串", sub: "legacy + 多部分 + 覆写",
+    x: 588, y: 252, w: 226, h: 46, cls: "bad" },
+  { id: "okMulti", label: "前后缀夹住原始 parts", sub: "legacy + 多部分 + 未覆写",
+    x: 310, y: 168, w: 226, h: 46, cls: "ok" },
+  { id: "cmpSF", label: "createRequestPrompt 被覆写 ?", sub: "schema-first 第一件事",
+    x: 310, y: 252, w: 226, h: 40, cls: "dec" },
+  { id: "errSF", label: "error(...) 需要 legacy", sub: "schema-first + 覆写",
+    x: 20, y: 336, w: 232, h: 46, cls: "bad" },
+  { id: "okSF", label: "拼三段 prompt", sub: "system + preamble + user(request)",
+    x: 310, y: 336, w: 226, h: 46, cls: "ok" }
+];
+
+var EDGES = [
+  { from: "start", to: "layout", label: "", idx: -9 },
+  { from: "layout", to: "str", label: "是（legacy）", idx: -9 },
+  { from: "str", to: "okLegacy", label: "是", idx: 1 },
+  { from: "str", to: "cmpMulti", label: "否", idx: 2 },
+  { from: "cmpMulti", to: "errMulti", label: "是", idx: 2 },
+  { from: "cmpMulti", to: "okMulti", label: "否", idx: 3 },
+  { from: "layout", to: "cmpSF", label: "否（schema-first）", idx: -9 },
+  { from: "cmpSF", to: "errSF", label: "是", idx: 4 },
+  { from: "cmpSF", to: "okSF", label: "否", idx: 5 }
+];
+
+var CASES = [
+  { id: "legacy-str", title: "legacy + 字符串请求", n: 1, now: ["okLegacy", "str"], hot: [1],
+    text: "<b>不做身份比较。</b>字符串分支只做一件事：<code>content = typeChat.createRequestPrompt(request)</code>，然后 <code>prompt = [...preamble, { role: \"user\", content }]</code>。覆写与不覆写都走这里——这是 0.2 应用的合法用法，所以 0.3 保留了它。" },
+  { id: "legacy-multi-over", title: "legacy + 多部分 + 覆写", n: 2, now: ["errMulti", "cmpMulti", "str"], hot: [2],
+    text: "<b>先比身份，命中就返回。</b>带图片的请求进不了 <code>createRequestPrompt</code>——它的签名只收 <code>string</code>。此时返回错误，一次 <code>complete</code> 都不发。",
+    err: 'A custom createRequestPrompt accepts string requests. Use getLegacyPromptParts instead for multipart requests, or pass images in promptPreamble with a string request.' },
+  { id: "legacy-multi-clean", title: "legacy + 多部分 + 未覆写", n: 3, now: ["okMulti", "cmpMulti", "str"], hot: [3],
+    text: "<b>比较通过，走前后缀。</b><code>content = [{type:\"text\",text:prefix}, ...request, {type:\"text\",text:suffix}]</code>——新建一个数组，原始 parts 展开到中间。图片位置被前缀文本挤到后面，但顺序与数量不变。" },
+  { id: "sf-over", title: "schema-first + 覆写", n: 4, now: ["errSF", "cmpSF"], hot: [4],
+    text: "<b>schema-first 分支的第一件事就是这次比较。</b>命中即返回——<code>createSystemPrompt()</code> 还没求值，<code>getSchemaText()</code> 都不会被调。这是四道前置闸里唯一「连 schema 文本都省掉」的一道。",
+    err: 'A custom createRequestPrompt requires { promptLayout: "legacy" }. To migrate, move application instructions to createSystemPrompt() and pass context as promptPreamble.' },
+  { id: "sf-clean", title: "schema-first + 未覆写", n: 5, now: ["okSF", "cmpSF"], hot: [5],
+    text: "<b>比较通过，正常拼三段。</b><code>[{role:\"system\", content: createSystemPrompt()}, ...preamble, {role:\"user\", content: request}]</code>。request 原样进 content：不 trim、不加三引号、多部分请求时是同一个数组引用。" }
+];
+
+function byId(id) { return NODES.filter(function (n) { return n.id === id; })[0]; }
+
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgePath(a, b) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to, c1, c2;
+  if (Math.abs(dy) > Math.abs(dx)) {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+    var my = (from.y + to.y) / 2;
+    c1 = { x: from.x, y: my }; c2 = { x: to.x, y: my };
+  } else {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+    var mx = (from.x + to.x) / 2;
+    c1 = { x: mx, y: from.y }; c2 = { x: mx, y: to.y };
+  }
+  return { d: "M" + from.x + "," + from.y + " C" + c1.x + "," + c1.y + " " + c2.x + "," + c2.y + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * c1.x + 2 * c2.x + to.x) / 6, y: (from.y + 2 * c1.y + 2 * c2.y + to.y) / 6 } };
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+var FILL = {
+  dec: { f: "#bcd9ea", s: "#9dc2d8" },
+  ok: { f: "#cfe8de", s: "#a9cfc2" },
+  bad: { f: "#eccfc8", s: "#d99f93" }
+};
+
+function render(caseIdx) {
+  var c = CASES[caseIdx];
+  var svg = ['<svg viewBox="0 0 ' + W + " " + H + '" width="' + W + '" height="' + H + '" xmlns="http://www.w3.org/2000/svg">'];
+  svg.push('<defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">' +
+    '<path d="M0,0 L7,3 L0,6 z" fill="#8aa8a2"></path></marker>' +
+    '<marker id="arh" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">' +
+    '<path d="M0,0 L7,3 L0,6 z" fill="#d0604f"></path></marker></defs>');
+  EDGES.forEach(function (e, i) {
+    var a = byId(e.from), b = byId(e.to);
+    var p = edgePath(a, b);
+    var isHot = c.hot.indexOf(e.idx) >= 0;
+    var dim = e.idx === -9 ? "" : " dim";
+    svg.push('<path class="edge-line' + dim + (isHot ? " hot" : "") + '" d="' + p.d +
+      '" marker-end="url(#' + (isHot ? "arh" : "ar") + ')"></path>');
+    if (e.label) {
+      svg.push('<text class="edge-label' + (isHot ? " hot" : "") + '" x="' + p.mid.x + '" y="' + (p.mid.y - 5) +
+        '" text-anchor="middle">' + esc(e.label) + "</text>");
+    }
+  });
+  NODES.forEach(function (n) {
+    var col = FILL[n.cls];
+    var hot = c.now.indexOf(n.id) >= 0;
+    svg.push('<g data-node="' + n.id + '">');
+    svg.push('<rect class="node-rect" x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h +
+      '" rx="8" fill="' + (hot ? (n.cls === "bad" ? "#e8bdb2" : col.f) : col.f) +
+      '" stroke="' + (hot ? "#d0604f" : col.s) + '" stroke-width="' + (hot ? 2.2 : 1) + '"></rect>');
+    svg.push('<text class="node-label" data-max="' + (n.w - 12) + '" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 18) +
+      '" text-anchor="middle">' + esc(n.label) + "</text>");
+    svg.push('<text class="node-sub" data-max="' + (n.w - 12) + '" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 32) +
+      '" text-anchor="middle">' + esc(n.sub) + "</text>");
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML = svg.join("");
+  fit();
+
+  var out = [c.text];
+  if (c.err) out.push('<span class="err">' + esc(c.err) + "</span>");
+  document.getElementById("note").innerHTML = out.join("");
+  document.getElementById("cur").textContent = String(c.n);
+  Array.prototype.forEach.call(document.querySelectorAll(".ch"), function (el) {
+    el.classList.toggle("on", el.dataset.case === c.id);
+  });
+}
+
+function fit() {
+  Array.prototype.forEach.call(document.querySelectorAll("#canvas text[data-max]"), function (t) {
+    var max = parseFloat(t.getAttribute("data-max"));
+    if (!max || !t.getComputedTextLength) return;
+    var cur = t.classList.contains("node-label") ? 11 : 9.5;
+    var guard = 0;
+    while (t.getComputedTextLength() > max && cur > 7 && guard < 20) {
+      cur -= 0.35; t.style.fontSize = cur + "px"; guard++;
+    }
+  });
+}
+
+var idx = 0;
+
+document.getElementById("choices").innerHTML = CASES.map(function (c, i) {
+  return '<button class="ch" data-case="' + c.id + '" data-i="' + i + '">' + esc(c.title) + "</button>";
+}).join("");
+
+Array.prototype.forEach.call(document.querySelectorAll(".ch"), function (el) {
+  el.addEventListener("click", function () {
+    idx = Number(el.dataset.i);
+    render(idx);
+  });
+});
+
+document.getElementById("next").addEventListener("click", function () {
+  if (idx < CASES.length - 1) { idx++; render(idx); }
+});
+document.getElementById("prev").addEventListener("click", function () {
+  if (idx > 0) { idx--; render(idx); }
+});
+document.getElementById("reset").addEventListener("click", function () { idx = 0; render(idx); });
+
+render(0);
+
+window.__viz = {
+  nodes: NODES,
+  edges: EDGES,
+  cases: CASES,
+  kind: "flow-chart",
+  current: function () { return CASES[idx]; },
+  goto: function (n) {
+    var i = CASES.findIndex(function (c) { return c.n === n; });
+    if (i >= 0) { idx = i; render(idx); }
+    return CASES[idx];
+  },
+  firedEdges: function () {
+    var c = CASES[idx];
+    return EDGES.filter(function (e) { return c.hot.indexOf(e.idx) >= 0; });
+  }
+};
+</script>
+</body>
+</html>
