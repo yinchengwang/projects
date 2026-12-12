@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>matrix-grid：12 个 ops 槽 × 6 种实现的填法</title>
+<!-- viz: project=sysbench feature=sb-test
+     source: src/tests/cpu/sb_cpu.c#cpu_test
+     source: src/sb_lua.c#lua_ops
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --on:#bfe4d5;--on-rt:#f3cdb4;--off:#f2f4f3;--dead:#f3c6bd;--hdr:#eaf3ef;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  table{border-collapse:separate;border-spacing:0;font-size:10.5px;width:100%}
+  th,td{border-right:1px solid #e4ece9;border-bottom:1px solid #e4ece9;padding:3px 4px;text-align:center}
+  th:first-child,td:first-child{border-left:1px solid #e4ece9;text-align:left;padding-left:6px}
+  thead th{background:var(--hdr);font-weight:600;font-size:10.5px;color:#3c5250;line-height:1.25;
+           position:sticky;top:0;z-index:2}
+  thead th span{display:block;font-weight:400;color:#8a9a98;font-size:9.5px}
+  tbody th{background:#fbfdfc;font:10.5px/1.5 ui-monospace,Consolas,monospace;color:#3c5250;
+           font-weight:600;white-space:nowrap}
+  tbody th em{display:block;font:9.5px/1.3 "Segoe UI","Microsoft YaHei",sans-serif;color:#a8b3b1;
+              font-style:normal;font-weight:400}
+  td.cell{cursor:pointer;transition:filter .1s;font:11px/1 ui-monospace,Consolas,monospace}
+  td.on{background:var(--on);color:#14705a;font-weight:700}
+  td.onrt{background:var(--on-rt);color:#8a5a20;font-weight:700}
+  td.off{background:var(--off);color:#c2ccca}
+  td.dead{background:var(--dead);color:#a04a35;font-weight:700}
+  td:hover{filter:brightness(.93);outline:2px solid #14705a;outline-offset:-2px}
+  tr.hot th{color:#14705a}
+  tr.hot td{box-shadow:inset 0 0 0 1px #14705a}
+  .two{display:grid;grid-template-columns:1fr 300px;gap:14px;align-items:start}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;
+          font-size:11.5px;line-height:1.75;min-height:118px}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px}
+  .tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+  .tabs button{border:1px solid #c9dcd6;background:#fff;color:#3c5250;border-radius:6px;padding:5px 10px;
+               font:11.5px "Segoe UI","Microsoft YaHei",sans-serif;cursor:pointer}
+  .tabs button.on{background:#14705a;color:#fff;border-color:#14705a}
+  .legend{display:flex;gap:13px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #d3dedb;
+            margin-right:5px;vertical-align:-2px}
+  .block-title{font-size:11.5px;color:#5d716e;margin:12px 0 5px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>六种实现 × 12 个 ops 槽</h2>
+<div class="sub">绿＝静态填了；橙＝运行期改写（memory 在 init 里换 execute_event，Lua 在 sb_load_lua 里按脚本覆写 thread_run）；灰＝空。红＝死字段。</div>
+
+<div class="two">
+  <div>
+    <div class="tabs">
+      <button data-t="0" class="on">视角 1：谁走默认循环</button>
+      <button data-t="1">视角 2：空槽的两种含义</button>
+      <button data-t="2">视角 3：两张表的分工</button>
+    </div>
+
+    <div class="block-title">ops：sb_operations_t，12 槽</div>
+    <table id="opsTable">
+      <thead>
+        <tr>
+          <th>槽位</th>
+          <th>fileio<span>9 填</span></th>
+          <th>cpu<span>6 填</span></th>
+          <th>memory<span>5+1</span></th>
+          <th>threads<span>6 填</span></th>
+          <th>mutex<span>5 填</span></th>
+          <th>Lua 脚本<span>6+1</span></th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+
+    <div class="block-title">builtin_cmds：sb_builtin_cmds_t，4 槽</div>
+    <table id="cmdTable">
+      <thead>
+        <tr>
+          <th>槽位</th>
+          <th>fileio</th>
+          <th>cpu</th>
+          <th>memory</th>
+          <th>threads</th>
+          <th>mutex</th>
+          <th>Lua 脚本</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+
+    <div class="legend">
+      <span><i style="background:#bfe4d5"></i>静态填了</span>
+      <span><i style="background:#f3cdb4"></i>运行期改写</span>
+      <span><i style="background:#f2f4f3"></i>空</span>
+      <span><i style="background:#f3c6bd"></i>死字段（无读取点）</span>
+    </div>
+    <div class="note">判据不是「空不空」，而是「有没有填 thread_run」：填了它就自带主循环，默认循环连同 next_event / execute_event 两个硬依赖一起被绕过。</div>
+  </div>
+
+  <div class="detail" id="detail"><span class="k">点任一格</span></div>
+</div>
+
+<script>
+var OPS = [
+  ["init", "int(void)", "run_test 最开头"],
+  ["prepare", "int(void)", "计时开始之前"],
+  ["thread_init", "int(int)", "worker 内、屏障前"],
+  ["print_mode", "void(void)", "print_run_mode 末尾"],
+  ["next_event", "sb_event_t(int)", "默认循环内"],
+  ["execute_event", "int(sb_event_t*,int)", "默认循环内"],
+  ["report_intermediate", "void(sb_stat_t*)", "report_intermediate"],
+  ["report_cumulative", "void(sb_stat_t*)", "report_cumulative"],
+  ["thread_run", "int(int)", "worker_thread"],
+  ["thread_done", "int(int)", "worker 收尾"],
+  ["cleanup", "int(void)", "停表之后"],
+  ["done", "int(void)", "run_test 末尾"]
+];
+
+// 每列：[状态...]  状态 o=静态填 / r=运行期改写 / x=空
+var FILL = {
+  fileio:  ["o","o","x","o","o","o","o","o","x","o","x","o"],
+  cpu:     ["o","x","x","o","o","o","x","o","x","x","x","o"],
+  memory:  ["o","x","x","o","o","r","o","o","x","x","x","x"],
+  threads: ["o","o","x","o","o","o","x","x","x","x","o","x"],
+  mutex:   ["o","x","x","o","o","o","x","x","x","x","x","o"],
+  lua:     ["o","x","o","x","x","x","o","o","r","o","x","o"]
+};
+
+var CMDS = ["help","prepare","run","cleanup"];
+var CFILL = {
+  fileio:  ["x","o","x","o"],
+  cpu:     ["x","x","x","x"],
+  memory:  ["x","x","x","x"],
+  threads: ["x","x","x","x"],
+  mutex:   ["x","x","x","x"],
+  lua:     ["r","r","x","r"]
+};
+
+var COLS = ["fileio","cpu","memory","threads","mutex","lua"];
+var DETAIL = {};
+
+DETAIL["fileio:prepare"] = "两张表里各有一格 prepare，指向两个不同函数：builtin_cmds.prepare 是 file_cmd_prepare（sysbench fileio prepare 这条命令做的事），ops.prepare 是 file_prepare（run 内部、线程起来之前的准备阶段）。同名不同物，这是整个生命周期最容易踩的坑。";
+DETAIL["cpu:next_event"] = "cpu_next_event 只设 req.type = SB_REQ_TYPE_CPU 就返回，联合体 u 的三个成员都没初始化。cpu_execute_event 里写了 (void)r; 明说不读请求体 —— 两边对「请求体可以不初始化」心照不宣。";
+DETAIL["memory:execute_event"] = "memory_init 里 switch(memory_oper) 把这格换成六个候选函数之一（event_rnd_none / event_seq_none / event_rnd_read / ...）。能生效的前提是链表存的是指向 memory_test 的指针而非结构体副本 —— 改的是那块静态存储，find_test 之后读到的自然是新值。";
+DETAIL["lua:thread_run"] = "lua_ops 静态没填这一格。sb_load_lua 先整表拷贝 lua_ops，再看脚本里是否定义了 thread_run；internal/sysbench.lua 定义了，于是这格被换成 sb_lua_op_thread_run，后者只是 lua_pcall 到脚本的 thread_run，脚本那份循环通过 FFI 直接调 sb_more_events / sb_event_start / sb_event_stop。";
+DETAIL["lua:next_event"] = "正因为上一格被覆写，这两个槽空着也完全成立：默认循环根本不会被执行。这是「第 5、6 号槽可空」的唯一合法前提。";
+DETAIL["mutex:cleanup"] = "mutex 只填 5 个槽，prepare / cleanup / thread_done / 两个报表全空，全部依赖主程序的 NULL 跳过。它没有自建线程池、没有需要释放的工期资源，所以省掉这些槽是正确的最小化。";
+DETAIL["lua:help"] = "Lua 路径的命令表是按脚本里是否有同名全局函数逐格填的：func_available(gstate, HELP_FUNC) 为真才挂 sb_lua_cmd_help。三格都可能空，空的那条命令会被 main 报「does not implement」。";
+DETAIL["cpu:run"] = "死字段。builtin_cmds.run 在全仓没有任何读取点 —— 连 Lua 路径也不填它。main 里 cmdname == \"run\" 走的是 run_test(test)，与本表无关。";
+
+var table = document.querySelector("#opsTable tbody");
+
+OPS.forEach(function (o, ri) {
+  var tr = document.createElement("tr");
+  tr.dataset.ri = ri;
+  var th = document.createElement("th");
+  th.innerHTML = o[0] + "<em>#" + (ri + 1) + " · " + o[1] + "</em>";
+  tr.appendChild(th);
+  COLS.forEach(function (c) {
+    var st = FILL[c][ri];
+    var td = document.createElement("td");
+    td.className = "cell " + (st === "o" ? "on" : st === "r" ? "onrt" : "off");
+    td.textContent = st === "o" ? "●" : st === "r" ? "◐" : "·";
+    td.dataset.c = c; td.dataset.ri = ri;
+    td.addEventListener("click", function () { pickSlot(c, ri); });
+    tr.appendChild(td);
+  });
+  tr.addEventListener("mouseenter", function () {
+    Array.prototype.forEach.call(table.querySelectorAll("tr"), function (r) {
+      r.classList.toggle("hot", +r.dataset.ri === ri);
+    });
+  });
+  table.appendChild(tr);
+});
+
+var ctable = document.querySelector("#cmdTable tbody");
+CMDS.forEach(function (name, ri) {
+  var tr = document.createElement("tr");
+  var th = document.createElement("th");
+  th.innerHTML = name + "<em>#" + (ri + 1) + "</em>";
+  tr.appendChild(th);
+  COLS.forEach(function (c) {
+    var st = CFILL[c][ri];
+    var td = document.createElement("td");
+    td.className = "cell " + (st === "o" ? "on" : st === "r" ? "onrt" : name === "run" ? "dead" : "off");
+    td.textContent = st === "o" ? "●" : st === "r" ? "◐" : "·";
+    td.addEventListener("click", function () {
+      var key = c + ":" + name;
+      detail.innerHTML = '<span class="k">' + c + ' · builtin_cmds.' + name + '</span>' +
+        '<div class="meta">槽 #' + (ri + 1) + '，main 的命令分派处读取</div>' +
+        '<div>' + (DETAIL[key] || (name === "run"
+          ? "死字段：声明了、占 8 字节、全仓无读取点。填它不会有任何效果。"
+          : "该实现没有填这一格。空在命令表里只有一种含义：这条命令不被支持，main 直接报错。")) + '</div>';
+    });
+    tr.appendChild(td);
+  });
+  ctable.appendChild(tr);
+});
+
+function pickSlot(c, ri) {
+  var o = OPS[ri], st = FILL[c][ri];
+  var key = c + ":" + o[0];
+  var head = '<span class="k">' + c + ' · ops.' + o[0] + '</span>' +
+    '<div class="meta">槽 #' + (ri + 1) + ' · ' + o[1] + ' · 调用点：' + o[2] + '</div>';
+  var tail;
+  if (DETAIL[key]) {
+    tail = DETAIL[key];
+  } else if (st === "o") {
+    tail = "静态填了具体函数。" + (ri === 4 || ri === 5
+      ? "这一格是默认循环的硬依赖：只有填了 thread_run 的测试才能让它空着。"
+      : "主程序调用点都先判 NULL，为空时整段跳过。");
+  } else if (st === "x") {
+    tail = "空。" + (ri === 4 || ri === 5
+      ? "但本列填了 thread_run（或是 Lua 路径），默认循环不会被执行，所以空着成立。"
+      : "主程序在这里判 NULL 后跳过整段，语义是「这个测试没有这个阶段」。");
+  } else {
+    tail = "运行期改写。";
+  }
+  detail.innerHTML = head + "<div>" + tail + "</div>";
+}
+
+var TABS = [
+  ["视角 1：谁走默认循环", "只有 cpu / memory / threads / mutex 走默认循环 —— 它们的 thread_run 都空着，于是 next_event 与 execute_event 必须非空（全绿）。fileio 也没填 thread_run，同理必须填上那两格。Lua 脚本相反：thread_run 被覆写成脚本循环，第 5、6 号槽自然可以空。"],
+  ["视角 2：空槽的两种含义", "init / prepare / print_mode / cleanup / done 这类空是「可选钩子」，主程序判 NULL 跳过；next_event / execute_event 的空只有在不走默认循环时才安全。这个不对称没人替你检查 —— 编译器不查，运行期直接跳空指针。结构的代价就是把一条契约从编译器搬到了文档。"],
+  ["视角 3：两张表的分工", "ops 在运行期被读，builtin_cmds 只在 main 的命令分派处被读一次。cpu 的命令表整张为空，照样能跑 run（因为 run 走 run_test 而非这张表）；它的 help 命令靠 args 表兜底。fileio 的 prepare 在两张表里各占一格、指向不同函数，是最能说明「两张表不是一回事」的例子。"]
+];
+
+var tabs = Array.prototype.slice.call(document.querySelectorAll(".tabs button"));
+tabs.forEach(function (b) {
+  b.addEventListener("click", function () {
+    tabs.forEach(function (x) { x.classList.remove("on"); });
+    b.classList.add("on");
+    var t = TABS[+b.dataset.t];
+    detail.innerHTML = '<span class="k">' + t[0] + '</span><div>' + t[1] + '</div>';
+  });
+});
+
+var detail = document.getElementById("detail");
+pickSlot("cpu", 4);
+
+window.__viz = { ops: OPS, fill: FILL, cmds: CMDS, cmdFill: CFILL, cols: COLS, steps: 3 };
+</script>
+</body>
+</html>
