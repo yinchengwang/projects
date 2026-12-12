@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ejdb 的四层依赖与所有权</title>
+<!-- viz: project=ejdb feature=ejdb-open
+     source: src/ejdb2_internal.h#struct ejdb
+     kind: arch-layers
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l4:#e8eef3;--l3:#dfeae7;--l2:#cfe8de;--l1:#b8dcce;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .stack{position:relative}
+  .layer{border:1px solid #c9dcd6;border-radius:9px;padding:10px 12px;margin-bottom:8px;
+         background:var(--paper);transition:background .18s,box-shadow .18s}
+  .layer.on{box-shadow:inset 0 0 0 2px var(--ok)}
+  .layer.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .lname{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:3px}
+  .ldesc{font-size:11.5px;color:#4a615e}
+  .chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+  .chip{font-family:Consolas,monospace;font-size:10.5px;background:#fff;border:1px solid var(--line);
+        border-radius:5px;padding:2px 6px;color:#2c4a44}
+  .chip.no{border-color:#e6b8ae;color:#a6483a;text-decoration:line-through}
+  .who{font-size:10.5px;color:var(--muted);margin-top:6px}
+  .who b{color:#2c4a44}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>一个文件里装着什么 —— 四层依赖与所有权</h2>
+<div class="sub">从上到下是「谁调谁」，箭头只许朝下。点「下一步」逐层展开。</div>
+
+<div class="stack" id="stack"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+var LAYERS = [
+  { id: "app", name: "L4 应用 / 服务", desc: "嵌入式宿主，或 jbs 这类常驻服务",
+    chips: ["ejdb_open(&opts, &db)", "ejdb_put / ejdb_exec", "ejdb_close(&db)"],
+    who: "拥有 <b>struct ejdb_opts</b>（可以是栈上的），调用返回后即可丢弃" },
+  { id: "handle", name: "L3 ejdb 句柄", desc: "一次打开 = 一个 struct ejdb，是所有权的中心",
+    chips: ["struct iwkv *iwkv", "struct iwdb *metadb", "struct iwdb *nrecdb",
+            "struct iwhmap *mcolls", "pthread_rwlock_t rwl", "iwkv_openflags oflags",
+            "struct ejdb_opts opts", "volatile bool open"],
+    who: "拥有 <b>mcolls</b> 里的所有 jbcoll；<b>oflags</b> 是打开标志的只读快照" },
+  { id: "coll", name: "L2 集合库（懒创建）", desc: "每个集合一个 jbcoll，按 dbid 挂在文件里",
+    chips: ["uint32_t dbid", "const char *name → meta 内存", "struct iwdb *cdb",
+            "struct jbl *meta", "struct jbidx *idx", "int64_t rnum / id_seq"],
+    who: "<b>name 不拥有内存</b>，指向 meta 文档缓冲区；谁销毁 meta 谁就销毁 name" },
+  { id: "idx", name: "L2′ 索引库", desc: "jbcoll->idx 单链表，每个节点一个独立库",
+    chips: ["i.<coldbid>.<idxdbid>", "struct iwdb *idb", "iwdb_flags_t idbf",
+            "ejdb_idx_mode_t mode"],
+    who: "两级库号都写进元数据键，所以一个集合下多个索引不会撞键" },
+  { id: "iwkv", name: "L1 iwkv 单文件存储", desc: "真正碰盘的一层，iwkv_open 之后才存在",
+    chips: ["iwkv_open(&kvopts, &iwkv)", "iwkv_db(iwkv, dbid, flags, &out)",
+            "iwkv_new_db / iwkv_db_destroy", "WAL + 文件锁"],
+    who: "<b>文件锁</b>保证一个文件同时只被一个进程打开；<b>WAL 锁拦截器</b>在检查点前后拿句柄写锁" }
+];
+
+var ORDER = ["app", "handle", "coll", "idx", "iwkv"];
+
+var STEPS = [
+  { focus: "app", title: "第 1 层：应用只给一个路径",
+    body: "调用方填一个 struct ejdb_opts 交给 ejdb_open。除 kv.path 之外全都有默认值，所以嵌入式调用的初始化代码最短可以只有三行。选项是快照语义——open 一进来就 memcpy 拿走副本。",
+    sym: "ejdb_open(&opts, &db)" },
+  { focus: "handle", title: "第 2 层：句柄的九个字段就是全部所有权",
+    body: "struct ejdb 不带任何目录字段，只有 iwkv 这一个「整个文件」的句柄。metadb / nrecdb 是文件内两个保留库（库号 1 与 2），mcolls 是内存里的集合名哈希表。open 这个字段是可见性闸门，只有全部成功之后才置真。",
+    sym: "src/ejdb2_internal.h#struct ejdb" },
+  { focus: "coll", title: "第 3 层：集合按 dbid 挂在文件里，不按路径",
+    body: "每个 jbcoll 有自己的库号 dbid，元数据键写成 c.<dbid>，文档本身在 dbid 对应的逻辑库里。name 是别名，直接指向 meta 文档内存，不单独分配——所以改名只改 c.<dbid> 的值，物理布局一点不动。",
+    sym: "KEY_PREFIX_COLLMETA \"c.\"" },
+  { focus: "idx", title: "第 3′ 层：索引库两级库号拼进键",
+    body: "索引元数据键形如 i.<coldbid>.<idxdbid>，打开时用 i.<coldbid>. 前缀在 metadb 上做 GE 定位再按前缀过滤。一个集合下多个索引因此不会撞键，也不需要额外的命名空间。",
+    sym: "KEY_PREFIX_IDXMETA \"i.\"" },
+  { focus: "iwkv", title: "最底层：一个文件、一把文件锁、一个 WAL",
+    body: "iwkv_open 是唯一真正碰盘的一行，它之前全是内存操作，它之后所有步骤都建立在文件句柄有效这个前提上。文件锁保证一个文件同一时刻只被一个进程打开；WAL 锁拦截器在检查点窗口内拿住整个句柄的写锁，把并发读写挡在外面。",
+    sym: "iwkv_open(&kvopts, &db->iwkv)" }
+];
+
+var index = 0;
+var stack = document.getElementById("stack");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var step = STEPS[index];
+  stack.innerHTML = ORDER.map(function (id) {
+    var L = null;
+    for (var i = 0; i < LAYERS.length; i++) { if (LAYERS[i].id === id) L = LAYERS[i]; }
+    var on = step.focus === id ? " hot" : "";
+    var chips = L.chips.map(function (c) {
+      return '<span class="chip">' + c + "</span>";
+    }).join("");
+    return '<div class="layer' + on + '">' +
+      '<div class="lname">' + L.name + "</div>" +
+      '<div class="ldesc">' + L.desc + "</div>" +
+      '<div class="chips">' + chips + "</div>" +
+      '<div class="who">' + L.who + "</div>" +
+      "</div>";
+  }).join("");
+
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  index = 0; render();
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { layers: LAYERS, steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

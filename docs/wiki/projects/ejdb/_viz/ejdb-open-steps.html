@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ejdb_open 的推进：每步填哪个字段</title>
+<!-- viz: project=ejdb feature=ejdb-open
+     source: src/ejdb2.c#ejdb_open
+     kind: step-machine
+     steps: 10 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;--dead:#f0f2f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .fields{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  .fld{border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;
+       font-family:Consolas,monospace;font-size:10.5px;color:#8a9a98;
+       display:flex;justify-content:space-between;gap:6px;
+       transition:background .18s,color .18s,box-shadow .18s}
+  .fld .v{color:#bfcac8}
+  .fld.set{background:#e6f3ee;color:#1d5c48;border-color:#b5dccc}
+  .fld.set .v{color:#14705a;font-weight:600}
+  .fld.hot{box-shadow:inset 0 0 0 2px var(--hot-line);background:var(--hot);color:#7d3227}
+  .fld.hot .v{color:#8e3529;font-weight:700}
+
+  .filewrap{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+            padding:7px 9px}
+  .filetitle{font-size:10.5px;color:var(--muted);margin-bottom:5px}
+  .filetitle b{color:#2c4a44;font-family:Consolas,monospace}
+  .fline{display:flex;height:30px;border:1px solid #c9dcd6;border-radius:6px;overflow:hidden;
+         background:#fff}
+  .fseg{display:flex;flex-direction:column;justify-content:center;align-items:center;
+        font-size:9px;color:#4a615e;border-right:1px solid #d4e2dd;
+        transition:background .18s,color .18s;overflow:hidden;white-space:nowrap;padding:0 2px}
+  .fseg:last-child{border-right:0}
+  .fseg.off{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 5px,#eaf1ef 5px,#eaf1ef 10px);
+            color:#a7b6b3}
+  .fseg.live{background:#e6f3ee;color:#1d5c48;font-weight:600}
+  .fseg.hot{background:var(--hot);color:#7d3227;font-weight:700;
+            box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 8px;
+                display:inline-block}
+  .flag{margin-top:8px;font-size:11px;padding:5px 9px;border-radius:6px;display:inline-block}
+  .flag.ok{background:#e6f3ee;color:#1d5c48;border:1px solid #b5dccc}
+  .flag.die{background:#fbeae6;color:#8e3529;border:1px solid #e6b8ae}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>ejdb_open 一步步推进 —— 每个字段在哪步变成有效值</h2>
+<div class="sub">灰色 = 还没建，绿色 = 已有效，橙色 = 这一步动过。终点只有两个：全部就绪交付，或整体释放返回错误。</div>
+
+<div class="fields" id="fields"></div>
+
+<div class="filewrap">
+  <div class="filetitle">同一个 <b>notes.db</b> 里的逻辑库：打开过程中哪些区段被挂上句柄</div>
+  <div class="fline" id="fline"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">10</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+var FIELDS = [
+  { k: "opts",      v: "副本" },
+  { k: "rwl",       v: "有效锁" },
+  { k: "mcolls",    v: "空表" },
+  { k: "iwkv",      v: "文件句柄" },
+  { k: "oflags",    v: "标志快照" },
+  { k: "metadb",    v: "库 1" },
+  { k: "nrecdb",    v: "库 2" },
+  { k: "open",      v: "true" },
+  { k: "*ejdbp",    v: "非空" }
+];
+
+// 文件内部的逻辑库区段。live 由「此刻句柄是否已持有该库」决定。
+var SEGS = [
+  { k: "hdr",   label: "文件头",       w: 13, liveFrom: 8 },
+  { k: "db1",   label: "库1 metadb",   w: 16, liveFrom: 9 },
+  { k: "db2",   label: "库2 nrecdb",   w: 15, liveFrom: 9 },
+  { k: "c3",    label: "库3 notes",    w: 17, liveFrom: 9 },
+  { k: "c4",    label: "库4 tags",     w: 14, liveFrom: 9 },
+  { k: "i5",    label: "库5 idx",      w: 11, liveFrom: 9 },
+  { k: "wal",   label: "WAL 段",       w: 14, liveFrom: 8 }
+];
+
+// each step: title / body / sym / set (字段变为有效) / hot (这步改的字段) / dying
+var STEPS = [
+  { title: "第 0 步：入口先把输出指针清零",
+    body: "函数第一条语句就把 *ejdbp 写成 0，在 ejdb_init 之前。这样后面所有提前 return 的分支（参数非法、初始化失败）都不必再考虑输出参数，调用方看到的永远是可判定的空值。",
+    sym: "*ejdbp = 0;", set: [], hot: [], dying: false },
+
+  { title: "第 1 步：ejdb_init 是进程级的一次性开关",
+    body: "一个原子 CAS 抢占，抢到的线程才继续初始化 iowow / jbl / jql / jbr 并把错误码注册进日志系统。注意抢不到的那个线程立刻返回 0，而此时第一个线程可能还没做完——所以并发首次调用并不安全，正确用法是进程启动时单线程显式调一次。",
+    sym: "__sync_bool_compare_and_swap(&jb_initialized, 0, 1)", set: [], hot: [], dying: false },
+
+  { title: "第 2 步：只校验一个必需项",
+    body: "三个判空挤在一行：_opts、_opts->kv.path、ejdbp。除路径之外的一切都有默认值——这正是「单文件」在 API 层面的样子。失败在这里返回，连句柄都还没分配。",
+    sym: "if (!_opts || !_opts->kv.path || !ejdbp) return IW_ERROR_INVALID_ARGS;", set: [], hot: [], dying: false },
+
+  { title: "第 3 步：calloc 句柄 + memcpy 选项",
+    body: "calloc 让九个字段全部归零，iwkv / metadb / nrecdb / mcolls 都是空指针，open 是假。紧接着 memcpy 把调用方那份 opts 完整复制进来——因为那份通常就在 main 的栈上，函数返回即失效。选项从此是快照，不是引用。",
+    sym: "struct ejdb *db = calloc(1, sizeof(*db));", set: ["opts"], hot: ["opts"], dying: false },
+
+  { title: "第 4 步：两个 buffer 补默认值与下限",
+    body: "sort_buffer_sz 零则 16MiB、小于 1MiB 则抬到 1MiB；document_buffer_sz 零则 64KiB、小于 16KiB 则抬到 16KiB。先判零再判下限，所以填 0 走默认值而不是被抬成下限。两条规则都不为正确性服务，只为防止把性能砸穿。",
+    sym: "if (!db->opts.sort_buffer_sz) ... if (< 1024*1024) ...", set: [], hot: [], dying: false },
+
+  { title: "第 5 步：strdup 两个字符串（唯一的两处手写释放）",
+    body: "bind 与 access_token 都要复制。这两处失败没有 goto finish，而是手写 free(db)，因为此后 _jb_db_release 会对一把还没初始化的读写锁调用 pthread_rwlock_destroy——那是未定义行为。access_token_len 也在这一步算出来，调用方不必填。",
+    sym: "http->bind = strdup(http->bind);", set: [], hot: [], dying: false },
+
+  { title: "第 6 步：建读写锁（Linux 上 reader 优先）",
+    body: "这把是句柄级锁，保护 mcolls 这张表本身。Linux 上显式设 PTHREAD_RWLOCK_PREFER_READER_NP：这个库里读远多于写，读请求不该被一个等待中的写者拖住。失败路径同样是手写三个 free。",
+    sym: "pthread_rwlock_init(&db->rwl, &attr)", set: ["rwl"], hot: ["rwl"], dying: false },
+
+  { title: "第 7 步：建 mcolls 哈希表 —— 从这里起失败都能走统一出口",
+    body: "iwhmap_create_str 的第二个参数是销毁回调 _mcolls_map_entry_free，它把每个集合的释放委托给 _jb_coll_release（毁 meta、走 idx 链、毁集合锁、free jbcoll）。所以关闭时只需要 iwhmap_destroy 一句。RWl 已建好，_jb_db_release 从此可以安全接管。",
+    sym: "RCB(finish, db->mcolls = iwhmap_create_str(_mcolls_map_entry_free));", set: ["mcolls"], hot: ["mcolls"], dying: false },
+
+  { segHot: ["hdr", "wal"], title: "第 8 步：改写 kvopts 并真正打开文件",
+    body: "memcpy 出一份局部 kvopts（不改 db->opts.kv），把 no_wal 取反成 wal.enabled，挂上两个 WAL 锁拦截器字段，最后 iwkv_open。这是全程唯一真正碰盘的一行，它之前全是内存操作。",
+    sym: "RCC(rc, finish, iwkv_open(&kvopts, &db->iwkv));", set: ["iwkv"], hot: ["iwkv"], dying: false },
+
+  { segHot: ["db1", "db2", "c3", "c4", "i5"], title: "第 9 步：快照 oflags，扫 metadb 装回集合，置 open 后交付",
+    body: "先 db->oflags = kvopts.oflags（只读快照），再 _jb_db_meta_load 打开两个保留库并用游标扫 c. 前缀，逐个建 jbcoll 挂进 mcolls。全部成功后 finish 标签里先 db->open = true 再 *ejdbp = db —— 顺序不能反，否则拿到指针的线程会撞 ENSURE_OPEN。任一步失败则由 _jb_db_release 整体释放，没有「部分打开」这种状态。",
+    sym: "db->open = true; *ejdbp = db;",
+    set: ["oflags", "metadb", "nrecdb", "open", "*ejdbp"],
+    hot: ["oflags", "metadb", "nrecdb", "open", "*ejdbp"], dying: false }
+];
+
+var index = 0;
+var fieldsEl = document.getElementById("fields");
+var flineEl = document.getElementById("fline");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function stateAt(upTo) {
+  var set = {};
+  for (var i = 0; i <= upTo; i++) {
+    STEPS[i].set.forEach(function (k) { set[k] = true; });
+  }
+  return set;
+}
+
+function render() {
+  var set = stateAt(index);
+  var hot = STEPS[index].hot;
+  var segHot = STEPS[index].segHot || [];
+  fieldsEl.innerHTML = FIELDS.map(function (f) {
+    var on = set[f.k] ? " set" : "";
+    if (hot.indexOf(f.k) >= 0) on += " hot";
+    var v = set[f.k] ? f.v : "—";
+    return '<div class="fld' + on + '"><span>' + f.k + '</span><span class="v">' + v + "</span></div>";
+  }).join("");
+
+  var step = STEPS[index];
+  flineEl.innerHTML = SEGS.map(function (s) {
+    var live = index >= s.liveFrom;
+    var cls = live ? "fseg live" : "fseg off";
+    if (segHot.indexOf(s.k) >= 0) cls += " hot";
+    return '<div class="' + cls + '" style="flex:0 0 ' + s.w + '%" title="' +
+      s.label + '">' + s.label + "</div>";
+  }).join("");
+
+  var flag = index === STEPS.length - 1
+    ? '<div class="flag ok">全部就绪：句柄可用，mcolls 里已有文件中原有的集合</div>'
+    : '<div class="flag die">任一步失败都跳到 finish → _jb_db_release(&amp;db)，*ejdbp 保持 0</div>';
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>" + flag;
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { fields: FIELDS, steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

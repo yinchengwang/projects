@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>close 前后四个句柄的变化</title>
+<!-- viz: project=browsergym feature=browser-env-reset
+     source: browsergym/core/src/browsergym/core/env.py#close
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --gone:#f3d5d0;--gone-l:#c2685a;--stay:#d6ecdf;--stay-l:#3f9a72;
+    --none:#eef1f0;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .pair{display:grid;grid-template-columns:1fr 30px 1fr;gap:0;align-items:stretch}
+  .col{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:9px 10px}
+  .col h3{margin:0 0 7px;font-size:11px;color:var(--muted);font-weight:600;letter-spacing:.3px}
+  .mid{display:flex;align-items:center;justify-content:center;color:#b9cfca;font-size:16px}
+
+  .row{display:grid;grid-template-columns:112px 1fr;gap:7px;align-items:center;
+       padding:5px 6px;border-radius:6px;margin-bottom:4px;transition:background .18s}
+  .row .f{font-family:Consolas,monospace;font-size:10.5px;color:#4a625f;
+          overflow:hidden;text-overflow:ellipsis}
+  .row .v{font-size:11px;padding:3px 7px;border-radius:5px;border:1px solid var(--line);
+          background:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row.changed{background:#fffaf0;box-shadow:inset 0 0 0 1px #f0dfc0}
+  .v.gone{background:var(--gone);border-color:var(--gone-l);color:#7a2f24}
+  .v.stay{background:var(--stay);border-color:var(--stay-l);color:#1f5843}
+  .v.nul{background:var(--none);border-color:#d5dedd;color:#7e8f8d;font-style:italic}
+  .v.dead{background:#eaeff0;border-color:#cfd8d7;color:#79908c;text-decoration:line-through}
+
+  .legend{display:flex;gap:12px;flex-wrap:wrap;margin-top:11px;font-size:10.5px;color:var(--muted)}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;
+            vertical-align:-1px;border:1px solid}
+  .legend .g{background:var(--gone);border-color:var(--gone-l)}
+  .legend .n{background:var(--none);border-color:#d5dedd}
+  .legend .s{background:var(--stay);border-color:var(--stay-l)}
+  .legend .d{background:#eaeff0;border-color:#cfd8d7}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:#fff;
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:var(--paper);border:1px solid var(--line);border-radius:6px;
+                padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>close 一路关下去 —— 四个句柄变 None，两个不动</h2>
+<div class="sub">左列是 close 之前，右列是这一步之后。黄色底纹是本步动过的行。</div>
+
+<div class="pair">
+  <div class="col">
+    <h3>close() 之前</h3>
+    <div id="left"></div>
+  </div>
+  <div class="mid">→</div>
+  <div class="col">
+    <h3>本步之后</h3>
+    <div id="right"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="g"></i>本步被关闭并置 None</span>
+  <span><i class="n"></i>本来就是 None（跳过）</span>
+  <span><i class="d"></i>对象已死但字段仍指过去</span>
+  <span><i class="s"></i>从未被 close 碰过</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要打掉一个说法</b>：「close 之后所有句柄都是 None」。<code>page</code> 与
+  <code>page_history</code> 从来不在 close 的四个 <code>if</code> 里 —— 前者随
+  <code>context.close()</code> 一起死掉但字段不清，后者连死都谈不上，纯粹是内存残留。
+</div>
+
+<script>
+// 每一行：字段名、左右两栏的 {文本, 类}，以及是否在本步被改动
+var ROWS = ["task", "chat", "context", "browser", "page", "page_history"];
+
+var SNAPSHOTS = [
+  {
+    title: "起点：一局正常跑完，四个句柄都活着",
+    body: "这是 close() 被调用之前的状态。task、chat、context、browser 四个句柄都指向活对象；page 是活动页，page_history 里记着这一局打开过的页面。",
+    sym: "（close 入口之前）",
+    changed: [],
+    right: {
+      task: ["活任务", "stay"], chat: ["活 Chat", "stay"], context: ["活上下文", "stay"],
+      browser: ["活浏览器", "stay"], page: ["活页面", "stay"], page_history: ["N 个键", "stay"]
+    }
+  },
+  {
+    title: "第 1 步 · task.teardown 之后置 None",
+    body: "teardown 必须排第一 —— 它是任务唯一还能碰到页面的机会，之后再关任何浏览器对象，任务就再也读不到页面了。置 None 写在 teardown 之后：如果 teardown 抛异常，句柄保持原值，还能再试一次。",
+    sym: "if self.task: self.task.teardown(); self.task = None",
+    changed: ["task"],
+    right: { task: ["None", "nul"], chat: ["活 Chat", "stay"], context: ["活上下文", "stay"],
+             browser: ["活浏览器", "stay"], page: ["活页面", "stay"], page_history: ["N 个键", "stay"] }
+  },
+  {
+    title: "第 2 步 · chat.close 之后置 None",
+    body: "Chat.close 内部只关它自己的 context 与 browser —— 那两套对象与任务侧毫无关系。所以这一步排在 context 之前还是之后，功能上完全等价，差别只在异常时哪个先抛。",
+    sym: "if self.chat: self.chat.close(); self.chat = None",
+    changed: ["chat"],
+    right: { task: ["None", "nul"], chat: ["None", "nul"], context: ["活上下文", "stay"],
+             browser: ["活浏览器", "stay"], page: ["活页面", "stay"], page_history: ["N 个键", "stay"] }
+  },
+  {
+    title: "第 3 步 · context.close 之后置 None",
+    body: "关上下文会连带杀掉它下面所有页面 —— 包括 self.page 指向的那个。但 self.page 字段本身不被清空，它仍然指着一个已关闭的 Page。这就是「close 之后读 env.page.url 不会 AttributeError，而是抛 Playwright 侧的目标已关闭」的来源。",
+    sym: "if self.context: self.context.close(); self.context = None",
+    changed: ["context", "page"],
+    right: { task: ["None", "nul"], chat: ["None", "nul"], context: ["None", "nul"],
+             browser: ["活浏览器", "stay"], page: ["已关闭的 Page（字段仍指着）", "dead"],
+             page_history: ["N 个键", "stay"] }
+  },
+  {
+    title: "第 4 步 · browser.close 之后置 None",
+    body: "浏览器必须最后关：它会连带关闭下面所有上下文，先关浏览器再关上下文会让后者无事可做甚至抛错。走到这一步，close 的四个 if 全部走完。此刻四个句柄都是 None，可以安全重入 —— 再调一次 close 什么都不会发生。",
+    sym: "if self.browser: self.browser.close(); self.browser = None",
+    changed: ["browser"],
+    right: { task: ["None", "nul"], chat: ["None", "nul"], context: ["None", "nul"],
+             browser: ["None", "nul"], page: ["已关闭的 Page（字段仍指着）", "dead"],
+             page_history: ["N 个键（跨局累积）", "stay"] }
+  }
+];
+
+var shown = 0;
+var leftEl = document.getElementById("left");
+var rightEl = document.getElementById("right");
+var explain = document.getElementById("explain");
+document.getElementById("total").textContent = String(SNAPSHOTS.length);
+
+function build(map, changedSet, isRight) {
+  return ROWS.map(function (k) {
+    var pair = map[k];
+    var cls = "v " + pair[1];
+    var rowCls = "row" + (changedSet.indexOf(k) >= 0 ? " changed" : "");
+    return '<div class="' + rowCls + '"><div class="f">' + k + '</div>' +
+      '<div class="' + cls + '" title="' + pair[0] + '">' + pair[0] + '</div></div>';
+  }).join("");
+}
+
+function render() {
+  var snap = SNAPSHOTS[shown];
+  // 左列固定显示起点（一局正常跑完），右列随步骤推进
+  var base = {
+    task: ["活任务", "stay"], chat: ["活 Chat", "stay"], context: ["活上下文", "stay"],
+    browser: ["活浏览器", "stay"], page: ["活页面", "stay"], page_history: ["N 个键", "stay"]
+  };
+  leftEl.innerHTML = build(base, [], false);
+  rightEl.innerHTML = build(snap.right, snap.changed, true);
+
+  explain.innerHTML =
+    '<div class="title">' + snap.title + '</div>' +
+    '<div class="body">' + snap.body + '</div>' +
+    '<div class="sym">' + snap.sym + '</div>';
+
+  document.getElementById("cur").textContent = String(shown + 1);
+  document.getElementById("prev").disabled = shown === 0;
+  document.getElementById("next").disabled = shown >= SNAPSHOTS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (shown > 0) { shown -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (shown < SNAPSHOTS.length - 1) { shown += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  shown = 0; render();
+});
+
+render();
+window.__viz = {
+  steps: SNAPSHOTS.length,
+  fields: ROWS,
+  go: function (i) { shown = Math.max(0, Math.min(SNAPSHOTS.length - 1, i)); render(); },
+  current: function () { return shown; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ejdb_open 成功与失败两条路径的句柄状态</title>
+<!-- viz: project=ejdb feature=ejdb-open
+     source: src/ejdb2.c#_jb_db_release
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#3ba17f;--okbg:#e6f3ee;--okline:#b5dccc;
+    --bad:#c9563f;--badbg:#fbeae6;--badline:#e6b8ae;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .side{border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--paper)}
+  .side.ok{border-color:var(--okline)}
+  .side.bad{border-color:var(--badline)}
+  .side h3{margin:0;padding:7px 11px;font-size:12px;font-weight:700}
+  .side.ok h3{background:var(--okbg);color:#1d5c48}
+  .side.bad h3{background:var(--badbg);color:#8e3529}
+  .body{padding:9px 11px}
+  .line{display:flex;justify-content:space-between;gap:8px;padding:3px 0;
+        font-family:Consolas,monospace;font-size:10.5px;border-bottom:1px dashed #e6eeeb}
+  .line:last-child{border-bottom:0}
+  .line .k{color:#4a615e}
+  .line .v{color:#8a9a98}
+  .line .v.yes{color:#14705a;font-weight:600}
+  .line .v.no{color:#a6483a;font-weight:600}
+  .line.hot{background:var(--badbg);border-radius:4px}
+  .side.ok .line.hot{background:var(--okbg)}
+
+  .controls{display:flex;align-items:center;gap:8px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:94px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:4px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>同一个 ejdb_open，两条结局 —— 句柄上每个字段的去向</h2>
+<div class="sub">左边是全部成功后的状态，右边是失败后 _jb_db_release 走完的状态。中间那列橙色是本步对比的关键差异。</div>
+
+<div class="pair">
+  <div class="side ok"><h3>成功：句柄交付给调用方</h3><div class="body" id="okBody"></div></div>
+  <div class="side bad"><h3>失败：_jb_db_release(&amp;db)</h3><div class="body" id="badBody"></div></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+var KEYS = [
+  { k: "db 内存",  ok: "保留（调用方持有）", bad: "free(db) 已释放", hotIf: "db" },
+  { k: "opts 副本", ok: "在 db 内，随 db",     bad: "随 db 释放",        hotIf: "db" },
+  { k: "http.bind", ok: "strdup 的副本",       bad: "_jb_db_release 里 free", hotIf: "str" },
+  { k: "http.token",ok: "strdup 的副本",       bad: "_jb_db_release 里 free", hotIf: "str" },
+  { k: "rwl",       ok: "有效，close 时销毁",  bad: "pthread_rwlock_destroy", hotIf: "rwl" },
+  { k: "mcolls",    ok: "N 个集合",            bad: "iwhmap_destroy 逐个释放", hotIf: "colls" },
+  { k: "iwkv",      ok: "文件句柄有效",        bad: "iwkv_close（可能原本为空）", hotIf: "iwkv" },
+  { k: "oflags",    ok: "实际打开标志快照",    bad: "未写入，随 db 消失",    hotIf: "oflags" },
+  { k: "open",      ok: "true（在交付前置真）", bad: "仍是 false",           hotIf: "open" },
+  { k: "*ejdbp",    ok: "指向 db，非空",       bad: "保持入口写的 0",        hotIf: "out" }
+];
+
+var STEPS = [
+  { focus: "str", title: "第 1 步：两条路径在 strdup 之后就分岔了",
+    body: "bind / access_token 复制成功之后，函数继续往下建锁、建表、开文件。这两个字符串在成功路径上跟着句柄活到 ejdb_close，在失败路径上被 _jb_db_release 里那两个 free 收走。注意：如果 strdup 本身失败，走的是手写 free(db) 而不是 finish —— 那时锁还没建，不能在它上面调 destroy。",
+    sym: "free((void*) http->bind), free((void*) http->access_token), free(db)" },
+  { focus: "rwl", title: "第 2 步：锁已建好，所以释放路径能接管了",
+    body: "rwl 是分界线。它建好之前，失败只能手写 free；它建好之后，每次失败都可以 goto finish 交给 _jb_db_release —— 因为那个函数会无条件调 pthread_rwlock_destroy。这就是为什么 mcolls 创建用 RCB(finish, ...) 而不是手写判断。",
+    sym: "pthread_rwlock_destroy(&db->rwl)" },
+  { focus: "colls", title: "第 3 步：集合表是「一次销毁全部集合」的杠杆",
+    body: "成功路径上 mcolls 里装着从文件里扫出来的每个集合；失败路径上 iwhmap_destroy 会调 _mcolls_map_entry_free，把每个 jbcoll 交给 _jb_coll_release（毁 meta、走 idx 链、毁集合锁、free）。所以释放函数里只需要一句 iwhmap_destroy，不需要手写循环。",
+    sym: "iwhmap_destroy(db->mcolls)" },
+  { focus: "iwkv", title: "第 4 步：iwkv 判空是为了兼容「半初始化」",
+    body: "成功路径上 iwkv 有效，close 时 iwkv_close 会收 WAL、刷数据、放文件锁。失败路径上它可能是空的，也可能是 iwkv 内部填了一半的句柄 —— 所以代码用 if (db->iwkv) 加 IWRC(iwkv_close(...), rc)：判空挡住第一种，iwkv_close 自己处理第二种，IWRC 保证错误不中断后续清理。",
+    sym: "if (db->iwkv) { IWRC(iwkv_close(&db->iwkv), rc); }" },
+  { focus: "open", title: "第 5 步：open 与输出指针是唯一的「成功标记」",
+    body: "整个函数只有一处把 open 置真，而且顺序固定：先 db->open = true，再 *ejdbp = db。失败路径完全不碰这两个字段，所以调用方看到的是入口那次写的 0。结果是二值的：要么拿到一个全部字段有效的句柄，要么拿到 0 加错误码，不存在「部分打开」。",
+    sym: "db->open = true; *ejdbp = db;" }
+];
+
+var index = 0;
+var okBody = document.getElementById("okBody");
+var badBody = document.getElementById("badBody");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var focus = STEPS[index].focus;
+  okBody.innerHTML = KEYS.map(function (r) {
+    var hot = r.hotIf === focus ? " hot" : "";
+    return '<div class="line' + hot + '"><span class="k">' + r.k +
+      '</span><span class="v yes">' + r.ok + "</span></div>";
+  }).join("");
+  badBody.innerHTML = KEYS.map(function (r) {
+    var hot = r.hotIf === focus ? " hot" : "";
+    return '<div class="line' + hot + '"><span class="k">' + r.k +
+      '</span><span class="v no">' + r.bad + "</span></div>";
+  }).join("");
+
+  var step = STEPS[index];
+  explain.innerHTML =
+    '<div class="title">' + step.title + "</div>" +
+    '<div class="body">' + step.body + "</div>" +
+    '<div class="sym">' + step.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '"></div>';
+  }).join("");
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  index = 0; render();
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { keys: KEYS, steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

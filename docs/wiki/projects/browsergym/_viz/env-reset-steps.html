@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>reset 的推进：每个句柄在哪一步诞生</title>
+<!-- viz: project=browsergym feature=browser-env-reset
+     source: browsergym/core/src/browsergym/core/env.py#reset
+     kind: step-machine
+     steps: 14 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --task:#cfe3f5;--task-line:#3d7ab5;--brow:#d6ecdf;--brow-line:#3f9a72;
+    --ctx:#f6e3c8;--ctx-line:#c08a2c;--page:#f3d5d0;--page-line:#c2685a;
+    --chat:#e3dcf2;--chat-line:#7a63b8;--dead:#eef1f0;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+  .cell{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+        padding:8px 9px;min-height:74px;transition:background .18s,border-color .18s,transform .18s}
+  .cell .who{font-size:10.5px;color:var(--muted);letter-spacing:.3px}
+  .cell .st{font-size:12px;font-weight:600;margin-top:5px;line-height:1.45}
+  .cell .badge{display:inline-block;font-size:9.5px;padding:1px 6px;border-radius:20px;
+               margin-top:6px;background:#fff;border:1px solid var(--line);color:var(--muted)}
+  .cell.alive-task{background:var(--task);border-color:var(--task-line)}
+  .cell.alive-brow{background:var(--brow);border-color:var(--brow-line)}
+  .cell.alive-ctx{background:var(--ctx);border-color:var(--ctx-line)}
+  .cell.alive-page{background:var(--page);border-color:var(--page-line)}
+  .cell.alive-chat{background:var(--chat);border-color:var(--chat-line)}
+  .cell.dead{background:repeating-linear-gradient(45deg,#f4f7f6,#f4f7f6 6px,#eaeff0 6px,#eaeff0 12px);
+             color:#93a09e}
+  .cell.touched{transform:translateY(-2px);box-shadow:0 3px 10px rgba(23,107,85,.13)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block;max-width:100%;overflow-wrap:anywhere}
+
+  .dots{display:flex;gap:3px;margin-top:12px}
+  .dot{flex:1;height:4px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>reset 一路推下去 —— 五个句柄各自在哪一步诞生、哪一步死掉</h2>
+<div class="sub">每一帧只推进一步。斜纹格表示那个对象此刻已被关闭（或尚未创建）。</div>
+
+<div class="grid" id="grid"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">14</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  这张图只画 <code>reset</code> 内部：起点是"上一局还在"的完整世界，终点是首帧 obs 返回。
+  注意第 3 步的清理分支判据是 <code>if self.task:</code> —— 它靠的是"任务被创建得比任何浏览器都早"，
+  而不是逐个判空。
+</div>
+
+<script>
+var LANES = [
+  { key: "task",  label: "self.task",  cls: "alive-task" },
+  { key: "brow",  label: "self.browser", cls: "alive-brow" },
+  { key: "ctx",   label: "self.context", cls: "alive-ctx" },
+  { key: "page",  label: "self.page",  cls: "alive-page" },
+  { key: "chat",  label: "self.chat",  cls: "alive-chat" }
+];
+
+// st[key] = { s: 状态文字, b: 小徽标, dead: true/false }
+// touch: 这一步动过哪些 lane
+var STEPS = [
+  {
+    title: "第 0 步 · 起点：上一局的世界还完整地活着",
+    body: "四个浏览器侧句柄全部指向活对象，任务也是活的。reset 还没开始，什么都没变。",
+    sym: "（reset 入口之前）",
+    touch: [],
+    st: { task: ["旧任务", "活", 0], brow: ["旧浏览器", "活", 0], ctx: ["旧上下文", "活", 0], page: ["旧页面", "活", 0], chat: ["旧 Chat", "活", 0] }
+  },
+  {
+    title: "第 1 步 · super().reset(seed)",
+    body: "Gymnasium 的基类 reset 只做一件事：用 seed 初始化它自己的 _np_random。这一步不碰任何浏览器对象，也不碰任务。注意 *args/**kwargs 原样透传，所以传 options 不报错但也没人用它。",
+    sym: "super().reset(seed=seed, *args, **kwargs)",
+    touch: [],
+    st: { task: ["旧任务", "活", 0], brow: ["旧浏览器", "活", 0], ctx: ["旧上下文", "活", 0], page: ["旧页面", "活", 0], chat: ["旧 Chat", "活", 0] }
+  },
+  {
+    title: "第 2 步 · 把 np_random 置空",
+    body: "刚播的种子立刻作废。因为 Gymnasium 的 np_random 是惰性属性，读到 None 会新建一个无种子生成器，所以这行的真实效果是「环境的随机流不再可复现」。随机性只剩一条合法来源：任务的 RandomState。",
+    sym: "self.np_random = None",
+    touch: [],
+    st: { task: ["旧任务", "活", 0], brow: ["旧浏览器", "活", 0], ctx: ["旧上下文", "活", 0], page: ["旧页面", "活", 0], chat: ["旧 Chat", "活", 0] }
+  },
+  {
+    title: "第 3 步 · 清理分支：teardown 打头，三个 close 跟上",
+    body: "判据是 if self.task: —— 用最早创建的那个对象当「这一局存在过」的标志。顺序是 task、context、chat、browser：teardown 排第一是因为它可能还要用页面。这四行一个 None 都不置，因为马上要重建。此刻世界已被拆空，新世界还没影。",
+    sym: "if self.task: task.teardown(); context.close(); chat.close(); browser.close()",
+    touch: ["brow", "ctx", "page", "chat"],
+    st: { task: ["旧任务（已 teardown）", "死", 1], brow: ["已关闭", "死", 1], ctx: ["已关闭", "死", 1], page: ["已关闭", "死", 1], chat: ["已关闭", "死", 1] }
+  },
+  {
+    title: "第 4 步 · 用 seed 建新任务",
+    body: "task_entrypoint 通常是 register_task 用 frozen_partial 包出来的可调用对象，把任务类与固定参数冻在一起。seed 用关键字传，task_kwargs 展开在后面。这一行之后 self.task 为真，第 3 步那个判据从此成立。",
+    sym: "self.task = self.task_entrypoint(seed=seed, **self.task_kwargs)",
+    touch: ["task"],
+    st: { task: ["新任务", "活", 0], brow: ["已关闭", "死", 1], ctx: ["已关闭", "死", 1], page: ["已关闭", "死", 1], chat: ["已关闭", "死", 1] }
+  },
+  {
+    title: "第 5 步 · 五项参数：env 侧 None 就回退 task 侧",
+    body: "override_property 的逻辑三行：env 值是 None 就取 task 值；否则在 task 值也非 None 时打一条「可能改变难度」的警告，然后返回 env 值。所以覆盖是显式且只有一层的。本例五项全传 None，全部取任务默认值 —— 其中 slow_mo 默认 1000 毫秒。",
+    sym: "viewport = override_property(self.task, self, \"viewport\")",
+    touch: [],
+    st: { task: ["新任务（已读出五项默认值）", "活", 0], brow: ["已关闭", "死", 1], ctx: ["已关闭", "死", 1], page: ["已关闭", "死", 1], chat: ["已关闭", "死", 1] }
+  },
+  {
+    title: "第 6 步 · launch 任务侧浏览器",
+    body: "args 里两项都可能是 None，随后被一句列表推导过滤掉。--window-size 只在 resizeable_window 为真时出现；--disable-features=OverlayScrollbars 常驻，并配 ignore_default_args 摘掉 Playwright 默认的 --hide-scrollbars。pw_chromium_kwargs 只能补没被显式列出的参数。",
+    sym: "self.browser = pw.chromium.launch(headless=..., slow_mo=slow_mo, args=args, ...)",
+    touch: ["brow"],
+    st: { task: ["新任务", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["已关闭", "死", 1], page: ["已关闭", "死", 1], chat: ["已关闭", "死", 1] }
+  },
+  {
+    title: "第 7 步 · new_context + 事件绑定 + init script",
+    body: "视口有两条互斥通路：不可缩放时 viewport 传给 new_context；可缩放时反过来，new_context 拿 no_viewport=True，尺寸走 --window-size。录像按 context 开启（目录 record_video_dir/task_video），locale 与 timezone_id 只能在这里设。add_init_script 给十三个事件挂 browsergym_page_activated，之后创建的每个页面都自带。",
+    sym: "self.context = self.browser.new_context(viewport=..., record_video_dir=...)",
+    touch: ["ctx"],
+    st: { task: ["新任务", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["新上下文（已绑事件）", "活", 0], page: ["已关闭", "死", 1], chat: ["已关闭", "死", 1] }
+  },
+  {
+    title: "第 8 步 · Chat：第二套浏览器",
+    body: "Chat.__init__ 内部再调一次 _get_global_playwright()、再 launch 一次、再 new_context(no_viewport=True)、再 new_page()，然后把内嵌聊天室 HTML 用 set_content 灌进去。所以一个 BrowserEnv 对应两个 Chromium 进程，不是一个。录像目录是 record_video_dir/chat_video，与任务侧平级分开。",
+    sym: "self.chat = Chat(headless=..., chat_size=(500, max(高度, 800)), ...)",
+    touch: ["chat"],
+    st: { task: ["新任务", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["新上下文", "活", 0], page: ["已关闭", "死", 1], chat: ["新 Chat（另一套浏览器）", "活", 0] }
+  },
+  {
+    title: "第 9 步 · 新页面，并记下录像起点",
+    body: "页面必须先建，任务才能拿到 page 去导航。recording_start_time 夹在中间，是「录像从这一秒开始算」的记账，比页面创建略晚一点。",
+    sym: "self.page = self.context.new_page(); recording_start_time = time.time()",
+    touch: ["page"],
+    st: { task: ["新任务", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["新上下文", "活", 0], page: ["新页面", "活", 0], chat: ["新 Chat", "活", 0] }
+  },
+  {
+    title: "第 10 步 · task.setup 可能把活动页换掉",
+    body: "setup 拿到 page 后可以任意改页面状态：开新标签、关掉当前页、导航到别的域。所以这一步之后 self.page 可能已经不是 new_page() 返回的那个。返回二元组：目标可以是 None（开放式任务什么都没要求），info 是任务自定义数据。",
+    sym: "task_goal, task_info = self.task.setup(page=self.page)",
+    touch: ["page"],
+    st: { task: ["新任务（已 setup）", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["新上下文", "活", 0], page: ["可能已被 setup 换掉", "活", 0], chat: ["新 Chat", "活", 0] }
+  },
+  {
+    title: "第 11 步 · 目标三种形态，灌进聊天窗口",
+    body: "None 变空列表、str 包成单条 text、list 原样保留不复制、其他类型直接 ValueError。然后先塞一条固定招呼语（role=assistant），再按 type 分派：text 走 user、image_url 拆出 url 后走 user_image。顺序决定了聊天记录第一条永远是招呼语而不是用户目标 —— 这直接影响 _wait_for_user_message 的判断。",
+    sym: "for message in self.goal_object: ... self.chat.add_message(role=..., msg=...)",
+    touch: ["chat"],
+    st: { task: ["新任务", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["新上下文", "活", 0], page: ["活动页", "活", 0], chat: ["新 Chat（含招呼语与目标）", "活", 0] }
+  },
+  {
+    title: "第 12 步 · 等 DOM、修活动页",
+    body: "_wait_dom_loaded 逐页逐 frame 等 domcontentloaded，超时硬编码 3000 毫秒，异常全被吞掉。_active_page_check 做三件事：零页面就新开并警告；活动页已关闭就从 page_history 尾部弹到活页；最后两道 RuntimeError 断言。注意 page_history 只增不清。",
+    sym: "self._wait_dom_loaded(); self._active_page_check()",
+    touch: ["page"],
+    st: { task: ["新任务", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["新上下文", "活", 0], page: ["修正后的活动页", "活", 0], chat: ["新 Chat", "活", 0] }
+  },
+  {
+    title: "第 13 步 · 三个字段清零 + 取首帧观察",
+    body: "start_time 是 elapsed_time 的基准；last_action 与 last_action_error 是观察里两个字符串键的来源；infeasible_message_received 必须清零，否则上一局发过的 infeasible 会让新一局第一步就被判 terminated。_get_obs 走五次尝试的重试循环，最后返回 (obs, info)。",
+    sym: "obs = self._get_obs(); return obs, info",
+    touch: ["page", "chat"],
+    st: { task: ["新任务", "活", 0], brow: ["新浏览器", "活", 0], ctx: ["新上下文", "活", 0], page: ["活动页（已取快照）", "活", 0], chat: ["新 Chat（已快照）", "活", 0] }
+  }
+];
+
+var index = 0;
+var grid = document.getElementById("grid");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function laneClass(key, cell) {
+  var lane = LANES.filter(function (l) { return l.key === key; })[0];
+  if (cell[2] === 1) return "cell dead";
+  return "cell " + lane.cls;
+}
+
+function render() {
+  var step = STEPS[index];
+  grid.innerHTML = LANES.map(function (lane) {
+    var cell = step.st[lane.key];
+    var cls = laneClass(lane.key, cell);
+    if (step.touch.indexOf(lane.key) >= 0) cls += " touched";
+    return '<div class="' + cls + '">' +
+      '<div class="who">' + lane.label + '</div>' +
+      '<div class="st">' + cell[0] + '</div>' +
+      '<div class="badge">' + (cell[2] === 1 ? "已关闭 / 未创建" : cell[1]) + '</div>' +
+      '</div>';
+  }).join("");
+
+  explain.innerHTML =
+    '<div class="title">' + step.title + '</div>' +
+    '<div class="body">' + step.body + '</div>' +
+    '<div class="sym">' + step.sym + '</div>';
+
+  document.getElementById("cur").textContent = String(index);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + i + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1500);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = {
+  steps: STEPS.length,
+  lanes: LANES.map(function (l) { return l.key; }),
+  go: function (i) { index = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  current: function () { return index; }
+};
+</script>
+</body>
+</html>

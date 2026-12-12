@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>连接握手到首条 channel.open 的往返</title>
+<!-- viz: project=rabbitmq_server feature=topic01
+     source: deps/rabbit/src/rabbit_reader.erl#handle_method0
+     source: deps/rabbit/src/rabbit_reader.erl#version_negotiation
+     source: deps/rabbit/src/rabbit_reader.erl#create_channel
+     source: deps/rabbit/src/rabbit_reader.erl#start_091_connection
+     kind: sequence-diagram
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#75808c;--line:#e0e6ec;--bg:#fff;--paper:#f7f9fb;
+    --cli:#cfe0ec;--srv:#d9e6cf;--w:#ecdfc6;--hot:#c26a2f;--dead:#eef1f4;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 24px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .controls{display:flex;gap:9px;align-items:center;margin-bottom:13px;flex-wrap:wrap;font-size:11.5px}
+  .controls button{border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;
+       color:#3a4952;cursor:pointer;font:inherit;font-size:11.5px}
+  .controls button:hover{border-color:#a9c8d9}
+  .controls button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  .controls button.primary:hover{background:#27607c}
+  .controls .sp{color:var(--muted)}
+  .controls .sp b{color:#255d78;font-family:Consolas,monospace}
+
+  .chart{position:relative;border:1px solid var(--line);border-radius:10px;background:#fff;
+         padding:0;overflow:hidden}
+  .heads{display:flex;border-bottom:1px solid var(--line);background:var(--paper)}
+  .head{flex:1;padding:7px 10px;font-size:11.5px;font-weight:700;color:#25455a;
+        font-family:Consolas,monospace;border-right:1px solid var(--line)}
+  .head:last-child{border-right:0}
+  .head span{display:block;font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+             font-weight:400;font-size:10px;color:var(--muted)}
+
+  .body{position:relative;padding:0}
+  .lane{position:absolute;top:0;bottom:0;width:1px;background:repeating-linear-gradient(
+        180deg,#c8d3dc,#c8d3dc 5px,transparent 5px,transparent 10px);z-index:0}
+  .steps{position:relative;z-index:1}
+  .step{display:flex;align-items:stretch;border-bottom:1px dashed #eef1f4;transition:background .16s;
+        cursor:pointer;min-height:44px}
+  .step:last-child{border-bottom:0}
+  .step:hover{background:#fafcfd}
+  .step.cur{background:#fdf3ea}
+  .step .cell{flex:1;padding:7px 9px;font-size:11px;line-height:1.55;
+              border-right:1px solid #f0f3f6;position:relative}
+  .step .cell:last-child{border-right:0}
+  .msg{display:inline-block;border:1px solid #c8d3dc;border-radius:6px;padding:2px 7px;
+       font:10.5px/1.5 Consolas,monospace;background:#fff;color:#33424c;white-space:nowrap;
+       overflow:hidden;text-overflow:ellipsis;max-width:100%}
+  .msg.out{background:#eef6fb;border-color:#b6d2e4;color:#1d4a5f}
+  .msg.in{background:#f1f7ec;border-color:#bfd4ae;color:#33562a}
+  .msg.fatal{background:#fbece8;border-color:#e3b7ac;color:#8f3626}
+  .why{font-size:10.5px;color:#5b6b76;margin-top:3px;line-height:1.5}
+  .st{font:10px/1.4 Consolas,monospace;color:#7d8892;display:block;margin-top:2px}
+
+  .col-state{flex:0 0 150px;border-right:1px solid #f0f3f6;padding:7px 9px}
+  .col-state .lab{font-size:9.5px;color:var(--muted);letter-spacing:.04em}
+  .col-state .val{font:11px/1.5 Consolas,monospace;color:#25455a;font-weight:700}
+  .col-state .val.hot{color:var(--hot)}
+  .col-state .cur{font:9.5px/1.5 Consolas,monospace;color:#7d8892}
+
+  .detail{margin-top:14px;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          padding:11px 13px;min-height:92px}
+  .detail .t{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .detail .b{font-size:12px;line-height:1.8}
+  .detail .s{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;
+             border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:block;white-space:pre-wrap}
+
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.75}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>七步把 connection_state 推到 running，然后才轮到 channel.open</h2>
+<div class="sub">点任意一步看它在代码里的落点。左侧是 reader 进程的状态，右侧是客户端。注意第 1 步与第 2 步之间 <code>frame_max</code> 一直是未协商的 8192，协商要到第 4 步才生效。</div>
+
+<div class="controls">
+  <button type="button" class="primary" id="play">逐步播放</button>
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next">下一步</button>
+  <button type="button" id="reset">回到起点</button>
+  <span class="sp">当前第 <b id="idx">0</b> / <b id="total">0</b> 步 · <b id="cstate">pre_init</b></span>
+</div>
+
+<div class="chart">
+  <div class="heads">
+    <div class="head">rabbit_reader<span>读循环 + #v1{}</span></div>
+    <div class="head">connection_state<span>状态机主轴</span></div>
+    <div class="head">客户端<span>pika / amqp-client</span></div>
+  </div>
+  <div class="body" id="body">
+    <div class="steps" id="steps"></div>
+  </div>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 channel 号在帧里必须非零、以及为什么握手必须严格串行。
+  七个 connection 类方法各有唯一的合法前驱状态（<code>start_ok</code> 只在 <code>starting</code>、<code>tune_ok</code> 只在 <code>tuning</code>、<code>open</code> 只在 <code>opening</code>），
+  全靠 <code>handle_method0/2</code> 每个子句的 <code>when</code> 守住——状态不对就落到兜底子句，报 <code>channel_error</code>。
+  图里一共 9 步：前 7 步是版本协商加 0-9-1 的握手方法，第 8、9 步才是 <code>channel.open</code> 与它的落地。
+  <code>channel.open</code> 之所以只能出现在第 8 步之后，是因为 <code>channel_sup_sup</code> 这个 supervisor 是 <code>connection.open</code> 成功时才启动的。
+</div>
+
+<script>
+var STEPS = [
+  {n:"TCP 连上，ranch accept",
+   r:"start_connection 构造 #v1{}，process_flag(trap_exit, true)，排 handshake_timeout 消息",
+   c:"connect()",
+   st:"pre_init", cb:"uninitialized_callback / 0", fm:"8192",
+   b:"连接还没开始谈协议。日志此刻只在 debug 级记「accepting AMQP connection」——目的是不把 TCP 健康检查（连上来不发数据）当正常连接。InitialFrameMax 取 application:get_env(rabbit, initial_frame_max, ?FRAME_MIN_SIZE)，也就是 8192。",
+   s:"{ok, Sock} = rabbit_networking:handshake(Ref, ProxyProtocolEnabled, dynamic_buffer),\nstart_connection(Parent, HelperSups, Ref, Deb, Sock)."},
+  {n:"客户端发 8 字节协议头",
+   r:"callback 换成 handshake、recv_len = 8，等满 8 字节才调 handle_input",
+   c:"<<\"AMQP\", 0,0,9,1>>",
+   st:"pre_init", cb:"handshake / 8", fm:"8192",
+   b:"版本协商的入口。这 8 个字节不是帧——如果按帧解析，第一个字节 0x41 会被当成未知帧类型 65。handle_input 的 handshake 子句只认前 4 个字节是不是 \"AMQP\"，剩下 4 个交给 version_negotiation。",
+   s:"switch_callback(rabbit_event:init_stats_timer(State, #v1.stats_timer), handshake, 8)"},
+  {n:"version_negotiation 认版本",
+   r:"{0,0,9,1} → start_091_connection；{3,1,0,0} → become_10 交给 rabbit_amqp_reader",
+   c:"（无回复，服务端主动发）",
+   st:"starting", cb:"frame_header / 7", fm:"8192",
+   b:"四条判据：{3,1,0,0} 进 1.0；{X,1,0,0} 但 X≠3 拒绝（1.0 要求 SASL 层）；{0,0,9,1} 是标准 0-9-1；{1,1,0,9} 是历史上的 0-9，直接当 0-9-1 服务。还有一条 {0,0,Minor,_} 且 Minor>=9 的会把「我支持 0-9-1」回给客户端让它降级。",
+   s:"version_negotiation({0, 0, 9, 1}, State) -> start_091_connection({0, 9, 1}, State);\nversion_negotiation({1, 1, 0, 9}, State) -> start_091_connection({0, 9, 0}, State);"},
+  {n:"服务端发 connection.start",
+   r:"注册连接、移除 1.0 的 helper sup、timeout_sec 设成 3 秒（?NORMAL_TIMEOUT）",
+   c:"← connection.start",
+   st:"starting", cb:"frame_header / 7", fm:"8192",
+   b:"start 里带 server_properties、认证机制列表、locales。recv_len 从 8 变成 7 就是在这里——协议头 8 字节、帧头 7 字节，这个变化是「握手阶段结束」最直接的信号。",
+   s:"ok = send_on_channel0(Sock, Start),\nState#v1{connection = Connection#connection{timeout_sec = ?NORMAL_TIMEOUT},\n         connection_state = starting, helper_sup = HelperSup091}."},
+  {n:"客户端发 start_ok",
+   r:"按 mechanism 查认证模块、init auth_state，状态推到 securing，进 auth_phase",
+   c:"connection.start_ok →",
+   st:"securing", cb:"frame_header / 7", fm:"8192",
+   b:"客户端属性里的 capabilities 被存下来，后面 authentication_failure_close 与 connection.blocked 两个能力都要用它。auth_phase 三种返回：challenge 发 connection.secure 停在 securing、ok 发 connection.tune 推到 tuning、refused 走 auth_fail。",
+   s:"handle_method0(#'connection.start_ok'{mechanism = Mechanism, ...}, State0 = #v1{connection_state = starting}) ->\n    ... State = State0#v1{connection_state = securing, ...}, auth_phase(Response, State);"},
+  {n:"认证通过，服务端发 connection.tune",
+   r:"提议 frame_max / channel_max / heartbeat 三个值，状态推到 tuning",
+   c:"← connection.tune",
+   st:"tuning", cb:"frame_header / 7", fm:"8192",
+   b:"这三个值都是服务端配置的上限，不是最终值。客户端可以在 tune_ok 里回一个更小的。另外 check_user_loopback 也在这里做——只允许本机登录的用户从外部连进来会在这里被拒。",
+   s:"Tune = #'connection.tune'{frame_max   = get_env(frame_max),\n                          channel_max = get_env(channel_max),\n                          heartbeat   = get_env(heartbeat)},\nok = send_on_channel0(Sock, Tune),"},
+  {n:"客户端发 tune_ok，参数定下来",
+   r:"校验两个整数、启 queue_collector 与 heartbeater，状态推到 opening",
+   c:"connection.tune_ok →",
+   st:"opening", cb:"frame_header / 7", fm:"协商值",
+   b:"validate_negotiated_integer_value 的规则：客户端报 0 表示「不设上限」、接受服务端的值；报非 0 但小于下限（frame_max 是 8192、channel_max 是 1）算失败；大于服务端上限也算失败。从这一步起 frame_max 才真正生效，握手期间的 8192 是个保守值。",
+   s:"ok = validate_negotiated_integer_value(frame_max,   ?FRAME_MIN_SIZE, FrameMax),\nok = validate_negotiated_integer_value(channel_max, ?CHANNEL_MIN,    ChannelMax),"},
+  {n:"客户端发 connection.open",
+   r:"三道限制 + 鉴权 + vhost 存活检查，启 channel_sup_sup，状态推到 running",
+   c:"connection.open →",
+   st:"running", cb:"frame_header / 7", fm:"协商值",
+   b:"顺序是硬的：节点连接数 → vhost 连接数 → 用户连接数 → check_vhost_access → is_vhost_alive。全过才发 connection.open_ok。然后注册 rabbit_alarm 回调、起 channel_sup_sup、control_throttle 落一次阻塞判定。到这一步客户端才可以发 channel.open——因为处理 channel.open 需要的 supervisor 刚刚才存在。",
+   s:"ok = is_over_node_connection_limit(RanchRef),\nok = is_over_vhost_connection_limit(VHost, User),\nok = is_over_user_connection_limit(User),\nok = rabbit_access_control:check_vhost_access(User, VHost, {socket, ...}, #{}),\nok = is_vhost_alive(VHost, User),"},
+  {n:"客户端发 channel.open（信道 1）",
+   r:"字典无 {channel,1} → create_channel 起 rabbit_channel，channel_count = 1",
+   c:"channel.open (ch=1) →",
+   st:"running", cb:"frame_header / 7", fm:"协商值",
+   b:"信道进程是在该信道第一帧到达时创建的，不是 channel.open 到达时——正常客户端上这两件事重合，协议上不要求。create_channel 三道闸：channel_count >= channel_max、用户名下上限、全节点上限。之后 assembler 返回 {ok, Method, method}，走 rabbit_channel_common:do/2 投给信道进程。",
+   s:"case get({channel, Channel}) of\n    undefined -> create_channel(Channel, State);\n    Other     -> {ok, Other, State}\nend"}
+];
+
+var state = { i: 0, timer: null };
+function el(id){ return document.getElementById(id); }
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+function render(){
+  el("total").textContent = STEPS.length;
+  el("idx").textContent = state.i;
+  el("cstate").textContent = state.i === 0 ? "pre_init" : STEPS[state.i - 1].st;
+
+  el("steps").innerHTML = STEPS.map(function(s, k){
+    var on = (k === state.i - 1) ? " cur" : "";
+    return '<div class="step' + on + '" data-k="' + (k + 1) + '">' +
+      '<div class="cell"><span class="msg out">' + esc(s.r) + '</span>' +
+        '<div class="why">' + esc(s.n) + '</div></div>' +
+      '<div class="col-state"><span class="lab">after step ' + (k + 1) + '</span>' +
+        '<span class="val' + (k + 1 === state.i ? " hot" : "") + '">' + esc(s.st) + '</span>' +
+        '<span class="cur">' + esc(s.cb) + '</span>' +
+        '<span class="cur">frame_max ' + esc(s.fm) + '</span></div>' +
+      '<div class="cell"><span class="msg in">' + esc(s.c) + '</span></div>' +
+      '</div>';
+  }).join("");
+
+  Array.prototype.forEach.call(el("steps").querySelectorAll(".step"), function(node){
+    node.addEventListener("click", function(){
+      state.i = parseInt(node.dataset.k, 10);
+      stop();
+      render();
+    });
+  });
+
+  var cur = state.i === 0 ? null : STEPS[state.i - 1];
+  if (!cur){
+    el("detail").innerHTML = '<div class="t">起点</div><div class="b">连接还没开始谈协议。点「下一步」逐步走完七步握手，或者点任意一步直接跳过去。</div>' +
+      '<div class="s">' + esc("#v1{connection_state = pre_init, callback = uninitialized_callback, recv_len = 0}") + "</div>";
+  } else {
+    el("detail").innerHTML = '<div class="t">第 ' + state.i + ' 步 · ' + esc(cur.n) + "</div>" +
+      '<div class="b">' + esc(cur.b) + "</div>" +
+      '<div class="s">' + esc(cur.s) + "</div>";
+  }
+}
+
+function stop(){ if (state.timer){ clearInterval(state.timer); state.timer = null; } }
+el("play").addEventListener("click", function(){
+  stop();
+  state.timer = setInterval(function(){
+    if (state.i >= STEPS.length){ stop(); return; }
+    state.i += 1; render();
+  }, 1300);
+});
+el("prev").addEventListener("click", function(){ stop(); state.i = Math.max(0, state.i - 1); render(); });
+el("next").addEventListener("click", function(){ stop(); state.i = Math.min(STEPS.length, state.i + 1); render(); });
+el("reset").addEventListener("click", function(){ stop(); state.i = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS,
+  get index(){ return state.i; },
+  goto: function(n){ stop(); state.i = Math.max(0, Math.min(STEPS.length, n)); render(); return STEPS[state.i - 1] || null; }
+};
+</script>
+</body>
+</html>

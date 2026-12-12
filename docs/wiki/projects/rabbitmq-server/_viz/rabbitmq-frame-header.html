@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>帧头类型、channel 号与 payload 的位置</title>
+<!-- viz: project=rabbitmq_server feature=topic01
+     source: deps/rabbit_common/src/rabbit_command_assembler.erl#analyze_frame
+     source: deps/rabbit_common/include/rabbit_framing.hrl#FRAME_END
+     source: deps/rabbit/src/rabbit_reader.erl#handle_input
+     source: deps/rabbit/src/rabbit_amqp_reader.erl#handle_input
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#75808c;--line:#e0e6ec;--bg:#fff;--paper:#f7f9fb;
+    --type:#cddfee;--chan:#d8e6ce;--size:#ecdfc6;--pay:#e3d9ee;--end:#f2d2cb;--ext:#e9edf1;
+    --accent:#2f6f8f;--hot:#c26a2f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 24px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:13px;align-items:center;flex-wrap:wrap;font-size:11.5px;
+           background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:9px 11px;margin-bottom:14px}
+  .toolbar label{color:var(--muted)}
+  select,button,input{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3a4952}
+  button{cursor:pointer}
+  select:hover,button:hover{border-color:#a9c8d9}
+  input[type=number]{width:96px}
+
+  .lbl{font-size:10.5px;color:var(--muted);margin:12px 0 5px;display:flex;justify-content:space-between}
+  .lbl b{color:#4d6070}
+  .bytes{display:flex;gap:0;border:1px solid #c8d3dc;border-radius:8px;overflow:hidden;background:#fff;min-height:52px}
+  .byte{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;
+        border-right:1px solid #bcc8d2;font:10px/1.3 Consolas,monospace;color:#33424c;
+        padding:4px 2px;transition:background .15s,box-shadow .15s;cursor:pointer}
+  .byte:last-child{border-right:0}
+  .byte .hi{font-size:11.5px;font-weight:700}
+  .byte .lo{font-size:9px;color:#5b6b76}
+  .byte.on{box-shadow:0 0 0 2px var(--hot) inset;z-index:2}
+  .t-type{background:var(--type)}.t-chan{background:var(--chan)}.t-size{background:var(--size)}
+  .t-pay{background:var(--pay)}.t-end{background:var(--end)}.t-ext{background:var(--ext)}
+  .grp{display:flex;align-items:stretch;border-right:2px solid #93a5b3}
+  .grp:last-child{border-right:0}
+
+  .detail{margin-top:14px;border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:11px 13px;min-height:88px}
+  .detail .t{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .detail .b{font-size:12px;line-height:1.8}
+  .detail .s{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;
+             background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:block;white-space:pre-wrap}
+
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:9px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:8px 11px}
+  .stat b{display:block;font-size:14px;color:#255d78}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a8552f}
+  .stat.ok b{color:#2f6f4f}
+
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5b6b76;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c6d1da}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.75}
+  .note b{color:#5b6b76}
+  .note code{background:#fff;border:1px solid var(--line);border-radius:3px;padding:0 3px;font-size:10px}
+</style>
+</head>
+<body>
+<h2>一帧到底占多少字节：7 字节头 + payload + 1 字节结束符</h2>
+<div class="sub">点任意一个字节格看它的含义。切换「每格代表几个字节」可以看清：帧头里 <code>Channel</code> 是 2 字节大端、<code>PayloadSize</code> 是 4 字节大端，而结束符固定是 <code>0xCE</code>。下半部分的对照是 AMQP 1.0 的另一种布局。</div>
+
+<div class="toolbar">
+  <label for="layout">布局</label>
+  <select id="layout">
+    <option value="091-method" selected>0-9-1 · method 帧（含 payload）</option>
+    <option value="091-heartbeat">0-9-1 · heartbeat 帧（payload 为空）</option>
+    <option value="10-transfer">1.0 · transfer 帧（8 字节头 + 扩展头）</option>
+  </select>
+  <label for="framemax">协商后的 frame_max</label>
+  <input type="number" id="framemax" value="131072" min="0" step="1">
+  <label for="payload">本帧 PayloadSize</label>
+  <input type="number" id="payload" value="28" min="0" step="1">
+  <button type="button" id="reset">复位数</button>
+</div>
+
+<div id="stage"></div>
+
+<div class="grid" id="stats"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw t-type"></i>frame_type</span>
+  <span><i class="sw t-chan"></i>channel</span>
+  <span><i class="sw t-size"></i>payload size / frame size</span>
+  <span><i class="sw t-pay"></i>payload（方法字段或内容体）</span>
+  <span><i class="sw t-end"></i>frame end（0xCE）</span>
+  <span><i class="sw t-ext"></i>扩展头 / DOff 之外的字节</span>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么畸形长度能在读包时就被拒绝。因为 <code>PayloadSize</code> 在帧头的固定位置（偏移 3，4 字节大端），
+  <code>handle_input</code> 一读到这 7 个字节就能把它和 <code>frame_max</code> 比，不用等 payload 到齐；比不过就 <code>fatal_frame_error</code>，
+  <code>timer:sleep(3s)</code> 后抛出去。超长判据化简后是 <code>PayloadSize &gt; FrameMax</code>——
+  <code>- EMPTY_FRAME_SIZE + FRAME_SIZE_FUDGE</code> 两项都是 8，正好抵消。
+</div>
+
+<script>
+var LAYOUTS = {
+  "091-method": {
+    name: "AMQP 0-9-1 method 帧",
+    total: function(p){ return 7 + p + 1; },
+    cells: function(p){
+      return [
+        {w:1, cls:"t-type", hi:"01", lo:"Type", key:"type",
+         t:"frame_type = 1", b:"?FRAME_METHOD。取值只有四个：1 = method、2 = content header、3 = content body、8 = heartbeat。任何别的值在 analyze_frame 里都落到 error 分支，报 unknown_frame。",
+         s:"-define(FRAME_METHOD, 1).\n-define(FRAME_HEADER, 2).\n-define(FRAME_BODY, 3).\n-define(FRAME_HEARTBEAT, 8)."},
+        {w:2, cls:"t-chan", hi:"00 01", lo:"Channel", key:"chan",
+         t:"channel = 1（2 字节大端）", b:"信道号。0 是连接级信道，只跑 connection 与 channel 两个类的方法；1..channel_max 是业务信道。handle_frame/4 的第一个分叉就是看这个字段是不是 0。",
+         s:"<<Type:8,Channel:16,PayloadSize:32, ...>>"},
+        {w:4, cls:"t-size", hi:"00 00 00 1C", lo:"PayloadSize", key:"size",
+         t:"payload_size = 28（4 字节大端）", b:"payload 的字节数，不含 7 字节头、不含结束符。所以整帧长度是 payload_size + 8。这个字段是唯一能在读包阶段就拒绝畸形帧的依据。",
+         s:"PayloadSize > FrameMax - ?EMPTY_FRAME_SIZE + ?FRAME_SIZE_FUDGE"},
+        {w:(p||0), cls:"t-pay", hi:"method fields", lo:p + " B", key:"pay",
+         t:"payload = 方法字段的二进制", b:"对 method 帧，这里是 <<ClassId:16, MethodId:16, MethodFields/binary>>；对 content header 帧是 <<ClassId:16, Weight:16, BodySize:64, Properties/binary>>；对 content body 帧就是裸的片段。reader 不解析它，原样交给 rabbit_command_assembler。",
+         s:"analyze_frame(?FRAME_METHOD, <<ClassId:16, MethodId:16, MethodFields/binary>>) ->\n    {method, MethodName, MethodFields};"},
+        {w:1, cls:"t-end", hi:"CE", lo:"206", key:"end",
+         t:"frame_end = 206（0xCE）", b:"0-9-1 特有的帧尾哨兵，1.0 没有。它在 handle_input 的二进制模式里被直接匹配掉；只有 payload 跨多次读时才走 {frame_payload, ...} 分支做显式校验，校验失败就是 invalid_frame_end_marker → fatal。",
+         s:"?FRAME_END -> State1 = handle_frame(Type, Channel, Payload, State),\n              {Rest, switch_callback(State1, frame_header, 7)};"}
+      ];
+    },
+    stats: function(p, fm){
+      var total = 7 + p + 1;
+      var limitHit = fm !== 0 && p > fm;
+      var oldLimit = fm !== 0 && (p + 8) > fm;
+      return [
+        {b: total + " B", s: "整帧字节数（7 + payload + 1）"},
+        {b: "7 B", s: "帧头，比协议头少 1 字节"},
+        {b: "8 B", s: "EMPTY_FRAME_SIZE = 空帧总长", cls:"ok"},
+        {b: limitHit ? "拒绝" : "接受", s: "按源码判据 PayloadSize > FrameMax", cls: limitHit ? "warn" : "ok"},
+        {b: oldLimit ? "会拒绝" : "会接受", s: "若按 7+payload+1 > frame_max 判", cls: oldLimit ? "warn" : "ok"}
+      ];
+    }
+  },
+  "091-heartbeat": {
+    name: "AMQP 0-9-1 heartbeat 帧",
+    total: function(){ return 8; },
+    cells: function(){
+      return [
+        {w:1, cls:"t-type", hi:"08", lo:"Type", key:"type",
+         t:"frame_type = 8", b:"?FRAME_HEARTBEAT。心跳只有类型字节有意义，channel 必须是 0、payload 必须是空——analyze_frame 对它的模式写死成 <<>>，所以一个带 payload 的心跳会被判成 error。",
+         s:"analyze_frame(?FRAME_HEARTBEAT, <<>>) -> heartbeat;\nanalyze_frame(_Type, _Body) -> error."},
+        {w:2, cls:"t-chan", hi:"00 00", lo:"Channel", key:"chan",
+         t:"channel 必须为 0", b:"心跳只允许出现在信道 0 上。非 0 信道的心跳在 handle_frame/4 的子句 3 里被显式判成 unexpected_frame——不是「忽略」，是「协议违规」。",
+         s:"heartbeat -> unexpected_frame(Type, Channel, Payload, State)"},
+        {w:4, cls:"t-size", hi:"00 00 00 00", lo:"PayloadSize", key:"size",
+         t:"payload_size = 0", b:"心跳没有 payload，所以长度字段是四个零。有了它，整帧正好是 7 + 0 + 1 = 8 字节，与 EMPTY_FRAME_SIZE 相等——这就是那个宏的定义来源。",
+         s:"-define(EMPTY_FRAME_SIZE, 8).  %% rabbit.hrl"},
+        {w:1, cls:"t-end", hi:"CE", lo:"206", key:"end",
+         t:"frame_end = 206", b:"空帧也必须有结束符。所以「一帧最少 7 字节」这个说法是错的——最少 8 字节。",
+         s:"7 字节头 + 0 字节 payload + 1 字节 0xCE = 8"}
+      ];
+    },
+    stats: function(){
+      return [
+        {b: "8 B", s: "整帧 = EMPTY_FRAME_SIZE", cls:"ok"},
+        {b: "0 B", s: "payload"},
+        {b: "0", s: "心跳的 channel 号"},
+        {b: "3 次", s: "错发到非 0 信道 → unexpected_frame"}
+      ];
+    }
+  },
+  "10-transfer": {
+    name: "AMQP 1.0 transfer 帧",
+    total: function(p){ return 8 + 4 + p; },
+    cells: function(p){
+      return [
+        {w:4, cls:"t-size", hi:"00 00 00 30", lo:"Size", key:"size",
+         t:"size = 48（4 字节大端）", b:"1.0 的 size 是**整帧**字节数，含 8 字节头和扩展头，不含任何结束符。这和 0-9-1 的 payload_size 语义相反，是最容易混的一处。",
+         s:"MaxFrameSize = State0#v1.connection#v1_connection.incoming_max_frame_size,\nSize > MaxFrameSize -> framing_error(...)"},
+        {w:1, cls:"t-ext", hi:"02", lo:"DOff", key:"doff",
+         t:"data offset = 2（单位是 4 字节 word）", b:"DOff 说明从帧起点到 body 起点有几个 4 字节 word。最小是 2（= 8 字节头），所以扩展头的字节数是 DOff*4 - 8 = DOff*32 - 64 位。代码里正是这么算的。",
+         s:"ExtendedHeaderSize = (DOff * 32 - 64),\n<<_IgnoreExtendedHeader:ExtendedHeaderSize, FrameBody/binary>> = FrameBin,"},
+        {w:1, cls:"t-type", hi:"00", lo:"Type", key:"type",
+         t:"frame type = 0（amqp）/ 1（sasl）", b:"1.0 只有两种帧模式，靠模式而不是靠数值区分业务含义。Type 与当前 callback 期望的模式不匹配就 framing_error；Size = 8 直接被当成心跳，连 body 都不读。",
+         s:"ExpectedType = case Mode of amqp -> 0; sasl -> 1 end,\nType =/= ExpectedType -> framing_error(...)"},
+        {w:2, cls:"t-chan", hi:"00 01", lo:"Channel", key:"chan",
+         t:"channel = 1（2 字节大端）", b:"1.0 里这个字段既标识 session 也标识连接级（0）。handle_session_frame 用它去 tracked_channels 里查 session 进程，查不到且帧是 begin 才新建。",
+         s:"handle_session_frame(Channel, Body, #v1{tracked_channels = Channels} = State)"},
+        {w:4, cls:"t-ext", hi:"（扩展头）", lo:"DOff 决定", key:"ext",
+         t:"扩展头 = DOff*4 - 8 字节", b:"当前实现允许但不使用扩展头。代码直接匹配 <<_IgnoreExtendedHeader:ExtendedHeaderSize, FrameBody/binary>>，把这一段扔掉。",
+         s:"%% Figure 2.16\n%% DOff = 4-byte words minus 8 bytes we've already read"},
+        {w:(p||0), cls:"t-pay", hi:"performative + payload", lo:p + " B", key:"pay",
+         t:"body = performative + 可选 payload", b:"1.0 的 body 前半段是一个 described performative（open / transfer / attach / disposition…），剩下的字节才是消息内容。切分点是运行期算出来的，不像 0-9-1 那样靠帧类型。",
+         s:"{DescribedPerformative, BytesParsed} = amqp10_binary_parser:parse(Body),\nPerformative = amqp10_framing:decode(DescribedPerformative), ..."}
+      ];
+    },
+    stats: function(p, fm){
+      var total = 8 + 4 + p;
+      return [
+        {b: total + " B", s: "整帧（size 字段就是这个数）"},
+        {b: "8 B", s: "固定头（size/doff/type/channel）"},
+        {b: "4 B", s: "本例的扩展头（DOff=2 时为 0）"},
+        {b: "0 B", s: "结束符——1.0 没有 0xCE"},
+        {b: fm !== 0 && total > fm ? "拒绝" : "接受", s: "size 与 max_frame_size 比较", cls: fm !== 0 && total > fm ? "warn" : "ok"}
+      ];
+    }
+  }
+};
+
+var state = { layout: "091-method", fm: 131072, payload: 28, cur: "type" };
+
+function el(id){ return document.getElementById(id); }
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+function render(){
+  var L = LAYOUTS[state.layout];
+  var cells = L.cells(state.payload);
+  var stage = el("stage");
+
+  var bytes = cells.map(function(c){
+    var on = c.key === state.cur ? " on" : "";
+    var w = Math.max(c.w, 0.001);
+    var inner = c.w >= 1
+      ? '<span class="hi">' + esc(c.hi) + '</span><span class="lo">' + esc(c.lo) + "</span>"
+      : "";
+    return '<div class="grp" style="flex:' + w + ' 1 0">' +
+           '<div class="byte ' + c.cls + on + '" data-key="' + c.key + '" style="width:100%" title="' +
+           esc(c.t) + '">' + inner + "</div></div>";
+  }).join("");
+
+  stage.innerHTML =
+    '<div class="lbl"><b>' + esc(L.name) + "</b><span>" +
+      esc(L.name.indexOf("1.0") >= 0 ? "Size:32 · DOff:8 · Type:8 · Channel:16" : "Type:8 · Channel:16 · PayloadSize:32 · … · 0xCE") +
+    "</span></div>" +
+    '<div class="bytes">' + bytes + "</div>" +
+    '<div class="lbl"><span>偏移 0</span><span>总长 ' + L.total(state.payload) + " B</span></div>";
+
+  Array.prototype.forEach.call(stage.querySelectorAll(".byte"), function(b){
+    b.addEventListener("click", function(){
+      state.cur = b.dataset.key;
+      render();
+    });
+  });
+
+  var cell = cells.filter(function(c){ return c.key === state.cur; })[0] || cells[0];
+  el("detail").innerHTML = '<div class="t">' + esc(cell.t) + "</div>" +
+    '<div class="b">' + esc(cell.b) + "</div>" +
+    '<div class="s">' + esc(cell.s) + "</div>";
+
+  var st = L.stats(state.payload, state.fm);
+  el("stats").innerHTML = st.map(function(s){
+    return '<div class="stat ' + (s.cls || "") + '"><b>' + esc(s.b) + "</b><span>" + esc(s.s) + "</span></div>";
+  }).join("");
+}
+
+el("layout").addEventListener("change", function(e){ state.layout = e.target.value; state.cur = "type"; render(); });
+el("framemax").addEventListener("input", function(e){ state.fm = parseInt(e.target.value, 10) || 0; render(); });
+el("payload").addEventListener("input", function(e){ state.payload = Math.max(0, parseInt(e.target.value, 10) || 0); render(); });
+el("reset").addEventListener("click", function(){
+  state = { layout: "091-method", fm: 131072, payload: 28, cur: "type" };
+  el("layout").value = "091-method"; el("framemax").value = 131072; el("payload").value = 28;
+  render();
+});
+
+render();
+window.__viz = {
+  layouts: LAYOUTS,
+  state: state,
+  select: function(key){ state.cur = key; render(); return key; },
+  setLayout: function(k){ state.layout = k; render(); return LAYOUTS[k].name; }
+};
+</script>
+</body>
+</html>

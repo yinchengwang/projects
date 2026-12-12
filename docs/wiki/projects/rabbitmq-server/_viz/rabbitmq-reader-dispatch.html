@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>recvloop 到 handle_frame 再到 process_frame 的分叉</title>
+<!-- viz: project=rabbitmq_server feature=topic01
+     source: deps/rabbit/src/rabbit_reader.erl#handle_frame
+     source: deps/rabbit/src/rabbit_reader.erl#process_frame
+     source: deps/rabbit/src/rabbit_reader.erl#create_channel
+     source: deps/rabbit_common/src/rabbit_command_assembler.erl#analyze_frame
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#75808c;--line:#e0e6ec;--bg:#fff;--paper:#f7f9fb;
+    --recv:#cfe0ec;--inp:#d9e6cf;--disp:#e8d7c2;--chan:#dcd3ea;--err:#f0cfc9;--drop:#eceff2;
+    --accent:#2f6f8f;--hot:#c26a2f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:11.5px;
+           background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:9px 11px;margin-bottom:14px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3a4952;cursor:pointer}
+  select:hover,button:hover{border-color:#a9c8d9}
+
+  .stage{display:flex;align-items:stretch;gap:10px;flex-wrap:wrap}
+  .col{flex:1 1 150px;min-width:150px;position:relative}
+  .colhead{font-size:10.5px;letter-spacing:.06em;color:var(--muted);text-transform:uppercase;margin-bottom:5px}
+  .box{border:1px solid #c8d3dc;border-radius:9px;padding:8px 10px;background:#fff;
+       transition:opacity .18s,box-shadow .18s,border-color .18s;margin-bottom:8px}
+  .box .fn{font:11.5px/1.4 Consolas,monospace;color:#25455a;font-weight:700}
+  .box .ty{font-size:10px;color:var(--muted);margin-top:2px}
+  .box.on{border-color:var(--hot);box-shadow:0 0 0 2px rgba(194,106,47,.18)}
+  .box.off{opacity:.32}
+  .box .tag{display:inline-block;font:9.5px/1.5 Consolas,monospace;padding:0 5px;border-radius:4px;
+            background:#eef3f7;color:#5a6b78;margin-top:4px}
+  .c-recv{background:var(--recv)}.c-inp{background:var(--inp)}.c-disp{background:var(--disp)}
+  .c-chan{background:var(--chan)}.c-err{background:var(--err)}.c-drop{background:var(--drop)}
+
+  .arrow-col{flex:0 0 22px;display:flex;align-items:center;justify-content:center;
+             color:#b3c1cb;font-size:17px;padding-top:16px}
+
+  .verdict{margin-top:16px;border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px 14px}
+  .verdict .v-t{font-weight:700;font-size:13px;color:#1d4a5f;margin-bottom:5px}
+  .verdict .v-b{font-size:12px;line-height:1.8}
+  .verdict .v-s{margin-top:8px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 9px;
+                white-space:pre-wrap;display:block}
+  .verdict .bad{color:#a33b2c;font-weight:700}
+  .verdict .ok{color:#2f6f4f;font-weight:700}
+
+  .table{margin-top:14px;display:grid;grid-template-columns:1fr;gap:0;
+         border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .row{display:grid;grid-template-columns:1.1fr 1fr 1.5fr;font-size:11.5px;border-bottom:1px solid var(--line)}
+  .row:last-child{border-bottom:0}
+  .row > div{padding:6px 9px}
+  .row.hdr{background:#eef3f7;color:#4d6070;font-weight:700;font-size:10.5px}
+  .row.cur{background:#fdf3ea}
+  .row .k{font:11px/1.5 Consolas,monospace;color:#25455a}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>一帧进来，先看信道号，再看连接状态</h2>
+<div class="sub">选一个 <code>Channel</code> 与一个 <code>connection_state</code>，看 <code>handle_frame/4</code> 会命中哪个子句、最终走到谁手里。点任何一个盒子可以看它的入参与返回值。</div>
+
+<div class="toolbar">
+  <label for="ch">帧的 Channel</label>
+  <select id="ch">
+    <option value="0">0（连接级）</option>
+    <option value="1" selected>1（业务信道）</option>
+    <option value="7">7（业务信道）</option>
+  </select>
+  <label for="cs">connection_state</label>
+  <select id="cs">
+    <option value="pre_init">pre_init</option>
+    <option value="starting">starting</option>
+    <option value="tuning">tuning</option>
+    <option value="opening">opening</option>
+    <option value="running" selected>running</option>
+    <option value="blocked">blocked</option>
+    <option value="closing">closing</option>
+    <option value="closed">closed</option>
+  </select>
+  <label for="ft">帧类型</label>
+  <select id="ft">
+    <option value="method" selected>method（1）</option>
+    <option value="header">content header（2）</option>
+    <option value="body">content body（3）</option>
+    <option value="heartbeat">heartbeat（8）</option>
+    <option value="bad">无法识别的类型（例如 9）</option>
+  </select>
+  <label for="exists">该信道已建进程？</label>
+  <select id="exists">
+    <option value="no" selected>否（首帧）</option>
+    <option value="yes">是</option>
+  </select>
+</div>
+
+<div class="stage">
+  <div class="col">
+    <div class="colhead">1 · 读字节</div>
+    <div class="box c-recv" id="b-recv">
+      <div class="fn">recvloop / 4</div>
+      <div class="ty">攒够 recv_len 才调 handle_input</div>
+      <span class="tag">callback + recv_len</span>
+    </div>
+    <div class="box c-recv" id="b-frame">
+      <div class="fn">handle_input / 3</div>
+      <div class="ty">7 字节头切帧，校验 0xCE 结束符</div>
+      <span class="tag">FRAME_END = 206</span>
+    </div>
+  </div>
+  <div class="arrow-col">→</div>
+  <div class="col">
+    <div class="colhead">2 · 分流</div>
+    <div class="box c-disp" id="b-hf">
+      <div class="fn">handle_frame / 4</div>
+      <div class="ty">信道号 × 连接状态 两道判据</div>
+      <span class="tag" id="clause-tag">子句 3</span>
+    </div>
+    <div class="box c-disp" id="b-af">
+      <div class="fn">analyze_frame / 2</div>
+      <div class="ty">按 Type 切固定布局</div>
+      <span class="tag" id="af-tag">→ {method, Name, Fields}</span>
+    </div>
+  </div>
+  <div class="arrow-col">→</div>
+  <div class="col">
+    <div class="colhead">3 · 执行</div>
+    <div class="box c-inp" id="b-hm">
+      <div class="fn">handle_method0 / 2</div>
+      <div class="ty">信道 0 专用，就地改 #v1</div>
+      <span class="tag">starting→…→running</span>
+    </div>
+    <div class="box c-chan" id="b-pf">
+      <div class="fn">process_frame / 3</div>
+      <div class="ty">查字典，按需 create_channel</div>
+      <span class="tag" id="pf-tag">{channel, N}</span>
+    </div>
+    <div class="box c-err" id="b-err">
+      <div class="fn">frame_error / unexpected_frame</div>
+      <div class="ty">发 connection.close 后关连接</div>
+      <span class="tag">fatal → sleep 3s</span>
+    </div>
+    <div class="box c-drop" id="b-drop">
+      <div class="fn">直接返回 State</div>
+      <div class="ty">连接正在关闭，丢帧不做任何事</div>
+      <span class="tag">无日志</span>
+    </div>
+  </div>
+</div>
+
+<div class="verdict">
+  <div class="v-t" id="v-t">判定</div>
+  <div class="v-b" id="v-b"></div>
+  <div class="v-s" id="v-s"></div>
+</div>
+
+<div class="table" id="table"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 0 号帧与业务帧走了两条完全不同的路径。<code>handle_frame/4</code> 的五个子句按<strong>出现顺序</strong>匹配，
+  前四句已经把「信道 0 / 非 0」×「running/blocked / closing/closed」四种组合全部吃掉，第五句才是兜底。
+  注意 <code>blocked</code> 被 <code>?IS_RUNNING</code> 算作运行态——被阻塞的连接仍然要收方法，只是不再主动读新数据。
+</div>
+
+<script>
+var NODES = {
+  "b-recv": {t:"recvloop / 4", b:"三个短路子句先判：pending_recv=true 回 mainloop、connection_state=blocked 回 mainloop、{become,F} 抛出去换模块。剩下两条才真正切字节：单个二进制块整块交给 handle_input，多块则用 binlist_split 按 recv_len 精确切出。", s:"recvloop(Deb, Buf, BufLen, State = #v1{recv_len = RecvLen}) -> ...\n    {<<>>, State1} = handle_input(State#v1.callback, Data, State)"},
+  "b-frame": {t:"handle_input(frame_header, …, State)", b:"第一个子句查超长，条件化简后就是 PayloadSize > FrameMax；第二个子句在二进制模式里一次吃掉头部+payload+0xCE；第三个子句把 recv_len 设成 PayloadSize+1 等下一次读。", s:"<<Type:8,Channel:16,PayloadSize:32, Payload:PayloadSize/binary, ?FRAME_END, Rest/binary>>"},
+  "b-hf": {t:"handle_frame / 4", b:"五个子句：信道0且stopping → 只处理 method；信道0 → analyze 后按 method/heartbeat/其他分派；非0且running → 进 process_frame；非0且stopping → 丢弃；兜底报 unexpected_frame。", s:"handle_frame(Type, Channel, Payload, State = #v1{connection = #connection{}})\n  when ?IS_RUNNING(State) -> ..."},
+  "b-af": {t:"rabbit_command_assembler:analyze_frame / 2", b:"只做三件事：按 Type 分派、按固定布局切字段、查方法名。心跳帧的模式里写死了 <<>>，所以带 payload 的心跳会落到 error 分支。", s:"analyze_frame(?FRAME_HEARTBEAT, <<>>) -> heartbeat;\nanalyze_frame(_Type, _Body) -> error."},
+  "b-hm": {t:"handle_method0 / 2", b:"七个方法把状态推成一条链：start_ok 推到 securing、tune_ok 推到 opening、open 推到 running、close 推到 closing。每个子句自己用 when 住合法状态，状态不对就报 channel_error。", s:"handle_method0(_Method, #v1{connection_state = S}) ->\n    rabbit_misc:protocol_error(channel_error,\n      \"unexpected method in connection state ~w\", [S])."},
+  "b-pf": {t:"process_frame / 3", b:"先 get({channel, Channel})，没有就 create_channel；然后 assembler:process/3 的五个返回值各走各路：不完整只更字典、无内容方法 do/2、带内容方法 do_flow/3、超限 message_too_large/4、出错 handle_exception/3。", s:"case rabbit_command_assembler:process(Frame, AState, MaxMessageSize) of\n    {ok, NewAState} -> put(ChKey, {ChPid, NewAState});\n    {ok, Method, NewAState} -> rabbit_channel_common:do(ChPid, Method), ..."},
+  "b-err": {t:"frame_error / unexpected_frame / fatal_frame_error", b:"frame_error 与 unexpected_frame 都封成 #amqp_error{} 交给 handle_exception；fatal_frame_error 额外 sleep 3 秒再 throw，给错误帧留出传输时间——立刻关 socket 会让客户端只看到连接被重置。", s:"fatal_frame_error(Error, Type, Channel, Payload, State) ->\n    _ = frame_error(...), timer:sleep(?SILENT_CLOSE_DELAY * 1000),\n    throw(fatal_frame_error)."},
+  "b-drop": {t:"丢弃分支", b:"连接进入 closing/closed 之后，reader 从协议执行者退化成只等 close_ok 的接收器：非 0 信道全丢、信道 0 的非 method 帧全丢，都不记日志。", s:"handle_frame(_Type, _Channel, _Payload, State) when ?IS_STOPPING(State) ->\n    State;"}
+};
+
+var ROOT = {"b-recv":0,"b-frame":0,"b-hf":1,"b-af":1,"b-hm":2,"b-pf":2,"b-err":2,"b-drop":2};
+function isRunning(cs){ return cs === "running" || cs === "blocked"; }
+function isStopping(cs){ return cs === "closing" || cs === "closed"; }
+
+function decide(ch, cs, ft, exists){
+  var act = {hf:"b-err", af:null, hm:null, pf:null, err:null, drop:null,
+             clause:5, vt:"", vb:"", vs:"", afTag:"", pfTag:""};
+  function err(clause, afLabel, why, sym){
+    act.clause = clause; act.hf = "b-hf"; act.af = "b-af"; act.err = "b-err";
+    act.afTag = afLabel; act.vt = "报错并关闭连接";
+    act.vb = why; act.vs = sym; return act;
+  }
+  function drop(clause, why, sym){
+    act.clause = clause; act.hf = "b-hf"; act.drop = "b-drop";
+    act.vt = "静默丢弃"; act.vb = why; act.vs = sym; return act;
+  }
+  if (ch === 0){
+    if (isStopping(cs)){
+      if (ft === "method"){
+        act.clause = 1; act.hm = "b-hm"; act.vt = "只处理 method，其余忽略";
+        act.vb = "连接正在关闭时客户端还可能补发 connection.close_ok。子句 1 只把 method 帧交给 handle_method0，header/body/heartbeat 一律返回原状态。";
+        act.vs = "handle_frame(Type, 0, Payload, State) when ?IS_STOPPING(State)";
+        return act;
+      }
+      return drop(1, "连接正在关闭，且这不是 method 帧 → 子句 1 的 _Other -> State。", "handle_frame(Type, 0, Payload, ...) when ?IS_STOPPING(State)");
+    }
+    if (ft === "bad") return err(2, "→ error", "信道 0 上无法识别的帧类型，子句 2 把它判成 unknown_frame。", "error -> frame_error(unknown_frame, Type, 0, Payload, State)");
+    if (ft === "heartbeat"){
+      act.clause = 2; act.hf = "b-hf"; act.af = "b-af"; act.afTag = "→ heartbeat";
+      act.vt = "直接返回，什么也不做";
+      act.vb = "心跳只允许在信道 0 上，且 payload 必须为空（analyze_frame 的模式里写死 <<>>）。子句 2 收到 heartbeat 就原样返回状态，连统计计时器都不重置。";
+      act.vs = "heartbeat -> State";
+      return act;
+    }
+    if (ft === "method"){
+      act.clause = 2; act.hm = "b-hm"; act.afTag = "→ {method, Name, FieldsBin}";
+      act.vt = "就地进 handle_method0";
+      act.vb = "信道 0 的方法不查连接状态就把控制权交给 handle_method0——状态检查被下推到每个方法子句的 when 上，因为握手阶段每个方法合法状态都不一样（start_ok 只在 starting、tune_ok 只在 tuning）。当前 state = " + cs + "，由 handle_method0 自己决定这个状态是否合法。";
+      act.vs = "{method, MethodName, FieldsBin} -> handle_method0(MethodName, FieldsBin, State)";
+      return act;
+    }
+    return err(2, "→ 其他", "信道 0 只跑 connection 与 channel 两个类的 method 帧。content header / content body 出现在信道 0 上是协议违规（在信道 0 上发 basic.publish）。",
+               "_Other -> unexpected_frame(Type, 0, Payload, State)");
+  }
+  // non-zero channel
+  if (!isRunning(cs)){
+    if (isStopping(cs)){
+      return drop(4, "非 0 信道 + 连接已 closing/closed → 子句 4 丢弃。此时 reader 只等 close_ok，业务帧一概不理，连日志都不记。",
+                  "handle_frame(_Type, _Channel, _Payload, State) when ?IS_STOPPING(State) ->\n    State;");
+    }
+    return err(5, "→ 兜底", "非 0 信道 + 连接还没到 running（pre_init/starting/tuning/opening）——客户端抢跑了。子句 3 的 when ?IS_RUNNING 不成立、子句 4 的 when ?IS_STOPPING 也不成立，于是落到第五句兜底 unexpected_frame，报错关连接。不是静默丢弃。",
+               "handle_frame(Type, Channel, Payload, State) ->\n    unexpected_frame(Type, Channel, Payload, State).");
+  }
+  if (ft === "bad") return err(3, "→ error", "子句 3 里无法识别的帧类型，报 unknown_frame。", "error -> frame_error(unknown_frame, Type, Channel, Payload, State)");
+  if (ft === "heartbeat") return err(3, "→ heartbeat", "心跳在非 0 信道上出现是违规，子句 3 把它判成 unexpected_frame。", "heartbeat -> unexpected_frame(Type, Channel, Payload, State)");
+  act.clause = 3; act.pf = "b-pf";
+  var first = (exists === "no");
+  act.pfTag = first ? "无键 → create_channel" : "有键 → 复用 ChPid";
+  if (ft === "method"){
+    act.vt = "process_frame → 拼出完整方法 → 投给信道进程";
+    act.vb = (first ? "字典里没有 {channel," + ch + "}，所以先 create_channel 起一个 rabbit_channel 进程（三道限制闸：channel_count ≥ channel_max、用户名下上限、全节点上限）。"
+                    : "字典里已有 {channel," + ch + "}，直接取出现成的 ChPid 与 assembler 状态。")
+      + " 然后 assembler:process 返回 {ok, Method, method}，走 rabbit_channel_common:do/2。注意：信道进程是在该信道第一帧到达时创建的，不是 channel.open 到达时——正常客户端上这两件事重合，协议上并不要求。";
+    act.vs = "{ok, Method, NewAState} -> rabbit_channel_common:do(ChPid, Method)";
+  } else if (ft === "header"){
+    act.vt = "process_frame → 只更字典，不投递";
+    act.vb = "content_header 让 assembler 从 method 态切到 {content_body, Method, BodySize, Content}，返回 {ok, NewAState}——帧被吃掉了但没拼成完整方法，所以 put/2 更新字典后什么也不投给信道进程。BodySize 为 0 时例外，会立刻拼成空内容方法并投递。";
+    act.vs = "{ok, NewAState} -> put(ChKey, {ChPid, NewAState})";
+  } else {
+    act.vt = "process_frame → 拼完最后一段 body → do_flow";
+    act.vb = "content_body 把片段累积进 payload_fragments_rev；剩余字节数减到 0 时才返回 {ok, Method, Content, method}，走 do_flow/3 投递，并在投递后调 control_throttle——因为这条路径意味着客户端刚发完一条消息，可能需要被阻塞。";
+    act.vs = "{ok, Method, Content, NewAState} ->\n    rabbit_channel_common:do_flow(ChPid, Method, Content), ...,\n    post_process_frame(Frame, ChPid, control_throttle(State1))";
+  }
+  return act;
+}
+
+function render(){
+  var ch = parseInt(document.getElementById("ch").value, 10);
+  var cs = document.getElementById("cs").value;
+  var ft = document.getElementById("ft").value;
+  var exists = document.getElementById("exists").value;
+  var act = decide(ch, cs, ft, exists);
+
+  Object.keys(NODES).forEach(function(id){
+    var el = document.getElementById(id);
+    el.classList.remove("on","off");
+    el.style.display = "";
+  });
+  var on = {};
+  on["b-recv"] = 1; on["b-frame"] = 1;
+  [act.hf, act.af, act.hm, act.pf, act.err, act.drop].forEach(function(id){ if (id) on[id] = 1; });
+  Object.keys(NODES).forEach(function(id){
+    if (on[id]) el(id).classList.add("on"); else el(id).classList.add("off");
+  });
+  if (act.af) { el("b-af").style.display = ""; } else { el("b-af").style.display = "none"; }
+
+  document.getElementById("clause-tag").textContent = "子句 " + act.clause;
+  document.getElementById("af-tag").textContent = act.afTag || "未调用";
+  document.getElementById("pf-tag").textContent = act.pfTag || "{channel, N}";
+
+  document.getElementById("v-t").textContent = act.vt;
+  document.getElementById("v-t").className = "v-t";
+  document.getElementById("v-b").innerHTML = esc(act.vb);
+  document.getElementById("v-s").textContent = act.vs;
+
+  renderTable(ch, cs);
+}
+
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function el(id){ return document.getElementById(id); }
+
+var ROWS = [
+  ["信道", "连接状态", "handle_frame 命中"],
+  ["0", "closing / closed", "子句 1：只处理 method，其余丢弃"],
+  ["0", "其他（含 running）", "子句 2：method → handle_method0；心跳直接返回；header/body 报错"],
+  [">0", "running / blocked", "子句 3：method/header/body → process_frame；心跳报错"],
+  [">0", "closing / closed", "子句 4：丢弃"],
+  [">0", "其余（握手未完成）", "子句 5：unexpected_frame → 报错关连接"]
+];
+function renderTable(ch, cs){
+  var t = el("table");
+  var html = ROWS.map(function(r, i){
+    var cls = "row" + (i === 0 ? " hdr" : "");
+    var cur = false;
+    if (i > 0){
+      if (i === 1) cur = (ch === 0 && isStopping(cs));
+      if (i === 2) cur = (ch === 0 && !isStopping(cs));
+      if (i === 3) cur = (ch > 0 && isRunning(cs));
+      if (i === 4) cur = (ch > 0 && isStopping(cs));
+      if (i === 5) cur = (ch > 0 && !isRunning(cs) && !isStopping(cs));
+    }
+    if (cur) cls += " cur";
+    var cells = r.map(function(c, j){ return "<div class=\"" + (j === 2 ? "k" : "") + "\">" + esc(c) + "</div>"; }).join("");
+    return "<div class=\"" + cls + "\">" + cells + "</div>";
+  }).join("");
+  t.innerHTML = html;
+}
+
+document.querySelectorAll(".box").forEach(function(b){
+  b.addEventListener("click", function(){
+    var n = NODES[b.id];
+    if (!n) return;
+    el("v-t").textContent = n.t;
+    el("v-b").innerHTML = esc(n.b);
+    el("v-s").textContent = n.s;
+  });
+});
+["ch","cs","ft","exists"].forEach(function(id){
+  el(id).addEventListener("change", render);
+});
+
+render();
+window.__viz = {
+  decide: decide,
+  nodes: NODES,
+  set: function(ch, cs, ft, exists){
+    el("ch").value = String(ch); el("cs").value = cs;
+    if (ft) el("ft").value = ft; if (exists) el("exists").value = exists;
+    render(); return decide(ch, cs, el("ft").value, el("exists").value);
+  }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>reset 里 setup、Chat 与 _get_obs 的往返</title>
+<!-- viz: project=browsergym feature=browser-env-reset
+     source: browsergym/core/src/browsergym/core/env.py#reset
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --env:#cfe3f5;--env-l:#3d7ab5;--task:#d6ecdf;--task-l:#3f9a72;
+    --chat:#e3dcf2;--chat-l:#7a63b8;--pw:#f6e3c8;--pw-l:#c08a2c;
+    --js:#f3d5d0;--js-l:#c2685a;--ok:#3ba17f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .lanes{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-bottom:4px}
+  .lane{border-radius:7px;padding:5px 7px;font-size:10.5px;font-weight:600;text-align:center;
+        border:1px solid transparent;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .lane.env{background:var(--env);border-color:var(--env-l);color:#20455f}
+  .lane.task{background:var(--task);border-color:var(--task-l);color:#1f5843}
+  .lane.chat{background:var(--chat);border-color:var(--chat-l);color:#3f3270}
+  .lane.pw{background:var(--pw);border-color:var(--pw-l);color:#6b4a12}
+  .lane.js{background:var(--js);border-color:var(--js-l);color:#7a2f24}
+
+  .stage{border:1px solid var(--line);border-radius:10px;background:var(--paper);
+         padding:10px;height:268px;overflow-y:auto}
+  .msg{position:relative;height:30px;opacity:0;transform:translateY(4px);
+       transition:opacity .2s,transform .2s}
+  .msg.on{opacity:1;transform:none}
+  .msg .bar{position:absolute;top:0;height:15px;font-size:9.5px;color:#2c4a44;background:#fff;
+            border:1px solid var(--line);border-radius:5px;padding:0 5px;line-height:13px;
+            font-family:Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .msg .note{position:absolute;top:1px;right:0;width:34%;font-size:9px;color:var(--muted);
+             line-height:13px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
+             text-align:right}
+  .msg .ln{position:absolute;top:22px;height:2px;background:#b9cfca}
+  .msg .hd{position:absolute;top:18px;width:0;height:0;
+           border-top:5px solid transparent;border-bottom:5px solid transparent}
+  .msg .hd.fwd{border-left:8px solid #b9cfca}
+  .msg .hd.bwd{border-right:8px solid #b9cfca}
+  .msg .selfdot{position:absolute;top:19px;width:8px;height:8px;border-radius:50%;
+                background:#fff;border:2px solid #b9cfca}
+  .msg.selftalk .bar{background:#fff8ec;border-color:#e6cfa4}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:#176b55}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:#fff;
+           padding:11px 13px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>reset 里的五次跨对象往返 —— 谁在第几步交出控制权</h2>
+<div class="sub">竖列是五个参与者。每步只点亮一条消息，看它从谁走到谁。</div>
+
+<div class="lanes">
+  <div class="lane env">BrowserEnv.reset</div>
+  <div class="lane task">task (子类)</div>
+  <div class="lane chat">Chat</div>
+  <div class="lane pw">Playwright</div>
+  <div class="lane js">页面 JS</div>
+</div>
+
+<div class="stage" id="stage"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  这张图回答一个具体问题：<b>为什么多模态目标不需要改环境接口</b>。因为目标在 env 侧被统一成
+  <code>goal_object</code> 列表，再按 <code>type</code> 逐条转成 Chat 的不同 role —— 任务只要返回
+  str 或 list，不需要知道 Chat 有几种角色。
+</div>
+
+<script>
+var LANE_IDX = { env: 0, task: 1, chat: 2, pw: 3, js: 4 };
+
+// 每条消息：from/to 是 lane 键，label 是调用形态，note 是这一跳的要点，
+// back=true 表示返回值方向（箭头朝左）
+var MESSAGES = [
+  { from: "env", to: "task", label: "task_entrypoint(seed, **kwargs) → 任务对象",
+    note: "任务的随机种子在这里定" },
+  { from: "task", to: "env", label: "return 任务对象", back: true,
+    note: "self.task 从此为真，清理判据成立" },
+  { from: "env", to: "task", label: "override_property(task, env, prop) × 5",
+    note: "env 侧 None 才回退 task 侧" },
+  { from: "env", to: "pw", label: "pw.chromium.launch(headless, slow_mo, args)",
+    note: "① 任务侧浏览器，进程序单例起" },
+  { from: "env", to: "pw", label: "new_context(viewport, 录像, locale, tz)",
+    note: "录像与地区只能在这一层设" },
+  { from: "env", to: "js", label: "add_init_script(13 事件 + visibilitychange)",
+    note: "此后每个新页面自动带上" },
+  { from: "js", to: "env", label: "expose_binding → _activate_page_from_js", back: true,
+    note: "焦点/滚动/输入都回调到 Python" },
+  { from: "env", to: "chat", label: "Chat(headless, chat_size=(500, max(h,800)))",
+    note: "② 第二套 launch + new_context" },
+  { from: "env", to: "pw", label: "self.context.new_page()",
+    note: "必须先有页面，任务才能 setup" },
+  { from: "task", to: "env", label: "return (task_goal, task_info)", back: true,
+    note: "目标可为 None / str / list" },
+  { from: "env", to: "chat", label: "add_message('assistant', 招呼语)",
+    note: "永远排在目标消息之前" },
+  { from: "env", to: "chat", label: "for m in goal_object: add_message(role, msg)",
+    note: "text→user，image_url→user_image" },
+  { from: "env", to: "pw", label: "_wait_dom_loaded() 逐页逐 frame 等",
+    note: "硬编码 3000ms，异常吞掉" },
+  { from: "env", to: "env", label: "return obs, info", selftalk: true,
+    note: "Gymnasium 的二元 reset 返回" }
+];
+
+// 6 步，每步点亮若干条消息（按顺序累积）
+var STEPS = [
+  { n: 3, title: "第 1 步 · 建任务、读参数：与 task 的两趟往返",
+    body: "reset 先调 task_entrypoint 拿到任务对象（seed 用关键字传，task_kwargs 展开在后面），再调 override_property 把五项浏览器参数一项一项从 task 读出来。这两趟都是「env 主动问、task 被动答」，任务不知道环境要拿这些值去启动浏览器。" },
+  { n: 4, title: "第 2 步 · launch、new_context 与 init script：桥接上",
+    body: "环境从进程级 Playwright 单例起一个浏览器，建上下文，注册一个 Python 回调，再注入一段脚本。桥的两端在这一步接上：页面里的焦点、滚动、键盘事件会经 expose_binding 回到 Python 的 _activate_page_from_js。" },
+  { n: 1, title: "第 3 步 · Chat：第二套浏览器起起来",
+    body: "Chat 内部再走一遍 launch + new_context(no_viewport=True) + new_page，然后把内嵌聊天室 HTML 灌进去。它与任务侧那套浏览器完全不相交，唯一的共同点是 headless 与录像根目录两个构造参数。" },
+  { n: 1, title: "第 4 步 · new_page 之后才 setup",
+    body: "页面必须先建，任务才能拿到 page 去导航。setup 返回二元组：目标与任务 info。注意这一步之后 self.page 可能已经不是 new_page() 返回的那个 —— 任务可以开标签、关页面、导航到别的域。" },
+  { n: 3, title: "第 5 步 · 目标进聊天窗口：招呼语加逐条分派",
+    body: "先一条固定的 assistant 招呼语，再按 goal_object 里每条消息的 type 分派：text 走 user、image_url 拆出 url 后走 user_image、其他类型直接 ValueError。这一步解释了多模态目标为什么不用改环境接口 —— env 侧已经把三种形态统一成列表。" },
+  { n: 2, title: "第 6 步 · 等 DOM，然后返回首帧观察",
+    body: "_wait_dom_loaded 逐页逐 frame 等 domcontentloaded（硬编码 3000 毫秒、异常全被吞掉），然后 _active_page_check 修正活动页，最后 _get_obs 取出首帧观察。整套观察提取不回调任务 —— 任务只在 setup 与 validate 两处出现。" }
+];
+
+var shown = 0;
+var stage = document.getElementById("stage");
+var explain = document.getElementById("explain");
+document.getElementById("total").textContent = String(STEPS.length);
+
+var LANE_W = 20; // 每个 lane 占的百分比宽度
+
+function laneCenter(i) { return LANE_W * i + LANE_W / 2; }
+
+function renderRows(upTo) {
+  var html = "";
+  for (var i = 0; i < upTo; i++) {
+    var m = MESSAGES[i];
+    var a = LANE_IDX[m.from], b = LANE_IDX[m.to];
+    var cls = "msg on" + (m.selftalk ? " selftalk" : "");
+    if (a === b) {
+      html += '<div class="' + cls + '">' +
+        '<div class="bar" style="left:0;width:34%;" title="' + m.label + '">' + m.label + '</div>' +
+        '<div class="note" title="' + m.note + '">' + m.note + '</div>' +
+        '<div class="selfdot" style="left:' + (laneCenter(a) - 4) + '%"></div>' +
+        '</div>';
+      continue;
+    }
+    var lo = Math.min(a, b), hi = Math.max(a, b);
+    var x1 = laneCenter(lo), x2 = laneCenter(hi);
+    var barW = 34;
+    var barLeft = 0;
+    html += '<div class="' + cls + '">' +
+      '<div class="bar" style="left:' + barLeft + '%;width:' + barW + '%;" title="' + m.label + '">' + m.label + '</div>' +
+      '<div class="note" style="left:' + (barLeft + barW + 1.5) + '%;width:34%;" title="' + m.note + '">' + m.note + '</div>' +
+      '<div class="ln" style="left:' + x1 + '%;width:' + (x2 - x1) + '%"></div>' +
+      '<div class="hd ' + (a < b ? "fwd" : "bwd") + '" style="left:' + (a < b ? x2 : x1 - 2.6) + '%"></div>' +
+      '</div>';
+  }
+  stage.innerHTML = html;
+}
+
+function render() {
+  var step = STEPS[shown];
+  var upTo = 0;
+  for (var i = 0; i <= shown; i++) upTo += STEPS[i].n;
+  renderRows(upTo);
+  explain.innerHTML =
+    '<div class="title">' + step.title + '</div>' +
+    '<div class="body">' + step.body + '</div>';
+  document.getElementById("cur").textContent = String(shown + 1);
+  document.getElementById("prev").disabled = shown === 0;
+  document.getElementById("next").disabled = shown >= STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (shown > 0) { shown -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (shown < STEPS.length - 1) { shown += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  shown = 0; render();
+});
+
+render();
+window.__viz = {
+  steps: STEPS.length,
+  messages: MESSAGES.length,
+  go: function (i) { shown = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  current: function () { return shown; }
+};
+</script>
+</body>
+</html>
