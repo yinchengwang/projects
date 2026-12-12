@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>磁盘控制文件 × 数据库控制函数的四种组合</title>
+<!-- viz: project=pg_tle feature=process-utility-c-r-e-a-t-e
+     source: src/tleextension.c#PU_hook
+     source: src/tleextension.c#filestat
+     source: src/tleextension.c#funcstat
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --take:#cfe8dc;--take-l:#8fbfa8;--pass:#f2f4f3;--pass-l:#c9d2cf;
+    --hot:#176b55;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub b{color:#5d716e}
+
+  .grid{display:grid;grid-template-columns:112px 1fr 1fr;gap:6px;align-items:stretch}
+  .hdr{font-size:10.5px;color:#5d716e;background:var(--paper);border:1px solid var(--line);
+       border-radius:6px;padding:6px 8px;text-align:center;line-height:1.45}
+  .hdr b{display:block;color:#123f39;font-size:11.5px;margin-bottom:1px}
+  .hdr .m{font-family:Consolas,monospace;font-size:9px;color:#8a9a98}
+  .rh{display:flex;flex-direction:column;justify-content:center;font-size:10.5px;color:#5d716e;
+      background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:6px 8px;line-height:1.45}
+  .rh b{color:#123f39;font-size:11.5px}
+  .rh .m{font-family:Consolas,monospace;font-size:9px;color:#8a9a98}
+
+  .cell{border:1px solid var(--pass-l);border-radius:8px;background:var(--pass);
+        padding:9px 10px;cursor:pointer;transition:box-shadow .14s,transform .14s,opacity .14s;
+        min-height:88px}
+  .cell:hover{box-shadow:0 0 0 2px rgba(23,107,85,.18)}
+  .cell.take{background:var(--take);border-color:var(--take-l)}
+  .cell.on{box-shadow:0 0 0 2px var(--hot) inset}
+  .cell.dim{opacity:.42}
+  .cell .verdict{font-size:11.5px;font-weight:700;color:#123f39;margin-bottom:3px;
+                 display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .cell .tag{font:9px/1 Consolas,monospace;padding:2px 5px;border-radius:3px;
+             background:#fff;border:1px solid var(--line);color:#7b8f8b;font-weight:400}
+  .cell.take .tag{background:#fff;border-color:#8fbfa8;color:#176b55}
+  .cell .who{font-family:Consolas,monospace;font-size:9.5px;color:#7b8f8b;margin-bottom:4px}
+  .cell .what{font-size:10.5px;color:#4a605d;line-height:1.6}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:112px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .chain{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;
+                 padding:4px 7px;display:inline-block;margin-bottom:6px;line-height:1.7}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .body em{color:var(--warn);font-style:normal;font-weight:600}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+       padding:1px 4px;border-radius:3px;color:#2c4a44}
+</style>
+</head>
+<body>
+<h2>磁盘控制文件 × 数据库控制函数：四种组合里只有一格被接管</h2>
+<div class="sub">钩子先 <code>stat()</code> 磁盘、再 <code>SearchSysCache3</code> 查 <code>pgtle</code>。两个探测器各给出一个布尔量，组合成四格，<b>绿格</b>是唯一的接管点。</div>
+
+<div class="grid" id="grid"></div>
+
+<div class="detail" id="detail"><div class="body">点任一格。</div></div>
+
+<div class="note">
+  <b>为什么必须"文件缺席 且 函数在场"</b>：文件在场时接管会打断文件扩展（<code>plpgsql</code> 这种自带控制文件的会被顶掉）；
+  函数不在场时接管会让语句撞进 <code>read_extension_control_file</code> 报一句与用户习惯完全不同的错误。
+  判据必须是合取，"或"会让"两个都在"这一格变成两套语义竞争。
+</div>
+
+<script>
+var COLS = [
+  { key:"nofile", head:"磁盘上没有 <name>.control", meta:"filestat() == false" },
+  { key:"file",   head:"磁盘上有 <name>.control",  meta:"filestat() == true" }
+];
+var ROWS = [
+  { key:"withfunc", head:"pgtle 里有 <name>.control()", meta:"funcstat() == true" },
+  { key:"nofunc",   head:"pgtle 里没有该函数",          meta:"funcstat() == false" }
+];
+
+var CELLS = {
+  "withfunc|nofile": {
+    take:true, tag:"唯一接管格", who:"PU_hook → tleCreateExtension",
+    what:"文件缺席、函数在场。造 pstate、写魔数、交给 TLE 执行体，cmd_done 置真。",
+    title:"唯一会被接管的组合",
+    chain:"get_extension_control_filename(假) → filestat 假 → SET_TLEEXT → 拼裸名 → UNSET_TLEEXT → funcstat 真 → make_parsestate → p_sourcetext = PG_TLE_MAGIC → tleCreateExtension → cmd_done = true",
+    body:"这就是 <code>CREATE EXTENSION my_tle</code> 在托管数据库上的正常路径：磁盘上什么都没有，<code>pgtle.\"my_tle.control\"()</code> 返回那段 control 文本。<em>注意 SET_TLEEXT 与 UNSET_TLEEXT 之间只有一句 psprintf</em>，窗口里没有任何函数调用，所以不会因重入把文件探测也翻译成函数探测。接管后 tleCreateExtension 进门第一件事是比较 p_sourcetext 的前缀，命中魔数才第二次置位 tleext——那次的窗口覆盖整段装配过程。"
+  },
+  "withfunc|file": {
+    take:false, tag:"交给内核", who:"standard_ProcessUtility",
+    what:"文件扩展赢。接管整块被 if 跳过，cmd_done 保持假，语句原封转发。",
+    title:"两个都在：文件扩展优先，TLE 静默失效",
+    chain:"filestat 真 → 整个 if (!filestat(...)) 块跳过 → cmd_done 仍为 false → 末尾转发给 prev_hook / standard_ProcessUtility",
+    body:"这是「文件扩展优先」这条规则的落点。同名控制文件一旦出现在 <code>$SHAREDIR/extension/</code>，此后 <code>CREATE EXTENSION foo</code> 建的就是文件扩展，之前装的 TLE 制品变成一堆没人读的函数——<em>没有任何警告</em>。上游还有一道对称的闸：<code>pgtle.install_extension</code> 先 filestat，命中就报 <code>control file already exists for the %s extension</code>，所以「TLE 遮蔽文件扩展」在下游装不进来。回归测试拿 <code>plpgsql</code> 做样本，期望安装失败。"
+  },
+  "nofunc|nofile": {
+    take:false, tag:"交给内核", who:"standard_ProcessUtility",
+    what:"两个 if 都不成立，cmd_done 为假，转发让内核报它自己的错。",
+    title:"两个都不在：放行让内核报标准错误",
+    chain:"filestat 假 → SET_TLEEXT 拼裸名 → UNSET_TLEEXT → funcstat 假 → 不接管 → 末尾转发 → 内核 AllocateFile 失败 → ERROR extension \"x\" is not available",
+    body:"这个选择比「自己报一条漂亮错误」更好：错误码、hint、errdetail 全由内核维护，措辞随版本走，<code>pg_available_extensions</code> 的消费者和各类工具都认得这一套。pg_tle 自己插嘴只会多出一份需要跟着上游改的文案。<em>如果接管条件放宽成「文件不在就接管」</em>，这一格会进 tleCreateExtension，撞在 read_extension_control_file 里报 <code>Could not find extension control function</code>——与用户习惯的错误形态完全不同。"
+  },
+  "nofunc|file": {
+    take:false, tag:"交给内核", who:"standard_ProcessUtility",
+    what:"最普通的一格：文件扩展正常安装，pgtle 里没有对应函数。",
+    title:"文件扩展的正常路径",
+    chain:"filestat 真 → 跳过接管 → 转发 → 内核读 share/extension/<name>.control → 执行 $SHAREDIR/extension/<name>--<ver>.sql",
+    body:"pg_tle 自己（<code>CREATE EXTENSION pg_tle</code>）走的就是这一格：它在磁盘上有 <code>pg_tle.control</code>，而 <code>pgtle.\"pg_tle.control\"()</code> 这个函数要等扩展建完才有。<em>所以第二道门 get_extension_oid 为假时，pg_tle 的钩子对自己建库这件事必须完全让路</em>——否则会出现「钩子拦住创建自己的扩展」这种死锁。这条路径上 pg_tle 的开销只有一次 syscache 查找加一次 stat()。"
+  }
+};
+
+var G = document.getElementById("grid");
+var keys = [];
+
+function mk(cls, html) { var d = document.createElement("div"); d.className = cls; d.innerHTML = html; return d; }
+
+G.appendChild(mk("hdr", "<b>组合</b><span class='m'>文件 × 函数</span>"));
+COLS.forEach(function (c) { G.appendChild(mk("hdr", "<b>" + c.head + "</b><span class='m'>" + c.meta + "</span>")); });
+
+ROWS.forEach(function (r) {
+  G.appendChild(mk("rh", "<b>" + r.head + "</b><span class='m'>" + r.meta + "</span>"));
+  COLS.forEach(function (c) {
+    var key = r.key + "|" + c.key;
+    var data = CELLS[key];
+    keys.push(key);
+    var cell = mk("cell" + (data.take ? " take" : ""),
+      "<div class='verdict'>" + (data.take ? "接管" : "转发") +
+      "<span class='tag'>" + data.tag + "</span></div>" +
+      "<div class='who'>" + data.who + "</div>" +
+      "<div class='what'>" + data.what + "</div>");
+    cell.dataset.key = key;
+    cell.addEventListener("click", function () { cur = key; apply(); });
+    G.appendChild(cell);
+  });
+});
+
+var cur = null;
+
+function apply() {
+  document.querySelectorAll("#grid .cell").forEach(function (c) {
+    c.classList.toggle("on", c.dataset.key === cur);
+    c.classList.toggle("dim", !!cur && c.dataset.key !== cur);
+  });
+  var d = document.getElementById("detail");
+  if (!cur) { d.innerHTML = '<div class="body">点任一格。</div>'; return; }
+  var v = CELLS[cur];
+  d.innerHTML = "<div class='title'>" + v.title + "</div>" +
+    "<div class='chain'>" + v.chain + "</div>" +
+    "<div class='body'>" + v.body + "</div>";
+}
+
+cur = "withfunc|nofile"; apply();
+
+window.__viz = {
+  cols: COLS.map(function (c) { return { key:c.key, head:c.head, meta:c.meta }; }),
+  rows: ROWS.map(function (r) { return { key:r.key, head:r.head, meta:r.meta }; }),
+  cells: keys.map(function (k) {
+    return { key:k, take:CELLS[k].take, tag:CELLS[k].tag, who:CELLS[k].who };
+  }),
+  select: function (k) {
+    if (!CELLS[k]) return null;
+    cur = k; apply();
+    return { key:k, take:CELLS[k].take, title:CELLS[k].title, chain:CELLS[k].chain };
+  },
+  current: function () { return cur; },
+  takeCount: keys.filter(function (k) { return CELLS[k].take; }).length
+};
+</script>
+</body>
+</html>

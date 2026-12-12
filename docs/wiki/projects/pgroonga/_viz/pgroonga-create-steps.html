@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>装配推进：从复用检测到正式名落位</title>
+<!-- viz: project=pgroonga feature=sources
+     source: src/pgroonga.c#PGrnCreate
+     source: src/pgroonga.c#PGrnRemoveUnusedTable
+     source: src/pgrn-create.c#PGrnCreateSourcesTable
+     source: src/pgrn-create.c#PGrnCreateLexicon
+     source: src/pgrn-create.c#PGrnCreateSourcesTableFinish
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1d2733;--muted:#71818f;--line:#e2e9f0;--bg:#fff;--paper:#f6f9fc;
+    --done:#dff0e2;--now:#2f5f8f;--warn:#b8560f;--accent:#2f5f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:12.5px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .ctrl{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+  .btn{border:1px solid #b9cbda;border-radius:5px;background:#fff;padding:4px 10px;
+       font-size:11px;cursor:pointer;color:#3a5368}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
+  .btn.primary{background:#2f5f8f;border-color:#2f5f8f;color:#fff;font-weight:700}
+  .btn:disabled{opacity:.4;cursor:default}
+  .ind{font:10.5px/1 Consolas,monospace;color:#7d8f9d;margin-left:auto}
+
+  .track{display:flex;gap:5px;align-items:stretch;overflow-x:auto;
+         padding:4px 0 12px}
+  .node{flex:0 0 auto;width:112px;border:1px solid var(--line);border-radius:7px;
+        background:#fff;padding:6px 7px;font-size:10px;line-height:1.45;
+        color:#3a5368;cursor:pointer;transition:all .15s}
+  .node:hover{border-color:#9dbcd6}
+  .node .nid{font:9px/1 Consolas,monospace;color:#93a3af;margin-bottom:2px}
+  .node .sym{font-family:Consolas,monospace;font-size:9.5px;color:#546b80;
+             word-break:break-all}
+  .node .why{font-size:9px;color:#8b9aa6;margin-top:3px}
+  .node.done{background:var(--done);border-color:#a8cdb1}
+  .node.now{background:var(--now);border-color:var(--now);color:#fff;
+            box-shadow:0 0 0 2px #b9d3ea}
+  .node.now .nid,.node.now .sym,.node.now .why{color:#cfe1f2}
+  .node.act::after{content:'●';position:absolute}
+
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;font-size:11.5px;line-height:1.7;min-height:118px}
+  .detail h3{font-size:12px;margin:0 0 5px;color:#2f5f8f}
+  .detail code{background:#e6eef6;border-radius:3px;padding:0 3px;
+               font:10.5px/1.4 Consolas,monospace}
+  .detail .code{background:#fff;border:1px solid var(--line);border-radius:5px;
+                padding:6px 8px;margin:6px 0 0;font:10px/1.6 Consolas,monospace;
+                color:#3a5368;white-space:pre-wrap;overflow-x:auto}
+  .detail .k{color:#8b9aa6}
+  .detail b{color:#2f5f8f}
+
+  .objs{display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;
+        font:10px/1.5 Consolas,monospace;color:#5b7288}
+  .objs span{border:1px solid #cfdae5;border-radius:4px;background:#fff;
+             padding:2px 6px}
+  .objs span.new{background:#fff7d6;border-color:#e0c25e;color:#7a5c11}
+  .hint{font:10px/1 Consolas,monospace;color:#a3b1bd;margin-top:8px}
+</style>
+</head>
+<body>
+<h2>装配推进：PGrnCreate 的九步与它们在 Groonga 库里留下的对象</h2>
+<div class="sub">点任一节点跳到那一步。绿色是已走过，蓝色是当前步；下面「库里现有对象」随步数增长。</div>
+
+<div class="ctrl">
+  <button class="btn primary" id="next">下一步</button>
+  <button class="btn" id="prev">上一步</button>
+  <button class="btn" id="reset">回到第 1 步</button>
+  <button class="btn" id="end">跳到收尾</button>
+  <span class="ind" id="ind">1 / 9</span>
+</div>
+
+<div class="track" id="track"></div>
+<div class="detail" id="detail"></div>
+<div class="objs" id="objs"></div>
+<div class="hint">对象名里的 16384 是 relfilenode 号（PGrnRelFileNumber），不是 OID。</div>
+
+<script>
+(function(){
+  var STEPS = [
+    {id:'S1', sym:'PGrnRemoveUnusedTable', why:'复用检测',
+     code:'sourcesTable = grn_ctx_get(ctx, "Sources16384", -1);\nif (sourcesTable) {\n    grn_obj_unlink(ctx, sourcesTable);\n    PGrnRemoveUnusedTable(index, 16384);\n}',
+     title:'复用检测：同名的 sources 表在不在',
+     body:'先按 <b>正式名</b> <code>Sources16384</code> 探测。命中说明同一事务里 <code>CREATE TABLE</code> 后紧接 <code>TRUNCATE</code>，PG 复用了刚建的表、relfilenode 没变，而旧的 Groonga 对象还在。清法是 <code>PGrnRemoveUnusedTable</code>：先删词典上的列、再删 sources 表、删 alias 与 index status、最后删词典本身。',
+     objs:[]},
+    {id:'S2', sym:'PGrnCreateSourcesTable', why:'建临时哈希表',
+     code:'snprintf(name, sizeof(name),\n         PGrnBuildingSourcesTableNameFormat, data->relNumber);\ndata->sourcesTable = PGrnCreateTable(\n    data->index, name, GRN_OBJ_TABLE_HASH_KEY,\n    grn_ctx_at(ctx, GRN_DB_UINT64), NULL, NULL, NULL);\ndata->sourcesCtidColumn = NULL;',
+     title:'建 sources 表：临时名 + 哈希键',
+     body:'名字是 <code>BuildingSources16384</code>——<b>故意不用正式名</b>。因为 Groonga 对象立即全局可见，用正式名会让别人在灌数据期间查到半成品。<br>键类型 <code>GRN_DB_UINT64</code>，后三个参数全 <code>NULL</code>：sources 表是纯数据表，不分词。最后把 <code>sourcesCtidColumn</code> 置空，宣告「新布局没有 ctid 列」。',
+     objs:['BuildingSources16384']},
+    {id:'S3', sym:'PGrnCreateLexicon', why:'先建词典',
+     code:'PGrnResolveOptionValues(data->index, data->i, useCase,\n                        tokenizerName, normalizersName,\n                        &resolvedOptions);\nlexicon = PGrnCreateTable(data->index, "Lexicon16384_0",\n    flags, type, tokenizer, normalizers, tokenFilters);\nGRN_PTR_PUT(ctx, data->lexicons, lexicon);',
+     title:'第 0 列：先建词典',
+     body:'词典必须最先建，因为<b>前缀检索的数据列以词典为 range</b>，而索引列又长在词典上。<br>表类型由 <code>lexiconType</code> 决定（默认 <code>PAT_KEY</code>），键类型把 <code>TEXT</code>/<code>LONG_TEXT</code> 收窄到 <code>SHORT_TEXT</code>（4 KiB）。分词三元组来自 <code>PGrnResolveOptionValues</code> 的四层优先级。<br>建完立刻 <code>GRN_PTR_PUT</code> 进回收清单。',
+     objs:['BuildingSources16384','Lexicon16384_0']},
+    {id:'S4', sym:'PGrnCreateDataColumn', why:'建数据列',
+     code:'PGrnColumnNameEncode(attname, columnName);\nPGrnCreateColumn(data->index, data->sourcesTable,\n    columnName, flags, range);\n/* 文本类型追加 zstd > lz4 > zlib */',
+     title:'在 sources 表上建数据列',
+     body:'列名不是 PG 的列名，是 <code>PGrnColumnNameEncode</code> 的结果：非 ASCII 字符编成 <code>@%05x</code>，所以 <code>内容</code> 会变成 <code>@05185@05bb9</code>。解码函数只有一句 <code>/* TODO */ return 0;</code>，是单向的。<br>标量还是向量看 <code>attributeFlags &amp; GRN_OBJ_VECTOR</code>；三种文本类型加压缩，优先级 zstd &gt; lz4 &gt; zlib。',
+     objs:['BuildingSources16384','Lexicon16384_0','BuildingSources16384.@05185@05bb9']},
+    {id:'S5', sym:'PGrnCreateIndexColumn', why:'建倒排列（空）',
+     code:'flags = GRN_OBJ_COLUMN_INDEX;\nif (forFullTextSearch || forRegexpSearch)\n    flags |= GRN_OBJ_WITH_POSITION;\nPGrnCreateColumn(data->index, lexicon, "index",\n                 flags, data->sourcesTable);',
+     title:'在词典上建 index 列——此时还是空的',
+     body:'索引列的<b>宿主是词典</b>，<b>range 是 sources 表</b>。这一句只建出一个空列，还没有 source，所以倒排一条都没有。<br>标志位按用途组装：全文与正则要 <code>WITH_POSITION</code>，数组来源再加 <code>WITH_SECTION</code>；其它用途只在向量时才要位置。',
+     objs:['BuildingSources16384','Lexicon16384_0','Lexicon16384_0.index（空）']},
+    {id:'S6', sym:'table_index_build_scan', why:'逐行灌数据',
+     code:'bs->nProcessedHeapTuples = table_index_build_scan(\n    data->heap, data->index, data->indexInfo,\n    true, progress, PGrnBuildCallback, bs, scan);',
+     title:'复制原始行：逐行回调，只写数据列',
+     body:'这一阶段<b>只有数据列写入，没有倒排维护</b>。每行切到 <code>bs->memoryContext</code>、写完、切回来、<code>MemoryContextReset</code>——所以内存不随行数涨。<br>记录键是 <code>PGrnCtidPack(ht_ctid)</code>：块号左移 16 位或上行内偏移。<br>WAL role 在这一段被临时关掉（构建崩了这张表会被 VACUUM 删），扫完再 <code>grn_obj_flush_recursive</code> 刷盘。',
+     objs:['BuildingSources16384（3 条记录）','Lexicon16384_0','Lexicon16384_0.index（空）']},
+    {id:'S7', sym:'PGrnSetSources', why:'挂 source 触发建倒排',
+     code:'source = PGrnLookupColumn(sourcesTable, name->data, ERROR);\nPGrnIndexColumnSetSource(index, indexColumn, source);\n/* → grn_obj_set_info(indexColumn, GRN_INFO_SOURCE) */',
+     title:'挂 source：倒排就在这一行建出来',
+     body:'<b>整页的分水岭。</b>设上 <code>GRN_INFO_SOURCE</code> 之后，Groonga 才拿来源列已有的全部记录<b>一次性</b>建倒排。<br><code>pgroonga_build</code> 把进度回调恰好套在这一句外面，回调报的阶段是 <code>IMPORT</code>/<code>INDEX</code>/<code>INDEX_LOAD</code>/<code>INDEX_COMMIT</code>，其中 <code>INDEX_COMMIT</code> 的进度单位是 <b>terms</b> 而不是 records。<br>这也解释了性能曲线：前半段快，后半段慢。',
+     objs:['BuildingSources16384（3 条记录）','Lexicon16384_0','Lexicon16384_0.index（已建倒排）']},
+    {id:'S8', sym:'PGrnCreateSourcesTableFinish', why:'改正式名',
+     code:'snprintf(sourcesTableName, sizeof(sourcesTableName),\n         PGrnSourcesTableNameFormat, data->relNumber);\nPGrnRenameTable(data->index, data->sourcesTable,\n                sourcesTableName);\nif (!data->sourcesCtidColumn)\n    PGrnAliasAdd(data->index);',
+     title:'改名：临时名 → 正式名',
+     body:'<code>BuildingSources16384</code> → <code>Sources16384</code>，走 <code>grn_table_rename</code> 加一条 WAL rename 记录。<br>名字一改，这张表就「对外可见」了——此时数据与倒排都已就位，所以安全。<br><code>if (!data->sourcesCtidColumn)</code> 恒真（第 2 步已置空），所以每个新建索引都会写 alias。',
+     objs:['Sources16384','Lexicon16384_0','Lexicon16384_0.index（已建倒排）']},
+    {id:'S9', sym:'PGrnAliasAdd', why:'写兼容别名',
+     code:'PGrnAliasFillOldNameRaw(relNumber, old, sizeof(old));\nPGrnAliasFillNewNameRaw(relNumber, new, sizeof(new));\n/* old = "Sources16384.ctid"  new = "Sources16384._key" */\nPGrnWALInsertKeyRaw(walData, old, strlen(old));\nPGrnWALInsertColumn(walData, column, newValue);',
+     title:'写 alias：老名字映射到 _key',
+     body:'往 <code>Aliases</code> 表插一条：键 <code>Sources16384.ctid</code>，<code>real_name</code> 列值 <code>Sources16384._key</code>。<br>这是给老布局准备的垫片：老版本 sources 表是「无键表 + ctid 列」，新版本是「哈希键就是 ctid」。查询路径上的 <code>PGrnLookupSourcesCtidColumn</code> 按旧名找列时，Groonga 靠 alias 解析落到 <code>_key</code>。<br>别名解析要先启用：<code>PGrnInitializeAliasUpdateConfig</code> 把 config 项 <code>alias.column</code> 设成 <code>Aliases.real_name</code>。',
+     objs:['Sources16384','Lexicon16384_0','Lexicon16384_0.index','Aliases（1 条）']}
+  ];
+
+  var cur=0, track=$('track'), detail=$('detail'), objsBox=$('objs');
+
+  STEPS.forEach(function(s,i){
+    var el=document.createElement('div');
+    el.className='node'; el.dataset.i=i;
+    el.innerHTML='<div class="nid">'+s.id+' · '+s.why+'</div>'+
+      '<div class="sym">'+s.sym+'</div>'+
+      '<div class="why">'+['建表前置','临时表','词典','数据列','索引列','灌数据','挂 source','改名','别名'][i]+'</div>';
+    el.onclick=function(){ cur=i; render(); };
+    track.appendChild(el);
+  });
+
+  function render(){
+    document.querySelectorAll('.node').forEach(function(el){
+      var i=+el.dataset.i;
+      el.className='node'+(i<cur?' done':(i===cur?' now':''));
+    });
+    var s=STEPS[cur];
+    detail.innerHTML='<h3>'+s.id+' · '+s.title+'</h3>'+
+      '<div>'+s.body+'</div>'+
+      '<div class="code">'+s.code.replace(/&/g,'&amp;').replace(/</g,'&lt;')+'</div>';
+    objsBox.innerHTML=s.objs.map(function(o){
+      var fresh = (o.indexOf('Sources16384')===0 || o.indexOf('Aliases')===0 || o.indexOf('（')>0);
+      return '<span'+(fresh?' class="new"':'')+'>'+o+'</span>';
+    }).join('')||'<span style="opacity:.5">（库里还没有本索引的对象）</span>';
+    $('ind').textContent=(cur+1)+' / '+STEPS.length;
+    $('prev').disabled = cur===0;
+    $('next').disabled = cur===STEPS.length-1;
+  }
+  $('next').onclick=function(){ cur=Math.min(cur+1,STEPS.length-1); render(); };
+  $('prev').onclick=function(){ cur=Math.max(cur-1,0); render(); };
+  $('reset').onclick=function(){ cur=0; render(); };
+  $('end').onclick=function(){ cur=STEPS.length-1; render(); };
+  render();
+
+  window.__viz={
+    kind:'step-machine', steps:STEPS.length,
+    goto:function(i){ cur=Math.max(0,Math.min(i,STEPS.length-1)); render(); return cur; },
+    next:function(){ cur=Math.min(cur+1,STEPS.length-1); render(); return cur; },
+    prev:function(){ cur=Math.max(cur-1,0); render(); return cur; },
+    state:function(){ return {step:cur, id:STEPS[cur].id}; }
+  };
+})();
+</script>
+</body>
+</html>

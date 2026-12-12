@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CREATE EXTENSION 从钩子到魔数 pstate 的实际轨迹</title>
+<!-- viz: project=pg_tle feature=process-utility-c-r-e-a-t-e
+     source: src/tleextension.c#PU_hook
+     source: src/tleextension.c#tleCreateExtension
+     source: include/tleextension.h#PG_TLE_MAGIC
+     kind: trace-path
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --fg:#eef4f2;--fg-l:#b8ccc6;--hot:#176b55;--on:#3ba17f;--off:#c9d2cf;
+    --win:#fdf3e7;--win-l:#d9b98a;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub b{color:#5d716e}
+
+  .rail{display:flex;flex-direction:column;gap:4px}
+  .row{display:grid;grid-template-columns:26px 1fr 116px 74px;gap:7px;align-items:center;
+       border:1px solid var(--line);border-radius:7px;background:#fff;padding:5px 8px;
+       cursor:pointer;transition:box-shadow .13s,opacity .13s,border-color .13s}
+  .row:hover{border-color:#bfe4d7}
+  .row.on{box-shadow:0 0 0 2px var(--hot) inset;border-color:var(--hot)}
+  .row.win{background:var(--win);border-color:var(--win-l)}
+  .row.dim{opacity:.4}
+  .row .n{font:10px/1 Consolas,monospace;color:#8a9a98;text-align:center}
+  .row.on .n{color:var(--hot);font-weight:700}
+  .row .act{font-size:11px;color:#2c4a44;line-height:1.45}
+  .row .act code{font-family:Consolas,monospace;font-size:9.5px;background:#eef4f2;
+                 padding:0 3px;border-radius:3px;color:#176b55}
+  .row .st{font:9px/1.35 Consolas,monospace;color:#7b8f8b}
+  .row .st b{color:#123f39}
+  .pill{font:9px/1 Consolas,monospace;text-align:center;padding:3px 0;border-radius:4px;
+        border:1px solid var(--off);background:#f7f9f8;color:#8a9a98}
+  .pill.t{background:#dcebe4;border-color:#8fbfa8;color:#14513f;font-weight:700}
+  .pill.a{background:#f6e9d6;border-color:#d9b98a;color:#7a6231;font-weight:700}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:126px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block;margin-bottom:6px;line-height:1.7}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .body em{color:var(--warn);font-style:normal;font-weight:600}
+
+  .controls{display:flex;gap:7px;margin-top:10px;align-items:center;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                   padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls .cnt{margin-left:auto;font-size:11px;color:var(--muted)}
+  .controls .cnt b{color:#14705a}
+
+  .legend{margin-top:9px;font-size:10px;color:#8a9a98;display:flex;gap:14px;flex-wrap:wrap}
+  .legend i{font-style:normal;display:inline-flex;align-items:center;gap:4px}
+  .legend i b{display:inline-block;width:16px;height:9px;border-radius:2px;border:1px solid var(--off)}
+  .legend i b.t{background:#dcebe4;border-color:#8fbfa8}
+  .legend i b.a{background:#f6e9d6;border-color:#d9b98a}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+       padding:1px 4px;border-radius:3px;color:#2c4a44}
+</style>
+</head>
+<body>
+<h2>CREATE EXTENSION 从钩子到魔数 pstate 的轨迹</h2>
+<div class="sub">左右两列是<b>两个全局旗标</b>在每一步的值。注意 <code>tleext</code> 被置了两次、又被复位两次，中间夹着一段只有一句 <code>psprintf</code> 的极窄窗口。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="controls">
+  <button id="prev">上一步</button>
+  <button id="next">下一步</button>
+  <button id="all">走到接管</button>
+  <span class="cnt" id="cnt"></span>
+</div>
+
+<div class="legend">
+  <i><b></b>旗标为假</i>
+  <i><b class="t"></b>tleext 为真</i>
+  <i><b class="a"></b>tleart 为真</i>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么同一段代码里 <code>SET_TLEEXT</code> 要出现两次、<code>UNSET_TLEEXT</code> 要出现两次，
+  以及一旦中途出错、<code>UNSET</code> 那条语句被长跳转跳过，是谁把旗标收回来的。
+</div>
+
+<script>
+var STEPS = [
+  { act:"内核 ProcessUtility 分派，链头是 PU_hook", tle:0, art:0,
+    sym:"ProcessUtility_hook == PU_hook",
+    title:"起点：语句还没被任何人看过",
+    body:"tleext 与 tleart 都是文件级 static bool，初值假。这一刻语句只是一个 CreateExtensionStmt，extname 是 my_tle，options 为空。pg_tle 还没有碰过它。" },
+  { act:"IsA(TransactionStmt) 判断为假", tle:0, art:0,
+    sym:"if (pu_parsetree && IsA(pu_parsetree, TransactionStmt))",
+    title:"第一道门：不是事务语句",
+    body:"这条判断必须在 get_extension_oid 之前。在已经中止的事务里 ROLLBACK 仍然会进 utility 钩子，而 get_extension_oid 内部要做 relcache 查找——那是必须在一个合法事务状态下才能做的事。这里过了，说明当前的语句值得继续看。" },
+  { act:"get_extension_oid(\"pg_tle\", true) 命中", tle:0, art:0,
+    sym:"tleExtensionOid = get_extension_oid(PG_TLE_EXTNAME, true)",
+    title:"第二道门：pg_tle 装过了",
+    body:"missing_ok 为真，所以查不到不报错、只返回 InvalidOid。这道门让钩子在不依赖任何 pgtle 对象存在的前提下安全返回：预加载配了但扩展没建，是完全合法的中间状态，那时钩子每天被调用成千上万次，必须能直接放行。" },
+  { act:"nodeTag 命中 T_CreateExtensionStmt", tle:0, art:0,
+    sym:"switch (nodeTag(pu_parsetree)) case T_CreateExtensionStmt:",
+    title:"标签分派：八个 case 里第一个会接管",
+    body:"八个 case 里只有 T_CreateExtensionStmt 与 T_AlterExtensionStmt 会替换执行体，第三到第八个只做守卫、检查完就 break。cmd_done 在这里声明并初始化为 false——它是一枚单比特状态，用来区分「我执行了这条语句」和「我只是看了一眼」。" },
+  { act:"filestat(co…/extension/my_tle.control) 返回假", tle:0, art:0,
+    sym:"filename = get_extension_control_filename(n->extname)",
+    title:"第一次拼名字，此时 tleext 为假",
+    body:"get_extension_control_filename 在 tleext 为假时走 get_extension_control_filename_for_file：get_share_path 拼上 /extension/<name>.control，给出绝对路径。filestat 就是一次 stat()。返回假，说明磁盘上没有同名控制文件，接管成为候选。注意这里用的 n->extname 还没经过 check_valid_extension_name——那句「先校验再碰文件系统」的注释在接管之后才执行。" },
+  { act:"SET_TLEEXT → psprintf → UNSET_TLEEXT", tle:0, art:0, win:true,
+    sym:"SET_TLEEXT; funcname = get_extension_control_filename(n->extname); UNSET_TLEEXT;",
+    title:"极窄窗口：只为把绝对路径换成裸名",
+    body:"同一个函数、同一个参数，tleext 为真时走另一支：psprintf(\"%s.control\", extname)，于是拿到裸名 my_tle.control。窗口里只有一句 psprintf，没有任何函数调用。这是它能避开重入的前提——一旦里面插进一次 SPI 调用，用户 SQL 里的 CREATE EXTENSION 会重入，重入层会拿着 tleext 为真去把文件探测也翻译成函数探测。窗口结束时柜台上显示的还是假。" },
+  { act:"funcstat(\"my_tle.control\") 命中", tle:0, art:0,
+    sym:"SearchSysCache3(PROCNAMEARGSNSP, name, 零参oidvector, pgtle的OID)",
+    title:"接管成立：文件缺席且函数在场",
+    body:"funcstat 只做一次 SearchSysCache3，三个键合起来定义了命名契约：pgtle schema 下、零个参数、名字恰好等于 <extname>.control。它不查返回类型、不查 prosrc、不查这函数是不是 pg_tle 的成员——那些要等更贵的地方才撞墙。" },
+  { act:"make_parsestate(NULL)，p_sourcetext = PG_TLE_MAGIC", tle:0, art:0,
+    sym:"pstate->p_sourcetext = pstrdup(PG_TLE_MAGIC)",
+    title:"伪造一个只填了信念标记的 ParseState",
+    body:"p_rtable、p_ctenamespace、p_future_ctes 全是 NIL，p_paramref_hook 为空。这个空壳只承担两件事：传递「我是 TLE」这枚信念，以及在出错时提供 parser_errposition 的上下文。它分配在语句级内存上下文里，随语句销毁，不需要显式 free_parsestate。" },
+  { act:"tleCreateExtension 认魔数，tleext 第二次置真", tle:1, art:0, win:true,
+    sym:"if (strncmp(pstate->p_sourcetext, PG_TLE_MAGIC, sizeof(PG_TLE_MAGIC)) == 0) SET_TLEEXT;",
+    title:"第二次置位：窗口覆盖整段装配",
+    body:"与第 6 步不是同一个作用域。那次只覆盖拼名字，这次覆盖读控制函数、找更新路径、执行安装脚本的整个过程。所以它会一直保持到 tleCreateExtension 末尾的 UNSET_TLEEXT，中途 CreateExtensionInternal 还会按 filestat 结果重判一次（服务 CASCADE）。" },
+  { act:"CreateExtensionInternal 读完控制函数并执行安装脚本", tle:1, art:0,
+    sym:"read_extension_control_file → execute_extension_script",
+    title:"装配期间：tleext 一直为真，tleart 仍为假",
+    body:"parse_extension_control_file 按 tleext 走「读函数」分支，把 pgtle.\"my_tle.control\"() 的返回值交给 tleParseConfigFp。解析完有一段强制改写：directory 与 module_pathname 清空，relocatable、superuser、trusted 全写成假。tleart 全程为假，所以 PU_hook 的 pgtle 保留区守卫不会被这次装配触发。" },
+  { act:"tleCreateExtension 末尾 UNSET_TLEEXT", tle:0, art:0,
+    sym:"UNSET_TLEEXT; return retobj;",
+    title:"第一次复位：手工收干净",
+    body:"成功路径上这里把 tleext 清回假。旗标是进程级全局量，不清的话同一后端的下一条语句会以为自己在 TLE 上下文里——那会让普通 CREATE EXTENSION 也去查 pgtle 里的同名函数。" },
+  { act:"PU_hook 见到 cmd_done 为真，跳过末尾转发", tle:0, art:0,
+    sym:"if (!cmd_done) { _prev_hook / _standard_ProcessUtility }",
+    title:"单比特状态阻止二次执行",
+    body:"这是「用户看到一条成功」的唯一保证。cmd_done 为假的话内核会再建一次，第二次撞上 extension already exists——于是用户看到一条成功建立的扩展加一条错误。转发三元组在函数里手写了三次，没有抽成宏，因为再包一层就得处理 PG 12–19 的签名差异。" },
+  { act:"事务提交，pg_tle_xact_callback 跑", tle:0, art:0,
+    sym:"RegisterXactCallback(pg_tle_xact_callback, NULL)",
+    title:"事务回调：成功路径上多余，失败路径上唯一",
+    body:"SET_TLEEXT 首次置位时就注册了这个回调，它在任何事务结束事件上无条件把 tleart 与 tleext 清成假。成功路径上旗标已经手工清干净了，这一步什么也没改；它的价值全在失败路径——中途任何一处 ereport(ERROR) 都会长跳转跳过 UNSET_TLEEXT，只剩它把旗标收回来。" }
+];
+
+var rail = document.getElementById("rail");
+var idx = STEPS.length - 1;
+
+STEPS.forEach(function (s, i) {
+  var row = document.createElement("div");
+  row.className = "row" + (s.win ? " win" : "");
+  row.dataset.i = i;
+  row.innerHTML = '<div class="n">' + (i + 1) + '</div>' +
+    '<div class="act">' + s.act + '</div>' +
+    '<div class="st"><b>tleext</b> ' + (s.tle ? "true" : "false") +
+    ' · <b>tleart</b> ' + (s.art ? "true" : "false") + '</div>' +
+    '<div class="pill' + (s.tle ? " t" : (s.art ? " a" : "")) + '">' +
+    (s.tle ? "TLEEXT" : (s.art ? "TLEART" : "—")) + '</div>';
+  row.addEventListener("click", function () { idx = i; apply(); });
+  rail.appendChild(row);
+});
+
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+function apply() {
+  document.querySelectorAll("#rail .row").forEach(function (r) {
+    var i = +r.dataset.i;
+    r.classList.toggle("on", i === idx);
+    r.classList.toggle("dim", i > idx);
+  });
+  var s = STEPS[idx];
+  document.getElementById("detail").innerHTML =
+    '<div class="title">第 ' + (idx + 1) + ' 步 · ' + esc(s.title) + '</div>' +
+    '<div class="sym">' + s.sym.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + '</div>' +
+    '<div class="body">' + s.body + '</div>';
+  document.getElementById("cnt").innerHTML = '第 <b>' + (idx + 1) + '</b> / ' + STEPS.length + ' 步 · ' +
+    (s.win ? '窗口内' : '窗口外');
+  document.getElementById("prev").disabled = idx === 0;
+  document.getElementById("next").disabled = idx === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (idx > 0) { idx--; apply(); } });
+document.getElementById("next").addEventListener("click", function () { if (idx < STEPS.length - 1) { idx++; apply(); } });
+document.getElementById("all").addEventListener("click", function () { idx = 8; apply(); });
+
+apply();
+
+window.__viz = {
+  steps: STEPS.map(function (s, i) { return { i:i + 1, act:s.act, tleext:!!s.tle, tleart:!!s.art, inWindow:!!s.win, title:s.title }; }),
+  set: function (i) {
+    if (i < 0 || i >= STEPS.length) return null;
+    idx = i; apply(); return window.__viz.steps[i];
+  },
+  get: function () { return idx + 1; },
+  windows: STEPS.filter(function (s) { return s.win; }).map(function (s) { return s.act; }),
+  setCount: STEPS.filter(function (s) { return s.tle; }).length
+};
+</script>
+</body>
+</html>

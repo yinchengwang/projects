@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PU_hook 的逐层放行与按 nodeTag 分派</title>
+<!-- viz: project=pg_tle feature=process-utility-c-r-e-a-t-e
+     source: src/tleextension.c#PU_hook
+     source: src/tleextension.c#filestat
+     source: src/tleextension.c#funcstat
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub b{color:#5d716e}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.3}
+  .n-box text.l{font-size:11px;fill:#173d37}
+  .n-box text.s{font-size:9px;fill:#7f938f;font-family:Consolas,monospace}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.3}
+  .n-dec text.l{font-size:11px;fill:#6b4f28}
+  .n-dec text.s{font-size:9px;fill:#9d8a63;font-family:Consolas,monospace}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.3;rx:14}
+  .n-term text.l{font-size:11px;fill:#14513f;font-weight:600}
+  .n-exit rect{fill:#f6f2f2;stroke:#d8c6c2;stroke-width:1.3;stroke-dasharray:3 3}
+  .n-exit text.l{font-size:10px;fill:#8a6a63}
+  .n-exit text.s{font-size:9px;fill:#a98d86;font-family:Consolas,monospace}
+  g.nd{cursor:pointer}
+  g.nd.on rect{stroke:var(--hot);stroke-width:2.1;filter:drop-shadow(0 0 0 2px rgba(23,107,85,.16))}
+  g.nd.on text.l{font-weight:700;fill:#0f4c3b}
+  g.nd.dim{opacity:.3}
+  .edge{fill:none;stroke:#c8d7d3;stroke-width:1.2}
+  .edge.on{stroke:var(--hot);stroke-width:2.3}
+  .edge-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge-lab.on{fill:var(--hot);font-weight:700}
+
+  .controls{display:flex;align-items:center;gap:7px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                   padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.on{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:10px 12px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .path{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;
+                 padding:3px 7px;display:inline-block;margin-bottom:6px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+       padding:1px 4px;border-radius:3px;color:#2c4a44}
+</style>
+</head>
+<body>
+<h2>PU_hook 的逐层放行与按 nodeTag 分派</h2>
+<div class="sub">点下面的语句形态，看它在钩子里走到哪一层就掉头。右侧虚线框全是<b>转发</b>（交给 prev_hook 或 standard_ProcessUtility），左边实线才是<b>接管</b>。</div>
+
+<svg id="flow" viewBox="0 0 720 636" role="img"></svg>
+
+<div class="controls" id="btns"></div>
+
+<div class="explain" id="detail"><div class="body">点上方任一语句形态。</div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>ROLLBACK</code> 不会被拦、为什么文件扩展在场时钩子等于不存在、
+  以及八个 <code>case</code> 里只有两个会走到 <code>tleCreateExtension</code>。
+</div>
+
+<script>
+var ROWS = [
+  { id:"entry", kind:"term", label:"PU_hook(pstmt, queryString, …)", sub:"utility 分派的总入口" },
+  { id:"q_txn", kind:"dec", label:"pu_parsetree 是 TransactionStmt ？", sub:"IsA(pu_parsetree, TransactionStmt)", exit:"ex1" },
+  { id:"q_inst", kind:"dec", label:"pg_tle 扩展已安装 ？", sub:"OidIsValid(get_extension_oid(PG_TLE_EXTNAME, true))", exit:"ex2" },
+  { id:"q_tag", kind:"dec", label:"nodeTag 在八个 case 里 ？", sub:"switch (nodeTag(pu_parsetree))", exit:"ex3" },
+  { id:"q_which", kind:"dec", label:"是 Create/Alter ExtensionStmt ？", sub:"只有这两个标签往下走", exit:"ex4" },
+  { id:"q_file", kind:"dec", label:"filestat(控制文件路径) 命中 ？", sub:"get_extension_control_filename + stat()", exit:"ex5" },
+  { id:"q_func", kind:"dec", label:"funcstat(\"<name>.control\") 命中 ？", sub:"SearchSysCache3(PROCNAMEARGSNSP, 名, 零参, pgtle)", exit:"ex6" },
+  { id:"act", kind:"box", label:"造 pstate + 写 PG_TLE_MAGIC → 接管执行体", sub:"tleCreateExtension / tleExecAlterExtensionStmt" },
+  { id:"done", kind:"box", label:"cmd_done = true", sub:"阻止末尾再次转发" },
+  { id:"end", kind:"term", label:"返回，内核不再执行标准路径", sub:"语句只被创建一次" }
+];
+
+var EXITS = {
+  ex1: { label:"转发给 prev_hook / 标准路径", sub:"中止事务里不做 relcache 查找" },
+  ex2: { label:"转发给 prev_hook / 标准路径", sub:"预加载了但没建扩展，钩子等于不存在" },
+  ex3: { label:"转发给 prev_hook / 标准路径", sub:"未命中的标签走 default: break" },
+  ex4: { label:"转发（守卫分支已 break）", sub:"CREATE/ALTER FUNCTION 等只否决不替换" },
+  ex5: { label:"转发给标准路径", sub:"文件扩展优先，TLE 不得遮蔽" },
+  ex6: { label:"转发给标准路径", sub:"让内核报 extension is not available" }
+};
+
+var SCEN = [
+  { id:"txn", name:"ROLLBACK（中止事务里）", stop:"q_txn", exit:"ex1",
+    body:"TransactionStmt 必须在最前面跳掉。在已经中止的事务里 ROLLBACK 仍然会进 utility 钩子，而 get_extension_oid 内部要做 relcache 查找——relcache 查找必须在合法事务状态下做。把这次判断挪到查扩展之后，用户能用来收尾的那条语句反而变成新的错误来源。",
+    path:"PU_hook → IsA(TransactionStmt) → 转发" },
+  { id:"noinst", name:"pg_tle 未安装", stop:"q_inst", exit:"ex2",
+    body:"钩子在预加载窗口无条件装上，而 CREATE EXTENSION pg_tle 是可以不做的。这道门让钩子在不依赖任何 pgtle 对象存在的前提下安全返回：查的是 pg_extension 系统表，只要求事务状态正常。反过来，pg_tle 被 DROP 之后钩子还在，但这里立刻重新变成全部放行。",
+    path:"PU_hook → get_extension_oid 无效 → 转发" },
+  { id:"other", name:"CREATE FUNCTION（普通 schema）", stop:"q_tag", exit:"ex3",
+    body:"命中了 case 但只做守卫：T_CreateFunctionStmt 分支检查 pgtle 保留区与 CREATE OR REPLACE 的成员函数依赖，检查完就 break，语句照样交给标准路径。同一条钩子里混着两种职责——两个替换执行体、五个否决执行。",
+    path:"PU_hook → switch → 守卫检查 → 转发" },
+  { id:"addcontents", name:"ALTER EXTENSION ADD FUNCTION", stop:"q_which", exit:"ex4",
+    body:"T_AlterExtensionContentsStmt 分支里只有一句 /* TODO */ 加 break。tleExecAlterExtensionContentsStmt 写了、导出了，却没有任何调用点。所以这条语句会走标准路径去读控制文件，然后报扩展不可用。",
+    path:"PU_hook → case T_AlterExtensionContentsStmt → TODO → 转发" },
+  { id:"filewins", name:"CREATE EXTENSION（磁盘上有同名控制文件）", stop:"q_file", exit:"ex5",
+    body:"filestat 命中，整块接管代码被跳过。这道顺序保证了文件扩展优先：pgtle.install_extension 那头还有一道对称的闸（装制品时先 filestat，命中就报 control file already exists），两个方向都堵住。回归测试里用 plpgsql 做样本，期望安装失败。",
+    path:"PU_hook → stat 命中 → 转发（守卫闭环）" },
+  { id:"neither", name:"CREATE EXTENSION（两边都不在）", stop:"q_func", exit:"ex6",
+    body:"两个 if 都不成立，cmd_done 保持假，语句转发给标准路径。内核拼出同一个路径、AllocateFile 失败、报 extension is not available 外加那句 hint。让最懂的人报错：错误码、hint、errdetail 全由内核维护，措辞随版本走，工具也认那一套。",
+    path:"PU_hook → stat 未命中 → funcstat 未命中 → 转发" },
+  { id:"tle", name:"CREATE EXTENSION（文件不在、控制函数在）", stop:null, exit:null,
+    body:"唯一会被接管的一格。拼函数名那一小段 SET_TLEEXT 只夹了一句 psprintf，窗口里没有任何函数调用，所以不会重入；随后造一个 p_sourcetext 等于 PG_TLE_MAGIC 的 ParseState 交出去，tleCreateExtension 进门第一件事就是认这枚魔数。",
+    path:"PU_hook → stat 未命中 → funcstat 命中 → tleCreateExtension → cmd_done" }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var TOP = 12, RH = 56, NH = 42;
+var LX = 16, NW = 336, EX = 392, EW = 312;
+var pos = {};
+
+function el(n, a) { var e = document.createElementNS(NS, n); for (var k in a) e.setAttribute(k, a[k]); return e; }
+
+function text(parent, x, y, cls, s) {
+  var t = el("text", { x:x, y:y, "class":cls });
+  t.textContent = s; parent.appendChild(t); return t;
+}
+
+function build() {
+  var svg = document.getElementById("flow");
+  var defs = el("defs", {});
+  var mk = el("marker", { id:"ar", viewBox:"0 0 8 8", refX:7, refY:4, markerWidth:7, markerHeight:7, orient:"auto" });
+  mk.appendChild(el("path", { d:"M0 0 L8 4 L0 8 z", fill:"#c8d7d3" }));
+  defs.appendChild(mk); svg.appendChild(defs);
+
+  ROWS.forEach(function (r, i) {
+    var y = TOP + i * RH;
+    pos[r.id] = { x:LX, y:y, w:NW, h:NH };
+    var g = el("g", { "class":"nd n-" + r.kind, "data-id":r.id });
+    g.appendChild(el("rect", { x:LX, y:y, width:NW, height:NH, rx: r.kind === "dec" ? 4 : 6 }));
+    text(g, LX + 10, y + 17, "l", r.label);
+    text(g, LX + 10, y + 31, "s", r.sub);
+    svg.appendChild(g);
+
+    if (r.exit) {
+      var ex = EXITS[r.exit];
+      pos[r.exit] = { x:EX, y:y, w:EW, h:NH };
+      var ge = el("g", { "class":"nd n-exit", "data-id":r.exit });
+      ge.appendChild(el("rect", { x:EX, y:y, width:EW, height:NH, rx:6 }));
+      text(ge, EX + 10, y + 17, "l", ex.label);
+      text(ge, EX + 10, y + 31, "s", ex.sub);
+      svg.appendChild(ge);
+      var ln = el("line", { x1:LX + NW, y1:y + NH / 2, x2:EX - 6, y2:y + NH / 2, "class":"edge", "marker-end":"url(#ar)" });
+      ln.dataset.from = r.id; ln.dataset.to = r.exit;
+      svg.appendChild(ln);
+    }
+
+    if (i < ROWS.length - 1) {
+      var v = el("line", { x1:LX + NW / 2, y1:y + NH, x2:LX + NW / 2, y2:y + RH - 6,
+                           "class":"edge", "marker-end":"url(#ar)" });
+      v.dataset.from = r.id; v.dataset.to = ROWS[i + 1].id;
+      svg.appendChild(v);
+      text(svg, LX + NW / 2 + 6, y + NH + 12, "edge-lab", i === 6 ? "命中" : "继续");
+    }
+  });
+}
+
+var cur = null;
+
+function apply() {
+  var s = null;
+  for (var i = 0; i < SCEN.length; i++) if (SCEN[i].id === cur) s = SCEN[i];
+  var on = {}, edges = {};
+  if (s) {
+    var stopIdx = s.stop ? ROWS.findIndex(function (r) { return r.id === s.stop; }) : ROWS.length - 1;
+    for (var k = 0; k <= stopIdx; k++) on[ROWS[k].id] = 1;
+    if (s.exit) on[s.exit] = 1;
+    if (s.stop) edges[s.stop + ">" + s.exit] = 1;
+    for (var m = 0; m < stopIdx; m++) edges[ROWS[m].id + ">" + ROWS[m + 1].id] = 1;
+  }
+  document.querySelectorAll("#flow g.nd").forEach(function (g) {
+    var id = g.dataset.id;
+    g.classList.toggle("on", !!on[id]);
+    g.classList.toggle("dim", !!s && !on[id]);
+  });
+  document.querySelectorAll("#flow line.edge").forEach(function (l) {
+    l.classList.toggle("on", !!edges[l.dataset.from + ">" + l.dataset.to]);
+  });
+  document.querySelectorAll("#flow text.edge-lab").forEach(function (t) {
+    t.classList.toggle("on", !!s && !s.exit);
+  });
+  document.querySelectorAll("#btns button").forEach(function (b) {
+    b.classList.toggle("on", b.dataset.id === cur);
+  });
+  var d = document.getElementById("detail");
+  if (!s) { d.innerHTML = '<div class="body">点上方任一语句形态。</div>'; return; }
+  d.innerHTML = '<div class="title">' + s.name + '</div>' +
+    '<div class="path">' + s.path + '</div>' +
+    '<div class="body">' + s.body + '</div>';
+}
+
+function buttons() {
+  var wrap = document.getElementById("btns");
+  SCEN.forEach(function (s) {
+    var b = document.createElement("button");
+    b.textContent = s.name; b.dataset.id = s.id;
+    b.addEventListener("click", function () { cur = s.id; apply(); });
+    wrap.appendChild(b);
+  });
+}
+
+build(); buttons(); cur = "tle"; apply();
+
+window.__viz = {
+  scenarios: SCEN.map(function (s) { return { id:s.id, name:s.name, path:s.path, stop:s.stop, exit:s.exit }; }),
+  nodes: ROWS.map(function (r) { return { id:r.id, label:r.label, sub:r.sub, kind:r.kind }; }),
+  select: function (id) {
+    if (!SCEN.some(function (s) { return s.id === id; })) return null;
+    cur = id; apply();
+    for (var i = 0; i < SCEN.length; i++) if (SCEN[i].id === id) return SCEN[i];
+    return null;
+  },
+  current: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四种标志位与四处判定</title>
+<!-- viz: project=boltdb feature=page
+     source: page.go#typ
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--warn:#fdf0d6;--warnline:#dcbb82;
+    --bad:#f8dfd7;--badline:#d0604f;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10.5px;min-width:660px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap;font-size:10.5px}
+  th.rowh{text-align:right;padding-right:8px;font-family:Consolas,monospace}
+  th.colh{text-align:left;font-size:10px;line-height:1.35;max-width:118px;white-space:normal}
+  td{border:1px solid var(--line);padding:5px 7px;text-align:left;
+     font:10.5px/1.35 Consolas,"Microsoft YaHei",monospace;cursor:pointer;
+     transition:box-shadow .1s}
+  td.ok{background:var(--ok);color:#14513f}
+  td.warn{background:var(--warn);color:#7a5a2a}
+  td.bad{background:var(--bad);color:#8a3a28;font-weight:700}
+  td:hover{box-shadow:inset 0 0 0 2px var(--hot)}
+  td.on{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:#5d716e;
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.warn{background:var(--warn);border-color:var(--warnline)}
+  .sw.bad{background:var(--bad);border-color:var(--badline)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>同一个 flags 值，四处判定，四种答案</h2>
+<div class="sub">行是 <code>page.flags</code> 的真实取值（含两个坏值），列是库里四个会解释它的地方。点任一格看它为什么这么答。</div>
+
+<div class="wrap">
+  <table id="grid"></table>
+</div>
+
+<div class="explain" id="explain">
+  <div class="title">点一格</div>
+  <div class="body">绿色=正常页、按预期解释；黄色=能跑但语义可疑；红色=直接报错或读成垃圾。</div>
+</div>
+
+<div class="legend">
+  <span><i class="sw ok"></i>正常</span>
+  <span><i class="sw warn"></i>容忍 / 答案可疑</span>
+  <span><i class="sw bad"></i>报错或读成垃圾</span>
+</div>
+<div class="note">
+  <b>注意列的顺序</b>：<code>typ()</code> 先测 branch，<code>Bucket.Stats</code> 先测 leaf，
+  <code>node.read</code> 只问 leaf 一位，<code>tx.checkBucket</code> 要求两位都没有。
+  四个判据没有一处核对"恰好一位"。
+</div>
+
+<script>
+var COLS = [
+  { key: "typ",   head: "page.typ()<br>（page.go）" },
+  { key: "read",  head: "node.read<br>（node.go）" },
+  { key: "stats", head: "Bucket.Stats<br>（bucket.go）" },
+  { key: "check", head: "tx.checkBucket<br>（tx.go）" },
+  { key: "page",  head: "Tx.Page 的 Type<br>（tx.go，未 freed）" }
+];
+
+// 每行：flags 值、说明、以及四到五列的判定结果 {t: 文本, c: ok|warn|bad, why: 解释}
+var ROWS = [
+  { v: 0x01, label: "0x01 branchPageFlag", note: "正常的分支页", cells: {
+    typ:   { t: "branch", c: "ok", why: "第一位命中，第一条 if 就返回。" },
+    read:  { t: "isLeaf=false", c: "ok", why: "只问 leaf 位：0x01 & 0x02 == 0，于是按 branchPageElement 读，pgid 字段被正确取出。" },
+    stats: { t: "BranchPageN++", c: "ok", why: "leaf 位不命中，落到 else if branch 分支，累加 BranchInuse 与 BranchOverflowN。" },
+    check: { t: "两位都没有？否", c: "ok", why: "branch 位命中，条件 (p.flags&branch)==0 && (p.flags&leaf)==0 为假，不报错。" },
+    page:  { t: "branch", c: "ok", why: "freelist.freed 为假，回落到 typ()。" }
+  }},
+  { v: 0x02, label: "0x02 leafPageFlag", note: "正常的叶页", cells: {
+    typ:   { t: "leaf", c: "ok", why: "branch 位不命中，第二条命中。" },
+    read:  { t: "isLeaf=true", c: "ok", why: "leaf 位命中，按 leafPageElement 取 flags/key/value。" },
+    stats: { t: "LeafPageN++", c: "ok", why: "第一条 if 命中，走叶页统计，并遍历 bucketLeafFlag 找子桶。" },
+    check: { t: "两位都没有？否", c: "ok", why: "leaf 位命中，条件为假。" },
+    page:  { t: "leaf", c: "ok", why: "freed 为假，回落到 typ()。" }
+  }},
+  { v: 0x04, label: "0x04 metaPageFlag", note: "页 0 / 页 1", cells: {
+    typ:   { t: "meta", c: "ok", why: "前两条都不命中，第三条命中。" },
+    read:  { t: "isLeaf=false", c: "warn", why: "meta 页不走 node.read（它被 p.meta() 直接强转），但若真走一次，会得到一个 isLeaf=false 的空分支节点。" },
+    stats: { t: "两个分支都不进", c: "warn", why: "Stats 只有 leaf 与 branch 两个 if；meta 页两者都不命中，被静默跳过，不计入任何统计。" },
+    check: { t: "两位都没有 → 报错", c: "bad", why: "meta 页由 tx.check 预先塞进 reachable 表（reachable[0]、reachable[1]），checkBucket 从 b.root 出发永远遍历不到它，所以不会报错；但若真有 meta 页被当成 bucket 页遍历，这条判据会报 invalid type 并打印 typ() 的 \"meta\"。" },
+    page:  { t: "meta", c: "ok", why: "Tx.Page(0) 与 Tx.Page(1) 的正常答案。" }
+  }},
+  { v: 0x10, label: "0x10 freelistPageFlag", note: "当前 meta 指向的 freelist 页", cells: {
+    typ:   { t: "freelist", c: "ok", why: "前三条都不命中，第四条命中。" },
+    read:  { t: "isLeaf=false", c: "warn", why: "同上：不会走到这条路径，但若走了，会把 count 当元素数、按 branchPageElement 读出乱码 pgid。" },
+    stats: { t: "两个分支都不进", c: "warn", why: "freelist 页不参与 Bucket.Stats —— 它是库级结构，不属于任何 bucket。" },
+    check: { t: "两位都没有 → 报错", c: "bad", why: "tx.Check 的根集合是 meta0/meta1/freelist 三页，它们先被标记 reachable，不走这条判定。" },
+    page:  { t: "free 或 freelist", c: "warn", why: "关键分叉：若这页已经被本事务 free 进 pending，freed() 为真，Type 直接是 \"free\"，typ() 根本不参与。" }
+  }},
+  { v: 0x03, label: "0x03 branch|leaf", note: "坏页：两位都置", cells: {
+    typ:   { t: "branch", c: "warn", why: "branch 排在前面，所以先说它是 branch —— 顺序决定答案。" },
+    read:  { t: "isLeaf=true", c: "bad", why: "node.read 只问 leaf 位：0x03 & 0x02 != 0，于是按叶页解释。接着按 leafPageElement 读 pos/ksize/vsize，全是垃圾；_assert(len(key)>0) 可能当场 panic。" },
+    stats: { t: "算成叶页", c: "bad", why: "Stats 先测 leaf，结论与 typ() 相反。会用 leafPageElementSize 与 lastElement.pos 算 used，数字没有意义。" },
+    check: { t: "两位都没有？否 → 放行", c: "warn", why: "条件要求两位都没有才报错；两位都有时条件为假，静默放过。这是全库唯一一处页类型检查，却抓不到这个值。" },
+    page:  { t: "branch", c: "warn", why: "与 typ() 一致，但 node.read 的结论相反 —— 同一个坏页，显示与解析对不上。" }
+  }},
+  { v: 0x00, label: "0x00 未写入", note: "allocate 后、node.write 前", cells: {
+    typ:   { t: "unknown<00>", c: "warn", why: "四位全不命中，走兜底分支，%02x 补齐两位。" },
+    read:  { t: "isLeaf=false", c: "warn", why: "0x00 & 0x02 == 0，被当成分支节点。空节点会得到 inodes 长度为 0，一般不会立刻炸。" },
+    stats: { t: "两个分支都不进", c: "warn", why: "被静默跳过。" },
+    check: { t: "两位都没有 → 报错", c: "bad", why: "报 page N: invalid type: unknown<00>。这正是 StrictMode 能抓住的那类中间态。" },
+    page:  { t: "unknown<00>", c: "warn", why: "只在事务内部的缓冲里出现，不会落盘（tx.write 只写已经过 node.write 的页）。" }
+  }},
+  { v: 0x08, label: "0x08 空档位", note: "四个常量都没用到这一位", cells: {
+    typ:   { t: "unknown<08>", c: "bad", why: "四条位测试全部落空 —— 0x08 从未被任何代码写入过，出现它只可能是字节被覆写。" },
+    read:  { t: "isLeaf=false", c: "bad", why: "当成分支节点读，元素数组被解释成 (pos, ksize, pgid) 三元组。" },
+    stats: { t: "两个分支都不进", c: "bad", why: "被跳过，那一页的数据凭空消失，统计总数对不上。" },
+    check: { t: "两位都没有 → 报错", c: "bad", why: "报 invalid type: unknown<08>。这是 unknown 兜底真正服务的场景。" },
+    page:  { t: "unknown<08>", c: "bad", why: "运维手工看盘时最先看到的信号。" }
+  }},
+  { v: 0x14, label: "0x14 meta|freelist", note: "坏页：两位都置", cells: {
+    typ:   { t: "meta", c: "warn", why: "meta 排在 freelist 之前，所以叫 meta。" },
+    read:  { t: "isLeaf=false", c: "warn", why: "按分支节点解释 —— 三种不同结论里最温和的一种，因为至少不是叶页的垃圾 pos。" },
+    stats: { t: "两个分支都不进", c: "warn", why: "被跳过。" },
+    check: { t: "两位都没有？否 → 放行", c: "warn", why: "既非 branch 也非 leaf 的组合里，唯一能过 checkBucket 的就是这种带 meta 或 freelist 位的页 —— 两列判据都只看 branch 与 leaf，其余位一律不算数。" },
+    page:  { t: "meta", c: "warn", why: "注意 typ() 只报第一个命中的位，剩下那一半被完全隐藏。" }
+  }}
+];
+
+var grid = document.getElementById("grid");
+var explain = document.getElementById("explain");
+var state = { row: -1, col: -1 };
+
+function render() {
+  var thead = document.createElement("thead");
+  var htr = document.createElement("tr");
+  htr.appendChild(mk("th", "flags 值", "rowh"));
+  COLS.forEach(function (c) {
+    var th = document.createElement("th");
+    th.className = "colh";
+    th.innerHTML = c.head;
+    htr.appendChild(th);
+  });
+  thead.appendChild(htr);
+  grid.appendChild(thead);
+
+  var tbody = document.createElement("tbody");
+  ROWS.forEach(function (row, ri) {
+    var tr = document.createElement("tr");
+    var th = document.createElement("th");
+    th.className = "rowh";
+    th.textContent = row.label;
+    tr.appendChild(th);
+    COLS.forEach(function (col, ci) {
+      var cell = row.cells[col.key];
+      var td = document.createElement("td");
+      td.className = cell.c;
+      td.textContent = cell.t;
+      td.addEventListener("click", function () { select(ri, ci); });
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  grid.appendChild(tbody);
+}
+
+function mk(tag, text, cls) {
+  var el = document.createElement(tag);
+  if (cls) { el.className = cls; }
+  if (text) { el.textContent = text; }
+  return el;
+}
+
+function select(ri, ci) {
+  state.row = ri; state.col = ci;
+  var row = ROWS[ri], col = COLS[ci], cell = row.cells[col.key];
+  var tds = grid.querySelectorAll("tbody tr");
+  for (var i = 0; i < tds.length; i++) {
+    var cs = tds[i].querySelectorAll("td");
+    for (var j = 0; j < cs.length; j++) { cs[j].classList.remove("on"); }
+    tds[i].classList.remove("row-hot");
+  }
+  tds[ri].classList.add("row-hot");
+  tds[ri].querySelectorAll("td")[ci].classList.add("on");
+
+  explain.innerHTML =
+    '<div class="title">flags = ' + row.label + " \u00b7 " + col.head.replace(/<br>/g, " ") + "</div>" +
+    '<div class="body">' + cell.why + "</div>" +
+    '<div class="sym">' + row.note + " \u00b7 判定结果：" + cell.t + "</div>";
+  window.__viz.state.flags = row.v;
+  window.__viz.state.site = col.key;
+}
+
+render();
+window.__viz = {
+  cols: COLS,
+  rows: ROWS.map(function (r) { return { value: r.v, label: r.label, note: r.note }; }),
+  state: { flags: 0x01, site: "typ" },
+  select: select
+};
+
+select(0, 0);
+</script>
+</body>
+</html>

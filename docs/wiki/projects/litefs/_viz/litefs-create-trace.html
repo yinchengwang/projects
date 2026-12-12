@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 Create 到节点缓存的轨迹</title>
+<!-- viz: project=litefs feature=topic02
+     source: fuse/root_node.go#Create
+     source: fuse/root_node.go#createDatabase
+     source: fuse/root_node.go#createJournal
+     source: fuse/fuse.go#ParseFilename
+     kind: trace-path
+     steps: 5 -->
+<!-- 轨迹图：Create 的五步轨迹，右侧是四条分支与 default 的对照表。 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hot:#176b55;--hotbg:#e6f2ea;--hotline:#8fbfa8;
+    --skip:#98a4a2;--skipbg:#f2f5f4;
+    --err:#b04a36;--errbg:#fbeee9;--errline:#e0b0a2;
+    --pk:#6d4f9c;--pkbg:#f0ebf8;--pkline:#c3aede;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .cols{display:grid;grid-template-columns:1.25fr 1fr;gap:12px}
+  @media (max-width:860px){.cols{grid-template-columns:1fr}}
+  .track{position:relative;border:1px solid var(--line);border-radius:10px;
+         background:linear-gradient(180deg,#fbfdfc,#fff);padding:10px 12px}
+  .rail{position:absolute;left:26px;top:22px;bottom:22px;width:2px;background:var(--line)}
+  .stop{position:relative;padding:6px 0 6px 42px;min-height:52px}
+  .dot{position:absolute;left:19px;top:13px;width:15px;height:15px;border-radius:50%;
+       background:#fff;border:2px solid #d7e3e0;z-index:1;transition:all .2s}
+  .dot.on{background:var(--hot);border-color:var(--hot);box-shadow:0 0 0 4px rgba(23,107,85,.14)}
+  .dot.done{background:var(--hotbg);border-color:var(--hotline)}
+  .st{font:600 11.5px/1.45 "Segoe UI","Microsoft YaHei",sans-serif;color:#22403c}
+  .stop.on .st{color:var(--hot)}
+  .st code{font-family:Consolas,monospace;font-size:11px;background:#f2f7f5;
+           border-radius:3px;padding:0 3px;color:#1d4c3c}
+  .sd{font-size:10.5px;color:#7c8c8a;line-height:1.6;margin-top:2px}
+  .row{display:flex;gap:6px;flex-wrap:wrap;margin-top:3px}
+  .pill{font:9.5px/1.6 Consolas,monospace;border-radius:4px;padding:0 5px;white-space:nowrap;border:1px solid}
+  .pill.ok{background:var(--hotbg);color:var(--hot);border-color:var(--hotline)}
+  .pill.sk{background:var(--skipbg);color:var(--skip);border-color:#dbe4e2}
+  .pill.er{background:var(--errbg);color:var(--err);border-color:var(--errline)}
+  .pill.pk{background:var(--pkbg);color:var(--pk);border-color:var(--pkline)}
+
+  .side{border:1px solid var(--line);border-radius:10px;background:#fff;padding:10px 11px}
+  .side h3{margin:0 0 7px;font:600 11.5px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;
+           color:#3c5250;letter-spacing:.03em}
+  .br{width:100%;border-collapse:collapse;font:10px/1.35 Consolas,monospace}
+  .br th{background:var(--paper);border:1px solid var(--line);padding:4px 5px;
+         font:600 9.5px/1.35 "Segoe UI","Microsoft YaHei",sans-serif;color:#3c5250;text-align:left}
+  .br td{border:1px solid var(--line);padding:4px 5px;color:#5d716e;vertical-align:top}
+  .br tr.on td{background:var(--hotbg);color:#123f39;font-weight:700}
+  .br tr.on td:first-child{box-shadow:inset 3px 0 0 var(--hot)}
+  .br tr.sk td{background:#fafcfb;color:#a3b1af}
+  .err{font-size:9px;color:var(--err)}
+  .legend{display:flex;gap:10px;flex-wrap:wrap;margin-top:9px;font-size:10px;color:#5d716e}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px}
+  .legend i.ok{background:var(--hotbg);border:1px solid var(--hotline)}
+  .legend i.sk{background:var(--skipbg);border:1px solid #dbe4e2}
+  .legend i.er{background:var(--errbg);border:1px solid var(--errline)}
+
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>create("/litefs/app.db")：锁 → flag → 拆名 → 建库 → 造节点 → 写表</h2>
+<div class="sub">左边是本次真正走的轨迹；右边是四条创建分支加 <code>default</code> 的对照——高亮行是本次走的那条，灰行是没走的。</div>
+
+<div class="cols">
+  <div class="track">
+    <div class="rail"></div>
+    <div id="stops"></div>
+  </div>
+  <div class="side">
+    <h3>Create 的分支表：同一个 switch，五种结局</h3>
+    <table class="br" id="br"></table>
+    <div class="legend">
+      <span><i class="ok"></i>本次走的分支</span>
+      <span><i class="sk"></i>未走</span>
+      <span><i class="er"></i>永久不支持</span>
+    </div>
+    <div class="sd" style="margin-top:8px">
+      只有 <code>Database</code> 分支会调 <code>store.CreateDB</code>；其余三个必须先有库，否则 <code>store.DB</code> 返回 <code>nil</code> 就 <code>ENOENT</code>。
+    </div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<script>
+var STOPS = [
+  { step: "n.mu.Lock()", tail: "RootNode.mu 全程持有",
+    pills: [{ c: "ok", t: "defer Unlock" }],
+    sd: "与 Lookup 共用同一把锁，目录解析与创建完全串行。" },
+  { step: "resp.Flags |= fuse.OpenKeepCache", tail: "允许内核缓存数据页",
+    pills: [{ c: "ok", t: "在 switch 之前" }],
+    sd: "四条分支共用一行；失败路径也带着它，但没有句柄返回，不生效。" },
+  { step: "ParseFilename(req.Name)", tail: "五个后缀 + 兜底 database",
+    pills: [{ c: "ok", t: "(\"app.db\", Database)" }],
+    sd: "与 Lookup 完全同一个函数，所以「能创建」与「能打开」的拆名规则一致。" },
+  { step: "switch fileType → createDatabase", tail: "store.CreateDB(dbName)",
+    pills: [{ c: "ok", t: "Database" }, { c: "sk", t: "Journal" },
+            { c: "sk", t: "WAL" }, { c: "sk", t: "SHM" }, { c: "er", t: "default ENOSYS" }],
+    sd: "建目录 + 建空 database 文件 + NewDB + 注册进 s.dbs + markDirty。" },
+  { step: "n.nodes[req.Name] = node", tail: "无条件覆盖，与 Lookup 不同",
+    pills: [{ c: "pk", t: "Cache node on creation" }, { c: "ok", t: "返回 node + handle" }],
+    sd: "句柄里持有刚建出来的文件描述符，后续 WRITE 不再经过 RootNode。" }
+];
+
+var BRANCH = [
+  { ft: "Database",   fn: "createDatabase", hit: true,
+    err: "重名 → EEXIST（不经 ToError）", note: "唯一会 store.CreateDB 的分支" },
+  { ft: "Journal",    fn: "createJournal",  hit: false,
+    err: "无库 → ENOENT；只读 → EACCES", note: "db.CreateJournal 第一行判 Writeable" },
+  { ft: "WAL",        fn: "createWAL",      hit: false,
+    err: "无库 → ENOENT；只读 → EACCES", note: "CreateWAL 自身不判角色" },
+  { ft: "SHM",        fn: "createSHM",      hit: false,
+    err: "无库 → ENOENT", note: "副本上也放行建 SHM" },
+  { ft: "Pos / Lock / 未知", fn: "default", hit: false,
+    err: "ENOSYS（永久不支持）", note: "bazil 记住该 errno，后续不再下发" }
+];
+
+var DETAIL = [
+  { title: "① 先锁表，再碰任何状态",
+    body: "Create 与 Lookup 共享同一把 RootNode.mu。这把锁在整段解析（含 store.DB 的 Store.mu 与 os.Stat 系统调用）期间都持有，所以挂载点上的目录操作是完全串行的。锁序是 RootNode.mu → Store.mu，没有反向路径，所以不会死锁——代价是目录操作成了单点。",
+    sym: "n.mu.Lock(); defer n.mu.Unlock()" },
+  { title: "② OpenKeepCache 的位置很关键",
+    body: "这句必须在返回句柄之前设置，因为 bazil 要用它决定这个 open 的缓存策略。放在 switch 之前的好处是四条分支共用一行；坏处是失败路径也带了 flag。真正让「允许缓存 + 显式失效」成对生效的是 FileSystem.Mount 里的 fuse.ExplicitInvalidateData()，两者缺一不可。",
+    sym: "resp.Flags |= fuse.OpenKeepCache" },
+  { title: "③ 拆名与 Lookup 是同一个函数",
+    body: "Create 和 Lookup 都调 ParseFilename，所以「能创建的名字」与「能打开的名字」在拆名这一层同源。差异在拆完之后：Lookup 用结果去查库，Create 用结果去分派创建。这也意味着后缀那五个保留名对创建同样生效——建不出一个叫 report-pos 的库。",
+    sym: "dbName, fileType := ParseFilename(req.Name)" },
+  { title: "④ 五条分支的错误码各不相同",
+    body: "Database 重名给 EEXIST（且不经 ToError）；Journal/WAL/SHM 无库给 ENOENT、写不进去经 ToError(ErrReadOnlyReplica) 变 EACCES；default 给 ENOSYS。四种 errno 对应四种完全不同的诊断方向，把它们混成「创建失败」会让排查从第一步就走偏。",
+    sym: "default: return nil, nil, fuse.ToErrno(syscall.ENOSYS)" },
+  { title: "⑤ 写表之后，名字就有了「缓存命中」的捷径",
+    body: "创建后紧接着的 Lookup 一定命中缓存，不会再去 store.DB 查一遍，这解释了为什么 Create 之后 stat 立刻能拿到正确大小。代价是这个条目不会主动过期，只能靠节点的 Forget() 调 ForgetNode 清理；而 Forget 只由内核的 FORGET 驱动。",
+    sym: "n.nodes[req.Name] = node // Cache node on creation." }
+];
+
+var cur = 0;
+
+function render() {
+  document.getElementById("stops").innerHTML = STOPS.map(function (s, i) {
+    var cls = i === cur ? "on" : (i < cur ? "done" : "");
+    var pills = s.pills.map(function (p) {
+      return '<span class="pill ' + p.c + '">' + p.t + "</span>";
+    }).join("");
+    return '<div class="stop ' + cls + '">' +
+      '<span class="dot ' + cls + '"></span>' +
+      '<div class="st"><code>' + s.step + '</code> <span style="color:#8d9c9a;font-weight:400">' + s.tail + "</span></div>" +
+      '<div class="row">' + pills + "</div>" +
+      '<div class="sd">' + s.sd + "</div>" +
+      "</div>";
+  }).join("");
+
+  var brOn = (cur >= 3);
+  document.getElementById("br").innerHTML =
+    "<thead><tr><th>fileType</th><th>分支函数</th><th>失败映射</th></tr></thead><tbody>" +
+    BRANCH.map(function (b) {
+      var cls = "";
+      if (b.hit) { cls = brOn ? "on" : ""; }
+      else if (cur >= 3) { cls = "sk"; }
+      return "<tr" + (cls ? ' class="' + cls + '"' : "") + ">" +
+        "<td>" + b.ft + "</td>" +
+        "<td>" + b.fn + "</td>" +
+        "<td>" + b.err + "<div style='color:#a3b1af;font-family:sans-serif;font-size:9px'>" + b.note + "</div></td>" +
+        "</tr>";
+    }).join("") + "</tbody>";
+
+  var d = DETAIL[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + d.title + "</div>" +
+    '<div class="body">' + d.body + "</div>" +
+    '<div class="sym">' + d.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STOPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STOPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STOPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  stops: STOPS, branches: BRANCH, detail: DETAIL,
+  set: function (i) { cur = Math.max(0, Math.min(STOPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

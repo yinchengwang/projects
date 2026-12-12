@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>page 头的 16 字节与 ptr 锚点</title>
+<!-- viz: project=boltdb feature=page
+     source: page.go#page
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --f1:#cfe8de;--f2:#b8dcce;--ptr:#f6e0b4;--ptrline:#d8b271;--hot:#14705a;
+    --elems:#e7eef0;--gap:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px}
+  .row{position:relative;display:flex;height:56px;border:1px solid #c9dcd6;
+       border-radius:6px;overflow:hidden}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;
+        flex-direction:column;justify-content:center;padding:0 7px;overflow:hidden;
+        cursor:pointer;transition:box-shadow .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap}
+  .cell.a{background:var(--f1)} .cell.b{background:var(--f2)}
+  .cell.anchor{background:repeating-linear-gradient(45deg,#fbf0d8,#fbf0d8 6px,#f6e6c4 6px,#f6e6c4 12px)}
+  .cell:hover{box-shadow:inset 0 0 0 2px #3ba17f}
+  .cell.on{box-shadow:inset 0 0 0 2px var(--hot)}
+  .zone{margin-top:10px;display:flex;height:46px;border:1px dashed #c3d3d0;
+        border-radius:6px;overflow:hidden}
+  .zone .hd{width:16.6666%;background:#eef4f2;border-right:1px solid #d3e0dd;
+            display:flex;align-items:center;justify-content:center;font-size:10.5px;color:#5d716e}
+  .zone .el{flex:1;background:var(--elems);display:flex;align-items:center;
+            justify-content:center;font-size:10.5px;color:#4a605d}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:78px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:var(--hot);font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:11px;margin:2px 0 5px}
+  .detail code{background:#fff;border:1px solid var(--line);border-radius:4px;
+               padding:1px 4px;font:11px/1.4 Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:11px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.a{background:var(--f1)} .sw.b{background:var(--f2)}
+  .sw.p{background:repeating-linear-gradient(45deg,#fbf0d8,#fbf0d8 4px,#f6e6c4 4px,#f6e6c4 8px)}
+  .sw.e{background:var(--elems)}
+  .ctrl{display:flex;gap:9px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .ctrl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+               padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctrl button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>page 头 —— 16 字节，五个字段</h2>
+<div class="sub">点任一字段看它的宽度、偏移与在四种页上的语义。切换"看 ptr"能把锚点关系摊开。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+
+<div class="zone" id="zone">
+  <div class="hd" id="zoneHd">偏移 16</div>
+  <div class="el" id="zoneEl">元素区 / meta 起点 —— 由 &amp;p.ptr 的地址决定，长度不由页头管</div>
+</div>
+
+<div class="detail" id="detail"><span class="k">选一个字节段</span></div>
+
+<div class="ctrl">
+  <button id="btnAnchor" class="primary">看 ptr 锚点关系</button>
+  <button id="btnNext">下一个字段</button>
+</div>
+
+<div class="legend">
+  <span><i class="sw a"></i>字段（8 字节对齐区）</span>
+  <span><i class="sw b"></i>字段（2 字节区）</span>
+  <span><i class="sw p"></i>ptr：锚点，不存数据</span>
+  <span><i class="sw e"></i>页头之后：元素区 / meta</span>
+</div>
+<div class="note">
+  宽度与声明顺序取自 <code>page.go</code> 的 <code>page</code> 结构体；偏移是算出来的（8+2+2+4 无填充），
+  <b>不要凭印象填</b>。<code>pageHeaderSize</code> 等于 <code>ptr</code> 的偏移，不是结构体大小。
+</div>
+
+<script>
+var TOTAL = 16;
+
+var FIELDS = [
+  { name: "id", type: "pgid (uint64)", size: 8, offset: 0,
+    note: "页号。等于页在文件里的偏移除以 pageSize，db.page(id) 只按 id*pageSize 算地址，从不用它做校验。" },
+  { name: "flags", type: "uint16", size: 2, offset: 8,
+    note: "位标志：0x01 branch / 0x02 leaf / 0x04 meta / 0x10 freelist。0x08 空着，实际只用了四位。" },
+  { name: "count", type: "uint16", size: 2, offset: 10,
+    note: "元素数 / freelist 条目数 / meta 页上无意义。freelist 页上等于 0xFFFF 是溢出哨兵，真实数量存在第一个 pgid 槽里。" },
+  { name: "overflow", type: "uint32", size: 4, offset: 12,
+    note: "这一页之后还连着几页。物理页数是 overflow+1；db.allocate 里写的是 count-1，所以 0 表示只占一页。" },
+  { name: "ptr", type: "uintptr", size: 8, offset: 16,
+    note: "不存数据，只被取地址。&p.ptr 就是页头之后第一个字节的地址，元素数组与 meta 都从这个地址强转出来。" }
+];
+
+var VIEWS = [
+  { key: "flags", text:
+    "四种页共用这一个 16 位字段。0x01 / 0x02 / 0x04 连续三位，然后跳到 0x10 —— 中间 0x08 空着，说明它是位集合而不是枚举序号。" +
+    " typ() 按 branch \u2192 leaf \u2192 meta \u2192 freelist 顺序做位测试，全不命中才返回 unknown&lt;%02x&gt;。" +
+    " 注意同一数值 0x01 在 leafPageElement.flags 上叫 bucketLeafFlag，含义完全不同。" },
+  { key: "count", text:
+    "count 的解释权在页类型手里：叶页是叶元素个数，分支页是分支元素个数，freelist 页是空闲 pgid 条目数，meta 页从来不写它。" +
+    " freelist.write 在条目数 \u2265 0xFFFF 时把 count 写成 0xFFFF，再把真实条目数塞进数组第 0 个槽，读端 idx 从 1 起。" },
+  { key: "overflow", text:
+    "overflow 是额外页数，不是总页数。tx.write 里 size := (overflow+1)*pageSize，freelist.free 里按 id 到 id+overflow 闭区间释放，" +
+    " tx.Check 里按 0 到 overflow 标记 reachable。PageInfo.OverflowCount 直传原始值，没加一，一页完整的叶页打印 0。" },
+  { key: "ptr", text:
+    "ptr 的类型是 uintptr，但代码里只出现 &p.ptr，从不出现 p.ptr。它的唯一作用是让 &p.ptr 恰好落在偏移 16，于是\u201c页头之后第一个字节\u201d" +
+    "变成了一个类型安全的锚点。p.meta() 就是 (*meta)(unsafe.Pointer(&p.ptr)) —— 偏移 16 当 meta 起点这个约定被直接写死在函数体里。" },
+  { key: "anchor", text:
+    "同一个锚点被两种布局复用：meta 页上它是 64 字节 meta 的起点；leaf/branch 页上它是元素数组的起点。" +
+    " pageHeaderSize 用 Offsetof 算而不是 Sizeof，是因为 Sizeof 会把 ptr 自己的 8 字节算进去；32 位平台上 ptr 变 4 字节，" +
+    "结构体大小从 24 掉到 20，但 Offsetof 仍是 16，元素区起点不变 —— 这正是想要的。" }
+];
+
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+var ruleEl = document.getElementById("ruler");
+var zoneHd = document.getElementById("zoneHd");
+var zoneEl = document.getElementById("zoneEl");
+var current = -1;
+
+function showField(i) {
+  current = i;
+  var f = FIELDS[i];
+  var cells = row.querySelectorAll(".cell");
+  for (var k = 0; k < cells.length; k++) { cells[k].classList.remove("on"); }
+  cells[i].classList.add("on");
+  detail.innerHTML =
+    '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " \u2013 " + (f.offset + f.size - 1) + "</div><div>" + f.note + "</div>";
+  zoneHd.textContent = "偏移 " + (f.offset + f.size);
+  window.__viz.state.field = f.name;
+}
+
+function showAnchor() {
+  var i = FIELDS.length - 1;
+  var cells = row.querySelectorAll(".cell");
+  for (var k = 0; k < cells.length; k++) { cells[k].classList.remove("on"); }
+  cells[i].classList.add("on");
+  document.getElementById("zoneHd").textContent = "&p.ptr = 偏移 16";
+  zoneHd.innerHTML = "&amp;p.ptr";
+  zoneEl.innerHTML = "meta 的起点（meta 页） / 元素数组的起点（leaf、branch 页）—— 同一个锚点，两套布局";
+  detail.innerHTML = '<span class="k">ptr 作为锚点</span><div>' + VIEWS[4].text + "</div>";
+  current = i;
+  window.__viz.state.field = "anchor";
+}
+
+FIELDS.forEach(function (f, index) {
+  var cell = document.createElement("div");
+  cell.className = "cell " + (f.name === "ptr" ? "anchor" : (index % 2 ? "b" : "a"));
+  cell.style.width = (f.size / TOTAL * 100) + "%";
+  cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' +
+                    f.size + "B</span>";
+  cell.addEventListener("click", function () {
+    if (f.name === "ptr") { showAnchor(); } else { showField(index); }
+  });
+  cell.addEventListener("mouseenter", function () {
+    if (f.name !== "ptr") { showField(index); }
+  });
+  row.appendChild(cell);
+});
+
+for (var off = 0; off <= TOTAL; off += 4) {
+  var tick = document.createElement("div");
+  tick.className = "tick";
+  tick.style.left = (off / TOTAL * 100) + "%";
+  tick.textContent = off;
+  ruleEl.appendChild(tick);
+}
+
+document.getElementById("btnAnchor").addEventListener("click", showAnchor);
+document.getElementById("btnNext").addEventListener("click", function () {
+  showField(((current < 0 ? 0 : current) + 1) % (FIELDS.length - 1));
+});
+
+window.__viz = {
+  fields: FIELDS,
+  views: VIEWS,
+  total: TOTAL,
+  state: { field: "id" },
+  show: showField,
+  showAnchor: showAnchor
+};
+
+showField(0);
+</script>
+</body>
+</html>

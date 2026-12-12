@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RootNode.Lookup 的名字分流</title>
+<!-- viz: project=litefs feature=topic02
+     source: fuse/root_node.go#Lookup
+     source: fuse/root_node.go#lookupDBNode
+     source: fuse/fuse.go#ParseFilename
+     kind: graph-relate
+     steps: 6 -->
+<!-- 关系图：Lookup 的三段结构，保留名在拆名之前被拦掉。 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hot:#176b55;--hotbg:#e6f2ea;--hotline:#8fbfa8;
+    --kp:#6d4f9c;--kpbg:#f0ebf8;--kpline:#c3aede;
+    --wr:#a8681f;--wrbg:#fdf3e7;--wrline:#e0c49a;
+    --off:#98a4a2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .stage{position:relative;border:1px solid var(--line);border-radius:10px;
+         background:linear-gradient(180deg,#fbfdfc,#fff);padding:6px}
+  svg{display:block;width:100%;height:auto}
+  .nb{fill:#fff;stroke:#d7e3e0;stroke-width:1.4;transition:all .18s}
+  .nb.hot{fill:var(--hotbg);stroke:var(--hot);stroke-width:2.4}
+  .nb.kp{fill:var(--kpbg);stroke:var(--kpline);stroke-width:1.8}
+  .nb.kp.hot{fill:var(--kpbg);stroke:var(--kp);stroke-width:2.6}
+  .nb.wr{fill:#fff;stroke:var(--wrline)}
+  .nb.wr.hot{fill:var(--wrbg);stroke:var(--wr);stroke-width:2.4}
+  .nb.six{fill:#f8fbfa;stroke:#e2eae8}
+  .nb.six.hot{fill:var(--hotbg);stroke:var(--hot);stroke-width:2.4}
+  .nt{font:600 11px/1.2 Consolas,monospace;fill:#22403c}
+  .ns{font:9.5px/1.25 "Segoe UI","Microsoft YaHei",sans-serif;fill:#7c8c8a}
+  .ns.mono{font-family:Consolas,monospace;font-size:9.5px;fill:#3a524e}
+  .eg{fill:none;stroke:#c8d6d2;stroke-width:1.5;transition:all .18s}
+  .eg.hot{stroke:var(--hot);stroke-width:2.6}
+  .eg.dash{stroke-dasharray:4 4;stroke:#dde6e4}
+  .eg.dash.hot{stroke:var(--hot);stroke-dasharray:none}
+  .lb{font:9px/1 Consolas,monospace;fill:#96a4a2}
+  .lb.hot{fill:var(--hot);font-weight:700}
+  .col{font:600 9.5px/1 "Segoe UI","Microsoft YaHei",sans-serif;fill:#a9b6b4;letter-spacing:.1em}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一个名字怎么变成节点：缓存 → 两个保留名 → ParseFilename 六类分流</h2>
+<div class="sub">紫色框是「在拆名之前就被拦掉」的保留名；绿色是本次真正走通的那条边。要点：<code>.primary</code> / <code>.lag</code> 从不进入 <code>ParseFilename</code>，否则它们会被当成两个数据库。</div>
+
+<div class="stage">
+<svg viewBox="0 0 940 470" role="img" aria-label="RootNode.Lookup 名字分流图">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#c8d6d2"/>
+    </marker>
+    <marker id="arh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#176b55"/>
+    </marker>
+  </defs>
+
+  <text class="col" x="20" y="176">入口</text>
+  <text class="col" x="190" y="176">① 查缓存</text>
+  <text class="col" x="380" y="176">② switch 保留名</text>
+  <text class="col" x="570" y="176">③ 拆名 + 查库</text>
+  <text class="col" x="770" y="16">六类节点</text>
+
+  <!-- 入口 -->
+  <rect class="nb" id="b-entry" x="20" y="196" width="130" height="66" rx="7"/>
+  <text class="nt" x="32" y="220">Lookup(name)</text>
+  <text class="ns" x="32" y="236">RootNode.mu 全程持有</text>
+  <text class="ns" x="32" y="251">bazil → NodeStringLookuper</text>
+
+  <!-- 缓存 -->
+  <rect class="nb" id="b-cache" x="190" y="196" width="150" height="86" rx="7"/>
+  <text class="nt" x="202" y="220">nodes[name]</text>
+  <text class="ns mono" x="202" y="238">map[string]fs.Node</text>
+  <text class="ns" x="202" y="254">键 = 完整文件名（含后缀）</text>
+  <text class="ns" x="202" y="269">命中即返回，不拆名</text>
+
+  <!-- switch -->
+  <rect class="nb" id="b-switch" x="380" y="196" width="150" height="86" rx="7"/>
+  <text class="nt" x="392" y="220">switch name</text>
+  <text class="ns" x="392" y="239">case ".primary" 精确相等</text>
+  <text class="ns" x="392" y="255">case ".lag" 精确相等</text>
+  <text class="ns" x="392" y="270">default → 拆名路由</text>
+
+  <!-- 保留名 -->
+  <rect class="nb kp" id="b-primary" x="380" y="26" width="150" height="62" rx="7"/>
+  <text class="nt" x="392" y="48">PrimaryNode</text>
+  <text class="ns" x="392" y="64">info == nil → ENOENT</text>
+  <text class="ns" x="392" y="79">主节点上恒不存在</text>
+
+  <rect class="nb kp" id="b-lag" x="380" y="108" width="150" height="62" rx="7"/>
+  <text class="nt" x="392" y="130">LagNode</text>
+  <text class="ns" x="392" y="146">不查任何 store 状态</text>
+  <text class="ns" x="392" y="161">任何角色都存在</text>
+
+  <!-- lookupDBNode -->
+  <rect class="nb" id="b-dbnode" x="570" y="196" width="160" height="86" rx="7"/>
+  <text class="nt" x="582" y="220">lookupDBNode</text>
+  <text class="ns mono" x="582" y="238">ParseFilename(name)</text>
+  <text class="ns mono" x="582" y="254">store.DB(dbName)</text>
+  <text class="ns" x="582" y="270">nil → ENOENT，不缓存</text>
+
+  <!-- 六类节点 -->
+  <rect class="nb six" id="b-t1" x="770" y="30" width="160" height="30" rx="5"/>
+  <text class="ns mono" x="782" y="49">DatabaseNode</text>
+  <text class="ns" x="782" y="49" text-anchor="start"></text>
+
+  <rect class="nb six" id="b-t2" x="770" y="66" width="160" height="30" rx="5"/>
+  <text class="ns mono" x="782" y="85">JournalNode   △ os.Stat</text>
+
+  <rect class="nb six" id="b-t3" x="770" y="102" width="160" height="30" rx="5"/>
+  <text class="ns mono" x="782" y="121">WALNode      △ os.Stat</text>
+
+  <rect class="nb six" id="b-t4" x="770" y="138" width="160" height="30" rx="5"/>
+  <text class="ns mono" x="782" y="157">SHMNode      △ os.Stat</text>
+
+  <rect class="nb six" id="b-t5" x="770" y="174" width="160" height="30" rx="5"/>
+  <text class="ns mono" x="782" y="193">PosNode       虚拟文件</text>
+
+  <rect class="nb six" id="b-t6" x="770" y="210" width="160" height="30" rx="5"/>
+  <text class="ns mono" x="782" y="229">LockNode      虚拟文件</text>
+
+  <rect class="nb six" id="b-t7" x="770" y="246" width="160" height="30" rx="5"/>
+  <text class="ns mono" x="782" y="265" style="fill:#a9b6b4">default ENOSYS 不可达</text>
+
+  <!-- 写缓存 -->
+  <rect class="nb wr" id="b-write" x="570" y="336" width="160" height="72" rx="7"/>
+  <text class="nt" x="582" y="358">nodes[name] = node</text>
+  <text class="ns" x="582" y="375">成功才写进表</text>
+  <text class="ns" x="582" y="390">失败已提前 return</text>
+
+  <!-- 命中返回 -->
+  <rect class="nb wr" id="b-return" x="20" y="336" width="130" height="72" rx="7"/>
+  <text class="nt" x="32" y="358">return node</text>
+  <text class="ns" x="32" y="375">命中或造好之后</text>
+  <text class="ns" x="32" y="390">交给 bazil 回包</text>
+
+  <!-- 边 -->
+  <path class="eg" id="e-cache" d="M150 229 H186" marker-end="url(#ar)"/>
+  <text class="lb" x="152" y="222">查表</text>
+
+  <path class="eg dash" id="e-hit" d="M265 196 V168 H85 V192" marker-end="url(#ar)"/>
+  <text class="lb" x="150" y="163">命中</text>
+
+  <path class="eg" id="e-switch" d="M340 229 H376" marker-end="url(#ar)"/>
+  <text class="lb" x="342" y="222">未命中</text>
+
+  <path class="eg dash" id="e-pri" d="M420 196 V92" marker-end="url(#ar)"/>
+  <text class="lb" x="426" y="188">PrimaryFilename</text>
+
+  <path class="eg dash" id="e-lag" d="M470 196 V174" marker-end="url(#ar)"/>
+  <text class="lb" x="476" y="188">LagFilename</text>
+
+  <path class="eg" id="e-def" d="M530 229 H566" marker-end="url(#ar)"/>
+  <text class="lb" x="532" y="222">default</text>
+
+  <path class="eg dash" id="e-six" d="M730 238 H750 V45 H766" marker-end="url(#ar)"/>
+
+  <path class="eg dash" id="e-w" d="M650 282 V332" marker-end="url(#ar)"/>
+  <text class="lb" x="656" y="308">成功后</text>
+
+  <path class="eg dash" id="e-ret" d="M85 336 V272" marker-end="url(#ar)"/>
+  <text class="lb" x="91" y="308">交回调用方</text>
+</svg>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么保留名必须在拆名之前拦</b>：<code>.primary</code> 与 <code>.lag</code> 都不以那五个后缀结尾，若交给
+  <code>ParseFilename</code>，它们会各自回落到「数据库」分支，变成两个叫 <code>.primary</code> / <code>.lag</code> 的库——
+  路由就此失手。源码用一个三段 <code>switch</code> 把这两个名字提前摘掉，<code>default</code> 才交给 <code>lookupDBNode</code>。
+</div>
+
+<script>
+var STEPS = [
+  { box: ["b-cache"], edge: ["e-cache"],
+    title: "① 先查缓存：热路径上的第一句",
+    body: "Lookup 一进来就拿 RootNode.mu，然后直接查 nodes[name]。键是挂载点上的完整文件名（含后缀），所以 app.db、app.db-wal、app.db-pos 在表里是三个互不相干的条目。命中就直接返回，连拆名都不做——绝大多数 stat 走到这里就结束了。",
+    sym: "if node = n.nodes[name]; node != nil { return node, nil }" },
+  { box: ["b-switch"], edge: ["e-switch"],
+    title: "② 未命中才进 switch：两个保留名是精确相等匹配",
+    body: "switch 只认两个常量：PrimaryFilename 是 \".primary\"，LagFilename 是 \".lag\"。精确相等，不做前缀也不做后缀匹配。其余一切名字——包括以点开头的其它名字——都落进 default。",
+    sym: "switch name { case PrimaryFilename: ... case LagFilename: ... }" },
+  { box: ["b-primary"], edge: ["e-pri"],
+    title: "③ .primary：必须问到主节点信息才造节点",
+    body: "lookupPrimaryNode 先调 store.PrimaryInfo()，返回的 info 为 nil 就直接 ENOENT。主节点的 primaryInfo 恒为 nil（只有 monitorLeaseAsReplica 会写它），所以主节点上永远没有 .primary——它不是「主节点标记」，而是「副本知道的主节点是谁」。",
+    sym: "_, info := n.fsys.store.PrimaryInfo(); if info == nil { return nil, syscall.ENOENT }" },
+  { box: ["b-lag"], edge: ["e-lag"],
+    title: "④ .lag：一行造节点，不查任何状态",
+    body: "newLagNode(n.fsys) 就够了。为什么能不查？因为它的三种取值全由一个原子量 PrimaryTimestamp() 决定（-1 未完成初次复制、0 自己是主节点、其余是主节点时间戳），而这个原子量任何时刻都有值。所以 .lag 在任何角色、任何时刻都 Lookup 得到。",
+    sym: "case LagFilename: node = newLagNode(n.fsys)" },
+  { box: ["b-dbnode", "b-t3"], edge: ["e-def", "e-six"],
+    title: "⑤ default：ParseFilename 拆成「库名 + 类型」再查库",
+    body: "拆名是五个 HasSuffix / TrimSuffix，兜底成 database。然后 store.DB(dbName) 查 s.dbs，查不到就是 ENOENT。注意后缀是「结尾」匹配：库名叫 report-wal，Lookup(\"report-wal\") 拆出来是 (\"report\", FileTypeWAL)——那个库永远打不开。",
+    sym: "dbName, fileType := ParseFilename(name); db := n.fsys.store.DB(dbName)" },
+  { box: ["b-t3", "b-write"], edge: ["e-six", "e-w"],
+    title: "⑥ 造节点，成功才写缓存",
+    body: "journal / wal / shm 三类还要 os.Stat 底层文件，不存在就 ENOENT——这就是副本上还没复制到 WAL 时看不到 -wal 的实现方式。database / pos / lock 不检查。造出来的节点只有 fsys 与 db 两个指针，无状态；成功之后才写进 nodes，失败不缓存，下次还会重试。",
+    sym: "n.nodes[name] = node // 失败路径已提前 return" }
+];
+
+var cur = 0;
+
+function setCls(id, cls, on) {
+  var el = document.getElementById(id);
+  if (!el) { return; }
+  el.classList.remove("hot");
+  el.classList.remove("kp");
+  if (cls) { el.classList.add(cls); }
+  if (on) { el.classList.add("hot"); }
+}
+
+function paint() {
+  var s = STEPS[cur];
+  ["b-entry", "b-cache", "b-switch", "b-primary", "b-lag", "b-dbnode",
+   "b-t1", "b-t2", "b-t3", "b-t4", "b-t5", "b-t6", "b-t7",
+   "b-write", "b-return"].forEach(function (id) {
+    var isKp = (id === "b-primary" || id === "b-lag");
+    var isWr = (id === "b-write" || id === "b-return");
+    var isSix = id.indexOf("b-t") === 0;
+    setCls(id, isKp ? "kp" : (isWr ? "wr" : (isSix ? "six" : null)),
+           s.box.indexOf(id) >= 0);
+  });
+  ["e-cache", "e-hit", "e-switch", "e-pri", "e-lag", "e-def", "e-six", "e-w", "e-ret"]
+    .forEach(function (id) {
+      var el = document.getElementById(id);
+      if (!el) { return; }
+      var d = el.getAttribute("d") || "";
+      el.classList.remove("hot");
+      if (s.edge.indexOf(id) >= 0) { el.classList.add("hot"); }
+    });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; paint(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; paint(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; paint(); });
+
+paint();
+
+window.__viz = {
+  steps: STEPS,
+  parse: {
+    "app.db": ["app.db", "database"],
+    "app.db-journal": ["app.db", "journal"],
+    "app.db-wal": ["app.db", "wal"],
+    "app.db-shm": ["app.db", "shm"],
+    "app.db-pos": ["app.db", "pos"],
+    "app.db-lock": ["app.db", "lock"]
+  },
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); paint(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
