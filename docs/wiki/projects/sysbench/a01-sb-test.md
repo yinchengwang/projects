@@ -109,8 +109,8 @@ refs:
 
 「可空」这一列有两种完全不同的含义，混起来读就会读错代码：
 
-- **第 1、2、4、11、12 号**是「可选钩子」：主程序用 `if (test->ops.xxx != NULL && test->ops.xxx() != 0)` 这种形态调用，为空就整段跳过，语义是「这个测试没有这个阶段」。
-- **第 5、6 号**是「默认路径上的必需品」：默认 `thread_run` 循环无条件调用 `test->ops.next_event(...)` 与 `test->ops.execute_event(...)`，不做 NULL 检查。为空会直接跳空指针。所以「可空」只对填了第 9 号槽的测试成立——Lua 脚本填了 `thread_run`，压根不走默认循环，于是第 5、6 号空着毫无问题；`cpu` 没填 `thread_run`，就必须填第 5、6 号。
+- **其余十个槽**都是「可选钩子」，主程序一律先判 NULL：`init`、`prepare`、`thread_init`、`cleanup` 是 `x != NULL && x(...) != 0` 的两段式（返回非零即整体失败），`print_mode`、`thread_run`、`thread_done`、两个报表、`done` 是单层 `if (x != NULL)`。为空就整段跳过，语义是「这个测试没有这个阶段」。
+- **只有第 5、6 号**是「默认路径上的必需品」：默认 `thread_run` 循环无条件调用 `test->ops.next_event(...)` 与 `test->ops.execute_event(...)`，不做 NULL 检查。为空会直接跳空指针。所以「可空」只对填了第 9 号槽的测试成立——Lua 脚本填了 `thread_run`，压根不走默认循环，于是第 5、6 号空着毫无问题；`cpu` 没填 `thread_run`，就必须填第 5、6 号。
 
 这个不对称是整个结构里最容易被误读的地方。它不是设计缺陷，而是「默认实现」与「自定义实现」二选一的直接后果：第 9 号槽有值意味着测试自带主循环，默认循环里的两个依赖自然被绕过。
 
@@ -208,7 +208,7 @@ static int register_tests(void)
 
 两个细节值得盯住。
 
-**加法而不是短路。** 前六个调用全部无条件执行，即使第一个返回非零也不会跳过后面。返回值相加后由 `main` 判断非零即失败。因为五个 `register_test_xxx` 恒返回 0，实际能贡献非零的只有 `db_register` 与 `sb_rand_register`，而它们目前也恒返回 0——所以「Failed to register tests.」这条路在当前的代码里是不可达的。
+**加法而不是短路。** 七个调用全部无条件执行，即使第一个返回非零也不会跳过后面。返回值相加后由 `main` 判断非零即失败。因为五个 `register_test_xxx` 恒返回 0，实际能贡献非零的只有 `db_register` 与 `sb_rand_register`，而它们目前也恒返回 0——所以「Failed to register tests.」这条路在当前的代码里是不可达的。
 
 **混编了两种语义。** 前五个的参数是 `&tests`，它们往测试链表里加节点；后两个没有参数，也不碰 `tests`：`db_register` 初始化的是另一条 `drivers` 链表并注册数据库选项，`sb_rand_register` 只调 `sb_register_arg_set(rand_args)` 注册随机数选项。写在同一串加法里纯粹是为了「启动时要做的注册动作」这一件事的清单完整性，读起来却像「七个测试注册器」。这就是 `--help` 只打印五行的原因。
 
@@ -288,7 +288,7 @@ if (test->ops.done != NULL) (*(test->ops.done))();
 
 ### 第七步：worker_thread 从全局拿 test，不走参数
 
-工作线程的入口参数只有 `sb_thread_ctxt_t *`（里面一个 `id` 加一个 `pthread_t`），它拿不到 `sb_test_t`。所以线程内第一件事是读全局：
+工作线程的入口参数只有 `sb_thread_ctxt_t *`（两个字段：`pthread_t thread` 加 `unsigned int id`），它拿不到 `sb_test_t`。所以线程内第一件事是读全局：
 
 ```c
 sb_test_t * const test = current_test;
