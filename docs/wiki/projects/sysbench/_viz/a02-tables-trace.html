@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>trace-path：一个 --tables=8 的九站轨迹</title>
+<!-- viz: project=sysbench feature=topic02
+     source: src/sb_options.c#set_option
+     source: src/sb_lua.c#do_export_options
+     kind: trace-path
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --live:#14705a;--done:#cfe8de;--done-b:#9ec9ba;--pending:#f2f4f3;--skip:#f4e3c4;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .rail{display:flex;gap:0;align-items:flex-start;flex-wrap:wrap;margin-bottom:5px}
+  .stop{flex:1;min-width:88px;text-align:center;cursor:pointer;padding:0 2px}
+  .dot{width:26px;height:26px;line-height:24px;border-radius:50%;border:1px solid #ccdbd7;
+       background:#fff;margin:0 auto 5px;font-size:11px;color:#7d918d;transition:all .18s}
+  .stop .nm{font-size:10.5px;line-height:1.35;color:#5d716e;transition:color .15s}
+  .stop.done .dot{background:var(--done);border-color:var(--done-b);color:#2c5a4a}
+  .stop.cur .dot{background:var(--live);border-color:var(--live);color:#fff;
+                 box-shadow:0 0 0 4px #e3efe9;transform:scale(1.06)}
+  .stop.cur .nm{color:var(--live);font-weight:700}
+  .stop.skip .dot{border-style:dashed;background:var(--skip);border-color:#dcc08a}
+  .stop.dim .nm{color:#a9b8b5}
+  .lane{height:3px;background:#eef3f1;border-radius:2px;margin:0 0 13px;position:relative}
+  .lane i{position:absolute;inset:0 auto 0 0;background:#37735f;border-radius:2px;width:0;
+          transition:width .2s}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+         padding:12px 13px;font-size:12px;line-height:1.8;min-height:150px}
+  .panel h3{margin:0 0 4px;font-size:12.8px;color:var(--live)}
+  .panel .fn{font:11.5px/1.4 ui-monospace,Consolas,monospace;color:#4d6863;
+             background:#fff;border:1px solid #e3ece9;border-radius:5px;padding:4px 7px;
+             margin-bottom:7px;display:inline-block}
+  .panel .k{color:var(--live);font-weight:700}
+  .panel .code{font:11.5px/1.6 ui-monospace,Consolas,monospace;background:#fff;
+               border:1px solid #e6eeec;border-radius:6px;padding:7px 9px;margin-top:6px;
+               white-space:pre-wrap;color:#334c48;display:block}
+  .nav{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  .nav button{border:1px solid #c9dcd6;background:#fff;color:#3c5250;border-radius:6px;
+              padding:5px 11px;font:11.5px "Segoe UI","Microsoft YaHei",sans-serif;cursor:pointer}
+  .nav button.on{background:var(--live);color:#fff;border-color:var(--live)}
+  .nav button:disabled{opacity:.4;cursor:default}
+  .legend{display:flex;gap:13px;margin-top:10px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:50%;border:1px solid #c9dcd6;
+            margin-right:5px;vertical-align:-2px}
+</style>
+</head>
+<body>
+<h2>--tables=8 从 argv 字节到 sysbench.opt.tables</h2>
+<div class="sub">九站。绿色＝已经走过，虚线黄＝被跳过。点站名或下面按钮推进；<code>--tables</code> 是测试专属项，它的轨迹必然跨两趟。</div>
+
+<div class="rail" id="rail"></div>
+<div class="lane"><i id="lane"></i></div>
+<div class="panel" id="panel"></div>
+
+<div class="nav">
+  <button id="prev">← 上一站</button>
+  <button id="next">下一站 →</button>
+  <span id="pos" style="font-size:11px;color:#8a9a98"></span>
+</div>
+
+<div class="legend">
+  <span><i style="background:#cfe8de"></i>已走过</span>
+  <span><i style="background:#14705a"></i>当前站</span>
+  <span><i style="background:#f4e3c4;border-style:dashed"></i>跳过</span>
+</div>
+
+<script>
+var STOPS = [
+  { name: "argv 字节", skip: false,
+    fn: "main / argv",
+    code: "argv[3] = \"--tables=8\"\n（memcpy 出的 sb_globals.argv 是另一份指针数组）",
+    text: "<span class='k'>字符串本体只有一份</span>，两份指针数组都指向它。两趟改写的是 main 的原始 argv 里的指针位；sb_globals.argv 那份从头到尾没被碰过，所以 Lua 侧看到的是完整的原始命令行。" },
+
+  { name: "第一趟判前缀", skip: false,
+    fn: "parse_general_arguments",
+    code: "if (strncmp(argv[i], \"--\", 2)) { ...位置参数... }\nelse if (!parse_option(argv[i]+2, false)) { argv[i] = NULL; }",
+    text: "以两个连字符开头，走选项分支。<span class='k'>循环不看位置</span>——它不检查 testname 是否已填，所以测试名之后的选项照样被处理。这也解释了为什么它进不了位置参数槽。" },
+
+  { name: "parse_option 切分", skip: false,
+    fn: "parse_option",
+    code: "tmp = strchr(name, '=');      /* tmp 指向 '=' */\n*tmp = '\\0'; value = tmp + 1;  /* 就地切开 */\n... 之后 *tmp = ctmp;           /* 写回去 */",
+    text: "名字变成 <span class='k'>tables</span>，值指向 <span class='k'>8</span>。两次写入都在 argv 的真实字节上，但离开函数时已还原，外部看不到撕裂痕迹。" },
+
+  { name: "查表未命中", skip: true,
+    fn: "sb_find_option → find_option",
+    code: "SB_LIST_FOR_EACH(pos, &options)\n  if (!opt_name_cmp(opt->name, \"tables\")) return opt;\nreturn NULL;",
+    text: "此刻链表里只有通用项、日志项、db 项、随机项与驱动项，没有 tables。返回 NULL。<span class='k'>这就是第一趟与第二趟的分界线</span>：同一次查找，两趟的答案不同，因为中间多了一次注册。" },
+
+  { name: "第一趟沉默", skip: true,
+    fn: "parse_general_arguments",
+    code: "rc = 1;                       /* 未命中 */\n... else if (!rc)              /* !1 == 0，分支不成立 */\nargv[3] 保持原样",
+    text: "不报错、不改写、不记录。第一趟唯一能负责的判断是“是不是我已经注册过的东西”，剩下的全部移交。<span class='k'>这个沉默是有条件的</span>：只有第二趟一定会跑时它才安全。" },
+
+  { name: "加载测试", skip: false,
+    fn: "sb_load_lua",
+    code: "read_cmdline_options(gstate)\n  → lua_pcall(sysbench.cmdline.read_cmdline_options)\n    → ffi.new('sb_arg_t[?]', n) → sb_lua_set_test_args(args, i)",
+    text: "find_test 未命中之后才走到这里。脚本的 sysbench.cmdline.options 被按<span class='k'>键名字典序</span>遍历，在 LuaJIT 侧按 C 布局就地构造 sb_arg_t 数组，再深拷贝进 sbtest.args。排序有可见后果：--help 的输出顺序不等于脚本源码顺序。" },
+
+  { name: "第二趟注册", skip: false,
+    fn: "parse_test_arguments",
+    code: "if (test->args != NULL && sb_register_arg_set(test->args)) return 1;\n/* 此后 tables 就在全局链表里了 */",
+    text: "首行就把该测试的全部项灌进同一张全局链表。于是“认不认识”的答案集合从“四批全局项”扩展成“全局项 + 该测试的项”。<span class='k'>注意 set_option 会先 free_values</span>，所以配置文件里写过的同名值会被默认值顶掉。" },
+
+  { name: "第二趟命中", skip: false,
+    fn: "set_option",
+    code: "opt = add_option(&options, \"tables\");   /* 已存在 → 复用 */\nfree_values(&opt->values);\nopt->type = SB_ARG_TYPE_INT;\nadd_value(&opt->values, \"8\");            /* 仍是字符串 */",
+    text: "值 8 以<span class='k'>字符串形式</span>进入 values 链表，语法正确与否此刻无人关心。真正的转换要等到读的时候：Lua 侧由 do_export_options 调 sb_opt_to_int，C 侧由 sb_get_value_int。" },
+
+  { name: "翻成 sysbench.opt", skip: false,
+    fn: "do_export_options",
+    code: "case SB_ARG_TYPE_INT:\n  lua_pushnumber(L, sb_opt_to_int(opt));\n  break;\n... lua_settable(L, -3);   /* set sysbench.opt */",
+    text: "遍历全局链表，把每个 option_t 按类型翻成一个 Lua 值，塞进 sysbench.opt。脚本里写 <span class='k'>sysbench.opt.tables</span> 读到的就是 8。C 侧 sb_get_value_int(\"tables\") 读的是同一份 values 链表——两条读取路径同源。" }
+];
+
+var rail = document.getElementById("rail");
+var panel = document.getElementById("panel");
+var lane = document.getElementById("lane");
+var posEl = document.getElementById("pos");
+var cur = 0;
+
+STOPS.forEach(function (s, i) {
+  var d = document.createElement("div");
+  d.className = "stop";
+  d.dataset.i = i;
+  d.innerHTML = '<div class="dot">' + (i + 1) + '</div><div class="nm">' + s.name + "</div>";
+  d.addEventListener("click", function () { render(i); });
+  rail.appendChild(d);
+});
+
+function render(idx) {
+  cur = Math.max(0, Math.min(STOPS.length - 1, idx));
+  var s = STOPS[cur];
+  Array.prototype.forEach.call(rail.children, function (el, i) {
+    var st = STOPS[i];
+    el.className = "stop" +
+      (i < cur ? " done" : "") +
+      (i === cur ? " cur" : "") +
+      (st.skip ? " skip" : "") +
+      (i > cur ? " dim" : "");
+  });
+  lane.style.width = ((cur + 1) / STOPS.length * 100) + "%";
+  panel.innerHTML = "<h3>" + (cur + 1) + ". " + s.name + (s.skip ? "（这一站走的是“未命中”分支）" : "") +
+    "</h3><span class='fn'>" + s.fn + "</span><span class='code'>" + s.code +
+    "</span><div style='margin-top:7px'>" + s.text + "</div>";
+  posEl.textContent = "第 " + (cur + 1) + " / " + STOPS.length + " 站";
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STOPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { render(cur - 1); });
+document.getElementById("next").addEventListener("click", function () { render(cur + 1); });
+
+render(0);
+window.__viz = { stops: STOPS.length, current: 0,
+                 names: STOPS.map(function (s) { return s.name; }),
+                 go: function (i) { render(i); return this; },
+                 next: function () { render(cur + 1); return this; } };
+</script>
+</body>
+</html>

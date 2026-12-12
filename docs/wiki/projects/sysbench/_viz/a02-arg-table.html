@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>array-segments：SB_OPT 数组与 SB_OPT_END 哨兵</title>
+<!-- viz: project=sysbench feature=topic02
+     source: src/sb_options.h#SB_OPT_END
+     source: src/sb_options.c#sb_register_arg_set
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --decl:#f0d9a8;--decl-b:#dcc08a;--sent:#f3c6bd;--sent-b:#d8a79b;
+    --run:#cddef0;--run-b:#a9c4dc;--live:#37735f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  table{border-collapse:collapse;width:100%;font-size:11.5px;table-layout:fixed}
+  th,td{border:1px solid #dfe8e6;padding:5px 7px;text-align:left;vertical-align:top;
+        overflow:hidden;text-overflow:ellipsis}
+  th{background:#f2f7f5;font-weight:600;color:#4d6863;font-size:11px}
+  td code{font:11px/1.3 ui-monospace,Consolas,monospace}
+  tr.row{transition:background .15s,opacity .15s}
+  tr.row.dim{opacity:.4}
+  tr.row.hot td{background:#eef7f3}
+  tr.sent td{background:#fdf1ee;color:#8a5a4e}
+  tr.run td{background:#f4f9fd}
+  .seg{display:flex;gap:0;margin:14px 0 4px;height:46px;border-radius:7px;overflow:hidden;
+       border:1px solid #d5e2de}
+  .seg div{display:flex;align-items:center;justify-content:center;font-size:11px;
+           color:#3f5854;transition:flex .25s,background .15s;white-space:nowrap;
+           overflow:hidden;cursor:pointer}
+  .seg div.d{background:var(--decl)}
+  .seg div.s{background:var(--sent)}
+  .seg div.r{background:var(--run)}
+  .seg div.on{outline:3px solid #14705a;outline-offset:-3px;font-weight:700}
+  .note{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+        padding:11px 13px;margin-top:12px;font-size:12px;line-height:1.8;min-height:96px}
+  .note h3{margin:0 0 5px;font-size:12.5px;color:#14705a}
+  .note .k{color:#14705a;font-weight:700}
+  .steps{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap}
+  .steps button{border:1px solid #c9dcd6;background:#fff;color:#3c5250;border-radius:6px;
+                padding:5px 10px;font:11.5px "Segoe UI","Microsoft YaHei",sans-serif;cursor:pointer}
+  .steps button.on{background:#14705a;color:#fff;border-color:#14705a}
+  .legend{display:flex;gap:13px;margin-top:10px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6;
+            margin-right:5px;vertical-align:-2px}
+</style>
+</head>
+<body>
+<h2>一张 SB_OPT 数组：靠 name == NULL 收尾，不存长度</h2>
+<div class="sub">左边是源码里的静态声明，右边是运行期链表上的节点。点任一行或下面按钮切换视角。</div>
+
+<div class="seg" id="seg">
+  <div class="d" data-k="main" style="flex:1">SB_OPT × n</div>
+  <div class="s" data-k="end" style="flex:.34">SB_OPT_END</div>
+</div>
+
+<table id="tbl">
+  <thead>
+    <tr><th style="width:23%">name</th><th style="width:29%">value（默认值）</th>
+        <th style="width:12%">type</th><th style="width:36%">运行期落到哪里</th></tr>
+  </thead>
+  <tbody></tbody>
+</table>
+
+<div class="note" id="note"></div>
+
+<div class="steps" id="btns"></div>
+
+<div class="legend">
+  <span><i style="background:#f0d9a8"></i>SB_OPT 展开的一条声明</span>
+  <span><i style="background:#f3c6bd"></i>SB_OPT_END 哨兵</span>
+  <span><i style="background:#cddef0"></i>运行期 option_t</span>
+</div>
+
+<script>
+/* 真实数据：general_args 前几条 + cpu_args 的唯一一条 */
+var ROWS = [
+  { name: "threads", value: "1",  type: "INT",  where: "option_t{type=INT, values=[\"1\"]}" },
+  { name: "events",  value: "0",  type: "INT",  where: "option_t{type=INT, values=[\"0\"]}" },
+  { name: "time",    value: "10", type: "INT",  where: "option_t{type=INT, values=[\"10\"]}" },
+  { name: "thread-stack-size", value: "64K", type: "SIZE",
+    where: "option_t{type=SIZE, values=[\"64K\"]} — 单位在读取时才解释" },
+  { name: "forced-shutdown", value: "off", type: "STRING",
+    where: "option_t{type=STRING, values=[\"off\"]} — off 是字符串，不是布尔假" },
+  { name: "config-file", value: "NULL", type: "FILE",
+    where: "不存值：set_option 对 FILE 直接调 read_config_file()" },
+  { name: "cpu-max-prime", value: "10000", type: "INT",
+    where: "来自 cpu_args，第二趟才注册进同一张链表" }
+];
+
+var VIEWS = [
+  { title: "视角 1：数组的整体形状",
+    hot: [], end: true,
+    text: "SB_OPT 展开成指定初始化器，四字段加一个校验指针。SB_OPT_END 只填 type，name 为零，于是注册循环的终止条件 <span class='k'>set[i].name != NULL</span> 天然成立——整个数组不需要长度参数。这也是为什么 sb_print_options 能对任意 SB_OPT 数组直接工作。" },
+  { title: "视角 2：声明是只读的，运行期另有一份",
+    hot: ["threads", "events", "time"], end: false,
+    text: "sb_register_arg_set 只读这张数组，不写它。每一条经 set_option 在全局链表上新建（或复用）一个 <span class='k'>option_t</span>，把默认值的<b>字符串</b>塞进 values 链表。<span class='k'>value 字段是 const char *</span>，所以 \"64K\" 与 \"off\" 都不需要额外解释——转换推迟到读取时。" },
+  { title: "视角 3：FILE 类型是唯一的例外",
+    hot: ["config-file"], end: false,
+    text: "set_option 的 switch 里，FILE 分支不写 values，而是 <span class='k'>read_config_file(value)</span>。于是 --config-file 变成第三条注册通道：配置文件里的每个键都被 add_option 建成新节点，陌生键不会被拒。反过来，配置里写测试专属项无效——第二趟首行会用默认值把它顶掉。" },
+  { title: "视角 4：测试项与通用项共用一张表",
+    hot: ["cpu-max-prime"], end: false,
+    text: "cpu_args 也是 SB_OPT 数组，形态与 general_args 完全一样，只是注册时机在第二趟开头。<span class='k'>add_option 按名字去重</span>，所以若测试声明了与通用项同名的项，会复用同一个节点、清空旧值、按测试的默认值重填——没有警告，没有命名空间。" }
+];
+
+var tbody = document.querySelector("#tbl tbody");
+ROWS.forEach(function (r) {
+  var tr = document.createElement("tr");
+  tr.className = "row";
+  tr.dataset.k = r.name;
+  tr.innerHTML = "<td><code>" + r.name + "</code></td><td><code>" + r.value +
+    "</code></td><td><code>" + r.type + "</code></td><td>" + r.where + "</td>";
+  tbody.appendChild(tr);
+});
+var endTr = document.createElement("tr");
+endTr.className = "sent";
+endTr.dataset.k = "end";
+endTr.innerHTML = "<td><code>NULL</code></td><td>—</td><td><code>SB_ARG_TYPE_NULL</code></td>" +
+  "<td>哨兵：不注册、不打印、不参与查找</td>";
+tbody.appendChild(endTr);
+
+var seg = document.getElementById("seg");
+var note = document.getElementById("note");
+var btns = document.getElementById("btns");
+VIEWS.forEach(function (v, i) {
+  var b = document.createElement("button");
+  b.textContent = "视角 " + (i + 1);
+  b.dataset.i = i;
+  btns.appendChild(b);
+});
+
+var rows = Array.prototype.slice.call(tbody.querySelectorAll("tr"));
+
+function render(idx) {
+  var v = VIEWS[idx];
+  rows.forEach(function (tr) {
+    var k = tr.dataset.k;
+    tr.className = tr.className.replace(/\s*(dim|hot)/g, "");
+    if (k === "end") { if (!v.end) tr.className += " dim"; return; }
+    if (v.hot.length && v.hot.indexOf(k) < 0) tr.className += " dim";
+    if (v.hot.indexOf(k) >= 0) tr.className += " hot";
+  });
+  Array.prototype.forEach.call(seg.children, function (d) {
+    d.classList.toggle("on", d.dataset.k === (v.end ? "end" : "main"));
+  });
+  note.innerHTML = "<h3>" + v.title + "</h3><div>" + v.text + "</div>";
+  Array.prototype.forEach.call(btns.children, function (b, i) {
+    b.className = i === idx ? "on" : "";
+  });
+}
+
+Array.prototype.forEach.call(btns.children, function (b) {
+  b.addEventListener("click", function () { render(+b.dataset.i); });
+});
+Array.prototype.forEach.call(seg.children, function (d) {
+  d.addEventListener("click", function () {
+    render(d.dataset.k === "end" ? 0 : 1);
+  });
+});
+rows.forEach(function (tr) {
+  tr.addEventListener("click", function () {
+    var k = tr.dataset.k;
+    if (k === "end") { render(0); return; }
+    if (k === "config-file") { render(2); return; }
+    if (k === "cpu-max-prime") { render(3); return; }
+    render(1);
+  });
+});
+
+render(0);
+window.__viz = { rows: ROWS.length + 1, views: VIEWS.length, current: 0,
+                 names: ROWS.map(function (r) { return r.name; }),
+                 go: function (i) { render(Math.max(0, Math.min(VIEWS.length - 1, i))); return this; } };
+</script>
+</body>
+</html>
