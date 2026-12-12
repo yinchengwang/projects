@@ -52,7 +52,7 @@ refs:
 - **不分配时间戳**。`select_timestamps` 全程不碰时间戳 oracle，也不看隔离级别。它拿到的 `least_valid_read` 是 `ReadHolds` 里各 hold 的 `since` 的 join，是"这些集合现在最早能读到哪"，不是"现在几点"。
 - **不判断能不能读**。`REFRESH AT` 时刻是否可读，是在 `create_materialized_view_validate` 里用同一个 `least_valid_read` 逐个比对 `refresh_schedule.ats` 做的，失败报 `InputNotReadableAtRefreshAtTime`。`select_timestamps` 只负责"选点"，不负责"校验"。
 - **不负责重装时的时间戳**。重启后 bootstrap 走 `bootstrap_storage_collections`，它读的是 catalog 里持久化的 `create_sql` 和 `initial_as_of`，不重新调这个函数。这也是把 `storage_as_of` 写进 SQL 文本的原因。
-- **不解释冲突**。如果输入写前沿是空的（集合已经封口），`greatest_available_read` 就是空前沿；空前沿在 `Antichain` 里是格子的顶，`meet` 它会得到 `storage_as_of` 本身，于是 `dataflow_as_of` 被推到首次刷新、预热消失。这一段没有特判，也没有错误——设计上允许一张装上去就不产数据的视图。
+- **不解释冲突**。`least_valid_write` 用 `extend` 逐个往前沿里塞元素，所以某个输入的写前沿是空集（集合已封口）时它**不贡献任何元素**，而不是把整体拉成空。只有当所有输入都封口时结果才是空前沿，此时 `greatest_available_read` 也是空，`meet` 与 `join_assign` 都把它当格子的顶、传下去仍是空，最后装着空 `as_of` 装上去、不产数据。函数对这条路径没有特判，唯一的"空"分支是读侧 `least_valid_read.as_option()` 为 `None` 的那句 `soft_panic_or_log`。
 
 ### 上下游是谁
 
@@ -127,7 +127,7 @@ refs:
 let id_bundle = dataflow_import_id_bundle(global_lir_plan.df_desc(), cluster_id);
 ```
 
-`dataflow_import_id_bundle` 的实现只有三行：`source_imports.keys()` 收成 `storage_ids`，`index_imports.keys()` 收成 `compute_ids` 并挂到传入的 `compute_instance` 下。它读的是**物理计划（LIR）**，不是未优化的表达式，也不是全局 MIR。这个选择很重要：优化可能把某个输入整个消掉（比如常量折叠后不再需要某个索引），用物理计划算出来的集合才是真正要持有读锁的集合。
+`dataflow_import_id_bundle` 的函数体只有三条语句：`source_imports.keys()` 收成 `storage_ids`，`index_imports.keys()` 收成 `compute_ids` 并挂到传入的 `compute_instance` 下，最后组装成 `CollectionIdBundle`。它读的是**物理计划（LIR）**，不是未优化的表达式，也不是全局 MIR。这个选择很重要：优化可能把某个输入整个消掉（比如常量折叠后不再需要某个索引），用物理计划算出来的集合才是真正要持有读锁的集合。
 
 反过来，如果用未优化表达式算，就会为一堆实际不读的集合拿读锁——不仅浪费，还会因为多拿了 hold 而让 `least_valid_read` 变早（join 的是多个 `since` 的上界，多一个就可能更早），从而选出一个更旧的起点。
 
@@ -448,6 +448,7 @@ pub(crate) async fn determine_real_time_recent_timestamp(
 | `src/repr/src/refresh_schedule.rs` | `last_refresh` | `everies` 非空恒 `None`，决定 `until` 的有无 |
 | `src/adapter/src/optimize/dataflows.rs` | `dataflow_import_id_bundle` | 把物理计划摊成 `CollectionIdBundle` |
 | `src/adapter/src/coord.rs` | `bootstrap_storage_collections` | 重装路径：用 `initial_as_of` 重建存储描述 |
+| `src/adapter/src/coord.rs` | `bootstrap_dataflow_as_ofs` | 重装路径：用 `as_of_selection::run` 重算每条数据流的 as_of |
 
 ## 参考
 

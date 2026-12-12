@@ -132,7 +132,7 @@ Redpanda 的解法是把"这两字节之后的一切"集中在一个函数里决
 
 ### 第二步：按 key 查表，查表入口只有一处
 
-`get_scheduling_group_override(api_key)` 的实现只有五行：`handler_for_key(api_key)` 拿 handler，没有就返回 `std::nullopt`，有就返回 `(*handler)->scheduling_group_override(*this)`。注意它把 `*this`（也就是 `connection_context`）传下去了——**调度组覆盖不是 handler 的静态属性，而是"这个 handler 面对这条连接时想用哪个组"的函数**。这个签名留出了按连接状态决策的余地：现在两个 provider 都只读 `server` 的配置，但接口本身允许将来按 client_id、按认证身份、按连接上的历史流量去选组。
+`get_scheduling_group_override(api_key)` 的实现只有一次查表加一次分支：`handler_for_key(api_key)` 拿 handler，没有就返回 `std::nullopt`，有就返回 `(*handler)->scheduling_group_override(*this)`。注意它把 `*this`（也就是 `connection_context`）传下去了——**调度组覆盖不是 handler 的静态属性，而是"这个 handler 面对这条连接时想用哪个组"的函数**。这个签名留出了按连接状态决策的余地：现在两个 provider 都只读 `server` 的配置，但接口本身允许将来按 client_id、按认证身份、按连接上的历史流量去选组。
 
 为什么这一步要单独抽成函数而不是内联：`reserve_request_units` 里也要 `handler_for_key(key)` 拿 handler 的 `memory_estimate`。两处都需要"key 到 handler"的映射，抽出来之后 `handler_for_key` 成了唯一入口，`get_scheduling_group_override` 只负责"有 handler 时问它要覆盖"。这不是复用，是**收口**——保证"没有 handler"这件事只在一个地方被判断成 `nullopt`。
 
@@ -144,9 +144,9 @@ Redpanda 的解法是把"这两字节之后的一切"集中在一个函数里决
 - 没有值，且 `_server.get_request_handler_sg().active()` 为假：`co_await ss::coroutine::switch_to(_server.get_request_handler_sg())`。
 - 其余情况：什么都不做。
 
-第二个分支的存在理由不直观。`process()` 的开头已经切到 `get_request_handler_sg()` 了，为什么这里还要再切一次？因为那个函数读的是配置 `use_kafka_handler_scheduler_group`（默认 true，`needs_restart = no`、`visibility = tunable`，可以运行时改）。如果运维在连接活着的期间把它关掉，`get_request_handler_sg()` 就会开始返回 `ss::default_scheduling_group()`；此后的请求如果还用着旧组的上下文，就会跑在一个已经"不该用"的组里。所以这里是**按当前配置重新对齐一次**：handler 没要求特殊组时，确保自己在默认请求处理组上。
+第二个分支的存在理由不直观。`process()` 的开头已经切到 `get_request_handler_sg()` 了，为什么这里还要再切一次？因为那个函数读的是配置 `use_kafka_handler_scheduler_group`（默认 true，`needs_restart = no`、`visibility = tunable`，可以运行时改）。如果运维在连接活着的期间把它关掉，`get_request_handler_sg()` 就会开始返回 `ss::default_scheduling_group()`，而这条协程还跑在旧组上——所以这里要**按当前配置重新对齐一次**。代码注释把这件事写成了 "check if the default scheduling group is active, and switch the group if needed"：条件是 `active()`，动作是 `switch_to`。
 
-`active()` 那个判断是 seastar 的调度组状态查询。写成 `!active()` 而不是无条件切换，是为了在正常情况下省掉一次 `switch_to`——切换调度组会让出一次调度点，每个请求都付这个代价太贵。
+`active()` 本身是 seastar 的调度组状态查询。写成 `!active()` 而不是无条件切换，是为了在正常情况下省掉一次 `switch_to`——切换调度组会插入一个调度点，每个请求都付这个代价不划算。**这是从代码形状推出的意图，不是注释里的原话**：注释只说了"需要时切换"，没说为什么用 `active()` 当判据。
 
 顺序上有一点必须点明：**切组发生在 `throttle_request` 之前**。限流里有 `sleep_abortable`，内存预留里有信号量等待，这两处都可能挂起很久。如果切组放在它们之后，这段挂起就发生在错误的调度组里，produce 的突发就会被 fetch 的长轮询拖住——而切组的目的正是让它们不互相拖。
 
@@ -180,7 +180,7 @@ remaining = size - request_header_size - hdr.client_id_buffer.size() - hdr.tags_
 
 这里有两个必须点明的性质：
 
-- **三个被减数都是"实际消费量"而不是"声明量"**。`client_id_buffer.size()` 是真正读进来的字节数，`tags_size_bytes` 是 `parse_tags` 精确记下的字节数。这一条减错了，body 就会整体错位——不是少读一段，而是所有字段都从错误的偏移开始解。
+- **两个变长被减数是"实际消费量"而不是"声明量"**。`client_id_buffer.size()` 是真正读进来的字节数，`tags_size_bytes` 是 `parse_tags` 精确记下的字节数（`request_header_size` 那边是常量 10，因为固定区就是 `read_exactly` 读掉的 10 字节）。这两个数错一个字节，body 就会整体错位——不是少读一段，而是所有字段都从错误的偏移开始解。
 - **减法全无符号，没有 `size >= request_header_size` 的断言**。一个声明长度为 5 的请求，前三项加起来大于 5，减法下溢成一个巨大的数，`read_iobuf_exactly` 会一直读到流结束。这条路径靠"协议客户端不会这么发"避免，不是靠代码兜底。
 
 读完 body 之后还有一次 `abort_requested()` 检查。**这个检查不能省**：读 body 是个可能挂起很久的操作，期间连接可能已经被关闭（`abort_source` 触发），此时 `_server` 上的成员可能已经不在了，继续往下构造 `request_context` 会碰到已销毁的对象。注释原话是 "`_server._cntrl` etc might not be alive"。
