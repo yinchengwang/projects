@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TaskConfig 与 CaseConfig 的字段与校验器读点</title>
+<!-- viz: project=vectordbbench feature=task-config-case-config
+     source: vectordb_bench/models.py#CaseConfig
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --tc:#d8ecdf;--cc:#c3e3d6;--hot:#176b55;--warn:#c8705c;--soft:#eef4f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .panels{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media (max-width:760px){.panels{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--paper)}
+  .panel .hd{padding:6px 10px;font-size:12px;font-weight:700;color:#123f39;
+             display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+  .tc .hd{background:var(--tc)}
+  .cc .hd{background:var(--cc)}
+  .panel .hd .n{font:10px/1 Consolas,monospace;color:#4c6b64;font-weight:400}
+  .row{display:grid;grid-template-columns:118px 92px 1fr;gap:6px;align-items:baseline;
+       padding:4px 10px;border-top:1px solid #e8f0ed;cursor:pointer;transition:background .12s}
+  .row:hover{background:#fff}
+  .row.on{background:#fff;box-shadow:0 0 0 2px var(--hot) inset}
+  .row .f{font:11.5px/1.4 Consolas,monospace;color:#123f39;font-weight:700}
+  .row .t{font:10px/1.3 Consolas,monospace;color:#6d8380}
+  .row .d{font-size:10.5px;color:#4f6663}
+  .row .d em{font-style:normal;color:var(--warn)}
+  .vs{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .vs .ttl{font-size:11px;color:var(--muted);margin-bottom:7px}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 9px;
+        font:11px/1.4 Consolas,monospace;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .chip:hover{border-color:var(--hot);color:var(--hot)}
+  .chip.on{background:var(--hot);border-color:var(--hot);color:#fff;font-weight:700}
+  .out{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:11px}
+  @media (max-width:760px){.out{grid-template-columns:1fr}}
+  .box{border:1px solid var(--line);border-radius:8px;background:#fff;padding:9px 11px;min-height:84px}
+  .box .bt{font-size:11px;color:var(--muted);margin-bottom:5px}
+  .box .bb{font-size:11.5px;line-height:1.7}
+  .box .code{font:10.5px/1.6 Consolas,monospace;background:var(--soft);border-radius:5px;
+             padding:5px 7px;margin-top:6px;color:#2c4a44;white-space:pre-wrap;word-break:break-all}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>七个字段 vs 六个字段，五个校验器各读哪几个</h2>
+<div class="sub">外层 <code>TaskConfig</code> 握着“跑在哪个库、什么阶段”，内层 <code>CaseConfig</code> 握着“这条用例测什么”。点字段或校验器看它们怎么勾连。</div>
+
+<div class="panels" id="panels"></div>
+
+<div class="vs">
+  <div class="ttl">五个校验器（点一下看它读哪些字段）</div>
+  <div class="chips" id="chips"></div>
+</div>
+
+<div class="out">
+  <div class="box"><div class="bt">字段侧</div><div class="bb" id="fout">点上方任一字段</div></div>
+  <div class="box"><div class="bt">校验器侧</div><div class="bb" id="vout">点上方任一校验器</div></div>
+</div>
+
+<div class="note">
+  <b>这张图要看的是“谁的字段被谁读”</b>：<code>insert_batch_size</code> 在外层、<code>insert_rate</code> 藏在
+  <code>custom_case</code> 那个裸字典里，所以“整除”这条规则只能落在 <code>TaskConfig</code>；
+  而 <code>db</code> 只在外层存在，所以任何以库为前提的规则也只能上移。
+</div>
+
+<script>
+var TC = {
+  name: "TaskConfig", cls: "tc", tag: "外层 · 七个字段",
+  rows: [
+    { f: "db", t: "DB", d: "validate_supported_workload 按它分支；Assembler 读 db.init_cls" },
+    { f: "db_config", t: "DBConfig", d: "只贡献 db_label / version 给 db_name" },
+    { f: "db_case_config", t: "DBCaseConfig", d: "Assembler 把数据集 metric_type <em>写进</em>它" },
+    { f: "case_config", t: "CaseConfig", d: "四个交叉校验里都读它（嵌套实例）" },
+    { f: "stages", t: "list[TaskStage]", d: "默认 ALL_TASK_STAGES 四项；_validate_cloud_cold_latency_config 看 LOAD" },
+    { f: "load_concurrency", t: "int", d: "默认 0 = cpu_count，不参与任何交叉校验" },
+    { f: "insert_batch_size", t: "PositiveInt", d: "默认 100；validate_streaming_insert_rate 拿它当除数" }
+  ]
+};
+var CC = {
+  name: "CaseConfig", cls: "cc", tag: "内层 · 六个字段",
+  rows: [
+    { f: "case_id", t: "CaseType", d: "30 个成员；validate_case_k 判分支、case 属性查 type2case" },
+    { f: "custom_case", t: "dict | None", d: "<em>裸字典，无类型校验</em>；validate_payload_profile 与 validate_streaming_insert_rate 读它" },
+    { f: "payload_profile", t: "PayloadProfile | None", d: "默认 None；只在 case 属性里被注入一份副本" },
+    { f: "k", t: "int | None", d: "默认 K_DEFAULT=100；validate_k 判符号，validate_case_k 判上界" },
+    { f: "nq", t: "PositiveInt", d: "默认 1；合法性与 supports_batch_search 相关，推到 _validate_nq" },
+    { f: "concurrency_search_config", t: "子模型", d: "四个默认值；只被并发扫描 runner 读" }
+  ]
+};
+var VALS = [
+  { id: "k", name: "validate_k", owner: "CaseConfig", where: "field_validator(\"k\")",
+    reads: ["k"], body: "只判非 None 时 > 0。上界完全不在这一层：k=0 与 k=-1 被拒，k=10**9 畅通。",
+    code: "if value is not None and value <= 0:\n    raise ValueError(f\"K must be positive, got {value}\")" },
+  { id: "case_k", name: "validate_case_k", owner: "CaseConfig", where: "model_validator(after)",
+    reads: ["case_id", "custom_case", "k"],
+    body: "仅当 case_id == CaseType.Performance 且 k 非 None。为了拿上界会真的构造一个完整 Case（连带 DatasetManager 与 filters），所以这条校验最贵。",
+    code: "case = self.case_id.case_cls(self.custom_case)\nmax_k = case.dataset.max_search_k(case.filters)\nif max_k is not None and self.k > max_k: raise ValueError(...)" },
+  { id: "payload", name: "validate_payload_profile", owner: "CaseConfig", where: "model_validator(after)",
+    reads: ["payload_profile", "case_id", "custom_case"],
+    body: "三个出口：None 放过；type2case[case_id] 不是 PerformanceCase 子类就拒；custom_case 里也给了且不相等就拒。用 issubclass 判类，不构造实例。",
+    code: "case_cls = type2case[self.case_id]\nif not issubclass(case_cls, PerformanceCase): ...\nlegacy = (self.custom_case or {}).get(\"payload_profile\")\nif legacy is not None and PayloadProfile(legacy) != self.payload_profile: ..." },
+  { id: "warm", name: "validate_supported_workload", owner: "TaskConfig", where: "model_validator(after)",
+    reads: ["db", "case_config", "stages"],
+    body: "只在 db is DB.Warm 时判。supports_case_label 在该分支退化成 label == Performance，所以 unsupported 那四个 case 已被覆盖——集合是文档性的。",
+    code: "if self.db is DB.Warm and (\n    self.case_config.case_id in unsupported\n    or not self.db.supports_case_label(self.case_config.case.label)): ..." },
+  { id: "rate", name: "validate_streaming_insert_rate", owner: "TaskConfig", where: "model_validator(after)",
+    reads: ["case_config", "insert_batch_size"],
+    body: "唯一读 custom_case 的校验。三个类型条件必须排在比较之前，否则 \"500\" < 100 抛 TypeError；然后才是“太小”与“不整除”两条文案不同的规则。",
+    code: "insert_rate = custom_case.get(\"insert_rate\", config.DEFAULT_STREAMING_INSERT_RATE)\nif not isinstance(insert_rate, int) or isinstance(insert_rate, bool) or insert_rate <= 0: ...\nif insert_rate < self.insert_batch_size: ...\nif insert_rate % self.insert_batch_size != 0: ..." }
+];
+
+var curField = null;   // "TaskConfig.insert_batch_size"
+var curVal = null;
+
+function fieldsOf(valId) {
+  var v = VALS.filter(function (x) { return x.id === valId; })[0];
+  return v ? v.reads : [];
+}
+function valNamesOfField(field) {
+  return VALS.filter(function (v) { return v.reads.indexOf(field) >= 0; })
+             .map(function (v) { return v.name; });
+}
+function isFieldHot(owner, f) {
+  if (curField === owner + "." + f) return true;
+  if (!curVal) return false;
+  return fieldsOf(curVal).indexOf(f) >= 0;
+}
+
+function renderPanels() {
+  var wrap = document.getElementById("panels");
+  wrap.innerHTML = [TC, CC].map(function (P) {
+    return '<div class="panel ' + P.cls + '">' +
+      '<div class="hd"><span>' + P.name + '</span><span class="n">' + P.tag + '</span></div>' +
+      P.rows.map(function (r) {
+        var on = isFieldHot(P.name, r.f) ? " on" : "";
+        return '<div class="row' + on + '" data-o="' + P.name + '" data-f="' + r.f + '">' +
+          '<span class="f">' + r.f + '</span><span class="t">' + r.t + '</span>' +
+          '<span class="d">' + r.d + '</span></div>';
+      }).join("") + "</div>";
+  }).join("");
+  Array.prototype.forEach.call(wrap.querySelectorAll(".row"), function (el) {
+    el.addEventListener("click", function () {
+      curField = el.getAttribute("data-o") + "." + el.getAttribute("data-f");
+      curVal = null;
+      paint();
+    });
+  });
+}
+
+function renderChips() {
+  var wrap = document.getElementById("chips");
+  wrap.innerHTML = VALS.map(function (v) {
+    return '<button type="button" class="chip' + (v.id === curVal ? " on" : "") +
+      '" data-id="' + v.id + '">' + v.name + '</button>';
+  }).join("");
+  Array.prototype.forEach.call(wrap.querySelectorAll(".chip"), function (el) {
+    el.addEventListener("click", function () {
+      curVal = el.getAttribute("data-id");
+      curField = null;
+      paint();
+    });
+  });
+}
+
+function paint() {
+  renderPanels(); renderChips();
+  var fo = document.getElementById("fout");
+  if (!curField) { fo.innerHTML = "点上方任一字段"; }
+  else {
+    var parts = curField.split(".");
+    var names = valNamesOfField(parts[1]);
+    fo.innerHTML = '<span class="code">' + curField + '</span>' +
+      (names.length ? '<div style="margin-top:6px">被这些校验器读：</div><div class="chips" style="margin-top:4px">' +
+        names.map(function (n) { return '<span class="chip">' + n + '</span>'; }).join("") + "</div>"
+        : '<div style="margin-top:6px">没有任何 pydantic 校验器读它——它的合法性要么在别处判，要么根本不判。</div>');
+  }
+  var vo = document.getElementById("vout");
+  if (!curVal) { vo.innerHTML = "点上方任一校验器"; }
+  else {
+    var v = VALS.filter(function (x) { return x.id === curVal; })[0];
+    vo.innerHTML = '<b>' + v.name + '</b><div style="color:#728182;font-size:10.5px">' +
+      v.owner + " · " + v.where + "</div><div style='margin-top:5px'>" + v.body + "</div>" +
+      '<div class="code">' + v.code + "</div>";
+  }
+}
+
+paint();
+
+window.__viz = {
+  fields: ["TaskConfig", "CaseConfig"],
+  validators: VALS.map(function (v) { return v.name; }),
+  setValidator: function (id) { curVal = id; curField = null; paint(); },
+  setField: function (owner, f) { curField = owner + "." + f; curVal = null; paint(); },
+  readsOf: function (valId) { return fieldsOf(valId); },
+  get: function () { return { field: curField, validator: curVal }; }
+};
+</script>
+</body>
+</html>

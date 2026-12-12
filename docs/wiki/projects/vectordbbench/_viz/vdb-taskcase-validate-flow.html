@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三次拒绝的出口与 pydantic 够不到的那一段</title>
+<!-- viz: project=vectordbbench feature=task-config-case-config
+     source: vectordb_bench/models.py#TaskConfig
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#3ba17f;--no:#c8705c;--accent:#176b55;--soft:#eef4f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .ctl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:10px}
+  .btn{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 10px;
+       font:11px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;color:#2c4a44;cursor:pointer}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
+  .btn.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .chain{display:flex;flex-direction:column;gap:0;border:1px solid var(--line);border-radius:8px;
+         background:var(--paper);padding:9px 10px}
+  .st{display:grid;grid-template-columns:22px 1fr 96px;gap:8px;align-items:center;
+      border:1px solid transparent;border-radius:6px;padding:5px 7px;transition:all .14s}
+  .st .ix{font:10px/1 Consolas,monospace;color:#8a9a98;text-align:right}
+  .st .nm{font-size:11.5px}
+  .st .nm code{font-size:11px;color:#123f39;background:#fff;border:1px solid var(--line);
+               border-radius:3px;padding:1px 4px}
+  .st .nm .why{font-size:10px;color:#7b8f8b;display:block;margin-top:1px}
+  .st .rs{font:10px/1.3 Consolas,monospace;text-align:right;color:#9aa8a5}
+  .st.run{background:#fff;box-shadow:0 0 0 2px var(--accent) inset}
+  .st.pass .rs{color:var(--ok)}
+  .st.rej{background:#fdf1ee;box-shadow:0 0 0 2px var(--no) inset}
+  .st.rej .rs{color:var(--no);font-weight:700}
+  .st.skip{opacity:.4}
+  .arrowline{margin-left:26px;color:#b7c6c2;font:10px/1 Consolas,monospace}
+  .out{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px 12px;min-height:86px}
+  .out .ot{font-size:11px;color:var(--muted);margin-bottom:5px}
+  .out .ob{font-size:11.5px;line-height:1.72}
+  .out .code{font:10.5px/1.62 Consolas,monospace;background:var(--soft);border-radius:5px;
+             padding:6px 8px;margin-top:6px;color:#2c4a44;white-space:pre-wrap;word-break:break-word}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:9px;font-size:10px;color:#8a9a98}
+  .legend i{font-style:normal;display:inline-block;width:9px;height:9px;border-radius:2px;
+            margin-right:4px;vertical-align:-1px}
+  .legend .a{background:var(--ok)} .legend .b{background:var(--no)} .legend .c{background:#cfdcd8}
+</style>
+</head>
+<body>
+<h2>一条用例要过几道门，每道门看什么</h2>
+<div class="sub">选一条场景，看它停在哪一步。前三步是纯内存的 pydantic 校验，后三步要 import 后端类或读真值文件。</div>
+
+<div class="ctl" id="ctl"></div>
+<div class="chain" id="chain"></div>
+<div class="legend"><span><i class="a"></i>放行</span><span><i class="b"></i>在这里拒绝</span><span><i class="c"></i>根本不进这一道</span></div>
+<div class="out" id="out"><div class="ot">先选一个场景</div></div>
+
+<script>
+var SCEN = [
+  { id: "k-laion", name: "LAION k=1000001", trace: [0, 0, 0, 0, 0, 2],
+    note: "老分档 case 不走 validate_case_k，一路到 resolve_search_files 才被真值宽度挡下。此时 init_db 还没被调用。" },
+  { id: "k-perf", name: "Performance k=1000001", trace: [0, 1, 0, 0, 0, 0],
+    note: "统一入口 CaseType.Performance 会走 validate_case_k，构造期就被拒。" },
+  { id: "rate", name: "流式 rate=250 / batch=100", trace: [0, 0, 0, 0, 1, 0],
+    note: "insert_rate 在裸字典里、insert_batch_size 在外层，所以只有 TaskConfig 最末那道校验能判。" },
+  { id: "warm", name: "Warm 跑流式用例", trace: [0, 0, 0, 1, 2, 0],
+    note: "db is DB.Warm 才进这道门；supports_case_label 在该分支退化成 label == Performance。" },
+  { id: "payload", name: "容量用例带 payload_profile", trace: [0, 2, 1, 2, 2, 0],
+    note: "CapacityCase 不是 PerformanceCase 子类，issubclass 一判就拒。" },
+  { id: "ok", name: "一切合法", trace: [0, 0, 0, 0, 0, 0],
+    note: "全部放行后进入 init_db；Assembler 还会把数据集的 metric_type 写进 db_case_config。" }
+];
+
+var STEPS = [
+  { nm: "validate_k", why: "字段校验器：非 None 时 k > 0", rs: "", sym: "field_validator(\"k\")",
+    detail: "只判符号。k=0 与 k<0 在这里死；k=10**9 在这里活。上界不在这一层，因为符号检查不需要任何上下文，而上界需要知道数据集真值有多宽。",
+    code: "@field_validator(\"k\")\n@classmethod\ndef validate_k(cls, value):\n    if value is not None and value <= 0: raise ValueError(...)" },
+  { nm: "validate_case_k", why: "仅 CaseType.Performance 且 k 非 None", rs: "", sym: "model_validator(after)",
+    detail: "为了拿上界会真的构造一个完整 Case（连带 DatasetManager 与 filters），所以只对统一入口开口。其它 case 的非法 k 要等到第六步。",
+    code: "if self.case_id == CaseType.Performance and self.k is not None:\n    case = self.case_id.case_cls(self.custom_case)\n    max_k = case.dataset.max_search_k(case.filters)\n    if max_k is not None and self.k > max_k: raise ValueError(...)" },
+  { nm: "validate_payload_profile", why: "payload_profile 非 None 才进", rs: "", sym: "model_validator(after)",
+    detail: "三个出口：None 放过；type2case[case_id] 不是 PerformanceCase 子类就拒；custom_case 里也给了且不相等就拒（没有赢家，只有报错）。",
+    code: "case_cls = type2case[self.case_id]\nif not issubclass(case_cls, PerformanceCase):\n    raise ValueError(\"Top-level payload_profile is only supported for PerformanceCase cases\")\nlegacy = (self.custom_case or {}).get(\"payload_profile\")\nif legacy is not None and PayloadProfile(legacy) != self.payload_profile: ..." },
+  { nm: "validate_supported_workload", why: "db is DB.Warm 才进", rs: "", sym: "model_validator(after)",
+    detail: "两个条件是冗余的：supports_case_label 在 db is DB.Warm 分支里退化成 label == Performance，而 unsupported 里那四个 case 的 label 全是 Load/Streaming，已被覆盖。集合是文档性的。",
+    code: "unsupported = {CapacityDim128, CapacityDim960,\n               StreamingPerformanceCase, StreamingCustomDataset}\nif self.db is DB.Warm and (self.case_config.case_id in unsupported\n        or not self.db.supports_case_label(self.case_config.case.label)): ..." },
+  { nm: "validate_streaming_insert_rate", why: "case_id 属于两个流式项才进", rs: "", sym: "model_validator(after)",
+    detail: "唯一读 custom_case 的校验。三个类型条件必须排在比较之前，否则 \"500\" < 100 抛 TypeError 而不是给出人话。然后才是“太小”与“不整除”，两条文案不同、改法不同。",
+    code: "insert_rate = custom_case.get(\"insert_rate\", config.DEFAULT_STREAMING_INSERT_RATE)\nif not isinstance(insert_rate, int) or isinstance(insert_rate, bool) or insert_rate <= 0:\n    raise ValueError(\"streaming insert_rate must be a positive integer\")\nif insert_rate < self.insert_batch_size: ...\nif insert_rate % self.insert_batch_size != 0: ..." },
+  { nm: "_pre_run", why: "要 import 后端类或读真值文件", rs: "", sym: "CaseRunner._pre_run",
+    detail: "四个检查：_validate_nq 看 supports_batch_search、_validate_vector_payload_profile 看 supports_payload_profile、云冷延迟必须不清旧数据不装载、以及 resolve_search_files 再做一次 k > ground_truth_width 的拒绝。都在 init_db 之前，所以库里不会留下半个集合。",
+    code: "requested_k = self.config.case_config.k or config.K_DEFAULT\nground_truth_k = (requested_k\n    if self.ca.label == CaseLabel.Performance\n    and getattr(self.ca, \"measure_recall\", True)\n    else config.K_DEFAULT)\nself.ca.dataset.resolve_search_files(k=ground_truth_k, filters=self.ca.filters)" }
+];
+
+var cur = null;
+
+function paint() {
+  var ctl = document.getElementById("ctl");
+  ctl.innerHTML = SCEN.map(function (s) {
+    return '<button type="button" class="btn' + (s.id === cur ? " on" : "") +
+      '" data-id="' + s.id + '">' + s.name + "</button>";
+  }).join("");
+  Array.prototype.forEach.call(ctl.querySelectorAll(".btn"), function (el) {
+    el.addEventListener("click", function () { cur = el.getAttribute("data-id"); paint(); });
+  });
+
+  var sc = SCEN.filter(function (s) { return s.id === cur; })[0];
+  var chain = document.getElementById("chain");
+  chain.innerHTML = STEPS.map(function (s, i) {
+    var cls = "", rs = "未执行";
+    if (sc) {
+      var t = sc.trace[i];
+      if (t === 1) { cls = " rej"; rs = "拒绝 ×"; }
+      else if (t === 2) { cls = " skip"; rs = "不进这道"; }
+      else { cls = " pass"; rs = "放行 ✓"; }
+      if (t === 1) cls += " run";
+    }
+    return '<div class="st' + cls + '">' +
+      '<span class="ix">' + (i + 1) + '</span>' +
+      '<span class="nm"><code>' + s.nm + '</code><span class="why">' + s.why + '</span></span>' +
+      '<span class="rs">' + rs + "</span></div>" +
+      (i < STEPS.length - 1 ? '<div class="arrowline">↓</div>' : "");
+  }).join("");
+
+  var out = document.getElementById("out");
+  if (!sc) { out.innerHTML = '<div class="ot">先选一个场景</div>'; return; }
+  var stopAt = sc.trace.indexOf(1);
+  var skipAt = sc.trace.indexOf(2);
+  var headline = stopAt >= 0
+    ? "停在 <b>" + STEPS[stopAt].nm + "</b>（第 " + (stopAt + 1) + " 道）——" + STEPS[stopAt].sym
+    : (skipAt >= 0
+      ? "越过 <b>" + STEPS[skipAt].nm + "</b>（第 " + (skipAt + 1) + " 道不进），在 <b>" + STEPS[STEPS.length - 1].nm + "</b> 被拒"
+      : "六道全过，进入 init_db");
+  var detailStep = stopAt >= 0 ? STEPS[stopAt] : STEPS[STEPS.length - 1];
+  out.innerHTML = '<div class="ot">' + headline + "</div>" +
+    '<div class="ob">' + sc.note + "</div>" +
+    '<div class="ob" style="margin-top:7px;color:#4f6663">' + detailStep.nm + "：" + detailStep.detail + "</div>" +
+    '<div class="code">' + detailStep.code + "</div>";
+}
+
+paint();
+
+window.__viz = {
+  scenes: SCEN.map(function (s) { return s.id; }),
+  steps: STEPS.map(function (s) { return s.nm; }),
+  set: function (id) { cur = id; paint(); },
+  trace: function (id) {
+    var s = SCEN.filter(function (x) { return x.id === id; })[0];
+    return s ? s.trace.slice() : null;
+  },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
