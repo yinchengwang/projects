@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>instructions 的四种输入形态 × 五个处理阶段：哪格命中、哪格落空</title>
+<!-- viz: project=agents feature=agent-instructions
+     source: swarm/swarm/core.py#get_chat_completion
+     source: swarm/swarm/types.py#Agent
+     source: swarm/swarm/core.py#run
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hit:#cfe8de;--hit-line:#4f9d78;--miss:#f2f4f3;--miss-line:#c2ccc9;
+    --n/a:#f7e6c8;--na-line:#c99a3f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .grid{display:grid;grid-template-columns:186px repeat(5,1fr);gap:4px}
+  .ch{font-size:10.5px;color:#3c5250;font-weight:700;padding:6px 6px 8px;
+      border-bottom:2px solid var(--line);text-align:center;line-height:1.45}
+  .rh{font-family:Consolas,monospace;font-size:10.5px;color:#3d5a55;padding:8px 7px;
+      background:var(--paper);border:1px solid var(--line);border-radius:6px;
+      display:flex;flex-direction:column;justify-content:center}
+  .rh b{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:11px;color:#123f39;display:block;margin-bottom:2px}
+  .cell{position:relative;min-height:56px;border:1px solid var(--line);border-radius:6px;
+        display:flex;flex-direction:column;align-items:center;justify-content:center;
+        cursor:pointer;font-size:10.5px;text-align:center;padding:5px 4px;
+        transition:box-shadow .12s,transform .08s}
+  .cell.hit{background:var(--hit);border-color:var(--hit-line);color:#215c42}
+  .cell.miss{background:var(--miss);border-color:var(--miss-line);color:#7b8a87}
+  .cell.na{background:var(--n/a);border-color:var(--na-line);color:#7a5a1c}
+  .cell:hover{box-shadow:0 0 0 2px #bfe4d7}
+  .cell.on{box-shadow:0 0 0 2px var(--accent);transform:translateY(-1px)}
+  .cell .mk{font-family:Consolas,monospace;font-size:13px;font-weight:700;line-height:1.1}
+  .cell .lb{font-size:9.5px;margin-top:2px}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:92px}
+  .detail .k{font-weight:700;color:#123f39;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 6px;font-family:Consolas,monospace}
+  .detail .body{font-size:11.5px;line-height:1.75}
+  .detail .body b{color:#14705a}
+
+  .legend{display:flex;gap:14px;margin-top:11px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid var(--line)}
+  .sw.hit{background:var(--hit);border-color:var(--hit-line)}
+  .sw.miss{background:var(--miss);border-color:var(--miss-line)}
+  .sw.na{background:var(--n/a);border-color:var(--na-line)}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>instructions 的四种输入形态 × 五个处理阶段</h2>
+<div class="sub">两条路径（字符串 / 可调用）不是两套 API——它们在 <code>get_chat_completion</code> 的同一个 <code>callable()</code> 判定处分叉，之后又汇回同一条 system 消息。点格子看这一步实际发生了什么。</div>
+
+<div class="grid" id="grid"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw hit"></i>命中：按预期生效</span>
+  <span><i class="sw miss"></i>落空：这一步没作用</span>
+  <span><i class="sw na"></i>陷阱：看起来能用，实际有问题</span>
+</div>
+
+<div class="note">
+  <b>为什么不会有第五行「列表形态」</b>：<code>messages = [{"role": "system", "content": instructions}] + history</code> 把 instructions 固定塞进 <code>content</code>，传列表会变成 <code>content: [...]</code>，不是任何 OpenAI 兼容接口认识的形状。要放 few-shot 示例只能塞进 <code>messages</code> 参数。
+</div>
+
+<script>
+// 列：五个处理阶段；行：四种输入形态。值 hit / miss / na。
+var COLS = [
+  "callable() 判定",
+  "传 context_variables",
+  "每轮重新求值",
+  "成为 messages[0]",
+  "可能抛异常"
+];
+
+var ROWS = [
+  {
+    shape: 'instructions="你是客服"',
+    label: "纯字符串",
+    cells: ["miss", "miss", "hit", "hit", "miss"],
+    notes: [
+      "callable(\"你是客服\") 是 False，走 else 分支原样使用。字符串本身不可调用，这一步没有动作。",
+      "字符串不会拿到上下文字典。想读上下文里的用户名，必须改成函数形态。",
+      "虽然每轮都会重新读这个字段，但字符串是不可变值，读多少次都是同一份——「重新求值」对它来说等于一次属性访问。",
+      "被拼成 {\"role\": \"system\", \"content\": \"你是客服\"}，并 + history 放到数组第一位。这是最终落点。",
+      "不会抛异常。字符串是 instructions 最安全的形态。"
+    ]
+  },
+  {
+    shape: "instructions=fn(context_variables)",
+    label: "零参函数读上下文",
+    cells: ["hit", "hit", "hit", "hit", "hit"],
+    notes: [
+      "callable(fn) 是 True，加括号调用。判据用 callable 而不是 isinstance(str)——只问「能不能调用」，对字符串与函数都给出正确答案。",
+      "传进去的是 defaultdict(str, context_variables)，不是原始 dict。缺键返回空字符串而不是抛 KeyError，代价是拼错键名不会报错。",
+      "每轮都重新调用 fn。上下文被工具改过之后，下一轮的提示词立刻跟上，这正是动态提示词的收益点。",
+      "返回值被拼成 system 消息。所以「动态提示词」与「静态提示词」在消息数组里完全同形，下游分不出来。",
+      "会。函数体里任何异常都会冒到 run 外面——此时请求还没发出去，栈里没有框架代码，报错信息对使用者毫无提示性。"
+    ]
+  },
+  {
+    shape: "instructions=lambda cv: cv['nmae']",
+    label: "键名拼错的函数",
+    cells: ["hit", "hit", "hit", "hit", "miss"],
+    notes: [
+      "判定照常 True，照样调用。callable 不检查函数体做错了什么。",
+      "拿到 defaultdict 后 cv['nmae'] 返回空字符串而不是 KeyError——这正是 defaultdict 想避免的崩溃。",
+      "每轮求值一次，每轮都静默得到空串。提示词里的称呼永远空着。",
+      "拼出来的 system 消息语法合法、内容残缺。模型看到「你好，」然后正常作答。",
+      "不抛异常——这是本行唯一一格落空的地方，也是最危险的一格：错误被静默吞掉，日志里没有任何痕迹。"
+    ]
+  },
+  {
+    shape: 'instructions=["示例", "消息"]',
+    label: "列表（想放 few-shot）",
+    cells: ["miss", "miss", "hit", "na", "na"],
+    notes: [
+      "列表不可调用，所以不进函数分支，被原样使用。判定这一步「技术上通过」，但通过的是错误的那条路。",
+      "列表拿不到上下文字典。",
+      "每轮重新读一次列表对象，内容不变。",
+      "被塞进 content 字段：content 变成数组。这不是 OpenAI 兼容接口认识的形状，请求大概率被拒。",
+      "可能在客户端或服务端抛协议错误。正确做法是把示例消息塞进 messages 参数开头，代价是它们会跟着 history 一直往后走。"
+    ]
+  }
+];
+
+var grid = document.getElementById("grid");
+var detail = document.getElementById("detail");
+var MARK = { hit: "✓", miss: "·", na: "!" };
+var CN = { hit: "命中", miss: "落空", na: "陷阱" };
+
+// 表头
+var corner = document.createElement("div");
+corner.className = "ch";
+corner.style.textAlign = "left";
+corner.textContent = "输入形态 ＼ 阶段";
+grid.appendChild(corner);
+COLS.forEach(function (c) {
+  var ch = document.createElement("div");
+  ch.className = "ch";
+  ch.textContent = c;
+  grid.appendChild(ch);
+});
+
+function show(ri, ci, el) {
+  Array.prototype.forEach.call(grid.querySelectorAll(".cell.on"), function (n) {
+    n.classList.remove("on");
+  });
+  if (el) el.classList.add("on");
+  var r = ROWS[ri];
+  var cls = r.cells[ci];
+  detail.innerHTML =
+    '<span class="k">' + r.label + " · " + COLS[ci] + " —— " + CN[cls] + "</span>" +
+    '<div class="meta">' + r.shape + "</div>" +
+    '<div class="body">' + r.notes[ci] + "</div>";
+}
+
+ROWS.forEach(function (r, ri) {
+  var rh = document.createElement("div");
+  rh.className = "rh";
+  rh.innerHTML = "<b>" + r.label + "</b>" + r.shape;
+  grid.appendChild(rh);
+  r.cells.forEach(function (cls, ci) {
+    var cell = document.createElement("div");
+    cell.className = "cell " + cls;
+    cell.innerHTML = '<span class="mk">' + MARK[cls] + "</span>" +
+                     '<span class="lb">' + COLS[ci] + "</span>";
+    cell.title = COLS[ci] + "：" + CN[cls];
+    cell.addEventListener("click", function () { show(ri, ci, cell); });
+    grid.appendChild(cell);
+  });
+});
+
+show(1, 0, grid.querySelectorAll(".cell")[1 * COLS.length + 0]);
+
+window.__viz = {
+  cols: COLS,
+  rows: ROWS,
+  show: function (ri, ci) {
+    var cells = grid.querySelectorAll(".cell");
+    show(ri, ci, cells[ri * COLS.length + ci]);
+  },
+  counts: (function () {
+    var out = { hit: 0, miss: 0, na: 0 };
+    ROWS.forEach(function (r) { r.cells.forEach(function (c) { out[c]++; }); });
+    return out;
+  })()
+};
+</script>
+</body>
+</html>
