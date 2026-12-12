@@ -394,7 +394,11 @@ static iwrc _jb_db_meta_load(struct ejdb *db) {
 }
 ```
 
-两个保留库都用 `iwkv_db` 按**库号**取句柄，而不是 `iwkv_new_db` 分配新号——1 和 2 是写死的常量，不需要名字。`iwkv_db` 的语义是"取这个库号的句柄"，库不存在时就按这个号建出来：这是从行为反推出来的必要条件，因为一个全新的空文件第一次 `ejdb_open` 也必须成功，而那时这两个库一定还不存在。`if (!db->metadb)` 那两个判空则是为了重复调用时不会二次打开。
+两个保留库都用 `iwkv_db` 按**库号**取句柄，而不是 `iwkv_new_db` 分配新号——1 和 2 是写死的常量，不需要名字。`iwkv_db` 的语义是"取这个库号的句柄，没有就建"：上游实现里查 `iwkv->dbs` 命中就返回、未命中就调 `_db_create_lw` 按给定号新建。这正是"全新的空文件第一次 `ejdb_open` 也能成功"的前提。`if (!db->metadb)` 那两个判空则是为了重复调用时不会二次打开。
+
+一条只在这种写死库号的设计里才出现的边界：**只读打开时 `iwkv_db` 遇到不存在的库会直接失败**。上游那一段在新建之前先查 `if (iwkv->oflags & IWKV_RDONLY) return IW_ERROR_READONLY;`，因为它没法在只读文件上凭空造一个库。所以"用一个只读选项打开一个从未写过的空文件"必然失败，而不是拿到一个空数据库——`_jb_db_meta_load` 这一步就是失败点。
+
+顺带对照一下：集合的库号走的是另一条路。`_jb_coll_acquire_keeplock2` 懒创建集合时调 `iwkv_new_db`，而 `iwkv_new_db` 的实现是遍历 `iwkv->dbs` 取当前最大库号再加一。所以集合库号是**顺序分配、不复用**的：删掉一个集合再新建，新集合会拿到一个更大的号，而不是补上空洞。
 
 注意两者用的标志不同：`metadb` 传 0，因为它的键是变长字符串（`c.<dbid>`、`i.<coldbid>.<idxdbid>`）；`nrecdb` 传 `IWDB_VNUM64_KEYS`，因为它的键是定长 64 位整数（网络序的 dbid）。一个按名字排序、一个按数值排序，两套寻址方式不能混用。
 
@@ -476,9 +480,30 @@ if (rc) {
 
 `IWDB_VNUM64_KEYS` 的键是 64 位整数，用 iowow 的变长数值编码存。游标以 `BEFORE_FIRST` 打开、向后走一步，读到的**那一个键**就直接写进 `id_seq`——打开一个集合只看一个键，一条文档都不遍历。
 
-这个"一步到位"的写法依赖一个强前提：**文档库里数值最大的 id 必须落在游标第一步上**。这个前提不是靠注释保证的，而是被下游反向约束住的——`_jb_put_new_lw` 分配新 id 的方式是 `int64_t oid = jbc->id_seq + 1`，如果打开时读到的不是最大值，重启之后第一次 `ejdb_put_new` 就会生成一个已存在的 id 并覆盖掉那条文档。iowow 那套变长整数键编码正是为"编码后的字节序与数值大小一致"服务的，所以这个前提成立；改 iwkv 的键编码格式会直接打断这里。
+这个"一步到位"的写法依赖一个强前提：**数字库的键是按数值降序排的，所以游标第一步就是最大的 id**。这个前提由 iowow 的比较函数直接给出：`_cmp_keys_prefix` 在 `IWDB_VNUM64_KEYS` 分支里解出两个整数后返回 `n1 > n2 ? -1 : n1 < n2 ? 1 : 0`，也就是"数值大的排在前面"。
 
-顺带一个容易看漏的地方：`_jb_coll_load_indexes_lr` 扫索引元数据时用的是 `IWKV_CURSOR_GE` 打开游标、再一路 `IWKV_CURSOR_PREV` 往回走并逐条比对前缀。同一次打开里两种游标方向都有，别把"扫 metadb 用 `NEXT` 往后"和"扫索引前缀用 `PREV` 往回"混成一条规则。
+它还被下游反向约束住：`_jb_put_new_lw` 分配新 id 的方式是 `int64_t oid = jbc->id_seq + 1`，如果打开时读到的不是最大值，重启之后第一次 `ejdb_put_new` 就会生成一个已存在的 id 并覆盖掉那条文档。**所以"打开时读首键"和"分配时加一"是同一个不变量的两端**，改任何一端都会让重启后的 id 分配出错。
+
+顺带一个容易看漏的地方：`_jb_coll_load_indexes_lr` 的游标用法和 metadb 全扫不同。它先用 `IWKV_CURSOR_GE` 定位到 `i.<coldbid>.` 这个前缀，然后在循环里**只处理前缀匹配的键，不匹配的键释放掉继续走**，一直走到游标返回 `NOTFOUND` 才停：
+
+```c
+int sz = snprintf(buf, sizeof(buf), KEY_PREFIX_IDXMETA "%u.", jbc->dbid);
+rc = iwkv_cursor_open(jbc->db->metadb, &cur, IWKV_CURSOR_GE, &kval);
+do {
+  iwkv_cursor_key(cur, &key);
+  if ((key.size > sz) && !strncmp(buf, key.data, sz)) {
+    iwkv_cursor_val(cur, &val);
+    rc = _jb_coll_load_index_lr(jbc, &val);
+    ...
+  } else {
+    iwkv_val_dispose(&key);
+  }
+} while (!(rc = iwkv_cursor_to(cur, IWKV_CURSOR_PREV)));
+```
+
+它**不是"扫到前缀不匹配就停"，而是靠前缀过滤 + 走到尽头痛**。`GE` 起点是为了跳到 `c.` 开头的集合元数据之后，省掉一段无用遍历；循环体内每一轮都重新比对前缀，不匹配就释放掉继续走，直到 `iwkv_cursor_to` 返回 `NOTFOUND`。索引数量通常远小于集合数量，所以这个笨办法的代价可以接受。
+
+这里有个绝对不能照字面推理的地方：**iwkv 的排序不是朴素的字节序**。`_cmp_keys_prefix` 在 `IWDB_VNUM64_KEYS` 分支里返回 `n1 > n2 ? -1 : n1 < n2 ? 1 : 0`，也就是数值大的判为更小——这些比较函数的符号约定是 iwkv 自己的内部约定，和"升序/降序"这种直觉词对不上。所以读这段代码时，"GE 之后用 PREV"到底覆盖哪些键，只能信它自己的测试，不能靠对 `GE`/`PREV` 的字面理解倒推。本文只陈述能直接看到的三件事：起点用 `GE`、循环体逐轮比对前缀、退出条件是 `NOTFOUND`。
 
 ### 第十二步：http 段与 blocking 的两段式启动
 
