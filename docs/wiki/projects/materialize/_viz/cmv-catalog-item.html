@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>catalog 里一条 MaterializedView 的字段布局</title>
+<!-- viz: project=materialize feature=sequence-create-materialized-view
+     source: src/catalog/src/memory/objects.rs#MaterializedView
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --der:#eef4f2;--der-line:#b8ccc6;--idn:#e8eef7;--idn-line:#9db2d2;
+    --skp:#fbede8;--skp-line:#d9a291;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-bottom:8px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;
+            vertical-align:-1px;border:1px solid}
+  svg{display:block;width:100%;height:auto}
+  .row rect{stroke-width:1.3}
+  .row text{font-size:10.5px}
+  .fname{font-family:Consolas,monospace;font-size:10.5px;fill:#173d37}
+  .fnote{font-size:9.5px;fill:#6b7d7a}
+  .hot rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 3px rgba(23,107,85,.5))}
+  .hot .fname{fill:#0d4f3e;font-weight:700}
+  .dim{opacity:.28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>catalog 里一条 MaterializedView 的字段布局</h2>
+<div class="sub">同一个结构里三种字段混住：能从 <code>create_sql</code> 重建的冗余、必须持久化的身份、以及三样 <code>#[serde(skip)]</code> 的运行时附加物。</div>
+<div class="legend">
+  <span><i style="background:#eef4f2;border-color:#b8ccc6"></i>可重建（冗余，为省一次解析）</span>
+  <span><i style="background:#e8eef7;border-color:#9db2d2"></i>持久身份（进 catalog 落盘）</span>
+  <span><i style="background:#fbede8;border-color:#d9a291"></i>serde skip（不进 dump 比对）</span>
+</div>
+<svg id="lay" viewBox="0 0 880 456"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一组</button>
+  <button type="button" id="next" class="primary">下一组</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  点任一字段块可以直接跳到它对应的那一步。宽度只表示字段名的视觉长度，不表示字节数——
+  <b>真实宽度由类型决定</b>，这一页讲的是"哪些字段必须存在、哪些可以丢"。
+</div>
+
+<script>
+// group: der | idn | skp
+var ROWS = [
+  { f: "create_sql: String", g: "der", note: "改写过 as_of 的规范形式" },
+  { f: "raw_expr: Arc<HirRelationExpr>", g: "der", note: "由 create_sql 重新解析可得" },
+  { f: "locally_optimized_expr: Arc<OptimizedMirRelationExpr>", g: "der", note: "本地 MIR，可重跑" },
+  { f: "desc: VersionedRelationDesc", g: "der", note: "列结构与版本" },
+  { f: "resolved_ids: ResolvedIds", g: "der", note: "item → GlobalId 两层映射" },
+  { f: "dependencies: DependencyIds", g: "der", note: "名字解析时的依赖快照" },
+  { f: "collections: BTreeMap<RelationVersion, GlobalId>", g: "idn", note: "root → global_id" },
+  { f: "initial_as_of: Option<Antichain<Timestamp>>", g: "idn", note: "storage_as_of，不随重启变" },
+  { f: "cluster_id: ClusterId", g: "idn", note: "装在哪" },
+  { f: "target_replica: Option<ReplicaId>", g: "idn", note: "只装在这一个副本上" },
+  { f: "replacement_target: Option<CatalogItemId>", g: "idn", note: "替换谁" },
+  { f: "non_null_assertions: Vec<usize>", g: "idn", note: "列号断言非空" },
+  { f: "custom_logical_compaction_window: Option<CompactionWindow>", g: "idn", note: "ALTER RETAIN HISTORY" },
+  { f: "refresh_schedule: Option<RefreshSchedule>", g: "idn", note: "everies + ats" },
+  { f: "optimized_plan: Option<Arc<DataflowDescription>>", g: "skp", note: "全局优化后挂上" },
+  { f: "physical_plan: Option<Arc<LirDataflowDescription>>", g: "skp", note: "物理优化后挂上" },
+  { f: "dataflow_metainfo: Option<DataflowMetainfo<Arc<OptimizerNotice>>>", g: "skp", note: "notice 原文" }
+];
+
+var STEPS = [
+  { g: "all", title: "一整条 MaterializedView，17 个字段", body: "Finish 阶段最后写的就是这个结构。它看上去是一大堆字段，但按『丢了能不能重建』可以切成三堆。切法决定了哪些必须进 catalog 落盘，哪些只是运行时的便利缓存。", sym: "catalog::Op::CreateItem { id: item_id, item: CatalogItem::MaterializedView(MaterializedView { .. }) }" },
+  { g: "der", title: "第一堆：能从 create_sql 重建的", body: "create_sql、raw_expr、locally_optimized_expr、desc、resolved_ids、dependencies 六项。前四个都能从 create_sql 重新解析并重跑优化得到；后两个是名字解析的产物，也能重算。存它们的唯一理由是不想在每次读的时候再解析一遍。代价是它们和 create_sql 可能不一致——所以 create_sql 必须能被本版本解析器 roundtrip，否则会报『original SQL should roundtrip』。", sym: "AdapterError::internal(\"create materialized view\", \"original SQL should roundtrip\")" },
+  { g: "idn", title: "第二堆：必须持久化的身份", body: "collections、initial_as_of、cluster_id、target_replica、replacement_target、non_null_assertions、custom_logical_compaction_window、refresh_schedule。这八项从 create_sql 推不出来，或者推出来的不一定等于当初的事实。initial_as_of 是典型：它记的是 storage collection 的起点，注释写明『不随重启改变』，而 dataflow 自己的 as_of 可以不同。", sym: "/// Note: This doesn't change upon restarts. /// (The dataflow's initial `as_of` can be different.)" },
+  { g: "skp", title: "第三堆：serde skip 的三样", body: "optimized_plan、physical_plan、dataflow_metainfo 都标了 #[serde(skip)]。原因写在注释里：catalog 的 dump 方法用 serde 序列化状态、做一致性比对，而这两个 dump 里有一个来自持久 catalog，那三个字段在加载时重建不出来，留在比对里只会制造假差异。它们由副作用闭包里的 set_optimized_plan / set_physical_plan / persist_dataflow_metainfo 在内存里补上。", sym: "#[serde(skip)] pub optimized_plan: Option<Arc<DataflowDescription<OptimizedMirRelationExpr>>>" },
+  { g: "idn", title: "为什么 initial_as_of 要单独存一份", body: "无 REFRESH 时 storage_as_of 与 dataflow_as_of 相同，都是 least_valid_read，存一份看不出来。带 REFRESH 时两者故意分开：storage_as_of 推到第一次刷新时刻（让查询等到第一次刷新，而不是先看到空视图），dataflow_as_of 取 greatest_available_read 与该时刻更早的那个（让第一次刷新之前可以预热）。create_sql 里持久化的是前者，因为 bootstrap_storage_collections 只关心 storage collection 的起点。", sym: "stmt.as_of = Some(storage_as_of_ts.into()); create_sql = stmt.to_ast_string_stable();" }
+];
+
+var svg = document.getElementById("lay");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+var COLORS = {
+  der: { fill: "#eef4f2", stroke: "#b8ccc6" },
+  idn: { fill: "#e8eef7", stroke: "#9db2d2" },
+  skp: { fill: "#fbede8", stroke: "#d9a291" }
+};
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var hotG = STEPS[cur].g;
+  var y0 = 8, h = 24, gap = 2;
+
+  // 标题栏
+  var head = el("g", { "class": "row" });
+  head.appendChild(el("rect", { x: 120, y: 0, width: 640, height: 20, rx: 4,
+                                fill: "#173d37", stroke: "#173d37" }));
+  head.appendChild(el("text", { x: 440, y: 14, "text-anchor": "middle",
+                                fill: "#fff", "font-size": 10.5, "font-weight": "700" },
+                      "MaterializedView（catalog 内存对象）"));
+  svg.appendChild(head);
+
+  ROWS.forEach(function (r, i) {
+    var y = y0 + 16 + i * (h + gap);
+    var c = COLORS[r.g];
+    var isHot = hotG === "all" || hotG === r.g;
+    var g = el("g", { "class": "row" + (isHot ? " hot" : (hotG === "all" ? "" : " dim")),
+                      "data-i": i, style: "cursor:pointer" });
+    g.appendChild(el("rect", { x: 120, y: y, width: 640, height: h, rx: 4,
+                               fill: c.fill, stroke: c.stroke }));
+    g.appendChild(el("text", { x: 130, y: y + 15, "class": "fname" }, r.f));
+    g.appendChild(el("text", { x: 752, y: y + 15, "class": "fnote", "text-anchor": "end" }, r.note));
+    g.addEventListener("click", function () {
+      for (var j = 0; j < STEPS.length; j++) {
+        if (STEPS[j].g === r.g) { cur = j; render(); return; }
+      }
+    });
+    svg.appendChild(g);
+  });
+
+  var totalH = y0 + 16 + ROWS.length * (h + gap) + 8;
+  svg.setAttribute("viewBox", "0 0 880 " + totalH);
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

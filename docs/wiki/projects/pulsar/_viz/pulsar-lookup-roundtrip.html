@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CommandLookupTopic 到 LookupResponse 的往返</title>
+<!-- viz: project=pulsar feature=handle-lookup-topic
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java#handleLookup
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/lookup/TopicLookupBase.java#validateAndLookupTopicAsync
+     kind: sequence-diagram
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --act:#eef4f2;--act-line:#b8ccc6;--hot:#176b55;--msg:#8aa9a1;--msg-hot:#176b55;
+    --req:#2f6f9a;--resp:#a4552f;--err:#b34733;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .act rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:6}
+  .act text{font-size:11px;fill:#173d37;font-weight:600}
+  .life{stroke:#cfded9;stroke-width:1;stroke-dasharray:4 4}
+  .msg{stroke:var(--msg);stroke-width:1.4;fill:none}
+  .msg.hot{stroke:var(--msg-hot);stroke-width:2.4}
+  .msg.lab{font-size:10px;fill:#6d817d;font-family:Consolas,monospace}
+  .msg.lab.hot{fill:var(--msg-hot);font-weight:700}
+  .glow{fill:none;stroke:#79c7a9;stroke-width:7;opacity:0;stroke-linecap:round}
+  .glow.on{opacity:.28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .code{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                 display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 lookup 的跨组件往返</h2>
+<div class="sub">消息自上而下推进：客户端先问，服务端先鉴权、再查归属，最后才回地址。点「下一步」逐步看。</div>
+<svg id="seq" viewBox="0 0 880 430" role="img" aria-label="lookup 时序图"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>要点</b>：深色的那条消息是「本步正在发生的事」；灰色虚线是还没走到的消息。
+  服务端从不在内部把请求代发给 owner——它只回一个地址，重连是客户端自己的动作。
+</div>
+
+<script>
+var ACTORS = [
+  { id: "cli",  label: "客户端",            x: 90  },
+  { id: "cnx",  label: "ServerCnx",         x: 300, sub: "handleLookup" },
+  { id: "base", label: "TopicLookupBase",   x: 520, sub: "validateAndLookup" },
+  { id: "ns",   label: "NamespaceService",  x: 740, sub: "getBrokerServiceUrl" }
+];
+
+var TOP = 60, BOT = 400;
+
+// from/to 是 actor id；dir=req 表示调用方向，resp 表示返回方向
+var MSGS = [
+  { step: 0, from: "cli",  to: "cnx",  y: 92,  dir: "req",  label: "CommandLookupTopic{request_id, topic, authoritative}",
+    note: "握手之后发出的第一条业务命令。request_id 由客户端生成，响应必须原样带回。" },
+  { step: 1, from: "cnx",  to: "cnx",  y: 130, dir: "self", label: "checkArgument(state == Connected) / validateTopicName",
+    note: "状态断言失败就断连；topic 名解析失败则在这里回 InvalidTopicName 并直接返回 null。" },
+  { step: 2, from: "cnx",  to: "cnx",  y: 168, dir: "self", label: "isRunning() / tryAcquire() / authorizeTopicLookup",
+    note: "这三个判定依次是：活着吗、扛得住吗、有权限吗。鉴权必须在查归属之前完成。" },
+  { step: 3, from: "cnx",  to: "base", y: 212, dir: "req",  label: "lookupTopicWithoutAuthorizationAsync(...)",
+    note: "只有鉴权通过才会走到这里。进入后第一步不是查归属，而是跨集群检查。" },
+  { step: 4, from: "base", to: "ns",   y: 256, dir: "req",  label: "getBrokerServiceUrlAsync(topicName, options)",
+    note: "归属解析的唯一出口。options 里带着 authoritative、advertisedListenerName 与 loadTopicsInBundle。" },
+  { step: 5, from: "ns",   to: "base", y: 300, dir: "resp", label: "Optional&lt;LookupResult&gt;",
+    note: "空 Optional 表示「没有可用 broker」，不是异常；有值时用 isRedirect() 决定回哪种包。" },
+  { step: 6, from: "base", to: "cli",  y: 348, dir: "resp", label: "CommandLookupTopicResponse{Connect | Redirect | Failed}",
+    note: "Connect 的地址可能不是当前这台 broker；Redirect 的地址一定是「下一个该问的人」。" }
+];
+
+var svg = document.getElementById("seq");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function actorById(id) {
+  for (var i = 0; i < ACTORS.length; i++) if (ACTORS[i].id === id) return ACTORS[i];
+  return null;
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  ACTORS.forEach(function (a) {
+    var w = a.sub ? 150 : 120;
+    var g = el("g", { "class": "act" });
+    g.appendChild(el("rect", { x: a.x - w / 2, y: 20, width: w, height: a.sub ? 34 : 26, rx: 6 }));
+    g.appendChild(el("text", { x: a.x, y: a.sub ? 33 : 38, "text-anchor": "middle" }, a.label));
+    if (a.sub) {
+      g.appendChild(el("text", { x: a.x, y: 47, "text-anchor": "middle",
+        "font-size": 9.5, fill: "#5d716e", "font-family": "Consolas,monospace" }, a.sub));
+    }
+    svg.appendChild(g);
+    svg.appendChild(el("line", { x1: a.x, y1: 56, x2: a.x, y2: BOT, "class": "life" }));
+  });
+
+  MSGS.forEach(function (m) {
+    var hot = m.step === cur;
+    if (m.dir === "self") {
+      var a = actorById(m.from);
+      var x1 = a.x - 46, x2 = a.x + 46;
+      var glow = el("path", { d: "M" + x1 + "," + m.y + " L" + x2 + "," + m.y, "class": "glow" + (hot ? " on" : "") });
+      svg.appendChild(glow);
+      svg.appendChild(el("path", { d: "M" + x1 + "," + m.y + " L" + x2 + "," + m.y + " L" + (x1 + 12) + "," + (m.y - 5) +
+        " M" + x1 + "," + m.y + " L" + (x1 + 12) + "," + (m.y + 5), "class": "msg" + (hot ? " hot" : "") }));
+      svg.appendChild(el("text", { x: a.x + 56, y: m.y + 3.5, "class": "msg lab" + (hot ? " hot" : "") }, m.label));
+      return;
+    }
+    var from = actorById(m.from), to = actorById(m.to);
+    var dirSign = to.x > from.x ? 1 : -1;
+    var x1 = from.x, x2 = to.x - dirSign * 6;
+    svg.appendChild(el("path", { d: "M" + x1 + "," + m.y + " L" + x2 + "," + m.y, "class": "glow" + (hot ? " on" : "") }));
+    var d = "M" + x1 + "," + m.y + " L" + x2 + "," + m.y +
+            " M" + x2 + "," + m.y + " L" + (x2 - dirSign * 9) + "," + (m.y - 5) +
+            " M" + x2 + "," + m.y + " L" + (x2 - dirSign * 9) + "," + (m.y + 5);
+    var path = el("path", { d: d, "class": "msg" + (hot ? " hot" : "") });
+    if (!hot) path.setAttribute("stroke-dasharray", "4 4");
+    svg.appendChild(path);
+    svg.appendChild(el("text", { x: (x1 + x2) / 2, y: m.y - 6, "text-anchor": "middle",
+      "class": "msg lab" + (hot ? " hot" : "") }, m.label));
+  });
+
+  var s = MSGS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">第 ' + (cur + 1) + ' 步 · ' + s.label.replace(/&lt;/g, "<").replace(/&gt;/g, ">") + "</div>" +
+    '<div class="body">' + s.note + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = MSGS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === MSGS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < MSGS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  actors: ACTORS, messages: MSGS,
+  set: function (i) { cur = Math.max(0, Math.min(MSGS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

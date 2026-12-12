@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从 sequence_create_materialized_view 到 dataflow 装上集群</title>
+<!-- viz: project=materialize feature=sequence-create-materialized-view
+     source: src/adapter/src/coord/sequencer/inner/create_materialized_view.rs#create_materialized_view_finish
+     kind: sequence-diagram
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --coord:#e8eef7;--coord-line:#9db2d2;--pool:#fdf3e7;--pool-line:#d9b98a;
+    --ctl:#eef4f2;--ctl-line:#b8ccc6;--hot:#176b55;--cat:#f2eaf7;--cat-line:#bda0cc;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .lane-lab{font-size:10.5px;font-weight:700;fill:#2c4643}
+  .lane-sub{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .lifeline{stroke:#d6e2df;stroke-width:1;stroke-dasharray:4 4}
+  .msg{stroke:#8fb3ac;stroke-width:1.6;fill:none}
+  .msg.hot{stroke:var(--hot);stroke-width:2.6}
+  .msg.ret{stroke-dasharray:5 3}
+  .msg-lab{font-size:9px;fill:#5d716e;font-family:Consolas,monospace;
+           paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}
+  .msg-lab.hot{fill:#0d4f3e;font-weight:700}
+  .tick{stroke:#e8efee;stroke-width:1}
+  .tick-lab{font-size:9px;fill:#9aa9a7;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>从 sequence_create_materialized_view 到 dataflow 装上集群</h2>
+<div class="sub">四条泳道：协调器线程（coord）、阻塞线程池（pool）、catalog、storage/compute controller。注意阶段之间走的是内部消息队列，不是 await 链。</div>
+<svg id="seq" viewBox="0 0 880 430"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <button type="button" id="play">自动播</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">9</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  实线=调用/下发，虚线=返回/回传。<b>横向位置就是时间顺序</b>，同一列上的箭头共享一次阶段跳转。
+  「回协调器」那一步画的是 <code>Message::CreateMaterializedViewStageReady</code> 重新进入 <code>sequence_staged</code>——
+  这正是 <code>PlanValidity::check</code> 必须每轮都跑的原因。
+</div>
+
+<script>
+var LANES = [
+  { id: "coord", x: 96,  name: "协调器线程", sub: "Coordinator", tint: "#f3f7fc" },
+  { id: "pool",  x: 330, name: "阻塞线程池", sub: "spawn_blocking", tint: "#fdf7ee" },
+  { id: "cat",   x: 556, name: "catalog",    sub: "durable + memory", tint: "#f7f4fa" },
+  { id: "ctl",   x: 760, name: "storage / compute", sub: "controllers", tint: "#f3f8f5" }
+];
+
+// from/to 是 lane id；t 是纵向位置（越大越晚）；ret 表示虚线返回
+var MSGS = [
+  { from: "coord", to: "coord", t: 60,  label: "validate() 四道检查", self: true },
+  { from: "coord", to: "pool",  t: 108, label: "spawn_blocking(optimize)" },
+  { from: "pool",  to: "pool",  t: 152, label: "local MIR → global MIR → global LIR", self: true },
+  { from: "pool",  to: "coord", t: 200, label: "Message::…StageReady", ret: true },
+  { from: "coord", to: "coord", t: 240, label: "validity.check() 再查一遍", self: true },
+  { from: "coord", to: "cat",   t: 288, label: "cache_expressions() await" },
+  { from: "coord", to: "cat",   t: 336, label: "CreateItem + DropObjects 落盘" },
+  { from: "coord", to: "ctl",   t: 380, label: "create_collections / ship_dataflow", cross: true }
+];
+
+var STEPS = [
+  { m: 0, title: "校验：四道检查，catalog 不动", body: "sequence_create_materialized_view 的第一句就是 create_materialized_view_validate。时间线、log 依赖、system 列歧义、REFRESH AT 可读性全部在这一步。失败就走 return_if_err! 直接 retire，连 id 都不分配。", sym: "let stage = return_if_err!(self.create_materialized_view_validate(..), ctx);" },
+  { m: 1, title: "把优化扔进线程池", body: "create_materialized_view_optimize 先 allocate_user_id 拿到 item_id 与 global_id，再构造优化器，返回 StageResult::Handle(spawn_blocking(...))。协调器线程到这里就撒手了——它会去处理别的连接。", sym: "StageResult::Handle(mz_ore::task::spawn_blocking(|| \"optimize create materialized view\", move || { .. }))" },
+  { m: 2, title: "线程池里跑三级流水线", body: "每段都包在 catch_unwind_optimize 里，把优化器 panic 转成 OptimizerError。三级产出是本地 MIR、全局 MIR（带 dataflow 描述）、全局 LIR（物理计划）。错误按 explain_ctx 三分支：真建对象直接失败，EXPLAIN BROKEN 降级继续，普通 EXPLAIN 也失败。", sym: "let local_mir_plan = optimizer.catch_unwind_optimize(raw_expr)?;" },
+  { m: 3, title: "回协调器：走的是内部消息队列", body: "handle_spawn 里 spawn 一个小任务，tokio::select! 在『优化完成』与『取消信号变真』之间选。完成就调回调把 Message::CreateMaterializedViewStageReady { ctx, span, stage } 发回内部命令队列；message_handler 收到之后又调一次 sequence_staged。所以这不是 await 链，是真的跨消息跳转。", sym: "let _ = internal_cmd_tx.send(next.message(ctx, parent_span));" },
+  { m: 4, title: "每轮开头先复查世界", body: "sequence_staged 的循环第一句是 stage.validity().check(self.catalog())。因为中间协调器处理过多少别的事都不知道，依赖可能已经被 DROP、集群可能已经被改。transient_revision 没变就直接返回，变了才逐个 try_get_entry。", sym: "return_if_err!(stage.validity().check(self.catalog()), ctx);" },
+  { m: 5, title: "先把表达式缓存写进去，再开事务", body: "cache_expressions 在 catalog 事务之前调用并 await。这样任何其他进程（或本进程后续的 bootstrap）在条目变得可见的那一刻，就已经能看到缓存的计划与渲染好的 notice。它内部会把 as_of / until 清空，因为缓存 timestamp selection 的结果几乎一定是错的。", sym: "self.catalog().cache_expressions(global_id, Some(local_mir_for_cache), ..).await;" },
+  { m: 6, title: "一个事务里同时删旧建新", body: "ops 只有两条：DropObjects{ cascade: false } 在前、CreateItem 在后。顺序有意义——替换场景下两个条目可能同名字，先删后建才过得了唯一性检查。drop_ids 在规划阶段已经算全了『被替换对象 + 它的依赖者』，所以不需要级联。", sym: "let ops = vec![catalog::Op::DropObjects { .. }, catalog::Op::CreateItem { .. }];" },
+  { m: 7, title: "副作用里把数据流装上集群", body: "catalog_transact_with_side_effects 先把 ops 落盘，再 apply_catalog_implications（失败了 expect panic，不回滚），然后并行 join『副作用 future』与『内置表更新 future』。副作用闭包里按序做五件事：挂计划、写 metainfo、装三个前沿、create_collections、下发 dataflow 并 allow_writes。", sym: "futures::future::join(side_effects_fut, table_updates).await;" },
+  { m: 8, title: "成功之后才发 notice", body: "事务 Ok 才 emit_raw_optimizer_notices_to_user，然后用用户会话的 humanizer 渲染。持久那份早在事务之前就用系统会话渲染好了。失败的话用户看不到任何关于这个对象的提示——因为它根本没建成。", sym: "Err(AdapterError::Catalog(.. ItemAlreadyExists(_, _))) if if_not_exists => { .. }" }
+];
+
+var svg = document.getElementById("seq");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0, timer = null;
+var TOP = 78;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function laneById(id) {
+  for (var i = 0; i < LANES.length; i++) if (LANES[i].id === id) return LANES[i];
+  return null;
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var hotMsg = STEPS[cur].m;
+  var bottom = TOP + MSGS[MSGS.length - 1].t + 34;
+  svg.setAttribute("viewBox", "0 0 880 " + (bottom + 8));
+
+  // 泳道头
+  LANES.forEach(function (l) {
+    var g = el("g");
+    g.appendChild(el("rect", { x: l.x - 84, y: 54, width: 168, height: bottom - 62, rx: 6,
+                               fill: l.tint, stroke: "none" }));
+    g.appendChild(el("rect", { x: l.x - 78, y: 6, width: 156, height: 44, rx: 7,
+                               fill: "#f7faf9", stroke: "#b8ccc6", "stroke-width": 1.3 }));
+    g.appendChild(el("text", { x: l.x, y: 26, "text-anchor": "middle", "class": "lane-lab" }, l.name));
+    g.appendChild(el("text", { x: l.x, y: 41, "text-anchor": "middle", "class": "lane-sub" }, l.sub));
+    svg.appendChild(g);
+    svg.appendChild(el("line", { x1: l.x, y1: 54, x2: l.x, y2: bottom, "class": "lifeline" }));
+  });
+
+  // 时间刻度
+  for (var t = 80; t <= bottom - 10; t += 40) {
+    svg.appendChild(el("line", { x1: 20, y1: t, x2: 862, y2: t, "class": "tick" }));
+    svg.appendChild(el("text", { x: 22, y: t - 3, "class": "tick-lab" }, "t" + (t / 40 | 0)));
+  }
+
+  // 消息
+  MSGS.forEach(function (m, i) {
+    var a = laneById(m.from), b = laneById(m.to);
+    var isHot = i === hotMsg;
+    var y = TOP + m.t;
+    if (m.self) {
+      var p = el("path", { d: "M" + (a.x + 30) + "," + y + " q34,-18 0,-34 q-34,-16 0,-30",
+                           "class": "msg" + (isHot ? " hot" : ""), "stroke-dasharray": "0" });
+      svg.appendChild(p);
+      svg.appendChild(el("text", { x: a.x + 42, y: y - 24,
+        "class": "msg-lab" + (isHot ? " hot" : "") }, m.label));
+      return;
+    }
+    var x1 = a.x, x2 = b.x;
+    var dir = x2 > x1 ? 1 : -1;
+    var path = el("line", { x1: x1, y1: y, x2: x2 - dir * 8, y2: y,
+      "class": "msg" + (isHot ? " hot" : "") + (m.ret ? " ret" : "") });
+    svg.appendChild(path);
+    // 箭头
+    svg.appendChild(el("path", { d: "M" + (x2 - dir * 8) + "," + y +
+      " l" + (-dir * 9) + ",-4.5 l0,9 z", fill: isHot ? "#176b55" : "#8fb3ac" }));
+    svg.appendChild(el("text", { x: (x1 + x2) / 2, y: y - 6, "text-anchor": "middle",
+      "class": "msg-lab" + (isHot ? " hot" : "") }, m.label));
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+function stopPlay() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("play").textContent = "自动播";
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  stopPlay(); if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopPlay(); if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopPlay(); cur = 0; render();
+});
+document.getElementById("play").addEventListener("click", function () {
+  if (timer) { stopPlay(); return; }
+  document.getElementById("play").textContent = "暂停";
+  timer = setInterval(function () {
+    if (cur < STEPS.length - 1) { cur++; render(); }
+    else { stopPlay(); }
+  }, 1900);
+});
+
+render();
+window.__viz = {
+  lanes: LANES, messages: MSGS, steps: STEPS,
+  set: function (i) { stopPlay(); cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; },
+  play: function () { document.getElementById("play").click(); }
+};
+</script>
+</body>
+</html>

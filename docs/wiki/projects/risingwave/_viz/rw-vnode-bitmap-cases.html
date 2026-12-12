@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有 vnode_bitmap 与无 vnode_bitmap 的上下文差异</title>
+<!-- viz: project=risingwave feature=actor-context-vnode-count
+     source: src/stream/src/executor/actor.rs#vnode_count
+     source: src/stream/src/task/actor_manager.rs#actor_vnode_bitmap
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#78838e;--line:#e1e7ec;--bg:#fff;--paper:#f7f9fb;
+    --with:#dbe8f2;--without:#f6e3cb;--on:#2f6f8f;--off:#d7dde3;--hot:#d98346;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 9px;background:#fff;color:#3a4952;cursor:pointer}
+  button:hover{border-color:#a9c8d9}
+  button.on{background:#eaf2f7;border-color:#8fb8cd;color:#1d4a5f;font-weight:600}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .side{border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#fff}
+  .side .hd{padding:7px 10px;border-bottom:1px solid var(--line);font-size:11.5px;
+            font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  .side.a .hd{background:#eef4f9;color:#245c78}
+  .side.b .hd{background:#fdf4e9;color:#8a5a25}
+  .side .hd .sm{font-weight:400;font-size:10px;color:var(--muted);font-family:Consolas,monospace}
+  .body{padding:10px}
+
+  .bits{display:flex;gap:2px;flex-wrap:wrap;margin:7px 0 9px}
+  .bit{width:11px;height:15px;border-radius:2px;background:var(--off);position:relative}
+  .bit.set{background:var(--on)}
+  .bit.set.b{background:#c9803f}
+  .bit.single{width:22px;background:#c9803f}
+
+  .kv{border:1px solid var(--line);border-radius:7px;overflow:hidden;font-size:11.5px}
+  .kv .r{display:grid;grid-template-columns:1fr 1.1fr;border-bottom:1px solid #eef2f5}
+  .kv .r:last-child{border-bottom:0}
+  .kv .r>div{padding:5px 8px}
+  .kv .k{font-family:Consolas,monospace;font-size:10.5px;color:#3a697f;background:var(--paper)}
+  .kv .v{font-size:11.5px}
+  .kv .v.calc{background:#fdf6ef;font-weight:600;color:#8a5a25}
+  .kv .v.dim{color:#9aa5ae}
+  .kv .v .note{display:block;font-size:10px;color:var(--muted);font-weight:400}
+
+  .formula{margin-top:10px;font:10.5px/1.6 Consolas,monospace;background:#fff;
+           border:1px solid var(--line);border-radius:6px;padding:6px 8px;color:#4a5a66;
+           white-space:pre-wrap}
+  .res{margin-top:9px;border-radius:7px;padding:7px 9px;font-size:11.5px;line-height:1.6}
+  .res.a{background:#eef4f9;color:#245c78;border:1px solid #cfe1ec}
+  .res.b{background:#fdf4e9;color:#8a5a25;border:1px solid #f0dcbf}
+  .res b{font-size:13px}
+
+  .steps{margin-top:13px;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .steps .hd{padding:6px 10px;background:var(--paper);border-bottom:1px solid var(--line);
+             font-size:11px;color:#3a697f;font-family:Consolas,monospace}
+  .step{display:grid;grid-template-columns:26px 1fr;border-bottom:1px solid #eef2f5;font-size:11.5px}
+  .step:last-child{border-bottom:0}
+  .step .n{display:flex;align-items:center;justify-content:center;background:var(--paper);
+           color:#8b969f;font-family:Consolas,monospace;font-size:10.5px;border-right:1px solid #eef2f5}
+  .step .c{padding:6px 10px}
+  .step.cur{background:#fdf6ef}
+  .step.cur .n{background:#f8e6cf;color:#8a5a25;font-weight:700}
+  .step .c .why{color:var(--muted);font-size:10.5px;display:block;margin-top:2px}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8b969f;line-height:1.7}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>有 vnode_bitmap 与无 vnode_bitmap —— 两条路径差在哪</h2>
+<div class="sub">左右并排看同一个 fragment 的两种 actor。左侧 <code>Some(位图)</code>：<code>len()</code> 得 <b>256</b>。右侧 <code>None</code>：<code>map_or</code> 给 <b>1</b>。拖动下方步进看每一步谁在变。</div>
+
+<div class="toolbar">
+  <label>步进</label>
+  <button type="button" data-step="0">0 原始消息</button>
+  <button type="button" data-step="1">1 解码位图</button>
+  <button type="button" data-step="2">2 取长度 / 兜底</button>
+  <button type="button" data-step="3">3 上下文定型</button>
+  <button type="button" data-step="4">4 哈希落格</button>
+</div>
+
+<div class="pair">
+  <div class="side a">
+    <div class="hd"><span>哈希分片 actor</span><span class="sm" id="hA">vnode_bitmap = Some(Buffer)</span></div>
+    <div class="body">
+      <div class="bits" id="bitsA"></div>
+      <div class="kv" id="kvA"></div>
+      <div class="formula" id="fA"></div>
+      <div class="res a" id="rA"></div>
+    </div>
+  </div>
+  <div class="side b">
+    <div class="hd"><span>单例 actor（广播 / source / sink）</span><span class="sm" id="hB">vnode_bitmap = None</span></div>
+    <div class="body">
+      <div class="bits" id="bitsB"></div>
+      <div class="kv" id="kvB"></div>
+      <div class="formula" id="fB"></div>
+      <div class="res b" id="rB"></div>
+    </div>
+  </div>
+</div>
+
+<div class="steps" id="steps"><div class="hd">五步：谁在哪一步算出 vnode_count</div><div id="stepList"></div></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：<code>map_or(1)</code> 不是「特殊值」，它就是普通的 1 —— 三处独立的 1 必须一致（<code>map_or(1)</code>、<code>Bitmap::singleton()</code> 的 <code>num_bits=1</code>、meta 侧 <code>Distribution::Singleton =&gt; 1</code>），因为 <code>SINGLETON_VNODE</code> 就是 0 号虚拟节点，长度 1 的位图正好只装它一个。
+</div>
+
+<script>
+(function () {
+  var N = 256;      // 这个 fragment 的总 vnode 数（Hash(256)）
+  var SET = 128;    // 左侧 actor 负责的格数
+
+  var STEPS = [
+    { n:0, t:"meta 侧建 StreamActor：位图 256 位、128 位置位",
+      why:"ActorMapping::to_bitmaps() 按 hash_mapping 生成每 actor 一张；单例 actor 这里直接是 None" },
+    { n:1, t:"to_protobuf：编码成 common.Buffer，首字节存 num_bits % 8",
+      why:"左侧 body 长度 = 256/8 + 1 = 33 字节；右侧整个字段是 None，一个字节都不占" },
+    { n:2, t:"compute 侧解码：Bitmap::from(&PbBuffer) 反算 num_bits",
+      why:"左侧 (33-1)*8 - ((8-0)%8) = 256；右侧不走解码，直接 map_or 的常量分支" },
+    { n:3, t:"ActorContext::create 定型：vnode_count = 256 / 1",
+      why:"右侧还要配 actor_vnode_bitmap 返回的 Bitmap::singleton()，长度 1、0 号位置位、bits=None" },
+    { n:4, t:"首条数据：hash % vnode_count，落到 0..255 / 恒为 0",
+      why:"右侧 hash % 1 == 0 == SINGLETON_VNODE，全部数据压在同一格" }
+  ];
+
+  var state = { step: 2 };
+
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+  function bitsHtml(){
+    var out = "";
+    for (var i=0;i<N;i+=8){
+      // 只画 32 个代表位，避免 256 个 div 太宽
+    }
+    // 用 32 个方块代表 256 位（每块 8 位）
+    for (var g=0; g<32; g++){
+      var isSet = g < 16;  // 前一半 = 128 位置位
+      out += '<i class="bit'+(isSet?' set':'')+'"></i>';
+    }
+    return '<span style="font-size:10px;color:#8b969f;font-family:Consolas,monospace;' +
+           'margin-right:4px">256 位 = 32 方块 × 8 · 深色 128 位置位</span><br>' + out;
+  }
+
+  function kv(rows){
+    return rows.map(function(r){
+      return '<div class="r"><div class="k">'+esc(r[0])+'</div>' +
+             '<div class="v '+(r[2]||"")+'">'+esc(r[1])+
+             (r[3]?'<span class="note">'+esc(r[3])+'</span>':'')+'</div></div>';
+    }).join("");
+  }
+
+  function render(){
+    var s = state.step;
+
+    document.getElementById("bitsA").innerHTML = (s>=1?bitsHtml():'<span style="font-size:10.5px;color:#8b969f">尚未编码</span>');
+    document.getElementById("bitsB").innerHTML = s>=3
+      ? '<i class="bit single set b"></i><span style="font-size:10px;color:#8b969f;' +
+        'font-family:Consolas,monospace;margin-left:6px">长度 1 · 0 号位置位 · bits = None</span>'
+      : '<span style="font-size:10.5px;color:#8b969f">'+ (s>=1?'None（字段不存在）':'尚未编码') +'</span>';
+
+    document.getElementById("kvA").innerHTML = kv([
+      ["num_bits", s>=2 ? "256" : (s>=1?"（待反算）":"—"), s>=2?"calc":"", "位图总长 = 总 vnode 数"],
+      ["count_ones", s>=2 ? "128" : "—", "", "置位个数 = 我负责 128 个"],
+      ["bits", s>=2 ? "Some(32 字)" : "—", "", "非全 0 也非全 1，必须真存"],
+      ["ActorContext.vnode_count", s>=3 ? "256" : "—", s>=3?"calc":"", "取的是 num_bits，不是 count_ones"]
+    ]);
+
+    document.getElementById("kvB").innerHTML = kv([
+      ["num_bits", s>=3 ? "1" : "—", s>=3?"calc":"", "Bitmap::singleton() 的长度"],
+      ["count_ones", s>=3 ? "1" : "—", "", "唯一那一格 = SINGLETON_VNODE = 0"],
+      ["bits", s>=3 ? "None" : "—", "", "全 1 时按优化不存位数据"],
+      ["ActorContext.vnode_count", s>=3 ? "1" : "—", s>=3?"calc":"", "map_or(1) 的常量分支"]
+    ]);
+
+    document.getElementById("fA").textContent =
+      "vnode_count: stream_actor.vnode_bitmap.as_ref()\n" +
+      "    .map_or(1, |b| Bitmap::from(b).len())\n" +
+      "// Some 分支 → 解码 → len() = num_bits = " + (s>=2?"256":"?");
+    document.getElementById("fB").textContent =
+      "vnode_count: stream_actor.vnode_bitmap.as_ref()\n" +
+      "    .map_or(1, |b| Bitmap::from(b).len())\n" +
+      "// None 分支 → 常量 1（不进解码）";
+
+    document.getElementById("rA").innerHTML = s>=4
+      ? '每行 key 前缀 = <b>hash(key) % 256</b> ∈ 0..255<br>这个 actor 只处理落在自己 128 格里的行'
+      : 'vnode_count = <b>256</b>（总格数）· 我负责 <b>128</b> 格';
+    document.getElementById("rB").innerHTML = s>=4
+      ? '每行 key 前缀 = <b>hash(key) % 1</b> ≡ 0<br>全部数据落在 0 号虚拟节点，不分片'
+      : 'vnode_count = <b>1</b> · 我负责 <b>1</b> 格（0 号）';
+
+    document.getElementById("stepList").innerHTML = STEPS.map(function(x){
+      return '<div class="step'+(x.n===s?" cur":"")+'" data-n="'+x.n+'">' +
+             '<div class="n">'+x.n+'</div>' +
+             '<div class="c">'+esc(x.t)+'<span class="why">'+esc(x.why)+'</span></div></div>';
+    }).join("");
+    Array.prototype.forEach.call(document.querySelectorAll(".step"), function(el){
+      el.addEventListener("click", function(){ state.step = parseInt(el.dataset.n,10); render(); });
+    });
+
+    Array.prototype.forEach.call(document.querySelectorAll(".toolbar button"), function(b){
+      if (parseInt(b.dataset.step,10) === s) b.classList.add("on"); else b.classList.remove("on");
+    });
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll(".toolbar button"), function(b){
+    b.addEventListener("click", function(){ state.step = parseInt(b.dataset.step,10); render(); });
+  });
+
+  render();
+
+  window.__viz = {
+    vnodes: N, owned: SET, state: state,
+    steps: STEPS,
+    goto: function(n){ state.step = n; render(); return STEPS[n]; },
+    explain: function(){
+      return {
+        withBitmap: { num_bits: N, count_ones: SET, vnode_count: N,
+          note: "vnode_count 取 len()=num_bits，不是 count_ones" },
+        withoutBitmap: { num_bits: 1, count_ones: 1, bits: null, vnode_count: 1,
+          note: "map_or(1) + Bitmap::singleton()，SINGLETON_VNODE=0" },
+        hashRule: "vnode = crc32(key) % vnode_count"
+      };
+    }
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ActorContext、FragmentId 与 LocalBarrierManager 的持有关系</title>
+<!-- viz: project=risingwave feature=actor-context-vnode-count
+     source: src/stream/src/executor/actor.rs#Actor
+     source: src/stream/src/task/barrier_manager/mod.rs#LocalBarrierManager
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#78838e;--line:#e1e7ec;--bg:#fff;--paper:#f7f9fb;
+    --ctx:#dbe8f2;--actor:#e6efe8;--barrier:#f6e3cb;--env:#efe7f3;--hot:#d98346;--accent:#2f6f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 9px;background:#fff;color:#3a4952;cursor:pointer}
+  button:hover{border-color:#a9c8d9}
+  button.on{background:#eaf2f7;border-color:#8fb8cd;color:#1d4a5f;font-weight:600}
+
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:
+          linear-gradient(#fbfcfd,#fff);padding:12px;overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+
+  .node{cursor:pointer}
+  .node rect{transition:filter .15s,stroke-width .15s}
+  .node:hover rect{filter:brightness(1.04)}
+  .node.hot rect{stroke:var(--hot);stroke-width:2.5}
+  .node.dim{opacity:.32}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:86px}
+  .detail .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:12px;line-height:1.78}
+  .detail .s{margin-top:8px;font:10.5px/1.55 Consolas,monospace;color:#5c6873;
+             background:#fff;border:1px solid var(--line);border-radius:5px;padding:5px 8px;
+             display:inline-block;white-space:pre-wrap}
+  .legend{display:flex;gap:12px;margin-top:10px;font-size:10.5px;color:#5b6b76;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:3px;border:1px solid #ccd6de}
+  .note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.7}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>上下文带什么、不带什么 —— Actor 的四个字段谁指着谁</h2>
+<div class="sub">点任一节点看它被谁持有。<b>关键否证</b>：<code>LocalBarrierManager</code> 与 <code>ExprContext</code> 挂在 <code>Actor</code> 上，<b>不在</b> <code>ActorContext</code> 里。</div>
+
+<div class="toolbar">
+  <label>追踪</label>
+  <button type="button" data-focus="all" class="on">全图</button>
+  <button type="button" data-focus="ctx">只看上下文</button>
+  <button type="button" data-focus="barrier">barrier 回报通道</button>
+  <button type="button" data-focus="scope">四层 task-local</button>
+</div>
+
+<div class="canvas">
+<svg viewBox="0 0 900 430" role="img" aria-label="Actor 与 ActorContext 持有关系图">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#9fb2c0"/>
+    </marker>
+    <marker id="arh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d98346"/>
+    </marker>
+  </defs>
+
+  <!-- ActorContext 大框 -->
+  <g class="node" data-id="ctx">
+    <rect x="24" y="26" width="336" height="230" rx="10" fill="#eef4f9" stroke="#b9d2e2" stroke-width="1.5"/>
+    <text x="40" y="48" font-family="Consolas,monospace" font-size="13" font-weight="700" fill="#245c78">ActorContext</text>
+    <text x="150" y="48" font-size="10.5" fill="#78838e">Arc，一个 actor 内全算子共享</text>
+    <text x="40" y="72" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">id : ActorId</text>
+    <text x="40" y="92" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">fragment_id : FragmentId</text>
+    <text x="40" y="112" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#8a5a25">vnode_count : usize</text>
+    <text x="40" y="132" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">initial_dispatch_num : usize</text>
+    <text x="40" y="152" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">config : Arc&lt;StreamingConfig&gt;</text>
+    <text x="40" y="172" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">time_zone : Tz</text>
+    <text x="40" y="192" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">initial_upstream_actors : HashMap</text>
+    <text x="40" y="212" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">total_mem_val : Arc&lt;TrAdder&gt;</text>
+    <text x="40" y="232" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">stream_env : StreamEnvironment</text>
+  </g>
+
+  <!-- Actor -->
+  <g class="node" data-id="actor">
+    <rect x="520" y="40" width="330" height="196" rx="10" fill="#f1f7f3" stroke="#b6d3c2" stroke-width="1.5"/>
+    <text x="536" y="62" font-family="Consolas,monospace" font-size="13" font-weight="700" fill="#2f6b4f">Actor&lt;C&gt;</text>
+    <text x="618" y="62" font-size="10.5" fill="#78838e">一个执行单元，四个字段</text>
+    <text x="536" y="88" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">consumer : C</text>
+    <text x="536" y="110" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">subtasks : Vec&lt;SubtaskHandle&gt;</text>
+    <text x="536" y="132" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#245c78">actor_context : ActorContextRef</text>
+    <text x="536" y="154" font-family="Consolas,monospace" font-size="11" fill="#8a5a25">expr_context : ExprContext</text>
+    <text x="536" y="176" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#8a5a25">barrier_manager : LocalBarrierManager</text>
+  </g>
+
+  <!-- 指向线：Actor -> ActorContext -->
+  <line x1="520" y1="128" x2="364" y2="128" stroke="#9fb2c0" stroke-width="1.6" marker-end="url(#ar)" stroke-dasharray="5 3"/>
+  <text x="396" y="120" font-size="10" fill="#6b7681" font-family="Consolas,monospace">holds</text>
+  <text x="372" y="146" font-size="9.5" fill="#8b969f" font-family="Consolas,monospace">Arc::clone</text>
+
+  <!-- ExecutorParams -->
+  <g class="node" data-id="params">
+    <rect x="24" y="292" width="336" height="94" rx="10" fill="#f7f9fb" stroke="#ccd6de" stroke-width="1.5"/>
+    <text x="40" y="314" font-family="Consolas,monospace" font-size="12" font-weight="700" fill="#3a697f">ExecutorParams</text>
+    <text x="40" y="336" font-family="Consolas,monospace" font-size="11" fill="#2c3b45">actor_context : ActorContextRef</text>
+    <text x="40" y="356" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#8a5a25">vnode_bitmap : Bitmap</text>
+    <text x="40" y="376" font-size="10" fill="#78838e">同一份 Buffer 解出的另一半：标量进上下文，集合进这里</text>
+  </g>
+  <line x1="190" y1="292" x2="190" y2="258" stroke="#9fb2c0" stroke-width="1.6" marker-end="url(#ar)" stroke-dasharray="5 3"/>
+
+  <!-- LocalBarrierManager -->
+  <g class="node" data-id="barrier">
+    <rect x="520" y="292" width="330" height="94" rx="10" fill="#fdf6ef" stroke="#e8cbaa" stroke-width="1.5"/>
+    <text x="536" y="314" font-family="Consolas,monospace" font-size="12" font-weight="700" fill="#8a5a25">LocalBarrierManager</text>
+    <text x="536" y="336" font-family="Consolas,monospace" font-size="10.5" fill="#2c3b45">barrier_event_sender : UnboundedSender</text>
+    <text x="536" y="356" font-family="Consolas,monospace" font-size="10.5" fill="#2c3b45">actor_failure_sender : UnboundedSender</text>
+    <text x="536" y="376" font-size="10" fill="#78838e">回报通道：collect(actor_id, &amp;barrier)</text>
+  </g>
+  <line x1="685" y1="292" x2="685" y2="236" stroke="#d98346" stroke-width="1.8" marker-end="url(#arh)"/>
+  <text x="694" y="266" font-size="10" fill="#b4553f" font-family="Consolas,monospace">不在 ctx 里</text>
+
+  <!-- task-local scope -->
+  <g class="node" data-id="scope">
+    <rect x="392" y="292" width="112" height="94" rx="10" fill="#f4eff7" stroke="#d5c4e0" stroke-width="1.5"/>
+    <text x="404" y="314" font-family="Consolas,monospace" font-size="11" font-weight="700" fill="#6b4a83">run 的 scope</text>
+    <text x="404" y="334" font-family="Consolas,monospace" font-size="9.5" fill="#2c3b45">expr_context</text>
+    <text x="404" y="350" font-family="Consolas,monospace" font-size="9.5" fill="#2c3b45">FRAGMENT_ID</text>
+    <text x="404" y="366" font-family="Consolas,monospace" font-size="9.5" font-weight="700" fill="#8a5a25">VNODE_COUNT</text>
+    <text x="404" y="382" font-family="Consolas,monospace" font-size="9.5" fill="#2c3b45">CONFIG</text>
+  </g>
+  <path d="M392 330 C 360 330, 356 220, 356 150" fill="none" stroke="#b9a6c9" stroke-width="1.6" marker-end="url(#ar)" stroke-dasharray="4 3"/>
+</svg>
+</div>
+
+<div class="legend">
+  <span><i class="sw" style="background:#dbe8f2"></i>ActorContext（共享只读）</span>
+  <span><i class="sw" style="background:#e6efe8"></i>Actor 自身字段</span>
+  <span><i class="sw" style="background:#f6e3cb"></i>barrier 回报通道</span>
+  <span><i class="sw" style="background:#efe7f3"></i>task-local 作用域</span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>for_test</code> 能绕开 <code>create</code> 手搓一个上下文 —— 因为上下文不持有 <code>LocalBarrierManager</code>，也不持有 <code>ExprContext</code>。它的全部依赖都是可以假造的（<code>None</code> 的 meta client、<code>for_test</code> 的环境、<code>UTC</code> 时区）；真正需要真环境的两件东西在 <code>Actor</code> 上，构造 <code>Actor</code> 时才注入。
+</div>
+
+<script>
+(function () {
+  var INFO = {
+    ctx: {
+      t:"ActorContext —— 一个 actor 内全算子共享的只读视图",
+      b:"十五个字段里只有 vnode_count 是「算」出来的（位图长度或常量 1），其余是搬或共享。它是 usize 不是 AtomicUsize，也没有 setter：扩缩容换的是 ExecutorParams.vnode_bitmap，不是这个数。要改它只能重建 actor。",
+      s:"pub struct ActorContext {\n    pub id: ActorId,\n    pub fragment_id: FragmentId,\n    pub vnode_count: usize,\n    ...\n}"
+    },
+    actor: {
+      t:"Actor<C> —— 四个字段，只有一个是上下文",
+      b:"consumer 是消息流，subtasks 是后台子任务，actor_context 是共享视图，而 expr_context（时区 + 严格模式）与 barrier_manager 是两个独立字段。run 里把四处的东西分别 scope 进 future：expr_context 进 expr_context_scope，fragment_id 进 FRAGMENT_ID，vnode_count 进 VNODE_COUNT，config 进 CONFIG。",
+      s:"pub struct Actor<C> {\n    consumer: C,\n    subtasks: Vec<SubtaskHandle>,\n    pub actor_context: ActorContextRef,\n    expr_context: ExprContext,\n    barrier_manager: LocalBarrierManager,\n}"
+    },
+    params: {
+      t:"ExecutorParams —— 位图与上下文在这里汇合",
+      b:"create_actor 里两路下发：ActorContext::create 里取位图长度得 vnode_count，actor_vnode_bitmap 里把同一份 Buffer 解成整张位图。前者进上下文（标量），后者进 ExecutorParams（集合），然后一起流向每个 executor。所以「总格数」和「我负责哪些格」从同一个函数出发，走两条不同的字段。",
+      s:"let actor_context = ActorContext::create(&actor, fragment_id, ...);\nlet vnode_bitmap = actor_vnode_bitmap(&actor);"
+    },
+    barrier: {
+      t:"LocalBarrierManager —— 不在上下文里，这是有意的",
+      b:"run_consumer 里那句 self.barrier_manager.collect(id, &barrier) 走的是 Actor 自己的字段。上下文里与「图」相关的只有 fragment_id 和 stream_env。把 barrier manager 塞进上下文会让「上下文可以被单独构造」这个前提失效 —— 而 for_test 正是靠这个前提工作的。",
+      s:"// Actor::run_consumer 里\nself.barrier_manager.collect(id, &barrier);\n// 注意是 self.barrier_manager，不是 self.actor_context.*"
+    },
+    scope: {
+      t:"四层 task-local —— vnode_count 唯一的运行时出口",
+      b:"run 里依次包四层 scope，VNODE_COUNT 是其中之一。表达式层求值 vnode(...) 时调 expr_context::vnode_count()，那就是 VNODE_COUNT::try_with。好处是 compute_chunk(chunk, keys, vnode_count) 这条链上每一层都不用多一个 usize 参数；代价是隐式，忘了 scope 就会拿到 Err 而不是静默算错。",
+      s:"let run = expr_context_scope(expr_context, run);\nlet run = FRAGMENT_ID::scope(fragment_id, run);\nlet run = VNODE_COUNT::scope(vnode_count, run);\nlet run = CONFIG.scope(config, run);"
+    }
+  };
+
+  var FOCUS = {
+    all: null,
+    ctx: ["ctx","params"],
+    barrier: ["barrier","actor"],
+    scope: ["scope","ctx"]
+  };
+
+  var state = { cur:"ctx", focus:"all" };
+
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+  function render(){
+    var f = FOCUS[state.focus];
+    Array.prototype.forEach.call(document.querySelectorAll(".node"), function(g){
+      var id = g.dataset.id;
+      g.classList.toggle("hot", id === state.cur);
+      g.classList.toggle("dim", !!(f && f.indexOf(id) < 0));
+    });
+    var i = INFO[state.cur] || INFO.ctx;
+    document.getElementById("detail").innerHTML =
+      '<div class="t">'+esc(i.t)+'</div><div class="b">'+esc(i.b)+'</div>' +
+      '<div class="s">'+esc(i.s)+'</div>';
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll(".node"), function(g){
+    g.addEventListener("click", function(){ state.cur = g.dataset.id; render(); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".toolbar button"), function(b){
+    b.addEventListener("click", function(){
+      Array.prototype.forEach.call(document.querySelectorAll(".toolbar button"), function(x){
+        x.classList.remove("on");
+      });
+      b.classList.add("on");
+      state.focus = b.dataset.focus;
+      render();
+    });
+  });
+
+  render();
+
+  window.__viz = {
+    info: INFO, state: state,
+    select: function(id){ state.cur = id; render(); return INFO[id]; },
+    focus: function(k){ state.focus = k; render(); return FOCUS[k]; },
+    ownership: function(){
+      return {
+        onContext: ["id","fragment_id","vnode_count","initial_dispatch_num","config","time_zone","stream_env"],
+        onActor: ["consumer","subtasks","actor_context","expr_context","barrier_manager"],
+        notOnContext: ["expr_context","barrier_manager"]
+      };
+    }
+  };
+})();
+</script>
+</body>
+</html>

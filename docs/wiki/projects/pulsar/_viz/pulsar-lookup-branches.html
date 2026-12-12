@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 lookup 的分支地图</title>
+<!-- viz: project=pulsar feature=handle-lookup-topic
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java#handleLookup
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/lookup/TopicLookupBase.java#lookupErrorResponse
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --ok:#2f7d5f;--redir:#2f6f9a;--err:#b34733;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-end rect{stroke-width:1.6}
+  .n-end.ok rect{fill:#e4f1ea;stroke:#8fbfa8}
+  .n-end.ok text{fill:var(--ok);font-weight:700}
+  .n-end.redir rect{fill:#e6eef6;stroke:#9bb8d1}
+  .n-end.redir text{fill:var(--redir);font-weight:700}
+  .n-end.err rect{fill:#f8e8e4;stroke:#d9a99b}
+  .n-end.err text{fill:var(--err);font-weight:700}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 2px rgba(23,107,85,.28))}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.hot{fill:var(--hot);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .code{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                 display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>七道判定，三条出口</h2>
+<div class="sub">每一步只判一件事；任一条走错，客户端拿到的错误码就完全变样。下方三个终态是仅有的三种回包形态。</div>
+<svg id="flow" viewBox="0 0 860 470" role="img" aria-label="lookup 分支流程图"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读法</b>：橙色菱形是判定，绿色圆角是入口/出口。每一步只高亮一个节点与它的出边，
+  这样「这条失败分支是从哪一步掉出去的」一眼可见。
+</div>
+
+<script>
+var NODES = [
+  { id: "in",   kind: "term", x: 40,  y: 26,  w: 132, h: 38, text: "CommandLookupTopic" },
+  { id: "d1",   kind: "dec",  x: 34,  y: 88,  w: 144, h: 52, text: "state == Connected ?" },
+  { id: "d2",   kind: "dec",  x: 34,  y: 166, w: 144, h: 52, text: "topic 名可解析 ?" },
+  { id: "d3",   kind: "dec",  x: 34,  y: 244, w: 144, h: 52, text: "isRunning() ?" },
+  { id: "d4",   kind: "dec",  x: 34,  y: 322, w: 144, h: 52, text: "tryAcquire() 成功 ?" },
+  { id: "d5",   kind: "dec",  x: 222, y: 322, w: 150, h: 52, text: "LOOKUP 权限通过 ?" },
+  { id: "d6",   kind: "dec",  x: 410, y: 322, w: 152, h: 52, text: "本集群是归属集群 ?" },
+  { id: "d7",   kind: "dec",  x: 598, y: 322, w: 148, h: 52, text: "isRedirect() ?" },
+  { id: "ok",   kind: "end",  x: 590, y: 404, w: 156, h: 44, text: "Connect : owner 地址", style: "ok" },
+  { id: "rd",   kind: "end",  x: 410, y: 404, w: 152, h: 44, text: "Redirect : 下一跳", style: "redir" },
+  { id: "e1",   kind: "end",  x: 210, y: 404, w: 152, h: 44, text: "Failed : TooManyRequests", style: "err" },
+  { id: "e2",   kind: "end",  x: 210, y: 244, w: 152, h: 44, text: "Failed : 错误码", style: "err" }
+];
+
+var EDGES = [
+  { from: "in", to: "d1", kind: "normal" },
+  { from: "d1", to: "d2", kind: "yes" },
+  { from: "d1", to: "e2", kind: "no", label: "否 → 断连", curve: 60 },
+  { from: "d2", to: "d3", kind: "yes" },
+  { from: "d2", to: "e2", kind: "no", label: "否 → InvalidTopicName" },
+  { from: "d3", to: "d4", kind: "yes" },
+  { from: "d3", to: "e2", kind: "no", label: "否 → ServiceNotReady" },
+  { from: "d4", to: "d5", kind: "yes", label: "是" },
+  { from: "d4", to: "e1", kind: "no", label: "否" },
+  { from: "d5", to: "d6", kind: "yes", label: "是" },
+  { from: "d5", to: "e1", kind: "no", label: "否 → AuthorizationError" },
+  { from: "d6", to: "d7", kind: "yes", label: "是，查归属" },
+  { from: "d6", to: "rd", kind: "no", label: "否，跨集群" },
+  { from: "d7", to: "rd", kind: "yes", label: "是" },
+  { from: "d7", to: "ok", kind: "no", label: "否" }
+];
+
+var STEPS = [
+  { node: "d1", title: "第一关：握手了吗", body: "checkArgument 失败不是业务错误，是协议违规——exceptionCaught 会把这条连接置为 Failed 并关闭，客户端连错误码都收不到。", code: "checkArgument(state == State.Connected)" },
+  { node: "d2", title: "第二关：topic 名能解析吗", body: "validateTopicName 用 TopicName.get 解析；scalable topic 被禁用时也在这里判非法。它自己写响应并返回 null，调用方见到 null 直接 return。", code: "writeAndFlush(newLookupErrorResponse(ServerError.InvalidTopicName, ...))" },
+  { node: "d3", title: "第三关：broker 活着吗", body: "isRunning() 为假时回 ServiceNotReady，客户端会退避后重新 lookup——不是换一台，是等这台起来。", code: "if (!this.service.getPulsar().isRunning()) { ... ServiceNotReady ... }" },
+  { node: "d4", title: "第四关：限流许可", body: "tryAcquire 而不是 acquire：绝不让 Netty 事件循环线程阻塞。抢不到立刻回 TooManyRequests，让客户端退避。", code: "final Semaphore lookupSemaphore = service.getLookupRequestSemaphore();" },
+  { node: "d5", title: "第五关：鉴权", body: "鉴权在查归属之前。无权限者拿不到 Redirect 与 TopicNotFound 的区别，也就无法用错误码反推 topic 是否存在。", code: "authorizeTopicLookup(topicName, requestId)" },
+  { node: "d6", title: "第六关：归属集群", body: "跨集群短路：checkLocalOrGetPeerReplicationCluster 返回非空就立刻回 Redirect，authoritative 硬编码为 true。然后才查 bundle 归属。", code: "checkLocalOrGetPeerReplicationCluster(pulsarService, topicName.getNamespaceObject(), ...)" },
+  { node: "d7", title: "第七关：Connect 还是 Redirect", body: "isRedirect() 为真回下一跳地址；否则回 Connect 加 owner 地址——注意 owner 可能不是当前这台 broker。", code: "newLookupResponse(url, urlTls, authoritative, LookupType.Connect|Redirect, requestId, proxy)" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var curNode = STEPS[cur].node;
+  var hot = {};
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hot[i] = true; });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hot[i] ? " hot" : "") });
+    if (!hot[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4, "text-anchor": "middle",
+        "class": "edge-lab" + (hot[i] ? " hot" : "") }, e.label));
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var classes = "n-" + n.kind + (n.style ? " " + n.style : "") + (n.id === curNode ? " n-cur" : "");
+    var g = el("g", { "class": classes });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 20, y: n.y, width: n.w - 40, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h,
+        rx: n.kind === "term" ? 14 : 8 }));
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, "text-anchor": "middle" }, n.text));
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">第 ' + (cur + 1) + ' 步 · ' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.code ? '<div class="code">' + s.code.replace(/</g, "&lt;") + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

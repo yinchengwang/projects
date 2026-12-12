@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两段初始化：每一步哪些组件有值、哪些已 start</title>
+<!-- viz: project=artemis feature=active-m-q-server-impl
+     source: artemis-server/src/main/java/org/apache/activemq/artemis/core/server/impl/ActiveMQServerImpl.java#initialisePart1
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e2e9e7;--bg:#fff;--paper:#f7faf9;
+    --none:#f1f4f3;--made:#dbe9f4;--madeLine:#7ba7c9;--started:#b8dcce;--startLine:#3ba17f;
+    --loaded:#f6dfb8;--loadLine:#c8963f;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .phasebar{display:flex;gap:4px;margin-bottom:12px}
+  .ph{flex:1;text-align:center;font-size:10.5px;padding:5px 2px;border-radius:6px;
+      border:1px solid var(--line);background:var(--paper);color:#7b8f8b;transition:all .18s}
+  .ph.on{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .ph.past{background:#cfe3da;border-color:#b6d2c6;color:#2c4a44}
+
+  .grid{display:grid;grid-template-columns:150px 1fr;gap:2px 8px;align-items:center}
+  .rowlab{font-size:10.5px;color:#3c5250;font-family:Consolas,monospace;
+          white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .rowlab.dim{color:#a9b6b3}
+  .cells{display:flex;gap:3px}
+  .cell{height:17px;flex:1;border-radius:3px;background:var(--none);
+        border:1px solid #e7edeb;transition:background .18s,border-color .18s}
+  .cell.made{background:var(--made);border-color:var(--madeLine)}
+  .cell.started{background:var(--started);border-color:var(--startLine)}
+  .cell.loaded{background:var(--loaded);border-color:var(--loadLine)}
+  .cell.now{box-shadow:0 0 0 2px var(--hot) inset}
+
+  .legend{display:flex;gap:14px;margin:10px 0 0;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;
+            border:1px solid #ccc;vertical-align:-1px;margin-right:4px}
+  .legend .l1 i{background:var(--made);border-color:var(--madeLine)}
+  .legend .l2 i{background:var(--started);border-color:var(--startLine)}
+  .legend .l3 i{background:var(--loaded);border-color:var(--loadLine)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两段初始化：每一步哪些组件有值、哪些已经 start</h2>
+<div class="sub">横轴是启动路径的九个时刻，纵轴是 <code>ActiveMQServerImpl</code> 的组件字段。看颜色判状态。</div>
+
+<div class="phasebar" id="phasebar"></div>
+<div class="grid" id="grid"></div>
+
+<div class="legend">
+  <span class="l1"><i></i>已 new 出对象（构造完成，未 start）</span>
+  <span class="l2"><i></i>已 start（在跑）</span>
+  <span class="l3"><i></i>已装载持久数据（journal 灌入）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">9</span> 步 · <span id="phaseName"></span></span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>读法</b>：橙色描边只标这一步真正动了的那几格。注意第 4 步到第 6 步之间，
+  组件全都在跑但没有任何队列绑定——这就是两段初始化之间的那个中间态，也是 <code>createQueue</code>
+  还没法安全调用的窗口。
+</div>
+
+<script>
+// 组件行：按「创建顺序」而不是字母序，这样读者从上到下看到的就是装配顺序。
+var ROWS = [
+  { id: "nodeManager",  label: "nodeManager" },
+  { id: "management",   label: "managementService" },
+  { id: "storage",      label: "storageManager" },
+  { id: "paging",       label: "pagingManager" },
+  { id: "queueFactory", label: "queueFactory" },
+  { id: "postOffice",   label: "postOffice" },
+  { id: "cluster",      label: "clusterManager" },
+  { id: "federation",   label: "federationManager" },
+  { id: "remoting",     label: "remotingService" },
+  { id: "activation",   label: "activation" },
+  { id: "protocols",    label: "protocolServices" },
+  { id: "acceptors",    label: "acceptors" }
+];
+
+// 每一步：phase 阶段名 / d 增量状态 / title 标题 / body 说明 / sym 源码符号
+var STEPS = [
+  {
+    phase: "internalStart 前段",
+    title: "① 线程资源与致命错误探测器",
+    body: "initializeExecutorServices 建 threadPool 与 scheduledPool，initializeCriticalAnalyzer 建 IO 看门狗。这两样必须先于任何组件，因为组件构造函数要拿它们；storageManager 创建时还会 getCriticalAnalyzer().add(journal) 把自己挂上去。",
+    sym: "initializeExecutorServices() / initializeCriticalAnalyzer()",
+    d: {}
+  },
+  {
+    phase: "internalStart 中段",
+    title: "② 节点身份与锁协调器",
+    body: "checkJournalDirectory 确认日志目录可用，configureJdbcNetworkTimeout 顺带建好 JDBC 连接提供者，然后 createNodeManager 并 nodeManager.start()。失败时会先 stopTheServer(true) 再抛异常——节点管理器起不来时前面那些线程池还在跑，不收拾就是泄漏。createLockCoordinators 只建协调器对象、不开始轮询锁。",
+    sym: "nodeManager.start() / createLockCoordinators()",
+    d: { nodeManager: "started" }
+  },
+  {
+    phase: "internalStart 后段",
+    title: "③ 选定一个 Activation",
+    body: "haPolicy 决定造哪种 Activation：非备份走 createActivation(this, false, ...)；备份则共享存储传 false、非共享存储把 wasPrimary 传进去。isWaitForActivation 为真就当场 activation.run()，否则 new ActivationThread(...).start() 后立刻返回。",
+    sym: "haPolicy.createActivation(this, false, activationParams, ioCriticalErrorListener)",
+    d: { activation: "made" }
+  },
+  {
+    phase: "initialisePart1 · 造",
+    title: "④ 把组件一个个 new 出来（不 start）",
+    body: "managementService、storageManager（createStorageManager 依持久化开关决定 Journal 还是 Null 实现）、securityStore、queueFactory、pagingManager、resourceManager、postOffice 依次构造。注意 createPagingManager 之前会先把旧的 pagingManager stop 掉——part1 可能被第二次调用，旧对象就在这一行被丢弃。",
+    sym: "storageManager = createStorageManager()",
+    d: { management: "made", storage: "made", paging: "made",
+         queueFactory: "made", postOffice: "made" }
+  },
+  {
+    phase: "initialisePart1 · deploy",
+    title: "⑤ deploy 与 start 是两件事",
+    body: "clusterManager、federationManager、connectionRouterManager 各自 deploy()（把配置变成待启动部件），remotingService 与 messagingServerControl 也建好。deploy 之后组件对象存在、配置已解析，但一条网络边都还没连出去。",
+    sym: "clusterManager.deploy() / connectionRouterManager.deploy(configuration)",
+    d: { cluster: "made", federation: "made", remoting: "made" }
+  },
+  {
+    phase: "initialisePart1 · start",
+    title: "⑥ 按依赖顺序 start 五个组件",
+    body: "storageManager → postOffice → pagingManager → managementService → resourceManager。这个顺序有硬理由：postOffice 要 storageManager 生成 ID 读绑定；pagingManager.start 要读地址设置，所以 deployAddressSettingsFromConfiguration 必须在它之前。走完这一步，服务器「看起来在跑」但还没有任何队列。",
+    sym: "storageManager.start(); postOffice.start(); pagingManager.start();",
+    d: { storage: "started", postOffice: "started", paging: "started",
+         management: "started" }
+  },
+  {
+    phase: "initialisePart2 · 装载",
+    title: "⑦ 报名册：先绑定，再消息",
+    body: "loadProtocolServices 之后，pagingManager.reloadStores 重开分页存储，loadJournals 做三件有严格顺序的事：loadBindingJournal 读地址与队列绑定，initAddresses 与 initQueues 把绑定装进 postOffice，最后 loadMessageJournal 才把消息灌进队列。消息必须落在一个已存在的队列上，所以绑定先于消息。",
+    sym: "storageManager.loadBindingJournal(...) / storageManager.loadMessageJournal(...)",
+    d: { protocols: "started", postOffice: "loaded" }
+  },
+  {
+    phase: "initialisePart2 · 部署",
+    title: "⑧ 配置里的地址队列 + 通知依赖方",
+    body: "deployAddressesFromConfiguration、deployQueuesFromConfiguration 把配置里的地址队列建出来（内部调 createQueue(QueueConfiguration, ignoreIfExists)，已存在就 updateQueue）。然后 undeployAddressesAndQueueNotInConfiguration 清掉配置里没有的。最后 callActivateCallbacks——此时集群与 acceptor 都还没起。",
+    sym: "deployQueuesFromConfiguration() / callActivateCallbacks()",
+    d: { queueFactory: "started" }
+  },
+  {
+    phase: "completeActivation",
+    title: "⑨ 状态、锁、端口，然后放行闸门",
+    body: "setState(STARTED) 在最前，startLockCoordinators 居中，startAcceptors 绑端口，activationLatch.countDown() 在最后。所以 waitForActivation 返回时端口一定已经监听。acceptor 对象在第 5 步就造好了，但它一直没绑端口——注释明说这是为了避免客户端在队列加载完之前连进来。",
+    sym: "setState(STARTED) → startLockCoordinators() → startAcceptors() → countDown()",
+    d: { remoting: "started", acceptors: "started" }
+  }
+];
+
+var index = 0;
+var timer = null;
+var gridEl = document.getElementById("grid");
+var phaseEl = document.getElementById("phasebar");
+var explainEl = document.getElementById("explain");
+var dotsEl = document.getElementById("dots");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function stateAt(upTo) {
+  var st = {};
+  for (var i = 0; i <= upTo; i++) {
+    var d = STEPS[i].d || {};
+    for (var k in d) st[k] = d[k];
+  }
+  return st;
+}
+
+function render() {
+  var st = stateAt(index);
+  var hot = STEPS[index].d || {};
+
+  phaseEl.innerHTML = STEPS.map(function (s, i) {
+    var cls = i === index ? "ph on" : (i < index ? "ph past" : "ph");
+    return '<div class="' + cls + '">' + s.phase + "</div>";
+  }).join("");
+
+  var html = "";
+  ROWS.forEach(function (r) {
+    var cur = st[r.id] || "none";
+    var dim = cur === "none" ? " dim" : "";
+    html += '<div class="rowlab' + dim + '">' + r.label + "</div><div class=\"cells\">";
+    for (var i = 0; i < STEPS.length; i++) {
+      var s2 = stateAt(i)[r.id] || "none";
+      var cls = "cell";
+      if (s2 === "made") cls += " made";
+      else if (s2 === "started") cls += " started";
+      else if (s2 === "loaded") cls += " loaded";
+      if (hot[r.id] && i === index) cls += " now";
+      html += '<div class="' + cls + '" title="' + r.label + " · 第 " + (i + 1) + " 步 · " + s2 + '"></div>';
+    }
+    html += "</div>";
+  });
+  gridEl.innerHTML = html;
+
+  var s = STEPS[index];
+  explainEl.innerHTML = '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("phaseName").textContent = s.phase;
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dotsEl.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+dotsEl.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  go: function (i) { stopAuto(); index = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return index; },
+  state: function () { return stateAt(index); }
+};
+</script>
+</body>
+</html>

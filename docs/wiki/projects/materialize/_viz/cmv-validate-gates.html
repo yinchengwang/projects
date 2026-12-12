@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>create_materialized_view_validate 的检查顺序</title>
+<!-- viz: project=materialize feature=sequence-create-materialized-view
+     source: src/adapter/src/coord/sequencer/inner/create_materialized_view.rs#create_materialized_view_validate
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-err rect{fill:#fbede8;stroke:#d9a291;stroke-width:1.4}
+  .n-err text{font-size:11px;fill:#8a3f2c}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.34}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge.ok{stroke:var(--yes);stroke-width:2}
+  .edge.bad{stroke:var(--no);stroke-width:2;stroke-dasharray:4 3}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:84px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>create_materialized_view_validate 的检查顺序</h2>
+<div class="sub">同一段校验代码有三个调用点：<code>sequence_create_materialized_view</code>、<code>explain_create_materialized_view</code>、<code>explain_replan_materialized_view</code>；只有 <code>ExplainContext::None</code> 才跑第五道。</div>
+<svg id="flow" viewBox="0 0 880 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <button type="button" id="toggle">走失败路径</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=检查动作、<b>菱形</b>=判定、<b>粉框</b>=在这里返回 <code>AdapterError</code>。
+  点「走失败路径」把第一道不过的情况画出来：所有下游节点变暗，因为 catalog 一个字节都没动。
+</div>
+
+<script>
+var NODES = [
+  { id: "entry", kind: "term", x: 330, y: 12,  w: 220, h: 40, text: "create_materialized_view_validate" },
+  { id: "tl",    kind: "box",  x: 350, y: 84,  w: 180, h: 46, text: "时间线校验", sub: "validate_timeline_context" },
+  { id: "log",   kind: "dec",  x: 340, y: 162, w: 200, h: 56, text: "依赖树里有 log source？" },
+  { id: "amb",   kind: "dec",  x: 340, y: 250, w: 200, h: 56, text: "ambiguous 且含系统 relation？" },
+  { id: "vd",    kind: "box",  x: 350, y: 338, w: 180, h: 46, text: "拍 PlanValidity 快照", sub: "resolved_ids.items()" },
+  { id: "rf",    kind: "dec",  x: 340, y: 414, w: 200, h: 52, text: "所有 REFRESH AT 都可读？" },
+  { id: "err_log", kind: "err", x: 60,  y: 162, w: 210, h: 56, text: "InvalidLogDependency" },
+  { id: "err_amb", kind: "err", x: 60,  y: 250, w: 210, h: 56, text: "AmbiguousSystemColumnReference" },
+  { id: "err_rf",  kind: "err", x: 60,  y: 414, w: 210, h: 60, text: "InputNotReadableAtRefreshAtTime", sub: "或 ChangedPlan" },
+  { id: "ok",    kind: "term", x: 620, y: 338, w: 220, h: 46, text: "Stage::Optimize", sub: "→ sequence_staged" }
+];
+
+var EDGES = [
+  { from: "entry", to: "tl",  label: "" },
+  { from: "tl",    to: "log", label: "" },
+  { from: "log",   to: "err_log", label: "是", bad: true, curve: 46 },
+  { from: "log",   to: "amb", label: "否", ok: true },
+  { from: "amb",   to: "err_amb", label: "是", bad: true, curve: 46 },
+  { from: "amb",   to: "vd",  label: "否", ok: true },
+  { from: "vd",    to: "rf",  label: "" },
+  { from: "rf",    to: "err_rf", label: "否", bad: true, curve: 46 },
+  { from: "rf",    to: "ok",  label: "是", ok: true, curve: 30 }
+];
+
+var STEPS = [
+  { node: "entry", title: "进入校验：三条调用路径共用一份代码", body: "同一个函数被 sequence_create_materialized_view、explain_create_materialized_view、explain_replan_materialized_view 三处调用。区别只在第四个参数 explain_ctx：真建对象传 None，EXPLAIN 传 Plan(...)。没有第二份校验代码。", sym: "fn create_materialized_view_validate(session, plan, resolved_ids, explain_ctx)" },
+  { node: "tl", title: "第一道：时间线不能混", body: "拿未优化表达式的 depends_on() 收集依赖，数一数有几个带真实时间线的。多于一就报 Unsupported(\"multiple timelines within one dataflow\")。挡的是实时源与 Debezium CDC 源混 join——两边时间戳数字可能重叠，但重叠毫无意义。", sym: "self.catalog().validate_timeline_context(expr_depends_on.iter().copied())?" },
+  { node: "log", title: "第二道：依赖树里不许有 log source", body: "不判『你直接引用了 mz_* 表』，而是把每个 GlobalId 解析成 item、再问 introspection_dependencies——也就是『你的依赖树里有没有人踩着 introspection source』。理由是副本不会为 log source 产出同样的确定性集合。", sym: "AdapterError::InvalidLogDependency { object_type: \"materialized view\".into(), log_names }" },
+  { node: "amb", title: "第三道：* / NATURAL JOIN 与系统 relation 的交集", body: "两个条件必须同时成立才拒：计划里 ambiguous_columns 为真（有 SELECT * 或 NATURAL JOIN），且依赖集合里存在一个『系统 id 且是 relation』的对象。源码注释给了一段归纳，结论是只需要查最外层视图定义，不必递归整棵依赖树。", sym: "validate_system_column_references(ambiguous_columns, &expr_depends_on)" },
+  { node: "vd", title: "第四道：出发前拍 PlanValidity 快照", body: "四道检查过完才构造凭证。依赖集合来自 resolved_ids.items()（item 级 id）而不是 expr_depends_on（GlobalId 级）——因为 check 里要 catalog.try_get_entry(id)。顺序不能换：快照必须在任何线程跳转之前拍下。", sym: "PlanValidity::new(catalog, resolved_ids.items().copied().collect(), Some(cluster_id), target_replica, role_metadata)" },
+  { node: "rf", title: "第五道：REFRESH AT 可读性与输入集稳定性", body: "只对带 REFRESH 且 explain_ctx 为 None 的语句跑。先说 purification 阶段已经替这条连接拿好了 read holds（那句 expect 就是在依赖这条跨模块不变量），再逐个比对 refresh_schedule.ats 与 least_valid_read；顺带用 index_oracle 重算 sufficient_collections，差集非空就报 ChangedPlan。", sym: "if !least_valid_read.less_equal(refresh_at_ts) { return Err(InputNotReadableAtRefreshAtTime(...)) }" },
+  { node: "err_amb", title: "失败路径：错误在事务之前就返回", body: "不管哪一道不过，走的都是 return_if_err!：它把 Err 变成 ctx.retire(Err(e)) 并 return。所以这个 async 任务正常结束、客户端收到一条 AdapterError，而 catalog 一个字节都没动过。这也是为什么 item_id 是在下一阶段的 Optimize 里才分配。", sym: "macro_rules! return_if_err { ($expr:expr, $ctx:expr) => { match $expr { Ok(v) => v, Err(e) => return $ctx.retire(Err(e.into())) } } }" },
+  { node: "ok", title: "全过：交出 Stage::Optimize", body: "返回 CreateMaterializedViewStage::Optimize(CreateMaterializedViewOptimize { validity, plan, resolved_ids, explain_ctx })，由 sequence_staged 接手。注意此时还没有任何 id 被分配。", sym: "self.sequence_staged(ctx, Span::current(), stage).await;" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0, failMode = false;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node;
+  var hot = {};
+  EDGES.forEach(function (e, i) {
+    if (failMode) {
+      if (e.from === "log" || e.from === "amb" || e.from === "rf") { if (e.bad) hot[i] = true; }
+    } else if (e.from === curNode) { hot[i] = true; }
+  });
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var cls = "edge";
+    if (hot[i]) cls += " hot";
+    else if (failMode && e.bad) cls += " bad";
+    else if (e.ok) cls += " ok";
+    else cls += "";
+    var p = el("path", { d: g.d, "class": cls });
+    if (!hot[i] && !e.ok && !e.bad && !failMode) p.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(p);
+    if (e.label) {
+      svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4,
+        "class": "edge-lab" + (e.ok ? " yes" : e.bad ? " no" : ""), "text-anchor": "middle" }, e.label));
+    }
+  });
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 20, y: n.y, width: n.w - 40, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 15, "text-anchor": "middle",
+        "font-size": 9.5, fill: "#5d716e", "font-family": "Consolas,monospace" }, n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; failMode = false;
+  document.getElementById("toggle").textContent = "走失败路径"; render(); });
+document.getElementById("toggle").addEventListener("click", function () {
+  failMode = !failMode;
+  document.getElementById("toggle").textContent = failMode ? "回到主干" : "走失败路径";
+  render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; },
+  fail: function (on) { failMode = !!on; render(); return failMode; }
+};
+</script>
+</body>
+</html>

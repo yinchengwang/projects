@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>组件是怎么被注入的：谁造谁、谁 start 谁</title>
+<!-- viz: project=artemis feature=active-m-q-server-impl
+     source: artemis-server/src/main/java/org/apache/activemq/artemis/core/server/impl/ActiveMQServerImpl.java#initialisePart1
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e9f3ec;--l3:#f4f9f6;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--warn:#c8963f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s,opacity .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--accent) inset}
+  .layer.dim{opacity:.45}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px;flex-wrap:wrap}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s;line-height:1.35}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block;font-family:Consolas,monospace}
+  .bx.hot .sm{color:#c9e6db}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:96px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.72}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .detail .refs{margin-top:6px;font-size:10.5px;color:#5d716e}
+  .detail .refs b{color:var(--warn)}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>组件是怎么被注入的：谁造谁、谁 start 谁</h2>
+<div class="sub">点任一组件，看它是被谁 new 出来的、在哪一段 start、以及它依赖谁已经就绪。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一组件</div></div>
+
+<div class="note">
+  <b>这张图的核心信息是「构造期注入」</b>：<code>postOffice</code> 的构造函数直接收下
+  <code>storageManager</code>、<code>pagingManager</code>、<code>queueFactory</code>、<code>managementService</code>，
+  所以它永远不需要自己去查找存储——这也就是为什么 part1 里"造组件"那一段的顺序不能乱：
+  被依赖者必须先存在，构造才有参数可传。
+</div>
+
+<script>
+// 四层不是继承层次，而是「谁是谁的参数」的深度：
+// L0 = 服务器自己造的底层资源；L1 = 数据与路由；L2 = 网络与管理；L3 = 只被注册的挂件
+var LAYERS = [
+  { tag: "L0", name: "线程与存储", desc: "谁都要用，所以最先造", boxes: [
+    { id: "executor", label: "executorFactory", sub: "threadPool / scheduledPool",
+      title: "executorFactory 与它的两个池",
+      body: "initializeExecutorServices 在 internalStart 里第一个跑。这两个池是所有组件的构造参数，所以它们必须早于一切。threadPoolMaxSize 为 -1 时用无界池配 SynchronousQueue。",
+      sym: "initializeExecutorServices()", refs: "internalStart" },
+    { id: "analyzer", label: "criticalAnalyzer", sub: "IO 看门狗",
+      title: "criticalAnalyzer",
+      body: "管「IO 卡住多久算完蛋」。storageManager 创建时把自己注册进去，所以 analyzer 必须先有；这也是它排在 initializeExecutorServices 之后、createStorageManager 之前的理由。",
+      sym: "initializeCriticalAnalyzer()", refs: "internalStart" },
+    { id: "storage", label: "storageManager", sub: "Journal / Null",
+      title: "storageManager",
+      body: "createStorageManager 按配置分叉：持久化关闭返回 NullStorageManager；开了且用数据库则 JDBCJournalStorageManager；否则 JournalStorageManager。两种 Journal 实现都会 getCriticalAnalyzer().add(this)。",
+      sym: "createStorageManager()", refs: "initialisePart1" },
+    { id: "paging", label: "pagingManager", sub: "分页存储",
+      title: "pagingManager",
+      body: "createPagingManager 之前会先 stop 掉旧的 pagingManager（part1 可能被第二次调用）。它的 start 要读地址设置，所以 deployAddressSettingsFromConfiguration 必须排在它前面——源码注释写得很直白。",
+      sym: "pagingManager = createPagingManager()", refs: "initialisePart1" }
+  ]},
+  { tag: "L1", name: "路由与队列", desc: "依赖 L0，被 L2 依赖", boxes: [
+    { id: "queueFactory", label: "queueFactory", sub: "造 Queue",
+      title: "queueFactory",
+      body: "构造参数是 executorFactory、scheduledPool、addressSettingsRepository、storageManager、this。createQueue 里最终调 queueFactory.createQueueWith(config, pagingManager, filter)——注意 pagingManager 是调用时传的，不是构造时存的。",
+      sym: "new QueueFactoryImpl(...)", refs: "initialisePart1 / createQueue" },
+    { id: "postOffice", label: "postOffice", sub: "绑定与路由表",
+      title: "postOffice",
+      body: "构造参数一口气收下 storageManager、pagingManager、queueFactory、managementService。这就是「构造期注入」的样板：它永远不需要自己去查找存储，参数就在构造函数里。part2 的 loadJournals 会把 journal 里的绑定灌进它。",
+      sym: "new PostOfficeImpl(...)", refs: "initialisePart1 / loadJournals" },
+    { id: "resource", label: "resourceManager", sub: "事务资源",
+      title: "resourceManager",
+      body: "构造参数是 this、超时秒数、扫描周期、scheduledPool。它的 start 排在五连的最后一位，因为事务扫描依赖前面那些组件已经可用。",
+      sym: "new ResourceManagerImpl(...)", refs: "initialisePart1" }
+  ]},
+  { tag: "L2", name: "网络与集群", desc: "deploy 在前、start 在 part2 后段", boxes: [
+    { id: "cluster", label: "clusterManager", sub: "集群连接",
+      title: "clusterManager",
+      body: "deploy 阶段只把配置变成 ClusterConnection 对象，start 才真正连出去。它在 part2 里位置不定：groupingHandler 是 LocalGroupingHandler 时要排在 remotingService.start 之前，否则在其后。",
+      sym: "clusterManager.deploy() / clusterManager.start()", refs: "initialisePart1 / initialisePart2" },
+    { id: "federation", label: "federationManager", sub: "联邦",
+      title: "federationManager",
+      body: "和 clusterManager 一样 deploy 与 start 分离，而且 start 顺序跟着 clusterManager 走。它只依赖 this。",
+      sym: "new FederationManager(this)", refs: "initialisePart1" },
+    { id: "router", label: "connectionRouterManager", sub: "连接路由",
+      title: "connectionRouterManager",
+      body: "deploy(configuration) 在 part1，start 在 part2 的 !scalingDown 段里。它负责把客户端连接路由到正确的 acceptor。",
+      sym: "connectionRouterManager.deploy(configuration)", refs: "initialisePart1" },
+    { id: "remoting", label: "remotingService", sub: "acceptor 的壳",
+      title: "remotingService",
+      body: "part1 造，part2 的 start() 只 createAcceptor 建壳并起失败检查线程，明确不绑端口；completeActivation 里的 startAcceptors() 才真正绑定。这是全篇最关键的两段式。",
+      sym: "remotingService.start() / startAcceptors()", refs: "initialisePart2 / completeActivation" }
+  ]},
+  { tag: "L3", name: "管理与会话", desc: "只被注册，不被别人当参数", boxes: [
+    { id: "management", label: "managementService", sub: "MBean",
+      title: "managementService",
+      body: "part1 里第一个被造，且它的 start 排在五连的第四位——因为它要注册一个已经有存储的服务器。registerServer 返回的 messagingServerControl 是管理端的入口。",
+      sym: "new ManagementServiceImpl(mbeanServer, configuration)", refs: "initialisePart1" },
+    { id: "security", label: "securityStore", sub: "认证授权",
+      title: "securityStore",
+      body: "构造参数含 securityManager、两个缓存大小、managementService、以及 this。它被 managementService 与 postOffice 使用，自己不被任何人当构造参数——所以它在图里是个叶节点。",
+      sym: "new SecurityStoreImpl(...)", refs: "initialisePart1" },
+    { id: "connectors", label: "connectorsService", sub: "连接器服务",
+      title: "connectorsService",
+      body: "唯一一个不在两段里造的组件：它在 internalStart 的末尾、Activation 之后 new 出来并 start。这解释了为什么它拿得到 storageManager、postOffice——那两样在 part1 里已经有值，而此时 part1 已经跑完了。",
+      sym: "new ConnectorsService(configuration, storageManager, scheduledPool, postOffice, serviceRegistry)",
+      refs: "internalStart" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  Array.prototype.forEach.call(wrap.querySelectorAll(".bx"), function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一组件</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    '<div class="sym">' + b.sym + "</div>" +
+    '<div class="refs">出现在：<b>' + b.refs + "</b></div>";
+}
+
+render();
+showDetail();
+
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; },
+  ids: function () { return Object.keys(boxes); }
+};
+</script>
+</body>
+</html>
