@@ -209,9 +209,9 @@ for tool_call in tool_calls:
 
 判据是**真值**，不是 `is not None`。对 `Agent` 而言两者等价（实例恒真），但存在一类值让它们分岔：任何假值对象。如果某个函数返回了 `Result(agent=0)` 或 `Result(agent="")`，pydantic 会在赋值时就抛 `ValidationError`（`agent` 要 `Agent` 或 `None`），所以到不了这一步。真正到得了的只有 `None`。
 
-反过来说，这条判据**不能用来表达"取消交接"**。想从 B 退回 A，必须 `return triage_agent` 显式返回那个对象，而不是 `Result(agent=None)`——后者什么都不做，`active_agent` 保持原样。`triage_agent` 示例里的 `transfer_back_to_triage` 正是显式返回，三个角色互相指回同一个入口对象，靠的就是这个。
+反过来说，这条判据**不能用来表达"取消交接"**。想从 B 退回 A，必须 `return triage_agent` 显式返回那个对象，而不是 `Result(agent=None)`——后者什么都不做，`active_agent` 保持原样。`triage_agent` 示例里的 `transfer_back_to_triage` 正是显式返回：`sales_agent` 与 `refunds_agent` 各挂了一个，都指回同一个入口对象，靠的就是这个。
 
-### 第九步：`run` 里 `active_agent` 的三次赋值与循环边界
+### 第九步：`run` 里 `active_agent` 的两次赋值与循环边界
 
 `run` 的循环骨架是：
 
@@ -365,7 +365,7 @@ agent = response.agent
 
 四处变化值得逐字看：
 
-**第一处是 system 消息整条换掉。** 第 1 轮与第 2 轮发出去的 `messages` 长度不同（3 条对 4 条），但第一条永远是 system，内容来自当前 `active_agent.instructions`。历史里不存 system 消息，所以"提示词换了"这件事在数据上表现为"下一轮拼在最前面的那一行换了"，`history` 本身没有留下任何痕迹。这也是为什么 README 能说"system prompt 会变、chat history 不会变"——它在描述结构，不是在描述策略。
+**第一处是 system 消息整条换掉。** 第 1 轮与第 2 轮发出去的 `messages` 长度不同（2 条对 4 条），但第一条永远是 system，内容来自当前 `active_agent.instructions`。历史里不存 system 消息，所以"提示词换了"这件事在数据上表现为"下一轮拼在最前面的那一行换了"，`history` 本身没有留下任何痕迹。这也是为什么 README 能说"system prompt 会变、chat history 不会变"——它在描述结构，不是在描述策略。
 
 **第二处是 `tools` 从数组变成 `None`。** `spanish_agent` 没有 `functions`，`[function_to_json(f) for f in []]` 得到空列表，`tools or None` 得到 `None`。于是第 2 轮请求里没有 `tools` 键（值为 `None`），`parallel_tool_calls` 也不下发。模型这一轮**没有任何工具可选**，只能直接回答。能力面由字段决定，交接等于换了一套能力面。
 

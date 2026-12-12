@@ -23,7 +23,7 @@ refs:
 
 ## 先讲个场景
 
-一个 Python 应用连上 5672，在**一条 TCP 连接**上开了 4 个信道：信道 1 跑普通工作队列，信道 2 开了 publisher confirm，信道 3 开了事务（`tx.select`），信道 4 只在启动时声明了一下队列就闲置。四个信道共享一个 socket、一个读者进程、一个写者进程。
+一个 Python 应用连上 5672，在**一条 TCP 连接**上开了 4 个信道：信道 1 跑普通工作队列，信道 2 开了 publisher confirm，信道 3 开了事务（`tx.select`），信道 4 只在启动时声明了一下队列就闲置。四个信道共享一个 socket 和一个读者进程，但**各自**有一个 limiter、一个 writer、以及一份完整的 `#ch{}` 状态。这个「共享什么、不共享什么」的分界，就是本页大部分反直觉结论的来源。
 
 现在发生三件事，每一件都会让「信道」这个词的含义露出不同侧面。
 
@@ -45,7 +45,7 @@ refs:
 
 ### 它解决什么
 
-**把「连接级共享」与「信道级私有」切开。** 一条连接上所有信道共用一个 socket、一个 reader、一个 writer。如果所有状态都挂在连接上，那么信道 3 的 `tx.commit` 会阻塞信道 1 的 `queue.declare`，一个信道的未确认投递表也会和另一个信道的混在一起，`basic.ack` 的 `delivery_tag` 就无法定位到具体某条投递。把信道做成独立进程 + 独立 `#ch{}` 之后，每个信道的 `delivery_tag` 序列（`next_tag`）和发布序号序列（`publish_seqno`）各自从 1 开始数，互不干扰；一个信道崩溃时的清理范围也被 `#ch{}` 的边界框死。
+**把「连接级共享」与「信道级私有」切开。** 一条连接上所有信道共用一个 socket 与一个 reader，但 limiter、writer、`#ch{}` 都是每信道一份。如果所有状态都挂在连接上，那么信道 3 的 `tx.commit` 会阻塞信道 1 的 `queue.declare`，一个信道的未确认投递表也会和另一个信道的混在一起，`basic.ack` 的 `delivery_tag` 就无法定位到具体某条投递。把信道做成独立进程 + 独立 `#ch{}` 之后，每个信道的 `delivery_tag` 序列（`next_tag`）和发布序号序列（`publish_seqno`）各自从 1 开始数，互不干扰；一个信道崩溃时的清理范围也被 `#ch{}` 的边界框死。
 
 **把「协议规定的状态」落实成「模式匹配的顺序」。** AMQP 0-9-1 规定：信道必须先 `channel.open` 才能用；正在关闭的信道上除了关闭相关方法一律不理；`tx` 模式与 confirm 模式互斥；`tx.commit` 处理期间不许插队。这些规矩在代码里不是一堆 `if`，而是 `handle_method/3` 的**子句书写顺序**——Erlang 从上到下匹配，第一个匹配的子句生效。读这个函数的正确姿势是「从上往下读，每读一句就想：什么情况下会落到这一句」。
 
@@ -110,7 +110,7 @@ State#ch{cfg = Cfg#conf{state = closing}}
 |---|---|
 | `delivery_tag` | 给客户端看的确认号，来自 `#ch.next_tag`，逐条 +1 |
 | `tag` | 消费者 tag（`basic.consume` 时协商的那个） |
-| `delivered_at` | `erlang:monotonic_time(millisecond)`，用于 `consumer_timeout` 判定 |
+| `delivered_at` | `erlang:monotonic_time(millisecond)`，当前无读取点（见下文第十一步） |
 | `queue` | 队列资源名，`#resource{}` |
 | `msg_id` | 队列侧的 message id，与客户端的 `delivery_tag` 完全无关 |
 
@@ -188,7 +188,7 @@ Limiter = case {Global, Prefetch} of
           end,
 ```
 
-`rabbit_limiter:new/1` 是一次 `gen_server:call(Pid, {new, self()}, infinity)`——注释说明这个 call 的目的是「保证最多被调用一次」。返回的 `#lstate{pid, prefetch_limited}` 是**信道侧的手柄**，真正的 limiter 进程是整个连接共享的一个 `gen_server`。所以 `#ch.limiter` 里存的不是 limiter 的状态，而是一个指向共享进程的引用加一个「我有没有设过 prefetch」的布尔。这一点常被误读成「每个信道一个 limiter 进程」——实际是每连接一个进程、每信道一个手柄。
+`rabbit_limiter:new/1` 是一次 `gen_server:call(Pid, {new, self()}, infinity)`——注释说明这个 call 的目的是「保证最多被调用一次」：`handle_call({new, ChPid}, _From, State = #lim{ch_pid = undefined})` 只在 `ch_pid` 还是 `undefined` 时接住，之后的调用没有匹配子句会崩。返回的 `#lstate{pid, prefetch_limited}` 是**信道侧的手柄**，真正的 limiter 进程由 `rabbit_channel_sup` 与信道、writer 一起拉起——**每信道一个**。所以「一条连接上的 100 个信道共享一个 limiter」是错的：共享的是连接与 socket，不是 limiter。
 
 `queue_states = rabbit_queue_type:init()` 返回的是 `#STATE{ctxs = #{}}`，一个空 map。它按队列名索引每个队列类型的私有上下文（`#ctx{module, state}`）。信道的 `#ch.queue_states` 就是这个 map，随每次 `deliver`/`settle` 的返回值整体替换。
 
@@ -230,9 +230,11 @@ next_state(State) ->
     ensure_timers(send_confirms_and_nacks(not_coalescing(State))).
 ```
 
-也就是说**每一条** `{reply, ...}` 与 `{noreply, ...}` 返回前都会：先把 `coalescing_confirms` 复位成 false，再把 `confirmed` 与 `rejected` 两个列表里攒的东西发出去，最后确保 stats 与 tick 两个定时器在跑。这意味着 `basic.publish` 里那句「登记 confirm」不需要自己发包；它只要把序号塞进 `#ch.confirmed`，返回时自然会被 `send_confirms_and_nacks/1` 结算。
+`handle_cast({method, ...})` 的 `of` 分支把两种正常返回都收进 `noreply/1` 与 `send_reply/2`，所以**经 `handle_method/3` 正常返回的每一次**都会：先把 `coalescing_confirms` 复位成 false，再把 `confirmed` 与 `rejected` 两个列表里攒的东西发出去，最后确保 stats 与 tick 两个定时器在跑。这意味着 `basic.publish` 里那句「登记 confirm」不需要自己发包；它只要把序号塞进 `#ch.confirmed`，返回时自然会被 `send_confirms_and_nacks/1` 结算。
 
-`send_confirms_and_nacks/1` 有四个子句，前两个是快路径：
+有三个出口不走这条路，必须点名，否则「统一结算」会被读成「绝对结算」：`noreply_coalesce/1`（队列事件路径，改成延后一次再结算，见第五步）、`handle_exception/2`（直接向 `gen_server` 返回 `{noreply, State1}`，故意不结算——信道都要关了）、以及 `handle_cast` 的 `catch _:Reason:Stacktrace` 分支（`{stop, ...}`，进程直接死）。
+
+`send_confirms_and_nacks/1` 只有三个子句：头两个只在 `tx = none` 时匹配（一个是彻底无事可做的快路径，一个才是真正干活），第三个是兜底：
 
 ```erlang
 send_confirms_and_nacks(State = #ch{tx = none, confirmed = [], rejected = []}) -> State;
@@ -240,7 +242,7 @@ send_confirms_and_nacks(State = #ch{tx = none, confirmed = C, rejected = R}) -> 
 send_confirms_and_nacks(State) -> maybe_complete_tx(State).
 ```
 
-第三个子句是兜底：`tx =/= none` 时不发 confirm 也不发 nack，改走 `maybe_complete_tx/1`。这是事务模式与 confirm 模式互斥在**发送层**的落地——事务里的确认不能提前发给客户端，得等 `tx.commit` 整体完成。
+兜底子句意味着 `tx =/= none` 时不发 confirm 也不发 nack，改走 `maybe_complete_tx/1`。这是事务模式与 confirm 模式互斥在**发送层**的落地——事务里的确认不能提前发给客户端，得等 `tx.commit` 整体完成。
 
 ### 第四步：合并发送的切点由账本决定
 
@@ -292,7 +294,7 @@ timeout 0 会让 `gen_server` 立刻给自己投一条 `timeout` 消息，而 `h
 
 ### 第六步：handle_method 的子句顺序就是状态机
 
-`handle_method/3` 有 80 多个子句，但**前 12 个**决定了状态机的骨架，后面的才是各方法的本体。按顺序读：
+`handle_method/3` 有 48 个 arity-3 子句（另有 12 处 `handle_method/6` 是管理面 HTTP 用的独立入口，与协议路径无关），但**最前面 11 个子句**决定状态机骨架，之后的才是各方法本体。按顺序读（第 0 行是 arity-2 的转发子句 `handle_method({Method, Content}, State)`，它只把元组拆开）：
 
 | 序 | 匹配 | 行为 |
 |---|---|---|
@@ -310,6 +312,8 @@ timeout 0 会让 `gen_server` 立刻给自己投一条 `timeout` 消息，而 `h
 | 12 | 其余各方法 | 见下文各步 |
 
 这张表最反直觉的是第 3 行。任何方法在 `starting` 状态（除了 `channel.open`）都报「expected 'channel.open'」，包括 `channel.close`——一个客户端在信道刚建好、还没 `channel.open` 就发 `channel.close`，得到的是 `channel_error` 而不是礼貌的关闭确认。这是规范的严格读法：`starting` 状态下唯一合法的方法就是 `channel.open`。
+
+第 7 行与第 3 行的相对位置值得对一下：`channel.close` 在 `starting` 下**不会**命中第 7 行，因为第 3 行在前，把 `starting` 下的一切非 `channel.open` 方法都截走了。「关信道」只有在 `running` 之后才走第 7 行那条正规路径。
 
 第 6 行同样值得注意。状态是 `closing` 时，除了 `close` 与 `close_ok`，所有方法都走 `{noreply, State}`——**不报错、不回包、不记日志**。这不是遗漏，是与「关闭中的连接丢弃帧」同一套设计：对端已经在关闭流程里，再给它回一个错误只会让它更困惑。注意第 5、6 行的顺序：`channel.close` 在 `closing` 状态下命中第 5 行（重发一次 `close_ok`），而其他方法命中第 6 行。
 
@@ -329,7 +333,7 @@ handle_cast(ready_for_close,
     {stop, normal, State};
 ```
 
-`ready_for_close` 是 `rabbit_channel_common:ready_for_close/1` 投的一条 `gen_server:cast`，投递方是 reader 的 `handle_other({channel_closing, ChPid}, State)`：它先 `ready_for_close(ChPid)`，再 `channel_cleanup(ChPid, State)` 把进程字典里的 `{channel, N}` 与 `{ch_pid, Pid}` 两条记录删掉、`channel_count` 减一、并 `maybe_close`。
+`ready_for_close` 是 `rabbit_channel_common:ready_for_close/1` 投的一条 `gen_server:cast`，投递方是 reader 的 `handle_other({channel_closing, ChPid}, State)`：它先 `ready_for_close(ChPid)`，再 `channel_cleanup(ChPid, State)` 把进程字典里的 `{channel, N}` 与 `{ch_pid, Pid}` 两条记录删掉、`credit_flow:peer_down/1`、`channel_count` 减一；随后 `handle_other` 再调 `maybe_close(control_throttle(State1))`。
 
 为什么要绕这一圈？源码注释写得很清楚：如果信道进程自己直接发 `close_ok` 然后退出，客户端收到 `close_ok` 后有权**立刻**用同一个信道号发新的 `channel.open`；这条新帧可能比「旧信道进程已退出」的消息更早到达 reader，于是 reader 会把它投给那个将死未死的旧进程，然后**丢掉**。三步握手把顺序钉死：reader 先忘记这个信道号，之后才允许 `close_ok` 出门，于是客户端再发 `channel.open` 时，reader 一定把它当成新信道。
 
@@ -361,23 +365,29 @@ end.
 
 `handle_exception/2` 在 `terminate/2` 之前还会被 `handle_cast({message_too_large, ...})` 用到：reader 侧发现消息体超过 `max_message_size` 时投这条消息过来，信道在这里造一个 `precondition_failed` 的 `#amqp_error{}` 走同一条路。
 
-### 第九步：basic.publish 的十一道检查
+### 第九步：basic.publish 的十七道检查与记账
 
-`#'basic.publish'{}` 的子句是全模块最长的一个，按执行顺序拆开：
+`#'basic.publish'{}` 的子句是全模块最长的一个。按函数体里的书写顺序拆开：
 
 1. `check_tx_size/2`：事务里攒的 publish 超过 `channel_tx_message_max`（默认 `?MAX_CHANNEL_TX_MESSAGES` = 10000）报 `precondition_failed`。注释解释了为什么需要这条：事务里的发布不进 credit flow 背压，缓冲区必须有上界。
 2. `maybe_increase_global_publishers/1`：`publishing_mode` 从 false 变 true 时给全局计数器 +1。这个布尔只在 `terminate/2` 里被读回去减一，用来统计「当前有多少条信道处于发布模式」。
-3. `check_msg_size/2`：`persistent_term:get(max_message_size)` 与消息大小比较，超了报 `message_too_large_error`。注意它会先调 `rabbit_basic:maybe_gc_large_msg/2`——大消息先强制 GC 一次再量，避免把「因为没 GC 所以显得大」判成超限。
-4. `check_write_permitted/3`：exchange 的写权限，走权限缓存。
-5. `rabbit_exchange:lookup_or_die/1` 与 `check_internal_exchange/1`：exchange 必须存在且不是 internal 的。
-6. `rabbit_binary_parser:ensure_content_decoded/1`：注释说「几乎肯定要看 delivery-mode 与 priority」，所以在这里就把 content 解出来。
-7. `override_reply_to/2`：`reply_to` 恰好是 `<<"amq.rabbitmq.reply-to">>` 时替换成 `#ch.direct_reply` 里的真实伪队列名；没有 `direct_reply` 就报 `precondition_failed`「fast reply consumer does not exist」。
-8. `check_expiration_header/1` 与 `check_routing_headers/1`：`expiration` 必须是能解析的非负整数字符串，headers 不能带保留键。
-9. `DoConfirm = Tx =/= none orelse ConfirmEnabled`：决定这条要不要序号。要的话 `SeqNo = publish_seqno` 并 +1。
-10. `rabbit_exchange:route/3` 拿目标队列名，`rabbit_db_queue:get_targets/1` 拿队列句柄。
-11. 事务里塞进 `{Msgs, Acks}` 的 `Msgs` 队列，否则直接 `deliver_to_queues/3`。
+3. `rabbit_global_counters:messages_received(amqp091, 1)`：先记账再校验，所以被拒的发布也会被计入「收到」。
+4. `check_msg_size/2`：`persistent_term:get(max_message_size)` 与消息大小比较，超了报 `message_too_large_error`。它会先调 `rabbit_basic:maybe_gc_large_msg/2`——大消息先强制 GC 一次再量，避免把「因为没 GC 所以显得大」判成超限。
+5. `rabbit_misc:r(VHostPath, exchange, ExchangeNameBin)` 拼出 `#resource{}` 名字。
+6. `check_write_permitted/3`：这个 exchange 的写权限，走权限缓存。
+7. `rabbit_exchange:lookup_or_die/1` 与 `check_internal_exchange/1`：exchange 必须存在且不是 internal 的（命中 internal 报 `access_refused`）。
+8. `rabbit_binary_parser:ensure_content_decoded/1`：注释说「几乎肯定要看 delivery-mode 与 priority」，所以在这里就把 content 解出来。
+9. `override_reply_to/2`：`reply_to` 恰好是 `<<"amq.rabbitmq.reply-to">>` 时替换成 `#ch.direct_reply` 里的真实伪队列名；没有 `direct_reply` 就报 `precondition_failed`「fast reply consumer does not exist」。
+10. `check_expiration_header/1`：`expiration` 必须能被 `rabbit_basic:parse_expiration/1` 解析，否则报 `precondition_failed`「invalid expiration」。
+11. `check_routing_headers/1`：`?ROUTING_HEADERS` 里的每个头如果是数组且元素个数超过 `?MAX_ROUTING_HEADER_ENTRIES`，报 `precondition_failed`。它管的是**条数上限**，不是保留键。
+12. `DoConfirm = Tx =/= none orelse ConfirmEnabled`：决定这条要不要序号。要的话 `SeqNo = publish_seqno` 并 +1，同时把 `correlation => SeqNo` 放进 `DeliveryOptions`。
+13. `mc_amqpl:message/3`：把 exchange / routing key / content 组装成协议无关的 `#message{}`，失败报 `precondition_failed`「invalid message」。
+14. `check_write_permitted_on_topics/4` 与 `check_user_id_header/2`：topic 级写权限，以及 `user_id` 属性必须与登录用户一致。
+15. `rabbit_msg_interceptor:intercept_incoming/2`：入站拦截器链。
+16. `rabbit_exchange:route/3` 拿目标队列名（带 `return_binding_keys`），`rabbit_db_queue:get_targets/1` 拿队列句柄，再 `rabbit_trace:tap_in/6` 上报 firehose。
+17. 事务里塞进 `{Msgs, Acks}` 的 `Msgs` 队列，否则直接 `deliver_to_queues/3`。
 
-十一道里有一半是**校验**、一半是**记账**，没有一道是真正写队列。写队列在 `deliver_to_queues/3`：
+十七道里绝大多数是**校验**与**记账**，真正写队列只有最后一道。写队列在 `deliver_to_queues/3`：
 
 ```erlang
 case rabbit_queue_type:deliver(Qs, Message, Options, QueueStates0) of
@@ -418,7 +428,7 @@ confirm(MsgSeqNos, QRef, State = #ch{unconfirmed = UC}) ->
 
 分叉点在队列类型：classic 队列用 `rabbit_writer:send_command_and_notify(WriterPid, QPid, self(), Deliver, Content)`，其他类型用普通的 `send_command/3`。`_and_notify` 多带一个 `QPid`，是为了让 writer 在写完这一帧之后**反向通知队列进程**——classic 队列靠这个通知来算 credit，quorum 队列不需要。
 
-最后 `record_sent/6` 把这条投递记进 `unacked_message_q`，并把 `next_tag` 加一。`#pending_ack.delivered_at` 就是在这里打的，它是 `consumer_timeout` 的计时起点——**从投递那一刻开始算，不是从 `basic.consume` 开始算**。
+最后 `record_sent/6` 把这条投递记进 `unacked_message_q`，并把 `next_tag` 加一。它同时把 `erlang:monotonic_time(millisecond)` 写进 `#pending_ack.delivered_at`——但在当前这份源码里，`delivered_at` 只有写入点（`record_sent`）、没有任何读取点，也没有任何 `#pending_ack{}` 模式匹配会用它。消费者超时其实不由信道判定：`consumer_timeout_SUITE` 的注释写得很直白「Consumer timeouts are only supported for quorum queues. Classic queues and stream queues do not support consumer timeouts」，而判定发生在 `rabbit_fifo` 里（`get_consumer_timeout/2` + `next_consumer_timeout/1`），到期的消息以 `{released, QName, Tag, MsgIdsSorted, timeout}` 这个 action 回到信道。所以 `#conf.consumer_timeout` 与 `#pending_ack.delivered_at` 是一个**为将来预留、当前未接线**的字段组合——这一对很容易被读成「信道自己在给消费者计时」。
 
 `basic.ack` 进来时走 `collect_acks/3`。它对 `unacked_message_q`（一个 `lqueue`）从头往后扫，边扫边分两堆：`delivery_tag` 等于目标、或 `multiple=true` 时所有 `<=` 目标的进「已确认」堆，其余进「保留」堆，扫到目标就停。
 
@@ -433,7 +443,12 @@ collect_acks(UAMQ, 0, true) ->
 
 扫不到目标时抛 `precondition_failed`「unknown delivery tag」——注意这是**连接可见的信道错误**，客户端 ack 一个不存在的 tag 会直接关掉信道。
 
-`collect_acks/3` 返回的第一个列表是**从新到旧**排的（因为它边扫边 cons），而 `settle_acks/2` 需要的顺序是**从旧到新**。`tx.commit` 里那句 `Rev = fun (X) -> lists:reverse(lists:sort(X)) end` 就是在做这个转换。为什么 settle 要按从旧到新？因为队列侧的 settle 语义是「按序确认」，乱序确认在 quorum queue 上会让 checked_out 集合出现空洞，恢复时更难判断。
+`collect_acks/3` 返回的第一个列表是**从新到旧**排的（它从头扫 `unacked_message_q`，边扫边往累加器头部 cons，而队列本身是按投递顺序排的）。两条消费路径对这个顺序的处理**不一样**，这点很容易读漏：
+
+- 非事务的 `basic.ack`/`nack`/`reject` 直接把这份列表交给 `settle_acks/2` / `internal_reject/4`，不做二次排序。
+- `tx.commit` 里先 `lists:sort` 再 `lists:reverse`，把 `Acks` 里每一组变成**从旧到新**才调 settle。
+
+最终真正决定到达队列的顺序的是 `foreach_per_queue/3`：它先用 `rabbit_misc:gb_trees_cons/3` 按 `{QName, CTag}` 累积（每个键下是 `[Value | Values]`，即插入序的逆序），再用 `rabbit_misc:gb_trees_fold/3` 按键升序遍历，所以**每队列内部的 msg_id 顺序与传入顺序相反，队列之间按 `{QName, CTag}` 的项序**。源码没有为这两条路径的顺序差异写理由，这里也不替它编一个。
 
 ### 第十二步：ack 之后先通知队列，再通知 limiter
 
@@ -451,21 +466,21 @@ collect_acks(UAMQ, 0, true) ->
 ok = notify_limiter(State#ch.limiter, Acks),
 ```
 
-`notify_limiter/2` 有一个提前返回：`rabbit_limiter:is_active(Limiter)` 为 false 就什么都不做。这省掉了一次 fold。真正要通知时它数的是「合法 nap 数」——把 `tag` 是整数的条目跳过，因为 quorum queue 用整数当 consumer tag 且**不参与 limiter**，把它们的 ack 也算进 prefetch 恢复会多给额度。
+`notify_limiter/2` 有一个提前返回：`rabbit_limiter:is_active(Limiter)` 为 false 就什么都不做。这省掉了一次 fold。真正要通知时它数的是「会真正释放 prefetch 额度的确认条数」——把 `tag` 是整数的条目跳过，因为 quorum queue 用整数当 consumer tag 且**不参与 limiter**，把它们的 ack 也算进 prefetch 恢复会多给额度。
 
 `rabbit_limiter:ack(Limiter, Count)` 的语义是「有 Count 条投递被确认了，可能可以让被挡住的队列继续投」。limiter 进程收到之后会遍历 `#lim.queues`（`QPid -> {MonitorRef, Notify}`），对标记了 `Notify` 的队列调 `resume`——注释说 resume 的**顺序是随机的**，目的是避免多个队列总按固定顺序被唤醒而造成某个队列长期饥饿。
 
 ### 第十三步：basic.qos 改的是手柄，不是 limiter 进程
 
-`basic.qos` 有三个子句，覆盖 `global` 与 `prefetch_count` 的组合：
+`basic.qos` 有四个子句，第一个管 `prefetch_size`，后三个覆盖 `global` 与 `prefetch_count` 的组合：
 
 `global = false`（默认）时，先 `rabbit_limiter:unlimit_prefetch/1` 把默认值抹掉，然后在 `is_active` 为真时调 `rabbit_amqqueue:deactivate_limit_all/2` 通知所有 classic 消费者队列「这个信道不再受 limiter 限制」，最后把 `consumer_prefetch` 写进 `cfg` 并返回新的 `#lstate{prefetch_limited = false}`。
 
 `global = true` 时先查 `is_global_qos_permitted()`——它读的是 `rabbit_deprecated_features:is_permitted(global_qos)`。不允许时**把方法改写成 `global = false` 再递归调用自己**，这就是「老客户端用了废弃特性，悄悄降级而不报错」。允许时走 `limit_prefetch(Limiter, PrefetchCount, ?QUEUE:len(UAMQ))`，第三个参数是「当前已有多少条未确认」——这样刚设 qos 时不会因为历史未确认数超限而立刻卡死。状态从「不受限」变「受限」的那一瞬间才调 `activate_limit_all/2`。
 
-`prefetch_size != 0` 时直接 `not_implemented`。AMQP 0-9-1 规范里的 `prefetch_size` 是按字节的预取，rabbit 只实现了按条数。
+`prefetch_size /= 0` 时直接 `not_implemented`（这个子句排在 `global` 的几条前面，所以只要 `prefetch_size` 非 0，`global` 的取值根本没机会被看）。AMQP 0-9-1 规范里的 `prefetch_size` 是按字节的预取，rabbit 只实现了按条数。
 
-一个必须说清的事实：`basic.qos` 改的全部是 `#ch.cfg.consumer_prefetch` 与 `#ch.limiter` 这两个**信道侧**字段，`rabbit_limiter` 进程里的 `#lim.prefetch_count` 也变了，但 `#lim.volume` 是**整个连接**的累计量。所以「global qos」这个名字里的 global 指的是「本信道所有消费者共享」，而不是「整个连接共享」——真正的全连接共享要靠 `rabbit_amqqueue:activate_limit_all` 把队列侧的限流器指到同一个 limiter pid 上。
+一个必须说清的事实：`basic.qos` 改的全部是 `#ch.cfg.consumer_prefetch` 与 `#ch.limiter` 这两个**信道侧**字段，`rabbit_limiter` 进程里的 `#lim.prefetch_count` 与 `#lim.volume` 也一起变。`#lim.volume` 数的是这条**信道**上「已投出但未确认」的条数，不是整个连接的。所以「global qos」这个名字里的 global 指的是「本信道所有消费者共享同一个 prefetch 额度」，而不是「整个连接共享」——它靠 `rabbit_amqqueue:activate_limit_all/2` 把同一个信道上的多条 classic 队列的限流器都指到**本信道的** limiter pid 上，而不是把多个信道合到一个 limiter 里。
 
 ### 第十四步：tx 模式把 confirm 的结算推迟到最后
 
@@ -534,7 +549,7 @@ State3 = handle_queue_actions(Actions2, State2),
 
 **第六，全程 `next_tag` 没变。** 这是发布方向，不涉及投递。`next_tag` 只在 `record_sent/6` 里动。
 
-**第七，`tx = none` 贯穿全程。** 如果这条信道开的是事务而不是 confirm，第 4 步不会加 `publish_seqno`（`DoConfirm` 仍为真，因为 `Tx =/= none`），但第 9 步的结算会被 `send_confirms_and_nacks/1` 的第三个子句拦住，改走 `maybe_complete_tx/1`；只有 `tx.commit` 之后才真正对外发确认。
+**第七，`tx = none` 贯穿全程。** 如果这条信道开的是事务而不是 confirm，第 4 步**照样**加 `publish_seqno`——因为 `DoConfirm = Tx =/= none orelse ConfirmEnabled`，事务模式下这个表达式也是真。差别在后面：`send_confirms_and_nacks/1` 的第一个子句要求 `tx = none`，事务模式下落到第三个子句，改走 `maybe_complete_tx/1`，只有 `tx.commit` 收尾完才真正对外发确认。
 
 ### 为什么消费者 tag 与发布序号能共存
 
@@ -547,7 +562,7 @@ State3 = handle_queue_actions(Actions2, State2),
 再看一遍三步的时序，这次关注「谁先忘记谁」：
 
 1. 客户端发 `channel.close` → 信道进程 `notify_queues`（state → closing）→ 给 reader 发 `{channel_closing, self()}`。
-2. reader 收到 → `ready_for_close(ChPid)`（cast 给信道）→ `channel_cleanup(ChPid, State)`（删字典记录、`channel_count` 减一、`maybe_close`）。
+2. reader 收到 → `ready_for_close(ChPid)`（cast 给信道）→ `channel_cleanup(ChPid, State)`（删字典记录、`credit_flow:peer_down`、`channel_count` 减一）→ `maybe_close`。
 3. 信道进程收到 `ready_for_close` → `send_command_sync_timeout(WriterPid, #'channel.close_ok'{}, 5000)` → `{stop, normal, State}`。
 
 第 2 步的 `channel_cleanup` 在第 3 步的 `close_ok` **之前**完成，这是整个设计的支点。反过来说，如果让信道进程自己先发 `close_ok` 再退出，那么在「`close_ok` 已发出」与「reader 收到进程退出」之间，客户端的新 `channel.open` 会被投给旧进程。旧进程此时状态是 `closing`，第 6 行会静默吞掉这个 `channel.open`——客户端永远等不到 `open_ok`，只能等超时。
@@ -556,9 +571,9 @@ State3 = handle_queue_actions(Actions2, State2),
 
 ### 取舍一：一个信道一个进程，不做「连接内多路复用单进程」
 
-代价是进程数与信道数线性相关。一条连接开 1000 个信道就是 1000 个 `gen_server`，每个至少带着 `unacked_message_q`、`consumer_mapping`、`queue_states` 三份可能不小的结构。`?HIBERNATE_AFTER`（6 秒）与 hibernate 只能压 heap，不能消灭进程。此外每个信道都要跟共享的 limiter 进程做 `gen_server:call`，信道数多时 limiter 自己会变成瓶颈。
+代价是进程数与信道数线性相关。一条连接开 1000 个信道就是 1000 个 `rabbit_channel` 加 1000 个 `rabbit_limiter` 加 1000 个 `rabbit_writer`，每个至少带着 `unacked_message_q`、`consumer_mapping`、`queue_states` 三份可能不小的结构。`?HIBERNATE_AFTER`（6 秒）与 hibernate 只能压 heap，不能消灭进程。此外每个信道都有自己的 limiter 进程，`basic.qos`、`can_send`、`ack` 三类调用都要跨进程走 `gen_server:call` 或 `cast`，一条连接上信道越多，这类跨进程往返越多。
 
-换成「一个连接进程处理所有信道」会怎样：进程数降到 1，但所有信道的状态要挤在一张 map 里，一次 `basic.ack` 的 `delivery_tag` 要连带信道号一起查；更致命的是**没有失败隔离**——信道 3 的一个 bug 会带走整条连接上所有信道。**用「N 个轻量进程 + 一个共享 limiter」换掉「单进程多路复用」，代价是进程开销与 limiter 争用，收益是崩溃隔离与独立 GC**。Erlang 进程的创建成本让这个交易在 1000 信道量级上依然划算。
+换成「一个连接进程处理所有信道」会怎样：进程数降到 1，但所有信道的状态要挤在一张 map 里，一次 `basic.ack` 的 `delivery_tag` 要连带信道号一起查；更致命的是**没有失败隔离**——信道 3 的一个 bug 会带走整条连接上所有信道。**用「N 个轻量进程 + 每信道一套 limiter/writer」换掉「单进程多路复用」，代价是进程开销与跨进程调用，收益是崩溃隔离与独立 GC**。Erlang 进程的创建成本让这个交易在 1000 信道量级上依然划算。
 
 ### 取舍二：confirm 账本用两层 map，不做单一序号计数器
 
@@ -584,7 +599,7 @@ State3 = handle_queue_actions(Actions2, State2),
 
 **误解二：以为 `channel.flow{active=false}` 会暂停信道。** 实际是 `not_implemented`，直接抛协议错误。`channel.flow{active=true}` 只回 `flow_ok`。AMQP 0-9-1 规范里的信道级暂停在这个实现里没有兑现，真正的背压是 `credit_flow`（进程间信用）与 `rabbit_limiter`（prefetch 计数）两条独立机制。一个客户端指望用 `channel.flow` 做限流，会发现它根本走不通。
 
-**误解三：以为每个信道有自己的 `rabbit_limiter` 进程。** 实际是**每条连接一个** limiter 进程（由 `rabbit_channel_sup_sup` 起的信道进程树之外，`LimiterPid` 从连接侧传进 `init/1`），每个信道拿一个 `#lstate{pid, prefetch_limited}` 手柄。`rabbit_limiter:new/1` 里那次 `gen_server:call(Pid, {new, self()}, infinity)` 的注释「确保最多被调用一次」就是在给这个「一进程多手柄」模型加护栏。
+**误解三：以为一条连接上所有信道共享一个 `rabbit_limiter` 进程。** 实际是**每信道一个**：`rabbit_channel_sup:child_specs/1` 里 `limiter` 与 `writer`、`channel` 三个子进程同属一个 `one_for_all` 监督树，`rabbit_channel_sup_sup:start_channel` 每建一个信道就 `supervisor:start_link` 一棵新树。`rabbit_limiter:new/1` 里那次 `gen_server:call(Pid, {new, self()}, infinity)` 的注释「确保最多被调用一次」是给这个「一进程一手柄」模型加护栏——`handle_call({new, ChPid}, ...)` 只在 `ch_pid = undefined` 时接住。
 
 **误解四：以为 `delivery_tag` 在一条信道上只有一个序列。** 实际有两个方向相反的序列：`next_tag` 数「投给客户端的消息」，`publish_seqno` 数「客户端投进来的消息」，两者都从 1 开始、都叫 `delivery_tag`。客户端在同一条信道上既消费又发布（confirm 模式）时，必须按方法类型分开记账。
 
@@ -602,11 +617,11 @@ State3 = handle_queue_actions(Actions2, State2),
 |---|---|---|
 | `deps/rabbit/src/rabbit_channel.erl` | `init` | 22 字段 `#ch{}` 的构造，limiter 三分支、queue_states 初值、tick 定时器 |
 | `deps/rabbit/src/rabbit_channel.erl` | `handle_cast` | `{method, ...}` 三道预处理（信用回执、回复积压、两个改写钩子）与异常分派 |
-| `deps/rabbit/src/rabbit_channel.erl` | `handle_method` | 80 余子句，前 12 个构成状态机骨架 |
+| `deps/rabbit/src/rabbit_channel.erl` | `handle_method` | 48 个 arity-3 子句，最前 11 个构成状态机骨架 |
 | `deps/rabbit/src/rabbit_channel.erl` | `next_state` | 唯一的 confirm/nack 结算点：`not_coalescing` + `send_confirms_and_nacks` + `ensure_timers` |
 | `deps/rabbit/src/rabbit_channel.erl` | `handle_exception` | `map_exception` 判定信道级还是连接级，`{0, _}` 走 `channel_exit` |
-| `deps/rabbit/src/rabbit_channel.erl` | `handle_queue_actions` | 六种 action 的 fold，`settled`/`rejected`/`deliver`/`block` 各自落地 |
-| `deps/rabbit/src/rabbit_channel.erl` | `record_sent` | 分配 `next_tag`、写入 `#pending_ack{}`、`delivered_at` 计时起点 |
+| `deps/rabbit/src/rabbit_channel.erl` | `handle_queue_actions` | 七类 action 的 fold（含兜底），`settled`/`rejected`/`released`/`deliver`/`queue_down`/`block`/`unblock` 各自落地 |
+| `deps/rabbit/src/rabbit_channel.erl` | `record_sent` | 分配 `next_tag`、写入 `#pending_ack{}`（含当前无读取点的 `delivered_at`） |
 | `deps/rabbit/src/rabbit_channel.erl` | `collect_acks` | `multiple` 语义、`tag = 0` 全确认、未知 tag 报 `precondition_failed` |
 | `deps/rabbit/src/rabbit_confirms.erl` | `init` | 空账本 `#rabbit_confirms{smallest = undefined, unconfirmed = #{}}` |
 | `deps/rabbit/src/rabbit_confirms.erl` | `insert` | 外层键首次出现时设 `smallest`，之后不动 |
@@ -629,7 +644,7 @@ State3 = handle_queue_actions(Actions2, State2),
 | `deps/rabbit_common/src/rabbit_channel_common.erl` | `do_flow` | 带内容方法的投递，先 `credit_flow:send` 再 cast，`Flow = flow` |
 | `deps/rabbit_common/src/rabbit_channel_common.erl` | `ready_for_close` | 关闭三步握手的第二步：`gen_server:cast(Pid, ready_for_close)` |
 | `deps/rabbit/src/rabbit_reader.erl` | `handle_other` | `{channel_closing, ChPid}` 分支：先 `ready_for_close` 再 `channel_cleanup` |
-| `deps/rabbit/src/rabbit_reader.erl` | `channel_cleanup` | 删进程字典两条记录、`channel_count` 减一、`maybe_close` |
+| `deps/rabbit/src/rabbit_reader.erl` | `channel_cleanup` | 删进程字典两条记录、`credit_flow:peer_down`、`channel_count` 减一 |
 
 ## 参考
 
@@ -645,5 +660,5 @@ State3 = handle_queue_actions(Actions2, State2),
 
 1. **多路复用单元必须是独立进程，不能是连接进程里的一张表。** rabbit 把每条信道做成 `gen_server`，代价是进程数线性增长，收益是崩溃隔离与独立 GC。主核如果要接多客户端，把「每个会话一个进程」写死比事后加隔离容易得多。
 2. **序号账本要能表达「一条消息欠多个下游」这个偏序。** `rabbit_confirms` 的两层 map 是一个极简的向量时钟：外层是发布序号，内层是「还欠谁」。任何「一写多副本、全部到齐才算成功」的场景（quorum 写入、多索引写入）都能直接套这个形状。
-3. **状态机写成模式匹配的顺序，而不是一堆 if。** `handle_method/3` 前 12 个子句就是 `starting → running → closing` 的完整定义，每个子句的 `when` 就是「这条边在什么状态合法」。这种写法的可读性来自「从上往下读」，可维护性来自「加一条边就在正确的位置插一个子句」。
+3. **状态机写成模式匹配的顺序，而不是一堆 if。** `handle_method/3` 最前 11 个子句就是 `starting → running → closing` 的完整定义，每个子句的 `when` 就是「这条边在什么状态合法」。这种写法的可读性来自「从上往下读」，可维护性来自「加一条边就在正确的位置插一个子句」。
 4. **关闭流程的顺序要显式设计，而不是靠「反正会退出」。** 三步握手的全部价值在于把「谁先忘记谁」钉死。主核里任何有「id 回收」的路径（事务 id、页 id、会话 id）都该问同样的问题：回收发生在旧持有者闭眼之前还是之后？
