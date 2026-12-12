@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>run_consumer 的三条出口与退出后的三步收尾</title>
+<!-- viz: project=risingwave feature=actor-run
+     source: src/stream/src/executor/actor.rs#run_consumer
+     source: src/stream/src/executor/actor.rs#spawn_blocking_drop_stream
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#dff0e6;--okb:#79b394;--err:#fbe4df;--errb:#d0847c;
+    --mid:#eef4f2;--midb:#b8cbc4;--hot:#d0604f;--code:#f4f7f6;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .node{stroke-width:1.3}
+  .node.ok{fill:var(--ok);stroke:var(--okb)}
+  .node.err{fill:var(--err);stroke:var(--errb)}
+  .node.mid{fill:var(--mid);stroke:var(--midb)}
+  .node.dim{opacity:.3}
+  .node.hl{stroke:var(--hot);stroke-width:2.6}
+  .nt{font-size:10.5px;fill:#22403a;font-family:Consolas,monospace;pointer-events:none}
+  .ns{font-size:9px;fill:#6d837b;pointer-events:none}
+  .arrow{fill:#9fb5ac}
+  .edge{stroke:#9fb5ac;stroke-width:1.3;fill:none}
+  .edge.hl{stroke:var(--hot);stroke-width:2.2}
+  .edge.dim{opacity:.28}
+  .elab{font-size:9px;fill:#7a8f87;font-family:Consolas,monospace}
+
+  .bar{margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .bar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+              padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .bar button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .bar button:disabled{opacity:.4;cursor:default}
+  .bar button.pick.on{background:#eaf2f7;border-color:#8fb8cd;color:#1d4a5f;font-weight:600}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font:10px/1.6 Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:5px 7px;
+                color:#4a5a66;display:inline-block;white-space:pre-wrap}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.7}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>run_consumer 的三条出口与退出后的三步收尾</h2>
+<div class="sub">主循环只在三处离开。三条路后面走的东西不一样：只有 Ok(stop barrier) 会补一次 collect，只有 Err 会触发 notify_failure。</div>
+
+<svg id="flow" viewBox="0 0 740 372"></svg>
+
+<div class="bar">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span style="width:8px"></span>
+  <button type="button" class="pick on" data-pick="stop">高亮：正常停</button>
+  <button type="button" class="pick" data-pick="err">高亮：出错</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>三处出口的语义差别：</b><code>Ok(Some(b))</code> 继续循环；<code>Ok(None)</code> 是「流结束了但没给 stop 通知」，算错误；
+  <code>Err(e)</code> 原样上抛。三条路都会走 <b>drop_stream</b>，但只有第一条会走到 <b>补 collect</b>，
+  只有后两条会走到 <b>notify_failure</b>。
+</div>
+
+<script>
+var NODES = {
+  loop:    { x: 236, y: 14,  w: 248, h: 46, cls: "mid", t: "loop { try_next().await }", s: "instrument(span) + instrument_await(Epoch)" },
+  okSome:  { x: 236, y: 100, w: 248, h: 44, cls: "mid", t: "Ok(Some(barrier))", s: "唯一正常路径，继续判 is_stop" },
+  isStop:  { x: 510, y: 100, w: 200, h: 44, cls: "mid", t: "barrier.is_stop(id)?", s: "all_stop_actors() → contains" },
+  okNone:  { x: 6,   y: 186, w: 206, h: 50, cls: "err", t: "Ok(None)", s: "break Err(anyhow!(\"actor exited unexpectedly\"))" },
+  okErr:   { x: 236, y: 186, w: 248, h: 50, cls: "err", t: "Err(err)", s: "break Err(err)" },
+  normal:  { x: 510, y: 186, w: 200, h: 44, cls: "mid", t: "set(curr) → collect", s: "回到 loop 顶部继续等" },
+  dropSt:  { x: 236, y: 262, w: 248, h: 44, cls: "mid", t: "spawn_blocking_drop_stream", s: "await，JoinError 被 let _ 忽略" },
+  stopBrk: { x: 510, y: 262, w: 200, h: 44, cls: "ok",  t: "break Ok(barrier)", s: "stop barrier 留在返回值里" },
+  notify:  { x: 6,   y: 320, w: 206, h: 40, cls: "err", t: "notify_failure", s: "在 spawn_actor 的 .map 里" },
+  mapColl: { x: 236, y: 320, w: 248, h: 40, cls: "ok",  t: "result.map(collect)", s: "只在 Ok 时补交 stop barrier" }
+};
+
+// 每条边：路径 + 终点箭头方向 + 可选标签位置
+var EDGES = [
+  { d: "M360,60 L360,96", tip: [360, 100, 360, 92], lab: "", at: null },
+  { d: "M236,122 L150,122 L150,182", tip: [150, 186, 150, 178], lab: "None", at: [156, 160] },
+  { d: "M360,144 L360,182", tip: [360, 186, 360, 178], lab: "Err", at: [366, 170] },
+  { d: "M484,122 L506,122", tip: [510, 122, 502, 122], lab: "Some", at: [480, 116] },
+  { d: "M610,144 L610,182", tip: [610, 186, 610, 178], lab: "否", at: [616, 168] },
+  { d: "M510,208 L496,208 L496,74 L474,74 L474,64", tip: [474, 60, 474, 68], lab: "", at: null },
+  { d: "M710,122 L724,122 L724,284 L714,284", tip: [710, 284, 718, 284], lab: "是", at: [716, 114] },
+  { d: "M360,236 L360,258", tip: [360, 262, 360, 254], lab: "", at: null },
+  { d: "M109,236 L109,250 L300,250 L300,258", tip: [300, 262, 300, 254], lab: "", at: null },
+  { d: "M360,306 L360,316", tip: [360, 320, 360, 312], lab: "", at: null },
+  { d: "M236,284 L109,284 L109,316", tip: [109, 320, 109, 312], lab: "Err", at: [160, 278] },
+  { d: "M610,306 L610,340 L488,340", tip: [484, 340, 492, 340], lab: "Ok", at: [556, 334] }
+];
+
+var STEPS = [
+  { title: "① 唯一的入口：循环顶部的 try_next",
+    body: "流里只有 barrier——chunk 和 watermark 在 DispatchExecutor 里就被消化掉了，所以 StreamConsumer::execute 的 item 类型是 StreamResult<Barrier>。try_next 被两层 instrument 包着：一层是 tracing 的 span，一层是 await-tree 的 Epoch 标注。后者的名字就是你在 await tree 里看到的那个 Epoch 138。",
+    sym: "let barrier = match stream.try_next()\n    .instrument(span.clone())\n    .instrument_await(await_tree::span!(\"Epoch {}\", e.curr)).await { ... };",
+    hl: ["loop", "okSome"], edges: [0, 3] },
+  { title: "② 三条出口：只有一条是正常的",
+    body: "Ok(Some(b)) 继续往下走；Ok(None) 是错误——流结束了但没收到 stop 通知，意味着上游全没了；Err(e) 原样上抛。这两条 Err 路径都不会走到 is_stop 判断，所以它们既不会 set 指标、也不会 collect 普通 barrier。",
+    sym: "Ok(None) => break Err(anyhow!(\"actor exited unexpectedly\").into()),\nErr(err) => break Err(err),",
+    hl: ["okSome", "okNone", "okErr"], edges: [1, 2] },
+  { title: "③ 不命中 is_stop：先 set 指标，再 collect",
+    body: "顺序是 set 在前、collect 在后。set 更新的是 actor_current_epoch 这个 gauge（带 actor_id 与 fragment_id 两个标签）；collect 把应答登记进 LocalBarrierManager。先 set 后 collect 让指标永远「单向领先」实际进度，不会出现 owner 已对齐但指标还停在上一轮。",
+    sym: "current_epoch.set(barrier.epoch.curr as i64);\nself.barrier_manager.collect(id, &barrier);",
+    hl: ["isStop", "normal"], edges: [4, 5] },
+  { title: "④ 命中 is_stop：break 出循环，barrier 带在返回值里",
+    body: "注意这里是 break Ok(barrier)，不是先 collect 再 break。stop barrier 刻意不在循环里交回去，因为它要等资源释放完才补交。is_stop 走 all_stop_actors().is_some_and(contains)——Stop / Update / Add 三种 mutation 都携带 dropped_actors，所以「扩缩容时旧 actor 被带走」也是从这条路出去的。",
+    sym: "if barrier.is_stop(id) {\n    debug!(actor_id = %id, epoch = ?barrier.epoch, \"stop at barrier\");\n    break Ok(barrier);\n}",
+    hl: ["isStop", "stopBrk"], edges: [6] },
+  { title: "⑤ 三条路汇合到 drop_stream：这一步在 blocking 线程池里",
+    body: "不管是正常停、流结束、还是出错，都会把流交给 spawn_blocking_drop_stream。因为在 runtime worker 线程上就地 drop 一棵带几百 MB 缓存的 executor 树，会让同一个 worker 上的所有 actor 一起停顿几十毫秒。await tree 里这一段叫 drop_stream——它是区分「退出慢是因为释放资源」还是「退出慢是因为还在等消息」的唯一线索。",
+    sym: "pub async fn spawn_blocking_drop_stream<T: Send + 'static>(stream: T) {\n    let _ = tokio::task::spawn_blocking(move || drop(stream)).await;\n}",
+    hl: ["dropSt", "stopBrk"], edges: [7, 8] },
+  { title: "⑥ 终点分叉：Ok 补交一条，Err 登记失败",
+    body: "result.map(collect) 只对 Ok 生效，所以只有正常停下来的 actor 才补交那条 stop barrier，且必须发生在 drop 之后（owner 收到应答就会认为资源已释放）。Err 穿过 map 不动，回到 spawn_actor 的 .map 里：先 tracing::error! 打带 backtrace 的报告，再 barrier_manager.notify_failure 把失败登记给 owner，让 owner 走失败处理而不是等超时。",
+    sym: "let result = result.map(|stop_barrier| {\n    self.barrier_manager.collect(id, &stop_barrier);\n});",
+    hl: ["mapColl", "notify"], edges: [10, 11] }
+];
+
+var cur = 0, pick = "stop";
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("flow");
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) { if (attrs[k] !== undefined) e.setAttribute(k, attrs[k]); }
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function isDimmedStop(k) { return (k === "okNone" || k === "okErr" || k === "notify"); }
+function isDimmedErr(k) { return (k === "normal" || k === "stopBrk" || k === "mapColl"); }
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var hl = s.hl || [], redges = s.edges || [];
+
+  EDGES.forEach(function (E, i) {
+    var cls = "edge";
+    if (redges.indexOf(i) >= 0) { cls += " hl"; }
+    else { cls += " dim"; }
+    svg.appendChild(el("path", { d: E.d, "class": cls }));
+    if (E.tip) {
+      var t = E.tip;
+      svg.appendChild(el("polygon", {
+        points: t[0] + "," + t[1] + " " + (t[2] - 3.5) + "," + (t[3] + 5) + " " + (t[2] + 3.5) + "," + (t[3] + 5),
+        "class": "arrow"
+      }));
+    }
+    if (E.lab && E.at) {
+      svg.appendChild(el("text", { x: E.at[0], y: E.at[1], "class": "elab" }, E.lab));
+    }
+  });
+
+  Object.keys(NODES).forEach(function (k) {
+    var n = NODES[k];
+    var cls = "node " + n.cls;
+    if (hl.indexOf(k) >= 0) { cls += " hl"; }
+    else { cls += " dim"; }
+    if (pick === "stop" && isDimmedStop(k)) { cls = "node " + n.cls + " dim"; }
+    if (pick === "err" && isDimmedErr(k)) { cls = "node " + n.cls + " dim"; }
+    svg.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 6, "class": cls }));
+    svg.appendChild(el("text", { x: n.x + 9, y: n.y + 19, "class": "nt" }, n.t));
+    if (n.h >= 44) {
+      svg.appendChild(el("text", { x: n.x + 9, y: n.y + 34, "class": "ns" }, n.s));
+    }
+  });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    (s.sym ? '<div class="sym">' + s.sym + '</div>' : "");
+
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+Array.prototype.forEach.call(document.querySelectorAll("button.pick"), function (b) {
+  b.addEventListener("click", function () {
+    pick = b.getAttribute("data-pick");
+    Array.prototype.forEach.call(document.querySelectorAll("button.pick"), function (x) {
+      x.className = (x.getAttribute("data-pick") === pick ? "pick on" : "pick");
+    });
+    render();
+  });
+});
+
+render();
+window.__viz = {
+  nodes: Object.keys(NODES), edges: EDGES.length, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; },
+  setPath: function (p) { pick = (p === "err" ? "err" : "stop"); render(); return pick; },
+  getPath: function () { return pick; }
+};
+</script>
+</body>
+</html>

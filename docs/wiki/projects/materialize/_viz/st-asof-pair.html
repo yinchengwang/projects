@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>dataflow_as_of 与 storage_as_of 的差别</title>
+<!-- viz: project=materialize feature=select-timestamps-as-of
+     source: src/adapter/src/coord/sequencer/inner/create_materialized_view.rs#select_timestamps
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#18272e;--muted:#71808a;--line:#e2e9ec;--bg:#fff;--paper:#f7fafb;
+    --l:#eaf1f4;--l-line:#aec4ce;--r:#f4f0ea;--r-line:#c9b69a;
+    --hot:#14697a;--warm:#a8622f;--good:#2e8a68;--bad:#bd6047;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .card{border:1px solid var(--line);border-radius:10px;padding:11px 13px;background:var(--paper)}
+  .card.l{border-color:var(--l-line)}
+  .card.r{border-color:var(--r-line)}
+  .card h3{margin:0 0 2px;font-size:12.5px;letter-spacing:.02em}
+  .card.l h3{color:#14596a}
+  .card.r h3{color:#8a5326}
+  .card .fn{font:10.5px/1.5 Consolas,monospace;color:var(--muted);margin-bottom:8px;overflow-wrap:anywhere}
+  .val{font:700 20px/1.2 Consolas,monospace;margin:2px 0 6px}
+  .card.l .val{color:#14697a}
+  .card.r .val{color:#a8622f}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:3px 9px;font-size:11px}
+  .kv .k{color:var(--muted)}
+  .kv .v{font-family:Consolas,monospace;overflow-wrap:anywhere}
+  .diff{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:10px 12px}
+  .diff .row{display:grid;grid-template-columns:150px 1fr;gap:9px;font-size:11.5px;padding:3px 0;
+             border-bottom:1px dashed #eef2f4}
+  .diff .row:last-child{border-bottom:none}
+  .diff .row .name{color:#3f565e;font-family:Consolas,monospace;font-size:10.5px}
+  .diff .row.same .mark{color:var(--muted)}
+  .diff .row.neq .mark{color:var(--bad);font-weight:700}
+  .timeline{margin-top:10px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfdde4;color:var(--hot)}
+  .controls button.primary{background:#14697a;border-color:#14697a;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14697a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:10px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#0f4650;font-size:12.5px;margin-bottom:3px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a9c;line-height:1.6}
+  .note b{color:#5d7176}
+  svg{display:block;width:100%;height:auto}
+  .tl-axis{stroke:#c9d6da;stroke-width:1.2}
+  .tl-hold{fill:#dcecef;stroke:#8dbac2;stroke-width:1}
+  .tl-store{fill:#f6e6d2;stroke:#cfa877;stroke-width:1}
+  .tl-flow{fill:#dbe9f6;stroke:#8fb0cf;stroke-width:1}
+  .tl-lab{font-size:9.5px;fill:#6d7f86;font-family:Consolas,monospace}
+  .tl-tick{font-size:9px;fill:#93a3a9;font-family:Consolas,monospace}
+  .tl-mark{stroke:#b04c33;stroke-width:1.6;stroke-dasharray:4 2}
+  .tl-marklab{font-size:9.5px;fill:#b04c33;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>dataflow_as_of 与 storage_as_of 的差别</h2>
+<div class="sub">同一行代码里两个变量同时被初始化，随后被两条不同的语句改成不同的值。下面把五个字段并排对比：哪一个落进 catalog、哪一个只影响本次安装。</div>
+
+<div class="pair">
+  <div class="card l">
+    <h3>storage_as_of</h3>
+    <div class="fn">CollectionDescription::for_other(desc, Some(storage_as_of))</div>
+    <div class="val" id="l-val">—</div>
+    <div class="kv" id="l-kv"></div>
+  </div>
+  <div class="card r">
+    <h3>dataflow_as_of</h3>
+    <div class="fn">df_desc.set_as_of(dataflow_as_of)</div>
+    <div class="val" id="r-val">—</div>
+    <div class="kv" id="r-kv"></div>
+  </div>
+</div>
+
+<div class="timeline">
+  <svg id="tl" viewBox="0 0 900 150"></svg>
+</div>
+
+<div class="diff" id="diff"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <button type="button" id="mode">切到无 REFRESH</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  时间轴上：<b>灰蓝条</b>=读锁覆盖的可读区间、<b>橙条</b>=存储可见性起点之后、<b>蓝条</b>=数据流开始积累的位置。
+  切到无 REFRESH 后两条前沿完全重合，唯一保留的差别是它们落进不同的字段。
+</div>
+
+<script>
+// 五个字段的落点：key 是字段名，value 是两条前沿各自的取值来源。
+var FIELDS = [
+  { name: "catalog.initial_as_of", l: "storage_as_of", r: "同一份拷贝", same: true,
+    note: "MaterializedView 条目里的字段，注释写明『不随重启改变』" },
+  { name: "create_sql 的 AS OF", l: "storage_as_of", r: "不写", same: false,
+    note: "重写 SQL 文本，bootstrap 的 bootstrap_storage_collections 会读它" },
+  { name: "collection.since", l: "storage_as_of", r: "不设", same: false,
+    note: "存储集合的读前沿下界，决定查询会不会被挡住" },
+  { name: "df_desc.as_of", l: "不设", r: "dataflow_as_of", same: false,
+    note: "DataflowDescription 的 as_of，只影响本次安装" },
+  { name: "df_desc.initial_storage_as_of", l: "storage_as_of", r: "不设", same: false,
+    note: "set_initial_as_of 写的是 initial_storage_as_of，仍是 storage_as_of" }
+];
+
+var STEPS = [
+  { lvr: 1000, gar: 2500, first: 3600000, refresh: true,
+    title: "起点：两条前沿都是 {1000}",
+    body: "least_valid_read 是读锁里各 since 的 join。dataflow_as_of 与 storage_as_of 各自 clone 它，此刻完全相等，后面的差别全部来自下一行代码。" },
+  { lvr: 1000, gar: 2500, first: 3600000, refresh: true,
+    title: "storage_as_of 前移到首次刷新 {3600000}",
+    body: "round_up_timestamp(1000) 按周期取整得到 3600000，于是 storage_as_of 被赋值成这个点。赋值而不是 join_assign，因为方向是往前、要精确设定。" },
+  { lvr: 1000, gar: 2500, first: 3600000, refresh: true,
+    title: "dataflow_as_of 只走到预热边界 {2500}",
+    body: "greatest_available_read 是写前沿退一步的 2500；与 storage_as_of 取更早者仍是 2500；再与 least_valid_read 取较大者还是 2500。两条前沿在第 2、3 步之间正式分手。" },
+  { lvr: 1000, gar: 2500, first: 3600000, refresh: true,
+    title: "落点：三个字段拿 storage_as_of，一个字段拿 dataflow_as_of",
+    body: "catalog 的 initial_as_of、create_sql 里的 AS OF、存储集合的 since 都用 storage_as_of；只有本次安装的 DataflowDescription.as_of 用 dataflow_as_of。这个不对称的原因是前一组是对象终身的属性。" },
+  { lvr: 1000, gar: 800, first: 3600000, refresh: true,
+    title: "反例：greatest_available_read 早于 least_valid_read 时",
+    body: "如果输入刚被 compact 过，写前沿退一步可能算出 800 < 1000。此时 min(800, 3600000) = 800，但 join_assign 会把 dataflow_as_of 抬回 1000。这一层 join 就是防止数据流从不可读的时刻起步。" }
+];
+
+var PLAIN = [
+  { lvr: 1000, gar: 2500, first: 1000, refresh: false,
+    title: "无 REFRESH：两条前沿都是 {1000}",
+    body: "refresh_schedule 是 None，整个 if let 被跳过。两条前沿都停留在 least_valid_read，不需要取整也不需要预热。" },
+  { lvr: 1000, gar: 2500, first: 1000, refresh: false,
+    title: "无 REFRESH：没有第二次修改",
+    body: "storage_as_of 一次都没被赋值过。它和数据流起点是同一个数值，而且是同一份值 clone 出来的两次。" },
+  { lvr: 1000, gar: 2500, first: 1000, refresh: false,
+    title: "无 REFRESH：没有第三次修改",
+    body: "until 也没被设置——last_refresh() 在无刷新表时返回 None。三个前沿里两个是 {1000}，一个是空集。" },
+  { lvr: 1000, gar: 2500, first: 1000, refresh: false,
+    title: "落点仍然分家",
+    body: "即使数值相同，它们仍然写进不同字段：三个字段拿 storage_as_of，一个字段拿 dataflow_as_of。所以『字段布局』这件事与『数值是否相等』无关。" },
+  { lvr: 1000, gar: 2500, first: 1000, refresh: false,
+    title: "无 REFRESH 也会被写 AS OF",
+    body: "create_sql 里照样会出现 AS OF 1000，initial_as_of 照样是 {1000}。判断有没有刷新表要看 refresh_schedule 字段，不能看 SQL 文本里有没有 AS OF——用户写不出这个语法，它是内部写进去的。" }
+];
+
+var svg = document.getElementById("tl");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0, plainMode = false;
+
+function steps() { return plainMode ? PLAIN : STEPS; }
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function renderTimeline(s) {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var x0 = 70, x1 = 860, y = 34;
+  // 对数式压缩：1000/2500/3600000 三个数量级，用分段映射让三个点都看得见。
+  function map(v) {
+    if (v <= 1200) return x0 + (v - 900) / 320 * 140;
+    if (v <= 12000) return x0 + 140 + (v - 1000) / 11000 * 220;
+    return x0 + 360 + (v - 10000) / 3600000 * 420;
+  }
+  svg.appendChild(el("line", { x1: x0, y1: y, x2: x1, y2: y, "class": "tl-axis" }));
+  [1000, 2500, 10000, 100000, 3600000].forEach(function (v) {
+    var x = map(v);
+    svg.appendChild(el("line", { x1: x, y1: y - 4, x2: x, y2: y + 4, "class": "tl-axis" }));
+    svg.appendChild(el("text", { x: x, y: y + 17, "text-anchor": "middle", "class": "tl-tick" }, String(v)));
+  });
+  var xl = map(s.lvr);
+  svg.appendChild(el("rect", { x: xl, y: y + 26, width: 200, height: 16, rx: 4, "class": "tl-hold" }));
+  svg.appendChild(el("text", { x: xl + 6, y: y + 38, "class": "tl-lab" }, "读锁可读区间 →"));
+  var xs = map(s.lvr);
+  var xf = map(plainMode ? s.lvr : s.first);
+  svg.appendChild(el("rect", { x: xs, y: y + 48, width: Math.max(28, xf - xs), height: 16, rx: 4, "class": "tl-store" }));
+  svg.appendChild(el("text", { x: xs + 6, y: y + 60, "class": "tl-lab" },
+    plainMode ? "storage_as_of = least_valid_read" : "storage_as_of → 首次刷新"));
+  var xa = map(s.gar);
+  var xd = map(Math.max(s.lvr, Math.min(s.gar, plainMode ? s.lvr : s.first)));
+  svg.appendChild(el("rect", { x: Math.min(xa, xd), y: y + 70, width: Math.max(24, Math.abs(xd - xa) + 24), height: 16, rx: 4, "class": "tl-flow" }));
+  svg.appendChild(el("text", { x: Math.min(xa, xd) + 6, y: y + 82, "class": "tl-lab" },
+    plainMode ? "dataflow_as_of = least_valid_read" : "dataflow_as_of = 预热边界"));
+  // 标记两条前沿
+  [[xf, plainMode ? "storage_as_of" : "first_refresh"], [xd, "dataflow_as_of"]].forEach(function (p) {
+    svg.appendChild(el("line", { x1: p[0], y1: y - 22, x2: p[0], y2: y + 92, "class": "tl-mark" }));
+    svg.appendChild(el("text", { x: p[0] + 4, y: y - 24, "class": "tl-marklab" }, p[1]));
+  });
+}
+
+function render() {
+  var s = steps()[cur];
+  var lv = s.lvr, dv = plainMode ? s.lvr : Math.max(s.lvr, Math.min(s.gar, s.first));
+  document.getElementById("l-val").textContent = "{" + (plainMode ? lv : s.first) + "}";
+  document.getElementById("r-val").textContent = "{" + dv + "}";
+  document.getElementById("l-kv").innerHTML =
+    '<span class="k">来自</span><span class="v">least_valid_read' + (plainMode ? "" : " → first_refresh") + '</span>' +
+    '<span class="k">落点</span><span class="v">initial_as_of / create_sql / since</span>' +
+    '<span class="k">重装时</span><span class="v">从 catalog 读回，不重算</span>';
+  document.getElementById("r-kv").innerHTML =
+    '<span class="k">来自</span><span class="v">max(lvr, min(gar' + (plainMode ? "" : ", first") + '))</span>' +
+    '<span class="k">落点</span><span class="v">df_desc.as_of</span>' +
+    '<span class="k">重装时</span><span class="v">由 compute 侧 as-of 选择重定</span>';
+
+  renderTimeline(s);
+
+  var html = "";
+  FIELDS.forEach(function (f) {
+    var l = f.l === "storage_as_of" ? "{" + (plainMode ? lv : s.first) + "}" : "—";
+    var r = f.r === "dataflow_as_of" ? "{" + dv + "}" : (f.r === "同一份拷贝" ? "{" + (plainMode ? lv : s.first) + "}" : "—");
+    html += '<div class="row ' + (f.same ? "same" : "neq") + '">' +
+            '<div class="name">' + f.name + '</div>' +
+            '<div><span class="mark">' + (f.same ? "同" : "异") + '</span>  ' +
+            'storage=' + l + '  ·  dataflow=' + r +
+            '<div style="font-size:10.5px;color:#82969c">' + f.note + '</div></div></div>';
+  });
+  document.getElementById("diff").innerHTML = html;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = steps().length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === steps().length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < steps().length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+document.getElementById("mode").addEventListener("click", function () {
+  plainMode = !plainMode; cur = 0;
+  document.getElementById("mode").textContent = plainMode ? "切到有 REFRESH" : "切到无 REFRESH";
+  render();
+});
+
+render();
+window.__viz = {
+  fields: FIELDS, steps: STEPS, plain: PLAIN,
+  set: function (i) { cur = Math.max(0, Math.min(steps().length - 1, i)); render(); },
+  get: function () { return cur; },
+  noRefresh: function (on) { plainMode = !!on; cur = 0; render(); return plainMode; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OperatorChain 的字段布局与归属</title>
+<!-- viz: project=flink feature=stream-node
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/OperatorChain.java#createOutputCollector
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/OperatorChain.java#broadcastEvent
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamConfig.java#setTransitiveChainedTaskConfigs
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;
+    --chain:#3f7a52;--net:#c2410c;--cfg:#2f6f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);
+       font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+  .rail{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .pill{font:11.5px/1 "Segoe UI","Microsoft YaHei",sans-serif;border:1px solid var(--line);
+        border-radius:20px;padding:7px 12px;background:#fff;color:#3d4b56;cursor:pointer}
+  .pill:hover{border-color:#a9c8d9}
+  .pill.on{background:#1b2430;border-color:#1b2430;color:#fff}
+  .wrap{display:grid;grid-template-columns:1.35fr 1fr;gap:12px}
+  @media (max-width:760px){ .wrap{grid-template-columns:1fr} }
+  .stage{border:1px solid var(--line);border-radius:9px;background:#fff;padding:4px 0 0}
+  svg{display:block;width:100%;height:auto}
+  .field{fill:#fff;stroke:#dde4ea;stroke-width:1.1}
+  .field.hot{stroke:#2f6f8f;stroke-width:2.2;fill:#eef4f8}
+  .field.hotnet{stroke:#c2410c;stroke-width:2.2;fill:#fdf0e9}
+  .field.hotchain{stroke:#3f7a52;stroke-width:2.2;fill:#eef6f0}
+  .fname{font:600 11px Consolas,monospace;fill:#1b2430}
+  .ftype{font:10px Consolas,monospace;fill:#74808d}
+  .lnk{stroke:#b9c4ce;stroke-width:1.2;fill:none;stroke-dasharray:4 3}
+  .lnk.hot{stroke:#2f6f8f;stroke-width:1.9;stroke-dasharray:none}
+  .cap{font:10px "Segoe UI","Microsoft YaHei",sans-serif;fill:#88939d}
+  .ex{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+      padding:11px 13px;min-height:120px}
+  .ex .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .ex .b{font-size:12px;line-height:1.7}
+  .ex .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;
+         border:1px solid var(--line);border-radius:5px;padding:4px 8px;display:inline-block}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;color:#6b7883;padding:6px 12px 9px}
+  .legend i{display:inline-block;width:20px;height:0;border-top:2px solid;vertical-align:middle;margin-right:4px}
+  .note{margin-top:10px;font-size:10.5px;color:#88939d;line-height:1.6}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>OperatorChain 里谁持有什么：链内直调 vs 跨链网络</h2>
+<div class="sub">点按钮切换高亮。关键结论：整条链只有一个 <code>RecordWriterOutput[]</code>，中间算子手里只有一条指向下一格的 <code>ChainingOutput</code>。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="wrap">
+  <div class="stage">
+  <svg id="cv" viewBox="0 0 640 420" role="img" aria-label="OperatorChain 字段布局">
+    <defs>
+      <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0,0 L10,5 L0,10 z" fill="#b9c4ce"/>
+      </marker>
+    </defs>
+    <g id="links"></g>
+    <g id="fields"></g>
+    <g id="caps"></g>
+  </svg>
+  <div class="legend">
+    <span><i style="border-color:#3f7a52"></i>链内</span>
+    <span><i style="border-color:#c2410c"></i>跨链 / 网络</span>
+    <span><i style="border-color:#2f6f8f"></i>配置</span>
+  </div>
+  </div>
+
+  <div class="ex" id="ex">
+    <div class="t" id="exT"></div>
+    <div class="b" id="exB"></div>
+    <div class="s" id="exS"></div>
+  </div>
+</div>
+<div class="note">
+  <b>为什么值得单独画</b>：合并的收益全在 <code>ChainingOutput</code> 这一层——它的 <code>close()</code> 是空实现，注释写明不拥有任何资源；
+  真正要关闭、要 flush、要广播 barrier 的是 <code>streamOutputs</code> 里的那几个 <code>RecordWriterOutput</code>。
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var NS="http://www.w3.org/2000/svg";
+  function el(n,a){ var e=document.createElementNS(NS,n); for(var k in a) e.setAttribute(k,a[k]); return e; }
+
+  // 布局：左列 6 个字段，右列 3 个关联框
+  var fields = [
+    { key:"streamOutputs",     type:"RecordWriterOutput<?>[]", y:26,  hi:"net",
+      t:"整条链唯一碰网络的地方",
+      b:"按 StreamConfig.getVertexNonChainedOutputs 的顺序造，数组长度等于这个顶点的跨链输出个数。broadcastEvent / abortCheckpoint / alignedBarrierTimeout 全都只遍历这个数组，链内算子完全不参与。",
+      s:"this.streamOutputs = new RecordWriterOutput<?>[outputsInOrder.size()]" },
+    { key:"mainOperatorOutput", type:"WatermarkGaugeExposingOutput", y:88, hi:"chain",
+      t:"链头的输出口",
+      b:"由 createOutputCollector 造出来，可能是单条 ChainingOutput、单个 RecordWriterOutput，或多路打包的 BroadcastingOutputCollector。它被交给链头算子的 StreamOperatorFactoryUtil.createOperator。",
+      s:"this.mainOperatorOutput = createOutputCollector(...)" },
+    { key:"mainOperatorWrapper", type:"StreamOperatorWrapper&lt;OUT,OP&gt;", y:150, hi:"chain",
+      t:"main operator 的包装",
+      b:"链头算子（不是链的第一个算子——链入源的情况下第一个是源）。为 null 只发生在迭代头尾那种没有算子的反馈边上。",
+      s:"this.mainOperatorWrapper = createOperatorWrapper(mainOperator, ..., true)" },
+    { key:"firstOperatorWrapper", type:"StreamOperatorWrapper", y:212, hi:"chain",
+      t:"链的首格（可能是一个链入源）",
+      b:"由 linkOperatorWrappers 串成一条双向链表。注释特别说明：链入源存在时，第一格不是 mainOperator，而是其中一个源。",
+      s:"firstOperatorWrapper = linkOperatorWrappers(allOpWrappers)" },
+    { key:"tailOperatorWrapper", type:"StreamOperatorWrapper", y:274, hi:"chain",
+      t:"链的尾格",
+      b:"把记录交给 mainOperatorOutput 的那一格。barrier 从链尾发出这件事，靠的就是 streamOutputs 挂在 OperatorChain 上而不是挂在算子上。",
+      s:"this.tailOperatorWrapper = allOpWrappers.get(0)" },
+    { key:"chainedConfigs", type:"Map&lt;Integer, StreamConfig&gt;", y:336, hi:"cfg",
+      t:"链内配置表（含自己）",
+      b:"getTransitiveChainedTaskConfigsWithSelf 在 getTransitiveChainedTaskConfigs 之后多一句 chainedTaskConfigs.put(getVertexID(), this)，所以链头也在 map 里。createOperatorChain 靠它按 targetId 找下一格。",
+      s:"chainedTaskConfigs.put(getVertexID(), this)" }
+  ];
+
+  var fieldsG = document.getElementById("fields");
+  var linksG  = document.getElementById("links");
+  var capsG   = document.getElementById("caps");
+  var els = [];
+
+  var X=16, W=300, H=52;
+  fields.forEach(function(f, i){
+    var g = el("g", { style:"cursor:pointer" });
+    var r = el("rect", { x:X, y:f.y, width:W, height:H, rx:7, class:"field" });
+    var t1 = el("text", { x:X+10, y:f.y+20, class:"fname" }); t1.textContent = f.key;
+    var t2 = el("text", { x:X+10, y:f.y+38, class:"ftype" });
+    // type 里有 HTML 实体，用 innerHTML 处理
+    var tmp = document.createElement("text");
+    tmp.innerHTML = f.type;
+    t2.textContent = tmp.textContent;
+    g.appendChild(r); g.appendChild(t1); g.appendChild(t2);
+    g.addEventListener("click", function(){ setStep(i); });
+    fieldsG.appendChild(g);
+    els.push(r);
+  });
+
+  // 右侧三个「去向」框
+  var outs = [
+    { x:372, y:36,  w:250, h:74, label:"网络：ResultPartition",
+      sub:"RecordWriter.write → 序列化进 MemorySegment" },
+    { x:372, y:150, w:250, h:74, label:"链内：下一格算子",
+      sub:"ChainingOutput.pushToOperator → recordProcessor.accept" },
+    { x:372, y:264, w:250, h:74, label:"配置：chainedTaskConfig_",
+      sub:"序列化字节，运行期读回来还原链" }
+  ];
+  outs.forEach(function(o){
+    var r = el("rect", { x:o.x, y:o.y, width:o.w, height:o.h, rx:8,
+                         fill:"#fff", stroke:"#dde4ea", "stroke-width":1.1 });
+    var t1 = el("text", { x:o.x+12, y:o.y+26, class:"fname" }); t1.textContent = o.label;
+    var t2 = el("text", { x:o.x+12, y:o.y+46, class:"ftype" }); t2.textContent = o.sub;
+    linksG.appendChild(r); linksG.appendChild(t1); linksG.appendChild(t2);
+  });
+
+  // 字段 → 去向 的虚线
+  var linkDefs = [
+    { from:0, to:0 }, // streamOutputs -> 网络
+    { from:1, to:1 }, // mainOperatorOutput -> 链内
+    { from:3, to:1 },
+    { from:4, to:1 },
+    { from:5, to:1 }, // chainedConfigs -> 链内（按 targetId 找）
+    { from:5, to:2 }
+  ];
+  var linkEls = linkDefs.map(function(d){
+    var f = fields[d.from], o = outs[d.to];
+    var y1 = f.y + H/2, y2 = o.y + o.h/2;
+    var p = el("path", { d:"M"+(X+W)+","+y1+" C"+(X+W+40)+","+y1+" "+(o.x-40)+","+y2+" "+(o.x-2)+","+y2,
+                         class:"lnk", "marker-end":"url(#a2)" });
+    linksG.insertBefore(p, linksG.firstChild);
+    return p;
+  });
+
+  var rail = document.getElementById("rail");
+  var pills = [];
+  function mkPill(label, idx){
+    var b=document.createElement("button");
+    b.className="pill"; b.textContent=label;
+    b.addEventListener("click", function(){ setStep(idx); });
+    rail.appendChild(b); pills.push(b);
+  }
+  fields.forEach(function(f,i){ mkPill((i+1)+". "+f.key, i); });
+
+  var exT=document.getElementById("exT"), exB=document.getElementById("exB"), exS=document.getElementById("exS");
+  var step = 0;
+  function setStep(k){
+    step = k;
+    var f = fields[k];
+    els.forEach(function(r,i){
+      r.setAttribute("class", "field" + (i===k ? (" hot"+ (f.hi==="net"?"net":(f.hi==="chain"?"chain":""))) : ""));
+    });
+    linkEls.forEach(function(p,i){
+      p.setAttribute("class", "lnk" + (linkDefs[i].from===k ? " hot" : ""));
+    });
+    exT.textContent = f.key + " : " + f.type.replace(/&lt;/g,"<").replace(/&gt;/g,">");
+    exB.textContent = f.t + "。" + f.b;
+    exS.textContent = f.s;
+    pills.forEach(function(p,i){ p.className = "pill" + (i===k ? " on" : ""); });
+  }
+
+  window.__viz = {
+    title:"OperatorChain 字段布局",
+    kinds:["struct-layout"],
+    steps: fields.length,
+    fields: fields.map(function(f){ return { name:f.key, type:f.type }; }),
+    setStep: setStep,
+    next: function(){ setStep((step+1)%fields.length); },
+    reset: function(){ setStep(0); },
+    getStep: function(){ return step; }
+  };
+  setStep(0);
+})();
+</script>
+</body>
+</html>

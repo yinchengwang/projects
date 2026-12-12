@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>定位 handler、切调度组、预留资源、读 body、交 request_context 的推进</title>
+<!-- viz: project=redpanda feature=dispatch-method-once-key
+     source: src/v/kafka/server/connection_context.cc#dispatch_method_once
+     source: src/v/kafka/server/connection_context.cc#get_scheduling_group_override
+     source: src/v/kafka/server/connection_context.cc#throttle_request
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#12222b;--muted:#5f7883;--line:#dde7ec;--bg:#fff;--paper:#f6fafb;
+    --accent:#0d6b7a;--ok:#1f7a52;--warn:#a8752a;--bad:#bf5541;--dim:#9db4bd;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub code{background:var(--paper);border:1px solid var(--line);border-radius:3px;padding:0 3px;font-size:10.5px}
+
+  .wrap{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+  .main{flex:1 1 560px;min-width:380px}
+  .side{flex:0 0 300px}
+
+  .track{display:flex;border:1px solid #c9dce2;border-radius:8px;overflow:hidden;background:var(--paper)}
+  .cell{position:relative;flex:1 1 0;min-width:0;padding:7px 4px 6px;text-align:center;
+        border-right:1px solid #c9dce2;font-size:10.5px;color:#2c4a53;transition:background .18s}
+  .cell:last-child{border-right:0}
+  .cell .n{display:block;font-size:9.5px;color:var(--muted);margin-bottom:1px}
+  .cell .l{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.done{background:#eef7fa}
+  .cell.cur{background:#d9eef3;box-shadow:inset 0 -3px 0 var(--accent)}
+  .cell.cur .l{color:#084a54}
+
+  .board{margin-top:10px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .row{display:flex;border-bottom:1px solid var(--line);font-size:11px}
+  .row:last-child{border-bottom:0}
+  .row .k{flex:0 0 108px;background:var(--paper);padding:5px 8px;color:#40606b;font-weight:600;
+          border-right:1px solid var(--line)}
+  .row .v{flex:1 1 auto;padding:5px 9px;font-family:Consolas,"Courier New",monospace;font-size:10.5px;
+          color:#1b3d46;word-break:break-all}
+  .row.chg .k{background:#e6f2f5;color:#084a54}
+  .row.chg .v{background:#f4fbfc}
+  .pill{display:inline-block;font-family:inherit;font-size:9.5px;padding:0 5px;border-radius:8px;
+        background:#e3eef2;color:#0a4a55;margin-left:4px}
+  .pill.new{background:#def0e6;color:#175f3f}
+  .pill.bad{background:#f8e3de;color:#8a3626}
+
+  .card{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:150px}
+  .card .no{font-size:10px;color:var(--muted);letter-spacing:.5px}
+  .card .t{font-size:12.5px;font-weight:700;color:#0a4a55;margin:2px 0 5px}
+  .card .d{font-size:11.5px;line-height:1.65;color:#28474f}
+  .card .s{margin-top:7px;font-family:Consolas,"Courier New",monospace;font-size:10px;
+           background:#fff;border:1px solid var(--line);border-radius:5px;padding:5px 7px;color:#2a4a52;
+           white-space:pre-wrap;word-break:break-all}
+
+  .ctl{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;font-size:11.5px;padding:4px 10px;border-radius:5px;cursor:pointer;
+         border:1px solid #a9c6d3;background:#fff;color:#12414b}
+  button:hover{background:#eaf3f7}
+  button.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+  button.pri:hover{background:#0a5a67}
+  .hint{margin-left:auto;color:var(--muted);font-size:10.5px}
+</style>
+</head>
+<body>
+<h2>一步只改一处：从 request_header 到 request_context</h2>
+<div class="sub">produce 请求（key 0）走完整 9 步。<code>request_data</code> 一路向右搬，调度组在第 3 步定死，body 在第 7 步才读。点方格或按左右方向键步进。</div>
+
+<div class="wrap">
+  <div class="main">
+    <div class="track" id="track"></div>
+
+    <div class="board">
+      <div class="row" id="r1"><div class="k">request_data</div><div class="v" id="v1">—</div></div>
+      <div class="row" id="r2"><div class="k">handler 命中</div><div class="v" id="v2">—</div></div>
+      <div class="row" id="r3"><div class="k">scheduling_group</div><div class="v" id="v3">请求处理组</div></div>
+      <div class="row" id="r4"><div class="k">累计已读</div><div class="v" id="v4">头 17 B，body 0 B</div></div>
+      <div class="row" id="r5"><div class="k">request_resources</div><div class="v" id="v5">未创建</div></div>
+    </div>
+
+    <div class="card">
+      <div class="no" id="no">STEP 1 / 9</div>
+      <div class="t" id="tt">—</div>
+      <div class="d" id="dd"></div>
+      <div class="s" id="ss"></div>
+    </div>
+
+    <div class="ctl">
+      <button id="prev">上一步</button>
+      <button id="next" class="pri">下一步</button>
+      <button id="reset">重置</button>
+      <span class="hint">← → 键可步进</span>
+    </div>
+  </div>
+
+  <div class="side">
+    <div class="board">
+      <div class="row"><div class="k">api key</div><div class="v">0（produce）</div></div>
+      <div class="row"><div class="k">version</div><div class="v">7，区间 0..7</div></div>
+      <div class="row"><div class="k">client_id</div><div class="v">rdkafka（7 B）</div></div>
+      <div class="row"><div class="k">tags 字节</div><div class="v">0（非 flexible 头）</div></div>
+      <div class="row"><div class="k">size 声明</div><div class="v">41 = 10 + 7 + 0 + 24</div></div>
+      <div class="row"><div class="k">内存估算</div><div class="v">41 × 2 + 8000 = 8082</div></div>
+    </div>
+    <div class="card" style="min-height:0">
+      <div class="t" style="font-size:12px">四个落点</div>
+      <div class="d">
+        <b>produce 专用组</b>：provider 返回非空<br>
+        <b>fetch 专用组</b>：provider 返回非空<br>
+        <b>请求处理组</b>：provider 空且默认组 active<br>
+        <b>ss::default_scheduling_group()</b>：三个 use_* 开关全关
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var STEPS = [
+    {
+      l: "抄 request_data",
+      t: "把 header 抄成能跨协程持有的两个字段",
+      d: "request_key 直接用；client_id 从指向 client_id_buffer 的 string_view 变成 sstring 拷贝。这个拷贝是被迫的——缓冲马上就要被 move 进 request_context，视图会悬空，而 request_data 要活到响应写完。",
+      s: "request_data{ .request_key = hdr.key,\n              .client_id = hdr.client_id\n                            ? make_optional<ss::sstring>(*hdr.client_id)\n                            : nullopt }",
+      chg: [1],
+      v: ["key 0、client_id \"rdkafka\"", "未查", "请求处理组", "头 17 B，body 0 B", "未创建"]
+    },
+    {
+      l: "查 handler",
+      t: "get_scheduling_group_override 按 key 查表",
+      d: "内部就是 handler_for_key(key)：两段区段内 find，加一次空槽判断。命中就调 handler 的 scheduling_group_override(*this)，把连接上下文传进去——调度组不是 handler 的静态属性，而是「这个 handler 面对这条连接时想用哪个组」。",
+      s: "auto handler = handler_for_key(api_key);\nif (!handler) return std::nullopt;\nreturn (*handler)->scheduling_group_override(*this);",
+      chg: [2],
+      v: ["key 0、client_id \"rdkafka\"", "produce_handler", "请求处理组", "头 17 B，body 0 B", "未创建"]
+    },
+    {
+      l: "切调度组",
+      t: "provider 给了非空，切到 produce 专用组",
+      d: "produce_scheduling_group_provider 返回 server().produce_scheduling_group()，后者读 use_produce_scheduler_group（默认 true、tunable）。切组必须在 throttle_request 之前：限流睡眠、信号量等待、读 body 三段挂起都要落在正确的组里。",
+      s: "auto sg_override = get_scheduling_group_override(hdr.key);\nif (sg_override) co_await ss::coroutine::switch_to(*sg_override);\nelse if (!_server.get_request_handler_sg().active())\n    co_await ss::coroutine::switch_to(_server.get_request_handler_sg());",
+      chg: [3],
+      v: ["key 0、client_id \"rdkafka\"", "produce_handler", "produce 专用组", "头 17 B，body 0 B", "未创建"]
+    },
+    {
+      l: "算延迟",
+      t: "throttle_request 先算两类延迟并取 max",
+      d: "produce 走 record_produce_tp_and_throttle，再和 datalake 生产者的配额取 max；key 在 kafka_throughput_controlled_api_keys 位图里（默认 produce、fetch）就再算分片级 SNC 延迟。最后 request 与 enforce 各取 max。这里是 at(key) 而不是 find——越界 key 在此抛 out_of_range。",
+      s: "delay_enforce = max({snc.enforce, client.enforce, 0});\ndelay_request = max({snc.request, client.request, 0});\nif (delay.enforce > 0) co_await ss::sleep_abortable(...);",
+      chg: [],
+      v: ["key 0、client_id \"rdkafka\"", "produce_handler", "produce 专用组", "头 17 B，body 0 B", "延迟已算，单元未抢"]
+    },
+    {
+      l: "抢内存",
+      t: "reserve_request_units 二次查表取估算",
+      d: "handler_for_key 再查一次：有 handler 用它自己的 memory_estimate(size, *this)，没有就用 size * 2 + 8000。估算值 ≥ int32 最大值直接抛 runtime_error——信号量计数是带符号的。然后 get_units 等内存。注意是等不是拒。",
+      s: "auto handler = handler_for_key(key);\nauto mem_estimate = handler\n    ? (*handler)->memory_estimate(size, *this)\n    : default_memory_estimate(size);\nauto fut = ss::get_units(_server.memory(), mem_estimate);",
+      chg: [5],
+      v: ["key 0、client_id \"rdkafka\"", "produce_handler（第 2 次）", "produce 专用组", "头 17 B，body 0 B", "memlocks 8082"]
+    },
+    {
+      l: "造账本",
+      t: "队列单元、tracker、两个延迟测量",
+      d: "queue_units 来自 get_request_unit（只在开了队列深度控制时非空）；request_tracker 构造时给 server_probe 记 received、给 handler_probe 记 started，析构时配对；track_latency 只对 produce 和 fetch 返回真，所以 method_latency 只这两个 key 有。",
+      s: "request_resources r{ .backpressure_delay = delay.request,\n                       .memlocks = std::move(mem_units),\n                       .queue_units = std::move(qd_units),\n                       .tracker = std::move(tracker), ... };",
+      chg: [5],
+      v: ["key 0、client_id \"rdkafka\"", "produce_handler（第 2 次）", "produce 专用组", "头 17 B，body 0 B", "memlocks / queue_units / tracker / method_latency"]
+    },
+    {
+      l: "读 body",
+      t: "四项相减算出 remaining，再读",
+      d: "remaining = size − request_header_size − client_id_buffer.size() − tags_size_bytes。三个被减数都是「实际消费量」不是「声明量」，减错一个字节 body 就整体错位。减法全无符号且没有下限断言，size 小于 10 会下溢。读完再查一次 abort_requested。",
+      s: "auto remaining = size - request_header_size\n                 - hdr.client_id_buffer.size()\n                 - hdr.tags_size_bytes;\nauto buf = co_await read_iobuf_exactly(conn->input(), remaining);",
+      chg: [4],
+      v: ["key 0、client_id \"rdkafka\"", "produce_handler（第 2 次）", "produce 专用组", "头 17 B，body 24 B", "memlocks / queue_units / tracker / method_latency"]
+    },
+    {
+      l: "构造 ctx",
+      t: "把账本句柄和 header、body 一起打包",
+      d: "request_context 收 5 个参数：连接共享指针、请求资源共享指针、header（move）、body（move）、backpressure_delay（值）。前两个是共享指针保证活到响应写完；delay 存成值是为了 respond 时转 throttle_time_ms 不必再解引用。",
+      s: "auto self = shared_from_this();\nauto rctx = request_context(\n  self, rres, std::move(hdr), std::move(buf),\n  rres->backpressure_delay);",
+      chg: [1],
+      v: ["key 0、client_id \"rdkafka\"（header 已 move 进 rctx）", "produce_handler（第 2 次）", "produce 专用组", "头 17 B，body 24 B", "已挂到 rctx 上"]
+    },
+    {
+      l: "交下游",
+      t: "非虚拟连接直接进 client_protocol_state",
+      d: "条件是两个的或：不是虚拟化连接，或者 client_id 还等于 \"__redpanda_mpx\"（那是打开虚拟化模式的引导请求本身）。process_request 里会按 key 查第三次表，命中才真正调 handler 的 handle；未知 key 抛 Unsupported API，不在 catch 白名单里，会掀整条连接。",
+      s: "if (!_is_virtualized_connection\n    || rctx.header().client_id == multi_proxy_initial_client_id)\n    co_return co_await _protocol_state.process_request(\n        shared_from_this(), std::move(rctx), rres);",
+      chg: [],
+      v: ["已移交给 rctx", "produce_handler（第 3 次）", "produce 专用组", "头 17 B，body 24 B", "已移交下游"]
+    }
+  ];
+
+  var track = document.getElementById("track");
+  var idx = 0;
+
+  STEPS.forEach(function (s, i) {
+    var d = document.createElement("div");
+    d.className = "cell";
+    d.innerHTML = '<span class="n">' + (i + 1) + '</span><span class="l">' + s.l + "</span>";
+    d.addEventListener("click", function () { go(i); });
+    track.appendChild(d);
+  });
+
+  function render() {
+    var st = STEPS[idx];
+    var cells = track.children;
+    for (var i = 0; i < cells.length; i++) {
+      cells[i].className = "cell" + (i < idx ? " done" : "") + (i === idx ? " cur" : "");
+    }
+    for (var r = 1; r <= 5; r++) {
+      document.getElementById("r" + r).className =
+        "row" + (st.chg.indexOf(r) >= 0 ? " chg" : "");
+      document.getElementById("v" + r).textContent = st.v[r - 1];
+    }
+    document.getElementById("no").textContent = "STEP " + (idx + 1) + " / " + STEPS.length;
+    document.getElementById("tt").textContent = st.t;
+    document.getElementById("dd").textContent = st.d;
+    document.getElementById("ss").textContent = st.s;
+  }
+
+  function go(i) {
+    idx = Math.max(0, Math.min(STEPS.length - 1, i));
+    render();
+  }
+
+  document.getElementById("prev").addEventListener("click", function () { go(idx - 1); });
+  document.getElementById("next").addEventListener("click", function () { go(idx + 1); });
+  document.getElementById("reset").addEventListener("click", function () { go(0); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowRight") { go(idx + 1); }
+    if (e.key === "ArrowLeft") { go(idx - 1); }
+  });
+
+  window.__viz = {
+    steps: STEPS.length,
+    go: go,
+    get: function () { return idx; },
+    state: function () {
+      return { step: idx + 1, label: STEPS[idx].l, title: STEPS[idx].t };
+    }
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>

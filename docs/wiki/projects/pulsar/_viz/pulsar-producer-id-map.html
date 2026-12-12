@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>连接级 producers 表的快照</title>
+<!-- viz: project=pulsar feature=handle-producer-producer-id
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java#handleProducer
+     source: pulsar-common/src/main/java/org/apache/pulsar/common/util/collections/ConcurrentLongHashMap.java#putIfAbsent
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pend:#fdf3e7;--pend-l:#d9b98a;--ok:#e4f1ea;--ok-l:#8fbfa8;--err:#f8e8e4;--err-l:#d9a99b;
+    --hot:#176b55;--grid:#eef4f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .wrap{display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap}
+  .tbl{flex:1 1 420px;min-width:380px}
+  table{border-collapse:collapse;width:100%;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+  th{background:var(--grid);color:#3c5250;font-weight:600;font-size:11px}
+  td.k{font-family:Consolas,monospace;font-weight:700;color:#123f39;width:52px}
+  td.v{font-family:Consolas,monospace;font-size:10.5px;color:#4a615f}
+  tr.hi td{background:#f0f8f4}
+  tr.dim td{opacity:.45}
+  .tag{display:inline-block;padding:1px 6px;border-radius:9px;font-size:10px;
+       font-family:Consolas,monospace;border:1px solid}
+  .t-pend{background:var(--pend);border-color:var(--pend-l);color:#7a5a2c}
+  .t-ok{background:var(--ok);border-color:var(--ok-l);color:#14513f}
+  .t-err{background:var(--err);border-color:var(--err-l);color:#8d3b28}
+  .side{flex:0 0 300px;min-width:270px}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:150px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .code{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                 display:block;white-space:pre-wrap;word-break:break-all}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>producers.putIfAbsent 之后的四种活法</h2>
+<div class="sub">连接级表的键是 long producerId，值是 CompletableFuture&lt;Producer&gt;。点「下一步」逐个看这些坑位的终态与谁负责清理。</div>
+
+<div class="wrap">
+  <div class="tbl">
+    <table>
+      <thead><tr><th>producerId</th><th>future 状态</th><th>producerName</th><th>handleProducer 会怎么处理</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <div class="side">
+    <div class="explain" id="explain"></div>
+    <div class="controls">
+      <button type="button" id="prev">上一步</button>
+      <button type="button" id="next" class="primary">下一步</button>
+      <button type="button" id="reset">重来</button>
+      <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+    </div>
+  </div>
+</div>
+
+<div class="note">
+  <b>读法</b>：<span class="tag t-pend">pending</span> 表示前一次同 id 请求还在链上跑；
+  <span class="tag t-ok">done</span> 表示已完成且正常，<code>getNow(null)</code> 能拿到 Producer；
+  <span class="tag t-err">exceptionally</span> 表示已完成但异常，<code>getNow</code> 会抛。
+  高亮行是当前步骤真正在看的那一个坑位。
+</div>
+
+<script>
+var ROWS = [
+  { id: 3,  state: "ok",   name: "order-writer",   note: "已完成且正常，真在发消息" },
+  { id: 7,  state: "pend", name: "(未定)",         note: "topic 正在加载，schema 还没注册" },
+  { id: 11, state: "err",  name: "(未定)",         note: "schema 不兼容，已 completeExceptionally" },
+  { id: 15, state: "ok",   name: "inventory-sync", note: "已完成且正常" }
+];
+
+var STEPS = [
+  {
+    hi: 3, dim: [],
+    title: "第 1 步 · 表里已经有一个建完的 producer",
+    body: "producerId=3 是上一轮建的 order-writer。future 已完成且未异常，所以它现在扮演的是「id → Producer 索引」的角色：handleSend 每次发消息都要 get(3) 才能拿到 Producer。",
+    code: "producers.get(send.getProducerId())"
+  },
+  {
+    hi: 7, dim: [3, 11, 15],
+    title: "第 2 步 · 新请求占下一个坑，值还是 pending",
+    body: "producerId=7 的请求刚过鉴权，putIfAbsent 返回 null 表示占坑成功。此刻 topic 还在 getTopic(topicName, true) 的链上，Producer 对象尚未构造 —— 这就是「预占」的全部含义：坑先占着，值后补。",
+    code: "CompletableFuture<Producer> existingProducerFuture\n    = producers.putIfAbsent(producerId, producerFuture);"
+  },
+  {
+    hi: 11, dim: [3, 7, 15],
+    title: "第 3 步 · 失败的那个坑必须被摘掉",
+    body: "producerId=11 在 tryAddSchema 上遇到 IncompatibleSchemaException，局部 exceptionallyAsync 已经把 future 打成异常。下一次同 id 请求会看到 isCompletedExceptionally() 为真，于是 getErrorCode 翻出错误码、remove(11, 旧future)、回一条「already failed to register」。不摘的话这个 id 在连接上永久卡死。",
+    code: "ServerError error = getErrorCode(existingProducerFuture);\nproducers.remove(producerId, existingProducerFuture);"
+  },
+  {
+    hi: 15, dim: [3, 7, 11],
+    title: "第 4 步 · 已完成正常：复用而不是重建",
+    body: "producerId=15 已经建完。此时 getNow(null) 拿到 Producer，走的是一条三参数的短回包：last_sequence_id 写死 -1、topic_epoch 不写、producer_ready=true。同 id 的重复请求因此不会重复走 schema 校验。",
+    code: "commandSender.sendProducerSuccessResponse(requestId,\n    producer.getProducerName(), producer.getSchemaVersion());"
+  },
+  {
+    hi: -1, dim: [],
+    title: "第 5 步 · 每个坑位都有唯一的摘除者",
+    body: "四个坑位对应四种终局：pending 的由本次请求自己收尾（成功即 complete，失败即 completeExceptionally 加 remove）；done 的由 handleCloseProducer 或 Producer.closeNow → safelyRemoveProducer 摘；exceptionally 的由上一条分支或失败回调摘。全部用 remove(key, 期望值) 的按值比较形式。",
+    code: "producers.remove(producerId, producerFuture)  // 值不匹配就什么都不做"
+  }
+];
+
+var cur = 0;
+
+function tag(state) {
+  if (state === "pend") return '<span class="tag t-pend">pending</span>';
+  if (state === "ok") return '<span class="tag t-ok">done</span>';
+  return '<span class="tag t-err">exceptionally</span>';
+}
+
+function render() {
+  var s = STEPS[cur];
+  var html = "";
+  for (var i = 0; i < ROWS.length; i++) {
+    var r = ROWS[i];
+    var cls = "";
+    if (r.id === s.hi) cls = "hi";
+    else if (s.dim.indexOf(r.id) >= 0) cls = "dim";
+    html += '<tr class="' + cls + '"><td class="k">' + r.id + "</td><td>" + tag(r.state) +
+            '</td><td class="v">' + r.name + '</td><td class="v">' + r.note + "</td></tr>";
+  }
+  document.getElementById("rows").innerHTML = html;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="code">' + s.code.replace(/</g, "&lt;") + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>select_timestamps 的分叉：无 REFRESH 与有 REFRESH</title>
+<!-- viz: project=materialize feature=select-timestamps-as-of
+     source: src/adapter/src/coord/sequencer/inner/create_materialized_view.rs#select_timestamps
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#182b33;--muted:#6f8189;--line:#dfe8e9;--bg:#fff;--paper:#f6fafb;
+    --box:#eaf2f4;--box-line:#aec8cf;--dec:#fdf4e6;--dec-line:#d8b981;
+    --err:#fbebe6;--err-line:#d59c8b;--ok:#dcece4;--ok-line:#8bbc9f;
+    --hot:#146c7a;--good:#2f8f6d;--bad:#bf6247;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#123c44}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6a4f27}
+  .n-err rect{fill:var(--err);stroke:var(--err-line);stroke-width:1.4}
+  .n-err text{font-size:10.5px;fill:#8a3f2c}
+  .n-ok rect{fill:var(--ok);stroke:var(--ok-line);stroke-width:1.4}
+  .n-ok text{font-size:11px;fill:#175842;font-weight:600}
+  .n-term rect{fill:#ddeef0;stroke:#7fb3bb;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#0f4f59;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 4px rgba(20,108,122,.45))}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a5c0c6;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge.bad{stroke:var(--bad);stroke-width:2;stroke-dasharray:5 3}
+  .edge-lab{font-size:9.5px;fill:#7c8f94;font-family:Consolas,monospace}
+  .edge-lab.no{fill:var(--bad)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe0e6;color:var(--hot)}
+  .controls button.primary{background:#146c7a;border-color:#146c7a;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#146c7a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#0f4650;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block;max-width:100%;overflow-wrap:anywhere}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a9c;line-height:1.6}
+  .note b{color:#5d7176}
+</style>
+</head>
+<body>
+<h2>select_timestamps 的分叉：无 REFRESH 与有 REFRESH</h2>
+<div class="sub">两个前沿都从 <code>least_valid_read</code> 起步；只有 <code>refresh_schedule</code> 是 <code>Some</code> 时才会被改成不同的值。点「走已过期分支」看 <code>round_up_timestamp</code> 返回 <code>None</code> 时在哪一步退出。</div>
+<svg id="flow" viewBox="0 0 900 560"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <button type="button" id="toggle">走已过期分支</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点：<b>方框</b>=动作、<b>菱形</b>=判定、<b>绿框</b>=选点成功、<b>粉框</b>=返回 <code>AdapterError</code>。
+  「走已过期分支」把 <code>REFRESH AT</code> 已经早于 <code>least_valid_read</code> 的情形画出来：<code>storage_as_of</code> 一次都没被改过，事务也不会开。
+</div>
+
+<script>
+var NODES = [
+  { id: "entry",  kind: "term", x: 330, y: 8,   w: 240, h: 40, text: "select_timestamps", sub: "(id_bundle, schedule, holds)" },
+  { id: "init",   kind: "box",  x: 320, y: 76,  w: 260, h: 44, text: "两个前瞻都取 least_valid_read", sub: "read_holds.least_valid_read()" },
+  { id: "hasrf",  kind: "dec",  x: 340, y: 148, w: 220, h: 54, text: "refresh_schedule 是 Some？" },
+  { id: "lvr",    kind: "dec",  x: 340, y: 236, w: 220, h: 54, text: "least_valid_read 非空？" },
+  { id: "round",  kind: "dec",  x: 340, y: 322, w: 220, h: 60, text: "round_up_timestamp 返回 Some？" },
+  { id: "set",    kind: "box",  x: 320, y: 416, w: 260, h: 46, text: "storage_as_of = 首次刷新", sub: "dataflow_as_of join_assign 取更早者" },
+  { id: "plain",  kind: "ok",   x: 60,  y: 148, w: 232, h: 54, text: "两条前沿相同、until 空", sub: "无刷新视图的最简路径" },
+  { id: "soft",   kind: "err",  x: 620, y: 236, w: 242, h: 60, text: "soft_panic_or_log", sub: "空 as_of：不返回错误，保持空集" },
+  { id: "err",    kind: "err",  x: 620, y: 322, w: 242, h: 72, text: "MaterializedViewWouldNeverRefresh", sub: "(last_refresh, least_valid_read)" },
+  { id: "until",  kind: "box",  x: 320, y: 490, w: 260, h: 46, text: "until = last_refresh + 1", sub: "try_step_forward 失败则不设" }
+];
+
+var EDGES = [
+  { from: "entry", to: "init",  label: "" },
+  { from: "init",  to: "hasrf", label: "" },
+  { from: "hasrf", to: "plain", label: "否", curve: -40 },
+  { from: "hasrf", to: "lvr",   label: "是" },
+  { from: "lvr",   to: "soft",  label: "空集", bad: true, curve: 40 },
+  { from: "lvr",   to: "round", label: "有值" },
+  { from: "round", to: "err",   label: "None", bad: true, curve: 40 },
+  { from: "round", to: "set",   label: "Some", curve: 30 },
+  { from: "set",   to: "until", label: "" },
+  { from: "plain", to: "until", label: "", curve: 30 }
+];
+
+var STEPS = [
+  { node: "entry", title: "入口：三个入参决定一切", body: "id_bundle 是物理计划的导入集合（source_imports 摊成 storage id，index_imports 摊成目标 cluster 下的 compute id）；refresh_schedule 是 Option，没写 REFRESH 时是 None；read_holds 来自 txn_read_holds 或现场 acquire。函数是同步的，没有 await。", sym: "fn select_timestamps(&self, id_bundle, refresh_schedule: Option<&RefreshSchedule>, read_holds: &ReadHolds)" },
+  { node: "init", title: "初值：两条前沿是同一份值的两次 clone", body: "least_valid_read() 把每个 hold 的 since join 进一个从 Timestamp::minimum() 起头的前沿。注意起点是 minimum 不是空集——没有 hold 时返回 {0}。然后 dataflow_as_of 与 storage_as_of 都 clone 它，此刻两者完全相同。", sym: "let least_valid_read = read_holds.least_valid_read(); let mut dataflow_as_of = least_valid_read.clone(); let mut storage_as_of = least_valid_read.clone();" },
+  { node: "hasrf", title: "第一层分叉：有没有刷新表", body: "没有 refresh_schedule 就直接跳到算 until。这时两个前沿一步都没被改过，仍然是 least_valid_read。这是普通物化视图的最简路径——不需要取整，不需要预热，也不需要判会不会刷新。", sym: "if let Some(refresh_schedule) = &refresh_schedule { ... }" },
+  { node: "lvr", title: "第二层：least_valid_read 是不是空集", body: "用 as_option() 判。空集意味着某个输入在拿 hold 期间被封口了（集合被删或前沿推到空）。此时选什么点都没意义，代码只记一条 soft_panic_or_log，两条前沿保持空集往下走，不返回错误——因为这不是用户能解决的问题。", sym: "if let Some(least_valid_read_ts) = least_valid_read.as_option() { ... } else { soft_panic_or_log!(\"creating a materialized view with an empty `as_of`\") }" },
+  { node: "round", title: "第三层：能不能算出首次刷新", body: "REFRESH EVERY 一定返回 Some（周期取整饱和到 Timestamp::MAX 也不会 None）；只有 everies 为空、且 ats 里所有元素都早于 least_valid_read 时才返回 None。这时 last_refresh() 必定是 Some，所以那句 expect 成立——这是可证明的不变量。", sym: "match refresh_schedule.round_up_timestamp(*least_valid_read_ts) { Some(ts) => ..., None => return Err(MaterializedViewWouldNeverRefresh(last_refresh, *least_valid_read_ts)) }" },
+  { node: "set", title: "选点成功：一个赋值、一个 join_assign", body: "storage_as_of 被赋值成首次刷新（不是 advance_by，也不是 join——方向是往前，要精确设成那个点）。dataflow_as_of 取 max(least_valid_read, min(greatest_available_read, first_refresh))：meet 取更早者让预热不被首次刷新挡住，join_assign 再把下界抬回 least_valid_read，防止写前沿退一步算出的值掉进不可读区间。", sym: "storage_as_of = Antichain::from_elem(first_refresh_ts); dataflow_as_of.join_assign(&self.greatest_available_read(&id_bundle).meet(&storage_as_of));" },
+  { node: "until", title: "收尾：until 只看 last_refresh", body: "三个 and_then 各排除一种：无刷新表、everies 非空（周期刷新无终点）、最后一次刷新是 Timestamp::MAX（退不动）。取 last_refresh + 1 是因为 until 是排他上界，少加 1 会把最后一次刷新切掉。周期刷新的视图这里一定是空前沿。", sym: "let until_ts = refresh_schedule.and_then(|s| s.last_refresh()).and_then(|r| r.try_step_forward());" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0, staleMode = false;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var curNode = STEPS[cur].node;
+  var hot = {};
+  EDGES.forEach(function (e, i) {
+    if (staleMode) {
+      if (e.from === "round" && e.bad) hot[i] = true;
+    } else if (e.from === curNode) { hot[i] = true; }
+  });
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var cls = "edge";
+    if (hot[i]) cls += " hot";
+    else if (staleMode && e.bad) cls += " bad";
+    var p = el("path", { d: g.d, "class": cls });
+    if (!hot[i] && !e.bad && !staleMode) p.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(p);
+    if (e.label) {
+      svg.appendChild(el("text", { x: g.mid.x + 6, y: g.mid.y - 3,
+        "class": "edge-lab" + (e.bad ? " no" : ""), "text-anchor": "middle" }, e.label));
+    }
+  });
+  NODES.forEach(function (n) {
+    var dim = staleMode && n.id === "set";
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") + (dim ? " n-dim" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("polygon", {
+        points: (n.x + 18) + "," + (n.y + n.h / 2) + " " + cx + "," + n.y + " " +
+                (n.x + n.w - 18) + "," + (n.y + n.h / 2) + " " + cx + "," + (n.y + n.h) }));
+      var lines = n.text.split("？");
+      g.appendChild(el("text", { x: cx, y: cy - 2, "text-anchor": "middle" }, lines[0]));
+      if (lines.length > 1) g.appendChild(el("text", { x: cx, y: cy + 14, "text-anchor": "middle" }, "？" + lines[1]));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 3 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 14, "text-anchor": "middle",
+        "font-size": 9, fill: "#5d7176", "font-family": "Consolas,monospace" }, n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  var extra = staleMode ? '<div class="sym" style="border-color:#d59c8b;color:#8a3f2c">stale 分支：storage_as_of 与 dataflow_as_of 仍是 {least_valid_read}，catalog 事务未开</div>' : "";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "") + extra;
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; staleMode = false;
+  document.getElementById("toggle").textContent = "走已过期分支"; render(); });
+document.getElementById("toggle").addEventListener("click", function () {
+  staleMode = !staleMode;
+  document.getElementById("toggle").textContent = staleMode ? "回到主干" : "走已过期分支";
+  if (staleMode) cur = 4; else cur = 0;
+  render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; },
+  stale: function (on) { staleMode = !!on; render(); return staleMode; }
+};
+</script>
+</body>
+</html>

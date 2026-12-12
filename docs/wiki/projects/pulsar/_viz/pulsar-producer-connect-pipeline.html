@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>建连链的推进与两次占坑</title>
+<!-- viz: project=pulsar feature=handle-producer-producer-id
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java#buildProducerAndAddTopic
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/AbstractTopic.java#addProducer
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hot:#176b55;--done:#2f7d5f;--wait:#b08a4a;--fail:#b34733;--track:#eef4f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .lane-lab{font-size:10.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .cell rect{fill:var(--track);stroke:#dfeae7;stroke-width:1}
+  .cell.on rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.6}
+  .cell.done rect{fill:#e4f1ea;stroke:#8fbfa8;stroke-width:1.2}
+  .cell.fail rect{fill:#f8e8e4;stroke:#d9a99b;stroke-width:1.4}
+  .cell text{font-size:10px;fill:#3c5250}
+  .cell.on text{fill:#14513f;font-weight:700}
+  .cell.fail text{fill:#8d3b28;font-weight:700}
+  .pill{fill:#fff;stroke:#cfdfda}
+  .pill.on{fill:#176b55;stroke:#176b55}
+  .pill-lab{font-size:10px;fill:#5d716e}
+  .pill-lab.on{fill:#fff;font-weight:700}
+  .pipe{fill:none;stroke:#c9dcd6;stroke-width:2}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:110px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .code{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                 display:block;white-space:pre-wrap;word-break:break-all}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两次占坑，中间横着三段异步</h2>
+<div class="sub">上面一行是连接级表（键 = producerId），下面一行是主题级表（键 = producerName）。绿格表示「这个键此刻在表里」，红格表示「失败但还没摘干净」，黄框表示「排队中」。</div>
+<svg id="sm" viewBox="0 0 900 300" role="img" aria-label="建连链推进状态图"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读法</b>：只有两步会写表——第 2 步写上行、第 6 步写下行。其余六步都在两行之间的空档里跑异步，
+  这段空档正是「客户端超时 / 连接断开 / 同 id 重发」全部可能发生的窗口。
+</div>
+
+<script>
+var LANES = [
+  { y: 90,  label: "ServerCnx.producers",        key: "producerId = 7" },
+  { y: 210, label: "AbstractTopic.producers",    key: "producerName = order-writer" }
+];
+
+var CELLS = [
+  { lane: 0, text: "empty" },
+  { lane: 0, text: "pending future" },
+  { lane: 0, text: "pending future" },
+  { lane: 0, text: "pending future" },
+  { lane: 0, text: "pending future" },
+  { lane: 0, text: "pending future" },
+  { lane: 0, text: "done + Producer" },
+  { lane: 0, text: "done + Producer" },
+  { lane: 1, text: "empty" },
+  { lane: 1, text: "empty" },
+  { lane: 1, text: "empty" },
+  { lane: 1, text: "empty" },
+  { lane: 1, text: "empty" },
+  { lane: 1, text: "putIfAbsent(name)" },
+  { lane: 1, text: "live producer" },
+  { lane: 1, text: "live producer" }
+];
+
+// 每一步的两行状态：0=空 1=占着 2=完成 3=失败/排队
+var STEPS = [
+  {
+    up: 0, down: 0, title: "第 1 步 · 解包与鉴权：两张表都还没动",
+    body: "handleProducer 读掉 14 个字段、解析 topic 名、等 PRODUCE（可能还有 SUBSCRIBE）鉴权返回。这一整段里两张表都是空的 —— 鉴权没过的请求永远走不到占坑那一行。",
+    code: "isTopicOperationAllowed(topicName, TopicOperation.PRODUCE, authenticationData, originalAuthData)"
+  },
+  {
+    up: 1, down: 0, title: "第 2 步 · 第一次占坑：连接级表",
+    body: "new CompletableFuture<Producer>() 之后 putIfAbsent(7, future)。返回 null 表示占坑成功；返回非 null 就走同 id 的三条分支。此刻 Producer 对象还不存在，坑里只有一个 future。",
+    code: "CompletableFuture<Producer> existingProducerFuture =\n        producers.putIfAbsent(producerId, producerFuture);"
+  },
+  {
+    up: 1, down: 0, title: "第 3 步 · 加载 topic：Optional::get 是个有意的坑",
+    body: "getTopic(topicName, true) 转调 BrokerService.getTopicCreatingIfAllowed。topic 不存在又没被创建时 Optional 是空的，Optional::get 抛 NoSuchElementException，一路漂到最外层才被改写成 TopicNotFoundException。",
+    code: "getTopic(topicName, true).thenApply(Optional::get).thenComposeAsync((Topic topic) -> {"
+  },
+  {
+    up: 1, down: 0, title: "第 4 步 · 配额两查：producer 数上限与 backlog",
+    body: "先 isProducersExceeded(producerName) 看 maxProducers 是否已满（系统 topic 与 remote 豁免），再 allOf 两个 checkBacklogQuotaExceeded。任一个失败都走 exceptionallyAsync，按 retentionPolicy 二选一映射到 ProducerBlockedQuotaExceededError 或 Exception。",
+    code: "CompletableFuture<Void> backlogQuotaCheckFuture = CompletableFuture.allOf(\n    topic.checkBacklogQuotaExceeded(producerName, BacklogQuotaType.destination_storage),\n    topic.checkBacklogQuotaExceeded(producerName, BacklogQuotaType.message_age));"
+  },
+  {
+    up: 1, down: 0, title: "第 5 步 · schema 注册：失败在这里就地收尾",
+    body: "tryAddSchema 挂了局部的 exceptionallyAsync：completeExceptionally、按 getClientErrorCode 选码、remove(producerId, producerFuture)。分区处理它而不是让它漂到外层，是为了日志里不出现误导性的「Failed to create topic」。",
+    code: "CompletableFuture<SchemaRegistrationResult> schemaRegistrationFuture =\n        tryAddSchema(topic, schema, isReplicatorProducer, isAutoProduceBytes);"
+  },
+  {
+    up: 1, down: 0, title: "第 6 步 · 第二行终于被写：主题级表",
+    body: "buildProducerAndAddTopic 先复查 producerFuture.isCompletedExceptionally()（超时/断连都在这里拦住），然后 new Producer，再走 addProducer 三段：checkTopicNsOwnership → incrementTopicEpochIfNeeded（写锁内） → internalAddProducer 的 putIfAbsent(producerName, producer)。",
+    code: "Producer existProducer = producers.putIfAbsent(producer.getProducerName(), producer);\nif (existProducer != null) { return tryOverwriteOldProducer(existProducer, producer); }"
+  },
+  {
+    up: 2, down: 2, title: "第 7 步 · 成功：上行 future 变 done，下行留下活 producer",
+    body: "isActive() 为真且 producerFuture.complete(producer) 返回 true，才回 producer_ready=true 的 CommandProducerSuccess。注意上行 future 并没有被删 —— 它从此扮演「producerId → Producer 索引」，handleSend 每次都要靠它。",
+    code: "if (producerFuture.complete(producer)) {\n    commandSender.sendProducerSuccessResponse(requestId, producerName,\n        producer.getLastSequenceId(), producer.getSchemaVersion(), newTopicEpoch, true);\n}"
+  },
+  {
+    up: 3, down: 0, title: "第 8 步 · 失败：两张表必须各自回到干净状态",
+    body: "任何一步失败都只做两件事：future.completeExceptionally（返回值决定要不要回包，保证只回一次）与 producers.remove(producerId, 期望值)（按值比较，删错就算没删）。下行如果已经写进去，由 Producer.closeNow → cnx.removedProducer → safelyRemoveProducer 反向摘。",
+    code: "if (producerFuture.completeExceptionally(exception)) {\n    sendProducerErrorResponse(requestId, getClientErrorCode(cause), cause.getMessage());\n}\nproducers.remove(producerId, producerFuture);"
+  }
+];
+
+var svg = document.getElementById("sm");
+var NS = "http://www.w3.org/2000/svg";
+var COLS = 8, CELL_W = 96, CELL_H = 30, GAP = 14, X0 = 178;
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function cellState(lane, step) {
+  var s = STEPS[step];
+  var v = lane === 0 ? s.up : s.down;
+  return v;
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  // 泳道标签与轨道
+  LANES.forEach(function (ln, li) {
+    svg.appendChild(el("text", { x: 12, y: ln.y - 26, "class": "lane-lab" }, ln.label));
+    svg.appendChild(el("text", { x: 12, y: ln.y - 10, "class": "lane-lab" }, ln.key));
+
+    for (var s = 0; s < COLS; s++) {
+      var v = cellState(li, s);
+      var cls = "cell";
+      var txt = "";
+      if (li === 0) {
+        if (v === 0) txt = "empty";
+        else if (v === 1) txt = "pending";
+        else if (v === 2) txt = "done";
+        else txt = "exception";
+      } else {
+        if (v === 0) txt = "empty";
+        else if (v === 1) txt = "pending";
+        else if (v === 2) txt = "live";
+        else txt = "fenced";
+      }
+      if (v === 1 || v === 2) cls += v === 2 ? " done" : " on";
+      if (v === 3) cls += " fail";
+      if (s === cur) cls += " on";
+      var g = el("g", { "class": cls });
+      g.appendChild(el("rect", { x: X0 + s * (CELL_W + GAP), y: ln.y, width: CELL_W, height: CELL_H, rx: 6 }));
+      g.appendChild(el("text", { x: X0 + s * (CELL_W + GAP) + CELL_W / 2, y: ln.y + 19,
+        "text-anchor": "middle" }, txt));
+      svg.appendChild(g);
+    }
+  });
+
+  // 步进胶囊
+  for (var i = 0; i < COLS; i++) {
+    var pg = el("g", { "class": "pill" + (i === cur ? " on" : "") });
+    pg.appendChild(el("rect", { x: X0 + i * (CELL_W + GAP) + 6, y: 270, width: CELL_W - 12,
+      height: 20, rx: 10, "class": "pill" + (i === cur ? " on" : "") }));
+    pg.appendChild(el("text", { x: X0 + i * (CELL_W + GAP) + CELL_W / 2, y: 284,
+      "text-anchor": "middle", "class": "pill-lab" + (i === cur ? " on" : "") }, String(i + 1)));
+    svg.appendChild(pg);
+  }
+
+  // 两次写表的位置标注
+  svg.appendChild(el("text", { x: X0 + 1 * (CELL_W + GAP) + CELL_W / 2, y: 78,
+    "text-anchor": "middle", "class": "lane-lab", fill: "#176b55" }, "第一次占坑"));
+  svg.appendChild(el("text", { x: X0 + 5 * (CELL_W + GAP) + CELL_W / 2, y: 198,
+    "text-anchor": "middle", "class": "lane-lab", fill: "#176b55" }, "第二次占坑"));
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="code">' + s.code.replace(/</g, "&lt;") + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  lanes: LANES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

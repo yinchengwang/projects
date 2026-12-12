@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>算子链合并的六道判定闸门</title>
+<!-- viz: project=flink feature=stream-node
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#isChainable
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#areOperatorsChainable
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#arePartitionerAndExchangeModeChainable
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;
+    --pass:#3f7a52;--fail:#c2410c;--neut:#2f6f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);
+       font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+  .rail{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .pill{font:11.5px/1 "Segoe UI","Microsoft YaHei",sans-serif;border:1px solid var(--line);
+        border-radius:20px;padding:7px 12px;background:#fff;color:#3d4b56;cursor:pointer}
+  .pill:hover{border-color:#a9c8d9}
+  .pill.on{background:#1b2430;border-color:#1b2430;color:#fff}
+  .stage{border:1px solid var(--line);border-radius:9px;background:#fff;padding:4px 0 0}
+  svg{display:block;width:100%;height:auto}
+  .gbox{fill:#fff;stroke:#dde4ea;stroke-width:1.2}
+  .gbox.on{stroke:var(--neut);stroke-width:2}
+  .gbox.pass{fill:#eef6f0;stroke:var(--pass);stroke-width:2}
+  .gbox.fail{fill:#fdf0e9;stroke:var(--fail);stroke-width:2}
+  .gt{font:600 11.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#1b2430}
+  .gs{font:10px "Segoe UI","Microsoft YaHei",sans-serif;fill:#74808d}
+  .code{font:10px Consolas,monospace;fill:#3d4b56}
+  .wire{stroke:#c3ccd5;stroke-width:1.4;fill:none}
+  .wire.hot{stroke:var(--neut);stroke-width:2.2}
+  .verdict{font:600 12px "Segoe UI","Microsoft YaHei",sans-serif}
+  .ex{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+      padding:11px 13px;min-height:104px;margin-top:10px}
+  .ex .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .ex .b{font-size:12px;line-height:1.7}
+  .ex .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;
+         border:1px solid var(--line);border-radius:5px;padding:4px 8px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#88939d;line-height:1.6}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>一条 StreamEdge 要过六道闸门才能合进同一条链</h2>
+<div class="sub">默认偏向合并，任何一道否决即断开。点上方按钮逐道推进，或直接点任意闸门跳到那一步。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="stage">
+<svg id="cv" viewBox="0 0 900 430" role="img" aria-label="六道判定闸门">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c3ccd5"/>
+    </marker>
+  </defs>
+  <g id="wires"></g>
+  <g id="boxes"></g>
+  <g id="verdict"></g>
+</svg>
+</div>
+
+<div class="ex" id="ex">
+  <div class="t" id="exT">起点</div>
+  <div class="b" id="exB"></div>
+  <div class="s" id="exS"></div>
+</div>
+<div class="note">
+  <b>读图提示</b>：第 1 道在下游节点上，第 2–5 道在 <span class="code">isChainableInput</span> 的四道与门里，
+  第 6 道是单独的 union 循环。四道与门用 <span class="code">&amp;&amp;</span> 串联，所以「哪一条先失败」比「失败了几条」更有用。
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var gates = [
+    { id:0, t:"① 下游入边数", s:"getInEdges().size() == 1",
+      fn:"isChainable",
+      body:"下游必须是单输入算子。TwoInputStreamTask（connect 出来的双流算子）永远过不了这一关——合并要求两个上游跑在同一线程，而 StreamConfig 的输入模型表达不了「输入来自同线程的另一个算子」。",
+      src:"downStreamVertex.getInEdges().size() == 1" },
+    { id:1, t:"② 全局开关", s:"isChainingEnabled()",
+      fn:"isChainableInput",
+      body:"读 jobConfiguration 里的 pipeline.operator-chaining.enabled，默认 true。关掉它等于全局禁止合并，每条边都变跨链边，图退化成一个算子一个顶点。",
+      src:"streamGraph.isChainingEnabled()" },
+    { id:2, t:"③ 槽共享组", s:"isSameSlotSharingGroup",
+      fn:"isChainableInput",
+      body:"两个都没设（都是 null）算相同，所以默认永远通过。只有用户给某一侧单独设了不同组名时才断开——理由是同一个 OperatorChain 必须整体部署在同一个 slot 里。",
+      src:"upStreamVertex.isSameSlotSharingGroup(downStreamVertex)" },
+    { id:3, t:"④ 链策略", s:"ChainingStrategy 四档",
+      fn:"areOperatorsChainable",
+      body:"上游只有 NEVER 否决（HEAD/HEAD_WITH_SOURCES 只表示「我不接上游」，不影响我接下游）；下游 NEVER 与 HEAD 都否决，ALWAYS 不管，HEAD_WITH_SOURCES 仅当上游是源工厂时放行。",
+      src:"switch (upStreamOperator.getChainingStrategy())" },
+    { id:4, t:"⑤ 并行度 + maxParallelism", s:"parallelism 严格相等",
+      fn:"areOperatorsChainable",
+      body:"常规路径要求 parallelism 整数相等，-1（PARALLELISM_DEFAULT）也不放过；只有动态图归并时传 allowChainWithDefaultParallelism 才放宽。maxParallelism 那条默认被配置项关掉，压根不执行。",
+      src:"upStreamVertex.getParallelism() == downStreamVertex.getParallelism()" },
+    { id:5, t:"⑥ 分区器 + 交换模式", s:"instanceof ForwardPartitioner",
+      fn:"arePartitionerAndExchangeModeChainable",
+      body:"只认 ForwardPartitioner（且 exchangeMode != BATCH），以及动态图专用的 ForwardForConsecutiveHashPartitioner。判据是具体子类，不是 isPointwise()——RescalePartitioner 点对点但取模重映射，不放行。",
+      src:"(partitioner instanceof ForwardPartitioner) && exchangeMode != StreamExchangeMode.BATCH" },
+    { id:6, t:"⑦ union 检测", s:"typeNumber 唯一",
+      fn:"isChainableInput",
+      body:"最后再扫一遍下游入边，同一 typeNumber 出现两次就是 union，必须断开——union 目前只能走字节通道。这个循环是冗余但必要的：isChainableSource 不经 size()==1 检查，也得受它保护。",
+      src:"if (inEdge != edge && inEdge.getTypeNumber() == edge.getTypeNumber()) return false;" }
+  ];
+
+  var W = 900, colW = 258, colH = 74, gapX = 24, gapY = 30, x0 = 24, y0 = 26;
+  var pos = gates.map(function(g, i){
+    var r = Math.floor(i/3), c = i%3;
+    return { x: x0 + c*(colW+gapX), y: y0 + r*(colH+gapY) };
+  });
+
+  var svgNS = "http://www.w3.org/2000/svg";
+  function el(n, a){ var e=document.createElementNS(svgNS,n); for(var k in a) e.setAttribute(k,a[k]); return e; }
+
+  var wires = document.getElementById("wires");
+  var boxes = document.getElementById("boxes");
+  var verdict = document.getElementById("verdict");
+
+  // 顺序连线：0->1->2 / 2->3 换行 / 3->4->5 / 5->6 换行
+  function wire(a,b){
+    var p=pos[a], q=pos[b];
+    var d;
+    if (Math.abs(p.y-q.y) < 1) {
+      d = "M"+(p.x+colW)+","+(p.y+colH/2)+" L"+(q.x-2)+","+(q.y+colH/2);
+    } else {
+      d = "M"+(p.x+colW/2)+","+(p.y+colH)+" L"+(q.x+colW/2)+","+(q.y-2);
+    }
+    return el("path", { d:d, class:"wire", "marker-end":"url(#ar)" });
+  }
+  var wireEls = [ wire(0,1), wire(1,2), wire(2,3), wire(3,4), wire(4,5), wire(5,6) ];
+  wireEls.forEach(function(w){ wires.appendChild(w); });
+
+  var boxEls = gates.map(function(g,i){
+    var p = pos[i];
+    var grp = el("g", { style:"cursor:pointer" });
+    var rect = el("rect", { x:p.x, y:p.y, width:colW, height:colH, rx:8, class:"gbox" });
+    var t1 = el("text", { x:p.x+12, y:p.y+20, class:"gt" });
+    t1.textContent = g.t;
+    var t2 = el("text", { x:p.x+12, y:p.y+37, class:"code" });
+    t2.textContent = g.s;
+    var t3 = el("text", { x:p.x+12, y:p.y+56, class:"gs" });
+    t3.textContent = "在 " + g.fn + " 里";
+    grp.appendChild(rect); grp.appendChild(t1); grp.appendChild(t2); grp.appendChild(t3);
+    grp.addEventListener("click", function(){ setStep(i); });
+    boxes.appendChild(grp);
+    return rect;
+  });
+
+  // 结论条
+  var vb = el("rect", { x:x0, y:y0+2*(colH+gapY)+16, width:W-2*x0, height:46, rx:8,
+                        fill:"#f6f8fa", stroke:"#dde4ea" });
+  var vt = el("text", { x:x0+14, y:y0+2*(colH+gapY)+44, class:"verdict", fill:"#3d4b56" });
+  verdict.appendChild(vb); verdict.appendChild(vt);
+
+  var rail = document.getElementById("rail");
+  var exT = document.getElementById("exT"),
+      exB = document.getElementById("exB"),
+      exS = document.getElementById("exS");
+
+  function setStep(k){
+    var i;
+    for(i=0;i<boxEls.length;i++){
+      boxEls[i].setAttribute("class", "gbox" + (i<k ? " pass" : (i===k ? " on" : "")));
+    }
+    for(i=0;i<wireEls.length;i++){
+      wireEls[i].setAttribute("class", "wire" + (i<k ? " hot" : ""));
+    }
+    if (k >= gates.length) {
+      vt.textContent = "六道全过 → isChainable 返回 true → 这条边进 chainableOutputs，运行期变 ChainingOutput 直调";
+      vt.setAttribute("fill", "#3f7a52");
+    } else {
+      vt.textContent = "正在判第 " + (k+1) + " 道：" + gates[k].t + "（返回 false 就到此为止）";
+      vt.setAttribute("fill", "#1b2430");
+    }
+
+    var g = (k >= gates.length) ? null : gates[k];
+    if (g) {
+      exT.textContent = g.t + " —— " + g.fn;
+      exB.textContent = g.body;
+      exS.textContent = g.src;
+    } else {
+      exT.textContent = "结论：可以合";
+      exB.textContent = "createChain 把这条边加进 chainableOutputs，随后 config.setChainedOutputs(chainableOutputs) 写进上游算子的 StreamConfig；运行期 OperatorChain.createOutputCollector 按 edge.getTargetId() 找到下游配置，递归造一条链内 ChainingOutput。";
+      exS.textContent = "config.setChainedOutputs(chainableOutputs)";
+    }
+    pills.forEach(function(p, idx){ p.className = "pill" + (idx===k ? " on" : ""); });
+    state.step = k;
+  }
+
+  var pills = [];
+  gates.forEach(function(g, i){
+    var b = document.createElement("button");
+    b.className = "pill";
+    b.textContent = (i+1) + ". " + g.t;
+    b.addEventListener("click", function(){ setStep(i); });
+    rail.appendChild(b);
+    pills.push(b);
+  });
+  var allBtn = document.createElement("button");
+  allBtn.className = "pill"; allBtn.textContent = "全部通过";
+  allBtn.addEventListener("click", function(){ setStep(gates.length); });
+  rail.appendChild(allBtn);
+
+  var state = { step: 0 };
+  window.__viz = {
+    title: "算子链合并的六道判定闸门",
+    kinds: ["flow-chart"],
+    steps: gates.length + 1,
+    gates: gates.map(function(g){ return { step:g.t, fn:g.fn, code:g.s }; }),
+    setStep: setStep,
+    next: function(){ setStep(Math.min(state.step+1, gates.length)); },
+    reset: function(){ setStep(0); },
+    getStep: function(){ return state.step; }
+  };
+  setStep(0);
+})();
+</script>
+</body>
+</html>

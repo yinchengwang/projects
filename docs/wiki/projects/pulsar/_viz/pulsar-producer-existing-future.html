@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一 producerId 再次到达的三条分支</title>
+<!-- viz: project=pulsar feature=handle-producer-producer-id
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java#handleProducer
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java#getErrorCode
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --ok:#2f7d5f;--err:#b34733;--hot:#176b55;--warn:#2f6f9a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-end rect{stroke-width:1.6}
+  .n-end.ok rect{fill:#e4f1ea;stroke:#8fbfa8}
+  .n-end.ok text{fill:var(--ok);font-weight:700}
+  .n-end.warn rect{fill:#e6eef6;stroke:#9bb8d1}
+  .n-end.warn text{fill:var(--warn);font-weight:700}
+  .n-end.err rect{fill:#f8e8e4;stroke:#d9a99b}
+  .n-end.err text{fill:var(--err);font-weight:700}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 2px rgba(23,107,85,.28))}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.hot{fill:var(--hot);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .code{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;
+                 background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                 display:block;white-space:pre-wrap;word-break:break-all}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>putIfAbsent 返回非 null 之后，只剩三条路</h2>
+<div class="sub">三条分支互斥，判据只有两个方法调用：isDone() 与 isCompletedExceptionally()。走错任何一条，producerId 就会在这条连接上永久卡死或者出现两个 producer。</div>
+<svg id="flow" viewBox="0 0 880 420" role="img" aria-label="同 producerId 重复请求的分支流程图"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读法</b>：橙色菱形是 future 状态判定，右侧三个圆角是三种终态。第 4 步把三条出口放在一起对比，
+  看「谁动了表、谁没动表」的差别。
+</div>
+
+<script>
+var NODES = [
+  { id: "in",  kind: "term", x: 30,  y: 30,  w: 168, h: 40, text: "putIfAbsent 返回非 null" },
+  { id: "d1",  kind: "dec",  x: 26,  y: 106, w: 176, h: 56, text: "isDone() ?" },
+  { id: "d2",  kind: "dec",  x: 26,  y: 206, w: 176, h: 56, text: "isCompletedExceptionally() ?" },
+  { id: "d3",  kind: "dec",  x: 26,  y: 306, w: 176, h: 56, text: "getNow 拿到 Producer" },
+  { id: "e1",  kind: "end",  x: 300, y: 96,  w: 230, h: 52, text: "ServiceNotReady：稍后同 id 重试", style: "warn" },
+  { id: "e2",  kind: "end",  x: 300, y: 200, w: 230, h: 52, text: "回旧错误码 + 摘掉旧坑", style: "err" },
+  { id: "e3",  kind: "end",  x: 300, y: 304, w: 230, h: 52, text: "复用：三参数短回包", style: "ok" },
+  { id: "n1",  kind: "box",  x: 600, y: 96,  w: 250, h: 52, text: "不动 future、不动表" },
+  { id: "n2",  kind: "box",  x: 600, y: 200, w: 250, h: 52, text: "remove(id, existingFuture)" },
+  { id: "n3",  kind: "box",  x: 600, y: 304, w: 250, h: 52, text: "last_sequence_id = -1" }
+];
+
+var EDGES = [
+  { from: "in", to: "d1", kind: "normal" },
+  { from: "d1", to: "e1", kind: "no",  label: "否 → 还在建" },
+  { from: "d1", to: "d2", kind: "yes", label: "是" },
+  { from: "d2", to: "e2", kind: "yes", label: "是 → 前次失败" },
+  { from: "d2", to: "d3", kind: "no",  label: "否" },
+  { from: "d3", to: "e3", kind: "yes", label: "是 → 前次成功" },
+  { from: "e1", to: "n1", kind: "normal" },
+  { from: "e2", to: "n2", kind: "normal" },
+  { from: "e3", to: "n3", kind: "normal" }
+];
+
+var STEPS = [
+  {
+    node: "d1",
+    title: "第 1 步 · 先问 isDone()",
+    body: "false 就是「前一次还在链上跑」。回 ServiceNotReady 加一句 Producer is already present on the connection，然后直接 return —— 不等待、不动那个 future、不动表。代码注释把成因写明了：客户端超时时间比 broker 的建连超时短。",
+    code: "if (!existingProducerFuture.isDone()) {\n    sendProducerErrorResponse(requestId, ServerError.ServiceNotReady,\n        \"Producer is already present on the connection\");\n}"
+  },
+  {
+    node: "d2",
+    title: "第 2 步 · 已完成，问它是不是异常收场",
+    body: "isCompletedExceptionally() 为真是「前一次失败了」。这里最关键的不是回包，而是 remove(producerId, existingProducerFuture)：不摘这个失败的坑，这个 producerId 在这条连接上就永久卡死，客户端重试多少次都只会拿到同一个失败结论。",
+    code: "ServerError error = getErrorCode(existingProducerFuture);\nproducers.remove(producerId, existingProducerFuture);\nsendProducerErrorResponse(requestId, error, \"...already failed to register...\");"
+  },
+  {
+    node: "d3",
+    title: "第 3 步 · 已完成且正常，复用",
+    body: "getNow(null) 直接拿到 Producer，回一条三参数的短响应：last_sequence_id 写死 -1、topic_epoch 不写、producer_ready=true。所以重复请求不会重走 schema 校验，也拿不到第一次的 topic_epoch。",
+    code: "commandSender.sendProducerSuccessResponse(requestId,\n    producer.getProducerName(), producer.getSchemaVersion());"
+  },
+  {
+    node: "in",
+    title: "第 4 步 · 三条出口的共同前提",
+    body: "三条分支都在 isAuthorizedFuture.thenApplyAsync 的回调体里，也就是说：鉴权没过的请求根本走不到这里，它连坑都没占过。占坑在鉴权之后这件事，是「失败路径不需要清理」的全部原因。",
+    code: "isAuthorizedFuture.thenApplyAsync(isAuthorized -> {\n    ... producers.putIfAbsent(producerId, producerFuture) ...\n}, ctx.executor());"
+  }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+           mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var curNode = STEPS[cur].node;
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b);
+    var hot = (e.from === curNode || e.to === curNode);
+    var path = el("path", { d: g.d, "class": "edge" + (hot ? " hot" : "") });
+    if (!hot) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label && hot) {
+      svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4, "text-anchor": "middle",
+        "class": "edge-lab hot" }, e.label));
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var hot = false;
+    if (n.id === curNode) hot = true;
+    if (cur === 3) hot = (n.kind === "end");
+    var classes = "n-" + n.kind + (n.style ? " " + n.style : "") + (hot ? " n-cur" : "");
+    var g = el("g", { "class": classes });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 24, y: n.y, width: n.w - 48, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h,
+        rx: n.kind === "term" ? 14 : 8 }));
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 4, "text-anchor": "middle" }, n.text));
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="code">' + s.code.replace(/</g, "&lt;") + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

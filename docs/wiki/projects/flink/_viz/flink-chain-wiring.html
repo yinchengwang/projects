@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>链内算子与 RecordWriterOutput 的指向关系</title>
+<!-- viz: project=flink feature=stream-node
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/OperatorChain.java#createOperatorChain
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/runtime/tasks/OperatorChain.java#createOutputCollector
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#setOperatorChainedOutputsConfig
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;
+    --chain:#3f7a52;--net:#c2410c;--op:#2f6f8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);
+       font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+  .rail{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .pill{font:11.5px/1 "Segoe UI","Microsoft YaHei",sans-serif;border:1px solid var(--line);
+        border-radius:20px;padding:7px 12px;background:#fff;color:#3d4b56;cursor:pointer}
+  .pill:hover{border-color:#a9c8d9}
+  .pill.on{background:#1b2430;border-color:#1b2430;color:#fff}
+  .stage{border:1px solid var(--line);border-radius:9px;background:#fff;padding:4px 0 0}
+  svg{display:block;width:100%;height:auto}
+  .node{fill:#fff;stroke:#dde4ea;stroke-width:1.3}
+  .node.op{border:none}
+  .node.lit{stroke:var(--op);stroke-width:2.4;fill:#eef4f8}
+  .node.litw{stroke:var(--net);stroke-width:2.4;fill:#fdf0e9}
+  .nt{font:600 11.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#1b2430}
+  .ns{font:10px Consolas,monospace;fill:#74808d}
+  .edge{stroke:#c3ccd5;stroke-width:1.5;fill:none}
+  .edge.hot{stroke:var(--chain);stroke-width:2.6}
+  .edge.hotnet{stroke:var(--net);stroke-width:2.6}
+  .edge.cfg{stroke-dasharray:5 4}
+  .lbl{font:10px "Segoe UI","Microsoft YaHei",sans-serif;fill:#7d8994}
+  .ex{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+      padding:11px 13px;min-height:100px;margin-top:10px}
+  .ex .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .ex .b{font-size:12px;line-height:1.7}
+  .ex .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;
+         border:1px solid var(--line);border-radius:5px;padding:4px 8px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#88939d;line-height:1.6}
+  .note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>链内算子只持有指向下一格的 ChainingOutput，只有链尾摸得到 RecordWriterOutput</h2>
+<div class="sub">这条管道是 Source → Map → WindowOperator → Sink，其中 Map→Window 因 HashPartitioner 断开。点按钮逐条点亮指向关系。</div>
+
+<div class="rail" id="rail"></div>
+
+<div class="stage">
+<svg id="cv" viewBox="0 0 880 360" role="img" aria-label="链内指向关系">
+  <defs>
+    <marker id="m3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c3ccd5"/>
+    </marker>
+  </defs>
+  <g id="edges"></g>
+  <g id="nodes"></g>
+  <g id="labels"></g>
+</svg>
+</div>
+
+<div class="ex" id="ex">
+  <div class="t" id="exT"></div>
+  <div class="b" id="exB"></div>
+  <div class="s" id="exS"></div>
+</div>
+<div class="note">
+  <b>断点在哪</b>：<code>Map</code> 与 <code>WindowOperator</code> 之间那条边分区器是 <code>HashPartitioner</code>，
+  <code>arePartitionerAndExchangeModeChainable</code> 直接返回 false，于是它不进 <code>chainedOutputs</code>，
+  而是变成 <code>NonChainedOutput</code> + <code>RecordWriterOutput</code> + 一个 <code>IntermediateDataSet</code>。
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var NS = "http://www.w3.org/2000/svg";
+  function el(n,a){ var e=document.createElementNS(NS,n); for(var k in a) e.setAttribute(k,a[k]); return e; }
+
+  var W=880;
+  // 节点布局
+  var nodes = [
+    { id:"src",  x:26,  y:70,  w:120, h:58, t:"Source", s:"并行 2",  grp:"chain1" },
+    { id:"map",  x:196, y:70,  w:120, h:58, t:"Map", s:"并行 2",     grp:"chain1" },
+    { id:"win",  x:416, y:70,  w:150, h:58, t:"WindowOperator", s:"并行 4", grp:"chain2" },
+    { id:"snk",  x:626, y:70,  w:120, h:58, t:"Sink", s:"并行 4",    grp:"chain2" },
+    { id:"rw1",  x:196, y:230, w:140, h:56, t:"RecordWriterOutput", s:"dataSetId 由 Map 产出", grp:"net" },
+    { id:"rt2",  x:436, y:230, w:140, h:56, t:"RecordWriterOutput", s:"WindowOperator 的输入侧", grp:"net" },
+    { id:"cfg",  x:626, y:230, w:170, h:56, t:"chainedConfigs", s:"Map&lt;Integer,StreamConfig&gt;", grp:"cfg" }
+  ];
+  var byId = {}; nodes.forEach(function(n){ byId[n.id]=n; });
+
+  var edges = [
+    { from:"src", to:"map", kind:"chain", label:"ChainingOutput",
+      t:"链内直调（同一条链的第一格到第二格）",
+      b:"src 的 StreamConfig.getChainedOutputs 里有这条边，运行期按 targetId 找到 map 的配置，造一条 ChainingOutput。记录直接进 map 的 recordProcessor，不序列化、不缓冲、不换线程。",
+      s:"createOperatorChain(..., chainedOpConfig, ...)" },
+    { from:"map", to:"rw1", kind:"net", label:"NonChainedOutput",
+      t:"Map 的输出落到网络（因为它被判为不可链）",
+      b:"Map→WindowOperator 这条边分区器是 HashPartitioner，过不了第六道闸门。它进 nonChainableOutputs，被 setOperatorNonChainedOutputsConfig 写成 NonChainedOutput，运行期从 recordWriterOutputs 里按 dataSetId 取出对应的 RecordWriterOutput。",
+      s:"config.setOperatorNonChainedOutputs(deduplicatedOutputs)" },
+    { from:"rw1", to:"rt2", kind:"net", label:"ResultPartition",
+      t:"真正的跨顶点传输",
+      b:"这一段是整个管道唯一走序列化的地方：记录被 TypeSerializer 写进 MemorySegment、进 ResultPartition 的缓冲、被下游 InputGate 读出、再反序列化。链合并省掉的就是这一段。",
+      s:"recordWriter.broadcastEvent / write" },
+    { from:"rt2", to:"win", kind:"chain", label:"InputGate",
+      t:"WindowOperator 重新从网络读",
+      b:"WindowOperator 是新一条链的链头，它的入边是一条不可链的物理边，写进 StreamConfig.setInPhysicalEdges。链头不接链内输入，所以它必须有自己的网络输入。",
+      s:"config.setInPhysicalEdges(edgeList)" },
+    { from:"win", to:"snk", kind:"chain", label:"ChainingOutput",
+      t:"又回到链内直调",
+      b:"WindowOperator→Sink 并行度都是 4、分区器 ForwardPartitioner、链策略都放行，六道全过，于是 Sink 被递归进同一条链。",
+      s:"if (isChainable(outEdge, streamGraph)) chainableOutputs.add(outEdge)" },
+    { from:"snk", to:"cfg", kind:"cfg", label:"链头配置",
+      t:"链头的 StreamConfig 持有整条链的配置",
+      b:"createChain 在链头分支里调 setTransitiveChainedTaskConfigs，把链内每一格的配置登记成序列化 future。运行期 getTransitiveChainedTaskConfigsWithSelf 读回来，再 put(getVertexID(), this) 把链头自己补进去。",
+      s:"config.setTransitiveChainedTaskConfigs(chainedConfigs.get(startNodeId))" }
+  ];
+
+  var edgesG = document.getElementById("edges"),
+      nodesG = document.getElementById("nodes"),
+      labelsG = document.getElementById("labels");
+
+  function center(n){ return { x:n.x+n.w/2, y:n.y+n.h/2 }; }
+  function anchor(a,b){
+    var ca=center(a), cb=center(b);
+    // 简单锚点：下方节点从底边出，上方节点从顶边出；水平的从右边/左边出
+    if (Math.abs(ca.y-cb.y) < 6) return { x1:a.x+a.w, y1:ca.y, x2:b.x-2, y2:cb.y };
+    if (cb.y > ca.y) return { x1:ca.x, y1:a.y+a.h, x2:cb.x, y2:b.y-2 };
+    return { x1:ca.x, y1:a.y, x2:cb.x, y2:b.y+b.h+2 };
+  }
+
+  var edgeEls = edges.map(function(e, i){
+    var a=byId[e.from], b=byId[e.to];
+    var p = anchor(a,b);
+    var curve;
+    if (Math.abs(p.y1-p.y2) < 6 && Math.abs(p.x1-p.x2) > 10) {
+      curve = "M"+p.x1+","+p.y1+" L"+p.x2+","+p.y2;
+    } else {
+      var my = (p.y1+p.y2)/2;
+      curve = "M"+p.x1+","+p.y1+" C"+p.x1+","+my+" "+p.x2+","+my+" "+p.x2+","+p.y2;
+    }
+    var path = el("path", { d:curve, class:"edge" + (e.kind==="cfg"?" cfg":""), "marker-end":"url(#m3)" });
+    edgesG.appendChild(path);
+    var lt = el("text", { x:(p.x1+p.x2)/2, y:(p.y1+p.y2)/2 - 6, class:"lbl", "text-anchor":"middle" });
+    lt.textContent = e.label;
+    labelsG.appendChild(lt);
+    return { path:path, label:lt };
+  });
+
+  var nodeEls = nodes.map(function(n, i){
+    var g = el("g", { style:"cursor:pointer" });
+    var r = el("rect", { x:n.x, y:n.y, width:n.w, height:n.h, rx:8, class:"node" });
+    var t1 = el("text", { x:n.x+11, y:n.y+24, class:"nt" }); t1.textContent = n.t;
+    var t2 = el("text", { x:n.x+11, y:n.y+42, class:"ns" });
+    var tmp = document.createElement("text"); tmp.innerHTML = n.s; t2.textContent = tmp.textContent;
+    g.appendChild(r); g.appendChild(t1); g.appendChild(t2);
+    nodesG.appendChild(g);
+    return r;
+  });
+
+  var rail = document.getElementById("rail");
+  var pills = [];
+  edges.forEach(function(e,i){
+    var b=document.createElement("button");
+    b.className="pill"; b.textContent=(i+1)+". "+e.from+" → "+e.to;
+    b.addEventListener("click", function(){ setStep(i); });
+    rail.appendChild(b); pills.push(b);
+  });
+
+  var exT=document.getElementById("exT"), exB=document.getElementById("exB"), exS=document.getElementById("exS");
+  var step = 0;
+  function setStep(k){
+    step = k;
+    var e = edges[k];
+    edgeEls.forEach(function(o,i){
+      var cls = "edge" + (e.kind==="cfg"?" cfg":"");
+      if (i===k) cls += (e.kind==="net" ? " hotnet" : (e.kind==="cfg" ? " hotnet" : " hot"));
+      o.path.setAttribute("class", cls);
+      o.label.setAttribute("fill", i===k ? "#1b2430" : "#7d8994");
+    });
+    nodeEls.forEach(function(r,i){
+      var n = nodes[i];
+      var on = (n.id===e.from || n.id===e.to);
+      var cls = "node" + (on ? (e.kind==="net"||e.kind==="cfg" ? " litw" : " lit") : "");
+      r.setAttribute("class", cls);
+    });
+    exT.textContent = e.from + " → " + e.to + "（" + e.label + "）";
+    exB.textContent = e.t + "。" + e.b;
+    exS.textContent = e.s;
+    pills.forEach(function(p,i){ p.className = "pill" + (i===k ? " on" : ""); });
+  }
+
+  window.__viz = {
+    title: "链内算子与 RecordWriterOutput 的指向关系",
+    kinds: ["graph-relate"],
+    steps: edges.length,
+    edges: edges.map(function(e){ return { from:e.from, to:e.to, kind:e.kind }; }),
+    setStep: setStep,
+    next: function(){ setStep((step+1)%edges.length); },
+    reset: function(){ setStep(0); },
+    getStep: function(){ return step; }
+  };
+  setStep(0);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>run 外面套的五层 task-local 包裹顺序</title>
+<!-- viz: project=risingwave feature=actor-run
+     source: src/stream/src/executor/actor.rs#run
+     source: src/expr/core/src/expr_context.rs#expr_context_scope
+     kind: layer-graph
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#eef6f2;--l2:#e2f0e9;--l3:#d6e9e0;--l4:#c9e2d7;--l5:#bcdbce;
+    --edge:#5f8c7a;--hot:#d0604f;--code:#f4f7f6;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .wrap{display:grid;grid-template-columns:1fr 300px;gap:14px;align-items:start}
+  svg{display:block;width:100%;height:auto}
+  .layer-rect{stroke:#a9c9bb;stroke-width:1;cursor:pointer;transition:fill .12s}
+  .layer-rect:hover{stroke:var(--edge);stroke-width:1.8}
+  .layer-rect.hl{stroke:var(--hot);stroke-width:2.4}
+  .lname{font-size:11px;fill:#245041;font-family:Consolas,monospace;pointer-events:none}
+  .ltype{font-size:9px;fill:#7b8f87;font-family:Consolas,monospace;pointer-events:none}
+  .inner{fill:#fff;stroke:#c9d6d1;stroke-width:1}
+  .inner-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .arrow{stroke:#9fb5ac;stroke-width:1.2;fill:none}
+  .ord{font-size:9px;fill:#8aa39a;font-family:Consolas,monospace}
+
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);
+         padding:11px 12px;min-height:300px}
+  .panel .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .panel .b{font-size:11.5px;line-height:1.75}
+  .panel .kv{margin-top:8px;border:1px solid var(--line);border-radius:6px;
+             background:#fff;overflow:hidden;font-size:10.5px}
+  .panel .kv .r{display:grid;grid-template-columns:78px 1fr;border-bottom:1px solid #eef2f5}
+  .panel .kv .r:last-child{border-bottom:0}
+  .panel .kv .r>div{padding:4px 7px}
+  .panel .kv .k{font-family:Consolas,monospace;color:#3a697f;background:#f8fbfa}
+  .panel .sym{margin-top:8px;font:10px/1.6 Consolas,monospace;background:var(--code);
+              border:1px solid var(--line);border-radius:5px;padding:5px 7px;
+              color:#4a5a66;white-space:pre-wrap}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.7}
+  .note b{color:#5d716e}
+  .tag{display:inline-block;font:9.5px/1.5 Consolas,monospace;padding:1px 5px;border-radius:4px;
+       background:#eaf2ee;color:#2f6b56;border:1px solid #cfe2d9;margin-left:4px}
+</style>
+</head>
+<body>
+<h2>run 外面套的五层 task-local 包裹顺序</h2>
+<div class="sub">run 里写了四行 scope，实际注入五个 task-local——因为 expr_context_scope 内部还有两层。点任意一层看它注入什么、谁在读它、漏了会怎样。</div>
+
+<div class="wrap">
+  <div>
+    <svg id="layers" viewBox="0 0 432 320"></svg>
+    <div class="controls">
+      <button type="button" id="prev">上一层</button>
+      <button type="button" id="next" class="primary">下一层</button>
+      <button type="button" id="reset">重来</button>
+      <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 层</span>
+    </div>
+  </div>
+  <div class="panel" id="panel"></div>
+</div>
+
+<div class="note">
+  <b>顺序只影响弹出，不影响可见性：</b>五层都在同一条 await 链上，算子求值时五个值全部可见。
+  源码里没有解释为什么选这个次序——能确认的只有「expr_context_scope 第一个套、CONFIG 最后一个套」。
+  所以<b>不要从包裹顺序反推生命周期</b>：CONFIG 是 node 级 Arc，时区是作业级 String，两者谁活得更久取决于调用方，
+  与套的顺序无关。唯一可观察的差别是 pop 次序（CONFIG 最后弹出）。
+</div>
+
+<script>
+var LAYERS = [
+  {
+    id: "CONFIG", color: "var(--l5)",
+    type: "Arc<StreamingConfig>",
+    where: "stream/src/lib.rs 手写 task_local!",
+    order: "最外层（run 里最后一行 scope）",
+    readers: "crate::config::chunk_size()、crate::consistency::enable_strict_consistency()",
+    miss: "try_with 失败时 warn 一句「streaming CONFIG is not set, which is probably a bug」，然后退回默认值——五层里唯一不报错的一层",
+    sym: "tokio::task_local! {\n    pub(crate) static CONFIG: Arc<StreamingConfig>;\n}\n// run 里：let run = CONFIG.scope(config, run);",
+    body: "这一层不由 define_context! 宏生成，是 stream crate 自己的 tokio::task_local!，可见性 pub(crate)，因为只有 crate 内部两个函数读它。它管的是「chunk 多大」和「要不要严格一致性」，都是 node 级配置——同一个 node 上所有 actor 看到的应该是同一份。代价是漏了 scope 时只 warn 不报错，因为默认值恰好也是合理的（chunk_size 256）。"
+  },
+  {
+    id: "VNODE_COUNT", color: "var(--l4)",
+    type: "usize",
+    where: "expr/core/src/expr_context.rs 的 define_context!",
+    order: "第二层",
+    readers: "表达式层的 vnode_count()，被 vnode(...) 这类标量函数调用",
+    miss: "返回 ContextUnavailable::new(\"VNODE_COUNT\")，流模式下不该发生，batch 模式下必然发生",
+    sym: "pub fn vnode_count() -> ExprResult<usize> {\n    VNODE_COUNT::try_with(|&x| x)\n}",
+    body: "这个值来自 actor_context.vnode_count，也就是 ActorContext::create 里从 vnode_bitmap 的位数解析出来的那个数。表达式层拿不到 ActorContext（它只是个标量函数），所以必须靠 task-local。宏生成的 try_with 会把 tokio 的 AccessError 换成带名字的 ContextUnavailable，所以错误信息至少能告诉你缺的是哪个 context——但不会告诉你该去哪补 scope。"
+  },
+  {
+    id: "FRAGMENT_ID", color: "var(--l3)",
+    type: "FragmentId",
+    where: "expr/core/src/expr_context.rs 的 define_context!",
+    order: "第三层",
+    readers: "表达式层需要知道自己属于哪个 fragment 的地方，以及 actor_current_epoch 指标的标签",
+    miss: "同 VNODE_COUNT，返回 ContextUnavailable::new(\"FRAGMENT_ID\")",
+    sym: "// define_context! 为每个字段生成一个同名小模块：\npub mod FRAGMENT_ID {\n    pub type Type = FragmentId;\n    tokio::task_local! { static LOCAL_KEY: FragmentId; }\n    pub fn try_with<F, R>(f: F) -> Result<R, ExprError> { ... }\n    pub fn scope<F>(value: FragmentId, f: F) -> ... { ... }\n}",
+    body: "宏给每个字段生成的模块里都有一个私有 LOCAL_KEY、一个 pub type Type 和三个函数。注意模块名是全大写——宏里有一句检查「the name of context variable should be uppercase」，写小写会直接编译失败。这也是为什么这四个 context 用起来像命名空间而不是变量。"
+  },
+  {
+    id: "TIME_ZONE", color: "var(--l1)",
+    type: "String",
+    where: "expr/core/src/expr_context.rs 的 define_context!（由 expr_context_scope 注入）",
+    order: "第四层（expr_context_scope 外层）",
+    readers: "capture_expr_context()、所有要解析时间戳或格式化时间的表达式",
+    miss: "返回 ContextUnavailable::new(\"TIME_ZONE\")",
+    sym: "// run 里只写一行，但这一行 = 两层\nlet run = expr_context_scope(expr_context, run);",
+    body: "时区是唯一一个**不是从 actor_context 抠出来的**值：它来自 self.expr_context（消息体里的 ExprContext），由 ActorContext::create 时区解析失败退 UTC 那条路决定。注意 expr_context_scope 收的是整个 ExprContext（时区字符串 + 严格模式布尔），不是单个值——这是「一行 scope 其实是两层」的原因。"
+  },
+  {
+    id: "STRICT_MODE", color: "var(--l2)",
+    type: "bool",
+    where: "expr/core/src/expr_context.rs 的 define_context!（由 expr_context_scope 注入）",
+    order: "第五层（最内层）",
+    readers: "strict_mode()，但流模式下这个值不被真正读取",
+    miss: "返回 ContextUnavailable::new(\"STRICT_MODE\")",
+    sym: "pub async fn expr_context_scope<Fut>(expr_context: ExprContext, future: Fut) -> Fut::Output {\n    TIME_ZONE::scope(expr_context.time_zone.clone(),\n        STRICT_MODE::scope(expr_context.strict_mode, future)).await\n}",
+    body: "源码注释把话说得很直：「Conceptually, streaming always use non-strict mode. Our implementation doesn't read this value, although it's set to false as a placeholder.」也就是说这一层是**为了接口对称而存在**——batch 侧读它，stream 侧只负责把它设进去。这个细节说明「五层 scope」不是一个整齐的设计，而是两侧共用一个 scope 函数留下的形状。"
+  },
+
+];
+
+var cur = 0;
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("layers");
+var W = 432, H = 320;
+var BOX = { x: 30, y: 22, w: 372, h: 272 };
+var INSET = 19;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) { if (attrs[k] !== undefined) e.setAttribute(k, attrs[k]); }
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  // 从外到内画五个框（数组顺序就是「最外 → 最内」）
+  LAYERS.forEach(function (L, i) {
+    var x = BOX.x + i * INSET;
+    var y = BOX.y + i * INSET;
+    var w = BOX.w - 2 * i * INSET;
+    var h = BOX.h - 2 * i * INSET;
+    var rect = el("rect", {
+      x: x, y: y, width: w, height: h, rx: 7,
+      fill: L.color, "class": "layer-rect" + (i === cur ? " hl" : "")
+    });
+    rect.setAttribute("data-i", String(i));
+    rect.addEventListener("click", function () { cur = i; render(); });
+    svg.appendChild(rect);
+    if (h > 48) {
+      svg.appendChild(el("text", { x: x + 9, y: y + 15, "class": "lname" }, L.id));
+      svg.appendChild(el("text", { x: x + 9, y: y + 27, "class": "ltype" }, L.type));
+    }
+    svg.appendChild(el("text", { x: x + w - 9, y: y + 15, "class": "ord",
+                                 "text-anchor": "end" }, "#" + (i + 1)));
+  });
+
+  // 最里面那格：实际的 actor future
+  var n = LAYERS.length;
+  var ix = BOX.x + n * INSET;
+  var iy = BOX.y + n * INSET;
+  var iw = BOX.w - 2 * n * INSET;
+  var ih = BOX.h - 2 * n * INSET;
+  svg.appendChild(el("rect", { x: ix, y: iy, width: iw, height: ih, rx: 6, "class": "inner" }));
+  svg.appendChild(el("text", { x: ix + 8, y: iy + 16, "class": "inner-lab" }, "run 本体"));
+  svg.appendChild(el("text", { x: ix + 8, y: iy + 30, "class": "inner-lab" }, "join!(subtasks,"));
+  svg.appendChild(el("text", { x: ix + 8, y: iy + 42, "class": "inner-lab" }, "      consumer).1"));
+
+  // 左侧：package 顺序箭头
+  svg.appendChild(el("path", { d: "M14,30 L14,290", "class": "arrow" }));
+  svg.appendChild(el("path", { d: "M14,290 l-4,-7 M14,290 l4,-7", "class": "arrow" }));
+  svg.appendChild(el("text", { x: 8, y: 24, "class": "ord", "text-anchor": "middle" }, "套"));
+
+  var L = LAYERS[cur];
+  var panel = document.getElementById("panel");
+  panel.innerHTML =
+    '<div class="t">#' + (cur + 1) + " " + L.id + " · " + L.type + "</div>" +
+    '<div class="b">' + L.body + "</div>" +
+    '<div class="kv">' +
+      '<div class="r"><div class="k">包裹位置</div><div>' + L.order + "</div></div>" +
+      '<div class="r"><div class="k">定义处</div><div>' + L.where + "</div></div>" +
+      '<div class="r"><div class="k">谁在读</div><div>' + L.readers + "</div></div>" +
+      '<div class="r"><div class="k">漏了</div><div>' + L.miss + "</div></div>" +
+    "</div>" +
+    '<div class="sym">' + L.sym + "</div>";
+
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = LAYERS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === LAYERS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < LAYERS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  layers: LAYERS, order: LAYERS.map(function (L) { return L.id; }),
+  set: function (i) { cur = Math.max(0, Math.min(LAYERS.length - 1, i)); render(); },
+  get: function () { return cur; },
+  id: function (i) { return LAYERS[i] && LAYERS[i].id; }
+};
+</script>
+</body>
+</html>
