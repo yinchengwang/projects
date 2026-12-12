@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三个默认集 × 四个 DML 布尔的放行矩阵</title>
+<!-- viz: project=pglogical feature=topic02
+     source: pglogical_functions.c#pglogical_create_node
+     source: pglogical_repset.h#PGLogicalRepSet
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --on:#176b55;--onbg:#d6ece3;--off:#9aa8a6;--offbg:#f0f3f2;--hot:#c2563f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;margin:0 auto;width:100%;max-width:640px}
+  th,td{border:1px solid var(--line);padding:0;text-align:center;font-size:12px}
+  th{background:var(--paper);color:#4a615e;font-weight:600;padding:7px 4px}
+  th.rowh{text-align:left;padding-left:10px;width:34%}
+  td.cell{padding:0}
+  td.cell button{width:100%;height:44px;border:0;background:transparent;font:inherit;
+                 cursor:pointer;color:var(--ink);display:flex;align-items:center;
+                 justify-content:center;gap:6px;transition:background .12s}
+  td.cell button .b{font-weight:700;font-size:14px;font-family:Consolas,monospace}
+  td.cell.on button{background:var(--onbg);color:var(--on)}
+  td.cell.off button{background:var(--offbg);color:var(--off)}
+  td.cell button:hover{outline:2px solid #bfe4d7;outline-offset:-2px}
+  td.cell.sel button{outline:2px solid var(--hot);outline-offset:-2px}
+  td.cell.dim{opacity:.34}
+  .rel{font-size:9.5px;color:var(--muted);display:block}
+
+  .steps{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap;justify-content:center}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .steps button:hover{border-color:#bfe4d7}
+  .steps button.on{background:var(--on);border-color:var(--on);color:#fff}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:104px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail code{font-family:Consolas,monospace;background:#e7f0ed;padding:0 3px;border-radius:3px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>三行目录，四种放行 —— 点任意一格看它为什么是这个取值</h2>
+<div class="sub">
+  表里的字全部来自 <code>replication_set</code> 的四个 boolean 列。上面三个按钮按建集顺序走一遍；
+  点单个格子只高亮与它同列（同一类 DML）或同行（同一个集）的格。
+</div>
+
+<table id="grid"></table>
+
+<div class="steps" id="steps"></div>
+
+<div class="detail" id="detail"><span class="k">点一个格子，或按上面的步骤走</span></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>default_insert_only</code> 明明叫"只插"，
+  <code>replicate_truncate</code> 却是 <code>t</code>？因为 <code>TRUNCATE</code> 不产生行级变更、
+  不需要主键来定位任何一行，而一张只插的表在上游被清空后，下游若不同步清空就会永久性偏斜。
+  <b>「允许插入」与「允许清空」在这条车道上是一件事的两半。</b>
+</div>
+
+<script>
+var COLS = [
+  { key: "replicate_insert",   label: "replicate_insert",   cn: "INSERT",   col: 3 },
+  { key: "replicate_update",   label: "replicate_update",   cn: "UPDATE",   col: 4 },
+  { key: "replicate_delete",   label: "replicate_delete",   cn: "DELETE",   col: 5 },
+  { key: "replicate_truncate", label: "replicate_truncate", cn: "TRUNCATE", col: 6 }
+];
+
+var ROWS = [
+  {
+    name: "default", c: "#828867312", vals: [true, true, true, true],
+    head: "全放行 —— 有主键的业务表的家",
+    lines: [
+      "四个布尔全 <code>t</code>。SQL 层 <code>create_replication_set</code> 的四个参数默认值也都是 true，所以手工建一个集且什么都不填，得到的就是这一行的翻版。",
+      "它只接受有副本标识索引的表：<code>replication_set_add_table</code> 会检查 <code>rd_replidindex</code>，无主键的表加进来直接报错，hint 是 <code>Add a PRIMARY KEY to the table</code>。"
+    ]
+  },
+  {
+    name: "default_insert_only", c: "#3318003856", vals: [true, false, false, true],
+    head: "无主键表专用 —— 关掉需要定位行的两类动作",
+    lines: [
+      "UPDATE 与 DELETE 必须能唯一定位到某一行，定位靠副本标识索引。无主键表做不到这件事，所以这两格必须是 <code>f</code>。",
+      "TRUNCATE 是<code>t</code>：整表清空不需要定位任何一行，因此不需要主键。而只插的表如果不同步清空，下游会永久多出一批上游已删除的数据。"
+    ]
+  },
+  {
+    name: "ddl_sql", c: "#2796587818", vals: [true, false, false, false],
+    head: "DDL 专线 —— 载荷是 SQL 文本，运法是 INSERT",
+    lines: [
+      "只留 <code>replicate_insert</code>。DDL 不以行变更的形式出现：<code>replicate_ddl_command</code> 把 SQL 文本 JSON 转义后写进 <code>pglogical.queue</code>，那一行本身就是一次 INSERT。",
+      "另外三个全 <code>f</code>，是因为这条车道上永远不会出现 UPDATE、DELETE 或 TRUNCATE 类型的 queue 消息——并非有意少复制，而是这条车道上没有这类东西可复制。"
+    ]
+  }
+];
+
+var STEPS = [
+  { t: "① 建 default", row: 0, cols: [0,1,2,3],
+    k: "default：四格里全是 t", m: "18 行硬编码赋值的第一段",
+    lines: ["<code>repset.replicate_insert/update/delete/truncate = true</code>，四次赋值都写满。",
+            "建完立刻 <code>create_replication_set</code>，此时目录里 1 行。"] },
+  { t: "② 建 default_insert_only", row: 1, cols: [0,1,2,3],
+    k: "default_insert_only：只有 update 与 delete 变 f", m: "第二段：t f f t",
+    lines: ["关掉的恰好是需要主键定位的两类动作。",
+            "<code>replicate_truncate</code> 保持 true，把「清空」留给无主键表也能用。"] },
+  { t: "③ 建 ddl_sql", row: 2, cols: [0,1,2,3],
+    k: "ddl_sql：只留 insert", m: "第三段：t f f f",
+    lines: ["第三段把 update/delete 又写了一遍 false —— 看着冗余，其实是必须的：栈上的 <code>repset</code> 不清零，省略就会继承上一段的值。",
+            "同理 <code>repset.id = InvalidOid</code> 也必须重写，否则第二次调用会沿用上一次生成的 id，三个集挤在同一个主键上。"] },
+  { t: "④ 对比三行", row: -1, cols: [0,1,2,3],
+    k: "三行纵向对比：insert 一列全是 t", m: "四个布尔里唯一被三个集共同打开的只有 INSERT",
+    lines: ["<code>replicate_insert</code> 三行都是 t —— 插入是所有逻辑复制的最低公分母，连 DDL 通道都要靠它运载荷。",
+            "分歧全在另外三列：update/delete 是「要不要主键」的分水岭，truncate 是「要不要同步清空」的分水岭。"] },
+  { t: "⑤ 取并集", row: -1, cols: [],
+    k: "一张表同时在两格里时：有效开关取并集，只会更宽", m: "get_table_replication_info 里只置真、从不置假",
+    lines: ["<code>if (repset->replicate_update) entry->replicate_update = true;</code> —— 三个 if 都只往 true 推。",
+            "所以给表多加一个集不会产生交叉限制。想让一张表少复制，唯一的办法是把它从宽的那个集里<strong>移出去</strong>。"] }
+];
+
+var selRow = -1, selCol = -1;
+
+function buildTable() {
+  var html = "<tr><th class='rowh'>集名（set_name）</th>";
+  for (var i = 0; i < COLS.length; i++) {
+    html += "<th>" + COLS[i].cn + "<span class='rel'>" + COLS[i].label + "</span></th>";
+  }
+  html += "</tr>";
+  for (var r = 0; r < ROWS.length; r++) {
+    html += "<tr><th class='rowh'>" + ROWS[r].name +
+            "<span class='rel'>set_id " + ROWS[r].c + "</span></th>";
+    for (var c = 0; c < COLS.length; c++) {
+      var v = ROWS[r].vals[c];
+      html += "<td class='cell " + (v ? "on" : "off") + "' data-r='" + r + "' data-c='" + c + "'>" +
+              "<button type='button'><span class='b'>" + (v ? "t" : "f") + "</span></button></td>";
+    }
+    html += "</tr>";
+  }
+  document.getElementById("grid").innerHTML = html;
+  var cells = document.querySelectorAll("td.cell button");
+  for (var k = 0; k < cells.length; k++) {
+    cells[k].addEventListener("click", onCellClick);
+  }
+}
+
+function onCellClick(ev) {
+  var td = ev.currentTarget.parentNode;
+  selRow = parseInt(td.getAttribute("data-r"), 10);
+  selCol = parseInt(td.getAttribute("data-c"), 10);
+  paint();
+  var row = ROWS[selRow], col = COLS[selCol], v = row.vals[selCol];
+  var body = "<span class='k'>" + row.name + " · " + col.cn + " = " + (v ? "true" : "false") + "</span>";
+  body += "<span class='m'>" + col.label + "</span><ul>";
+  body += "<li>" + row.head + "</li>";
+  for (var i = 0; i < row.lines.length; i++) body += "<li>" + row.lines[i] + "</li>";
+  body += "<li>同一列的另外两行：" +
+          ROWS[(selRow + 1) % 3].name + " = " + (ROWS[(selRow + 1) % 3].vals[selCol] ? "t" : "f") +
+          "，" + ROWS[(selRow + 2) % 3].name + " = " + (ROWS[(selRow + 2) % 3].vals[selCol] ? "t" : "f") +
+          "。取值不同的地方，就是这张图想让你看见的地方。</li>";
+  body += "</ul>";
+  document.getElementById("detail").innerHTML = body;
+  setStepButtons(-1);
+}
+
+function paint() {
+  var tds = document.querySelectorAll("td.cell");
+  for (var i = 0; i < tds.length; i++) {
+    var r = parseInt(tds[i].getAttribute("data-r"), 10);
+    var c = parseInt(tds[i].getAttribute("data-c"), 10);
+    tds[i].className = "cell " + (ROWS[r].vals[c] ? "on" : "off");
+    if (selRow >= 0 && selCol >= 0) {
+      if (r === selRow || c === selCol) {
+        tds[i].className += " sel";
+      } else {
+        tds[i].className += " dim";
+      }
+    }
+  }
+}
+
+function buildSteps() {
+  var box = document.getElementById("steps");
+  var html = "";
+  for (var i = 0; i < STEPS.length; i++) {
+    html += "<button type='button' data-i='" + i + "'>" + STEPS[i].t + "</button>";
+  }
+  box.innerHTML = html;
+  var bs = box.querySelectorAll("button");
+  for (var k = 0; k < bs.length; k++) bs[k].addEventListener("click", onStep);
+}
+
+function setStepButtons(active) {
+  var bs = document.getElementById("steps").querySelectorAll("button");
+  for (var i = 0; i < bs.length; i++) {
+    bs[i].className = (i === active) ? "on" : "";
+  }
+}
+
+function onStep(ev) {
+  var i = parseInt(ev.currentTarget.getAttribute("data-i"), 10);
+  var s = STEPS[i];
+  setStepButtons(i);
+  selRow = s.row;
+  selCol = s.cols.length ? s.cols[0] : -1;
+  paint();
+  if (s.row >= 0) {
+    var tds = document.querySelectorAll("td.cell");
+    for (var k = 0; k < tds.length; k++) {
+      var r = parseInt(tds[k].getAttribute("data-r"), 10);
+      if (r === s.row) tds[k].className += " sel";
+    }
+  }
+  var body = "<span class='k'>" + s.k + "</span><span class='m'>" + s.m + "</span><ul>";
+  for (var j = 0; j < s.lines.length; j++) body += "<li>" + s.lines[j] + "</li>";
+  body += "</ul>";
+  document.getElementById("detail").innerHTML = body;
+}
+
+buildTable();
+buildSteps();
+paint();
+
+window.__viz = {
+  project: "pglogical",
+  feature: "topic02",
+  kind: "matrix-grid",
+  steps: STEPS.length,
+  rows: ROWS.map(function (r) { return { name: r.name, set_id: r.c, flags: r.vals.slice() }; }),
+  select: function (r, c) { selRow = r; selCol = c; paint(); },
+  step: function (i) { setStepButtons(i); }
+};
+</script>
+</body>
+</html>

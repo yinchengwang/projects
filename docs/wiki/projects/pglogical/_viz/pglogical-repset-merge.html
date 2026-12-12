@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>集级四布尔与表级三布尔的字段排布</title>
+<!-- viz: project=pglogical feature=topic02
+     source: pglogical_repset.h#PGLogicalRepSet
+     source: pglogical_repset.h#PGLogicalTableRepInfo
+     source: pglogical_repset.c#get_table_replication_info
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --id:#cfe0f0;--nm:#d9e8f5;--bl:#f6e0c8;--pt:#dfeee6;--miss:#f3d3cd;--edge:#8aa8a2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .fld{cursor:pointer;transition:filter .12s}
+  .fld:hover{filter:brightness(1.07)}
+  .fld.hot{stroke:#c2563f;stroke-width:2.2}
+  .lbl{font-size:10px;pointer-events:none;fill:#20403c;font-family:Consolas,monospace}
+  .dim-lbl{font-size:9px;pointer-events:none;fill:#6b807d}
+  .tcap{font-size:11px;font-weight:700;fill:#2b4a45}
+  .steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .steps button:hover{border-color:#bfe4d7}
+  .steps button.on{background:#176b55;border-color:#176b55;color:#fff}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:100px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>同样是三个布尔，一个是「允许什么」，另一个是「合并后的结果」</h2>
+<div class="sub">点任意字段看它的偏移与含义。注意下面那个结构体<b>没有 truncate 字段</b>——这不是遗漏，是 truncate 根本不走这条判定路径。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="steps" id="steps"></div>
+
+<div class="detail" id="detail"><span class="k">点一个字段，或按上面的步骤走</span></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么表级结构体只有三个布尔？因为 <code>TRUNCATE</code> 不产生行级
+  WAL 记录、也不进 <code>pglogical_change_filter</code> 那个按 <code>change-&gt;action</code> 分派的
+  <code>switch</code>，它走的是「触发器 + 队列表」的独立通道，判定只使用集级布尔。
+</div>
+
+<script>
+var W = 680, H = 400;
+
+var SETF = [
+  { id:"s_id",   x:20,  y:56, w:56, h:30, off:"0–3",  cls:"--id", label:"id",   tip:"Oid，4 字节。hash({nodeid, hash(set_name)}) 的结果，不是序列。",
+    detail:"id。目录行里的 set_id。同一节点下同名集在任何库算出同一个值，不同节点的同名集算出不同值——集是节点私有的。" },
+  { id:"s_node", x:76,  y:56, w:64, h:30, off:"4–7",  cls:"--id", label:"nodeid", tip:"Oid，4 字节。裸字段，没有外键，靠 drop_node 手工级联清理。",
+    detail:"nodeid。集归属的节点。这一列<b>没有外键</b>，所以 pglogical.drop_node 必须自己调 drop_node_replication_sets() 把该节点的集扫掉，否则留下孤儿。" },
+  { id:"s_name", x:140, y:56, w:96, h:30, off:"8–15", cls:"--nm", label:"name →", tip:"char *，8 字节指针，指向 palloc 出来的集名字符串。",
+    detail:"name。8 字节指针。字符串本身在别处（pstrdup 出来的），结构体里只存地址。名字列在 alter_replication_set 里被显式排除，所以集<b>不能改名</b>。" },
+  { id:"s_i",    x:236, y:56, w:52, h:30, off:"16",   cls:"--bl", label:"ins", tip:"bool，1 字节。三个默认集里唯一一个全部为 true 的布尔。",
+    detail:"replicate_insert。三行默认集全为 true——插入是逻辑复制的最低公分母，连 DDL 通道都要靠它运载荷。" },
+  { id:"s_u",    x:288, y:56, w:52, h:30, off:"17",   cls:"--bl", label:"upd", tip:"bool，1 字节。需要副本标识索引才能置 true。",
+    detail:"replicate_update。需要副本标识索引（通常是主键）来定位行。default 为 t，另两个集为 f。" },
+  { id:"s_d",    x:340, y:56, w:52, h:30, off:"18",   cls:"--bl", label:"del", tip:"bool，1 字节。与 update 同生同死，都依赖主键。",
+    detail:"replicate_delete。与 update 同一个前提（能定位到行）。default 为 t，另两个集为 f。" },
+  { id:"s_t",    x:392, y:56, w:52, h:30, off:"19",   cls:"--bl", label:"trunc", tip:"bool，1 字节。default 与 default_insert_only 为 t，ddl_sql 为 f。",
+    detail:"replicate_truncate。<b>表级结构体里没有对应字段</b>——整表清空没有行粒度，只能按集判定。default 与 default_insert_only 都是 t。" },
+  { id:"s_pad",  x:444, y:56, w:48, h:30, off:"20–23",cls:"--pt", label:"pad", tip:"对齐填充 4 字节，让 sizeof 补齐到 8 的倍数。",
+    detail:"尾部填充。id+nodeid 8 字节、name 8 字节、四个 bool 4 字节，一共 20 字节，补到 24。四个布尔合计只占 4 字节，比一个指针还小。" }
+];
+
+var TBLF = [
+  { id:"t_rel",  x:20,  y:246, w:64, h:30, off:"0–3",  cls:"--id", label:"reloid", tip:"Oid，4 字节。缓存项的主键，按 relid 索引。",
+    detail:"reloid。缓存项主键。注释里明确写着「key」，这是整张哈希表的索引列。" },
+  { id:"t_val",  x:84,  y:246, w:56, h:30, off:"4",    cls:"--pt", label:"isvalid", tip:"bool，1 字节。失效回调把它置假之后整项重建。",
+    detail:"isvalid。失效回调把这个布尔置假，下次取用时重建整项，而不是继续复用旧列号。" },
+  { id:"t_i",    x:140, y:246, w:52, h:30, off:"5",    cls:"--bl", label:"ins", tip:"bool。多个集合并之后的结果，只置真不置假。",
+    detail:"replicate_insert。<code>if (repset-&gt;replicate_insert) entry-&gt;replicate_insert = true;</code> —— 只往真推，所以是<b>并集</b>。" },
+  { id:"t_u",    x:192, y:246, w:52, h:30, off:"6",    cls:"--bl", label:"upd", tip:"bool。同上，并集结果。",
+    detail:"replicate_update。并集结果。一张表在 default 与 default_insert_only 里各有一份时，这一格是 t（default 那份把它置真了）。" },
+  { id:"t_d",    x:244, y:246, w:52, h:30, off:"7",    cls:"--bl", label:"del", tip:"bool。同上，并集结果。",
+    detail:"replicate_delete。并集结果。想让一张表少复制，唯一的办法是把它从宽的那个集里移出去，而不是加进一个更严的集。" },
+  { id:"t_gap",  x:296, y:246, w:76, h:30, off:"不存在",  cls:"--miss", label:"（无 trunc）", tip:"这里没有第四个布尔。truncate 的判定不经过这张表。",
+    detail:"<b>这里本该有个 truncate 的位置，但它不存在。</b>truncate 不走按 change-&gt;action 分派的那条 switch，所以表级结构体不需要这个字段。" },
+  { id:"t_att",  x:372, y:246, w:96, h:30, off:"8–15",cls:"--nm", label:"att_list →", tip:"Bitmapset *，8 字节指针，落在偏移 8。NULL 表示全部列都复制。",
+    detail:"att_list。列位图，偏移 8。NULL 表示所有列都复制；否则每个被复制的列在位图里有一个成员。这是「列裁剪」那个维度的载体。" },
+  { id:"t_rf",   x:468, y:246, w:96, h:30, off:"16–23",cls:"--nm", label:"row_filter →", tip:"List *，8 字节指针，落在偏移 16。编译好的行过滤表达式节点链表。",
+    detail:"row_filter。行过滤表达式的编译结果链表，偏移 16。与三个 DML 布尔<b>正交</b>——它决定「哪些行」，布尔决定「哪些动作」。" }
+];
+
+var STEPS = [
+  { t:"① 集级：二十四字节", ids:["s_id","s_node","s_name","s_i","s_u","s_d","s_t","s_pad"],
+    k:"PGLogicalRepSet = 24 字节，其中 4 字节是尾部填充", m:"sizeof(PGLogicalRepSet)，LP64",
+    lines:["id 与 nodeid 各 4 字节占 0–7，name 指针 8 字节对齐落在 8–15，四个 bool 各 1 字节落在 16–19。",
+           "四个布尔合计 4 字节，比一个指针还小——它们本质是一个 4 位掩码，拆成字段是为了能逐列 heap_modify_tuple。"] },
+  { t:"② 表级：三个布尔", ids:["t_rel","t_val","t_i","t_u","t_d"],
+    k:"PGLogicalTableRepInfo：reloid + isvalid + 三个 DML 布尔", m:"注意从 t_i 开始就是「结果」而不是「允许」",
+    lines:["集级结构体回答「这个集合允许什么」，表级结构体回答「这张表合并之后实际放行什么」。",
+           "两个结构体里的同名字段语义不同：一个是策略输入，一个是计算结果。"] },
+  { t:"③ 少掉的那个字段", ids:["t_gap","s_t"],
+    k:"truncate：集级有，表级没有", m:"t_gap 就是它本该出现的位置",
+    lines:["<code>pglogical_change_filter</code> 的 switch 只有 INSERT / UPDATE / DELETE 三个分支，default 分支直接 elog(ERROR)。",
+           "TRUNCATE 不产生行级 WAL 记录，reorder buffer 里没有这种变更类型，所以它永远走不到那个 switch。判定发生在 queue 表特例里，用的是集级布尔。"] },
+  { t:"④ 另外两个维度", ids:["t_att","t_rf"],
+    k:"att_list 与 row_filter：与 DML 布尔正交", m:"它们决定「哪些列」「哪些行」，布尔决定「哪些动作」",
+    lines:["调用 <code>get_table_replication_info(data-&gt;local_node_id, relation, data-&gt;replication_sets)</code> 一次拿全三个维度。",
+           "整项缓存在 RepSetTableHash 里，按 relid 索引，失效回调置 isvalid 为假后重建。"] }
+];
+
+function rect(f) {
+  return "<g class='fld' data-id='" + f.id + "'>" +
+         "<rect x='" + f.x + "' y='" + f.y + "' width='" + f.w + "' height='" + f.h +
+         "' rx='4' fill='var(" + f.cls + ")' stroke='#b7c9c5' stroke-width='1'></rect>" +
+         "<text class='lbl' x='" + (f.x + 5) + "' y='" + (f.y + 13) + "'>" + f.label + "</text>" +
+         "<text class='dim-lbl' x='" + (f.x + 5) + "' y='" + (f.y + 25) + "'>" + f.off + "</text>" +
+         "</g>";
+}
+
+function build() {
+  var s = "<svg viewBox='0 0 " + W + " " + H + "' xmlns='http://www.w3.org/2000/svg'>";
+  s += "<text class='tcap' x='20' y='30'>① PGLogicalRepSet —— 目录行的镜像，「这个集合允许什么」</text>";
+  s += "<text class='dim-lbl' x='20' y='46'>id / nodeid / name / replicate_insert / update / delete / truncate</text>";
+  for (var i = 0; i < SETF.length; i++) s += rect(SETF[i]);
+
+  s += "<path d='M 250 96 L 250 200' stroke='#c2563f' stroke-width='1.6' fill='none' stroke-dasharray='5 4'/>";
+  s += "<polygon points='250,206 245,196 255,196' fill='#c2563f'/>";
+  s += "<text class='dim-lbl' x='258' y='120' fill='#a34632'>三个布尔被逐个 if 合并（只置真）</text>";
+  s += "<text class='dim-lbl' x='258' y='134' fill='#a34632'>truncate 不参与这次合并</text>";
+  s += "<text class='dim-lbl' x='258' y='152' fill='#6b807d'>get_table_replication_info</text>";
+  s += "<text class='dim-lbl' x='258' y='166' fill='#6b807d'>遍历 memberships × 订阅集</text>";
+
+  s += "<text class='tcap' x='20' y='222'>② PGLogicalTableRepInfo —— 查表时用的缓存项，「合并后实际放行什么」</text>";
+  s += "<text class='dim-lbl' x='20' y='238'>reloid / isvalid / replicate_insert / update / delete / att_list / row_filter</text>";
+  for (var j = 0; j < TBLF.length; j++) s += rect(TBLF[j]);
+
+  s += "<text class='dim-lbl' x='20' y='310'>t_gap 那一格在真实结构体里不存在：三个布尔之后直接就是 att_list 的 8 字节指针。</text>";
+  s += "<text class='dim-lbl' x='20' y='326'>所以 att_list 的偏移正好是 8、row_filter 是 16，sizeof 仍是 24 —— 少一个布尔不省空间，省的是那条判定路径。</text>";
+  s += "<text class='dim-lbl' x='20' y='356'>缓存位置：static HTAB *RepSetTableHash（初始 128 项），仅在一个输出插件实例 / walsender 内有效。</text>";
+  s += "</svg>";
+  document.getElementById("canvas").innerHTML = s;
+  var fs = document.querySelectorAll(".fld");
+  for (var k = 0; k < fs.length; k++) fs[k].addEventListener("click", onFld);
+}
+
+function findF(id) {
+  for (var i = 0; i < SETF.length; i++) if (SETF[i].id === id) return SETF[i];
+  for (var j = 0; j < TBLF.length; j++) if (TBLF[j].id === id) return TBLF[j];
+  return null;
+}
+
+function onFld(ev) {
+  var id = ev.currentTarget.getAttribute("data-id");
+  var f = findF(id);
+  if (!f) return;
+  var fs = document.querySelectorAll(".fld");
+  for (var i = 0; i < fs.length; i++) {
+    fs[i].classList.toggle("hot", fs[i].getAttribute("data-id") === id);
+  }
+  document.getElementById("detail").innerHTML =
+    "<span class='k'>" + f.label + "</span><span class='m'>偏移 " + f.off + " · " + f.tip + "</span>" +
+    "<ul><li>" + f.detail + "</li></ul>";
+  setStep(-1);
+}
+
+function buildSteps() {
+  var html = "";
+  for (var i = 0; i < STEPS.length; i++)
+    html += "<button type='button' data-i='" + i + "'>" + STEPS[i].t + "</button>";
+  document.getElementById("steps").innerHTML = html;
+  var bs = document.querySelectorAll("#steps button");
+  for (var k = 0; k < bs.length; k++) bs[k].addEventListener("click", onStep);
+}
+
+function setStep(i) {
+  var bs = document.querySelectorAll("#steps button");
+  for (var k = 0; k < bs.length; k++) bs[k].className = (k === i) ? "on" : "";
+}
+
+function onStep(ev) {
+  var i = parseInt(ev.currentTarget.getAttribute("data-i"), 10);
+  var s = STEPS[i];
+  setStep(i);
+  var fs = document.querySelectorAll(".fld");
+  for (var k = 0; k < fs.length; k++) {
+    var id = fs[k].getAttribute("data-id");
+    fs[k].classList.toggle("hot", s.ids.indexOf(id) >= 0);
+  }
+  var body = "<span class='k'>" + s.k + "</span><span class='m'>" + s.m + "</span><ul>";
+  for (var j = 0; j < s.lines.length; j++) body += "<li>" + s.lines[j] + "</li>";
+  document.getElementById("detail").innerHTML = body + "</ul>";
+}
+
+build();
+buildSteps();
+setStep(0);
+onStep({ currentTarget: document.querySelectorAll("#steps button")[0] });
+
+window.__viz = {
+  project: "pglogical",
+  feature: "topic02",
+  kind: "struct-layout",
+  steps: STEPS.length,
+  setFields: SETF.map(function (f) { return { name: f.label, offset: f.off }; }),
+  tableFields: TBLF.map(function (f) { return { name: f.label, offset: f.off }; }),
+  step: function (i) {
+    var bs = document.querySelectorAll("#steps button");
+    if (bs[i]) onStep({ currentTarget: bs[i] });
+  }
+};
+</script>
+</body>
+</html>

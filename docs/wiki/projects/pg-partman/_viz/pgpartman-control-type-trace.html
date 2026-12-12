@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>控制列名从参数到系统目录再到返回值的轨迹：三级定位、CASE 命中、以及空值出口</title>
+<!-- viz: project=pg_partman feature=check-control-type
+     source: sql/functions/check_control_type.sql#check_control_type
+     source: sql/functions/show_partition_info.sql#v_exact_control_type
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2b2e;--muted:#6f8183;--line:#e3ebe9;--bg:#fff;--paper:#f7faf9;
+    --hit:#d8e9e2;--hitl:#7cb3a1;--miss:#f6e2e0;--missl:#d3a08f;
+    --row:#eef4f2;--hot:#12604c;--warn:#b4520f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .panel{display:grid;grid-template-columns:1fr 1fr;gap:12px;max-width:1000px}
+  @media (max-width:820px){ .panel{grid-template-columns:1fr} }
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .card h3{font-size:11.5px;margin:0 0 7px;color:#14705a;font-weight:700}
+  .card h3 span{color:#9aabaa;font-weight:400;font-family:Consolas,monospace;font-size:10px}
+  .tbl{width:100%;border-collapse:collapse;font:10.5px/1.5 Consolas,monospace}
+  .tbl th{ text-align:left;color:#7b8f8b;font-weight:600;padding:2px 5px;border-bottom:1px solid var(--line);font-size:9.5px}
+  .tbl td{padding:3px 5px;border-bottom:1px solid #f0f4f3;color:#33474a}
+  .tbl tr.hit td{background:var(--hit)}
+  .tbl tr.hit td:first-child{box-shadow:inset 3px 0 0 var(--hitl)}
+  .tbl tr.dim td{color:#a9b7b5}
+  .tbl tr.cur td{background:#fdf0e6;box-shadow:inset 3px 0 0 var(--warn)}
+  .tbl .em{color:var(--warn);font-weight:700}
+  code{font-family:Consolas,monospace;background:#eaf2f0;padding:0 3px;border-radius:3px}
+  .path{font:10.5px/1.7 Consolas,monospace;color:#4a6165}
+  .path b{color:#12604c}
+  .path .miss{color:#b0604c}
+  .ctl{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center;max-width:1000px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         background:#fff;color:#3d5457;padding:3px 11px;cursor:pointer}
+  button.on{background:var(--hot);color:#fff;border-color:var(--hot)}
+  .steps{font-size:10.5px;color:#7b8f8b;margin-left:auto}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:#fff;
+          padding:11px 13px;min-height:104px;max-width:1000px;font-size:12px}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 6px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:7px;font-size:10.5px;color:#7b8f8b}
+  .scen{display:flex;gap:7px;margin-bottom:11px;flex-wrap:wrap}
+  .scen button{font-size:11px}
+</style>
+</head>
+<body>
+<h2>三次真实调用，各走到哪一步就出去了</h2>
+<div class="sub">左边是要查的那张表的真实目录行，右边是这次调用实际读到的值。<b>切场景</b>看时间戳列、UUID 列、和一个被改成 <code>char(6)</code> 的列分别命中第几级。</div>
+
+<div class="scen">
+  <button class="sc on" data-s="0">orders.created_at（timestamptz）</button>
+  <button class="sc" data-s="1">events.trace_id（uuid）</button>
+  <button class="sc" data-s="2">orders.created_at（已被 ALTER 成 char(6)）</button>
+</div>
+
+<div class="panel">
+  <div class="card">
+    <h3>目录里的行 <span>pg_class ⋈ pg_namespace ⋈ pg_attribute ⋈ pg_type</span></h3>
+    <table class="tbl" id="tblAttr">
+      <tr><th>schema</th><th>relname</th><th>attname</th><th>typname</th></tr>
+    </table>
+    <div class="path" id="pathOut" style="margin-top:8px"></div>
+  </div>
+  <div class="card">
+    <h3>函数返回 <span>RETURNS TABLE (general_type, exact_type)</span></h3>
+    <table class="tbl" id="tblRes">
+      <tr><th>general_type</th><th>exact_type</th><th>下游</th></tr>
+    </table>
+    <div class="path" id="pathDown" style="margin-top:8px"></div>
+  </div>
+</div>
+
+<div class="ctl">
+  <button id="bPrev">上一步</button>
+  <button id="bNext" class="on">下一步</button>
+  <button id="bReset">重走</button>
+  <span class="steps" id="steps"></span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<script>
+/* 场景数据来自真实目录形态：
+   - timestamptz / uuid 的 typname 直接取自 CASE 的第一个与第四个 WHEN；
+   - char(6) 在 pg_type 里的 typname 是 bpchar，落在四格之外。
+   下游字段逐条对应源码（create_partition / run_maintenance / show_partition_info / drop_partition_time）。 */
+var SCEN = [
+  {
+    name: "public.orders · created_at",
+    args: ["public", "orders", "created_at"],
+    rows: [["public","orders","id","int8","dim"],["public","orders","created_at","timestamptz",""],
+           ["public","orders","tenant_code","bpchar","dim"],["public","orders","payload","jsonb","dim"]],
+    look: "created_at",
+    gen: "time", exact: "timestamptz",
+    down: "create_partition → p_interval::interval（下限 1 秒）· show_partition_info → ::timestamptz",
+    note: "三个 WHERE 条件同时命中一行，CASE 第一个 WHEN 命中。"
+  },
+  {
+    name: "public.events · trace_id",
+    args: ["public", "events", "trace_id"],
+    rows: [["public","events","id","int8","dim"],["public","events","trace_id","uuid",""],
+           ["public","events","body","text","dim"]],
+    look: "trace_id",
+    gen: "uuid", exact: "uuid",
+    down: "create_partition → 必须同时给 time_encoder 与 time_decoder · show_partition_info → time_decoder(...)",
+    note: "CASE 第四个 WHEN 命中。同表 body 是 text，属于第三格——同一张表两列分属两类是正常的。"
+  },
+  {
+    name: "public.orders · created_at（ALTER 之后）",
+    args: ["public", "orders", "created_at"],
+    rows: [["public","orders","id","int8","dim"],["public","orders","created_at","bpchar","cur"],
+           ["public","orders","tenant_code","bpchar","dim"],["public","orders","payload","jsonb","dim"]],
+    look: "created_at",
+    gen: null, exact: "bpchar",
+    down: "run_maintenance → 时间/ID 两个分支的条件都求值 NULL，两个都跳过，只写 maintenance_last_run",
+    note: "三级定位仍然命中（表在、列在），但 CASE 四个 WHEN 全不匹配，且没有 ELSE。"
+  }
+];
+
+var STEPS = [
+  {t:"第 1 级：schema", b:"<code>n.nspname = p_parent_schema::name</code>。传进来的第一个参数先被截断到 63 字节再比较。写 <code>public</code> 命中；写 <code>PUBLIC</code> 不命中——运行时文本值不会被折叠成小写。"},
+  {t:"第 2 级：表名", b:"<code>c.relname = p_parent_tablename::name</code>。调用方必须已经把 <code>schema.table</code> 拆成两段；传两段式写法进这里一定失配。"},
+  {t:"第 3 级：列名", b:"<code>a.attname = p_control::name</code>。前两级定死了是哪张表，所以这一级只在那一张表的属性行里匹配——两张表都有同名列也不会串型。"},
+  {t:"CASE：typname 分类", b:"拿到命中的那一行的 <code>t.typname</code>，走四个 WHEN 之一。这是函数里唯一一处真正的判断。"},
+  {t:"出口：general_type + exact_type", b:"两列一起返回。第一列决定下游走哪条分支，第二列供逐字比对、cast 目标类型、以及报错信息里的类型名。"}
+];
+
+var state = {s: 0, step: 0};
+
+function paintAttr(){
+  var sc = SCEN[state.s];
+  var t = document.getElementById("tblAttr");
+  var html = '<tr><th>schema</th><th>relname</th><th>attname</th><th>typname</th></tr>';
+  sc.rows.forEach(function(r){
+    var cls = r[4] || "";
+    if (r[2] === sc.look) cls = (cls + " hit").trim();
+    html += '<tr class="' + cls + '"><td>' + r[0] + '</td><td>' + r[1] + '</td><td>' + r[2] + '</td><td>' +
+            (r[2] === sc.look ? '<span class="em">' + r[3] + '</span>' : r[3]) + '</td></tr>';
+  });
+  t.innerHTML = html;
+  var a = sc.args;
+  var pathRows = [];
+  for (var i = 0; i < 3; i++){
+    pathRows.push((i <= state.step ? '<b>✓</b> ' : '· ') + ["nspname","relname","attname"][i] +
+                  ' = <span class="' + (i <= state.step ? '' : 'miss') + '">' + a[i] + '</span>');
+  }
+  document.getElementById("pathOut").innerHTML = pathRows.join("<br>");
+}
+
+function paintRes(){
+  var sc = SCEN[state.s];
+  var t = document.getElementById("tblRes");
+  var showRes = state.step >= 4;
+  var showCase = state.step >= 3;
+  var g = sc.gen === null ? '<span class="miss">NULL</span>' : '<b>' + sc.gen + '</b>';
+  var e = showCase ? '<span class="em">' + sc.exact + '</span>' : '<span style="color:#a9b7b5">—</span>';
+  t.innerHTML = '<tr><th>general_type</th><th>exact_type</th><th>下游</th></tr>' +
+    '<tr class="' + (showRes ? "hit" : "") + '"><td>' + (showRes ? g : '<span style="color:#a9b7b5">—</span>') +
+    '</td><td>' + e + '</td><td style="font-size:10px">' +
+    (showRes ? (sc.gen === null ? '<span class="miss">两个分支都不进</span>' : sc.down) : '<span style="color:#a9b7b5">—</span>') +
+    '</td></tr>';
+  var tail = state.step < 3
+    ? '（还没走到 CASE）'
+    : (sc.gen === null
+        ? '四个 WHEN 全不匹配，<b>无 ELSE</b> → 空值'
+        : '命中第 ' + (["time","id","text","uuid"].indexOf(sc.gen) + 1) + ' 个 WHEN → ' + sc.gen);
+  document.getElementById("pathDown").innerHTML = tail;
+}
+
+function paint(){
+  paintAttr(); paintRes();
+  var st = STEPS[state.step];
+  var sc = SCEN[state.s];
+  var extra = "";
+  if (state.step === 2) extra = '<div class="grp">这个场景命中的是 <code>' + sc.exact + '</code>。' + sc.note + '</div>';
+  if (state.step === 4 && sc.gen === null){
+    extra = '<div class="grp"><b>注意这一步没有异常。</b><code>check_control_type</code> 只负责回答"是什么"，' +
+            '"行不行"由 21 个调用点各自决定。create_partition() 有显式 <code>IS NULL</code> 分支会抛错；' +
+            '而 create_partition_time() 那条三情形 OR 起来的守卫在空值下整体求值 NULL，IF NULL 不执行 —— 空值能穿过去。</div>';
+  }
+  if (state.step === 4 && sc.gen !== null){
+    extra = '<div class="grp">' + sc.down + '。<b>同一份 partition_interval 文本，在这一类上被读成这一种类型</b>；' +
+            '换一类就会换一种 cast，而 part_config 里那一列的文本一个字都不会变。</div>';
+  }
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + st.t + '</span>' +
+    '<div class="meta">场景：' + sc.name + '</div>' +
+    '<div>' + st.b + '</div>' + extra;
+  document.getElementById("steps").textContent = "第 " + (state.step + 1) + " / " + STEPS.length + " 步";
+  document.getElementById("bPrev").classList.toggle("on", false);
+  document.getElementById("bNext").classList.toggle("on", true);
+}
+
+Array.prototype.forEach.call(document.querySelectorAll(".sc"), function(b){
+  b.addEventListener("click", function(){
+    Array.prototype.forEach.call(document.querySelectorAll(".sc"), function(x){ x.classList.remove("on"); });
+    b.classList.add("on");
+    state.s = +b.getAttribute("data-s");
+    state.step = 0;
+    paint();
+  });
+});
+document.getElementById("bNext").addEventListener("click", function(){ state.step = (state.step + 1) % STEPS.length; paint(); });
+document.getElementById("bPrev").addEventListener("click", function(){ state.step = (state.step - 1 + STEPS.length) % STEPS.length; paint(); });
+document.getElementById("bReset").addEventListener("click", function(){ state.step = 0; paint(); });
+
+paint();
+
+window.__viz = {
+  scenarios: SCEN.map(function(s){ return {name: s.name, general: s.gen, exact: s.exact}; }),
+  steps: STEPS.length,
+  pick: function(i){ state.s = i % SCEN.length; state.step = 0; paint(); return SCEN[state.s].name; },
+  go: function(i){ state.step = ((i % STEPS.length) + STEPS.length) % STEPS.length; paint(); return state.step; },
+  next: function(){ state.step = (state.step + 1) % STEPS.length; paint(); return state.step; },
+  state: function(){ return {scenario: state.s, step: state.step, result: SCEN[state.s].gen}; }
+};
+</script>
+</body>
+</html>

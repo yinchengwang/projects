@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>message_record 七字段：类型、可空性、谁写它、Rust 侧对应什么</title>
+<!-- viz: project=pgmq feature=message-record-j-s-o-n-b
+     source: pgmq-extension/sql/pgmq.sql#message_record
+     source: pgmq-rs/src/types/mod.rs#Message
+     kind: struct-layout
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --env:#d6e3f5;--env2:#bed2ef;--load:#cfe8de;--load2:#b8dcce;--accent:#176b55;
+    --warn:#b8593f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:11px}
+  button{font:inherit;font-size:11.5px;padding:5px 11px;border-radius:6px;cursor:pointer;
+         border:1px solid #c9dcd6;background:#fff;color:#2c4644;transition:.12s}
+  button:hover{background:var(--paper)}
+  button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .row{display:flex;border:1px solid #c9dcd6;border-radius:7px;overflow:hidden;background:var(--paper)}
+  .cell{flex:1 1 0;min-width:0;padding:8px 6px;border-right:1px solid #b8ccc6;cursor:pointer;
+        transition:background .12s,opacity .12s}
+  .cell:last-child{border-right:0}
+  .cell .idx{font-size:8.5px;color:#96a8a4}
+  .cell .name{font-weight:700;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .flag{font-size:8.5px;margin-top:2px;color:#7b8f8b}
+  .cell.env{background:var(--env)}
+  .cell.load{background:var(--load)}
+  .cell.dim{opacity:.35}
+  .cell.on{outline:2px solid var(--accent);outline-offset:-2px}
+  .legend{display:flex;gap:14px;margin-top:11px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.env{background:var(--env)}.sw.load{background:var(--load)}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:130px;font-size:12px;line-height:1.72}
+  .detail .k{font-weight:700;color:#14705a;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .detail .w{margin-top:6px;font-size:11.5px}
+  .detail .bad{color:var(--warn);font-weight:700}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>pgmq.message_record 的七个字段</h2>
+<div class="sub">点任一字段看它的 SQL 类型、可空性、谁写它、Rust 侧对应什么。三个按钮切换视角：全部 / 只看信封 / 只看负载。</div>
+
+<div class="ctl">
+  <button data-mode="all" class="on">全部七字段</button>
+  <button data-mode="env">只看信封（五个标量）</button>
+  <button data-mode="load">只看负载（两段 JSONB）</button>
+</div>
+
+<div class="row" id="row"></div>
+<div class="legend">
+  <span><i class="sw env"></i>信封：数据库产生，应用不写</span>
+  <span><i class="sw load"></i>负载：应用给，数据库原样带回</span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">
+  <b>复合类型不支持字段级 NOT NULL</b>。七字段在类型层面全部可空，非空是 <code>q_&lt;name&gt;</code> 表列上的约束；所以真正该盯的是 Rust 侧那两处 <code>Option</code> 落在哪。
+</div>
+
+<script>
+var FIELDS = [
+  { i:1, name:"msg_id", type:"BIGINT", sqlNull:"可空（类型层）", col:"NOT NULL", rust:"i64",
+    cls:"env", tag:"身份",
+    detail:"由 q_<name> 上的 identity 序列分配。信封里唯一一个\"永远不重复\"的字段，但它只保证单调，回滚与显式插入都会留下空洞。",
+    bad:false,
+    w:"identity（数据库）；Rust 侧非 Option，永远不会是 NULL" },
+  { i:2, name:"read_ct", type:"INTEGER", sqlNull:"可空（类型层）", col:"NOT NULL DEFAULT 0", rust:"i32",
+    cls:"env", tag:"投递次数",
+    detail:"只在 read* 系列里自增。pop 不会让它加一，所以它统计的是\"被 read 过几次\"，不是\"被投递过几次\"。",
+    bad:false,
+    w:"read* 的 read_ct + 1；send 与 pop 都不碰" },
+  { i:3, name:"enqueued_at", type:"TIMESTAMPTZ", sqlNull:"可空（类型层）", col:"NOT NULL DEFAULT now()", rust:"DateTime<Utc>",
+    cls:"env", tag:"事务时刻",
+    detail:"now() 是 transaction_timestamp()，返回事务开始时刻。同一事务里入队的一批消息这一列完全相同，metrics 的 age 指标正是靠这个性质。",
+    bad:false,
+    w:"列默认值；调用方从不显式写" },
+  { i:4, name:"last_read_at", type:"TIMESTAMPTZ", sqlNull:"可空（类型层）", col:"可空", rust:"Option<DateTime<Utc>>",
+    cls:"env", tag:"唯一真可空",
+    detail:"七字段里唯一一个\"SQL 可空且 Rust 也承认可空\"的时间列。NULL 表示从未被读过，是有语义的空，不是缺失。",
+    bad:false,
+    w:"read* 的 clock_timestamp()；send 不碰，新消息恒为 NULL" },
+  { i:5, name:"vt", type:"TIMESTAMPTZ", sqlNull:"可空（类型层）", col:"NOT NULL（无默认）", rust:"DateTime<Utc>",
+    cls:"env", tag:"租约到期",
+    detail:"send 时写入绝对时刻，read 时被推成 clock_timestamp() + interval，set_vt 只改它。表上无默认值，所以每次写都必须回答\"什么时候可再读\"。",
+    bad:false,
+    w:"send（初值）与 read*/set_vt（改写）" },
+  { i:6, name:"message", type:"JSONB", sqlNull:"可空（类型层）", col:"可空", rust:"T（非 Option）",
+    cls:"load", tag:"负载",
+    detail:"SQL 允许 NULL，Rust 侧却是裸 T。Diesel 的 PgMessage 把这一位声明成非 Nullable<Jsonb>，sqlx 也按非空解——数据库允许的状态在客户端是运行时错误。",
+    bad:true,
+    w:"send / send_batch；read 的 conditional 用 message @> 过滤" },
+  { i:7, name:"headers", type:"JSONB", sqlNull:"可空（类型层）", col:"可空", rust:"Option<H>",
+    cls:"load", tag:"旁路元数据",
+    detail:"没有函数读它的内容，除了 read_grouped* 家族取 headers->>'x-pgmq-group'。分组键住在这里而不是独立列，换来的是老队列零迁移就能启用分组读。",
+    bad:false,
+    w:"send / send_batch；create_fifo_index 在整列上建 GIN" }
+];
+
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+var mode = "all";
+
+FIELDS.forEach(function (f) {
+  var el = document.createElement("div");
+  el.className = "cell " + f.cls;
+  el.innerHTML = '<div class="idx">#' + f.i + '</div>' +
+                 '<div class="name">' + f.name + '</div>' +
+                 '<div class="type">' + f.type + '</div>' +
+                 '<div class="flag">' + f.tag + '</div>';
+  el.addEventListener("click", function () { show(f, el); });
+  el.addEventListener("mouseenter", function () { show(f, el); });
+  row.appendChild(el);
+});
+
+function show(f, el) {
+  var all = row.querySelectorAll(".cell");
+  for (var i = 0; i < all.length; i++) all[i].classList.remove("on");
+  el.classList.add("on");
+  detail.innerHTML =
+    '<span class="k">' + f.i + '. ' + f.name + '</span>' +
+    '<div class="meta">SQL ' + f.type + ' · 类型层 ' + f.sqlNull + ' · 列上 ' + f.col + '</div>' +
+    '<div class="meta">Rust: ' + f.rust + '</div>' +
+    '<div class="w">' + f.detail + '</div>' +
+    '<div class="meta" style="font-family:inherit' + (f.bad ? ';color:#b8593f;font-weight:700' : '') +
+      '">' + (f.bad ? '⚠ 可空性在两侧不一致：' : '谁写它：') + f.w + '</div>';
+}
+
+function applyMode(m) {
+  mode = m;
+  var btns = document.querySelectorAll(".ctl button");
+  for (var i = 0; i < btns.length; i++) btns[i].classList.toggle("on", btns[i].dataset.mode === m);
+  var cells = row.querySelectorAll(".cell");
+  FIELDS.forEach(function (f, i) {
+    var keep = m === "all" || (m === "env" ? f.cls === "env" : f.cls === "load");
+    cells[i].classList.toggle("dim", !keep);
+  });
+}
+
+document.querySelectorAll(".ctl button").forEach(function (b) {
+  b.addEventListener("click", function () { applyMode(b.dataset.mode); });
+});
+
+show(FIELDS[5], row.querySelectorAll(".cell")[5]);
+
+window.__viz = {
+  fields: FIELDS,
+  mode: function () { return mode; },
+  setMode: applyMode,
+  show: function (name) {
+    for (var i = 0; i < FIELDS.length; i++) if (FIELDS[i].name === name) show(FIELDS[i], row.querySelectorAll(".cell")[i]);
+  },
+  current: function () { var e = row.querySelector(".cell.on"); return e ? e.querySelector(".name").textContent : null; }
+};
+</script>
+</body>
+</html>

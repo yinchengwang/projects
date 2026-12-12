@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>typname 与四类 general_type 的映射格：哪些类型名落在格子里，哪些落在格子外返回空值</title>
+<!-- viz: project=pg_partman feature=check-control-type
+     source: sql/functions/check_control_type.sql#check_control_type
+     source: sql/functions/check_control_type.sql#typname
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2b2e;--muted:#6f8183;--line:#e2eae8;--bg:#fff;--paper:#f7faf9;
+    --time:#cfe4dd;--id:#dbe6f5;--text:#f6edcf;--uuid:#ecd8ea;
+    --miss:#f2f3f4;--hot:#12604c;--bad:#b4520f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid{display:grid;grid-template-columns:96px repeat(4,1fr);gap:5px;max-width:920px}
+  .hd{font:10.5px/1.25 Consolas,monospace;color:#41575a;padding:5px 6px;
+      background:var(--paper);border:1px solid var(--line);border-radius:5px;text-align:center}
+  .hd b{display:block;font-size:12px;color:#14705a;font-weight:700}
+  .c{background:#fff;border:1px solid var(--line);border-radius:5px;padding:6px 7px;
+     font:10.5px/1.4 Consolas,monospace;color:#2a3b3d;cursor:pointer;
+     display:flex;flex-direction:column;justify-content:center;min-height:44px;
+     transition:filter .08s}
+  .c:hover{filter:brightness(.97)}
+  .c.empty{background:var(--miss);color:#8b9a98;border-style:dashed;cursor:default}
+  .c .n{font-weight:700}
+  .c .t{font-size:9px;color:#7b8f8b;margin-top:2px}
+  .c.sel{outline:2px solid var(--hot);outline-offset:-2px}
+  .c.hit{border-color:var(--hot)}
+  .g-time{background:var(--time)}
+  .g-id{background:var(--id)}
+  .g-text{background:var(--text)}
+  .g-uuid{background:var(--uuid)}
+  .g-miss{background:var(--miss);color:#7d8c8a}
+  .detail{margin-top:13px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:96px;max-width:920px;font-size:12px}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 6px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:7px;font-size:10.5px;color:#7b8f8b}
+  code{font-family:Consolas,monospace;background:#eaf2f0;padding:0 3px;border-radius:3px}
+  .bar{display:flex;gap:7px;margin:0 0 10px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         background:#fff;color:#3d5457;padding:3px 10px;cursor:pointer}
+  button.on{background:var(--hot);color:#fff;border-color:var(--hot)}
+  .stat{font-size:10.5px;color:#7b8f8b;margin-left:auto}
+  .stat b{color:var(--bad)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.7;max-width:920px}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条 CASE、四格、没有 ELSE</h2>
+<div class="sub">左列是系统目录里真实的 <code>typname</code>。<b>点任一格</b>看它属于哪一类、下游怎么用；点虚线格看它落在哪里。</div>
+
+<div class="bar">
+  <button id="bOnly" class="">只看已知类型</button>
+  <button id="bMiss">只看格子外的类型</button>
+  <button id="bAll" class="on">全部</button>
+  <span class="stat">格子内 <b id="nIn">11</b> 个 / 格子外 <b id="nOut">7</b> 个</span>
+</div>
+
+<div class="grid" id="grid"></div>
+<div class="detail" id="detail"><span class="k">点一格开始</span></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>varchar</code> 行、<code>char(n)</code> 不行；为什么 <code>numeric</code> 和
+  <code>int8</code> 在同一格却被下游区别对待；为什么"认不出"不是一条报错而是一个空值。
+  答案就在这条 <code>CASE</code> 里：<b>没有 ELSE 分支</b>，无匹配即空值，拒绝权留给 21 个调用点。
+</div>
+
+<script>
+/* 唯一数据源：sql/functions/check_control_type.sql 的 CASE 四个 WHEN 分支。
+   general_type 与 typname 逐字照抄，顺序照抄（time / id / text / uuid）。
+   格子外的类型来自 PostgreSQL pg_type 的真实 typname，用来演示"白名单之外一律等价"。 */
+var ROWS = {
+  time: ["timestamptz", "timestamp", "date"],
+  id:   ["int2", "int4", "int8", "numeric"],
+  text: ["text", "varchar"],
+  uuid: ["uuid"]
+};
+var MISS = [
+  ["bpchar", "char(n) 定长字符 —— 不在 text 格里"],
+  ["citext", "扩展类型 —— typname 是 citext 本身"],
+  ["jsonb", "JSON 二进制 —— 四格之外"],
+  ["float8", "double precision —— 四类里没有浮点"],
+  ["_int4", "int4[] 的 typname 带下划线前缀"],
+  ["ts_domain", "域类型 —— 不追 typbasetype，只看域名"],
+  ["int4range", "范围类型 —— 不在任何格"]
+];
+var KIND_LABEL = {time:"time 时间", id:"id 整数", text:"text 文本", uuid:"uuid"};
+var WHY = {
+  time: "CASE 第一个 WHEN：<code>typname IN ('timestamptz','timestamp','date')</code>。命中后 create_partition() 走 <code>p_interval::interval</code> 分支，下限 1 秒；子表后缀是时间串，show_partition_info() 直接 <code>::timestamptz</code> 反解边界。",
+  id:   "CASE 第二个 WHEN：<code>typname IN ('int2','int4','int8','numeric')</code>。但同一个格子内部还有差异：<code>int8/int4/int2</code> 的边界值是去引号后直接 <code>::bigint</code>，<code>numeric</code> 要多做一次 <code>trunc</code>——show_partition_info() 为此专门分了两条 <code>ELSIF</code>。间隔必须能被 <code>::bigint</code> 解析，所以 <code>'0.5'</code> 不行。",
+  text: "CASE 第三个 WHEN：<code>typname IN ('text','varchar')</code>。它和 uuid 一样必须同时给 <code>p_time_encoder</code> 与 <code>p_time_decoder</code>，否则 create_partition() 抛 \"needs to be set for text/uuid type control column\"。注意 <code>char(n)</code> 的 typname 是 <code>bpchar</code>，不在这里。",
+  uuid: "CASE 第四个 WHEN：<code>typname IN ('uuid')</code>，只有一个成员。它与 text 在代码里几乎总是写在同一个条件里（<code>IN ('text','uuid')</code>），但边界反解都要过 <code>time_decoder</code> 函数，所以没法并进 text 格。"
+};
+
+var state = {filter: "all", sel: null};
+
+function render(){
+  var g = document.getElementById("grid");
+  var html = ['<div class="hd">general_type</div>'];
+  ["time","id","text","uuid"].forEach(function(k){
+    html.push('<div class="hd"><b>' + k + '</b>' + (ROWS[k].length) + ' 个 typname</div>');
+  });
+  var maxLen = 4;
+  for (var i = 0; i < maxLen; i++){
+    if (i === 0) html.push('<div class="hd" style="text-align:left">实际 typname</div>');
+    else html.push('<div class="hd" style="color:#a4b2b0">·</div>');
+    ["time","id","text","uuid"].forEach(function(k){
+      var v = ROWS[k][i];
+      if (v){
+        html.push('<div class="c g-' + k + '" data-t="' + v + '" data-g="' + k + '"><span class="n">' + v + '</span></div>');
+      } else {
+        html.push('<div class="c g-miss" style="opacity:.45;cursor:default">&nbsp;</div>');
+      }
+    });
+  }
+  /* 格子外那一行单独铺：7 个类型名不再按列对齐，占满四列 */
+  html.push('<div class="hd" style="text-align:left;background:#fbeeee;color:#a4584a">格子外</div>');
+  MISS.forEach(function(m, idx){
+    html.push('<div class="c empty" data-t="' + m[0] + '" data-g="miss" style="grid-column:' + ((idx % 4) + 2) + '">' +
+              '<span class="n">' + m[0] + '</span><span class="t">→ NULL</span></div>');
+  });
+  g.innerHTML = html.join("");
+
+  Array.prototype.forEach.call(g.querySelectorAll(".c[data-t]"), function(el){
+    el.addEventListener("click", function(){
+      state.sel = el.getAttribute("data-t");
+      paint();
+      show(el.getAttribute("data-t"), el.getAttribute("data-g"));
+    });
+  });
+  paint();
+}
+
+function paint(){
+  var els = document.querySelectorAll(".c[data-t]");
+  Array.prototype.forEach.call(els, function(el){
+    var isMiss = el.getAttribute("data-g") === "miss";
+    el.classList.toggle("sel", el.getAttribute("data-t") === state.sel);
+    var showIt = state.filter === "all"
+      || (state.filter === "in" && !isMiss)
+      || (state.filter === "out" && isMiss);
+    el.style.display = showIt ? "" : "none";
+  });
+}
+
+function show(t, g){
+  var d = document.getElementById("detail");
+  if (g === "miss"){
+    var desc = "";
+    MISS.forEach(function(m){ if (m[0] === t) desc = m[1]; });
+    d.innerHTML = '<span class="k">' + t + '</span>' +
+      '<div class="meta">CASE 无匹配 · general_type 返回 NULL · exact_type 返回 \'' + t + '\'</div>' +
+      '<div>' + desc + '。四个 <code>WHEN</code> 一个都不命中，而这条 <code>CASE</code> <b>没有 ELSE</b>，' +
+      '所以第一列求值为空——不需要额外的 NULL 字面量，也不需要 RAISE。</div>' +
+      '<div class="grp">接下来取决于调用方：create_partition() 有显式 IS NULL 分支，会抛"只支持整数、数值、日期时间或特殊编码文本"并带上 exact_type；' +
+      '而 create_partition_time() 那条三种情形 OR 起来的守卫，在空值下整体求值为 NULL，IF NULL 不执行 —— 它能穿过去。</div>';
+    return;
+  }
+  d.innerHTML = '<span class="k">' + t + ' → ' + g + '</span>' +
+    '<div class="meta">' + KIND_LABEL[g] + ' 类的成员之一 · 同格另有 ' + (ROWS[g].length - 1) + ' 个</div>' +
+    '<div>' + WHY[g] + '</div>' +
+    '<div class="grp">注意 exact_type 同时把 <code>' + t + '</code> 原样返回：它决定了 create_partition() 与声明分区键的逐字比对、' +
+    'show_partitions() 的 ORDER BY cast 目标类型、以及报错信息里那句"Supplied column is of type ' + t + '".</div>';
+}
+
+function setFilter(f){
+  state.filter = f;
+  ["bOnly","bMiss","bAll"].forEach(function(id){ document.getElementById(id).classList.remove("on"); });
+  document.getElementById(f === "in" ? "bOnly" : f === "out" ? "bMiss" : "bAll").classList.add("on");
+  paint();
+}
+
+document.getElementById("bOnly").addEventListener("click", function(){ setFilter("in"); });
+document.getElementById("bMiss").addEventListener("click", function(){ setFilter("out"); });
+document.getElementById("bAll").addEventListener("click", function(){ setFilter("all"); });
+
+render();
+
+window.__viz = {
+  rows: ROWS,
+  missing: MISS.map(function(m){ return m[0]; }),
+  kindOf: function(t){
+    for (var k in ROWS) if (ROWS[k].indexOf(t) >= 0) return k;
+    return null;
+  },
+  filter: function(f){ setFilter(f); return state.filter; },
+  select: function(t){
+    var el = document.querySelector('.c[data-t="' + t + '"]');
+    if (!el) return null;
+    el.click();
+    return state.sel;
+  },
+  state: function(){ return {filter: state.filter, sel: state.sel}; }
+};
+</script>
+</body>
+</html>

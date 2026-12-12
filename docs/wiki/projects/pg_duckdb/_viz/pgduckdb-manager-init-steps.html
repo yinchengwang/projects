@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Initialize 的十步推进与两个指针的状态</title>
+<!-- viz: project=pg_duckdb feature=duck-d-b-manager
+     source: src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase
+     source: src/pgduckdb_duckdb.cpp#DuckDBManager::Reset
+     source: include/pgduckdb/pgduckdb_duckdb.hpp#IsInitialized
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2a33;--muted:#6d7f8b;--line:#dce6ec;--bg:#fff;--paper:#f6f9fb;
+    --accent:#1d6b8f;--warm:#b4614a;--ok:#2f7d5c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .ctl{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:9px;align-items:center}
+  .ctl button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:3px 9px;
+              font:11px/1.5 inherit;color:#3c505d;cursor:pointer;transition:all .12s}
+  .ctl button:hover{border-color:var(--accent);color:var(--accent)}
+  .ctl button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .ctl .sp{flex:1}
+  .ctl .cnt{font:10.5px/1 Consolas,monospace;color:var(--muted)}
+  svg{display:block;width:100%;height:auto;background:var(--paper);
+      border:1px solid var(--line);border-radius:8px}
+  .bar rect{fill:#fff;stroke:#adc6d3;stroke-width:1.2;transition:all .16s}
+  .bar text{font-size:10.5px;fill:#2a4453;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .bar .sm{font-size:8.5px;fill:#93a5b0;font-family:Consolas,monospace}
+  .bar.hot rect{fill:#1d6b8f;stroke:#1d6b8f}
+  .bar.hot text{fill:#fff;font-weight:700}
+  .bar.hot .sm{fill:#cbe3ef}
+  .bar.done rect{fill:#eaf3f7;stroke:#8fb6c8}
+  .bar.future rect{opacity:.45}
+  .bar.future text{opacity:.45}
+  .sep{stroke:#cfdde5;stroke-width:1;stroke-dasharray:3 3}
+  .seplbl{font-size:8.5px;fill:#a8b7c0;font-family:Consolas,monospace}
+  .st{margin-top:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+  @media (max-width:640px){.st{grid-template-columns:1fr}}
+  .cell{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 11px}
+  .cell .k{font:10px/1.4 Consolas,monospace;color:var(--muted)}
+  .cell .v{font:700 13px/1.5 Consolas,monospace;margin-top:2px}
+  .cell .n{font-size:10.5px;color:#87969f;margin-top:2px;line-height:1.5}
+  .v.nil{color:#b4614a}
+  .v.live{color:#2f7d5c}
+  .detail{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:9px 12px;min-height:84px}
+  .detail .title{font-weight:700;color:#123c52;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.72}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:3px 7px;display:inline-block}
+</style>
+</head>
+<body>
+
+<h2>Initialize 的八段推进与两个指针的状态</h2>
+<div class="sub">
+  <code>database</code> 在第 5 段变成非空，<code>connection</code> 在第 6 段才跟上。中间那一段
+  <code>IsInitialized()</code> 已为真而实例还没配完——它不可观测，只因为 <code>catch</code> 会把它删回去。
+</div>
+
+<div class="ctl">
+  <span id="btns" style="display:flex;gap:6px;flex-wrap:wrap"></span>
+  <span class="sp"></span>
+  <span class="cnt" id="cnt">step 0 / 7</span>
+</div>
+
+<svg id="g" viewBox="0 0 760 316" role="img" aria-label="Initialize 的八段推进">
+  <defs>
+    <marker id="ar" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#adc6d3"/>
+    </marker>
+  </defs>
+
+  <g class="bar" data-i="0">
+    <rect x="16" y="14" width="352" height="46" rx="6"/>
+    <text x="26" y="33">0 入口：Get() 见 database 为空</text>
+    <text class="sm" x="26" y="49">Initialize() 进 try，什么都没建</text>
+  </g>
+  <g class="bar" data-i="1">
+    <rect x="392" y="14" width="352" height="46" rx="6"/>
+    <text x="402" y="33">1 登记退出回调 + 建两个目录</text>
+    <text class="sm" x="402" y="49">before_shmem_exit / create_directories</text>
+  </g>
+  <g class="bar" data-i="2">
+    <rect x="16" y="76" width="352" height="46" rx="6"/>
+    <text x="26" y="95">2 填 DBConfig（7 宏 + 3 数值）</text>
+    <text class="sm" x="26" y="111">配置对象就绪，实例还不存在</text>
+  </g>
+  <g class="bar" data-i="3">
+    <rect x="392" y="76" width="352" height="46" rx="6"/>
+    <text x="402" y="95">3 拼连接串（IsMotherDuckEnabled 分叉）</text>
+    <text class="sm" x="402" y="111">空串 = 内存库；md: = 远端</text>
+  </g>
+  <g class="bar" data-i="4">
+    <rect x="16" y="138" width="352" height="46" rx="6"/>
+    <text x="26" y="157">4 信号封锁 + new duckdb::DuckDB</text>
+    <text class="sm" x="26" y="173">ThreadSignalBlockGuard 覆盖整个函数体</text>
+  </g>
+  <g class="bar" data-i="5">
+    <rect x="392" y="138" width="352" height="46" rx="6"/>
+    <text x="402" y="157">5 注册 CA 文件系统 / 存储扩展 / 优化器</text>
+    <text class="sm" x="402" y="173">ATTACH 的 TYPE 查的就是这张表</text>
+  </g>
+  <g class="bar" data-i="6">
+    <rect x="16" y="200" width="352" height="46" rx="6"/>
+    <text x="26" y="219">6 建 Connection + 六条配置语句</text>
+    <text class="sm" x="26" y="235">SET 时区 / collation / ATTACH × 2 / 热身 secret</text>
+  </g>
+  <g class="bar" data-i="7">
+    <rect x="392" y="200" width="352" height="46" rx="6"/>
+    <text x="402" y="219">7 装/载扩展 + 白名单 + 外部访问总闸</text>
+    <text class="sm" x="402" y="235">顺序被两条约束夹死，只能放最末</text>
+  </g>
+
+  <line class="sep" x1="16" y1="264" x2="744" y2="264"/>
+  <text class="seplbl" x="16" y="279">↑ 以上全部在 try 里：任一处抛出都会走 catch → Reset() → throw</text>
+  <text class="seplbl" x="16" y="294">Reset() 内部顺序：connection = nullptr → delete database → database = nullptr → UnclaimBgwSessionHint()</text>
+</svg>
+
+<div class="st">
+  <div class="cell"><div class="k">manager_instance.database</div><div class="v nil" id="vDb">nullptr</div><div class="n" id="nDb"></div></div>
+  <div class="cell"><div class="k">manager_instance.connection</div><div class="v nil" id="vConn">empty</div><div class="n" id="nConn"></div></div>
+  <div class="cell"><div class="k">IsInitialized()</div><div class="v nil" id="vInit">false</div><div class="n" id="nInit"></div></div>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<script>
+(function(){
+  var STEPS = [
+    {t:"第 0 段：入口只有一个判据",
+     b:"Get() 的全部逻辑就是 if (!manager_instance.database) manager_instance.Initialize()。判据只读 database 一个指针，不读 connection、不读任何标志位。这个选择决定了：database 的赋值时刻就是「已初始化」的生效时刻。",
+     s:"include/pgduckdb/pgduckdb_duckdb.hpp#Get", db:0, conn:0, init:0,
+     nd:"还没 new", nc:"还没 make_uniq", ni:"database 为空"},
+    {t:"第 1 段：两个副作用都很便宜",
+     b:"注册 before_shmem_exit(DuckdbBeforeShmemExit) 用函数内 static bool 保证只注册一次；两次 create_directories 递归建 $PGDATA/pg_duckdb/{temp,extensions}。这一段的失败是最便宜的一种：什么都没建，Reset() 里两个指针本来就是空的。",
+     s:"src/pgduckdb_duckdb.cpp#DuckdbBeforeShmemExit", db:0, conn:0, init:0,
+     nd:"还没 new", nc:"还没 make_uniq", ni:"database 为空"},
+    {t:"第 2 段：DBConfig 是一张一次性的表单",
+     b:"custom_user_agent 与 default_null_order 两条硬编码，七个 SET_DUCKDB_OPTION 宏（按变量名字符串化）、三个带条件的数值选项。DuckDB 的选项只能在构造时给，所以这张表单必须一次填对；填错不会编译失败，只会在第 4 段 new 的时候失败。",
+     s:"src/pgduckdb_duckdb.cpp#SET_DUCKDB_OPTION", db:0, conn:0, init:0,
+     nd:"还没 new", nc:"还没 make_uniq", ni:"database 为空"},
+    {t:"第 3 段：连接串决定去向",
+     b:"空串交给 duckdb::DuckDB 就是内存库；IsMotherDuckEnabled() 为真（FDW server 与 user mapping 同时存在）才改写成 md: 开头的串，并顺手 setenv 一个禁用 web 登录的开关。这一段会读 pg_foreign_server 与 pg_user_mapping，所以必须已经在事务里。",
+     s:"src/pgduckdb_duckdb.cpp#GetSessionHint", db:0, conn:0, init:0,
+     nd:"还没 new", nc:"还没 make_uniq", ni:"database 为空"},
+    {t:"第 4 段：分水岭——database 变成非空",
+     b:"new duckdb::DuckDB(connection_string, &config) 成功的那一微秒，IsInitialized() 就变成真，而后面还有三段没跑。这是全页唯一的窗口：实例已存在、GucCheckDuckDBNotInitdHook 已开始拒绝改参数、但 enable_external_access 还没关、存储扩展还没注册。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", db:1, conn:0, init:1,
+     nd:"非空（刚 new）", nc:"还没 make_uniq", ni:"已为真——但配置没配完"},
+    {t:"第 5 段：三个注册表先于 ATTACH",
+     b:"RegisterCACertificateFileSystem、StorageExtension::Register(dbconfig, \"pgduckdb\", ...)、OptimizerExtension::Register 依次完成。存储扩展这一步是第 6 段 ATTACH ... (TYPE pgduckdb) 能成立的前提：TYPE 参数查的就是这张注册表，没注册就报 unknown storage type。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", db:1, conn:0, init:1,
+     nd:"非空", nc:"还没 make_uniq", ni:"已为真"},
+    {t:"第 6 段：connection 跟上，六条语句落地",
+     b:"make_uniq<Connection> 之后依次 default_dbname、SET TimeZone、SET default_collation、ATTACH 'pgduckdb' (TYPE pgduckdb)、ATTACH ':memory:' AS pg_temp、SELECT count(*) FROM duckdb_secrets()。每条都走 DuckDBQueryOrThrow：先 Parser 解析再 ExecuteStatement，两段式让「拼错」和「执行错」给出不同的错误位置。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", db:1, conn:1, init:1,
+     nd:"非空", nc:"非空", ni:"已为真"},
+    {t:"第 7 段：安全边界只能在最末收口",
+     b:"扩展安装与加载需要文件系统访问，所以必须在 enable_external_access 之前；而 allowed_directories 又必须在 enable_external_access 之前（DuckDB 拒绝在外部访问关闭后改它）。两条约束把这两句夹在函数最末尾，也是「中途失败最危险的一段」——缺了总闸的半配置实例等于安全开关没扳。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", db:1, conn:1, init:1,
+     nd:"非空", nc:"非空", ni:"已为真"}
+  ];
+
+  var bars = Array.prototype.slice.call(document.querySelectorAll('.bar'));
+  var btnBox = document.getElementById('btns');
+  var cnt = document.getElementById('cnt');
+  var detail = document.getElementById('detail');
+  var cur = 0;
+
+  STEPS.forEach(function(s,i){
+    var b = document.createElement('button');
+    b.textContent = String(i);
+    b.dataset.step = String(i);
+    b.addEventListener('click', function(){ apply(i); });
+    btnBox.appendChild(b);
+  });
+  var btns = Array.prototype.slice.call(btnBox.querySelectorAll('button'));
+
+  function apply(i){
+    cur = Math.max(0, Math.min(STEPS.length - 1, i));
+    var s = STEPS[cur];
+    bars.forEach(function(el){
+      var k = +el.dataset.i;
+      el.classList.remove('hot','done','future');
+      if (k === cur) el.classList.add('hot');
+      else if (k < cur) el.classList.add('done');
+      else el.classList.add('future');
+    });
+    var vDb = document.getElementById('vDb');
+    vDb.textContent = s.db ? '非 nullptr' : 'nullptr';
+    vDb.className = 'v ' + (s.db ? 'live' : 'nil');
+    document.getElementById('nDb').textContent = s.nd;
+    var vConn = document.getElementById('vConn');
+    vConn.textContent = s.conn ? 'unique_ptr 有值' : 'empty';
+    vConn.className = 'v ' + (s.conn ? 'live' : 'nil');
+    document.getElementById('nConn').textContent = s.nc;
+    var vInit = document.getElementById('vInit');
+    vInit.textContent = s.init ? 'true' : 'false';
+    vInit.className = 'v ' + (s.init ? 'live' : 'nil');
+    document.getElementById('nInit').textContent = s.ni;
+    detail.innerHTML = '<div class="title">' + s.t + '</div>' +
+      '<div class="body">' + s.b + '</div>' +
+      '<div class="sym">' + s.s + '</div>';
+    btns.forEach(function(b){ b.classList.toggle('on', +b.dataset.step === cur); });
+    cnt.textContent = 'step ' + cur + ' / ' + (STEPS.length - 1);
+  }
+
+  bars.forEach(function(el){
+    el.style.cursor = 'pointer';
+    el.addEventListener('click', function(){ apply(+el.dataset.i); });
+  });
+
+  window.__viz = {
+    kind: 'step-machine',
+    steps: STEPS.length,
+    current: function(){ return cur; },
+    goto: function(n){ apply(n|0); return cur; },
+    state: function(){ var s = STEPS[cur]; return {database: !!s.db, connection: !!s.conn, initialized: !!s.init}; },
+    nodes: function(){ return bars.map(function(el){ return +el.dataset.i; }); }
+  };
+
+  apply(0);
+})();
+</script>
+</body>
+</html>

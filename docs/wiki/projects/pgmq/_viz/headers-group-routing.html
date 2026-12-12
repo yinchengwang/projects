@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>headers->>'x-pgmq-group' 到 FIFO 分组的指向：为什么分组键不建列</title>
+<!-- viz: project=pgmq feature=message-record-j-s-o-n-b
+     source: pgmq-extension/sql/pgmq.sql#read_grouped
+     source: pgmq-extension/sql/pgmq.sql#create_fifo_index
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --col:#d6e3f5;--json:#cfe8de;--key:#f6e2c0;--accent:#176b55;--warn:#b8593f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .split{display:flex;gap:14px;align-items:flex-start}
+  .left{flex:1 1 0;min-width:0}
+  .right{flex:0 0 300px}
+  .box{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;margin-bottom:9px}
+  .box h3{font-size:11.5px;margin:0 0 6px;color:#14705a}
+  .msg{border:1px solid #c9dcd6;border-radius:7px;background:#fff;padding:8px 10px;margin-bottom:7px;
+       cursor:pointer;transition:.12s;font-size:11px;line-height:1.65}
+  .msg:hover{outline:2px solid var(--accent);outline-offset:-2px}
+  .msg.on{outline:2px solid var(--accent);outline-offset:-2px;background:#f2faf7}
+  .msg .id{font-family:Consolas,monospace;color:#5d716e;font-size:10px}
+  .msg .kv{font-family:Consolas,monospace;font-size:10.5px}
+  .msg .kv b{color:#a06a1f}
+  .msg .none{color:#b8593f;font-family:Consolas,monospace;font-size:10.5px}
+  .lane{border-left:3px solid var(--key);padding:7px 10px;margin-bottom:7px;background:#fffdf7;
+        border-radius:0 6px 6px 0;font-size:10.5px;transition:.12s}
+  .lane .h{font-weight:700;font-size:11px}
+  .lane .b{color:#5d716e;font-size:10px;margin-top:2px}
+  .lane.hot{background:var(--key)}
+  .lane .tag{display:inline-block;font-size:9px;padding:1px 6px;border-radius:9px;background:#fff;border:1px solid #dcc9a0;color:#8a6417;margin-left:5px}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:11px}
+  button{font:inherit;font-size:11.5px;padding:5px 11px;border-radius:6px;cursor:pointer;
+         border:1px solid #c9dcd6;background:#fff;color:#2c4644;transition:.12s}
+  button:hover{background:var(--paper)}
+  button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .callout{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;font-size:11.5px;line-height:1.72;min-height:96px}
+  .callout .k{color:#14705a;font-weight:700}
+  .callout code{font-family:Consolas,monospace;font-size:10.5px;background:#eef5f3;padding:1px 4px;border-radius:3px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .note .no{color:var(--warn);font-weight:700}
+</style>
+</head>
+<body>
+<h2>分组键住在 headers 里，不建独立列</h2>
+<div class="sub">左边是三条队列消息，右边是 read_grouped 家族看到的两个分组车道。点消息看它落进哪个分组；切换按钮看"有 key / 无 key"两种情形。</div>
+
+<div class="ctl">
+  <button data-view="keyed" class="on">带 x-pgmq-group</button>
+  <button data-view="mixed">缺 key 与写错 key</button>
+  <button data-view="idx">GIN 索引用得上吗</button>
+</div>
+
+<div class="split">
+  <div class="left">
+    <div class="box">
+      <h3>q_orders 里的三行（只看 message 与 headers）</h3>
+      <div id="msgs"></div>
+    </div>
+  </div>
+  <div class="right">
+    <div class="box">
+      <h3>read_grouped 看到的分组车道</h3>
+      <div id="lanes"></div>
+    </div>
+  </div>
+</div>
+
+<div class="callout" id="callout"></div>
+<div class="note">
+  <b>约定键不是约束</b>。<code>x-pgmq-group</code> 由 <code>COALESCE(headers-&gt;&gt;'x-pgmq-group', '_default_fifo_group')</code> 兜底，所以缺失、写错、或用不同类型写，都不会报错——只会静默改变分组归属。
+  <span class="no">GIN 索引帮不上这个取法</span>：<code>-&gt;&gt;</code> 提取文本再相等比较，不在 <code>jsonb_ops</code> 的操作符族里。
+</div>
+
+<script>
+var KEYS = {
+  keyed: [
+    { id:3, msg:'{"id":9}', h:'{"x-pgmq-group":"g1"}' },
+    { id:4, msg:'{"id":10}', h:'{"x-pgmq-group":"g1"}' },
+    { id:5, msg:'{"id":11}', h:'{"x-pgmq-group":"g2"}' }
+  ],
+  mixed: [
+    { id:6, msg:'{"id":12}', h:'{"x-pgmq-group":"g1"}' },
+    { id:7, msg:'{"id":13}', h:null, note:'没带 headers' },
+    { id:8, msg:'{"id":14}', h:'{"x-pgmq-groups":"g1"}', note:'键名多一个 s' }
+  ],
+  idx: [
+    { id:9,  msg:'{"id":15}', h:'{"x-pgmq-group":"g1"}' },
+    { id:10, msg:'{"id":16}', h:'{"x-pgmq-group":"g2"}' },
+    { id:11, msg:'{"id":17}', h:'NULL::jsonb（整段缺失）' }
+  ]
+};
+
+var VIEWS = {
+  keyed: {
+    lanes: [
+      { key:"g1", rows:"msg_id 3, 4", note:"同组两条，FIFO 顺序取" },
+      { key:"g2", rows:"msg_id 5", note:"另一组，可与 g1 并行" }
+    ],
+    call: '<span class="k">keyed</span> 两条消息的 headers 里都写了 <code>x-pgmq-group</code>，于是 <code>read_grouped</code> 把它们视作同一条 FIFO 车道：只有 head（msg_id 3）可见时才能取，取走 3 之后 4 才轮到。不同组之间互不阻塞。'
+  },
+  mixed: {
+    lanes: [
+      { key:"g1", rows:"msg_id 6", note:"唯一显式声明 g1 的" },
+      { key:"_default_fifo_group", rows:"msg_id 7, 8", note:"缺失与写错都掉进来", hot:true }
+    ],
+    call: '<span class="k">mixed</span> msg_id 7 没有 headers，msg_id 8 的键名写成了 <code>x-pgmq-groups</code>——两者都 <code>COALESCE</code> 到 <code>_default_fifo_group</code>，落进同一条车道。写错键名不会有任何报错，只会把这批消息的 FIFO 语义悄悄并到默认组里。'
+  },
+  idx: {
+    lanes: [
+      { key:"g1", rows:"msg_id 9", note:"GIN 可用 @> 命中" },
+      { key:"g2", rows:"msg_id 10", note:"同上" },
+      { key:"_default_fifo_group", rows:"msg_id 11", note:"headers 整个是 NULL" }
+    ],
+    call: '<span class="k">idx</span> <code>create_fifo_index</code> 建的是 <code>USING GIN (headers)</code>，默认 <code>jsonb_ops</code> 只加速 <code>@></code> / <code>?</code> 这一族。而 <code>read_grouped*</code> 用的是 <code>headers-&gt;&gt;\'x-pgmq-group\'</code>——提取文本再比较，规划器用不上那个索引。它有用，但不是用在这条路径上。'
+  }
+};
+
+var msgsEl = document.getElementById("msgs");
+var lanesEl = document.getElementById("lanes");
+var callEl = document.getElementById("callout");
+var view = "keyed";
+var picked = 0;
+
+function render() {
+  var data = KEYS[view];
+  msgsEl.innerHTML = "";
+  data.forEach(function (m, i) {
+    var el = document.createElement("div");
+    el.className = "msg" + (i === picked ? " on" : "");
+    var head = '<div class="id">msg_id = ' + m.id + '</div>' +
+               '<div class="kv">message = ' + m.msg + '</div>';
+    var hh = m.h === null
+      ? '<div class="none">headers = NULL</div>'
+      : '<div class="kv">headers = ' + m.h + '</div>';
+    el.innerHTML = head + hh + (m.note ? '<div class="none">⚠ ' + m.note + '</div>' : '');
+    el.addEventListener("click", function () { picked = i; render(); });
+    msgsEl.appendChild(el);
+  });
+
+  var v = VIEWS[view];
+  lanesEl.innerHTML = "";
+  v.lanes.forEach(function (l) {
+    var el = document.createElement("div");
+    el.className = "lane" + (l.hot ? " hot" : "");
+    el.innerHTML = '<div class="h">' + l.key + (l.hot ? '<span class="tag">兜底组</span>' : '') + '</div>' +
+                   '<div class="b">' + l.rows + ' · ' + l.note + '</div>';
+    lanesEl.appendChild(el);
+  });
+  callEl.innerHTML = v.call;
+}
+
+document.querySelectorAll(".ctl button").forEach(function (b) {
+  b.addEventListener("click", function () {
+    view = b.dataset.view; picked = 0;
+    document.querySelectorAll(".ctl button").forEach(function (o) { o.classList.toggle("on", o === b); });
+    render();
+  });
+});
+
+render();
+
+window.__viz = {
+  views: Object.keys(KEYS),
+  setView: function (v) {
+    if (!KEYS[v]) return false;
+    view = v; picked = 0;
+    document.querySelectorAll(".ctl button").forEach(function (o) { o.classList.toggle("on", o.dataset.view === v); });
+    render(); return true;
+  },
+  pick: function (i) { picked = i; render(); },
+  lanes: function () { return VIEWS[view].lanes.map(function (l) { return l.key; }); },
+  current: function () { return view; }
+};
+</script>
+</body>
+</html>

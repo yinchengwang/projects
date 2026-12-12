@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条消息里五个标量与两段 JSONB 的分段，以及 read 会改写哪一段</title>
+<!-- viz: project=pgmq feature=message-record-j-s-o-n-b
+     source: pgmq-extension/sql/pgmq.sql#read
+     source: pgmq-rs/src/queue/sql.rs#READ
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --env:#d6e3f5;--envw:#a9c4e8;--load:#cfe8de;--loadw:#9dcbb9;--accent:#176b55;
+    --touch:#e0763f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center}
+  button{font:inherit;font-size:11.5px;padding:5px 11px;border-radius:6px;cursor:pointer;
+         border:1px solid #c9dcd6;background:#fff;color:#2c4644;transition:.12s}
+  button:hover{background:var(--paper)}
+  button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .seg{display:flex;height:44px;border:1px solid #b8ccc6;border-radius:7px;overflow:hidden;background:var(--paper)}
+  .blk{display:flex;align-items:center;justify-content:center;flex-direction:column;
+       font-size:10px;color:#2c4644;border-right:2px solid #fff;transition:.18s;position:relative}
+  .blk:last-child{border-right:0}
+  .blk .n{font-weight:700;font-size:10.5px;white-space:nowrap}
+  .blk .t{font-size:8.5px;color:#5d716e;white-space:nowrap}
+  .blk.env{background:var(--env)}
+  .blk.load{background:var(--load)}
+  .blk.touched{background:var(--touch);color:#fff}
+  .blk.touched .t{color:#ffe9dd}
+  .blk.frozen{opacity:.55}
+  .scale{display:flex;margin-top:5px;font-size:8.5px;color:#96a8a4}
+  .scale div{text-align:center}
+  .op{margin-top:13px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px}
+  .op .sql{font-family:Consolas,monospace;font-size:11px;color:#22423d;white-space:pre-wrap;line-height:1.65}
+  .op .cap{margin-top:7px;font-size:11.5px;color:#4a625f;line-height:1.7}
+  .op .cap b{color:#14705a}
+  .steps{display:flex;gap:6px;margin-top:11px;flex-wrap:wrap}
+  .steps .s{font-size:10px;padding:3px 9px;border-radius:11px;border:1px solid #c9dcd6;
+            background:#fff;color:#5d716e;cursor:pointer}
+  .steps .s.on{background:#e8f3ef;border-color:var(--accent);color:#14705a;font-weight:700}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条消息的两段：信封（五个标量）与负载（两段 JSONB）</h2>
+<div class="sub">点下方任一操作，看这条 SQL 改写了哪一段。橙色块是被写的新值，灰化块是原样保留的。</div>
+
+<div class="seg" id="seg"></div>
+<div class="scale" id="scale"></div>
+
+<div class="steps" id="steps"></div>
+
+<div class="op" id="op"></div>
+
+<div class="note">
+  <b>read 从不写 message 与 headers</b>。这两个块在每一次租约更新里都灰着——物理上它们甚至不会被重写：超过 TOAST 阈值的 JSONB 在行外，未修改的列复用旧的 TOAST 指针。
+</div>
+
+<script>
+var BLOCKS = [
+  { name:"msg_id",     type:"BIGINT",    cls:"env",  w:9  },
+  { name:"read_ct",    type:"INTEGER",   cls:"env",  w:10 },
+  { name:"enqueued_at",type:"TIMESTAMPTZ",cls:"env", w:14 },
+  { name:"last_read_at",type:"TIMESTAMPTZ",cls:"env",w:14 },
+  { name:"vt",         type:"TIMESTAMPTZ",cls:"env", w:17 },
+  { name:"message",    type:"JSONB",     cls:"load", w:19 },
+  { name:"headers",    type:"JSONB",     cls:"load", w:17 }
+];
+
+var OPS = [
+  { label:"send", sql:"INSERT INTO pgmq.%I (vt, message, headers)\nVALUES ($2, $1, $3)\nRETURNING msg_id;",
+    touched:["vt","message","headers"],
+    cap:"只写三列。<b>msg_id</b> 由 identity 序列给、<b>read_ct</b> 由 DEFAULT 0 给、<b>enqueued_at</b> 由 DEFAULT now() 给、<b>last_read_at</b> 留在 NULL。" },
+  { label:"read", sql:"UPDATE pgmq.%I m SET\n  last_read_at = clock_timestamp(),\n  vt = clock_timestamp() + $2,\n  read_ct = read_ct + 1\nFROM cte WHERE m.msg_id = cte.msg_id\nRETURNING <七列>;",
+    touched:["last_read_at","vt","read_ct"],
+    cap:"只写三个标量。<b>message</b> 与 <b>headers</b> 连 SET 子句都不出现——所以一条 1 MB 消息被读一次，写的只是三个标量的新值。" },
+  { label:"set_vt", sql:"UPDATE pgmq.%I\nSET vt = $1\nWHERE msg_id = ANY($2)\nRETURNING <七列>;",
+    touched:["vt"],
+    cap:"只写 <b>vt</b> 一列。续租不该让 <b>read_ct</b> 自增——否则一次处理里多次续租会把投递次数刷虚，基于它的死信判定会提前触发。" },
+  { label:"pop", sql:"DELETE FROM pgmq.%I\nWHERE msg_id IN (SELECT msg_id FROM cte)\nRETURNING <七列>;",
+    touched:[],
+    cap:"一个标量都不改。返回的行是删之前的样子：<b>read_ct</b> 保留被 read 过几次的历史，<b>last_read_at</b> 也不会得到\"被 pop 的时刻\"。" },
+  { label:"archive", sql:"WITH archived AS (\n  DELETE FROM pgmq.%I RETURNING msg_id, vt, read_ct, ...\n)\nINSERT INTO pgmq.%I (msg_id, vt, read_ct, ...)\nSELECT ... FROM archived\nRETURNING msg_id;",
+    touched:[],
+    cap:"七列原样搬过去，一个都不改写。<b>archived_at</b> 不在两份列清单里，由归档表的 DEFAULT now() 生出来——它不是从信封里搬的。" }
+];
+
+var seg = document.getElementById("seg");
+var scale = document.getElementById("scale");
+var stepsEl = document.getElementById("steps");
+var opEl = document.getElementById("op");
+var current = 1;
+
+BLOCKS.forEach(function (b) {
+  var el = document.createElement("div");
+  el.className = "blk " + b.cls;
+  el.style.flex = b.w + " 1 0";
+  el.dataset.name = b.name;
+  el.innerHTML = '<div class="n">' + b.name + '</div><div class="t">' + b.type + '</div>';
+  seg.appendChild(el);
+
+  var sc = document.createElement("div");
+  sc.style.flex = b.w + " 1 0";
+  sc.textContent = b.name;
+  scale.appendChild(sc);
+});
+
+OPS.forEach(function (o, i) {
+  var b = document.createElement("div");
+  b.className = "s";
+  b.textContent = (i + 1) + ". " + o.label;
+  b.addEventListener("click", function () { paint(i); });
+  stepsEl.appendChild(b);
+});
+
+function paint(i) {
+  current = i;
+  var op = OPS[i];
+  var blocks = seg.querySelectorAll(".blk");
+  blocks.forEach(function (el) {
+    var name = el.dataset.name;
+    el.classList.remove("touched", "frozen");
+    if (op.touched.indexOf(name) >= 0) el.classList.add("touched");
+    else el.classList.add("frozen");
+  });
+  var ss = stepsEl.querySelectorAll(".s");
+  for (var k = 0; k < ss.length; k++) ss[k].classList.toggle("on", k === i);
+  opEl.innerHTML = '<div class="sql">' + op.sql + '</div>' +
+                   '<div class="cap">' + op.cap + '</div>';
+}
+
+paint(1);
+
+window.__viz = {
+  blocks: BLOCKS,
+  ops: OPS,
+  paint: paint,
+  touched: function () { return OPS[current].touched.slice(); },
+  current: function () { return OPS[current].label; }
+};
+</script>
+</body>
+</html>

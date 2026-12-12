@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>pglogical_create_node 的写入顺序</title>
+<!-- viz: project=pglogical feature=topic02
+     source: pglogical_functions.c#pglogical_create_node
+     source: pglogical_repset.c#create_replication_set
+     source: pglogical_node.c#create_local_node
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --done:#cfe8de;--cur:#f6d9c8;--wait:#f0f3f2;--edge:#8aa8a2;--hot:#c2563f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .st{cursor:pointer;transition:filter .12s}
+  .st:hover{filter:brightness(1.06)}
+  .sl{font-size:10.5px;pointer-events:none;fill:#20403c}
+  .ss{font-size:8.6px;pointer-events:none;fill:#6b807d;font-family:Consolas,monospace}
+  .steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .steps button:hover{border-color:#bfe4d7}
+  .steps button.on{background:#176b55;border-color:#176b55;color:#fff}
+  .nav{display:flex;gap:8px;margin-top:8px;align-items:center}
+  .nav button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+              padding:4px 12px;background:#fff;cursor:pointer;color:#3c5250}
+  .nav span{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:100px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>七步写入，一次事务 —— 三行集夹在接口与本地节点之间</h2>
+<div class="sub">按「上一步 / 下一步」逐格推进。每一步下方标着它写完之后的目录行数，以及它有没有通知工作进程。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="steps" id="steps"></div>
+<div class="nav">
+  <button type="button" id="prev">← 上一步</button>
+  <span id="cnt"></span>
+  <button type="button" id="next">下一步 →</button>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么三次 <code>create_replication_set</code> 中间夹着的那次 <code>pglogical_subscription_changed</code>
+  出现在第 1 步而不是第 3–5 步？因为建一个<b>空集</b>不改变任何运行中的复制行为——
+  集里没有表，输出插件按集名解析出来的结构体多一条，但成员遍历贡献零行。
+  整串操作只产生一次唤醒，且钉在事务提交点。
+</div>
+
+<script>
+var W = 700, H = 300;
+
+var NODES = [
+  { x:20,  y:40,  w:150, h:52, n:"① create_node",   s:"node 行 +1 · 通知 supervisor",
+    k:"建节点身份，回填 node.id", m:"pglogical_node.c · create_node（第 1 步）",
+    lines:["查 node_name 是否已存在（missing_ok=true），再算 <code>id = hash_any(name)</code>，插行。",
+           "结尾调 <code>pglogical_subscription_changed(InvalidOid, false)</code>——整套目录写里只有 create_node 与 drop_node 会调它，create_node_interface 与三次建集都不调。",
+           "此时目录里只有 1 行 node，0 行 replication_set。"] },
+  { x:20,  y:124, w:150, h:52, n:"② create_node_interface", s:"interface 行 +1",
+    k:"把 DSN 落到 if_dsn，用 (nodeid, 名字哈希) 二次哈希", m:"pglogical_node.c · create_node_interface（第 2 步）",
+    lines:["<code>if_id = hash({nodeid, hash(if_name)})</code>，和复制集 id 是同一套双层哈希算法。",
+           "节点名被复用成接口名（源码注释：default same as node name）。",
+           "这一步<b>不通知任何人</b>——一个没人引用的接口对运行中的复制毫无影响。"] },
+  { x:200, y:40,  w:150, h:52, n:"③ create_replication_set", s:"replication_set 行 +1 = default",
+    k:"default：四个布尔全 true", m:"pglogical_repset.c · create_replication_set（第 3 步）",
+    lines:["空名守卫 + 同节点重名守卫，然后 <code>id = hash({nodeid, hash(name)})</code>。",
+           "结尾只有 <code>CommandCounterIncrement()</code>，<b>没有</b> subscription_changed。",
+           "第 3 步结束：replication_set 1 行。"] },
+  { x:200, y:124, w:150, h:52, n:"④ create_replication_set", s:"= default_insert_only",
+    k:"t f f t：只放行 insert 与 truncate", m:"pglogical_repset.c（第 4 步）",
+    lines:["关掉 update 与 delete（这两类要主键定位行），保留 truncate（整表清空不需要主键）。",
+           "栈上的 <code>repset</code> 不清零，所以七个字段必须逐段全部重写一遍——包括看起来冗余的 <code>repset.id = InvalidOid</code>。",
+           "第 4 步结束：replication_set 2 行。"] },
+  { x:380, y:40,  w:150, h:52, n:"⑤ create_replication_set", s:"= ddl_sql",
+    k:"t f f f：只留 insert", m:"pglogical_repset.c（第 5 步）",
+    lines:["DDL 不以行变更出现：<code>replicate_ddl_command</code> 把 SQL 写进 <code>pglogical.queue</code>，那一行本身就是 INSERT。",
+           "所以这条车道只需要 insert 一个布尔打开。",
+           "第 5 步结束：replication_set 3 行。"] },
+  { x:380, y:124, w:150, h:52, n:"⑥ create_local_node", s:"local_node 行 +1 · AccessExclusiveLock",
+    k:"把本库绑成「节点 + 接口」的二元组", m:"pglogical_node.c · create_local_node（第 6 步）",
+    lines:["进门先 <code>get_local_node(false, true)</code>，有就报 <code>current database is already configured as pglogical node</code>。",
+           "用 <code>AccessExclusiveLock</code> 把「判空 + 插入」串行化——行级锁挡不住这种情况，因为还没有行可锁。",
+           "注意：这一行<b>不是</b>靠数据库约束保证唯一的（1.0.0 的表达式索引已在 1.2.1 升级脚本里被 DROP）。"] },
+  { x:560, y:82,  w:120, h:52, n:"⑦ 事务提交", s:"目录可见 = 目录生效",
+    k:"一次回调，唤醒 supervisor", m:"pglogical_worker.c · signal_worker_xact_callback",
+    lines:["第 1 步登记的那个回调在这里才真正执行：置 <code>subscriptions_changed</code>、<code>SetLatch</code> 唤醒 supervisor。",
+           "用事务回调而不是立即唤醒，是为了让工作进程看不到未提交的目录——否则它在自己的快照里读不到那三行集，白跑一趟。"] }
+];
+
+var ARROWS = [
+  [170, 66, 200, 66], [170, 150, 200, 150], [95, 92, 95, 124],
+  [275, 92, 275, 124], [350, 66, 380, 66], [350, 150, 380, 150],
+  [455, 92, 455, 124], [530, 92, 560, 108], [530, 150, 560, 124]
+];
+
+function build() {
+  var s = "<svg viewBox='0 0 " + W + " " + H + "' xmlns='http://www.w3.org/2000/svg'>";
+  for (var i = 0; i < ARROWS.length; i++) {
+    var a = ARROWS[i];
+    s += "<line x1='" + a[0] + "' y1='" + a[1] + "' x2='" + a[2] + "' y2='" + a[3] +
+         "' stroke='#8aa8a2' stroke-width='1.4'/>";
+    var ang = Math.atan2(a[3] - a[1], a[2] - a[0]);
+    var bx = a[2], by = a[3], L = 6;
+    s += "<polygon points='" + bx + "," + by + " " +
+         (bx - L * Math.cos(ang - 0.4)) + "," + (by - L * Math.sin(ang - 0.4)) + " " +
+         (bx - L * Math.cos(ang + 0.4)) + "," + (by - L * Math.sin(ang + 0.4)) +
+         "' fill='#8aa8a2'/>";
+  }
+  for (var j = 0; j < NODES.length; j++) {
+    var d = NODES[j];
+    s += "<g class='st' data-i='" + j + "'>" +
+         "<rect x='" + d.x + "' y='" + d.y + "' width='" + d.w + "' height='" + d.h +
+         "' rx='5' fill='#f0f3f2' stroke='#b7c9c5' stroke-width='1.2'></rect>" +
+         "<text class='sl' x='" + (d.x + 7) + "' y='" + (d.y + 16) + "'>" + d.n + "</text>" +
+         "<text class='ss' x='" + (d.x + 7) + "' y='" + (d.y + 30) + "'>" + d.s + "</text>" +
+         "</g>";
+  }
+  s += "<text class='ss' x='20' y='230'>左列 = 节点与接口；中列 = 三个默认集；右列 = 本地绑定与提交。</text>";
+  s += "<text class='ss' x='20' y='248'>虚线框之外没有任何一步会唤醒工作进程，只有第 ① 步登记回调、第 ⑦ 步执行回调。</text>";
+  s += "</svg>";
+  document.getElementById("canvas").innerHTML = s;
+  var gs = document.querySelectorAll(".st");
+  for (var k = 0; k < gs.length; k++) gs[k].addEventListener("click", function (ev) {
+    var i = parseInt(ev.currentTarget.getAttribute("data-i"), 10);
+    show(i);
+  });
+}
+
+var cur = 0;
+
+function show(i) {
+  cur = i;
+  var gs = document.querySelectorAll(".st");
+  for (var k = 0; k < gs.length; k++) {
+    var rect = gs[k].querySelector("rect");
+    if (k === i) { rect.setAttribute("fill", "#f6d9c8"); rect.setAttribute("stroke", "#c2563f"); }
+    else if (k < i) { rect.setAttribute("fill", "#cfe8de"); rect.setAttribute("stroke", "#8aa8a2"); }
+    else { rect.setAttribute("fill", "#f0f3f2"); rect.setAttribute("stroke", "#b7c9c5"); }
+  }
+  var d = NODES[i];
+  var body = "<span class='k'>" + d.k + "</span><span class='m'>" + d.m + "</span><ul>";
+  for (var j = 0; j < d.lines.length; j++) body += "<li>" + d.lines[j] + "</li>";
+  document.getElementById("detail").innerHTML = body + "</ul>";
+  document.getElementById("cnt").textContent = "第 " + (i + 1) + " / " + NODES.length + " 步";
+  var bs = document.querySelectorAll("#steps button");
+  for (var m = 0; m < bs.length; m++) bs[m].className = (m === i) ? "on" : "";
+}
+
+function buildSteps() {
+  var html = "";
+  for (var i = 0; i < NODES.length; i++)
+    html += "<button type='button' data-i='" + i + "'>" + (i + 1) + "</button>";
+  document.getElementById("steps").innerHTML = html;
+  var bs = document.querySelectorAll("#steps button");
+  for (var k = 0; k < bs.length; k++) bs[k].addEventListener("click", function (ev) {
+    show(parseInt(ev.currentTarget.getAttribute("data-i"), 10));
+  });
+}
+
+build();
+buildSteps();
+show(0);
+
+document.getElementById("prev").addEventListener("click", function () {
+  show((cur + NODES.length - 1) % NODES.length);
+});
+document.getElementById("next").addEventListener("click", function () {
+  show((cur + 1) % NODES.length);
+});
+
+window.__viz = {
+  project: "pglogical",
+  feature: "topic02",
+  kind: "step-machine",
+  steps: NODES.length,
+  order: NODES.map(function (d) { return d.n; }),
+  go: function (i) { if (i >= 0 && i < NODES.length) show(i); return cur; },
+  current: function () { return cur; }
+};
+</script>
+</body>
+</html>

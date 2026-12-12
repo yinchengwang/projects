@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>建库到挂载的往返顺序</title>
+<!-- viz: project=pg_duckdb feature=duck-d-b-manager
+     source: src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase
+     source: src/pgduckdb_duckdb.cpp#DuckDBManager::Reset
+     source: src/pgduckdb_duckdb.cpp#DuckDBManager::RefreshConnectionState
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2a33;--muted:#6d7f8b;--line:#dce6ec;--bg:#fff;--paper:#f6f9fb;
+    --accent:#1d6b8f;--warm:#b4614a;--ok:#2f7d5c;--bad:#c0503c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .ctl{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:9px;align-items:center}
+  .ctl button{border:1px solid var(--line);background:#fff;border-radius:5px;padding:3px 9px;
+              font:11px/1.5 inherit;color:#3c505d;cursor:pointer;transition:all .12s}
+  .ctl button:hover{border-color:var(--accent);color:var(--accent)}
+  .ctl button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+  .ctl .sp{flex:1}
+  .ctl .cnt{font:10.5px/1 Consolas,monospace;color:var(--muted)}
+  svg{display:block;width:100%;height:auto;background:var(--paper);
+      border:1px solid var(--line);border-radius:8px}
+  .lane rect{fill:#fff;stroke:#adc6d3;stroke-width:1.1}
+  .lane text{font-size:10px;fill:#2a4453;font-family:"Segoe UI","Microsoft YaHei",sans-serif;
+             text-anchor:middle}
+  .life{stroke:#cfdde5;stroke-width:1;stroke-dasharray:3 4}
+  .msg{stroke:#9db6c4;stroke-width:1.3;fill:none;transition:all .16s}
+  .msg.hot{stroke:#1d6b8f;stroke-width:2.2}
+  .msg.future{opacity:.28}
+  .msg .lbl{font-size:8.5px;fill:#8fa1ac;font-family:Consolas,monospace}
+  .msg.hot .lbl{fill:#1d6b8f;font-weight:700}
+  .lab{font-size:8.5px;fill:#7e8f99;font-family:Consolas,monospace}
+  .lab.hot{fill:#1d6b8f;font-weight:700}
+  .lab.future{opacity:.3}
+  .badge{font-size:8.5px;fill:#a7752f;font-family:Consolas,monospace}
+  .detail{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:9px 12px;min-height:80px}
+  .detail .title{font-weight:700;color:#123c52;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.72}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:3px 7px;display:inline-block}
+</style>
+</head>
+<body>
+
+<h2>建库到挂载的往返顺序</h2>
+<div class="sub">
+  四条竖线是四个参与者。两条"必须先"是硬的：存储扩展注册必须早于 <code>ATTACH</code>，
+  SecretManager 热身必须早于第一次下发 <code>disabled_filesystems</code>。
+</div>
+
+<div class="ctl">
+  <span id="btns" style="display:flex;gap:6px;flex-wrap:wrap"></span>
+  <span class="sp"></span>
+  <span class="cnt" id="cnt">step 0 / 5</span>
+</div>
+
+<svg id="g" viewBox="0 0 760 372" role="img" aria-label="建库到挂载的时序">
+  <defs>
+    <marker id="a" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#9db6c4"/>
+    </marker>
+    <marker id="ah" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 z" fill="#1d6b8f"/>
+    </marker>
+  </defs>
+
+  <!-- 四条生命线 -->
+  <g class="lane"><rect x="8" y="10" width="150" height="30" rx="5"/>
+    <text x="83" y="29">InitializeDatabase</text></g>
+  <g class="lane"><rect x="196" y="10" width="130" height="30" rx="5"/>
+    <text x="261" y="29">duckdb::DBConfig</text></g>
+  <g class="lane"><rect x="364" y="10" width="130" height="30" rx="5"/>
+    <text x="429" y="29">duckdb::DuckDB</text></g>
+  <g class="lane"><rect x="532" y="10" width="180" height="30" rx="5"/>
+    <text x="622" y="29">Postgres 目录 / secret</text></g>
+
+  <line class="life" x1="83" y1="42" x2="83" y2="356"/>
+  <line class="life" x1="261" y1="42" x2="261" y2="356"/>
+  <line class="life" x1="429" y1="42" x2="429" y2="356"/>
+  <line class="life" x1="622" y1="42" x2="622" y2="356"/>
+
+  <g class="msg" data-m="0"><path d="M83,64 L257,64" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="58">1 SetOptionByName × 7 + 数值 × 3</text></g>
+  <g class="msg" data-m="1"><path d="M83,104 L425,104" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="98">2 new DuckDB("", &amp;config) → database 非空</text></g>
+  <g class="msg" data-m="2"><path d="M83,144 L425,144" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="138">3 StorageExtension::Register("pgduckdb", …)</text></g>
+  <g class="msg" data-m="3"><path d="M83,184 L618,184" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="178">4 ATTACH DATABASE 'pgduckdb' (TYPE pgduckdb)</text>
+    <text class="badge" x="520" y="178">查第 3 步的表</text></g>
+  <g class="msg" data-m="4"><path d="M83,224 L618,224" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="218">5 SELECT count(*) FROM duckdb_secrets()</text></g>
+  <g class="msg" data-m="5"><path d="M83,264 L618,264" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="258">6 读 duckdb.extensions → INSTALL / LOAD</text></g>
+  <g class="msg" data-m="6"><path d="M83,304 L618,304" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="298">7 SET allowed_directories → SET enable_external_access=false</text></g>
+  <g class="msg" data-m="7"><path d="M83,344 L618,344" marker-end="url(#a)"/>
+    <text class="lab" x="88" y="338">8（首次 GetConnection 时）SET disabled_filesystems</text>
+    <text class="badge" x="470" y="338">第 5 步必须早于此</text></g>
+</svg>
+
+<div class="detail" id="detail"></div>
+
+<script>
+(function(){
+  var STEPS = [
+    {t:"第 1 步：只写配置，不建实例",
+     b:"七个 SET_DUCKDB_OPTION 宏加三个带条件的数值项，全部写进 DBConfig 这个还没被任何实例引用的对象。这一步失败什么都不用回滚——database 还是空指针，Reset() 几乎是空操作。",
+     s:"src/pgduckdb_duckdb.cpp#SET_DUCKDB_OPTION", show:[0]},
+    {t:"第 2 步：分水岭，database 变成非空",
+     b:"new duckdb::DuckDB(connection_string, &config) 之后 IsInitialized() 立刻为真。此后每一步失败都要靠 catch (...) → Reset() 把指针删回去。这一步也是信号封锁（ThreadSignalBlockGuard）生效的起点，覆盖到函数末尾。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", show:[0,1]},
+    {t:"第 3 步：存储扩展必须在 ATTACH 之前",
+     b:"StorageExtension::Register(dbconfig, \"pgduckdb\", make_shared_ptr<PostgresStorageExtension>()) 把 pgduckdb 注册成一种存储类型。ATTACH 的 TYPE 参数查的就是这张注册表——没注册就报 unknown storage type，而这发生在第 2 步之后，必须靠 Reset() 回滚。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", show:[0,1,2]},
+    {t:"第 4 步：ATTACH 依赖第 3 步，也依赖已有连接",
+     b:"ATTACH DATABASE 'pgduckdb' (TYPE pgduckdb) 让 DuckDB 看到 Postgres 目录；紧接着 ATTACH ':memory:' AS pg_temp 给临时对象落脚。两条都必须在这一步，因为它们需要 connection 的 context——而 connection 在第 2 步之后、第 4 步之前创建。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", show:[0,1,2,3]},
+    {t:"第 5 步：热身 SecretManager，趁本地文件系统还在",
+     b:"SELECT count(*) FROM duckdb_secrets() 的唯一目的是强制初始化 SecretManager。注释只有一句：while LocalFileSystem is still permitted。原因是 RefreshConnectionState 会在第一次 GetConnection 时下发 disabled_filesystems，而非超级用户的这个限制是终身的——错过了这一步，第一次真正要用 secret 的查询就会撞上「没有文件系统权限」。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::InitializeDatabase", show:[0,1,2,3,4]},
+    {t:"第 6-8 步：扩展加载之后才轮到安全边界",
+     b:"读 duckdb.extensions 表，按 autoload 与 repository 发 INSTALL / LOAD——这两件事需要文件系统访问，所以必须排在 enable_external_access 之前。然后 SET allowed_directories（逐项 Trim，空项丢弃，防止一个多余逗号把 $PGDATA 加进白名单），再 SET enable_external_access=false。最后那句 disabled_filesystems 不在这里，它在 RefreshConnectionState 里按当前用户权限决定——所以第 5 步必须早于它。",
+     s:"src/pgduckdb_duckdb.cpp#DuckDBManager::RefreshConnectionState", show:[0,1,2,3,4,5,6,7]}
+  ];
+
+  var msgs = Array.prototype.slice.call(document.querySelectorAll('.msg'));
+  var labs = Array.prototype.slice.call(document.querySelectorAll('.lab'));
+  var btnBox = document.getElementById('btns');
+  var cnt = document.getElementById('cnt');
+  var detail = document.getElementById('detail');
+  var cur = 0;
+
+  STEPS.forEach(function(s,i){
+    var b = document.createElement('button');
+    b.textContent = String(i);
+    b.dataset.step = String(i);
+    b.addEventListener('click', function(){ apply(i); });
+    btnBox.appendChild(b);
+  });
+  var btns = Array.prototype.slice.call(btnBox.querySelectorAll('button'));
+
+  function apply(i){
+    cur = Math.max(0, Math.min(STEPS.length - 1, i));
+    var s = STEPS[cur];
+    msgs.forEach(function(g){
+      var k = +g.dataset.m;
+      g.classList.remove('hot','future');
+      if (s.show.indexOf(k) >= 0) g.classList.add('hot');
+      else g.classList.add('future');
+    });
+    labs.forEach(function(l, idx){
+      l.classList.remove('hot','future');
+      var m = Math.floor(idx / 1);
+      if (s.show.indexOf(m) >= 0) l.classList.add('hot');
+      else l.classList.add('future');
+    });
+    detail.innerHTML = '<div class="title">' + s.t + '</div>' +
+      '<div class="body">' + s.b + '</div>' +
+      '<div class="sym">' + s.s + '</div>';
+    btns.forEach(function(b){ b.classList.toggle('on', +b.dataset.step === cur); });
+    cnt.textContent = 'step ' + cur + ' / ' + (STEPS.length - 1);
+  }
+
+  msgs.forEach(function(g){
+    g.style.cursor = 'pointer';
+    var k = +g.dataset.m;
+    g.addEventListener('click', function(){
+      if (k <= 1) apply(1);
+      else if (k === 2 || k === 3) apply(3);
+      else if (k === 4) apply(4);
+      else apply(5);
+    });
+  });
+
+  window.__viz = {
+    kind: 'sequence-diagram',
+    steps: STEPS.length,
+    current: function(){ return cur; },
+    goto: function(n){ apply(n|0); return cur; },
+    visible: function(){ return STEPS[cur].show.slice(); },
+    nodes: function(){ return msgs.map(function(g){ return +g.dataset.m; }); }
+  };
+
+  apply(0);
+})();
+</script>
+</body>
+</html>

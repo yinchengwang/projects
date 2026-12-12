@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条 replicate_ddl_command 的完整路径</title>
+<!-- viz: project=pglogical feature=topic02
+     source: pglogical_functions.c#pglogical_replicate_ddl_command
+     source: pglogical_queue.c#queue_message
+     source: pglogical_output_plugin.c#pglogical_change_filter
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pass:#cfe8de;--gate:#f6e0c8;--skip:#f0f3f2;--hot:#c2563f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .pt{cursor:pointer;transition:filter .12s}
+  .pt:hover{filter:brightness(1.06)}
+  .pl{font-size:10.5px;pointer-events:none;fill:#20403c}
+  .ps{font-size:8.6px;pointer-events:none;fill:#6b807d;font-family:Consolas,monospace}
+  .steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .steps button:hover{border-color:#bfe4d7}
+  .steps button.on{background:#176b55;border-color:#176b55;color:#fff}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:104px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>DDL 的载荷是 SQL 文本，运法是一次 INSERT</h2>
+<div class="sub">六步走完：一条 <code>ALTER TABLE</code> 从函数参数变成一个下游可以执行的语句。橙色的两步是判定点。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="steps" id="steps"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>ddl_sql</code> 的 <code>replicate_insert</code> 是 <code>t</code>？
+  因为整条车道唯一的物理表现就是「<code>pglogical.queue</code> 表多了一行」——那是一次普通的 INSERT。
+  另外三个布尔全 <code>f</code>，是因为这条车道上永远不会有 UPDATE、DELETE 或 TRUNCATE 类型的 queue 消息。
+</div>
+
+<script>
+var W = 700, H = 280;
+
+var PTS = [
+  { x:16,  y:44, w:140, h:56, n:"① replicate_ddl_command", s:"command text, replication_sets text[]",
+    k:"入口：校验集名必须在本节点下存在", m:"pglogical_functions.c · pglogical_replicate_ddl_command / PG_NARGS() 分支",
+    lines:["<code>PG_NARGS() &lt; 2</code> 时用 <code>list_make1(DDL_SQL_REPSET_NAME)</code>——这是 1.1 之前的兼容分支，等价于「就用 ddl_sql」。",
+           "然后逐个名字 <code>get_replication_set_by_name(node-&gt;node-&gt;id, setname, false)</code> 查一遍；<code>missing_ok = false</code>，查不到直接报错。",
+           "集名写错的失败因此提前到了这一行，而不是等到下游 apply 的时候。"] },
+  { x:186, y:44, w:140, h:56, n:"② escape_json", s:"initStringInfo + escape_json",
+    k:"SQL 文本变成一个 JSON 字符串", m:"pglogical_functions.c · escape_json",
+    lines:["先把 <code>search_path</code> 置空（<code>GUC_ACTION_SAVE</code>），强制语句里的对象名必须全限定——否则下游的解释器会按自己的 search_path 解析。",
+           "然后把 query 整体 JSON 转义，攒进一个 StringInfo。"] },
+  { x:356, y:44, w:140, h:56, n:"③ queue_message", s:"INSERT INTO pglogical.queue",
+    k:"写一行：message_type 与集名列表都在这行上", m:"pglogical_queue.c · queue_message",
+    lines:["<code>values[Anum_queue_message_type] = CharGetDatum(message_type)</code>，这里是 <code>QUEUE_COMMAND_TYPE_SQL</code>。",
+           "<code>values[Anum_queue_replication_sets] = strlist_to_textarray(replication_sets)</code>——集名作为 <code>text[]</code> 存在这一行上。",
+           "<b>这一行本身就是一次 INSERT</b>，这才是 ddl_sql 需要 replicate_insert 的唯一原因。"] },
+  { x:526, y:44, w:158, h:56, n:"④ 本地执行", s:"pglogical_execute_sql_command",
+    k:"上游自己先执行，与写 queue 行同一个事务", m:"pglogical_functions.c · in_pglogical_replicate_ddl_command",
+    lines:["<code>in_pglogical_replicate_ddl_command = true</code> 防止递归：这条 SQL 执行时可能又触发 DDL 钩子，钩子看到标志就不再排队一次。",
+           "<code>PG_TRY</code> 保证异常路径也会把标志清回 false。",
+           "执行、写 queue 行、提交，三者同一个事务，所以「下游收到 DDL」与「上游 DDL 生效」是原子的。"] },
+  { x:256, y:176, w:180, h:56, n:"⑤ queue 表特例分支", s:"pglogical_change_filter · REORDER_BUFFER_CHANGE_INSERT",
+    k:"判定点：集名命中 + truncate 布尔", m:"pglogical_output_plugin.c · pglogical_change_filter",
+    lines:["<code>if (strcmp(queue_set, rs-&gt;name) == 0 &amp;&amp; (q-&gt;message_type != QUEUE_COMMAND_TYPE_TRUNCATE || rs-&gt;replicate_truncate)) return true;</code>",
+           "两个条件：消息上写的集名必须在本连接的集列表里；如果消息是 TRUNCATE 类型，订阅的那个集还要 <code>replicate_truncate</code> 为真。",
+           "<b>事务的 UPDATE/DELETE 判定在这里完全不参与</b>——queue 表这个分支在 switch 之前就 return 了。"] },
+  { x:56, y:176, w:180, h:56, n:"⑥ 全局消息兜底", s:"q->replication_sets == NULL",
+    k:"集名为 NULL 的消息无条件放行（TRUNCATE 除外）", m:"pglogical_output_plugin.c · 同一个分支的上半段",
+    lines:["<code>if (q-&gt;replication_sets == NULL &amp;&amp; q-&gt;message_type != QUEUE_COMMAND_TYPE_TRUNCATE) return true;</code>",
+           "所以「一个集都没订也收到 DDL」是可能的——这是 ddl_sql 之外的第二条 DDL 车道，也是一个容易忘掉的口子。",
+           "反过来，<code>replicate_ddl_command</code> 默认写的是 <code>{ddl_sql}</code>，那种消息必须订阅里有 ddl_sql 才过得去。"] }
+];
+
+var EDGES = [[156,72,186,72],[326,72,356,72],[496,72,526,72],[596,100,596,150],[596,150,436,204],[296,204,236,204]];
+
+function build() {
+  var s = "<svg viewBox='0 0 " + W + " " + H + "' xmlns='http://www.w3.org/2000/svg'>";
+  s += "<text class='ps' x='16' y='26'>上游（发布端）：SQL 层函数与目录写入</text>";
+  s += "<text class='ps' x='56' y='160'>下游（订阅端 walsender 内）：过滤与放行</text>";
+  for (var i = 0; i < EDGES.length; i++) {
+    var a = EDGES[i];
+    s += "<line x1='" + a[0] + "' y1='" + a[1] + "' x2='" + a[2] + "' y2='" + a[3] +
+         "' stroke='#8aa8a2' stroke-width='1.4'/>";
+    var ang = Math.atan2(a[3] - a[1], a[2] - a[0]), bx = a[2], by = a[3], L = 6;
+    s += "<polygon points='" + bx + "," + by + " " +
+         (bx - L * Math.cos(ang - 0.4)) + "," + (by - L * Math.sin(ang - 0.4)) + " " +
+         (bx - L * Math.cos(ang + 0.4)) + "," + (by - L * Math.sin(ang + 0.4)) +
+         "' fill='#8aa8a2'/>";
+  }
+  for (var j = 0; j < PTS.length; j++) {
+    var d = PTS[j];
+    var fill = (d.n.indexOf("⑤") === 0 || d.n.indexOf("⑥") === 0) ? "#f6e0c8" : "#f0f3f2";
+    s += "<g class='pt' data-i='" + j + "'>" +
+         "<rect x='" + d.x + "' y='" + d.y + "' width='" + d.w + "' height='" + d.h +
+         "' rx='5' fill='" + fill + "' stroke='#b7c9c5' stroke-width='1.2'></rect>" +
+         "<text class='pl' x='" + (d.x + 7) + "' y='" + (d.y + 16) + "'>" + d.n + "</text>" +
+         "<text class='ps' x='" + (d.x + 7) + "' y='" + (d.y + 30) + "'>" + d.s + "</text>" +
+         "</g>";
+  }
+  s += "<text class='ps' x='16' y='256'>橙色 = 两个判定点（queue 表特例里 return true 的两条路径）；灰色 = 纯写入步骤。</text>";
+  s += "</svg>";
+  document.getElementById("canvas").innerHTML = s;
+  var gs = document.querySelectorAll(".pt");
+  for (var k = 0; k < gs.length; k++) gs[k].addEventListener("click", function (ev) {
+    show(parseInt(ev.currentTarget.getAttribute("data-i"), 10));
+  });
+}
+
+var cur = 0;
+
+function show(i) {
+  cur = i;
+  var gs = document.querySelectorAll(".pt");
+  for (var k = 0; k < gs.length; k++) {
+    var r = gs[k].querySelector("rect");
+    if (k === i) r.setAttribute("stroke", "#c2563f");
+    else r.setAttribute("stroke", "#b7c9c5");
+    r.setAttribute("stroke-width", k === i ? "2.4" : "1.2");
+  }
+  var d = PTS[i];
+  var body = "<span class='k'>" + d.k + "</span><span class='m'>" + d.m + "</span><ul>";
+  for (var j = 0; j < d.lines.length; j++) body += "<li>" + d.lines[j] + "</li>";
+  document.getElementById("detail").innerHTML = body + "</ul>";
+  var bs = document.querySelectorAll("#steps button");
+  for (var m = 0; m < bs.length; m++) bs[m].className = (m === i) ? "on" : "";
+}
+
+function buildSteps() {
+  var html = "";
+  for (var i = 0; i < PTS.length; i++)
+    html += "<button type='button' data-i='" + i + "'>" + PTS[i].n + "</button>";
+  document.getElementById("steps").innerHTML = html;
+  var bs = document.querySelectorAll("#steps button");
+  for (var k = 0; k < bs.length; k++) bs[k].addEventListener("click", function (ev) {
+    show(parseInt(ev.currentTarget.getAttribute("data-i"), 10));
+  });
+}
+
+build();
+buildSteps();
+show(0);
+
+window.__viz = {
+  project: "pglogical",
+  feature: "topic02",
+  kind: "trace-path",
+  steps: PTS.length,
+  path: PTS.map(function (d) { return d.n; }),
+  go: function (i) { if (i >= 0 && i < PTS.length) show(i); return cur; }
+};
+</script>
+</body>
+</html>
