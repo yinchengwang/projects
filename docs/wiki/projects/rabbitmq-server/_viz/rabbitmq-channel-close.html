@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>关一次信道的三步握手</title>
+<!-- viz: project=rabbitmq_server feature=a-m-q-p
+     source: deps/rabbit/src/rabbit_channel.erl#handle_method
+     source: deps/rabbit/src/rabbit_channel.erl#handle_cast
+     source: deps/rabbit/src/rabbit_reader.erl#handle_other
+     source: deps/rabbit_common/src/rabbit_channel_common.erl#ready_for_close
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#78838e;--line:#e1e7ed;--bg:#fff;--paper:#f7f9fb;
+    --cl:#cfe0ec;--chan:#d9e6cf;--rd:#e8d7c2;--wr:#dcd3ea;
+    --accent:#2f6f8f;--hot:#b8562c;--ok:#2f6f4f;--bad:#a33b2c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:11.5px;
+           background:var(--paper);border:1px solid var(--line);border-radius:9px;
+           padding:9px 11px;margin-bottom:13px}
+  .toolbar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                  padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  .toolbar button:hover{border-color:#a9c8d9}
+  .toolbar button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  .toolbar button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+
+  .seq{position:relative;background:var(--paper);border:1px solid var(--line);border-radius:10px;
+       padding:12px 10px 4px;margin-bottom:13px}
+  .heads{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:8px}
+  .head{text-align:center;border-radius:8px;padding:6px 4px;font-size:11px;border:1px solid #c3d0da}
+  .head .hn{font-weight:700;font:11.5px/1.4 Consolas,monospace;color:#25455a}
+  .head .hd{font-size:9.5px;color:#6f7d87}
+  .h-cl{background:var(--cl)}.h-chan{background:var(--chan)}
+  .h-rd{background:var(--rd)}.h-wr{background:var(--wr)}
+  .lanes{position:relative;padding-bottom:6px;
+         background-image:repeating-linear-gradient(90deg,
+           transparent 0,transparent calc(12.5% - 1px),#d5dfe6 calc(12.5% - 1px),#d5dfe6 12.5%)}
+  .msg{position:relative;min-height:34px;transition:opacity .18s;
+       display:flex;flex-direction:column;justify-content:center}
+  .msg.future{opacity:.22}
+  .msg .track{position:relative;height:12px}
+  .msg .bar{position:absolute;top:5px;height:2px;background:#8fa4b3;border-radius:2px}
+  .msg .bar.hot{background:var(--hot);height:3px;top:4px;box-shadow:0 0 0 1px rgba(184,86,44,.18)}
+  .msg .bar.self{top:2px;height:7px;width:12px!important;left:auto;background:#c8b6a4;
+                 border-radius:3px}
+  .msg .lb{font:10px/1.5 Consolas,monospace;color:#4d5f6b;padding:1px 3px 2px;position:relative;z-index:2}
+  .msg .lb b{color:var(--hot)}
+  .msg .lb .no{display:inline-block;min-width:15px;height:15px;line-height:15px;text-align:center;
+               border-radius:4px;background:#e6ecf0;color:#5b6b76;font-size:9px;margin-right:5px}
+  .msg.cur .lb .no{background:var(--hot);color:#fff}
+  .msg.cur .lb{color:#25455a;font-weight:600}
+
+  .statebox{border:1px solid var(--line);border-radius:9px;background:#fff;padding:7px 10px;
+            margin-bottom:13px;font-size:11.5px;display:flex;gap:16px;flex-wrap:wrap}
+  .statebox .kv{font:11px/1.6 Consolas,monospace;color:#3a4952}
+  .statebox .kv b{color:#8b989f;font-weight:400;font-size:10px;display:block}
+
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px}
+  .explain .et{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .explain .eb{font-size:11.5px;line-height:1.75}
+  .explain .es{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;
+               border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}
+  .note b{color:#5b6b76}
+  code{font-family:Consolas,monospace;background:#eef3f7;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>关一条信道：客户端、信道进程、reader、writer 走了几步</h2>
+<div class="sub">「双向两步」是协议看到的，内部其实是三步握手。逐步走，注意 <code>channel_cleanup</code> 发生在哪一步、<code>close_ok</code> 又在哪一步。</div>
+
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="seq">
+  <div class="heads">
+    <div class="head h-cl"><div class="hn">客户端</div><div class="hd">AMQP 库</div></div>
+    <div class="head h-chan"><div class="hn">rabbit_channel</div><div class="hd">gen_server</div></div>
+    <div class="head h-rd"><div class="hn">rabbit_reader</div><div class="hd">连接读进程</div></div>
+    <div class="head h-wr"><div class="hn">rabbit_writer</div><div class="hd">连接写进程</div></div>
+  </div>
+  <div class="lanes" id="lanes"></div>
+</div>
+
+<div class="statebox">
+  <div class="kv"><b>#conf.state</b><span id="v-state">running</span></div>
+  <div class="kv"><b>reader 字典里的 {channel, N}</b><span id="v-dict">在</span></div>
+  <div class="kv"><b>reader 的 channel_count</b><span id="v-cnt">1</span></div>
+  <div class="kv"><b>close_ok 发出了吗</b><span id="v-ok">没有</span></div>
+</div>
+
+<div class="explain">
+  <div class="et" id="et"></div>
+  <div class="eb" id="eb"></div>
+  <div class="es" id="es"></div>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：关信道为什么要绕 reader 一圈。
+  支点是第 4 步——<code>channel_cleanup</code> 必须在第 6 步的 <code>close_ok</code> <strong>之前</strong>完成。
+  反过来说，如果信道进程自己先发 <code>close_ok</code> 再退出，那么客户端收到 <code>close_ok</code> 后立刻发的新
+  <code>channel.open</code> 可能被投给那个将死未死的旧进程，而旧进程此时 state = closing，第 6 行子句会<strong>静默吞掉</strong>它 ——
+  客户端永远等不到 <code>open_ok</code>，只能超时重连。这种故障只在压力下出现，极难复现。
+</div>
+
+<script>
+var MSGS = [
+  {from:0, to:1, label:"channel.close", hot:true,
+   state:"running", dict:"在", cnt:"1", ok:"没有",
+   t:"第 1 步：客户端发 channel.close",
+   b:"这条帧走完了 reader 的切帧与 assembler，投成 {method, #'channel.close'{}, none, flow}。此刻 #conf.state 还是 running，信道号还挂在 reader 的进程字典里。",
+   s:"rabbit_channel_common:do(ChPid, #'channel.close'{})"},
+
+  {from:1, to:1, label:"notify_queues/1 → query 通知全部 classic 队列", hot:true,
+   state:"closing", dict:"在", cnt:"1", ok:"没有",
+   t:"第 2 步：信道自己先把状态改 closing",
+   b:"handle_method 第 7 行命中。notify_queues/1 调 rabbit_amqqueue:notify_down_all(QPids, self(), Timeout) 通知所有 classic 消费者队列「这个信道没了」，并把 #conf.state 改成 closing。注意它只在 state ≠ closing 时做这些——已经关过一次就直接返回 {ok, State}。",
+   s:"notify_queues(State = #ch{cfg = #conf{state = closing}}) -> {ok, State};\nnotify_queues(State = #ch{consumer_mapping = Consumers, cfg = Cfg}) ->\n    QPids = classic_consumer_queue_pids(Consumers),\n    {rabbit_amqqueue:notify_down_all(QPids, self(), Timeout),\n     State#ch{cfg = Cfg#conf{state = closing}}}"},
+
+  {from:1, to:2, label:"{channel_closing, self()}", hot:true,
+   state:"closing", dict:"在", cnt:"1", ok:"没有",
+   t:"第 3 步：信道给 reader 发一条私有消息",
+   b:"这既不是 AMQP 方法也不是 gen_server 协议，就是一条普通 Erlang 消息。它的作用是「告诉 reader：我这边准备好了，你可以忘记我了」。close_ok 此刻还没发，state 已经是 closing。",
+   s:"ReaderPid ! {channel_closing, self()},\n{noreply, State1}"},
+
+  {from:2, to:2, label:"channel_cleanup / 2 → 删字典、channel_count - 1", hot:true,
+   state:"closing", dict:"没了", cnt:"0", ok:"没有",
+   t:"第 4 步：reader 先忘记这个信道号",
+   b:"reader 的 handle_other({channel_closing, ChPid}) 先调 ready_for_close(ChPid)（第 5 步的投递），再 channel_cleanup：删掉进程字典里的 {channel, N} 与 {ch_pid, Pid} 两条记录、channel_count 减一、并 maybe_close。顺序很关键——cleanup 在 close_ok 之前。",
+   s:"handle_other({channel_closing, ChPid}, State) ->\n    ok = rabbit_channel_common:ready_for_close(ChPid),\n    {_, State1} = channel_cleanup(ChPid, State),\n    maybe_close(control_throttle(State1));"},
+
+  {from:2, to:1, label:"gen_server:cast(ChPid, ready_for_close)", hot:true,
+   state:"closing", dict:"没了", cnt:"0", ok:"没有",
+   t:"第 5 步：reader 反过来通知信道可以闭眼了",
+   b:"ready_for_close/1 只有一行 gen_server:cast。信道进程在 handle_cast(ready_for_close, ...) 里才真正写 close_ok。这一步是「reader 已经忘了你」的回执，信道收到它才敢退出。",
+   s:"ready_for_close(Pid) -> gen_server:cast(Pid, ready_for_close)."},
+
+  {from:1, to:3, label:"send_command_sync_timeout(Writer, close_ok, 5000)", hot:true,
+   state:"closing", dict:"没了", cnt:"0", ok:"发出了",
+   t:"第 6 步：信道进程写 close_ok 并退出",
+   b:"send_command_sync_timeout 用的是 ?CLOSE_OK_TIMEOUT（5000 毫秒），失败只记 debug 日志——连接可能已经没了，这时候抛异常没意义，进程照样要正常退出 {stop, normal, State}。writer 再把 close_ok 交给客户端。",
+   s:"ok = rabbit_writer:send_command_sync_timeout(\n       WriterPid, #'channel.close_ok'{}, ?CLOSE_OK_TIMEOUT),\n{stop, normal, State}"}
+];
+
+function render(step){
+  var lanes = document.getElementById("lanes");
+  lanes.innerHTML = MSGS.map(function(m, i){
+    var cls = "msg" + (i > step ? " future" : "") + (i === step ? " cur" : "");
+    var bars = "";
+    if (m.from === m.to){
+      var left = (100 / 4) * m.from + (100 / 8) - 1.5;
+      bars = '<span class="bar ' + (i <= step ? "hot " : "") + 'self" style="left:' + left + '%"></span>';
+    } else {
+      var lo = Math.min(m.from, m.to), hi = Math.max(m.from, m.to);
+      var a = (100 / 4) * lo + (100 / 8);
+      var w = (100 / 4) * (hi - lo);
+      bars = '<span class="bar ' + (i <= step ? "hot" : "") +
+             '" style="left:' + a + '%;width:' + w + '%"></span>';
+    }
+    return '<div class="' + cls + '"><div class="track">' + bars + '</div>' +
+           '<div class="lb"><span class="no">' + (i + 1) + '</span>' + m.label + '</div></div>';
+  }).join("");
+
+  var m = MSGS[step];
+  document.getElementById("v-state").textContent = m.state;
+  document.getElementById("v-dict").textContent = m.dict;
+  document.getElementById("v-cnt").textContent = m.cnt;
+  document.getElementById("v-ok").textContent = m.ok;
+  document.getElementById("cur").textContent = step + 1;
+  document.getElementById("et").textContent = m.t;
+  document.getElementById("eb").textContent = m.b;
+  document.getElementById("es").textContent = m.s;
+  document.getElementById("dots").innerHTML = MSGS.map(function(_, i){
+    return '<span class="dot ' + (i < step ? "done" : i === step ? "cur" : "") +
+           '" data-i="' + i + '"></span>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){
+    d.addEventListener("click", function(){ setStep(+d.dataset.i); });
+  });
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step === MSGS.length - 1;
+}
+
+var cur = 0;
+function setStep(i){
+  cur = Math.max(0, Math.min(MSGS.length - 1, i));
+  render(cur);
+  return MSGS[cur];
+}
+
+document.getElementById("prev").addEventListener("click", function(){ setStep(cur - 1); });
+document.getElementById("next").addEventListener("click", function(){ setStep(cur + 1); });
+document.getElementById("reset").addEventListener("click", function(){ setStep(0); });
+document.getElementById("total").textContent = MSGS.length;
+
+setStep(0);
+window.__viz = {
+  msgs: MSGS,
+  go: setStep,
+  at: function(){ return {step: cur, msg: MSGS[cur]}; }
+};
+</script>
+</body>
+</html>

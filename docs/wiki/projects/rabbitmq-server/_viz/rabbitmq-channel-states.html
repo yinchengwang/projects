@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>信道状态机：starting / running / closing 与缺席的 flow</title>
+<!-- viz: project=rabbitmq_server feature=a-m-q-p
+     source: deps/rabbit/src/rabbit_channel.erl#handle_method
+     source: deps/rabbit/src/rabbit_channel.erl#notify_queues
+     source: deps/rabbit_common/src/credit_flow.erl#state
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#78838e;--line:#e1e7ed;--bg:#fff;--paper:#f7f9fb;
+    --start:#cfe0ec;--run:#d9e6cf;--close:#e8d7c2;--ghost:#eceff2;
+    --accent:#2f6f8f;--hot:#b8562c;--ok:#2f6f4f;--bad:#a33b2c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:11.5px;
+           background:var(--paper);border:1px solid var(--line);border-radius:9px;
+           padding:9px 11px;margin-bottom:14px}
+  .toolbar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                  padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  .toolbar button:hover{border-color:#a9c8d9}
+  .toolbar button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  .toolbar button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+
+  .machine{position:relative;background:var(--paper);border:1px solid var(--line);
+           border-radius:10px;padding:16px 14px 20px;margin-bottom:13px}
+  .nodes{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;position:relative;z-index:2}
+  .node{border:1px solid #c3d0da;border-radius:10px;padding:9px 11px;background:#fff;
+        text-align:center;transition:box-shadow .18s,border-color .18s,transform .18s}
+  .node .nn{font:12px/1.5 Consolas,monospace;font-weight:700;color:#25455a}
+  .node .dd{font-size:10.5px;color:#7b8892;margin-top:2px}
+  .n-start{background:var(--start)}.n-run{background:var(--run)}.n-close{background:var(--close)}
+  .node.on{border-color:var(--hot);box-shadow:0 0 0 3px rgba(184,86,44,.16);transform:translateY(-2px)}
+  .ghost{margin-top:12px;border:1px dashed #c9d3da;border-radius:9px;padding:8px 11px;
+         background:repeating-linear-gradient(45deg,#f7f9fa,#f7f9fa 7px,#eef2f4 7px,#eef2f4 14px);
+         font-size:11px;color:#7b8892;position:relative;z-index:2}
+  .ghost b{color:#8b6a4f}
+  .ghost.hit{border-color:var(--hot);box-shadow:0 0 0 2px rgba(184,86,44,.13)}
+
+  .rules{margin-top:14px;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .rr{display:grid;grid-template-columns:32px 1.5fr 1fr;font-size:11.5px;border-bottom:1px solid var(--line)}
+  .rr:last-child{border-bottom:0}
+  .rr > div{padding:5px 9px}
+  .rr.hdr{background:#eef3f7;font-weight:700;font-size:10.5px;color:#4d6070}
+  .rr.cur{background:#fdf3ea}
+  .rr .no{font:11px/1.6 Consolas,monospace;color:#8b989f}
+  .rr .mt{font:11px/1.6 Consolas,monospace;color:#25455a}
+  .rr .ac{color:#5b6b76}
+
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px}
+  .explain .et{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .explain .eb{font-size:11.5px;line-height:1.75}
+  .explain .es{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;
+               border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}
+  .note b{color:#5b6b76}
+  code{font-family:Consolas,monospace;background:#eef3f7;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>三个状态，十二条子句，一个不在状态机里的 flow</h2>
+<div class="sub"><code>handle_method/3</code> 的子句顺序就是状态机本身。逐步走一遍，看每个方法落在第几个子句、以及 <code>flow</code> 为什么既不进状态也不影响受理。</div>
+
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="machine">
+  <div class="nodes">
+    <div class="node n-start" id="n-start"><div class="nn">starting</div><div class="dd">init/1 的初值</div></div>
+    <div class="node n-run" id="n-run"><div class="nn">running</div><div class="dd">channel.open 之后</div></div>
+    <div class="node n-close" id="n-close"><div class="nn">closing</div><div class="dd">notify_queues/1 写入</div></div>
+  </div>
+  <div class="ghost" id="ghost"><b>flow</b>　—— 不在 <code>#conf.state</code> 里。它是 <code>i(state, …)</code> 在 state = running 时调用 <code>credit_flow:state()</code> 现算出来的视图，可能返回 running 或 flow。没有子句匹配它。</div>
+
+  <div class="rules" id="rules"></div>
+</div>
+
+<div class="explain">
+  <div class="et" id="et"></div>
+  <div class="eb" id="eb"></div>
+  <div class="es" id="es"></div>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：一条信道的「状态」到底有几个。
+  源码里写的只有三个（<code>starting</code> / <code>running</code> / <code>closing</code>），
+  <code>#conf</code> 那行注释里的第四个 <code>flow</code> 是读时视图，不是存下来的值。
+  所以「进入 flow 之后哪些方法合法」这个问题不成立 —— 信用阻塞压根不经过 <code>handle_method/3</code>，
+  它只影响 reader 是否继续从 socket 主动读新数据。
+</div>
+
+<script>
+var RULES = [
+  ["1", "channel.open", "state=starting", "推 running，回 open_ok"],
+  ["2", "channel.open", "state≠starting", "channel_error「second 'channel.open' seen」"],
+  ["3", "任意方法", "state=starting", "channel_error「expected 'channel.open'」"],
+  ["4", "channel.close_ok", "state=closing", "stop"],
+  ["5", "channel.close", "state=closing", "就地发 close_ok，noreply"],
+  ["6", "任意方法", "state=closing", "静默吞掉，不回包不记日志"],
+  ["7", "channel.close", "其余状态", "notify_queues 改 closing，给 reader 发 channel_closing"],
+  ["8", "任意方法", "tx=committing 或 failed", "channel_error「unexpected command while processing 'tx.commit'」"],
+  ["9", "access.request", "（兜底前）", "回 request_ok{ticket=1}"],
+  ["10", "basic.publish{immediate=true}", "（兜底前）", "not_implemented「immediate=true」"],
+  ["11", "basic.qos{prefetch_size≠0}", "（兜底前）", "not_implemented"],
+  ["12", "其余各方法本体", "（兜底前）", "见各步正文"]
+];
+
+var STEPS = [
+  {nodes:["n-start"], rule:3, ghost:false,
+   t:"init/1 之后：state = starting",
+   b:"信道进程刚建好，客户端还没发 channel.open。此时唯一合法的方法是 channel.open —— 其他任何方法（包括 channel.close）都命中第 3 行通配子句，报「expected 'channel.open'」。",
+   s:"handle_method(_Method, _, #ch{cfg = #conf{state = starting}}) ->\n    rabbit_misc:protocol_error(channel_error, \"expected 'channel.open'\", []);"},
+
+  {nodes:["n-start","n-run"], rule:1, ghost:false,
+   t:"channel.open 到达：starting → running",
+   b:"第 1 行命中，状态推到 running 并回 open_ok。顺便把统计计时器打开一次（if_enabled），因为信道从这一刻起才开始产生有意义的指标。",
+   s:"handle_method(#'channel.open'{}, _,\n              State = #ch{cfg = #conf{state = starting} = Cfg}) ->\n    State1 = State#ch{cfg = Cfg#conf{state = running}},\n    {reply, #'channel.open_ok'{}, State1};"},
+
+  {nodes:["n-run"], rule:2, ghost:false,
+   t:"再发一次 channel.open：第 2 行挡住",
+   b:"第 1 行的 when 是 state = starting，第二次进来不匹配，落到第 2 行。注意第 2 行是「任意 state ≠ starting 的 channel.open」，所以 running / closing 上重复 open 都是同一个错误。",
+   s:"handle_method(#'channel.open'{}, _, _State) ->\n    rabbit_misc:protocol_error(channel_error, \"second 'channel.open' seen\", []);"},
+
+  {nodes:["n-run"], rule:8, ghost:false,
+   t:"tx = committing 期间插一条 queue.declare",
+   b:"第 8 行在任何方法本体之前，条件是 tx = committing 或 failed。这是「事务收尾不能被打断」的落地——同一条信道上，事务外的 queue.declare 也被挡住。开篇那个「信道 3 拒了、信道 1 照做」就是这一行。",
+   s:"handle_method(#'queue.declare'{nowait = NoWait} = Method, _, State) -> ...\n%% 但先被第 8 行拦下：\nhandle_method(_Method, _, #ch{tx = Tx})\n  when Tx =:= committing orelse Tx =:= failed ->\n    rabbit_misc:protocol_error(channel_error,\n      \"unexpected command while processing 'tx.commit'\", [])"},
+
+  {nodes:["n-run","n-close"], rule:7, ghost:false,
+   t:"channel.close 到达：notify_queues 把状态改 closing",
+   b:"第 7 行只做两件事：notify_queues/1（改 closing 并通知所有 classic 消费者队列）与给 reader 发 {channel_closing, self()}。这里不发 close_ok——真正的 close_ok 要等 reader 回一条 ready_for_close。",
+   s:"{_Result, State1} = notify_queues(State),\nReaderPid ! {channel_closing, self()},\n{noreply, State1}"},
+
+  {nodes:["n-run","n-close"], rule:6, ghost:true,
+   t:"flow 态：不在状态里，也不影响受理",
+   b:"如果信用被阻塞，credit_flow:state() 会返回 flow，管理面看到 state = flow。但 #conf.state 依然是 running，第 6 行的 when 也依然是 state = closing，不匹配 flow。于是方法照收照做——信用阻塞只让 reader 停止主动读 socket。",
+   s:"i(state, #ch{cfg = #conf{state = running}}) -> credit_flow:state();\ni(state, #ch{cfg = #conf{state = State}})   -> State."}
+];
+
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+function renderRules(rule){
+  var html = '<div class="rr hdr"><div class="no">序</div><div class="mt">匹配</div><div class="ac">行为</div></div>' + "";
+  html = '<div class="rr hdr"><div class="no">序</div><div class="mt">匹配 &amp; 条件</div><div class="ac">行为</div></div>';
+  html += RULES.map(function(r){
+    var cls = "rr" + (r[0] === String(rule) ? " cur" : "");
+    return '<div class="' + cls + '"><div class="no">' + r[0] + '</div><div class="mt">' +
+           esc(r[1]) + '<br><span style="color:#8b989f">' + esc(r[2]) + '</span></div>' +
+           '<div class="ac">' + esc(r[3]) + '</div></div>';
+  }).join("");
+  document.getElementById("rules").innerHTML = html;
+}
+
+function render(step){
+  var s = STEPS[step];
+  ["n-start","n-run","n-close"].forEach(function(id){
+    document.getElementById(id).classList.toggle("on", s.nodes.indexOf(id) >= 0);
+  });
+  document.getElementById("ghost").classList.toggle("hit", !!s.ghost);
+  renderRules(s.rule);
+  document.getElementById("cur").textContent = step + 1;
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+  document.getElementById("dots").innerHTML = STEPS.map(function(_, i){
+    return '<span class="dot ' + (i < step ? "done" : i === step ? "cur" : "") +
+           '" data-i="' + i + '"></span>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){
+    d.addEventListener("click", function(){ setStep(+d.dataset.i); });
+  });
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step === STEPS.length - 1;
+}
+
+var cur = 0;
+function setStep(i){
+  cur = Math.max(0, Math.min(STEPS.length - 1, i));
+  render(cur);
+  return STEPS[cur];
+}
+
+document.getElementById("prev").addEventListener("click", function(){ setStep(cur - 1); });
+document.getElementById("next").addEventListener("click", function(){ setStep(cur + 1); });
+document.getElementById("reset").addEventListener("click", function(){ setStep(0); });
+document.getElementById("total").textContent = STEPS.length;
+
+setStep(0);
+window.__viz = {
+  steps: STEPS,
+  rules: RULES,
+  go: setStep,
+  at: function(){ return {step: cur, state: STEPS[cur]}; }
+};
+</script>
+</body>
+</html>

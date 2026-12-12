@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>override_property 的两层判定</title>
+<!-- viz: project=browsergym feature=playwright
+     source: browsergym/core/src/browsergym/core/env.py#override_property
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1c2a33;--muted:#6c7d88;--line:#dfe7ea;--bg:#fff;--paper:#f6f9fa;
+    --env:#cfe4f5;--env-l:#4a86b8;--task:#f6e2c8;--task-l:#c08b3a;
+    --warn:#f7d6cd;--warn-l:#c2604a;--ok:#d5ead9;--ok-l:#3f8d5c;
+    --accent:#17607f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+
+  .flow{display:grid;grid-template-columns:1fr;gap:0;align-items:center;
+        border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:14px}
+  .node{border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 12px;
+        font-size:12px;transition:all .2s;position:relative}
+  .node .lbl{font-size:10.5px;color:var(--muted);letter-spacing:.3px;margin-bottom:2px}
+  .node code{font-family:Consolas,monospace;font-size:11.5px;color:#2c4b5c}
+  .node.on{border-color:var(--accent);box-shadow:0 0 0 2px rgba(23,96,127,.14)}
+  .node.dim{opacity:.42}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .arrow{height:20px;display:flex;align-items:center;justify-content:center;color:#b6c8d0;font-size:13px}
+  .branch{border-radius:9px;padding:9px 12px;border:1px solid;font-size:12px}
+  .b-env{background:var(--env);border-color:var(--env-l);color:#1d4f74}
+  .b-task{background:var(--task);border-color:var(--task-l);color:#6d4a16}
+
+  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:10.5px;color:var(--muted)}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;
+            vertical-align:-1px;border:1px solid}
+  .legend .e{background:var(--env);border-color:var(--env-l)}
+  .legend .t{background:var(--task);border-color:var(--task-l)}
+  .legend .w{background:var(--warn);border-color:var(--warn-l)}
+  .legend .o{background:var(--ok);border-color:var(--ok-l)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3a525c;cursor:pointer}
+  .controls button:hover{border-color:#a9cddd;color:var(--accent)}
+  .controls button.primary{background:#17607f;border-color:#17607f;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14607d;font-size:13px}
+
+  .pick{display:flex;gap:7px;align-items:center;margin-top:12px;font-size:11.5px;color:var(--muted)}
+  .pick button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;
+               padding:4px 9px;background:#fff;cursor:pointer;color:#4a626d}
+  .pick button.act{background:#e8f2f7;border-color:#8fbdd0;color:#145a76}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:#fff;
+           padding:11px 13px;min-height:104px}
+  .explain .title{font-weight:700;color:#124a63;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:var(--paper);border:1px solid var(--line);border-radius:6px;
+                padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:11px;color:#88999f;line-height:1.65}
+  .note b{color:#5b7078}
+</style>
+</head>
+<body>
+<h2>一个值怎么被选中 —— 两层判定，三个出口</h2>
+<div class="sub">绿色是"回退任务侧"，蓝色是"环境侧说了算"，红色是"环境侧说了算且留痕"。</div>
+
+<div class="flow">
+  <div class="node" id="n0">
+    <div class="lbl">输入</div>
+    <div><code>override_property(task, env, property)</code> — 三项都非空，<code>property</code> 是字符串名</div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="node" id="n1">
+    <div class="lbl">读取两边</div>
+    <div><code>env_value = getattr(env, property)</code> · <code>task_value = getattr(task, property)</code></div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="node" id="n2">
+    <div class="lbl">判定一</div>
+    <div><code>env_value is None</code> ? —— 注意是 <code>is None</code>，不是真值判断</div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="split">
+    <div class="branch b-task" id="b1">
+      <b>是</b>：环境侧弃权<br>
+      → <code>return task_value</code><br>
+      <span style="font-size:10.5px">不判 task 侧、不打日志</span>
+    </div>
+    <div class="branch b-env" id="b2">
+      <b>否</b>：环境侧表态，值就是 <code>env_value</code><br>
+      → 还要再看一下 <code>task_value</code>
+    </div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="node" id="n3">
+    <div class="lbl">判定二（只在右分支）</div>
+    <div><code>task_value is not None</code> ? —— 决定要不要 <code>logger.warning</code></div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="split">
+    <div class="branch b-env" id="b3">
+      <b>否</b>：任务作者没表态<br>
+      静默返回 <code>env_value</code><br>
+      <span style="font-size:10.5px">典型：<code>locale</code>/<code>timezone_id</code></span>
+    </div>
+    <div class="branch" id="b4" style="background:var(--warn);border-color:var(--warn-l);color:#7a2f24">
+      <b>是</b>：真的盖掉了任务定义<br>
+      打一条 warning，再返回 <code>env_value</code><br>
+      <span style="font-size:10.5px">典型：<code>viewport</code>/<code>slow_mo</code>/<code>timeout</code></span>
+    </div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="t"></i>回退任务侧</span>
+  <span><i class="e"></i>环境侧生效（静默）</span>
+  <span><i class="w"></i>环境侧生效（留痕）</span>
+  <span><i class="o"></i>不产生任何副作用</span>
+</div>
+
+<div class="pick">
+  <span>换一个参数名试试：</span>
+  <button type="button" data-p="viewport" class="act">viewport</button>
+  <button type="button" data-p="slow_mo">slow_mo</button>
+  <button type="button" data-p="timeout">timeout</button>
+  <button type="button" data-p="locale">locale</button>
+  <button type="button" data-p="timezone_id">timezone_id</button>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>这张图要打掉一个说法</b>：「覆盖了就一定会警告」。判据不是"环境侧传了值"，而是
+  <code>task_value is not None</code> —— 只有任务作者为那一项写下过默认值，覆盖才算"改动了任务难度"。
+  基类里 <code>locale</code> 与 <code>timezone_id</code> 的默认值都是 <code>None</code>，
+  所以覆盖它们通常静默；而 <code>AssistantBenchTask</code> 把它们改成了
+  <code>en-US</code> 与 <code>America/New_York</code>，同一个参数的覆盖立刻变响。
+</div>
+
+<script>
+var TASK_DEFAULTS = {
+  viewport: '{"width": 1280, "height": 720}',
+  slow_mo: '1000',
+  timeout: '5000',
+  locale: 'None',
+  timezone_id: 'None'
+};
+var ENV_VALUES = {
+  viewport: '{"width": 1600, "height": 900}',
+  slow_mo: '0',
+  timeout: '30000',
+  locale: '"de-DE"',
+  timezone_id: '"Europe/Berlin"'
+};
+
+var STEPS = [
+  {
+    title: '第 1 步 · 进入闭包，先读两边',
+    body: 'env_value 从环境对象上取，task_value 从任务对象上取。两次 getattr 都可能抛 AttributeError——如果 property 名写错，或者传进来的是任务基类里没有的字段（headless、resizeable_window 这类），错误在这里就出现了。所以五项之外的东西压根进不了这个闭包。',
+    sym: 'env_value = getattr(env, property); task_value = getattr(task, property)',
+    on: ['n1'], dim: ['n2', 'n3']
+  },
+  {
+    title: '第 2 步 · 判定一：env_value is None ?',
+    body: '这一行决定走哪条腿。用 is None 而不是 not env_value，是整个机制能支持 slow_mo=0 的唯一原因：0、空字符串、空字典都算有效值。如果写成真值判断，"把慢放关掉"这个最常用的调法就会静默失效——它会被当成弃权，回退到任务侧的 1000。',
+    sym: 'if env_value is None:',
+    on: ['n2'], dim: ['n1', 'n3']
+  },
+  {
+    title: '第 3 步 · 左腿：环境侧弃权，回退任务侧',
+    body: 'env_value 为 None 表示"我没意见"，直接返回 task_value。注意这条腿上没有任何日志、也不再判 task_value 是否为 None——因为"读任务默认值"本来就是正常路径，不是覆盖。默认情况下五项全是 None，走的就是这条腿，一局下来日志里一条覆盖警告都不会有。',
+    sym: 'return task_value',
+    on: ['b1'], dim: ['n1', 'n2', 'n3']
+  },
+  {
+    title: '第 4 步 · 右腿：环境侧表态，先看任务侧有没有东西可盖',
+    body: 'env_value 非 None，说明调用方明确要求这一项。此时还不能直接返回：得先看任务侧是不是也有值。task_value 为 None 意味着任务作者从来没为这一项写过默认值，环境侧只是"第一个开口的人"，不构成覆盖，所以不警告。locale 与 timezone_id 的基类默认值就是这个情形。',
+    sym: 'if task_value is not None: …',
+    on: ['b2', 'n3'], dim: ['n1', 'n2']
+  },
+  {
+    title: '第 5 步 · 真的盖掉了：打一条警告，内容带旧值与新值',
+    body: '两边都非 None，说明任务作者写过默认值而调用方要改它。警告文本是 Overriding the task\'s <name> parameter (<旧> => <新>). This might change the task\'s behaviour and difficulty. 措辞不是"配置已更新"，而是"这可能改变任务的行为与难度"——覆盖被当成一次对任务定义的改写，不是一个无害的调参。',
+    sym: 'logger.warning(f"Overriding the task\'s {property} parameter ({repr(task_value)} => {repr(env_value)})...")',
+    on: ['n3', 'b4'], dim: ['n1', 'n2']
+  },
+  {
+    title: '第 6 步 · 三条腿都返回 env 或 task，闭包结束',
+    body: '返回值永远是原对象引用，不是拷贝。viewport 返回的是那个字典本身，随后同时被传给 new_context(viewport=…)、record_video_size=… 与 Chat 的 chat_size 高度计算。所以如果任务类在 reset 之后、启动之前改了字典内容，环境侧看到的值会跟着变——两边是同一个对象。',
+    sym: 'return env_value',
+    on: ['b1', 'b3', 'b4'], dim: ['n1', 'n2', 'n3']
+  }
+];
+
+var cur = 0;
+var prop = 'viewport';
+var explain = document.getElementById('explain');
+document.getElementById('total').textContent = String(STEPS.length);
+
+function setState(list, cls) {
+  list.forEach(function (id) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    el.classList.remove('on');
+    el.classList.remove('dim');
+    if (cls === 'on') el.classList.add('on');
+    if (cls === 'dim') el.classList.add('dim');
+  });
+}
+
+function render() {
+  var s = STEPS[cur];
+  setState(['n0', 'n1', 'n2', 'n3', 'b1', 'b2', 'b3', 'b4'], null);
+  setState(s.on || [], 'on');
+  setState(s.dim || [], 'dim');
+
+  var extra = '';
+  if (cur >= 3) {
+    extra = '<div class="sym">当前参数 ' + prop + '：task_value = ' +
+      TASK_DEFAULTS[prop] + ' · env_value = ' + ENV_VALUES[prop] + '</div>';
+  }
+  explain.innerHTML = '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    '<div class="sym">' + s.sym + '</div>' + extra;
+
+  document.getElementById('cur').textContent = String(cur + 1);
+  document.getElementById('prev').disabled = cur === 0;
+  document.getElementById('next').disabled = cur >= STEPS.length - 1;
+}
+
+document.getElementById('prev').addEventListener('click', function () {
+  if (cur > 0) { cur -= 1; render(); }
+});
+document.getElementById('next').addEventListener('click', function () {
+  if (cur < STEPS.length - 1) { cur += 1; render(); }
+});
+document.getElementById('reset').addEventListener('click', function () {
+  cur = 0; render();
+});
+
+var pbtns = document.querySelectorAll('.pick button');
+for (var i = 0; i < pbtns.length; i++) {
+  pbtns[i].addEventListener('click', function () {
+    for (var j = 0; j < pbtns.length; j++) pbtns[j].classList.remove('act');
+    this.classList.add('act');
+    prop = this.getAttribute('data-p');
+    render();
+  });
+}
+
+render();
+window.__viz = {
+  steps: STEPS.length,
+  props: ['viewport', 'slow_mo', 'timeout', 'locale', 'timezone_id'],
+  taskDefaults: TASK_DEFAULTS,
+  envValues: ENV_VALUES,
+  go: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  setProp: function (p) { if (TASK_DEFAULTS[p]) { prop = p; render(); } },
+  current: function () { return cur; }
+};
+</script>
+</body>
+</html>

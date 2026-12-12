@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>confirm 账本的两层 map</title>
+<!-- viz: project=rabbitmq_server feature=a-m-q-p
+     source: deps/rabbit/src/rabbit_confirms.erl#insert
+     source: deps/rabbit/src/rabbit_confirms.erl#confirm
+     source: deps/rabbit/src/rabbit_confirms.erl#next_smallest
+     source: deps/rabbit/src/rabbit_channel.erl#next_state
+     kind: collection-state
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1e252c;--muted:#78838e;--line:#e1e7ed;--bg:#fff;--paper:#f7f9fb;
+    --outer:#cfe0ec;--inner:#d9e6cf;--min:#e8d7c2;--empty:#f2f5f7;
+    --accent:#2f6f8f;--hot:#b8562c;--ok:#2f6f4f;--bad:#a33b2c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:11.5px;
+           background:var(--paper);border:1px solid var(--line);border-radius:9px;
+           padding:9px 11px;margin-bottom:13px}
+  .toolbar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                  padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  .toolbar button:hover{border-color:#a9c8d9}
+  .toolbar button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}
+  .toolbar button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+
+  .ledger{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:9px;margin-bottom:13px}
+  .card{border:1px solid #ccd8e2;border-radius:9px;background:#fff;overflow:hidden;transition:border-color .16s,box-shadow .16s}
+  .card.min{border-color:var(--hot);box-shadow:0 0 0 2px rgba(184,86,44,.15)}
+  .card.gone{opacity:.34;border-style:dashed}
+  .card .hd{background:var(--outer);padding:4px 9px;display:flex;justify-content:space-between;
+            font:11.5px/1.6 Consolas,monospace;color:#25455a;font-weight:700}
+  .card .hd .xs{font:10px/1.6 "Segoe UI",sans-serif;color:#5b6b76;font-weight:400}
+  .card .qs{padding:5px 7px 7px;display:flex;flex-wrap:wrap;gap:4px;min-height:30px}
+  .q{font:10.5px/1.5 Consolas,monospace;background:var(--inner);border:1px solid #bfd3b3;
+     border-radius:5px;padding:1px 6px;color:#2f4a29}
+  .q.gone{background:#f0f2f4;border-color:#dde2e6;color:#a9b4bb;text-decoration:line-through}
+  .q.last{background:#f6e2c8;border-color:#dfba8b}
+  .card .ft{font-size:9.5px;color:#8b989f;padding:0 9px 5px;min-height:14px}
+  .empty{grid-column:1 / -1;border:1px dashed #c9d3da;border-radius:9px;padding:22px 12px;
+         text-align:center;color:#8b989f;font-size:11.5px;
+         background:repeating-linear-gradient(45deg,#f7f9fa,#f7f9fa 7px,#eef2f4 7px,#eef2f4 14px)}
+  .empty b{color:#6b7c88}
+
+  .bars{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 11px;margin-bottom:13px}
+  .bars .bl{font-size:10.5px;color:#6b7c88;margin-bottom:5px}
+  .bar{display:flex;align-items:center;gap:7px;margin-bottom:4px;font:11px/1.5 Consolas,monospace}
+  .bar .nm{width:74px;color:#4d5f6b}
+  .bar .tr{flex:1;height:11px;background:#e6ecf0;border-radius:6px;position:relative;overflow:hidden}
+  .bar .fi{position:absolute;left:0;top:0;height:100%;border-radius:6px;background:var(--accent);transition:width .22s}
+  .bar .fi.alt{background:var(--hot)}
+  .bar .vv{width:34px;text-align:right;color:#5b6b76}
+
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px}
+  .explain .et{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .explain .eb{font-size:11.5px;line-height:1.75}
+  .explain .es{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;
+               border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}
+  .note b{color:#5b6b76}
+  code{font-family:Consolas,monospace;background:#eef3f7;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>一条消息欠几个队列：confirm 账本长什么样</h2>
+<div class="sub">三个队列 Q1 / Q2 / Q3，发了 4 条消息。逐步点「下一步」看外层键什么时候消失、<code>smallest</code> 什么时候重算、批量 ack 的切点落在哪。</div>
+
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="ledger" id="ledger"></div>
+
+<div class="bars">
+  <div class="bl">三个数值：<code>publish_seqno</code> 是下一个可用序号，<code>smallest</code> 是账本里最老的未完全确认项，<code>#ch.confirmed</code> 是攒着待发的确认条数</div>
+  <div class="bar"><span class="nm">publish_seqno</span><span class="tr"><span class="fi" id="b-seq"></span></span><span class="vv" id="v-seq">1</span></div>
+  <div class="bar"><span class="nm">smallest</span><span class="tr"><span class="fi alt" id="b-min"></span></span><span class="vv" id="v-min">—</span></div>
+  <div class="bar"><span class="nm">confirmed</span><span class="tr"><span class="fi" id="b-cf"></span></span><span class="vv" id="v-cf">0</span></div>
+</div>
+
+<div class="explain">
+  <div class="et" id="et"></div>
+  <div class="eb" id="eb"></div>
+  <div class="es" id="es"></div>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：批量 ack 的 <code>multiple=true</code> 凭什么能切在某个序号上。
+  答案在 <code>next_smallest/2</code>——它不是排序取最小，而是从旧值逐个 +1 试探，第一个还在 map 里的就是新的最小值。
+  切点取 <code>min(smallest, 最小被拒序号)</code>，切点之前的全部并成一条 <code>multiple=true</code>，之后的逐条发。
+  注意「外层的键还在」不等于「没被确认」：内层删掉一个队列只是少欠一个，最后一个队列确认时才删外层。
+</div>
+
+<script>
+/* 每步：账本快照 + 说明。seq/publish_seqno 的值、smallest、confirmed 条数。 */
+var STEPS = [
+  {seq:1, smallest:null, confirmed:0, gone:[],
+   t:"初始：账本是空的",
+   b:"#rabbit_confirms{smallest = undefined, unconfirmed = #{}}。publish_seqno = 1，还没发过任何消息。",
+   s:"init() -> #rabbit_confirms{}."},
+
+  {seq:2, smallest:1, confirmed:0, gone:[],
+   t:"第 1 条发布：insert 三队列，smallest 被设成 1",
+   b:"insert/4 只在 smallest 为 undefined 时设它，之后不再动。内层装全部三个目标队列 —— 「还欠 Q1、Q2、Q3」。",
+   s:"insert(SeqNo, QNames, #resource{kind = exchange} = XName,\n       #?MODULE{smallest = S0} = State) ->\n    S = case S0 of undefined -> SeqNo; _ -> S0 end,"},
+
+  {seq:3, smallest:1, confirmed:0, gone:["1:Q1","1:Q2"],
+   t:"Q2、Q3 各确认了一次：内层删键，外层留着",
+   b:"confirm_one/4 走第二个子句 —— 内层 map_size 还大于 1，只删这个队列的键，外层键 1 不动，smallest 也不重算。这正是「欠三个、还了两个」的状态。",
+   s:"{{XName, QS}, U1} ->\n    {Acc, ConfirmedSmallest0, U1#{SeqNo => {XName, maps:remove(QName, QS)}}}"},
+
+  {seq:4, smallest:2, confirmed:1, gone:[],
+   t:"最后一个队列也确认了：外层键被删，smallest 重算",
+   b:"内层 map_size == 1 且正好是当前队列，说明这是「最后一个确认」。删外层键、收集 {SeqNo, XName} 进确认列表，并因为删掉的正是 smallest 而调 next_smallest。此时 1 条待发确认。",
+   s:"{{XName, QS}, U1} when is_map_key(QName, QS) andalso map_size(QS) == 1 ->\n    ConfirmedSmallest = case SeqNo of Smallest -> true; _ -> ConfirmedSmallest0 end,\n    {[{SeqNo, XName} | Acc], ConfirmedSmallest, U1}"},
+
+  {seq:5, smallest:2, confirmed:1, gone:[],
+   t:"第 2 条发布：insert 不走 smallest 分支",
+   b:"第 1 条已经全确认，账本空过一瞬，但 smallest 仍是 2（next_smallest 在空账本上返回 undefined，之后第 2 条 insert 把 undefined 设成 2）。这里要看清：smallest 是「最老的未完全确认」，不是「最小的已确认」。",
+   s:"S = case S0 of undefined -> SeqNo; _ -> S0 end"},
+
+  {seq:6, smallest:2, confirmed:0, gone:["2:Q2","2:Q3"],
+   t:"又一次部分确认：切点被 smallest 压住",
+   b:"如果这时触发一次结算，要发的序号里只有 1，而 smallest = 2，切点是 min(2, ...) = 2，序号 1 < 2 会被并进一条 multiple=true。这就是「先发的可能被后发的合并」的来源。",
+   s:"UnconfirmedCutoff = case rabbit_confirms:is_empty(UC) of\n             true  -> lists:last(SMsgSeqNos) + 1;\n             false -> rabbit_confirms:smallest(UC)\n         end,\nCutoff = lists:min([UnconfirmedCutoff | NegativeMsgSeqNos])"},
+
+  {seq:7, smallest:null, confirmed:0, gone:[],
+   t:"账本空了：切点改成 last + 1，全部合成一条",
+   b:"is_empty(UC) 为真时切点不再是 smallest（那时它是 undefined，不能当整数用），而是「最后一个序号 + 1」。于是所有序号都小于切点，全部并进一条 multiple=true —— 100 条发布只回 1 条 ack 的理想情况。",
+   s:"case rabbit_confirms:is_empty(UC) of\n    true  -> lists:last(SMsgSeqNos) + 1;"}
+];
+
+var QS = ["Q1","Q2","Q3"];
+var baseLedger = [
+  {seq:1, qs:["Q1","Q2","Q3"], note:"第 1 条发布"},
+  {seq:2, qs:["Q1","Q2","Q3"], note:"第 2 条发布"},
+  {seq:3, qs:["Q1"], note:"第 3 条发布"},
+  {seq:4, qs:["Q1","Q2"], note:"第 4 条发布"}
+];
+
+function ledgerFor(step){
+  var s = STEPS[step];
+  return baseLedger.map(function(e){
+    if (e.seq >= s.seq){
+      return {seq:e.seq, future:true, qs:[], note:"还没发布", alive:false};
+    }
+    var goneList = s.gone.filter(function(x){ return x.indexOf(e.seq + ":") === 0; });
+    var liveQs = e.qs.filter(function(q){ return goneList.indexOf(e.seq + ":" + q) < 0; });
+    var qs = e.qs.map(function(q){
+      var gone = goneList.indexOf(e.seq + ":" + q) >= 0;
+      return {q:q, gone:gone, last:(!gone && liveQs.length === 1)};
+    });
+    return {seq:e.seq, future:false, qs:qs, note:e.note, alive: liveQs.length > 0};
+  });
+}
+
+function render(step){
+  var s = STEPS[step];
+  var led = ledgerFor(step);
+  document.getElementById("ledger").innerHTML = led.map(function(e){
+    if (e.future){
+      return '<div class="card" style="opacity:.42;border-style:dashed">' +
+             '<div class="hd"><span>SeqNo ' + e.seq + '</span><span class="xs">未发布</span></div>' +
+             '<div class="qs"><span class="q gone">—</span></div>' +
+             '<div class="ft">' + e.note + '</div></div>';
+    }
+    var cls = "card";
+    if (s.smallest === e.seq && e.alive) cls += " min";
+    if (!e.alive) cls += " gone";
+    var qhtml = e.qs.map(function(x){
+      var c = "q" + (x.gone ? " gone" : "") + (x.last ? " last" : "");
+      return '<span class="' + c + '">' + x.q + '</span>';
+    }).join("");
+    var live = e.qs.filter(function(x){ return !x.gone; }).length;
+    return '<div class="' + cls + '"><div class="hd"><span>SeqNo ' + e.seq +
+           '</span><span class="xs">' + (live > 0 ? "欠 " + live + " 个队列" : "已全确认") +
+           '</span></div><div class="qs">' + qhtml + '</div><div class="ft">' +
+           (s.smallest === e.seq && e.alive ? "← smallest 指这里" : e.note) + '</div></div>';
+  }).join("");
+
+  var max = 5;
+  document.getElementById("v-seq").textContent = s.seq;
+  document.getElementById("b-seq").style.width = Math.min(100, s.seq / max * 100) + "%";
+  document.getElementById("v-min").textContent = s.smallest === null ? "—" : s.smallest;
+  document.getElementById("b-min").style.width = s.smallest === null ? "0" : Math.min(100, s.smallest / max * 100) + "%";
+  document.getElementById("v-cf").textContent = s.confirmed;
+  document.getElementById("b-cf").style.width = Math.min(100, s.confirmed / max * 100) + "%";
+
+  document.getElementById("cur").textContent = step + 1;
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+
+  document.getElementById("dots").innerHTML = STEPS.map(function(_, i){
+    return '<span class="dot ' + (i < step ? "done" : i === step ? "cur" : "") +
+           '" data-i="' + i + '"></span>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){
+    d.addEventListener("click", function(){ setStep(+d.dataset.i); });
+  });
+
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step === STEPS.length - 1;
+}
+
+var cur = 0;
+function setStep(i){
+  cur = Math.max(0, Math.min(STEPS.length - 1, i));
+  render(cur);
+  return STEPS[cur];
+}
+
+document.getElementById("prev").addEventListener("click", function(){ setStep(cur - 1); });
+document.getElementById("next").addEventListener("click", function(){ setStep(cur + 1); });
+document.getElementById("reset").addEventListener("click", function(){ setStep(0); });
+document.getElementById("total").textContent = STEPS.length;
+
+setStep(0);
+window.__viz = {
+  steps: STEPS,
+  go: setStep,
+  at: function(){ return {step: cur, state: STEPS[cur]}; },
+  ledger: function(){ return ledgerFor(cur); }
+};
+</script>
+</body>
+</html>
