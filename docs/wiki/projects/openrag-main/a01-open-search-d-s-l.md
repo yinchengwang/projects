@@ -124,7 +124,7 @@ refs:
 }
 ```
 
-多值时两个分支各自变成 `terms`，单值时各自是 `term`，形状对称。原因在索引历史里：`web_source_id` 是后加的字段。新建索引时它由 `INDEX_BODY` 明确声明成 `keyword`，`term` 直接命中；而在这个字段还不存在于 `INDEX_BODY` 的老索引上，写入时走的是动态映射，字符串字段被推断成 `text` 并自动长出一个 `.keyword` 子域——此时 `term` 打在 `web_source_id` 上会因为分词而匹配不到，打在 `web_source_id.keyword` 上才能精确命中。
+多值时两个分支各自变成 `terms`，单值时各自是 `term`，形状对称。原因在索引的两个世代里：`web_source_id` 在新索引上由 `INDEX_BODY` 明确声明成 `keyword`，`term` 直接命中；而在更早的索引上，这个字段没有出现在建索引的映射里，写入时走动态映射，字符串字段被推断成 `text` 并自动长出一个 `.keyword` 子域——此时 `term` 打在 `web_source_id` 上会因为分词而匹配不到，打在 `web_source_id.keyword` 上才能精确命中。变量名 `_MAPPING_COMPATIBLE_FILTER_FIELDS`（mapping 兼容）说的正是这件事：这个维度的过滤要同时兼容两种 mapping，配套测试的名字就叫「同时匹配当前与旧版 keyword mapping」。
 
 关键在于**两个分支同时发出去不会互相干扰**。在 `keyword` 映射的新索引上，`web_source_id.keyword` 这个子域并不存在，OpenSearch 对一个未映射字段的 `term` 查询不报错，只是匹配零条；`minimum_should_match: 1` 让整个 `bool` 由第一个分支决定。在老索引上反过来：第一个分支零条，第二个分支命中。一个子句同时兼容两种 mapping，代价是每次过滤多一个恒为零的分支。
 

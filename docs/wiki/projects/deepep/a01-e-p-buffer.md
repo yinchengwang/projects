@@ -368,7 +368,7 @@ torch.cuda.synchronize()
 
 ### 取舍三：会话期零拷贝，代价是所有权绑在删除器上
 
-`lb_storage` 是裸内存上的视图，`from_blob` 的删除器捕获 `shared_ptr` 保证生命周期。代价是这块内存的释放时机由"最后一个张量视图什么时候死"决定，而不是由 `destroy()` 决定；`destroy()` 里必须显式 `lb_storage = torch::Tensor()` 把最后一个引用放掉，否则对称内存在 `finalize()` 之后仍然被一个张量指着。
+`lb_storage` 是裸内存上的视图，`from_blob` 的删除器捕获 `shared_ptr` 保证"视图活着时内存不会被释放"。代价是这块内存的最后一个引用可能不是 `Context` 成员，而是某个被传出去的张量；`destroy()` 里显式 `lb_storage = torch::Tensor()` 就是为了不留一个指着已 `finalize` 内存的句柄。
 
 换成 materialize 时拷贝一份到普通张量会怎样：`lb_storage` 变成独立显存，LB 内核拿到的指针就不再是对称内存里的地址，`get_sym_ptr` 那套换算全部失效，红专家权重也就没法跨 rank 直写。**零拷贝在这里不是优化，是功能前提。**
 
@@ -380,7 +380,7 @@ torch.cuda.synchronize()
 
 ## 边界与常见误解
 
-**误解一：以为三段是 NVLink 缓冲、RDMA 缓冲和低延迟缓冲。** 这是 DeepEP v1 的 API 形态（那时 `Buffer` 收 `num_nvl_bytes` 与 `num_rdma_bytes` 两个长度，低延迟模式另有一套）。当前版本里三段是 **workspace / dispatch-combine 数据区 / LB 区**，C++ 类注释写得很直白：`[Workspace, dispatch/combine buffer, LB buffer]`。NVLink 与 RDMA 不再是两块内存，而是同一块数据区在两种拓扑下的不同布局——`is_scaleup_nvlink` 决定发送段长度是 0 还是 1 份。低延迟模式也已经并入统一接口，不再单独分配缓冲。
+**误解一：以为三段是 NVLink 缓冲、RDMA 缓冲和低延迟缓冲。** 本仓里搜不到 `num_nvl_bytes`、`num_rdma_bytes` 这类符号（README 写明 V1 连同 NVSHMEM 后端已整体移除），当前三段是 **workspace / dispatch-combine 数据区 / LB 区**，C++ 类注释写得很直白：`[Workspace, dispatch/combine buffer, LB buffer]`。NVLink 与 RDMA 不再是两块内存，而是同一块数据区在两种拓扑下的不同布局——`is_scaleup_nvlink` 决定发送段长度是 0 还是 1 份。高吞吐与低延迟两套 API 也已并进同一个 `EPBuffer`（README 的原话是 "High-throughput and low-latency APIs unified into a single `EPBuffer` interface"），共用这同一个 `buffer` 指针。
 
 **误解二：以为 `num_bytes` 是这次分配的总字节数。** 不是。它只是数据区长度，workspace 与 LB 区都不在里面。真正的对称内存长度是 `num_workspace_bytes + num_bytes + num_lb_bytes`，由 `Context` 的 `num_sym_bytes` 记住。`print_memory_usage` 会把三段分开报，就是因为它们不是一回事。
 

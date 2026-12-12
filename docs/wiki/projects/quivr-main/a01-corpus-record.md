@@ -63,7 +63,7 @@ resp, err := client.Accept(ctx, quivr.Command{
 
 - **Record 不跨 Corpus。** `records` 表的主键是 `(organization, id)`，唯一约束是 `(organization, corpus_id, namespace, record_key)`，外键要求 `(organization, corpus_id)` 在 `corpora` 里存在。因为 Record id 的哈希里含 `CorpusID`，把同一条稿子放进两个 Corpus 会得到两个完全不同的 Record id。这不是疏忽，而是「Corpus 是边界」的直接推论：一条 Record 的可见性由一个 Corpus 决定，跨 Corpus 复用会让「归档这个 Corpus」这个动作的语义变得含糊。
 - **Version 不带「它是不是当前版本」这个事实。** `Version` 结构体里没有 `IsCurrent` 字段。`Availability` 里有 `Current bool`（json `is_current`），但它是 `VersionStore` 在读取时**现算**的：`coalesce(r.current_version_id=v.id,false)`。所以一个 Version 对象被序列化出去之后，它对「当前性」的判断就过期了——当前性是 Record 的属性，不是 Version 的属性。
-- **Record 不保证 `current_version_id` 一定指向「最新提交的那个」。** 它指向的是**最新被投影成功、且仍是 desired 的那个**。写入 `current_version_id` 的两处代码都带条件：批量流水线里是 `if guard.desired == seg.VersionID`，服务投影里是 `WHERE (desired_version_id=$3 OR current_version_id=$3)`。所以一个提交成功、但向量还没建好的 Version，不会立刻变成 current。
+- **Record 不保证 `current_version_id` 一定指向「最新提交的那个」。** 它指向的是**最新被投影成功、且仍是 desired 的那个**。写入 `current_version_id` 的代码有三处，全都带条件：批量流水线里是 `if guard.desired == seg.VersionID`，`promoteCanonical` 里同样是 `if desired == seg.VersionID`，服务投影里是 `WHERE (desired_version_id=$3 OR current_version_id=$3)`。所以一个提交成功、但基线还没建好的 Version，不会立刻变成 current。
 - **三层身份都不管「内容里写了什么」。** `Digest` 只对 Manifest 与 Extensions 求哈希，它不解析正文、不判断语义。两篇正文完全不同但 Manifest 结构碰巧一样的稿子会撞在同一个 slot 上——这种情形在实践中不会发生（因为 Manifest 里带着正文），但代码层面没有任何语义校验在兜底。
 
 ### 上下游是谁
@@ -256,7 +256,7 @@ queueJournalClaim(guard, scope.Organization, "ingestion", c.Key)
 queueJournalClaim(guard, scope.Organization, "record", recordID)
 ```
 
-三把锁的层次是固定的：投影路由锁（共享）→ 幂等键 claim → Record claim。都是 advisory lock 且是事务级的，所以事务一结束自动释放。这个顺序不能换，注释里也写了「Separate statements preserve fresh READ COMMITTED snapshots after lock acquisition」——先拿锁再读，拿到的快照才是锁之后的。
+三把栅栏的层次是固定的：先是两把事务级 advisory 锁（投影路由锁 `projectionRoutingLock` 与 journal 模式锁 `journalModeLock`，都是 `pg_advisory_xact_lock_shared`），再是两处行级 `FOR UPDATE`（`journal_request_claims` 上的幂等键 claim、Record claim）。注释里写明了为什么用两个语句而不是一条：「Separate statements preserve fresh READ COMMITTED snapshots after lock acquisition」——先拿锁再读，拿到的快照才是锁之后的。
 
 拿锁之后是四个写：
 
@@ -333,9 +333,9 @@ WITH version AS (
 
 `insertPublicationBlobs` 在它之前跑，做的是 `INSERT INTO content_blobs VALUES(…) ON CONFLICT DO NOTHING`，并且**先按 SHA256 排序**再插——注释给了理由：「acquiring shared hash identities in the same order across publications to avoid avoidable cycles」。两个并发发布如果各自按自己的 Part 顺序去抢行锁，就可能互相等待。
 
-### 第十步：current_version_id 只在两个条件都成立时移动
+### 第十步：current_version_id 只在 desired 对得上时才移动
 
-这是三层身份里唯一会动的东西，所以它有两条互相独立的写路径，且都带条件：
+这是三层身份里唯一会动的东西，所以每一处写它都带条件。三条路径的写法不同：
 
 **批量流水线**（`ingestion_pipeline.go`）：
 
@@ -346,13 +346,22 @@ if guard.desired == seg.VersionID {
 }
 ```
 
+**`promoteCanonical`**（`searchable.go`）：
+
+```go
+writes.Queue(`UPDATE record_versions SET baseline_ready=true,processing='idle',error_code='',retrieval_ready_at=`+firstStep("retrieval_ready_at")+` WHERE organization=$1 AND id=$2`, org, seg.VersionID)
+if desired == seg.VersionID {
+    writes.Queue(`UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2`, org, recordID, seg.VersionID)
+}
+```
+
 **服务投影**（`serving_projection.go`）：
 
 ```go
 UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2 AND (desired_version_id=$3 OR current_version_id=$3)
 ```
 
-两处的语义不同但方向一致：前者要求「本次建好基线的 Version 就是 desired」，后者允许「它已经是 current」时重复设置（幂等）。共同点是**都要求这个 Version 的基线已经就绪**——`baseline_ready=true` 与 `current_version_id=` 在同一个 batch 里。
+三处的语义不同但方向一致：前两处要求「本次建好基线的 Version 就是 desired」，第三处把「已经等于 desired」与「已经是 current」都放行，所以对同一个 Version 重复投影是幂等的。共同点是**基线就绪与指针移动在同一个 batch 里**——`baseline_ready=true` 与 `current_version_id=` 要么一起提交，要么一起回滚。
 
 所以 `desired_version_id` 与 `current_version_id` 是两个不同的进度标记：`desired` 在**接受**时前进（`if content.NewerPosition(c.Position, position)` 成立时那条 UPDATE），`current` 在**基线就绪**时追上去。中间这个窗口里，一条 Record 的 desired 指向新 Version、current 还指着旧 Version，而 `Availability.State` 与 `Searchable` 会把这件事报出来。
 

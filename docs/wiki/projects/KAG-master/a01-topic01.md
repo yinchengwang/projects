@@ -99,7 +99,7 @@ refs:
 | 左侧 | 实现位置 | 右侧是 Component 时 | 右侧是 None 时 |
 |---|---|---|---|
 | `Component`（如一个 reader 实例） | `knext/common/base/component.py` | 新建 `DiGraph`，加 `self`、加 `o`、加边，返回 `Chain(dag)` | `return self`（还是那个组件，**不是链**） |
-| `Chain`（已有 DAG 的中间产物） | `knext/common/base/chain.py` | 复制 `self.dag`，从所有出度为 0 的节点连边到 `o`，返回 `Chain(dag)` | `dag_list.append(o.dag)`（`None` 没有 `.dag`，会抛 `AttributeError`） |
+| `Chain`（已有 DAG 的中间产物） | `knext/common/base/chain.py` | 复制 `self.dag`，从所有出度为 0 的节点连边到 `o`，返回 `Chain(dag)` | `return self`（仍是 `Chain`）；但传 `[None]` 这种"非空列表里含空值"时，循环里 `o.dag` 会抛 `AttributeError` |
 
 `Component.__rshift__` 是"起手"：第一次拼接必须由它把左侧的裸组件变成一张图。`Chain.__rshift__` 是"续接"：从第二跳开始，左侧已经是 `Chain`，它复制一份现有 DAG 再加边——**注意是复制，不是原地改**。这意味着每条中间链对象都是不可变的，`build()` 里的每一行 `chain = chain >> x` 都在丢弃上一条链、留下一张新图。
 
@@ -119,7 +119,7 @@ refs:
 
 `BuilderMain.get_runner()` 只做一件事：把 `self.config["kag_builder_pipeline"]` 交给 `BuilderChainStreamRunner.from_config(...)`。runner 的构造参数里有两个关键标注——`scanner: ScannerABC` 和 `chain: KAGBuilderChain`。`create_kwargs` 看到标注后调 `construct_arg`，而 `construct_arg` 的第一条判断是 `hasattr(annotation, "from_config")`；`KAGBuilderChain` 继承自 `Registrable`，所以命中，于是执行 `KAGBuilderChain.from_config(config)`。
 
-`from_config` 里第一步是 `choice = params.pop("type", default_choice)`。`KAGBuilderChain` 自己没有 `default_implementation`（三个子类里没有一个带 `as_default=True`），所以 `default_choice` 是 `None`；缺 `type` 时 `choice` 也是 `None`，代码会走 `if choice is None: subclass, constructor_name = cls, None` —— **退化成实例化基类本身**，而基类要跑的是 `BuilderChainABC.build` 那个 `abstractmethod`，实际会在别处以更难看的方式炸掉。所以"`type` 不是可选的"这件事，没有一行显式校验在兜，只是失败得晚一点。
+`from_config` 里第一步是 `choice = params.pop("type", default_choice)`。`KAGBuilderChain` 自己没有 `default_implementation`（三个子类里没有一个带 `as_default=True`），所以 `default_choice` 是 `None`；缺 `type` 时 `choice` 也是 `None`，代码会走 `if choice is None: subclass, constructor_name = cls, None` —— **退化成实例化基类本身**。而 `build` 在 `BuilderChainABC` 上是 `abstractmethod`、`KAGBuilderChain` 没有实现它，于是这一步直接以 `TypeError`（不能实例化抽象类）失败。失败得很早，但错误信息里不会出现"你少了 type"这句话。
 
 选到子类之后，`from_config` 递归调 `retyped_subclass.from_config(params, constructor_to_call=subclass, ...)`，`constructor_to_inspect` 变成子类的 `__init__`，接着把剩余的字典交给 `create_kwargs`。
 
@@ -250,9 +250,9 @@ return chain
 
 **误解二：以为 `build()` 一定会被执行。** 非结构化链自己重写了 `invoke()`，其中没有 `build()` 调用。默认 runner 走的就是这个重写版本，所以对 `unstructured_builder_chain` 而言，`reader >> splitter >> ...` 那几行代码**一次都不会跑**；它只在有人显式调 `KAGBuilderChain.invoke` 时才生效。
 
-**误解三：以为 `reader >> None` 会得到一条链。** 实际 `Component.__rshift__` 在右操作数为空时 `return self`，返回的是**那个组件本身**。如果 `splitter` 缺省、同时又没有 extractor，`build()` 的返回值就是一个 `ReaderABC` 实例而不是 `Chain`，随后任何 `.dag` 访问都会 `AttributeError`。这是"缺省不留断点"这条说法的一个真实缺口。
+**误解三：以为 `reader >> None` 会得到一条链。** 实际 `Component.__rshift__` 在右操作数为空时 `return self`，返回的是**那个组件本身**。所以如果 `splitter`、`extractor`、`vectorizer`、`post_processor`、`writer` 全部缺省，`build()` 的返回值就是一个 `ReaderABC` 实例而不是 `Chain`，随后 `KAGBuilderChain.invoke` 里的 `chain.dag` 会 `AttributeError`。只要还剩任意一个可选组件接在 `reader` 之后，返回值就又是 `Chain` 了——这条缺口的触发条件是"整条链只有 reader"。
 
-**误解四：以为 `>>` 连接的是列表。** 实际每次 `>>` 都返回一个**新的 `Chain`**，其 `.dag` 是复制旧图后加边得到的。所以 `build()` 里 `chain = chain >> x` 不是在往一个数组里 push，而是在替换整张图；也因此"顺序"来自图的连边关系，而不是来自代码书写的先后。
+**误解四：以为 `>>` 连接的是列表。** 实际每次有效拼接都返回一个**新的 `Chain`**，其 `.dag` 是复制旧图后加边得到的（右操作数为空时是个例外，那时原样返回左侧、不产生新对象）。所以 `build()` 里 `chain = chain >> x` 不是在往一个数组里 push，而是在替换整张图；也因此"顺序"来自图的连边关系，而不是来自代码书写的先后。
 
 **误解五：以为配置里写错字段名会报错。** 实际只会得到一条 `logger.warn("These params are not used for constructing ...")`。拼错的键会被 `**kwargs` 接收（`BuilderComponent.__init__` 带 `**kwargs`），然后落在 `self.kwargs` 里再也不被使用；缺一个必填项才会以 `TypeError` 失败。
 
