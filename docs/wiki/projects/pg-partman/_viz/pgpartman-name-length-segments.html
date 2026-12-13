@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>父表名、_p 标记与后缀的三段拼接：字节预算怎么在父名上花掉</title>
+<!-- viz: project=pg_partman feature=check-name-length
+     source: sql/functions/check_name_length.sql#check_name_length
+     source: sql/functions/check_name_length.sql#v_suffix
+     source: sql/functions/create_partition_time.sql#v_partition_suffix
+     kind: array-segments
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --accent:#176b55;--warn:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+  svg{display:block;width:100%;height:auto;max-width:1040px}
+  .seg text{font-size:11px;font-family:Consolas,monospace}
+  .ruler line{stroke:#e6efed;stroke-width:1}
+  .ruler text{font-size:9px;fill:#93a5a2;font-family:Consolas,monospace}
+  .limit{stroke:var(--warn);stroke-width:1.5;stroke-dasharray:5 4}
+  .limitlab{font-size:10px;fill:var(--warn);font-weight:700}
+  .rowlab{font-size:10.5px;fill:#7b8f8b}
+  .rowlab b{fill:#3d5457}
+  .ctl{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         background:#fff;color:#3d5457;padding:3px 11px;cursor:pointer}
+  button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .steps{font-size:10.5px;color:#7b8f8b;margin-left:auto;font-family:Consolas,monospace}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 14px;min-height:112px;max-width:1040px;font-size:12.5px}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;font-size:13px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 6px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:7px;font-size:10.5px;color:#7b8f8b}
+  code{font-family:Consolas,monospace;background:#eaf2f0;padding:0 3px;border-radius:3px}
+  .pick{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+</style>
+</head>
+<body>
+<h2>同一条名字在字节轴上的三段：父名 / _p / 后缀</h2>
+<div class="sub">横轴是字节，红虚线是 <b>63</b>（<code>NAMEDATALEN - 1</code>）。三行分别是乐观拼接、反向拼接的中间态、实际入库；换父名与后缀看预算怎么被花掉。</div>
+
+<svg viewBox="0 0 1040 470" id="svg">
+  <g class="ruler" id="ruler"></g>
+  <text class="rowlab" x="16" y="66">① 乐观拼接 <tspan style="font-family:Consolas,monospace">p_object_name || v_suffix</tspan></text>
+  <g class="seg" id="segOpt"></g>
+  <text class="rowlab" x="16" y="176">② 反向拼接 <tspan style="font-family:Consolas,monospace">(v_suffix || p_object_name)::name</tspan></text>
+  <g class="seg" id="segRev"></g>
+  <text class="rowlab" x="16" y="286">③ 实际入库 <tspan style="font-family:Consolas,monospace">substr(...) || v_suffix</tspan></text>
+  <g class="seg" id="segReal"></g>
+  <g id="ledger"></g>
+</svg>
+
+<div class="pick" id="pick"></div>
+
+<div class="ctl">
+  <button id="bPrev">上一步</button>
+  <button id="bNext" class="on">下一步</button>
+  <button id="bReset">换个场景</button>
+  <span class="steps" id="steps"></span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<script>
+var X0 = 108, PXB = 11.6, MAXB = 63;
+
+var CASES = [
+  {id:"ascii-short", label:"英文短名 + 日后缀", segs:[
+      {t:"orders_archive", kind:"parent", bytes:14},
+      {t:"_p", kind:"mark", bytes:2},
+      {t:"20240101", kind:"suffix", bytes:8}]},
+  {id:"ascii-long", label:"英文长名 + 秒级后缀", segs:[
+      {t:"event_stream_for_analytics_pipeline_archive", kind:"parent", bytes:44},
+      {t:"_p", kind:"mark", bytes:2},
+      {t:"20240101_000000", kind:"suffix", bytes:15}]},
+  {id:"ascii-over", label:"英文 60 字节名（超限）", segs:[
+      {t:"event_stream_for_analytics_pipeline_archive_primary_v2", kind:"parent", bytes:60},
+      {t:"_p", kind:"mark", bytes:2},
+      {t:"20240101_000000", kind:"suffix", bytes:15}]},
+  {id:"cjk-fit", label:"16 汉字父名 + 日后缀", segs:[
+      {t:"订单归档表华东区域历史数据明细表", kind:"parent", bytes:48},
+      {t:"_p", kind:"mark", bytes:2},
+      {t:"20240101", kind:"suffix", bytes:8}]},
+  {id:"cjk-over", label:"16 汉字父名 + 秒级后缀", segs:[
+      {t:"订单归档表华东区域历史数据明细表", kind:"parent", bytes:48},
+      {t:"_p", kind:"mark", bytes:2},
+      {t:"20240101_000000", kind:"suffix", bytes:15}]},
+  {id:"default", label:"默认分区（无 _p）", segs:[
+      {t:"event_stream_for_analytics_pipeline_archive", kind:"parent", bytes:44},
+      {t:"_default", kind:"suffix", bytes:8}]}
+];
+
+var STEPS = {
+  "ascii-short": [
+    {t:"三段拼接", k:"14 + 2 + 8 = 24 字节", b:"远不到 63。函数只做一次拼接就返回，<code>::name</code> 探测那行连分支都不进。"},
+    {t:"预算", k:"上限 63 − 后缀 10 = 53", b:"可用预算 53 字节（含 <code>_p</code> 与后缀），父名只用 14，剩下 39 字节闲在那里。<div class=grp>空闲预算是好事：父名以后改长一点点，命名规则不用切换。</div>"},
+    {t:"探测", k:"24 &lt; 63，未截断", b:"<code>v_new_name::name</code> 转换结果与原文相同，比较为假，跳过重活。"},
+    {t:"结果", k:"orders_archive_p20240101", b:"恒等映射。运维在 <code>\\dt</code> 里看到的这个名字，与代码里拼出来的逐字相同。"}
+  ],
+  "ascii-long": [
+    {t:"三段拼接", k:"44 + 2 + 15 = 61 字节", b:"差 2 字节到上限。这是最容易出事的区间：今天刚好，明天换个更细的间隔就超。"},
+    {t:"预算", k:"上限 63 − 后缀 15 = 48", b:"父名可用 48 字节，现在用 44，还能再长 4 个字符。"},
+    {t:"探测", k:"61 &lt; 63，未截断", b:"仍走乐观路径。此时父名与后缀已几乎顶满，任何一处加长都会翻转行为。"},
+    {t:"结果", k:"event_stream_..._archive_p20240101_000000", b:"61 字节。这张表之后再改父名，会产生与它名字形态不同的新子表。"}
+  ],
+  "ascii-over": [
+    {t:"三段拼接", k:"60 + 2 + 15 = 77 字节", b:"超了 14 字节。乐观拼接先得到这个 77 字节的字符串，然后才被探测到。"},
+    {t:"反向拼接", k:"v_suffix || p_object_name", b:"顺序倒过来：<code>_p20240101_000000</code> 在头部、父名在后，整体转 <code>name</code>，从尾部裁到 63 字节。"},
+    {t:"裁到哪", k:"63 − 17 = 46 字节留给父名", b:"父名 60 字节里只留前 46 个字符（纯 ASCII，46 字符 = 46 字节）。"},
+    {t:"substr", k:"length(v_suffix) + 1 = 18", b:"从第 ② 行的结果里切掉头部 17 个字符的后缀，留下 46 字符的父名前缀。"},
+    {t:"回拼", k:"46 + 17 = 63", b:"父名前缀 || 后缀。后缀完整，父名丢了后 14 个字符。"},
+    {t:"结果", k:"event_stream_for_analytics_pipeline_archi_p20240101_000000", b:"63 字节顶满。父名末尾的 <code>ve</code> 被削掉——它恰好是区分度最高的部分。"}
+  ],
+  "cjk-fit": [
+    {t:"三段拼接", k:"48 + 2 + 8 = 58 字节", b:"16 个汉字占 48 字节，<code>_p</code> 与后缀 10 字节，还差 5 字节到上限。"},
+    {t:"预算", k:"上限 63 − 后缀 10 = 53", b:"父名可用 53 字节，能装 17 个汉字（51 字节）。现在 16 个，安全。"},
+    {t:"探测", k:"58 &lt; 63，未截断", b:"多字节不影响判定——<code>::name</code> 比较的是文本，不是长度。"},
+    {t:"结果", k:"订单归档表华东区域历史数据明细表_p20240101", b:"58 字节。中文父名字符数少，但字节预算是同字符数英文的三倍。"}
+  ],
+  "cjk-over": [
+    {t:"三段拼接", k:"48 + 2 + 15 = 65 字节", b:"超了 2 字节。只多 2 字节，却要动整条命名规则。"},
+    {t:"反向拼接", k:"_p20240101_000000 || 父名", b:"后缀 17 字节被保护在头部，转 <code>name</code> 后从尾部裁到 63。"},
+    {t:"裁到哪", k:"63 − 17 = 46 字节留给父名", b:"46 字节放不下 16 个汉字（48 字节），只能放 15 个（45 字节）。<b>第 16 个汉字被整个丢掉，而不是劈一半</b>。"},
+    {t:"substr", k:"length(v_suffix) + 1 = 18", b:"后缀全是 ASCII，字符数 17 = 字节数 17，所以起点是 18。"},
+    {t:"回拼", k:"45 + 17 = 62，不是 63", b:"那 1 个字节装不下第 16 个汉字，<code>pg_mbcliplen</code> 宁可浪费也不劈字符。"},
+    {t:"结果", k:"订单归档表华东区域历史数据明细_p20240101_000000", b:"62 字节。比同字节数的英文名更容易触到截断，且裁切点不落在整齐位置。"}
+  ],
+  "default": [
+    {t:"两段拼接", k:"44 + 8 = 52 字节", b:"只有两段：<code>p_table_partition := FALSE</code>，没有 <code>_p</code>。"},
+    {t:"预算", k:"上限 63 − 后缀 8 = 55", b:"可用 55 字节，父名 44，安全。"},
+    {t:"探测", k:"52 &lt; 63，未截断", b:"默认分区走同一条普通路径，不是另一套逻辑。"},
+    {t:"结果", k:"event_stream_..._archive_default", b:"名字里没有 <code>_p</code>。默认分区不覆盖具体区间，所以不带那个标记。"}
+  ]
+};
+
+var caseIdx = 0, stepIdx = 0;
+
+function bytesOf(segs){ return segs.reduce(function(a,s){return a + s.bytes;},0); }
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
+function tailBytes(segs){ return bytesOf(segs.slice(1)); }
+
+function paintRuler(){
+  var out = "";
+  for (var b = 0; b <= 70; b += 5){
+    var x = X0 + b * PXB;
+    out += '<line x1="'+x+'" y1="42" x2="'+x+'" y2="300"/>';
+    out += '<text x="'+x+'" y="332" text-anchor="middle">'+b+'</text>';
+  }
+  out += '<line class="limit" x1="'+(X0+MAXB*PXB)+'" y1="36" x2="'+(X0+MAXB*PXB)+'" y2="300"/>';
+  out += '<text class="limitlab" x="'+(X0+MAXB*PXB+6)+'" y="34">63 字节上限</text>';
+  document.getElementById("ruler").innerHTML = out;
+}
+
+function block(x, y, w, lab, kind, fade){
+  var fill  = kind === "parent" ? "#dcebe4" : (kind === "mark" ? "#fdf3e7" : "#e6ecfa");
+  var stroke= kind === "parent" ? "#8fbfa8" : (kind === "mark" ? "#d9b98a" : "#9aa9d6");
+  var ww = Math.max(w, 3);
+  var out = '<g opacity="'+(fade ? 0.28 : 1)+'">'
+    + '<rect x="'+x+'" y="'+y+'" width="'+ww+'" height="40" rx="3" fill="'+fill+'" stroke="'+stroke+'" stroke-width="1.2"/>';
+  if (ww > 32){
+    out += '<text x="'+(x+ww/2)+'" y="'+(y+24)+'" text-anchor="middle" fill="#1b3a34">'+esc(lab)+'</text>';
+  }
+  out += '</g>';
+  return out;
+}
+
+/* 普通一行：原样三段 */
+function drawPlain(gid, y, segs, fadeAll){
+  var out = "", x = X0;
+  segs.forEach(function(s){
+    var w = s.bytes * PXB;
+    out += block(x, y, w, s.t, s.kind, fadeAll);
+    x += w;
+  });
+  document.getElementById(gid).innerHTML = out;
+}
+
+/* 反向拼接中间态：后缀在头部，父名被裁，尾部边界就是 63 */
+function drawReverse(gid, y, segs, show){
+  var out = "", x = X0;
+  if (!show){
+    document.getElementById(gid).innerHTML =
+      '<text x="'+X0+'" y="'+(y+26)+'" style="font-size:11px;font-family:Consolas,monospace;fill:#a8b8b5">'
+      + '（只在超限时执行）</text>';
+    return;
+  }
+  var tail = segs.slice(1), parent = segs[0];
+  var tb = tailBytes(segs);
+  var keepBytes = MAXB - tb;
+  var perChar = parent.bytes / parent.t.length;
+  var keepChars = Math.floor(keepBytes / perChar);
+  var used = Math.round(keepChars * perChar);
+
+  tail.forEach(function(s){
+    var w = s.bytes * PXB;
+    out += block(x, y, w, s.t, s.kind, false);
+    x += w;
+  });
+  out += block(x, y, used * PXB, parent.t.slice(0, keepChars), "parent", false);
+  x += used * PXB;
+  var lost = parent.bytes - used;
+  var lw = Math.max(lost * PXB, 3);
+  out += '<rect x="'+x+'" y="'+y+'" width="'+lw+'" height="40" rx="3" fill="none" '
+       + 'stroke="#d98f6a" stroke-width="1" stroke-dasharray="4 3"/>';
+  out += '<text x="'+(x+lw/2)+'" y="'+(y+56)+'" text-anchor="middle" '
+       + 'style="font-size:9.5px;fill:#c8705c">被 namein 裁掉 '+lost+' 字节</text>';
+  document.getElementById(gid).innerHTML = out;
+}
+
+/* 实际入库：父名前缀 + 后缀 */
+function drawReal(gid, y, segs, truncate){
+  var out = "", x = X0;
+  var parent = segs[0], tail = segs.slice(1);
+  var tb = tailBytes(segs);
+  var keepBytes = MAXB - tb;
+  var perChar = parent.bytes / parent.t.length;
+  var keepChars = Math.floor(keepBytes / perChar);
+  var used = Math.round(keepChars * perChar);
+
+  if (!truncate){
+    segs.forEach(function(s){
+      var w = s.bytes * PXB;
+      out += block(x, y, w, s.t, s.kind, false);
+      x += w;
+    });
+    document.getElementById(gid).innerHTML = out;
+    return;
+  }
+  out += block(x, y, used * PXB, parent.t.slice(0, keepChars), "parent", false);
+  x += used * PXB;
+  var lost = parent.bytes - used;
+  var lw = Math.max(lost * PXB, 3);
+  out += '<rect x="'+x+'" y="'+y+'" width="'+lw+'" height="40" rx="3" fill="none" '
+       + 'stroke="#d98f6a" stroke-width="1" stroke-dasharray="4 3"/>';
+  x += lw;
+  tail.forEach(function(s){
+    var w = s.bytes * PXB;
+    out += block(x, y, w, s.t, s.kind, false);
+    x += w;
+  });
+  document.getElementById(gid).innerHTML = out;
+}
+
+function paintLedger(rawTotal, tb, over, showReal){
+  var parent = rawTotal - tb;
+  var keepBytes = MAXB - tb;
+  var kept = over && showReal ? keepBytes : parent;
+  var cells = [
+    ["乐观拼接总长", rawTotal + " 字节", over ? "超限 " + (rawTotal - MAXB) + " 字节" : "未超限"],
+    ["后缀（含 _p）", tb + " 字节", "一寸不动"],
+    ["父名可占", keepBytes + " 字节", "63 − 后缀"],
+    ["父名实占", (over && showReal ? "≤" + keepBytes : parent) + " 字节", over && showReal ? "多字节时少 1–2 字节" : "原样"],
+    ["入库总长", (over && showReal ? "≤63" : rawTotal) + " 字节", "合法"]
+  ];
+  var out = "";
+  cells.forEach(function(c, i){
+    var x = 108 + i * 186;
+    out += '<rect x="'+(x-8)+'" y="356" width="176" height="74" rx="6" fill="#f7faf9" stroke="#e0e9e7"/>';
+    out += '<text x="'+x+'" y="378" style="font-size:9.5px;fill:#93a5a2">'+c[0]+'</text>';
+    out += '<text x="'+x+'" y="400" style="font-size:13px;font-family:Consolas,monospace;fill:#1b3a34;font-weight:600">'+c[1]+'</text>';
+    out += '<text x="'+x+'" y="419" style="font-size:9px;fill:#a8b8b5">'+c[2]+'</text>';
+  });
+  document.getElementById("ledger").innerHTML = out;
+}
+
+function render(){
+  var c = CASES[caseIdx];
+  var segs = c.segs;
+  var tb = tailBytes(segs);
+  var rawTotal = bytesOf(segs);
+  var over = rawTotal > MAXB;
+  /* 超限场景：step 0 只画乐观拼接；step>=1 出现中间态与入库形态 */
+  var showRev = over && stepIdx >= 1;
+  var showReal = !over || stepIdx >= 1;
+
+  drawPlain("segOpt", 66, segs, over && stepIdx >= 1);
+  drawReverse("segRev", 176, segs, showRev);
+  drawReal("segReal", 286, segs, over && stepIdx >= 1);
+  paintLedger(rawTotal, tb, over, showReal);
+
+  var script = STEPS[c.id];
+  var s = script[Math.min(stepIdx, script.length - 1)];
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.t + '</span>'
+    + '<div class="meta">' + s.k + '</div>'
+    + '<div>' + s.b + '</div>';
+  document.getElementById("steps").textContent =
+    c.label + " · 第 " + (Math.min(stepIdx, script.length - 1) + 1) + " / " + script.length + " 步";
+
+  Array.prototype.forEach.call(document.querySelectorAll("#pick button"), function(b, i){
+    b.classList.toggle("on", i === caseIdx);
+  });
+}
+
+function stepCount(){ return STEPS[CASES[caseIdx].id].length; }
+
+document.getElementById("bNext").addEventListener("click", function(){
+  stepIdx = (stepIdx + 1) % stepCount(); render();
+});
+document.getElementById("bPrev").addEventListener("click", function(){
+  stepIdx = (stepIdx - 1 + stepCount()) % stepCount(); render();
+});
+document.getElementById("bReset").addEventListener("click", function(){
+  caseIdx = (caseIdx + 1) % CASES.length; stepIdx = 0; render();
+});
+
+var pick = document.getElementById("pick");
+CASES.forEach(function(c, i){
+  var b = document.createElement("button");
+  b.textContent = c.label;
+  b.addEventListener("click", function(){ caseIdx = i; stepIdx = 0; render(); });
+  pick.appendChild(b);
+});
+
+paintRuler();
+render();
+
+window.__viz = {
+  cases: CASES.map(function(c){ return c.id; }),
+  limit: MAXB,
+  bytes: function(id){
+    var c = CASES.filter(function(x){ return x.id === id; })[0];
+    return c ? bytesOf(c.segs) : null;
+  },
+  pick: function(i){ if (i >= 0 && i < CASES.length){ caseIdx = i; stepIdx = 0; render(); } return CASES[caseIdx].id; },
+  go: function(i){ var n = stepCount(); stepIdx = ((i % n) + n) % n; render(); return stepIdx; },
+  state: function(){ return { case: CASES[caseIdx].id, step: stepIdx, steps: stepCount() }; }
+};
+</script>
+</body>
+</html>

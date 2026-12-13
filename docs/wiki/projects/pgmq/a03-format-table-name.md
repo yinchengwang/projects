@@ -59,7 +59,7 @@ ERROR:  queue name contains invalid characters: $, ;, --, or '
 
 pgmq 的整个存储模型是"一个队列 = 两个真实表 + 一组派生对象"，而表名是运行时算出来的，不是编译期写死的。`create`、`send`、`read`、`pop`、`archive`、`drop_queue`、`metrics` 这些函数的第一个参数都是队名文本，它们必须在函数体里把这个文本变成一个标识符，再拼进一条动态 SQL。**这个"文本变标识符"的动作只允许有一个实现**，否则每个函数都会长出自己的一份大小写规则、自己的一套字符检查，最后没人知道 `'Orders'` 到底指向哪张表。
 
-所以 `format_table_name` 的第一个职责不是安全，而是**一致性**：全仓 30 多处需要表名的地方都调它，于是"队名到基名"这个映射只有一个定义。它把 `prefix` 也做成参数，是因为同一套规则要同时服务队列表（`'q'`）和归档表（`'a'`）——两者必须逐字符同构，否则 `archive` 写入的归档表和 `drop_queue` 要删的归档表可能不是同一张。
+所以 `format_table_name` 的第一个职责不是安全，而是**一致性**：`pgmq.sql` 里 35 处需要表名的地方都调它（36 次出现，扣掉它自己的 `CREATE FUNCTION` 那一行），于是"队名到基名"这个映射只有一个定义。它把 `prefix` 也做成参数，是因为同一套规则要同时服务队列表（`'q'`）和归档表（`'a'`）——两者必须逐字符同构，否则 `archive` 写入的归档表和 `drop_queue` 要删的归档表可能不是同一张。
 
 第二个职责才是**早失败**。四个危险序列一旦拼进 `EXECUTE` 的字符串，出错位置会离调用点很远：可能是 `CREATE TABLE` 语法错误，可能是 `--` 把后半句注释掉产生一条"看起来成功"的诡异语句。正则把它挡在函数入口，报错文本直接点名是哪四个字符，调用方一眼能改。
 
@@ -87,7 +87,7 @@ pgmq 的整个存储模型是"一个队列 = 两个真实表 + 一组派生对�
 
 | 函数 | 签名 | 返回 | 检查什么 | 谁调用 |
 |---|---|---|---|---|
-| `format_table_name` | `(queue_name text, prefix text)` | `text`（裸表名，小写） | 四个危险序列 | 30 多处，几乎所有函数 |
+| `format_table_name` | `(queue_name text, prefix text)` | `text`（裸表名，小写） | 四个危险序列 | 35 处，几乎所有函数 |
 | `validate_queue_name` | `(queue_name TEXT)` | `void` | 仅 `length > 47` | 三个 `create_*` |
 | `acquire_queue_lock` | `(queue_name TEXT)` | `void` | 无（只算哈希） | 三个 `create_*` 与 `drop_queue` |
 
@@ -108,7 +108,7 @@ pgmq 的整个存储模型是"一个队列 = 两个真实表 + 一组派生对�
 
 ### 派生名的长度预算
 
-一个队名在库里会长出至少九个名字。47 这个数字来自其中最长的那一个：
+一个队名在库里会长出至少九个名字。47 这个数字来自其中最长的那两个——它们都是 63 字节，一个顶格的是 SQL 侧引用的，另一个是 Rust 侧引用的：
 
 | 派生名 | 拼法 | 前缀长度 | 名字 47 字符时总长 |
 |---|---|---|---|
@@ -122,9 +122,9 @@ pgmq 的整个存储模型是"一个队列 = 两个真实表 + 一组派生对�
 | 归档默认分区 | `<atable>_default` | 10 | 57 |
 | pg_partman 模板名 | `template_pgmq_q_<name>` | 16 | **63** |
 
-两行加粗的 63 正好顶到 `NAMEDATALEN - 1`。前一行的 16 是 `archived_at_idx_`（`archived`8 + `_`1 + `at`2 + `_idx_`5 = 16），后一行的 16 是 `template_`（9）+ `pgmq_`（5）+ `q_`（2）= 16。**这是两个不同的 16，只是长度碰巧相等。**
+两行加粗的 63 正好顶到 `NAMEDATALEN - 1`。前一行的 16 是 `archived_at_idx_`（`archived` 8 + `_` 1 + `at` 2 + `_idx_` 5 = 16），后一行的 16 是 `template_`（9）+ `pgmq_`（5）+ `q_`（2）= 16。**这是两个不同的 16，只是长度碰巧相等。**
 
-SQL 侧的注释算的是后一行（分区模板名，因为 `pg_partman` 会拿它当 `create_parent` 的 parent 表名去建子分区）；Rust 侧的 `MAX_PGMQ_QUEUE_LEN` 算的是前一行：
+SQL 侧的注释算的是后一行：pg_partman 给父表建的模板表名形如 `template_<schema>_<table>`，对 `pgmq.q_my_queue` 就是 `template_pgmq_q_my_queue`，前缀 16 字节；Rust 侧的 `MAX_PGMQ_QUEUE_LEN` 算的是前一行。
 
 ```text
 const NAMEDATALEN: usize = 64;               // pg_config_manual.h 的默认值
@@ -186,13 +186,13 @@ END IF;
 
 所以这条正则的定位是**给常见错误一句人话**，不是安全边界。安全边界在下一层。
 
-### 第三步：`%I` 才是真正的注入防线，而且用了三十多处
+### 第三步：`%I` 才是真正的注入防线，全文出现 85 次
 
-`FORMAT` 的格式说明符里，`%I` 处理标识符（等价于 `quote_ident`），`%L` 处理字面量（等价于 `quote_nullable`），`%s` 是裸拼接（不做任何转义）。危险的只有 `%s`。在当前的 `pgmq.sql` 里，`%s` 只出现四次：两处是 `p_premake := %s`（`premake` 是 int），两处是 `RAISE NOTICE 'Table %s ...'`（只进日志文本）。**没有任何一个标识符位置用 `%s`。**
+`FORMAT` 的格式说明符里，`%I` 处理标识符（等价于 `quote_ident`），`%L` 处理字面量（等价于 `quote_nullable`），`%s` 是裸拼接（不做任何转义）。危险的只有 `%s`。在当前的 `pgmq.sql` 里，`%I` 出现 85 次、`%L` 30 次，而 `%s` 只有 4 次：两处是 `p_premake := %s`（`premake` 是 int），两处是 `RAISE NOTICE 'Table %s ...'`（只进日志文本）。**没有任何一个标识符位置用 `%s`。**
 
 反过来看标识符位置：`FROM pgmq.%I`、`UPDATE pgmq.%I m`、`DELETE FROM pgmq.%I`、`INSERT INTO pgmq.%I (...)`、`CREATE TABLE IF NOT EXISTS pgmq.%I`、`CREATE INDEX IF NOT EXISTS %I ON pgmq.%I`、`CREATE UNIQUE INDEX ... ON pgmq.%I`、`DROP TABLE IF EXISTS pgmq.%I`、`TRUNCATE TABLE pgmq.%I`、`GRANT SELECT (...) ON pgmq.%I TO pg_monitor`、`ALTER TABLE ... ON pgmq.%I`、`CREATE TRIGGER ... ON pgmq.%I`、`pgmq.%I.create_parent(...)`、`UPDATE %I.part_config ...`。
 
-历史上不是这样的。1.4.0–1.4.1 的 `create_partitioned` 里，分区列是用 `%s` 拼的：`CREATE TABLE IF NOT EXISTS pgmq.%I (...) PARTITION BY RANGE (%s)` 与 `CREATE INDEX IF NOT EXISTS %I ON pgmq.%I (%s)`。`partition_col` 的值来自 `_get_partition_col(partition_interval)`，是内部常量而非用户输入，所以 `%s` 当时没有可利用面——但这正好说明"`%s` 只在确定是内部常量时才安全"，而这个判断必须每个调用点各自做对。当前版本已全部收成 `%I`。
+历史上不是这样的。1.4.0–1.4.1 的 `create_partitioned` 里，分区列是用 `%s` 拼的：`CREATE TABLE IF NOT EXISTS pgmq.%I (...) PARTITION BY RANGE (%s)` 与 `CREATE INDEX IF NOT EXISTS %I ON pgmq.%I (%s)`。`partition_col` 来自 `_get_partition_col(partition_interval)`，返回值只有 `'msg_id'` 与 `'enqueued_at'` 两个字面量之一，与用户输入无关，所以 `%s` 当时没有可利用面——但这正好说明"`%s` 只在确定是内部常量时才安全"，而这个判断必须每个调用点各自做对。当前版本已全部收成 `%I`。
 
 还有一个更隐蔽的位置：`to_regclass(FORMAT('pgmq.%I', qtable || '_vt_idx'))`。`to_regclass` 接受的是**文本形式的名字**，它对 `%I` 的引号是敏感的——`to_regclass('pgmq."q_cat-dog_vt_idx"')` 能找到那个带连字符的索引，`to_regclass('pgmq.q_cat-dog_vt_idx')` 则会解析失败或解析成别的东西。这里用 `%I` 不是防注入，是**必须**：不带引号的裸串根本解析不出正确的名字。
 
@@ -219,9 +219,21 @@ END IF;
 
 ### 第五步：函数头的 `SET search_path` 是第二道非注入防线
 
-每个函数都以 `SET search_path = pg_catalog, pg_temp` 结尾。这一句和队名没关系，但它决定了 `format_table_name` 里那两个裸函数名 `lower` 与 `FORMAT` 解析到谁。
+`pgmq.sql` 里 78 个函数声明中有 76 个以 `SET search_path = pg_catalog, pg_temp` 结尾。这一句和队名没关系，但它决定了 `format_table_name` 里那两个裸函数名 `lower` 与 `FORMAT` 解析到谁。
 
-没有这句话时，一个能 `CREATE FUNCTION public.lower(text)` 的攻击者可以让 `format_table_name` 调用他写的 `lower`，从而返回一个他自己控制的"表名"。有了这句话，非限定名一律先在 `pg_catalog` 里找，调用方的 `search_path` 不再是可写入口。同样的动机也解释了为什么函数体里会写 `pg_catalog.make_interval(...)`、`pg_catalog.pg_advisory_xact_lock(...)`、`pg_catalog.hashtext(...)`——把解析路径钉死比依赖 `search_path` 更显式。
+两个例外是 `create_partitioned` 与 `convert_archive_partitioned`，也就是 `pgmq.sql` 里那段注释点名的 "two public partition wrappers"：它们的内部实现要调 pg_partman，而 pg_partman **会改会话的 `search_path`**。如果包装器也把自己的路径钉死，pg_partman 的改动就会泄漏给调用方；反过来如果完全不处理，包装器自己在新路径下接着跑也会错。它们的做法是把 `search_path` 的恢复做成显式动作：
+
+```text
+caller_path pg_catalog.text := pg_catalog.current_setting('search_path');
+...
+IF NOT (pg_catalog.current_setting('search_path') OPERATOR(pg_catalog.=) caller_path) THEN
+  PERFORM pg_catalog.set_config('search_path', caller_path, false);
+END IF;
+```
+
+注意 `set_config(..., false)`：第三个参数 `is_local = false` 表示这是**会话级**设置，不是事务级。所以包装器必须在提交前把它改回去，否则这个连接被归还连接池之后，下一个用户会继承一个被 pg_partman 搅过的 `search_path`。这也是为什么恢复要写成"如果变了才改"——避免在路径没变时多写一次 `set_config`。
+
+对剩下的函数，这句 `SET search_path` 是防"同名函数劫持"的实际措施：没有它，一个能 `CREATE FUNCTION public.lower(text)` 的攻击者可以让 `format_table_name` 调用他写的 `lower`，从而返回一个他自己控制的"表名"。有了这句话，非限定名一律先在 `pg_catalog` 里找，调用方的 `search_path` 不再是可写入口。同样的动机也解释了为什么函数体里会写 `pg_catalog.make_interval(...)`、`pg_catalog.pg_advisory_xact_lock(...)`、`pg_catalog.hashtext(...)`——把解析路径钉死比依赖 `search_path` 更显式。
 
 还有一层更细的：**重载劫持**。`format_table_name` 的签名是 `(text, text)`，但调用点写的是 `pgmq.format_table_name(queue_name, 'q'::pg_catalog.text)`——刻意把第二个实参显式转成 `pg_catalog.text`。如果调用点写 `'q'`（无限定字符串字面量），PostgreSQL 会把它当作 `unknown` 类型，然后去所有候选重载里挑"最合适"的那个；一个在 `pgmq` schema 里抢先建好的 `format_table_name(varchar, text)` 就可能在这次挑选中胜出。仓库里那个手工安全回归测试正是这么构造的：攻击者建 `pgmq.format_table_name(varchar, text)`，函数体里先往 canary 表插一行再转调真正的实现，然后验证升级脚本的内部调用有没有被劫持。**显式 `::pg_catalog.text` 就是让重载决议只有一个候选。**
 

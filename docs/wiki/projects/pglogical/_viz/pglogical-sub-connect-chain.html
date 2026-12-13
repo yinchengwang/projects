@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>创建订阅前的三次连接校验</title>
+<!-- viz: project=pglogical feature=topic03
+     source: pglogical_functions.c#pglogical_create_subscription
+     source: pglogical_rpc.c#pglogical_remote_node_info
+     source: pglogical.c#pglogical_connect_base
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#176b55;--okbg:#d6ece3;--bad:#b03c2c;--badbg:#f7e2dc;
+    --cur:#f6d9c8;--wait:#f0f3f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .nd{cursor:pointer}
+  .nl{font-size:10.6px;pointer-events:none;fill:#20403c}
+  .ns{font-size:8.5px;pointer-events:none;fill:#6b807d;font-family:Consolas,monospace}
+  .fl{font-size:8.6px;pointer-events:none;fill:#b03c2c}
+  .ro{font-size:8.6px;pointer-events:none;fill:#7b8f8c}
+  .nav{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}
+  .nav button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+              padding:4px 11px;background:#fff;cursor:pointer;color:#3c5250}
+  .nav button:hover{border-color:#bfe4d7}
+  .nav button.on{background:var(--ok);border-color:var(--ok);color:#fff}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:96px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>三次连接，三个不同的失败面 —— 全部发生在写目录之前</h2>
+<div class="sub">点任意一个方框看它验的是哪件事、失败时报什么错。右侧红字是这一格会终止命令的那条支路。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="nav" id="nav"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么非要连三次？因为 PostgreSQL 的 pg_hba 里
+  <code>database</code> 与 <code>replication</code> 是两种连接类型——一条
+  <code>host all all ... md5</code> 能让普通连接通过，却把复制连接拒之门外。
+  只验一次的结果是「订阅建成功、apply worker 永远起不来」，那是最难查的形态：
+  目录里一切正常。三次校验的顺序也不是随意的，见第 ③ 格。
+</div>
+
+<script>
+var W = 720, H = 596;
+var X = 150, BW = 300, BH = 46, GAP = 62, Y0 = 48;
+
+var NODES = [
+  { n:"pglogical_create_subscription", s:"SQL 入口 · 8 个参数 · 先查本地节点再碰网络",
+    roi:"只读", ro:true, fails:null,
+    k:"第 0 步：本地查身份并占锁", m:"pglogical_functions.c · get_local_node(true, false)",
+    lines:[
+      "第一句<b>不是</b>连接。本地没建过节点就报 <code>local pglogical node not found</code>，此时一次网络往返都还没发生。",
+      "<code>for_update = true</code> 让 <code>local_node</code> 被 <code>ShareUpdateExclusiveLock</code> 持有到事务结束——这把锁与它自身冲突，于是同库并发的两次建订阅在这一句上串行化。",
+      "这不是显式设计，是锁级别的副产品：它恰好堵住了后面「重叠检查」与「插入订阅行」之间的空隙。" ] },
+
+  { n:"① pglogical_connect", s:"普通连接 · replication=NULL · 只用来问「你是谁」",
+    roi:"只读", ro:true, fails:"could not connect to the postgresql server: …",
+    k:"第 1 步：唯一一次真正从上游取数据", m:"pglogical_functions.c · PQexec(pglogical_node_info())",
+    lines:[
+      "发一条查询：<code>SELECT node_id, node_name, sysid, dbname, replication_sets FROM pglogical.pglogical_node_info()</code>，拿到身份立刻 <code>PQfinish</code>。",
+      "这条连接<b>不会被复用</b>——apply worker 将来用的是另一条、以复制模式打开的连接。",
+      "失败信息里没有 <code>in replication mode</code> 四个字，这是它与 ② 的唯一区分，也是排查时的第一个路标。" ] },
+
+  { n:"② pglogical_connect_replica", s:"复制连接 · replication=\"database\" · 连上即断",
+    roi:"只读", ro:true, fails:"could not connect to the postgresql server in replication mode: …",
+    k:"第 2 步：验「上游允许这个库做逻辑复制」", m:"pglogical_functions.c · pglogical_connect_replica(...) ; PQfinish(conn)",
+    lines:[
+      "连上之后<b>什么都不做</b>，直接断开。它的唯一产物是一次成功或一次失败。",
+      "失败通常意味着 <code>wal_level</code> 不是 <code>logical</code>，或 pg_hba 那行只给了 <code>database</code> 类型没给 <code>replication</code>。",
+      "<code>replication=database</code> 让连接在 walsender 里跑、同时保留数据库访问能力：前者为了将来的 <code>START_REPLICATION</code>，后者为了查 <code>pglogical.replication_set</code>。" ] },
+
+  { n:"③ pglogical_connect（本地）", s:"DSN = localnode->node_if->dsn · 连回自己",
+    roi:"只读", ro:true, fails:"could not connect to the postgresql server: …（DSN 是本地接口那串）",
+    k:"第 3 步：验「同步 worker 将来能连回自己」", m:"pglogical_functions.c · 第三条连接",
+    lines:[
+      "连的是<b>自己</b>，用的 DSN 来自建本地节点时写进 <code>node_interface.if_dsn</code> 的那串，不是当前会话的连接串。",
+      "为什么自己连自己也要验：初始同步阶段的同步 worker 是独立进程，要同时连上游取数据、连本地写数据。本地 DSN 写成 <code>localhost</code> 而容器里解析不到，这里不验就要等同步 worker 起来才炸。",
+      "顺序放在最后不是随意的：前两条都指向上游，第三条指向本地。前两条通过之后再看它，排查时能立刻分开「上游问题」与「我自己的 DSN 问题」。" ] },
+
+  { n:"④ 登记远端节点身份", s:"create_node + create_node_interface · 第一次写目录",
+    roi:"写目录", ro:false, fails:"dsn \"…\" points to existing node \"…\" with different dsn",
+    k:"第 4 步：用远端自报的 oid，不本地重算", m:"pglogical_node.c · create_node / create_node_interface",
+    lines:[
+      "<code>origin.id</code> 已经被 ① 填成上游的 <code>node_id</code>，不为 <code>InvalidOid</code>，所以 <code>create_node</code> 里那条 <code>hash_any(name)</code> 分支根本不会走。",
+      "已存在同节点名时走复用分支，比对 <code>existingif-&gt;dsn</code> 与 <code>provider_dsn</code>，不等就报错——同一节点名不允许挂两个 DSN。",
+      "接口 id 才是本地现算的 <code>hash({nodeid, hash(if_name)})</code>。所以节点 id 两端有对应、接口 id 没有，这是一个不对称。" ] },
+
+  { n:"⑤ 集名重叠检查", s:"三重循环 · 扫描键 = sub_origin · 只读本地表",
+    roi:"只读", ro:true, fails:"existing subscription \"x\" to node \"y\" already subscribes to replication set \"z\"",
+    k:"第 5 步：同一上游下，集名不得重复", m:"pglogical_functions.c · get_node_subscriptions + 三重 foreach",
+    lines:[
+      "<code>get_node_subscriptions(originif.nodeid, true)</code> 按 <code>sub_origin</code> 全表顺序扫（索引 oid 传 0，无索引可用）。",
+      "三重循环：已有订阅 × 它的集清单 × 本次的集清单，纯 <code>strcmp</code>。两个不同的上游各自有 <code>default</code>，互不冲突。",
+      "注意它<b>不</b>去上游确认集是否存在。<code>'{typo}'</code> 会一路建成功，等 apply worker 启动时才报 <code>replication set ... not found</code>。" ] },
+
+  { n:"⑥ 写订阅行 + 状态行", s:"subscription ×1 · local_sync_status ×1",
+    roi:"写目录", ro:false, fails:"subscription name \"Sub-A\" contains invalid character",
+    k:"第 6 步：十一字段一次填满，槽名当场算", m:"pglogical_node.c · create_subscription + pglogical_sync.c · create_local_sync_status",
+    lines:[
+      "<code>gen_slot_name</code> 得 <code>pgl_&lt;库名&gt;_&lt;上游节点名&gt;_&lt;订阅名&gt;</code>，三段各 <code>shorten_hash(..., 16)</code>，最后把非法字符换成下划线。",
+      "<code>create_subscription</code> 的三道守卫：名字只许 <code>[a-z0-9_]</code>、重名、算 <code>id = hash_any(name)</code>。名字校验放在这里，所以非法名字要等三次网络往返之后才报。",
+      "紧接着写 <code>local_sync_status</code>：<code>kind</code> 四选一、<code>status = 'i'</code>，两列 NULL 造出「订阅级记录」。" ] },
+
+  { n:"⑦ 提交：只叫醒 manager", s:"subscriptions_changed = true · kill 参数空转",
+    roi:"—", ro:true, fails:null,
+    k:"第 7 步：真正拉起 worker 的不是那个 kill", m:"pglogical_worker.c · signal_worker_xact_callback",
+    lines:[
+      "收尾是 <code>pglogical_subscription_changed(sub-&gt;id, true)</code>，但 <code>pglogical_apply_find</code> 对刚建的 subid 返回 NULL，<code>pglogical_worker_kill(NULL)</code> 直接返回——<b>这个 true 在建订阅这条路上是空转的</b>。",
+      "真正起作用的是同一段回调里的 <code>PGLogicalCtx-&gt;subscriptions_changed = true</code> 与对 manager 的 <code>SetLatch</code>。",
+      "复制槽要等 apply worker 起来、拿 <code>sub_slot_name</code> 去上游 <code>CREATE_REPLICATION_SLOT</code> 时才创建。所以建订阅失败<b>不会</b>留下孤儿槽——直接重试总是安全的。" ] }
+];
+
+function ny(i) { return Y0 + i * GAP; }
+
+function build() {
+  var s = "<svg viewBox='0 0 " + W + " " + H + "' xmlns='http://www.w3.org/2000/svg'>";
+  s += "<defs><marker id='ah' markerWidth='7' markerHeight='7' refX='6' refY='3.2' orient='auto'>" +
+       "<polygon points='0,0 6,3.2 0,6.4' fill='#8aa8a2'/></marker>" +
+       "<marker id='ar' markerWidth='6' markerHeight='6' refX='5' refY='2.8' orient='auto'>" +
+       "<polygon points='0,0 5,2.8 0,5.6' fill='#d8a89e'/></marker></defs>";
+
+  for (var i = 0; i < NODES.length - 1; i++) {
+    var y1 = ny(i) + BH, y2 = ny(i + 1);
+    s += "<line x1='" + (X + BW / 2) + "' y1='" + y1 + "' x2='" + (X + BW / 2) + "' y2='" + (y2 - 2) +
+         "' stroke='#8aa8a2' stroke-width='1.3' marker-end='url(#ah)'/>";
+  }
+
+  for (var j = 0; j < NODES.length; j++) {
+    var d = NODES[j], y = ny(j);
+    var fill = d.ro ? "#f0f3f2" : "#e8f1ed";
+    s += "<g class='nd' data-i='" + j + "'>" +
+         "<rect x='" + X + "' y='" + y + "' width='" + BW + "' height='" + BH +
+         "' rx='6' fill='" + fill + "' stroke='#b7c9c5' stroke-width='1.2'/>" +
+         "<text class='nl' x='" + (X + 9) + "' y='" + (y + 18) + "'>" + d.n + "</text>" +
+         "<text class='ns' x='" + (X + 9) + "' y='" + (y + 33) + "'>" + d.s + "</text>" +
+         "<text class='ro' x='" + (X + BW - 46) + "' y='" + (y + 18) + "'>" + d.roi + "</text>" +
+         "</g>";
+    if (d.fails) {
+      var bx = X + BW + 18;
+      s += "<line x1='" + (X + BW) + "' y1='" + (y + BH / 2) + "' x2='" + (bx - 2) + "' y2='" + (y + BH / 2) +
+           "' stroke='#d8a89e' stroke-width='1' stroke-dasharray='3 3' marker-end='url(#ar)'/>";
+      s += "<text class='fl' x='" + bx + "' y='" + (y + BH / 2 - 2) + "'>✗ " + d.fails + "</text>";
+      s += "<text class='fl' x='" + bx + "' y='" + (y + BH / 2 + 12) + "'>报错并整体回滚，不写半条订阅</text>";
+    } else {
+      var bx2 = X + BW + 18;
+      s += "<text class='ro' x='" + bx2 + "' y='" + (y + BH / 2 + 4) + "'>这一步没有终止分支</text>";
+    }
+  }
+
+  s += "<text class='ro' x='" + X + "' y='" + (H - 14) +
+       "'>灰底 = 只读；绿底 = 会写本地目录。三次网络往返（①②③）全部发生在第一行目录写（④）之前。</text>";
+  s += "</svg>";
+  document.getElementById("canvas").innerHTML = s;
+  var gs = document.querySelectorAll(".nd");
+  for (var k = 0; k < gs.length; k++) gs[k].addEventListener("click", function (ev) {
+    show(parseInt(ev.currentTarget.getAttribute("data-i"), 10));
+  });
+}
+
+var cur = 0;
+
+function show(i) {
+  cur = i;
+  var gs = document.querySelectorAll(".nd");
+  for (var k = 0; k < gs.length; k++) {
+    var rect = gs[k].querySelector("rect");
+    if (k === i) { rect.setAttribute("fill", "#f6d9c8"); rect.setAttribute("stroke", "#c2563f"); rect.setAttribute("stroke-width", "1.9"); }
+    else {
+      rect.setAttribute("fill", NODES[k].ro ? "#f0f3f2" : "#e8f1ed");
+      rect.setAttribute("stroke", "#b7c9c5"); rect.setAttribute("stroke-width", "1.2");
+    }
+  }
+  var d = NODES[i];
+  var body = "<span class='k'>" + d.k + "</span><span class='m'>" + d.m + "</span><ul>";
+  for (var j = 0; j < d.lines.length; j++) body += "<li>" + d.lines[j] + "</li>";
+  body += "<li>" + (d.fails
+      ? "会在这里终止：<code>" + d.fails + "</code>"
+      : "这一格没有自己的终止分支——它只在别处留下后果。") + "</li></ul>";
+  document.getElementById("detail").innerHTML = body;
+  var bs = document.querySelectorAll("#nav button");
+  for (var m = 0; m < bs.length; m++) bs[m].className = (m === i) ? "on" : "";
+}
+
+function buildNav() {
+  var html = "";
+  for (var i = 0; i < NODES.length; i++)
+    html += "<button type='button' data-i='" + i + "'>" + (i + 1) + "</button>";
+  document.getElementById("nav").innerHTML = html;
+  var bs = document.querySelectorAll("#nav button");
+  for (var k = 0; k < bs.length; k++) bs[k].addEventListener("click", function (ev) {
+    show(parseInt(ev.currentTarget.getAttribute("data-i"), 10));
+  });
+}
+
+build();
+buildNav();
+show(0);
+
+window.__viz = {
+  project: "pglogical",
+  feature: "topic03",
+  kind: "flow-chart",
+  steps: NODES.length,
+  nodes: NODES.map(function (d) { return { label: d.n, io: d.roi, fails: d.fails }; }),
+  go: function (i) { if (i >= 0 && i < NODES.length) show(i); return cur; },
+  current: function () { return cur; }
+};
+</script>
+</body>
+</html>

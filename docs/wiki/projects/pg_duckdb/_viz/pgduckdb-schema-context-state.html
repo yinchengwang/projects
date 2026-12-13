@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PostgresContextState 里目录项的装填与清空</title>
+<!-- viz: project=pg_duckdb feature=duckdb-schema
+     source: src/catalog/pgduckdb_transaction.cpp#SchemaItems::GetTable
+     source: src/catalog/pgduckdb_transaction.cpp#PostgresContextState
+     source: src/catalog/pgduckdb_transaction.cpp#QueryEnd
+     kind: collection-state
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --sch:#5478b8;--sch-bg:#e6ecf6;--tab:#176b55;--tab-bg:#e2f1ea;
+    --gone:#a8563c;--gone-bg:#f9e7df;--mono:Consolas,"Cascadia Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .grid{display:grid;grid-template-columns:1fr 268px;gap:14px}
+  @media (max-width:820px){.grid{grid-template-columns:1fr}}
+  .stage{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:210px}
+  .stage h3{margin:0 0 8px;font-size:11.5px;color:#3c5250}
+  .schemas{display:flex;flex-wrap:wrap;gap:10px}
+  .card{border:1px solid #c3d4e6;border-radius:7px;background:#fff;padding:6px 8px;min-width:150px}
+  .card.new{animation:pop .4s ease-out}
+  .card .nm{font-family:var(--mono);font-size:11px;color:var(--sch);font-weight:700}
+  .card .tb{margin-top:5px;display:flex;flex-direction:column;gap:3px}
+  .card .t{border:1px solid #b6d8c8;border-radius:4px;background:var(--tab-bg);
+           padding:2px 6px;font-family:var(--mono);font-size:10px;color:#1f5a3f}
+  .card .t .ty{color:#5b7a72;font-weight:400}
+  .card .empty{font-size:10px;color:#a2b0ad;font-style:italic}
+  .card.fade{opacity:0;transform:scale(.94);transition:.45s}
+  @keyframes pop{from{transform:scale(.85);opacity:0}to{transform:scale(1);opacity:1}}
+  .ctl{margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .ctl button{font:11.5px "Segoe UI","Microsoft YaHei",sans-serif;padding:4px 10px;cursor:pointer;
+    border:1px solid #cddbd6;background:#fff;border-radius:5px;color:#33544d}
+  .ctl button:disabled{opacity:.4;cursor:default}
+  .ctl button.pri{background:var(--tab);border-color:var(--tab);color:#fff}
+  .steps{display:flex;gap:4px;margin-left:auto}
+  .steps i{width:16px;height:4px;border-radius:2px;background:#dde7e3;display:block}
+  .steps i.on{background:var(--tab)}
+  .side{border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:#fff}
+  .side h4{margin:0 0 6px;font-size:11.5px}
+  .side ol{margin:0;padding-left:16px;font-size:11px;color:#33544d}
+  .side li{margin-bottom:5px}
+  .side li b{color:var(--ink)}
+  .side .warn{margin-top:8px;font-size:10.5px;color:var(--gone);
+              background:var(--gone-bg);border-radius:5px;padding:5px 7px;display:none}
+  .side .warn.on{display:block}
+  .note{margin-top:9px;font-size:10.5px;color:var(--muted)}
+  .note code{font-family:var(--mono);background:#eef4f2;padding:0 3px;border-radius:2px}
+</style>
+</head>
+<body>
+<h2>ClientContext 的 registered state：目录项装填 → 查询结束清空</h2>
+<div class="sub">同一份容器里有两种生命周期：schema 壳可以在一条查询内复用，表项每次都要现查。走完七步看它怎么长、怎么没。</div>
+
+<div class="grid">
+  <div>
+    <div class="stage">
+      <h3>PostgresContextState.schemas（挂在 ClientContext 上，不是挂在事务上）</h3>
+      <div class="schemas" id="schemas"><div class="card"><div class="nm">（空）</div><div class="tb"><div class="empty">schemas map 为空</div></div></div></div>
+    </div>
+    <div class="ctl">
+      <button id="prev">上一步</button>
+      <button id="next" class="pri">下一步</button>
+      <button id="reset">重来</button>
+      <div class="steps" id="steps"></div>
+    </div>
+  </div>
+  <div class="side">
+    <h4>这一步发生了什么</h4>
+    <ol id="log"></ol>
+    <div class="warn" id="warn"></div>
+    <div class="note">源码：<code>GetTable</code> 的 map miss 分支、<code>GetSchema</code> 的 miss 建壳分支、<code>QueryEnd</code> 的 <code>schemas.clear()</code>。</div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var STEPS = [
+    { log:"binder 调 <b>LookupSchema(\"public\")</b>，`schemas` map 为空。",
+      hint:"此时 DuckDB 里这个库还没有任何 Postgres schema 的影子。",
+      act:function(S){ S.schemas = {}; S.anim = null; } },
+    { log:"<b>GetSchema</b> 里 miss → <code>make_uniq&lt;PostgresSchema&gt;</code>，塞进 map。",
+      hint:"schema 这一层是<b>会现建</b>的：名字存在就建壳。",
+      act:function(S){ S.schemas["public"] = { tables: [], fresh: true }; } },
+    { log:"<b>SchemaItems::GetTable(\"t\")</b>：<code>tables</code> map miss。",
+      hint:"表这一层<b>不会</b>因为 miss 就凭空造一个——它要去 Postgres 目录里找 relid。",
+      act:function(S){ S.schemas["public"].tables = []; } },
+    { log:"<code>GetRelidFromSchemaAndTable</code> → <code>RangeVarGetRelid(..., missing_ok=true)</code> 拿到 relid。",
+      hint:"第三参 missing_ok 为真：表不存在时返回 InvalidOid，交给 DuckDB binder 自己报 Catalog Error。",
+      act:function(S){ S.probe = true; } },
+    { log:"<code>OpenRelation</code> + <code>SetTableInfo</code> 逐列转类型，<code>EstimateRelSize</code> 取基数。",
+      hint:"type 列是 <code>ConvertPostgresToDuckColumnType</code> 逐列算出来的，不缓存。",
+      act:function(S){ S.schemas["public"].tables = [
+          { n:"t", cols:[["id","INTEGER"],["name","VARCHAR"],["price","DECIMAL(10,2)"]] } ]; } },
+    { log:"第二次 <code>LookupSchema</code> 命中同一 schema，但新表 <code>u</code> 仍要重走一遍 relid 查询。",
+      hint:"schema 的存在性可以在一条查询内假设稳定；表的存在性不能。",
+      act:function(S){ S.schemas["public"].tables.push(
+          { n:"u", cols:[["k","BIGINT"],["v","BLOB"]] }); } },
+    { log:"查询结束：<code>PostgresContextState::QueryEnd()</code> 执行 <code>schemas.clear()</code>。",
+      hint:"连带析构 <code>PostgresTable</code>，其析构函数在主线程 <code>CloseRelation</code>；事务已中止时跳过，由 resource owner 兜底。",
+      act:function(S){ S.schemas = {}; S.cleared = true; } }
+  ];
+
+  var S = { idx: 0, schemas: {}, cleared: false };
+
+  function render(){
+    var box = document.getElementById("schemas");
+    box.innerHTML = "";
+    var names = Object.keys(S.schemas);
+    if (!names.length) {
+      box.innerHTML = '<div class="card"><div class="nm">（空）</div><div class="tb">' +
+                      '<div class="empty">' + (S.cleared ? "QueryEnd 已清空" : "schemas map 为空") + '</div></div></div>';
+    } else {
+      names.forEach(function(n){
+        var sc = S.schemas[n];
+        var d = document.createElement("div");
+        d.className = "card" + (sc.fresh ? " new" : "");
+        var inner = '<div class="nm">' + esc(n) + '</div><div class="tb">';
+        if (!sc.tables || !sc.tables.length) {
+          inner += '<div class="empty">tables 为空</div>';
+        } else {
+          sc.tables.forEach(function(t){
+            inner += '<div class="t">' + esc(t.n) + ' <span class="ty">(' +
+                     t.cols.map(function(c){ return esc(c[1]); }).join(", ") + ')</span></div>';
+          });
+        }
+        inner += '</div>';
+        d.innerHTML = inner;
+        box.appendChild(d);
+        sc.fresh = false;
+      });
+    }
+
+    var ol = document.getElementById("log");
+    var from = Math.max(0, S.idx - 2);
+    ol.innerHTML = "";
+    for (var i = from; i <= S.idx; i++) {
+      var li = document.createElement("li");
+      li.innerHTML = (i === S.idx ? "" : '<span style="opacity:.55">') + STEPS[i].log +
+                     (i === S.idx ? '<br><span style="font-size:10px;color:#728182">' + STEPS[i].hint + '</span>' : '') +
+                     (i === S.idx ? "" : '</span>');
+      ol.appendChild(li);
+    }
+
+    var w = document.getElementById("warn");
+    w.className = "warn" + (S.idx === 3 ? " on" : "");
+    w.textContent = "relid 查询返回 InvalidOid 时 GetTable 返回 nullptr，cache.valid 不受影响——表被删不是扩展被动过。";
+
+    var st = document.getElementById("steps");
+    st.innerHTML = "";
+    for (var j = 0; j < STEPS.length; j++) {
+      var e = document.createElement("i");
+      if (j <= S.idx) e.className = "on";
+      st.appendChild(e);
+    }
+    document.getElementById("prev").disabled = S.idx === 0;
+    document.getElementById("next").disabled = S.idx === STEPS.length - 1;
+  }
+
+  function apply(){ S.schemas = {}; S.cleared = false; S.probe = false;
+    for (var i = 0; i <= S.idx; i++) STEPS[i].act(S); render(); }
+
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+  document.getElementById("next").onclick = function(){ if (S.idx < STEPS.length - 1) { S.idx++; apply(); } };
+  document.getElementById("prev").onclick = function(){ if (S.idx > 0) { S.idx--; apply(); } };
+  document.getElementById("reset").onclick = function(){ S.idx = 0; apply(); };
+
+  apply();
+
+  window.__viz = {
+    kind: "collection-state",
+    steps: STEPS.length,
+    get: function(){ return { step: S.idx, schemas: Object.keys(S.schemas) }; },
+    go: function(i){ if (i >= 0 && i < STEPS.length) { S.idx = i; apply(); } },
+    reset: function(){ S.idx = 0; apply(); }
+  };
+})();
+</script>
+</body>
+</html>

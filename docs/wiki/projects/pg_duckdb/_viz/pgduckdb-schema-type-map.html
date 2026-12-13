@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PG 列类型与 DuckDB 逻辑类型的双向映射格</title>
+<!-- viz: project=pg_duckdb feature=duckdb-schema
+     source: src/pgduckdb_types.cpp#ConvertPostgresToBaseDuckColumnType
+     source: src/pgduckdb_types.cpp#GetPostgresDuckDBType
+     source: src/pgduckdb_types.cpp#CreateUnsupportedPostgresType
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#176b55;--ok-bg:#e2f1ea;--warn:#a8563c;--warn-bg:#f9e7df;
+    --mid:#5478b8;--mid-bg:#e6ecf6;--dead:#8f9f9b;--dead-bg:#eeeeec;
+    --mono:Consolas,"Cascadia Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .toolbar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
+  .toolbar button{font:11.5px "Segoe UI","Microsoft YaHei",sans-serif;padding:4px 10px;cursor:pointer;
+    border:1px solid #cddbd6;background:#fff;border-radius:5px;color:#33544d}
+  .toolbar button.on{background:var(--ok);border-color:var(--ok);color:#fff}
+  .toolbar .sp{flex:1}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th{background:var(--paper);color:#3c5250;font-weight:700;text-align:left;
+     padding:5px 7px;border-bottom:1px solid var(--line);font-size:10.5px}
+  td{padding:4px 7px;border-bottom:1px solid #eef4f2;vertical-align:top}
+  tr.row{cursor:pointer}
+  tr.row:hover td{background:#f3f9f6}
+  tr.row.on td{background:var(--ok-bg)}
+  td.pg,td.dd,td.rev{font-family:var(--mono);font-size:10.5px;color:#22403a;word-break:break-word}
+  td.st{width:74px}
+  .tag{display:inline-block;padding:0 6px;border-radius:9px;font-size:9.5px;line-height:16px}
+  .tag.ok{background:var(--ok-bg);color:var(--ok)}
+  .tag.mid{background:var(--mid-bg);color:var(--mid)}
+  .tag.warn{background:var(--warn-bg);color:var(--warn)}
+  .tag.dead{background:var(--dead-bg);color:var(--dead)}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+          padding:9px 11px;background:var(--paper);min-height:74px}
+  .detail h4{margin:0 0 5px;font-size:11.5px}
+  .detail .body{font-size:11.5px;color:#33544d}
+  .detail .code{font-family:var(--mono);font-size:10.5px;color:#1f5a3f;margin-top:5px;
+                background:#fff;border:1px solid var(--line);border-radius:4px;padding:4px 7px;
+                word-break:break-all}
+  .note{margin-top:9px;font-size:10.5px;color:var(--muted)}
+  .note code{font-family:var(--mono);background:#eef4f2;padding:0 3px;border-radius:2px}
+</style>
+</head>
+<body>
+<h2>正向：PG 属性 → DuckDB 逻辑类型　反向：DuckDB 逻辑类型 → PG OID</h2>
+<div class="sub">点任一行看该条映射的依据。上方按钮过滤：全部 / 一一对应 / 多对一 / 需要决策 / 毒值。</div>
+
+<div class="toolbar" id="toolbar">
+  <button data-f="all" class="on">全部</button>
+  <button data-f="one">一一对应</button>
+  <button data-f="many">多对一</button>
+  <button data-f="dec">需要决策</button>
+  <button data-f="bad">毒值</button>
+  <span class="sp"></span>
+  <span class="note" id="count"></span>
+</div>
+
+<table>
+  <thead>
+    <tr><th style="width:78px">分类</th><th>Postgres 类型（正向输入）</th><th>DuckDB 逻辑类型</th><th>反向回哪个 PG OID</th></tr>
+  </thead>
+  <tbody id="tb"></tbody>
+</table>
+
+<div class="detail" id="detail"></div>
+<div class="note">正向源码：<code>ConvertPostgresToBaseDuckColumnType</code> 的 switch；数组 OID 与标量 OID 并列写在同一 case 里，
+外层 <code>LIST</code> 由 <code>ConvertPostgresToDuckColumnType</code> 按 <code>attndims</code> 追加。
+反向源码：<code>GetPostgresDuckDBType</code>，入口第一句就是 <code>CheckForUnsupportedPostgresType</code>。</div>
+
+<script>
+(function(){
+  var ROWS = [
+    { cat:"one", st:"一一对应", stc:"ok", pg:"bool", dd:"BOOLEAN", rev:"BOOLOID",
+      body:"两侧语义完全一致，无转换开销。数组 OID（BOOLARRAYOID）与标量写在同一 case，靠外层加 LIST 区分。" },
+    { cat:"one", st:"一一对应", stc:"ok", pg:"int2 / int4 / int8", dd:"SMALLINT / INTEGER / BIGINT", rev:"INT2OID / INT4OID / INT8OID",
+      body:"宽度一一对应，反向也一一对应。这是整张表里唯一完全对称的一组。" },
+    { cat:"one", st:"一一对应", stc:"ok", pg:"date / time / timetz", dd:"DATE / TIME / TIME_TZ", rev:"DATEOID / TIMEOID / TIMETZOID",
+      body:"时区语义两侧一致。注意时间戳另有时间戳那条：无时区与有时区分属两个 DuckDB 类型。" },
+    { cat:"one", st:"一一对应", stc:"ok", pg:"interval / bit / varbit", dd:"INTERVAL / BIT", rev:"INTERVALOID / VARBITOID",
+      body:"Postgres 的 bit 与 varbit 合并成 DuckDB 的 BIT，回程统一成 VARBITOID——长度可变的那一侧是更宽的容器。" },
+    { cat:"one", st:"一一对应", stc:"ok", pg:"uuid / json / jsonb / bytea", dd:"UUID / JSON / BLOB", rev:"UUIDOID / JSONOID / BYTEAOID",
+      body:"json 与 jsonb 都映射成 DuckDB 的 JSON（DuckDB 只有一种 JSON 表示）。回程时用 type.IsJSONType() 判断，走 JSONOID。" },
+
+    { cat:"many", st:"多对一", stc:"mid", pg:"text / varchar / bpchar", dd:"VARCHAR", rev:"TEXTOID",
+      body:"三合一。长度约束（varchar(20)）不会传过去——DuckDB 的 VARCHAR 没有 typmod 概念。回程一律 TEXTOID，所以 varchar(n) 列走完一圈会变成 text。" },
+    { cat:"many", st:"多对一", stc:"mid", pg:"\"char\"（CHAROID）", dd:"TINYINT", rev:"INT2OID",
+      body:"注意这不是 char(n)。CHAROID 是 Postgres 内部的单字节整型（用在 pg_attribute.attrelid 这类地方），所以映射成 TINYINT。回程要 INT2OID，因为 Postgres 没有单字节整数。" },
+    { cat:"many", st:"多对一", stc:"mid", pg:"float4 / float8", dd:"FLOAT / DOUBLE", rev:"FLOAT4OID / FLOAT8OID",
+      body:"DuckDB 的 FLOAT 是 32 位、DOUBLE 是 64 位，与 Postgres 的 real / double precision 对齐。" },
+    { cat:"many", st:"多对一", stc:"mid", pg:"timestamp / timestamptz", dd:"TIMESTAMP / TIMESTAMP_TZ", rev:"TIMESTAMPOID / TIMESTAMPTZOID",
+      body:"反向时 DuckDB 的 TIMESTAMP_SEC / _MS / _NS 三个精度变体都回到 TIMESTAMPOID，精度差异在值转换阶段统一到微秒。这是反向 switch 比正向宽的直接原因。" },
+    { cat:"many", st:"多对一", stc:"mid", pg:"regclass", dd:"UINTEGER", rev:"INT8OID",
+      body:"OID 是无符号 32 位，DuckDB 的 UINTEGER 正好装下。回程要 INT8OID，因为 Postgres 的 oid 无符号但 int4 有符号装不下 4e9 以上的值。" },
+    { cat:"many", st:"多对一", stc:"mid", pg:"（DuckDB 单向）TINYINT / UTINYINT / USMALLINT / UINTEGER / UBIGINT / HUGEINT / UHUGEINT",
+      dd:"无符号与宽整数族", rev:"INT2OID / INT4OID / INT8OID / NUMERICOID",
+      body:"这一组只有反向。有符号性与宽度在 Postgres 侧被压平：能装进 int8 的进 int8，装不下的（UBIGINT、HUGEINT、UHUGEINT）一律借 numeric。正确性靠值域保证，不靠类型名。" },
+
+    { cat:"dec", st:"需要决策", stc:"warn", pg:"numeric(p,s)", dd:"DECIMAL(p,s)", rev:"NUMERICOID",
+      body:"4 种不合法情形各有独立错误消息：typmod=-1（没写精度）、precision 不在 1..38、scale 不在 0..38、scale > precision。四种情形让用户采取的动作完全不同，所以消息必须分开。" },
+    { cat:"dec", st:"需要决策", stc:"warn", pg:"numeric（typmod = -1）", dd:"DOUBLE（仅当降级开关打开）", rev:"FLOAT8OID",
+      body:"默认拒绝：DuckDB 的 DECIMAL 必须给精度。打开 duckdb.convert_unsupported_numeric_to_double 后返回 DOUBLE，并挂上 NumericAsDouble 这个 ExtraTypeInfo——该标记让反向转换仍能认出它原本是 NUMERIC。" },
+    { cat:"dec", st:"需要决策", stc:"warn", pg:"数组类型（attndims > 0）", dd:"LIST(LIST(...DECIMAL))", rev:"按元素类型选数组 OID",
+      body:"按 attndims 逐层包 LIST。attndims 为 0（例如 CTAS 造出来的列）时按 1 维处理，源码注释解释了这个假设的理由：多维数组在两侧行为差异太大，但单维最常见。" },
+    { cat:"dec", st:"需要决策", stc:"warn", pg:"domain（带约束的别名类型）", dd:"剥成基类型", rev:"基类型 OID",
+      body:"第一句就是 pg::GetBaseTypeAndTypmod，先剥 domain 再进 switch。代价：domain 上的 CHECK / NOT NULL 约束在 DuckDB 侧完全不存在。" },
+
+    { cat:"bad", st:"毒值", stc:"dead", pg:"其它任意类型（几何、范围、自定义枚举……）", dd:"INVALID + 别名 UnsupportedPostgresType", rev:"抛 NotImplementedException",
+      body:"不抛异常，而是造一个毒值继续往下传：id()=INVALID、别名字面量=UnsupportedPostgresType、extension_info.modifiers[0]=给用户看的错误消息。检查点推迟到 UnsupportedTypeOptimizer。" },
+    { cat:"bad", st:"毒值", stc:"dead", pg:"duckdb.struct / union / map / variant（四个假类型）", dd:"STRUCT / UNION / MAP / VARIANT", rev:"对应假类型的 OID",
+      body:"这一条不是毒值——假类型是映射表里唯一走 default 分支却合法的一组，靠 OID 与 cache 里那十一个字段逐一比对。variant 还要判 OID 非零，因为老版本扩展没有这个类型。" }
+  ];
+
+  var filter = "all", selected = 0;
+
+  function render(){
+    var tb = document.getElementById("tb");
+    tb.innerHTML = "";
+    var shown = [];
+    ROWS.forEach(function(r, i){
+      if (filter !== "all" && r.cat !== filter) return;
+      shown.push(i);
+      var tr = document.createElement("tr");
+      tr.className = "row" + (i === selected ? " on" : "");
+      tr.innerHTML = '<td class="st"><span class="tag ' + r.stc + '">' + r.st + '</span></td>' +
+                     '<td class="pg">' + esc(r.pg) + '</td>' +
+                     '<td class="dd">' + esc(r.dd) + '</td>' +
+                     '<td class="rev">' + esc(r.rev) + '</td>';
+      tr.onclick = function(){ selected = i; render(); };
+      tb.appendChild(tr);
+    });
+    if (shown.length && shown.indexOf(selected) < 0) selected = shown[0];
+    document.getElementById("count").textContent = "显示 " + shown.length + " / " + ROWS.length + " 条";
+
+    var d = ROWS[selected];
+    document.getElementById("detail").innerHTML =
+      '<h4>' + esc(d.pg) + '　→　' + esc(d.dd) + '</h4>' +
+      '<div class="body">' + d.body + '</div>' +
+      '<div class="code">反向：' + esc(d.rev) + '</div>';
+
+    Array.prototype.forEach.call(document.querySelectorAll("#toolbar button"), function(b){
+      b.className = (b.getAttribute("data-f") === filter) ? "on" : "";
+    });
+  }
+
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+  Array.prototype.forEach.call(document.querySelectorAll("#toolbar button"), function(b){
+    b.onclick = function(){ filter = b.getAttribute("data-f"); render(); };
+  });
+
+  render();
+
+  window.__viz = {
+    kind: "matrix-grid",
+    steps: 6,
+    filters: ["all","one","many","dec","bad"],
+    get: function(){ return { filter: filter, selected: selected, row: ROWS[selected] }; },
+    setFilter: function(f){ if (f) { filter = f; render(); } },
+    select: function(i){ if (i >= 0 && i < ROWS.length) { selected = i; render(); } },
+    rows: function(){ return ROWS.map(function(r){ return { cat:r.cat, pg:r.pg, dd:r.dd, rev:r.rev }; }); }
+  };
+})();
+</script>
+</body>
+</html>

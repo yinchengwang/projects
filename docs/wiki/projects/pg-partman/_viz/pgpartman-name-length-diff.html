@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>截断前后同一条名字的字节构成：父名被削、_p 与后缀整体后移，总量压回上限</title>
+<!-- viz: project=pg_partman feature=check-name-length
+     source: sql/functions/check_name_length.sql#v_new_name
+     source: sql/functions/check_name_length.sql#v_suffix
+     source: sql/functions/create_partition_time.sql#v_partition_name
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hot:#176b55;--warn:#c8705c;--keep:#8fbfa8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;max-width:980px}
+  .cell text{font-size:10.5px;font-family:Consolas,monospace}
+  .head{font-size:10px;fill:#93a5a2;font-family:Consolas,monospace}
+  .limit{stroke:var(--warn);stroke-width:1.4;stroke-dasharray:5 4}
+  .limitlab{font-size:9.5px;fill:var(--warn);font-weight:700}
+  .ctl{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         background:#fff;color:#3d5457;padding:3px 11px;cursor:pointer}
+  button.on{background:var(--hot);color:#fff;border-color:var(--hot)}
+  .steps{font-size:10.5px;color:#7b8f8b;margin-left:auto;font-family:Consolas,monospace}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 13px;min-height:104px;max-width:980px;font-size:12px}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 6px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:6px;font-size:10.5px;color:#7b8f8b}
+  code{font-family:Consolas,monospace;background:#eaf2f0;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>截断前后：同一批字节去了哪里</h2>
+<div class="sub">左栏是"乐观拼接"的结果，右栏是"实际入库"的结果。横轴同一刻度、红虚线同一位置 <b>63</b>，所以能直接看出哪段挪了、哪段没了。</div>
+
+<svg viewBox="0 0 980 330" id="svg">
+  <g class="head" id="heads"></g>
+  <g class="cell" id="rowA"></g>
+  <g class="cell" id="rowB"></g>
+</svg>
+
+<div class="ctl">
+  <button id="bPrev">上一步</button>
+  <button id="bNext" class="on">下一步</button>
+  <button id="bReset">换场景</button>
+  <span class="steps" id="steps"></span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<script>
+var X0 = 150, PXB = 7.6, MAXB = 63, W = 980;
+
+var CASES = [
+  {
+    id:"ascii",
+    label:"英文 60 字节父名 + 15 字节后缀",
+    parent:"event_stream_for_analytics_pipeline_archive_primary_v2",
+    parentBytes:60, mark:{t:"_p", bytes:2}, suffix:{t:"20240101_000000", bytes:15},
+    keptChars:46
+  },
+  {
+    id:"cjk",
+    label:"中文 16 汉字父名 + 15 字节后缀",
+    parent:"订单归档表华东区域历史数据明细表",
+    parentBytes:48, mark:{t:"_p", bytes:2}, suffix:{t:"20240101_000000", bytes:15},
+    keptChars:15
+  }
+];
+
+var STEPS = [
+  {t:"截断前", k:"父名 + _p + 后缀，从左往右",
+   b:"乐观拼接把三段直接接起来。横轴是字节位置，红虚线是 63。<div class=grp>这时还没人检查长度——<code>v_new_name := p_object_name || v_suffix</code> 就这一行。</div>"},
+  {t:"探测", k:"v_new_name::name != v_new_name",
+   b:"<code>::name</code> 转换会按 <code>pg_mbcliplen</code> 静默裁到 63 字节，且只停在字符边界上。转换结果与原文不相等，说明超了。"},
+  {t:"后缀挪到头部", k:"(v_suffix || p_object_name)::name",
+   b:"顺序反过来再做一次转换。截断永远发生在尾部，所以这一次被砍的是 <b>父名的末尾</b>，后缀在头部安然无恙。"},
+  {t:"父名被削", k:"可用 = 63 − 后缀字节",
+   b:"父名可占的字节数是 63 减去 <code>v_suffix</code>（含 <code>_p</code>）的字节数。不够整字符时宁可少装一个，也不劈开它。"},
+  {t:"回拼入库", k:"父名前缀 || v_suffix",
+   b:"<code>substr</code> 切掉头部后缀、把后缀接回尾部。<b>后缀字节一个不少</b>，父名丢掉的是末尾那截。<div class=grp>看两栏右端的后缀块：位置不同、长度完全相同——这就是"后缀保护"的可视证据。</div>"}
+];
+
+var caseIdx = 0, stepIdx = 0;
+
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
+
+function paintHeads(){
+  var out = "";
+  out += '<text x="16" y="46" style="font-size:10px;fill:#7b8f8b">乐观拼接（未截）</text>';
+  out += '<text x="16" y="176" style="font-size:10px;fill:#7b8f8b">实际入库（已截）</text>';
+  for (var b = 0; b <= 68; b += 10){
+    var x = X0 + b * PXB;
+    out += '<text x="'+x+'" y="92" text-anchor="middle">'+b+'</text>';
+  }
+  out += '<line class="limit" x1="'+(X0+MAXB*PXB)+'" y1="26" x2="'+(X0+MAXB*PXB)+'" y2="230"/>';
+  out += '<text class="limitlab" x="'+(X0+MAXB*PXB+5)+'" y="24">63 上限</text>';
+  document.getElementById("heads").innerHTML = out;
+}
+
+function segRect(x, y, w, text, fill, stroke){
+  var out = '<rect x="'+x+'" y="'+y+'" width="'+Math.max(w,2)+'" height="36" rx="3" '
+          + 'fill="'+fill+'" stroke="'+stroke+'" stroke-width="1.1"/>';
+  if (w > 34){
+    out += '<text x="'+(x+w/2)+'" y="'+(y+22)+'" text-anchor="middle" fill="#1b3a34">'+esc(text)+'</text>';
+  }
+  return out;
+}
+
+function drawRow(gid, y, c, truncated){
+  var out = "", x = X0;
+  var perChar = c.parentBytes / c.parent.length;
+
+  if (!truncated){
+    out += segRect(x, y, c.parentBytes * PXB, c.parent, "#dcebe4", "#8fbfa8");
+    x += c.parentBytes * PXB;
+    out += segRect(x, y, c.mark.bytes * PXB, c.mark.t, "#fdf3e7", "#d9b98a");
+    x += c.mark.bytes * PXB;
+    out += segRect(x, y, c.suffix.bytes * PXB, c.suffix.t, "#e6ecfa", "#9aa9d6");
+    x += c.suffix.bytes * PXB;
+    out += '<line class="limit" x1="'+(X0+MAXB*PXB)+'" y1="'+(y-6)+'" x2="'+(X0+MAXB*PXB)+'" y2="'+(y+42)+'"/>';
+    document.getElementById(gid).innerHTML = out;
+    return;
+  }
+
+  var used = Math.round(c.keptChars * perChar);
+  var lost = c.parentBytes - used;
+  out += segRect(x, y, used * PXB, c.parent.slice(0, c.keptChars), "#dcebe4", "#8fbfa8");
+  x += used * PXB;
+  var lw = lost * PXB;
+  out += '<rect x="'+x+'" y="'+y+'" width="'+Math.max(lw,2)+'" height="36" rx="3" fill="none" '
+       + 'stroke="#d98f6a" stroke-width="1" stroke-dasharray="4 3"/>';
+  out += '<text x="'+(x+lw/2)+'" y="'+(y+50)+'" text-anchor="middle" '
+       + 'style="font-size:9px;fill:#c8705c">丢掉 '+lost+' 字节</text>';
+  x += lw;
+  out += segRect(x, y, c.mark.bytes * PXB, c.mark.t, "#fdf3e7", "#d9b98a");
+  x += c.mark.bytes * PXB;
+  out += segRect(x, y, c.suffix.bytes * PXB, c.suffix.t, "#e6ecfa", "#9aa9d6");
+  document.getElementById(gid).innerHTML = out;
+}
+
+function render(){
+  var c = CASES[caseIdx];
+  paintHeads();
+  drawRow("rowA", 46, c, false);
+  var truncate = stepIdx >= 1;
+  drawRow("rowB", 176, c, truncate);
+
+  var s = STEPS[Math.min(stepIdx, STEPS.length - 1)];
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.t + '</span>'
+    + '<div class="meta">' + s.k + '</div>'
+    + '<div>' + s.b + '</div>';
+  document.getElementById("steps").textContent =
+    c.label + " · 第 " + (stepIdx + 1) + " / " + STEPS.length + " 步";
+  Array.prototype.forEach.call(document.querySelectorAll("#bReset"), function(){});
+}
+
+document.getElementById("bNext").addEventListener("click", function(){
+  stepIdx = (stepIdx + 1) % STEPS.length; render();
+});
+document.getElementById("bPrev").addEventListener("click", function(){
+  stepIdx = (stepIdx - 1 + STEPS.length) % STEPS.length; render();
+});
+document.getElementById("bReset").addEventListener("click", function(){
+  caseIdx = (caseIdx + 1) % CASES.length; stepIdx = 0; render();
+});
+
+render();
+
+window.__viz = {
+  cases: CASES.map(function(c){ return c.id; }),
+  limit: MAXB,
+  diff: function(id){
+    var c = CASES.filter(function(x){ return x.id === id; })[0];
+    var perChar = c.parentBytes / c.parent.length;
+    var used = Math.round(c.keptChars * perChar);
+    return {
+      raw: c.parentBytes + c.mark.bytes + c.suffix.bytes,
+      kept: used + c.mark.bytes + c.suffix.bytes,
+      lostParent: c.parentBytes - used,
+      keptParent: used
+    };
+  },
+  pick: function(i){ if (i >= 0 && i < CASES.length){ caseIdx = i; stepIdx = 0; render(); } return CASES[caseIdx].id; },
+  go: function(i){ var n = STEPS.length; stepIdx = ((i % n) + n) % n; render(); return stepIdx; },
+  state: function(){ return { case: CASES[caseIdx].id, step: stepIdx, steps: STEPS.length }; }
+};
+</script>
+</body>
+</html>

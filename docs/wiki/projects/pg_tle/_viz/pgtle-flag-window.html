@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条 CREATE EXTENSION 里 tleext 的置位与复位</title>
+<!-- viz: project=pg_tle feature=p-g--t-l-e--m-a-g-i-c
+     source: src/tleextension.c#tleext
+     source: src/tleextension.c#pg_tle_xact_callback
+     source: src/tleextension.c#CreateExtensionInternal
+     kind: state-diff
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --on:#cfe8dc;--on-l:#8fbfa8;--off:#f2f4f3;--off-l:#c9d2cf;
+    --hot:#176b55;--warn:#b5604c;--nest:#e8eefc;--nest-l:#a8bce0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub b{color:#5d716e}
+  .track{display:flex;gap:5px;margin-bottom:11px;flex-wrap:wrap}
+  .chip{flex:1 1 0;min-width:92px;border:1px solid var(--off-l);background:var(--off);
+        border-radius:7px;padding:6px 8px;cursor:pointer;transition:box-shadow .14s,opacity .14s}
+  .chip:hover{box-shadow:0 0 0 2px rgba(23,107,85,.16)}
+  .chip.on{box-shadow:0 0 0 2px var(--hot) inset}
+  .chip .n{font:9px/1 Consolas,monospace;color:#98a8a5;margin-bottom:2px}
+  .chip .l{font-size:10.5px;color:#4a605d;line-height:1.45}
+  .chip.live{background:#eaf4ef;border-color:var(--on-l)}
+  .chip.live .l{color:#123f39;font-weight:600}
+
+  .board{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+  .panel h3{margin:0 0 7px;font-size:11px;color:#5d716e;font-weight:600;
+            letter-spacing:.02em;display:flex;justify-content:space-between;align-items:center}
+  .panel h3 span{font:9px/1 Consolas,monospace;color:#98a8a5}
+  .flagrow{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+  .flagrow:last-child{margin-bottom:0}
+  .fn{font-family:Consolas,monospace;font-size:11px;width:78px;color:#3c5b55}
+  .bit{font:10px/1 Consolas,monospace;padding:4px 9px;border-radius:5px;min-width:66px;
+       text-align:center;border:1px solid var(--off-l);background:#fff;color:#8a9a98}
+  .bit.true{background:var(--on);border-color:var(--on-l);color:#0f5544;font-weight:700}
+  .bit.nest{background:var(--nest);border-color:var(--nest-l);color:#1f3f77;font-weight:700}
+  .why{font-size:10px;color:#8a9a98}
+  .why.hot{color:var(--warn);font-weight:600}
+
+  .win{margin-top:9px;border:1px dashed var(--off-l);border-radius:6px;padding:6px 8px;
+       font-size:10.5px;color:#5d716e;background:#fff}
+  .win b{color:#123f39}
+  .win.bad{border-color:#dcb8ae;background:#fdf6f4;color:#8a5b4f}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:108px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.75}
+  .detail .body em{color:var(--warn);font-style:normal;font-weight:600}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+       padding:1px 4px;border-radius:3px;color:#2c4a44}
+</style>
+</head>
+<body>
+<h2>同一条 CREATE EXTENSION 里，tleext 被置真三次、清假两次</h2>
+<div class="sub">
+  左边是旗标，右边是"为什么此刻是这个值"。<b>点时间线上的任一格</b>。
+  虚线框标出当前窗口的宽度。
+</div>
+
+<div class="track" id="track"></div>
+
+<div class="board">
+  <div class="panel">
+    <h3>此刻的旗标 <span>static bool</span></h3>
+    <div class="flagrow"><div class="fn">tleext</div><div class="bit" id="b-ext">?</div></div>
+    <div class="flagrow"><div class="fn">tleart</div><div class="bit" id="b-art">?</div></div>
+    <div class="flagrow"><div class="fn">cb_registered</div><div class="bit" id="b-cb">?</div></div>
+    <div class="flagrow"><div class="fn">creating_extension</div><div class="bit" id="b-ce">?</div>
+      <div class="why">PG 自己的全局量</div></div>
+  </div>
+
+  <div class="panel">
+    <h3>谁在动它 <span>src/tleextension.c</span></h3>
+    <div id="who" style="font-size:11.5px;line-height:1.75;color:#4a605d"></div>
+  </div>
+</div>
+
+<div class="win" id="win"></div>
+<div class="detail" id="detail"><div class="body">点时间线上的一格。</div></div>
+
+<div class="note">
+  <b>为什么复位要有两层</b>：13 处 <code>UNSET_TLEEXT</code> 全在成功路径上。
+  任何一次 <code>ereport(ERROR)</code> 都会长跳转跳过它们——此时唯一能兜住的是
+  <code>pg_tle_xact_callback</code>，它不看 <code>XactEvent</code> 的类型，两行无条件清空。
+  只有快路径没有兜底，一次报错就污染整个后端；只有兜底没有快路径，旗标会在同一事务内
+  一直为真，同事务后续的 <code>ALTER EXTENSION</code> 会被错误地按 TLE 解释。
+</div>
+
+<script>
+var STEPS = [
+  { n:"0", l:"语句已解析",
+    ext:false, art:false, cb:false, ce:false,
+    who:"<code>CreateExtensionStmt</code> 已就绪。三个旗标都是进程冷启动时的初值。",
+    win:"窗口：无。",
+    bad:false,
+    d:"起点。<code>tleext</code> 与 <code>tleart</code> 是文件级 <code>static bool</code>，初值都写在声明处；<code>cb_registered</code> 也是 <code>static bool</code>，初值假——它唯一的作用是保证 <code>RegisterXactCallback</code> 在整个后端生命周期里只调一次。" },
+
+  { n:"1", l:"窄窗打开",
+    ext:true, art:false, cb:true, ce:false, live:true,
+    who:"<code>PU_hook</code> 执行 <code>SET_TLEEXT</code>，只为了拼裸名。",
+    win:"窗口宽度：一句 psprintf。",
+    bad:false,
+    d:"<code>SET_TLEEXT</code> 展开成两件事：<code>cb_registered</code> 为假时先 <code>RegisterXactCallback(pg_tle_xact_callback, NULL)</code> 并置真，再 <code>tleext = true</code>。这段窗口里不能有 <code>SPI</code> 调用（会重入）、不能有 <code>ereport(ERROR)</code>（只剩事务回调兜底）、不能读共享状态（<code>tleext</code> 是进程私有量）。" },
+
+  { n:"2", l:"窄窗关闭",
+    ext:false, art:false, cb:true, ce:false,
+    who:"<code>UNSET_TLEEXT</code>，一句赋值。",
+    win:"窗口：无。回调仍然挂着。",
+    bad:false,
+    d:"<code>UNSET_TLEEXT</code> 只有一行 <code>tleext = false</code>，没有对称的「反注册」。回调指针从此永久留在 <code>Xact_callbacks</code> 链表上——这正是 <code>cb_registered</code> 要防的重复注册。<em>旗标清回假，但注册状态不回退</em>，两件事不对称。" },
+
+  { n:"3", l:"魔数命中",
+    ext:true, art:false, cb:true, ce:false, live:true,
+    who:"<code>tleCreateExtension</code> 进门 <code>strncmp</code> 命中，第二次置位。",
+    win:"窗口宽度：整个装配过程（最长）。",
+    bad:false,
+    d:"这是全文件最长的置位窗口：从 <code>strncmp</code> 命中一直到函数末尾的 <code>UNSET_TLEEXT</code>，中间隔着 <code>CreateExtensionInternal</code>、读控制串、求版本路径、插 <code>pg_extension</code> 行、执行安装脚本、补记依赖、再读一次控制串。<code>SET_TLEEXT</code> 这次不再碰注册——<code>cb_registered</code> 已经是真。" },
+
+  { n:"4", l:"级联重判",
+    ext:true, art:false, cb:true, ce:true, live:true,
+    who:"<code>CreateExtensionInternal</code> 保存 <code>prevTLEState</code>，按 <code>filestat</code> 重判。",
+    win:"窗口：外层长窗内嵌一次重判。",
+    bad:false,
+    d:"入口 <code>prevTLEState = tleext;</code> 记下原值，用<em>不看旗标</em>的 <code>get_extension_control_filename_for_file</code> 拼路径、<code>filestat</code> 判这次装的是文件扩展还是 TLE，然后按结果 <code>SET_TLEEXT</code> 或 <code>UNSET_TLEEXT</code>。这段逻辑服务的是 <code>CASCADE</code>：递归装 <code>requires</code> 里的普通扩展时若不作重判，内层会拿着 <code>tleext = true</code> 去查一个不存在的 <code>pgtle.\"postgres_fdw.control\"()</code>。末尾 <code>if (prevTLEState != tleext)</code> 再按需还原。" },
+
+  { n:"5", l:"事务结束",
+    ext:false, art:false, cb:true, ce:false,
+    who:"<code>pg_tle_xact_callback</code> 两行无条件清空。",
+    win:"窗口：无。兜底已跑。",
+    bad:false,
+    d:"回调本体只有 <code>UNSET_TLEART;</code> 与 <code>UNSET_TLEEXT;</code>，<code>event</code> 参数一个取值都不判。在成功路径上它是多余的（第 4 步之后手工已清干净），价值全在失败路径——任何一处 <code>ereport(ERROR)</code> 都会跳过显式 <code>UNSET</code>，长跳转到事务回滚，回调在这里把旗标清回初值。" }
+];
+
+var FALLBACK = {
+  n:"×", l:"若回调不存在",
+  ext:true, art:false, cb:true, ce:false,
+  who:"没有兜底的话，第 3 步之后任何一次报错都会把 <code>tleext</code> 留在真值上。",
+  win:"窗口：永不关闭。",
+  bad:true,
+  d:"这条不是时间线上的一步，是反事实对照。表现是：此后<em>所有</em>语句都按 TLE 解释扩展，<code>CREATE EXTENSION plpgsql</code> 会去查 <code>pgtle.\"plpgsql.control\"()</code>，查不到就报 <code>Could not find extension control function</code>，而不是正常安装。整个后端从此不可用，直到重连。" };
+
+var track = document.getElementById("track");
+var chips = [];
+
+STEPS.forEach(function(s, i){
+  var c = document.createElement("div");
+  c.className = "chip" + (s.live ? " live" : "");
+  c.innerHTML = "<div class='n'>" + s.n + "</div><div class='l'>" + s.l + "</div>";
+  c.addEventListener("click", function(){ cur = i; apply(); });
+  track.appendChild(c); chips.push(c);
+});
+var fc = document.createElement("div");
+fc.className = "chip";
+fc.style.borderColor = "#dcb8ae";
+fc.style.background = "#fdf6f4";
+fc.innerHTML = "<div class='n' style='color:#c09a8e'>反事实</div><div class='l' style='color:#8a5b4f'>没有事务回调</div>";
+fc.addEventListener("click", function(){ cur = -1; apply(); });
+track.appendChild(fc); chips.push(fc);
+
+var cur = 3;
+
+function setBit(el, val, nest){
+  el.textContent = val ? "true" : "false";
+  el.className = "bit" + (val ? (nest ? " nest" : " true") : "");
+}
+
+function apply(){
+  var s = cur < 0 ? FALLBACK : STEPS[cur];
+  chips.forEach(function(c, i){
+    c.classList.toggle("on", cur < 0 ? i === STEPS.length : i === cur);
+  });
+  setBit(document.getElementById("b-ext"), s.ext, false);
+  setBit(document.getElementById("b-art"), s.art, false);
+  setBit(document.getElementById("b-cb"), s.cb, false);
+  setBit(document.getElementById("b-ce"), s.ce, true);
+  document.getElementById("who").innerHTML = s.who;
+  var w = document.getElementById("win");
+  w.textContent = s.win;
+  w.className = "win" + (s.bad ? " bad" : "");
+  document.getElementById("detail").innerHTML =
+    "<div class='title'>" + (s.n === "×" ? "反事实" : "第 " + s.n + " 步") + " · " + s.l + "</div>" +
+    "<div class='body'>" + s.d + "</div>";
+}
+
+apply();
+
+window.__viz = {
+  steps: STEPS.map(function(s){ return { n:s.n, label:s.l, ext:s.ext, cb:s.cb, ce:s.ce }; }),
+  fallback: { label: FALLBACK.l, ext: FALLBACK.ext },
+  setStates: STEPS.length,
+  select: function(i){
+    if(i === "fallback"){ cur = -1; apply(); return FALLBACK; }
+    var k = Number(i);
+    if(!(k >= 0 && k < STEPS.length)) return null;
+    cur = k; apply();
+    return STEPS[k];
+  },
+  current: function(){ return cur < 0 ? "fallback" : cur; },
+  truthyCount: STEPS.filter(function(s){ return s.ext; }).length
+};
+</script>
+</body>
+</html>

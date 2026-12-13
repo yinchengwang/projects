@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>函数体的六段推进：入口校验、后缀合成、乐观拼接、超限探测、反向裁剪、回拼返回</title>
+<!-- viz: project=pg_partman feature=check-name-length
+     source: sql/functions/check_name_length.sql#check_name_length
+     source: sql/functions/check_name_length.sql#p_table_partition
+     source: sql/functions/create_partition.sql#v_default_partition
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;max-width:980px}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.3}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.3}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-err rect{fill:#f6e2e0;stroke:#d3a08f;stroke-width:1.4}
+  .n-err text{fill:#8f4433;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 3px rgba(23,107,85,.45))}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge.err{stroke:#c8705c;stroke-width:2}
+  .lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .lab.y{fill:var(--yes)}
+  .lab.n{fill:var(--no)}
+  .mono{font-family:Consolas,monospace}
+  .ctl{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         background:#fff;color:#3d5457;padding:3px 11px;cursor:pointer}
+  button.on{background:var(--hot);color:#fff;border-color:var(--hot)}
+  .steps{font-size:10.5px;color:#7b8f8b;margin-left:auto;font-family:Consolas,monospace}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 13px;min-height:100px;max-width:980px;font-size:12px}
+  .detail .k{font-weight:700;color:#14705a;font-family:Consolas,monospace;font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin:3px 0 6px;font-family:Consolas,monospace}
+  .detail .grp{margin-top:6px;font-size:10.5px;color:#7b8f8b}
+  code{font-family:Consolas,monospace;background:#eaf2f0;padding:0 3px;border-radius:3px}
+  .tog{display:flex;gap:14px;margin-top:10px;font-size:11px;color:#5b7270}
+  .tog label{cursor:pointer}
+</style>
+</head>
+<body>
+<h2>一次 check_name_length 调用走过哪六段</h2>
+<div class="sub">主干是五段直线，唯一的岔路在第四段：<b>超限就进"反向裁剪"</b>，不超限直接返回。入口那段还有一条异常出口。</div>
+
+<svg viewBox="0 0 980 700" id="svg">
+  <defs>
+    <marker id="ar" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L6,3 L0,6 z" fill="#a8c4be"/>
+    </marker>
+    <marker id="arh" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L6,3 L0,6 z" fill="#176b55"/>
+    </marker>
+    <marker id="arn" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+      <path d="M0,0 L6,3 L0,6 z" fill="#c8705c"/>
+    </marker>
+  </defs>
+
+  <g class="n-box n-term" data-n="0">
+    <rect x="300" y="14" width="380" height="40" rx="16"/>
+    <text x="490" y="39" text-anchor="middle">入参：p_object_name / p_suffix / p_table_partition</text>
+  </g>
+
+  <g class="n-dec" data-n="1">
+    <rect x="280" y="80" width="420" height="54" rx="6"/>
+    <text x="490" y="101" text-anchor="middle">要 _p 却没后缀？</text>
+    <text x="490" y="119" text-anchor="middle" style="font-size:10px">NULLIF(p_suffix,'') IS NULL</text>
+  </g>
+  <g class="n-err" data-n="1x">
+    <rect x="800" y="80" width="164" height="54" rx="6"/>
+    <text x="882" y="101" text-anchor="middle">RAISE EXCEPTION</text>
+    <text x="882" y="119" text-anchor="middle" style="font-size:9.5px">区间子表必须有身份</text>
+  </g>
+
+  <g class="n-dec" data-n="2">
+    <rect x="280" y="164" width="420" height="58" rx="6"/>
+    <text x="490" y="185" text-anchor="middle">合成 v_suffix = <tspan class="mono">_p</tspan> + p_suffix</text>
+    <text x="490" y="203" text-anchor="middle" style="font-size:10px">format('%s%s', CASE WHEN p_table_partition THEN '_p' END, p_suffix)</text>
+    <text x="490" y="218" text-anchor="middle" style="font-size:9.5px;fill:#7b8f8b">无 ELSE → NULL → %s 渲染成空串</text>
+  </g>
+
+  <g class="n-box" data-n="3">
+    <rect x="280" y="252" width="420" height="52" rx="6"/>
+    <text x="490" y="273" text-anchor="middle">乐观拼接 v_new_name := p_object_name || v_suffix</text>
+    <text x="490" y="291" text-anchor="middle" style="font-size:10px;fill:#7b8f8b">绝大多数情况到此结束（短名远够不到上限）</text>
+  </g>
+
+  <g class="n-dec" data-n="4">
+    <rect x="250" y="336" width="480" height="62" rx="6"/>
+    <text x="490" y="357" text-anchor="middle">超限探测 v_new_name::name != v_new_name</text>
+    <text x="490" y="375" text-anchor="middle" style="font-size:10px">左边被 <tspan class="mono">namein</tspan> 静默截断，右边是原文</text>
+    <text x="490" y="391" text-anchor="middle" style="font-size:9.5px;fill:#c05a44">不等 ⇔ 截断发生过（字节口径，多字节安全）</text>
+  </g>
+
+  <g class="n-box" data-n="5">
+    <rect x="280" y="430" width="420" height="56" rx="6"/>
+    <text x="490" y="451" text-anchor="middle">反向拼接 v_new_name := (v_suffix || p_object_name)::name</text>
+    <text x="490" y="469" text-anchor="middle" style="font-size:10px">后缀挪到头部 → 裁剪落在父名末尾 → 后缀一寸不动</text>
+  </g>
+
+  <g class="n-box" data-n="6">
+    <rect x="280" y="516" width="420" height="52" rx="6"/>
+    <text x="490" y="537" text-anchor="middle">substr(v_new_name, length(v_suffix) + 1) || v_suffix</text>
+    <text x="490" y="555" text-anchor="middle" style="font-size:10px;fill:#7b8f8b">切掉头部后缀，回拼到尾部；+1 因为 substr 从 1 起</text>
+  </g>
+
+  <g class="n-term" data-n="7">
+    <rect x="340" y="600" width="300" height="42" rx="16"/>
+    <text x="490" y="626" text-anchor="middle">RETURN v_new_name</text>
+  </g>
+
+  <path class="edge" d="M490,54 L490,80" marker-end="url(#ar)"/>
+  <path class="edge err" d="M700,107 L800,107" marker-end="url(#arn)"/>
+  <text class="lab n" x="712" y="99">是</text>
+  <path class="edge" d="M490,134 L490,164" marker-end="url(#ar)"/>
+  <text class="lab y" x="498" y="154">否</text>
+
+  <path class="edge" d="M490,222 L490,252" marker-end="url(#ar)"/>
+  <path class="edge" d="M490,304 L490,336" marker-end="url(#ar)"/>
+  <path class="edge" d="M490,398 L490,430" marker-end="url(#ar)"/>
+  <text class="lab n" x="498" y="420">超限</text>
+  <path class="edge" d="M490,486 L490,516" marker-end="url(#ar)"/>
+  <path class="edge" d="M490,568 L490,600" marker-end="url(#ar)"/>
+
+  <path class="edge" d="M250,367 L120,367 L120,278 L280,278" marker-end="url(#ar)"/>
+  <text class="lab y" x="126" y="360">未超限：直接返回</text>
+</svg>
+
+<div class="ctl">
+  <button id="bPrev">上一步</button>
+  <button id="bNext" class="on">下一步</button>
+  <button id="bReset">换轨迹</button>
+  <span class="steps" id="steps"></span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<script>
+var STEPS = {
+  "0": {t:"入参", k:"三个 text，两个有默认值",
+    b:"<code>p_suffix DEFAULT NULL</code> 与 <code>p_table_partition DEFAULT FALSE</code>。默认组合意味着"只做长度保护、不加任何装饰"——拼模板表名时用的就是这个形态。"},
+  "1": {t:"入口校验", k:"NULLIF(p_suffix,'') IS NULL",
+    b:"只在 <code>p_table_partition</code> 为真时检查。它挡的不是"长度"，是"身份"：没有后缀，一百张区间子表会得到同一个名字 <code>父名_p</code>。" +
+      "<div class=grp>空串与 NULL 被当成同一件事——这是 <code>NULLIF</code> 的作用，比 <code>IS NULL</code> 严一档。</div>"},
+  "1x": {t:"异常出口", k:"Table partition name requires a suffix value",
+    b:"唯一一条 RAISE。分区后缀最长 17 字节，调用方不可能传"太长"的后缀；但传"空"是完全可能的，所以要拦。"},
+  "2": {t:"合成后缀", k:"_p 被合进 v_suffix",
+    b:"<code>CASE WHEN p_table_partition THEN '_p' END</code> 没有 ELSE，为假时求值 NULL，<code>format</code> 的 <code>%s</code> 把 NULL 渲染成空串。" +
+      "<div class=grp>把 <code>_p</code> 与后缀合成一个整体，是这函数唯一的设计技巧：后面"保住后缀"就自动等于"保住 _p"。</div>"},
+  "3": {t:"乐观拼接", k:"一次 || 就完事",
+    b:"注释写明动机：<i>in almost all cases v_new_name will be less than allowed maximum</i>。线上表名多在 20–40 字节，配 10–17 字节后缀远够不到 63。" +
+      "<div class=grp>这条路径同时是唯一的恒等映射：没超限时返回的字符串与"朴素拼接"逐字相同。</div>"},
+  "4": {t:"超限探测", k:"::name 比较，不问 63",
+    b:"<code>namein</code> 超长不报错、只按 <code>pg_mbcliplen</code> 裁到 <code>NAMEDATALEN - 1</code>，且按字符边界裁。于是"转换后不相等"精确等价于"发生过截断"。" +
+      "<div class=grp>函数体里一次都没出现 63——上限从类型系统问出来，<code>NAMEDATALEN</code> 被调大时无需改代码。</div>"},
+  "5": {t:"反向拼接", k:"v_suffix || p_object_name",
+    b:"超限时把顺序倒过来，让截断先吃掉父名末尾。后缀在头部被临时保护，裁完再挪回尾部——<b>位置变了，字节没变</b>。" +
+      "<div class=grp>这一步同时解决"截到多少"（类型系统按字节算）与"截在哪"（字符边界），一个数字都不用人工算。</div>"},
+  "6": {t:"切与回拼", k:"substr(..., length(v_suffix) + 1) || v_suffix",
+    b:"<code>substr</code> 与 <code>length</code> 都是字符口径，能对上；字节口径的事已经在第 4、5 步交给类型系统。两类单位各管一段，不互相换算。" +
+      "<div class=grp><code>+1</code> 是因为下标从 1 起；后缀为空时长度为 0，起点正好是 1——不写 <code>+1</code> 会走成 <code>substr(s, 0)</code>，静默吃掉一个字符。</div>"},
+  "7": {t:"返回", k:"合法但可能不满 63",
+    b:"多字节父名时总长常常是 62 而不是 63：<code>pg_mbcliplen</code> 宁可少裁一个字符也不劈开它。" +
+      "<div class=grp>下游拿到名字后会进 <code>format('%I.%I')</code> 与 <code>EXECUTE</code>；解析器还会再判一次长度，兜底但不该依赖。</div>"}
+};
+
+var TRAILS = [
+  ["0","1","2","3","4","5","6","7"],   /* 超限：走完整条 */
+  ["0","1","2","3","7"],               /* 未超限：第四段直接回 */
+  ["0","1","1x"]                        /* 缺后缀：入口就出 */
+];
+var NAMES = ["超限路径","短名捷径","缺后缀报错"];
+
+var cur = 0, trail = 0;
+
+function els(){
+  return document.querySelectorAll(".n-box[data-n], .n-dec[data-n], .n-term[data-n], .n-err[data-n]");
+}
+
+function paint(){
+  var keep = TRAILS[trail];
+  var at = keep[cur];
+  var ord = ["0","1","1x","2","3","4","5","6","7"];
+  var reached = ord.indexOf(at);
+  Array.prototype.forEach.call(els(), function(el){
+    var n = el.getAttribute("data-n");
+    var i = ord.indexOf(n);
+    el.classList.toggle("n-dim", i < 0 || i > reached || keep.indexOf(n) < 0 && i <= reached);
+    el.classList.toggle("n-cur", n === at);
+  });
+  var s = STEPS[at];
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.t + '</span>'
+    + '<div class="meta">' + s.k + '</div>'
+    + '<div>' + s.b + '</div>';
+  document.getElementById("steps").textContent =
+    NAMES[trail] + " · 第 " + (cur + 1) + " / " + keep.length + " 步";
+}
+
+document.getElementById("bNext").addEventListener("click", function(){
+  cur = (cur + 1) % TRAILS[trail].length; paint();
+});
+document.getElementById("bPrev").addEventListener("click", function(){
+  cur = (cur - 1 + TRAILS[trail].length) % TRAILS[trail].length; paint();
+});
+document.getElementById("bReset").addEventListener("click", function(){
+  trail = (trail + 1) % TRAILS.length; cur = 0; paint();
+});
+
+Array.prototype.forEach.call(els(), function(el){
+  el.style.cursor = "pointer";
+  el.addEventListener("click", function(){
+    var n = el.getAttribute("data-n");
+    var k = TRAILS[trail].indexOf(n);
+    if (k >= 0){ cur = k; paint(); }
+  });
+});
+
+paint();
+
+window.__viz = {
+  steps: Object.keys(STEPS).length,
+  order: ["0","1","1x","2","3","4","5","6","7"],
+  trails: TRAILS,
+  go: function(i){ var k = TRAILS[trail].length; cur = ((i % k) + k) % k; paint(); return TRAILS[trail][cur]; },
+  next: function(){ cur = (cur + 1) % TRAILS[trail].length; paint(); return TRAILS[trail][cur]; },
+  trail: function(i){ if (i >= 0 && i < TRAILS.length){ trail = i; cur = 0; paint(); } return trail; },
+  state: function(){ return {cur: cur, trail: trail, node: TRAILS[trail][cur]}; }
+};
+</script>
+</body>
+</html>

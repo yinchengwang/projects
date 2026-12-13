@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三套版本探测：判什么、在哪判、判不出来报什么</title>
+<!-- viz: project=pg_tle feature=p-g--t-l-e--m-a-g-i-c
+     source: include/compatibility.h#PG_VERSION_NUM
+     source: src/tleextension.c#pg_tle_available_extensions
+     source: src/clientauth.c#create_port_subset_str
+     source: src/tleextension.c#pg_tle_install_extension
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --build:#e6eefc;--build-l:#9db6e2;--run:#e8f2e9;--run-l:#9cc4a0;
+    --hi:#176b55;--warn:#b5604c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .sub b{color:#5d716e}
+
+  .grid{display:grid;grid-template-columns:96px 1fr 1fr 1fr 1fr;gap:6px;align-items:stretch}
+  .hdr{font-size:10.5px;color:#5d716e;background:var(--paper);border:1px solid var(--line);
+       border-radius:6px;padding:6px 7px;text-align:center;line-height:1.45}
+  .hdr b{display:block;color:#123f39;font-size:11px;margin-bottom:1px}
+  .hdr .m{font-family:Consolas,monospace;font-size:9px;color:#8a9a98}
+  .rh{display:flex;flex-direction:column;justify-content:center;font-size:10.5px;color:#5d716e;
+      background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:6px 7px;line-height:1.45}
+  .rh b{color:#123f39;font-size:11px}
+  .rh .m{font-family:Consolas,monospace;font-size:9px;color:#8a9a98}
+
+  .cell{border:1px solid var(--line);border-radius:8px;background:#fff;
+        padding:8px 9px;cursor:pointer;transition:box-shadow .14s,opacity .14s,transform .14s;
+        min-height:92px;position:relative}
+  .cell:hover{box-shadow:0 0 0 2px rgba(23,107,85,.16)}
+  .cell.build{background:var(--build);border-color:var(--build-l)}
+  .cell.run{background:var(--run);border-color:var(--run-l)}
+  .cell.on{box-shadow:0 0 0 2px var(--hi) inset}
+  .cell.dim{opacity:.4}
+  .cell .k{font:9px/1 Consolas,monospace;color:#8a9a98;margin-bottom:4px;display:block}
+  .cell .v{font-family:Consolas,monospace;font-size:10.5px;color:#123f39;font-weight:700;
+           word-break:break-all;line-height:1.5}
+  .cell .n{font-size:10px;color:#5d716e;margin-top:3px;line-height:1.5}
+
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:118px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .src{font-family:Consolas,monospace;font-size:9.5px;color:#7b8f8b;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:3px 7px;display:inline-block;margin-bottom:6px}
+  .detail .body{font-size:11.5px;line-height:1.75}
+  .detail .body em{color:var(--warn);font-style:normal;font-weight:600}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+       padding:1px 4px;border-radius:3px;color:#2c4a44}
+</style>
+</head>
+<body>
+<h2>四种探测：一种在编译期，三种在运行期，没有一种是"读版本号"</h2>
+<div class="sub">
+  行是四套探测，列是被问的三个问题。<b>蓝底 = 编译期</b>，<b>绿底 = 运行期</b>。
+  点任一格看判据与失败时的报错。
+</div>
+
+<div class="grid" id="grid"></div>
+
+<div class="detail" id="detail"><div class="body">点任一格。</div></div>
+
+<div class="note">
+  <b>为什么没有统一的版本入口</b>：pg_tle 里根本不存在 <code>pgtle.version()</code> 这样的握手函数，
+  <code>compatibility.h</code> 里也没有版本变量。四套探测各自就地量自己关心的那个形状——
+  编译期看 <code>PG_VERSION_NUM</code>、运行期看 <code>natts</code>（两处）、
+  运行期看 <code>PG_NARGS()</code>。要回答"这个 pg_tle 支不支持某种形状"，只能一处一处查。
+</div>
+
+<script>
+var ROWS = [
+  { key:"compat", head:"编译期切签名", meta:"compatibility.h", kind:"build" },
+  { key:"avail",  head:"量返回列数",   meta:"available_extensions", kind:"run" },
+  { key:"cauth",  head:"量复合类型字段数", meta:"create_port_subset_str", kind:"run" },
+  { key:"inst",   head:"量实参个数",   meta:"PG_NARGS()", kind:"run" }
+];
+
+var COLS = [
+  { key:"what",   head:"判什么",   meta:"probe" },
+  { key:"where",  head:"在哪判",   meta:"site" },
+  { key:"fail",   head:"判不出来报什么", meta:"error" }
+];
+
+var CELLS = {
+  "compat|what": {
+    k:"PG_VERSION_NUM >= NNNNNN",
+    n:"28 处判断，覆盖钩子签名与四类目录 API 参数表",
+    title:"编译期：按主版本号切出不同的宏定义",
+    src:"include/compatibility.h#PG_VERSION_NUM",
+    body:"<code>_PU_HOOK</code> 在 PG 14+ 展开成带 <code>bool ReadOnlyTree</code> 的签名、13+ 展开成带 <code>QueryCompletion *qc</code> 的、更早的再简化。同一文件里 <code>CAST_CREATE</code>、<code>PROCEDURE_CREATE</code>、<code>FUNCNAME_GET_CANDIDATES</code>、<code>TYPE_CREATE</code> 都是这个套路。<em>源码层面看不到版本分支</em>——<code>tleextension.c</code> 里只写宏名。"
+  },
+  "compat|where": {
+    k:"预处理阶段",
+    n:"#if / #elif / #else，编译一次定型",
+    title:"在哪判：编译器，不是运行时",
+    src:"include/compatibility.h#PG_VERSION_NUM",
+    body:"判断发生在 <code>cpp</code> 里，产物是二进制里的一段代码。所以它<em>无法</em>回答"库里装的 SQL 定义是哪个版本"——那种信息编译期不存在。这也解释了为什么另外三套探测必须存在：1.5.0 改了两处 SQL 侧的形状，那两处只能用运行期判据。"
+  },
+  "compat|fail": {
+    k:"#error",
+    n:"低于 12 直接编译失败，不降级",
+    title:"下界硬拒，上界向前兼容",
+    src:"include/compatibility.h#PG_VERSION_NUM",
+    body:"<code>#if !defined(PG_VERSION_NUM) || PG_VERSION_NUM &lt; 120000</code> 后接 <code>#error \"This extension only builds with PostgreSQL 12 or later\"</code>。上界没有对应的拒绝：文件里有 <code>PG_VERSION_NUM &gt;= 190000</code> 的分支，更高版本会走 19 那一支编译，能不能跑取决于上游有没有再改形状。"
+  },
+
+  "avail|what": {
+    k:"rsinfo->setDesc->natts",
+    n:"3 走 1.5.0 之前，8 走 1.5.0 起",
+    title:"运行期：量当前函数被声明成几列",
+    src:"src/tleextension.c#pg_tle_available_extensions",
+    body:"<code>pgtle.available_extensions()</code> 在 1.5.0 改了返回签名。编译进去的是新代码、库里装的可能是老 SQL 定义，所以只能量"当前这个函数被声明成几列"。<code>if (natts == 3)</code> 走老分支、<code>else if (natts == 8)</code> 走新分支，两条分支各自跑一遍 SPI 结果并填 tuplestore。"
+  },
+  "avail|where": {
+    k:"拿到 setDesc 之后",
+    n:"InitMaterializedSRF 之后、填 tuplestore 之前",
+    title:"在哪判：函数体中部，SPI 结果已在手",
+    src:"src/tleextension.c#pg_tle_available_extensions",
+    body:"判断位置在 <code>InitMaterializedSRF</code> 与 <code>SPI_execute_with_args</code> 之后——那时候 <code>rsinfo-&gt;setDesc</code> 已经由调用方填好，才可能知道"这次调用期望几列"。这也说明判据是被动的：它不问版本，只问"你这次要我吐几个字段"。"
+  },
+  "avail|fail": {
+    k:"ERRCODE_FEATURE_NOT_SUPPORTED",
+    n:"errdetail 写死「Expected to return 3 or 8 fields.」",
+    title:"第三分支：把期望值写进 errdetail",
+    src:"src/tleextension.c#pg_tle_available_extensions",
+    body:"<code>errmsg(\"pgtle.available_extensions returns an unexpected number of fields: %d\")</code> 加 <code>errdetail(\"Expected to return 3 or 8 fields.\")</code>。<em>这段字符串将来必须跟着改</em>——但它也是唯一的线索：没有它，形状不认识时会以很远处的字段类型错误暴露出来。"
+  },
+
+  "cauth|what": {
+    k:"tupdesc->natts",
+    n:"7 走旧，8 起带 application_name",
+    title:"运行期：量复合类型的字段数",
+    src:"src/clientauth.c#create_port_subset_str",
+    body:"<code>pgtle.clientauth</code> 特性要把一个 <code>PortSubset</code> 拼成 SQL 字面量。1.5.0 给复合类型加了 <code>application_name</code>，于是 <code>RelationNameGetTupleDesc(\"pgtle.pgtle_clientauth_port_subset\")</code> 拿到描述符后量字段数：7 个拼七个值、8 个拼八个值。拼错一个，后端在 SPI 里就会因为类型不匹配失败。"
+  },
+  "cauth|where": {
+    k:"worker 拼 SQL 之前",
+    n:"每个连接的子集串都要拼一次",
+    title:"在哪判：每次拼串都量一次",
+    src:"src/clientauth.c#create_port_subset_str",
+    body:"这段代码在 <code>clientauth</code> 的确认流程里，每个待判连接都要走一遍。没有缓存、没有全局记录——<em>每次都重新量</em>。代价是一次 <code>RelationNameGetTupleDesc</code> 的 syscache 查找；收益是即使有人在运行期 <code>ALTER TYPE ... ADD ATTRIBUTE</code>，下一次拼串也能立刻跟上新形状。"
+  },
+  "cauth|fail": {
+    k:"ERRCODE 未指定",
+    n:"errmsg 里点出特性名与复合类型名的实际字段数",
+    title:"报错把特性名与类型名一起写出来",
+    src:"src/clientauth.c#create_port_subset_str",
+    body:"<code>\"pgtle.clientauth\" feature encountered an unexpected number of fields in the \"pgtle.pgtle_clientauth_port_subset\" composite type: %d</code>。<em>注释直接写了 \"Should be unreachable\"</em>，并说明"以后再加字段就得改上面那段逻辑"——把维护义务写在代码旁边，而不是留在提交信息里。"
+  },
+
+  "inst|what": {
+    k:"PG_NARGS() <= 5",
+    n:"1.5.0 加了第六个参数 schema",
+    title:"运行期：量本次调用实际传了几个实参",
+    src:"src/tleextension.c#pg_tle_install_extension",
+    body:"<code>PG_NARGS()</code> 就是 <code>fcinfo-&gt;nargs</code>，即"这次调用按哪个签名进来的"。它比 <code>natts</code> 更细：<code>natts</code> 描述类型形状，<code>nargs</code> 描述实参个数。判据写成 <code>PG_NARGS() &lt;= 5 || PG_ARGISNULL(5) || !PG_GETARG_DATUM(5)</code>，三个条件任一成立就把 <code>extschema</code> 置 <code>NULL</code>。"
+  },
+  "inst|where": {
+    k:"PG_ARGISNULL(4) 之后",
+    n:"先解析 requires，再判 schema 参数",
+    title:"在哪判：参数解析阶段，按顺序",
+    src:"src/tleextension.c#pg_tle_install_extension",
+    body:"注释把原因写得很清楚：<code>The schema argument was added in pg_tle 1.5.0; when an older version of the extension is installed, the SQL function has only five arguments.</code> 注意它是"降级"不是"报错"——schema 缺省就置 <code>NULL</code>，后面按控制串里的 <code>schema</code> 字段或搜索路径兜底。"
+  },
+  "inst|fail": {
+    k:"不报错",
+    n:"缺省即 NULL，走老行为",
+    title:"这一个是唯一"判不出也不报错"的",
+    src:"src/tleextension.c#pg_tle_install_extension",
+    body:"与前三个不同，这条探测的失败分支是<em>合法路径</em>：老版本只有五个参数，本来就没有 schema 可传。所以它不 <code>ereport</code>，而是把 <code>extschema</code> 置 <code>NULL</code> 交给下游。这也是"就地判形"这条原则的边界：判不出来的后果如果是可接受的默认行为，就不该报错；如果不可接受（形状未知），就必须报错。"
+  }
+};
+
+var G = document.getElementById("grid");
+var keys = [];
+
+function mk(cls, html){ var d = document.createElement("div"); d.className = cls; d.innerHTML = html; return d; }
+
+G.appendChild(mk("hdr", "<b>探测</b><span class='m'>probe</span>"));
+COLS.forEach(function(c){ G.appendChild(mk("hdr", "<b>" + c.head + "</b><span class='m'>" + c.meta + "</span>")); });
+
+ROWS.forEach(function(r){
+  G.appendChild(mk("rh", "<b>" + r.head + "</b><span class='m'>" + r.meta + "</span>"));
+  COLS.forEach(function(c){
+    var key = r.key + "|" + c.key;
+    var v = CELLS[key];
+    keys.push(key);
+    var cell = mk("cell " + r.kind,
+      "<span class='k'>" + (r.kind === "build" ? "编译期" : "运行期") + "</span>" +
+      "<div class='v'>" + v.k + "</div>" +
+      "<div class='n'>" + v.n + "</div>");
+    cell.dataset.key = key;
+    cell.addEventListener("click", function(){ cur = key; apply(); });
+    G.appendChild(cell);
+  });
+});
+
+var cur = null;
+
+function apply(){
+  document.querySelectorAll("#grid .cell").forEach(function(c){
+    c.classList.toggle("on", c.dataset.key === cur);
+    c.classList.toggle("dim", !!cur && c.dataset.key !== cur);
+  });
+  var d = document.getElementById("detail");
+  if(!cur){ d.innerHTML = '<div class="body">点任一格。</div>'; return; }
+  var v = CELLS[cur];
+  d.innerHTML = "<div class='title'>" + v.title + "</div>" +
+    "<div class='src'>" + v.src + "</div>" +
+    "<div class='body'>" + v.body + "</div>";
+}
+
+cur = "avail|what"; apply();
+
+window.__viz = {
+  rows: ROWS.map(function(r){ return { key:r.key, head:r.head, kind:r.kind }; }),
+  cols: COLS.map(function(c){ return { key:c.key, head:c.head }; }),
+  cells: keys.map(function(k){
+    return { key:k, kind:(CELLS[k].title.indexOf("运行期") === 0 ? "run" : "build") };
+  }),
+  select: function(k){
+    if(!CELLS[k]) return null;
+    cur = k; apply();
+    return { key:k, title:CELLS[k].title, src:CELLS[k].src };
+  },
+  current: function(){ return cur; },
+  buildTimeCount: 1,
+  runTimeCount: 3
+};
+</script>
+</body>
+</html>

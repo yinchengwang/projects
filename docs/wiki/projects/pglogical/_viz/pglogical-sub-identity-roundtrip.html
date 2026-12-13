@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次建订阅的身份往返</title>
+<!-- viz: project=pglogical feature=topic03
+     source: pglogical_functions.c#pglogical_create_subscription
+     source: pglogical_rpc.c#pglogical_remote_node_info
+     source: pglogical_node.c#create_subscription
+     kind: sequence-diagram
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hit:#b03c2c;--hitbg:#f7e2dc;--pass:#176b55;--passbg:#d6ece3;--hot:#c2563f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:hidden}
+  svg{display:block;width:100%;height:auto}
+  .ms{cursor:pointer}
+  .ml{font-size:9.6px;pointer-events:none;fill:#20403c}
+  .mm{font-size:8.4px;pointer-events:none;fill:#6b807d;font-family:Consolas,monospace}
+  .hl{font-size:11px;fill:#20403c;font-weight:600}
+  .hd{font-size:8.8px;fill:#7b8f8c;font-family:Consolas,monospace}
+  .life{stroke:#c9d8d4;stroke-width:1;stroke-dasharray:4 4}
+  .nav{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}
+  .nav button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+              padding:4px 11px;background:#fff;cursor:pointer;color:#3c5250}
+  .nav button:hover{border-color:#bfe4d7}
+  .nav button.on{background:var(--pass);border-color:var(--pass);color:#fff}
+  .nav span{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:96px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>四次连接，只有一次说人话 —— 上游身份是这样问回来的</h2>
+<div class="sub">点横条或按编号走一遍。注意时间轴上「上游」那条命脉被碰到四次，其中三次是纯连通性探测，一次真正交换了数据。</div>
+
+<div class="canvas" id="canvas"></div>
+
+<div class="nav" id="nav"></div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么三次探测连接和一次真实查询要分开？因为它们答的是不同的问题。
+  普通连接答「网络与认证通不通」，复制连接答「上游允不允许这个库做逻辑复制」，
+  本地连接答「同步 worker 将来能不能连回自己」，而 <code>pglogical_node_info()</code>
+  答「这台库到底是谁」。前三个任一失败都停在写目录之前，第四个失败也是——
+  但它的失败信息最有用，因为它是<b>唯一一条由上游自己给出的答案</b>。
+</div>
+
+<script>
+var W = 720, H = 372;
+var LINES = [
+  { x: 95,  n: "本地会话",     d: "你的 psql" },
+  { x: 275, n: "pglogical 代码", d: "订阅端 backend" },
+  { x: 455, n: "本地目录",     d: "subscription / node" },
+  { x: 630, n: "上游 node_a",  d: "provider" }
+];
+
+var MSGS = [
+  { from: 1, to: 1, y: 78, label: "加锁并查本地节点",
+    k: "第 0 步：本地查身份并占锁", m: "get_local_node(true, false) → ShareUpdateExclusiveLock on pglogical.local_node",
+    lines: [
+      "函数第一句不是连接。<code>get_local_node(true, false)</code> 用 <code>ShareUpdateExclusiveLock</code> 打开 <code>local_node</code>，关闭时传 <code>NoLock</code>——锁留到事务结束。",
+      "本地没建过节点就报 <code>local pglogical node not found</code>，此时一次网络往返都还没有发生。",
+      "这把锁与它自身冲突，于是同库并发的两次建订阅在这里排队，后面那次重叠检查一定看得见前一次的结果。这不是显式设计，是锁级别的副产品。"
+    ], back: false },
+
+  { from: 1, to: 3, y: 116, label: "连接 / 查询身份",
+    k: "第 1 步：普通连接，唯一一次真正问「你是谁」", m: "PQexec(\"SELECT node_id, node_name, sysid, dbname, replication_sets FROM pglogical.pglogical_node_info()\")",
+    lines: [
+      "这是整条路径上<b>唯一一次从上游取数据</b>。其余三次碰上游都只是建立/断开连接。",
+      "返回五个字段，调用点只取前两个（<code>node_id</code>、<code>node_name</code>），后三个传 NULL——它们在别的调用点上才用得上。",
+      "上游内部走 <code>get_local_node(false, false)</code>，无键全表扫、只取第一行，所以返回值恒为一行。那句 <code>PQntuples(res) &gt; 1</code> 的防御检查当前<b>永远不成立</b>。",
+      "失败信息里没有 <code>in replication mode</code> 四个字——这是它与第 2 步的唯一区分。"
+    ], back: false },
+
+  { from: 3, to: 1, y: 148, label: "返回 node_id + node_name",
+    k: "第 1 步的返回：上游自报身份", m: "origin.id = 上游 node_id · origin.name = 上游 node_name",
+    lines: [
+      "<code>origin.id</code> 由 <b>上游</b>给出，不是本地 <code>hash(name)</code> 算的。注意 <code>PQfinish(conn)</code> 紧接着就执行——这条连接不会被复用。",
+      "这个 id 稍后传给 <code>create_node(&amp;origin)</code>。因为不是 <code>InvalidOid</code>，<code>create_node</code> 里那条 <code>hash_any(name)</code> 分支根本不会走。",
+      "上游正常建节点时它的 <code>node_id</code> 恰好也是 <code>hash(name)</code>，所以两端的值本来就相等——但那是巧合，不是保证。",
+      "反过来，接口 id 是本地现算的 <code>hash({nodeid, hash(if_name)})</code>。节点 id 两端有对应、接口 id 没有，这是一个不对称。"
+    ], back: true },
+
+  { from: 1, to: 3, y: 192, label: "连上即断（复制模式）",
+    k: "第 2 步：复制连接，连上就断", m: "pglogical_connect_replica(...) ; PQfinish(conn) —— 什么都不做",
+    lines: [
+      "唯一差别是 <code>keys[\"replication\"] = \"database\"</code>，其余参数（超时 30 秒、keepalive 四个值）与普通连接逐字相同。",
+      "pg_hba 里 <code>database</code> 与 <code>replication</code> 是两种连接类型：一条 <code>host all all ... md5</code> 能让第 1 步通过、把这里拒掉。",
+      "这条连接失败不会在第 1 步暴露。不验它的结果是「订阅建成功、apply worker 永远起不来」——目录里一切正常，最难查的形态。",
+      "<code>replication=database</code> 让连接在 walsender 里跑、同时保留数据库访问：前者为了将来 <code>START_REPLICATION</code>，后者为了查 <code>pglogical.replication_set</code>。"
+    ], back: false },
+
+  { from: 1, to: 1, y: 232, label: "自连（本地 DSN）",
+    k: "第 3 步：本地连接，验的是自己的 DSN", m: "pglogical_connect(localnode->node_if->dsn, ...) —— 连回自己",
+    lines: [
+      "这条连的是<b>自己</b>，DSN 来自建本地节点时写进 <code>node_interface.if_dsn</code> 的那串，不是当前会话的连接串。",
+      "为什么自己连自己也要验：初始同步阶段的同步 worker 是独立进程，要同时连上游取数据、连本地写数据。本地 DSN 写成 <code>localhost</code> 而容器里解析不到，这里不验就要等同步 worker 起来才炸。",
+      "顺序放在最后不是随意的：前两条指向上游，第三条指向本地。前两条通过之后再看它，排查时能立刻分开「上游问题」与「我自己的 DSN 问题」。"
+    ], back: false },
+
+  { from: 1, to: 2, y: 268, label: "写 node + interface",
+    k: "第 4 步：第一次写本地目录", m: "create_node(&origin) + create_node_interface(&originif)",
+    lines: [
+      "到此为止前面每一步都是只读的——三次网络往返全部发生在第一行目录写之前。失败停在最早一步，不写半条订阅。",
+      "已存在同名节点时走复用分支，比对 <code>existingif-&gt;dsn</code> 与 <code>provider_dsn</code>，不等就报 <code>points to existing node ... with different dsn</code>。",
+      "想换连接串的唯一路径是「加接口再切订阅」两步，而那是两次独立的目录写。"
+    ], back: false },
+
+  { from: 1, to: 2, y: 304, label: "读 subscription 扫重叠",
+    k: "第 5 步：重叠检查扫的是本地，不是上游", m: "get_node_subscriptions(originif.nodeid, true) —— 按 sub_origin 全表顺序扫",
+    lines: [
+      "这一格<b>没有箭头指向上游</b>。检查只读本地的 <code>subscription</code> 表，从头到尾没有离开过订阅端。",
+      "于是它<b>不校验集名在上游是否存在</b>：<code>'{typo_set}'</code> 会建订阅成功，一路到 apply worker 启动才报 <code>replication set \"typo_set\" not found</code>。",
+      "索引 oid 传 0 意味着顺序扫。三重循环的复杂度是「已有订阅数 × 每条集数 × 新集数」。"
+    ], back: false },
+
+  { from: 1, to: 2, y: 340, label: "写 subscription + sync_status",
+    k: "第 6 步：写订阅行与状态行", m: "create_subscription(&sub) + create_local_sync_status(&sync)",
+    lines: [
+      "<code>create_subscription</code> 的三道守卫之一是 <code>validate_subscription_name</code>——只许 <code>[a-z0-9_]</code>，因为名字要当复制槽名的一部分。",
+      "这道校验在三次网络往返<b>之后</b>才跑。所以 <code>create_subscription('Sub-A', ...)</code> 会先把上游问三遍、可能还把远端节点写进本地目录，最后才报 contains invalid character。整个事务回滚，但那几次往返已经花掉了。",
+      "<code>gen_slot_name</code> 得 <code>pgl_&lt;库名&gt;_&lt;上游节点名&gt;_&lt;订阅名&gt;</code>，三段各截到 16 字节；最后把非法字符换成下划线——这个替换是单向的，两个只在被替换字符上不同的订阅名会撞同一个槽名。",
+      "收尾 <code>pglogical_subscription_changed(sub-&gt;id, true)</code> 里的 <code>true</code> 在这里是空转：<code>pglogical_apply_find</code> 对刚建的 subid 返回 NULL。真正拉起 worker 的是 <code>subscriptions_changed = true</code> 与对 manager 的 <code>SetLatch</code>。"
+    ], back: false }
+];
+
+function build() {
+  var s = "<svg viewBox='0 0 " + W + " " + H + "' xmlns='http://www.w3.org/2000/svg'>";
+  s += "<defs>" +
+       "<marker id='a1' markerWidth='7' markerHeight='7' refX='6' refY='3.2' orient='auto'>" +
+       "<polygon points='0,0 6,3.2 0,6.4' fill='#5f8681'/></marker>" +
+       "<marker id='a2' markerWidth='7' markerHeight='7' refX='6' refY='3.2' orient='auto'>" +
+       "<polygon points='0,0 6,3.2 0,6.4' fill='#b03c2c'/></marker></defs>";
+
+  for (var i = 0; i < LINES.length; i++) {
+    var L = LINES[i];
+    s += "<text class='hl' x='" + (L.x - 44) + "' y='24'>" + L.n + "</text>";
+    s += "<text class='hd' x='" + (L.x - 44) + "' y='38'>" + L.d + "</text>";
+    s += "<line class='life' x1='" + L.x + "' y1='46' x2='" + L.x + "' y2='" + (H - 10) + "'/>";
+  }
+
+  for (var j = 0; j < MSGS.length; j++) {
+    var m = MSGS[j];
+    var x1 = LINES[m.from].x, x2 = LINES[m.to].x, y = m.y;
+    var col = m.back ? "#b03c2c" : "#5f8681";
+    var mk = m.back ? "a2" : "a1";
+    if (m.from === m.to) {
+      s += "<g class='ms' data-i='" + j + "'>" +
+           "<rect x='" + (x1 - 10) + "' y='" + (y - 13) + "' width='" + 96 + "' height='26' rx='4' " +
+           "fill='#f0f3f2' stroke='#b7c9c5'/>" +
+           "<text class='ml' x='" + (x1 + 1) + "' y='" + (y + 3) + "'>" + m.label + " · " + j + "</text></g>";
+    } else {
+      s += "<g class='ms' data-i='" + j + "'>" +
+           "<line x1='" + x1 + "' y1='" + y + "' x2='" + x2 + "' y2='" + y +
+           "' stroke='" + col + "' stroke-width='1.4' marker-end='url(#" + mk + ")'/>" +
+           "<rect x='" + (Math.min(x1, x2) + 22) + "' y='" + (y - 15) + "' width='" + (Math.abs(x2 - x1) - 44) +
+           "' height='14' rx='3' fill='#ffffff' fill-opacity='0.88'/>" +
+           "<text class='mm' x='" + (Math.min(x1, x2) + 28) + "' y='" + (y - 5) + "'>" +
+           m.label + "</text></g>";
+    }
+  }
+  s += "</svg>";
+  document.getElementById("canvas").innerHTML = s;
+  var gs = document.querySelectorAll(".ms");
+  for (var k = 0; k < gs.length; k++) gs[k].addEventListener("click", function (ev) {
+    show(parseInt(ev.currentTarget.getAttribute("data-i"), 10));
+  });
+}
+
+var cur = 0;
+
+function show(i) {
+  cur = i;
+  var gs = document.querySelectorAll(".ms");
+  for (var k = 0; k < gs.length; k++) {
+    var ln = gs[k].querySelector("line");
+    if (ln) {
+      if (k === i) { ln.setAttribute("stroke-width", "3"); ln.setAttribute("stroke", "#c2563f"); }
+      else { ln.setAttribute("stroke-width", "1.4"); ln.setAttribute("stroke", MSGS[k].back ? "#b03c2c" : "#5f8681"); }
+    }
+  }
+  var m = MSGS[i];
+  var body = "<span class='k'>" + m.k + "</span><span class='m'>" + m.m + "</span><ul>";
+  for (var j = 0; j < m.lines.length; j++) body += "<li>" + m.lines[j] + "</li>";
+  document.getElementById("detail").innerHTML = body + "</ul>";
+  var bs = document.querySelectorAll("#nav button");
+  for (var q = 0; q < bs.length; q++) bs[q].className = (q === i) ? "on" : "";
+}
+
+function buildNav() {
+  var html = "";
+  for (var i = 0; i < MSGS.length; i++)
+    html += "<button type='button' data-i='" + i + "'>" + i + "</button>";
+  document.getElementById("nav").innerHTML = html;
+  var bs = document.querySelectorAll("#nav button");
+  for (var k = 0; k < bs.length; k++) bs[k].addEventListener("click", function (ev) {
+    show(parseInt(ev.currentTarget.getAttribute("data-i"), 10));
+  });
+}
+
+build();
+buildNav();
+show(0);
+
+window.__viz = {
+  project: "pglogical",
+  feature: "topic03",
+  kind: "sequence-diagram",
+  steps: MSGS.length,
+  messages: MSGS.map(function (m, i) { return { i: i, from: LINES[m.from].n, to: LINES[m.to].n, back: m.back }; }),
+  go: function (i) { if (i >= 0 && i < MSGS.length) show(i); return cur; },
+  current: function () { return cur; }
+};
+</script>
+</body>
+</html>

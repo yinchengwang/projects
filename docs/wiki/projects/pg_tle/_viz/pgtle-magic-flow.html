@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>魔数的两个写入点与一个读取点</title>
+<!-- viz: project=pg_tle feature=p-g--t-l-e--m-a-g-i-c
+     source: src/tleextension.c#PG_TLE_MAGIC
+     source: src/tleextension.c#tleCreateExtension
+     source: src/tleextension.c#tleExecAlterExtensionStmt
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --live:#cfe8dc;--live-l:#8fbfa8;--dead:#f4ece9;--dead-l:#dcb8ae;
+    --hot:#176b55;--warn:#b5604c;--flag:#e8eefc;--flag-l:#a8bce0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .sub b{color:#5d716e}
+  .lanes{display:flex;flex-direction:column;gap:10px}
+  .lane{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 11px}
+  .lane-h{font-size:10.5px;color:#5d716e;margin-bottom:7px;display:flex;gap:8px;align-items:center}
+  .lane-h b{color:#123f39;font-size:11.5px}
+  .lane-h .pill{font:9px/1 Consolas,monospace;padding:2px 6px;border-radius:9px;
+                background:#fff;border:1px solid var(--line);color:#7b8f8b}
+  .lane.dead .lane-h b{color:#8a5b4f}
+  .lane.dead .pill{background:#fff;border-color:var(--dead-l);color:var(--warn)}
+  .row{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap}
+  .node{flex:1 1 0;min-width:118px;border:1px solid var(--live-l);background:var(--live);
+        border-radius:7px;padding:7px 9px;cursor:pointer;
+        transition:box-shadow .14s,opacity .14s,transform .14s}
+  .node:hover{box-shadow:0 0 0 2px rgba(23,107,85,.18)}
+  .node.on{box-shadow:0 0 0 2px var(--hot) inset}
+  .node.dim{opacity:.42}
+  .node .t{font-size:11px;font-weight:700;color:#123f39;margin-bottom:2px}
+  .node .m{font-family:Consolas,monospace;font-size:9px;color:#5d7b74;line-height:1.5;word-break:break-all}
+  .node.flag{background:var(--flag);border-color:var(--flag-l)}
+  .node.flag .t{color:#1f3f77}
+  .node.dead{background:var(--dead);border-color:var(--dead-l)}
+  .node.dead .t{color:#8a5b4f}
+  .node.plain{background:#fff;border-color:var(--line)}
+  .node.plain .t{color:#5d716e}
+  .arw{display:flex;align-items:center;color:#a9b8b5;font-size:13px;padding:0 1px}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:11px 13px;min-height:104px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .src{font-family:Consolas,monospace;font-size:9.5px;color:#7b8f8b;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:3px 7px;display:inline-block;margin-bottom:6px}
+  .detail .body{font-size:11.5px;line-height:1.75}
+  .detail .body em{color:var(--warn);font-style:normal;font-weight:600}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f2;
+       padding:1px 4px;border-radius:3px;color:#2c4a44}
+</style>
+</head>
+<body>
+<h2>魔数只有两个写入点、一个读取点，其中一个写入没人读</h2>
+<div class="sub">
+  <code>p_sourcetext</code> 在内核里是"用户 SQL 原文"。钩子把它换成一条 23 字符常量，
+  下游只有 <code>tleCreateExtension</code> 认它。<b>点任一节点看细节</b>。
+</div>
+
+<div class="lanes">
+  <div class="lane">
+    <div class="lane-h"><b>CREATE 分支</b><span class="pill">真的被读</span>
+      <span>写入 → 读出 → 置位 → 长窗</span></div>
+    <div class="row">
+      <div class="node plain" data-k="hook"><div class="t">PU_hook</div>
+        <div class="m">T_CreateExtensionStmt</div></div>
+      <div class="arw">→</div>
+      <div class="node plain" data-k="probe"><div class="t">两道探测都过</div>
+        <div class="m">filestat 假 · funcstat 真</div></div>
+      <div class="arw">→</div>
+      <div class="node" data-k="write"><div class="t">写入魔数</div>
+        <div class="m">p_sourcetext<br>= pstrdup(PG_TLE_MAGIC)</div></div>
+      <div class="arw">→</div>
+      <div class="node" data-k="read"><div class="t">读取魔数</div>
+        <div class="m">strncmp(..., sizeof)<br>命中 → SET_TLEEXT</div></div>
+      <div class="arw">→</div>
+      <div class="node flag" data-k="longwin"><div class="t">长窗打开</div>
+        <div class="m">tleext = true<br>直到装配结束</div></div>
+    </div>
+  </div>
+
+  <div class="lane dead">
+    <div class="lane-h"><b>ALTER 分支</b><span class="pill">写了没人读</span>
+      <span>逐行对称，但下游不看这个字段</span></div>
+    <div class="row">
+      <div class="node plain" data-k="hook"><div class="t">PU_hook</div>
+        <div class="m">T_AlterExtensionStmt</div></div>
+      <div class="arw">→</div>
+      <div class="node plain" data-k="probe"><div class="t">两道探测都过</div>
+        <div class="m">filestat 假 · funcstat 真</div></div>
+      <div class="arw">→</div>
+      <div class="node dead" data-k="deadwrite"><div class="t">写入魔数</div>
+        <div class="m">同一行，同样的值</div></div>
+      <div class="arw">→</div>
+      <div class="node dead" data-k="nodread"><div class="t">不读取</div>
+        <div class="m">函数体零处读 p_sourcetext</div></div>
+      <div class="arw">→</div>
+      <div class="node flag" data-k="directset"><div class="t">直接置位</div>
+        <div class="m">SET_TLEEXT<br>在属主检查之后</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="detail" id="detail"><div class="body">点任一节点。</div></div>
+
+<div class="note">
+  <b>为什么读完就能确定"ALTER 那条是死的"</b>：只能读被调用方。
+  <code>tleExecAlterExtensionStmt</code> 的 <code>pstate</code> 只出现在
+  <code>tleerrorConflictingDefElem(defel, pstate)</code> 一处，那里只把 <code>pstate</code>
+  转手给 <code>parser_errposition</code>，不比较任何字符串。调用点看起来对称，
+  行为并不对称。
+</div>
+
+<script>
+var INFO = {
+  hook: {
+    title:"钩子入口：按 nodeTag 分派",
+    src:"src/tleextension.c#PU_hook",
+    body:"两个扩展分支的骨架完全一样：先 <code>get_extension_control_filename</code> 拼绝对路径、<code>filestat</code> 探磁盘；文件缺席才 <code>SET_TLEEXT</code> 拼裸名、<code>UNSET_TLEEXT</code>、<code>funcstat</code> 探函数。只有两个探测都过，才走到造 <code>pstate</code> 这一步。<em>魔数不是在这个函数里被读的</em>，这里只负责写。"
+  },
+  probe: {
+    title:"两个探测器：一次 stat、一次 syscache",
+    src:"src/tleextension.c#funcstat",
+    body:"<code>filestat</code> 是一次 <code>stat()</code>，命中就意味着同名文件扩展存在，整段接管被跳过。<code>funcstat</code> 是一次 <code>SearchSysCache3(PROCNAMEARGSNSP, name, 零参 oidvector, pgtle 的 OID)</code>，只判存在、不判返回类型、不判 prosrc。两次探测的顺序就是「文件扩展优先」这条规则的落点。"
+  },
+  write: {
+    title:"写入：make_parsestate(NULL) 造空壳，再换源串",
+    src:"src/tleextension.c#PG_TLE_MAGIC",
+    body:"<code>make_parsestate(NULL)</code> 的实参是父 <code>ParseState</code>，给 <code>NULL</code> 表示不属于任何外层解析，于是 <code>p_rtable</code>、<code>p_ctenamespace</code>、<code>p_paramref_hook</code> 全是空。<code>pstrdup</code> 而不是直接赋宏，是因为宏落在只读段，而这个字段可能被做指针算术。这个 <code>pstate</code> 没有 <code>free_parsestate</code>——它跟着语句级上下文一起销毁。"
+  },
+  read: {
+    title:"读取：唯一一处在 tleCreateExtension 进门",
+    src:"src/tleextension.c#tleCreateExtension",
+    body:"<code>strncmp(pstate->p_sourcetext, PG_TLE_MAGIC, sizeof(PG_TLE_MAGIC))</code>，第三参数是 24（23 个可见字符加结尾 <code>\\0</code>），所以判据是整串相等而不是前缀。<em>不命中不会报错</em>：静默不置位，代码继续往下跑，后面 <code>CreateExtensionInternal</code> 入口的 <code>filestat</code> 会重新置位。"
+  },
+  longwin: {
+    title:"长窗：从进门到装配结束",
+    src:"src/tleextension.c#tleext",
+    body:"<code>SET_TLEEXT</code> 之后隔着 <code>CreateExtensionInternal</code>、读控制串、求版本路径、插 <code>pg_extension</code> 行、执行安装脚本、补记依赖、再读一次控制串。中途任何 <code>ereport(ERROR)</code> 都会跳过末尾的 <code>UNSET_TLEEXT</code>，兜底是首次置位时注册的 <code>pg_tle_xact_callback</code>。"
+  },
+  deadwrite: {
+    title:"同一行代码，同样的值",
+    src:"src/tleextension.c#PG_TLE_MAGIC",
+    body:"<code>T_AlterExtensionStmt</code> 分支里也有 <code>pstate->p_sourcetext = pstrdup(PG_TLE_MAGIC);</code>，与 CREATE 分支逐字相同。<em>它不造成错误，也不造成任何作用</em>——只是多拷了 24 字节。真正的代价是误导读代码的人：看到对称就以为语义也对称。"
+  },
+  nodread: {
+    title:"不读取：函数体里根本没有比较",
+    src:"src/tleextension.c#tleExecAlterExtensionStmt",
+    body:"从函数头到函数尾，<code>pstate</code> 只出现在选项重复时的 <code>tleerrorConflictingDefElem(defel, pstate)</code>。它进门先拒嵌套（<code>creating_extension</code>），再按 <code>Anum_pg_extension_extname</code> 扫 <code>pg_extension</code>，做属主检查，然后无条件 <code>SET_TLEEXT</code>。删掉钩子那行 <code>pstrdup</code>，ALTER 路径一切照旧。"
+  },
+  directset: {
+    title:"直接置位：位置比魔数更好",
+    src:"src/tleextension.c#SET_TLEEXT",
+    body:"它在属主检查之后置位，语义上比「进门认标记」更准确：先确认你是这条扩展的属主，再切到 TLE 解释器。要给它加魔数门反而是纯增负担——那种改动只会让不匹配时的表现从「权限报错」退化成「找不到控制函数」。"
+  }
+};
+
+var nodes = Array.prototype.slice.call(document.querySelectorAll(".node"));
+var cur = null;
+
+function apply(){
+  nodes.forEach(function(n){
+    n.classList.toggle("on", n.dataset.k === cur);
+    n.classList.toggle("dim", !!cur && n.dataset.k !== cur);
+  });
+  var d = document.getElementById("detail");
+  var v = INFO[cur];
+  if(!v){ d.innerHTML = '<div class="body">点任一节点。</div>'; return; }
+  d.innerHTML = "<div class='title'>" + v.title + "</div>" +
+    "<div class='src'>" + v.src + "</div>" +
+    "<div class='body'>" + v.body + "</div>";
+}
+
+nodes.forEach(function(n){
+  n.addEventListener("click", function(){ cur = n.dataset.k; apply(); });
+});
+
+cur = "write"; apply();
+
+window.__viz = {
+  nodes: nodes.map(function(n){ return { key:n.dataset.k, title:n.querySelector(".t").textContent }; }),
+  lanes: ["CREATE 分支（真的被读）", "ALTER 分支（写了没人读）"],
+  readSiteCount: 1,
+  writeSiteCount: 2,
+  select: function(k){
+    if(!INFO[k]) return null;
+    cur = k; apply();
+    return { key:k, title:INFO[k].title, src:INFO[k].src };
+  },
+  current: function(){ return cur; }
+};
+</script>
+</body>
+</html>

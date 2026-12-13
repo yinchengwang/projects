@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>已有订阅 × 新订阅的集名冲突格</title>
+<!-- viz: project=pglogical feature=topic03
+     source: pglogical_functions.c#pglogical_create_subscription
+     source: pglogical_node.c#get_node_subscriptions
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hit:#b03c2c;--hitbg:#f7e2dc;--pass:#176b55;--passbg:#d6ece3;
+    --dim:#f0f3f2;--hot:#c2563f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .layout{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
+  table{border-collapse:collapse;flex:1 1 420px;min-width:380px}
+  th,td{border:1px solid var(--line);text-align:center;font-size:11.5px;padding:0}
+  th{background:var(--paper);color:#4a615e;font-weight:600;padding:7px 4px}
+  th.rowh{text-align:left;padding-left:9px;width:38%}
+  td.cell button{width:100%;min-height:46px;border:0;background:transparent;font:inherit;
+                 cursor:pointer;color:var(--ink);display:flex;flex-direction:column;
+                 align-items:center;justify-content:center;gap:1px;transition:background .12s}
+  td.cell button .b{font-weight:700;font-size:13px}
+  td.cell button .d{font-size:9px;color:var(--muted);font-family:Consolas,monospace}
+  td.cell.hit button{background:var(--hitbg);color:var(--hit)}
+  td.cell.pass button{background:var(--passbg);color:var(--pass)}
+  td.cell button:hover{outline:2px solid #bfe4d7;outline-offset:-2px}
+  td.cell.sel button{outline:2px solid var(--hot);outline-offset:-2px}
+  td.cell.dim{opacity:.3}
+  .side{flex:1 1 250px;min-width:230px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:150px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .m{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:17px}
+  .steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+  .steps button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .steps button:hover{border-color:#bfe4d7}
+  .steps button.on{background:#176b55;border-color:#176b55;color:#fff}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;background:#eef4f2;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>只有「同一上游 且 同名集」才是红的 —— 其余全部放行</h2>
+<div class="sub">
+  列 = 本库里已经存在的订阅（各自指向某个上游、订了若干集）。行 = 你这次要新建的订阅。
+  点任意一格看它为什么红或为什么绿。
+</div>
+
+<div class="layout">
+  <table id="grid"></table>
+  <div class="side">
+    <div class="detail" id="detail"><span class="k">点一个格子</span></div>
+  </div>
+</div>
+
+<div class="steps" id="steps"></div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么 <code>node_a 的 default</code> 与
+  <code>node_b 的 default</code> 互不冲突？因为扫描键是 <code>sub_origin</code>——
+  <code>get_node_subscriptions(originif.nodeid, true)</code> 只捞"上游是该节点"的订阅，
+  别的上游的订阅<b>根本进不了这个循环</b>。集的命名空间是节点私有的
+  （<code>set_id = hash({nodeid, hash(name)})</code>），冲突判断严格跟着这个命名空间走。
+</div>
+
+<script>
+var EXISTING = [
+  { name: "sub_old",  origin: "node_a", sets: ["default"] },
+  { name: "sub_fast", origin: "node_a", sets: ["hot_tables"] },
+  { name: "sub_b",    origin: "node_b", sets: ["default", "ddl_sql"] }
+];
+
+var NEWROWS = [
+  { name: "新订阅 #1", origin: "node_a", sets: ["default"] },
+  { name: "新订阅 #2", origin: "node_a", sets: ["analytics"] },
+  { name: "新订阅 #3", origin: "node_b", sets: ["default"] }
+];
+
+var STEPS = [
+  { t: "① 扫描域", r: -1, c: -1,
+    k: "第一步不是比名字，是缩小范围", m: "foreach (lc, other_subs) —— other_subs = get_node_subscriptions(originif.nodeid, true)",
+    lines: [
+      "<code>ScanKeyInit(&key[0], Anum_sub_origin, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(nodeid))</code>：只捞上游为该节点的订阅。",
+      "所以 <code>sub_b</code>（上游 node_b）在「新订阅 #1 指向上游 node_a」这一轮里<b>压根不在 other_subs 里</b>。",
+      "这也意味着：<b>换一台上游、订同样的集名，永远不会冲突。</b>"
+    ] },
+  { t: "② 撞红格", r: 0, c: 0,
+    k: "new #1 的 default 撞上 sub_old 的 default —— 唯一会报错的形态", m: "errmsg(\"existing subscription \\\"%s\\\" to node \\\"%s\\\" already subscribes to replication set \\\"%s\\\"\")",
+    lines: [
+      "三重循环命中的那一刻 <code>ereport(ERROR)</code>，整个事务回滚。<b>不写半条订阅。</b>",
+      "报错里三个占位分别是：已有订阅名（去处理它）、远端节点名、冲突的集名。",
+      "这条报错发生在写任何订阅行之前，所以重试前不需要清理。"
+    ] },
+  { t: "③ 绿格的两种理由", r: 1, c: 1,
+    k: "同一个上游、不同集名 —— 放行", m: "strcmp(newset, existingset) != 0",
+    lines: [
+      "<code>analytics</code> 与 <code>hot_tables</code> 名字不同，<code>strcmp</code> 不命中，检查通过。",
+      "这是被鼓励的用法：一个上游、多条订阅、集清单互斥——分工靠集来实现。",
+      "但要注意它们<b>可能共享表</b>：<code>analytics</code> 与 <code>hot_tables</code> 里都有 <code>orders</code> 的话，同一行变更会被两个 apply worker 各应用一遍，检查<b>不会</b>拦。"
+    ] },
+  { t: "④ 换上游同名", r: 2, c: 0,
+    k: "new #3 的 default 与 sub_old 的 default 同名，但上游不同 —— 放行", m: "两个 default 各自属于不同的 nodeid",
+    lines: [
+      "集是节点私有的：<code>node_a</code> 的 <code>default</code> 与 <code>node_b</code> 的 <code>default</code> 有不同 <code>set_id</code>。",
+      "订阅存的是<b>名字</b>，而名字的解析范围限定在订阅所指的那个上游——所以同名不构成歧义。",
+      "反过来说：<b>你没法从订阅行看出它订的集里有哪些表</b>，那要回上游查。"
+    ] },
+  { t: "⑤ 检查之外", r: -1, c: -1,
+    k: "alter 路径不查重叠，这是守门范围", m: "pglogical_alter_subscription_add_replication_set",
+    lines: [
+      "<code>alter_subscription_add_replication_set</code> 只在本条订阅自己的集列表里 <code>strcmp</code> 查重（命中返回 <code>false</code>，不报错），<b>完全不看别的订阅</b>。",
+      "于是「先建 sub_1 订 default，再给 sub_2 add_replication_set(default)」能成功——两条订阅都订了 default，没有任何拦截。",
+      "重叠检查只守住「创建」这一个入口。想堵 alter 这条路，得在 add 里再做一次跨订阅扫描。"
+    ] }
+];
+
+var selR = -1, selC = -1;
+
+function buildTable() {
+  var html = "<tr><th class='rowh'>新订阅 ↓ / 已有订阅 →</th>";
+  for (var i = 0; i < EXISTING.length; i++) {
+    html += "<th>" + EXISTING[i].name + "<span class='d' style='display:block;font-size:9px;font-family:Consolas,monospace;color:#8a9a98'>" +
+            EXISTING[i].origin + " · {" + EXISTING[i].sets.join(",") + "}</span></th>";
+  }
+  html += "</tr>";
+  for (var r = 0; r < NEWROWS.length; r++) {
+    html += "<tr><th class='rowh'>" + NEWROWS[r].name +
+            "<span class='d' style='display:block;font-size:9px;font-family:Consolas,monospace;color:#8a9a98'>" +
+            NEWROWS[r].origin + " · {" + NEWROWS[r].sets.join(",") + "}</span></th>";
+    for (var c = 0; c < EXISTING.length; c++) {
+      var res = judge(r, c);
+      html += "<td class='cell " + (res.hit ? "hit" : "pass") + "' data-r='" + r + "' data-c='" + c + "'>" +
+              "<button type='button'><span class='b'>" + (res.hit ? "✗ 报错" : "✓ 放行") + "</span>" +
+              "<span class='d'>" + res.why + "</span></button></td>";
+    }
+    html += "</tr>";
+  }
+  document.getElementById("grid").innerHTML = html;
+  var btns = document.querySelectorAll("td.cell button");
+  for (var k = 0; k < btns.length; k++) btns[k].addEventListener("click", onCell);
+}
+
+function judge(r, c) {
+  var nw = NEWROWS[r], ex = EXISTING[c];
+  if (nw.origin !== ex.origin) return { hit: false, why: "上游不同" };
+  for (var i = 0; i < nw.sets.length; i++)
+    for (var j = 0; j < ex.sets.length; j++)
+      if (nw.sets[i] === ex.sets[j]) return { hit: true, why: "同名 " + nw.sets[i] };
+  return { hit: false, why: "集名不同" };
+}
+
+function onCell(ev) {
+  var td = ev.currentTarget.parentNode;
+  selR = parseInt(td.getAttribute("data-r"), 10);
+  selC = parseInt(td.getAttribute("data-c"), 10);
+  paint();
+  var nw = NEWROWS[selR], ex = EXISTING[selC], res = judge(selR, selC);
+  var body = "<span class='k'>" + (res.hit ? "✗ 会 ereport(ERROR)" : "✓ 检查通过") + "</span>" +
+             "<span class='m'>new(" + nw.origin + ", {" + nw.sets.join(",") + "}) × " +
+             "existing(" + ex.origin + ", {" + ex.sets.join(",") + "})</span><ul>";
+  body += "<li>扫描键是 <code>sub_origin</code>：" +
+          (nw.origin === ex.origin ? "两者<b>相同</b>，所以这条已有订阅进了 <code>other_subs</code>。"
+                                   : "两者<b>不同</b>，这条已有订阅根本没被捞出来，后面两层循环不会跑到它。") + "</li>";
+  body += "<li>名字比对：" + res.why + "（<code>strcmp</code>，无大小写折叠）。</li>";
+  body += "<li>" + (res.hit
+      ? "报错文案会点出已有订阅名 <code>" + ex.name + "</code>——运维据此决定是删掉它还是改本次的集清单。"
+      : "两条订阅可以共存。它们的 apply worker 各自独立、各自的复制槽也独立。") + "</li>";
+  body += "</ul>";
+  document.getElementById("detail").innerHTML = body;
+  setStep(-1);
+}
+
+function paint() {
+  var tds = document.querySelectorAll("td.cell");
+  for (var i = 0; i < tds.length; i++) {
+    var r = parseInt(tds[i].getAttribute("data-r"), 10);
+    var c = parseInt(tds[i].getAttribute("data-c"), 10);
+    tds[i].className = "cell " + (judge(r, c).hit ? "hit" : "pass");
+    if (selR >= 0 && selC >= 0) {
+      if (r === selR || c === selC) tds[i].className += " sel";
+      else tds[i].className += " dim";
+    }
+  }
+}
+
+function buildSteps() {
+  var html = "";
+  for (var i = 0; i < STEPS.length; i++)
+    html += "<button type='button' data-i='" + i + "'>" + STEPS[i].t + "</button>";
+  document.getElementById("steps").innerHTML = html;
+  var bs = document.querySelectorAll("#steps button");
+  for (var k = 0; k < bs.length; k++) bs[k].addEventListener("click", onStep);
+}
+
+function setStep(active) {
+  var bs = document.querySelectorAll("#steps button");
+  for (var i = 0; i < bs.length; i++) bs[i].className = (i === active) ? "on" : "";
+}
+
+function onStep(ev) {
+  var i = parseInt(ev.currentTarget.getAttribute("data-i"), 10);
+  var s = STEPS[i];
+  setStep(i);
+  selR = s.r; selC = s.c;
+  paint();
+  if (s.r >= 0 && s.c >= 0) {
+    var tds = document.querySelectorAll("td.cell");
+    for (var k = 0; k < tds.length; k++)
+      if (parseInt(tds[k].getAttribute("data-r"), 10) === s.r &&
+          parseInt(tds[k].getAttribute("data-c"), 10) === s.c)
+        tds[k].className += " sel";
+  }
+  var body = "<span class='k'>" + s.k + "</span><span class='m'>" + s.m + "</span><ul>";
+  for (var j = 0; j < s.lines.length; j++) body += "<li>" + s.lines[j] + "</li>";
+  document.getElementById("detail").innerHTML = body + "</ul>";
+}
+
+buildTable();
+buildSteps();
+paint();
+
+window.__viz = {
+  project: "pglogical",
+  feature: "topic03",
+  kind: "matrix-grid",
+  steps: STEPS.length,
+  existing: EXISTING,
+  incoming: NEWROWS,
+  judge: function (r, c) { return judge(r, c).hit; },
+  select: function (r, c) { selR = r; selC = c; paint(); }
+};
+</script>
+</body>
+</html>

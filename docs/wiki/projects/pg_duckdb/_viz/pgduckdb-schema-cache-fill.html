@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IsExtensionRegistered 的九个推进点</title>
+<!-- viz: project=pg_duckdb feature=duckdb-schema
+     source: src/pgduckdb_metadata_cache.cpp#IsExtensionRegistered
+     source: src/pgduckdb_metadata_cache.cpp#BuildDuckdbOnlyFunctions
+     source: src/pgduckdb_metadata_cache.cpp#InvalidateCaches
+     kind: step-machine
+     steps: 9 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --go:#176b55;--go-bg:#e2f1ea;--stop:#a8563c;--stop-bg:#f9e7df;
+    --wait:#5478b8;--wait-bg:#e6ecf6;--mono:Consolas,"Cascadia Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px 16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .wrap{display:grid;grid-template-columns:250px 1fr;gap:14px}
+  @media (max-width:860px){.wrap{grid-template-columns:1fr}}
+  .rail{display:flex;flex-direction:column;gap:0}
+  .node{display:flex;gap:8px;align-items:flex-start;cursor:pointer;padding:3px 0}
+  .node .dot{width:19px;height:19px;border-radius:50%;border:2px solid #cddbd6;background:#fff;
+             flex:0 0 19px;font-size:9.5px;line-height:15px;text-align:center;color:var(--muted);
+             font-family:var(--mono);transition:.16s}
+  .node.on .dot{background:var(--go);border-color:var(--go);color:#fff}
+  .node.done .dot{background:var(--go-bg);border-color:#9ecdb9;color:var(--go)}
+  .node .lb{font-size:10.5px;color:#4d6b66;padding-top:2px;line-height:1.35}
+  .node.on .lb{color:var(--ink);font-weight:700}
+  .stick{width:2px;height:9px;background:#e3ece8;margin-left:8.5px}
+  .stick.on{background:#9ecdb9}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px}
+  .panel .head{display:flex;align-items:baseline;gap:9px;margin-bottom:7px}
+  .panel .head .idx{font-family:var(--mono);font-size:10px;color:var(--muted)}
+  .panel .head h3{margin:0;font-size:12.5px}
+  .code{font-family:var(--mono);font-size:10.5px;color:#1f5a3f;background:#fff;
+        border:1px solid var(--line);border-radius:5px;padding:6px 8px;white-space:pre-wrap;
+        word-break:break-word;margin-bottom:8px}
+  .why{font-size:11.5px;color:#33544d}
+  .verdict{margin-top:8px;font-size:11px;border-radius:5px;padding:5px 8px;display:inline-block}
+  .verdict.go{background:var(--go-bg);color:var(--go)}
+  .verdict.stop{background:var(--stop-bg);color:var(--stop)}
+  .verdict.wait{background:var(--wait-bg);color:var(--wait)}
+  .ctl{margin-top:10px;display:flex;gap:6px;align-items:center}
+  .ctl button{font:11.5px "Segoe UI","Microsoft YaHei",sans-serif;padding:4px 10px;cursor:pointer;
+    border:1px solid #cddbd6;background:#fff;border-radius:5px;color:#33544d}
+  .ctl button:disabled{opacity:.4;cursor:default}
+  .ctl button.pri{background:var(--go);border-color:var(--go);color:#fff}
+  .ctl .pos{margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+  .note{margin-top:9px;font-size:10.5px;color:var(--muted)}
+  .note code{font-family:var(--mono);background:#eef4f2;padding:0 3px;border-radius:2px}
+</style>
+</head>
+<body>
+<h2>IsExtensionRegistered：从「能不能缓存」到「cache 可读」</h2>
+<div class="sub">九个推进点。前四道是前置返回，第五道防止把自己那条 CREATE EXTENSION 缓存成半成品，后四步才真正填内容。</div>
+
+<div class="wrap">
+  <div class="rail" id="rail"></div>
+  <div>
+    <div class="panel" id="panel"></div>
+    <div class="ctl">
+      <button id="prev">上一步</button>
+      <button id="next" class="pri">下一步</button>
+      <button id="reset">重来</button>
+      <span class="pos" id="pos"></span>
+    </div>
+    <div class="note">源码：<code>src/pgduckdb_metadata_cache.cpp</code> 的 <code>IsExtensionRegistered</code>；名单构造在 <code>BuildDuckdbOnlyFunctions</code>；
+    失效回调 <code>InvalidateCaches</code> 只认 <code>duckdb</code> schema 的哈希。</div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var STEPS = [
+    { lb:"cache.valid 为真", h:"能直接用缓存吗",
+      code:"if (cache.valid) {\n    return cache.installed;\n}",
+      why:"唯一走读缓存的路径。valid=true 与 installed=false 可以同时成立——「确认过扩展没装」本身也是有效结论。",
+      v:"stop", vt:"返回 cache.installed，后续步骤全部跳过" },
+    { lb:"cache.initializing 为真", h:"是不是正在初始化（防递归）",
+      code:"else if (cache.initializing) {\n    return false;\n}",
+      why:"初始化 cache 会调 InitUserDataCache，它可能触发查询，查询又回到这里。不设这个标志就是无限递归。",
+      v:"stop", vt:"返回 false，把「正在初始化」当成「还没装」" },
+    { lb:"事务状态检查", h:"在有效事务里吗",
+      code:"if (IsAbortedTransactionBlockState()) {\n    elog(WARNING, \"...called in an aborted transaction\");\n    return false;\n} else if (!IsTransactionState()) {\n    return false;\n}",
+      why:"中止的事务里任何 catalog 访问都会再抛一次错、把原始错误冲掉。所以发一条 WARNING 后返回假，而不是继续查。",
+      v:"stop", vt:"返回 false（中止事务时额外发 WARNING）" },
+    { lb:"快照 / portal 检查", h:"有可见性快照吗",
+      code:"else if (!ActiveSnapshotSet() && ActivePortal == nullptr) {\n    return get_extension_oid(\"pg_duckdb\", true) != InvalidOid;\n}",
+      why:"syscache 扫描需要可见性快照。没有就不建缓存，降级成单次查询——这是「能用一次」与「能缓存」的分界。",
+      v:"wait", vt:"不建缓存，当场查一次就返回" },
+    { lb:"CREATE EXTENSION 门", h:"是不是正在跑自己那条扩展脚本",
+      code:"static Oid creating_pgduckdb_extension_oid = InvalidOid;\nif (creating_extension && CurrentExtensionObject == creating_pgduckdb_extension_oid) {\n    return false;\n}",
+      why:"脚本跑到一半时 pg_extension 已有本扩展的行，但 CREATE ACCESS METHOD duckdb 还没执行。此时建 cache 会让 table_am_oid = 0，而 IsDuckdbTable 判的是 relam == table_am_oid——所有序列（relam 也是 0）都会被当成 DuckDB 表。",
+      v:"stop", vt:"返回 false，等脚本结束后的第一次调用再建" },
+    { lb:"打标 initializing", h:"开始填充",
+      code:"cache.initializing = true;\nif (!callback_is_configured) {\n    callback_is_configured = true;\n    schema_hash_value = GetSysCacheHashValue1(NAMESPACENAME, CStringGetDatum(\"duckdb\"));\n    CacheRegisterSyscacheCallback(NAMESPACENAME, InvalidateCaches, (Datum)0);\n}",
+      why:"先立标志再干活。失效回调只能挂在 pg_namespace 上——Postgres 没有 pg_extension 的 syscache。预存哈希值让回调第一行就能拒掉无关变更。",
+      v:"go", vt:"继续（回调只注册一次）" },
+    { lb:"扩展 OID 与版本", h:"装没装、版本加一",
+      code:"cache.extension_oid = extension_oid;\ncache.installed = cache.extension_oid != InvalidOid;\ncache.version++;",
+      why:"版本号在填充之前自增。这样即使后面某步抛错，一个「尝试过」的信号也留下了，外部靠 CacheVersion() 比对时不会误以为没变。",
+      v:"go", vt:"继续（installed 已定）" },
+    { lb:"名单与十一族 OID", h:"填函数名单、类型 OID、权限角色",
+      code:"InitUserDataCache();\nBuildDuckdbOnlyFunctions();\ncache.table_am_oid = GetSysCacheOid1(AMNAME, ..., \"duckdb\");\ncache.schema_oid = get_namespace_oid(\"duckdb\", false);\ncache.row_oid = GetSysCacheOid2(TYPENAMENSP, ..., \"row\", cache.schema_oid);\n...",
+      why:"54 个函数名按名字查、按 getExtensionOfObject 过滤、在 TopMemoryContext 里 lappend_oid。十一个类型 OID 全部带 schema OID 限定，避免同名 json 之类被误取。",
+      v:"go", vt:"继续（cache 内容已就位，但仍不可读）" },
+    { lb:"最后两行开关", h:"此刻 cache 才可读",
+      code:"cache.valid = true;\ncache.initializing = false;\nreturn cache.installed;",
+      why:"顺序不能反：先 valid=true 再清 initializing 会留下一个「可读但仍在初始化」的窗口。valid 提前的任何一刻，binder 都会在名单为空时把 read_parquet 当成普通 Postgres 函数。",
+      v:"go", vt:"返回 installed，此后所有判断都读缓存" }
+  ];
+
+  var idx = 0;
+
+  function render(){
+    var rail = document.getElementById("rail");
+    rail.innerHTML = "";
+    STEPS.forEach(function(s, i){
+      var n = document.createElement("div");
+      n.className = "node" + (i === idx ? " on" : (i < idx ? " done" : ""));
+      n.innerHTML = '<div class="dot">' + (i + 1) + '</div><div class="lb">' + s.lb + '</div>';
+      n.onclick = function(){ idx = i; render(); };
+      rail.appendChild(n);
+      if (i < STEPS.length - 1) {
+        var st = document.createElement("div");
+        st.className = "stick" + (i < idx ? " on" : "");
+        rail.appendChild(st);
+      }
+    });
+
+    var s = STEPS[idx];
+    document.getElementById("panel").innerHTML =
+      '<div class="head"><span class="idx">STEP ' + (idx + 1) + ' / ' + STEPS.length + '</span>' +
+      '<h3>' + s.h + '</h3></div>' +
+      '<div class="code">' + esc(s.code) + '</div>' +
+      '<div class="why">' + s.why + '</div>' +
+      '<div class="verdict ' + s.v + '">' + s.vt + '</div>';
+
+    document.getElementById("pos").textContent = (idx + 1) + " / " + STEPS.length;
+    document.getElementById("prev").disabled = idx === 0;
+    document.getElementById("next").disabled = idx === STEPS.length - 1;
+  }
+
+  function esc(s){
+    return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  }
+
+  document.getElementById("next").onclick = function(){ if (idx < STEPS.length - 1) { idx++; render(); } };
+  document.getElementById("prev").onclick = function(){ if (idx > 0) { idx--; render(); } };
+  document.getElementById("reset").onclick = function(){ idx = 0; render(); };
+
+  render();
+
+  window.__viz = {
+    kind: "step-machine",
+    steps: STEPS.length,
+    get: function(){ return { step: idx, label: STEPS[idx].lb }; },
+    go: function(i){ if (i >= 0 && i < STEPS.length) { idx = i; render(); } },
+    reset: function(){ idx = 0; render(); },
+    labels: function(){ return STEPS.map(function(s){ return s.lb; }); }
+  };
+})();
+</script>
+</body>
+</html>
