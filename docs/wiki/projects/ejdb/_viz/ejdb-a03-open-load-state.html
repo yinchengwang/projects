@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>新建成功与中途失败时的 jbcoll 所有权</title>
+<!-- viz: project=ejdb feature=iwhmap
+     source: src/ejdb2.c#_jb_coll_init
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --ok:#3ba17f;--bad:#d0604f;--best:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .card{border:1px solid #d6e3df;border-radius:10px;background:#fff;padding:12px 14px;
+        transition:all .15s}
+  .card.ok{border-color:#9fc9b8}
+  .card.bad{border-color:#e8b3a8}
+  .card.dim{opacity:.45}
+  .card.hot{box-shadow:0 0 0 2px #cfe8dd}
+  .card.bad.hot{box-shadow:0 0 0 2px #f3c9be}
+  .card .tag{display:inline-block;font-size:10px;font-weight:700;border-radius:4px;
+             padding:2px 8px;margin-bottom:7px}
+  .card.ok .tag{background:#d7ece3;color:#176b55}
+  .card.bad .tag{background:#f8e3dd;color:#9c3726}
+  .fields{font-family:Consolas,monospace;font-size:11px;line-height:1.9;color:#33484a}
+  .fields .k{color:#8a9a98}
+  .fields .v-ok{color:#176b55;font-weight:700}
+  .fields .v-bad{color:#9c3726;font-weight:700;text-decoration:line-through}
+  .fields .v-x{color:#c0ccc9}
+  .st{margin-top:9px;border-top:1px dashed #e2ece9;padding-top:8px;
+      font-size:11px;color:#5d716e;line-height:1.7}
+  .st b.ok{color:#176b55}.st b.bad{color:#9c3726}
+  .panel{border:1px solid #d6e3df;border-radius:9px;background:var(--paper);
+         padding:10px 13px;margin-top:12px;min-height:96px}
+  .panel .h{font-size:12.5px;font-weight:700;color:#123f39;margin-bottom:5px}
+  .panel .b{font-size:12px;line-height:1.72;color:#33484a}
+  .panel .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);
+            background:#fff;border:1px solid var(--line);border-radius:5px;
+            padding:4px 7px;margin-top:7px;display:inline-block;max-width:100%;
+            overflow-wrap:anywhere}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:#176b55}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一条建集合路径，成功入表、失败回滚——所有权在每一步换手</h2>
+<div class="sub">左卡是成功路径上 <code>jbcoll</code> 的字段状态，右卡是中途失败后被回滚掉的同一批字段。点「下一步」看每一步所有权交到谁手里。</div>
+
+<div class="grid">
+  <div class="card ok" id="okCard">
+    <span class="tag">成功路径</span>
+    <div class="fields" id="okFields"></div>
+    <div class="st" id="okState"></div>
+  </div>
+  <div class="card bad" id="badCard">
+    <span class="tag">失败回滚（create_finish）</span>
+    <div class="fields" id="badFields"></div>
+    <div class="st" id="badState"></div>
+  </div>
+</div>
+
+<div class="panel" id="panel"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>关键不变量</b>：<code>jbc->meta</code> 置 0（注释 <code>// meta was cleared</code>）是防二次销毁的显式标记——
+  回滚先单独销毁 <code>meta</code>，再让 <code>_jb_coll_release</code> 释放 <code>jbcoll</code> 本体；
+  <code>iwhmap_put</code> 是入表最后一步，它之前的失败都不需要从表里摘对象。
+</div>
+
+<script>
+var FIELDS = ["dbid", "meta", "name", "cdb", "idx", "rnum"];
+
+var STEPS = [
+  { ok: { dbid: "—", meta: "—", name: "—", cdb: "—", idx: "—", rnum: "—" },
+    bad: { dbid: "—", meta: "—", name: "—", cdb: "—", idx: "—", rnum: "—" },
+    okMsg: "还没有对象：calloc 都没执行",
+    badMsg: "还没有可回滚的东西",
+    title: "① 起点：两边都还是空的",
+    body: "acquire 慢路进来、二次检查也未命中之后才进入建库段。在那之前没有任何 jbcoll 被分配，文件和哈希表都还是原样。",
+    sym: "jbc = calloc(1, sizeof(*jbc));" },
+  { ok: { dbid: "6", meta: "已挂", name: "→meta 内", cdb: "已建", idx: "∅", rnum: "0（init 后）" },
+    bad: { dbid: "6", meta: "已销毁", name: "随 meta 一起失效", cdb: "已销毁", idx: "∅", rnum: "—" },
+    okMsg: "iwkv_new_db 成功、meta 已挂、_jb_coll_init 走完入表",
+    badMsg: "_jb_coll_init 失败 → create_finish 全套回滚",
+    title: "② 分水岭：_jb_coll_init 成功入表，还是中途失败",
+    body: "左边是成功终点：dbid=6、meta 已挂到 jbcoll、name 指向 meta 内部、cdb 已打开、索引链为空、rnum 从 nrecdb 读回（新集合为 0）。右边是同一路径在 init 失败时的回滚终点：meta 与 cdb 都已销毁，jbcoll 本体随后释放。",
+    sym: "rc = _jb_coll_init(jbc, 0);" },
+  { ok: { dbid: "6", meta: "已挂", name: "drafts", cdb: "句柄在手", idx: "∅（新建）", rnum: "0" },
+    bad: { dbid: "6", meta: "已销毁", name: "悬空→已丢弃", cdb: "已销毁", idx: "∅", rnum: "—" },
+    okMsg: "字段全部就位，对象可被后续 acquire 命中",
+    badMsg: "c.6 元数据键已被 iwkv_del 删除",
+    title: "③ 失败先删键：_jb_coll_init 失败时用同 keybuf 删 c.6",
+    body: "回滚的第一刀不是销毁内存，而是把第 ④ 步已经 iwkv_put 落盘的 c.6 用同一个 keybuf iwkv_del 掉（带 IWKV_SYNC）。不做这一步，下次打开会看到一条装不起来的集合元数据。",
+    sym: "if (rc) { iwkv_del(db->metadb, &key, IWKV_SYNC); goto create_finish; }" },
+  { ok: { dbid: "6", meta: "存活", name: "drafts（键指针）", cdb: "存活", idx: "头插链", rnum: "内存副本" },
+    bad: { dbid: "（库号回收）", meta: "meta=0 防二次销毁", name: "—", cdb: "（空库销毁）", idx: "—", rnum: "—" },
+    okMsg: "mcolls 里 drafts → jbc6，键直指 meta 内部字符串",
+    badMsg: "mcolls 没有 drafts 条目（入表是最后一步）",
+    title: "④ meta 置 0 防二次销毁：回滚顺序的显式标记",
+    body: "create_finish 里先 jbl_destroy(&meta) 单独销毁文档，再把 jbc->meta 置 0 并注明 meta was cleared，然后 _jb_coll_release 释放 jbcoll 本体（含刚建的集合锁）。置 0 若漏掉，_jb_coll_release 里的 jbl_destroy(&jbc->meta) 会二次销毁同一份文档。",
+    sym: "jbc->meta = 0; // meta was cleared" },
+  { ok: { dbid: "6", meta: "存活", name: "drafts", cdb: "存活", idx: "链可增长", rnum: "与 nrecdb 同步变化" },
+    bad: { dbid: "可能复用 6", meta: "—", name: "—", cdb: "—", idx: "—", rnum: "—" },
+    okMsg: "集合在进程内可见，put/get 都走快路命中",
+    badMsg: "无残留：下一次 acquire 从头再建",
+    title: "⑤ 终点对照：成功留下完整对象，失败不留残留",
+    body: "成功路径的集合此后走快路命中；失败路径在文件里不留 c.6、在表里不留条目、在磁盘上不留空库（cdb 已销毁、库号可能被下次建库复用）。回滚的完整性来自失败点全部在 iwhmap_put 之前——入表是最后一步，所以永远不需要从表里摘半截对象。",
+    sym: "iwhmap_put(db->mcolls, (void*) jbc->name, jbc);" }
+];
+
+var state = { step: 0 };
+var panelEl = document.getElementById("panel");
+var dotsEl = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function fieldsHtml(vals) {
+  return FIELDS.map(function (f) {
+    var v = vals[f];
+    var cls = "v-x";
+    if (v.indexOf("销毁") >= 0 || v.indexOf("悬空") >= 0) cls = "v-bad";
+    else if (v !== "—") cls = "v-ok";
+    return '<div><span class="k">' + f + ':</span> <span class="' + cls + '">' + v + '</span></div>';
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[state.step];
+  document.getElementById("okFields").innerHTML = fieldsHtml(s.ok);
+  document.getElementById("badFields").innerHTML = fieldsHtml(s.bad);
+  document.getElementById("okState").innerHTML = '<b class="ok">●</b> ' + s.okMsg;
+  document.getElementById("badState").innerHTML = '<b class="bad">●</b> ' + s.badMsg;
+  document.getElementById("okCard").className = "card ok" + (state.step >= 1 ? " hot" : " dim");
+  document.getElementById("badCard").className = "card bad" + (state.step >= 2 ? " hot" : " dim");
+  panelEl.innerHTML =
+    '<div class="h">' + s.title + '</div>' +
+    '<div class="b">' + s.body + '</div>' +
+    '<div class="s">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String(state.step + 1);
+  document.getElementById("prev").disabled = state.step === 0;
+  document.getElementById("next").disabled = state.step === STEPS.length - 1;
+  dotsEl.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < state.step ? "dot done" : (i === state.step ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+function setStep(i) {
+  state.step = Math.max(0, Math.min(STEPS.length - 1, i));
+  render();
+}
+
+document.getElementById("prev").addEventListener("click", function () { setStep(state.step - 1); });
+document.getElementById("next").addEventListener("click", function () { setStep(state.step + 1); });
+document.getElementById("reset").addEventListener("click", function () { setStep(0); });
+dotsEl.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  setStep(parseInt(go, 10));
+});
+
+window.__viz = {
+  fields: FIELDS, steps: STEPS,
+  set: setStep,
+  get: function () { return state.step; },
+  current: function () { return state.step; }
+};
+
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>交易的结算往返：一次发布何时得到 disposition</title>
+<!-- viz: project=rabbitmq_server feature=a-m-q-p-outcome
+     source: deps/rabbit/src/rabbit_amqp_session.erl#incoming_link_transfer
+     source: deps/rabbit/src/rabbit_amqp_session.erl#process_routing_confirm
+     source: deps/rabbit/src/rabbit_amqp_session.erl#send_delivery_state_changes
+     source: deps/rabbit/src/rabbit_amqp_session.erl#send_dispositions
+     kind: sequence-diagram
+     steps: 7 -->
+<style>
+  :root{--ink:#1e252c;--muted:#78838e;--line:#e1e7ed;--bg:#fff;--paper:#f7f9fb;--accent:#2f6f8f;--hot:#b8562c;--ok:#2f6f4f;--bad:#a33b2c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:11.5px;background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:9px 11px;margin-bottom:13px}
+  .toolbar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  .toolbar button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}.toolbar button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .seq{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px;margin-bottom:13px}
+  .lane{display:flex;align-items:stretch;gap:0;margin-bottom:2px}
+  .who{width:120px;flex:none}
+  .who .nm{font-weight:700;font-size:11.5px;padding:4px 8px;border-radius:6px;text-align:center}
+  .who.client .nm{background:#cfe0ec}.who.session .nm{background:#e8d7c2}.who.queue .nm{background:#d9e6cf}.who.writer .nm{background:#e5d9f2}
+  .track{flex:1;position:relative;height:34px}
+  .track::before{content:"";position:absolute;left:0;right:0;top:50%;border-top:1px dashed #c9d3da}
+  .msg{position:absolute;top:3px;font:10.5px/1.4 Consolas,monospace;background:#fff;border:1px solid #a9c6db;border-radius:6px;padding:2px 7px;white-space:nowrap;z-index:1}
+  .msg.hot{border-color:#dfba8b;background:#fdf3e3}.msg.ok{border-color:#9fc9ae;background:#eef6f0}.msg.bad{border-color:#e2a89b;background:#fdf0ed}
+  .lifeline{position:absolute;left:59px;top:0;bottom:0;width:1px;background:#c9d3da}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px}
+  .explain .et{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .explain .eb{font-size:11.5px;line-height:1.75}
+  .explain .es{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:11px}.dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}.note b{color:#5b6b76}
+  code{font-family:Consolas,monospace;background:#eef3f7;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>一趟发布的结算往返：credit 何时补、disposition 何时并</h2>
+<div class="sub">客户端 unsettled 发一条到 fanout（队列 A、B）。逐步看会话登记账本、队列分头确认、暂存合并、ranges 并帧这四方弧线。</div>
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="seq" id="seq"></div>
+
+<div class="explain"><div class="et" id="et"></div><div class="eb" id="eb"></div><div class="es" id="es"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>这张图要回答的问题</b>：credit 何时补、disposition 何时并。答案是两件事走两条独立的账：credit 只看「半额且账本未顶」，与确认进度无关；disposition 只在全部队列到齐（或队列被删时至少一个到齐）才由 <code>handle_stashed_settled/2</code> 生成，并经 <code>serial_number:ranges/1</code> 把连续序号并成一帧。detach 与 FLOW 补额排在同一趟的最后两步。</div>
+
+<script>
+var LANES = [
+  {id:"client", name:"客户端"},
+  {id:"session", name:"会话进程"},
+  {id:"queue", name:"队列 A / B"},
+  {id:"writer", name:"writer"}
+];
+var STEPS = [
+  {msgs:[["client","transfer(id=42, settled=false)","8%",""]],
+   t:"客户端发 unsettled 消息 42",
+   b:"transfer 帧带 delivery-id=42、settled=false。handle_frame 先调 session_flow_control_received_transfer 扣会话窗，再按 handle 找到入站链路。",
+   s:"handle_frame({Performative = #'v1_0.transfer'{handle = ?UINT(Handle)}, Payload}, ...) ->\n    {Flows, State1} = session_flow_control_received_transfer(State0),"},
+  {msgs:[["session","deliver/4 到 A、B<br>登记 {#{A,B}, false, false}","26%","hot"]],
+   t:"会话投队列：先登记账本、再处理 actions",
+   b:"incoming_link_transfer 投递后先 process_routing_confirm 登记：账本[42]={#{A=>ok,B=>ok}, false, false}。注释强调「Confirms must be registered before processing actions」——actions 里可能含本次投递的拒收，账本必须先有这条。",
+   s:"%% Confirms must be registered before processing actions because actions may contain rejections\n{U, Reply0} = process_routing_confirm(Qs, Settled, DeliveryId, U0)"},
+  {msgs:[["queue","A 确认","44%","ok"],["session","删 A、置 AtLeastOne=true<br>不发 disposition","58%","hot"]],
+   t:"队列 A 先确认：只删内层键、不出门",
+   b:"queue_event 收到 settled(A) 后 handle_stashed_settled/2 看到内层还有 B（size&gt;1），只删 A 并把第三元置真。这一步不生成 disposition——还差 B。",
+   s:"UnconfirmedQs &gt; 1 -&gt; maps:update(DeliveryId, {maps:remove(QName, Qs), Settled, true}, U0)"},
+  {msgs:[["queue","B 确认","44%","ok"],["session","删整项、攒 accepted[42]","58%","hot"]],
+   t:"队列 B 确认：整项删除、攒 accepted",
+   b:"内层只剩 B（size==1）即「最后一个队列」，删账本整项。settled=false 所以攒进 accepted 列表。这一回合的 queue_event 返回后，noreply 会触发 send_delivery_state_changes 处理暂存。",
+   s:"UnconfirmedQs =:= 1 -&gt; Ids1 = case Settled of false -&gt; [DeliveryId | Ids0] end"},
+  {msgs:[["session","ranges([42]) → [{42,42}]","30%",""],["writer","disposition accepted 42","52%","ok"]],
+   t:"send_delivery_state_changes：先 rejected、再 accepted",
+   b:"五步顺序的第一二步。send_dispositions/6 把 accepted 序号经 serial_number:ranges/1 并成区间，每区间一帧（单点区间 last 置 undefined 省字节）。客户端收到后才知道 42 被终结。",
+   s:"send_dispositions(Ids, DeliveryState, Role, Settled, Writer, ChannelNum) -&gt;\n    Ranges = serial_number:ranges(Ids),"},
+  {msgs:[["writer","detach 帧（如有）","30%","hot"],["writer","FLOW 补额（credit≤85 时）","54%",""]],
+   t:"detach 在 disposition 之后、FLOW 最后发",
+   b:"注释原文：detach 发在 disposition 之后，客户端能先处理 disposition 再处理链路关闭。GrantCredits map 里每一项最后发 FLOW——本例 credit 169 &gt; 85，不补齐。只有当 credit 掉到半额且账本未顶时这一格才发帧。",
+   s:"%% Send DETACH frames after DISPOSITION frames such that clients can handle DISPOSITIONs before closing their links."},
+  {msgs:[["client","收到 accepted 42<br>可释放 42 的发送缓冲","26%","ok"]],
+   t:"客户端收 accepted：单条即终局",
+   b:"这条路径里 accepted 与 credit 补额是两条独立的账。客户端看到 accepted 就可释放发送缓冲，但链路信用要等后续投递掉到半额才在 FLOW 里回来。开篇第二问的合并帧正是多条这样的 accepted 经 ranges 并成区间发出的。"
+   ,s:"disposition(DeliveryState, First, Last, Role, Settled) -&gt; #'v1_0.disposition'{role = Role, settled = Settled, state = DeliveryState, ...}"}
+];
+function render(step){
+  var s = STEPS[step];
+  var html = "";
+  LANES.forEach(function(l){
+    var inner = '<div class="lifeline"></div>';
+    s.msgs.forEach(function(m){
+      if (m[0] === l.id){
+        inner += '<span class="msg ' + m[3] + '" style="left:' + m[2] + '">' + m[1] + '</span>';
+      }
+    });
+    html += '<div class="lane"><div class="who ' + l.id + '"><div class="nm">' + l.name + '</div></div><div class="track">' + inner + '</div></div>';
+  });
+  document.getElementById("seq").innerHTML = html;
+  document.getElementById("cur").textContent = step + 1;
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+  document.getElementById("dots").innerHTML = STEPS.map(function(_,i){
+    return '<span class="dot ' + (i < step ? "done" : i === step ? "cur" : "") + '" data-i="' + i + '"></span>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){ d.addEventListener("click", function(){ setStep(+d.dataset.i); }); });
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step === STEPS.length - 1;
+}
+var cur = 0;
+function setStep(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(cur); return STEPS[cur]; }
+document.getElementById("prev").addEventListener("click", function(){ setStep(cur - 1); });
+document.getElementById("next").addEventListener("click", function(){ setStep(cur + 1); });
+document.getElementById("reset").addEventListener("click", function(){ setStep(0); });
+document.getElementById("total").textContent = STEPS.length;
+setStep(0);
+window.__viz = { steps: STEPS, go: setStep, at: function(){ return {step: cur, state: STEPS[cur]}; } };
+</script>
+</body>
+</html>

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AMQP 1.0 信用预算三档数</title>
+<!-- viz: project=rabbitmq_server feature=a-m-q-p-outcome
+     source: deps/rabbit/src/rabbit_amqp_session.erl#init
+     source: deps/rabbit/src/rabbit_amqp_session.erl#maybe_grant_link_credit
+     source: deps/rabbit/src/rabbit_amqp_session.erl#grant_link_credit
+     source: deps/rabbit/src/rabbit_amqp_session.erl#cap_credit
+     kind: space-scale
+     steps: 6 -->
+<style>
+  :root{--ink:#1e252c;--muted:#78838e;--line:#e1e7ed;--bg:#fff;--paper:#f7f9fb;--accent:#2f6f8f;--hot:#b8562c;--ok:#2f6f4f;--bad:#a33b2c;--link:#cfe0ec;--link2:#a9c6db;--queue:#d9e6cf;--win:#e8d7c2;--half:#f3c48b}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:11.5px;background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:9px 11px;margin-bottom:13px}
+  .toolbar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  .toolbar button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}.toolbar button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .track{position:relative;height:86px;border:1px solid var(--line);border-radius:8px;background:var(--paper);display:flex;overflow:hidden;margin-bottom:6px}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:11px;color:#2c3e4d;border-right:1px solid #b8ccc6;transition:flex-basis .22s ease;overflow:hidden;text-align:center;padding:0 4px}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:700;white-space:nowrap}.seg .num{font-size:10px;white-space:nowrap}
+  .seg.link{background:var(--link)}.seg.link2{background:var(--link2)}.seg.queue{background:var(--queue)}.seg.win{background:var(--win)}.seg.half{background:var(--half);outline:2px solid var(--hot);outline-offset:-2px;z-index:2}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 7px,#e9f1ef 7px,#e9f1ef 14px)}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px;margin-bottom:13px}
+  .scale{height:12px;border-radius:6px;background:#e6ecf0;position:relative;overflow:hidden;margin-bottom:5px}
+  .scale .fill{position:absolute;left:0;top:0;height:100%;background:var(--accent);transition:width .22s}
+  .scale .fill.hot{background:var(--hot)}
+  .bar{display:flex;align-items:center;gap:7px;margin-bottom:4px;font:11px/1.5 Consolas,monospace}
+  .bar .nm{width:170px;color:#4d5f6b}.bar .vv{width:70px;text-align:right;color:#5b6b76}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px}
+  .explain .et{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .explain .eb{font-size:11.5px;line-height:1.75}
+  .explain .es{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:11px}.dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}.note b{color:#5b6b76}
+  code{font-family:Consolas,monospace;background:#eef3f7;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>信用预算三档数：170 / 256 / 400，还有两个「半额线」</h2>
+<div class="sub">链路额度 170、队列封顶 256、会话入站窗 400。逐步推进看每档额度何时见底、半额线触发什么、账本顶格时为何不补。</div>
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>0</span><span>按四档上限 400 归一（170 / 256 / 400）</span><span>400</span></div>
+
+<div style="margin-bottom:13px">
+  <div class="bar"><span class="nm">链路 credit（在飞额度）</span><div class="scale" style="flex:1"><div class="fill" id="f-link"></div></div><span class="vv" id="v-link">170</span></div>
+  <div class="bar"><span class="nm">未确认账本条数（卡补额）</span><div class="scale" style="flex:1"><div class="fill hot" id="f-ledger"></div></div><span class="vv" id="v-ledger">0 / 170</span></div>
+  <div class="bar"><span class="nm">会话入站窗口</span><div class="scale" style="flex:1"><div class="fill" id="f-win"></div></div><span class="vv" id="v-win">400</span></div>
+  <div class="bar"><span class="nm">给队列的批大小（封顶 256）</span><div class="scale" style="flex:1"><div class="fill" id="f-q" style="background:#5b8a72"></div></div><span class="vv" id="v-q">—</span></div>
+</div>
+
+<div class="explain"><div class="et" id="et"></div><div class="eb" id="eb"></div><div class="es" id="es"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>要回答的问题</b>：默认链路额度为什么是 170 而不是 200 或 256？因为补额条件是 <code>Credit =&lt; 85 且账本 &lt; 170</code>，半额线与顶格线都要留裕量。队列侧 256（<code>DEFAULT_MAX_QUEUE_CREDIT</code>）高于链路 170：客户端给的信用可以很大，会话封顶后只把 &le;256 喂给队列。会话窗 400 独立管传输帧数，与链路的 170 不是同一本账。</div>
+
+<script>
+var STEPS = [
+  {link:170, ledger:0, win:400, q:null, segs:[["链路额度",170,"link"],["队列封顶",86,"free"],["会话窗余",144,"free"]],
+   t:"attach 后：链路满额，窗口满格",
+   b:"入站链路 credit 初值 = MaxLinkCredit（默认 170），FLOW 帧把额度下发给客户端。会话入站窗 incoming_window = MaxIncomingWindow（默认 400）。两档各自满格，互不扣减。",
+   s:"IncomingLink = #incoming_link{credit = MaxLinkCredit, ...}\nFlow = #'v1_0.flow'{link_credit = ?UINT(MaxLinkCredit)}"},
+  {link:169, ledger:1, win:399, q:null, segs:[["链路额度",169,"link"],["队列封顶",87,"free"],["会话窗余",144,"free"]],
+   t:"发第 1 条：链路扣 1、账本多 1、窗口扣 1",
+   b:"incoming_link_transfer 投递成功后 DeliveryCount+1、Credit-1，process_routing_confirm 把交付登记进 incoming_unconfirmed_map。会话窗在 handle_frame 入口先扣 1。",
+   s:"DeliveryCount = add(DeliveryCount0, 1), Credit1 = Credit0 - 1"},
+  {link:86, ledger:84, win:316, q:null, segs:[["还剩 86",86,"link"],["已用 84",84,"half"],["账本 84 未顶格",86,"queue"],["会话窗余",144,"free"]],
+   t:"发到 86 条：离半额线还差 1",
+   b:"补额判定是 Credit =&lt; 170 div 2（即 &lt;= 85）。credit 停在 86 时还没触发。账本 84 条，未到 170 顶格，所以下次投递若触发会补。",
+   s:"grant_link_credit(Credit, MaxLinkCredit, NumUnconfirmed) ->\n    Credit =< MaxLinkCredit div 2 andalso NumUnconfirmed &lt; MaxLinkCredit."},
+  {link:170, ledger:85, win:315, q:null, segs:[["补满 170",170,"link2"],["队列封顶 256 内",86,"queue"],["会话窗余 144",144,"free"]],
+   t:"第 85 条到达半额：FLOW 补满到 170",
+   b:"maybe_grant_link_credit/5 判定为真，credit 写回 MaxLinkCredit 并回一帧 FLOW。注意：补额只看当前 credit 与账本大小，不看队列确认进度——确认只是把账本腾空，间接成为下一次补额的前提。",
+   s:"maybe_grant_link_credit(...) ->\n    case grant_link_credit(...) of\n        true -> {MaxLinkCredit, [flow(Handle, DeliveryCount, MaxLinkCredit)]};"},
+  {link:170, ledger:170, win:230, q:256, segs:[["链路再满 170",170,"link2"],["告警窗口 200 线",200,"win"],["队列封顶 256",30,"queue"]],
+   t:"账本顶到 170：再发也不补，生产者停摆",
+   b:"账本 size 达到 MaxLinkCredit 后 grant_link_credit 第二条件 NumUnconfirmed &lt; MaxLinkCredit 为假。即使 credit 掉到半额以下也不补——客户端看到的是额度不再回来，必须等队列确认把账本腾下去。这就是「灌满 170 就卡住」的原因。",
+   s:"NumUnconfirmed &lt; MaxLinkCredit.  %% 账本顶格时整条判定为假"},
+  {link:170, ledger:0, win:400, q:256, segs:[["链路满额",170,"link"],["队列批 256 封顶",256,"queue"],["会话窗满 400",144,"win"]],
+   t:"全部确认后：账本清空，信用回补，窗口续杯",
+   b:"队列确认经 handle_stashed_settled 删账生成 accepted；会话窗在 received_transfer 里扣到 &lt;= 200 且无告警时续回 400。两条续杯线（85 与 200）都回到起点，下一轮从满格开始。",
+   s:"session_flow_control_received_transfer: InWindow1 =< MaxIncomingWindow div 2 andalso sets:is_empty(Alarms) -> MaxIncomingWindow"}
+];
+function render(step){
+  var s = STEPS[step];
+  document.getElementById("track").innerHTML = s.segs.map(function(x){
+    return '<div class="seg ' + x[2] + '" style="flex-basis:' + x[1] + '"><span class="lbl">' + x[0] + '</span><span class="num">' + x[1] + '</span></div>';
+  }).join("");
+  var set = function(id, v, max){ document.getElementById(id).style.width = Math.min(100, v/max*100) + "%"; };
+  set("f-link", s.link, 170); set("f-ledger", s.ledger, 170); set("f-win", s.win, 400); set("f-q", s.q||0, 256);
+  document.getElementById("v-link").textContent = s.link;
+  document.getElementById("v-ledger").textContent = s.ledger + " / 170";
+  document.getElementById("v-win").textContent = s.win;
+  document.getElementById("v-q").textContent = s.q ? (s.q + " 封顶") : "（未下发）";
+  document.getElementById("cur").textContent = step + 1;
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+  document.getElementById("dots").innerHTML = STEPS.map(function(_,i){
+    return '<span class="dot ' + (i < step ? "done" : i === step ? "cur" : "") + '" data-i="' + i + '"></span>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){ d.addEventListener("click", function(){ setStep(+d.dataset.i); }); });
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step === STEPS.length - 1;
+}
+var cur = 0;
+function setStep(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(cur); return STEPS[cur]; }
+document.getElementById("prev").addEventListener("click", function(){ setStep(cur - 1); });
+document.getElementById("next").addEventListener("click", function(){ setStep(cur + 1); });
+document.getElementById("reset").addEventListener("click", function(){ setStep(0); });
+document.getElementById("total").textContent = STEPS.length;
+setStep(0);
+window.__viz = { steps: STEPS, go: setStep, at: function(){ return {step: cur, state: STEPS[cur]}; } };
+</script>
+</body>
+</html>

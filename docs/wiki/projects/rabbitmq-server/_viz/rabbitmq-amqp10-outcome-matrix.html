@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四种 outcome 的二维结算格</title>
+<!-- viz: project=rabbitmq_server feature=a-m-q-p-outcome
+     source: deps/rabbit/src/rabbit_amqp_session.erl#settle_op_from_outcome
+     source: deps/rabbit/src/rabbit_amqp_session.erl#handle_stashed_settled
+     source: deps/rabbit/src/rabbit_amqp_session.erl#handle_stashed_rejected
+     source: deps/rabbit/src/rabbit_amqp_session.erl#send_dispositions
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{--ink:#1e252c;--muted:#78838e;--line:#e1e7ed;--bg:#fff;--paper:#f7f9fb;--accent:#2f6f8f;--hot:#b8562c;--ok:#2f6f4f;--bad:#a33b2c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:11.5px;background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:9px 11px;margin-bottom:13px}
+  .toolbar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  .toolbar button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}.toolbar button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  table.grid{border-collapse:separate;border-spacing:4px;width:100%;margin-bottom:13px}
+  table.grid th{font-size:11px;padding:7px 9px;background:var(--paper);border:1px solid var(--line);border-radius:8px;text-align:left;color:#4d5f6b}
+  table.grid td{font-size:11.5px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;vertical-align:top;line-height:1.6}
+  table.grid td.sel{border-color:var(--hot);box-shadow:0 0 0 2px rgba(184,86,44,.18);background:#fff8f1}
+  table.grid td.rowh{font-weight:700;background:var(--paper);white-space:nowrap}
+  .tag{display:inline-block;font:10px/1.4 Consolas,monospace;border-radius:5px;padding:1px 6px;margin-right:4px}
+  .tag.ok{background:#e3efe6;color:var(--ok);border:1px solid #9fc9ae}
+  .tag.bad{background:#fbe9e4;color:var(--bad);border:1px solid #e2a89b}
+  .tag.mid{background:#e8eef7;color:var(--accent);border:1px solid #a9c6db}
+  .tag.warn{background:#fdf3e3;color:#8a5a1e;border:1px solid #dfba8b}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px}
+  .explain .et{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .explain .eb{font-size:11.5px;line-height:1.75}
+  .explain .es{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:11px}.dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}.note b{color:#5b6b76}
+  code{font-family:Consolas,monospace;background:#eef3f7;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>同一条消息，四种终局把它的命运送到四个不同的地方</h2>
+<div class="sub">方向有二：服务端作为接收方给发布方回 outcome；发布方作为接收方给服务端回 outcome。逐步点下方的行标题，看看四种 outcome 在队列侧都做了什么、哪一格最容易被误用。</div>
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<table class="grid" id="grid">
+  <tr>
+    <th style="width:130px">outcome</th>
+    <th>队列侧 settle 操作</th>
+    <th>消息最终归属</th>
+    <th style="width:190px">对发布/消费方的影响</th>
+  </tr>
+  <tr data-row="0">
+    <td class="rowh">accepted<br><span class="tag ok">complete</span></td>
+    <td><code>rabbit_queue_type:settle(Q, complete, ...)</code><br>删消息（含 fsync 确认后）</td>
+    <td>终结于队列，删除</td>
+    <td>发布方收到成功；消费者已处理完（0-9-1 的 ack 等价）</td>
+  </tr>
+  <tr data-row="1">
+    <td class="rowh">rejected<br><span class="tag bad">discard</span></td>
+    <td><code>settle(Q, discard, ...)</code><br>丢弃，<b>不</b>重投</td>
+    <td>从队列消失（除非配置 DLX 另行处理）</td>
+    <td><b>最危险的一格</b>：误用 = 静默丢消息，且无回执挽回</td>
+  </tr>
+  <tr data-row="2">
+    <td class="rowh">released<br><span class="tag mid">requeue</span></td>
+    <td><code>settle(Q, requeue, ...)</code><br>放回 ready 队列头</td>
+    <td>回到队列等待重新被取</td>
+    <td>发布方（无队列时）/ 消费方（disposition 时）把它当「请再投一次」</td>
+  </tr>
+  <tr data-row="3">
+    <td class="rowh">modified<br><span class="tag warn">modify</span></td>
+    <td><code>settle(Q, {modify, Failed, UndelHere, Anns}, ...)</code><br>只保留 x- 键与 deferral token</td>
+    <td>带标注重回队列（其他队列类型支持程度不一）</td>
+    <td>非 x- 键会让会话崩断；token 须 utf8 且 ≤256 字节</td>
+  </tr>
+</table>
+
+<div class="explain"><div class="et" id="et"></div><div class="eb" id="eb"></div><div class="es" id="es"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>这张图要回答的问题</b>：为什么「误用 rejected 会直接丢消息」是真的，以及 released 有两个相反的含义。服务端作接收方时发 rejected 是队列拒收的回执（<code>rejected/2</code> 的 maxlen / 限流 / down 三原因）；消费者作接收方时回 rejected 则是 <code>discard</code>——消息从队列删掉、永不重投。released 在服务端作接收方时表示「路由不到，你自己重投」，在消费者作接收方时回 released 则是 <code>requeue</code>——消息回 ready 队列。四种 outcome 不是同一个 disposition 帧的四个值，而是两端各有一套对称的终局宣告。</div>
+
+<script>
+var STEPS = [
+  {sel:0,
+   t:"accepted：complete，删消息",
+   b:"settle_op_from_outcome(#'v1_0.accepted'{}) -> complete。队列侧删除一条已确认的消息（持久化消息在 backing store 里标删，回收靠 GC）。at_least_one 标记决定队列删除时它是否算已确认成功。",
+   s:"settle_op_from_outcome(#'v1_0.accepted'{}) -> complete;"},
+  {sel:1,
+   t:"rejected：discard，不重投——误用即丢",
+   b:"客户端对一条其实只是「我不想现在处理」但回了 rejected 时，消息被 discard 从队列删除，不会回到 ready。服务端作为接收方发 rejected 给发布方（队列超限 / 属性超限 / 队列 down）则是明确拒绝让发布方知道失败——方向相反、语义同为「此条终局且失败」，但消费者这一侧误用不会有任何回滚机会。",
+   s:"settle_op_from_outcome(#'v1_0.rejected'{}) -> discard;"},
+  {sel:2,
+   t:"released：requeue，回到 ready",
+   b:"客户端回 released 表示「我没处理成，退回」。settle_op 翻成 requeue，消息回队列 ready 段等下一次被取（消费者超时也是这个机制：队列先把消息 release，再等 disposition 确认）。服务端在无队列且 unsettled 时也发 released——同一值、在两个方向上分别是「请你重发」与「我退回」。",
+   s:"settle_op_from_outcome(#'v1_0.released'{}) -> requeue;"},
+  {sel:3,
+   t:"modified：带 x- 标注重投",
+   b:"{modify, DeliveryFailed, UndeliverableHere, Annotations}——两个布尔透传给队列类型模块，不同队列支持程度不一（注释说仍接受，因为 Qpid JMS 在用它，不希望为此断开会话）。Annotations 只留 x- 前缀键与 x-opt-deferral-token；非 x- 键没有匹配子句，会让会话以 function_clause 崩掉。",
+   s:"settle_op_from_outcome(#'v1_0.modified'{delivery_failed = DelFailed, undeliverable_here = UndelHere, message_annotations = Anns0}) -> {modify, default(DelFailed,false), default(UndelHere,false), Anns};"},
+  {sel:-1,
+   t:"反过来：服务端作为接收方的 rejected 要点",
+   b:"rejected(QNameBin, maxlen) -> resource-limit-exceeded（队列超长）；msg_property_limit -> resource-limit-exceeded（属性超限，带 property-limit-exceeded 信息）；down -> precondition-failed（带 unavailable 信息）。它们在 send_delivery_state_changes 第一步按 (队列, 原因) 分组，经 send_dispositions 以 settled=true 发给发布方。发布方收到 rejected 说明这条失败了且不会被重试——与消费者侧 discard 的本地语义正好对称。",
+   s:"rejected(QNameBin, maxlen) -> #'v1_0.rejected'{error = #'v1_0.error'{condition = ?V_1_0_AMQP_ERROR_RESOURCE_LIMIT_EXCEEDED, ...}};"}
+];
+function render(step){
+  var s = STEPS[step];
+  document.querySelectorAll("#grid tr[data-row]").forEach(function(tr){
+    var on = +tr.dataset.row === s.sel;
+    tr.querySelectorAll("td").forEach(function(td){ td.classList.toggle("sel", on); });
+  });
+  document.getElementById("cur").textContent = step + 1;
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+  document.getElementById("dots").innerHTML = STEPS.map(function(_,i){
+    return '<span class="dot ' + (i < step ? "done" : i === step ? "cur" : "") + '" data-i="' + i + '"></span>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){ d.addEventListener("click", function(){ setStep(+d.dataset.i); }); });
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step === STEPS.length - 1;
+}
+var cur = 0;
+function setStep(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(cur); return STEPS[cur]; }
+document.getElementById("prev").addEventListener("click", function(){ setStep(cur - 1); });
+document.getElementById("next").addEventListener("click", function(){ setStep(cur + 1); });
+document.getElementById("reset").addEventListener("click", function(){ setStep(0); });
+document.getElementById("total").textContent = STEPS.length;
+setStep(0);
+window.__viz = { steps: STEPS, go: setStep, at: function(){ return {step: cur, state: STEPS[cur]}; } };
+</script>
+</body>
+</html>

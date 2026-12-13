@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>建集合时 jbl 元数据与 metadb 的往返</title>
+<!-- viz: project=ejdb feature=iwhmap
+     source: src/ejdb2.c#_jb_coll_acquire_keeplock2
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --best:#176b55;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .seq{position:relative;border:1px solid #d6e3df;border-radius:9px;background:#fff;
+       padding:10px 14px 14px;overflow:hidden}
+  .heads{display:flex;justify-content:space-between;margin-bottom:8px}
+  .heads i{font-style:normal;font-size:11px;font-weight:700;color:#5d716e;
+           border:1px solid #d6e3df;background:var(--paper);border-radius:6px;padding:3px 9px}
+  .lane{display:flex;align-items:center;gap:8px;padding:5px 0;border-top:1px dashed #e6efeC}
+  .who{flex:0 0 118px;font-size:10.5px;font-weight:700;color:#5d716e;text-align:right;
+       font-family:Consolas,monospace}
+  .msg{flex:1;font-size:11.5px;border:1px solid #d6e3df;border-radius:7px;background:#fff;
+       padding:5px 10px;color:#33484a;transition:all .15s}
+  .msg span{color:var(--muted);font-family:Consolas,monospace;font-size:10px}
+  .lane.on .msg{background:#eef7f2;border-color:#9fc9b8;box-shadow:0 0 0 2px #cfe8dd}
+  .lane.bad.on .msg{background:#fdf0ec;border-color:var(--hot);box-shadow:0 0 0 2px #f3c9be}
+  .lane.done .msg{background:#f6faf8;opacity:.75}
+  .panel{border:1px solid #d6e3df;border-radius:9px;background:var(--paper);
+         padding:10px 13px;margin-top:12px;min-height:96px}
+  .panel .h{font-size:12.5px;font-weight:700;color:#123f39;margin-bottom:5px}
+  .panel .b{font-size:12px;line-height:1.72;color:#33484a}
+  .panel .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);
+            background:#fff;border:1px solid var(--line);border-radius:5px;
+            padding:4px 7px;margin-top:7px;display:inline-block;max-width:100%;
+            overflow-wrap:anywhere}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>建集合是一串往返：先建库、再写键、最后初始化入表</h2>
+<div class="sub">每行是一条消息。点「下一步」看 acquire 慢路里 jbl 元数据与 metadb 怎么来回、失败时往返回滚哪几步。</div>
+
+<div class="seq" id="seq">
+  <div class="heads"><i>acquire（持有 DB 写锁）</i><i>iwkv / metadb</i><i>_jb_coll_init</i><i>mcolls</i></div>
+  <div id="lanes"></div>
+</div>
+
+<div class="panel" id="panel"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>顺序不能反</b>：库号由 <code>iwkv_new_db</code> 先分配，才能拼出 <code>c.&lt;dbid&gt;</code> 键、
+  才能把 <code>name/id</code> 写进元数据。初始化（读回字段、开库、入表）必须排在写键之后，
+  失败时用同一个 keybuf 把刚写的键 <code>iwkv_del</code> 删掉，下次打开不会看到装不起来的集合。
+</div>
+
+<script>
+var LANES = [
+  { who: "acquire → iwkv", msg: "iwkv_new_db(IWDB_VNUM64_KEYS) 分配库号并建空文档库", span: "dbid=6, cdb 已建" },
+  { who: "acquire → jbl", msg: "jbl_create_empty_object + set name/id", span: "meta = {name:drafts, id:6}" },
+  { who: "acquire → iwkv", msg: "_jb_jbl_serialize_alloc 序列化，拼 c.6 键", span: "snprintf(c.6) 带截断检查" },
+  { who: "acquire → metadb", msg: "iwkv_put(metadb, c.6, IWKV_SYNC) 同步落盘", span: "集合定义是库存在的唯一证据" },
+  { who: "init → mcolls", msg: "_jb_coll_init(jbc, 0)：读 name/id、开 cdb、读计数、iwhmap_put", span: "drafts → jbc6 入表" },
+  { who: "失败回滚", msg: "iwkv_del(c.6, SYNC) 删键 + 销毁 cdb + 释放 jbcoll", span: "create_finish", bad: true }
+];
+
+var STEPS = [
+  { on: [0], done: [],
+    title: "① 先建库拿到库号：没有库号拼不出键",
+    body: "iwkv_new_db 分配新库号（示例为 6）并建出空文档库，标志固定 IWDB_VNUM64_KEYS，与装载时打开 cdb 的标志对称。顺序不能反：c.<dbid> 里的数字只能来自这里。",
+    sym: "iwkv_new_db(db->iwkv, IWDB_VNUM64_KEYS, &dbid, &cdb)" },
+  { on: [1], done: [0],
+    title: "② 建 jbl 元数据文档：只有 name 与 id 两个字段",
+    body: "jbl_create_empty_object 建空 binn 对象，jbl_set_string 写入调用方的集合名、jbl_set_int64 写入刚分配的库号。这是磁盘上集合元数据的全部内容——没有 rnum、没有 indexes（上一页已讲透）。",
+    sym: "jbl_set_string(meta, \"name\", coll); jbl_set_int64(meta, \"id\", dbid);" },
+  { on: [2], done: [0, 1],
+    title: "③ 序列化并拼键：snprintf 的返回值兼做溢出检查",
+    body: "_jb_jbl_serialize_alloc 把文档转成字节缓冲，snprintf 拼 c.<dbid>，返回值（key.size，size_t）与 sizeof(keybuf) 比较——snprintf 返回本应写入的长度，截断时该比较依然成立。",
+    sym: "key.size = snprintf(keybuf, sizeof(keybuf), KEY_PREFIX_COLLMETA \"%u\", dbid);" },
+  { on: [3], done: [0, 1, 2],
+    title: "④ 写 metadb 并带 IWKV_SYNC：这一条丢了集合就成孤儿",
+    body: "iwkv_put 带 IWKV_SYNC 把 c.6 落盘。与索引元数据不带 SYNC 的不对称是有意的：集合定义是「这个库存在过」的唯一证据，索引定义丢了可以靠 ensure_index 全表回填重建。",
+    sym: "iwkv_put(db->metadb, &key, &val, IWKV_SYNC);" },
+  { on: [4], done: [0, 1, 2, 3],
+    title: "⑤ _jb_coll_init 走完还原流水线，最后 iwhmap_put 入表",
+    body: "把 meta、db 挂到 jbcoll 上调 _jb_coll_init(jbc, 0)：建集合锁、读 name/id、按库号再开一次 cdb（新建场景走校验路径）、读计数、装空索引链，最后 iwhmap_put 以 jbc->name 为键入表。到这步集合在进程内可见。",
+    sym: "jbc->meta = meta; rc = _jb_coll_init(jbc, 0); /* 内部 iwhmap_put */" },
+  { on: [5], done: [0, 1, 2, 3], bad: true,
+    title: "⑥ _jb_coll_init 失败：用同一个 keybuf 把刚写的键删掉",
+    body: "初始化失败先 iwkv_del(metadb, c.6, IWKV_SYNC)——与第 ④ 步写的是同一把键；再到 create_finish 销毁 cdb、meta 与 jbcoll（jbc->meta 置 0 防二次销毁）。文件里不留残留，下次 acquire 从头再来。",
+    sym: "if (rc) { iwkv_del(db->metadb, &key, IWKV_SYNC); goto create_finish; }" }
+];
+
+var state = { step: 0 };
+var lanesEl = document.getElementById("lanes");
+var panelEl = document.getElementById("panel");
+var dotsEl = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[state.step];
+  lanesEl.innerHTML = LANES.map(function (l, i) {
+    var cls = "lane" + (l.bad ? " bad" : "");
+    if (s.on.indexOf(i) >= 0) cls += " on";
+    else if (s.done.indexOf(i) >= 0) cls += " done";
+    return '<div class="' + cls + '"><div class="who">' + l.who + '</div>' +
+      '<div class="msg">' + l.msg + ' <span>' + l.span + '</span></div></div>';
+  }).join("");
+  panelEl.innerHTML =
+    '<div class="h">' + s.title + '</div>' +
+    '<div class="b">' + s.body + '</div>' +
+    '<div class="s">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String(state.step + 1);
+  document.getElementById("prev").disabled = state.step === 0;
+  document.getElementById("next").disabled = state.step === STEPS.length - 1;
+  dotsEl.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < state.step ? "dot done" : (i === state.step ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+function setStep(i) {
+  state.step = Math.max(0, Math.min(STEPS.length - 1, i));
+  render();
+}
+
+document.getElementById("prev").addEventListener("click", function () { setStep(state.step - 1); });
+document.getElementById("next").addEventListener("click", function () { setStep(state.step + 1); });
+document.getElementById("reset").addEventListener("click", function () { setStep(0); });
+dotsEl.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  setStep(parseInt(go, 10));
+});
+
+window.__viz = {
+  lanes: LANES, steps: STEPS,
+  set: setStep,
+  get: function () { return state.step; },
+  current: function () { return state.step; }
+};
+
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>双链路双信用：出站链路的三方信用</title>
+<!-- viz: project=rabbitmq_server feature=a-m-q-p-outcome
+     source: deps/rabbit/src/rabbit_amqp_session.erl#handle_outgoing_link_flow_control
+     source: deps/rabbit/src/rabbit_amqp_session.erl#pop_credit_req
+     source: deps/rabbit/src/rabbit_amqp_session.erl#cap_credit
+     source: deps/amqp10_common/src/amqp10_util.erl#link_credit_snd
+     kind: struct-layout
+     steps: 6 -->
+<style>
+  :root{--ink:#1e252c;--muted:#78838e;--line:#e1e7ed;--bg:#fff;--paper:#f7f9fb;--accent:#2f6f8f;--hot:#b8562c;--ok:#2f6f4f;--bad:#a33b2c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px 20px 22px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:11.5px;background:var(--paper);border:1px solid var(--line);border-radius:9px;padding:9px 11px;margin-bottom:13px}
+  .toolbar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+  .toolbar button.primary{background:#2f6f8f;border-color:#2f6f8f;color:#fff}.toolbar button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .cols{display:grid;grid-template-columns:1fr 46px 1fr 46px 1fr;gap:0;align-items:stretch;margin-bottom:13px}
+  .box{border:1px solid #ccd8e2;border-radius:10px;overflow:hidden;background:#fff}
+  .box .hd{padding:6px 10px;font-weight:700;font-size:12px}
+  .box .bd{padding:8px 10px;font:11px/1.7 Consolas,monospace;color:#3a4952;min-height:96px}
+  .arrow{display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:18px;color:var(--accent)}
+  .arrow small{font-size:9px;color:var(--muted);text-align:center;line-height:1.4}
+  .b-client .hd{background:#cfe0ec}.b-session .hd{background:#e8d7c2}.b-queue .hd{background:#d9e6cf}
+  .hot{color:var(--bad);font-weight:700}.ok{color:var(--ok);font-weight:700}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px}
+  .explain .et{font-weight:700;font-size:12.5px;color:#1d4a5f;margin-bottom:4px}
+  .explain .eb{font-size:11.5px;line-height:1.75}
+  .explain .es{margin-top:7px;font:10.5px/1.6 Consolas,monospace;color:#4d5f6b;background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+  .dots{display:flex;gap:4px;margin-top:11px}.dot{flex:1;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8b969f;line-height:1.7}.note b{color:#5b6b76}
+  code{font-family:Consolas,monospace;background:#eef3f7;padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>出站链路里躺着两套信用，中间隔着三道手续</h2>
+<div class="sub">#outgoing_link 同时持有 client_flow_ctl（对客户端）与 queue_flow_ctl（对队列）。逐步看客户端 FLOW 如何被算成有效信用、如何被封顶、如何排队等待在飞请求归队。</div>
+<div class="toolbar">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="cols">
+  <div class="box b-client"><div class="hd">AMQP 1.0 客户端（接收方）</div><div class="bd" id="d-client">—</div></div>
+  <div class="arrow">→<small id="a1-label">FLOW</small></div>
+  <div class="box b-session"><div class="hd">会话进程 rabbit_amqp_session</div><div class="bd" id="d-session">—</div></div>
+  <div class="arrow">→<small id="a2-label">credit/6</small></div>
+  <div class="box b-queue"><div class="hd">队列（发送方）</div><div class="bd" id="d-queue">—</div></div>
+</div>
+
+<div class="explain"><div class="et" id="et"></div><div class="eb" id="eb"></div><div class="es" id="es"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>这张图要回答的问题</b>：客户端信用为什么不能直达队列。答案是中间三道手续缺一不可——序号算术（<code>link_credit_snd/3</code> 把客户端的 delivery_count + link_credit 减掉服务端已记的 delivery_count，负值 floor 到 0）、封顶（<code>cap_credit/2</code> 夹到 max_queue_credit=256）、在飞闸门（已有请求在飞时新 FLOW 先 stash，等 credit_reply 回来再 pop，且 drain 与非 drain 的优先级相反）。</div>
+
+<script>
+var STEPS = [
+  {client:"attach 刚建好<br>client_flow_ctl.credit = <span class='hot'>0</span><br>还没有问客户端要信用",
+   session:"client_flow_ctl{credit=0}<br>queue_flow_ctl{credit=0}<br>in_flight = <b>false</b><br>stashed = none",
+   queue:"consume 已注册<br>mode = credited(0)<br>limiter_pid = none",
+   a1:"FLOW", a2:"（等信用）",
+   t:"attach 后：两边信用都是 0，等客户端喂",
+   b:"出站链路建好后回帧只有 attach 一帧（role=sender，initial_delivery_count=0），不立刻下发信用。客户端要用 FLOW 帧把 link_credit 喂进来，会话进程才有东西可转给队列。",
+   s:"client_flow_ctl = #client_flow_ctl{delivery_count = 0, credit = 0, ...}\nqueue_flow_ctl = #queue_flow_ctl{delivery_count = 0, credit = 0}"},
+  {client:"FLOW(handle=2)<br>delivery_count=0<br>link_credit=<b>10000</b>",
+   session:"link_credit_snd(0,10000,0)<br>= <b>10000</b>（有效信用）<br>cap_credit → <span class='hot'>256</span>",
+   queue:"等会话发 credit 请求",
+   a1:"FLOW 10000", a2:"credit 256",
+   t:"客户端给 10000：序号算术后封顶到 256",
+   b:"amqp10_util:link_credit_snd/3 用 serial_number:add/diff 做环绕减法：(0+10000)-0=10000。cap_credit 把它夹到 max_queue_credit=256——客户端给多大都只喂给队列 256。这道封顶保住队列不被突发 FLOW 打爆。",
+   s:"LinkCreditSnd = link_credit_snd(DeliveryCountRcv, LinkCreditRcv, DeliveryCountSnd),\nCappedCredit = cap_credit(LinkCreditSnd, MaxQueueCredit)"},
+  {client:"（等投递）",
+   session:"in_flight = <b>true</b><br>queue_flow_ctl.credit=<b>256</b><br>先 claim token 再 credit",
+   queue:"credit(Q,tag,0,256,false)<br>回 credit_reply(credit=0 后)<br>或直接投递",
+   a1:"—", a2:"credit/6",
+   t:"下发批信用：先 claim token、再 credit/6",
+   b:"claim_deferred_then_credit/7 先处理 FLOW 里的 deferral token（assign_deferred 让被延迟的消息优先），再以 credit/6 向队列发信用。链路的 at_least_one_credit_req_in_flight 置真——一次只允许一个在飞请求。",
+   s:"claim_deferred_then_credit(QName, Ctag, Tokens, QDeliveryCount, CappedCredit, Drain, QStates0)"},
+  {client:"FLOW 再来<br>link_credit=5000, drain=true",
+   session:"in_flight=true → <span class='hot'>stash</span><br>stashed_credit_req 存新值<br>token 与旧值累加",
+   queue:"还在处理上一批",
+   a1:"FLOW（暂存）", a2:"—",
+   t:"在飞未归：新 FLOW 先 stash、不覆盖 token",
+   b:"handle_outgoing_link_flow_control/3 在 in-flight=true 时把新 FLOW 存进 stashed_credit_req。流控字段以最新为准覆盖，但 deferral token 是累加而不是覆盖——注释写明 token 是一次性申领，存档时不能丢；总数超 256 个 token 直接以 invalid-field 关会话。",
+   s:"Tokens = PrevTokens ++ parse_deferred_tokens(FlowProps),\nNumTokens =&lt; ?MAX_DEFERRAL_TOKENS orelse protocol_error(...)"},
+  {client:"（等下一批投递）",
+   session:"credit_reply 回来<br>pop_credit_req 兑现 stash<br>非 drain：新请求优先",
+   queue:"credit_reply(credit=0)<br>本批 256 已发完",
+   a1:"—", a2:"credit_reply",
+   t:"回批到达：非 drain 时先兑现 stash 的新请求",
+   b:"handle_credit_reply0/4 非 drain 子句：queue 回批耗尽（Credit=0）且客户端信用仍有剩时立即再发一批；若有 stashedCreditReq，新请求优先于本轮收尾（最新 flow 状态优先）。pop_credit_req/4 重新算有效信用、封顶、claim 后下发。",
+   s:"case StashedCreditReq of\n    #credit_req{} -> pop_credit_req(Handle, Ctag, Link, State);"},
+  {client:"FLOW 收紧<br>link_credit 降到 3",
+   session:"link_credit_snd 减到 0<br>两边扣信用 max(0, ...)<br>已取出的仍强制发出",
+   queue:"已 checkout 的本条<br>推出去，不回滚",
+   a1:"FLOW 收紧", a2:"—",
+   t:"客户端收紧信用：已取出的那条仍被推出",
+   b:"sent_pending_delivery/3 每发一条两边 delivery_count +1、credit 各扣一并 max(0) 兜底。注释说明规范允许强制发出或 detach-resource，这里选强制——不把已从队列取出的消息再塞回去。收紧后的新信用等当前批回完再由 pop_credit_req 生效。",
+   s:"CCredit = max(0, CCredit0 - 1),\nQCredit1 = max(0, QCredit0 - 1)"}
+];
+function render(step){
+  var s = STEPS[step];
+  document.getElementById("d-client").innerHTML = s.client;
+  document.getElementById("d-session").innerHTML = s.session;
+  document.getElementById("d-queue").innerHTML = s.queue;
+  document.getElementById("a1-label").textContent = s.a1;
+  document.getElementById("a2-label").textContent = s.a2;
+  document.getElementById("cur").textContent = step + 1;
+  document.getElementById("et").textContent = s.t;
+  document.getElementById("eb").textContent = s.b;
+  document.getElementById("es").textContent = s.s;
+  document.getElementById("dots").innerHTML = STEPS.map(function(_,i){
+    return '<span class="dot ' + (i < step ? "done" : i === step ? "cur" : "") + '" data-i="' + i + '"></span>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){ d.addEventListener("click", function(){ setStep(+d.dataset.i); }); });
+  document.getElementById("prev").disabled = step === 0;
+  document.getElementById("next").disabled = step === STEPS.length - 1;
+}
+var cur = 0;
+function setStep(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(cur); return STEPS[cur]; }
+document.getElementById("prev").addEventListener("click", function(){ setStep(cur - 1); });
+document.getElementById("next").addEventListener("click", function(){ setStep(cur + 1); });
+document.getElementById("reset").addEventListener("click", function(){ setStep(0); });
+document.getElementById("total").textContent = STEPS.length;
+setStep(0);
+window.__viz = { steps: STEPS, go: setStep, at: function(){ return {step: cur, state: STEPS[cur]}; } };
+</script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>五道闸</title>
+<!-- viz: project=litefs feature=topic03
+     source: db.go#WriteDatabaseAt
+     source: db.go#writeDatabasePage
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#6e7f7d;--line:#dfe8e5;--hot:#176b55;--hotbg:#e6f2ea;--err:#b04a36;--errbg:#fbeee9}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:#fff;color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}.sub{color:var(--muted);font-size:12px;margin-bottom:12px}
+.gates{display:grid;gap:7px}.gate{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#fbfdfc;transition:.2s}
+.gate.on{border-color:var(--hot);background:var(--hotbg)}
+.gate.no{border-color:#ecc9bf;background:var(--errbg)}
+.gn{font:700 11px Consolas,monospace;background:#e9f0ee;border-radius:6px;padding:4px 8px;white-space:nowrap}
+.gate.on .gn{background:var(--hot);color:#fff}.gate.no .gn{background:var(--err);color:#fff}
+.gt{font-weight:700}.gd{color:var(--muted);font-size:11.5px}.gate.on .gd{color:#23463e}
+.arrow{text-align:center;color:#9bb3ad;font-size:14px;line-height:1}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:#f7faf9;padding:11px 13px;min-height:84px}
+.explain .t{font-weight:700;margin-bottom:3px}.explain .b{font-size:12px;line-height:1.7}
+.controls{display:flex;gap:8px;margin-top:10px;align-items:center}.controls button{font:inherit;font-size:12px;border:1px solid var(--line);border-radius:7px;padding:6px 12px;background:#fff;cursor:pointer}
+.controls button.primary{background:#176b55;color:#fff;border-color:#176b55}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;color:var(--muted);font-size:12px}.stepno b{color:var(--hot);font-size:14px}
+</style></head><body>
+<h2>WriteDatabaseAt 的五道闸：一笔整页写如何通过</h2>
+<div class="sub">以主节点回滚模式第 3 页整页写为例走完五闸；顺序不可换，任一闸红灯即整笔拒收。</div>
+<div class="gates" id="gates"></div>
+<div class="explain" id="explain"></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / 5 步</span></div>
+<script>
+var GATES=[
+ {n:"闸1",t:"Writeable 角色闸",d:"主节点或持远程事务锁才放行",no:false,
+  b:"这一闸在最前面：后面所有记账都以“这次写会被接受”为前提。若先记账再拒写，失败的写会留下幽灵脏页。副本无主租约也无远程锁，在此直接返回只读错误。"},
+ {n:"闸2",t:"空写放行",d:"长度为零直接成功，不碰任何状态",no:false,
+  b:"零长写不改变任何字节，SQLite 偶发的零长探查不该被当协议错误。放行它省掉一次无谓的对齐判断。"},
+ {n:"闸3",t:"pageSize 闸",d:"未知时只认偏移 0 的首页写并读头定页大小",no:false,
+  b:"页大小为零表示新库。只允许偏移 0 写：把这块当页读头，魔数与长度不对就报错，对了把页大小存下。非零偏移在此直接拒——不知道一页多长无法解释这笔数据。"},
+ {n:"闸4",t:"对齐闸",d:"偏移须为页大小倍数，长度须恰一页",no:false,
+  b:"两条件缺一不可：对齐但短写不行（没有完整页可算校验和），整页长但错位也不行（算不出页号）。报错文案带期望页长，排查直接看数值。"},
+ {n:"闸5",t:"落盘闸",d:"算页号→（回滚才）记脏页→写盘→更新校验和",no:false,
+  b:"顺序刻意为先记账再写盘：写盘失败留下幽灵页号，提交读盘核对会报错重试；反之先写后记，崩溃会静默丢页。校验和在写盘后同锁更新，所属 256 页块清零待重算。"}];
+var cur=0;
+function render(){
+ document.getElementById("gates").innerHTML=GATES.map(function(g,i){
+  var cls="gate"+(i===cur?(g.no?" no":" on"):"");
+  var arrow=i<GATES.length-1?'<div class="arrow">↓ 不过则整笔返回错误</div>':"";
+  return '<div class="'+cls+'"><span class="gn">'+g.n+'</span><div><div class="gt">'+g.t+'</div><div class="gd">'+g.d+'</div></div></div>'+arrow;
+ }).join("");
+ var d=GATES[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+d.t+'</div><div class="b">'+d.b+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===GATES.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<GATES.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={gates:GATES,set:function(i){cur=Math.max(0,Math.min(GATES.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

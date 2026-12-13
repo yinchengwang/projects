@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>_jb_coll_acquire_keeplock2 的命中与新建分叉</title>
+<!-- viz: project=ejdb feature=iwhmap
+     source: src/ejdb2.c#_jb_coll_acquire_keeplock2
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --hit:#c3e3d6;--miss:#f8e3dd;--warn:#f3e2b3;--best:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .flow{display:flex;flex-direction:column;gap:9px;align-items:center}
+  .node{border:1px solid #d6e3df;border-radius:9px;background:#fff;padding:8px 14px;
+        text-align:center;min-width:280px;max-width:520px;transition:all .15s}
+  .node b{display:block;font-size:12.5px;color:#123f39}
+  .node span{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .node.on{background:var(--paper);border-color:#9fc9b8;box-shadow:0 0 0 2px #cfe8dd}
+  .node.done{background:#eef6f2;border-color:#b8dcce}
+  .node.bad.on{background:#fdf0ec;border-color:var(--hot);box-shadow:0 0 0 2px #f3c9be}
+  .node.good.on{background:#eef7f2;border-color:var(--best);box-shadow:0 0 0 2px #bfe4d7}
+  .node.warn.on{background:#fdf7e3;border-color:#d9b64a;box-shadow:0 0 0 2px #f0dfa0}
+  .arrow{color:#9fc9b8;font-size:14px;line-height:1}
+  .lane{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;width:100%}
+  .panel{border:1px solid #d6e3df;border-radius:9px;background:var(--paper);
+         padding:10px 13px;margin-top:12px;min-height:96px}
+  .panel .h{font-size:12.5px;font-weight:700;color:#123f39;margin-bottom:5px}
+  .panel .b{font-size:12px;line-height:1.72;color:#33484a}
+  .panel .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);
+            background:#fff;border:1px solid var(--line);border-radius:5px;
+            padding:4px 7px;margin-top:7px;display:inline-block;max-width:100%;
+            overflow-wrap:anywhere}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent,#176b55)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .dots{display:flex;gap:4px;margin-top:10px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .branch{display:none}.branch.show{display:flex}
+</style>
+</head>
+<body>
+<h2>命中走快路、未命中走慢路 —— 同一个函数的两次查表</h2>
+<div class="sub">点「下一步」走完一次 acquire：从入口校验、读锁快查，到放锁升级写锁后的二次检查，再到真正的建库段。</div>
+
+<div class="flow" id="flow"></div>
+
+<div class="panel" id="panel"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>这张图要回答的并发问题</b>：两个线程同时首次写同一个新集合，靠的不是一把大写锁硬顶，
+  而是慢路的<b>二次 iwhmap_get</b>——第一个线程建库入表之后，第二个线程在写锁下必然命中，
+  不会再建第二个库。快路只拿句柄读锁，绝大多数操作根本不进慢路。
+</div>
+
+<script>
+var NODES = [
+  { id: "entry",   b: "入口校验", s: "coll 为空 / 超长(255) → EJDB_ERROR_INVALID_COLLECTION_NAME", cls: "" },
+  { id: "quick",   b: "API_RLOCK + iwhmap_get", s: "命中 → 加集合锁直接返回（快路）", cls: "good" },
+  { id: "miss",    b: "未命中：放读锁", s: "pthread_rwlock_unlock(&db->rwl)", cls: "" },
+  { id: "reject",  b: "拒绝分支", s: "IWKV_RDONLY 或 EXISTING → IW_ERROR_NOT_EXISTS", cls: "bad" },
+  { id: "second",  b: "API_WLOCK + 二次 iwhmap_get", s: "命中 → 复用已有对象（双重检查）", cls: "warn" },
+  { id: "create",  b: "真正新建", s: "iwkv_new_db → 写 c.<dbid> → _jb_coll_init 入表", cls: "good" }
+];
+
+var STEPS = [
+  { on: ["entry"], done: [],
+    title: "① 入口先验名字，还没碰任何锁",
+    body: "coll 为空、首字符是 NUL、或长度超过 EJDB_COLLECTION_NAME_MAX_LEN（255）任意一条命中就直接返回错误。此刻既没拿句柄锁也没查表——挡掉的是空名查表与超长拼键溢出两类坏输入。",
+    sym: "if (!coll || *coll == '\\0' || strlen(coll) > EJDB_COLLECTION_NAME_MAX_LEN)" },
+  { on: ["quick"], done: ["entry"],
+    title: "② 快路：持句柄读锁查表，命中就加集合锁返回",
+    body: "API_RLOCK 拿句柄读锁（顺带 ENSURE_OPEN），iwhmap_get 查 mcolls。命中 drafts 这样的现有集合时，按 wl 加集合读锁或写锁、写出参直接返回。句柄读锁保持持有，调用方用完用 API_COLL_UNLOCK 先解集合锁再解句柄锁。",
+    sym: "jbc = iwhmap_get(db->mcolls, coll); rci = wl ? wrlock(&jbc->rwl) : rdlock(&jbc->rwl);" },
+  { on: ["miss"], done: ["entry", "quick"],
+    title: "③ 未命中：先放读锁，再判两个拒绝条件",
+    body: "快路没查到（新集合名）时先释放读锁——此刻手里没有任何锁。接着判：只读打开（IWKV_RDONLY）或调用方要求已存在（JB_COLL_ACQUIRE_EXISTING），任一成立就返回 IW_ERROR_NOT_EXISTS，连写锁都不拿。",
+    sym: "pthread_rwlock_unlock(&db->rwl); if ((db->oflags & IWKV_RDONLY) || (acm & JB_COLL_ACQUIRE_EXISTING))" },
+  { on: ["warn", "second"], done: ["entry", "quick", "miss"], clsMode: "warn",
+    title: "④ 慢路第二查：写锁下再查一次表，这是双重检查的第二重",
+    body: "不拒绝才 API_WLOCK 拿句柄写锁，然后第二次 iwhmap_get。两个线程同时首次写同一新集合时，第一个建库入表后，第二个在这一步必然命中已有对象，直接加锁返回、绝不重建。没有这次二次检查，并发建库就会得到两个 jbcoll、两份元数据互相覆盖。",
+    sym: "API_WLOCK(db, rci); jbc = iwhmap_get(db->mcolls, coll);" },
+  { on: ["create"], done: ["entry", "quick", "miss", "second"],
+    title: "⑤ 二次也未命中：iwkv_new_db 分配库号并建空库",
+    body: "二次未命中才进建库段。iwkv_new_db 用 IWDB_VNUM64_KEYS 分配新库号、建出空文档库；随后 calloc 空 jbcoll、建 meta 文档填 name 与 id、序列化拼 c.<dbid> 键。file 落盘在下一步，建库全程在句柄写锁下。",
+    sym: "RCC(rc, create_finish, iwkv_new_db(db->iwkv, IWDB_VNUM64_KEYS, &dbid, &cdb));" },
+  { on: ["create"], done: ["entry", "quick", "miss", "second"],
+    title: "⑥ 写元数据后初始化入表，失败回滚删键销毁空库",
+    body: "iwkv_put 写 c.<dbid>（带 IWKV_SYNC），把 meta 挂到 jbcoll 上调 _jb_coll_init(jbc, 0) 走完建锁、读 name/id、开 cdb、iwhmap_put 入表。_jb_coll_init 失败时先 iwkv_del 删掉刚写的 c.<dbid>、再销毁 cdb 与对象——文件里不留残留。",
+    sym: "iwkv_put(db->metadb, &key, &val, IWKV_SYNC); rc = _jb_coll_init(jbc, 0);" }
+];
+
+var state = { step: 0 };
+var flowEl = document.getElementById("flow");
+var panelEl = document.getElementById("panel");
+var dotsEl = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function nodeCls(n, s) {
+  var cls = "node";
+  if (n.cls) cls += " " + n.cls;
+  if (s.on.indexOf(n.id) >= 0) cls += " on";
+  else if (s.done.indexOf(n.id) >= 0) cls += " done";
+  return cls;
+}
+
+function render() {
+  var s = STEPS[state.step];
+  var seen = {};
+  var html = "";
+  NODES.forEach(function (n, i) {
+    if (i > 0) html += '<div class="arrow">↓</div>';
+    html += '<div class="' + nodeCls(n, s) + '"><b>' + n.b + '</b><span>' + n.s + '</span></div>';
+  });
+  flowEl.innerHTML = html;
+  panelEl.innerHTML =
+    '<div class="h">' + s.title + '</div>' +
+    '<div class="b">' + s.body + '</div>' +
+    '<div class="s">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String(state.step + 1);
+  document.getElementById("prev").disabled = state.step === 0;
+  document.getElementById("next").disabled = state.step === STEPS.length - 1;
+  dotsEl.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < state.step ? "dot done" : (i === state.step ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+function setStep(i) {
+  state.step = Math.max(0, Math.min(STEPS.length - 1, i));
+  render();
+}
+
+document.getElementById("prev").addEventListener("click", function () { setStep(state.step - 1); });
+document.getElementById("next").addEventListener("click", function () { setStep(state.step + 1); });
+document.getElementById("reset").addEventListener("click", function () { setStep(0); });
+dotsEl.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  setStep(parseInt(go, 10));
+});
+
+window.__viz = {
+  nodes: NODES, steps: STEPS,
+  set: setStep,
+  get: function () { return state.step; },
+  current: function () { return state.step; }
+};
+
+render();
+</script>
+</body>
+</html>

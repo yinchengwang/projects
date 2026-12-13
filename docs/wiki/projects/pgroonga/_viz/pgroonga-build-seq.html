@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>逐行回调往返：扫表、写行、重置</title>
+<!-- viz: project=pgroonga feature=topic03
+     source: src/pgroonga.c#PGrnBuildCallback
+     source: src/pgroonga.c#pgroonga_build_copy_source_execute
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+    --back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .msg-lab b{font-weight:700}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>table_index_build_scan 逐行回调 PGrnBuildCallback</h2>
+<div class="sub">内核扫描逐行回调进扩展：活行走完写行五步，死行只来一个空往返。看每行都切上下文、重置上下文意味着什么。</div>
+<svg id="seq" viewBox="0 0 720 400">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/>
+    </marker>
+  </defs>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  实线向右 = 请求；虚线向左 = 返回。箭头<strong>只画一次往返</strong>，不画内部实现。
+  若要表达「这一步在等别的进程」，用 <b>等待</b> 标注而不是多画一条线。
+</div>
+
+<script>
+// 参与者：id / label / 生命周期从哪条消息开始、到哪条结束（可选）
+var ACTORS = [
+  { id: "scan", label: "table_index_build_scan" },
+  { id: "cb", label: "PGrnBuildCallback" },
+  { id: "ins", label: "PGrnInsert 写行" },
+  { id: "src", label: "sources 表" }
+];
+
+// 消息：from/to / label / kind(fwd|back) / step 归属于第几步
+var MSGS = [
+  { from: "scan",  to: "cb",  label: "一行 tupleIsAlive=true", kind: "fwd",  step: 0 },
+  { from: "cb",    to: "cb",  label: "切到 bs 构建上下文", kind: "self", step: 1 },
+  { from: "cb",    to: "ins", label: "values/isnull/tid + 批量标志", kind: "fwd",  step: 2 },
+  { from: "ins",   to: "src", label: "grn_table_add + 逐列写值", kind: "fwd",  step: 2 },
+  { from: "cb",    to: "cb",  label: "量大小/计数后 Reset 构建上下文", kind: "self", step: 3 },
+  { from: "cb",    to: "scan", label: "返回，继续下一行", kind: "back", step: 3 },
+  { from: "scan",  to: "cb",  label: "一行 tupleIsAlive=false", kind: "fwd",  step: 4 },
+  { from: "cb",    to: "scan", label: "直接返回（不写/不切/不计数）", kind: "back", step: 4 }
+];
+
+var STEPS = [
+  { title: "活行到来：回调只拿到值数组与存活标志", body: "内核扫描解包每一行，把 Datum 数组、空值数组、ctid 与是否存活交给回调。回调此时还不知道这一行多大、要不要量大小，只先看存活标志。", sym: "PGrnBuildCallback(index, tid, values, isnull, tupleIsAlive, state)" },
+  { title: "先切构建上下文，再谈写行", body: "存活判定必须在切换之前：死行连切换都省了。活行先切到构建专属上下文，插入函数里临时构造的 Groonga 值都挂在这里，行末一次 Reset 全部释放，所以内存不随行数涨。", sym: "MemoryContextSwitchTo(bs->memoryContext)" },
+  { title: "写行是黑盒：加记录 + 逐列写值", body: "插入函数先判是不是 JSONB 索引，是则走三表插入直接返回；否则哈希表分支把打包 ctid 当键加记录，再逐列写入。复制段不建倒排，索引列此时没有来源。", sym: "PGrnInsert(index, bs->sourcesTable, ..., bs->isBulkInsert, bs->bulkInsertWALData)" },
+  { title: "量大小、计数、重置：三行的回程", body: "插入函数返回本行写入后的记录字节数，回调拿它跟最大值比（仅开关开着时），已索引行数加一，然后切回原上下文并重置构建上下文，回到扫描继续下一行。", sym: "recordSize > bs->maxRecordSize -> 更新；bs->nIndexedTuples++；MemoryContextReset" },
+  { title: "死行只来空往返", body: "不可见行的回调第一句就是返回：不写 sources 表、不切上下文、不计数、不量大小。已处理行数与已索引行数的差，恰好就是死行数——排查行数差先查真空。", sym: "if (!tupleIsAlive) return;" }
+];
+
+var X0 = 70, DX = 195, TOP = 16, ACTOR_H = 34, Y0 = 76, DY = 46;
+var svg = document.getElementById("seq");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function actorX(i) { return X0 + i * DX; }
+
+function render() {
+  // 清空但保留 defs
+  var defs = svg.querySelector("defs");
+  while (svg.lastChild && svg.lastChild !== defs) svg.removeChild(svg.lastChild);
+
+  var H = Y0 + MSGS.length * DY + 44;
+  svg.setAttribute("viewBox", "0 0 720 " + H);
+
+  // 聚焦带：高亮当前步涉及的消息行
+  var rows = MSGS.map(function (m, i) { return { m: m, y: Y0 + i * DY, i: i }; })
+                 .filter(function (r) { return r.m.step === cur; });
+  rows.forEach(function (r) {
+    svg.appendChild(el("rect", { x: 26, y: r.y - 22, width: 668, height: 40,
+                                 "class": "focus-band" }));
+  });
+
+  // 生命线
+  ACTORS.forEach(function (a, i) {
+    var x = actorX(i);
+    svg.appendChild(el("line", { x1: x, y1: TOP + ACTOR_H, x2: x, y2: H - 20, "class": "life" }));
+  });
+
+  // 参与者框
+  ACTORS.forEach(function (a, i) {
+    var x = actorX(i), w = 132;
+    var involved = rows.some(function (r) { return r.m.from === a.id || r.m.to === a.id; });
+    var g = el("g", { "class": "actor" + (rows.length && !involved ? " dim" : "") });
+    g.appendChild(el("rect", { x: x - w / 2, y: TOP, width: w, height: ACTOR_H }));
+    g.appendChild(el("text", { x: x, y: TOP + 22, "text-anchor": "middle" }, a.label));
+    svg.appendChild(g);
+  });
+
+  // 消息
+  MSGS.forEach(function (m, i) {
+    var y = Y0 + i * DY;
+    var ia = ACTORS.findIndex(function (a) { return a.id === m.from; });
+    var ib = ACTORS.findIndex(function (a) { return a.id === m.to; });
+    var hot = m.step === cur;
+
+    if (m.kind === "self") {
+      var x = actorX(ia);
+      svg.appendChild(el("path", {
+        d: "M" + x + "," + (y - 12) + " h44 v22 h-44",
+        "class": "msg" + (hot ? " hot" : "")
+      }));
+      var t = el("text", { x: x + 52, y: y + 2, "class": "msg-lab" + (hot ? " hot" : "") }, m.label);
+      svg.appendChild(t);
+    } else {
+      var xa = actorX(ia), xb = actorX(ib);
+      var back = m.kind === "back";
+      var cls = "msg" + (back ? " back" : "") + (hot ? " hot" : "");
+      svg.appendChild(el("line", { x1: xa, y1: y, x2: xb + (back ? 0 : 0), y2: y, "class": cls }));
+      var mid = (xa + xb) / 2;
+      var lab = el("text", { x: mid, y: y - 6, "text-anchor": "middle",
+                             "class": "msg-lab" + (back ? " back" : "") }, m.label);
+      svg.appendChild(lab);
+    }
+
+    // 序号圆点
+    var dotX = m.kind === "back" ? actorX(ib) + 24 : actorX(ia) + 24;
+    var g2 = el("g", {});
+    g2.appendChild(el("circle", { cx: dotX, cy: y, r: 8,
+                                  "class": "num-bg" + (hot ? " hot" : "") }));
+    g2.appendChild(el("text", { x: dotX, y: y + 3.5, "text-anchor": "middle",
+                               "class": "num" }, String(i + 1)));
+    svg.appendChild(g2);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  actors: ACTORS, msgs: MSGS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
