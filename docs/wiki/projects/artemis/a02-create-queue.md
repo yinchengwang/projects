@@ -127,7 +127,7 @@ AddressSettings as = getAddressSettingsRepository().getMatch(address == null ? q
 return createQueue(/* 原参数 + 从 as 读出来的一串 */);
 ```
 
-另 7 个（九参、二十参、二十一/二十二参的 `SimpleString` 版、十一参、二十三参的 `AddressInfo` 版、26 参 `SimpleString` 版）没有 `getMatch` 调用，是纯适配器：补 `null`、补 `false`、补 `user`，或者把散装参数按顺序重排后往下传。所以"18 个重载"听起来像 18 处注水，实际注水点只有 11 处。按每个注水点读了几项排序，可以分成四档，实测分布是 **1 / 1 / 2 / 2 / 3 / 3 / 8 / 10 / 10 / 12** 项：
+另 7 个（九参、二十参、二十一/二十二参的 `SimpleString` 版、十一参、二十三参的 `AddressInfo` 版、26 参 `SimpleString` 版）没有 `getMatch` 调用，是纯适配器：补 `null`、补 `false`、补 `user`，或者把散装参数按顺序重排后往下传。所以"18 个重载"听起来像 18 处注水，实际注水点只有 11 处。按每个注水点读了几项排序，可以分成四档，实测 11 个注水点读的项数是 **1 / 1 / 1 / 2 / 2 / 3 / 3 / 8 / 10 / 10 / 12**：
 
 - **只补 3 项**：最老的两个（六参数与七参数版本）只读 `as.getDefaultMaxConsumers()`、`as.isDefaultPurgeOnNoConsumers()`、`as.isAutoCreateAddresses()`。六参版本往下调九参版本；七参版本把 `user` 一起带上、调十一参版本（第 8 个参数 `autoCreated` 传 `false`）。注意这两个方法**不补 `routingType`**——它们的 `routingType` 是调用方传进来的，所以旧代码里那个 `RoutingType.ANYCAST` 就是最终值，地址策略里的 `default-queue-routing-type` 对它们无效。
 - **只补 1 项**：`createQueue(address, queueName, filter, durable, temporary)` 这个五参数版本只读 `as.getDefaultQueueRoutingType()`（链式调在 `getMatch(...)` 的返回值上，没有先赋给局部变量 `as`），用来填 `routingType`，然后调回上面那个六参数版本。也就是说这条路上 `routingType` 来自地址策略，`maxConsumers` 等三项来自第二次 `getMatch`——**同一个地址被匹配了两次**。这是链式注水的直接痕迹：每一环只负责自己那一批字段，不试图一次补全。
@@ -197,7 +197,7 @@ return autoCreated ? addressSettings.isAutoDeleteQueues() : addressSettings.isAu
 
 两者**不等价**：重载版没有 `!isConfigurationManaged()` 这一项。因为短签名重载根本不接受 `configurationManaged` 参数，它建出来的队列 `configurationManaged` 永远是 null（getter 回退成 false），这一项恒真，写不写一样。这个"看起来冗余"的差异恰好说明了为什么两个方法要分开写，而不是重载层直接调 `applyDynamicDefaults`——重载层拿到的是散装参数，没有对象可补。
 
-<figure class="wiki-viz" data-viz="artemis-queueconfig-param-groups" data-kind="struct-layout" data-title="全参数 createQueue 的二十五个参数怎么分组"></figure>
+<figure class="wiki-viz" data-viz="artemis-queueconfig-param-groups" data-kind="struct-layout" data-title="全参数 createQueue 的二十六个参数怎么分组"></figure>
 
 ### 第六步：地址与路由类型的自动创建
 
