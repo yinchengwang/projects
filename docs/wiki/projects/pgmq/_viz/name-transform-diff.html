@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>五个输入队名进入 FORMAT 前后的差异</title>
+<!-- viz: project=pgmq feature=format-table-name
+     source: pgmq-extension/sql/pgmq.sql#format_table_name
+     source: pgmq-rs/src/types/queue_name.rs#check_queue_name
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#3ba17f;--bad:#c8705c;--accent:#176b55;--warn:#b9893a;
+    --before:#eef4f2;--after:#dcebe4;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:13px}
+  .tabs button{font:inherit;font-size:11px;padding:5px 11px;border-radius:6px;cursor:pointer;
+               border:1px solid #c9dcd6;background:#fff;color:#2c4644;
+               font-family:Consolas,monospace;transition:.12s}
+  .tabs button:hover{background:var(--paper)}
+  .tabs button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+
+  .diff{display:grid;grid-template-columns:1fr 34px 1fr;gap:0;align-items:stretch}
+  .side{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px}
+  .side .lab{font-size:10px;color:#8a9a98;letter-spacing:.06em;margin-bottom:6px}
+  .side .val{font-family:Consolas,monospace;font-size:12.5px;color:#173d37;
+             word-break:break-all;line-height:1.5;min-height:22px}
+  .side .val.bad{color:#a14a2c;text-decoration:line-through;text-decoration-thickness:1px}
+  .side .meta{margin-top:8px;font-size:10.5px;color:#5d716e}
+  .arrow{display:flex;align-items:center;justify-content:center;color:#b6c8c4;font-size:18px}
+
+  .verdict{margin-top:13px;display:flex;gap:9px;flex-wrap:wrap}
+  .chip{font-size:10.5px;padding:3px 9px;border-radius:20px;border:1px solid}
+  .chip.ok{color:var(--ok);border-color:#b6ddcd;background:#f0f9f5}
+  .chip.bad{color:var(--bad);border-color:#ecc7b8;background:#fdf3ef}
+  .chip.warn{color:var(--warn);border-color:#e3d3b3;background:#fdf8ef}
+
+  .layers{margin-top:14px;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .layers table{width:100%;border-collapse:collapse;font-size:11px}
+  .layers th{background:#f2f7f5;text-align:left;padding:6px 9px;font-weight:600;
+             color:#4f6763;border-bottom:1px solid var(--line);font-size:10.5px}
+  .layers td{padding:6px 9px;border-bottom:1px solid #eef3f1;font-family:Consolas,monospace;
+             font-size:10.5px;color:#2c4644;word-break:break-all}
+  .layers td.lbl{font-family:inherit;font-size:10.5px;color:#5d716e;white-space:nowrap}
+  .layers tr:last-child td{border-bottom:0}
+  .pass{color:var(--ok);font-weight:700}
+  .fail{color:var(--bad);font-weight:700}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一个队名，三层给出的答案不一样</h2>
+<div class="sub">Rust 的 check_queue_name、SQL 的 format_table_name、FORMAT 的 %I 各管一件事。点队名看它穿过三层之后变成了什么。</div>
+
+<div class="tabs" id="tabs"></div>
+
+<div class="diff">
+  <div class="side">
+    <div class="lab">输入（调用方给的原始文本）</div>
+    <div class="val" id="before"></div>
+    <div class="meta" id="beforeMeta"></div>
+  </div>
+  <div class="arrow">→</div>
+  <div class="side">
+    <div class="lab">实际进入 EXECUTE 的标识符</div>
+    <div class="val" id="after"></div>
+    <div class="meta" id="afterMeta"></div>
+  </div>
+</div>
+
+<div class="verdict" id="verdict"></div>
+
+<div class="layers">
+  <table>
+    <thead><tr><th>层</th><th>规则</th><th>结果</th></tr></thead>
+    <tbody id="layers"></tbody>
+  </table>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  <b>L1</b> Rust 白名单只允许 ASCII 字母数字与下划线（上限按字节算，47）；
+  <b>L2</b> SQL 正则只拒 <code>$ ; -- '</code> 四个序列；
+  <b>L3</b> <code>%I</code> 等价于 <code>quote_ident</code>，需要时补引号、内嵌引号翻倍。
+  最严的一层在客户端，最松的一层在服务端。
+</div>
+
+<script>
+var CASES = [
+  { raw: "orders",        l1: true,  l2: true,  desc: "最普通的队名。三层全过，表名 q_orders，不加引号。" },
+  { raw: "cat-dog",       l1: false, l2: true,  desc: "官方的回归测试里就有这一条。Rust 侧被 L1 拒（连字符不在白名单），SQL 侧通过，靠 %I 加引号保住标识符边界。" },
+  { raw: "MyQueue",       l1: true,  l2: true,  desc: "大写能过 L1 与 L2，但被 lower() 折成 q_myqueue。meta 里存的仍是 MyQueue，两者从此不同源。" },
+  { raw: "a b",           l1: false, l2: true,  desc: "空格过了正则。%I 把它包成 \"q_a b\"，语句结构安全；但用户此后手写 SQL 每次都得加引号。" },
+  { raw: 'a"b',           l1: false, l2: true,  desc: "双引号过了正则——这是最容易误判的一条。%I 把内嵌 \" 翻倍成 \"\"，引号边界没被突破。" },
+  { raw: "dollar$signed", l1: false, l2: false, desc: "命中 $ 分支，在 DECLARE 阶段就 RAISE。表没建、meta 没写、锁没拿。" },
+  { raw: "double--hyphen",l1: false, l2: false, desc: "命中 -- 分支。行注释能不动声色废掉 SQL 后半段，比语法错误更危险，所以单列一条。" },
+  { raw: "semicolon;x",   l1: false, l2: false, desc: "命中 ; 分支。语句分隔符，多数驱动不许一次执行多条，但不能靠驱动兜底。" },
+  { raw: "",              l1: false, l2: true,  desc: "空串！SQL 侧 length('') 是 0、正则不命中，于是真的建出一张叫 q_ 的表。空检查只在 Rust 的 is_empty()。" }
+];
+
+var cur = 0;
+
+function quoteIdent(s) {
+  // 与 PostgreSQL quote_ident 同规则：只含小写字母/数字/下划线且不以数字开头时裸输出
+  if (/^[a-z_][a-z0-9_]*$/.test(s)) return s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+function render() {
+  var c = CASES[cur];
+  var lowered = ("q_" + c.raw).toLowerCase();
+  var ident = "pgmq." + quoteIdent(lowered);
+
+  document.getElementById("before").textContent = JSON.stringify(c.raw);
+  document.getElementById("beforeMeta").textContent =
+    "Rust len() = " + (function () {
+      // UTF-8 字节长度的粗略计算（本例全为 ASCII，直接取字符数）
+      return c.raw.length;
+    })() + " 字节 / SQL length() = " + c.raw.length + " 字符";
+
+  var afterEl = document.getElementById("after");
+  if (!c.l2) {
+    afterEl.textContent = "（不会走到这里）";
+    afterEl.className = "val bad";
+  } else {
+    afterEl.textContent = ident;
+    afterEl.className = "val";
+  }
+  document.getElementById("afterMeta").textContent = c.l2
+    ? "lower(q_ + name) = " + JSON.stringify(lowered)
+    : "format_table_name 已 RAISE";
+
+  var v = document.getElementById("verdict");
+  v.innerHTML = "";
+  function chip(cls, text) {
+    var d = document.createElement("div");
+    d.className = "chip " + cls;
+    d.textContent = text;
+    v.appendChild(d);
+  }
+  chip(c.l1 ? "ok" : "bad", c.l1 ? "Rust 客户端：通过" : "Rust 客户端：拒绝");
+  chip(c.l2 ? "ok" : "bad", c.l2 ? "format_table_name：通过" : "format_table_name：RAISE");
+  chip(lowered === c.raw ? "ok" : "warn",
+       lowered === c.raw ? "lower() 未改动" : "lower() 改变了名字");
+  chip(quoteIdent(lowered) === lowered ? "ok" : "warn",
+       quoteIdent(lowered) === lowered ? "%I 无需加引号" : "%I 加引号");
+
+  var tb = document.getElementById("layers");
+  tb.innerHTML = "";
+  var rows = [
+    ["L1 Rust", "非空 且 字节 ≤ 47", c.l1 ? "pass" : "fail"],
+    ["L1 Rust", "逐字节 ∈ [A-Za-z0-9_]", c.l1 ? "pass" : "fail"],
+    ["L2 SQL", "不含 $ ; -- '", c.l2 ? "pass" : "fail"],
+    ["L3 SQL", "length(name) ≤ 47（仅 create_*）", c.raw.length <= 47 ? "pass" : "fail"],
+    ["L4 SQL", "quote_ident 后仍为合法标识符", "pass"]
+  ];
+  rows.forEach(function (r) {
+    var tr = document.createElement("tr");
+    tr.innerHTML = '<td class="lbl">' + r[0] + "</td><td>" + r[1] +
+                   '</td><td class="' + r[2] + '">' + (r[2] === "pass" ? "PASS" : "FAIL") + "</td>";
+    tb.appendChild(tr);
+  });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + JSON.stringify(c.raw) + "</div>" +
+    '<div class="body">' + c.desc + "</div>";
+
+  var tabs = document.getElementById("tabs");
+  Array.prototype.forEach.call(tabs.children, function (b, i) {
+    b.className = i === cur ? "on" : "";
+  });
+}
+
+var tabsHost = document.getElementById("tabs");
+CASES.forEach(function (c, i) {
+  var b = document.createElement("button");
+  b.type = "button";
+  b.textContent = c.raw === "" ? '""' : c.raw;
+  b.addEventListener("click", function () { cur = i; render(); });
+  tabsHost.appendChild(b);
+});
+
+render();
+window.__viz = {
+  cases: CASES,
+  quoteIdent: quoteIdent,
+  set: function (i) { cur = Math.max(0, Math.min(CASES.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

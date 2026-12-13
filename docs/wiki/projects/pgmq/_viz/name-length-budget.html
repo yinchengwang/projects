@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>63 字节标识符预算：archived_at_idx_ 吃掉 16，队名剩 47</title>
+<!-- viz: project=pgmq feature=format-table-name
+     source: pgmq-extension/sql/pgmq.sql#validate_queue_name
+     source: pgmq-rs/src/types/queue_name.rs#MAX_PGMQ_QUEUE_LEN
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pre:#e4ecf7;--preline:#a9c4e8;--name:#cfe8de;--nameline:#9dcbb9;
+    --over:#f6dfd6;--overline:#d99a83;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
+  button{font:inherit;font-size:11.5px;padding:5px 12px;border-radius:6px;cursor:pointer;
+         border:1px solid #c9dcd6;background:#fff;color:#2c4644;transition:.12s}
+  button:hover{background:var(--paper)}
+  button.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
+
+  .row{margin-bottom:13px}
+  .rowhead{display:flex;justify-content:space-between;font-size:11px;color:#4f6763;margin-bottom:3px}
+  .rowhead b{font-family:Consolas,monospace;font-size:10.5px}
+  .rowhead .tot{color:#8a9a98;font-family:Consolas,monospace;font-size:10px}
+  .bar{display:flex;height:30px;border:1px solid #ccd9d6;border-radius:6px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font-size:9px;color:#2c4644;
+        white-space:nowrap;overflow:hidden;border-right:2px solid #fff;transition:.22s}
+  .cell:last-child{border-right:0}
+  .cell.pre{background:var(--pre)}
+  .cell.name{background:var(--name)}
+  .cell.name.limit{background:#bfe3d3}
+  .cell.over{background:var(--over)}
+  .cell.hi{outline:2px solid var(--accent);outline-offset:-2px;font-weight:700}
+  .cell.dim{opacity:.5}
+  .ticks{display:flex;font-size:8.5px;color:#9fb0ac;margin-top:2px;font-family:Consolas,monospace}
+  .ticks div{flex:1;text-align:left}
+
+  .panel{margin-top:15px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+         padding:11px 14px;min-height:96px}
+  .panel .title{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:4px}
+  .panel .body{font-size:11.5px;line-height:1.7}
+  .panel .sym{margin-top:8px;font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;
+              background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 8px;
+              display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>63 字节标识符预算：谁吃掉了队名额度</h2>
+<div class="sub">PostgreSQL 的标识符上限是 NAMEDATALEN-1 = 63 字节。pgmq 给每个队列派生出九个名字，最长的那两个决定了队名能有多长。点按钮切换派生名。</div>
+
+<div class="ctl" id="ctl"></div>
+<div id="rows"></div>
+
+<div class="panel" id="panel"></div>
+<div class="note">
+  蓝=<b>固定前缀</b>，绿=<b>队名额度</b>，粉=<b>超预算</b>。
+  SQL 侧注释算的是 <b>template_pgmq_q_</b>（pg_partman 分区模板名），Rust 侧常量算的是
+  <b>archived_at_idx_</b>（归档索引名）——两个不同的 16，只是长度碰巧相等，所以两侧都得出 47。
+</div>
+
+<script>
+var DERIVED = [
+  { id: "q",     pre: "q_",                name: "q_<name>",            note: "队列表" },
+  { id: "a",     pre: "a_",                name: "a_<name>",            note: "归档表" },
+  { id: "vt",    pre: "q__vt_idx",         name: "q_<name>_vt_idx",     note: "vt 索引" },
+  { id: "seq",   pre: "q__msg_id_seq",     name: "q_<name>_msg_id_seq", note: "identity 序列" },
+  { id: "part",  pre: "q__part_idx",       name: "q_<name>_part_idx",   note: "分区表索引" },
+  { id: "fifo",  pre: "q__fifo_idx",       name: "q_<name>_fifo_idx",   note: "FIFO GIN 索引" },
+  { id: "adef",  pre: "a__default",        name: "a_<name>_default",    note: "归档默认分区" },
+  { id: "tpl",   pre: "template_pgmq_q_",  name: "template_pgmq_q_<name>", note: "pg_partman 模板名" },
+  { id: "aidx",  pre: "archived_at_idx_",  name: "archived_at_idx_<name>", note: "归档索引" }
+];
+
+var LIMIT = 63;
+var NAME_BUDGET = 47;
+var cur = 8;
+
+var STEPS = [
+  { id: "q",   title: "派生名从最短的开始：q_<name>",
+    body: "队列表自己的名字只有 2 字节前缀。47 字符队名让它变成 49 字节，离 63 还有 14 字节余量——单看这一层，队名其实能到 61。",
+    sym: "qtable := pgmq.format_table_name(queue_name, 'q')" },
+  { id: "vt",  title: "索引开始吃掉额度：_vt_idx",
+    body: "vt 索引名是 qtable || '_vt_idx'，多 7 字节。47 字符队名 → 56 字节。到这里还有 7 字节余量。",
+    sym: "qtable || '_vt_idx'" },
+  { id: "seq", title: "序列名更长：_msg_id_seq",
+    body: "identity 序列名是 qtable || '_msg_id_seq'，前缀合计 13 字节。47 字符队名 → 60 字节，只剩 3 字节。",
+    sym: "qtable_seq := qtable || '_msg_id_seq'" },
+  { id: "fifo", title: "FIFO 索引与分区索引：11 字节前缀",
+    body: "create_fifo_index 建的是 qtable || '_fifo_idx'，分区队列建的是 qtable || '_part_idx'，两者前缀都是 11 字节。47 字符队名 → 58 字节，还剩 5 字节。",
+    sym: "index_name := qtable || '_fifo_idx'" },
+  { id: "tpl", title: "SQL 侧的 47 来自 template_pgmq_q_",
+    body: "pg_partman 会把 parent 表名当模板名前缀，模板名是 template_ + pgmq_ + q_ + <name>，共 16 字节前缀。16 + 47 = 63，正好顶格。这是 validate_queue_name 注释里那个算式。",
+    sym: "'template_pgmq_q_ (16) + <a max length queue name> (47) = 63'" },
+  { id: "aidx", title: "Rust 侧的 47 来自 archived_at_idx_",
+    body: "Rust 常量 BIGGEST_CONCAT 取的是 'archived_at_idx_'，也是 16 字节。它的推导独立完成：63 - 16 = 47。两处结论相同，但依据的派生名不是同一个——改任何一个前缀都要重算自己那一侧。",
+    sym: "MAX_PGMQ_QUEUE_LEN = (64 - 1) - \"archived_at_idx_\".len()" }
+];
+
+function cell(w, cls, text, flex) {
+  var d = document.createElement("div");
+  d.className = "cell " + cls;
+  d.style.flex = flex + " " + flex + " 0";
+  d.textContent = text;
+  return d;
+}
+
+function renderRows() {
+  var host = document.getElementById("rows");
+  host.innerHTML = "";
+  DERIVED.forEach(function (d) {
+    var preLen = d.pre.length;
+    var total = preLen + NAME_BUDGET;
+    var over = total > LIMIT;
+
+    var row = document.createElement("div");
+    row.className = "row";
+
+    var head = document.createElement("div");
+    head.className = "rowhead";
+    head.innerHTML = "<span><b>" + d.name + "</b> · " + d.note + "</span>" +
+                     '<span class="tot">' + preLen + " + " + NAME_BUDGET + " = " + total +
+                     (over ? " ✗ 超出 " + (total - LIMIT) : " ✓") + "</span>";
+    row.appendChild(head);
+
+    var bar = document.createElement("div");
+    bar.className = "bar";
+    var preW = preLen / LIMIT * 100;
+    var nameW = Math.min(NAME_BUDGET, LIMIT - preLen) / LIMIT * 100;
+    bar.appendChild(cell(preLen / LIMIT * 100, "pre", d.pre, preW));
+    var nameCell = cell(nameW, "name", "队名 " + Math.min(NAME_BUDGET, LIMIT - preLen) + " 字节", nameW);
+    bar.appendChild(nameCell);
+    if (over) {
+      bar.appendChild(cell((total - LIMIT) / LIMIT * 100, "over", "+" + (total - LIMIT), 1));
+    }
+    if (d.id === DERIVED[cur].id) {
+      nameCell.classList.add("hi");
+    }
+    row.appendChild(bar);
+
+    var ticks = document.createElement("div");
+    ticks.className = "ticks";
+    for (var i = 0; i <= 7; i++) {
+      var t = document.createElement("div");
+      t.textContent = (i % 2 === 0) ? String(i * 9) : "";
+      ticks.appendChild(t);
+    }
+    row.appendChild(ticks);
+
+    host.appendChild(row);
+  });
+}
+
+function renderPanel() {
+  var d = DERIVED[cur];
+  var preLen = d.pre.length;
+  var total = preLen + NAME_BUDGET;
+  var body = '<div class="title">' + d.name + "（" + d.note + "）" +
+             (total > LIMIT ? " —— 16 字节前缀里最长的一个" : "") + "</div>" +
+             '<div class="body">前缀 <code>' + d.pre + "</code> 占 " + preLen +
+             " 字节，留给队名 " + (LIMIT - preLen) + " 字节。按上限 47 字符队名计算，总长 " +
+             total + " 字节" +
+             (total > LIMIT ? "，超出 " + (total - LIMIT) + " 字节；这正是 <b>47 必须存在</b>的原因。"
+                            : "，仍在 63 字节之内。") + "</div>";
+  var step = null;
+  for (var i = 0; i < STEPS.length; i++) if (STEPS[i].id === d.id) step = STEPS[i];
+  if (step) {
+    body += '<div style="margin-top:7px;font-size:11.5px;line-height:1.7">' + step.body + "</div>" +
+            '<div class="sym">' + step.sym + "</div>";
+  }
+  document.getElementById("panel").innerHTML = body;
+}
+
+function renderCtl() {
+  var host = document.getElementById("ctl");
+  host.innerHTML = "";
+  DERIVED.forEach(function (d, i) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = d.note;
+    if (i === cur) b.className = "on";
+    b.addEventListener("click", function () { cur = i; render(); });
+    host.appendChild(b);
+  });
+}
+
+function render() { renderCtl(); renderRows(); renderPanel(); }
+
+render();
+window.__viz = {
+  derived: DERIVED, steps: STEPS, limit: LIMIT, budget: NAME_BUDGET,
+  set: function (i) { cur = Math.max(0, Math.min(DERIVED.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

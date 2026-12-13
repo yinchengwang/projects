@@ -40,7 +40,7 @@ SECURITY LABEL FOR pgsodium ON COLUMN private.foo.secret
 
 ## 一句话职责
 
-`_PG_init` 通过 `register_label_provider("pgsodium", pgsodium_object_relabel)` 把自己挂成 PostgreSQL 安全标签体系里的一个 provider，此后每条 `SECURITY LABEL FOR pgsodium` 在写入 `pg_seclabel`（角色则是 `pg_shseclabel`）**之前**都会被核心回调进这个 hook；hook 按 `object->classId` 分成"关系"与"角色"两支、再按 `object->objectSubId` 把关系分成"表"与"列"两支，每支只用一个 `pg_strncasecmp` 比对固定长度的前缀（列 12 字节 `ENCRYPT WITH`、表 17 字节 `DECRYPT WITH VIEW`、角色 6 字节 `ACCESS`），不匹配就 `ereport(ERROR)` 让整条 DDL 回滚，其余对象类别一律 `ERRCODE_FEATURE_NOT_SUPPORTED` 拒绝；前缀之后的全部文本原样存进系统表，由 `pgsodium.masking_rule` 视图在重建掩码时才用五个正则表达式解析。
+`_PG_init` 通过 `register_label_provider("pgsodium", pgsodium_object_relabel)` 把自己挂成 PostgreSQL 安全标签体系里的一个 provider，此后每条 `SECURITY LABEL FOR pgsodium` 在写入 `pg_seclabel`（角色则是 `pg_shseclabel`）**之前**都会被核心回调进这个 hook；hook 按 `object->classId` 分成"关系"与"角色"两支、再按 `object->objectSubId` 把关系分成"表"与"列"两支，每支只用一个 `pg_strncasecmp` 比对固定长度的前缀（列 12 字节 `ENCRYPT WITH`、表 17 字节 `DECRYPT WITH VIEW`、角色 6 字节 `ACCESS`），不匹配就 `ereport(ERROR)` 让整条 DDL 回滚，其余对象类别一律 `ERRCODE_FEATURE_NOT_SUPPORTED` 拒绝；前缀之后的全部文本原样存进系统表，由 `pgsodium.masking_rule` 视图在重建掩码时才用六个正则表达式解析。
 
 ## 机制是什么
 
@@ -67,12 +67,12 @@ pgsodium 用这条通道承载了透明列加密的全部配置。一条列标�
 
 ### 上下游是谁
 
-- **上游**：`ExecSecLabelStmt`（核心的 `SECURITY LABEL` 执行函数）。它按 provider 名在 `label_provider_list` 里线性查找，找不到就报 `security label provider "pgsodium" is not loaded`；找到后先做 `get_object_address`（这一步会拿锁）、再 `check_object_ownership`（非属主直接拒），最后才调 `provider->hook(&address, stmt->label)`。
+- **上游**：`ExecSecLabelStmt`（核心的 `SECURITY LABEL` 执行函数）。它按 provider 名在 `label_provider_list` 里线性查找，找不到就报 `security label provider "pgsodium" is not loaded`；找到后先做 `get_object_address`（这一步会拿锁）、再 `check_object_ownership`（表看 `pg_class.relowner`、角色看 `CREATEROLE` 加 admin option、其余看对象属主），最后才调 `provider->hook(&address, stmt->label)`。
 - **上游的约束**：核心在调 hook 之前还过了一道 `SecLabelSupportsObjectType`，它决定**哪些对象类型允许有标签**。表、列、角色、schema、函数、数据库都在允许名单里，索引、触发器、规则不在。这一层是 pgsodium 的 `default` 分支永远见不到索引标签的原因——核心先拦了。
 - **下游**：`SetSecurityLabel` 把文本写进 `pg_seclabel`；`pgsodium.masking_rule` 视图把文本解析成十四个列；`pgsodium.update_mask` / `update_masks` 按 `masking_rule` 建视图与触发器；`pgsodium.has_mask` 读角色标签决定给谁授权。
 - **不受控的一侧**：标签文本本身。它由 DBA 手写，pgsodium 只存不验，`pg_dump` 原样搬运，跨版本迁移时没有任何转换层。
 
-<figure class="wiki-viz" data-viz="pgsodium-label-dispatch" data-kind="flow-chart" data-title="hook 的三个分派入口与五个出口：两个字段决定走哪一支"></figure>
+<figure class="wiki-viz" data-viz="pgsodium-label-dispatch" data-kind="flow-chart" data-title="两个字段的两次分派与五处 ereport：表、列、角色三支各有一条专属消息"></figure>
 
 ## 数据结构长什么样
 
@@ -108,7 +108,7 @@ typedef void (*check_object_relabel_type) (const ObjectAddress *object,
 
 角色落在 `pg_shseclabel` 是因为 `pg_authid` 是共享关系；核心的 `GetSecurityLabel` / `SetSecurityLabel` 用 `IsSharedRelation(classId)` 一个判断就把两条路径分开了。pgsodium 侧对应的是两处不同的读取：`masking_rule` 视图读 `pg_seclabel`（表与列），`has_mask` 函数读 `pg_shseclabel`（角色）。
 
-这个分叉解释了一个容易踩空的运维事实：**角色标签不会触发事件触发器。** 事件触发器挂在 `ddl_command_end` 上并限定 `WHEN TAG IN ('SECURITY LABEL', 'ALTER TABLE')`，所以贴角色标签**会**触发那个触发器，但触发器扫的是 `pg_event_trigger_ddl_commands()` 里 `object_type in ('table', 'table column')` 的命令——角色不在其中，于是什么也不做。仓库自己的回归测试里为此写了一行显式调用 `pgsodium.update_masks()`，注释就是"labeling roles doesn't fire event trigger"。
+这个分叉解释了一个容易踩空的运维事实：**角色标签根本不会让事件触发器被执行。** 核心的 `standard_ProcessUtility` 在 `case T_SecLabelStmt` 里先问一句 `EventTriggerSupportsObjectType(stmt->objtype)`：只有为真才走 `ProcessUtilitySlow`（那才是会调 `EventTriggerDDLCommandStart` / `EventTriggerDDLCommandEnd` 的慢路径），为假就直接 `ExecSecLabelStmt(stmt)`。而 `EventTriggerSupportsObjectType` 对 `OBJECT_ROLE` 明确返回 `false`（注释写着 "no support for global objects (except subscriptions)"）。所以贴角色标签这条语句**压根没进事件触发器的处理链**，`WHEN TAG IN ('SECURITY LABEL', ...)` 根本轮不到判定。仓库自己的回归测试为此写了一行显式调用 `pgsodium.update_masks()`，注释就是 "labeling roles doesn't fire event trigger"。
 
 ### `masking_rule` 视图把一段文本摊成十四个列
 
@@ -133,7 +133,7 @@ typedef void (*check_object_relabel_type) (const ObjectAddress *object,
 
 十四个列里只有六个来自捕获组，其余是"这行标签挂在哪个对象的哪个列上"的定位信息。`priority` 恒为 `100` 且 `ORDER BY ... priority DESC` 只是为了配合 `DISTINCT ON (attrelid, attnum)` 的语法要求——在一张"每列最多一行"的表里它是装饰品。
 
-`mask_columns` 视图再把这张表左连接到 `pg_attribute` 上，得到"这张表每一列 + 它的规则（可能为空）"。这一步的 `LEFT JOIN` 是后面所有"某个列没被加密"行为的开关：连不上就 `NULL`，`NULL` 就表示"这列没有规则"。
+`mask_columns` 视图反过来以 `pg_attribute` 为左表、`masking_rule` 为右表做一次 `LEFT JOIN`，得到"这张表每一列 + 它的规则（可能为空）"。这一步的 `LEFT JOIN` 是后面所有"某个列没被加密"行为的开关：连不上就 `NULL`，`NULL` 就表示"这列没有规则"。
 
 <figure class="wiki-viz" data-viz="pgsodium-label-matrix" data-kind="matrix-grid" data-title="对象类型 × 标签前缀的准入矩阵：表级只收 DECRYPT，列级只收 ENCRYPT"></figure>
 
@@ -211,7 +211,7 @@ switch (object->classId)
 `pg_strncasecmp` 的语义是"比较前 n 个字节，大小写不敏感"。三个后果：
 
 1. **只比前缀，不比全文。** `ENCRYPT WITH ANYTHING AT ALL` 通过；`ENCRYPT WITHGARBAGE` 也通过——因为第 12 个字节之后不再比较。这意味着标签的"合法性"在 C 层的定义极窄：**开头对就算对**。
-2. **大小写不敏感。** `encrypt with key id ...` 和 `Encrypt With Key ID ...` 一样通过。这一点必须和 SQL 侧对齐：`masking_rule` 的五个 `regexp_match` 全部带 `'i'` 标志，`WHERE sl.label ilike 'ENCRYPT%'` 也是 `ilike`。三层（C 前缀、视图过滤、正则捕获）在大小写上是一致的，所以全小写标签能一路走到底。
+2. **大小写不敏感。** `encrypt with key id ...` 和 `Encrypt With Key ID ...` 一样通过。这一点必须和 SQL 侧对齐：`masking_rule` 的六个 `regexp_match` 全部带 `'i'` 标志，`WHERE sl.label ilike 'ENCRYPT%'` 也是 `ilike`。三层（C 前缀、视图过滤、正则捕获）在大小写上是一致的，所以全小写标签能一路走到底。
 3. **没有前导空白容忍。** 长度参数是硬编码的 12，不是 `strspn` 跳过空白，所以 `' ENCRYPT WITH ...'`（前面一个空格）在第 12 个字节上比到的是 `T` 之前的空格，直接不匹配、报错。标签文本一定要顶格写。
 
 ### 第五步：表与列的前缀**互斥**，这是刻意的
@@ -246,11 +246,11 @@ switch (object->classId)
 
 另外值得记一条：**这五处 `ereport` 全部带 `errcode`**。对比同一个文件里 `_PG_init` 那八处取钥错误，一处都没有。这不是前后不一致，而是使用场景不同：`_PG_init` 的错误永远在预加载期被提升成 `FATAL`，SQLSTATE 到不了客户端；而标签校验的错误要原样返回给执行 DDL 的那个 `psql` 会话，错误码会被客户端和测试框架读到（`test/tce.sql` 里就是按 `0A000` / `42602` 断言的）。
 
-### 第八步：前缀之后的一切都交给五个正则
+### 第八步：前缀之后的一切都交给六个正则
 
-C 层放行之后，标签文本原样进 `pg_seclabel.label`。真正的解析发生在 `pgsodium.masking_rule` 视图里的一段 `WITH const AS (...)`：五个模式字符串先声明成常量，再对每一行标签做 `regexp_match`。
+C 层放行之后，标签文本原样进 `pg_seclabel.label`。真正的解析发生在 `pgsodium.masking_rule` 视图里的一段 `WITH const AS (...)`：六个模式字符串先声明成常量，再对每一行标签做 `regexp_match`。
 
-到 3.1.7 为止的五个模式是：
+到 3.1.7 为止的六个模式是：
 
 | 常量名 | 模式（原文） | 抓什么 | 3.0.0 时的样子 |
 |---|---|---|---|
@@ -278,23 +278,28 @@ LEFT JOIN pg_catalog.pg_seclabel sl2
        ON sl2.objoid = c.oid AND sl2.objsubid = 0
 ```
 
-`sl2` 就是"同一张表上的表级标签"。连接条件只有 `objoid` 与 `objsubid = 0` 两项——**没有 `sl2.provider = 'pgsodium'`**。而 `pg_seclabel` 的唯一键是 `(objoid, classoid, objsubid, provider)`，也就是说**同一张表上每个 provider 都可以有一条表级标签**。
+`sl2` 就是"同一张表上的表级标签"。连接条件只有 `objoid` 与 `objsubid = 0` 两项——**没有 `sl2.provider = 'pgsodium'`**。而 `pg_seclabel` 的唯一索引 `pg_seclabel_object_index` 是 `(objoid, classoid, objsubid, provider)`，也就是说**同一张表上每个 provider 都可以有一条表级标签**，两条都满足这个连接条件。
 
-后果很具体：如果这张表上已经有另一个 provider 的表级标签（Anon、SELinux、某个自研 provider），那么 `sl2` 对这张表的每一列都会匹配出**两行**，`masking_rule` 于是对同一个 `(attrelid, attnum)` 返回两行。`create_mask_view` 的第一句是：
+后果不在"多出一行"，而在"多出的那一行可能赢"。视图最后一句是：
 
 ```sql
-SELECT DISTINCT * INTO STRICT rule FROM pgsodium.masking_rule
- WHERE attrelid = relid AND attnum = subid;
+SELECT DISTINCT ON (attrelid, attnum) *
+  FROM rules_from_seclabels
+ ORDER BY attrelid, attnum, priority DESC;
 ```
 
-`INTO STRICT` 在返回多于一行时报 `query returned more than one row`。所以在 3.1.5 之前，**只要表上还有别的 provider 的表级标签，重建掩码就会失败**。3.1.5 的补丁把这一句从 `SELECT * INTO STRICT` 改成了 `SELECT DISTINCT * INTO STRICT`——两行内容完全一样，`DISTINCT` 把它们压成一行，`STRICT` 就不再炸。
+`DISTINCT ON` 保证每个列只留一行，而 `priority` 是常量 `100`（两个来源都是 100），所以 `ORDER BY` 在并列时**无法决定胜负**——PostgreSQL 保留哪一行是执行计划决定的，不是语义决定的。于是一张表上如果还有另一个 provider 的表级标签（Anon、SELinux、某个自研 provider），这一列的 `view_name` 就变成一个不稳定值：可能是你写的 `private.my_view`，也可能是别人的标签文本，或者（正则不匹配时）`coalesce` 兜底出来的默认名 `decrypted_<表名>`。
+
+这个缺陷因此不表现为报错，而表现为**视图名会漂**：同一条 DDL、同一份数据，换个执行计划或换个顺序重跑一次 `update_masks()`，建出来的视图可能叫另一个名字，而旧名字的视图不会被删（`DROP VIEW IF EXISTS` 用的是本次算出来的名字）。运维看到的是"掩码视图有时候叫 `decrypted_foo`、有时候叫 `my_view`"，两次都能查到数据，只是应用里写死的那个视图名偶尔不存在。
+
+3.1.5 的补丁在 `create_mask_view` 里把取规则的那一句从 `SELECT * INTO STRICT` 改成了 `SELECT DISTINCT * INTO STRICT`。这次改动本身是**防御性的**：`masking_rule` 的 `DISTINCT ON` 已经保证每列最多一行，`STRICT` 在这里不会因为"两个 provider 的表级标签"而炸——那一层重复早在视图里被压掉了，只是压掉的方式（并列取舍）不受控。真正的修法是给那个 `LEFT JOIN` 补一句 `AND sl2.provider = 'pgsodium'`，让候选集从一开始就只有本 provider 的行。
 
 这次修复值得记两个教训：
 
-1. **`DISTINCT` 是症状级修复，谓词才是病因。** 正确的改法是在连接条件里补 `AND sl2.provider = 'pgsodium'`。加上 `DISTINCT` 之后结果对了，但每次解析都要多做一次去重，而且"一个对象上最多三五行标签"这个假设变得隐式依赖。
-2. **`INTO STRICT` 在这里是双刃剑。** 它把"返回多行"从"静默取第一行"变成"硬报错"，这是好事；但它也把一个 provider 命名空间的疏漏放大成了"重建失败"。如果当初写的是 `INTO`（不带 `STRICT`），这个 bug 会以"视图名随机变成别的 provider 的标签"的形式出现，更难查。
+1. **`DISTINCT` 压掉的是行，不是不确定性。** 当排序键是常量、靠 `DISTINCT ON` 消歧时，剩下来的那一行是哪一行没有任何保证。`DISTINCT` 让"行数"可预测，却没让"内容"可预测——两者是不同的问题。
+2. **`INTO STRICT` 只是碰巧没炸。** 它把"返回多行"变成硬报错，这是好事；但这里之所以没报错，是因为上游视图已经先把重复压掉了。如果哪天有人把 `masking_rule` 的 `DISTINCT ON` 去掉（比如为了暴露"同一列有多条标签"这个异常），`create_mask_view` 会在另一个地方炸——而那时错误消息（`query returned more than one row`）离真正的病因（`sl2` 缺谓词）已经很远了。
 
-顺带一个正面细节：`view_name` 的 `coalesce` 兜底让"没有表级标签"成为一种正常工作模式——单列加密不需要表标签，默认视图名 `decrypted_<表名>` 就够了。表标签只在你要自定义视图名（或者要 `security_invoker`）时才需要。
+顺带一个正面细节：`view_name` 的 `coalesce` 兜底让"没有表级标签"成为一种正常工作模式——单列加密不需要表标签，默认视图名 `decrypted_<表名>` 就够了。表标签只在你要自定义视图名（或者要 `security_invoker`）时才需要。代价是"兜底"与"解析失败"共用同一条出口，两者在结果上无法区分。
 
 ### 第十步：`has_mask` 是 `LIKE` 子串匹配，不是列表解析
 
@@ -315,11 +320,11 @@ $$ LANGUAGE sql;
 
 这不是解析，是**子串匹配**，于是有三类行为与直觉不同：
 
-1. **前缀同名会互相命中。** 角色标签写 `ACCESS public.foo`，`has_mask(role, 'public.foobar')` 也返回真——因为模式是 `ACCESS%public.foobar%`，而标签文本 `ACCESS public.foo` 里 `public.foo` 后面紧跟着 `bar`，中间没有 `public.foobar` 这个子串……等一下，这里要分清方向：模式里是 `public.foobar`（含 `bar`），标签里只有 `public.foo`，所以**不匹配**。反过来的情况才成立：标签写 `ACCESS public.foobar`，然后对 `public.foo` 求值 → 模式 `ACCESS%public.foo%`，标签文本里 `public.foo` 是 `public.foobar` 的前缀 → **匹配**。也就是说**授权会扩散到前缀更短的表名上**。给角色授了 `public.foobar` 的掩码视图权限，`public.foo` 也一起被授了。
+1. **授权会从长名扩散到它的前缀。** 方向很容易搞反，值得用两组具体字符串走一遍。标签写 `ACCESS public.foobar`，然后对 `public.foo` 求值：模式是 `ACCESS%public.foo%`（含结尾的 `%`），而标签文本 `ACCESS public.foobar` 里确实出现了 `public.foo` 这个子串（它就是 `public.foobar` 的前九个字节），于是 `has_mask` 返回真。反方向不成立：标签写 `ACCESS public.foo`、对 `public.foobar` 求值，模式 `ACCESS%public.foobar%` 在文本 `ACCESS public.foo` 里找不到——那个 `bar` 不在。所以**给角色授了 `public.foobar`，`public.foo` 的名字也被一并授了**；反过来不会。在一个有 `orders` 和 `orders_archive` 的库里，这条差别足够把一张你以为屏蔽了的表露出来。
 2. **`%` 和 `_` 没有被转义。** `source_name` 来自 `relid::regclass::text`，如果表名里含 `%` 或 `_`（`_` 在 `LIKE` 里是单字符通配），模式会变形。表名 `my_table` 会让 `my_table` 匹配上 `myXtable` 这类命名。这不是注入（拼进去的是标识符不是字面量），但它让"精确指定表"这件事做不到。
 3. **`ACCESS` 之后什么都不写也能过 C 层，但授权不生效。** 标签 `ACCESS` 能过 C 层的前缀比较（6 字节恰好等于字面量），但模式 `ACCESS%<表名>%` 在文本 `ACCESS` 里找不到表名，于是没有任何角色被授权。DDL 成功、什么也没发生——和"打错 UUID"是同一类静默失败。
 
-另外注意这张表是 `pg_shseclabel` 而不是 `pg_seclabel`：角色的标签在共享目录里，`has_mask` 查对了表。这也是为什么"角色标签不触发事件触发器"那条要在测试里手工 `update_masks()`——触发器只看 `pg_seclabel` 里表与列的标签。
+另外注意这张表是 `pg_shseclabel` 而不是 `pg_seclabel`：角色的标签在共享目录里，`has_mask` 查对了表。这也是为什么"角色标签不触发事件触发器"那条要在测试里手工 `update_masks()`——按核心的 `EventTriggerSupportsObjectType`，`OBJECT_ROLE` 压根不走事件触发器那条路径。
 
 <figure class="wiki-viz" data-viz="pgsodium-label-trace" data-kind="trace-path" data-title="一条列标签的两次落地：DDL 当场只比前缀，重建时才解析出槽位"></figure>
 
@@ -358,7 +363,7 @@ SECURITY LABEL FOR pgsodium ON COLUMN private.foo.secret
 
 **第七步是唯一一次写入**，而且是核心写的，不是 pgsodium 写的。pgsodium 在这一步已经退出，它递出去的只是一句 `return`。
 
-**第八到第十二步是"解析"**，全部发生在 SQL 层，全部发生在 DDL 的尾声。标签文本在这一段被五个正则摊成十四个列。如果 UUID 打错了，错在这一段：`key_id` 变成 `NULL`，而 `key_id_column` 也是 `NULL`。
+**第八到第十二步是"解析"**，全部发生在 SQL 层，全部发生在 DDL 的尾声。标签文本在这一段被六个正则摊成十四个列。如果 UUID 打错了，错在这一段：`key_id` 变成 `NULL`，而 `key_id_column` 也是 `NULL`。
 
 **第十三到第十五步是"落地"**，产出物是两个数据库对象（视图 + 触发器）加一组授权。它们读的是 `masking_rule` 的结果，所以第 12 步解析出什么，这里就建什么——包括"两个 key 槽位都是 `NULL` 时 `CONTINUE`，什么都不建"。
 
@@ -390,11 +395,11 @@ SECURITY LABEL FOR pgsodium ON COLUMN private.foo.secret
 
 放弃的是**定位精度**。标签里的 UUID 是不是真的在 `key` 表里、`ASSOCIATED` 后面的列名是否存在、`VIEW` 后面的两段名能不能解析成 `regclass`——这些问题在 DDL 当场一个都答不出来，全部推迟到重建视图或 `INSERT` 时。而推迟之后的报错往往指向"`INTO STRICT` 查不到行"或"`record "new" has no field`"，离"你的标签打错了"隔着好几层。
 
-换来的是**校验逻辑不重复实现**。语义解析需要五个正则、`pg_class`/`pg_attribute` 的两次连接、以及 key 表的一次存在性查询；把它们搬到 C 里意味着同一套规则要在 C 和 SQL 各写一遍，还要在两处保持一致。pgsodium 选择了"只有 SQL 一处"——`masking_rule` 是唯一的解析器，C 层只做"这标签贴对地方了吗"这一件不需要知道标签内容的事。**用诊断质量换了一份规则只有一个副本。**
+换来的是**校验逻辑不重复实现**。语义解析需要六个正则、`pg_class`/`pg_attribute` 的两次连接、以及 key 表的一次存在性查询；把它们搬到 C 里意味着同一套规则要在 C 和 SQL 各写一遍，还要在两处保持一致。pgsodium 选择了"只有 SQL 一处"——`masking_rule` 是唯一的解析器，C 层只做"这标签贴对地方了吗"这一件不需要知道标签内容的事。**用诊断质量换了一份规则只有一个副本。**
 
 ### 取舍二：把配置塞进一段自由文本，而不是建一张配置表
 
-放弃的是**可机读的契约**。`ENCRYPT WITH KEY ID <uuid> ASSOCIATED (a, b) NONCE n` 这串东西没有 schema、没有版本号、没有校验和。词序可以乱（正则用后行断言，不要求顺序），空格可以多（` +`），大小写随意（`'i'`）。好处是宽容，坏处是"合法的标签"这个集合的边界只能靠读五个正则才知道，而它们散在补丁文件里。
+放弃的是**可机读的契约**。`ENCRYPT WITH KEY ID <uuid> ASSOCIATED (a, b) NONCE n` 这串东西没有 schema、没有版本号、没有校验和。词序可以乱（正则用后行断言，不要求顺序），空格可以多（` +`），大小写随意（`'i'`）。好处是宽容，坏处是"合法的标签"这个集合的边界只能靠读六个正则才知道，而它们散在补丁文件里。
 
 换来的是**和 `pg_dump` 的零成本兼容**。标签是核心的数据结构，`pg_dump` 天然会导出它、`pg_restore` 天然会重放它、`pg_upgrade` 天然会搬运它。如果 pgsodium 自己建一张 `pgsodium.column_config` 表，那么"备份恢复后加密配置还在不在"就变成 pgsodium 自己必须回答的问题，而且它没法参与核心的依赖排序——表可能比配置表先恢复。**把配置寄生在核心已经保证会跟随对象走的那张表上，换来的是备份语义的一致性。**
 
@@ -406,7 +411,7 @@ SECURITY LABEL FOR pgsodium ON COLUMN private.foo.secret
 
 换来的是**一个视图服务多列**。一张表上五个加密列共享同一个解密视图和同一个视图名，这符合使用直觉：应用查的是"这张表的解密视图"，不是"这一列的解密视图"。如果只允许一条标签，那么视图名要么重复写五遍，要么放进全局配置——前者冗余，后者把配置从对象上挪走了。
 
-代价就是第九步那个 `sl2` 的 `LEFT JOIN` 缺陷：两层标签靠一次自连接对上，而这次自连接漏了 provider 谓词，于是"另一个 provider 也在这张表上放了表级标签"这件完全合法的事变成了重建失败的触发器。
+代价就是第九步那个 `sl2` 的 `LEFT JOIN` 缺陷：两层标签靠一次自连接对上，而这次自连接漏了 provider 谓词，于是"另一个 provider 也在这张表上放了表级标签"这件完全合法的事会污染 `view_name` 的取值——不报错，只是视图名变成一个由执行计划决定的值。
 
 ### 取舍四：`0A000` 与 `42602` 两种错误码，而不是一种
 
@@ -422,13 +427,13 @@ SECURITY LABEL FOR pgsodium ON COLUMN private.foo.secret
 
 **误解三：以为标签大小写敏感。** 不敏感。C 层用 `pg_strncasecmp`，视图用 `regexp_match(..., 'i')` 与 `ilike`，三层一致。`encrypt with key id ...` 能一路走到底。但**前导空白不容忍**——长度参数是硬编码的 12，`' ENCRYPT WITH ...'` 会在第 12 个字节上错位，直接拒。
 
-**误解四：以为 UUID 打错会在 DDL 时报错。** 不会，而且分两种。打成另一个**格式合法**的 UUID：DDL、建视图、建触发器全部成功，第一次 `INSERT` 报 `query returned no rows`（`decrypted_key` 的 `INTO STRICT` 找不到）。打成**格式不合法**的串（少几位、含非十六进制字符）：`regexp_match` 返回 `NULL`，`key_id` 与 `key_id_column` 双双为 `NULL`，`mask_columns` 把这列当成"没有规则"，`create_mask_view` 里 `CONTINUE` 跳过——**列根本没有加密触发器，明文直接落库，一声不响**。后者是这套机制最危险的一种失败。
+**误解四：以为 UUID 打错会在 DDL 时报错。** 不会，而且分两种。打成另一个**格式合法**的 UUID：DDL、建视图、建触发器全部成功，第一次 `INSERT` 报 `query returned no rows`（`decrypted_key` 的 `INTO STRICT` 找不到）。打成**格式不合法**的串（少几位、含非十六进制字符）：`regexp_match` 返回 `NULL`，`key_id` 与 `key_id_column` 双双为 `NULL`，`mask_columns` 把这列当成"没有规则"，`create_mask_view` 里 `CONTINUE` 跳过——**列根本没有加密触发器，明文直接落库，一声不响**。而且 `decrypted_columns` 对两个 key 槽位全空的列只输出原列名、不加别名，所以连 `decrypted_secret` 这个列都不会出现，视图看起来就是一张明文的表。后者是这套机制最危险的一种失败。
 
 **误解五：以为 `SECURITY LABEL ... IS NULL` 会把加密拆掉。** 不会。`IS NULL` 在 hook 里走的是第一句 `if (seclabel == NULL) return;` 无条件放行，核心随后删除那一行。但 `update_masks()` 只扫描 `label ilike 'ENCRYPT%'` 的行，被删掉标签的列根本不在扫描结果里，所以**已经建好的解密视图和加密触发器都留着**。删标签只让"下一次重建"不再处理这列：新数据继续被触发器加密，旧触发器继续把密文解成明文给你看，而 `masking_rule` 里已经没有这列的规则了。
 
 **误解六：以为角色标签是"表名列表"。** 是子串匹配。`has_mask` 把标签、表名、两个 `%` 拼成 `LIKE` 模式，语义是"`ACCESS` 之后任意位置出现过这个表名"。于是标签 `ACCESS public.foobar` 会让 `has_mask(role, 'public.foo')` 也返回真（`public.foo` 是 `public.foobar` 的前缀）。另外 `_` 与 `%` 没被转义，含下划线的表名会让模式多出一个单字符通配位。要精确授权就得避免前缀撞名。
 
-**误解七：以为标签都存在 `pg_seclabel` 里。** 表与列在 `pg_seclabel`，**角色在 `pg_shseclabel`**（共享目录，没有 `objsubid` 列）。这个分叉的可见后果是"角色标签不触发掩码重建"：事件触发器只看 `pg_event_trigger_ddl_commands()` 里 `object_type` 是 `table` 或 `table column` 的命令，角色不在其中，所以贴完 `ACCESS` 标签后要手工 `pgsodium.update_masks()`。仓库的 `test/tce.sql` 里那句显式调用就是这个原因。
+**误解七：以为标签都存在 `pg_seclabel` 里。** 表与列在 `pg_seclabel`，**角色在 `pg_shseclabel`**（共享目录，没有 `objsubid` 列）。这个分叉的可见后果是"角色标签不触发掩码重建"：核心在 `standard_ProcessUtility` 里对 `T_SecLabelStmt` 先判 `EventTriggerSupportsObjectType`，而它对 `OBJECT_ROLE` 返回 `false`，于是这条语句直接 `ExecSecLabelStmt`，连 `ProcessUtilitySlow` 都不进——事件触发器执行链根本没有启动。所以贴完 `ACCESS` 标签后要手工 `pgsodium.update_masks()`。仓库的 `test/tce.sql` 里那句显式调用就是这个原因。
 
 **误解八：以为 schema 也能贴 pgsodium 标签。** 不能，`0A000`。`default` 分支把除 `RelationRelationId` 与 `AuthIdRelationId` 之外的一切都拒了，尽管代码里留着一段被注释掉的 `NamespaceRelationId` 分支（原本想支持 `'TRUSTED'`）。核心是允许 schema 有标签的，所以这条拒绝完全来自 pgsodium 自己。
 
@@ -483,6 +488,6 @@ SECURITY LABEL FOR pgsodium ON COLUMN private.foo.secret
 
 4. **`LIKE` 不是解析器。** `has_mask` 用 `label ilike 'ACCESS%' || source_name || '%'` 处理一张表名清单，得到的是子串匹配——前缀撞名会扩散授权、`_` 与 `%` 会变成通配。任何"用户写一段文本、我用 `LIKE` 去匹配其中一项"的设计都该改成结构化存储（一张 `(role, relid)` 的授权表），或者至少先按分隔符 split 成数组再精确比较。
 
-5. **跨命名空间的连接要带完整的谓词。** `masking_rule` 里那次 `LEFT JOIN pg_seclabel sl2 ON objoid = ... AND objsubid = 0` 少了 `provider = 'pgsodium'`，于是另一个 provider 的合法数据让本 provider 的重建失败。这条 bug 的形状极其常见：**连接条件写全了"是什么对象"，漏掉了"是谁的"**。让 agent 写跨表连接时，要求它逐条说明每个谓词在过滤什么；凡是"这张表可能有别的写入者"的情况，都要有 provider / tenant / namespace 这一类归属谓词。
+5. **跨命名空间的连接要带完整的谓词。** `masking_rule` 里那次 `LEFT JOIN pg_seclabel sl2 ON objoid = ... AND objsubid = 0` 少了 `provider = 'pgsodium'`，于是另一个 provider 的合法表级标签也进了候选集，再被 `DISTINCT ON` 用常量 `priority` 随便挑一行——本 provider 的视图名就此变成一个不受控的值。这条 bug 的形状极其常见：**连接条件写全了"是什么对象"，漏掉了"是谁的"**。让 agent 写跨表连接时，要求它逐条说明每个谓词在过滤什么；凡是"这张表可能有别的写入者"的情况，都要有 provider / tenant / namespace 这一类归属谓词。更进一步：**当 `DISTINCT ON` 的排序键是常量时，"留下一行"不等于"留下正确的一行"**，这类"消歧但不确定"的写法比直接报错更难查。
 
 6. **错误码是给机器读的，不是给日志读的。** `0A000` 与 `42602` 的区分让"贴错对象"和"贴错内容"在客户端可编程地区分；而 `_PG_init` 那八处没带 `errcode` 的错误，只能靠字符串匹配。同一个仓里两种风格并存，恰好说明了分界线：**会被客户端捕获、需要程序分支处理的错误，必须给错误码；只在启动期出现、注定变成 `FATAL` 的错误，给不给都一样。**

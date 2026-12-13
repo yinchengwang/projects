@@ -41,9 +41,9 @@ SELECT pgivm.create_immv('mv', 'SELECT j, count(*), avg(i) FROM t GROUP BY j');
 
 第二条，**用户列必须在前、顺序不变**。建表时 `create_immv_nodata` 是照着 targetList 的**位置**造 `ColumnDef` 的：第一个非 resjunk 项就是第一列，第二个就是第二列。而维护时 `apply_delta` 又是照着 `matviewRel->rd_att` 的 **attname 顺序**拼 SQL 的。两个"按位置对齐"的消费者夹在中间，意味着改写只能往尾部追加，不能在中间插、也不能重排。
 
-第三条，**隐藏列名必须跟着用户列名走**。同一个定义写法，列名给不给会得到不同的隐藏列名：`mv(a, b)` 建出来的 `sum(j)` 那一列叫 `b`，于是它的记账列叫 `__ivm_count_b__`；不给列名时 `sum(j)` 的默认名是 `sum`，记账列才叫 `__ivm_count_sum__`。这不是装饰——维护期要从**目录里反解出来的树**里按名字找回这些列，名字必须能被两个方向独立算出来、且算出同一个结果。
+第三条，**隐藏列名必须能被子列名复算出来**。同一个定义写法，列名给不给会得到不同的隐藏列名：`mv(a, b)` 建出来的 `sum(j)` 那一列叫 `b`，于是它的记账列叫 `__ivm_count_b__`；不给列名时 `sum(j)` 的默认名是 `sum`，记账列才叫 `__ivm_count_sum__`。这不是装饰——维护期的每一句 `UPDATE` 都要拼出 `__ivm_count_<某列>__` 这种字符串，而它只有 `rd_att` 里的列名这一个输入。名字规则因此必须是一个**纯函数**：给定列名，两个阶段算出同一个结果。
 
-还有一个名字上的坑要先拆掉：这个函数叫 `rewriteQueryForIMMV`，但它**不是查询改写**。用户敲 `SELECT * FROM mv` 时，没有任何东西被改写：IMMV 的 relkind 是 `RELKIND_RELATION`，它没有 `pg_rewrite` 条目、没有 `_RETURN` 规则，查询它跟查询一张普通表在解析器眼里完全一样。这里的 rewrite 指的是"改写**视图定义**"，发生在**建视图那一次**，产出物是一棵存进目录的树，之后再也不变。
+还有一个名字上的坑要先拆掉：这个函数叫 `rewriteQueryForIMMV`，但它**不是查询改写**。用户敲 `SELECT * FROM mv` 时，没有任何东西被改写：IMMV 的 relkind 是 `RELKIND_RELATION`，它没有 `pg_rewrite` 条目、没有 `_RETURN` 规则，查询它跟查询一张普通表在解析器眼里完全一样。这里的 rewrite 指的是"改写**视图定义**"，只在建视图那一次发生，输出是一棵只活在内存里的树，**不进目录**——目录里存的是改写**前**的分析树。
 
 ## 一句话职责
 
@@ -332,7 +332,7 @@ foreach (lc, query->targetList) {
 
 | 维度 | `rewriteQueryForIMMV`（建表） | `rewrite_query_for_distinct_and_aggregates`（维护） |
 |---|---|---|
-| 输入来源 | `transformStmt` 的产物，用户列名在 `colNames` 里 | 目录反解的树，用户列名在 `rd_att` 里 |
+| 输入来源 | `transformStmt` 的产物，用户列名在 `colNames` 里 | 目录取出的改写前树，用户列名从 `rd_att` 读回来 |
 | 列名从哪来 | `colNames` 或 `tle->resname` | 已经在上一段被 `rd_att` 的 attname 覆盖过 |
 | EXISTS 计数列判据 | `rte->subquery && rte->lateral` | `rte->subquery`（不要求 lateral） |
 | `DISTINCT` 转换条件 | `!hasAggs && distinctClause`（且只在无 `groupClause` 时） | `!groupClause && !hasAggs` |
