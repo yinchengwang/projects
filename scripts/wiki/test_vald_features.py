@@ -184,7 +184,7 @@ class TestValdCoreCoverage(unittest.TestCase):
 
     CORE = [
         # 网关广播与聚合
-        "BroadCast", "DoMulti", "Aggregator", "TopK", "quorum", "ratio",
+        "BroadCast", "DoMulti", "Aggregator", "Top-k", "quorum", "ratio",
         "子集", "回退", "配对堆", "轮转",
         # 服务发现
         "discoverer", "快照", "Pod", "Node", "namespace", "K8s", "singleflight",
@@ -414,6 +414,36 @@ class TestGroupScope(unittest.TestCase):
                 figs = sum(len(f) for _, _, f in items)
                 self.assertGreaterEqual(figs / len(items), 2.0,
                                         f"{g} 平均不足 2 图/页")
+
+
+class TestFigureUniqueness(unittest.TestCase):
+    """跨特性图标题唯一性：一条机制拆成两页会在这里暴露。"""
+
+    def test_图标题无逐字重复(self):
+        import wiki_figure_unique as FU
+        dups = FU.exact_duplicates(F.GROUPS)
+        self.assertEqual(dups, [], f"跨特性图标题逐字重复：{dups}")
+
+    def test_图标题无近似重复(self):
+        import wiki_figure_unique as FU
+        dups = FU.near_duplicates(F.GROUPS)
+        self.assertEqual(dups, [], f"跨特性图标题近似重复：{dups}")
+
+
+class TestPlanSymbols(unittest.TestCase):
+    """正文里的英文标识符必须能在源码里找到（与 SYMBOLS 互补的那一层）。"""
+
+    ROOT = r"D:\opensource-repos\vector\vald"
+
+    @unittest.skipUnless(os.path.isdir(ROOT), "vald 源码不在本机")
+    def test_正文标识符都真实存在(self):
+        import wiki_plan_symbols as PS
+        try:
+            from test_all_plans_quality import GLOBAL_ALLOW
+        except Exception:  # pragma: no cover - 允许单独运行本文件
+            GLOBAL_ALLOW = frozenset()
+        missing = PS.audit(F, self.ROOT, allowlist=GLOBAL_ALLOW)
+        self.assertEqual(missing, [], f"正文里这些标识符在 vald 源码里找不到：{missing}")
 
 
 class TestFeatureText(unittest.TestCase):
