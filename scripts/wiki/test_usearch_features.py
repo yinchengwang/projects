@@ -125,7 +125,7 @@ class TestFigurePlan(unittest.TestCase):
         for g, f, c, figs in _all():
             with self.subTest(feature=f):
                 self.assertGreaterEqual(len(figs), 2, f"{f} 只有 {len(figs)} 张图")
-                self.assertLessEqual(len(figs), 6, f"{f} 有 {len(figs)} 张图，太碎")
+                self.assertLessEqual(len(figs), 4, f"{f} 有 {len(figs)} 张图，太碎")
 
     def test_骨架种类够多(self):
         used = set(k for _, _, _, figs in _all() for k, _, _ in figs)
@@ -152,8 +152,8 @@ class TestUsearchCoreCoverage(unittest.TestCase):
         # 检索算子
         "过滤", "谓词", "乘积", "注意力", "maxsim", "折叠",
         # 持久化与驻留
-        "检查点", "SafeGraphs", "清单", "对齐", "NVMe", "io_uring", "VRAM",
-        "内存", "磁盘", "驻留",
+        "检查点", "SafeGraphs", "清单", "NVMe", "io_uring", "VRAM",
+        "内存", "磁盘", "驻留", "保存计划",
         # 绑定与工程
         "C ABI", "Python", "JavaScript", "Rust", "SDK", "构建", "模型检查",
     ]
@@ -164,6 +164,10 @@ class TestUsearchCoreCoverage(unittest.TestCase):
         for kw in self.CORE:
             with self.subTest(kw=kw):
                 self.assertIn(kw, text, f"缺 usearch 核心机制：{kw}")
+
+    def test_核心词不重复(self):
+        dup = sorted({k for k in self.CORE if self.CORE.count(k) > 1})
+        self.assertEqual(dup, [], f"CORE 里重复：{dup}")
 
     def test_至少二十条核心词(self):
         self.assertGreaterEqual(len(self.CORE), 20)
@@ -250,19 +254,21 @@ class TestRealSymbols(unittest.TestCase):
         "quads_scorer", "tiles_scorer", "elementwise_ladder",
         # 折叠算子
         "maxsim", "multiply_fold", "attention_rescoring", "indexer_rescoring",
-        "search_if", "search_stream",
+        "search_if", "search_stream", "a_fold", "dummy_fold_t", "metric_staging_t",
+        "seeded_bijection", "growing_hash_set", "keep_diverse_t",
         # 持久化与驻留
         "safegraphs", "persisted_columns_t", "saved_shape_t", "shard_checkpoints",
         "nvme_index", "nvme_indexes", "nvme_executor", "io_queue_variant",
-        "file_medium_t", "io_buffers", "blocking_files", "vram_index",
+        "file_medium_t", "io_buffers", "blocking_files", "replace_file_durably",
+        "vram_index", "vram_dense_kernel_t",
         "vram_nvidia_index", "vram_amd_index", "vram_apple_index",
         # 工具与基础设施
         "chunked_multimap", "ram_tables", "ram_sorts", "ram_buffers",
         "sample_plan", "sanitizers", "ram_device", "ram_shards",
         # 绑定
         "usearch_status_t", "usearch_scalar_t", "usearch_outcome_t",
-        "usearch_dense_index_t", "dense_index_t", "Deferred", "arena_t",
-        "executor_t",
+        "usearch_predicate_cost_t", "usearch_dense_index_t", "dense_index_t",
+        "Deferred", "arena_t", "executor_t",
     ]
 
     @unittest.skipUnless(os.path.isdir(ROOT), "usearch 源码不在本机")
@@ -324,7 +330,7 @@ class TestSourceAnchors(unittest.TestCase):
                 actual = len(p.read_text(encoding="utf-8", errors="ignore").splitlines())
                 if actual != int(claimed):
                     bad.append((rel, int(claimed), actual))
-        self.assertEqual(bad, [], f"这些锚点行数不对（被compiled/missing）：{bad}")
+        self.assertEqual(bad, [], f"这些锚点行数与实测不符：{bad}")
 
 
 if __name__ == "__main__":
