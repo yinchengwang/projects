@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>聊天历史、工具结果与上下文变量三块空间随轮次的增长</title>
+<!-- viz: project=agents feature=result
+     source: swarm/swarm/core.py#run
+     source: swarm/swarm/core.py#handle_tool_calls
+     kind: space-scale
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--tool:#f7e6c8;--ctx:#cfe8de}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.blocks{display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:10px}
+.block{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 10px;min-height:150px}
+.block h3{margin:0 0 6px;font-size:11.5px;color:#3c5250}
+.chip{display:inline-block;font:10px Consolas,monospace;background:#fff;border:1px solid #c9dcd6;border-radius:5px;padding:2px 7px;margin:0 4px 5px 0}
+.chip.tool{background:var(--tool)}.chip.ctx{background:var(--ctx)}
+.meter{height:10px;border:1px solid #c9dcd6;border-radius:6px;background:#fff;overflow:hidden;margin:6px 0 4px}
+.meter i{display:block;height:100%;background:#4f9d78;transition:width .25s}
+.meter.tool i{background:#c99a3f}
+.readout{font-size:11px;color:#5d716e;margin-top:4px}
+.controls{display:flex;gap:9px;align-items:center;margin-top:11px;flex-wrap:wrap}
+.controls button{font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;min-height:80px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px}.explain .body{font-size:11.5px;line-height:1.75;margin-top:4px}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style></head><body>
+<h2>三块空间：历史线性长，上下文按键长</h2>
+<div class="sub">每推进一轮：history 追加 assistant 与 tool 两类消息（线性增长）；context_variables 只在出现新键时变长。下方比例条以首轮为基准放大观感。</div>
+<div class="blocks">
+<div class="block"><h3>history（消息列表）</h3><div id="hist"></div><div class="meter"><i id="meter-hist"></i></div><div class="readout" id="read-hist"></div></div>
+<div class="block"><h3>tool 消息占比（history 内）</h3><div id="tools"></div><div class="meter tool"><i id="meter-tool"></i></div><div class="readout" id="read-tool"></div></div>
+<div class="block"><h3>context_variables（字典）</h3><div id="ctx"></div><div class="meter"><i id="meter-ctx"></i></div><div class="readout" id="read-ctx"></div></div>
+</div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>预算直觉</b>：长轮次的 token 消耗主要花在 history 一侧（每轮两条），context_variables 的键数有界。所以控成本先管轮数与历史长度，少在上下文上操心。</div>
+<script>
+var TURNS=[
+ {hist:["user 入口"],tools:0,ctx:["user_name"],title:"起点：只有入口一条消息",body:"调用方传进 <code>messages=[user]</code>，<code>context_variables={user_name: John}</code>。history 深拷贝后 init_len=1，之后新增的才进 Response 切片。"},
+ {hist:["user","assistant(tool_calls)","tool: Done"],tools:1,ctx:["user_name","department"],title:"第 1 轮：两条新消息 + 一个新键",body:"assistant 带 tool_calls 进历史，Tool 结果 Done 再追加一条。<code>Result.context_variables</code> 的 <b>department</b> 经两级 update 并入，user_name 未被冲掉。"},
+ {hist:["user","assistant(tool_calls)","tool: Done","assistant","tool: 空串"],tools:2,ctx:["user_name","department","ticket"],title:"第 2 轮：文本照常长，上下文只多一个键",body:"只更新上下文的那次调用，value 默认空串，也在历史里留一条空工具消息。<code>ticket</code> 是本轮唯一新增键——字典按名字长，不按轮数长。"},
+ {hist:["user","assistant(tool_calls)","tool: Done","assistant","tool: 空串","assistant(终答)"],tools:2,ctx:["user_name","department","ticket"],title:"收尾：无 tool_calls 时 break，历史到此为止",body:"最后一轮模型直接回答、不再调工具，循环结束。三块空间的最终形态就是返回给调用方的 <code>Response</code>：切片、最终角色、合并后的字典。"}
+];
+var cur=0;
+function render(){var s=TURNS[cur];
+ document.getElementById("hist").innerHTML=s.hist.map(function(m,i){return '<div class="chip'+(m.indexOf("tool")===0?" tool":"")+'">'+i+": "+m+'</div>';}).join("");
+ document.getElementById("tools").innerHTML=s.hist.filter(function(m){return m.indexOf("tool")===0;}).map(function(m){return '<div class="chip tool">'+m+'</div>';}).join("")||'<span class="readout">尚无工具消息</span>';
+ document.getElementById("ctx").innerHTML=s.ctx.map(function(k){return '<div class="chip ctx">'+k+'</div>';}).join("");
+ document.getElementById("meter-hist").style.width=Math.min(100,s.hist.length*16)+"%";
+ document.getElementById("meter-tool").style.width=Math.min(100,s.tools*34)+"%";
+ document.getElementById("meter-ctx").style.width=Math.min(100,s.ctx.length*30)+"%";
+ document.getElementById("read-hist").textContent="共 "+s.hist.length+" 条（每轮 +2）";
+ document.getElementById("read-tool").textContent="其中工具结果 "+s.tools+" 条";
+ document.getElementById("read-ctx").textContent="共 "+s.ctx.length+" 个键（只在新键出现时 +1）";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=TURNS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===TURNS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<TURNS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={turns:TURNS,set:function(i){cur=Math.max(0,Math.min(TURNS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

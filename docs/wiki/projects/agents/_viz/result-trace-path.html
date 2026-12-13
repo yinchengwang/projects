@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>一次 Result 从 handle_function_result 到 run 返回的轨迹</title>
+<!-- viz: project=agents feature=result
+     source: swarm/swarm/core.py#handle_function_result
+     source: swarm/swarm/core.py#handle_tool_calls
+     source: swarm/swarm/core.py#run
+     kind: trace-path
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--vis:#c3e3d6;--push:#fdf3e7}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid var(--line);padding:5px 7px;text-align:left}
+th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+tr.now{background:#fdf8f2;font-weight:700}tr.done td{color:#9aa8a5}
+.tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px}.tag.a{background:var(--vis);color:#14513f}.tag.b{background:var(--push);color:#7a5a2a}.tag.c{background:#dbe7f6;color:#2c4a6e}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px}.explain .body{font-size:11.5px;line-height:1.7;margin-top:4px}
+.controls{display:flex;gap:9px;align-items:center;margin-top:9px;flex-wrap:wrap}
+.controls button{font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style></head><body>
+<h2>一次 Result 的轨迹：一个返回值被拆到三个去处</h2>
+<div class="sub">以 README 的 talk_to_sales 为例：value=&quot;Done&quot;、agent=sales_agent、context_variables={department: sales}，初始上下文 {user_name: John}。</div>
+<table><thead><tr><th>步</th><th>经过的函数</th><th>动作</th><th>三字段此刻在哪</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>三路互不联动</b>：拆分处没有任何「填了 A 就必须填 B」的检查。形状合法即可，组合别扭是作者的责任。</div>
+<script>
+var ROWS=[
+ {n:1,fn:"talk_to_sales 返回",act:"产生",tag:"a",where:"value=Done · agent=sales · ctx={department:sales}",why:"函数体里显式构造 Result，三项全填。"},
+ {n:2,fn:"handle_function_result",act:"原样返回",tag:"a",where:"同一对象，第一支 case Result()",why:"不拷贝、不补字段。换成裸返回则在此被包成 Result。"},
+ {n:3,fn:"handle_tool_calls 拆分",act:"三行处置",tag:"b",where:"value→messages · ctx→update · agent→单槽",why:"追加、合并、覆盖三策略在同一帧并列出现。"},
+ {n:4,fn:"run 轮末收尾",act:"extend+update+赋值",tag:"c",where:"tool 消息进 history · ctx 并入 {user_name} · active_agent=sales",why:"两级 update 才构成增量进入后续轮次。"},
+ {n:5,fn:"run 返回 Response",act:"切片交回",tag:"c",where:"messages 含 content=Done 的 tool 条 · agent=sales · ctx 两键并存",why:"调用方打印即得 {department:sales, user_name:John}。"}
+];
+var STEPS=[
+ {title:"① 函数返回：三项全填的完整形态",body:"这是三项同时出现的例子。现实中多数调用只填一项，另外两项保持默认值，轨迹不变，只是后两步对应处置变成无操作。",cut:1},
+ {title:"② 归一化： Result 原样，裸返回在此被包",body:"第一支直接 return 同一个对象。若函数返回裸 Agent，这里代填 JSON 文本；返回裸字符串，这里用 str() 兜底。归一化点只有一个。",cut:2},
+ {title:"③ 拆分：追加、合并、覆盖并列",body:"<code>messages.append</code> 追加文本（哪怕空串也追加），<code>context_variables.update</code> 合并增量，<code>if result.agent</code> 才覆盖单槽。三行之间没有联动判断。",cut:3},
+ {title:"④ run 收尾：进历史、并上下文、换角色",body:"先 extend 历史，再 update 上下文，最后条件赋值 active_agent。顺序固定，但三项彼此独立——某项为空时对应那行是无操作。",cut:4},
+ {title:"⑤ 返回：调用方拿到的三块拼图",body:"Response.messages 是 history 的切片，含那条 content=Done 的工具消息；agent 是最终角色；context_variables 是两级合并后的结果。缺一就续不上。",cut:5}
+];
+var cur=0;
+function render(){var cut=STEPS[cur].cut;
+ document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){
+  return '<tr class="'+(i===cut-1?"now":"done")+'"><td>'+r.n+'</td><td>'+r.fn+'</td><td><span class="tag '+r.tag+'">'+r.act+'</span></td><td>'+r.where+'<br><span style="color:#8a9a98;font-weight:400">'+r.why+'</span></td></tr>';}).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+STEPS[cur].title+'</div><div class="body">'+STEPS[cur].body+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

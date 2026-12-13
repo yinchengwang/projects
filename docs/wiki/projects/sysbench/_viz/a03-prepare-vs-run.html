@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>state-diff：prepare 与 run 的状态差异</title>
+<!-- viz: project=sysbench feature=prepare-run
+     source: src/sysbench.c#run_test
+     kind: state-diff
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{border:1px solid var(--line);padding:6px 9px;text-align:left}
+th{background:#f0f5f3}.on{background:#e8f3ee;font-weight:600}.off{background:#f7faf9;color:#728182}
+td.hl{background:#ffeec9}td.bad{background:#fbe9e9}
+.bar{display:flex;gap:8px;align-items:center;margin:12px 0 4px}.track{flex:1;height:8px;background:#eef3f1;border-radius:5px;position:relative}.track i{position:absolute;left:0;top:0;bottom:0;background:#37735f;width:0}
+.board{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 13px;margin-top:10px;min-height:110px}
+.board h3{margin:0 0 6px;font-size:12.5px;color:#14705a}.board p{font-size:12px;margin:4px 0 0}
+.steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}.steps button{border:1px solid #c9dcd6;background:#fff;border-radius:6px;padding:5px 10px;cursor:pointer;font:11.5px inherit}
+.steps button.on{background:#14705a;color:#fff}.lbl{font-size:11px;color:var(--muted)}
+</style></head><body>
+<h2>同一测试走 prepare 命令 vs 走 run：谁起计时器、谁起线程</h2>
+<div class="sub">prepare/cleanup 是独立进程的一次调用；run 才初始化三只计时器并起线程。点按钮看每一格的状态。</div>
+<table><tr><th>维度</th><th>prepare 命令</th><th>run 命令</th><th>cleanup 命令</th></tr>
+<tr><td>执行计时器</td><td class="off r0">未初始化</td><td class="r1">init 清零→起跑启动→收尾停表</td><td class="off r2">未初始化</td></tr>
+<tr><td>工作线程</td><td class="off r0">无</td><td class="r1">按 threads 起，过屏障</td><td class="off r2">无</td></tr>
+<tr><td>后台线程</td><td class="off r0">无</td><td class="r1">报表/检查点/事件生成按需</td><td class="off r2">无</td></tr>
+<tr><td>实际调用</td><td class="r0">builtin_cmds.prepare 一次</td><td class="r1">ops.init→ops.prepare→事件→ops.cleanup→ops.done</td><td class="r2">builtin_cmds.cleanup 一次</td></tr>
+<tr><td>槽为空时</td><td class="r1 bad">run 里 ops 空钩子跳过（对照）</td><td class="off r1">builtin_cmds.run 不查</td><td class="off r2">—</td></tr></table>
+<div class="bar"><span class="lbl" id="phase">初始</span><div class="track"><i id="prog"></i></div><span class="lbl" id="counter"></span></div>
+<div class="board" id="board"></div><div class="steps" id="btns"></div>
+<script>
+var STEPS=[
+ {cls:"r0",title:"prepare 命令：什么都没起",text:"builtin_cmds.prepare 在独立进程里被调一次，建表或建文件。计时器和线程子系统在 run_test 里才初始化，这条路上压根没进 run_test。prepare 耗时不会进任何报表。"},
+ {cls:"r1",title:"run 四拍：init、预检、事件、收尾",text:"run_test 先调 ops.init 并初始化三只计时器，再调 ops.prepare（文件预检等），然后起线程过屏障跑事件，最后先停三只表、打 Done，再调 ops.cleanup 与 ops.done。"},
+ {cls:"r2",title:"cleanup 命令：又一次独立进程",text:"builtin_cmds.cleanup 删表删文件，同样不碰计时器。若 run 里 ops.cleanup 失败，run_test 直接返回，后面的取消后台线程与累计报表全部跳过——与 cleanup 命令的独立进程没有任何关系。"},
+ {cls:"r1",title:"同名不同物：ops.prepare vs 命令槽",text:"命令槽空是错误（明确拒绝），ops 钩子空是正常（静默跳过）。Lua 测试只填前者、run 里 ops 两格永远空格；fileio 两层都填，所以能命令时真建、run 时真验。"},
+ {cls:"r1",title:"ops.cleanup 在停表之后",text:"代码顺序是三只计时器先停、周期报表开关清零、打 Done，再调 ops.cleanup。文件头注释写停表前，与代码相反。ops.done 的返回值被丢弃，成败只看全局错误标志。"}
+];
+var board=document.getElementById("board"),btns=document.getElementById("btns");
+STEPS.forEach(function(s,i){var b=document.createElement("button");b.textContent="步 "+i;b.dataset.i=i;btns.appendChild(b);});
+function render(idx){var s=STEPS[idx],cells=document.querySelectorAll("td[class]");Array.prototype.forEach.call(cells,function(c){c.classList.remove("hl");if(c.classList.contains(s.cls))c.classList.add("hl");});
+board.innerHTML="<h3>"+s.title+"</h3><p>"+s.text+"</p>";document.getElementById("phase").textContent="步 "+idx;
+document.getElementById("prog").style.width=((idx+1)/STEPS.length*100)+"%";document.getElementById("counter").textContent=(idx+1)+" / "+STEPS.length;
+Array.prototype.forEach.call(btns.children,function(b,i){b.className=i===idx?"on":"";});}
+Array.prototype.forEach.call(btns.children,function(b){b.addEventListener("click",function(){render(+b.dataset.i);});});
+render(0);window.__viz={steps:STEPS.length,current:0,go:function(i){render(Math.max(0,Math.min(STEPS.length-1,i)));return this;},titles:STEPS.map(function(s){return s.title;})};
+</script></body></html>

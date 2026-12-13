@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>sequence-diagram：自定义命令往返</title>
+<!-- viz: project=sysbench feature=prepare-run
+     source: src/sb_lua.c#sb_lua_call_custom_command
+     source: src/lua/internal/sysbench.cmdline.lua#command_defined
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.seq{display:flex;gap:14px}.lane{flex:1}.lane h4{margin:0 0 8px;font-size:12px;color:#14705a;text-align:center;border-bottom:2px solid #cfe8de;padding-bottom:5px}
+.msg{border:1px solid #c9dcd6;border-radius:8px;padding:7px 10px;margin:22px 0;background:#fff;font-size:11.5px;text-align:center;transition:all .18s;min-height:44px}
+.msg code{font:11px ui-monospace,Consolas,monospace}.msg.hot{outline:2px solid #14705a;background:#e8f3ee}.msg.dim{opacity:.35}
+.bar{display:flex;gap:8px;align-items:center;margin:10px 0 4px}.track{flex:1;height:8px;background:#eef3f1;border-radius:5px;position:relative}.track i{position:absolute;left:0;top:0;bottom:0;background:#37735f;width:0}
+.board{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 13px;margin-top:10px;min-height:120px}
+.board h3{margin:0 0 6px;font-size:12.5px;color:#14705a}.board p{font-size:12px}
+.steps{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}.steps button{border:1px solid #c9dcd6;background:#fff;border-radius:6px;padding:5px 10px;cursor:pointer;font:11.5px inherit}
+.steps button.on{background:#14705a;color:#fff}.lbl{font-size:11px;color:var(--muted)}
+</style></head><body>
+<h2>自定义命令：先查表、再问并行、最后分发</h2>
+<div class="sub">OLTP 脚本登记 prepare/warmup 后，字面量分派被整条绕过。点按钮跟一遍往返。</div>
+<div class="seq">
+<div class="lane"><h4>main / C 侧</h4><div class="msg" id="m0"><code>sb_lua_custom_command_defined(cmdname)</code><br>→ sysbench.cmdline.command_defined</div><div class="msg" id="m2"><code>sb_lua_custom_command_parallel(name)</code><br>threads&gt;1 且标并行?</div><div class="msg" id="m4"><code>call_command(gstate)</code> 或线程组汇合<br>rc 收进退出码</div></div>
+<div class="lane"><h4>Lua 命令表</h4><div class="msg" id="m1">commands[name][1] 非空?<br>命中才算已定义</div><div class="msg" id="m3">commands[name][2] == PARALLEL_COMMAND?</div><div class="msg" id="m5"><code>commands[name][1]()</code><br>nil→真，其余→真值判定</div></div>
+</div>
+<div class="bar"><span class="lbl" id="phase">初始</span><div class="track"><i id="prog"></i></div><span class="lbl" id="counter"></span></div>
+<div class="board" id="board"></div><div class="steps" id="btns"></div>
+<script>
+var STEPS=[
+ {hot:"m0",title:"第0步：问定义",text:"C 侧先调 sb_lua_custom_command_defined，它跨到 Lua 调 sysbench.cmdline.command_defined(name)：判据是 commands 表存在、该键存在、第一项非空。内部脚本始终随解释器加载，这条函数缺失分支实际走不到；代码在该分支警告后返回真值 1。"},
+ {hot:"m1",title:"第1步：命中即接管",text:"OLTP 公共脚本把 prepare 登记成 {cmd_prepare, PARALLEL_COMMAND}，于是 prepare 命中这里，main 后面的字面量比对整个跳过——内置 prepare 语义被脚本单方面替换。"},
+ {hot:"m2",title:"第2步：问并行",text:"sb_lua_call_custom_command 再问 command_parallel：第二项是否等于 PARALLEL_COMMAND。标了并行且 sb_globals.threads 大于 1，才按线程数起一组工作线程。"},
+ {hot:"m3",title:"第3步：并行分发",text:"cmd_worker_thread 每线程建自己的解释器状态，调同一个命令函数。cmd_prepare 按 tid 对 tables 取模步进分表建表。线程返回码在汇合处被丢弃，只留日志。"},
+ {hot:"m4",title:"第4步：单线程直调",text:"不标并行或只有 1 个线程时，在全局解释器 gstate 上直接 call_custom_command：先导出选项到 sysbench.opt，再按名取出函数零参调用。"},
+ {hot:"m5",title:"第5步：结果归一",text:"call_command 的归一：函数返回 nil 算成功，返回真算成功，返回假算失败，再转成 EXIT_SUCCESS/EXIT_FAILURE 收进 rc。并行路径下单线程失败不一定传到这个 rc。"}
+];
+var board=document.getElementById("board"),btns=document.getElementById("btns");
+STEPS.forEach(function(s,i){var b=document.createElement("button");b.textContent="步 "+i;b.dataset.i=i;btns.appendChild(b);});
+function render(idx){var s=STEPS[idx];for(var i=0;i<6;i++){var c=document.getElementById("m"+i);c.className="msg"+(c.id===s.hot?" hot":" dim");}
+board.innerHTML="<h3>"+s.title+"</h3><p>"+s.text+"</p>";document.getElementById("phase").textContent="步 "+idx;
+document.getElementById("prog").style.width=((idx+1)/STEPS.length*100)+"%";document.getElementById("counter").textContent=(idx+1)+" / "+STEPS.length;
+Array.prototype.forEach.call(btns.children,function(b,i){b.className=i===idx?"on":"";});}
+Array.prototype.forEach.call(btns.children,function(b){b.addEventListener("click",function(){render(+b.dataset.i);});});
+render(0);window.__viz={steps:STEPS.length,current:0,go:function(i){render(Math.max(0,Math.min(STEPS.length-1,i)));return this;},titles:STEPS.map(function(s){return s.title;})};
+</script></body></html>
