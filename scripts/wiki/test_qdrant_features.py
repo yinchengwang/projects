@@ -133,7 +133,7 @@ class TestQdrantCoreCoverage(unittest.TestCase):
         "SegmentEntry", "ProxySegment", "HnswConfig", "GraphLayers", "FilteredScorer",
         "PlainVectorIndex", "QuantizationConfig", "ScalarQuantization",
         "ProductQuantization", "BinaryQuantization", "TurboQuant", "oversampling",
-        "rescore", "QuantizedVectors", "PayloadIndex", "estimate_filter",
+        "rescore", "QuantizedVectors", "PayloadIndex", "estimate_cardinality",
         "CardinalityEstimation", "Filter", "SparseVector", "PostingList", "BM25",
         "rrf_scoring", "Prefetch", "MultiVector", "ShardTransfer", "Resharding",
         "HashRing", "Replica", "IndexingOptimizer", "VacuumOptimizer",
