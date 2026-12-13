@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>四种访问模式在 incrementTopicEpochIfNeeded 内的分叉：谁放行、谁 fence、谁清场、谁排队</title>
+<!-- viz: project=pulsar feature=build-producer-and-add-topic-topic-epoch
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/AbstractTopic.java#incrementTopicEpochIfNeeded
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/AbstractTopic.java#handleTopicEpochForExclusiveProducer
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--hot:#176b55;--box:#eef4f2}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.n rect{stroke-width:1.3}.n text{font-size:10.5px}
+.n.box rect{fill:var(--box);stroke:#b8ccc6}.n.box text{fill:#173d37}
+.n.dec rect{fill:#fdf3e7;stroke:#d9b98a}.n.dec text{fill:#6b4f28}
+.n.ok rect{fill:#e4f1ea;stroke:#8fbfa8}.n.ok text{fill:#14513f;font-weight:700}
+.n.err rect{fill:#f8e8e4;stroke:#d9a99b}.n.err text{fill:#8d3b28;font-weight:700}
+.n.wait rect{fill:#fdf3e7;stroke:#d9b98a}.n.wait text{fill:#6b4f28;font-weight:700}
+.n.cur rect{stroke:var(--hot);stroke-width:2.4}
+.edge{fill:none;stroke:#a8c4be;stroke-width:1.3}.edge.hot{stroke:var(--hot);stroke-width:2.4}
+.elab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}.elab.hot{fill:var(--hot);font-weight:700}
+.controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid #e0e9e7;border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+.controls button:disabled{opacity:.4}.stepno{margin-left:auto;color:var(--muted);font-size:11.5px}.stepno b{color:#14705a}
+.explain{margin-top:11px;border:1px solid #e0e9e7;border-radius:9px;background:var(--paper);padding:11px 13px;min-height:96px}
+.explain .title{font-weight:700;color:#123f39}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .code{margin-top:7px;font-size:10.5px;font-family:Consolas,monospace;background:#fff;border:1px solid #e0e9e7;border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style></head><body>
+<h2>四种访问模式在 incrementTopicEpochIfNeeded 内的分叉：谁放行、谁 fence、谁清场、谁排队</h2>
+<div class="sub">整个 switch 在 lock.writeLock() 内一次看完：有没有独占者、有没有等待者、主题表空不空，只有这三谓词一起判。</div>
+<svg id="f" viewBox="0 0 880 500" role="img" aria-label="访问模式分叉流程图"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法</b>：橙色是判定，红色是拒绝终态，黄色是排队挂起，绿色是走 epoch 账。步进只高亮当前判定与它的出边。排队者接棒后还会依次走入表第二道闸与两次回包（ready=true 才算真正上线），那部分见正文第九步与第十一步。</div>
+<script>
+// 覆盖说明：正文第九步指出排队 producer 先后触发两次 producerCreated；第十一步的接棒三重前置（占位空、主题表空、poll 取到等待者）全过后，等待者经落盘改号再完成其 pending future 继续入表。本图最后一步只走到 epoch 判定，入表第二道闸与回包收尾按正文后续步骤理解，不在本图重复画出。
+var NODES=[
+ {id:"in",k:"box",x:340,y:14,w:200,h:36,t:"addProducer 三段式第二段"},
+ {id:"own",k:"dec",x:330,y:66,w:220,h:44,t:"checkTopicNsOwnership ?"},
+ {id:"mode",k:"dec",x:330,y:126,w:220,h:44,t:"producer.accessMode = ?"},
+ {id:"shared",k:"box",x:36,y:200,w:190,h:52,t:"Shared：无独占者？原样返回"},
+ {id:"excl",k:"box",x:252,y:200,w:190,h:52,t:"Exclusive：空才放行"},
+ {id:"wait",k:"box",x:468,y:200,w:190,h:52,t:"WaitForExclusive：有人则入队"},
+ {id:"fence",k:"box",x:684,y:200,w:180,h:52,t:"ExclusiveWithFencing：清场"},
+ {id:"busy",k:"err",x:36,y:300,w:190,h:44,t:"ProducerBusy（撞独占者）"},
+ {id:"fenced",k:"err",x:252,y:300,w:190,h:44,t:"ProducerFenced（立即拒绝）"},
+ {id:"queued",k:"wait",x:468,y:300,w:190,h:44,t:"ready=false 后挂起等待"},
+ {id:"epoch",k:"box",x:684,y:300,w:180,h:44,t:"清场后进 epoch 账"},
+ {id:"acct",k:"dec",x:300,y:368,w:280,h:44,t:"带回 epoch < 现值 ?"},
+ {id:"f2",k:"err",x:120,y:440,w:210,h:40,t:"ProducerFenced（账太小）"},
+ {id:"ok",k:"ok",x:520,y:440,w:240,h:40,t:"internalAddProducer 入表回包"}
+];
+var EDGES=[
+ {a:"in",b:"own"},{a:"own",b:"mode",l:"归属通过"},{a:"own",b:"busy",l:"不属本机",c:1},
+ {a:"mode",b:"shared",l:"Shared",c:1},{a:"mode",b:"excl",l:"Exclusive",c:1},{a:"mode",b:"wait",l:"WaitForExclusive",c:1},{a:"mode",b:"fence",l:"ExclusiveWithFencing",c:1},
+ {a:"shared",b:"epoch",l:"原样现值",c:1},{a:"excl",b:"epoch",l:"空才走",c:1},{a:"wait",b:"queued",l:"有人",c:1},{a:"wait",b:"epoch",l:"没人直达"},
+ {a:"fence",b:"epoch",l:"清场后"},{a:"excl",b:"fenced",l:"有人"},{a:"shared",b:"busy",l:"有独占者"},
+ {a:"epoch",b:"acct",c:1},{a:"acct",b:"f2",l:"是，过期"},{a:"acct",b:"ok",l:"否，放行"}
+];
+var STEPS=[
+ {n:"own",t:"先复查归属，再谈 epoch",b:"getTopic 时验过一遍，中间隔了配额与 schema 两段异步，这一段用 checkTopicNsOwnership 重新钉死。失败回 ServiceUnitNotReady，客户端重新 lookup。",c:"brokerService.checkTopicNsOwnership(getName())"},
+ {n:"mode",t:"写锁内一次 switch",b:"lock.writeLock() 包住整个 switch。 hasExclusiveProducer、waiting 非空、producers 空否 三个谓词必须在同一临界区一起看，否则两条链会双双获胜。",c:"switch (producer.getAccessMode())"},
+ {n:"shared",t:"Shared 是唯一不碰账的分支",b:"无独占者且无人排队就 completedFuture(topicEpoch) 原样返回，可能为空、也可能复用历史独占现值。有独占者就回 ProducerBusy 而非 Fenced——共享者无夺权意图。",c:"return CompletableFuture.completedFuture(topicEpoch);"},
+ {n:"excl",t:"Exclusive：先看占位，再看共享者",b:"已有独占者或有人排队就 ProducerFenced；主题表非空（共享者在写）同样 fence。两线全过才进 handleTopicEpochForExclusiveProducer。姿势：有人立刻走，绝不排队。",c:"new ProducerFencedException(\"Topic has existing shared producers\")"},
+ {n:"wait",t:"WaitForExclusive：先领假成功，再挂起",b:"抢不到就 pair(producer, 新future) 入队、立刻 complete 排队 future，ServerCnx 随即回 ready=false 解除客户端超时；主链挂在那个 pair future 上直到接棒。",c:"waitingExclusiveProducers.add(Pair.of(producer, future)); producerQueuedFuture.complete(null);"},
+ {n:"fence",t:"ExclusiveWithFencing：清场必须先于关人",b:"先整体清空等待队列并逐个 fence，再关主题表现任。顺序反过来，关掉现任会触发 promote，把排队第一个提上来与新任撞车。清完走同一本 epoch 账。",c:"waitingExclusiveProducersCopy.forEach(...); producers.forEach(p -> p.close(true));"}
+];
+var svg=document.getElementById("f"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(e){var a=byId(e.a),b=byId(e.b),dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+ if(!e.c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,m:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};var cx=(f.x+t.x)/2+60*(dx>=0?1:-1),cy=(f.y+t.y)/2;return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,m:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var cn=STEPS[cur].n,hot={};
+ EDGES.forEach(function(e,i){if(e.a===cn)hot[i]=true;});
+ EDGES.forEach(function(e,i){var g=geom(e);var p=el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")});if(!hot[i])p.setAttribute("stroke-dasharray","3 3");svg.appendChild(p);if(e.l)svg.appendChild(el("text",{x:g.m.x,y:g.m.y-4,"text-anchor":"middle","class":"elab"+(hot[i]?" hot":"")},e.l));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n "+n.k+(n.id===cn?" cur":"")});
+   if(n.k==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.t));}
+   else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));}
+   svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步 · '+s.t+'</div><div class="body">'+s.b+'</div><div class="code">'+s.c.replace(/</g,"&lt;")+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

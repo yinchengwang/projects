@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 Publication 携带的集合</title>
+<!-- viz: project=quivr_main feature=version-publication
+     source: internal/content/content.go#objects
+     source: internal/adapters/postgres/journal_preparation.go#insertPublicationVersion
+     source: internal/adapters/postgres/derivatives.go#insertVersionMedia
+     kind: collection-state
+     steps: 4 -->
+<style>
+:root{--ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;--accent:#2f6f8f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+.panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:7px;flex-wrap:wrap}
+.panel .hd b{font-size:11.5px;color:#123f39}.panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+.slots{display:flex;gap:4px;flex-wrap:wrap}
+.slot{border:1px solid #c9dcd6;border-radius:6px;background:#eef4f2;padding:6px 8px;font-size:10px;color:#5d716e;flex:1 1 90px;text-align:center}
+.slot b{display:block;font:11px Consolas,monospace;color:#14513f}
+.slot.reg{background:#dff0e3;border-color:#7fa671}.slot.pending{background:#fff;border-style:dashed;color:#9aa7b1}
+.slot.drop{background:#fdf0ec;border-color:#d98a70;color:#a85a40}
+.controls{display:flex;gap:7px;align-items:center;margin-top:10px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+button:hover{border-color:var(--accent);color:var(--accent)}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:92px}
+.explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.75}
+.explain .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}.note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>一袋 Publication：六个槽位，一次登记</h2>
+<div class="sub">上排是装箱单（事务外对象），下排是同事务登记的行。点「下一步」看登记顺序与丢弃规则。</div>
+<div id="panels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：全体文本 Part 共享同一个规范文本对象，只靠区间互相区分；BlobPart 的落行事实从 <code>verified_blobs</code> 取，不听 Manifest 声明；Derivative 只能挂在本 CTE 实际写成的 Part 行上——悬空派生自动丢弃。</div>
+<script>
+var PANELS=[
+ {hd:"装箱清单 · Publication（事务外已写对象）",meta:"objects + withMedia",slots:[
+   {k:"Normalized",v:"规范文本 Blob",c:"reg"},{k:"Manifest",v:"Manifest Blob",c:"reg"},
+   {k:"Parts[]",v:"区间 ×3",c:"reg"},{k:"BlobParts[]",v:"事实 ×2",c:"reg"},{k:"Derivatives[]",v:"派生 ×2",c:"reg"},{k:"Quarantine",v:"nil",c:"pending"}]},
+ {hd:"登记行 · content_blobs（按哈希去重）",meta:"insertPublicationBlobs",slots:[
+   {k:"blob(text)",v:"同哈希只一行",c:"reg"},{k:"blob(manifest)",v:"同哈希只一行",c:"reg"},{k:"blob(body)",v:"共享规范文本",c:"reg"}]},
+ {hd:"登记行 · record_versions + version_parts（同 CTE）",meta:"insertPublicationVersion",slots:[
+   {k:"record_versions",v:"一行 created",c:"reg"},{k:"part:body",v:"offset 0 len 812",c:"reg"},{k:"part:caption",v:"offset 813 len 96",c:"reg"},{k:"part:body-2",v:"offset 910 len 421",c:"reg"}]},
+ {hd:"登记行 · version_blob_parts → version_derivatives",meta:"insertVersionMedia",slots:[
+   {k:"bp:photo",v:"verified",c:"reg"},{k:"drv:photo/1024",v:"已挂行",c:"reg"},{k:"bp:scan",v:"未验证 → 丢弃",c:"drop"},{k:"drv:scan/thumb",v:"连带丢弃",c:"drop"}]}
+];
+var STEPS=[
+ {t:"看装箱单：字节已经在对象存储里",b:"Normalized 是全体文本 Part 拼成的规范文本对象，Parts 里每个条目记它在该对象里的字节区间，Blob 字段一律指向同一个 Normalized 对象。BlobParts 与 Derivatives 来自 blobParts(manifest) 与 withMedia 的媒体事实合并。",s:"objects: Normalized / Manifest / Parts / BlobParts / Derivatives"},
+ {t:"先登记 content_blobs：按哈希排序后去重插入",b:"insertPublicationBlobs 把三类 Blob 收齐，按 SHA-256 排序逐条 INSERT ... ON CONFLICT DO NOTHING，id 由 StableID(blob, org, sha256) 派生。同字节在任何文档里都是同一行，不同组织同哈希互不干扰。",s:"INSERT INTO content_blobs ... ON CONFLICT DO NOTHING"},
+ {t:"Version 与文本 Part 同 CTE 一次成型",b:"第一段插入 record_versions（冲突零行），第二段从 version 行 CROSS JOIN unnest 批量写 version_parts，区间取自装箱的 Pack。第一段零行时第二段一条不写，created 旗由此回答。",s:"WITH version AS (INSERT ... ON CONFLICT DO NOTHING) SELECT EXISTS(...)"},
+ {t:"媒体登记：验证 JOIN 决定生死",b:"insertVersionMedia 里 BlobPart 的类型与哈希从 verified_blobs 取，Derivative 只能 JOIN 本 CTE 写成的 blob_parts 行。未验证的 Part 落空，其 Derivative 连带丢弃。红格即本步被丢弃的组合。",s:"JOIN verified_blobs / JOIN blob_parts"}
+];
+function render(cur){
+  var host=document.getElementById("panels");host.innerHTML="";
+  PANELS.forEach(function(p){
+    var d=document.createElement("div");d.className="panel";
+    var slots=p.slots.map(function(s){return '<div class="slot '+s.c+'"><b>'+s.k+'</b>'+s.v+'</div>';}).join("");
+    d.innerHTML='<div class="hd"><b>'+p.hd+'</b><span>'+p.meta+'</span></div><div class="slots">'+slots+'</div>';
+    host.appendChild(d);
+  });
+  document.getElementById("cur").textContent=cur;
+  var st=STEPS[cur-1];
+  document.getElementById("explain").innerHTML='<div class="t">'+cur+'. '+st.t+'</div><div class="b">'+st.b+'</div><div class="s">'+st.s.replace(/</g,"&lt;")+'</div>';
+}
+var cur=1;
+document.getElementById("next").onclick=function(){cur=Math.min(4,cur+1);render(cur);};
+document.getElementById("prev").onclick=function(){cur=Math.max(1,cur-1);render(cur);};
+document.getElementById("reset").onclick=function(){cur=1;render(cur);};
+render(cur);
+window.__viz={panels:PANELS.length,go:function(n){cur=Math.max(1,Math.min(4,n));render(cur);return cur;},current:function(){return cur;}};
+</script>
+</body>
+</html>

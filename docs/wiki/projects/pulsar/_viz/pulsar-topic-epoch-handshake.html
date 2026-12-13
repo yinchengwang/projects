@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>addProducer 到 sendProducerSuccessResponse 的协商往返</title>
+<!-- viz: project=pulsar feature=build-producer-and-add-topic-topic-epoch
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/ServerCnx.java#buildProducerAndAddTopic
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/AbstractTopic.java#addProducer
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/persistent/PersistentTopic.java#setTopicEpoch
+     kind: sequence-diagram
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--act:#eef4f2;--act-line:#b8ccc6;--hot:#176b55;--msg:#8aa9a1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .act rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3}
+  .act text{font-size:11px;fill:#173d37;font-weight:600}
+  .life{stroke:#cfded9;stroke-width:1;stroke-dasharray:4 4}
+  .msg{stroke:var(--msg);stroke-width:1.4;fill:none}.msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg.lab{font-size:10px;fill:#6d817d;font-family:Consolas,monospace}.msg.lab.hot{fill:var(--hot);font-weight:700}
+  .glow{fill:none;stroke:#79c7a9;stroke-width:7;opacity:0;stroke-linecap:round}.glow.on{opacity:.28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .code{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;white-space:pre-wrap}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>独占 producer 的协商往返：先算 epoch、再落盘、最后入表回包</h2>
+<div class="sub">深色那条是本步动作。关键顺序：epoch 在写锁里先占位，落盘完成才回填 topic 现值，入表成功才回 ready=true。</div>
+<svg id="seq" viewBox="0 0 880 470" role="img" aria-label="topicEpoch 协商时序图"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：排队 producer 会在第 3 步后额外收到一条 ready=false 的响应（走 producerQueuedFuture），本图只画直达上线路径；排队分支看流程图那张。</div>
+<script>
+var ACTORS=[
+  {id:"cli",label:"客户端",x:90},
+  {id:"cnx",label:"ServerCnx",x:300,sub:"buildProducerAndAddTopic"},
+  {id:"abs",label:"AbstractTopic",x:520,sub:"addProducer"},
+  {id:"pers",label:"PersistentTopic",x:740,sub:"setTopicEpoch / ledger"}
+];
+var BOT=440;
+var MSGS=[
+  {step:0,from:"cli",to:"cnx",y:92,dir:"req",label:"CommandProducer{producer_access_mode, topic_epoch?}",note:"第一次留空，之后每次重连都带上次响应里的 topic_epoch。access_mode 决定走哪条分支。",code:"producer_access_mode = 10, topic_epoch = 11 (PulsarApi.proto)"},
+  {step:1,from:"cnx",to:"cnx",y:130,dir:"self",label:"复查 producerFuture + new Producer(...) + new producerQueuedFuture",note:"已异常就摘坑返回，不建 Producer。复查通过才构造对象并新建排队信号灯 future。",code:"if (producerFuture.isCompletedExceptionally()) { producers.remove(...); return; }"},
+  {step:2,from:"cnx",to:"abs",y:172,dir:"req",label:"topic.addProducer(producer, producerQueuedFuture)",note:"第二段归属复查在 AbstractTopic 内，之后才进 epoch 协商。排队 future 在这里被主题侧持有。",code:"CompletableFuture<Optional<Long>> addProducer(Producer, CompletableFuture<Void>)"},
+  {step:3,from:"abs",to:"abs",y:214,dir:"self",label:"checkTopicNsOwnership -> incrementTopicEpochIfNeeded (writeLock)",note:"归属复查后拿写锁按四模式分叉。独占类进 handleTopicEpochForExclusiveProducer：先比大小、再占位。",code:"lock.writeLock().lock(); switch (producer.getAccessMode()) { ... }"},
+  {step:4,from:"abs",to:"pers",y:258,dir:"req",label:"setTopicEpoch(newEpoch) / incrementTopicEpoch(current)",note:"带回 epoch 就原值重写，没带就现值加一。持久 topic 把结果写进 ledger 属性 pulsar.topic.epoch。",code:"ledger.asyncSetProperty(TOPIC_EPOCH_PROPERTY_NAME, String.valueOf(newEpoch), ...)"},
+  {step:5,from:"abs",to:"abs",y:300,dir:"self",label:"internalAddProducer: 第二道闸 + producers.putIfAbsent(name)",note:"非 Shared 且占位不是我立刻 fence。落盘与入表之间易手的人，在此被挡下。入表失败再由 whenComplete 回滚占位。",code:"if (accessMode != Shared && exclusiveProducer != producer) failedFuture(ProducerFenced)"},
+  {step:6,from:"abs",to:"cnx",y:344,dir:"resp",label:"CompletableFuture<Optional<Long>> newTopicEpoch",note:"epoch 原样透传回 ServerCnx。Shared 拿到的就是现值本身，可能是空。",code:"return producerEpoch; // thenApply 透传"},
+  {step:7,from:"cnx",to:"cli",y:388,dir:"resp",label:"sendProducerSuccessResponse(..., newTopicEpoch, ready=true)",note:"先看 isActive 与 complete() 返回值都通过才回包。客户端无条件存下新 epoch，供下次重连对账。",code:"commandSender.sendProducerSuccessResponse(requestId, ..., newTopicEpoch, true)"}
+];
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<ACTORS.length;i++)if(ACTORS[i].id===id)return ACTORS[i];return null;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  ACTORS.forEach(function(a){var w=a.sub?170:120,g=el("g",{"class":"act"});
+    g.appendChild(el("rect",{x:a.x-w/2,y:20,width:w,height:a.sub?34:26,rx:6}));
+    g.appendChild(el("text",{x:a.x,y:a.sub?33:38,"text-anchor":"middle"},a.label));
+    if(a.sub)g.appendChild(el("text",{x:a.x,y:47,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},a.sub));
+    svg.appendChild(g);svg.appendChild(el("line",{x1:a.x,y1:56,x2:a.x,y2:BOT,"class":"life"}));});
+  MSGS.forEach(function(m){var hot=m.step===cur;
+    if(m.dir==="self"){var a=byId(m.from),x1=a.x-46,x2=a.x+46;
+      svg.appendChild(el("path",{d:"M"+x1+","+m.y+" L"+x2+","+m.y,"class":"glow"+(hot?" on":"")}));
+      svg.appendChild(el("path",{d:"M"+x1+","+m.y+" L"+x2+","+m.y+" L"+(x1+12)+","+(m.y-5)+" M"+x1+","+m.y+" L"+(x1+12)+","+(m.y+5),"class":"msg"+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:a.x+56,y:m.y+3.5,"class":"msg lab"+(hot?" hot":"")},m.label));return;}
+    var f=byId(m.from),t=byId(m.to),s=t.x>f.x?1:-1,x1=f.x,x2=t.x-s*6;
+    svg.appendChild(el("path",{d:"M"+x1+","+m.y+" L"+x2+","+m.y,"class":"glow"+(hot?" on":"")}));
+    var p=el("path",{d:"M"+x1+","+m.y+" L"+x2+","+m.y+" M"+x2+","+m.y+" L"+(x2-s*9)+","+(m.y-5)+" M"+x2+","+m.y+" L"+(x2-s*9)+","+(m.y+5),"class":"msg"+(hot?" hot":"")});
+    if(!hot)p.setAttribute("stroke-dasharray","4 4");svg.appendChild(p);
+    svg.appendChild(el("text",{x:(x1+x2)/2,y:m.y-6,"text-anchor":"middle","class":"msg lab"+(hot?" hot":"")},m.label));});
+  var s=MSGS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步 · '+s.label+'</div><div class="body">'+s.note+'</div><div class="code">'+s.code.replace(/</g,"&lt;")+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=MSGS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===MSGS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<MSGS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,messages:MSGS,set:function(i){cur=Math.max(0,Math.min(MSGS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

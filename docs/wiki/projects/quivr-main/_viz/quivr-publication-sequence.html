@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Work 取件到发布提交的往返</title>
+<!-- viz: project=quivr_main feature=version-publication
+     source: internal/content/content.go#Materialize
+     source: internal/adapters/postgres/content.go#preparePublication
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+:root{--ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;--accent:#2f6f8f;--hot:#d98346;--ok:#3f8f6a}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.lanes{display:flex;gap:10px}.lane{flex:1;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 11px;min-height:330px}
+.lane h3{font-size:11.5px;margin:0 0 8px;color:#3a4952}.lane.out{background:#fff;border-color:#d9e6dd}
+.step{border:1px solid var(--line);border-radius:7px;background:#fff;padding:7px 9px;margin-bottom:7px;font-size:11px;opacity:.42;transition:.2s}
+.step.live{opacity:1;border-color:var(--accent);box-shadow:0 0 0 2px rgba(47,111,143,.15)}
+.step.done{opacity:.95;border-color:#bcd6c4;background:#f3faf5}
+.step b{color:#1d4a5f}.step .tag{float:right;font:9.5px Consolas,monospace;color:var(--muted)}
+.controls{display:flex;gap:7px;align-items:center;margin-top:12px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+button:hover{border-color:var(--accent);color:var(--accent)}button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:92px}
+.explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.75}
+.explain .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}.note b{color:#5b6b76}
+.arrow{display:flex;align-items:center;font-size:18px;color:#b9c3cc}
+</style>
+</head>
+<body>
+<h2>事务外写对象，事务内试插与复核：六步走到提交</h2>
+<div class="sub">左列在事务外做重活，右列是 <b>Publish</b> 的一个 PostgreSQL 事务。点「下一步」逐步推进。</div>
+<div class="lanes">
+  <div class="lane"><h3>事务外 · Materialize / objects</h3><div id="left"></div></div>
+  <div class="arrow">&#8594;</div>
+  <div class="lane out"><h3>事务内 · Publish / preparePublication</h3><div id="right"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">0</b> / 6 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：对象字节在事务外就已落对象存储，事务里只登记键与哈希。试插在 savepoint 里做草稿，栅栏重读（<code>FOR UPDATE OF rc</code>）之后才裁决 <code>created/duplicate/conflict</code>，三结局同批落 Receipt 与事件，一并提交或一并回滚。</div>
+<script>
+var STEPS=[
+ {side:"left",tag:"Work",t:"取工单并标 running",b:"Work(ctx,org,receiptID) 一次 JOIN 读出预约行；已 resolved 直接返回成功。未终结先 Progress 为 running。工单只回答要发布什么，不回答发布后算不算数。",s:"MaterializationStore.Work + state=='resolved'"},
+ {side:"left",tag:"objects",t:"并发写规范文本与 Manifest 对象",b:"normalizedBytes 拼全体文本 Part 并记区间；Manifest JSON 与规范文本并发 Blobs.Put。任一失败只标 retrying，事务永不开始。",s:"normalizedBytes + Blobs.Put"},
+ {side:"right",tag:"Publish",t:"入口分道：入组或直连",b:"Quarantine 为空先试 EnqueueIngestion 入组；隔离发布跳过入组直连单事务。直连由 publishAttempt 开事务并调 preparePublication。",s:"Publish -> EnqueueIngestion / retryJournalWrite"},
+ {side:"right",tag:"savepoint",t:"预读后在 savepoint 试插",b:"先锁路由与 Record，再预读 guard。仅当 reserved==digest 且未 withdrawn 且 Version 不存在，才在 prepareJournal 的子事务里 insertPublicationVersion 试写，草稿未提交。",s:"prepareJournal + insertPublicationVersion"},
+ {side:"right",tag:"finish",t:"栅栏重读，算三结局",b:"FOR UPDATE OF rc 重读四值。冲突则回滚 savepoint 并重读；三结局：created 发 materialized，duplicate 不重写，conflict 以 source_revision_conflict 终结。",s:"read(true) + errJournalReplay / ErrGenerationChanged"},
+ {side:"right",tag:"commit",t:"同批下行并提交",b:"Receipt resolved、receipt.resolved 事件、队列观测同批发出；按需同事务 queueServingProjection 入队。publishAttempt 提交，全部一次可见。",s:"tx.Commit(ctx)"}
+];
+function render(cur){
+  var L=document.getElementById("left"),R=document.getElementById("right");L.innerHTML="";R.innerHTML="";
+  STEPS.forEach(function(st,i){
+    var d=document.createElement("div");d.className="step"+(i<cur-1?" done":i===cur-1?" live":"");
+    d.innerHTML='<span class="tag">'+st.tag+'</span><b>'+st.t+'</b>';
+    (st.side==="left"?L:R).appendChild(d);
+  });
+  document.getElementById("cur").textContent=cur;
+  var ex=document.getElementById("explain");
+  if(cur===0){ex.innerHTML='<div class="t">还没开始</div><div class="b">点「下一步」从取工单开始。</div>';return;}
+  var st=STEPS[cur-1];
+  ex.innerHTML='<div class="t">'+cur+'. '+st.t+'</div><div class="b">'+st.b+'</div><div class="s">'+st.s.replace(/</g,"&lt;")+'</div>';
+}
+var cur=1;
+document.getElementById("next").onclick=function(){cur=Math.min(6,cur+1);render(cur);};
+document.getElementById("prev").onclick=function(){cur=Math.max(1,cur-1);render(cur);};
+document.getElementById("reset").onclick=function(){cur=1;render(cur);};
+render(cur);
+window.__viz={steps:STEPS.length,go:function(n){cur=Math.max(1,Math.min(6,n));render(cur);return cur;},current:function(){return cur;}};
+</script>
+</body>
+</html>

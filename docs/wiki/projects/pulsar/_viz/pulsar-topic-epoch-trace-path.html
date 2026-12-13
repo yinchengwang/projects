@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>topicEpoch 从客户端字段出发、经 Producer 与 topic 对账、落 ledger 属性、再随响应回客户端的完整轨迹</title>
+<!-- viz: project=pulsar feature=build-producer-and-add-topic-topic-epoch
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/AbstractTopic.java#handleTopicEpochForExclusiveProducer
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/persistent/PersistentTopic.java#setTopicEpoch
+     source: pulsar-common/src/main/java/org/apache/pulsar/common/protocol/Commands.java#newProducerSuccessCommand
+     kind: trace-path
+     steps: 6 -->
+<style>
+:root{--muted:#728182;--hot:#176b55;--paper:#f7faf9}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:#1b2f31;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.row{display:flex;align-items:center;gap:10px;margin:9px 0}
+.node{flex:0 0 210px;border:1.5px solid #b8ccc6;background:#eef4f2;border-radius:9px;padding:8px 10px}
+.node .t{font-weight:700;font-size:12px;color:#123f39}.node .d{font-size:11px;color:#3c5250}
+.node.on{border-color:var(--hot);background:#e4f1ea;box-shadow:0 0 0 2px rgba(23,107,85,.25)}
+.node.done{border-color:#8fbfa8;background:#f4faf7}
+.node.skip{opacity:.45;border-style:dashed}
+.arrow{font-size:16px;color:#8aa9a1;flex:0 0 26px;text-align:center}
+.arrow.on{color:var(--hot);font-weight:700}
+.val{font-family:Consolas,monospace;font-size:11px;background:#f7faf9;border:1px solid #e0e9e7;border-radius:6px;padding:2px 6px}
+.controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.controls button,.modes button{font:inherit;font-size:11.5px;border:1px solid #e0e9e7;border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+.controls button:hover,.modes button:hover{border-color:#bfe4d7;color:var(--hot)}
+.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+.controls button:disabled{opacity:.4}
+.modes{display:flex;gap:6px;margin-left:auto}.modes button.active{background:#e4f1ea;border-color:#8fbfa8;color:#14513f;font-weight:700}
+.stepno{font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a}
+.explain{margin-top:11px;border:1px solid #e0e9e7;border-radius:9px;background:var(--paper);padding:11px 13px;min-height:96px}
+.explain .title{font-weight:700;color:#123f39}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .code{margin-top:7px;font-size:10.5px;font-family:Consolas,monospace;background:#fff;border:1px solid #e0e9e7;border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style></head><body>
+<h2>topicEpoch 从客户端字段出发、经 Producer 与 topic 对账、落 ledger 属性、再随响应回客户端的完整轨迹</h2>
+<div class="sub">选一条轨迹：能直达、要排队、或被对账挡下。虚线框表示这条轨迹跳过了那一站。</div>
+<div id="track"></div>
+<div class="controls">
+<button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+<div class="modes">
+<button data-mode="direct" class="active">直达上线</button>
+<button data-mode="queued">排队接棒</button>
+<button data-mode="fenced">过期被拦</button>
+</div>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：服务端 topic 字段是唯一权威；客户端字段只是随每次响应无条件刷新的一份副本。排队轨迹里 ready=false 那条响应不会覆盖它。</div>
+<script>
+var STATIONS=[
+ {id:"cli",t:"客户端字段",d:"ProducerImpl.topicEpoch，下次建连回带",v:"0（示例）"},
+ {id:"prod",t:"ServerCnx / Producer",d:"topicEpoch 进 Producer 对象，accessMode 一并收下",v:"Optional[0]"},
+ {id:"acct",t:"handleTopicEpoch 比大小",d:"0 < 现值则 fence；相等或更大放行",v:"放行 → 占位"},
+ {id:"ledger",t:"落 ledger 属性",d:"asyncSetProperty(pulsar.topic.epoch)",v:"\"1\""},
+ {id:"resp",t:"CommandProducerSuccess",d:"topic_epoch=1, producer_ready=true",v:"newTopicEpoch"},
+ {id:"back",t:"客户端存新值",d:"topicEpoch = response.topicEpoch，下次再带",v:"1"}
+];
+var MODES={
+ direct:{label:"直达上线",title:"直达：空 topic 的独占建连",body:"客户端带旧号或空号到场，账上放行，先占 exclusiveProducer 再递增落盘，入表成功把新号写回响应。客户端无条件存下，下下次重连继续对账。",visited:[0,1,1,1,1,1],code:"topicEpoch = response.getTopicEpoch(); // ProducerImpl 成功回调无条件赋值"},
+ queued:{label:"排队接棒",title:"排队：先领 ready=false，再等接棒改号",body:"入队瞬间排队 future 完成、回 ready=false 且 epoch 为空，客户端只 markAsResponded 不改字段。现任退场后 promote 才递增落盘、把新号随 ready=true 送回来。",visited:[0,1,0,1,1,1],code:"producerQueuedFuture.complete(null); // -> producer_ready=false, epoch 空"},
+ fenced:{label:"过期被拦",title:"被拦：小号撞见大账本",body:"带回的 0 小于主题现值 1，在 handleTopicEpochForExclusiveProducer 第一道大小比较就失败，根本走不到落盘与回包。客户端收到 ProducerFenced 应关掉旧 producer 重建，绝不原样重试。",visited:[0,1,1,0,0,0],code:"new ProducerFencedException(\"Topic epoch has already moved...\")"}
+};
+var STEPS=[
+ {title:"出发：客户端把上次的号带回来",body:"首次建连为空，之后每次重连都带上次响应里的数字。这是整条轨迹里唯一由客户端决定的输入，服务端从不假设它存在。",code:"Optional<Long> topicEpoch = cmdProducer.hasTopicEpoch() ? Optional.of(...) : Optional.empty();"},
+ {title:"进入服务端：号住进 Producer 字段",body:"buildProducerAndAddTopic 构造 Producer 时把 accessMode 与回带 epoch 一并收下。Shared 路径根本不读这个字段——对账只发生在独占类路径。",code:"this.topicEpoch = topicEpoch; this.accessMode = accessMode;"},
+ {title:"对账：大小决定生死",body:"严格小于现值就 fence；相等（同一个人）或大于（账本落后）都放行。位子有人时 Exclusive 在前一关就已 fence，走到这里说明题面已空、只剩账本问题。",code:"producer.getTopicEpoch().get() < topicEpoch.orElse(-1L)"},
+ {title:"落账：现值加一或原值重写",body:"没带号就 incrementTopicEpoch（空从 0 起），带了号就 setTopicEpoch 原值重写以便落盘对齐。持久 topic 写 ledger 属性、非持久只改内存，契约只认递增与原值。",code:"ledger.asyncSetProperty(TOPIC_EPOCH_PROPERTY_NAME, String.valueOf(newEpoch), ...)"},
+ {title:"回包：新号随成功响应发回",body:"入表成功且连接还在、主 future 抢到完成权，才发带新号的 ready=true。排队者先收到一条空号 ready=false，真正的号要等接棒后的这一条。",code:"sendProducerSuccessResponse(requestId, ..., newTopicEpoch, true)"},
+ {title:"归位：客户端存下新副本",body:"ProducerImpl 在 synchronized 块里无条件 topicEpoch = response.getTopicEpoch()。轨迹到此闭环——下一次重连，同一个数字又从客户端字段出发。",code:"topicEpoch = response.getTopicEpoch();"}
+];
+var mode="direct",cur=0,track=document.getElementById("track");
+function render(){
+  var visited=MODES[mode].visited;
+  track.innerHTML="";
+  STATIONS.forEach(function(s,i){
+    var row=document.createElement("div");row.className="row";
+    var visitedNow=visited[i]===1, isCur=i===cur;
+    var cls="node"+(isCur?" on":(!visitedNow?" skip":(i<cur?" done":"")));
+    row.innerHTML='<div class="'+cls+'"><div class="t">'+s.t+'</div><div class="d">'+s.d+'</div></div><div class="val">'+s.v+'</div>'+(i<STATIONS.length-1?'<div class="arrow'+(i>=cur?"":" on")+'">➜</div>':'<span class="arrow">↩ 下次重连</span>');
+    track.appendChild(row);
+  });
+  var st=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步 · '+st.title+'（'+MODES[mode].label+'）</div><div class="body">'+st.body+'</div><div class="code">'+st.code.replace(/</g,"&lt;")+'</div><div class="body" style="margin-top:6px">'+MODES[mode].body+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+  Array.prototype.forEach.call(document.querySelectorAll(".modes button"),function(b){b.classList.toggle("active",b.getAttribute("data-mode")===mode);});
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;mode="direct";render();};
+Array.prototype.forEach.call(document.querySelectorAll(".modes button"),function(b){b.addEventListener("click",function(){mode=b.getAttribute("data-mode");render();});});
+render();
+window.__viz={stations:STATIONS,modes:MODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;},setMode:function(m){mode=m;render();},getMode:function(){return mode;}};
+</script></body></html>

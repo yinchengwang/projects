@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>有无存活 producer 时的 epoch 变化</title>
+<!-- viz: project=pulsar feature=build-producer-and-add-topic-topic-epoch
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/AbstractTopic.java#incrementTopicEpochIfNeeded
+     source: pulsar-broker/src/main/java/org/apache/pulsar/broker/service/persistent/PersistentTopic.java#incrementTopicEpoch
+     kind: state-diff
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--hot:#176b55;--ok:#e4f1ea;--ok-l:#8fbfa8;--warn:#fdf3e7;--warn-l:#d9b98a;--err:#f8e8e4;--err-l:#d9a99b;--grid:#eef4f2}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.panels{display:flex;gap:16px;flex-wrap:wrap}.panel{flex:1 1 340px;min-width:320px;border:1px solid var(--line);border-radius:9px;padding:12px;background:#fff}
+.panel h3{font-size:12px;margin:0 0 8px;color:#123f39}.kbd{font-family:Consolas,monospace;font-size:11px;background:var(--grid);border-radius:4px;padding:1px 5px}
+table{width:100%;border-collapse:collapse;font-size:11.5px}th,td{border:1px solid var(--line);padding:6px 8px;text-align:left}th{background:var(--grid);color:#3c5250}
+.tag{display:inline-block;border-radius:9px;font-size:10px;padding:1px 7px;border:1px solid}.t-ok{background:var(--ok);border-color:var(--ok-l);color:#14513f}.t-warn{background:var(--warn);border-color:var(--warn-l);color:#7a5a2c}.t-err{background:var(--err);border-color:var(--err-l);color:#8d3b28}
+.arrow{text-align:center;font-size:18px;color:var(--hot);margin:2px 0}
+.changed td{background:#f0f8f4;font-weight:600}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--hot)}.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:110px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .code{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}.note b{color:#5d716e}
+</style></head><body>
+<h2>epoch 只在独占易手时变，共享与无主时原样停住</h2>
+<div class="sub">每一步给一个局面：左边是动手前，右边是动手后。绿色行是本步真正改了的值，红色是被拒绝的路径。</div>
+<div class="panels">
+<div class="panel"><h3>动手前</h3><table id="before"></table></div>
+<div style="align-self:center;font-size:22px;color:#176b55">➜</div>
+<div class="panel"><h3>动手后</h3><table id="after"></table></div>
+</div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法</b>：topicEpoch 空按 -1 理解，首个独占递增到 0。只有空 topic 才真递增；有存活独占者时 Exclusive 直接 fence，根本走不到递增。</div>
+<script>
+var COLS=["topicEpoch","exclusiveProducer","waiting队列","producers表"];
+var SCEN=[
+ {name:"初始空 topic",vals:["empty","—","empty","empty"]},
+ {name:"Shared 加入（无独占者）",vals:["empty（原样返回）","—","empty","shared×N"]},
+ {name:"首个 Exclusive（空 topic）",vals:["0（递增并落盘）","第一代","empty","第一代"]},
+ {name:"第二代 ExclusiveWithFencing 夺位",vals:["1（递增并落盘）","第二代","empty（被清）","第二代"]},
+ {name:"老一代带 0 重连（空位子时）",vals:["1（拒绝，不改）","—","empty","empty"]}
+];
+var STEPS=[
+ {i:0,title:"起点：从未有过独占者",body:"ledger 属性还没有 pulsar.topic.epoch，topicEpoch 为空，主题表与等待队列全空。此时进来的是谁，决定了账本是否被第一次打开。",code:"topicEpoch = Optional.empty()  // AbstractTopic 字段初值",changed:[]},
+ {i:1,title:"Shared：原样返回现值，数字一动不动",body:"没有独占者也没有等待者，Shared 直接 completedFuture(topicEpoch)。几十个共享 producer 建连，epoch 仍是空；响应通常不写 topic_epoch。",code:"return CompletableFuture.completedFuture(topicEpoch);",changed:[3],note:"Shared"},
+ {i:2,title:"首个 Exclusive：只有空 topic 才递增到 0",body:"两道拒绝线全过（无占位、无共享者）才进 handleTopicEpochForExclusiveProducer：先把 exclusiveProducer 指向自己，再 incrementTopicEpoch(empty) 得 0 并 asyncSetProperty 落盘。",code:"future = incrementTopicEpoch(topicEpoch); // orElse(-1L) + 1",changed:[0,1,3],note:"Exclusive"},
+ {i:3,title:"ExclusiveWithFencing：先清场关人，再递增到 1",body:"清场顺序是先拷出等待队列并清空、逐个 fence 掉等待者，再关主题表现任。清完才走同一条独占账：占位=新任，递增 0→1 落盘。",code:"waitingExclusiveProducersCopy.forEach(... completeExceptionally(ProducerFencedException)); producer.close(true);",changed:[0,1,2,3],note:"Fencing"},
+ {i:4,title:"老一代回归：带 0 对账 1，被大小比较 fence",body:"位子已空时前两道线全过，最后在 handleTopicEpochForExclusiveProducer 拿 0 < 1 判过期。相等放行（还是同一个人）、大于放行（按其号重写），只有严格小于才出局。",code:"producer.getTopicEpoch().get() < topicEpoch.orElse(-1L) -> ProducerFencedException",changed:[],note:"Fenced"}
+];
+var cur=0;
+function tag(s){if(s.indexOf("拒绝")>=0||s.indexOf("被清")>=0)return "t-err";if(s.indexOf("原样")>=0)return "t-warn";return "t-ok";}
+function table(vals,changed){
+  var h="<tr><th>字段</th><th>值</th></tr>";
+  vals.forEach(function(v,i){h+='<tr'+(changed.indexOf(i)>=0?' class="changed"':'')+'><td class="kbd">'+COLS[i]+'</td><td>'+v+(changed.indexOf(i)>=0?' <span class="tag t-ok">改</span>':'')+'</td></tr>';});
+  return h;
+}
+function render(){
+  var s=STEPS[cur],sc=SCEN[s.i];
+  document.getElementById("before").innerHTML=table(s.i===0?sc.vals:SCEN[s.i-1].vals,[]);
+  // after: show scenario with step note
+  var after=table(sc.vals,s.changed);
+  document.getElementById("after").innerHTML=after;
+  document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步 · '+s.title+'</div><div class="body">'+s.body+'</div><div class="code">'+s.code.replace(/</g,"&lt;")+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={scenarios:SCEN,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

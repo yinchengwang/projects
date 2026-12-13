@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一偏移索引两个向量</title>
+<!-- viz: project=hyrise feature=value-segment-n-u-l-l
+     source: src/lib/storage/value_segment.hpp#_values
+     source: src/lib/storage/value_segment.hpp#_null_values
+     source: src/lib/storage/value_segment.cpp#ValueSegment<T>::resize
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--val:#cfe8de;--valnull:#f0d9a8;--bit0:#eef4f2;--bit1:#cbb6e6;--accent:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .lbl{font:11px Consolas,monospace;color:#5d716e;margin-bottom:3px}
+  .strip{display:flex;gap:2px;height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{flex:1;display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#2c4a44;position:relative;transition:background .12s}
+  .cell.v{background:var(--val)}
+  .cell.vn{background:var(--valnull)}
+  .cell.b0{background:var(--bit0)}
+  .cell.b1{background:var(--bit1);font-weight:700}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);z-index:2}
+  .cap{font-size:10.5px;color:#8a9a98;margin-top:2px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .legend{display:flex;gap:12px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .sw{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6;vertical-align:-2px;margin-right:3px}
+</style>
+</head>
+<body>
+<h2>偏移 2 在哪：同一个下标，两个向量的两个槽</h2>
+<div class="sub">可空 <code>int32_t</code> 段的三行样本：第 3 行是 NULL。值向量里它是一个普通的 0，位图里它是一个 true——必须合看。</div>
+<div class="row"><div class="lbl">_values（pmr_vector&lt;int32_t&gt;）</div><div class="strip" id="vals"></div><div class="cap">长度 = size()；NULL 行放 T{} = 0 占位</div></div>
+<div class="row"><div class="lbl">_null_values（pmr_vector&lt;bool&gt;，可选）</div><div class="strip" id="bits"></div><div class="cap">true = 这一行是 NULL；与 _values 同长、同偏移</div></div>
+<div class="legend">
+  <span><i class="sw" style="background:var(--val)"></i>真实值</span>
+  <span><i class="sw" style="background:var(--valnull)"></i>NULL 行的值槽（T{} 占位）</span>
+  <span><i class="sw" style="background:var(--bit0)"></i>位图 0</span>
+  <span><i class="sw" style="background:var(--bit1)"></i>位图 1 = NULL</span>
+  <span><i class="sw" style="background:#fff;box-shadow:inset 0 0 0 2px var(--hot)"></i>当前步的偏移</span>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span style="font-size:11.5px;color:#728182">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：两个向量长度永远相等，靠的是每次变长都双改——<code>resize</code> 与 <code>append</code> 皆然。偏移不存在"值有但位没有"的状态。</div>
+<script>
+var VALS=[85,0,17,0,93,61];
+var NULLS=[false,false,false,true,false,false];
+var HOTOFF=[null,0,2,3];
+var STEPS=[
+ {title:"先认清两条轨道各管什么",body:"上排是真值，下排是状态。同一列下标 i 同时指向两排的第 i 个槽：值的含义由位图说了算。位图为 0 时，值槽里的数字就是这一行的分数；位图为 1 时，值槽里的数字只是占位（填了 T{}）。",sym:"_values[i] 与 (*_null_values)[i]，同一 i",off:null},
+ {title:"偏移 0：真值 85，位图 0",body:"读这一行时，is_nullable() 为真但位图为假，走值分支。operator[] 返回变体 85，get() 直接返回 85，get_typed_value() 返回 optional(85)。",sym:"is_nullable() && (*_null_values)[0] == false → 读值",off:0},
+ {title:"偏移 2：真值 0，位图 0——一个货真价实的零分",body:"值槽是 0，但位图也是 0，所以这是考了零分，不是缺考。只看值向量会把它和缺考混为一谈；只看位图又不知道分是多少。两个向量合起来才完整。",sym:"value=0, is_null=false → get()=0，get_typed_value()=optional(0)",off:2},
+ {title:"偏移 3：真值 0，位图 1——缺考，分数不作数",body:"值槽同样是 0，但位图是 1。operator[] 返回 NULL_VALUE，is_null() 返回 true，get() 在此 Assert 失败，get_typed_value() 返回空 optional。值槽里的 0 从头到尾没有被当作分数读过。",sym:"is_nullable() && (*_null_values)[3] == true → NULL 分支",off:3}
+];
+var cur=0;
+function renderStrip(id,items,clsFn,off){
+ var el=document.getElementById(id); el.innerHTML="";
+ items.forEach(function(v,i){
+  var d=document.createElement("div");
+  d.className="cell "+clsFn(v,i)+(off===i?" hot":"");
+  d.textContent=typeof v==="boolean"?(v?"1":"0"):String(v);
+  d.title="偏移 "+i;
+  el.appendChild(d);
+ });
+}
+function render(){
+ var s=STEPS[cur];
+ renderStrip("vals",VALS,function(v,i){return NULLS[i]?"vn":"v";},s.off);
+ renderStrip("bits",NULLS,function(v){return v?"b1":"b0";},s.off);
+ var e=document.getElementById("explain");
+ e.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={values:VALS,nulls:NULLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

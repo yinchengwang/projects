@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>发布前后 Availability 与 Processing</title>
+<!-- viz: project=quivr_main feature=version-publication
+     source: internal/adapters/postgres/versions.go#VersionStatus
+     source: internal/adapters/postgres/journal_preparation.go#insertPublicationVersion
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#20262d;--muted:#75808c;--line:#e2e7ec;--bg:#fff;--paper:#f7f9fb;--accent:#2f6f8f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.toolbar{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3a4952;cursor:pointer}
+button:hover{border-color:var(--accent);color:var(--accent)}button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.hint{margin-left:auto;font-size:10.5px;color:#8b969f}
+.panes{display:flex;gap:12px;align-items:stretch}
+.pane{flex:1;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:9px 11px}
+.pane h3{font-size:11.5px;margin:0 0 7px;color:#3a4952}.pane .tag{font:9.5px Consolas,monospace;color:var(--muted);float:right}
+table{border-collapse:collapse;width:100%;font-size:11px;table-layout:fixed}
+th,td{border:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top;background:#fff;word-break:break-all}
+th{background:#f0f4f7;font-weight:700;font-size:10px;color:#3a4952}
+td.f{font:10px/1.35 Consolas,monospace;color:#465864;width:34%}
+td.v{font:10px/1.35 Consolas,monospace;color:#22303a}
+tr.chg td{background:#fdf1e6}tr.chg td.v{color:#a8622c;font-weight:700}
+tr.same td.v{color:#7c8890}tr.new td{background:#f0f6fb}
+.arrow{display:flex;align-items:center;justify-content:center;font-size:18px;color:#b9c3cc;padding:0 2px;flex:0 0 22px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:110px}
+.explain .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.75}
+.explain .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8b969f;line-height:1.65}.note b{color:#5b6b76}
+</style>
+</head>
+<body>
+<h2>发布只写「存在」，不写「可搜」：左右看 Availability 的折算</h2>
+<div class="sub"><b>橙色</b>=发布改了，<b>灰</b>=发布没动、留待基线/promotion。<code>steps</code> 共 3 格，读侧现算折算表。</div>
+<div class="toolbar">
+  <button type="button" data-mode="all" class="on">全部行</button>
+  <button type="button" data-mode="chg">只看发布改的</button>
+  <button type="button" data-mode="same">只看没动的</button>
+  <span class="hint">tip: 点任一行看它在哪一站才变</span>
+</div>
+<div class="panes">
+  <div class="pane"><h3>预约时（pending，无 Version 行）<span class="tag">t0</span></h3><table><thead><tr><th>字段</th><th>值</th></tr></thead><tbody id="tb-before"></tbody></table></div>
+  <div class="arrow">&#8594;</div>
+  <div class="pane"><h3>发布后（created，未基线）<span class="tag">t1</span></h3><table><thead><tr><th>字段</th><th>值</th></tr></thead><tbody id="tb-after"></tbody></table></div>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读图要点</b>：<code>VersionStatus</code> 把五库内事实现算成 Availability。<code>Current = current &amp;&amp; !withdrawn &amp;&amp; !quarantined</code>，<code>Searchable = baseline &amp;&amp; Current</code>。发布没有碰 baseline 与 current，所以新 Version 现算必然是 <code>materialized</code>、不可搜——三站三判据不可压缩。</div>
+<script>
+var ROWS=[
+ {f:"record_versions 行",before:"无行",after:"1 行",cls:"new",t:"存在性在本页一次写成",b:"insertPublicationVersion 的第一段 CTE 插入这一行，materialized_at 取 clock_timestamp()。重复发布时 ON CONFLICT DO NOTHING 零行，created 为假走 duplicate。",s:"INSERT INTO record_versions ... ON CONFLICT(organization,id) DO NOTHING"},
+ {f:"version_parts",before:"0 行",after:"3 行（区间登记）",cls:"new",t:"文本 Part 区间同批落行",b:"第二段 CTE 从 version 行 CROSS JOIN unnest 批量插入，pack_offset/length 取自装箱单的 Pack。第一段零行则此处选不出行，一条不写。",s:"INSERT INTO version_parts SELECT ... FROM version v CROSS JOIN unnest(...)"},
+ {f:"processing",before:"Receipt pending",after:"queued（Version 行）",cls:"chg",t:"Version 的初始处理态",b:"正常发布写 queued，Receipt 本身被写成 resolved/idle。隔离发布则写 blocked 与原因码。processing 在读侧决定 Availability.State 是 building_baseline 还是 materialized。",s:"processing := \"queued\"（隔离为 \"blocked\"）"},
+ {f:"baseline_ready",before:"无此行",after:"false（列默认）",cls:"same",t:"发布不碰基线开关",b:"插入 SQL 不写这一列，落列默认值未就绪。基线事务后续把它置真，Availability.State 才从 materialized 变 retrieval_ready。把 created 当 searchable 读的第一现场就在这一格。",s:"versionStatusRow.status(): if r.baseline { State = retrieval_ready }"},
+ {f:"records.current_version_id",before:"v_A（上一版）",cls:"same",after:"v_A（未动）",t:"current 三条写路径都不在本页",b:"发布事务不写 current。推进它的三条写路径全在下游且各带条件。发布只让自己存在，当前性由 promotion 等下游在自己的判据下推进。",s:"current_version_id 由批量流水线 / promoteCanonical / serving 路径推进"},
+ {f:"records.desired_version_id",before:"v_B（本版）",after:"v_B（已在接受站写入）",cls:"same",t:"desired 在接受站就已落位",b:"接受路径已推进 desired，发布只是把 desired 指向的 Version 实体化。排队 serving 的条件（desired OR current）前提正源于此。",s:"queueServingProjection: desired_version_id=v.id OR current_version_id=v.id"},
+ {f:"Availability.State（现算）",before:"Receipt 视图 pending",after:"materialized",cls:"chg",t:"现算，不是存量列",b:"status() 默认 materialized；processing 为 running/retrying 时变 building_baseline；baseline 为真时变 retrieval_ready；quarantined 覆盖为 quarantined。新行算出 materialized 是必然，因为 baseline 还是假的。",s:"a.State = materialized / building_baseline / retrieval_ready / quarantined"},
+ {f:"Availability.Searchable（现算）",before:"false",after:"false（baseline 为假）",cls:"same",t:"可搜是两站合取",b:"Searchable = baseline && Current，两项发布都未置真，所以必然为假。基线置真其一、promotion 置真其二（且未 withdrawn 未 quarantined）才为真。",s:"a.Searchable = r.baseline && a.Current"},
+ {f:"enrichment_state",before:"无此行",after:"列默认（未排）",cls:"same",t:"富化在基线之后另站推进",b:"发布不碰 enrichment_state/enrichment_error。富化阻塞判定 enrichmentBlocked 只看 processed 状态与阶段，发布层不参与。读侧 Phase 在 baseline 与 enrichment 间切换。",s:"enrichmentBlocked(p): p.State==blocked && p.Phase==enrichment"}
+];
+function render(mode){
+  var tb=document.getElementById("tb-before"),ta=document.getElementById("tb-after");tb.innerHTML="";ta.innerHTML="";
+  ROWS.forEach(function(r,i){
+    if(mode==="chg"&&r.cls==="same")return;
+    if(mode==="same"&&r.cls!=="same")return;
+    var tr1=document.createElement("tr"),tr2=document.createElement("tr");
+    tr1.className=r.cls;tr2.className=r.cls;tr1.dataset.i=i;tr2.dataset.i=i;
+    tr1.innerHTML='<td class="f">'+r.f+'</td><td class="v">'+r.before+'</td>';
+    tr2.innerHTML='<td class="f">'+r.f+'</td><td class="v">'+r.after+'</td>';
+    [tr1,tr2].forEach(function(tr){tr.addEventListener("click",function(){select(Number(tr.dataset.i));});});
+    tb.appendChild(tr1);ta.appendChild(tr2);
+  });
+}
+var cur=0;
+function select(i){
+  cur=i;var r=ROWS[i];
+  document.getElementById("explain").innerHTML='<div class="t">'+r.f+'：'+r.t+'</div><div class="b">'+r.b+'</div><div class="s">'+r.s.replace(/</g,"&lt;")+'</div>';
+  document.querySelectorAll(".panes tbody tr").forEach(function(tr){tr.style.outline=(Number(tr.dataset.i)===i)?"2px solid #d98346":"";tr.style.outlineOffset="-2px";});
+}
+document.querySelectorAll("[data-mode]").forEach(function(b){b.addEventListener("click",function(){
+  document.querySelectorAll("[data-mode]").forEach(function(x){x.classList.remove("on");});b.classList.add("on");render(b.dataset.mode);select(cur);});});
+render("all");select(0);
+window.__viz={rows:ROWS.length,changed:ROWS.filter(function(r){return r.cls!=="same";}).length,pick:function(i){select(Math.max(0,Math.min(ROWS.length-1,i)));return ROWS[cur].f;},current:function(){return cur;}};
+</script>
+</body>
+</html>

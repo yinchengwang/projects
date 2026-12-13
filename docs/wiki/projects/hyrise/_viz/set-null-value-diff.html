@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>set_null_value 前后对比</title>
+<!-- viz: project=hyrise feature=value-segment-n-u-l-l
+     source: src/lib/storage/value_segment.hpp#set_null_value
+     source: src/lib/storage/value_segment.cpp#ValueSegment<T>::set_null_value
+     source: src/lib/operators/insert.cpp#copy_value_range
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cell:#eef4f2;--chg:#cbb6e6;--add:#d8ecdf;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;border:1px solid #c9dcd6;border-radius:5px;overflow:hidden;background:#fff}
+  .byte{width:34px;height:32px;display:flex;align-items:center;justify-content:center;font:10px Consolas,monospace;color:#3d5a55;border-right:1px solid #c9dcd6;position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);font-weight:700;color:#3d2c63}
+  .byte.add{background:var(--add);font-weight:700;color:#215c42}
+  .byte .off{position:absolute;top:1px;left:2px;font-size:7px;color:#8a9a98}
+  .lbl{font:10.5px Consolas,monospace;color:#5d716e;margin:6px 0 3px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .sw{display:inline-block;width:11px;height:11px;border-radius:2px;border:1px solid #c9dcd6;vertical-align:-2px;margin-right:4px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>set_null_value：只有位图的 1 个比特变，值向量不动</h2>
+<div class="sub">Insert 第二阶段落一行 NULL 的前后。左是值向量，右是空值向量；紫色标记真正被改的那个比特。</div>
+<div class="pair">
+  <div class="panel"><h3>_values（int32_t）</h3><div class="when" id="whenV"></div><div class="bytes" id="bV"></div><div class="lbl">NULL 行槽位放 T{} = 0</div></div>
+  <div class="panel"><h3>_null_values（bool 位图）</h3><div class="when" id="whenN"></div><div class="bytes" id="bN"></div><div class="lbl">true = 该行是 NULL</div></div>
+</div>
+<div class="legend">
+  <span><i class="sw" style="background:#eef4f2"></i>未变</span>
+  <span><i class="sw" style="background:var(--chg)"></i>被改写的比特</span>
+  <span><i class="sw" style="background:var(--add)"></i>resize 新扩的槽位</span>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span style="font-size:11.5px;color:#728182">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>两侧必须逐行对得上</b>：偏移相同的位置表示同一行。整个过程里值向量只在第一步变过，置位与提交都不碰它。</div>
+<script>
+function cell(v,off,cls){return '<div class="byte '+(cls||'')+'" title="偏移 '+off+'"><span class="off">'+off+'</span>'+v+'</div>';}
+var STEPS=[
+ {title:"resize 之后、写值之前：两个向量都已等长",when:"第一阶段末：tid 已标、fence 已过、倒序 resize 完成",
+  vals:[{v:"85",o:0,c:""},{v:"0",o:1,c:"add"},{v:"0",o:2,c:"add"}],
+  nulls:[{v:"0",o:0,c:""},{v:"0",o:1,c:"add"},{v:"0",o:2,c:"add"}],
+  body:"Insert 第一阶段把两个向量一起 resize 到 3：新槽位是默认构造的 0 与 false。此时整块对外行数还没发布（front 段最后扩），其他线程看不到这 3 行。注意偏移 2 的值槽现在已经是 0 了——但它要等到提交后才能被当作任何东西读到。",
+  stat:"_values.size()=3 · _null_values.size()=3 · 容量未变（无重分配）"},
+ {title:"copy_value_range 整段拷值：值落位，位图纹丝不动",when:"第二阶段：std::copy_n 先跑，逐位图遍历还没开始",
+  vals:[{v:"85",o:0,c:""},{v:"42",o:1,c:"chg"},{v:"0",o:2,c:""}],
+  nulls:[{v:"0",o:0,c:""},{v:"0",o:1,c:""},{v:"0",o:2,c:""}],
+  body:"快路径先用 copy_n 把源值区段整段搬完：偏移 1 变成了真实的 42，偏移 2 搬进来的是源端的占位 0。这一瞬间偏移 2 组合是 (0, false)，看起来像一个零分——但行还带着 tid 且未提交，可见性闸门挡住了误读。变的全是值，位图一格没动。",
+  stat:"值改动 2 槽（偏移 1、2）· 位图改动 0 · 仍不可见（tid 非零）"},
+ {title:"set_null_value(2)：只改 1 个比特，锁在方法内",when:"第二阶段收尾：源位图偏移 2 为 true，调用 set_null_value(2)",
+  vals:[{v:"85",o:0,c:""},{v:"42",o:1,c:""},{v:"0",o:2,c:""}],
+  nulls:[{v:"0",o:0,c:""},{v:"0",o:1,c:""},{v:"1",o:2,c:"chg"}],
+  body:"scoped_lock 拿住 _null_value_modification_mutex，把位图偏移 2 写成 true。值向量一个字节没碰：偏移 2 仍是放着的 0，只是现在配 1 表示“缺考”。提交后 begin_cid 落下、tid 清零，这一行才对外可见且为 NULL。反向操作不存在——没有布尔参数，就没有写回 false 的入口。",
+  stat:"位图改动 1 比特 · 值改动 0 · 提交后可见且 is_null()=true"}
+];
+var cur=0;
+function renderBytes(id,items){document.getElementById(id).innerHTML=items.map(function(it){return cell(it.v,it.o,it.c);}).join("");}
+function render(){
+ var s=STEPS[cur];
+ renderBytes("bV",s.vals); renderBytes("bN",s.nulls);
+ document.getElementById("whenV").textContent=s.when;
+ document.getElementById("whenN").textContent=s.when;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
