@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三组宏与五种构建：half 映射成哪种类型、转换走哪条实现</title>
+<!-- viz: project=pgvector feature=halfvec
+     source: src/halfvec.h#half
+     source: src/halfutils.h#Float4ToHalfUnchecked
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --yes:#8fc9b6;--no:#f2e2e2;--hot:#d0604f;--accent:#176b55;--warn:#e8c98f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:10px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 9px;background:#fff;color:#3c5250;cursor:pointer}
+  button.on{background:#176b55;color:#fff;border-color:#176b55}
+  table{border-collapse:collapse;width:100%;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;color:#3d5a55}
+  th.rot{font-size:10.5px;line-height:1.35}
+  td.rowh{background:var(--paper);font-weight:600;cursor:pointer;white-space:nowrap}
+  td.rowh:hover,tr.sel td.rowh{outline:2px solid var(--hot);outline-offset:-2px}
+  td.cell{text-align:center;cursor:pointer;transition:background .12s;font-family:Consolas,monospace}
+  td.cell.yes{background:var(--yes);color:#0f4a3a;font-weight:700}
+  td.cell.no{background:var(--no);color:#9b6b6b}
+  td.cell.na{background:#f6f6f6;color:#b5b5b5}
+  td.cell:hover{outline:2px solid var(--hot);outline-offset:-2px}
+  tr.sel td{background:#fdf6ee}
+  tr.sel td.cell.yes{background:#bfe0d2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:96px;font-size:12px;line-height:1.75}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .detail code{background:#fff;border:1px solid var(--line);border-radius:3px;padding:0 3px}
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.yes{background:var(--yes)}.sw.no{background:var(--no)}.sw.na{background:#f6f6f6}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .chip{display:inline-block;padding:0 6px;border-radius:9px;font-size:10.5px;
+        border:1px solid var(--line);background:#fff;margin-left:4px}
+  .chip.hw{border-color:#7ab8a2;color:#14705a}
+  .chip.sw{border-color:#d9b98a;color:#8a6b32}
+</style>
+</head>
+<body>
+<h2>half 到底映射成哪种类型：三组宏在五种构建下的真值</h2>
+<div class="sub">行是五种真实构建配置，列是四个宏。点一行看 <code>half</code> 变成什么类型、<code>Float4ToHalfUnchecked</code> 走哪条实现。绿 = 宏成立。</div>
+
+<div class="toolbar" id="bar"></div>
+
+<table id="grid"></table>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw yes"></i>宏成立</span>
+  <span><i class="sw no"></i>宏不成立</span>
+  <span><i class="sw na"></i>被前面的分支短路，不参与判定</span>
+</div>
+
+<div class="note">
+  <b>最关键的一格是第四列</b>：<code>FLT16_SUPPORT</code> 的条件里带 <code>!defined(HALFVEC_DISPATCH)</code>。
+  x86-64 上编译器够新就会定义 <code>HALFVEC_DISPATCH</code>，于是 <code>FLT16_SUPPORT</code> 被排除，
+  <code>half</code> 落到 <code>uint16</code> —— <b>手写位运算因此是主流路径，不是兜底分支</b>。
+  源码注释给的唯一理由：x86-64 上 F16C 比 <code>_Float16</code> 快。
+</div>
+
+<script>
+// 五种构建：________ 表示"不适用/被短路"
+var BUILDS = [
+  { id: "x86-gcc-13", label: "x86-64 / GCC 13 / 无特殊 flag",
+    f16c: false, flt16: false, dispatch: true,
+    half: "uint16", path: "手写位运算",
+    why: "有 __x86_64__ 且 GCC ≥ 9，于是 HALFVEC_DISPATCH 成立；它把 FLT16_SUPPORT 排除了（条件里有 !defined(HALFVEC_DISPATCH)）。没加 -mf16c 所以 F16C_SUPPORT 也不成立。结果：half 是裸 uint16，每次转换跑 src/halfutils.h 里那段位运算。这是最常见的一种生产构建。" },
+  { id: "x86-mf16c", label: "x86-64 / GCC 13 / -mf16c",
+    f16c: true, flt16: false, dispatch: true,
+    half: "uint16", path: "硬件指令 _cvtss_sh",
+    why: "开了 -mf16c，编译器定义 __F16C__，F16C_SUPPORT 成立。half 仍是 uint16（不是浮点类型），但转换由 _cvtss_sh / _cvtsh_ss 两条 SSE 指令完成，距离函数还额外享受 __m256 的批量转换。这是最快的组合。" },
+  { id: "win-msvc", label: "Windows / MSVC 2019+ / x64",
+    f16c: false, flt16: false, dispatch: true,
+    half: "uint16", path: "手写位运算",
+    why: "_M_AMD64 且 MSVC ≥ 1920 时 USE_DISPATCH 成立，进而 HALFVEC_DISPATCH 成立；MSVC 长期没有 _Float16，__FLT16_MAX__ 也不存在，所以 FLT16_SUPPORT 从来不会成立。Windows 上跑的永远是 uint16 + 手写路径（除非用户显式加 /arch:AVX 让 __F16C__ 成立）。" },
+  { id: "arm-no-dispatch", label: "aarch64 / GCC 10 / 无特殊 flag",
+    f16c: false, flt16: true, dispatch: false,
+    half: "_Float16", path: "C 强制转换",
+    why: "USE_DISPATCH 要求 GCC ≥ 11（aarch64 分支），GCC 10 不满足，所以 HALFVEC_DISPATCH 不成立；而 __FLT16_MAX__ 存在、不在 FreeBSD、不是 i386，于是 FLT16_SUPPORT 成立。这时 half 是真的 _Float16，转换就是一句 (_Float16) num，算术也可以直接写 ax[i] + bx[i]。" },
+  { id: "arm-gcc12", label: "aarch64 / GCC 12 / 无特殊 flag",
+    f16c: false, flt16: false, dispatch: true,
+    half: "uint16", path: "手写位运算",
+    why: "GCC ≥ 11 让 USE_DISPATCH 成立；aarch64 上 USE_DISPATCH 与 __aarch64__ 再推出 HALFVEC_DISPATCH。于是 FLT16_SUPPORT 又被排除，half 回到 uint16。距离函数在运行时按 HWCAP2_SVE2 选 SVE2 版本，但逐元素转换仍是手写位运算。" }
+];
+
+var MACROS = [
+  { key: "f16c", name: "F16C_SUPPORT", cond: "#if defined(__F16C__)" },
+  { key: "dispatch", name: "HALFVEC_DISPATCH", cond: "#if USE_DISPATCH && (__x86_64__ || _M_AMD64)" },
+  { key: "flt16", name: "FLT16_SUPPORT", cond: "#elif __FLT16_MAX__ && !HALFVEC_DISPATCH && !FreeBSD && ..." },
+  { key: "unused", name: "half 的值", cond: "#ifdef FLT16_SUPPORT → _Float16 ／ #else → uint16" }
+];
+
+var grid = document.getElementById("grid");
+var bar = document.getElementById("bar");
+var detail = document.getElementById("detail");
+var sel = 0;
+
+BUILDS.forEach(function (b, i) {
+  var btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = b.label;
+  btn.addEventListener("click", function () { select(i); });
+  btn.dataset.i = i;
+  bar.appendChild(btn);
+});
+
+function cellCls(v) {
+  if (v === "na") return "na";
+  return v ? "yes" : "no";
+}
+
+function render() {
+  var html = "<tr><th>构建配置</th>";
+  MACROS.forEach(function (m) {
+    html += '<th class="rot">' + m.name + "</th>";
+  });
+  html += "</tr>";
+
+  BUILDS.forEach(function (b, i) {
+    html += '<tr data-i="' + i + '"' + (i === sel ? ' class="sel"' : "") + ">";
+    html += '<td class="rowh" data-i="' + i + '">' + b.label + "</td>";
+    // F16C 列
+    html += '<td class="cell ' + cellCls(b.f16c) + '" data-i="' + i + '" data-m="0">' + (b.f16c ? "1" : "0") + "</td>";
+    // DISPATCH 列
+    html += '<td class="cell ' + cellCls(b.dispatch) + '" data-i="' + i + '" data-m="1">' + (b.dispatch ? "1" : "0") + "</td>";
+    // FLT16 列：如果 F16C 成立则为 na（因为 #elif），否则按值
+    var flt = b.f16c ? "na" : b.flt16;
+    html += '<td class="cell ' + cellCls(flt) + '" data-i="' + i + '" data-m="2">' +
+      (flt === "na" ? "—" : (flt ? "1" : "0")) + "</td>";
+    // 结果列
+    html += '<td class="cell ' + (b.half === "_Float16" ? "yes" : "no") + '" data-i="' + i + '" data-m="3">' +
+      b.half + "</td>";
+    html += "</tr>";
+  });
+  grid.innerHTML = html;
+
+  Array.prototype.forEach.call(grid.querySelectorAll("[data-i]"), function (el) {
+    el.addEventListener("click", function () { select(parseInt(el.dataset.i, 10)); });
+  });
+  Array.prototype.forEach.call(bar.querySelectorAll("button"), function (b, i) {
+    b.className = (i === sel) ? "on" : "";
+  });
+}
+
+function select(i) {
+  sel = i;
+  render();
+  showCell(i, null);
+}
+
+function showCell(i, m) {
+  var b = BUILDS[i];
+  var chip = b.half === "_Float16" ? '<span class="chip sw">_Float16</span>' : '<span class="chip hw">uint16</span>';
+  var extra = "";
+  if (m === 0) extra = "<div style='margin-top:6px;color:#8a6b32'>" + MACROS[0].cond + " —— 只由编译 flag 决定，与 CPU 无关。</div>";
+  else if (m === 1) extra = "<div style='margin-top:6px;color:#8a6b32'>" + MACROS[1].cond + " —— 由架构 + 编译器版本决定，运行时才查 CPU。</div>";
+  else if (m === 2) extra = "<div style='margin-top:6px;color:#8a6b32'>" + MACROS[2].cond + " —— 注意 !defined(HALFVEC_DISPATCH) 这一项。</div>";
+  else if (m === 3) extra = "<div style='margin-top:6px;color:#8a6b32'>" + MACROS[3].cond + " —— 这个分支决定了后续所有算术要怎么写。</div>";
+
+  detail.innerHTML =
+    '<span class="k">' + b.label + "</span>" + chip +
+    '<div class="meta">half = ' + b.half + " · Float4ToHalfUnchecked → " + b.path + "</div>" +
+    "<div>" + b.why + "</div>" + extra;
+}
+
+render();
+showCell(0, null);
+
+window.__viz = {
+  builds: BUILDS.map(function (b) { return { id: b.id, half: b.half, path: b.path }; }),
+  macros: MACROS.map(function (m) { return m.name; }),
+  count: { total: BUILDS.length, uint16: BUILDS.filter(function (b) { return b.half === "uint16"; }).length },
+  select: function (i) { select(Math.max(0, Math.min(BUILDS.length - 1, i))); },
+  getSelected: function () { return sel; },
+  matrix: function () {
+    return BUILDS.map(function (b) {
+      return [b.f16c ? 1 : 0, b.dispatch ? 1 : 0, b.f16c ? null : (b.flt16 ? 1 : 0)];
+    });
+  }
+};
+</script>
+</body>
+</html>

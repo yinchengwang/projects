@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>check 与 assign 之间的 extra 交接：一个 int 的三次易主</title>
+<!-- viz: project=pgaudit feature=pgaudit-log-level
+     source: pgaudit.c#assign_pgaudit_log_level
+     kind: state-diff
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2b33;--muted:#6f8189;--line:#e3eae8;--bg:#fff;--paper:#f6faf9;
+    --chk:#1f6f8b;--chkbg:#dcecf3;--asg:#176b55;--asgbg:#dceee6;
+    --nil:#b4573f;--nilbg:#f8e4dd;--hot:#c08b2e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:flex;gap:10px;margin-bottom:12px}
+  .col{flex:1 1 0;border:1px solid var(--line);border-radius:7px;padding:9px 11px;background:#fff}
+  .col h3{margin:0 0 7px;font-size:12px;display:flex;justify-content:space-between;align-items:center}
+  .tag{font-size:10px;padding:1px 6px;border-radius:9px;border:1px solid var(--line);color:var(--muted)}
+  .tag.c{background:var(--chkbg);border-color:#9cc4d4;color:var(--chk)}
+  .tag.a{background:var(--asgbg);border-color:#b3c79c;color:var(--asg)}
+  .tag.g{background:#f3f0e4;border-color:#d9cfa6;color:#8a6f26}
+  .row{display:flex;gap:8px;align-items:baseline;padding:3px 0;border-bottom:1px dashed #eef2f1}
+  .row:last-child{border-bottom:0}
+  .row .k{flex:0 0 108px;font-size:11px;color:var(--muted)}
+  .row .v{flex:1 1 auto;font-family:Consolas,monospace;font-size:11.5px;color:#33474b;
+          padding:1px 5px;border-radius:3px;transition:.18s}
+  .row .v.on{background:#fdf6e2;box-shadow:0 0 0 1px #e4d3a0;color:#6b5416;font-weight:700}
+  .row .v.nil{color:var(--nil);font-weight:700}
+  .track{display:flex;gap:5px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+  .tick{width:20px;height:20px;border-radius:50%;border:1px solid var(--line);background:#fff;
+        font:10px/1 Consolas,monospace;color:#a8b3b1;display:flex;align-items:center;justify-content:center;
+        cursor:pointer;transition:.15s}
+  .tick.on{border-color:var(--chk);background:var(--chkbg);color:var(--chk);font-weight:700}
+  .tick.done{background:var(--asgbg);border-color:#b3c79c;color:var(--asg)}
+  .tick.seen{box-shadow:0 0 0 2px var(--hot)}
+  .panel{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px}
+  .panel .t{font-size:12.5px;font-weight:700;margin-bottom:4px}
+  .panel .b{font-size:11.5px;color:#40565a;line-height:1.75}
+  .panel .s{margin-top:7px;font-family:Consolas,monospace;font-size:11px;color:#5a7075;
+            background:#fff;border:1px solid var(--line);border-radius:4px;padding:6px 8px;
+            white-space:pre-wrap;overflow:auto}
+  .ctl{display:flex;gap:7px;flex-wrap:wrap;margin-top:11px}
+  button{font:12px/1 "Segoe UI","Microsoft YaHei",sans-serif;padding:5px 11px;
+         border:1px solid var(--line);border-radius:5px;background:#fff;color:var(--ink);cursor:pointer}
+  button:hover{background:var(--paper)}
+  button:disabled{opacity:.4;cursor:default}
+  button.pri{border-color:var(--asg);color:var(--asg)}
+  .note{margin-top:10px;font-size:11.5px;color:var(--muted);line-height:1.75}
+  .note b{color:var(--ink)}
+  code{font-family:Consolas,monospace;font-size:11.5px;background:#fff;
+       border:1px solid var(--line);border-radius:3px;padding:0 3px}
+</style>
+</head>
+<body>
+<h2><code>SET pgaudit.log_level = 'notice'</code>：extra 从 NULL 到 18 的四次交接</h2>
+<div class="sub">左侧是 GUC 记录里的三个槽，右侧是 pgaudit 的两个全局变量。逐步走，看哪一格在这一步被改写。</div>
+
+<div class="track" id="track"></div>
+
+<div class="cols">
+  <div class="col">
+    <h3><span>GUC 记录 config_generic</span><span class="tag g">宿主</span></h3>
+    <div class="row"><span class="k">val.stringval</span><span class="v" id="f-str">log</span></div>
+    <div class="row"><span class="k">extra</span><span class="v" id="f-extra">int*(15)  ← reset_extra</span></div>
+    <div class="row"><span class="k">栈(guc_stack)</span><span class="v" id="f-stack">空</span></div>
+    <div class="row"><span class="k">newextra</span><span class="v" id="f-new">—</span></div>
+  </div>
+  <div class="col">
+    <h3><span>pgaudit 侧</span><span class="tag a">扩展</span></h3>
+    <div class="row"><span class="k">auditLogLevel</span><span class="v" id="f-lvl">15  (LOG)</span></div>
+    <div class="row"><span class="k">auditLogLevelString</span><span class="v" id="f-lstr">log</span></div>
+    <div class="row"><span class="k">logLevel(局部)</span><span class="v nil" id="f-loc">不存在</span></div>
+    <div class="row"><span class="k">生效 elevel</span><span class="v" id="f-eff">—（还没走到 ereport）</span></div>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="t" id="p-t">第 0 步：起点</div>
+  <div class="b" id="p-b">—</div>
+  <div class="s" id="p-s">—</div>
+</div>
+
+<div class="ctl">
+  <button id="prev">上一步</button>
+  <button class="pri" id="next">下一步</button>
+  <button id="reset">重置</button>
+</div>
+
+<div class="note" id="note"></div>
+
+<script>
+var STEPS = [
+  { t:"第 0 步：起点（默认值已生效）",
+    on:[],
+    str:"log", extra:"int*(15)  ← reset_extra", stack:"空", new:"—",
+    lvl:"15  (LOG)", lstr:"log", loc:"不存在", eff:"—（还没走到 ereport）",
+    b:"DefineCustomStringVariable 定义时已经用 boot_val \"log\" 跑过同一对钩子：check 算出 15，assign 把它写进 auditLogLevel，GUC 系统再把这块 int 同时挂到 extra 与 reset_extra 上。所以此刻默认值、生效值、reset 值三者都是 15。",
+    s:"auditLogLevel = 15;  reset_extra = int*(15)" },
+
+  { t:"第 1 步：flatten_set_variable_args 拼出字符串",
+    on:["f-new"],
+    str:"log", extra:"int*(15)", stack:"空", new:"\"notice\"（palloc）",
+    lvl:"15  (LOG)", lstr:"log", loc:"不存在", eff:"—",
+    b:"语法层把 'notice' 拆成 A_Const，flatten 时因为变量带 GUC_LIST_INPUT，先跳过了「只许一个参数」的检查，再用 \", \" 作分隔符拼成一个字符串。这一步只做文本拼接，没有任何 level 语义。",
+    s:"flatten_set_variable_args(\"pgaudit.log_level\", [\"notice\"])\n  → buf = \"notice\"  // 无分隔符，只有一个值" },
+
+  { t:"第 2 步：call_string_check_hook 把 *extra 复位成 NULL",
+    on:["f-new"],
+    str:"log", extra:"int*(15)", stack:"空", new:"NULL",
+    lvl:"15  (LOG)", lstr:"log", loc:"不存在", eff:"—",
+    b:"GUC 系统在调 check 之前先 \\(void *newextra = NULL\\)，再把它作为第三个参数传下去。所以进入 check 时 *extra 一定是 NULL ——check 函数「要么不写、要么写一个 guc_malloc 出来的指针」，不必考虑清理旧值。",
+    s:"call_string_check_hook(conf, &newval, &newextra, source, elevel)\n  newextra = NULL;" },
+
+  { t:"第 3 步：guc_malloc 出一块 int，先分配后比对",
+    on:["f-loc","f-new"],
+    str:"log", extra:"int*(15)", stack:"空", new:"int*（未初始化）",
+    lvl:"15  (LOG)", lstr:"log", loc:"int*（未初始化）", eff:"—",
+    b:"分配发生在任何比对之前。这块内存来自 GUCMemoryContext，那个上下文活到进程结束 —— 所以失败路径必须显式 guc_free，否则每次 SET 失败泄漏 4 字节。FATAL 级别使 OOM 直接终止，那行 if (!(...)) return false 实际不可达，是形状上的对称。",
+    s:"if (!(logLevel = (int *)guc_malloc(FATAL, sizeof(int))))\n    return false;" },
+
+  { t:"第 4 步：命中 notice 分支，写 18",
+    on:["f-loc","f-new"],
+    str:"log", extra:"int*(15)", stack:"空", new:"int*(18)",
+    lvl:"15  (LOG)", lstr:"log", loc:"int*(18)", eff:"—",
+    b:"十个分支里第 8 个（debug, debug5..debug1, info, notice）命中。pg_strcasecmp 让 'NOTICE'、'Notice' 都能过 —— level 是普通字符串 GUC，不做切词、不做就地小写。若十个都不命中，这里会 guc_free(logLevel) 再 return false，整条 SET 被拒且没有 detail。",
+    s:"else if (pg_strcasecmp(*newVal, \"notice\") == 0)\n    *logLevel = NOTICE;   // 18" },
+
+  { t:"第 5 步：*extra = logLevel，check 返回 true",
+    on:["f-new"],
+    str:"log", extra:"int*(15)", stack:"空", new:"int*(18)",
+    lvl:"15  (LOG)", lstr:"log", loc:"int*(18)", eff:"—",
+    b:"检查结果通过 extra 交出去。注意此刻 auditLogLevel 还是 15 —— check 的契约是「只校验、只算附带数据，绝不改变量」。所以这一步之后，GUC 记录里是「新 extra + 旧值」，扩展侧是「旧值」，还没有任何东西真的生效。",
+    s:"*extra = logLevel;\nreturn true;" },
+
+  { t:"第 6 步：push_old_value 先把旧 (val, extra) 压栈",
+    on:["f-stack"],
+    str:"log", extra:"int*(15)", stack:"1 层 (log, 15)", new:"int*(18)",
+    lvl:"15  (LOG)", lstr:"log", loc:"int*(18)", eff:"—",
+    b:"压栈发生在 assign 之前，这就是事务能回滚级别的原因：旧的那个 int 已经被栈持有，接下来 assign 把它覆盖掉也不会丢。而且栈里存的是指针不是深拷贝 —— set_extra_field 会做引用计数，只有无人引用时才 guc_free。",
+    s:"if (!makeDefault)\n    push_old_value(record, action);   // 复制 (val, extra, source, scontext, srole)" },
+
+  { t:"第 7 步：assign 整体赋值 —— 配置值第一次生效",
+    on:["f-lvl","f-eff"],
+    str:"log", extra:"int*(15)", stack:"1 层 (log, 15)", new:"int*(18)",
+    lvl:"18  (NOTICE)", lstr:"log", loc:"int*(18)", eff:"18（log_client=on 时）",
+    b:"assign 只有三行，newVal 完全没用 —— 注释明写「ignoring newVal, which has already been converted to an enum above」。if (extra) 的守卫不是防御性编程：赋值被压制时 extra 可能是 NULL，此时正确行为是保持当前级别，而不是置成某个默认值。",
+    s:"static void\nassign_pgaudit_log_level(const char *newVal, void *extra)\n{\n    if (extra)\n        auditLogLevel = *(int *) extra;\n}" },
+
+  { t:"第 8 步：字符串与 extra 一起落到记录上",
+    on:["f-str","f-extra"],
+    str:"notice", extra:"int*(18)", stack:"1 层 (log, 15)", new:"int*(18)",
+    lvl:"18  (NOTICE)", lstr:"log", loc:"int*(18)", eff:"18（log_client=on 时）",
+    b:"set_string_field 与 set_extra_field 紧挨着调，所以稳态下「字符串」与「真值」总是一起前进、一起回退 —— 不存在「SHOW 显示 notice 但枚举还是 15」这种分裂。真正能打破它的只有配置文件回填：那条路用 WARNING 级别，失败了照样往下走，字符串写进去而 check 从未产出枚举，于是退回 reset_extra 的 15。",
+    s:"set_string_field(record, conf->variable, newval);\nset_extra_field(record, &record->extra, newextra);\n// SHOW pgaudit.log_level → notice" },
+
+  { t:"第 9 步：这条 SET 自己按新级别落日志",
+    on:["f-eff"],
+    str:"notice", extra:"int*(18)", stack:"1 层 (log, 15)", new:"int*(18)",
+    lvl:"18  (NOTICE)", lstr:"log", loc:"int*(18)", eff:"18 → NOTICE: 前缀",
+    b:"赋值发生在 standard_ProcessUtility 期间，审计记录在它之后的后段。所以「把 level 改成 notice」这条语句，自己就以 NOTICE: 前缀出现 —— expected/pgaudit.out 开头那行 NOTICE: AUDIT: SESSION,3,1,MISC,SET,... 就是它。改级别不需要重连。",
+    s:"ereport(auditLogClient ? auditLogLevel : LOG_SERVER_ONLY, ...)\n  → NOTICE:  AUDIT: SESSION,3,1,MISC,SET,,,SET pgaudit.log_level = 'notice',<not logged>" }
+];
+
+var cur = 0;
+
+function paintTrack(){
+  var t = document.getElementById("track");
+  t.innerHTML = "";
+  STEPS.forEach(function(s, i){
+    var d = document.createElement("div");
+    d.className = "tick" + (i === cur ? " on seen" : (i < cur ? " done" : ""));
+    d.textContent = i;
+    d.title = s.t;
+    d.onclick = function(){ cur = i; render(); };
+    t.appendChild(d);
+  });
+}
+
+var FIELDS = ["f-str","f-extra","f-stack","f-new","f-lvl","f-lstr","f-loc","f-eff"];
+var KEYS = ["str","extra","stack","new","lvl","lstr","loc","eff"];
+
+function render(){
+  var s = STEPS[cur];
+  KEYS.forEach(function(k, i){
+    var e = document.getElementById(FIELDS[i]);
+    e.textContent = s[k];
+    var on = s.on.indexOf(FIELDS[i]) >= 0;
+    e.className = "v" + (on ? " on" : "") +
+      (String(s[k]).indexOf("不存在") === 0 || String(s[k]) === "NULL" ? " nil" : "");
+  });
+  document.getElementById("p-t").textContent = s.t;
+  document.getElementById("p-b").textContent = s.b;
+  document.getElementById("p-s").textContent = s.s;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  paintTrack();
+  renderNote();
+}
+
+function renderNote(){
+  var parts = [];
+  if (cur <= 5){
+    parts.push("<b>还在 check 里。</b>auditLogLevel 一步都没动过 —— 校验与生效被 extra 这个槽隔开了，中间隔着栈、assign 与两个 set 函数。");
+  } else if (cur === 6){
+    parts.push("<b>压栈在 assign 之前。</b>顺序反了（先 assign 再压栈）会让栈里存到新值，回滚就还原不到旧级别。");
+  } else if (cur <= 8){
+    parts.push("<b>已经生效。</b>此刻 auditLogLevel 与 val.stringval 一致；两者由同一个 if 块里的两个 set 函数一起改。");
+  } else {
+    parts.push("<b>自指的一行。</b>这条 SET 的审计记录用的是它自己刚设好的级别 —— 只有一个读者、一个三元表达式，读到的就是 assign 写下的那个整数。");
+  }
+  parts.push("<b>三个槽的职责：</b>val.stringval 供 SHOW 回显，extra 供 assign 取值与回滚还原，reset_extra 供 RESET 直接赋值（不再解析）。" );
+  document.getElementById("note").innerHTML = parts.join(" ");
+}
+
+document.getElementById("prev").onclick = function(){ if (cur > 0){ cur--; render(); } };
+document.getElementById("next").onclick = function(){ if (cur < STEPS.length - 1){ cur++; render(); } };
+document.getElementById("reset").onclick = function(){ cur = 0; render(); };
+
+render();
+
+window.__viz = {
+  steps: STEPS,
+  set: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function(){ return cur; }
+};
+</script>
+</body>
+</html>

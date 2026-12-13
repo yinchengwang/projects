@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>rewrite_exists_subquery_walker 的分叉</title>
+<!-- viz: project=pg_ivm feature=rewrite-query-for-i-m-m-v
+     source: matview.c#rewrite_exists_subquery_walker
+     source: matview.c#rewrite_query_for_exists_subquery
+     source: matview.c#getColumnNameStartWith
+     kind: tree-ops
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#b8ccc6;--q:#e6eefc;--qline:#93aede;
+    --sub:#f6e8dc;--subline:#d2a97e;--hit:#dcebe4;--hitline:#8fbfa8;
+    --hot:#176b55;--no:#c8705c;--dead:#eef1f0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n rect{stroke-width:1.4}
+  .n.q rect{fill:var(--q);stroke:var(--qline)}
+  .n.box rect{fill:var(--box);stroke:var(--boxline)}
+  .n.sub rect{fill:var(--sub);stroke:var(--subline)}
+  .n.hit rect{fill:var(--hit);stroke:var(--hitline);stroke-width:1.8}
+  .n.dead rect{fill:var(--dead);stroke:#cfd8d5;stroke-dasharray:4 3}
+  .n text{font-size:10.8px;fill:#25423c}
+  .n .st{font-size:9.3px;fill:#8a9a98}
+  .n.cur rect{filter:drop-shadow(0 0 0 2.2px var(--hot));stroke-width:2.4}
+  .n.dim{opacity:.28}
+  .e{fill:none;stroke:#b9cec8;stroke-width:1.3}
+  .e.on{stroke:var(--hot);stroke-width:2.2}
+  .e.dim{opacity:.25}
+  .elab{font-size:9.2px;fill:#86999a;font-family:Consolas,monospace}
+  .elab.on{fill:var(--hot);font-weight:700}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:110px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .explain .warn{margin-top:7px;font-size:11.5px;color:#8d3626;background:#fdf1ee;
+                 border:1px solid #f0cec6;border-radius:6px;padding:5px 9px}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note code{font-family:Consolas,monospace;background:#f2f7f5;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>rewrite_exists_subquery_walker：只在 jointree-&gt;quals 这一条路上递归</h2>
+<div class="sub">三个分叉。注意它<b>不碰 targetList、不碰 rtable 里的子查询</b>——那不是遗漏，是限制检查已经把嵌套 EXISTS 拒掉了。</div>
+
+<svg id="chart" viewBox="0 0 780 400" role="img" aria-label="EXISTS 改写 walker 的分叉">
+  <g id="edges"></g>
+  <g id="nodes"></g>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">↑ 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  入口 <code>rewrite_query_for_exists_subquery</code> 先判 <code>query-&gt;hasAggs</code>：聚合与 EXISTS
+  不能同时出现，否则 hint 是「aggregate function and EXISTS condition are not supported at the same time」。
+  这个判据在 walker 之外，所以它只看顶层，不看子查询。
+</div>
+
+<script>
+var NODES = [
+  { id:"n0", t:"rewrite_query_for_exists_subquery", s:"入口：hasAggs 先挡一道", k:"q", x:250, y:18,  w:280, h:42 },
+  { id:"n1", t:"T_Query",          s:"取 jointree->quals 递归", k:"box", x:290, y:86,  w:200, h:42 },
+  { id:"n2", t:"T_BoolExpr",       s:"只在 AND_EXPR 里逐项递归", k:"box", x:290, y:154, w:200, h:42 },
+  { id:"n3", t:"T_SubLink",        s:"核心：改五个字段",       k:"hit", x:290, y:222, w:200, h:42 },
+  { id:"d1", t:"quals 置 NULL",    s:"原本只有这一个条件",      k:"sub", x:566, y:86,  w:186, h:40 },
+  { id:"d2", t:"换 makeConst(true)", s:"AND 里还有别的条件",   k:"sub", x:566, y:154, w:186, h:40 },
+  { id:"d3", t:"追加 count(*)",    s:"__ivm_exists_count_N__", k:"sub", x:566, y:210, w:186, h:34 },
+  { id:"d4", t:"HAVING count > 0", s:"OpernameGetOprid(int8,int4)", k:"sub", x:566, y:250, w:186, h:34 },
+  { id:"x1", t:"OR / NOT",         s:"不续牌，限制检查已拒",    k:"dead", x:36,  y:154, w:186, h:40 },
+  { id:"x2", t:"嵌套子查询里的 EXISTS", s:"nested sublink 已拒", k:"dead", x:36, y:230, w:186, h:40 }
+];
+
+var EDGES = [
+  ["n0","n1",""], ["n1","n2","quals"], ["n2","n3","AND 项"],
+  ["n1","d1",""], ["n2","d2",""], ["n3","d3",""], ["n3","d4",""]
+];
+
+var STEPS = [
+  { hot:["n0"], edge:null,
+    title:"第 1 步：入口先挡「聚合 + EXISTS」",
+    body:"rewrite_query_for_exists_subquery 本体只有五行：hasAggs 为真就报错，否则交给 walker，并把 count 初值置 0。挡住聚合的理由是两套记账骨架不能叠加——聚合视图已经有 __ivm_count__ 在记多重度，EXISTS 又要一套 __ivm_exists_count_N__ 记匹配数，维护时无法区分「这一行消失是因为组内没行了」还是「因为子查询不再匹配」。",
+    sym:"if (query->hasAggs) ereport(0A000, ...)", warn:null },
+
+  { hot:["n1"], edge:["n1","n2"],
+    title:"第 2 步：T_Query 只看 jointree->quals",
+    body:"它不遍历 targetList、不遍历 rtable、不递归 rtable 里的子查询。唯一的下切点是 jointree->quals。递归完回到本层，还有一个小动作：如果 quals 本身就是一个 SubLink（即 WHERE 里只有这一个条件），把它置成 NULL——条件已经搬进 LATERAL 的 HAVING 里了，留着就是重复。",
+    sym:"fromexpr = (FromExpr *) query->jointree; walker(query, fromexpr->quals)", warn:null },
+
+  { hot:["n1","d1"], edge:["n1","d1"],
+    title:"第 3 步：为什么可以置 NULL 而不是换 true",
+    body:"WHERE 里只有 EXISTS 时，整条 quals 就是那个 SubLink。改写之后行是否出现由 LATERAL 子查询的 HAVING 决定（count > 0 才出行），外层再挂一个恒真条件毫无意义。所以直接把 quals 清空。注意判据是 IsA(fromexpr->quals, SubLink)，看的是「字段本身是不是 SubLink」，不是「里面含不含」。",
+    sym:"if (IsA(fromexpr->quals, SubLink)) fromexpr->quals = NULL;", warn:null },
+
+  { hot:["n2","d2"], edge:["n2","d2"],
+    title:"第 4 步：T_BoolExpr 只在 AND 里续，且换恒真常量",
+    body:"AND 里还有别的条件，整个 quals 不能清空，只能用 makeConst(BOOLOID, ..., true) 占位。三件事一起看：boolop 必须是 AND_EXPR；逐项递归；递归完若该项原本是 SubLink 就替换。OR 与 NOT 直接不处理——不是懒得处理，是限制检查里 checkExprHasSubLink 已经把「OR/NOT 与子链接共存」拒了，走到这里必然不成立。",
+    sym:"lfirst(lc) = makeConst(BOOLOID, -1, InvalidOid, sizeof(bool), BoolGetDatum(true), false, true);",
+    warn:"这个替换有个前提：SUB 条件里的全部语义已经被搬进 LATERAL 子查询。若哪天支持了 OR，这里就必须改成别的形态，不能再置 true。" },
+
+  { hot:["n3","d3"], edge:["n3","d3"],
+    title:"第 5 步：T_SubLink 的第一件事——给子查询加 count(*)",
+    body:"往子查询 targetList 追加一列 count(*)，名字用 snprintf 拼成 __ivm_exists_count_<n>__，n 从 0 起。然后 subselect->hasAggs = true——加了聚合就必须置位，否则规划器不认这个聚合。这一个 n 会在后面两处复用：LATERAL 的别名 __ivm_exists_subquery_<n>__，与这个计数列的名字，成对出现。",
+    sym:"snprintf(columnName, ..., \"__ivm_exists_count_%d__\", *count);", warn:null },
+
+  { hot:["n3","d4"], edge:["n3","d4"],
+    title:"第 6 步：换成 HAVING count > 0，并把 aliasing 修干净",
+    body:"用 OpernameGetOprid 查出 pg_catalog.> 在 (int8, int4) 上的 OID —— 类型组合必须是 int8 对 int4，因为 count 返 int8、常量 0 造的是 int4，写 int8 > int8 反而查不到操作符。make_opclause 造出 count > 0 塞进 subselect->havingQual。同时 addRangeTableEntryForSubquery(lateral=true) 把子查询挂到外层 rtable 与 fromlist 尾部，外层 hasSubLinks 置假。四个字段一起改：targetList、hasAggs、havingQual、hasSubLinks。少改一个都会在后面出错。",
+    sym:"subselect->havingQual = (Node *) opexpr; query->hasSubLinks = false;",
+    warn:"外层 hasSubLinks 置假不能漏：EXISTS 已经没了，留着这一位会让规划阶段去找一个不存在的子链接。" }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0, timer = null, byId = {};
+
+function el(tag, attrs){
+  var n = document.createElementNS(NS, tag);
+  for (var k in attrs) n.setAttribute(k, attrs[k]);
+  return n;
+}
+
+function buildNodes(){
+  var g = document.getElementById("nodes");
+  NODES.forEach(function(n){
+    var gg = el("g", {"class":"n " + n.k, "data-id":n.id});
+    gg.appendChild(el("rect", {x:n.x, y:n.y, width:n.w, height:n.h, rx:5}));
+    var t = el("text", {x:n.x+9, y:n.y+18});
+    t.textContent = n.t;
+    gg.appendChild(t);
+    var s = el("text", {x:n.x+9, y:n.y+33, "class":"st"});
+    var desc = n.s;
+    if (desc.length > 26) desc = desc.slice(0, 25) + "…";
+    s.textContent = desc;
+    gg.appendChild(s);
+    g.appendChild(gg);
+    byId[n.id] = gg;
+  });
+}
+
+function anchor(n, which){
+  if (which === "in") return [n.x + n.w/2, n.y];
+  if (which === "out") return [n.x + n.w/2, n.y + n.h];
+  return [n.x + n.w/2, n.y + n.h/2];
+}
+
+function buildEdges(){
+  var g = document.getElementById("edges");
+  EDGES.forEach(function(e){
+    var a = NODES.filter(function(n){ return n.id === e[0]; })[0];
+    var b = NODES.filter(function(n){ return n.id === e[1]; })[0];
+    var p;
+    var sameCol = Math.abs((a.x + a.w/2) - (b.x + b.w/2)) < 2;
+    if (sameCol){
+      var p1 = anchor(a, "out"), p2 = anchor(b, "in");
+      var d = "M" + p1[0] + " " + p1[1] + " L" + p2[0] + " " + p2[1];
+      p = el("path", {d:d, "class":"e", "data-e": e[0] + ">" + e[1]});
+      g.appendChild(p);
+    } else {
+      // 分支：从源右侧到目标左侧，二次曲线
+      var sx = a.x + a.w, sy = a.y + a.h/2;
+      var tx = b.x, ty = b.y + b.h/2;
+      var mx = (sx + tx) / 2;
+      var d = "M" + sx + " " + sy + " C" + mx + " " + sy + " " + mx + " " + ty + " " + tx + " " + ty;
+      p = el("path", {d:d, "class":"e", "data-e": e[0] + ">" + e[1]});
+      g.appendChild(p);
+    }
+    if (e[2]){
+      var lab = el("text", {x:(a.x + a.w/2) + 6, y:(a.y + a.h + b.y)/2 + 3, "class":"elab",
+                            "data-l": e[0] + ">" + e[1]});
+      lab.textContent = e[2];
+      g.appendChild(lab);
+    }
+  });
+}
+
+function render(){
+  var step = STEPS[cur];
+  NODES.forEach(function(n){
+    var g = byId[n.id];
+    var on = step.hot.indexOf(n.id) >= 0;
+    var cls = "n " + n.k;
+    if (!on) cls += " dim";
+    if (on) cls += " cur";
+    g.setAttribute("class", cls);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#edges .e"), function(p){
+    var key = p.getAttribute("data-e");
+    var isOn = step.edge && key === step.edge[0] + ">" + step.edge[1];
+    p.setAttribute("class", "e" + (isOn ? " on" : " dim"));
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#edges .elab"), function(t){
+    var key = t.getAttribute("data-l");
+    var isOn = step.edge && key === step.edge[0] + ">" + step.edge[1];
+    t.setAttribute("class", "elab" + (isOn ? " on" : ""));
+  });
+
+  document.getElementById("cur").textContent = cur + 1;
+  var box = document.getElementById("explain");
+  box.innerHTML = "";
+  var h = document.createElement("div");
+  h.className = "title"; h.textContent = step.title; box.appendChild(h);
+  var b = document.createElement("div");
+  b.className = "body"; b.textContent = step.body; box.appendChild(b);
+  if (step.sym){
+    var s = document.createElement("div");
+    s.className = "sym"; s.textContent = step.sym; box.appendChild(s);
+  }
+  if (step.warn){
+    var w = document.createElement("div");
+    w.className = "warn"; w.textContent = step.warn; box.appendChild(w);
+  }
+  document.getElementById("prev").disabled = (cur === 0);
+  document.getElementById("next").disabled = (cur === STEPS.length - 1);
+}
+
+document.getElementById("prev").addEventListener("click", function(){
+  if (cur > 0){ cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function(){
+  if (cur < STEPS.length - 1){ cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function(){
+  cur = 0;
+  if (timer){ clearInterval(timer); timer = null; document.getElementById("auto").textContent = "自动播放"; }
+  render();
+});
+document.getElementById("auto").addEventListener("click", function(){
+  var btn = this;
+  if (timer){ clearInterval(timer); timer = null; btn.textContent = "自动播放"; return; }
+  btn.textContent = "暂停";
+  timer = setInterval(function(){
+    if (cur >= STEPS.length - 1){
+      clearInterval(timer); timer = null; btn.textContent = "自动播放"; return;
+    }
+    cur++; render();
+  }, 2100);
+});
+
+buildNodes();
+buildEdges();
+render();
+
+window.__viz = {
+  nodes: NODES, steps: STEPS,
+  go: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return cur; },
+  get: function(){ return cur; },
+  node: function(id){ return byId[id] || null; }
+};
+</script>
+</body>
+</html>

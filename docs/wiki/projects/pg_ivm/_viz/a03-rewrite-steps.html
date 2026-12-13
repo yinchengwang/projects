@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>rewriteQueryForIMMV 的七步推进</title>
+<!-- viz: project=pg_ivm feature=rewrite-query-for-i-m-m-v
+     source: createas.c#rewriteQueryForIMMV
+     source: createas.c#makeIvmAggColumn
+     source: matview.c#rewrite_query_for_exists_subquery
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#b8ccc6;--new:#dcebe4;--newline:#8fbfa8;
+    --user:#e6eefc;--userline:#93aede;--dec:#fdf3e7;--decline:#d9b98a;
+    --hot:#176b55;--no:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .slot rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.3}
+  .slot.user rect{fill:var(--user);stroke:var(--userline)}
+  .slot.new rect{fill:var(--new);stroke:var(--newline);stroke-width:1.8}
+  .slot.junk rect{fill:var(--dec);stroke:var(--decline);stroke-dasharray:4 3}
+  .slot text{font-size:10.5px;fill:#25423c}
+  .slot .idx{font-size:9.5px;fill:#8a9a98}
+  .slot.cur rect{filter:drop-shadow(0 0 0 2.2px var(--hot));stroke-width:2.4}
+  .slot.dim{opacity:.34}
+  .step text{font-size:11px;fill:#3c5250}
+  .step circle{fill:#fff;stroke:#bfd8d0;stroke-width:1.5}
+  .step.on circle{fill:var(--hot);stroke:var(--hot)}
+  .step.on text{fill:#0f4a3c;font-weight:700}
+  .arrow{stroke:#c3d6d0;stroke-width:1.4;fill:none}
+  .arrow.on{stroke:var(--hot);stroke-width:2.2}
+  .lane{stroke:#eef4f2;stroke-width:1}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:112px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .explain .warn{margin-top:7px;font-size:11.5px;color:#8d3626;background:#fdf1ee;
+                 border:1px solid #f0cec6;border-radius:6px;padding:5px 9px}
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:11px;color:var(--muted);flex-wrap:wrap}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:4px;
+            vertical-align:-1px;border:1px solid}
+  .lg-user i{background:#e6eefc;border-color:#93aede}
+  .lg-new i{background:#dcebe4;border-color:#8fbfa8}
+  .lg-junk i{background:#fdf3e7;border-color:#d9b98a}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note code{font-family:Consolas,monospace;background:#f2f7f5;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>rewriteQueryForIMMV：七步改完，只往尾部追加</h2>
+<div class="sub">以 <code>SELECT j, count(*), avg(i) FROM t GROUP BY j</code> 为例。灰蓝格是用户写的列，绿格是改写追加的隐藏列，虚线橙格是 resjunk（不建列）。</div>
+
+<svg id="chart" viewBox="0 0 780 300" role="img" aria-label="rewriteQueryForIMMV 的七步推进">
+  <g id="steps"></g>
+  <g id="slots"></g>
+</svg>
+
+<div class="legend">
+  <span class="lg-user"><i></i>用户列（位置不动）</span>
+  <span class="lg-new"><i></i>隐藏列（追加在尾部）</span>
+  <span class="lg-junk"><i></i>resjunk（不建列）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">↑ 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<div class="note">
+  改动只落在三个字段上：<code>targetList</code>（只追加）、<code>groupClause</code>（仅 DISTINCT 时生成）、
+  <code>hasAggs</code>（追加 <code>__ivm_count__</code> 时置真）。<code>distinctClause</code> 转成
+  <code>groupClause</code> 之后<b>不会被清空</b>——下游靠它认出"这是去重视图"。
+</div>
+
+<script>
+/* 目标列的五个位置：前三个是用户列，后两个是追加的隐藏列。
+   ghost=true 表示这一格是本步之后才会出现的占位。 */
+var SLOTS = [
+  { i:1, name:"j",                 cls:"user", note:"用户列" },
+  { i:2, name:"count",             cls:"user", note:"用户列（count 不开辅助列）" },
+  { i:3, name:"avg",               cls:"user", note:"用户列" },
+  { i:4, name:"__ivm_count_avg__", cls:"new",  note:"makeIvmAggColumn：非 count 聚合加一列" },
+  { i:5, name:"__ivm_sum_avg__",   cls:"new",  note:"makeIvmAggColumn：avg 再加一列分子" },
+  { i:6, name:"__ivm_count__",     cls:"new",  note:"末尾无条件追加（有聚合/有 DISTINCT 时）" }
+];
+
+var STEPS = [
+  { show: [1,2,3], hot: [], arrow: -1,
+    title: "第 0 步：分析器产出的原始目标列",
+    body: "三个用户列已解析完毕，groupClause 是 [j]，hasAggs 为真，hasSubLinks 为假。此刻 targetList 长度 3，没有任何 __ivm_ 列。",
+    sym: "targetList = [j, count, avg]", warn: null },
+
+  { show: [1,2,3], hot: [], arrow: -1,
+    title: "第 1 步：先判列名超量（必须在追加之前）",
+    body: "list_length(colNames) > list_length(query->targetList) 才报错。这条若挪到追加之后，用户就能给出比原始列更多的名字，而这些名字会被 create_immv_nodata 按位置套到隐藏列头上——症状是 __ivm_count__ 被改了名，维护路径按名字找不到它。",
+    sym: "if (list_length(colNames) > list_length(query->targetList)) ereport(22023)", warn: null },
+
+  { show: [1,2,3], hot: [], arrow: -1,
+    title: "第 2 步：copyObject，别污染调用方的树",
+    body: "ExecCreateImmv 后面还要拿原始 query 去调 CreateIndexOnIMMV，那一步依赖 distinctClause 与 groupClause 的原始状态。原地改会让 DISTINCT 视图的索引走错分支（建在分组键上而不是全部列上，唯一性不够）。",
+    sym: "rewritten = copyObject(query)", warn: null },
+
+  { show: [1,2,3], hot: [], arrow: -1,
+    title: "第 3 步：hasSubLinks 为假，跳过 EXISTS 分支",
+    body: "这个定义里没有 EXISTS，所以 rewrite_query_for_exists_subquery 不被调用。若 hasSubLinks 为真，本步会先把 WHERE 里的 EXISTS 改成 LATERAL 子查询，再回头按 __ivm_exists 前缀找回计数列补进目标列。",
+    sym: "if (rewritten->hasSubLinks) { ... }", warn: null },
+
+  { show: [1,2,3], hot: [], arrow: -1,
+    title: "第 4 步：groupClause 非空 → 逐个查 resjunk",
+    body: "对每个 SortGroupClause 取对应 TargetEntry，resjunk 为真就报「GROUP BY 表达式不在 select list 里」。这里 j 是非 junk，通过。这条只对用户手写的 GROUP BY 生效，跑在 DISTINCT 转换之前。",
+    sym: "get_sortgroupclause_tle(scl, targetList)->resjunk", warn: null },
+
+  { show: [1,2,3,4], hot: [4], arrow: -1,
+    title: "第 5a 步：avg(i) 追加 __ivm_count_avg__",
+    body: "makeIvmAggColumn 的第一条分支：非 count 的聚合都加一个「同参数的 count」，用来判断这个聚合值该不该变成 NULL（组内零行时是 NULL 而不是 0）。命名用 makeObjectName(\"__ivm_count\", resname, \"_\")，会做 NAMEDATALEN 截断。",
+    sym: "makeIvmAggColumn: count 分支 → __ivm_count_<resname>__", warn: null },
+
+  { show: [1,2,3,4,5], hot: [5], arrow: -1,
+    title: "第 5b 步：avg 再加 __ivm_sum_avg__",
+    body: "avg 不可加，但 sum 可加、count 可加。于是把 avg 拆成两个可加的量存成两列，维护时做加减，读的时候再按 sum/count 重算一次除法（结果按 aggtype 转换）。参数用原聚合的 aggargtypes 造 NULL Const 占位，再覆盖 ((Aggref*)node)->args。",
+    sym: "append_set_clause_for_avg 里 avg = sum / count", warn: null },
+
+  { show: [1,2,3,4,5,6], hot: [6], arrow: -1,
+    title: "第 6 步：最后追加 __ivm_count__",
+    body: "条件是有 distinctClause 或有 hasAggs，追加完把 hasAggs 置真。它永远叫这个名字（不嵌用户列名，因为记的是「这一组多少行」，与某一列无关），也永远排在最后。哪怕视图里已有 count(*)，也照样再加一个——源码注释承认可以复用，但没实现。",
+    sym: "makeTargetEntry(count(*), list_length+1, \"__ivm_count__\", false)", warn: "fn->agg_star = true 这一行不能漏：count 不带参数时靠它表示「数行」，否则 ParseFuncOrColumn 会因为参数列表为空而报错。" }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0, timer = null;
+
+function el(tag, attrs){
+  var n = document.createElementNS(NS, tag);
+  for (var k in attrs) n.setAttribute(k, attrs[k]);
+  return n;
+}
+
+function buildSteps(){
+  var g = document.getElementById("steps");
+  var x0 = 30, dx = 92, y = 34;
+  var line = el("line", {x1:x0, y1:y, x2:x0+dx*(STEPS.length-1), y2:y, "class":"lane"});
+  g.appendChild(line);
+  STEPS.forEach(function(s, i){
+    var gg = el("g", {"class":"step", "data-i":i});
+    gg.appendChild(el("circle", {cx:x0+dx*i, cy:y, r:11}));
+    var t = el("text", {x:x0+dx*i, y:y+4, "text-anchor":"middle"});
+    t.textContent = i;
+    gg.appendChild(t);
+    g.appendChild(gg);
+  });
+}
+
+function buildSlots(){
+  var g = document.getElementById("slots");
+  var w = 118, h = 46, y = 126, gap = 8;
+  SLOTS.forEach(function(s, i){
+    var x = 30 + i * (w + gap);
+    var gg = el("g", {"class":"slot " + s.cls, "data-i":s.i});
+    gg.appendChild(el("rect", {x:x, y:y, width:w, height:h, rx:5}));
+    var idx = el("text", {x:x+6, y:y+14, "class":"idx"});
+    idx.textContent = "#" + s.i;
+    gg.appendChild(idx);
+    var t = el("text", {x:x+6, y:y+32});
+    t.textContent = s.name;
+    gg.appendChild(t);
+    g.appendChild(gg);
+  });
+  // 分组虚线：用户列区 / 隐藏列区
+  var sep1 = el("line", {x1:30+3*(w+gap)-gap/2, y1:y-8, x2:30+3*(w+gap)-gap/2, y2:y+h+8,
+                         stroke:"#cfdcd8", "stroke-dasharray":"3 3"});
+  g.appendChild(sep1);
+  var l1 = el("text", {x:30, y:y-14, "font-size":"10.5", fill:"#8a9a98"});
+  l1.textContent = "用户列：resno 1–3，位置与顺序一个不动";
+  g.appendChild(l1);
+  var l2 = el("text", {x:30+3*(w+gap), y:y-14, "font-size":"10.5", fill:"#8a9a98"});
+  l2.textContent = "隐藏列：next_resno 从 4 起连续递增";
+  g.appendChild(l2);
+}
+
+function render(){
+  var step = STEPS[cur];
+  var shown = {};
+  step.show.forEach(function(i){ shown[i] = true; });
+
+  Array.prototype.forEach.call(document.querySelectorAll("#slots .slot"), function(g){
+    var i = parseInt(g.getAttribute("data-i"), 10);
+    var on = !!shown[i];
+    var cls = "slot " + SLOTS[i-1].cls;
+    if (!on) cls += " dim";
+    if (step.hot.indexOf(i) >= 0) cls += " cur";
+    g.setAttribute("class", cls);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#steps .step"), function(g){
+    var i = parseInt(g.getAttribute("data-i"), 10);
+    g.setAttribute("class", "step" + (i <= cur ? " on" : ""));
+  });
+
+  document.getElementById("cur").textContent = cur + 1;
+  var box = document.getElementById("explain");
+  box.innerHTML = "";
+  var h = document.createElement("div");
+  h.className = "title"; h.textContent = step.title; box.appendChild(h);
+  var b = document.createElement("div");
+  b.className = "body"; b.textContent = step.body; box.appendChild(b);
+  if (step.sym){
+    var s = document.createElement("div");
+    s.className = "sym"; s.textContent = step.sym; box.appendChild(s);
+  }
+  if (step.warn){
+    var w = document.createElement("div");
+    w.className = "warn"; w.textContent = step.warn; box.appendChild(w);
+  }
+  document.getElementById("prev").disabled = (cur === 0);
+  document.getElementById("next").disabled = (cur === STEPS.length - 1);
+}
+
+document.getElementById("prev").addEventListener("click", function(){
+  if (cur > 0){ cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function(){
+  if (cur < STEPS.length - 1){ cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function(){
+  cur = 0;
+  if (timer){ clearInterval(timer); timer = null; document.getElementById("auto").textContent = "自动播放"; }
+  render();
+});
+document.getElementById("auto").addEventListener("click", function(){
+  var btn = this;
+  if (timer){ clearInterval(timer); timer = null; btn.textContent = "自动播放"; return; }
+  btn.textContent = "暂停";
+  timer = setInterval(function(){
+    if (cur >= STEPS.length - 1){
+      clearInterval(timer); timer = null; btn.textContent = "自动播放"; return;
+    }
+    cur++; render();
+  }, 2000);
+});
+
+buildSteps();
+buildSlots();
+render();
+
+window.__viz = {
+  slots: SLOTS, steps: STEPS,
+  go: function(i){ cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); return cur; },
+  get: function(){ return cur; },
+  slot: function(n){ return SLOTS[n-1] || null; }
+};
+</script>
+</body>
+</html>

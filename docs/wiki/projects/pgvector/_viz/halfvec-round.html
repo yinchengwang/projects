@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>0.6 的单精度位型怎么被压成半精度：符号搬家、尾数截断、平局取偶</title>
+<!-- viz: project=pgvector feature=halfvec
+     source: src/halfutils.h#Float4ToHalfUnchecked
+     source: src/halfutils.h#HalfToFloat4
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --sign:#c9b8e0;--exp:#f3d9a4;--man:#8fc9b6;--drop:#f2c4bd;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 9px;background:#fff;color:#3c5250;cursor:pointer}
+  button.on{background:#176b55;color:#fff;border-color:#176b55}
+  button.nav{min-width:64px}
+  .input{font:11.5px Consolas,monospace;border:1px solid var(--line);border-radius:7px;
+         padding:5px 8px;width:120px}
+  .stage{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:12px 14px}
+  .bits{display:flex;gap:2px;flex-wrap:wrap;margin:8px 0 2px}
+  .bit{width:22px;height:26px;display:flex;align-items:center;justify-content:center;
+       border-radius:3px;font:11px Consolas,monospace;background:#fff;border:1px solid var(--line);color:#3d5a55}
+  .bit.sign{background:var(--sign)}.bit.exp{background:var(--exp)}.bit.man{background:var(--man)}
+  .bit.drop{background:var(--drop)}
+  .bit.stick{background:#e8e2f0}
+  .grp{display:flex;gap:2px;margin-right:9px}
+  .seglabel{font-size:9.5px;color:#8a9a98;margin-top:1px;display:flex;gap:2px}
+  .seglabel span{width:22px;text-align:center}
+  .seglabel .wide{width:auto}
+  .rows{display:grid;grid-template-columns:150px 1fr;gap:6px 12px;margin-top:14px;font-size:12px}
+  .rows .k{color:#5d716e}
+  .rows .v{font-family:Consolas,monospace;color:#1b2f31}
+  .rows .v b{color:#14705a}
+  .steps{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+  .steps .dot{width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:#fff;
+              color:#8a9a98;font-size:11px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  .steps .dot.on{background:#176b55;color:#fff;border-color:#176b55}
+  .steps .dot.done{background:#dfeee9;color:#14705a;border-color:#b6d8cb}
+  .expl{min-height:96px;border:1px solid var(--line);border-radius:8px;background:#fff;
+        padding:11px 13px;font-size:12px;line-height:1.75;margin-top:12px}
+  .expl .h{font-weight:700;color:#14705a;margin-bottom:3px}
+  .expl code{background:var(--paper);border:1px solid var(--line);border-radius:3px;padding:0 3px}
+  .verdict{margin-top:10px;font-size:12px;padding:8px 11px;border-radius:7px;border:1px solid var(--line)}
+  .verdict.ok{background:#eef7f3;border-color:#b6d8cb;color:#14705a}
+  .verdict.bad{background:#fdf0ee;border-color:#eec4bd;color:#a8483a}
+  .legend{display:flex;gap:13px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.sign{background:var(--sign)}.sw.exp{background:var(--exp)}
+  .sw.man{background:var(--man)}.sw.drop{background:var(--drop)}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Float4ToHalfUnchecked 的手写路径：六步把一个 binary32 压成 binary16</h2>
+<div class="sub">图上每个位都是这个输入的真实位型。<b>第 3 步是全部逻辑的焦点</b>：<code>gr</code> 与 <code>s</code> 一起决定进不进位，也就是"最近舍入、平局取偶"。</div>
+
+<div class="toolbar" id="cases"></div>
+<div class="toolbar">
+  <input class="input" id="val" value="0.6" spellcheck="false">
+  <label style="color:#728182">自定义值（十进制）</label>
+  <button type="button" class="nav" id="prev">◀ 上一步</button>
+  <button type="button" class="nav" id="next">下一步 ▶</button>
+  <button type="button" class="nav" id="all">跑完全部</button>
+</div>
+
+<div class="steps" id="dots"></div>
+
+<div class="stage">
+  <div id="bitArea"></div>
+  <div class="rows" id="rows"></div>
+</div>
+
+<div class="expl" id="expl"></div>
+<div class="verdict" id="verdict"></div>
+
+<div class="legend">
+  <span><i class="sw sign"></i>符号位（搬到第 15 位）</span>
+  <span><i class="sw exp"></i>指数段 5 / 8 位</span>
+  <span><i class="sw man"></i>保留的尾数位</span>
+  <span><i class="sw drop"></i>被舍弃的尾数位</span>
+</div>
+
+<div class="note">
+  <b>为什么 <code>gr</code> 要 <code>% 4</code></b>：<code>gr</code> 取的是"本位 + 次位"两位值，
+  <code>0</code> 舍、<code>3</code> 进、<code>1</code> 是正好中点（看 <code>s</code> 有没有非零粘滞位）、
+  <code>2</code> 落在中点下半边。四格穷尽了所有情况，<b>没有第五种</b>。
+  中点那格让 <code>m</code> 停在偶数侧，这就是"偶数优先"。
+</div>
+
+<script>
+var CASES = [
+  { label: "0.6", v: 0.6, tag: "平局前一位：gr=1 且 s≠0 → 进位" },
+  { label: "0.8", v: 0.8, tag: "gr=0：直接舍掉，不进位" },
+  { label: "1.23456", v: 1.23456, tag: "常见 embedding 分量，落成 1.234375" },
+  { label: "65519", v: 65519, tag: "上界之内：安静地舍到 65504" },
+  { label: "65520", v: 65520, tag: "越界：进位后指数溢出 → 半精度 Inf" },
+  { label: "1e-8", v: 1e-8, tag: "次正规区：挪到最小格点以下，落成 0" },
+  { label: "1023.5", v: 1023.5, tag: "精确中点：gr=1 且 s=0 → 停在偶数侧" },
+  { label: "2047.5", v: 2047.5, tag: "另一个精确中点，取偶方向相反" }
+];
+
+var STEP_TITLES = [
+  "拆三段：符号 / 指数 / 尾数",
+  "指数减偏置 + 次正规右移 + 算粘滞位 s",
+  "取 m 与 gr，判定是否进位",
+  "进位可能溢出尾数（m == 1024），也可能溢出指数",
+  "拼回 16 位：符号 | 指数段 | 尾数",
+  "读回：binary16 → binary32 是无损的"
+];
+
+var attack = [];   // 每步对高亮位的指令
+var cur = 0, step = 0;
+
+var dotBox = document.getElementById("dots");
+var caseBox = document.getElementById("cases");
+var valBox = document.getElementById("val");
+var bitArea = document.getElementById("bitArea");
+var rowsBox = document.getElementById("rows");
+var explBox = document.getElementById("expl");
+var verdictBox = document.getElementById("verdict");
+
+CASES.forEach(function (c, i) {
+  var b = document.createElement("button");
+  b.type = "button";
+  b.textContent = c.label;
+  b.addEventListener("click", function () { useValue(c.v); valBox.value = c.label; });
+  caseBox.appendChild(b);
+});
+
+for (var i = 0; i < STEP_TITLES.length; i++) {
+  (function (idx) {
+    var d = document.createElement("div");
+    d.className = "dot";
+    d.textContent = idx;
+    d.title = STEP_TITLES[idx];
+    d.addEventListener("click", function () { step = idx; render(); });
+    dotBox.appendChild(d);
+  })(i);
+}
+
+function f32bits(x) {
+  var b = new ArrayBuffer(4);
+  new DataView(b).setFloat32(0, x, true);
+  return new DataView(b).getUint32(0, true);
+}
+
+// 与 src/halfutils.h 的 Float4ToHalfUnchecked 逐行对应，并把中间量吐出来
+function trace(num) {
+  var bin = f32bits(num);
+  var sign = (bin >>> 31) & 1;
+  var exponentField = (bin >>> 23) & 0xFF;
+  var mantissa = bin & 0x007FFFFF;
+  var e = exponentField;
+  var m = mantissa;
+  var s = 0, diff = 0, mKeep = 0, mBefore = 0, gr = 0, carry = false, inf = false, subnormal = false;
+  var result = (bin & 0x80000000) >>> 16;
+  var branch = "";
+
+  if (exponentField === 0xFF) {
+    if (mantissa === 0) { branch = "inf"; result |= 0x7C00; }
+    else { branch = "nan"; result |= 0x7E00; result |= mantissa >>> 13; }
+  } else if (exponentField > 98) {
+    branch = "main";
+    e = exponentField - 127;
+    s = mantissa & 0x00000FFF;
+    if (e < -14) {
+      subnormal = true;
+      diff = -e - 14;
+      m >>>= diff;
+      m += 1 << (23 - diff);
+      s |= m & 0x00000FFF;
+    }
+    mKeep = m >>> 13;
+    mBefore = mKeep;
+    gr = (m >>> 12) % 4;
+    if (gr === 3 || (gr === 1 && s !== 0)) { mKeep += 1; carry = true; }
+    if (mKeep === 1024) { mKeep = 0; e += 1; }
+    if (e > 15) { inf = true; result |= 0x7C00; }
+    else {
+      if (e >= -14) result |= (e + 15) << 10;
+      result |= mKeep;
+    }
+  } else {
+    branch = "zero";
+  }
+
+  return {
+    num: num, bin: bin, sign: sign, exponentField: exponentField, mantissa: mantissa,
+    e: e, s: s, diff: diff, mAfter: m, mKeep: mKeep, mBefore: mBefore, gr: gr, carry: carry,
+    inf: inf, subnormal: subnormal, result: result & 0xFFFF, branch: branch
+  };
+}
+
+function h2f(h) {
+  // binary16 → binary32，与 HalfToFloat4 的 FLT16/F16C 路径等价
+  var b = new ArrayBuffer(4);
+  var v = new DataView(b);
+  var s = (h & 0x8000) ? -1 : 1;
+  var exp = (h >>> 10) & 0x1F;
+  var man = h & 0x3FF;
+  if (exp === 0) v.setFloat32(0, s * man * Math.pow(2, -24), true);
+  else if (exp === 31) v.setFloat32(0, man ? NaN : s * Infinity, true);
+  else v.setFloat32(0, s * (1 + man / 1024) * Math.pow(2, exp - 15), true);
+  return v.getFloat32(0, true);
+}
+
+function bits32(bin) {
+  var out = [];
+  for (var i = 31; i >= 0; i--) out.push((bin >>> i) & 1);
+  return out;
+}
+
+function renderBits(t) {
+  var b32 = bits32(t.bin);
+  var html = "";
+  var hi = 31 - step;
+  // 三段分组：符号 1 位、指数 8 位、尾数 23 位
+  html += '<div class="seglabel"><span class="wide">binary32 · 0x' + t.bin.toString(16).toUpperCase().padStart(8, "0") + "</span></div>";
+  html += '<div class="bits">';
+  html += '<div class="grp"><div class="bit sign" title="符号位">' + b32[0] + "</div></div>";
+  html += '<div class="grp">';
+  for (var i = 1; i <= 8; i++) html += '<div class="bit exp" title="指数段第 ' + i + ' 位">' + b32[i] + "</div>";
+  html += "</div>";
+  html += '<div class="grp">';
+  for (var j = 9; j <= 31; j++) {
+    var cls = "bit man";
+    // 第 3 步之后：低 13 位标成"被舍弃"，第 12 位是 gr 本位
+    if (step >= 2) {
+      if (j >= 23 && j <= 30) cls = "bit drop";
+      if (j === 22) cls = "bit stick";
+    }
+    if (step >= 1 && j === 22) cls = "bit stick";
+    html += '<div class="' + cls + '" title="尾数第 ' + (j - 8) + ' 位">' + b32[j] + "</div>";
+  }
+  html += "</div></div>";
+
+  // 半精度结果
+  var hb = [];
+  for (var k = 15; k >= 0; k--) hb.push((t.result >>> k) & 1);
+  html += '<div class="seglabel" style="margin-top:12px"><span class="wide">binary16 · 0x' +
+    t.result.toString(16).toUpperCase().padStart(4, "0") + (step >= 4 ? "" : "（尚未拼装）") + "</span></div>";
+  html += '<div class="bits">';
+  html += '<div class="grp"><div class="bit sign"' + (step >= 4 ? "" : ' style="opacity:.3"') + ">" + hb[0] + "</div></div>";
+  html += '<div class="grp">';
+  for (var p = 1; p <= 5; p++) html += '<div class="bit exp"' + (step >= 4 ? "" : ' style="opacity:.3"') + ">" + hb[p] + "</div>";
+  html += "</div>";
+  html += '<div class="grp">';
+  for (var q = 6; q <= 15; q++) html += '<div class="bit man"' + (step >= 4 ? "" : ' style="opacity:.3"') + ">" + hb[q] + "</div>";
+  html += "</div></div>";
+
+  bitArea.innerHTML = html;
+}
+
+function render() {
+  var t = trace(parseFloat(valBox.value) || 0);
+  var tv = trace(cur);
+
+  renderBits(t);
+
+  var rows = [
+    ["输入（十进制）", String(t.num)],
+    ["符号位 sign", t.sign + "（搬到第 15 位）"],
+    ["指数段 8 位", t.exponentField + "（无偏 " + (t.exponentField - 127) + "）"],
+    ["尾数 23 位", "0x" + t.mantissa.toString(16).toUpperCase().padStart(6, "0")],
+    ["闸门 exponent > 98", t.exponentField > 98 ? "通过（进主分支）" : "不通过（落 0，只剩符号）"],
+    ["粘滞位 s", "0x" + t.s.toString(16).toUpperCase() + (t.s ? "（低位有 1）" : "（低位全 0）")],
+    ["次正规右移 diff", t.subnormal ? String(t.diff) : "0（不需要）"],
+    ["保留尾数 m", String(t.mBefore) + " → <b>" + t.mKeep + "</b>" +
+      (t.carry ? "（进位）" : "（未进位）")],
+    ["舍入两位 gr", String(t.gr) + " → " + (t.gr === 3 ? "进位" : t.gr === 1 ? "中点，看 s" : t.gr === 2 ? "中点下方，舍" : "舍")],
+    ["结果", "0x" + t.result.toString(16).toUpperCase().padStart(4, "0") +
+      " = " + (t.inf ? "Infinity" : String(h2f(t.result)))]
+  ];
+  rowsBox.innerHTML = rows.map(function (r) {
+    return '<div class="k">' + r[0] + '</div><div class="v">' + r[1] + "</div>";
+  }).join("");
+
+  Array.prototype.forEach.call(dotBox.querySelectorAll(".dot"), function (d, i) {
+    d.className = "dot" + (i === step ? " on" : (i < step ? " done" : ""));
+  });
+
+  explBox.innerHTML = explFor(t, step);
+
+  if (t.inf) {
+    verdictBox.className = "verdict bad";
+    verdictBox.innerHTML = "<b>结果越界</b>：压成半精度后是 Infinity。入口会报 " +
+      "<code>\"…\" is out of range for type halfvec</code>（<code>HalfIsInf(x[dim]) &amp;&amp; !isinf(val)</code>）。";
+  } else if (t.branch === "zero") {
+    verdictBox.className = "verdict ok";
+    verdictBox.innerHTML = "<b>安静地落成零</b>：无偏指数 ≤ −29，最近舍入必然是 0（负数保留符号位）。入口不报错——这与 <code>vector</code> 的下溢处理一致。";
+  } else {
+    verdictBox.className = "verdict ok";
+    verdictBox.innerHTML = "<b>结果有限</b>：真值 " + String(t.num) + " → 半精度 " + String(h2f(t.result)) +
+      "，相对误差 " + (Math.abs(h2f(t.result) - t.num) / Math.abs(t.num) * 100).toFixed(4) + "%（上限 2⁻¹¹ ≈ 0.049%）。";
+  }
+}
+
+function explFor(t, s) {
+  var head = '<div class="h">第 ' + s + " 步 · " + STEP_TITLES[s] + "</div>";
+  var body = "";
+  if (s === 0) {
+    body = "把 <code>bin</code> 拆三段：<code>exponent = (bin &amp; 0x7F800000) &gt;&gt; 23</code>、" +
+      "<code>mantissa = bin &amp; 0x007FFFFF</code>、符号用 <code>(bin &amp; 0x80000000) &gt;&gt; 16</code> 直接搬到第 15 位。" +
+      "这个输入拆出来是 指数段 " + t.exponentField + "、尾数 0x" + t.mantissa.toString(16).toUpperCase() + "。" +
+      "注意符号那一步<b>右移 16 而不是 31</b>：目标是 16 位字，搬完正好落在最高位，顺带把其余位清掉。";
+  } else if (s === 1) {
+    body = "先过闸门 <code>exponent &gt; 98</code>：" + (t.exponentField > 98 ?
+      "通过。它对应无偏指数 ≥ −29，即值 ≥ 2⁻²⁹；小于这个数的输入最近舍入必然是零，整段次正规计算可以跳过。" :
+      "不通过，于是只剩符号位，直接落零。") +
+      (t.subnormal ? " 接着 <code>exponent &lt; -14</code> 成立，要把尾数右移 <code>diff = " + t.diff +
+        "</code> 位对齐到次正规格点，再 <code>mantissa += 1 &lt;&lt; (23 - diff)</code> 补回隐含的前导 1。" : "") +
+      " <code>s</code> 是粘滞位：<code>mantissa &amp; 0x00000FFF</code>，记录被丢掉的最低位里有没有 1，" +
+      "它是后面"平局怎么办"的唯一依据。";
+  } else if (s === 2) {
+    body = "两个量：<code>m = mantissa &gt;&gt; 13</code>（要保留的高 10 位）与 <code>gr = (mantissa &gt;&gt; 12) % 4</code>。" +
+      "这个输入的 <code>gr = " + t.gr + "</code>：" +
+      (t.gr === 3 ? "本位 1、次位 1，明确进位。" :
+        t.gr === 1 ? "本位 1、次位 0——正好在中点。此时看 <code>s</code>：" + (t.s ? "非零，说明下面还有位，进位。" : "为零，停在原处（偶数侧）。") :
+        t.gr === 2 ? "本位 0、次位 1，落在中点下半边，舍。" : "本位 0、次位 0，舍。") +
+      " 判据只有一行：<code>if (gr == 3 || (gr == 1 &amp;&amp; s != 0)) m += 1;</code>";
+  } else if (s === 3) {
+    body = "进位后 <code>m</code> 可能变成 1024，也就是 10 位尾数溢出到第 11 位：" +
+      (t.mKeep === 0 && t.carry ? "<b>这个输入就撞上了</b>——<code>m</code> 清回 0、指数加 1。" : "这个输入的 m = " + t.mKeep + "，没撞上。") +
+      " 然后看指数：超过 15 就是半精度的 Inf（" + (t.inf ? "<b>这个输入越界了</b>" : "这个输入没越界") + "）。" +
+      " 这一步同时解释了 <code>65519</code> 与 <code>65520</code> 为什么一个成功一个失败。";
+  } else if (s === 4) {
+    body = "三块拼起来：<code>result = 符号 | (指数+15)&lt;&lt;10 | m</code>。" +
+      (t.subnormal ? "次正规数的指数段留 0（<code>if (exponent &gt;= -14)</code> 那行不执行），只写尾数。" : "") +
+      " 得到 <code>0x" + t.result.toString(16).toUpperCase().padStart(4, "0") + "</code>。" +
+      " 这个 16 位字就是写进 <code>HalfVector.x[i]</code> 的全部内容——2 字节，与 <code>uint16</code> 表示完全一样。";
+  } else {
+    body = "读回用 <code>HalfToFloat4</code>：指数 <code>exp-15+127</code>、尾数左移 13 位、次正规数用循环归一到正规形式。" +
+      " 得到 " + String(h2f(t.result)) + "。" +
+      " <b>这一步没有舍入</b>：binary16 的每个有限值都能被 binary32 精确表示，所以整条链路的误差只有写入那一次。";
+  }
+  return head + "<div>" + body + "</div>";
+}
+
+function useValue(v) {
+  valBox.value = String(v);
+  cur = v;
+  step = 0;
+  render();
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  step = (step + STEP_TITLES.length - 1) % STEP_TITLES.length; render();
+});
+document.getElementById("next").addEventListener("click", function () {
+  step = (step + 1) % STEP_TITLES.length; render();
+});
+document.getElementById("all").addEventListener("click", function () {
+  step = STEP_TITLES.length - 1; render();
+});
+valBox.addEventListener("input", function () {
+  var v = parseFloat(valBox.value);
+  if (!isNaN(v)) { cur = v; render(); }
+});
+
+useValue(0.6);
+
+window.__viz = {
+  steps: STEP_TITLES,
+  cases: CASES.map(function (c) { return { label: c.label, v: c.v, tag: c.tag }; }),
+  trace: trace,
+  h2f: h2f,
+  setValue: useValue,
+  setStep: function (i) { step = Math.max(0, Math.min(STEP_TITLES.length - 1, i)); render(); },
+  getStep: function () { return step; },
+  // 自检：这些位型在 halfvec 回归测试里有出处
+  selfCheck: function () {
+    var want = { "0.6": 0x38CD, "0.8": 0x3A66, "1.23456": 0x3CF0, "65519": 0x7BFF, "65520": 0x7C00, "1e-8": 0x0000, "1023.5": 0x63FF, "2047.5": 0x6800 };
+    var out = {};
+    Object.keys(want).forEach(function (k) {
+      var got = trace(parseFloat(k)).result;
+      out[k] = { got: "0x" + got.toString(16).toUpperCase(), ok: got === want[k] };
+    });
+    return out;
+  }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>对象类型 × 标签前缀：表级只收 DECRYPT，列级只收 ENCRYPT，角色只收 ACCESS</title>
+<!-- viz: project=pgsodium feature=topic03
+     source: src/pgsodium.c#pgsodium_object_relabel
+     source: src/pgsodium.c#RelationRelationId
+     source: src/pgsodium.c#ERRCODE_FEATURE_NOT_SUPPORTED
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{--ink:#1f2b2e;--muted:#6b7c7f;--line:#dde6e4;--bg:#fff;--paper:#f6f9f8;
+        --yes:#cfecdd;--yesedge:#8cc4a9;--no:#f8ddd6;--noedge:#dfa898;
+        --na:#eef1f0;--naedge:#d7dedc;--hot:#166b57}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  table{border-collapse:separate;border-spacing:5px;width:100%;table-layout:fixed}
+  th{font-size:11px;font-weight:600;color:#4d625f;padding:4px 2px;text-align:center;
+     vertical-align:bottom;line-height:1.35}
+  th.rowh{text-align:left;width:132px;color:#3d5450}
+  th small{display:block;font-weight:400;color:#8b9d9a;font-size:9.5px;
+           font-family:ui-monospace,Consolas,monospace}
+  td{padding:0;vertical-align:stretch}
+  .cell{border:1px solid var(--naedge);background:var(--na);border-radius:6px;
+        padding:7px 5px;text-align:center;font-size:10.5px;line-height:1.4;
+        cursor:pointer;min-height:56px;display:flex;flex-direction:column;
+        align-items:center;justify-content:center;transition:.14s;color:#7d8f8c}
+  .cell.yes{background:var(--yes);border-color:var(--yesedge);color:#1d6149}
+  .cell.no{background:var(--no);border-color:var(--noedge);color:#8b3a26}
+  .cell.na{background:var(--na);border-color:var(--naedge);color:#93a3a0}
+  .cell:hover{filter:brightness(.975)}
+  .cell.sel{outline:2px solid var(--hot);outline-offset:-2px;filter:none}
+  .cell b{display:block;font-size:11px;font-weight:600}
+  .cell em{font-style:normal;font-family:ui-monospace,Consolas,monospace;font-size:9px;opacity:.85}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:11px;color:#687d79;margin:10px 0 4px}
+  .legend span{display:inline-flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid}
+  .sw.y{background:var(--yes);border-color:var(--yesedge)}
+  .sw.n{background:var(--no);border-color:var(--noedge)}
+  .sw.x{background:var(--na);border-color:var(--naedge)}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:10px 12px;font-size:11.5px;line-height:1.7;margin-top:10px;min-height:150px}
+  .panel h3{font-size:12px;margin:0 0 6px;color:var(--hot)}
+  .panel .code{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;background:#fff;
+               border:1px solid #e3ecea;border-radius:5px;padding:5px 7px;margin:5px 0;
+               white-space:pre-wrap;word-break:break-all;color:#254540}
+  .panel ul{margin:5px 0 0 16px;padding:0}
+  .panel li{margin:3px 0}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px;align-items:center;font-size:11.5px}
+  button{border:1px solid #bad0ca;background:#fff;color:#22453e;border-radius:5px;
+         padding:4px 11px;font:inherit;cursor:pointer}
+  button:hover{background:#eff6f3}
+  .note{margin-top:10px;font-size:11px;color:#869795;line-height:1.6}
+  .note b{color:#576b68}
+</style>
+</head>
+<body>
+<h2>对象类型 × 标签前缀的准入矩阵</h2>
+<div class="sub">行是 <code>ObjectAddress</code> 落到的分派支路，列是标签文本的开头。点任一格看这一格为什么真、为什么假、以及假的那格抛什么错误码。</div>
+
+<div class="legend">
+  <span><i class="sw y"></i>放行（return）</span>
+  <span><i class="sw n"></i>拒绝（42602 / 0A000）</span>
+  <span><i class="sw x"></i>不可能出现的组合</span>
+</div>
+
+<table id="grid">
+  <thead>
+    <tr>
+      <th class="rowh">分派支路<small>classId / objectSubId</small></th>
+      <th>ENCRYPT WITH<small>12 字节前缀</small></th>
+      <th>DECRYPT WITH VIEW<small>17 字节前缀</small></th>
+      <th>ACCESS<small>6 字节前缀</small></th>
+      <th>其它任意文本<small>——</small></th>
+    </tr>
+  </thead>
+  <tbody id="tbody"></tbody>
+</table>
+
+<div class="ctl">
+  <button id="prev">上一格</button>
+  <button id="next">下一格</button>
+  <button id="reset">看全部</button>
+  <span id="pos" style="color:#6b7c7f;margin-left:auto"></span>
+</div>
+
+<div class="panel" id="panel"></div>
+
+<div class="note">
+  核心的 <code>SecLabelSupportsObjectType</code> 先过一道：索引、触发器、规则、扩展这些对象<b>根本不允许有标签</b>，所以 pgsodium 的 <code>default</code> 分支见不到它们。它见到的是"核心允许、但 pgsodium 不认"的那些——schema、函数、数据库、语言、大对象、类型、视图。
+</div>
+
+<script>
+var ROWS = [
+  { id: "table", label: "表", sub: "RelationRelationId / subid = 0" },
+  { id: "column", label: "列", sub: "RelationRelationId / subid = attnum" },
+  { id: "role", label: "角色", sub: "AuthIdRelationId / 无 subid" },
+  { id: "other", label: "其它对象", sub: "schema / function / database / type / view ..." }
+];
+
+var COLS = [
+  { id: "enc", label: "ENCRYPT WITH" },
+  { id: "dec", label: "DECRYPT WITH VIEW" },
+  { id: "acc", label: "ACCESS" },
+  { id: "any", label: "其它任意文本" }
+];
+
+// 每格：state = yes / no / na；err = 错误码；why = 解释
+var CELLS = {
+  "table|enc":   { state: "no",  err: "42602", t: "错对象",
+    why: "表级标签只接受 DECRYPT WITH VIEW。表分支用 17 字节前缀比较，ENCRYPT WITH 的前 17 个字节对不上，ereport(ERRCODE_INVALID_NAME) 抛 \"'...' is not a valid label for a table\"。",
+    pts: ["这是整页唯一一处真正在\"校验语法\"的地方：贴错对象在 DDL 当场就失败。", "错误码 42602 = ERRCODE_INVALID_NAME，不是 0A000——对象类别是对的，只是文本开头不对。"] },
+  "table|dec":   { state: "yes", err: "", t: "放行",
+    why: "表分支的正命。pg_strncasecmp(seclabel, \"DECRYPT WITH VIEW\", 17) == 0 直接 return，标签原文进 SetSecurityLabel。",
+    pts: ["前缀之后是视图名，由 masking_rule 的 pattern_view_name 在重建时现抽。", "正则要求恰好一个点；抓不到时 coalesce 静默回退成默认名 decrypted_<表名>，DDL 不报错。", "3.1.7 起表标签里还能写 SECURITY INVOKER，由 pattern_security_invoker 捕获为一个布尔。"] },
+  "table|acc":   { state: "no",  err: "42602", t: "错对象",
+    why: "ACCESS 是角色分支的前缀，表分支不认识它。17 字节比较在第 6 字节之后就已经错位。",
+    pts: ["表、列、角色三组前缀互不重叠，任何跨支路误用都在 DDL 当场被拒。", "换句话说：想给角色授权，必须用 ON ROLE 贴；贴在表上不管用，也不会生效。"] },
+  "table|any":   { state: "no",  err: "42602", t: "任意文本都不行",
+    why: "只要不以 DECRYPT WITH VIEW 开头，就是 \"'...' is not a valid label for a table\"。",
+    pts: ["没有\"其它形式\"这条后路：pgsodium 的 provider 不接受任何通配或厂商自定义语法。", "要给别的语义用标签，得换 provider（Anon、SELinux 等），各自独立。"] },
+
+  "column|enc":  { state: "yes", err: "", t: "放行",
+    why: "列分支的正命：pg_strncasecmp(seclabel, \"ENCRYPT WITH\", 12) == 0 → return。",
+    pts: ["12 字节之后一个字都不看：ENCRYPT WITH GARBAGE 也能过。", "UUID 格式、列是否存在、ASSOCIATED 括号是否闭合，全交给 masking_rule 的五个正则。", "正则抓不到 → key_id 与 key_id_column 双双为 NULL → 这列被当成\"没有规则\" → 不建加密触发器 → 明文落库，零报错。"] },
+  "column|dec":  { state: "no",  err: "42602", t: "错对象",
+    why: "列分支不认识 DECRYPT WITH VIEW。",
+    pts: ["把表标签误贴到列上是最常见的操作失误：两种 DDL 只差 ON TABLE / ON COLUMN 一个词。", "消息措辞刻意区分：for a table / for a column / for a role，运维一眼能看出是\"贴错地方\"。"] },
+  "column|acc":  { state: "no",  err: "42602", t: "错对象",
+    why: "ACCESS 只属于角色分支。",
+    pts: ["角色标签存在 pg_shseclabel（共享目录），表/列存在 pg_seclabel，两张表物理分开。", "所以\"把 ACCESS 贴到列上试试\"连存储位置都不会对，直接被前缀比较挡下。"] },
+  "column|any":  { state: "no",  err: "42602", t: "任意文本都不行",
+    why: "不以 ENCRYPT WITH 开头就是 \"'...' is not a valid label for a column\"。",
+    pts: ["注意这是对列的唯一入口：想加密一列，唯一写法就是以 ENCRYPT WITH 开头。", "3.0.0 起所有变体（KEY ID / KEY COLUMN / ASSOCIATED / NONCE / SECURITY INVOKER）都是这个前缀之后的可选词。"] },
+
+  "role|enc":    { state: "no",  err: "42602", t: "错对象",
+    why: "角色分支只比 ACCESS 六个字节。",
+    pts: ["角色标签的语义是\"这角色能看哪些表的掩码视图\"，跟列加密参数无关。", "分支之间没有共享前缀，任何一个分支的正命都是另外两支的否命。"] },
+  "role|dec":    { state: "no",  err: "42602", t: "错对象",
+    why: "同上，DECRYPT WITH VIEW 是表分支的专属前缀。",
+    pts: ["一个容易混的点：mask_role 函数名与 role 标签都带 role，但 mask_role 是 create_mask_view 内部调的授权函数，不是标签语法的一部分。"] },
+  "role|acc":    { state: "yes", err: "", t: "放行",
+    why: "角色分支的正命：pg_strncasecmp(seclabel, \"ACCESS\", 6) == 0 → return。",
+    pts: ["6 字节之后是自由文本，C 层不看。", "语义由 has_mask 在运行期解释：label ilike 'ACCESS%' || source_name || '%'，本质是子串匹配。", "标签写 ACCESS 六个字母也能过 C 层，但模式找不到任何表名 → 谁也没被授权 → DDL 成功、什么也没发生。"] },
+  "role|any":    { state: "no",  err: "42602", t: "任意文本都不行",
+    why: "不以 ACCESS 开头就是 \"'...' is not a valid label for a role\"。",
+    pts: ["角色标签不触发掩码重建：事件触发器只处理 object_type 为 table / table column 的 DDL 命令。", "仓库的 test/tce.sql 里贴完 ACCESS 之后有一行显式 pgsodium.update_masks()，注释就是 \"labeling roles doesn't fire event trigger\"。"] },
+
+  "other|enc":   { state: "no",  err: "0A000", t: "对象不支持",
+    why: "default 分支：pgsodium provider does not support labels on this object。",
+    pts: ["错误码是 ERRCODE_FEATURE_NOT_SUPPORTED（0A000），与前三行的 42602 语义不同：这是\"这条路根本不存在\"。", "修法是换对象或换 provider，不是改文本。"] },
+  "other|dec":   { state: "no",  err: "0A000", t: "对象不支持",
+    why: "同 default 分支——pgsodium 只认 RelationRelationId 与 AuthIdRelationId 两个 classId。",
+    pts: ["代码里留着一段被注释掉的 case NamespaceRelationId：原本想支持 SECURITY LABEL ... ON SCHEMA ... IS 'TRUSTED'，只接受 TRUSTED 一个词并检查超级用户。今天没启用。"] },
+  "other|acc":   { state: "no",  err: "0A000", t: "对象不支持",
+    why: "同上。schema 标签在核心是允许的，拒绝完全来自 pgsodium 自己。",
+    pts: ["仓库的 test/tce.sql 有两条这样的用例：普通 schema 与带引号 schema，都断言 0A000 与同一条消息。带引号那条是在确认分派发生在标识符解析之后。"] },
+  "other|any":   { state: "no",  err: "0A000", t: "对象不支持",
+    why: "无论文本是什么，default 分支都不看内容，只看 classId。",
+    pts: ["这也意味着：给 schema 贴任何文本都得到同一条错误，与文本无关。", "对比表/列/角色三支——它们的错误消息里会印出你写的整段标签（%s），default 的消息里一个 %s 都没有。"] }
+};
+
+var KEYS = [];
+ROWS.forEach(function (r) { COLS.forEach(function (c) { KEYS.push(r.id + "|" + c.id); }); });
+
+var cur = -1;
+var tbody = document.getElementById("tbody");
+var panel = document.getElementById("panel");
+var posEl = document.getElementById("pos");
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function build() {
+  var html = "";
+  ROWS.forEach(function (r) {
+    html += "<tr><th class='rowh'>" + esc(r.label) + "<small>" + esc(r.sub) + "</small></th>";
+    COLS.forEach(function (c) {
+      var k = r.id + "|" + c.id;
+      var cell = CELLS[k];
+      var cls = "cell " + (cell.state === "yes" ? "yes" : cell.state === "no" ? "no" : "na");
+      var short = cell.state === "yes" ? "✓ 放行" : (cell.err ? "✗ " + cell.err : "—");
+      html += "<td><div class='" + cls + "' data-k='" + k + "'><b>" + short + "</b><em>"
+           + esc(cell.t) + "</em></div></td>";
+    });
+    html += "</tr>";
+  });
+  tbody.innerHTML = html;
+  tbody.querySelectorAll("[data-k]").forEach(function (el) {
+    el.addEventListener("click", function () {
+      var k = el.getAttribute("data-k");
+      show(KEYS.indexOf(k));
+    });
+  });
+}
+
+function show(i) {
+  cur = i;
+  tbody.querySelectorAll("[data-k]").forEach(function (el) {
+    el.classList.toggle("sel", KEYS.indexOf(el.getAttribute("data-k")) === i);
+  });
+  if (i < 0) {
+    panel.innerHTML = '<h3>十六格的全貌</h3>'
+      + '<div style="color:#6b7c7f">三行分派支路 × 四种文本开头。只有三格是绿的，而且三格分别落在三行里——'
+      + '每种前缀只属于一个分派支路，互不重叠。</div>'
+      + '<ul><li><b>3 格放行</b>：表 + DECRYPT WITH VIEW、列 + ENCRYPT WITH、角色 + ACCESS。</li>'
+      + '<li><b>9 格 42602</b>：对象类别对了、文本开头不对。</li>'
+      + '<li><b>4 格 0A000</b>：对象类别根本不在 pgsodium 的支持范围里，与文本无关。</li></ul>';
+    posEl.textContent = "";
+    return;
+  }
+  var k = KEYS[i];
+  var parts = k.split("|");
+  var row = ROWS.filter(function (r) { return r.id === parts[0]; })[0];
+  var col = COLS.filter(function (c) { return c.id === parts[1]; })[0];
+  var cell = CELLS[k];
+  var html = '<h3>' + esc(row.label) + ' &nbsp;×&nbsp; ' + esc(col.label) + '</h3>'
+           + '<div style="font-size:10.5px;color:#7b8e8b;font-family:ui-monospace,Consolas,monospace">'
+           + esc(row.sub) + '</div>';
+  if (cell.err) {
+    html += '<div class="code" style="border-color:#e2b2a4;background:#fdf3f0">' + esc(cell.err) + '</div>';
+  } else {
+    html += '<div class="code" style="border-color:#a6d4c0;background:#f0faf5">return; /* 放行，标签原文进系统表 */</div>';
+  }
+  html += '<div style="margin-top:6px">' + esc(cell.why) + '</div><ul>';
+  cell.pts.forEach(function (p) { html += '<li>' + esc(p) + '</li>'; });
+  html += '</ul>';
+  panel.innerHTML = html;
+  posEl.textContent = (i + 1) + " / " + KEYS.length;
+}
+
+document.getElementById("prev").addEventListener("click", function () { show(Math.max(0, cur - 1)); });
+document.getElementById("next").addEventListener("click", function () { show(Math.min(KEYS.length - 1, cur + 1)); });
+document.getElementById("reset").addEventListener("click", function () { show(-1); });
+
+build();
+show(-1);
+
+window.__viz = {
+  rows: ROWS,
+  cols: COLS,
+  cells: CELLS,
+  keys: KEYS,
+  get index() { return cur; },
+  show: show,
+  step: function (i) { show(Math.max(0, Math.min(KEYS.length - 1, i))); },
+  reset: function () { show(-1); }
+};
+</script>
+</body>
+</html>

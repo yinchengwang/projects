@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>pgaudit.log_level 与 log_client：六个可见性格子怎么算出来</title>
+<!-- viz: project=pgaudit feature=pgaudit-log-level
+     source: pgaudit.c#log_audit_event
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2b33;--muted:#6f8189;--line:#e2eae9;--bg:#fff;--paper:#f6faf9;
+    --cli:#1f6f8b;--clibg:#dcecf3;--srv:#4a6b3a;--srvbg:#e3ecd9;
+    --no:#f3f3f1;--noline:#e6e4e0;--hot:#c08b2e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ctl{display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end;
+       background:var(--paper);border:1px solid var(--line);border-radius:7px;
+       padding:9px 11px;margin-bottom:12px}
+  .grp{display:flex;flex-direction:column;gap:3px}
+  .grp label{font-size:11px;color:var(--muted)}
+  select{font:12px/1.4 Consolas,monospace;padding:3px 5px;border:1px solid var(--line);
+         border-radius:4px;background:#fff;color:var(--ink)}
+  .sw{display:flex;align-items:center;gap:6px;font-size:12px}
+  .sw input{accent-color:var(--cli)}
+  table{border-collapse:collapse;width:100%}
+  th,td{padding:5px 8px;border-bottom:1px solid var(--line);font-size:12px;text-align:left}
+  th{font-size:11px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--noline)}
+  td.mono,th.mono{font-family:Consolas,monospace}
+  tr.logrow{background:#fdfcf7}
+  .cell{display:inline-block;min-width:76px;padding:2px 7px;border-radius:4px;
+        font-size:11px;text-align:center;border:1px solid var(--noline);background:var(--no);color:#a8b3b1}
+  .cell.y{background:var(--clibg);border-color:#9cc4d4;color:var(--cli);font-weight:700}
+  .cell.z{background:var(--srvbg);border-color:#b3c79c;color:var(--srv);font-weight:700}
+  .cell.yz{background:linear-gradient(100deg,var(--clibg) 49%,var(--srvbg) 51%);
+           border-color:#a9bfa7;color:#2f5f4a;font-weight:700}
+  .eff{font-family:Consolas,monospace;font-size:11.5px;color:#456}
+  .eff b{color:var(--hot)}
+  .note{margin-top:11px;font-size:11.5px;color:var(--muted);line-height:1.75}
+  .note b{color:var(--ink)}
+  code{font-family:Consolas,monospace;font-size:11.5px;background:var(--paper);
+       padding:0 3px;border-radius:3px}
+  .bad{color:#b4573f}
+</style>
+</head>
+<body>
+<h2>十个名字，两条阈值，六个可见性格子</h2>
+<div class="sub">改 <code>log_client</code> 与宿主的两条阈值，看每一档实际落进哪个目标端。判定公式照抄 <code>elog.c</code> 的 <code>is_log_level_output</code> 与 <code>should_output_to_client</code>。</div>
+
+<div class="ctl">
+  <div class="grp">
+    <label>pgaudit.log_client</label>
+    <label class="sw"><input type="checkbox" id="lc" checked> on（用配置级别）</label>
+  </div>
+  <div class="grp">
+    <label>client_min_messages</label>
+    <select id="cmin"></select>
+  </div>
+  <div class="grp">
+    <label>log_min_messages</label>
+    <select id="lmin"></select>
+  </div>
+  <div class="grp">
+    <label>当前生效的 elevel</label>
+    <div class="eff" id="eff">—</div>
+  </div>
+</div>
+
+<table>
+  <thead>
+    <tr><th class="mono">pgaudit.log_level</th><th class="mono">枚举</th>
+        <th>客户端可见</th><th>进服务端日志</th><th>判定依据</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="note" id="note"></div>
+
+<script>
+var LEVELS = [
+  {n:"debug",   v:13, alias:"= debug2"},
+  {n:"debug5",  v:10, alias:""},
+  {n:"debug4",  v:11, alias:""},
+  {n:"debug3",  v:12, alias:""},
+  {n:"debug2",  v:13, alias:""},
+  {n:"debug1",  v:14, alias:""},
+  {n:"log",     v:15, alias:"默认值"},
+  {n:"info",    v:17, alias:""},
+  {n:"notice",  v:18, alias:""},
+  {n:"warning", v:19, alias:""}
+];
+var CLIENT_OPTS = [["debug5",10],["debug4",11],["debug3",12],["debug2",13],["debug1",14],
+                   ["log",15],["info",17],["notice",18],["warning",19],["error",21]];
+var LOG_OPTS   = [["debug5",10],["debug4",11],["debug3",12],["debug2",13],["debug1",14],
+                  ["log",15],["info",17],["notice",18],["warning",19],["error",21],
+                  ["fatal",22],["panic",24]];
+var LOG_SERVER_ONLY = 16, LOG = 15, INFO = 17, ERROR = 21;
+
+function isLogOutput(elevel, lmin){
+  if (elevel === LOG || elevel === LOG_SERVER_ONLY){
+    if (lmin === LOG || lmin <= ERROR) return true;
+  } else if (lmin === LOG){
+    if (elevel >= 22) return true;            /* FATAL 及以上 */
+  } else if (elevel >= lmin){
+    return true;
+  }
+  return false;
+}
+function toClient(elevel, cmin){
+  if (elevel === LOG_SERVER_ONLY) return false;  /* 被显式排除 */
+  return (elevel >= cmin || elevel === INFO);
+}
+
+function buildSelects(){
+  var c = document.getElementById("cmin"), l = document.getElementById("lmin");
+  CLIENT_OPTS.forEach(function(o){
+    var e = document.createElement("option");
+    e.value = o[1]; e.textContent = o[0] + " (" + o[1] + ")";
+    if (o[1] === 18) e.selected = true;
+    c.appendChild(e);
+  });
+  LOG_OPTS.forEach(function(o){
+    var e = document.createElement("option");
+    e.value = o[1]; e.textContent = o[0] + " (" + o[1] + ")";
+    if (o[1] === 19) e.selected = true;
+    l.appendChild(e);
+  });
+}
+
+function render(){
+  var on = document.getElementById("lc").checked;
+  var cmin = parseInt(document.getElementById("cmin").value, 10);
+  var lmin = parseInt(document.getElementById("lmin").value, 10);
+  var tb = document.getElementById("rows");
+  tb.innerHTML = "";
+  var anyBoth = 0, anyNone = 0, bothRows = [], noneRows = [];
+
+  LEVELS.forEach(function(L){
+    var eff = on ? L.v : LOG_SERVER_ONLY;
+    var cli = on && toClient(eff, cmin);
+    var srv = isLogOutput(eff, lmin);
+    if (cli && srv){ anyBoth++; bothRows.push(L.n); }
+    if (!cli && !srv){ anyNone++; noneRows.push(L.n); }
+
+    var tr = document.createElement("tr");
+    if (L.n === "log") tr.className = "logrow";
+    var cls = (cli && srv) ? "y z yz" : (cli ? "y" : (srv ? "z" : ""));
+    var why;
+    if (!on) why = "log_client=off → 常量 16，配置值不参与";
+    else if (cli && srv) why = eff + " ≥ " + cmin + " 且服务端收 " + eff;
+    else if (cli && eff === INFO) why = "INFO 单列或条件，无视 client_min_messages；服务端 17 < " + lmin;
+    else if (cli) why = eff + " ≥ " + cmin + "；服务端 " + eff + " < " + lmin;
+    else if (srv && eff === LOG) why = "LOG 走 is_log_level_output 特例；客户端 15 < " + cmin;
+    else if (srv) why = "客户端 " + eff + " < " + cmin;
+    else why = "两端都拒：" + eff + " < " + cmin + " 且 < " + lmin;
+
+    tr.innerHTML =
+      '<td class="mono">' + L.n + (L.alias ? ' <span style="color:#a8b3b1">' + L.alias + '</span>' : '') + '</td>' +
+      '<td class="mono">' + eff + (on ? '' : ' <span style="color:#a8b3b1">(常量)</span>') + '</td>' +
+      '<td><span class="cell ' + cls + '">' + (cli ? '可见' : '不可见') + '</span></td>' +
+      '<td><span class="cell ' + (srv ? 'z' : '') + '">' + (srv ? '落盘' : '丢弃') + '</span></td>' +
+      '<td class="eff">' + why + '</td>';
+    tb.appendChild(tr);
+  });
+
+  var note = document.getElementById("note");
+  var parts = [];
+  parts.push("<b>当前组合：</b>");
+  if (anyBoth === 0){
+    parts.push('<span class="bad">没有任何一档同时进客户端与服务端日志。</span>');
+  } else {
+    parts.push("两端都收的档：" + bothRows.join("、") + "。");
+  }
+  if (anyNone > 0){
+    parts.push("两端都丢的档：" + noneRows.join("、") + "（配置成功但零输出）。");
+  }
+  parts.push("<b>toggle 一下 log_client：</b>整列 elevel 立刻塌成常量 16，" +
+             "这才是 README 所说“只在 log_client 打开时启用”的字面含义。");
+  note.innerHTML = parts.join(" ");
+
+  document.getElementById("eff").innerHTML = on
+    ? "auditLogLevel = <b>" + "(各档自己的值)" + "</b>"
+    : "<b>16</b> LOG_SERVER_ONLY";
+}
+
+buildSelects();
+document.getElementById("lc").addEventListener("change", render);
+document.getElementById("cmin").addEventListener("change", render);
+document.getElementById("lmin").addEventListener("change", render);
+render();
+
+window.__viz = {
+  levels: LEVELS,
+  setLogClient: function(on){ document.getElementById("lc").checked = !!on; render(); },
+  setClientMin: function(v){ document.getElementById("cmin").value = String(v); render(); },
+  setLogMin: function(v){ document.getElementById("lmin").value = String(v); render(); },
+  state: function(){
+    return {
+      logClient: document.getElementById("lc").checked,
+      clientMin: parseInt(document.getElementById("cmin").value, 10),
+      logMin: parseInt(document.getElementById("lmin").value, 10)
+    };
+  }
+};
+</script>
+</body>
+</html>

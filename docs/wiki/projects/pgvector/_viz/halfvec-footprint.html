@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同维数下 vector 与 halfvec 的占用：4 × dim + 8 对 2 × dim + 8</title>
+<!-- viz: project=pgvector feature=halfvec
+     source: src/halfvec.h#HALFVEC_SIZE
+     source: src/hnsw.h#HNSW_MAX_DIM
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --f32:#f0c9a8;--h16:#8fc9b6;--head:#f3d9a4;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 9px;background:#fff;color:#3c5250;cursor:pointer}
+  button.on{background:#176b55;color:#fff;border-color:#176b55}
+  .lab{display:flex;justify-content:space-between;font-size:11px;color:#5d716e;margin:10px 0 4px}
+  .lab b{color:#1b2f31}
+  .bar{position:relative;height:34px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .seg{height:100%;display:flex;align-items:center;justify-content:center;
+       font-size:10.5px;color:#28443f;overflow:hidden;white-space:nowrap;
+       border-right:1px solid rgba(0,0,0,.12);transition:width .18s}
+  .seg.head{background:var(--head)}
+  .seg.f{background:var(--f32)}
+  .seg.h{background:var(--h16)}
+  .seg.tiny{font-size:8px}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:2px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:4px}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .card .t{font-size:11px;color:#5d716e}
+  .card .v{font-size:17px;font-weight:700;color:#14705a;font-family:Consolas,monospace}
+  .card .u{font-size:10px;color:#8a9a98}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:92px;font-size:12px;line-height:1.75}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.f{background:var(--f32)}.sw.h{background:var(--h16)}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  table{border-collapse:collapse;width:100%;font-size:11px;margin-top:12px}
+  th,td{border:1px solid var(--line);padding:4px 7px}
+  th{background:var(--paper);font-weight:600;color:#3d5a55;text-align:left}
+  td.num{font-family:Consolas,monospace;text-align:right}
+</style>
+</head>
+<body>
+<h2>半精度的空间账：4 × dim + 8 对 2 × dim + 8</h2>
+<div class="sub">选一个场景看两条条形图的绝对长度。头 8 字节是常数，<b>省下来的全在元素区</b>；维数越大，头占比越小，比值越贴近 2.00。</div>
+
+<div class="toolbar" id="bar"></div>
+
+<div class="lab"><span>vector（每维 4 B）</span><span><b id="tv">—</b></span></div>
+<div class="bar" id="barV"></div>
+
+<div class="lab"><span>halfvec（每维 2 B）</span><span><b id="th">—</b></span></div>
+<div class="bar" id="barH"></div>
+<div class="axis"><span>0</span><span id="axisMid"></span><span id="axisMax"></span></div>
+
+<div class="grid2">
+  <div class="card"><div class="t">省下的字节</div><div class="v" id="saved">—</div><div class="u" id="savedPct">—</div></div>
+  <div class="card"><div class="t">元素区占比（vector）</div><div class="v" id="ratio">—</div><div class="u">头 8 B 占比 <span id="hdrPct">—</span></div></div>
+</div>
+
+<table id="tbl"></table>
+
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw head"></i>头 8 B（<code>vl_len_</code> + <code>dim</code> + <code>unused</code>）</span>
+  <span><i class="sw f"></i>vector 元素区 4 B/维</span>
+  <span><i class="sw h"></i>halfvec 元素区 2 B/维</span>
+</div>
+
+<div class="note">
+  <b>索引上限为什么是 2000 与 4000</b>：条目要装进 8 KB 页。2000 × 4 = 8000 与 4000 × 2 = 8000 是同一笔预算的两种填法，
+  所以 <code>maxDimensions</code> 写成 <code>HNSW_MAX_DIM * 2</code> 而不是另一个字面量。类型上限则是另一回事：两者都是 16000，因为
+  <code>dim</code> 是 <code>int16</code>、解析要在栈上开定长数组，半精度在这条约束上没有任何优势。
+</div>
+
+<script>
+var SCENES = [
+  { dim: 3, label: "3 维（试手）",
+    note: "小维数时头占大头：24 B 里有 8 B 是头（33%），比值只有 1.71。这就是为什么极短向量上半精度省不到一半——固定开销不可压缩。" },
+  { dim: 768, label: "768 维（小模型）",
+    note: "768 维是 BERT-base 一类的常见宽度。3080 B 对 1544 B，头占比降到 0.26%，比值已经接近 2。表存一千万行时，这是 30 GB 与 15 GB 的差别。" },
+  { dim: 1536, label: "1536 维（主流）",
+    note: "1536 维是 OpenAI text-embedding-ada-002 / 3-small 的宽度，也是这一页开头那个场景。6152 B 对 3080 B —— 注意 6152 / 3080 = 1.997，头那 8 字节几乎可以忽略。" },
+  { dim: 2000, label: "2000 维（vector 索引上限）",
+    note: "2000 是 vector 的 HNSW/IVFFlat 索引上限：2000 × 4 = 8000 字节，正好一页的量级。再高的 vector 列建不了索引，报错会建议换 halfvec。" },
+  { dim: 4000, label: "4000 维（halfvec 索引上限）",
+    note: "4000 是 halfvec 的索引上限：4000 × 2 = 8000，与上面是同一笔页预算。所以\"半精度让索引维度翻倍\"的准确说法是：每维减半，同一页能装下的维数加倍。" },
+  { dim: 16000, label: "16000 维（类型上限）",
+    note: "16000 是两种类型的共同上限（HALFVEC_MAX_DIM 与 VECTOR_MAX_DIM 都是 16000）。64008 B 对 32008 B，但这一维数只能存、不能建索引——索引那关在 4000 就拦下了。" }
+];
+
+var cur = 2;
+var bar = document.getElementById("bar");
+var barV = document.getElementById("barV");
+var barH = document.getElementById("barH");
+
+SCENES.forEach(function (s, i) {
+  var b = document.createElement("button");
+  b.type = "button";
+  b.textContent = s.label;
+  b.addEventListener("click", function () { select(i); });
+  bar.appendChild(b);
+});
+
+function sizeV(d) { return 8 + 4 * d; }
+function sizeH(d) { return 8 + 2 * d; }
+
+function fmt(n) { return n.toLocaleString("en-US"); }
+
+function renderBars() {
+  var s = SCENES[cur];
+  var tv = sizeV(s.dim), th = sizeH(s.dim);
+  var max = tv;
+  document.getElementById("tv").textContent = fmt(tv) + " B";
+  document.getElementById("th").textContent = fmt(th) + " B";
+  document.getElementById("axisMax").textContent = fmt(max) + " B";
+
+  // vector 条：头 + 元素
+  var hv = 8 / max * 100;
+  barV.innerHTML =
+    '<div class="seg head" style="width:' + hv + '%">8</div>' +
+    '<div class="seg f" style="width:' + (100 - hv) + '%">' + fmt(4 * s.dim) + ' B 元素区（4 × ' + s.dim + '）</div>';
+
+  // halfvec 条：同一个 max 刻度，所以它看起来只有一半
+  var hh = 8 / max * 100;
+  var he = (2 * s.dim) / max * 100;
+  barH.innerHTML =
+    '<div class="seg head" style="width:' + hh + '%"></div>' +
+    '<div class="seg h" style="width:' + he + '%">' + fmt(2 * s.dim) + ' B</div>' +
+    '<div style="flex:1;background:repeating-linear-gradient(45deg,#f4f7f6,#f4f7f6 5px,#eaf0ee 5px,#eaf0ee 10px)"></div>';
+
+  document.getElementById("axisMid").textContent = fmt(Math.round(max / 2)) + " B";
+
+  var saved = tv - th;
+  document.getElementById("saved").textContent = fmt(saved) + " B";
+  document.getElementById("savedPct").textContent =
+    "占 vector 的 " + (saved / tv * 100).toFixed(1) + "% · 比值 " + (tv / th).toFixed(3) + " ×";
+  document.getElementById("ratio").textContent = ((4 * s.dim) / tv * 100).toFixed(1) + "%";
+  document.getElementById("hdrPct").textContent = (8 / tv * 100).toFixed(2) + "%";
+
+  Array.prototype.forEach.call(bar.querySelectorAll("button"), function (b, i) {
+    b.className = (i === cur) ? "on" : "";
+  });
+
+  renderTable(s);
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.label + '</span>' +
+    '<div class="meta">' + fmt(8) + " + 4 × " + s.dim + " = " + fmt(tv) + " B   ／   " +
+    fmt(8) + " + 2 × " + s.dim + " = " + fmt(th) + " B</div>" +
+    "<div>" + s.note + "</div>";
+}
+
+function renderTable(s) {
+  var rows = [
+    ["当前场景 " + s.dim + " 维", 8 + 4 * s.dim, 8 + 2 * s.dim],
+    ["1536 维", 8 + 4 * 1536, 8 + 2 * 1536],
+    ["索引上限 2000 / 4000", 8 + 4 * 2000, 8 + 2 * 4000],
+    ["类型上限 16000 维", 8 + 4 * 16000, 8 + 2 * 16000]
+  ];
+  var html = "<tr><th>维数口</th><th>vector 字节</th><th>halfvec 字节</th><th>比值</th></tr>";
+  rows.forEach(function (r) {
+    html += "<tr><td>" + r[0] + '</td><td class="num">' + fmt(r[1]) +
+      '</td><td class="num">' + fmt(r[2]) + '</td><td class="num">' +
+      (r[1] / r[2]).toFixed(3) + " ×</td></tr>";
+  });
+  document.getElementById("tbl").innerHTML = html;
+}
+
+function select(i) {
+  cur = Math.max(0, Math.min(SCENES.length - 1, i));
+  renderBars();
+}
+
+renderBars();
+
+window.__viz = {
+  scenes: SCENES.map(function (s) { return { dim: s.dim, v: sizeV(s.dim), h: sizeH(s.dim) }; }),
+  sizeV: sizeV,
+  sizeH: sizeH,
+  setScene: function (i) { select(i); },
+  getScene: function () { return cur; },
+  selectByDim: function (d) {
+    for (var i = 0; i < SCENES.length; i++) if (SCENES[i].dim === d) { select(i); return true; }
+    return false;
+  }
+};
+</script>
+</body>
+</html>

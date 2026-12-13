@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条列标签的两次落地：DDL 当场只比 12 字节前缀，重建时才用五个正则摊成槽位</title>
+<!-- viz: project=pgsodium feature=topic03
+     source: extension/pgsodium--3.1.6--3.1.7.sql#pattern_key_id
+     source: extension/pgsodium--3.1.6--3.1.7.sql#pattern_associated_columns
+     source: extension/pgsodium--3.1.8--3.1.9.sql#create_mask_view
+     source: extension/pgsodium--2.0.2--3.0.0.sql#mask_columns
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{--ink:#1f2b2e;--muted:#6b7c7f;--line:#dde6e4;--bg:#fff;--paper:#f6f9f8;
+        --ok:#dbeee3;--okedge:#8cc4a9;--bad:#f7dcd5;--badedge:#dfa898;
+        --warn:#f8ebc8;--warnedge:#dfc990;--hot:#166b57;--pre:#fdf0d8;--preedge:#e6c887}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .cases{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+  .case{border:1px solid #c3d6d1;background:#fff;border-radius:6px;padding:4px 10px;
+        font-size:11px;cursor:pointer;color:#33504a}
+  .case:hover{background:#f0f7f4}
+  .case.on{background:var(--hot);border-color:var(--hot);color:#fff}
+  .label-text{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.9;
+              background:#fff;border:1px solid var(--line);border-radius:6px;
+              padding:8px 10px;word-break:break-all;color:#22453e;margin-bottom:12px}
+  .pre{background:var(--pre);border-bottom:2px solid var(--preedge);padding:1px 2px}
+  .mid{background:#e4edf8;border-bottom:2px solid #a9bcdd;padding:1px 2px}
+  .tailbad{background:var(--bad);border-bottom:2px solid var(--badedge);padding:1px 2px}
+  .track{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;margin-bottom:10px}
+  @media (max-width:820px){.track{grid-template-columns:repeat(3,1fr)}}
+  .st{border:1px solid var(--line);border-radius:7px;background:var(--paper);
+      padding:6px 7px;font-size:10.5px;line-height:1.4;cursor:pointer;transition:.14s;position:relative}
+  .st:hover{background:#eff6f3}
+  .st.sel{border-color:var(--hot);background:#fff;box-shadow:0 0 0 2px #d9ede6}
+  .st.done{background:#eef6f3}
+  .st .n{font-size:9.5px;color:#93a5a2;font-family:ui-monospace,Consolas,monospace}
+  .st .t{font-weight:600;font-size:10.5px;margin:1px 0}
+  .st .m{color:#7d8f8c;font-size:9.5px}
+  .st .dot{position:absolute;right:6px;top:6px;width:7px;height:7px;border-radius:50%;background:#d2dedb}
+  .st.done .dot{background:#7fc0a2}
+  .st.sel .dot{background:var(--hot)}
+  .wrap{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:12px;align-items:start}
+  @media (max-width:820px){.wrap{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:10px 12px;font-size:11.5px;line-height:1.7;min-height:230px}
+  .panel h3{font-size:12px;margin:0 0 6px;color:var(--hot)}
+  .panel .code{font-family:ui-monospace,Consolas,monospace;font-size:10px;background:#fff;
+               border:1px solid #e3ecea;border-radius:5px;padding:5px 7px;margin:5px 0;
+               white-space:pre-wrap;word-break:break-all;color:#254540;line-height:1.6}
+  .panel ul{margin:5px 0 0 16px;padding:0}
+  .panel li{margin:3px 0}
+  table.slots{border-collapse:collapse;width:100%;font-size:10.5px;margin-top:6px}
+  table.slots th,table.slots td{border:1px solid var(--line);padding:3px 6px;text-align:left}
+  table.slots th{background:#eef4f2;font-weight:600;color:#4d625f;font-size:10px}
+  td.nil{color:#a4533c;font-family:ui-monospace,Consolas,monospace}
+  td.set{color:#1d6149;font-family:ui-monospace,Consolas,monospace;word-break:break-all}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px;align-items:center;font-size:11.5px}
+  button{border:1px solid #bad0ca;background:#fff;color:#22453e;border-radius:5px;
+         padding:4px 11px;font:inherit;cursor:pointer}
+  button:hover{background:#eff6f3}
+  .note{margin-top:10px;font-size:11px;color:#869795;line-height:1.6}
+  .note b{color:#576b68}
+  .verdict{border-radius:6px;padding:6px 9px;font-size:11px;margin-top:8px;line-height:1.55}
+  .verdict.ok{background:var(--ok);border:1px solid var(--okedge);color:#1d6149}
+  .verdict.bad{background:var(--bad);border:1px solid var(--badedge);color:#8b3a26}
+  .verdict.warn{background:var(--warn);border:1px solid var(--warnedge);color:#7d6118}
+</style>
+</head>
+<body>
+<h2>一条列标签的两次落地</h2>
+<div class="sub">选一种标签形态，按步骤走：<b>前两站只比前缀</b>（C 层，12 字节），<b>后四站才解析槽位</b>（SQL 层，五个正则 + 一次左连接）。</div>
+
+<div class="cases" id="cases"></div>
+<div class="label-text" id="labelText"></div>
+
+<div class="track" id="track"></div>
+
+<div class="wrap">
+  <div class="panel" id="panel"></div>
+  <div>
+    <div class="panel" id="slots" style="min-height:0"></div>
+    <div class="ctl">
+      <button id="prev">上一站</button>
+      <button id="next">下一站</button>
+      <button id="reset">从头看</button>
+      <span id="pos" style="color:#6b7c7f;margin-left:auto"></span>
+    </div>
+  </div>
+</div>
+
+<div class="note">
+  <b>第 1 站与第 3 站是两次完全独立的判定。</b>第 1 站只看"开头 12 个字节对不对"，第 3 站才看"后面能不能捞出五个槽位"。中间隔着一次系统表写入和一次事件触发器——所以"标签贴上了"和"标签管用"永远不是同一件事。
+</div>
+
+<script>
+var STAGES = [
+  { id: 1, t: "DDL 当场", m: "hook 只比 12 字节" },
+  { id: 2, t: "写入系统表", m: "pg_seclabel 原文" },
+  { id: 3, t: "masking_rule", m: "五个正则摊槽位" },
+  { id: 4, t: "mask_columns", m: "LEFT JOIN pg_attribute" },
+  { id: 5, t: "create_mask_view", m: "槽位全空则 CONTINUE" },
+  { id: 6, t: "运行期", m: "INSERT / SELECT" }
+];
+
+var CASES = {
+  good: {
+    name: "合法标签（KEY ID）",
+    prefix: "ENCRYPT WITH",
+    mid: " KEY ID ",
+    tail: "8b0f4bb2-1a3c-4d5e-8f90-112233445566",
+    slots: { key_id: "8b0f4bb2-1a3c-4d5e-8f90-112233445566", key_id_column: null,
+             associated_columns: null, nonce_column: null,
+             view_name: "private.decrypted_foo", security_invoker: false },
+    stages: {
+      1: { ok: 1, body: "pg_strncasecmp(seclabel, \"ENCRYPT WITH\", 12) == 0 → return。前 12 字节是 ENCRYPT + 空格 + WITH，一个字不差。",
+           pts: ["hook 完全不看后面的 UUID——它不知道这个串是不是合法 UUID，也不知道这串在 key 表里有没有对应行。", "五处 ereport 一处都没触发，DDL 继续往下走。"] },
+      2: { ok: 1, body: "SetSecurityLabel 把标签原文写进 pg_seclabel：objoid = private.foo 的 oid，objsubid = secret 的 attnum，provider = 'pgsodium'。",
+           pts: ["唯一键 (objoid, classoid, objsubid, provider) 保证同一列同一个 provider 只有一条标签。", "文本一个字节都没被改写——没有规范化、没有 trim、没有大小写折叠。"] },
+      3: { ok: 1, body: "事件触发器推着 update_mask 走到 create_mask_view，第一句 SELECT DISTINCT * INTO STRICT rule FROM masking_rule 让那一行的六个捕获组被算出来。",
+           pts: ["pattern_key_id 的五段 [0-9a-f]{n} 全部命中 → key_id 有值。", "pattern_key_id_column 不命中（标签里没有 KEY COLUMN）→ key_id_column 为 NULL。", "pattern_view_name 没有可看的东西（那是表级标签的槽位）→ coalesce 回退成 private.decrypted_foo。"] },
+      4: { ok: 1, body: "mask_columns 把 pg_attribute 左连接到 masking_rule。secret 列连上了规则行，id 列连不上。",
+           pts: ["这就是\"某个列没被加密\"的唯一开关：连不上就 NULL，NULL 就表示这列没有规则。", "注意 LEFT JOIN 的方向——pg_attribute 是左表，所以每一列都出现在结果里，只是规则列可能为 NULL。"] },
+      5: { ok: 1, body: "create_mask_view 遍历 mask_columns：key_id 或 key_id_column 非空 → 建加密函数与 BEFORE INSERT OR UPDATE OF secret 触发器；两个都空 → CONTINUE 跳过。",
+           pts: ["视图建出来了，触发器也挂上了。", "最后按 has_mask 给被屏蔽角色授权——本例没有角色标签，空转。"] },
+      6: { ok: 1, body: "INSERT 走触发器，明文被 crypto_aead_det_encrypt 编成 base64 落库；SELECT secret 看到 base64，SELECT decrypted_secret 看到明文。",
+           pts: ["这是唯一一个\"标签语义被验证\"的时刻——而且验证的方式是\"能查到 key 行\"，不是\"标签写得对\"。"] }
+    }
+  },
+  wrongfmt: {
+    name: "UUID 格式不合法",
+    prefix: "ENCRYPT WITH",
+    mid: " KEY ID ",
+    tail: "8b0f4bb2-zzzz-4d5e-8f90-112233445566",
+    slots: { key_id: null, key_id_column: null, associated_columns: null, nonce_column: null,
+             view_name: "private.decrypted_foo", security_invoker: false },
+    stages: {
+      1: { ok: 1, body: "照样通过。hook 只看前 12 字节，UUID 里出现 z 它看不见。",
+           pts: ["这是最危险的一种失败形态的起点：DDL 完全成功。"] },
+      2: { ok: 1, body: "标签原文照写进 pg_seclabel，包括那串含 z 的\"UUID\"。", pts: ["系统表里躺着一条看起来像加密配置的标签。"] },
+      3: { ok: 0, body: "pattern_key_id 要求五段全为 [0-9a-f]。zzzz 不匹配 → regexp_match 返回 NULL → key_id 为 NULL。标签里也没有 KEY COLUMN → key_id_column 也是 NULL。",
+           pts: ["两个 key 槽位同时为 NULL，这不是\"报错\"，这是一个合法的行状态。", "priority、view_name 等其它槽位照样有值——所以这一行看起来完全正常。"] },
+      4: { ok: 0, body: "mask_columns 里这一列连上了规则行，但规则行的两个 key 槽位都是 NULL。", pts: ["注意：\"连不上规则\"与\"连上了但槽位全空\"在这里走向同一个结局，因为下游只看槽位。"] },
+      5: { ok: 0, body: "IF m.key_id IS NULL AND m.key_id_column is NULL THEN CONTINUE。跳过——不建加密函数，不建触发器。",
+           pts: ["视图照样建出来了（CREATE VIEW 那段在循环之前），所以你会看到一个 decrypted_secret 列。", "但那个列没有任何触发器把明文加密，它读的就是基表里的明文。"] },
+      6: { ok: 0, body: "INSERT 明文直接落库，零报错。SELECT secret 或 decrypted_secret 都是明文。",
+           pts: ["整套机制的失败形态是\"静默退化成不加密\"，不是崩溃、不是报错、不是 NULL。", "只有当你相信\"我贴过加密标签\"时，这个结果才是错的——而数据库不会告诉你。"] }
+    }
+  },
+  wrongcol: {
+    name: "KEY COLUMN 拼错列名",
+    prefix: "ENCRYPT WITH",
+    mid: " KEY COLUMN key_id ASSOCIATED (id) NONCE nonce",
+    tail: "",
+    slots: { key_id: null, key_id_column: "key_id", associated_columns: "id", nonce_column: "nonce",
+             view_name: "private.decrypted_foo", security_invoker: false },
+    stages: {
+      1: { ok: 1, body: "通过。枚举列名这件事 C 层做不了——它连 objectId 都不读，不知道标签贴在哪张表上。",
+           pts: ["key_id 这个列名在 private.foo 里不存在（真实列叫 secret_key_id），但 hook 无从知道。"] },
+      2: { ok: 1, body: "原文入库。", pts: ["标签文本里 ASSOCIATED (id) NONCE nonce 三段都被正则认得。"] },
+      3: { ok: 1, body: "四个捕获组全部命中：key_id_column = 'key_id'，associated_columns = 'id'，nonce_column = 'nonce'。key_id 为 NULL（没有 KEY ID）。",
+           pts: ["pattern_associated_columns 是 3.0.5 起才要求括号的；老式 ASSOCIATED id 在新正则下不再命中 → 会静默退化成 NULL。", "pattern_nonce_column 是后行断言，对关键词顺序没有要求——把 NONCE 写在前面也能被抓到。"] },
+      4: { ok: 1, body: "mask_columns 把这一列与规则行连上，槽位有值。", pts: ["mask_columns 不去 pg_attribute 里核对这些列名是否存在——它只把字符串原样传下去。"] },
+      5: { ok: 1, body: "key_id_column 非空 → 进入 ELSE 分支，拼出 new.secret = CASE ... crypto_aead_det_encrypt(..., new.key_id, ...) 的表达式，建函数与触发器。",
+           pts: ["quote_assoc 把 'id' 拼成 new.id::text——这一步也不校验列存在性。", "生成的表达式在 CREATE FUNCTION 时不会被求值，所以拼错的名字此时不报错。"] },
+      6: { ok: 0, body: "INSERT 时触发器执行 new.key_id → record \"new\" has no field \"key_id\"。",
+           pts: ["这是一个运行期错误，不是 DDL 错误——所以\"贴标签成功\"依然成立。", "对比 wrongfmt：那个连报错都没有，这个至少每次写入都会炸。"] }
+    }
+  },
+  oldassoc: {
+    name: "旧式 ASSOCIATED 单列",
+    prefix: "ENCRYPT WITH",
+    mid: " KEY ID 8b0f4bb2-1a3c-4d5e-8f90-112233445566 ASSOCIATED associated",
+    tail: "",
+    slots: { key_id: "8b0f4bb2-1a3c-4d5e-8f90-112233445566", key_id_column: null,
+             associated_columns: null, nonce_column: null,
+             view_name: "private.decrypted_foo", security_invoker: false },
+    stages: {
+      1: { ok: 1, body: "通过。前缀永远是 ENCRYPT WITH，与标签内部语法版本无关。", pts: ["这就是\"配置寄生在自由文本里\"的代价：没有版本号。"] },
+      2: { ok: 1, body: "原文入库——3.0.0 时代的写法。", pts: ["3.0.0 的正则是 (?<=associated) +(\\w+)，没有括号。"] },
+      3: { ok: 1, body: "pattern_associated_columns 到 3.0.5 变成 (?<=associated) +\\(([\\w\\\"\\-$, ]+)\\)——要求括号。ASSOCIATED associated 没有括号 → associated_columns 为 NULL。",
+           pts: ["关键：不报错。coalesce(quote_assoc(NULL, true), quote_literal('')) 会兜底成空串字面量。", "于是认证数据从\"associated 这一列的值\"退化成空串——密文的认证边界悄悄变了。"] },
+      4: { ok: 1, body: "规则行存在、key 槽位有值，associated_columns 为 NULL。", pts: ["mask_columns 原样透传 NULL。"] },
+      5: { ok: 1, body: "key_id 非空 → 建视图与触发器，附加数据用 quote_literal('')。", pts: ["升级前后加密和解密用的是同一套退化后的规则，所以两边自洽、不会立刻失败。", "但升级前写入的密文附加数据非空，升级后解不开——那才是这次静默退化真正咬人的时候。"] },
+      6: { ok: 0, body: "旧密文 SELECT 时报 invalid message（MAC 校验失败），看起来像数据损坏。",
+           pts: ["新写入的数据正常，旧数据全废。这是\"语法演进没有版本门\"最典型的事故形态。"] }
+    }
+  }
+};
+
+var curCase = "good";
+var cur = -1;
+var trackEl = document.getElementById("track");
+var panelEl = document.getElementById("panel");
+var slotsEl = document.getElementById("slots");
+var posEl = document.getElementById("pos");
+var labelEl = document.getElementById("labelText");
+var casesEl = document.getElementById("cases");
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function buildCases() {
+  var html = "";
+  Object.keys(CASES).forEach(function (k) {
+    html += '<div class="case' + (k === curCase ? " on" : "") + '" data-c="' + k + '">'
+         + esc(CASES[k].name) + "</div>";
+  });
+  casesEl.innerHTML = html;
+  casesEl.querySelectorAll("[data-c]").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curCase = el.getAttribute("data-c");
+      buildCases();
+      renderLabel();
+      buildTrack();
+      show(-1);
+    });
+  });
+}
+
+function renderLabel() {
+  var c = CASES[curCase];
+  labelEl.innerHTML = "SECURITY LABEL FOR pgsodium ON COLUMN private.foo.secret\n  IS '<span class=\"pre\">"
+    + esc(c.prefix) + "</span><span class=\"mid\">" + esc(c.mid) + "</span>"
+    + (c.tail ? '<span class="tailbad">' + esc(c.tail) + "</span>" : "") + "';";
+  labelEl.style.whiteSpace = "pre-wrap";
+}
+
+function buildTrack() {
+  var c = CASES[curCase];
+  var html = "";
+  STAGES.forEach(function (s) {
+    var st = c.stages[s.id];
+    var cls = "st" + (s.id <= cur + 1 && cur >= 0 ? " done" : "");
+    html += '<div class="' + cls + '" data-s="' + s.id + '">'
+         + '<span class="dot" style="background:' + (st.ok ? "#7fc0a2" : "#e2a08c") + '"></span>'
+         + '<div class="n">第 ' + s.id + " 站</div>"
+         + '<div class="t">' + esc(s.t) + "</div>"
+         + '<div class="m">' + esc(s.m) + "</div></div>";
+  });
+  trackEl.innerHTML = html;
+  trackEl.querySelectorAll("[data-s]").forEach(function (el) {
+    el.addEventListener("click", function () { show(STAGES.findIndex(function (s) { return s.id === +el.getAttribute("data-s"); })); });
+  });
+}
+
+function renderSlots() {
+  var c = CASES[curCase];
+  var s = c.slots;
+  function cell(v) {
+    if (v === null || v === undefined) return '<td class="nil">NULL</td>';
+    if (v === false) return '<td class="set">false</td>';
+    return '<td class="set">' + esc(v) + "</td>";
+  }
+  slotsEl.innerHTML = '<h3>解析出的槽位（第 3 站之后）</h3>'
+    + '<table class="slots"><tr><th>槽位</th><th>值</th></tr>'
+    + "<tr><td>key_id</td>" + cell(s.key_id) + "</tr>"
+    + "<tr><td>key_id_column</td>" + cell(s.key_id_column) + "</tr>"
+    + "<tr><td>associated_columns</td>" + cell(s.associated_columns) + "</tr>"
+    + "<tr><td>nonce_column</td>" + cell(s.nonce_column) + "</tr>"
+    + "<tr><td>view_name</td>" + cell(s.view_name) + "</tr>"
+    + "<tr><td>security_invoker</td>" + cell(s.security_invoker) + "</tr>"
+    + "</table>"
+    + '<div style="font-size:10.5px;color:#7b8e8b;margin-top:6px">'
+    + (s.key_id === null && s.key_id_column === null
+        ? "两个 key 槽位全空 → create_mask_view 在这列上 CONTINUE，不建触发器。"
+        : "至少一个 key 槽位有值 → 进入加密函数与触发器分支。")
+    + "</div>";
+}
+
+function show(i) {
+  cur = i;
+  var c = CASES[curCase];
+  trackEl.querySelectorAll("[data-s]").forEach(function (el, k) {
+    el.classList.toggle("sel", k === i);
+    el.classList.toggle("done", i >= 0 && k <= i);
+  });
+  if (i < 0) {
+    panelEl.innerHTML = '<h3>' + esc(c.name) + "：从 DDL 到第一次写入</h3>"
+      + '<div style="color:#6b7c7f">六站里前两站由 C 层负责（只比 12 字节前缀），后四站由 SQL 层负责（五个正则 + 一次左连接 + 一次分支）。点任意一站看它做了什么、以及为什么这一步发现不了下一步的问题。</div>'
+      + '<ul><li><b>第 1 站</b>只能拒\"开头不对\"。</li>'
+      + '<li><b>第 3 站</b>才第一次看标签内容，而它抓不到槽位时不报错，只给 NULL。</li>'
+      + '<li><b>第 5 站</b>把\"两个 key 槽位全空\"翻译成\"这列不需要加密\"——这一句是整个机制最危险的语义折叠。</li></ul>';
+    posEl.textContent = "";
+    return;
+  }
+  var s = STAGES[i];
+  var st = c.stages[s.id];
+  var html = "<h3>第 " + s.id + " 站 · " + esc(s.t) + "</h3>"
+           + '<div class="verdict ' + (st.ok ? "ok" : "bad") + '">'
+           + (st.ok ? "这一步没有拦住任何东西" : "问题在这一步暴露（或本该在这里暴露却没暴露）") + "</div>"
+           + "<div style=\"margin-top:6px\">" + esc(st.body) + "</div><ul>";
+  st.pts.forEach(function (p) { html += "<li>" + esc(p) + "</li>"; });
+  html += "</ul>";
+  if (s.id === 1) {
+    html += '<div class="code">pg_strncasecmp(seclabel, "ENCRYPT WITH", 12) == 0\n  ? return\n  : ereport(ERROR, (errcode(ERRCODE_INVALID_NAME), ...));</div>';
+  } else if (s.id === 3) {
+    html += '<div class="code">(regexp_match(sl.label, k.pattern_key_id, \'i\'))[1] AS key_id\n(regexp_match(sl.label, k.pattern_key_id_column, \'i\'))[1] AS key_id_column\n(regexp_match(sl.label, k.pattern_associated_columns, \'i\'))[1]\n(regexp_match(sl.label, k.pattern_nonce_column, \'i\'))[1]</div>';
+  } else if (s.id === 5) {
+    html += '<div class="code">IF m.key_id IS NULL AND m.key_id_column is NULL THEN\n  CONTINUE;\nELSE\n  ... CREATE TRIGGER ...\nEND IF;</div>';
+  }
+  panelEl.innerHTML = html;
+  posEl.textContent = s.id + " / 6";
+  renderSlots();
+}
+
+document.getElementById("prev").addEventListener("click", function () { show(Math.max(0, cur - 1)); });
+document.getElementById("next").addEventListener("click", function () { show(Math.min(5, cur + 1)); });
+document.getElementById("reset").addEventListener("click", function () { show(-1); });
+
+buildCases();
+renderLabel();
+buildTrack();
+renderSlots();
+show(-1);
+
+window.__viz = {
+  stages: STAGES,
+  cases: CASES,
+  get caseId() { return curCase; },
+  get index() { return cur; },
+  show: show,
+  next: function () { show(Math.min(5, cur + 1)); },
+  setCase: function (k) {
+    if (!CASES[k]) return false;
+    curCase = k; buildCases(); renderLabel(); buildTrack(); show(-1); return true;
+  },
+  reset: function () { show(-1); }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>改写后目标列的分段排布</title>
+<!-- viz: project=pg_ivm feature=rewrite-query-for-i-m-m-v
+     source: createas.c#rewriteQueryForIMMV
+     source: createas.c#makeIvmAggColumn
+     source: matview.c#getColumnNameStartWith
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --user:#e6eefc;--userline:#93aede;--cnt:#dcebe4;--cntline:#8fbfa8;
+    --sum:#f6e8dc;--sumline:#d2a97e;--ex:#ece4f6;--exline:#a893cc;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+
+  .shapebar{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:10px}
+  .shapebar button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:16px;
+                   padding:5px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .shapebar button:hover{border-color:#bfe4d7}
+  .shapebar button.on{background:var(--hot);border-color:var(--hot);color:#fff}
+
+  .seg rect{stroke-width:1.4}
+  .seg.user rect{fill:var(--user);stroke:var(--userline)}
+  .seg.cnt rect{fill:var(--cnt);stroke:var(--cntline)}
+  .seg.sum rect{fill:var(--sum);stroke:var(--sumline)}
+  .seg.ex rect{fill:var(--ex);stroke:var(--exline)}
+  .seg text{font-size:10.5px;fill:#25423c}
+  .seg .no{font-size:9px;fill:#8a9a98}
+  .seg.dim{opacity:.2}
+  .seg.sel rect{filter:drop-shadow(0 0 0 2.2px var(--hot));stroke-width:2.4}
+  .seg{cursor:pointer}
+  .tickline{stroke:#e3ecea;stroke-width:1}
+  .lbl{font-size:10.5px;fill:#8a9a98}
+  .bracket{fill:none;stroke:#cfdcd8;stroke-width:1.2}
+  .bracketlab{font-size:10px;fill:#7b8f8b}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+          padding:12px 14px;min-height:96px}
+  .detail .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px;
+             font-family:Consolas,monospace}
+  .detail .b{font-size:12px;line-height:1.75}
+  .detail .m{margin-top:7px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+             background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+             display:inline-block}
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:11px;color:var(--muted);flex-wrap:wrap}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:4px;
+            vertical-align:-1px;border:1px solid}
+  .lg-u i{background:var(--user);border-color:var(--userline)}
+  .lg-c i{background:var(--cnt);border-color:var(--cntline)}
+  .lg-s i{background:var(--sum);border-color:var(--sumline)}
+  .lg-e i{background:var(--ex);border-color:var(--exline)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note code{font-family:Consolas,monospace;background:#f2f7f5;padding:1px 4px;border-radius:3px}
+</style>
+</head>
+<body>
+<h2>改写后目标列的分段排布：用户列在前，隐藏列在尾部连续</h2>
+<div class="sub">四种视图形态切换看。点任意一段看它的来源与消费方；<code>resno</code> 就是它在 <code>rd_att</code> 里的 attnum。</div>
+
+<div class="shapebar" id="shapebar"></div>
+
+<svg id="chart" viewBox="0 0 780 230" role="img" aria-label="目标列分段排布">
+  <g id="ticks"></g>
+  <g id="segs"></g>
+  <g id="brackets"></g>
+</svg>
+
+<div class="legend">
+  <span class="lg-u"><i></i>用户列（改写不动）</span>
+  <span class="lg-c"><i></i>计数列 __ivm_count_*</span>
+  <span class="lg-s"><i></i>求和列 __ivm_sum_*</span>
+  <span class="lg-e"><i></i>EXISTS 计数列</span>
+</div>
+
+<div class="detail" id="detail"></div>
+
+<div class="note">
+  用户的 <code>SELECT</code> 里几列，末几列就永远是这几列；隐藏列只往后排。<code>next_resno</code> 从
+  <code>list_length(targetList) + 1</code> 起，每追加一列自增一次——连续性靠人工保证，断了不会报错，
+  只会让建表时的列序与维护时的下标同步推演错位。
+</div>
+
+<script>
+/* 每种形态：用户列 + 追加的隐藏列。kind 决定配色。 */
+var SHAPES = [
+  { key:"plain", label:"纯投影视图",
+    sql:"SELECT i, j FROM t",
+    segs:[
+      { name:"i", kind:"user", src:"用户列", why:"resno 1；transformStmt 产出，改写函数一个字节都没动它。" },
+      { name:"j", kind:"user", src:"用户列", why:"resno 2；同上。" }
+    ],
+    tail:"没有聚合也没有 DISTINCT，多重度恒为 1，不需要 __ivm_count__。apply_delta 会把全部列当键来定位一行。" },
+
+  { key:"agg", label:"聚合视图",
+    sql:"SELECT j, count(*), avg(i) FROM t GROUP BY j",
+    segs:[
+      { name:"j", kind:"user", src:"用户列", why:"resno 1；同时出现在 groupClause 里，是维护期的分组键。" },
+      { name:"count", kind:"user", src:"用户列", why:"resno 2；它是 count，makeIvmAggColumn 里 strcmp(aggname,\"count\") 相等就跳过，不开辅助列。" },
+      { name:"avg", kind:"user", src:"用户列", why:"resno 3；avg 不可加，所以要拆成 sum 与 count 两列来记账。" },
+      { name:"__ivm_count_avg__", kind:"cnt", src:"makeIvmAggColumn",
+        why:"resno 4；非 count 聚合必加。它记「参与这个 avg 的行数」，用来判断聚合值该是 NULL 还是数值——组内零行时是 NULL 而不是 0。" },
+      { name:"__ivm_sum_avg__", kind:"sum", src:"makeIvmAggColumn",
+        why:"resno 5；只有 avg 会加。它是分子，维护时做加减，读的时候按 sum/count 重算除法，结果按 aggtype 转换。" },
+      { name:"__ivm_count__", kind:"cnt", src:"rewriteQueryForIMMV 末尾",
+        why:"resno 6；永远最后、永远叫这个名字（不嵌用户列名，因为记的是「这一组多少行」，与某一列无关）。" }
+    ],
+    tail:"长度 3 + 2 + 1 = 6。next_resno 从 4 起，两次 (*next_resno)++ 用掉 4 与 5，__ivm_count__ 用 list_length+1 = 6。" },
+
+  { key:"distinct", label:"DISTINCT 视图",
+    sql:"SELECT DISTINCT j FROM t",
+    segs:[
+      { name:"j", kind:"user", src:"用户列", why:"resno 1；DISTINCT 转成 GROUP BY 之后它成了分组键。" },
+      { name:"__ivm_count__", kind:"cnt", src:"rewriteQueryForIMMV 末尾",
+        why:"resno 2；DISTINCT 视图也有这一列——它记的就是「这个去重后的值在基表里出现了几次」，删到 0 才真正删行。" }
+    ],
+    tail:"transformDistinctClause 把 distinctClause 翻成等价的 groupClause，但 distinctClause 本身**不清空**——这正是 __ivm_count__ 的追加条件写成 distinctClause || hasAggs 能生效的原因。" },
+
+  { key:"exists", label:"EXISTS 视图",
+    sql:"SELECT a.i, a.j FROM a WHERE EXISTS(SELECT 1 FROM b WHERE a.i = b.i)",
+    segs:[
+      { name:"a.i", kind:"user", src:"用户列", why:"resno 1；它必须出现在目标列里，否则维护期无法定位「受这次子查询表变更影响的那一行」。" },
+      { name:"a.j", kind:"user", src:"用户列", why:"resno 2；同上。" },
+      { name:"__ivm_exists_count_0__", kind:"ex", src:"rewrite_exists_subquery_walker",
+        why:"resno 3；由 makeVar(varno=2, attnum=2, INT8OID) 造出来的 Var，指向新加的那个 LATERAL RTE 的输出列。attnum 是 2 不是 1，因为原 SELECT 1 的常量列占了第一位。" }
+    ],
+    tail:"外层 WHERE 变成 NULL（原本只有这一个条件），子查询的 havingQual 变成 count(*) > 0。四个字段一起改：targetList、hasAggs、havingQual、外层 hasSubLinks。" }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var shapeIdx = 1, selIdx = 0;
+
+function el(tag, attrs){
+  var n = document.createElementNS(NS, tag);
+  for (var k in attrs) n.setAttribute(k, attrs[k]);
+  return n;
+}
+
+function buildBar(){
+  var bar = document.getElementById("shapebar");
+  SHAPES.forEach(function(s, i){
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = s.label;
+    b.setAttribute("data-i", i);
+    if (i === shapeIdx) b.className = "on";
+    b.addEventListener("click", function(){ shapeIdx = i; selIdx = 0; render(); });
+    bar.appendChild(b);
+  });
+}
+
+function render(){
+  var shape = SHAPES[shapeIdx];
+  var n = shape.segs.length;
+  var W = 720, x0 = 30, y = 74, h = 52, gap = 6;
+  var w = (W - gap * (n - 1)) / n;
+  if (w > 150) w = 150;
+
+  Array.prototype.forEach.call(document.querySelectorAll("#shapebar button"), function(b){
+    b.setAttribute("class", (parseInt(b.getAttribute("data-i"), 10) === shapeIdx) ? "on" : "");
+  });
+
+  var ticks = document.getElementById("ticks");
+  ticks.innerHTML = "";
+  var segs = document.getElementById("segs");
+  segs.innerHTML = "";
+  var brackets = document.getElementById("brackets");
+  brackets.innerHTML = "";
+
+  // resno 刻度
+  shape.segs.forEach(function(s, i){
+    var x = x0 + i * (w + gap);
+    var tl = el("line", {x1:x, y1:y-14, x2:x, y2:y+h+6, "class":"tickline"});
+    ticks.appendChild(tl);
+    var t = el("text", {x:x+3, y:y-18, "class":"lbl"});
+    t.textContent = "resno " + (i+1);
+    ticks.appendChild(t);
+  });
+  var tl2 = el("line", {x1:x0 + n*(w+gap) - gap, y1:y-14, x2:x0 + n*(w+gap) - gap, y2:y+h+6, "class":"tickline"});
+  ticks.appendChild(tl2);
+
+  // 段
+  shape.segs.forEach(function(s, i){
+    var x = x0 + i * (w + gap);
+    var g = el("g", {"class":"seg " + s.kind + (i === selIdx ? " sel" : ""), "data-i":i});
+    g.appendChild(el("rect", {x:x, y:y, width:w, height:h, rx:5}));
+    var no = el("text", {x:x+6, y:y+15, "class":"no"});
+    no.textContent = "attnum " + (i+1);
+    g.appendChild(no);
+    var t = el("text", {x:x+6, y:y+34});
+    var label = s.name;
+    if (label.length > 19) label = label.slice(0, 18) + "…";
+    t.textContent = label;
+    g.appendChild(t);
+    g.addEventListener("click", function(){ selIdx = i; render(); });
+    segs.appendChild(g);
+  });
+
+  // 两段括号：用户列区 / 隐藏列区
+  var nUser = shape.segs.filter(function(s){ return s.kind === "user"; }).length;
+  function bracket(from, to, label){
+    if (to <= from) return;
+    var xs = x0 + from * (w + gap);
+    var xe = x0 + (to-1) * (w + gap) + w;
+    var yy = y + h + 16;
+    var p = el("path", {d:"M" + xs + " " + (yy+5) + " L" + xs + " " + yy +
+                          " L" + xe + " " + yy + " L" + xe + " " + (yy+5), "class":"bracket"});
+    brackets.appendChild(p);
+    var t = el("text", {x:(xs+xe)/2, y:yy+17, "class":"bracketlab", "text-anchor":"middle"});
+    t.textContent = label;
+    brackets.appendChild(t);
+  }
+  bracket(0, nUser, "用户列：位置与顺序一个不动");
+  bracket(nUser, shape.segs.length, "隐藏列：next_resno 从 " + (nUser+1) + " 起连续递增");
+
+  // 说明
+  var s = shape.segs[selIdx] || shape.segs[0];
+  var box = document.getElementById("detail");
+  box.innerHTML = "";
+  var t1 = document.createElement("div");
+  t1.className = "t"; t1.textContent = s.name + "   ← " + s.src;
+  box.appendChild(t1);
+  var b1 = document.createElement("div");
+  b1.className = "b"; b1.textContent = s.why;
+  box.appendChild(b1);
+  var m1 = document.createElement("div");
+  m1.className = "m"; m1.textContent = "定义：" + shape.sql;
+  box.appendChild(m1);
+  var m2 = document.createElement("div");
+  m2.className = "b"; m2.style.marginTop = "7px"; m2.textContent = shape.tail;
+  box.appendChild(m2);
+}
+
+buildBar();
+render();
+
+window.__viz = {
+  shapes: SHAPES,
+  shape: function(i){ shapeIdx = Math.max(0, Math.min(SHAPES.length-1, i)); selIdx = 0; render(); return SHAPES[shapeIdx].key; },
+  seg: function(i){ selIdx = Math.max(0, Math.min(SHAPES[shapeIdx].segs.length-1, i)); render(); return SHAPES[shapeIdx].segs[selIdx].name; },
+  get: function(){ return { shape: SHAPES[shapeIdx].key, seg: selIdx }; }
+};
+</script>
+</body>
+</html>

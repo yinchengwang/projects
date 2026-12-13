@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>launcher 的准入判决：三个条件、两道闸、一个占槽动作</title>
+<!-- viz: project=pg_cron feature=launcher-max-running-tasks
+     source: src/pg_cron.c#CanStartTask
+     source: src/pg_cron.c#ManageCronTask
+     source: src/pg_cron.c#PollForTasks
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --wait:#8a9a98;--go:#176b55;--stop:#c8705c;--slot:#123f39;--bgw:#5b6ea8;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .ctrl{display:flex;gap:16px;flex-wrap:wrap;align-items:center;
+        border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:8px 12px;margin-bottom:10px}
+  .grp{display:flex;flex-direction:column;gap:2px;min-width:150px}
+  .grp label{font-size:10px;color:#7b8f8b}
+  .grp .val{font:12px/1 Consolas,monospace;color:var(--ink);font-weight:700}
+  input[type=range]{width:150px;accent-color:#176b55}
+  .toggle{display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;
+          border:1px solid var(--line);border-radius:14px;padding:4px 11px;background:#fff;user-select:none}
+  .toggle.on{background:#5b6ea8;border-color:#5b6ea8;color:#fff;font-weight:700}
+  .toggle.on.green{background:#176b55;border-color:#176b55}
+
+  svg{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:#fff}
+  .box{fill:#fff;stroke:#cfdad7;stroke-width:1.2}
+  .box.dm{fill:#eaf5f0;stroke:#b8d8cc}
+  .box.no{fill:#fbeee9;stroke:#efd6cc}
+  .box.node{fill:#f7faf9;stroke:#cfdad7}
+  .t{font:11px "Segoe UI","Microsoft YaHei",sans-serif;fill:#2c4340}
+  .t.b{font-weight:700;fill:#123f39}
+  .t.s{font-size:9.5px;fill:#7b8f8b}
+  .t.w{font:10px Consolas,monospace;fill:#5d716e}
+  .t.no{fill:#9d4a35}
+  .edge{stroke:#bfcdc9;stroke-width:1.3;fill:none}
+  .edge.yes{stroke:#176b55;stroke-width:1.8}
+  .edge.no{stroke:#c8705c;stroke-width:1.4;stroke-dasharray:4 3}
+  .edge.live{stroke:#123f39;stroke-width:2.4}
+
+  .out{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap}
+  .card{flex:1 1 200px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:8px 11px}
+  .card .k{font-size:10px;color:#7b8f8b}
+  .card .v{font:15px/1.3 Consolas,monospace;font-weight:700;color:#123f39}
+  .card .d{font-size:10.5px;color:#5d716e;margin-top:2px}
+  .card.hi{background:#eaf5f0;border-color:#b8d8cc}
+  .card.warn{background:#fbeee9;border-color:#efd6cc}
+  .card.warn .v{color:#9d4a35}
+
+  .trace{margin-top:10px;font-size:11px;border:1px solid var(--line);border-radius:8px;
+         background:#fff;padding:8px 11px;line-height:1.9}
+  .trace b{color:#123f39}
+  .trace .step{display:inline-block;border:1px solid var(--line);border-radius:11px;
+        padding:0 8px;margin:2px 4px 2px 0;font-size:10px;color:#5d716e;background:var(--paper)}
+  .trace .step.on{background:#123f39;color:#fff;border-color:#123f39;font-weight:700}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#fff;
+       border:1px solid var(--line);border-radius:3px;padding:0 3px}
+</style>
+</head>
+<body>
+<h2>三个条件同时为真，才允许占一个槽</h2>
+<div class="sub">拖三个滑块调 <b>state</b>、<b>pendingRunCount</b>、<b>RunningTaskCount</b>，看 <code>CanStartTask</code> 在哪一条上返回假。绿色路径是"这一轮真的会 <code>RunningTaskCount++</code>"。</div>
+
+<div class="ctrl">
+  <div class="grp">
+    <label>task-&gt;state（0=WAITING，4=RUNNING）</label>
+    <input type="range" id="st" min="0" max="9" value="0">
+    <div class="val" id="stV">0 CRON_TASK_WAITING</div>
+  </div>
+  <div class="grp">
+    <label>task-&gt;pendingRunCount</label>
+    <input type="range" id="pr" min="0" max="6" value="1">
+    <div class="val" id="prV">1</div>
+  </div>
+  <div class="grp">
+    <label>RunningTaskCount / MaxRunningTasks</label>
+    <input type="range" id="rt" min="0" max="8" value="1">
+    <div class="val" id="rtV">1 / 2</div>
+  </div>
+  <div class="grp">
+    <label>MaxRunningTasks（夹逼后）</label>
+    <input type="range" id="mx" min="1" max="8" value="2">
+    <div class="val" id="mxV">2</div>
+  </div>
+  <span class="toggle green on" id="act">task-&gt;isActive</span>
+  <span class="toggle" id="bgw">UseBackgroundWorkers</span>
+</div>
+
+<svg id="flow" viewBox="0 0 760 400" role="img" aria-label="CanStartTask 判决流程"></svg>
+
+<div class="trace" id="trace"></div>
+
+<div class="out">
+  <div class="card" id="c0"><div class="k">CanStartTask 返回值</div><div class="v" id="v0">–</div><div class="d" id="d0"></div></div>
+  <div class="card" id="c1"><div class="k">这一轮结束后的 RunningTaskCount</div><div class="v" id="v1">–</div><div class="d" id="d1"></div></div>
+  <div class="card" id="c2"><div class="k">下一态</div><div class="v" id="v2">–</div><div class="d" id="d2"></div></div>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：<code>pg_settings.setting</code> 是 32，为什么同时在跑的只有十几个。
+  判决只有一行：<code>state == CRON_TASK_WAITING &amp;&amp; pendingRunCount &gt; 0 &amp;&amp; RunningTaskCount &lt; MaxRunningTasks</code>。
+  三个条件里前两个是任务本地的，第三个才是全局容量；而 <code>RunningTaskCount++</code> 发生在建连接之前——
+  <b>槽位算的是"启动中 + 运行中"</b>，连接慢的任务会把容量借走，借期由 <code>CronTaskStartTimeout</code>（默认 10 秒）封顶。
+</div>
+
+<script>
+var STATES = [
+  ["CRON_TASK_WAITING", 0], ["CRON_TASK_START", 1], ["CRON_TASK_CONNECTING", 2],
+  ["CRON_TASK_SENDING", 3], ["CRON_TASK_RUNNING", 4], ["CRON_TASK_RECEIVING", 5],
+  ["CRON_TASK_DONE", 6], ["CRON_TASK_ERROR", 7], ["CRON_TASK_BGW_START", 8],
+  ["CRON_TASK_BGW_RUNNING", 9]
+];
+
+var S = { st: 0, pr: 1, rt: 1, mx: 2, act: true, bgw: false };
+
+function canStart(){
+  return S.st === 0 && S.pr > 0 && S.rt < S.mx;
+}
+function isActiveFalse(){ return !S.act; }
+
+/* 返回本轮实际走的路径：['active?', 'waiting?', 'pending?', 'room?', 'slot'] */
+function path(){
+  var p = [];
+  p.push({ id: "active", ok: !isActiveFalse(), label: "isActive 为真？" });
+  if (!p[0].ok) return p;
+  p.push({ id: "waiting", ok: S.st === 0, label: "state == WAITING？" });
+  if (!p[1].ok) return p;
+  p.push({ id: "pending", ok: S.pr > 0, label: "pendingRunCount > 0？" });
+  if (!p[2].ok) return p;
+  p.push({ id: "room", ok: S.rt < S.mx, label: "RunningTaskCount < MaxRunningTasks？" });
+  if (!p[3].ok) return p;
+  p.push({ id: "slot", ok: true, label: "RunningTaskCount++ 并写审计" });
+  return p;
+}
+
+function box(x, y, w, h, title, sub, cls){
+  var s = '<rect class="box ' + (cls || "") + '" x="' + x + '" y="' + y + '" width="' + w +
+          '" height="' + h + '" rx="7"/>';
+  s += '<text class="t b" x="' + (x + 12) + '" y="' + (y + 18) + '">' + title + "</text>";
+  if (sub) s += '<text class="t w" x="' + (x + 12) + '" y="' + (y + 33) + '">' + sub + "</text>";
+  return s;
+}
+
+function arrow(x1, y1, x2, y2, cls){
+  return '<line class="edge ' + (cls || "") + '" x1="' + x1 + '" y1="' + y1 +
+    '" x2="' + x2 + '" y2="' + y2 + '" marker-end="url(#ah)"/>';
+}
+
+function draw(){
+  var g = ['<defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">' +
+           '<path d="M0,0 L8,4 L0,8 z" fill="#bfcdc9"/></marker>' +
+           '<marker id="ahy" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">' +
+           '<path d="M0,0 L8,4 L0,8 z" fill="#176b55"/></marker>' +
+           '<marker id="ahn" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">' +
+           '<path d="M0,0 L8,4 L0,8 z" fill="#c8705c"/></marker></defs>'];
+
+  var P = path();
+  var reached = {};
+  for (var i = 0; i < P.length; i++) reached[P[i].id] = true;
+  var failedAt = null;
+  for (var j = 0; j < P.length; j++) if (!P[j].ok) { failedAt = P[j].id; break; }
+  var okAll = !failedAt && reached.slot;
+
+  // 主链：五个判决盒，纵向排
+  var X = 40, W = 330, H = 46, GAP = 20, Y0 = 12;
+  var boxes = [
+    ["active", "if (!task->isActive)", "RemoveTask(jobId); break;"],
+    ["waiting", "task->state == CRON_TASK_WAITING", "0 号态，唯一的可启动态"],
+    ["pending", "task->pendingRunCount > 0", "有触发攒着才值得启动"],
+    ["room", "RunningTaskCount < MaxRunningTasks", "唯一的全局条件，进程内两个 static int"],
+    ["slot", "pendingRunCount -= 1; RunningTaskCount++", "取 runId → InsertJobRunDetail(starting)"]
+  ];
+  var pos = {};
+  for (var k = 0; k < boxes.length; k++){
+    var b = boxes[k];
+    var y = Y0 + k * (H + GAP);
+    pos[b[0]] = { x: X, y: y, w: W, h: H };
+    var cls = reached[b[0]] ? (b[0] === "slot" ? "dm" : "") : "";
+    if (failedAt === b[0]) cls = "no";
+    g.push(box(X, y, W, H, b[1], b[2], cls));
+    if (k) g.push(arrow(X + W / 2, y - GAP, X + W / 2, y, "yes"));
+  }
+
+  // “是”标签
+  for (var m = 0; m < boxes.length - 1; m++){
+    var p0 = pos[boxes[m][0]];
+    g.push('<text class="t s" x="' + (X + W / 2 + 6) + '" y="' + (p0.y + H + 14) + '">是</text>');
+  }
+
+  // 右侧：每个判决的"否"出口
+  var exits = [
+    ["active", "RemoveTask + break", "任务已 unschedule，摘掉哈希条目"],
+    ["waiting", "break", "不是 0 号态 → 状态机不许重入"],
+    ["pending", "break", "没有待跑 → 什么都不做"],
+    ["room", "break", "槽位满 → 排队等下一轮"]
+  ];
+  for (var n = 0; n < exits.length; n++){
+    var e = exits[n], pn = pos[e[0]];
+    var ex = 420, ey = pn.y + 4, ew = 300, eh = 38;
+    var isFail = failedAt === e[0];
+    g.push('<rect class="box ' + (isFail ? "no" : "") + '" x="' + ex + '" y="' + ey +
+           '" width="' + ew + '" height="' + eh + '" rx="6"/>');
+    g.push('<text class="t b' + (isFail ? " no" : "") + '" x="' + (ex + 10) + '" y="' + (ey + 16) + '">否 → ' + e[1] + "</text>");
+    g.push('<text class="t s" x="' + (ex + 10) + '" y="' + (ey + 30) + '">' + e[2] + "</text>");
+    var edgeCls = isFail ? "no live" : "no";
+    g.push(arrow(pn.x + pn.w, pn.y + pn.h / 2, ex, ey + eh / 2, edgeCls));
+  }
+
+  // 底部：占槽之后的下游
+  var by = 344;
+  g.push(box(X, by, 690, 40, "占槽之后的下一轮：PollForTasks 的 activeTaskCount 上限是第二道闸，硬 break 掉后面的任务",
+              "所以本轮排在后面的 DONE / ERROR 任务可能不被看见，回收延后一轮（pollTimeout 上限 MaxWait = 1000ms）", okAll ? "dm" : ""));
+  if (okAll) g.push(arrow(X + W / 2, pos.slot.y + H, X + W / 2, by, "yes"));
+
+  // 右下：BGW 分支说明（与判决链分开，避免与“否”出口重叠）
+  g.push('<rect class="box node" x="420" y="300" width="300" height="34" rx="6"/>');
+  g.push('<text class="t s" x="430" y="316">WAITING 分支无 break，当场穿透进 START</text>');
+  g.push('<text class="t s" x="430" y="328">START 再判 UseBackgroundWorkers，bgworker 走二级穿透</text>');
+
+  document.getElementById("flow").innerHTML = g.join("");
+
+  // 卡片
+  var cv = document.getElementById("v0"), cd = document.getElementById("d0");
+  if (failedAt){
+    cv.textContent = "false";
+    cd.textContent = "卡在：" + failedAt;
+    document.getElementById("c0").className = "card warn";
+  } else {
+    cv.textContent = "true";
+    cd.textContent = "三个条件全真";
+    document.getElementById("c0").className = "card hi";
+  }
+
+  var after = okAll ? S.rt + 1 : S.rt;
+  document.getElementById("v1").textContent = after + " / " + S.mx;
+  document.getElementById("d1").textContent = okAll
+    ? "占槽发生在建连接之前，本轮到下一轮之间一直是 " + after
+    : "本轮没占槽，仍是 " + after;
+
+  var nxt = "–";
+  if (okAll) nxt = S.bgw ? "8 BGW_START" : "1 START";
+  else if (failedAt === "active") nxt = "哈希条目被删";
+  else nxt = S.st + " " + STATES[S.st][0];
+  document.getElementById("v2").textContent = nxt;
+  document.getElementById("d2").textContent = okAll
+    ? (S.bgw ? "走 DSM/shm_mq 起工作进程，十秒内反复重试" : "PQconnectStartParams 建非阻塞连接")
+    : "状态不变，等下一轮";
+
+  // 轨迹
+  var t = [];
+  for (var q = 0; q < P.length; q++){
+    t.push('<span class="step' + (P[q].ok ? " on" : "") + '">' + P[q].label +
+           (P[q].ok ? " ✓" : " ✗") + "</span>");
+  }
+  document.getElementById("trace").innerHTML = "<b>本轮判定轨迹</b><br>" + t.join("");
+
+  // 滑块文案
+  document.getElementById("stV").textContent = S.st + " " + STATES[S.st][0];
+  document.getElementById("prV").textContent = S.pr;
+  document.getElementById("rtV").textContent = S.rt + " / " + S.mx;
+  document.getElementById("mxV").textContent = S.mx;
+}
+
+document.getElementById("st").addEventListener("input", function(e){ S.st = +e.target.value; draw(); });
+document.getElementById("pr").addEventListener("input", function(e){ S.pr = +e.target.value; draw(); });
+document.getElementById("rt").addEventListener("input", function(e){ S.rt = +e.target.value; draw(); });
+document.getElementById("mx").addEventListener("input", function(e){ S.mx = +e.target.value; draw(); });
+
+var actEl = document.getElementById("act");
+actEl.addEventListener("click", function(){
+  S.act = !S.act;
+  actEl.className = "toggle green" + (S.act ? " on" : "");
+  draw();
+});
+var bgwEl = document.getElementById("bgw");
+bgwEl.addEventListener("click", function(){
+  S.bgw = !S.bgw;
+  bgwEl.className = "toggle" + (S.bgw ? " on" : "");
+  draw();
+});
+
+draw();
+
+window.__viz = {
+  state: S,
+  set: function(patch){
+    for (var k in patch) if (k in S) S[k] = patch[k];
+    document.getElementById("st").value = S.st;
+    document.getElementById("pr").value = S.pr;
+    document.getElementById("rt").value = S.rt;
+    document.getElementById("mx").value = S.mx;
+    actEl.className = "toggle green" + (S.act ? " on" : "");
+    bgwEl.className = "toggle" + (S.bgw ? " on" : "");
+    draw();
+    return { canStart: canStart(), path: path() };
+  },
+  get: function(){ return { canStart: canStart(), path: path(), state: S }; }
+};
+</script>
+</body>
+</html>

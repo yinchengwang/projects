@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>标签校验 hook 的分派：两个字段决定走哪一支，五个出口决定贴不贴得上</title>
+<!-- viz: project=pgsodium feature=topic03
+     source: src/pgsodium.c#pgsodium_object_relabel
+     source: src/pgsodium.c#pg_strncasecmp
+     source: src/pgsodium.c#AuthIdRelationId
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1f2b2e;--muted:#6b7c7f;--line:#dde6e4;--bg:#fff;--paper:#f6f9f8;
+        --ok:#dbeee3;--bad:#f7dcd5;--warn:#f8ebc8;--hot:#166b57;--edge:#c8dcd6;
+        --role:#e3e8f7;--roleedge:#b9c4e2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .wrap{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:12px;align-items:start}
+  @media (max-width:820px){.wrap{grid-template-columns:1fr}}
+  .core{border:1px solid var(--edge);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .entry{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#3b544f;
+         background:#fff;border:1px solid #e4ecea;border-radius:5px;padding:5px 7px;margin-bottom:9px}
+  .branch{margin:0 0 0 6px;padding-left:12px;border-left:2px solid #d6e2df}
+  .gate{border:1px solid var(--edge);border-radius:7px;background:#fff;padding:6px 9px;
+        font-size:11.5px;margin:7px 0;cursor:pointer;transition:.15s;position:relative}
+  .gate:hover{background:#f0f7f4}
+  .gate.sel{border-color:var(--hot);box-shadow:0 0 0 2px #d8ece5}
+  .gate.role{background:var(--role);border-color:var(--roleedge)}
+  .gate .tag{font-family:ui-monospace,Consolas,monospace;font-size:10px;color:#7b8e8b;
+             display:block;margin-top:2px}
+  .gate .k{font-weight:600}
+  .exits{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0 2px 10px}
+  @media (max-width:560px){.exits{grid-template-columns:1fr}}
+  .leaf{border:1px solid #e2b2a4;border-radius:6px;background:var(--bad);padding:5px 8px;
+        font-size:10.5px;line-height:1.45;cursor:pointer}
+  .leaf.ok{background:var(--ok);border-color:#a6d4c0}
+  .leaf.info{background:var(--warn);border-color:#dfc990}
+  .leaf.sel{outline:2px solid #9c4632;outline-offset:-2px}
+  .leaf b{display:block;font-size:10px;color:#8b3a26;margin-bottom:1px}
+  .leaf.ok b{color:#1d6149}
+  .leaf.info b{color:#7d6118}
+  .leaf code{font-family:ui-monospace,Consolas,monospace;font-size:9.5px;color:#5f4a3f}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:10px 12px;font-size:11.5px;line-height:1.7;min-height:250px}
+  .panel h3{font-size:12px;margin:0 0 6px;color:var(--hot)}
+  .panel .code{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;background:#fff;
+               border:1px solid #e3ecea;border-radius:5px;padding:5px 7px;margin:5px 0;
+               white-space:pre-wrap;word-break:break-all;color:#254540}
+  .panel .k{color:#7b8e8b;font-size:10.5px}
+  .panel ul{margin:5px 0 0 16px;padding:0}
+  .panel li{margin:3px 0}
+  .ctl{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center;font-size:11.5px}
+  button{border:1px solid #bad0ca;background:#fff;color:#22453e;border-radius:5px;
+         padding:4px 11px;font:inherit;cursor:pointer}
+  button:hover{background:#eff6f3}
+  .note{margin-top:10px;font-size:11px;color:#869795;line-height:1.6}
+  .note b{color:#576b68}
+</style>
+</head>
+<body>
+<h2>hook 的三个分派入口与五个出口</h2>
+<div class="sub">点任一判定节点或出口看它到底比对了什么。<b>绿</b> = 放行；<b>红</b> = <code>42602</code>；<b>黄</b> = <code>0A000</code>。角色那一支是唯一落到 <code>pg_shseclabel</code> 的。</div>
+
+<div class="wrap">
+  <div>
+    <div class="core" id="core"></div>
+    <div class="ctl">
+      <button id="prev">上一步</button>
+      <button id="next">下一步</button>
+      <button id="reset">看全部</button>
+      <span id="pos" style="color:#6b7c7f;margin-left:auto"></span>
+    </div>
+  </div>
+  <div class="panel" id="panel"></div>
+</div>
+
+<div class="note">
+  注意 <b>hook 完全不读 <code>object-&gt;objectId</code></b>：它只知道"这是一张表的第几列"，不知道是哪张表。所以它做不了"这个 UUID 在 key 表里吗""这个列真的存在吗"这类检查——那需要 oid，而 oid 在这里被无视。
+</div>
+
+<script>
+var NODES = [
+  {
+    id: "null", kind: "gate", title: "seclabel == NULL ?",
+    tag: "if (seclabel == NULL) return;",
+    detail: {
+      head: "第一步不是分派，是早退",
+      body: "SECURITY LABEL ... IS NULL 在核心里表示\"删掉这条 provider 的标签\"，走 CatalogTupleDelete。pgsodium 对删除不设任何条件。",
+      points: [
+        "删标签永远合法，不管原来贴的是什么、贴在哪。",
+        "但删标签不会拆掉已经建好的解密视图与加密触发器：update_masks 只扫 label ilike 'ENCRYPT%'，被删掉标签的列根本不在结果集里。",
+        "后果：触发器继续把新写的明文加密成 base64，视图继续把它解回明文——表里躺着的仍是密文。"
+      ]
+    },
+    leaf: { label: "NULL：无条件 return", code: "return;", cls: "ok" }
+  },
+  {
+    id: "class", kind: "gate", title: "switch (object->classId)",
+    tag: "RelationRelationId / AuthIdRelationId / default",
+    detail: {
+      head: "按对象属于哪张系统表分三支",
+      body: "核心允许有标签的对象有二十来种（表、列、角色、schema、函数、数据库、语言、大对象、类型、视图……），pgsodium 只认两个 classId。",
+      points: [
+        "RelationRelationId = pg_class，表与列共用它，靠 objectSubId 区分。",
+        "AuthIdRelationId = pg_authid，角色单独一支；它的标签存在 pg_shseclabel（共享目录，没有 objsubid 列）。",
+        "其余一切落进 default，报 0A000。"
+      ]
+    },
+    leaf: { label: "其它 classId：0A000", code: "pgsodium provider does not support labels on this object", cls: "info" }
+  },
+  {
+    id: "subid", kind: "gate", title: "object->objectSubId == 0 ?",
+    tag: "表 / 列 的唯一分界",
+    detail: {
+      head: "一个 int32 把表和列劈开",
+      body: "表级标签的 objectSubId 是 0，列级是 attnum（从 1 起）。没有 relkind 检查——列标签的 relkind 白名单在核心里，核心先挡了索引、序列、TOAST。",
+      points: [
+        "所以 hook 里看到 objectSubId != 0，目标一定是一个核心允许带列标签的关系的某一列。",
+        "objectId 仍然是未读的——这一列属于哪张表，hook 不知道。"
+      ]
+    },
+    leaf: null
+  },
+  {
+    id: "table", kind: "gate", title: "pg_strncasecmp(seclabel, \"DECRYPT WITH VIEW\", 17)",
+    tag: "表分支：只收这一个前缀",
+    detail: {
+      head: "17 = 7 + 1 + 4 + 1 + 4",
+      body: "DECRYPT(7) 空格 WITH(4) 空格 VIEW(4)，共 17 字节。命中就 return，否则 42602。",
+      points: [
+        "只比前缀：DECRYPT WITH VIEW ANYTHING AT ALL 通过。",
+        "大小写不敏感：decrypt with view 一样通过（SQL 侧的 regexp_match 也带 'i'，三层一致）。",
+        "前导空白不容忍：长度写死 17，' DECRYPT WITH VIEW' 在第 17 字节上错位，直接拒。",
+        "表分支绝不接受 ENCRYPT WITH——两个前缀没有交集，这就是\"贴错对象\"能在 DDL 当场被拒的原因。"
+      ]
+    },
+    leaf: { label: "不匹配：42602", code: "'<整段标签>' is not a valid label for a table", cls: "" }
+  },
+  {
+    id: "column", kind: "gate", title: "pg_strncasecmp(seclabel, \"ENCRYPT WITH\", 12)",
+    tag: "列分支：前缀之后一个字都不看",
+    detail: {
+      head: "12 = 7 + 1 + 4",
+      body: "ENCRYPT(7) 空格 WITH(4)，共 12 字节。命中就 return，标签原文进 SetSecurityLabel，一个字节都不改写。",
+      points: [
+        "ENCRYPT WITH GARBAGE 也能过——第 12 字节之后不再比较。",
+        "UUID 格式、列是否存在、ASSOCIATED 括号是否闭合，全都不在这里判，全部交给 masking_rule 的五个正则。",
+        "正则抓不到时 regexp_match 返回 NULL，row 照样成立：key_id 与 key_id_column 双双为空 → 这列被当成\"没有规则\" → 不建加密触发器 → 明文落库，零报错。"
+      ]
+    },
+    leaf: { label: "不匹配：42602", code: "'<整段标签>' is not a valid label for a column", cls: "" }
+  },
+  {
+    id: "role", kind: "gate", title: "pg_strncasecmp(seclabel, \"ACCESS\", 6)",
+    tag: "角色分支：只认一个词，内容归 has_mask",
+    detail: {
+      head: "6 字节，仅此而已",
+      body: "ACCESS 之后是什么，C 层不看。角色标签的语义（\"这个角色能看哪些表的掩码视图\"）由 has_mask 在运行期用 LIKE 子串匹配解释。",
+      points: [
+        "pg_shseclabel 是共享目录，IsSharedRelation(AuthIdRelationId) 为真，所以走的是另一张表。",
+        "角色标签不触发掩码重建：事件触发器只处理 object_type 为 table / table column 的 DDL 命令。",
+        "标签写 ACCESS 六个字母也能过 C 层，但 has_mask 的模式 'ACCESS%<表名>%' 找不到任何表名，于是谁也没被授权——DDL 成功、什么也没发生。"
+      ]
+    },
+    leaf: { label: "不匹配：42602", code: "'<整段标签>' is not a valid label for a role", cls: "" }
+  },
+  {
+    id: "dead", kind: "gate", title: "函数末尾那条 ereport",
+    tag: "永远到不了的兜底",
+    detail: {
+      head: "三处 break 与这条 ereport 都是死码",
+      body: "ereport(ERROR) 语义是 longjmp，不返回。所以每个分支 \"ereport 后 break\" 的 break 是给编译器看的（避免 -Wimplicit-fallthrough），函数末尾那条 \"'%s' is not a valid label\" 则永远到不了。",
+      points: [
+        "如果你在日志里看到 \"is not a valid label\"（不带 for a table/column/role），说明某个分支被改成了 return 之外的东西——代码已经不是你读过的样子。",
+        "五处 ereport 全都带 errcode：default 是 0A000，其余四处是 42602。对比同一文件里 _PG_init 的八处取钥错误，一处 errcode 都没有——因为那些注定变成 FATAL，到不了客户端。"
+      ]
+    },
+    leaf: { label: "死码：不产生任何出口", code: "ereport(ERROR, (errcode(ERRCODE_INVALID_NAME), ...));", cls: "info" }
+  }
+];
+
+var LINK = {
+  null: "非 NULL：继续分派",
+  class: "RelationRelationId",
+  subid: "objectSubId == 0",
+  table: "命中：return",
+  column: "命中：return",
+  role: "命中：return"
+};
+
+var cur = -1;
+var core = document.getElementById("core");
+var panel = document.getElementById("panel");
+var posEl = document.getElementById("pos");
+
+function build() {
+  var html = '<div class="entry">pgsodium_object_relabel(&amp;address, seclabel)&nbsp;&nbsp;<span style="color:#8fa39f">/* 核心在 SetSecurityLabel 之前回调 */</span></div>';
+  html += '<div class="branch">';
+  NODES.forEach(function (n, i) {
+    var cls = "gate";
+    if (n.id === "role") cls += " role";
+    html += '<div class="' + cls + '" data-i="' + i + '">'
+         + '<span class="k">' + esc(n.title) + '</span>'
+         + '<span class="tag">' + esc(n.tag) + '</span></div>';
+    if (n.leaf) {
+      var lc = "leaf " + (n.leaf.cls || "");
+      html += '<div class="' + lc + '" data-leaf="' + i + '">'
+           + '<b>' + esc(n.leaf.label) + '</b>'
+           + '<code>' + esc(n.leaf.code) + '</code></div>';
+    }
+    if (n.id === "subid") {
+      html += '<div class="exits">'
+           + '<div class="leaf ok" data-leaf="3"><b>objectSubId == 0：表</b><code>下一步比 17 字节前缀</code></div>'
+           + '<div class="leaf ok" data-leaf="4"><b>objectSubId != 0：列</b><code>下一步比 12 字节前缀</code></div>'
+           + '</div>';
+    }
+    if (LINK[n.id]) {
+      html += '<div style="font-size:10px;color:#8ea19d;margin:1px 0 1px 2px">' + esc(LINK[n.id]) + ' →</div>';
+    }
+  });
+  html += '</div>';
+  core.innerHTML = html;
+  core.querySelectorAll("[data-i]").forEach(function (el) {
+    el.addEventListener("click", function () { show(+el.getAttribute("data-i")); });
+  });
+  core.querySelectorAll("[data-leaf]").forEach(function (el) {
+    el.addEventListener("click", function () { show(+el.getAttribute("data-leaf")); });
+  });
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function show(i) {
+  cur = i;
+  core.querySelectorAll("[data-i]").forEach(function (el) {
+    el.classList.toggle("sel", +el.getAttribute("data-i") === i);
+  });
+  core.querySelectorAll("[data-leaf]").forEach(function (el) {
+    el.classList.toggle("sel", +el.getAttribute("data-leaf") === i);
+  });
+  if (i < 0) {
+    panel.innerHTML = '<h3>全部分支</h3><div class="k">共 ' + NODES.length
+      + ' 个判定节点。点任意节点或出口看它比对了哪几个字节、失配时抛哪个错误码。</div>'
+      + '<ul><li>五处 <code>ereport</code>：三处 <code>42602</code>（表/列/角色前缀不匹配）、一处 <code>0A000</code>（对象类别不支持）、一处死码。</li>'
+      + '<li>全部判定都在内存里完成，一次磁盘访问都没有。</li></ul>';
+    posEl.textContent = "";
+    return;
+  }
+  var n = NODES[i];
+  var d = n.detail;
+  var html = '<h3>' + esc(n.title) + '</h3>'
+           + '<div class="code">' + esc(n.tag) + '</div>'
+           + '<div style="margin-top:6px"><b>' + esc(d.head) + '</b></div>'
+           + '<div>' + esc(d.body) + '</div>'
+           + '<ul>';
+  d.points.forEach(function (p) { html += '<li>' + esc(p) + '</li>'; });
+  html += '</ul>';
+  if (n.leaf) {
+    html += '<div class="code" style="margin-top:8px;border-color:#e2b2a4;background:#fdf3f0">出口：'
+         + esc(n.leaf.code) + '</div>';
+  }
+  panel.innerHTML = html;
+  posEl.textContent = (i + 1) + " / " + NODES.length;
+}
+
+document.getElementById("prev").addEventListener("click", function () { show(Math.max(0, cur - 1)); });
+document.getElementById("next").addEventListener("click", function () { show(Math.min(NODES.length - 1, cur + 1)); });
+document.getElementById("reset").addEventListener("click", function () { show(-1); });
+
+build();
+show(-1);
+
+window.__viz = {
+  nodes: NODES,
+  get index() { return cur; },
+  show: show,
+  step: function (i) { show(Math.max(0, Math.min(NODES.length - 1, i))); },
+  next: function () { show(Math.min(NODES.length - 1, cur + 1)); },
+  reset: function () { show(-1); }
+};
+</script>
+</body>
+</html>

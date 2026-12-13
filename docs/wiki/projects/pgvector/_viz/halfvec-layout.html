@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HalfVector 的四段布局：头 8 字节之后是每维 2 字节的 half 数组</title>
+<!-- viz: project=pgvector feature=halfvec
+     source: src/halfvec.h#HalfVector
+     source: src/halfvec.h#HALFVEC_SIZE
+     kind: struct-layout
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#f3d9a4;--dim:#bfe0d2;--unused:#e6e6e6;--half:#8fc9b6;--half2:#a8d5c3;
+    --f32:#f0c9a8;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:11.5px;margin-bottom:12px}
+  .toolbar label{color:var(--muted)}
+  input[type=range]{width:150px;accent-color:#176b55}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:5px 9px;background:#fff;color:#3c5250;cursor:pointer}
+  button.on{background:#176b55;color:#fff;border-color:#176b55}
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;
+        color:#8a9a98;padding-left:3px;line-height:16px}
+  .row{position:relative;height:58px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .row+.row{margin-top:6px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 5px;
+        overflow:hidden;cursor:pointer;transition:background .12s;min-width:2px}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.head{background:var(--head)}
+  .cell.dim{background:var(--dim)}
+  .cell.unused{background:var(--unused)}
+  .cell.h{background:var(--half)}
+  .cell.h-alt{background:var(--half2)}
+  .cell.f{background:var(--f32)}
+  .cell.more{background:repeating-linear-gradient(45deg,#eef4f2,#eef4f2 5px,#e2ece9 5px,#e2ece9 10px);
+             color:#7b8f8b;font-size:10px;justify-content:center;align-items:center}
+  .cell:hover,.cell.hot{outline:2px solid var(--hot);outline-offset:-2px;z-index:2}
+  .legend{display:flex;gap:13px;margin-top:11px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.dim{background:var(--dim)}
+  .sw.unused{background:var(--unused)}.sw.h{background:var(--half)}
+  .sw.f{background:var(--f32)}
+  .hex{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+       padding:9px 11px;display:flex;flex-wrap:wrap;gap:3px;font:10px/1 Consolas,monospace}
+  .hb{width:28px;text-align:center;padding:4px 0;border-radius:3px;background:#fff;
+      border:1px solid var(--line);color:#3d5a55}
+  .hb.h{background:var(--head);border-color:#d9b98a}
+  .hb.d{background:var(--dim);border-color:#95c3b0;font-weight:700}
+  .hb.u{background:var(--unused);border-color:#c9c9c9}
+  .hb.x{background:var(--half);border-color:#7ab8a2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  table.cmp{margin-top:12px;border-collapse:collapse;font-size:11px;width:100%}
+  table.cmp th,table.cmp td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  table.cmp th{background:var(--paper);font-weight:600;color:#3d5a55}
+  table.cmp td.num{font-family:Consolas,monospace;text-align:right}
+</style>
+</head>
+<body>
+<h2>HalfVector —— 4 字节长度头 + 2 字节维数 + 2 字节保留位 + half 数组</h2>
+<div class="sub">拖滑块改维数。上半条是 <code>vector</code>（每维 4 B），下半条是 <code>halfvec</code>（每维 2 B），两条共用同一个 8 字节头。点任一段看它的偏移与宽度。</div>
+
+<div class="toolbar">
+  <label for="dimR">维数</label>
+  <input type="range" id="dimR" min="1" max="10" value="4">
+  <b id="dimV">4</b>
+  <button type="button" data-dim="1">1</button>
+  <button type="button" data-dim="3">3</button>
+  <button type="button" data-dim="4">4</button>
+  <button type="button" data-dim="10">10</button>
+</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="rowV"></div>
+<div class="row" id="rowH"></div>
+
+<div class="hex" id="hex"></div>
+<div class="detail" id="detail"></div>
+
+<div class="legend">
+  <span><i class="sw head"></i><code>vl_len_</code> 4 B（含头总长）</span>
+  <span><i class="sw dim"></i><code>dim</code> 2 B</span>
+  <span><i class="sw unused"></i><code>unused</code> 2 B</span>
+  <span><i class="sw f"></i><code>vector.x[]</code> 4 B/维</span>
+  <span><i class="sw h"></i><code>halfvec.x[]</code> 2 B/维</span>
+</div>
+
+<table class="cmp" id="cmp"></table>
+
+<div class="note">
+  <b>偏移 8 是算出来的</b>：<code>HALFVEC_SIZE(dim)</code> 写成
+  <code>add_size(offsetof(HalfVector, x), mul_size(sizeof(half), dim))</code>，起点让编译器算。
+  <code>4 + 2 + 2 = 8</code> 同时满足 <code>float</code> 的 4 字节对齐与 <code>half</code> 的 2 字节对齐，
+  所以<b>两种类型都没有头部填充</b>，差别只在元素区：<code>4 × dim</code> 对 <code>2 × dim</code>。
+</div>
+
+<script>
+// 头三段两种类型完全相同；元素区按 sizeof 不同。
+var HEADER = [
+  { name: "vl_len_", type: "int32", size: 4, offset: 0, cls: "head",
+    note: "varlena 长度头。存的是含这 4 字节在内的总长，写之前左移两位（低两位是短头/压缩标志）。value 由 SET_VARSIZE 写入，不是元素个数。" },
+  { name: "dim", type: "int16", size: 2, offset: 4, cls: "dim",
+    note: "维数，同时也是元素个数。上限 16000 由 HALFVEC_MAX_DIM 卡，不是 int16 的 32767 —— 半精度没有让这个上限变大，两种类型都是 16000。" },
+  { name: "unused", type: "int16", size: 2, offset: 6, cls: "unused",
+    note: "保留位，永远 0。palloc0 保证了它；二进制格式里 halfvec_recv 读到非 0 直接报 expected unused to be 0。" }
+];
+
+var dim = 4;
+
+var rowV = document.getElementById("rowV");
+var rowH = document.getElementById("rowH");
+var ruler = document.getElementById("ruler");
+var detail = document.getElementById("detail");
+var hexBox = document.getElementById("hex");
+var cmpBox = document.getElementById("cmp");
+
+function sizeV(d) { return 8 + 4 * d; }
+function sizeH(d) { return 8 + 2 * d; }
+
+// 真实值：0.6 / 0.8 / 65519 / 1e-8 的半精度位型（来自 halfvec 回归测试）
+var HALF_SAMPLES = [0x38CD, 0x3A66, 0x7BFF, 0x0000, 0x3C00, 0xC000, 0x0001, 0x3555, 0x2E66, 0x7C00];
+
+function renderRow(box, perElem, clsA, clsB, label, total, fmt) {
+  box.innerHTML = "";
+  HEADER.forEach(function (f) {
+    var c = document.createElement("div");
+    c.className = "cell " + f.cls;
+    c.style.width = (f.size / total * 100) + "%";
+    c.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' +
+      f.type + " · " + f.size + "B</span>";
+    c.addEventListener("click", function () { show(f, label); });
+    c.addEventListener("mouseenter", function () { show(f, label); });
+    box.appendChild(c);
+  });
+  var showMax = 6;
+  var shown = Math.min(dim, showMax);
+  for (var i = 0; i < shown; i++) {
+    (function (idx) {
+      var c = document.createElement("div");
+      c.className = "cell " + (idx % 2 ? clsB : clsA);
+      c.style.width = (perElem / total * 100) + "%";
+      c.innerHTML = '<span class="name">x[' + idx + ']</span><span class="type">' + perElem + "B</span>";
+      var f = { name: label + ".x[" + idx + "]", type: fmt, size: perElem, offset: 8 + idx * perElem, cls: clsA,
+        note: fmt2note(label, idx, perElem) };
+      c.addEventListener("click", function () { show(f, label); });
+      c.addEventListener("mouseenter", function () { show(f, label); });
+      box.appendChild(c);
+    })(i);
+  }
+  if (dim > showMax) {
+    var m = document.createElement("div");
+    m.className = "cell more";
+    m.style.width = ((dim - showMax) * perElem / total * 100) + "%";
+    m.textContent = "…还有 " + (dim - showMax) + " 个";
+    m.addEventListener("click", function () {
+      show({ name: label + ".x[" + showMax + "…" + (dim - 1) + "]", type: fmt, size: (dim - showMax) * perElem,
+        offset: 8 + showMax * perElem, cls: clsA,
+        note: "省略的 " + (dim - showMax) + " 个分量，共 " + ((dim - showMax) * perElem) + " 字节。与前面的元素完全同构，只是图上放不下。" }, label);
+    });
+    box.appendChild(m);
+  }
+}
+
+function fmt2note(label, idx, perElem) {
+  if (label === "vector") {
+    return "第 " + idx + " 个分量，单精度 float，占 4 字节。偏移 " + (8 + idx * 4) + " 起。整段元素区永远紧跟在头后面，中间没有分隔符、没有对齐填充。";
+  }
+  return "第 " + idx + " 个分量，16 位 half，占 2 字节。偏移 " + (8 + idx * 2) + " 起 —— 注意它只是 vector 对应分量偏移的一半，两个类型在同一个下标上的位置不同。";
+}
+
+function show(f, label) {
+  detail.innerHTML =
+    '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " – " + (f.offset + f.size - 1) + (label ? " · " + label : "") + "</div>" +
+    "<div>" + f.note + "</div>";
+}
+
+function render() {
+  var tv = sizeV(dim), th = sizeH(dim);
+  renderRow(rowV, 4, "f", "f", "vector", tv, "float");
+  renderRow(rowH, 2, "h", "h-alt", "halfvec", th, "half");
+
+  ruler.innerHTML = "";
+  var total = Math.max(tv, th);
+  var step = total > 40 ? 16 : 4;
+  for (var off = 0; off <= total; off += step) {
+    var t = document.createElement("div");
+    t.className = "tick";
+    t.style.left = (off / total * 100) + "%";
+    t.textContent = off;
+    ruler.appendChild(t);
+  }
+
+  renderHex();
+  renderCmp();
+}
+
+function halfBits(h) {
+  return [h & 0xFF, (h >>> 8) & 0xFF];
+}
+
+function renderHex() {
+  var total = sizeH(dim);
+  var bytes = [];
+  var word = (total << 2) >>> 0;
+  for (var i = 0; i < 4; i++) {
+    bytes.push({ v: ((word >>> (8 * i)) & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "h" });
+  }
+  for (var j = 0; j < 2; j++) {
+    bytes.push({ v: ((dim >> (8 * j)) & 0xFF).toString(16).toUpperCase().padStart(2, "0"), c: "d" });
+  }
+  bytes.push({ v: "00", c: "u" });
+  bytes.push({ v: "00", c: "u" });
+  for (var k = 0; k < dim; k++) {
+    var hb = halfBits(HALF_SAMPLES[k % HALF_SAMPLES.length]);
+    // 小端：低字节先
+    bytes.push({ v: hb[0].toString(16).toUpperCase().padStart(2, "0"), c: "x" });
+    bytes.push({ v: hb[1].toString(16).toUpperCase().padStart(2, "0"), c: "x" });
+  }
+  hexBox.innerHTML = bytes.map(function (b) {
+    return '<span class="hb ' + b.c + '">' + b.v + "</span>";
+  }).join("");
+}
+
+function renderCmp() {
+  var rows = [
+    ["8 + 4 × " + dim, sizeV(dim) + " B", "8 + 2 × " + dim, sizeH(dim) + " B",
+      sizeV(dim) === sizeH(dim) ? "—" : (sizeV(dim) / sizeH(dim)).toFixed(2) + " ×"],
+    ["16000 维", sizeV(16000) + " B", "16000 维", sizeH(16000) + " B",
+      (sizeV(16000) / sizeH(16000)).toFixed(2) + " ×"],
+    ["索引上限 2000 维", sizeV(2000) + " B", "索引上限 4000 维", sizeH(4000) + " B",
+      "两条都 ≈ 8000 B"]
+  ];
+  var html = "<tr><th>vector</th><th>字节</th><th>halfvec</th><th>字节</th><th>比值</th></tr>";
+  rows.forEach(function (r) {
+    html += "<tr><td>" + r[0] + '</td><td class="num">' + r[1] + "</td><td>" + r[2] +
+      '</td><td class="num">' + r[3] + '</td><td class="num">' + r[4] + "</td></tr>";
+  });
+  cmpBox.innerHTML = html;
+}
+
+document.getElementById("dimR").addEventListener("input", function (e) {
+  dim = parseInt(e.target.value, 10);
+  document.getElementById("dimV").textContent = dim;
+  render();
+  show(HEADER[1], "");
+});
+Array.prototype.forEach.call(document.querySelectorAll("button[data-dim]"), function (b) {
+  b.addEventListener("click", function () {
+    dim = parseInt(b.dataset.dim, 10);
+    document.getElementById("dimR").value = dim;
+    document.getElementById("dimV").textContent = dim;
+    render();
+    show(HEADER[2], "");
+  });
+});
+
+render();
+show(HEADER[0], "");
+
+window.__viz = {
+  header: HEADER,
+  sizeV: sizeV,
+  sizeH: sizeH,
+  sizes: {
+    v3: sizeV(3), h3: sizeH(3),
+    v1536: sizeV(1536), h1536: sizeH(1536),
+    v16000: sizeV(16000), h16000: sizeH(16000)
+  },
+  setDim: function (d) {
+    dim = Math.max(1, Math.min(10, d));
+    document.getElementById("dimR").value = dim;
+    document.getElementById("dimV").textContent = dim;
+    render();
+  },
+  getDim: function () { return dim; }
+};
+</script>
+</body>
+</html>

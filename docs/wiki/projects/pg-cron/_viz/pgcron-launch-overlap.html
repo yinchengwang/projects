@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条慢任务占住槽位时：pendingRunCount 怎么攒、RunningTaskCount 怎么不动</title>
+<!-- viz: project=pg_cron feature=launcher-max-running-tasks
+     source: src/pg_cron.c#StartAllPendingRuns
+     source: src/pg_cron.c#CanStartTask
+     source: src/pg_cron.c#ManageCronTask
+     source: src/task_states.c#RefreshTaskHash
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --run:#176b55;--queue:#c9a227;--idle:#dbe5e2;--other:#5b6ea8;--alert:#9d4a35;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .ctrl{display:flex;gap:16px;flex-wrap:wrap;align-items:center;
+        border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:8px 12px;margin-bottom:10px}
+  .grp{display:flex;flex-direction:column;gap:2px;min-width:170px}
+  .grp label{font-size:10px;color:#7b8f8b}
+  .grp .val{font:12px/1 Consolas,monospace;color:var(--ink);font-weight:700}
+  input[type=range]{width:170px;accent-color:#176b55}
+
+  svg{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:#fff}
+  .axis{stroke:#cfdad7;stroke-width:1}
+  .grid{stroke:#eef4f2;stroke-width:1}
+  .lbl{font:9.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#8a9a98}
+  .lbl.b{fill:#5d716e;font-weight:700}
+  .lane{fill:none;stroke:#f2f7f5;stroke-width:1}
+
+  .out{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap}
+  .card{flex:1 1 170px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:8px 11px}
+  .card .k{font-size:10px;color:#7b8f8b}
+  .card .v{font:16px/1.3 Consolas,monospace;font-weight:700;color:#123f39}
+  .card .d{font-size:10.5px;color:#5d716e;margin-top:2px}
+  .card.warn{background:#fbeee9;border-color:#efd6cc}
+  .card.warn .v{color:#9d4a35}
+  .card.hi{background:#eaf5f0;border-color:#b8d8cc}
+
+  .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:10.5px;color:#5d716e}
+  .legend i{display:inline-block;width:16px;height:9px;border-radius:2px;
+            vertical-align:middle;margin-right:4px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#fff;
+       border:1px solid var(--line);border-radius:3px;padding:0 3px}
+</style>
+</head>
+<body>
+<h2>一条 30 秒触发、5 分钟跑完的任务，和一条正常任务的槽位账</h2>
+<div class="sub">拖 <b>单次执行时长</b> 与 <b>触发间隔</b>，看积压怎么涨、槽位怎么被占满。<code>pendingRunCount</code> 只在"上一次结果收完"那一刻被真正消费——跑得越久，攒得越多。</div>
+
+<div class="ctrl">
+  <div class="grp">
+    <label>触发间隔（秒）</label>
+    <input type="range" id="iv" min="10" max="120" value="30" step="10">
+    <div class="val" id="ivV">30 s</div>
+  </div>
+  <div class="grp">
+    <label>单次执行时长（秒）</label>
+    <input type="range" id="dur" min="20" max="600" value="300" step="10">
+    <div class="val" id="durV">300 s</div>
+  </div>
+  <div class="grp">
+    <label>MaxRunningTasks</label>
+    <input type="range" id="mx" min="1" max="4" value="2">
+    <div class="val" id="mxV">2</div>
+  </div>
+  <div class="grp">
+    <label>观察窗口（秒）</label>
+    <input type="range" id="win" min="300" max="1800" value="900" step="60">
+    <div class="val" id="winV">900 s</div>
+  </div>
+</div>
+
+<svg id="gantt" viewBox="0 0 760 260" role="img" aria-label="槽位占用与积压增长的时间轴"></svg>
+
+<div class="legend">
+  <span><i style="background:#176b55"></i>job A 真正在跑（占槽）</span>
+  <span><i style="background:#c9a227"></i>job A 有积压但起不来</span>
+  <span><i style="background:#dbe5e2"></i>job A 空闲</span>
+  <span><i style="background:#5b6ea8"></i>job B 占着另一个槽</span>
+</div>
+
+<div class="out">
+  <div class="card" id="c0"><div class="k">观察窗口内 A 的执行次数</div><div class="v" id="v0">–</div><div class="d" id="d0"></div></div>
+  <div class="card" id="c1"><div class="k">窗口末尾 pendingRunCount</div><div class="v" id="v1">–</div><div class="d" id="d1"></div></div>
+  <div class="card" id="c2"><div class="k">窗口末尾 RunningTaskCount</div><div class="v" id="v2">–</div><div class="d" id="d2"></div></div>
+  <div class="card" id="c3"><div class="k">B 还能起来吗</div><div class="v" id="v3">–</div><div class="d" id="d3"></div></div>
+</div>
+
+<div class="note">
+  <b>这张图要回答的问题</b>：为什么"每 30 秒一次"的任务最后变成了"每 5 分钟一次"，而 <code>cron.job_run_details</code> 里看起来一次都没漏。
+  因为触发只改 <code>pendingRunCount</code>（<code>StartAllPendingRuns</code> 里那句 <code>task-&gt;pendingRunCount += 1</code> 带一个
+  <code>pendingRunCount == 0</code> 的前置条件：<b>跑不完时不重复排</b>），而 <code>CanStartTask</code> 要求
+  <code>state == CRON_TASK_WAITING</code>——跑着的任务根本不是 WAITING，所以第二次、第三次触发只能攒着。
+  槽位数量是硬约束：<code>MaxRunningTasks = 2</code> 时，job A 占一个，job B 只能占另一个；A 的积压再大也挤不出第三个槽。
+</div>
+
+<script>
+var S = { iv: 30, dur: 300, mx: 2, win: 900 };
+
+/* 事件模拟：单槽模型（只看 A 与 B 两个 job）
+   A 每 iv 秒触发一次；A 执行需要 dur 秒；执行期间触发只攒 pendingRunCount。
+   跑完后如果 pendingRunCount > 0，立刻再跑一次（DONE 分支还原积压）。
+   B 每 60 秒触发、每次跑 40 秒，占另一个槽，但 MaxRunningTasks = 1 时起不来。 */
+function sim(){
+  var ev = [];
+  var aFreeAt = 0, aPending = 0, aRuns = 0, aLastTrigger = 0;
+  var bFreeAt = 0, bRuns = 0, bLastTrigger = 0;
+  var rc = 0;                 /* RunningTaskCount */
+  var rcMax = 0;
+  var pendingSeries = [];
+  var t = 0;
+
+  /* 先把两个 job 的触发时刻排好，再逐秒推进（窗口最大 1800 秒，逐秒完全够） */
+  var triggers = { A: [], B: [] };
+  for (var s = 0; s <= S.win; s += 1){
+    if (s % S.iv === 0) triggers.A.push(s);
+    if (s % 60 === 0) triggers.B.push(s);
+  }
+
+  var ti = 0, bi = 0;
+  var aBusy = false, bBusy = false;
+  var segs = [];   /* {job, from, to, kind} */
+
+  for (t = 0; t <= S.win; t++){
+    /* 触发 */
+    while (ti < triggers.A.length && triggers.A[ti] === t){
+      if (aBusy) aPending += 1;
+      else aPending += 1;         /* 无论忙不忙都攒，由 CanStartTask 决定能不能消费 */
+      ti++;
+    }
+    while (bi < triggers.B.length && triggers.B[bi] === t){ bLastTrigger = t; bi++; }
+
+    /* A 收尾 */
+    if (aBusy && t === aFreeAt){
+      aBusy = false; rc--;
+      /* DONE 分支：pendingRunCount 还原（这里 aPending 本来就等于攒下的数） */
+    }
+    /* A 启动：CanStartTask = WAITING && pending>0 && rc < mx */
+    if (!aBusy && aPending > 0 && rc < S.mx){
+      aPending -= 1;
+      aBusy = true;
+      aFreeAt = t + S.dur;
+      rc++;
+      aRuns++;
+      if (rc > rcMax) rcMax = rc;
+      segs.push({ job: "A", from: t, to: Math.min(aFreeAt, S.win), kind: "run" });
+    }
+    /* B 收尾/启动：B 也走同一道闸 */
+    if (bBusy && t === bFreeAt){ bBusy = false; rc--; }
+    if (!bBusy && t % 60 === 0 && bLastTrigger === t && rc < S.mx){
+      bBusy = true; bFreeAt = t + 40; rc++; bRuns++;
+      if (rc > rcMax) rcMax = rc;
+      segs.push({ job: "B", from: t, to: Math.min(bFreeAt, S.win), kind: "other" });
+    }
+
+    pendingSeries.push({ t: t, p: aPending, rc: rc, aBusy: aBusy });
+  }
+
+  /* 把"有积压但起不来"的区间找出来（给 A 的积压上色） */
+  var q = [], start = null;
+  for (var k = 0; k < pendingSeries.length; k++){
+    var row = pendingSeries[k];
+    if (row.p > 0 && !(row.aBusy)){
+      if (start === null) start = row.t;
+    } else if (start !== null){
+      q.push({ from: start, to: row.t }); start = null;
+    }
+  }
+  if (start !== null) q.push({ from: start, to: S.win });
+
+  return { segs: segs, queue: q, aRuns: aRuns, bRuns: bRuns,
+           finalPending: aPending, rcMax: rcMax, finalRc: rc,
+           series: pendingSeries };
+}
+
+function draw(){
+  var r = sim();
+  var W = 760, H = 260, L = 132, R = 16, T = 16, BOT = 44;
+  var plotW = W - L - R, plotH = H - T - BOT;
+  var x = function(t){ return L + (t / S.win) * plotW; };
+
+  var g = [];
+  /* 网格与时间轴 */
+  var tickEvery = S.win <= 600 ? 60 : (S.win <= 900 ? 120 : 300);
+  for (var tt = 0; tt <= S.win; tt += tickEvery){
+    g.push('<line class="grid" x1="' + x(tt) + '" y1="' + T + '" x2="' + x(tt) + '" y2="' + (T + plotH) + '"/>');
+    g.push('<text class="lbl" x="' + x(tt) + '" y="' + (H - BOT + 14) + '" text-anchor="middle">' +
+           (tt >= 60 ? (tt / 60) + "m" : tt + "s") + "</text>");
+  }
+  g.push('<line class="axis" x1="' + L + '" y1="' + (T + plotH) + '" x2="' + (L + plotW) + '" y2="' + (T + plotH) + '"/>');
+  g.push('<text class="lbl b" x="' + (W / 2) + '" y="' + (H - 6) + '" text-anchor="middle">观察窗口（秒）</text>');
+
+  /* 三条轨道：A 槽 / B 槽 / A 的积压 */
+  var laneH = 30, l1 = T + 24, l2 = T + 86, l3 = T + 148;
+  ["job A 的槽", "job B 的槽", "A 的 pendingRunCount"].forEach(function(name, i){
+    var yy = [l1, l2, l3][i];
+    g.push('<text class="lbl b" x="' + (L - 8) + '" y="' + (yy + 18) + '" text-anchor="end">' + name + "</text>");
+    g.push('<line class="lane" x1="' + L + '" y1="' + (yy + laneH) + '" x2="' + (L + plotW) + '" y2="' + (yy + laneH) + '"/>');
+  });
+
+  /* A 的槽：跑 = 绿，空 = 灰 */
+  g.push('<rect x="' + L + '" y="' + l1 + '" width="' + plotW + '" height="' + laneH + '" fill="#dbe5e2" rx="3"/>');
+  /* B 的槽背景 */
+  g.push('<rect x="' + L + '" y="' + l2 + '" width="' + plotW + '" height="' + laneH + '" fill="#eef3f7" rx="3"/>');
+
+  r.segs.forEach(function(s){
+    if (s.to <= s.from) return;
+    var y = s.job === "A" ? l1 : l2;
+    var fill = s.job === "A" ? "#176b55" : "#5b6ea8";
+    g.push('<rect x="' + x(s.from) + '" y="' + y + '" width="' + Math.max(2, x(s.to) - x(s.from)) +
+           '" height="' + laneH + '" fill="' + fill + '" rx="3"/>');
+    if (x(s.to) - x(s.from) > 44){
+      g.push('<text x="' + (x(s.from) + 5) + '" y="' + (y + laneH - 9) +
+             '" font:9px fill="#fff" style="font:9px Consolas,monospace;fill:#fff">' +
+             (s.job === "A" ? "跑 " + S.dur + "s" : "跑 40s") + "</text>");
+    }
+  });
+
+  /* A 的积压：有 pending 但起不来 = 黄 */
+  r.queue.forEach(function(q){
+    g.push('<rect x="' + x(q.from) + '" y="' + l3 + '" width="' + Math.max(2, x(q.to) - x(q.from)) +
+           '" height="' + laneH + '" fill="#c9a227" rx="3" opacity="0.85"/>');
+  });
+
+  /* pendingRunCount 的阶梯折线叠在第三条轨道上 */
+  var maxP = 1;
+  r.series.forEach(function(p){ if (p.p > maxP) maxP = p.p; });
+  var pts = [];
+  for (var k = 0; k < r.series.length; k += Math.max(1, Math.floor(r.series.length / 300))){
+    var row = r.series[k];
+    var yy2 = l3 + laneH - (row.p / maxP) * (laneH - 4);
+    pts.push(x(row.t) + "," + yy2);
+  }
+  g.push('<polyline fill="none" stroke="#9d7a12" stroke-width="1.6" points="' + pts.join(" ") + '"/>');
+  g.push('<text class="lbl b" x="' + (L + plotW - 4) + '" y="' + (l3 - 4) +
+         '" text-anchor="end">峰值 ' + maxP + "</text>");
+
+  /* 右侧：MaxRunningTasks 标记 */
+  g.push('<text class="lbl b" x="' + (L + 4) + '" y="' + (T + 12) + '">MaxRunningTasks = ' + S.mx +
+         "　RunningTaskCount 峰值 = " + r.rcMax + "</text>");
+
+  document.getElementById("gantt").innerHTML = g.join("");
+
+  /* 卡片 */
+  document.getElementById("v0").textContent = r.aRuns + " 次";
+  document.getElementById("d0").textContent = "理论触发 " + Math.floor(S.win / S.iv) + " 次，差额进了积压";
+  document.getElementById("c0").className = "card" + (r.aRuns * S.dur >= S.win * 0.9 ? " warn" : "");
+
+  document.getElementById("v1").textContent = r.finalPending;
+  document.getElementById("d1").textContent = r.finalPending > 0
+    ? "跑完立刻再跑，积压不会丢也不会并发"
+    : "窗口末尾刚好清空";
+  document.getElementById("c1").className = "card" + (r.finalPending > 3 ? " warn" : " hi");
+
+  document.getElementById("v2").textContent = r.finalRc + " / " + S.mx;
+  document.getElementById("d2").textContent = "峰值 " + r.rcMax + "，从没超过 MaxRunningTasks";
+  document.getElementById("c2").className = "card" + (r.finalRc >= S.mx ? " warn" : "");
+
+  var bCan = S.mx >= 2;
+  document.getElementById("v3").textContent = bCan ? "能" : "不能";
+  document.getElementById("d3").textContent = bCan
+    ? "两个槽，A 一个 B 一个"
+    : "只剩一个槽，全被 A 的积压吃掉；B 永远排不上";
+  document.getElementById("c3").className = "card" + (bCan ? "" : " warn");
+
+  document.getElementById("ivV").textContent = S.iv + " s";
+  document.getElementById("durV").textContent = S.dur + " s";
+  document.getElementById("mxV").textContent = S.mx;
+  document.getElementById("winV").textContent = S.win + " s";
+}
+
+["iv", "dur", "mx", "win"].forEach(function(id){
+  document.getElementById(id).addEventListener("input", function(e){
+    S[id] = +e.target.value;
+    draw();
+  });
+});
+
+draw();
+
+window.__viz = {
+  state: S,
+  set: function(patch){
+    for (var k in patch) if (k in S) S[k] = patch[k];
+    ["iv", "dur", "mx", "win"].forEach(function(id){
+      document.getElementById(id).value = S[id];
+    });
+    draw();
+    var r = sim();
+    return { aRuns: r.aRuns, finalPending: r.finalPending, rcMax: r.rcMax, finalRc: r.finalRc };
+  },
+  get: function(){
+    var r = sim();
+    return { aRuns: r.aRuns, bRuns: r.bRuns, finalPending: r.finalPending,
+             rcMax: r.rcMax, finalRc: r.finalRc, state: S };
+  }
+};
+</script>
+</body>
+</html>
