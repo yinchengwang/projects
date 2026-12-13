@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>刷新前后视图内容差异</title>
+<!-- viz: project=materialize feature=r-e-f-r-e-s-h-until
+     source: src/compute/src/sink/refresh.rs#apply_refresh
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#182b33;--muted:#6f8189;--line:#dfe8e9;--bg:#fff;--paper:#f6fafb;--hot:#146c7a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .panel{border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--paper)}
+  .panel h3{margin:0 0 8px;font-size:12px;color:#0f4650}
+  .row{display:flex;justify-content:space-between;padding:3px 8px;border-radius:5px;background:#fff;margin-bottom:4px;font-size:11.5px}
+  .row.hot{outline:2px solid var(--hot);font-weight:700}
+  .row.gone{opacity:.35;text-decoration:line-through}
+  .row.new{background:#dcece4}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#0f4650;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#146c7a;border-color:#146c7a;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#146c7a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>刷新前后视图内容的差异（REFRESH EVERY 1h）</h2>
+<div class="sub">左=源表持续变化（订单 sum），右=用户查到的视图。中间每一步对照看：源变了、视图没变，直到前沿越过整点才集体跳变。</div>
+<div class="cols">
+  <div class="panel"><h3>orders 源表（shop A 的 sum(amount)，实时）</h3><div id="src"></div></div>
+  <div class="panel"><h3>mv_hourly 视图（用户可见，台阶时间轴）</h3><div id="dst"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">绿行=本步新进入视图的值；删除线=被撤回的行（负 diff 在台阶上抵消）。源表行的时间标签被 apply_refresh 统一改成下一个整点，所以视图里只有整点时刻的版本。</div>
+<script>
+var STEPS=[
+ {title:"09:45 建视图，第一次刷新在 10:00",src:[["shop A",100],["shop B",50]],dst:[["(阻塞，storage_as_of=10:00)","—"]],body:"源表已有两行，在管子里被算出来、时间标签已改成 10:00，但用户查询被 storage_as_of 挡住，只能等。看到的是阻塞，不是空表。",sym:"dataflow_as_of=09:45 预热; storage_as_of=10:00",hotSrc:-1,hotDst:0},
+ {title:"09:59 源又进一笔，视图纹丝不动",src:[["shop A",130],["shop B",50]],dst:[["(仍未到 10:00)","—"]],body:"源表 A 行从 100 变 130（增量 +30）。这笔增量时间戳被改成 10:00 攒在管里。用户此刻查询与上一步完全一样：阻塞。白天的数据不提前可见，台阶还没有跳。",sym:"09:59 -> round_up -> 10:00, cap 停在 09:00 档",hotSrc:0,hotDst:-1},
+ {title:"10:00 到达：A=130 的版本整体出现",src:[["shop A",130],["shop B",50]],dst:[["shop A",130],["shop B",50]],body:"前沿越过 10:00，能力降级放行。用户第一次看到完整结果，两行同时出现（不是一行一行地冒）。10:00 之前的每一次查询等待，在这一刻兑现为一个完整版本。",sym:"frontier>=10:00 -> capability.downgrade(10:00)",hotSrc:-1,hotDst:0},
+ {title:"10:01–10:59 源继续变，视图停在 10:00 版",src:[["shop A",130],["shop B",80]],dst:[["shop A",130],["shop B",50]],body:"B 从 50 变 80，增量被改标签攒到 11:00。视图保持 10:00 的数值。运营上午十点半查到的数字，和财务十点整对账的数字是同一个版本——这正是 REFRESH EVERY 想要的对账一致性。",sym:"10:20 -> round_up -> 11:00, 视图冻结在 10:00",hotSrc:1,hotDst:-1},
+ {title:"11:00 跳变：B=80 出现，A 不变",src:[["shop A",130],["shop B",80]],dst:[["shop A",130],["shop B",80]],body:"只有 B 变了（A 的增量在这一小时是零， consolidation 后无行）。视图从 10:00 版跳到 11:00 版，A 行保持数值、B 行更新。台阶时间轴上每一个整点都可能整体跳变，也可能只有部分行变化。",sym:"11:00 release; 无增量的键不产生更新行",hotSrc:-1,hotDst:1}
+];
+var cur=0;
+function rows(list,hot,clsFn){
+ return list.map(function(r,i){
+  var c=clsFn?clsFn(r,i):"";
+  return '<div class="row '+(i===hot?"hot":"")+c+'"><span>'+r[0]+'</span><b>'+r[1]+'</b></div>';
+ }).join("");
+}
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("src").innerHTML=rows(s.src,s.hotSrc);
+ document.getElementById("dst").innerHTML=rows(s.dst,s.hotDst,function(r,i){return (s.dst.length>1&&i===s.hotDst)?"new":"";});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

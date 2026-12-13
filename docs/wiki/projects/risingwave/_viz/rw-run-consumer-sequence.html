@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一轮的时序：消费者 yield、刷指标、通道登记、worker 消费的四方顺序</title>
+<!-- viz: project=risingwave feature=run-consumer-barrier
+     source: src/stream/src/executor/actor.rs#run_consumer
+     source: src/stream/src/task/barrier_manager/mod.rs#send_event
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.lifeline{stroke:#b8cbc4;stroke-width:1.2;stroke-dasharray:3 3}
+.head{fill:#eef4f2;stroke:#b8cbc4}
+.ht{font-size:10.5px;font-weight:700;fill:#22403a;text-anchor:middle}
+.msg{stroke:#7fa398;stroke-width:1.3;fill:none}
+.msg.hot{stroke:#d0604f;stroke-width:2}
+.msg.dim{opacity:.22}
+.ml{font-size:9.5px;fill:#44584f;font-family:Consolas,monospace}
+.ml.hot{fill:#b44a38;font-weight:700}
+.dotp{fill:#176b55}
+.act{fill:#b8dcce;opacity:.55}
+.controls{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:12px 14px;min-height:84px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:12px;line-height:1.75}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+.note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一轮的时序：消费者 yield、刷指标、通道登记、worker 消费</h2>
+<div class="sub">横轴四方：分发器消费者、run_consumer、LocalBarrierManager 通道、barrier worker。注意 collect 的事件在通道里排队，worker 何时消费由它决定。</div>
+<svg id="seq" viewBox="0 0 760 330"></svg>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>关键非同步点：</b>第 3 步的通道入队与第 5 步的 worker 消费之间没有代码级同步——通道是无界的，发送不等待消费。所以「指标已到 138」与「worker 已处理 138」之间常有大窗口，任何把两者当原子一致的读法都错。</div>
+<script>
+var X=[90,300,510,680];
+var HEADS=["DispatchExecutor（消费者流）","run_consumer（本函数）","LocalBarrierManager 通道","Barrier worker"];
+var MSGS=[
+ {from:0,to:1,y:64,lab:"yield Barrier(epoch=138)",step:0},
+ {from:1,to:1,y:104,lab:"set(138)  → 指标先行",step:1,self:true},
+ {from:1,to:2,y:144,lab:"collect → send_event{1001,138}",step:2},
+ {from:2,to:2,y:184,lab:"入队（无界，发送不等消费）",step:3,self:true},
+ {from:2,to:3,y:224,lab:"poll_next_event 取出并处理",step:4},
+ {from:1,to:1,y:264,lab:"轮末：存 pair + attach 新 span，回到等待",step:4,self:true}
+];
+var STEPS=[
+ {title:"① 消费者 yield 一条 barrier",body:"DispatchExecutor 内部把数据分发完、把本轮 barrier yield 出 StreamConsumer 流。run_consumer 的 try_next 返回 Ok(Some)。这一刻它还不知道停不停。"},
+ {title:"② 先刷指标（同步、就地）",body:"判停为假后第一句就是 current_epoch.set(138)。这是本任务内的同步赋值，监控抓取从此刻起可能看到 138 —— 而登记事件还没发。远程观察者若拿指标当对齐信号，会提前一拍。"},
+ {title:"③ 再登记（发事件即返回）",body:"collect 调 send_event 把 ReportActorCollected 塞进无界通道就返回，sender.send 的错误被 let _ 吞掉。本任务在这一行没有任何等待：worker 慢、通道堆积都不影响它回到轮末。"},
+ {title:"④ 事件在通道里排队",body:"通道无界意味着入队永不阻塞。138 的事件可能在通道里等 worker 好几毫秒，这期间 run_consumer 已回到 try_next 等 139。事件只带 actor_id 与整对 EpochPair，mutation 已被丢弃。"},
+ {title:"⑤ Worker 消费并轮末返回等待",body:"Worker 从通道取出事件、按 epoch 归入对应 InflightActorState。与此同时 run_consumer 已做完轮末更新（存 pair、attach 新 span）回到等待。两侧靠通道解耦，节奏互不等待——这是整页顺序窗口的根源。"}
+];
+var cur=0;
+var NS="http://www.w3.org/2000/svg";
+var svg=document.getElementById("seq");
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs){if(attrs[k]!==undefined)e.setAttribute(k,attrs[k]);}if(text!=null)e.textContent=text;return e;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ X.forEach(function(x,i){
+  svg.appendChild(el("line",{x1:x,y1:36,x2:x,y2:306,"class":"lifeline"}));
+  svg.appendChild(el("rect",{x:x-72,y:8,width:144,height:24,rx:5,"class":"head"}));
+  svg.appendChild(el("text",{x:x,y:24,"class":"ht"},HEADS[i]));
+ });
+ MSGS.forEach(function(m){
+  var x1=X[m.from],x2=X[m.to];
+  var active=m.step<=cur, hot=m.step===cur;
+  var cls="msg"+(active?"":" dim")+(hot?" hot":"");
+  if(m.self){
+   svg.appendChild(el("path",{d:"M"+x1+","+m.y+" h28 v16 h-28","class":cls}));
+   svg.appendChild(el("polygon",{points:(x1-4)+","+(m.y+16)+" "+(x1+4)+","+(m.y+16)+" "+x1+","+(m.y+11),fill:hot?"#d0604f":"#7fa398",opacity:active?1:.22}));
+  }else{
+   svg.appendChild(el("line",{x1:x1,y1:m.y,x2:x2,y2:m.y,"class":cls}));
+   var dir=x2>x1?1:-1;
+   svg.appendChild(el("polygon",{points:(x2-dir*7)+","+(m.y-3.5)+" "+(x2-dir*7)+","+(m.y+3.5)+" "+x2+","+m.y,fill:hot?"#d0604f":"#7fa398",opacity:active?1:.22}));
+  }
+  svg.appendChild(el("text",{x:(x1+x2)/2+(m.self?34:0),y:m.y-5,"class":"ml"+(hot?" hot":""),opacity:active?1:.3,"text-anchor":m.self?"start":"middle"},m.lab));
+  if(active)svg.appendChild(el("circle",{cx:x1,cy:m.y,r:3,"class":"dotp"}));
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ var dots=document.getElementById("dots");dots.innerHTML="";
+ STEPS.forEach(function(_,i){var d=document.createElement("div");d.className="dot"+(i<cur?" done":"")+(i===cur?" cur":"");d.addEventListener("click",function(){cur=i;render();});dots.appendChild(d);});
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:5,set:function(i){cur=Math.max(0,Math.min(4,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PIPELINED 与 PIPELINED_BOUNDED 的差别</title>
+<!-- viz: project=flink feature=result-partition-type
+     source: flink-runtime/src/main/java/org/apache/flink/runtime/io/network/partition/ResultPartitionType.java#PIPELINED_BOUNDED
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;--chg:#fdeeda;--chgline:#c2410c;--add:#eef6f0;--addline:#3f7a52}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}@media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 11px}
+  .panel h3{margin:0 0 3px;font-size:12px}
+  .panel .when{font-size:10px;color:var(--muted);font-family:Consolas,monospace}
+  .cells{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}
+  .cell{border:1px solid var(--line);border-radius:6px;background:#fff;padding:6px 8px;font-size:10.5px;min-width:92px}
+  .cell b{display:block;font-size:9.5px;color:var(--muted);font-family:Consolas,monospace;margin-bottom:2px}
+  .cell.chg{background:var(--chg);border-color:var(--chgline);box-shadow:inset 0 -2px 0 var(--chgline)}
+  .cell.chg b{color:var(--chgline)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#1b2430;border-color:#1b2430;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .t{font-weight:700;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .explain .s{margin-top:6px;font:10.5px Consolas,monospace;color:var(--muted)}
+  .note{margin-top:9px;font-size:10.5px;color:#88939d;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>PIPELINED 与 PIPELINED_BOUNDED：只改一个字段</h2>
+<div class="sub">左右各是一个枚举值的五个字段。点下一步逐项对照：相同项保持白色，唯一不同项高亮。</div>
+<div class="pair">
+  <div class="panel"><h3>PIPELINED</h3><div class="when">false / false / false / MUST_BE_PIPELINED / UPSTREAM</div><div class="cells" id="left"></div></div>
+  <div class="panel"><h3>PIPELINED_BOUNDED</h3><div class="when">false / true / false / MUST_BE_PIPELINED / UPSTREAM</div><div class="cells" id="right"></div></div>
+</div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span id="stepno" style="margin-left:auto;font-size:11.5px;color:var(--muted)"></span></div>
+<div class="explain"><div class="t" id="exT"></div><div class="b" id="exB"></div><div class="s" id="exS"></div></div>
+<div class="note">结论：无界变体几乎只靠类型名区分，字段层面只有一个布尔差。这也解释了为什么常规选型路径从不把它作为落点——有界变体是同一语义上加了一道安全阀。</div>
+<script>
+(function(){
+"use strict";
+var FIELDS=[
+ {k:"isReconsumable",l:"假",r:"假",same:true},
+ {k:"isBounded",l:"假",r:"真",same:false},
+ {k:"isPersistent",l:"假",r:"假",same:true},
+ {k:"consumingConstraint",l:"MUST_BE_PIPELINED",r:"MUST_BE_PIPELINED",same:true},
+ {k:"releaseBy",l:"UPSTREAM",r:"UPSTREAM",same:true}
+];
+var STEPS=[
+ {hl:-1,t:"起点：先数相同项",b:"五项里四项相同：可重消费同为假、持久同为假、消费约束同为必须流水线、释放方同为上游。两个类型在调度与释放上走完全同一条路。",s:"仅 isBounded 一项不同"},
+ {hl:1,t:"唯一差异：isBounded",b:"左边为假、右边为真。假意味着在途数据量不受本地池上限约束；真意味着本地缓冲池有固定上限，先限流再外溢。源码注释写明上限是为了不让在途数据堵住屏障推进。",s:"PIPELINED(false,false,...) vs PIPELINED_BOUNDED(false,true,...)"},
+ {hl:3,t:"消费约束完全相同",b:"两者都必须流水线消费，下游必须在上游运行时开始读。选哪一档不改变划区结果，只改变缓冲供给方式。",s:"mustBePipelinedConsumed() 两者皆真"},
+ {hl:1,t:"结论：选型默认落有界变体",b:"显式流水线交换模式的选型结果就是右边这一行。左边的无界值只在调用方直接指定类型时出现，常规作业的编译路径上不可达。",s:"getResultPartitionType: PIPELINED -> PIPELINED_BOUNDED"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("left").innerHTML=FIELDS.map(function(f,i){return '<div class="cell'+(i===s.hl?' chg':"")+'"><b>'+f.k+"</b>"+f.l+"</div>";}).join("");
+  document.getElementById("right").innerHTML=FIELDS.map(function(f,i){return '<div class="cell'+(i===s.hl?' chg':"")+'"><b>'+f.k+"</b>"+f.r+"</div>";}).join("");
+  document.getElementById("exT").textContent=s.t;
+  document.getElementById("exB").textContent=s.b;
+  document.getElementById("exS").textContent=s.s;
+  document.getElementById("stepno").textContent="第 "+(cur+1)+" / "+STEPS.length+" 步";
+  document.getElementById("prev").disabled=(cur===0);
+  document.getElementById("next").disabled=(cur===STEPS.length-1);
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={title:"两流水线类型字段对照",kinds:["state-diff"],steps:STEPS.length,setStep:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},next:function(){cur=Math.min(cur+1,STEPS.length-1);render();},reset:function(){cur=0;render();},getStep:function(){return cur;}};
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一轮循环的五站：等 barrier、判停、先刷指标、再登记、末尾换 span</title>
+<!-- viz: project=risingwave feature=run-consumer-barrier
+     source: src/stream/src/executor/actor.rs#run_consumer
+     source: src/stream/src/task/barrier_manager/mod.rs#collect
+     kind: step-machine
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hotline:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.track{display:flex;gap:8px}.st{flex:1;border:1.5px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:10px 8px;text-align:center;transition:all .15s}
+.st .n{font-size:10px;color:#5d716e}.st .t{font-weight:700;font-size:11.5px;margin-top:2px}.st .s{font-size:10px;color:#5d716e;font-family:Consolas,monospace;margin-top:3px;line-height:1.45}
+.st.cur{border-color:var(--accent);background:#eaf5f0;box-shadow:0 0 0 2px #b8dcce}
+.st.done{border-color:#9fc6b5;background:#dcecE5}.st.stop{border-color:#e3a08f;background:#fbeae5}.st.stop.cur{box-shadow:0 0 0 2px #f3b8ac}
+.controls{display:flex;gap:9px;margin-top:14px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+.field{margin-top:12px;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.field table{border-collapse:collapse;width:100%;font-size:11px}
+.field th,.field td{border-bottom:1px solid #eef2f1;padding:5px 9px;text-align:left}
+.field th{background:#f0f5f3;font-weight:600}.hot{background:#fdf0ec!important;font-weight:700}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:12px 14px;min-height:84px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:12px;line-height:1.75}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+.note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一轮循环的五站：等 barrier、判停、先刷指标、再登记、末尾换 span</h2>
+<div class="sub">只有普通轮走满五站；停机轮在第二站跳出、走汇合收尾；错误轮在第一站结束直接跳出。</div>
+<div class="track" id="track"></div>
+<div class="field"><table><thead><tr><th>状态量</th><th>第1站 等</th><th>第2站 判停</th><th>第3站 刷指标</th><th>第4站 登记</th><th>第5站 轮末</th></tr></thead><tbody>
+<tr><td>last_epoch</td><td>上轮的 pair</td><td>上轮的 pair</td><td class="hot">上轮的 pair</td><td class="hot">上轮的 pair</td><td class="hot">本轮 pair</td></tr>
+<tr><td>span 字段</td><td>上轮的 prev/curr</td><td>上轮</td><td>上轮</td><td>上轮</td><td class="hot">本轮（新 span）</td></tr>
+<tr><td>current_epoch 指标</td><td>上轮 curr</td><td>上轮 curr</td><td class="hot">本轮 curr</td><td>本轮 curr</td><td>本轮 curr</td></tr>
+<tr><td>通道事件</td><td>无新事件</td><td>无</td><td>无</td><td class="hot">入队 {id, epoch}</td><td>—</td></tr>
+</tbody></table></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><button type="button" id="stopMode">看停机轮</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>顺序纠正：</b>图规划写的「collect 在 set 之前」与源码相反——源码先 <code>set</code> 再 <code>collect</code>，且两者同任务内无 await，远程观察者看到的先后受调度影响。停机轮两件事都不做，登记在 drop 后补做。</div>
+<script>
+var STEPS=[
+ {t:"等 barrier",s:"try_next.await",n:"STATION 1-2",body:"try_next 被两层标注包着：tracing 的 span（上轮末尾重建的最新版）与 await-tree 的 Epoch 标签（取 last_epoch 的旧值，报告的是已完成轮）。首轮标签是 Epoch &lt;initial&gt;。三个分支：Ok(Some) 往下走，Ok(None) 是错误 actor exited unexpectedly，Err 原样上抛。"},
+ {t:"判停 is_stop",s:"all_stop_actors contains?",n:"STATION 2-2",body:"命中就 break Ok(barrier)：不刷指标、不在循环内登记、不更新 last_epoch/span，停机 barrier 留在返回值里等 drop 后补登记。没命中则继续往下。判定只问自己在不在 dropped_actors 里，三种携带删除集合的 mutation 都算。"},
+ {t:"先刷指标 set",s:"current_epoch.set(curr)",n:"STATION 3-2",body:"先 set 再登记——顺序与图规划相反，以源码为准。set 把本轮 curr 写进 stream_actor_current_epoch（双标签、聚合取最小）。这一步之后监控已能看到新 epoch，而通道里还没有本轮事件。"},
+ {t:"再登记 collect",s:"send_event(ReportActorCollected)",n:"STATION 4-2",body:"collect 只往无界通道塞 {actor_id, epoch} 就返回，mutation 与 kind 全部丢弃。发送失败被忽略（旧代际管理器可能是僵尸），主循环永不被报告通道卡住。"},
+ {t:"轮末换 span",s:"last_epoch=Some; span=attach(new_span)",n:"STATION 5-2",body:"存本轮 pair、用它建新 span、再把本条 barrier 的 TracingContext 挂为父。下一轮的标签与字段全部指向这一轮，所以等待期间的标签慢一轮是必然：正在等的 epoch 此刻还不存在。"}
+];
+var STOPS=["等 barrier","判停→break","（跳过）","（跳过）","汇合收尾"];
+var cur=0,stopMode=false;
+var track=document.getElementById("track");
+function render(){
+ track.innerHTML="";
+ var names=stopMode?STOPS:STEPS.map(function(x){return x.t});
+ names.forEach(function(nm,i){
+  var d=document.createElement("div");d.className="st"+(i<cur?" done":"")+(i===cur?" cur":"")+(stopMode&&i>=2?" stop":"");
+  d.innerHTML="<div class=\"n\">"+(stopMode?STOPS[i]:(i+1)+" / 5")+"</div><div class=\"t\">"+nm+"</div><div class=\"s\">"+(stopMode?"":STEPS[i].s)+"</div>";
+  track.appendChild(d);
+ });
+ document.getElementById("explain").innerHTML= stopMode
+  ? "<div class=\"title\">停机轮：第二站跳出，走汇合收尾</div><div class=\"body\">停机轮不碰任何跨轮状态：last_epoch 与 span 冻结在上一轮，指标停在上一轮的 curr。跳出后先 spawn_blocking_drop_stream 等资源释放，再由 result.map 对停机 barrier 补 collect 一次，最后打 actor exit 日志。错误轮同理跳过刷指标与登记，只是没有补登。</div>"
+  : "<div class=\"title\">"+STEPS[cur].n+"："+STEPS[cur].t+"</div><div class=\"body\">"+STEPS[cur].body+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ var dots=document.getElementById("dots");dots.innerHTML="";
+ STEPS.forEach(function(_,i){var d=document.createElement("div");d.className="dot"+(i<cur?" done":"")+(i===cur?" cur":"");d.title=STEPS[i].t;d.addEventListener("click",function(){cur=i;stopMode=false;document.getElementById("stopMode").textContent="看停机轮";render();});dots.appendChild(d);});
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;stopMode=false;document.getElementById("stopMode").textContent="看停机轮";render();});
+document.getElementById("stopMode").addEventListener("click",function(){stopMode=!stopMode;this.textContent=stopMode?"看普通轮":"看停机轮";if(stopMode)cur=1;render();});
+render();
+window.__viz={steps:5,set:function(i){cur=Math.max(0,Math.min(4,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

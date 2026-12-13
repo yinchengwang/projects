@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>共享队列绑定在三张索引表中的位置与消费者挂接</title>
+<!-- viz: project=artemis feature=create-shared-queue
+     source: artemis-server/src/main/java/org/apache/activemq/artemis/core/postoffice/impl/BindingsImpl.java#addBinding
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55;--null:#f0e6f5;--null-line:#a77fb8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .tables{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  @media(max-width:760px){.tables{grid-template-columns:1fr}}
+  .tbl{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-height:120px;transition:all .2s}
+  .tbl.on{border-color:var(--accent);box-shadow:0 0 0 3px #d8ecdf66;background:#eef7f2}
+  .tbl h3{margin:0 0 2px;font-size:11.5px;color:#3c5250}
+  .tbl .key{font:9.5px Consolas,monospace;color:#9aa8a5;word-break:break-all;margin-bottom:6px}
+  .entry{border:1px solid var(--cell-line);border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;margin-bottom:4px;font-family:Consolas,monospace}
+  .entry.dim{opacity:.45}
+  .queuebox{margin-top:12px;border:1.5px solid var(--cell-line);border-radius:9px;padding:10px 13px;background:#fff;transition:all .2s;max-width:720px}
+  .queuebox.on{border-color:var(--accent);background:var(--add)}
+  .queuebox .t{font-weight:700;font-size:12px}
+  .consumers{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+  .cons{border:1px solid var(--add-line);border-radius:20px;padding:2px 10px;font-size:10.5px;background:#fff;font-family:Consolas,monospace}
+  .cons.blocked{border-color:var(--chg-line);color:#8a3a28;background:var(--chg)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:86px;max-width:720px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;word-break:break-all}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6;max-width:720px}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>共享队列绑定在三张索引表中的位置与消费者挂接</h2>
+<div class="sub">同一条本地队列绑定同时登记在三张索引里。点下一步，看它怎么分流、以及消费者怎样挂到同一个实例上。</div>
+<div class="tables" id="tables"></div>
+<div class="queuebox" id="queuebox"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">分流判据只有一个：<code>binding.isExclusive()</code>。本地队列绑定此值恒为 <b>false</b>，因此共享队列与普通队列在绑定层无区别。队列配置层面的 <code>exclusive</code> 是另一回事。</div>
+<script>
+var TABLES = [
+  {name:"bindingsIdMap", key:"绑定内部 id → Binding", entries:["1001 → LocalQueueBinding(audit)"]},
+  {name:"bindingsNameMap", key:"唯一名(String) → Binding · 查重走这张", entries:["\"orders.audit\" → LocalQueueBinding"]},
+  {name:"routingNameBindingMap", key:"路由名 → Binding 集合 · 轮转走这张", entries:["orders.audit → [LocalQueueBinding]"]}
+];
+var STEPS = [
+  {on:[0,1,2], q:false, title:"第一步：一条绑定，三处登记",
+   body:"addBinding 先进 bindingsIdMap（按内部 id）和 bindingsNameMap（按唯一名字符串），这两张无论是否独占都必进。第三张 routingNameBindingMap 只进非独占绑定——共享队列走这条。查找复用时终端方法用队列名查 bindingsNameMap 那张，路由轮转时才用第三张。",
+   sym:"bindingsIdMap.put(binding.getID(), binding); bindingsNameMap.put(String.valueOf(binding.getUniqueName()), binding);"},
+  {on:[2], q:false, title:"第二步：分流只看 isExclusive()，本地队列恒假",
+   body:"LocalQueueBinding.isExclusive() 直接 return false，与队列配置里 exclusive 字段无关。所以共享队列绑定不进 exclusiveBindings 那个 CopyOnWriteArraySet，走 routingNameBindingMap.addBindingIfAbsent。规划图说挂在 exclusiveBindings 之外，字面成立，但原因是恒假而非共享身份特殊。",
+   sym:"if (binding.isExclusive()) exclusiveBindings.add(binding); else routingNameBindingMap.addBindingIfAbsent(binding);"},
+  {on:[1], q:true, title:"第三步：消费者挂到同一个 QueueImpl 上",
+   body:"多个客户端复用同一队列实例后，各自从 addConsumer 挂上来，共用同一份消息池——这就是共享的全部机制，没有单独的共享队列类。挂接时在 synchronized 段内检查当前消费者数是否达到队列自身配置的 maxConsumers（首建者的 5，而非后到者的 20）。",
+   sym:"if (getConsumerCount() >= queueConfiguration.getMaxConsumers()) throw maxConsumerLimitReachedForQueue(...)"},
+  {on:[], q:true, title:"第四步：满员时新消费者被明确拒绝",
+   body:"上限是有限值且已满时，第 N+1 个消费者收到 maxConsumerLimitReachedForQueue 异常，而不是排队等候。想放宽只能改首建配置或用管理操作改已建队列。哨兵值 MAX_CONSUMERS_UNLIMITED 时整条门禁跳过，不限量。",
+   sym:"queueConfiguration.getMaxConsumers() != MAX_CONSUMERS_UNLIMITED && getConsumerCount() >= ..."}
+];
+var cur = 0;
+var tEl = document.getElementById("tables");
+var qEl = document.getElementById("queuebox");
+function render(){
+  var s = STEPS[cur];
+  tEl.innerHTML = TABLES.map(function(t,i){
+    var cls = "tbl" + (s.on.indexOf(i)>=0 ? " on" : "");
+    return '<div class="'+cls+'"><h3>'+t.name+'</h3><div class="key">'+t.key+'</div>' +
+      t.entries.map(function(e){ return '<div class="entry">'+e+'</div>'; }).join("") +
+      (i===2 && s.on.indexOf(2)<0 ? '<div class="entry dim">exclusiveBindings: 空（本地绑定不进）</div>' : "") +
+      '</div>';
+  }).join("");
+  var cons = cur < 2
+    ? '<span class="cons">尚未挂接</span>'
+    : cur === 2
+      ? '<span class="cons">消费者 A</span><span class="cons">消费者 B</span><span class="cons">消费者 C</span><span class="cons">消费者 D</span><span class="cons">消费者 E</span>'
+      : '<span class="cons">A</span><span class="cons">B</span><span class="cons">C</span><span class="cons">D</span><span class="cons">E</span><span class="cons blocked">F → maxConsumerLimitReachedForQueue</span>';
+  qEl.className = "queuebox" + (s.q ? " on" : "");
+  qEl.innerHTML = '<div class="t">同一个 QueueImpl 实例（orders.audit）</div>' +
+    '<div style="font-size:11px;color:#5d716e;font-family:Consolas,monospace">maxConsumers=5（首建者 A 落定，B 的 20 不生效） · filter=region=\'eu\'</div>' +
+    '<div class="consumers">'+cons+'</div>';
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>' +
+    (s.sym ? '<div class="sym">'+s.sym+'</div>' : "");
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click",function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click",function(){ cur=0; render(); });
+render();
+window.__viz = { tables:TABLES, steps:STEPS, set:function(i){ cur=Math.max(0,Math.min(STEPS.length-1,i)); render(); }, get:function(){ return cur; } };
+</script>
+</body>
+</html>

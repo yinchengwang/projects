@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨轮状态：last_epoch 与 span 滞后一轮、current_epoch 本轮内生效的对照</title>
+<!-- viz: project=risingwave feature=run-consumer-barrier
+     source: src/stream/src/executor/actor.rs#run_consumer
+     source: src/common/src/util/epoch.rs#EpochPair
+     kind: collection-state
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.panels{display:flex;gap:10px}.panel{flex:1;border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:var(--paper)}
+.panel h3{margin:0 0 6px;font-size:12px}.panel .big{font:700 20px Consolas,monospace}
+.panel .note2{font-size:10.5px;color:var(--muted);margin-top:4px;line-height:1.55}
+.panel.hot{border-color:#e0a08f;background:#fdf2ef}.panel.okc{border-color:#8fc9b6;background:#eef7f2}
+.tag{display:inline-block;font-size:10px;border-radius:4px;padding:1px 6px;margin-left:5px;vertical-align:2px}
+.tag.old{background:#e8e2d9;color:#7a6a4f}.tag.new{background:#d7ecdf;color:#176b55}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:12px 14px;min-height:80px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:12px;line-height:1.75}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+.note{margin-top:11px;font-size:11px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>跨轮状态：谁慢一轮、谁不慢</h2>
+<div class="sub">等待期间能看到的标签全部指向上一轮；指标在轮内就已刷新。初始轮三者皆空，标签填 Epoch &lt;initial&gt;。</div>
+<div class="panels">
+ <div class="panel" id="pLast"><h3>last_epoch<span class="tag old">滞后一轮</span></h3><div class="big" id="vLast">None</div><div class="note2">await-tree 标签取它的 curr。存的是整对 pair，轮末才写。</div></div>
+ <div class="panel" id="pSpan"><h3>span 的 epoch 字段<span class="tag old">滞后一轮</span></h3><div class="big" id="vSpan">空</div><div class="note2">轮末用 attach(new_span(last_epoch)) 整体替换；父上下文来自本条 barrier 的 tracing_context。</div></div>
+ <div class="panel" id="pMet"><h3>current_epoch 指标<span class="tag new">轮内生效</span></h3><div class="big" id="vMet">—</div><div class="note2">set 在登记之前；停机轮不刷，停在停机前一轮的 curr。</div></div>
+</div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>读图要点：</b>等待期间看到的 Epoch 标签永远比正在等的轮次小一轮，这是因为下轮 epoch 尚未到达、信息上不可能提前知道。Content 区第 3 步对比：指标已是本轮 138，标签还停在本轮到来前的 137。</div>
+<script>
+var STEPS=[
+ {last:"None",span:"空",met:"—",title:"初始：三者皆空",body:"函数刚进入：span 用 new_span(None) 建，last_epoch 为 None，指标还没 set 过。第一轮等待时 await-tree 标签走 map_or 的另一支，字面量 Epoch &lt;initial&gt;。这不是缺失，是诚实：还没有任何一轮完成过。"},
+ {last:"Some(137)",span:"prev/curr=137 那对",met:"137",title:"轮末滞后：标签与字段都指向 137",body:"137 这轮处理完：last_epoch 存下 137 的 pair，span 用 attach 挂上本条 barrier 的上下文重建，字段变为 137 那对。指标在轮内已是 137。下一轮等待期间，await-tree 标签显示 Epoch 137 —— 它报告的是已完成，不是正在等。"},
+ {last:"Some(137)（等 138 期间）",span:"仍是 137 那对",met:"138（138 到达后）",title:"等待 138 期间：标签还停在 137",body:"138 的 barrier 到达之前，last_epoch 与 span 不动，标签仍是 Epoch 137；到达并判为普通轮后，先 set(138) 再 collect，指标先到 138，通道事件随后入队。观察者可能先看到指标 138、后看到 worker 处理完 138 的事件，窗口由调度决定，代码顺序只保证本任务内 set 先于 send。"},
+ {last:"Some(138)",span:"138 那对",met:"138",title:"轮末再滞后一轮",body:"轮末三行同时更新：存 pair、建新 span、挂上下文。于是标签从此变为 Epoch 138，而循环已在等 139。规律稳定：任何时刻等待标签 = 刚处理完那轮的 curr，指标 = 已收到普通轮的 curr，停机轮例外（不刷指标）。"}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("vLast").textContent=s.last;
+ document.getElementById("vSpan").textContent=s.span;
+ document.getElementById("vMet").textContent=s.met;
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ var dots=document.getElementById("dots");dots.innerHTML="";
+ STEPS.forEach(function(_,i){var d=document.createElement("div");d.className="dot"+(i<cur?" done":"")+(i===cur?" cur":"");d.addEventListener("click",function(){cur=i;render();});dots.appendChild(d);});
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:4,set:function(i){cur=Math.max(0,Math.min(3,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

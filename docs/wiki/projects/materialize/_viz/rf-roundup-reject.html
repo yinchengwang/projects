@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>round_up_timestamp 失败时的拒绝</title>
+<!-- viz: project=materialize feature=r-e-f-r-e-s-h-until
+     source: src/repr/src/refresh_schedule.rs#round_up_timestamp
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#182b33;--muted:#6f8189;--line:#dfe8e9;--bg:#fff;--paper:#f6fafb;--box:#eaf2f4;--box-line:#aec8cf;--dec:#fdf4e6;--dec-line:#d8b981;--err:#fbebe6;--err-line:#d59c8b;--ok:#dcece4;--ok-line:#8bbc9f;--hot:#146c7a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}.n-box text{font-size:11.5px;fill:#123c44}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}.n-dec text{font-size:11px;fill:#6a4f27}
+  .n-err rect{fill:var(--err);stroke:var(--err-line);stroke-width:1.4}.n-err text{font-size:10.5px;fill:#8a3f2c}
+  .n-ok rect{fill:var(--ok);stroke:var(--ok-line);stroke-width:1.4}.n-ok text{font-size:11px;fill:#175842;font-weight:600}
+  .n-term rect{fill:#ddeef0;stroke:#7fb3bb;stroke-width:1.4}.n-term text{font-size:11.5px;fill:#0f4f59;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 4px rgba(20,108,122,.45))}.n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a5c0c6;stroke-width:1.3}.edge.hot{stroke:var(--hot);stroke-width:2.2}.edge.bad{stroke:#bf6247;stroke-width:2;stroke-dasharray:5 3}
+  .edge-lab{font-size:9.5px;fill:#7c8f94;font-family:Consolas,monospace}.edge-lab.no{fill:#bf6247}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#146c7a;border-color:#146c7a;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#146c7a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#0f4650;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a9c;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>round_up_timestamp 失败时的拒绝：三道关卡</h2>
+<div class="sub">规划拒绝、校验拒绝、选点拒绝三条路径：纯 AT 全部过期时在哪里被拦下、带哪两个时间戳报错。点「切到全部过期」看第三道关卡。</div>
+<svg id="flow" viewBox="0 0 900 520"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <button type="button" id="toggle">切到全部过期(AT)</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>方框=动作、菱形=判定、绿框=通过、粉框=拒绝（副作用之前退出）。</b>三道关卡各带最合适的证据：规划说清哪个选项非法，校验附 greatest(mz_now(),...) 修法，选点带 last_refresh 与 least_valid_read 两个数让用户自己比大小。</div>
+<script>
+var NODES=[
+ {id:"entry",kind:"term",x:320,y:6,w:260,h:40,text:"CREATE MATERIALIZED VIEW ... REFRESH ...",sub:"plan -> validate -> select_timestamps"},
+ {id:"plan",kind:"dec",x:320,y:74,w:260,h:56,text:"规划合法？间隔正/无月/字面量"},
+ {id:"planerr",kind:"err",x:630,y:74,w:240,h:56,text:"规划错误",sub:"哪个选项非法，语句不进协调器"},
+ {id:"val",kind:"dec",x:320,y:158,w:260,h:56,text:"每个 AT 都可读？least_valid_read<=at"},
+ {id:"valerr",kind:"err",x:630,y:158,w:240,h:62,text:"InputNotReadableAtRefreshAtTime",sub:"附 greatest(mz_now(), at) 修法"},
+ {id:"sel",kind:"dec",x:320,y:248,w:260,h:56,text:"round_up_timestamp(lvr) 有值？"},
+ {id:"selerr",kind:"err",x:630,y:248,w:240,h:66,text:"MaterializedViewWouldNeverRefresh",sub:"(last_refresh, least_valid_read)"},
+ {id:"ok",kind:"ok",x:320,y:340,w:260,h:50,text:"通过：装数据流、设 until",sub:"storage_as_of 先推、apply_refresh 挂末端"},
+ {id:"everynote",kind:"box",x:40,y:248,w:240,h:56,text:"有 EVERY 恒 Some",sub:"饱和到 MAX，永不走下方拒绝"}
+];
+var EDGES=[
+ {from:"entry",to:"plan",label:""},
+ {from:"plan",to:"planerr",label:"否",bad:true,curve:40},
+ {from:"plan",to:"val",label:"是"},
+ {from:"val",to:"valerr",label:"有不可读",bad:true,curve:40},
+ {from:"val",to:"sel",label:"全可读"},
+ {from:"sel",to:"selerr",label:"None",bad:true,curve:40},
+ {from:"sel",to:"ok",label:"Some",curve:0},
+ {from:"everynote",to:"sel",label:"EVERY 使 Some",curve:-20}
+];
+var STEPS=[
+ {node:"entry",title:"入口：三种拒绝在哪三个阶段",body:"规划阶段处理选项合法性，校验阶段处理每个 AT 是否可读，选点阶段处理至少有一次刷新在未来。三道关卡分属三个阶段，因为它们检查的问题量词不同：规划管格式，校验管每个时刻，选点管存在性。",sym:"plan_refresh_schedule -> create_materialized_view_validate -> select_timestamps"},
+ {node:"plan",title:"第一道：规划期拒绝（格式关卡）",body:"间隔为零/小于1ms/含月单位/毫秒溢出、AT 或 ALIGNED TO 不是字面量、时刻早于下限，都在这里被拒。ALIGNED TO 缺省值在净化阶段已填成 mz_now()，规划层只面对字面量。这时用户连读锁成本都没付，目录里什么都没建。",sym:"sql_bail! REFRESH interval ...; check_refresh_time"},
+ {node:"val",title:"第二道：校验期拒绝（逐个可读性）",body:"对每个 AT 时刻用 least_valid_read 的 less_equal 逐个比对，任一个不可读就整语句失败。注意这道只在非 EXPLAIN 模式跑（explain_ctx 为 None 时）。错误附带修复建议：把过期时刻写成 greatest(mz_now(), 时刻)。",sym:"if !least_valid_read.less_equal(at) -> InputNotReadableAtRefreshAtTime"},
+ {node:"sel",title:"第三道：选点期拒绝（存在性关卡）",body:"round_up_timestamp 对 least_valid_read 求候选：纯 AT 且全部过期时候选为空返回 None。此时 last_refresh 保证是 Some（可证明的不变量），错误带两个时间戳：最后一个刷新时刻与最早可算时刻，用户自己就能比出差多少。数据流还没安装、事务还没开，什么都没建。",sym:"MaterializedViewWouldNeverRefresh(last_refresh, least_valid_read_ts)"},
+ {node:"everynote",title:"对照：有 EVERY 就恒通过第三道",body:"周期项的取整是饱和的，再大的目标也返回 Some（溢出停在 Timestamp::MAX）。所以 REFRESH EVERY 永远不会报 would never refresh，哪怕已临近时间顶端。这条性质让第三道关卡的 expect 成立得有数学保证，而不是碰巧。",sym:"everies 非空 => round_up_timestamp 必 Some"},
+ {node:"ok",title:"三道全过：才装数据流",body:"通过后 storage_as_of 推到首次刷新、dataflow_as_of 取预热边界、until 由 last_refresh 加一算出，apply_refresh 挂到 sink 末端。用户拿到的要么是明确的拒绝错误，要么是一条能正常刷新的数据流，没有半建状态。",sym:"ok -> ship_dataflow + until = last_refresh+1"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0,expMode=false;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,curve){
+ var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+ if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+ if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+ var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+ return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var curNode=STEPS[cur].node;
+ EDGES.forEach(function(e,i){
+  var a=byId(e.from),b=byId(e.to);if(!a||!b)return;
+  var g=geom(a,b,e.curve||0),hot=(e.from===curNode),cls="edge"+(hot?" hot":(e.bad?" bad":""));
+  svg.appendChild(el("path",{d:g.d,"class":cls}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x+6,y:g.mid.y-3,"class":"edge-lab"+(e.bad?" no":""),"text-anchor":"middle"},e.label));
+ });
+ NODES.forEach(function(n){
+  var dim=expMode&&n.id==="everynote";
+  var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")+(dim?" n-dim":"")});
+  if(n.kind==="dec"){
+   var cx=n.x+n.w/2,cy=n.y+n.h/2;
+   g.appendChild(el("polygon",{points:(n.x+18)+","+(n.y+n.h/2)+" "+cx+","+n.y+" "+(n.x+n.w-18)+","+(n.y+n.h/2)+" "+cx+","+(n.y+n.h)}));
+   var parts=n.text.split("？");
+   g.appendChild(el("text",{x:cx,y:cy-2,"text-anchor":"middle"},parts[0]));
+   if(parts.length>1)g.appendChild(el("text",{x:cx,y:cy+14,"text-anchor":"middle"},"？"+parts[1]));
+  }else{
+   g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+   var ty=n.y+(n.sub?n.h/2-3:n.h/2+4);
+   g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+14,"text-anchor":"middle","font-size":9,fill:"#5d7176","font-family":"Consolas,monospace"},n.sub));
+  }
+  svg.appendChild(g);
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;expMode=false;document.getElementById("toggle").textContent="切到全部过期(AT)";render();});
+document.getElementById("toggle").addEventListener("click",function(){expMode=!expMode;document.getElementById("toggle").textContent=expMode?"回到主干":"切到全部过期(AT)";cur=expMode?3:0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;},expired:function(on){expMode=!!on;render();return expMode;}};
+</script>
+</body>
+</html>

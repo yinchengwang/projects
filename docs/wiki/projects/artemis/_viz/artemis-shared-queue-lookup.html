@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>createSharedQueue 先查后建：预查与强制复用的两段查找</title>
+<!-- viz: project=artemis feature=create-shared-queue
+     source: artemis-server/src/main/java/org/apache/activemq/artemis/core/server/impl/ActiveMQServerImpl.java#createSharedQueue
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55;--warn:#c8963f;--null:#f0e6f5;--null-line:#a77fb8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .flow{display:flex;flex-direction:column;gap:0;max-width:640px}
+  .node{border:1.5px solid var(--cell-line);border-radius:9px;background:#fff;padding:8px 12px;transition:all .2s}
+  .node .t{font-weight:700;font-size:12px}.node .d{font-size:11px;color:#5d716e}
+  .node.on{border-color:var(--accent);background:var(--add);box-shadow:0 0 0 3px #d8ecdf66}
+  .node.warn.on{border-color:var(--chg-line);background:var(--chg);box-shadow:0 0 0 3px #f8dfd755}
+  .arrow{text-align:center;color:var(--muted);font-size:13px;line-height:1.3;padding:1px 0}
+  .branch{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:640px}
+  @media(max-width:700px){.branch{grid-template-columns:1fr}}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:86px;max-width:640px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;word-break:break-all}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6;max-width:640px}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>createSharedQueue 先查后建：预查与强制复用的两段查找</h2>
+<div class="sub">点下一步，看一次重复调用在哪个节点被短路或被复用。注意：只有包层预查命中时能跳过安全与限额检查。</div>
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">服务器层强制复用写死在终端调用：<code>createQueue(config..., true)</code>，第三参即 <b>ignoreIfExists</b>。路由类型在两层核对里都不出现。</div>
+<script>
+var NODES = [
+  {t:"1. 包层预查 executeQueueQuery", d:"存在 + 地址相等 + 选择器文本相等，三项全真才短路", warn:false,
+   title:"第一步：包层先查，三项全等就原地返回",
+   body:"ServerSessionPacketHandler 先按队列名查一次。三项都相等时整段跳过——会话层都没进，安全检查和创建限额完全不跑。这时客户端改的 maxConsumers 不会被读到，因为读它的代码根本没执行。",
+   sym:"if (!(result.isExists() && Objects.equals(result.getAddress(), request.getAddress()) && Objects.equals(result.getFilterString(), request.getFilterString())))"},
+  {t:"2. 会话层三门：去前缀 / 安全 / 限额", d:"removePrefix 后按持久性做 CREATE_*_QUEUE 检查，再查用户上限", warn:false,
+   title:"第二步：没命中时进会话层，三道门在复用判断之前",
+   body:"removePrefix 把带前缀地址还原成真地址；securityCheck 按 durable 分 CREATE_DURABLE_QUEUE 或 CREATE_NON_DURABLE_QUEUE；checkQueueCreationLimit 按用户查上限。注意顺序：哪怕队列已经存在，这三关照样拦——纯只读复用只在第一步的预查里存在。",
+   sym:"server.createSharedQueue(queueConfiguration.setUser(getValidatedUser()))"},
+  {t:"3. 服务器层四字段归一化", d:"temporary=transient=!durable，autoCreated=false，autoCreateAddress=true", warn:false,
+   title:"第三步：进入服务器先把四个字段焊死",
+   body:"调用方预置这四项任意值都会被覆盖。durable 为 null 时 isDurable() 回退 true，于是 temporary/transient 都压成 false——没声明持久性的共享队列默认是持久的。改完直接以 ignoreIfExists=true 调终端方法。",
+   sym:".setTemporary(!queueConfiguration.isDurable()).setTransient(!queueConfiguration.isDurable()).setAutoCreated(false).setAutoCreateAddress(true)"},
+  {t:"4a. 命中已有本地队列绑定 → 返回同一实例", d:"setSwept(false) 后返回，请求其余字段根本不读", warn:false,
+   title:"第四步（命中）：直接返回已有队列，B 的 20 无声消失",
+   body:"终端查重在补动态默认值之前就返回。所以后到者传的 maxConsumers、路由类型、exclusive 都不会被读。先来者那份配置就是队列的终身配置——这一步解释了为什么改参数不报错也不生效。",
+   sym:"queueBinding.getQueue().setSwept(false); return queueBinding.getQueue();"},
+  {t:"4b. 未命中 / 地址或选择器不符 → 新建后核对抛异常", d:"先建成落绑定，再比地址与选择器文本；不符抛异常但队列不回滚", warn:true,
+   title:"第五步（不符）：建成之后才核对，失败也会留下队列",
+   body:"第一次调用走完整新建，回来再比地址与选择器文本。文本不等（哪怕只是顺序不同语义等价）就抛 queueSubscriptionBelongsToDifferentFilter，但队列已经在绑定表里，下次同名调用会命中这个失败的产物。这是先建后对的代价。",
+   sym:"if (!queue.getAddress().equals(queueConfiguration.getAddress())) throw ...BelongsToDifferentAddress(...)"}
+];
+var cur = 0;
+var flowEl = document.getElementById("flow");
+function render(){
+  flowEl.innerHTML = NODES.map(function(n,i){
+    var cls = "node" + (n.warn ? " warn" : "") + (i===cur ? " on" : "");
+    var arrow = i < NODES.length-1 ? '<div class="arrow">↓</div>' : "";
+    var warnTag = n.warn ? ' <span style="color:#8a3a28;font-size:10px">（失败留痕）</span>' : "";
+    return '<div class="'+cls+'"><div class="t">'+n.t+warnTag+'</div><div class="d">'+n.d+'</div></div>'+arrow;
+  }).join("");
+  var s = NODES[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>' +
+    (s.sym ? '<div class="sym">'+s.sym+'</div>' : "");
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = NODES.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===NODES.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click",function(){ if(cur<NODES.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click",function(){ cur=0; render(); });
+render();
+window.__viz = { nodes:NODES, set:function(i){ cur=Math.max(0,Math.min(NODES.length-1,i)); render(); }, get:function(){ return cur; } };
+</script>
+</body>
+</html>

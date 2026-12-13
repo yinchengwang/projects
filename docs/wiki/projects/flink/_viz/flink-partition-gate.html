@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分区类型选型与运行门禁</title>
+<!-- viz: project=flink feature=result-partition-type
+     source: flink-runtime/src/main/java/org/apache/flink/streaming/api/graph/StreamingJobGraphGenerator.java#getResultPartitionType
+     source: flink-runtime/src/main/java/org/apache/flink/runtime/executiongraph/IntermediateResultPartition.java#markFinished
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2430;--muted:#74808d;--line:#dde4ea;--bg:#fff;--paper:#f6f8fa;--hot:#c2410c;--pass:#3f7a52}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 20px;background:var(--bg);color:var(--ink);font:13px/1.62 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14.5px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px;line-height:1.6}
+  .rail{display:flex;gap:6px;margin-bottom:11px;flex-wrap:wrap}
+  .pill{font:11.5px/1 "Segoe UI","Microsoft YaHei",sans-serif;border:1px solid var(--line);border-radius:20px;padding:7px 12px;background:#fff;color:#3d4b56;cursor:pointer}
+  .pill:hover{border-color:#a9c8d9}.pill.on{background:#1b2430;border-color:#1b2430;color:#fff}
+  .stage{border:1px solid var(--line);border-radius:9px;background:#fff;padding:4px 0 0}
+  svg{display:block;width:100%;height:auto}
+  .gbox{fill:#fff;stroke:#dde4ea;stroke-width:1.2}
+  .gbox.on{stroke:#2f6f8f;stroke-width:2}
+  .gbox.pass{fill:#eef6f0;stroke:var(--pass);stroke-width:2}
+  .gbox.fail{fill:#fdf0e9;stroke:var(--hot);stroke-width:2}
+  .gt{font:600 11.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#1b2430}
+  .gs{font:10px "Segoe UI","Microsoft YaHei",sans-serif;fill:#74808d}
+  .code{font:10px Consolas,monospace;fill:#3d4b56}
+  .wire{stroke:#c3ccd5;stroke-width:1.4;fill:none}
+  .wire.hot{stroke:#2f6f8f;stroke-width:2.2}
+  .verdict{font:600 12px "Segoe UI","Microsoft YaHei",sans-serif}
+  .ex{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:104px;margin-top:10px}
+  .ex .t{font-weight:700;color:#1d4a5f;font-size:12.5px;margin-bottom:4px}
+  .ex .b{font-size:12px;line-height:1.7}
+  .ex .s{margin-top:7px;font:10.5px/1.5 Consolas,monospace;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 8px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#88939d;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>从交换模式到类型的选型，再到运行期两道门禁</h2>
+<div class="sub">点上方按钮逐步看：前三步在编译期选型，后两步在运行期复查同一谓词。</div>
+<div class="rail" id="rail"></div>
+<div class="stage"><svg id="cv" viewBox="0 0 900 360" role="img" aria-label="选型流程">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c3ccd5"/></marker></defs>
+<g id="wires"></g><g id="boxes"></g><g id="verdict"></g></svg></div>
+<div class="ex"><div class="t" id="exT"></div><div class="b" id="exB"></div><div class="s" id="exS"></div></div>
+<div class="note"><b>失败支路</b>：缓冲超时校验在连边之前抛错、完成标记对必须流水线类型直接抛错。两者都是在入口拦下，不会留到数据写一半才发现选错。</div>
+<script>
+(function(){
+"use strict";
+var GATES=[
+ {t:"交换模式分发",s:"getExchangeMode()",fn:"getResultPartitionType",body:"五路开关：流水线交换模式落有界流水线、批量落阻塞、两个混合模式各落一档、未定义转入二次判定。未知模式抛异常，不做默认猜测。",src:"case PIPELINED: return PIPELINED_BOUNDED;"},
+ {t:"未定义二次判定",s:"isNoOutputUntilEndOfInput + 全局模式",fn:"determineUndefinedResultPartitionType",body:"先看算子属性：结束前无输出直接落阻塞并禁用缓冲超时；否则按全局模式七分支查表，转发或点对点边才可能落流水线，结果横跨六种类型。",src:"if (sourceNodeAttribute.isNoOutputUntilEndOfInput()) return BLOCKING;"},
+ {t:"缓冲超时门禁",s:"canBePipelinedConsumed()",fn:"checkBufferTimeout",body:"连边前复查：不可流水线消费的边若带非禁用缓冲超时直接抛异常。阻塞族不存在攒批再发的语义，这个开关只能挂在可流水线一侧。",src:"if (!type.canBePipelinedConsumed() && bufferTimeout != DISABLED) throw ..."},
+ {t:"持久与广播覆写",s:"isPersistentIntermediateDataset()",fn:"createOrReuseOutput 外层",body:"选完还有两处改写：持久要求把阻塞升成持久阻塞；广播加混合选择升成混合全量。最终落入 JobEdge 的是覆写后的类型。",src:"partitionType = BLOCKING_PERSISTENT / HYBRID_FULL"},
+ {t:"完成标记门禁",s:"mustBePipelinedConsumed()",fn:"IntermediateResultPartition.markFinished",body:"运行期复查消费约束：必须流水线类型的分区不存在全部产完状态，调用标记完成直接抛异常；已标记过的再调也抛。阻塞族才走完成通知。",src:"if (getResultType().mustBePipelinedConsumed()) throw ..."},
+ {t:"跟踪注册过滤",s:"isReleaseByScheduler()",fn:"JobMasterPartitionTrackerImpl.startTrackingPartition",body:"释放方为上游组直接返回不登记，只有调度器组才进跟踪表等显式释放。排查残留分区先分清组别再查对应路径。",src:"if (!getPartitionType().isReleaseByScheduler()) return;"}
+];
+var W=900,colW=258,colH=78,gapX=24,gapY=26,x0=24,y0=26;
+var pos=GATES.map(function(g,i){var r=Math.floor(i/3),c=i%3;return{x:x0+c*(colW+gapX),y:y0+r*(colH+gapY)};});
+var NS="http://www.w3.org/2000/svg";
+function el(n,a){var e=document.createElementNS(NS,n);for(var k in a)e.setAttribute(k,a[k]);return e;}
+var wires=document.getElementById("wires"),boxes=document.getElementById("boxes"),verdict=document.getElementById("verdict");
+function wire(a,b){var p=pos[a],q=pos[b];var d;if(Math.abs(p.y-q.y)<1){d="M"+(p.x+colW)+","+(p.y+colH/2)+" L"+(q.x-2)+","+(q.y+colH/2);}else{d="M"+(p.x+colW/2)+","+(p.y+colH)+" L"+(q.x+colW/2)+","+(q.y-2);}return el("path",{d:d,class:"wire","marker-end":"url(#ar)"});}
+[wire(0,1),wire(1,2),wire(2,3),wire(3,4),wire(4,5)].forEach(function(w){wires.appendChild(w);});
+var boxEls=GATES.map(function(g,i){var p=pos[i];var grp=el("g",{style:"cursor:pointer"});var rect=el("rect",{x:p.x,y:p.y,width:colW,height:colH,rx:8,class:"gbox"});var t1=el("text",{x:p.x+12,y:p.y+20,class:"gt"});t1.textContent=g.t;var t2=el("text",{x:p.x+12,y:p.y+39,class:"code"});t2.textContent=g.s;var t3=el("text",{x:p.x+12,y:p.y+60,class:"gs"});t3.textContent="在 "+g.fn+" 里";grp.appendChild(rect);grp.appendChild(t1);grp.appendChild(t2);grp.appendChild(t3);grp.addEventListener("click",function(){setStep(i);});boxes.appendChild(grp);return rect;});
+var vb=el("rect",{x:x0,y:y0+2*(colH+gapY)+12,width:W-2*x0,height:44,rx:8,fill:"#f6f8fa",stroke:"#dde4ea"});
+var vt=el("text",{x:x0+14,y:y0+2*(colH+gapY)+40,class:"verdict",fill:"#1b2430"});
+verdict.appendChild(vb);verdict.appendChild(vt);
+var rail=document.getElementById("rail"),exT=document.getElementById("exT"),exB=document.getElementById("exB"),exS=document.getElementById("exS");
+var pills=[];
+var state={step:0};
+function setStep(k){
+  boxEls.forEach(function(r,i){r.setAttribute("class","gbox"+(i<k?" pass":(i===k?" on":"")));});
+  if(k>=GATES.length){vt.textContent="六道全过 → 类型写入 JobEdge，工厂与调度按同一谓词继续向后工作";vt.setAttribute("fill","#3f7a52");}
+  else{vt.textContent="正在看第 "+(k+1)+" 步："+GATES[k].t+"（条件不满足就在这里停）";vt.setAttribute("fill","#1b2430");}
+  if(k<GATES.length){exT.textContent=GATES[k].t+" —— "+GATES[k].fn;exB.textContent=GATES[k].body;exS.textContent=GATES[k].src;}
+  else{exT.textContent="结论";exB.textContent="编译期选型、运行期门禁、跟踪过滤用的是同一组谓词，不存在选型放行而调度拆区的自相矛盾。";exS.textContent="mustBePipelinedConsumed() // 三处同尺";}
+  pills.forEach(function(p,idx){p.className="pill"+(idx===k?" on":"");});
+  state.step=k;
+}
+GATES.forEach(function(g,i){var b=document.createElement("button");b.className="pill";b.textContent=(i+1)+". "+g.t;b.addEventListener("click",function(){setStep(i);});rail.appendChild(b);pills.push(b);});
+var allBtn=document.createElement("button");allBtn.className="pill";allBtn.textContent="全部通过";allBtn.addEventListener("click",function(){setStep(GATES.length);});rail.appendChild(allBtn);
+window.__viz={title:"选型与运行门禁",kinds:["flow-chart"],steps:GATES.length+1,setStep:setStep,next:function(){setStep(Math.min(state.step+1,GATES.length));},reset:function(){setStep(0);},getStep:function(){return state.step;}};
+setStep(0);
+})();
+</script>
+</body>
+</html>

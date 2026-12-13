@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>首次创建与再次创建：哪些字段被沿用、哪些被无视</title>
+<!-- viz: project=artemis feature=create-shared-queue
+     source: artemis-server/src/main/java/org/apache/activemq/artemis/core/server/impl/ActiveMQServerImpl.java#createSharedQueue
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;--null:#f0e6f5;--null-line:#a77fb8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:760px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px;word-break:break-all}
+  .kv{display:flex;flex-direction:column;gap:3px}
+  .row{display:flex;align-items:center;gap:6px;font-size:10.5px}
+  .row .k{width:150px;color:#5d716e;font-family:Consolas,monospace;font-size:9.5px;flex:0 0 150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .v{flex:1;border:1px solid var(--cell-line);border-radius:4px;background:#fff;padding:2px 7px;font-family:Consolas,monospace;font-size:10px;color:#23443e;transition:background .15s,border-color .15s}
+  .row .v.add{background:var(--add);border-color:var(--add-line);color:#215c42;font-weight:700}
+  .row .v.chg{background:var(--chg);border-color:var(--chg-line);color:#8a3a28;font-weight:700}
+  .row .v.del{background:var(--del);border-color:var(--del-line);color:#8f9f9b;text-decoration:line-through}
+  .row .v.hint{background:#fffdf5;border-color:#e2d3ab;color:#7a5f2a}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;word-break:break-all}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>首次创建与再次创建：哪些字段被沿用、哪些被无视</h2>
+<div class="sub">左栏是 A 首次建成后的队列配置，右栏是 B 再次调用时请求里的值与实际落点。点下一步逐项看。</div>
+<div class="pair">
+  <div class="panel"><h3>左：队列实际配置（A 落定）</h3><div class="when">first creator wins</div><div class="kv" id="left"></div></div>
+  <div class="panel"><h3>右：B 请求值 → 实际命运</h3><div class="when">only address + filterString are read on reuse</div><div class="kv" id="right"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">复用路径在查重命中处直接返回：<code>setSwept(false)</code> 后 <code>return queueBinding.getQueue()</code>，后续字段连读都不会被读。与之相对，会话废弃链还会丢 <code>routingType</code>——经 <code>ServerSessionImpl</code> 二十二参废弃重载调用时，路由类型在组装配置时根本没写进去。</div>
+<script>
+var FIELDS = [
+  ["address",              "orders",        "orders → 核对相等 ✓"],
+  ["filterString",         "region='eu'",   "region='eu' → 核对相等 ✓"],
+  ["maxConsumers",         "5（A 的值）",   "20 → 根本不读，仍是 5"],
+  ["routingType",          "ANYCAST（A）",  "MULTICAST → 不核对，被忽略"],
+  ["durable",              "true",          "true → 决定 temporary/transient"],
+  ["temporary / transient","false / false", "强制 !durable"],
+  ["autoCreated",          "false",         "强制 false"],
+  ["autoCreateAddress",    "true",          "强制 true"]
+];
+var STEPS = [
+  { hi:[0,1], title:"第一步：只有地址与选择器参与核对",
+    body:"两项相等才算同类复用。这是 createSharedQueue 仅有的两道一致性比较，比较动作发生在终端方法返回之后。选择器比的是文本不是语义，写顺序不同即使匹配结果相同也会被拒。",
+    sym:"queue.getFilter().getFilterString().equals(queueConfiguration.getFilterString())"},
+  { hi:[2,3], title:"第二步：maxConsumers 与路由类型在复用路径不被读",
+    body:"终端查重命中就返回，补默认值还没轮到。后到者把 maxConsumers 写成 20、路由类型换成另一种，都只是停留在自己那个配置对象里，队列不受影响，也没有任何报错信号。真正的上限永远是首建者那份。",
+    sym:"if (ignoreIfExists) { queueBinding.getQueue().setSwept(false); return queueBinding.getQueue(); }"},
+  { hi:[4,5], title:"第三步：durable 是唯一被保留的归一化入参",
+    body:"temporary 与 transient 都取 !isDurable()。durable 没写时 getter 回退 true，所以临时共享队列必须显式 durable=false。这一组约束保证共享队列只有两种形状：持久非临时，或非持久双临时。",
+    sym:".setTemporary(!queueConfiguration.isDurable()).setTransient(!queueConfiguration.isDurable())"},
+  { hi:[6,7], title:"第四步：autoCreated 与 autoCreateAddress 被钉死",
+    body:"autoCreated 恒 false，所以共享队列走 auto-delete-created-queues 回收开关而非 auto-delete-queues；autoCreateAddress 恒 true，地址缺失直接自建不抛错。这两项与调用方预置无关。",
+    sym:".setAutoCreated(false).setAutoCreateAddress(true)"}
+];
+var cur = 0;
+var leftEl = document.getElementById("left");
+var rightEl = document.getElementById("right");
+function renderSide(el, side){
+  var hi = STEPS[cur].hi;
+  el.innerHTML = FIELDS.map(function(f,i){
+    var v = side===0 ? f[1] : f[2];
+    var cls = "";
+    if(hi.indexOf(i)>=0){
+      cls = side===0 ? " add" : " chg";
+      if(i===2 || i===3) cls = side===0 ? " hint" : " del";
+    }
+    return '<div class="row"><span class="k">'+f[0]+'</span><span class="v'+cls+'">'+v+"</span></div>";
+  }).join("");
+}
+function render(){
+  renderSide(leftEl,0); renderSide(rightEl,1);
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>' +
+    (s.sym ? '<div class="sym">'+s.sym+'</div>' : "");
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click",function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click",function(){ cur=0; render(); });
+render();
+window.__viz = { fields:FIELDS, steps:STEPS, set:function(i){ cur=Math.max(0,Math.min(STEPS.length-1,i)); render(); }, get:function(){ return cur; } };
+</script>
+</body>
+</html>

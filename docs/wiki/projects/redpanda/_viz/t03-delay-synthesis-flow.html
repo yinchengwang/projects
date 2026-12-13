@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>配额延迟与 SNC 延迟的合成分支</title>
+<!-- viz: project=redpanda feature=topic03
+     source: src/v/kafka/server/connection_context.cc#record_tp_and_calculate_throttle
+     source: src/v/kafka/server/connection_context.h#throttling_state
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));
+              stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>配额延迟与 SNC 延迟的合成分支</h2>
+<div class="sub">两类配额独立算、独立记账，最后各取 max 合成一对延迟：往响应回写的 request 与本连接自己要睡的 enforce。</div>
+<svg id="flow" viewBox="0 0 720 400"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。
+  判定节点的两条出边必须标条件（是/否、成功/失败），否则读者不知道该看哪条。
+</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 285, y: 14, w: 170, h: 40, text: "进入 record_tp_and_calculate_throttle" },
+  { id: "client", kind: "box", x: 55, y: 92, w: 250, h: 58, text: "客户端配额分支", sub: "fetch 看 throttle_fetch_tp" },
+  { id: "snc", kind: "box", x: 415, y: 92, w: 250, h: 58, text: "分片配额分支（仅受控 api）", sub: "get_shard_delays" },
+  { id: "state", kind: "box", x: 240, y: 196, w: 260, h: 58, text: "更新 throttling_state 并取旧 enforce", sub: "三个 *_throttled_until" },
+  { id: "merge", kind: "box", x: 240, y: 288, w: 260, h: 58, text: "各取 max 合成 delay_t", sub: "request 与 enforce 分开合成" },
+  { id: "end", kind: "term", x: 255, y: 372, w: 230, h: 40, text: "交回 throttle_request 睡 enforce" }
+];
+var EDGES = [
+  { from: "start", to: "client", label: "fetch / produce", kind: "normal", curve: 30 },
+  { from: "start", to: "snc", label: "受控 api 才进", kind: "normal", curve: 30 },
+  { from: "client", to: "state", label: "", kind: "normal" },
+  { from: "snc", to: "state", label: "", kind: "normal" },
+  { from: "state", to: "merge", label: "", kind: "normal" },
+  { from: "merge", to: "end", label: "", kind: "normal" }
+];
+var STEPS = [
+  { node: "start", title: "入口：只带三样东西", body: "record_tp_and_calculate_throttle 收到 request_data（api key 与 client_id 的副本）与声明的请求总长 size。注意它用头里声明的 size 记账，不是 handler 解出来的 body 字节数。此刻还没有任何延迟，第一步只是按 key 分流。", sym: "record_tp_and_calculate_throttle(request_data, request_size)" },
+  { node: "client", title: "客户端配额：按身份查限额", body: "fetch 走 throttle_fetch_tp，produce 走 record_produce_tp_and_throttle。两者都先用 principal 与 client_id 查 translator 找到命中的配额规则：没配额或规则无限额就直接返回零延迟。produce 还要再与数湖 producer 限流取 max，fetch 则只看上次响应之后攒下的量算出的窗口延迟。", sym: "quota_manager::record_produce_tp_and_throttle / throttle_fetch_tp" },
+  { node: "snc", title: "分片配额：与身份无关，看整分片", body: "只有 kafka_throughput_controlled_api_keys 里的 api（默认 produce 与 fetch）才进这条分支。它先 get_or_create_quota_context 按 client_id 定豁免与否，再 record_request_receive 把本次 size 记进节点入向桶，最后 get_shard_delays 取入向与出向两桶延迟的最大值并封顶。命中的豁免组直接返回零。", sym: "snc_quota_manager::get_shard_delays" },
+  { node: "state", title: "关键一步：返回值是上次欠的账", body: "三个 update_*_delay 做同一件事：先算旧的 *_throttled_until 离现在还剩多少，把它当本次 enforce 返回；再把 *_throttled_until 设为 now 加本次新算的 request。也就是说 enforce 不是本次速率超限算出来的新延迟，而是上一次响应告诉客户端之后、客户端还没兑现的剩余窗口。", sym: "_throttling_state.update_fetch_delay / update_produce_delay / update_snc_delay" },
+  { node: "merge", title: "两类延迟各取 max，不相加", body: "合成在最后一段：delay_request 是 snc 与 client 两类 request 的最大值，delay_enforce 是两类 enforce 与零的最大值。注意是逐字段取 max，不是把两类延迟加起来——同一请求同时受两种配额约束时，最终只执行更严的那一个。这与旧说法里的三段累加不符，源码里没有求和。", sym: "delay_t{.request = delay_request, .enforce = delay_enforce}" },
+  { node: "end", title: "分工：一个回写、一个真睡", body: "回到 throttle_request：enforce 大于零才 sleep_abortable 真睡；request 被原样存进 request_resources.backpressure_delay，之后变成响应里的 throttle_time_ms 交给客户端自己放慢。第一次判定超限时 enforce 恰好是上次的剩余（通常为零），所以请求放行——这是 Kafka 2.0 配额语义，源码注释写得很明白。", sym: "if (delay.enforce > 0) co_await ss::sleep_abortable(delay.enforce, ...)" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  // 先画边，再画节点，避免边压住文字
+  var hotEdge = {};
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function (e, i) {
+    if (e.from === curNode) hotEdge[i] = true;
+  });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y - 4,
+                           "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 18, y: n.y, width: n.w - 36, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 16, "text-anchor": "middle",
+                                    "font-size": 9.5, fill: "#5d716e",
+                                    "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

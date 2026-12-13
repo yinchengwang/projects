@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>刷新时点与 until 的时间轴</title>
+<!-- viz: project=materialize feature=r-e-f-r-e-s-h-until
+     source: src/repr/src/refresh_schedule.rs#round_up_timestamp
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+  :root{--ink:#182b33;--muted:#6f8189;--line:#dfe8e9;--bg:#fff;--paper:#f6fafb;--hot:#146c7a;--good:#2f8f6d;--bad:#bf6247;--ok:#dcece4}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:#e7eeee;stroke-width:1}.lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}.task.t1{fill:#c3e3d6}.task.t2{fill:#a8d5c3}.task.wait{fill:#eef4f2;stroke-dasharray:3 2}.task.lock{fill:#f6cdbe;stroke:#d0604f}.task.hot{stroke:#146c7a;stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}.axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .until-line{stroke:#bf6247;stroke-width:2;stroke-dasharray:5 3}.until-lab{font-size:10px;fill:#bf6247;font-weight:700}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#146c7a;border-color:#146c7a;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#146c7a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>刷新时点与 until 的时间轴</h2>
+<div class="sub">纯 <code>REFRESH AT</code> 三个夜里十一点的台阶：数据白天进管子、时间戳被改到下一个刷新时刻，最后一次之后 <code>until</code> 到达、数据流收尾。点步进看每一格发生什么。</div>
+<svg id="gantt" viewBox="0 0 900 320"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>绿色块=台阶区间（数据已放行）</b>，<b>虚线白块=攒在管里（时间戳已改、尚未可见）</b>，<b>橙虚线=until=最后一次刷新+1（排他上界）</b>。周期刷新没有 until，时间轴一路向右没有终点。</div>
+<script>
+var LANES=[
+ {name:"data in pipe",tasks:[{s:0,e:2,label:"day1 accumulate",cls:"wait"},{s:2,e:3,label:"23:00 jump",cls:"t2"},{s:3,e:5,label:"day2 accumulate",cls:"wait"},{s:5,e:6,label:"23:00 jump",cls:"t2"},{s:6,e:8,label:"day3 accumulate",cls:"wait"},{s:8,e:9,label:"23:00 jump",cls:"t2"}]},
+ {name:"visible version",tasks:[{s:0,e:2,label:"empty (blocked)",cls:"lock"},{s:2,e:3,label:"v1",cls:"t1"},{s:3,e:5,label:"still v1",cls:"t2"},{s:5,e:6,label:"v2",cls:"t1"},{s:6,e:8,label:"still v2",cls:"t2"},{s:8,e:10,label:"v3 frozen",cls:"t1"}]},
+ {name:"apply_refresh cap",tasks:[{s:0,e:2,label:"cap day1 23:00",cls:"wait"},{s:2,e:3,label:"release",cls:"t2"},{s:3,e:5,label:"cap day2 23:00",cls:"wait"},{s:5,e:6,label:"release",cls:"t2"},{s:6,e:8,label:"cap day3 23:00",cls:"wait"},{s:8,e:10,label:"cap=None close",cls:"lock"}]}
+];
+var STEPS=[
+ {title:"建视图那一刻：storage_as_of 已被推到第一次刷新",body:"查询读时间戳被挡在第一个 23:00 之前，用户查到的是阻塞而不是空表。数据流已经在跑、白天的数据已经在被计算，只是时间标签被 apply_refresh 改成了 23:00，尚未放行。",sym:"storage_as_of = first_refresh; until = last_refresh + 1",hot:{0:[0],1:[0],2:[0]}},
+ {title:"第一个 23:00：台阶跳变，v1 出现",body:"输入前沿越过第一个刷新时刻，输出能力降级到该时刻，攒着的一批数据时间戳恰好也是这个时刻，一次性放行并持久化。用户在这一刻之后才看到第一版结果。",sym:"round_up_timestamp(ts)=23:00; capability.downgrade(23:00)",hot:{0:[1],1:[1],2:[1]}},
+ {title:"第二天白天：数据照流、结果不变",body:"白天的增量继续被读进来、算出来、时间标签改成第二天 23:00，但能力停在第一天那档，不放行。这一天用户反复查都是 v1，包括前沿推进时也没有新版本冒出来。",sym:"day2 data ts -> round_up -> day2 23:00, cap stays day1",hot:{0:[2,3],1:[2],2:[2]}},
+ {title:"第三个 23:00：最后一次放行",body:"与第一次跳变同理，只是配额只剩一次。放行之后写前沿停在第三个台阶上，视图内容从此冻结在 v3。再往后的输入前沿继续推进，向上取整返回 None，算子把能力置空宣告结束。",sym:"last_refresh=day3 23:00; try_step_forward -> until",hot:{0:[4,5],1:[3,5],2:[3,5]}},
+ {title:"until 到达：数据流收尾，集群可关",body:"until 是排他上界（最后时刻加一格），与副本过期求交后数据流进入可回收状态。查询第四天读到的永远是 v3，不阻塞、不报错、没有新数据；按计划集群的窗口决策也随之关闭。",sym:"determine_dataflow_expiration(until, replica_expiration)",hot:{0:[],1:[5],2:[5]}}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gantt"),cur=0;
+var PAD={l:110,r:20,t:26,b:34},W=900,H=320,TMAX=10;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function tx(t){return PAD.l+t/TMAX*(W-PAD.l-PAD.r);}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],laneH=(H-PAD.t-PAD.b)/LANES.length;
+ for(var t=0;t<=TMAX;t+=1){svg.appendChild(el("line",{x1:tx(t),y1:PAD.t,x2:tx(t),y2:H-PAD.b,"class":"grid"}));svg.appendChild(el("text",{x:tx(t),y:H-PAD.b+13,"class":"axis-lab","text-anchor":"middle"},t===0?"建视图":t===2?"D1 23:00":t===5?"D2 23:00":t===8?"D3 23:00":t===9?"until":""));}
+ svg.appendChild(el("line",{x1:tx(9),y1:PAD.t-4,x2:tx(9),y2:H-PAD.b,"class":"until-line"}));
+ svg.appendChild(el("text",{x:tx(9),y:PAD.t-8,"class":"until-lab","text-anchor":"middle"},"until = D3+1"));
+ LANES.forEach(function(lane,li){
+  var y=PAD.t+li*laneH;
+  svg.appendChild(el("text",{x:8,y:y+laneH/2+3,"class":"lane-lab"},lane.name));
+  svg.appendChild(el("line",{x1:PAD.l,y1:y+laneH-2,x2:W-PAD.r,y2:y+laneH-2,"class":"grid"}));
+  lane.tasks.forEach(function(task,ti){
+   var hot=(s.hot[li]||[]).indexOf(ti)>=0,x=tx(task.s),w=Math.max(2,tx(task.e)-tx(task.s));
+   svg.appendChild(el("rect",{x:x,y:y+4,width:w,height:laneH-10,rx:3,"class":"task "+task.cls+(hot?" hot":"")}));
+   if(w>34)svg.appendChild(el("text",{x:x+3,y:y+laneH/2+3,"class":"task-lab"},task.label));
+  });
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
