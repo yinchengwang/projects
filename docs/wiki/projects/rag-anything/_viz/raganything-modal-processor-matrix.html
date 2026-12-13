@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>五种模态处理器与 caption 函数的对应</title>
+<!-- viz: project=rag_anything feature=topic03
+     source: raganything/raganything.py#_initialize_processors
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:7px}
+  td{border:1px solid var(--line);padding:5px 7px;text-align:center;font-family:Consolas,monospace;color:#8a9a98;min-width:92px}
+  td.ok{background:var(--ok);color:#14513f;font-weight:700}
+  td.no{background:#f7f3f0;color:#a99a92}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent,#176b55)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>模态决定调哪个模型：视觉还是语言</h2>
+<div class="sub">逐行高亮一个处理器，看它构造时拿的是哪个 caption 函数、需不需要探测。最后一行 generic 是例外。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend"><span><i class="sw ok"></i>这一路被走通</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>有效函数的二段回退</b>：视觉函数为空时回退到有效语言函数，所以只配一个语言模型也能跑图片——只是拿多模态打折的模型硬顶。generic 吃的是门面字段原文，这是唯一不走回退的一行。</div>
+<script>
+var COLS = ["effective_vision_func", "effective_llm_func", "llm_model_func 原文", "依赖探测"];
+var ROWS = [
+  { name: "image", cells: [1, 0, 0, 0], gate: "无门控" },
+  { name: "table", cells: [0, 1, 0, 0], gate: "无门控" },
+  { name: "equation", cells: [0, 1, 0, 0], gate: "无门控" },
+  { name: "audio", cells: [0, 1, 0, 1], gate: "audio_deps_available" },
+  { name: "video", cells: [1, 0, 0, 1], gate: "video_deps_available" }
+];
+var STEPS = [
+  { title: "① image：视觉函数", body: "图片直接吃有效视觉函数。门面没传视觉函数时它回退到有效语言函数，所以「只配了语言模型」也能处理图片，只是模型能力打折。", row: 0, col: 0 },
+  { title: "② table：语言函数加预算", body: "表格吃有效语言函数，并把配置里的 max_table_tokens 作为构造参数传入——预算在构造时就钉进实例，之后改配置不影响这个实例。", row: 1, col: 1 },
+  { title: "③ equation：语言函数加预算", body: "公式同理吃有效语言函数，多一个 max_modal_content_tokens 构造参数。和表格是同一套「构造期把预算拷进实例」的打法。", row: 2, col: 1 },
+  { title: "④ audio：语言函数，但要过探测", body: "音频的 caption 归描述层，所以吃语言函数；真正的转写在处理器内部按 ASR 模式走。探测不过时这一行根本没有实例。", row: 3, col: 1 },
+  { title: "⑤ video：视觉函数，也要过探测", body: "视频的画面描述走视觉函数，语音支和音频共用模式决议。它排在音频后面，是为了顺手复用刚建好的音频实例。", row: 4, col: 0 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + COLS.map(function (c, j) {
+    return '<th' + (s.col === j ? ' style="color:#176b55;font-weight:700"' : "") + ">" + c + "</th>";
+  }).join("") + "</tr></thead>";
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = r.cells.map(function (v, j) {
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      var txt = j === 3 ? (v ? r.gate : "无") : (v ? "走通" : "—");
+      return '<td class="' + (v ? "ok" : "no") + hot + '">' + txt + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r.name + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div>" + '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, cols: COLS, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

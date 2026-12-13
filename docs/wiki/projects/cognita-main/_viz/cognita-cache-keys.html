@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>模型实例缓存键的字段排布</title>
+<!-- viz: project=cognita_main feature=topic03
+     source: backend/modules/model_gateway/model_gateway.py#get_llm_from_model_config
+     source: backend/modules/model_gateway/model_gateway.py#get_reranker_from_model_config
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)}
+  .swatch.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 4px,#eaeceb 4px,#eaeceb 8px)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>缓存键里有什么、没什么</h2>
+<div class="sub">点任一段看它在哪个缓存的键里。宽度只示意分量存在，不是字节大小；温度越出键框是本页的坑。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>键内分量（决定新实例/旧实例）</span>
+  <span><i class="swatch pad"></i>键外参数（不进键）</span>
+</div>
+<div class="note">
+  LLM 键是 (模型名, stream)，reranker 键是 (模型名, top_k)；温度只在 miss 时读一次，第二次改了也不进键。
+</div>
+
+<script>
+// FIELDS 是本骨架唯一的数据源。每项：
+//   name 字段名 / type 类型 / size 字节 / offset 起始偏移 / note 说明
+// offset 必须是算出来的：C 结构体按最大成员对齐，编译器会在中间插 padding。
+var FIELDS = [
+  { name: "模型名", type: "str · 两类共有", size: 34, offset: 0, note: "LLM 与 reranker 键的第一个分量：全名 provider/model_id，决定去哪家供应商、用哪个模型。模型名相同才可能命中，名字一字不同必是新键。" },
+  { name: "stream", type: "bool · LLM 键", size: 18, offset: 34, note: "get_llm_from_model_config 的签名参数，决定 ChatOpenAI 的 streaming 构造形态。流式与非流式是两个实例——这个布尔做对了进键。" },
+  { name: "top_k", type: "int · reranker 键", size: 18, offset: 52, note: "get_reranker_from_model_config 的签名参数，存成 InfinityRerankerSvc.top_k 并决定 compress_documents 截断长度。不同 top_k 必须分键，四类里只有它做到了运行期参数隔离。" },
+  { name: "temperature", type: "parameters 字典 · 未进键", size: 30, offset: 70, note: "LLM 的 temperature/max_tokens 藏在 ModelConfig.parameters 里，只在 miss 分支被读一次。同名同 stream 第二次带新温度，仍命中第一次的实例。这一段在键框之外。" }
+];
+var TOTAL = 100;
+
+var PADDING = (function () {
+  // 由 offset 与 size 推相邻字段之间的空洞，不硬编码。
+  var pads = [];
+  for (var i = 0; i < FIELDS.length - 1; i++) {
+    var end = FIELDS[i].offset + FIELDS[i].size;
+    var gap = FIELDS[i + 1].offset - end;
+    if (gap > 0) {
+      pads.push({ after: FIELDS[i].name, offset: end, size: gap, before: FIELDS[i + 1].name });
+    }
+  }
+  return pads;
+})();
+
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+
+function put(el) { row.appendChild(el); }
+
+FIELDS.forEach(function (f, index) {
+  var cell = document.createElement("div");
+  cell.className = "cell " + (index % 2 ? "field-alt" : "field");
+  cell.style.width = (f.size / TOTAL * 100) + "%";
+  cell.dataset.name = f.name;
+  cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + " · " + f.size + "B</span>";
+  cell.addEventListener("mouseenter", function () { show(f); });
+  cell.addEventListener("click", function () { show(f); });
+  put(cell);
+
+  var pad = PADDING.filter(function (p) { return p.after === f.name; })[0];
+  if (pad) {
+    var cellPad = document.createElement("div");
+    cellPad.className = "cell pad";
+    cellPad.style.width = (pad.size / TOTAL * 100) + "%";
+    cellPad.innerHTML = '<span class="name">pad</span><span class="type">' + pad.size + "B</span>";
+    cellPad.title = f.name + " 之后插入 " + pad.size + " 字节 padding，使下一个字段对齐";
+    cellPad.addEventListener("mouseenter", function () {
+      detail.innerHTML =
+        '<span class="k">padding ' + pad.size + ' 字节</span>' +
+        '<div>' + pad.after + " 占 " + FIELDS.filter(function (x) { return x.name === pad.after; })[0].size +
+        " 字节，下一个 " + pad.before + " 需要按自身宽度对齐，编译器在中间补 " + pad.size + " 字节。" +
+        "这 " + pad.size + " 字节不发数据，但确实占空间。</div>" +
+        '<div class="meta">偏移 ' + pad.offset + " – " + (pad.offset + pad.size - 1) + "</div>";
+    });
+    put(cellPad);
+  }
+});
+
+function show(f) {
+  detail.innerHTML =
+    '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · " + f.size + " 字节 · 偏移 " + f.offset +
+    " – " + (f.offset + f.size - 1) + "</div>" +
+    "<div>" + f.note + "</div>";
+}
+
+// 刻度尺：每 4 字节一格，超过 16 就标 8 字节格，避免拥挤。
+var ruler = document.getElementById("ruler");
+var step = TOTAL > 24 ? 8 : 4;
+for (var off = 0; off <= TOTAL; off += step) {
+  var tick = document.createElement("div");
+  tick.className = "tick";
+  tick.style.left = (off / TOTAL * 100) + "%";
+  tick.textContent = off;
+  ruler.appendChild(tick);
+}
+
+// 首屏直接显示第一个字段，避免空白。
+show(FIELDS[0]);
+
+window.__viz = { fields: FIELDS, padding: PADDING, total: TOTAL };
+</script>
+</body>
+</html>

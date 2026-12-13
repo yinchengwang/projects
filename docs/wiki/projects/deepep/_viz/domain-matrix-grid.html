@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>物理域与逻辑域对照格</title>
+<!-- viz: project=deepep feature=scaleout-scaleup
+     source: csrc/kernels/comm/context.cpp#get_logical_domain_size
+     source: csrc/kernels/comm/context.cpp#get_physical_domain_size
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1c2b33;--muted:#6d7f8a;--line:#dfe8ee;--paper:#f7fafc;--accent:#1f5d7a;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px;line-height:1.6}
+  code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f8;padding:0 3px;border-radius:3px}
+  .grid{display:grid;grid-template-columns:190px 1fr 1fr 1fr;gap:8px;max-width:1120px}
+  .cell{border:1px solid #cddde7;border-radius:8px;background:#fff;padding:9px 11px;min-height:64px;cursor:pointer;transition:box-shadow .15s,opacity .15s}
+  .cell.head{background:#eaf1f8;font-weight:700}
+  .cell.rowh{background:#f7fafc;font-weight:700}
+  .cell.sel{box-shadow:0 0 0 2.5px var(--accent);transform:translateY(-1px)}
+  .cell.dim{opacity:.38}
+  .cell .k{font-weight:700;font-size:12px;display:block;margin-bottom:2px}
+  .cell .v{font-size:11px;color:#41555f;line-height:1.55}
+  .cell .eq{font-family:Consolas,monospace;font-size:10px;color:#5f7480}
+  .ctl{display:flex;gap:8px;margin-top:11px;flex-wrap:wrap;align-items:center}
+  .ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctl button:hover{border-color:#a9cfdd;color:var(--accent)}
+  .ctl button.primary{background:#1f5d7a;border-color:#1f5d7a;color:#fff}
+  .ctl button:disabled{opacity:.4;cursor:default}
+  .ctl .pos{margin-left:auto;font-size:11px;color:var(--muted)}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:92px}
+  .detail .t{font-weight:700;color:#123f52;font-size:12.5px;margin-bottom:4px}
+  .detail .b{font-size:11.5px;line-height:1.72}
+</style>
+</head>
+<body>
+<h2>物理域 × 逻辑域 —— <code>allow_hybrid_mode</code> 改的是读法，不是组大小</h2>
+<div class="sub">列是逻辑域的档位，行是物理拓扑。所有例子 <code>num_ranks</code> 不变时乘积恒等：<code>num_scaleout_ranks × num_scaleup_ranks = num_ranks</code>。点格子或按步进。</div>
+<div class="grid" id="grid"></div>
+<div class="ctl"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">回到第一行</button><span class="pos">第 <b id="cur">1</b> / <b id="tot">4</b> 步</span></div>
+<div class="detail" id="detail"></div>
+<script>
+var COLS=["档位","hybrid 开（逻辑=物理）","hybrid 关（逻辑塌缩）","单机 8 卡（两种开关同值）"];
+var ROWS=[
+ {h:"4 机 × 8 卡（num_ranks=32）", phys:"(num_rdma_ranks, num_nvl_ranks) = (4, 8)", physEq:"32 / 8 = 4",
+  a:"(4, 8)：scaleout 是 4 台机器、scaleup 是机内 8 张卡", af:"return {num_rdma_ranks, num_nvl_ranks}",
+  b:"(1, 32)：scaleout 塌成 1、scaleup 吃全部 32", bf:"return {1, num_rdma_ranks * num_nvl_ranks}",
+  c:"—（多机无此物理）", cf:"—"},
+ {h:"2 机 × 8 卡（num_ranks=16）", phys:"(2, 8)", physEq:"16 / 8 = 2",
+  a:"(2, 8)：机间 RDMA 一级、机内 NVLink 一级", af:"scaleout_rank_idx = rdma_rank_idx",
+  b:"(1, 16)：一维直连，机间并入 scaleup", bf:"GIN_CONNECTION_FULL",
+  c:"—", cf:"—"},
+ {h:"1 机 × 8 卡（num_ranks=8）", phys:"(1, 8)", physEq:"8 / 8 = 1",
+  a:"(1, 8)", af:"num_scaleup_ranks == num_nvl_ranks 为真",
+  b:"(1, 8)：与开启同值！", bf:"仅连接与 QP 预算不同",
+  c:"(1, 8)：开关在域上不可见", cf:"RAIL 对 FULL、65/129 对 17"}
+];
+var STEPS=[
+ {sel:"r0c1",t:"多机 hybrid 开：逻辑域等于物理域",b:"物理域 <code>(4, 8)</code> 由 <code>ncclTeamWorld</code> 与 <code>ncclTeamLsa</code> 现算后整除得到。开启时 <code>get_logical_domain_size</code> 原样返回，<code>is_scaleup_nvlink</code> 为真，布局走三段、连接走 <code>RAIL</code> 或有存储时的 <code>CUSTOM_STRIDE</code>。"},
+ {sel:"r0c2",t:"多机 hybrid 关：逻辑域塌缩为一维",b:"同一个物理域 <code>(4, 8)</code> 被映射成 <code>(1, 32)</code>。进程组没变、<code>num_ranks</code> 没变，变的是坐标：一维下标、直连布局、<code>FULL</code> 连接。"},
+ {sel:"r1c1",t:"规模减半只是换个数，结构不变",b:"2 机情形物理域 <code>(2, 8)</code>，开启时逻辑域同为 <code>(2, 8)</code>。说明映射只认物理域这一对数，不认组大小的绝对值。"},
+ {sel:"r2c3",t:"单机时开关在域上不可见",b:"物理域本来就是 <code>(1, 8)</code>，塌不塌缩都是它。差别只剩连接类型与自动 QP 数（开 65 或 129、关 17），必须查 <code>is_scaleup_nvlink</code> 之外的东西才能确认走了哪一档。"}
+];
+var cur=0;
+function render(){
+  var st=STEPS[cur], g=document.getElementById("grid"); g.innerHTML="";
+  COLS.forEach(function(c){var d=document.createElement("div");d.className="cell head";d.innerHTML='<span class="k">'+c+'</span>';g.appendChild(d);});
+  ROWS.forEach(function(r,ri){
+    var h=document.createElement("div");h.className="cell rowh";h.innerHTML='<span class="k">'+r.h+'</span><span class="v">'+r.phys+'</span><br><span class="eq">'+r.physEq+'</span>';g.appendChild(h);
+    [["a",r.a,r.af],["b",r.b,r.bf],["c",r.c,r.cf]].forEach(function(col,ci){
+      var cell=document.createElement("div");var id="r"+ri+"c"+(ci+1);
+      cell.className="cell"+(id===st.sel?" sel":"")+(id!==st.sel?" dim":"");
+      cell.innerHTML='<span class="v">'+col[1]+'</span><br><span class="eq">'+col[2]+'</span>';
+      cell.addEventListener("click",function(){for(var i=0;i<STEPS.length;i++)if(STEPS[i].sel===id){cur=i;render();return;}});
+      g.appendChild(cell);
+    });
+  });
+  document.getElementById("detail").innerHTML='<div class="t">'+st.t+'</div><div class="b">'+st.b+'</div>';
+  document.getElementById("cur").textContent=String(cur+1);document.getElementById("tot").textContent=String(STEPS.length);
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

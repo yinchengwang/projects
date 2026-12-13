@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>缓存上限与重复取实例的创建开销</title>
+<!-- viz: project=cognita_main feature=topic03
+     source: backend/modules/model_gateway/model_gateway.py#MAX_CACHE_SIZE
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>不同键个数下：命中率、创建次数与常驻实例数</h2>
+<div class="sub">横轴是进程里被交替取用的不同键个数（LLM 含 stream 两分量、reranker 含不同 top_k）。上限 50 条，FIFO 淘汰。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>缓存命中率（示意）</span>
+  <span class="l2"><i></i>每千次取实例的构造次数（示意）</span>
+  <span class="l3"><i></i>常驻实例数（上限 50）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么这张图必须画</b>：键分得越细（stream、top_k 进键），同样 50 条能装的模型名越少；超过上限后 FIFO 抖动让构造开销回升。隔离与容量是一笔汇率，不是免费的正确性。
+</div>
+
+<script>
+// 横轴 efSearch；两条曲线的实测形状
+var XS = [5, 10, 25, 40, 50, 75, 100];
+var RECALL = [0.99, 0.98, 0.95, 0.85, 0.70, 0.45, 0.30];
+var NDIS   = [10, 20, 50, 150, 300, 550, 700];
+var MEM    = [5, 10, 25, 40, 50, 50, 50];  // 常驻实例数封顶 50
+
+var STEPS = [
+  { title: "25 个键（流式混用时约 12 个模型名）：命中率仍高",
+    body: "LLM 一个模型名在 stream 两种取值下占两条，25 个键只够装约 12 个模型名。转折点还没到，构造开销只是每个键第一次 miss 的一次性账单。",
+    sym: "cache_key = (model_config.name, stream)", mark: 2 },
+  { title: "50 个键：上限到了，FIFO 开始逐最老者",
+    body: "MAX_CACHE_SIZE=50 是条数不是模型数。第 51 个键进来弹掉最早插入的键，哪怕它刚刚还热。命中率示意从这里往下掉，构造次数开始回升。",
+    sym: "MAX_CACHE_SIZE = 50", mark: 4 },
+  { title: "75–100 个键：交替取用时近似抖动，创建开销陡增",
+    body: "工作集超过上限后，每轮交替取用都可能撞上已弹出的键，回到 miss 重建 ChatOpenAI 或 InfinityRerankerSvc。把温度也放进键会让这个拐点来得更早——这也是隔离要先算容量的原因。数值是形状示意，不是实测。",
+    sym: "Cache(maxsize=MAX_CACHE_SIZE)", mark: 6 }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("plot");
+var cur = 0;
+var PAD = { l: 56, r: 22, t: 22, b: 46 };
+var W = 700, H = 300;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function cx(i) {
+  return PAD.l + i * ((W - PAD.l - PAD.r) / (XS.length - 1));
+}
+function cyRecall(v) {
+  return H - PAD.b - (v - 0.5) / 0.5 * (H - PAD.t - PAD.b);
+}
+function cyNdis(v) {
+  return H - PAD.b - Math.log(v / 10) / Math.log(700 / 10) * (H - PAD.t - PAD.b);
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+
+  // 网格与轴
+  for (var g = 0; g <= 5; g++) {
+    var y = PAD.t + g * (H - PAD.t - PAD.b) / 5;
+    svg.appendChild(el("line", { x1: PAD.l, y1: y, x2: W - PAD.r, y2: y, "class": "grid" }));
+  }
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("text", { x: cx(i), y: H - PAD.b + 15, "class": "axis-lab",
+                                 "text-anchor": "middle" }, String(x)));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab",
+                               "text-anchor": "middle" }, "不同键个数（LLM 键含 stream、reranker 键含 top_k）"));
+  svg.appendChild(el("text", { x: 8, y: PAD.t + 8, "class": "axis-lab" }, "1.0"));
+  svg.appendChild(el("text", { x: 8, y: H - PAD.b, "class": "axis-lab" }, "0.5"));
+
+  // 三条线
+  function path(vals, mapFn, cls) {
+    var d = vals.map(function (v, i) {
+      return (i ? "L" : "M") + cx(i) + "," + mapFn(v);
+    }).join(" ");
+    svg.appendChild(el("path", { d: d, "class": cls }));
+  }
+  path(RECALL, cyRecall, "line1");
+  path(NDIS, cyNdis, "line2");
+  // 内存线：恒定，压到底部附近以示「不随横轴变」
+  var memY = H - PAD.b - 14;
+  svg.appendChild(el("path", {
+    d: "M" + cx(0) + "," + memY + " L" + cx(XS.length - 1) + "," + memY, "class": "line3" }));
+
+  // 当前步的标记
+  var mi = s.mark;
+  var mx = cx(mi), my = cyRecall(RECALL[mi]);
+  svg.appendChild(el("circle", { cx: mx, cy: my, r: 5, "class": "marker" }));
+  svg.appendChild(el("text", { x: mx + 8, y: my - 6, "class": "marker-lab" },
+                     "键=" + XS[mi] + "  命中 " + (RECALL[mi] * 100).toFixed(0) + "%"));
+  svg.appendChild(el("line", { x1: mx, y1: PAD.t, x2: mx, y2: H - PAD.b,
+                               stroke: "#d0604f", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  xs: XS, recall: RECALL, ndis: NDIS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

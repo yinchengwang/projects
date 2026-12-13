@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>32 rank 两级切分</title>
+<!-- viz: project=deepep feature=scaleout-scaleup
+     source: csrc/kernels/comm/context.cpp#get_physical_domain_size
+     source: deep_ep/buffers/ep.py#EPBuffer
+     kind: space-scale
+     steps: 4 -->
+<style>
+:root{--ink:#1c2b33;--muted:#6d7f8a;--line:#dfe8ee;--paper:#f7fafc;--accent:#1f5d7a}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}code{font-family:Consolas,monospace;font-size:10.5px;background:#eef4f8;padding:0 3px;border-radius:3px}
+.barlab{font-weight:700;font-size:12px;margin:14px 0 5px}.barlab:first-of-type{margin-top:2px}
+.bar{display:flex;height:44px;border:1px solid #9db8c6;border-radius:7px;overflow:hidden;max-width:1120px}
+.seg{flex:1;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;border-right:1px solid #fff;cursor:pointer;color:#17333f}
+.seg:last-child{border-right:none}.seg.sel{box-shadow:inset 0 0 0 3px var(--accent)}.seg.dim{opacity:.35}
+.s0{background:#bcd7e6}.s1{background:#d9aebf}.s2{background:#a6cbb2}.s3{background:#e9d8a6}
+.lbl{font-size:10.5px;color:#5f7480;margin-top:4px}
+.ctl{display:flex;gap:8px;margin-top:11px;flex-wrap:wrap;align-items:center}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}.ctl button.primary{background:#1f5d7a;border-color:#1f5d7a;color:#fff}.ctl button:disabled{opacity:.4}.ctl .pos{margin-left:auto;font-size:11px;color:var(--muted)}
+.detail{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:92px}.detail .t{font-weight:700;color:#123f52;font-size:12.5px;margin-bottom:4px}.detail .b{font-size:11.5px;line-height:1.72}
+</style></head><body>
+<h2>32 个 rank 怎么切 —— 同组两种读法</h2>
+<div class="sub">上条是物理 4 机 × 8 卡的机器墙；下条是 hybrid 关闭后的逻辑一维。两条总长都是 32 格，乘积恒等，只是分级方式不同。点块或步进。</div>
+<div class="barlab">物理域（4 个 RDMA 机 × 每机 8 个 NVLink rank）</div>
+<div class="bar" id="phys"></div><div class="lbl">每格一个 rank，格内是全局 rank_idx（组内编号）。墙是机器边界。</div>
+<div class="barlab">逻辑域 · hybrid 开（=物理）→ 关（塌缩为 (1, 32)）</div>
+<div class="bar" id="logic"></div><div class="lbl" id="loglab"></div>
+<div class="ctl"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">回到物理</button><span class="pos">第 <b id="cur">1</b> / <b id="tot">4</b> 步</span></div>
+<div class="detail" id="detail"></div>
+<script>
+var STEPS=[
+ {sel:"p13",t:"第 1 步：物理墙与本卡坐标",b:"全局 <code>rank_idx = 13</code> 落在第 2 台机器（<code>rdma_rank_idx = 13 / 8 = 1</code>）、机内第 6 张（<code>nvl_rank_idx = 13 % 8 = 5</code>）。物理坐标只在构造时算一次。"},
+ {sel:"l13o",t:"第 2 步：hybrid 开，逻辑坐标抄物理坐标",b:"逻辑域 <code>(4, 8)</code>，本卡 <code>(scaleout_rank_idx, scaleup_rank_idx) = (1, 5)</code>，与物理坐标逐位相同。Python 侧 <code>13 // 8</code> 与 <code>13 % 8</code> 得到同一对数。"},
+ {sel:"l13c",t:"第 3 步：hybrid 关，坐标压成一维",b:"逻辑域 <code>(1, 32)</code>，本卡 <code>(0, 13)</code>。机器信息从坐标里消失，并进 <code>scaleup</code> 的搬运与直连布局里。"},
+ {sel:"chk",t:"第 4 步：乘积探针",b:"任一档下两数之积都回到 32：<code>4 × 8 = 32</code>、<code>1 × 32 = 32</code>。查询结果不对时先验这一条，再查每台机器卡数是否一致。"}
+];
+var cur=0;
+function seg(id,txt,cls){var d=document.createElement("div");d.className="seg "+(cls||"");d.id=id;d.textContent=txt;return d;}
+function render(){
+ var st=STEPS[cur];
+ var P=document.getElementById("phys");P.innerHTML="";
+ for(var i=0;i<32;i++){var s=seg("p"+i,String(i),"s"+(Math.floor(i/8)%4)+(i===13&&st.sel==="p13"?" sel":"")+(st.sel==="p13"&&i!==13?" dim":""));s.title="全局 rank "+i;s.addEventListener("click",function(){cur=0;render();});P.appendChild(s);}
+ var L=document.getElementById("logic");L.innerHTML="";
+ var closed=cur>=2;
+ for(var j=0;j<32;j++){var id=closed?"l"+j+"c":"l"+j+"o";var sel=(st.sel===id)||(st.sel==="chk");var dim=(cur===1&&j!==13&&st.sel!=="chk")||(cur===2&&j!==13&&st.sel!=="chk");var s2=seg(id,String(j),"s"+(closed?1:Math.floor(j/8)%4)+(sel&&j===13?" sel":sel&&st.sel==="chk"?" sel":"")+(dim?" dim":""));s2.title="rank "+j;s2.addEventListener("click",(function(cc){return function(){cur=cc;render();};})(closed?2:1));L.appendChild(s2);}
+ document.getElementById("loglab").textContent=closed?"逻辑域 (1, 32)：一面墙就是全部，机间那一跳并入 scaleup。":"逻辑域 (4, 8)：与物理同墙同格，只是换了名字。";
+ document.getElementById("detail").innerHTML='<div class="t">'+st.t+'</div><div class="b">'+st.b+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("tot").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

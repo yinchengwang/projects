@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>缓存命中、未命中与 store=True 三条出口</title>
+<!-- viz: project=hipporag_main feature=l-l-m-s-q-lite
+     source: src/hipporag/llm/openai_gpt.py#cache_response
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.node rect{stroke-width:1.3}.node text{font-size:10.5px;fill:#173d37}.node .s{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+.node.hot rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 0 3px rgba(23,107,85,.25))}.node.dim{opacity:.26}
+.edge{stroke:#a8c4be;stroke-width:1.5;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.4}
+.elab{font-size:9.5px;fill:#7b8f8b}.elab.hot{fill:var(--hot);font-weight:700}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:96px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;white-space:pre-wrap}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.7}.note b{color:#5d716e}
+</style></head><body>
+<h2>cache_response 的三条出口</h2>
+<div class="sub">先看 store 开关，再看 SQLite 命中与否。命中和 store 直通都返回第三元 True/False 区分，调用方只认这个布尔。</div>
+<svg id="s" viewBox="0 0 780 390"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / 4 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>锁的形状</b>：未命中路径先拿 key 锁（文件名含 key_hash 前两位分片）再拿库锁查表，查不到后<b>key 锁不放</b>地直接调远端，回来再拿库锁写入——同 key 的并发请求被串行成「一 miss、一 hit」，不同 key 靠分片锁并行。</div>
+<script>
+var N="http://www.w3.org/2000/svg";
+var NODES=[
+{id:"in",x:290,y:8,w:200,h:44,t:"infer(messages, **kwargs)",s:"装饰器入口 · 取 messages",c:"#eaf1fb",d:"#9db8d9"},
+{id:"store",x:290,y:78,w:200,h:44,t:"key_data.store is True ?",s:"Bedrock Mantle 默认 store=False",c:"#fdf3e7",d:"#d9b98a"},
+{id:"direct",x:560,y:78,w:200,h:44,t:"直通 func() → (msg, meta, False)",s:"不查库、不写库",c:"#f7ded7",d:"#d99a86"},
+{id:"lock",x:20,y:150,w:200,h:52,t:"key 锁 → 库锁 → SELECT",s:"CREATE TABLE IF NOT EXISTS cache",c:"#e4f0e8",d:"#8fbfa8"},
+{id:"hit",x:20,y:228,w:200,h:52,t:"命中：存档 message+metadata, True",s:"json.loads(metadata_str)",c:"#dcebe4",d:"#8fbfa8"},
+{id:"call",x:290,y:228,w:200,h:52,t:"未命中：key 锁内调远端 func()",s:"同 key 并发被串行",c:"#eaf1fb",d:"#9db8d9"},
+{id:"write",x:560,y:228,w:200,h:52,t:"库锁内 INSERT OR REPLACE",s:"(key_hash, message, json metadata)",c:"#e4f0e8",d:"#8fbfa8"},
+{id:"out",x:290,y:308,w:200,h:44,t:"(message, metadata, cache_hit)",s:"OpenIE 写入 metadata['cache_hit']",c:"#f7faf9",d:"#b9c7c3"}
+];
+var EDGES=[
+{a:"in",b:"store",t:""},{a:"store",b:"direct",t:"是 → 直通"},{a:"store",b:"lock",t:"否 → 查缓存"},
+{a:"lock",b:"hit",t:"有行"},{a:"lock",b:"call",t:"无行 · 锁内"},{a:"call",b:"write",t:"回来写"},{a:"write",b:"out",t:"False"},{a:"hit",b:"out",t:"True"},{a:"direct",b:"out",t:"False"}
+];
+var STEPS=[
+{hl:["in","store"],t:"第 0 步：store=True 是最前面的逃生门",b:"判据是 <code>key_data.get(\"store\") is True</code>——注意必须严格为 True，传 1 或 \"true\" 都不算。它在算完 key_data、还没算哈希时就判，所以直通请求连哈希都不算。Bedrock Mantle 把 generate_params 里默认写了 <code>store=False</code>，受这条门影响面最小。",s:"if key_data.get(\"store\") is True:\n    message, metadata = func(self, *args, **kwargs)\n    return message, metadata, False"},
+{hl:["store","lock","hit"],t:"第 1 步：命中出口——零网络",b:"key 锁（按哈希前两位分片）外层、库锁内层，SELECT 命中直接返回存档的 message 与 metadata，第三元置 True。metadata 是写入时 json.dumps 的副本，读出时 loads 回来——所以命中返回的 <b>token 数是当初那次请求的量</b>，不是 0。",s:"row = cursor.fetchone()\n...\nreturn message, json.loads(metadata_str), True"},
+{hl:["lock","call","write"],t:"第 2 步：未命中出口——锁内调远端再回写",b:"关键在顺序：查不到之后<b>不放 key 锁</b>，直接在锁内调 func 打远端，拿到结果再单独拿一次库锁做 INSERT OR REPLACE，最后才一起放锁。同一个 key 的第二个并发请求会等在这把 key 锁上，等它醒来时第一次请求已写库，它查到的必然是命中行。",s:"message, metadata = func(self, *args, **kwargs)\nwith FileLock(database_lock_file):\n    conn.execute(\"INSERT OR REPLACE ...\")"},
+{hl:["hit","write","direct","out"],t:"第 3 步：三条出口汇成同一个三元组",b:"命中 True、未命中 False、store 直通 False。上层 OpenIE 把它写进 metadata['cache_hit']；计数时命中行只进 logical（逻辑）账、不进 billable（计费）账，进度条上的两个数字由此分开。注意直通路径和未命中返回的都是 False——上层分不出「直通」与「刚请求完」，这是有意的简化。",s:"(message, metadata, cache_hit)  # cache_hit ∈ {True, False}"}
+];
+var svg=document.getElementById("s"),cur=0;var byId={};NODES.forEach(function(n){byId[n.id]=n});
+function el(n,a,t){var e=document.createElementNS(N,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e}
+function anchor(a,b,side){var A=byId[a],B=byId[b];if(side==="r")return{x:A.x+A.w,y:A.y+A.h/2};if(side==="l")return{x:B.x,y:B.y+B.h/2};if(side==="t")return{x:B.x+B.w/2,y:B.y};return{x:A.x+A.w/2,y:A.y+A.h}}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var st=STEPS[cur],hl=st.hl;
+ EDGES.forEach(function(e){
+   var hot=hl.indexOf(e.a)>=0&&hl.indexOf(e.b)>=0;
+   var A=byId[e.a],B=byId[e.b];
+   var p1,q1,p2,q2;
+   if(e.b==="out"&&e.a==="direct"){p1=el("path",{d:"M660,122 L660,330 L492,330","class":"edge"+(hot?" hot":"")});svg.appendChild(p1);if(e.t)svg.appendChild(el("text",{x:664,y:240,"class":"elab"+(hot?" hot":"")},e.t));return}
+   if(e.b==="out"&&e.a==="hit"){p1=el("path",{d:"M120,280 L120,330 L288,330","class":"edge"+(hot?" hot":"")});svg.appendChild(p1);if(e.t)svg.appendChild(el("text",{x:56,y:322,"class":"elab"+(hot?" hot":"")},e.t));return}
+   if(e.a==="store"&&e.b==="lock"){p1=el("path",{d:"M290,100 L120,100 L120,148","class":"edge"+(hot?" hot":"")});svg.appendChild(p1);if(e.t)svg.appendChild(el("text",{x:170,y:94,"class":"elab"+(hot?" hot":"")},e.t));return}
+   if(e.a==="lock"&&e.b==="call"){p1=el("path",{d:"M220,176 L288,176 L288,240","class":"edge"+(hot?" hot":"")});svg.appendChild(p1);if(e.t)svg.appendChild(el("text",{x:224,y:170,"class":"elab"+(hot?" hot":"")},e.t));return}
+   if(e.a==="lock"&&e.b==="hit"){p1=el("path",{d:"M120,202 L120,226","class":"edge"+(hot?" hot":"")});svg.appendChild(p1);if(e.t)svg.appendChild(el("text",{x:126,y:218,"class":"elab"+(hot?" hot":"")},e.t));return}
+   var x1=A.x+A.w/2,y1=A.y+A.h,x2=B.x+B.w/2,y2=B.y;
+   if(e.a==="in"){x1=A.x+A.w/2;y1=A.y+A.h;x2=B.x+B.w/2;y2=B.y}
+   if(e.a==="call"){x1=A.x+A.w;y1=A.y+A.h/2;x2=B.x;y2=B.y+B.h/2}
+   if(e.a==="write"){x1=A.x+A.w/2;y1=A.y+A.h;x2=B.x+B.w/2;y2=B.y}
+   if(e.a==="store"){x1=A.x+A.w;y1=A.y+A.h/2;x2=B.x;y2=B.y+B.h/2}
+   svg.appendChild(el("path",{d:"M"+x1+","+y1+" L"+x2+","+y2,"class":"edge"+(hot?" hot":"")}));
+   svg.appendChild(el("path",{d:"M"+x2+","+y2+" l-4,-6 l8,0 z",fill:hot?"#176b55":"#a8c4be"}));
+   if(e.t)svg.appendChild(el("text",{x:(x1+x2)/2+6,y:(y1+y2)/2-4,"class":"elab"+(hot?" hot":"")},e.t));
+ });
+ NODES.forEach(function(x){
+   var g=el("g",{"class":"node"+(hl.indexOf(x.id)>=0?" hot":" dim")});
+   g.appendChild(el("rect",{x:x.x,y:x.y,width:x.w,height:x.h,rx:7,fill:x.c,stroke:x.d}));
+   g.appendChild(el("text",{x:x.x+10,y:x.y+22},x.t));
+   x.s.split("\n").forEach(function(ln,i){g.appendChild(el("text",{x:x.x+10,y:x.y+39+i*12,"class":"s"},ln))});
+   svg.appendChild(g);
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+st.t+'</div><div style="font-size:11.5px;line-height:1.7">'+st.b+'</div><div class="sym">'+st.s.replace(/&/g,"&amp;").replace(/</g,"&lt;")+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script></body></html>

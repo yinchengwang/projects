@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>命中前后 SQLite 表行与 cache_hit 标记</title>
+<!-- viz: project=hipporag_main feature=l-l-m-s-q-lite
+     source: src/hipporag/information_extraction/openie_openai.py#OpenIE
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.cell rect{stroke-width:1.3}.cell text{font-size:10.5px;fill:#173d37}.cell .s{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+.cell.hot rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 0 3px rgba(23,107,85,.25))}.cell.dim{opacity:.28}
+.lab{font-size:10.5px;font-weight:700;fill:#3c5250}.mono{font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:96px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;white-space:pre-wrap}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.7}.note b{color:#5d716e}
+</style></head><body>
+<h2>同一请求调两次：表多一行，账本少一笔计费</h2>
+<div class="sub">左列是第一次调用（未命中，打远端并写库），右列是第二次相同调用（命中，只读库）。中间是变化的账本。</div>
+<svg id="s" viewBox="0 0 780 320"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / 4 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>注意归属</b>：第三元 cache_hit 本身不落 SQLite（表里只有 key/message/metadata 三列），它是每次调用现场返回的布尔；OpenIE 把它写进 metadata['cache_hit'] 供计数。命中返回的 metadata.token 是<b>原请求</b>的量，所以 logical 账不变、billable 账不增——进度条里两套数字分开正是为此。</div>
+<script>
+var N="http://www.w3.org/2000/svg";
+var CELLS=[
+{id:"a1",x:6,y:40,w:240,h:56,t:"① 发请求前：SELECT 无行",s:"cache 表已建，key 不存在",c:"#fdf3e7",d:"#d9b98a"},
+{id:"a2",x:6,y:112,w:240,h:56,t:"② 远端返回 → INSERT OR REPLACE",s:"写入 (key_hash, message, metadata json)",c:"#eaf1fb",d:"#9db8d9"},
+{id:"a3",x:6,y:184,w:240,h:56,t:"③ 返回 (msg, meta, False)",s:"OpenIE: metadata.cache_hit = False",c:"#f7faf9",d:"#b9c7c3"},
+{id:"ledger1",x:298,y:76,w:184,h:128,t:"账本（NER 一趟 · 累计）",s:"logical_prompt  += prompt_tokens\nlogical_completion += completion\ncache_hit=False → billable 同步 +=\nnum_cache_hit 不动",c:"#f3eefb",d:"#b3a3d9"},
+{id:"b1",x:534,y:40,w:240,h:56,t:"①′ 相同请求：SELECT 命中行",s:"message / metadata 原样读回",c:"#dcebe4",d:"#8fbfa8"},
+{id:"b2",x:534,y:112,w:240,h:56,t:"②′ 不发网络、不写库",s:"cache_hit 置 True 直接返回",c:"#e4f0e8",d:"#8fbfa8"},
+{id:"b3",x:534,y:184,w:240,h:56,t:"③′ 返回 (msg, meta, True)",s:"OpenIE: metadata.cache_hit = True",c:"#f7faf9",d:"#b9c7c3"},
+{id:"ledger2",x:298,y:76,w:184,h:128,t:"账本（命中后）",s:"logical 照常 +=（原请求 token）\nbillable 不增\nnum_cache_hit += 1",c:"#123f39",d:"#123f39",dark:1}
+];
+var ROWS=[["a1","b1"],["a2","b2"],["a3","b3"]];
+var STEPS=[
+{hl:["a1"],t:"第 0 步：第一次，表里还没有这一行",b:"装饰器在库锁内 SELECT，<code>fetchone()</code> 为 None。此时 <code>logical_*</code> 与 <code>billable_*</code> 都还没动——注意计数发生在 OpenIE 收到结果之后，不在 infer 内部。",s:"SELECT message, metadata FROM cache WHERE key = ?\n# row is None"},
+{hl:["a2","a3","ledger1"],t:"第 1 步：远端回来，写库并返回 False",b:"写库用 INSERT OR REPLACE：同一 key 若并发已写过也只是覆盖成相同内容。返回后 OpenIE 把 cache_hit=False 写进 metadata，计数进入 <b>logical 与 billable 两本账</b>。",s:"metadata['cache_hit'] = cache_hit  # False\nbillable_prompt_tokens += prompt_tokens"},
+{hl:["b1","b2"],t:"第 2 步：第二次相同请求，命中行直接返回",b:"SELECT 拿回行后 <code>json.loads(metadata_str)</code> 还原 metadata，第三元置 True。<b>不发网络、不再写库</b>——表行数不变。这就是「相同请求第二次直接走本地缓存、不重复计费」的具体含义。",s:"if row is not None:\n    return message, json.loads(metadata_str), True"},
+{hl:["b3","ledger2"],t:"第 3 步：命中只进 logical，不进 billable",b:"因为 metadata 里存的 token 是<b>原请求</b>的量，logical 照常累加显得「问过」，而 billable 只在 <code>cache_hit</code> 为假时累加。于是进度条上 logical = billable + 命中部分，num_cache_hit 单独报「省了几次」。三本账的分离，全靠这一个布尔。",s:"if metadata.get('cache_hit'): num_cache_hit += 1\nelse: billable_prompt_tokens += prompt_tokens"}
+];
+var svg=document.getElementById("s"),cur=0;
+function el(n,a,t){var e=document.createElementNS(N,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ svg.appendChild(el("text",{x:6,y:26,"class":"lab"},"第一次调用（未命中）"));
+ svg.appendChild(el("text",{x:298,y:62,"class":"lab"},"账本变化"));
+ svg.appendChild(el("text",{x:534,y:26,"class":"lab"},"第二次相同调用（命中）"));
+ var hl=STEPS[cur].hl;
+ CELLS.forEach(function(x){
+   if(x.id==="ledger2"&&hl.indexOf("ledger1")<0&&hl.indexOf("ledger2")<0) return;
+   var g=el("g",{"class":"cell"+(hl.indexOf(x.id)>=0?" hot":" dim")});
+   g.appendChild(el("rect",{x:x.x,y:x.y,width:x.w,height:x.h,rx:7,fill:x.c,stroke:x.d}));
+   var tc=x.dark?"#fff":"#173d37",sc=x.dark?"#cfe3dc":"#7b8f8b";
+   var t=el("text",{x:x.x+10,y:x.y+22,fill:tc});t.textContent=x.t;g.appendChild(t);
+   x.s.split("\n").forEach(function(ln,i){var s=el("text",{x:x.x+10,y:x.y+40+i*13,"class":x.dark?"":"s",fill:sc,"font-size":"9.5"});if(x.dark)s.setAttribute("class","mono");s.textContent=ln;g.appendChild(s)});
+   svg.appendChild(g);
+ });
+ // direction arrows
+ [[246,68,298,120],[482,120,534,68],[246,140,298,140],[482,140,534,140],[246,212,298,184],[482,212,534,212]].forEach(function(a){
+   svg.appendChild(el("path",{d:"M"+a[0]+","+a[1]+" L"+a[2]+","+a[3],"stroke":"#a8c4be","stroke-width":1.4,fill:"none"}));
+ });
+ svg.appendChild(el("text",{x:6,y:290,"font-size":"10.5",fill:"#728182"},"SQLite 表 cache 只有三列：key TEXT PRIMARY KEY / message TEXT / metadata TEXT。cache_hit 不落库，每次现场返回。"));
+ var st=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+st.t+'</div><div style="font-size:11.5px;line-height:1.7">'+st.b+'</div><div class="sym">'+st.s.replace(/&/g,"&amp;").replace(/</g,"&lt;")+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script></body></html>

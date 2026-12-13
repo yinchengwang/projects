@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>cache key_data 里参与哈希的字段</title>
+<!-- viz: project=hipporag_main feature=l-l-m-s-q-lite
+     source: src/hipporag/llm/openai_gpt.py#cache_response
+     kind: struct-layout
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.cell rect{stroke-width:1.3}.cell text{font-size:10.5px;fill:#173d37}.cell .s{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+.cell.hot rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 0 3px rgba(23,107,85,.25))}.cell.dim{opacity:.28}
+.lab{font-size:10.5px;font-weight:700;fill:#3c5250}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:96px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;white-space:pre-wrap}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.7}.note b{color:#5d716e}
+</style></head><body>
+<h2>一次哈希，吃进十一类东西</h2>
+<div class="sub">key_data 先由生成参数归一得到，再逐项盖上 messages 与四个下划线身份字段，最后 json.dumps(sort_keys=True) + SHA256。任一格变了，整行缓存就失效。</div>
+<svg id="s" viewBox="0 0 780 360"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / 4 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>最易漏的两格</b>：<code>_endpoint</code> 取 azure_endpoint 或 llm_base_url（换端点不误命中旧回答）；<code>_provider_class</code> 取完整模块限定名（同一端点换实现类也不共享缓存）。另注意 token 归一键名在哈希阶段写死为 <code>_max_tokens</code>，与真正发请求时的键名无关。</div>
+<script>
+var N="http://www.w3.org/2000/svg";
+var CELLS=[
+{id:"gen",x:6,y:26,w:250,h:52,t:"generate_params（归一后）",s:"model / temperature / seed / _max_tokens",c:"#eaf1fb",d:"#9db8d9"},
+{id:"msg",x:264,y:26,w:250,h:52,t:"messages",s:"role+content 的完整列表",c:"#eaf1fb",d:"#9db8d9"},
+{id:"schema",x:522,y:26,w:250,h:52,t:"_cache_schema = 3",s:"键布局版本，改布局必须升号",c:"#fdf3e7",d:"#d9b98a"},
+{id:"prov",x:6,y:100,w:250,h:52,t:"_provider_class",s:"模块.限定名，如 hipporag.llm.openai_gpt.CacheOpenAI",c:"#e4f0e8",d:"#8fbfa8"},
+{id:"ep",x:264,y:100,w:250,h:52,t:"_endpoint",s:"azure_endpoint or llm_base_url，明文进哈希",c:"#fdf3e7",d:"#d9b98a"},
+{id:"azv",x:522,y:100,w:121,h:52,t:"_azure_api_version",s:"可为 None",c:"#f7faf9",d:"#b9c7c3"},
+{id:"azd",x:651,y:100,w:121,h:52,t:"_azure_chat_deployment",s:"可为 None",c:"#f7faf9",d:"#b9c7c3"},
+{id:"kw",x:86,y:176,w:280,h:52,t:"调用方 kwargs（先并入 gen）",s:"max_new_tokens 等别名先归一再合并",c:"#f3eefb",d:"#b3a3d9"},
+{id:"hash",x:414,y:176,w:280,h:52,t:"SHA256(json.dumps(key_data))",s:"sort_keys=True, default=str",c:"#123f39",d:"#123f39",dark:1}
+];
+var STEPS=[
+{hl:["gen","kw"],t:"第 0 步：底座是归一后的生成参数",b:"<code>normalize_generation_token_params</code> 先把 <code>max_new_tokens / max_completion_tokens / max_output_tokens / max_tokens</code> 四个别名收敛成一个目标键，调用方给多个别名直接 ValueError。归一在哈希之前完成，所以「换个写法传同一个上限」不会产生两份缓存。目标键在这里写死 <code>_max_tokens</code>，只为凑键，不发出去。",s:"key_data = normalize_generation_token_params(gen_params, kwargs, \"_max_tokens\")"},
+{hl:["msg","schema"],t:"第 1 步：盖上消息与 schema 版本",b:"messages 整表进键——system 提示改一个字即失效，这是对的；<code>_cache_schema=3</code> 是布局版本钉，BedrockLLM 的内嵌缓存也用 3、TransformersLLM 用 2，改键构成必须升这个号，否则旧行会被新逻辑误读。",s:"key_data[\"messages\"] = messages\nkey_data[\"_cache_schema\"] = 3"},
+{hl:["prov","ep","azv","azd"],t:"第 2 步：身份三连——实现类、端点、Azure",b:"注意端点是<b>明文</b>进哈希的（不是指纹），只是最终只存哈希值，落盘的 key 不泄漏端点；Azure 两格非 Azure 时是 None，这里只影响键的形状。读代码时别把这四格当成「配置指纹」——它们进的是 LLM 缓存键，不是 index_manifest。",s:"key_data[\"_endpoint\"] = azure_endpoint or llm_base_url\nkey_data[\"_provider_class\"] = f\"{module}.{qualname}\""},
+{hl:["hash"],t:"第 3 步：序列化后 SHA256，64 位十六进制",b:"<code>json.dumps(..., sort_keys=True, default=str)</code> 保证字典顺序无关、不可序列化值降级为字符串；前 2 位十六进制还被拿去拼 key 锁文件名分片（见下一张图）。注意 Template 型的 content 会走 default=str——同一模板实例两次调用键相同，但模板内容若被外部改动，键不会察觉。",s:"key_hash = hashlib.sha256(key_str.encode(\"utf-8\")).hexdigest()"}
+];
+var svg=document.getElementById("s"),cur=0;
+function el(n,a,t){var e=document.createElementNS(N,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ svg.appendChild(el("text",{x:6,y:16,"class":"lab"},"key_data 的构成（按源码写入顺序）"));
+ var hl=STEPS[cur].hl;
+ CELLS.forEach(function(x){
+   var g=el("g",{"class":"cell"+(hl.indexOf(x.id)>=0?" hot":" dim")});
+   g.appendChild(el("rect",{x:x.x,y:x.y,width:x.w,height:x.h,rx:7,fill:x.c,stroke:x.d}));
+   var tc=x.dark?"#fff":"#173d37", sc=x.dark?"#cfe3dc":"#7b8f8b";
+   var t=el("text",{x:x.x+10,y:x.y+23,fill:tc});t.textContent=x.t;g.appendChild(t);
+   var s=el("text",{x:x.x+10,y:x.y+41,"class":"s",fill:sc});s.textContent=x.s;g.appendChild(s);
+   svg.appendChild(g);
+ });
+ svg.appendChild(el("text",{x:6,y:258,"class":"lab"},"不在键里的东西（改了也不会失效）"));
+ ["llm_name 原文（进了 CacheOpenAI 的 generate_params.model 后才算数）","max_retries / timeout / high_throughput（连接层参数）","save_dir（只决定缓存文件落哪，不进键）","api_key（从不进键——同端点换 key 仍命中同一行）"].forEach(function(t,i){
+   svg.appendChild(el("text",{x:14,y:282+i*19,"font-size":"10.5",fill:"#728182"},"· "+t));
+ });
+ var st=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+st.t+'</div><div style="font-size:11.5px;line-height:1.7">'+st.b+'</div><div class="sym">'+st.s.replace(/&/g,"&amp;").replace(/</g,"&lt;")+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script></body></html>
