@@ -332,10 +332,10 @@ vector_fields = (
 
 ## 参考
 
-- [OpenSearch: Disjunction max query](https://docs.opensearch.org/latest/query-dsl/function-score/)：`dis_max` 与 `tie_breaker` 的分数合成语义，是本页取最大值策略的依据。
-- [OpenSearch: k-NN search](https://docs.opensearch.org/latest/query-dsl/specialized/k-nn/)：`k` 与 `num_candidates` 的参数语义，以及内层 filter 的位置要求。
-- [OpenSearch: Multi-match query](https://docs.opensearch.org/latest/query-dsl/multi-match/)：`best_fields`、`operator` 与模糊档位的组合语义。
-- [OpenSearch: Match phrase prefix query](https://docs.opensearch.org/latest/query-dsl/match-phrase-prefix/)：前缀匹配的展开上限与分词要求。
+- [OpenSearch: Disjunction max query](https://docs.opensearch.org/latest/query-dsl/compound/disjunction-max/)：`dis_max` 与 `tie_breaker` 的分数合成语义，是本页取最大值策略的依据。
+- [OpenSearch: k-NN search](https://docs.opensearch.org/latest/query-dsl/specialized/k-nn/)：`k` 与 `num_candidates` 的参数语义，以及内层过滤的位置要求。
+- [OpenSearch: Multi-match query](https://docs.opensearch.org/latest/query-dsl/full-text/multi-match/)：`best_fields`、`operator` 与模糊档位的组合语义。
+- [OpenSearch: Match phrase prefix query](https://docs.opensearch.org/latest/query-dsl/full-text/match-phrase-prefix/)：前缀匹配的展开上限与分词要求。
 - [Python: asyncio.gather](https://docs.python.org/3/library/asyncio-task.html#asyncio.gather)：`return_exceptions=True` 把异常作结果回收，是空间级隔离的实现基础。
 
 ## 与主核 / AI 的关系
