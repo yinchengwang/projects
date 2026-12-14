@@ -65,6 +65,12 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 - **v2 新增**：[`f06-norms-field-length.md`](f06-norms-field-length.md) —— Norms 字段长度因子：text/keyword 默认值、单向合并约束与逐字段相似度
 - **v2 新增**：[`f07-compound-file-cfs.md`](f07-compound-file-cfs.md) —— 复合文件 CFS：小段打包、hybrid 目录按扩展名分派 mmap 与 NIO
 
+- **v2 新增**：[`f08-indexwriter-lucene-bridge.md`](f08-indexwriter-lucene-bridge.md) —— IndexWriter 与 Lucene 对接：配置翻译、写入门面与失败分类
+
+- **v2 新增**：[`f09-settings-parsing-validation.md`](f09-settings-parsing-validation.md) —— 索引 Settings 解析：四层合并、注册表校验与坏配置早拒绝
+
+- **v2 新增**：[`f10-lock-and-file-handle.md`](f10-lock-and-file-handle.md) —— 分片锁、Lucene 写锁与目录工厂的三层防并发与崩溃清理
+
 ## 关键取舍
 
 **源码事实：** `MergePolicyProvider` 的 `INDEX_MERGE_ENABLED`；`OpenSearchConcurrentMergeScheduler.maybeStall` 直接 `return true` 并把限流责任交给 `InternalEngine`；`InternalEngine` 的注释「it is intentional that we never refresh both internal / external together」；`Publication.onPossibleCommitFailure` 的「non-failed nodes do not form a quorum」；`PersistedClusterStateService` 用裸 Lucene 索引存元数据（`TYPE_FIELD_NAME` / `DATA_FIELD_NAME` / `GLOBAL_TYPE_NAME` / `INDEX_TYPE_NAME`）；`ShardsBatchGatewayAllocator` 的 `DEFAULT_SHARD_BATCH_SIZE = 2000`；`TieredMergePolicyProvider.DEFAULT_FLOOR_SEGMENT` 是 16MB 并注明对齐 Lucene PR 14189。

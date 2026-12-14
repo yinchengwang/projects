@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OS IndexWriter 对接分层</title>
+<!-- viz: project=opensearch feature=indexwriter-lucene-bridge
+     source: server/src/main/java/org/opensearch/index/engine/NativeLuceneIndexWriterFactory.java#IndexWriterConfigBuilder
+     source: server/src/main/java/org/opensearch/index/engine/DocumentIndexWriter.java#DocumentIndexWriter
+     kind: arch-layers
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f7faf9;--hot:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;margin-bottom:5px;background:var(--paper)}
+.layer.L3{background:#d8ecdf}.layer.L2{background:#e6f2ea}.layer.L1{background:#f2f7f4}
+.layer.hot{box-shadow:0 0 0 2px var(--hot) inset}.layer.dim{opacity:.45}
+.hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+.tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+.name{font-size:11.5px;font-weight:700;color:#123f39}.desc{font-size:9.5px;color:#7b8f8b}
+.boxes{display:flex;gap:5px;flex-wrap:wrap}
+.bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer}
+.bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+.bx .sm{font-size:8.5px;color:#8a9a98;display:block}.bx.hot .sm{color:#c9e6db}
+.detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.detail .body{font-size:11.5px;line-height:1.7}
+.detail .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:5px}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>从分片到 Lucene 的四层对接</h2>
+<div class="sub">点任一模块，看它负责什么、不负责什么。调用只能自上而下，数据流逐步下沉。</div>
+<div id="layers"></div>
+<div class="detail" id="detail"><div class="body">点上方任一模块查看职责边界。</div></div>
+<div class="note">关键：<b>IndexWriter 由工厂创建、由门面调用</b>，引擎从不直接持有裸 writer —— 这让单 writer 换成父子 writer 组合时不改主线。</div>
+<script>
+var LAYERS=[
+ {tag:"L3",name:"分片与引擎语义",desc:"版本、seqNo、转 translog",boxes:[
+  {id:"shard",label:"IndexShard",sub:"分片门面",title:"IndexShard",body:"面向请求的入口，负责分片状态机与操作许可；写入意图在这里被包装成 Engine.Index。",sym:"applyIndexOperationOnPrimary"},
+  {id:"engine",label:"InternalEngine",sub:"策略与失败分类",title:"InternalEngine",body:"算索引策略、分配序列号、判定文档级/引擎级失败；只通过 DocumentIndexWriter 写。",sym:"indexIntoLucene()"}]},
+ {tag:"L2",name:"配置与写入门面",desc:"把语义翻译成 Lucene 调用",boxes:[
+  {id:"cfg",label:"EngineConfig",sub:"配置源",title:"EngineConfig",body:"持有 analyzer、codec、similarity、mergePolicy、buffer 大小、useCompoundFile 等设置，是配置翻译的输入。",sym:"getAnalyzer() / getCodec()"},
+  {id:"factory",label:"NativeLuceneIndexWriterFactory",sub:"配置翻译",title:"NativeLuceneIndexWriterFactory",body:"IndexWriterConfigBuilder 把 EngineConfig 一项项翻译成 IndexWriterConfig；createWriter 造出 writer。",sym:"buildIndexWriterConfig()"},
+  {id:"iface",label:"DocumentIndexWriter",sub:"写入门面",title:"DocumentIndexWriter",body:"定义 add/softUpdate/commit/rollback 四种以上操作，并继承 RefreshListener；是引擎与 writer 的契约。",sym:"addDocument() / softUpdateDocument()"}]},
+ {tag:"L1",name:"门面实现",desc:"单 writer 或多 writer",boxes:[
+  {id:"ordinary",label:"LuceneIndexWriter",sub:"薄转发",title:"LuceneIndexWriter",body:"默认实现，把四种写入直接转发给裸 IndexWriter。",sym:"indexWriter.addDocument(doc)"},
+  {id:"composite",label:"CompositeIndexWriter",sub:"上下文感知",title:"CompositeIndexWriter",body:"按 criteria 把文档路由到子 writer，refresh 时同步回父 writer；用读写锁保护轮转。",sym:"getGroupingCriteriaForDoc(doc)"}]},
+ {tag:"L0",name:"Lucene 内核",desc:"段、buffer、合并",boxes:[
+  {id:"lucene",label:"IndexWriter",sub:"物理写入",title:"IndexWriter",body:"写倒排表、行存、DocValues，管理 DWPT buffer 与合并线程；OpenSearch 不改这一层。",sym:"org.apache.lucene.index.IndexWriter"}]}
+];
+var boxes={};LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b})});
+var cur=null;
+function render(){
+ var w=document.getElementById('layers');
+ w.innerHTML=LAYERS.map(function(L){
+  var hot=L.boxes.some(function(b){return b.id===cur});
+  return '<div class="layer '+L.tag+(hot?' hot':'')+(cur&&!hot?' dim':'')+'"><div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span></div><div class="boxes">'+L.boxes.map(function(b){return '<span class="bx'+(b.id===cur?' hot':'')+'" data-id="'+b.id+'">'+b.label+'<span class="sm">'+b.sub+'</span></span>'}).join('')+'</div></div>';
+ }).join('');
+ w.querySelectorAll('.bx').forEach(function(el){el.addEventListener('click',function(){cur=el.dataset.id;render();show()})});
+}
+function show(){
+ var d=document.getElementById('detail');
+ if(!cur){d.innerHTML='<div class="body">点上方任一模块查看职责边界。</div>';return}
+ var b=boxes[cur];
+ d.innerHTML='<div class="title">'+b.title+'</div><div class="body">'+b.body+'</div><div class="sym">'+b.sym+'</div>';
+}
+render();show();
+window.__viz={layers:LAYERS,set:function(id){cur=id;render();show()},get:function(){return cur}};
+</script>
+</body>
+</html>
