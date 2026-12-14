@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四张快照并行构建与排序在时间轴上的重叠</title>
+<!-- viz: project=vald feature=snapshot-refresh-watch
+     source: pkg/discoverer/k8s/service/discover.go#refreshSnapshots
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --a:#8fc9b6;--b:#b8dcce;--c:#cfe8de;--wait:#eef4f2;--pub:#f0d9a8;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .lg{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:#5d716e;margin-top:9px}
+  .lg i{display:inline-block;width:13px;height:13px;border-radius:3px;margin-right:4px;vertical-align:-2px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+       padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:74px;font-size:12px;line-height:1.7;margin-top:10px}
+  .detail .t{font-weight:700;color:var(--accent)}
+</style>
+</head>
+<body>
+<h2>一个 tick 内的时间轴</h2>
+<div class="sub">三步：串行建表 → 三段并发排序 → wg.Wait 后发布。三组切片底层数组互不共享，所以原地排序可以重叠。</div>
+<svg id="g" viewBox="0 0 900 310"></svg>
+<div class="lg">
+  <span><i style="background:var(--a)"></i>串行建表</span>
+  <span><i style="background:var(--b)"></i>并发排序</span>
+  <span><i style="background:var(--c)"></i>发布前检查</span>
+  <span><i style="background:var(--pub)"></i>Store 发布</span>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / 3 步</span>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var TMAX=24, PADL=116, PADR=20, TOP=30, ROWH=42;
+var LANES=[
+ {name:"nodes.Range", tasks:[{s:0,e:4,label:"建 nodeByName",cls:"a"}]},
+ {name:"pods.Range", tasks:[{s:4,e:10,label:"填四张表 / metrics / Node 挂载",cls:"a"}]},
+ {name:"g1 podsByNode", tasks:[{s:10,e:18,label:"并发排序 + 补节点",cls:"b"},{s:20,e:22,label:"Store",cls:"pub"}]},
+ {name:"g2 podsByNamespace", tasks:[{s:10,e:17,label:"并发排序",cls:"b"},{s:20,e:22,label:"Store",cls:"pub"}]},
+ {name:"g3 podsByName", tasks:[{s:10,e:16,label:"并发排序",cls:"b"},{s:20,e:22,label:"Store",cls:"pub"}]},
+ {name:"wg.Wait", tasks:[{s:18,e:20,label:"等三组排完",cls:"c"}]}
+];
+var STEPS=[
+ {t:"① 串行建表",d:"nodes.Range 先建 nodeByName，pods.Range 再把每个 Pod 填进四张表。这段必须串行：Pod 要按 NodeName 挂到已建好的节点指针上。",hot:{0:[0],1:[0]}},
+ {t:"② 三段排序重叠",d:"groups 分组切片各自 append、不共享底层数组，三个 goroutine 同时用 byMemoryUsage 原地排序。共享的只有只读的 *Info_Pod 指针，因此不会数据竞争。",hot:{2:[0],3:[0],4:[0]}},
+ {t:"③ wg.Wait 后原子发布",d:"三个 goroutine 都在 wg.Done 前 Store 自己那张表；主流程 wg.Wait 等全部完成才返回。读请求 Load 到的是完整排序后的 map 指针。",hot:{5:[0],2:[1],3:[1],4:[1]}}
+];
+var g=document.getElementById("g"),cur=0;
+function rect(x,y,w,h,fill){var r=document.createElementNS(NS,"rect");r.setAttribute("x",x);r.setAttribute("y",y);r.setAttribute("width",w);r.setAttribute("height",h);r.setAttribute("rx",4);r.setAttribute("fill",fill);g.appendChild(r);return r;}
+function txt(x,y,s,cls){var t=document.createElementNS(NS,"text");t.setAttribute("x",x);t.setAttribute("y",y);t.setAttribute("class",cls||"");t.setAttribute("fill","#1b2f31");t.setAttribute("font-size","11");t.textContent=s;g.appendChild(t);}
+var COLORS={a:"#8fc9b6",b:"#b8dcce",c:"#cfe8de",pub:"#f0d9a8"};
+function draw(){
+ g.innerHTML="";
+ var W=900,usable=W-PADL-PADR;
+ LANES.forEach(function(L,li){
+   var y=TOP+li*ROWH;
+   txt(6,y+18,L.name);
+   txt(PADL,y-6,"0",'muted');
+   L.tasks.forEach(function(tk,ti){
+     var x=PADL+tk.s/TMAX*usable,w=(tk.e-tk.s)/TMAX*usable;
+     var on=STEPS[cur].hot[li]&&STEPS[cur].hot[li].indexOf(ti)>=0;
+     var r=rect(x,y,w,24,on?COLORS[tk.cls]:"#eef4f2");
+     if(on){r.setAttribute("stroke","#176b55");r.setAttribute("stroke-width","2");}
+     txt(x+5,y+16,tk.label);
+   });
+ });
+ [4,8,12,16,20,24].forEach(function(v){txt(PADL+v/TMAX*usable,TOP+LANES.length*ROWH+14,String(v));});
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("detail").innerHTML='<span class="t">'+STEPS[cur].t+'</span><div>'+STEPS[cur].d+'</div>';
+}
+document.getElementById("next").onclick=function(){cur=(cur+1)%STEPS.length;draw();};
+document.getElementById("prev").onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;draw();};
+document.getElementById("reset").onclick=function(){cur=0;draw();};
+draw();
+window.__viz={lanes:LANES.length,steps:STEPS.length};
+</script>
+</body>
+</html>

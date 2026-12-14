@@ -61,6 +61,7 @@ refs:
 - **v2 新增**：[`f09-frozen-geometry.md`](f09-frozen-geometry.md) —— 冻结的几何：维度与连通度写进一行，构造后只读且与所有列共享同一把尺子
 - **v2 新增**：[`f10-metric-reset-push-drain.md`](f10-metric-reset-push-drain.md) —— 度量概念：reset/push/drain 三步一轮，昂贵距离按自持暂存批量结算、满则排空再塞
 - **v2 新增**：[`f11-dot-norm-derived-metrics.md`](f11-dot-norm-derived-metrics.md) —— 内积/角距/欧氏共用点积核，预存范数把每距离算术从 6×D 压到 2×D
+- **v2 新增**：[`f12-shard-rotation-merge.md`](f12-shard-rotation-merge.md) —— 多 shard 索引：shard_set 轮转路由、跨片提交括号与按距离归并
 
 ## 关键取舍
 

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多 shard 层级关系</title>
+<!-- viz: project=usearch feature=shard-rotation-merge
+     source: include/usearch/dense/ram_indexes.hpp#ram_indexes
+     kind: layer-graph
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#a8d5c3;--l2:#8cc7b0;--edge:#9ab8b1;
+    --hot:#d0604f;--hit:#176b55;--dim:#dfe8e5;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge{stroke:var(--edge);stroke-width:1.2;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge.dim{stroke:var(--dim);stroke-width:1}
+  .node rect{fill:#fff;stroke:#8fbfa8;stroke-width:1.3;rx:7}
+  .node.l1 rect{fill:var(--l1)}
+  .node.l2 rect{fill:var(--l2)}
+  .node.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .node.hit rect{fill:var(--hit);stroke:var(--hit);stroke-width:2.6}
+  .node.hit text{fill:#fff}
+  .node text{font-size:9.5px;fill:#14513f;font-family:Consolas,monospace;
+             text-anchor:middle;dominant-baseline:middle;pointer-events:none}
+  .lbl{font-size:9.5px;fill:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>调用方 → 分片塔 → 分片集 → 分片 → 驻留域</h2>
+<div class="sub">分片集持有一组同构分片，塔只负责建片、调度与归并；决定新行落到哪一片的是分片集的路由计数。</div>
+<svg id="cg" viewBox="0 0 760 400"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>红框</b> = 当前步聚焦的层；<b>深绿</b> = 本步真正参与动作的对象。分片内节点 ID 各自从 0 起，互不共享。</div>
+<script>
+var BANDS=[
+ {name:"调用方",y:14,h:58},
+ {name:"塔 ram_indexes",y:82,h:72},
+ {name:"集 shard_set",y:164,h:72},
+ {name:"分片 ram_index",y:246,h:70},
+ {name:"内存域（ForkUnion）",y:326,h:58}
+];
+var NODES=[
+ {id:"caller",label:"insert / search",x:380,y:42,lv:0,w:180},
+ {id:"tower",label:"ram_indexes",x:380,y:112,lv:1,w:190},
+ {id:"set",label:"shard_set",x:380,y:194,lv:2,w:190},
+ {id:"s0",label:"shard[0]",x:140,y:278,lv:3,w:110},
+ {id:"s1",label:"shard[1]",x:360,y:278,lv:3,w:110},
+ {id:"s2",label:"shard[2]",x:580,y:278,lv:3,w:110},
+ {id:"d0",label:"domain 0",x:140,y:352,lv:4,w:110},
+ {id:"d1",label:"domain 1",x:360,y:352,lv:4,w:110},
+ {id:"d2",label:"domain 2",x:580,y:352,lv:4,w:110}
+];
+var EDGES=[
+ {a:"caller",b:"tower"},{a:"tower",b:"set"},
+ {a:"set",b:"s0"},{a:"set",b:"s1"},{a:"set",b:"s2"},
+ {a:"s0",b:"d0"},{a:"s1",b:"d1"},{a:"s2",b:"d2"}
+];
+var STEPS=[
+ {title:"调用方只看见一个索引",body:"insert 与 search 都落在 ram_indexes 上；调用方既不选片，也不解析片内节点 ID。",sym:"ram_indexes::insert / search",hot:["caller"],hit:[],edges:[0]},
+ {title:"塔持有几何与距离核",body:"塔在 emplace 时校验每片 kernel() 与 geometry() 与自己一致，因此所有分片是同构的，结果才能直接互比。",sym:"emplace(memory_domain) → build_()",hot:["tower"],hit:[],edges:[0,1]},
+ {title:"分片集决定路由与可见性",body:"route 用 atomic fetch_add 把累计行数变成下一批的起点；commit_sequence_ 把跨片发布包成读者可重试的括号。",sym:"route(entries) · commit_sequence_",hot:["set"],hit:[],edges:[1,2,3,4]},
+ {title:"开放代的三片各自游走",body:"每一片是独立的 ram_index，自己有水印、发放器、键表与邻居表。节点 0 在三片里都存在，所以归并必须翻译键。",sym:"shard::walk_ · merge_search_results",hot:["s0","s1","s2"],hit:[],edges:[2,3,4,5,6,7]},
+ {title:"分片钉在各自内存域",body:"forkunion_allocator_t{memory_domain} 决定页落在哪颗 NUMA 上；pick_home_shard_ 让线程从本地片开始 drain。下一页讲这个绑定。",sym:"forkunion_allocator_t{memory_domain}",hot:["d0","d1","d2"],hit:[],edges:[5,6,7]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function find(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],hot={},edgeHot={};
+ (s.hot||[]).forEach(function(k){hot[k]=true;});
+ (s.edges||[]).forEach(function(i){edgeHot[i]=true;});
+ BANDS.forEach(function(b){
+   svg.appendChild(el("rect",{x:20,y:b.y,width:720,height:b.h,rx:8,"class":"band"}));
+   svg.appendChild(el("text",{x:30,y:b.y+15,"class":"band-lab"},b.name));
+ });
+ EDGES.forEach(function(e,i){
+   var a=find(e.a),b=find(e.b);
+   svg.appendChild(el("line",{x1:a.x,y1:a.y+18,x2:b.x,y2:b.y-18,
+     "class":"edge"+(edgeHot[i]?" hot":"")}));
+ });
+ NODES.forEach(function(n){
+   var cls="node lv"+n.lv+(hot[n.id]?" hot":"");
+   var g=el("g",{"class":cls});
+   g.appendChild(el("rect",{x:n.x-n.w/2,y:n.y-16,width:n.w,height:32,rx:7}));
+   g.appendChild(el("text",{x:n.x,y:n.y},n.label));
+   svg.appendChild(g);
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

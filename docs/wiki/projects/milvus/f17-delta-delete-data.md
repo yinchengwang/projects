@@ -85,7 +85,7 @@ Go 侧只负责把主键和时间戳搬到 CGO 边界：`LoadDeltaData` 用 `Par
 
 ### parquet 格式的两列 Arrow
 
-`MultiFieldDeltalogStreamWriter.GetRecordWriter` 用 `ArrowTypeForField` 按主键类型造 `pk` 列类型（Int64 或 String），配一个 Int64 的 `ts` 列，`newMultiFieldDeltalogWriter` 用 `NewRecordBuilder` 逐行 append 主键与时间戳。`writeDeltalogHeaders` 先写 `MagicNumber`，再写描述事件（extras 里加 `version=MultiField`），然后写删除事件头与 `deleteEventData`。读端 `supportMultiFieldFormat` 正是靠描述事件里这个 `version` extra 来认格式——格式标记写在文件头，不靠扩展名猜。
+`MultiFieldDeltalogStreamWriter.GetRecordWriter` 用 `ArrowTypeForField` 按主键类型造 `pk` 列类型（Int64 或 String），配一个 Int64 的 `ts` 列，`newDeltalogMultiFieldWriter` 用 `NewRecordBuilder` 逐行 append 主键与时间戳。`writeDeltalogHeaders` 先写 `MagicNumber`，再写描述事件（extras 里加 `version=MultiField`），然后写删除事件头与 `deleteEventData`。读端 `supportMultiFieldFormat` 正是靠描述事件里这个 `version` extra 来认格式——格式标记写在文件头，不靠扩展名猜。
 
 ### DeletedRecord 的三份内部结构
 
@@ -97,7 +97,7 @@ C++ 侧 `DeletedRecord` 同时维护三样东西：`deleted_lists_`（`SortedDel
 
 ### 第一步：删除请求变成 DeleteData
 
-删除从消息流进入查询节点，被整理成一个或多个 `DeleteData`（持 `Pks`/`Tss`/`RowCount`）。delegator 的 `forwardStreamingDeletion` 按配置选转发策略：`StreamingForwardPolicyBF` 走 `forwardStreamingByBF`，先用 Bloom Filter 把主键筛到命中的段，再只给这些段下发删除；`StreamingForwardPolicyDirect` 走 `forwardStreamDirect`，按分区分组后把整批删除广播给该分区的所有段。前者省网络与计算，后者省 BF 判定的延迟——策略由 `QueryNodeCfg.StreamingDeltaForwardPolicy` 决定，代码里还留着注释说"size too large 时转 direct"是待做项。
+删除从消息流进入查询节点，被整理成一个或多个 `DeleteData`（持 `Pks`/`Tss`/`RowCount`）。delegator 的 `forwardStreamingDeletion` 按配置选转发策略：`StreamingForwardPolicyBF` 走 `forwardStreamingByBF`，先用 Bloom Filter 把主键筛到命中的段，再只给这些段下发删除；`StreamingForwardPolicyDirect` 走 `forwardStreamingDirect`，按分区分组后把整批删除广播给该分区的所有段。前者省网络与计算，后者省 BF 判定的延迟——策略由 `QueryNodeCfg.StreamingDeltaForwardPolicy` 决定，代码里还留着注释说"size too large 时转 direct"是待做项。
 
 ### 第二步：BF 命中矩阵按段拆删除
 

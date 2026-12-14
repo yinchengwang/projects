@@ -63,7 +63,7 @@ Upsert 走同一套入口：`UpsertTask.PreExecute` 先做自己的 FieldOp 与�
 
 ### ValidateUtil：四个开关加一个字段集合
 
-`ValidateUtil` 的字段是 `checkNAN`、`checkMaxLen`、`checkOverflow`、`checkMaxCap` 四个布尔，以及 `storedFields`（`typeutil.Set[string]`）。`ValidateOption` 是 `func(*ValidateUtil)`，每个 `WithXxxCheck` 只翻转一个布尔。`WithStoredFields` 是给 partial update 用的：它标注哪些字段是读回来的旧值，避免新加的 JSON 深度检查把"写入时合法、现在被制度判超深"的旧文档也判失败。这个细节说明校验器会随时间演进，但旧数据不该被新规则追溯处罚。
+`ValidateUtil` 的字段是 `checkNAN`、`checkMaxLen`、`checkOverflow`、`checkMaxCap` 四个布尔，以及 `storedFields`（`typeutil.Set[string]`）。`ValidateOption` 是 `func(*ValidateUtil)`，每个 `With...Check` 选项只翻转一个布尔。`WithStoredFields` 是给 partial update 用的：它标注哪些字段是读回来的旧值，避免新加的 JSON 深度检查把"写入时合法、现在被制度判超深"的旧文档也判失败。这个细节说明校验器会随时间演进，但旧数据不该被新规则追溯处罚。
 
 ### schemaInfo 与 SchemaHelper
 
@@ -119,7 +119,7 @@ Upsert 走同一套入口：`UpsertTask.PreExecute` 先做自己的 FieldOp 与�
 
 ### 第八步：行数与维度的最终对齐
 
-`CheckAligned` 是维度检查的落地点。向量字段用 `GetDim(fieldSchema)` 取 schema 维度，与实际 `field.GetVectors().Dim` 比较，不等报 "the dim (%d) of field data(%s) is not equal to schema dim (%d)"；再用 `funcutil.GetNumRowsOfFloatVectorField` 等按数据字节数反推行数，与 `numRows`（nullable 时按有效行数）比较，不等报 "the num_rows (%d) of field (%s) is not equal to passed num_rows (%d)"。`GetExpectedVectorRows` 的可空分支让"5 行里 3 行有效"的向量列按 3 行算字节，这正是可空向量紧凑布局与检查器之间的契约。
+`CheckAligned` 是维度检查的落地点。向量字段用 `GetDim(fieldSchema)` 取 schema 维度，与实际 `field.GetVectors().Dim` 比较，不等报 "the dim (%d) of field data(%s) is not equal to schema dim (%d)"；再用 `funcutil.GetNumRowsOfFloatVectorField` 等按数据字节数反推行数，与 `numRows`（nullable 时按有效行数）比较，不等报 "the num_rows (%d) of field (%s) is not equal to passed num_rows (%d)"。`CheckAligned` 内部闭包 `getExpectedVectorRows` 的可空分支让"5 行里 3 行有效"的向量列按 3 行算字节，这正是可空向量紧凑布局与检查器之间的契约。
 
 ### 第九步：消息体积上限
 

@@ -85,7 +85,7 @@ Milvus 的段数据不可变（见 f13/f16/f17），没有原地修改的物理�
 
 ### UpsertMsg：一条逻辑写拆成两条物理消息
 
-`UpsertMsg` 内的 `InsertMsg` 是 `ColumnBased` 版本（`msgpb.InsertDataVersion_ColumnBased`），`FieldsData` 指向请求字段（partial 时先指向原始窄字段，合并后指向 `insertFieldData`）；`DeleteMsg` 的 `PrimaryKeys` 指向 `deletePKs`、`NumRows` 按其大小设置。两条消息的 `Base` 都带 `WithMsgType(Insert/Delete)` 与 source ID。这个结构让下游 msgstream 能像处理普通插入/删除一样处理 upsert，无须为 upsert 单独开一条消费路径。
+`UpsertMsg` 内的 `InsertMsg` 是 ColumnBased 版本（`InsertDataVersion_ColumnBased`），`FieldsData` 指向请求字段（partial 时先指向原始窄字段，合并后指向 `insertFieldData`）；`DeleteMsg` 的 `PrimaryKeys` 指向 `deletePKs`、`NumRows` 按其大小设置。两条消息的 `Base` 都带 `WithMsgType(Insert/Delete)` 与 source ID。这个结构让下游 msgstream 能像处理普通插入/删除一样处理 upsert，无须为 upsert 单独开一条消费路径。
 
 ### PrepareResultFieldData：按旧行结果开目标列
 
@@ -93,7 +93,7 @@ Milvus 的段数据不可变（见 f13/f16/f17），没有原地修改的物理�
 
 ### DeleteMVCC 测试揭示的版本模型
 
-`DeletedRecordTest.cpp` 的 `DeleteMVCC` 测试构造一个主键的多版本历史：版本 i 在 `ts=10*(i+1)` 插入，下一个版本的 upsert 在同一个 ts 删除所有更早版本。`LoadPush` 一次性回放这批删除后，`QueryDeletedRows` 在多个查询时间戳下验证"版本 i 仅在其后继版本的删除时间 ≤ 查询时间时才不可见"。这印证了前面的模型：upsert 的每个版本都是一次"删旧+插新"，删除标记带着 successor 的时间戳，查询按时间戳决定看到哪个版本。
+`DeletedRecordTest.cpp` 里的 `DeleteMVCC` 测试构造一个主键的多版本历史：版本 i 在 `ts=10*(i+1)` 插入，下一个版本的 upsert 在同一个 ts 删除所有更早版本。`LoadPush` 一次性回放这批删除后，`QueryDeletedRows` 在多个查询时间戳下验证"版本 i 仅在其后继版本的删除时间 ≤ 查询时间时才不可见"。这印证了前面的模型：upsert 的每个版本都是一次"删旧+插新"，删除标记带着 successor 的时间戳，查询按时间戳决定看到哪个版本。
 
 <figure class="wiki-viz" data-viz="milvus-upsert-path-choice" data-kind="flow-chart" data-title="全行写入与部分更新的路径选择：有无主键、是否带 FieldOp、主键是否已存在决定走哪条分支"></figure>
 
@@ -101,7 +101,7 @@ Milvus 的段数据不可变（见 f13/f16/f17），没有原地修改的物理�
 
 ### 第一步：PreExecute 做入口校验与计划解析
 
-`UpsertTask.PreExecute` 先 `validateAndNormalizeFieldDataValidData`，取集合 ID 与 schema，核对 `schemaTimestamp` 是否匹配（不匹配报 `ErrCollectionSchemaMisMatch`），再 `resolveFieldPartialUpdateOps` 解析字段操作计划——非 REPLACE 操作会把请求隐式提升为 partial update。接着 `validateWriteCondition`（条件写的字段必须是普通整型、不能是主键/分区键/动态字段）、`CheckDuplicatePkExist`（同一批里不允许重复主键）。这一步把"这单能不能做、按什么规则做"全部定下来。
+`UpsertTask.PreExecute` 先 `validateAndNormalizeFieldDataValidData`，取集合 ID 与 schema，核对 `schemaTimestamp` 是否匹配（不匹配报 `ErrCollectionSchemaMismatch`），再 `resolveFieldPartialUpdateOps` 解析字段操作计划——非 REPLACE 操作会把请求隐式提升为 partial update。接着 `validateWriteCondition`（条件写的字段必须是普通整型、不能是主键/分区键/动态字段）、`CheckDuplicatePkExist`（同一批里不允许重复主键）。这一步把"这单能不能做、按什么规则做"全部定下来。
 
 ### 第二步：构造 UpsertMsg 并初始化 partial 状态
 

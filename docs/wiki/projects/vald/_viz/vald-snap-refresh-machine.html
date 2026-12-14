@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>refreshSnapshots：从 watch 状态到四张快照发布</title>
+<!-- viz: project=vald feature=snapshot-refresh-watch
+     source: pkg/discoverer/k8s/service/discover.go#refreshSnapshots
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --idle:#eef4f2;--active:#b8dcce;--done:#8fc9b6;--hot:#f3b8ac;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .stage{display:flex;gap:5px;margin-bottom:14px;flex-wrap:wrap}
+  .box{flex:1;min-width:120px;border:1px solid #c9dcd6;border-radius:7px;padding:8px 9px;
+       background:var(--idle);transition:background .2s}
+  .box .n{font-size:10px;color:var(--muted)}
+  .box .t{font-weight:600;font-size:12px}
+  .box.active{background:var(--active);box-shadow:inset 0 0 0 2px var(--accent)}
+  .box.done{background:var(--done)}
+  .ptr{border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:10px 12px;
+       margin-bottom:12px;font-size:12px;line-height:1.8}
+  .ptr .tag{display:inline-block;border-radius:4px;padding:1px 7px;margin-right:6px;
+       font-size:11px;font-weight:600;color:#fff}
+  .old{background:#7ba698}.new{background:var(--accent)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+       padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7;margin-top:10px}
+  .detail .k{font-weight:700;color:var(--accent)}
+  .note{color:var(--muted);font-size:11px;margin-top:9px}
+</style>
+</head>
+<body>
+<h2>refreshSnapshots 的六步推进</h2>
+<div class="sub">点「下一步」看每 tick 如何全量重建、并发排序、再原子换指针。读请求全程只看旧指针，直到发布完成。</div>
+<div class="stage" id="stage"></div>
+<div class="ptr" id="ptr"></div>
+<div class="controls">
+  <button class="primary" id="next">下一步</button>
+  <button id="reset">重置</button>
+  <span id="counter"></span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">watch 事件只改内部 sync.Map；对外快照是 atomic.Pointer，Store 一次即整体替换。</div>
+<script>
+var STEPS=[
+ {t:"watch 镜像",n:"阶段 0 · 内部 map",
+  d:"listSyncController 的回调把 Pod/Node/Metrics 列表镜像进内部 sync.Map：先 Store 新条目，再 Delete 已消失的键。对外快照纹丝不动。"},
+ {t:"建空表",n:"阶段 1 · refreshSnapshots",
+  d:"tick 到来，refreshSnapshots make 出四张全新 map：podsByNode、podsByNamespace、podsByName、nodeByName。旧指针仍指向上一版快照。"},
+ {t:"建节点",n:"阶段 2 · nodes.Range",
+  d:"遍历 d.nodes 构造 Info_Node：地址、Limit/Request（capacity−remain）、metrics Usage，Pods 初始化为空但非 nil。nodeByName 先建好，供 Pod 挂载。"},
+ {t:"填 Pod 表",n:"阶段 3 · pods.Range",
+  d:"构造 Info_Pod，按 namespace 校验后挂 metrics，按 NodeName 挂节点指针；同一个 pi 被 append 进三张 Pod 表的独立分组切片。"},
+ {t:"并发排序",n:"阶段 4 · 三个 goroutine",
+  d:"三张表各由一个 goroutine 用 byMemoryUsage 升序原地排序，分组切片互不共享底层数组。wg.Wait 等全部排完。"},
+ {t:"原子发布",n:"阶段 5 · Store 新指针",
+  d:"三个 atomic.Pointer.Store 把新 map 发布出去。此后进来的读请求 Load 到新指针；此前进来的仍拿旧指针，直到请求结束。快照发布后只读。"}
+];
+var stage=document.getElementById("stage"), detail=document.getElementById("detail"),
+    ptr=document.getElementById("ptr"), counter=document.getElementById("counter"), cur=0;
+STEPS.forEach(function(s,i){
+  var b=document.createElement("div");b.className="box";b.id="box"+i;
+  b.innerHTML='<div class="n">'+s.n+'</div><div class="t">'+s.t+'</div>';
+  b.addEventListener("click",function(){cur=i;render();});
+  stage.appendChild(b);
+});
+function render(){
+  for(var i=0;i<STEPS.length;i++){
+    var b=document.getElementById("box"+i);
+    b.className="box"+(i===cur?" active":(i<cur?" done":""));
+  }
+  var s=STEPS[cur];
+  detail.innerHTML='<span class="k">'+s.n+'</span><div>'+s.d+'</div>';
+  var published=cur>=5;
+  ptr.innerHTML='<span class="tag old">旧指针</span>'+
+    'podsByNode / podsByNamespace / podsByName / nodeByName'+
+    (published?'<br><span class="tag new">新指针</span>四张新表已 Store，读请求下一秒就看到新快照':
+      '<br><span class="tag" style="background:#7ba698">仍在发布前</span>读请求此刻只 Load 到旧快照');
+  counter.textContent="步骤 "+(cur+1)+" / "+STEPS.length;
+}
+document.getElementById("next").addEventListener("click",function(){cur=(cur+1)%STEPS.length;render();});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS.length,current:cur};
+</script>
+</body>
+</html>

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>K8s API 到 discoverer 到 gateway 客户端的层次图</title>
+<!-- viz: project=vald feature=snapshot-refresh-watch
+     source: pkg/discoverer/k8s/service/discover.go#listControllers
+     kind: arch-layers -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .layer{border:1px solid var(--line);border-radius:8px;padding:9px 11px;margin-bottom:7px;
+         display:flex;align-items:center;gap:11px;transition:box-shadow .15s}
+  .layer .tag{font-size:10px;font-weight:700;color:#fff;background:var(--accent);
+       border-radius:4px;padding:2px 6px;min-width:26px;text-align:center}
+  .layer .nm{font-weight:600;font-size:12.5px;min-width:104px}
+  .boxes{display:flex;gap:6px;flex-wrap:wrap;flex:1}
+  .bx{border:1px solid #c9dcd6;border-radius:6px;padding:5px 9px;font-size:11px;
+      background:#fff;cursor:pointer;transition:background .15s}
+  .bx:hover{background:#dff0e8}
+  .bx.hot{background:var(--l0)}
+  .arrow{text-align:center;color:var(--muted);font-size:10px;margin:1px 0 4px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:82px;font-size:12px;line-height:1.7;margin-top:8px}
+  .detail .t{font-weight:700;color:var(--accent);font-size:12.5px}
+  .detail .m{color:var(--muted);font-size:11px;margin:2px 0 4px}
+  .note{color:var(--muted);font-size:11px;margin-top:9px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>从 K8s watch 到读请求的四层</h2>
+<div class="sub">点任一模块看职责。注意「watch 写内部 map」与「读只读发布快照」两条路径只在 refreshSnapshots 相交。</div>
+<div id="root"></div>
+<div class="detail" id="detail"></div>
+<div class="note">调用方向自上而下；但数据流方向是 L0 事件 → L1 内部 map → L2 快照 → L3 响应。关键：L3 从不直接读 L1。</div>
+<script>
+var LAYERS=[
+ {tag:"L3",nm:"读请求侧",cls:"l3",boxes:[
+   {id:"gw",t:"gateway 客户端",m:"L3 · 只读已发布快照",d:"discoverer 客户端用 discoverNodes / compareNodeMemory 按内存再排序，网关 RangeConcurrent 拿到地址后广播 RPC。它从不读内部 sync.Map。",hot:false},
+   {id:"grpc",t:"discoverer gRPC",m:"L3 · singleflight + 错误映射",d:"server.Pods/Nodes 用 singleflightKey 合并同键并发请求，GetPods/GetNodes 只读 atomic.Pointer；wrapDiscoverError 把 NotFound / Unavailable 分开。",hot:false}
+ ]},
+ {tag:"L2",nm:"快照发布",cls:"l2",boxes:[
+   {id:"snap",t:"atomic.Pointer 快照",m:"L2 · 发布后只读",d:"podsByNode / podsByNamespace / podsByName / nodeByName / svcsByName 五个指针，Store 一次整体替换；读请求 Load 到的 map 永不再改。",hot:true},
+   {id:"resp",t:"responsePod / responseNode",m:"L2 · 响应专用拷贝",d:"共享快照不能原地改。responsePod 把 Node 换成 responseNode 的拷贝并丢掉递归 Pod 列表，排序只作用在响应切片。",hot:false}
+ ]},
+ {tag:"L1",nm:"内部可变状态",cls:"l1",boxes:[
+   {id:"map",t:"四张 sync.Map",m:"L1 · 只由 watch 改写",d:"pods / nodes / podMetrics / nodeMetrics 是 watch 镜像的目标；读路径完全不碰它们。",hot:true},
+   {id:"conv",t:"转换层",m:"L1 · listSyncController",d:"podsByAppName / toNodes / toPodMetricsMap / toNodeMetricsMap 把 K8s 列表压成领域模型，syncOnReconcile 先 Store 新条目再 Delete 陈旧键。",hot:false},
+   {id:"tick",t:"refreshSnapshots",m:"L1 · 每 tick 全量重建",d:"Start 的 ticker 每 csd 触发一次，全量重建四张表、三个 goroutine 并发排序，再 Store 新指针。这是两条路径的唯一交点。",hot:true}
+ ]},
+ {tag:"L0",nm:"K8s API",cls:"l0",boxes:[
+   {id:"api",t:"list reconciler ×4",m:"L0 · watch 四类资源",d:"Pod / Node / PodMetrics / NodeMetrics 各一个 list reconciler；Node 与 NodeMetrics 的 namespace 为空（集群级），Pod 两类限定 d.namespace。",hot:false}
+ ]}
+];
+var root=document.getElementById("root"), detail=document.getElementById("detail");
+LAYERS.forEach(function(L,li){
+  if(li>0){var a=document.createElement("div");a.className="arrow";a.textContent="↓ 事件向上汇聚 / 读请求向下只到 L2 快照";root.appendChild(a);}
+  var row=document.createElement("div");row.className="layer";
+  row.innerHTML='<span class="tag">'+L.tag+'</span><span class="nm">'+L.nm+'</span>';
+  var bx=document.createElement("div");bx.className="boxes";
+  L.boxes.forEach(function(b){
+    var e=document.createElement("div");e.className="bx"+(b.hot?" hot":"");e.textContent=b.t;
+    e.addEventListener("click",function(){detail.innerHTML='<div class="t">'+b.t+'</div><div class="m">'+b.m+'</div><div>'+b.d+'</div>';});
+    bx.appendChild(e);
+  });
+  row.appendChild(bx);root.appendChild(row);
+});
+detail.innerHTML='<div class="t">点任一模块</div><div>看它在分层中的位置与职责边界。</div>';
+window.__viz={layers:LAYERS.length};
+</script>
+</body>
+</html>

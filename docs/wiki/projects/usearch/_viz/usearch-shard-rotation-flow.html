@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>轮转插入分叉流程</title>
+<!-- viz: project=usearch feature=shard-rotation-merge
+     source: include/usearch/utilities/ram_shards.hpp#split_batch_into_shards
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>轮转指针推进、满片跳过与开新代</h2>
+<div class="sub">起点来自累计路由行数的取模；某片满了就试下一片，整代满了才开新的一代。</div>
+<svg id="flow" viewBox="0 0 760 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>菱形</b> = 判定；两条出边标了条件。<b>关键</b>：整代全满才会开新代，单片满只是把这一行让给下一片。</div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:380,y:26,w:180,h:30,text:"新行进入 / 批切分"},
+ {id:"route",kind:"box",x:380,y:80,w:220,h:38,text:"route(n) → 累计路由数"},
+ {id:"first",kind:"box",x:380,y:142,w:240,h:38,text:"起点 = routed % width"},
+ {id:"claim",kind:"dec",x:380,y:208,w:240,h:40,text:"当前片 claim(1) 成功？"},
+ {id:"next",kind:"box",x:150,y:274,w:170,h:36,text:"试下一片（probe+1）"},
+ {id:"full",kind:"dec",x:380,y:282,w:240,h:44,text:"整代都满？"},
+ {id:"open",kind:"box",x:600,y:352,w:150,h:38,text:"open_shard_generation_"},
+ {id:"place",kind:"term",x:380,y:374,w:200,h:34,text:"写入目标片并等轮发布"},
+ {id:"err",kind:"term",x:110,y:374,w:150,h:34,text:"返回其它错误"}
+];
+var EDGES=[
+ {a:"start",b:"route",label:"",kind:"",step:0},
+ {a:"route",b:"first",label:"fetch_add",kind:"yes",step:1},
+ {a:"first",b:"claim",label:"取模",kind:"yes",step:2},
+ {a:"claim",b:"place",label:"成功",kind:"yes",step:3},
+ {a:"claim",b:"next",label:"overflow",kind:"no",step:3},
+ {a:"next",b:"full",label:"probe == width",kind:"no",step:4},
+ {a:"claim",b:"err",label:"其它错误",kind:"no",step:5},
+ {a:"full",b:"open",label:"是",kind:"yes",step:4},
+ {a:"full",b:"place",label:"否：回到起点",kind:"no",step:4},
+ {a:"open",b:"claim",label:"新一代",kind:"yes",step:5}
+];
+var STEPS=[
+ {title:"入口：单条插入或批切分",body:"两条路径都先拿到累计路由数：单条插入 route(1)，批切分 route(batch_entries)。这个数决定这一组的起点片。",sym:"shards_.route(1) / route(entries)",nodes:["start"]},
+ {title:"轮转基数来自一次原子加法",body:"route 对 routed_entries_ 做 fetch_add，返回旧值。连续很多小批时旧值不断累加，起点不会每批回到第 0 片。",sym:"routed_entries_.fetch_add(entries)",nodes:["route"]},
+ {title:"取模得到起点片",body:"起点 = 路由基数对开放代宽度取模；批内第 i 行落在 (starting_shard + i) % width。哈希不在这一层。",sym:"starting_shard = route(entries) % width",nodes:["first"]},
+ {title:"逐片尝试容量声明",body:"从起点片开始 claim(1)。拿到就结束探测；遇到 overflow_k 说明该片已满，让给下一片；其它错误立即返回。",sym:"shard_index->claim(1)",nodes:["claim"]},
+ {title:"全代满才开新代",body:"所有片都返回 overflow_k，才调 open_shard_generation_ 按同一组内存域再开一代；否则只是跳过满片，换下一片继续。",sym:"open_shard_generation_(open, build_shard_)",nodes:["next","full","open"]},
+ {title:"落位并跨片提交",body:"拿到 ID 区间后写键、游走接线、等轮发布；若批跨多片用 begin_commit 与 end_commit 包住 publish_，读者不会看到半批。",sym:"assign_key_ → wire_ → await_turn_ → publish_",nodes:["place","err"]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function find(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],curNodes={};(s.nodes||[]).forEach(function(k){curNodes[k]=true;});
+ var hotEdges={};EDGES.forEach(function(e,i){if(e.step===cur)hotEdges[i]=true;});
+ EDGES.forEach(function(e,i){
+   var a=find(e.a),b=find(e.b);
+   svg.appendChild(el("line",{x1:a.x,y1:a.y+a.h/2,x2:b.x,y2:b.y-b.h/2,
+     "class":"edge"+(hotEdges[i]?" hot":"")}));
+   if(e.label)svg.appendChild(el("text",{x:(a.x+b.x)/2+4,y:(a.y+b.y)/2,
+     "class":"edge-lab "+e.kind},e.label));
+ });
+ NODES.forEach(function(n){
+   var cls="n-"+n.kind+(curNodes[n.id]?" n-cur":"");
+   var g=el("g",{"class":cls});
+   g.appendChild(el("rect",{x:n.x-n.w/2,y:n.y-n.h/2,width:n.w,height:n.h,rx:n.kind==="term"?14:n.kind==="dec"?3:6}));
+   g.appendChild(el("text",{x:n.x,y:n.y+4,"text-anchor":"middle"},n.text));
+   svg.appendChild(g);
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

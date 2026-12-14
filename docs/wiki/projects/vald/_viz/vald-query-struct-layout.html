@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>podsByNode / podsByNamespace / podsByName 三层 map 的布局</title>
+<!-- viz: project=vald feature=snapshot-query-copy-boundary
+     source: pkg/discoverer/k8s/service/discover.go#GetPods
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--shared:#f5d9c9;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .row{border:1px solid #c9dcd6;border-radius:7px;padding:8px 10px;margin-bottom:8px;background:var(--paper)}
+  .row .hd{font-weight:700;font-size:12px;color:var(--accent);margin-bottom:6px}
+  .cells{display:flex;gap:5px;flex-wrap:wrap}
+  .cell{border:1px solid #b8ccc6;border-radius:5px;padding:5px 9px;font-size:11px;background:var(--field);cursor:pointer}
+  .cell.alt{background:var(--field-alt)}
+  .cell.shared{background:var(--shared)}
+  .cell:hover{outline:2px solid var(--accent);outline-offset:-2px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:80px;font-size:12px;line-height:1.7;margin-top:8px}
+  .detail .k{font-weight:700;color:var(--accent)}
+  .lg{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:#5d716e;margin-top:9px}
+  .lg i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:4px;vertical-align:-2px}
+</style>
+</head>
+<body>
+<h2>三张 Pod 表 + 两张 leaf 表的布局</h2>
+<div class="sub">点任一层看它的键路径。橙色的叶子里装的是同一批共享 *Info_Pod 指针，四张表只是索引维度不同。</div>
+<div id="root"></div>
+<div class="detail" id="detail"></div>
+<div class="lg">
+  <span><i style="background:var(--field)"></i>第一级索引键</span>
+  <span><i style="background:var(--field-alt)"></i>中间/叶子分组</span>
+  <span><i style="background:var(--shared)"></i>共享 *Info_Pod</span>
+</div>
+<script>
+var ROWS=[
+ {n:"podsByNode",k:"node → namespace → name → []pod",cells:[
+   {t:"node-a",c:"",d:"第一层按节点名索引。GetPods 带 node 条件时先进这里，范围从全集群收窄到一个节点。"},
+   {t:"namespace=vald",c:"alt",d:"第二层按命名空间。node + namespace 同时给定时，直接 podsByNode[node][namespace]，不再查全局 namespace 表。"},
+   {t:"name=agent",c:"alt",d:"第三层按应用名，叶子是按内存升序的 []*Info_Pod。"},
+   {t:"[]*Info_Pod",c:"shared",d:"叶子切片里的每个元素是指向共享快照 Pod 的指针，四张表都指向同一批对象。"}
+ ]},
+ {n:"podsByNamespace",k:"namespace → name → []pod",cells:[
+   {t:"namespace=vald",c:"",d:"第一层按命名空间。只给 namespace 时从全局 podsByNamespace 进入。"},
+   {t:"name=agent",c:"alt",d:"第二层按应用名，叶子同样是按 usage 升序的分组切片。"},
+   {t:"[]*Info_Pod",c:"shared",d:"同一批 Pod 指针，与 podsByNode 共享对象、不共享切片底层数组。"}
+ ]},
+ {n:"podsByName",k:"name → []pod",cells:[
+   {t:"name=agent",c:"",d:"最扁平的一张表：只给 name 时直接命中，分组已按 usage 有序，查询不再排序。"},
+   {t:"[]*Info_Pod",c:"shared",d:"同一个应用可能跨多个 namespace 与节点，这里把它们的 Pod 指针聚在一个切片里。"}
+ ]},
+ {n:"nodeByName / svcsByName",k:"node → *Info_Node ; name → *Info_Service",cells:[
+   {t:"*Info_Node",c:"alt",d:"节点快照，Pods 字段是非 nil 空占位；每个 Pod 的 Node 字段也指向它，所以响应里必须 responseNode 拷贝。"},
+   {t:"*Info_Service",c:"alt",d:"服务是 leaf，没有会被响应改写的可变字段，GetServices 直接返回共享指针。"}
+ ]}
+];
+var root=document.getElementById("root"),detail=document.getElementById("detail");
+ROWS.forEach(function(r){
+ var row=document.createElement("div");row.className="row";
+ row.innerHTML='<div class="hd">'+r.n+'　<span style="color:#728182;font-weight:400;font-size:11px">'+r.k+'</span></div>';
+ var cs=document.createElement("div");cs.className="cells";
+ r.cells.forEach(function(c){
+   var e=document.createElement("div");e.className="cell "+c.c;e.textContent=c.t;
+   e.addEventListener("click",function(){detail.innerHTML='<span class="k">'+r.n+' · '+c.t+'</span><div>'+c.d+'</div>';});
+   cs.appendChild(e);
+ });
+ row.appendChild(cs);root.appendChild(row);
+});
+detail.innerHTML='<span class="k">点任一层</span><div>看它如何为组合过滤逐级收窄查询范围。</div>';
+window.__viz={rows:ROWS.length};
+</script>
+</body>
+</html>

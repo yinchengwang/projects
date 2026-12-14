@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨分片查询时序</title>
+<!-- viz: project=usearch feature=shard-rotation-merge
+     source: include/usearch/dense/ram_indexes.hpp#search_
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--back:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次跨分片查询：散开 → 各片走图 → 按距离归并</h2>
+<div class="sub">各分片内部节点 ID 都是 0 起；归并时用本片键表把 ID 翻译成调用方键，才能放进同一份榜单。</div>
+<svg id="seq" viewBox="0 0 760 420">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>实线</b> = 调用或快照；<b>红色虚线</b> = 结果回流。每片只回流自己的升序 top-k，归并时按距离重排而不是按片号拼接。</div>
+<script>
+var ACTORS=[{id:"u",label:"调用方",x:70},{id:"ix",label:"ram_indexes",x:250},{id:"ss",label:"shard_set",x:420},{id:"sa",label:"shard A",x:575},{id:"sb",label:"shard B",x:705}];
+var MSGS=[
+ {n:1,from:"u",to:"ix",label:"search(q, k)",y:70,hot:true},
+ {n:2,from:"ix",to:"ss",label:"snapshot_(traversal)",y:118,hot:true},
+ {n:3,from:"ss",to:"ix",label:"[2, 5] 两片水印",y:162,back:true},
+ {n:4,from:"ix",to:"sa",label:"walk_(q, snapshot A)",y:210,hot:true},
+ {n:5,from:"ix",to:"sb",label:"walk_(q, snapshot B)",y:254,hot:true},
+ {n:6,from:"sa",to:"ix",label:"局部 top-k（升序）",y:302,back:true},
+ {n:7,from:"sb",to:"ix",label:"局部 top-k（升序）",y:346,back:true},
+ {n:8,from:"ix",to:"u",label:"merge_search_results → 键",y:390,back:true}
+];
+var STEPS=[
+ {title:"调用方发出一次查询",body:"调用方只知道一个索引、一个 query 与一个 k；它既不选片，也不传分片水印。",sym:"search(query, k, keys, distances)",msgs:[0]},
+ {title:"塔向分片集要统一水印",body:"snapshot_ 调 shard_set::snapshot，在 read_committed 括号里逐片读 size()，得到一份没有跨片提交穿过的切面。",sym:"snapshot_(traversal) → shard_set::snapshot",msgs:[1]},
+ {title:"水印数组回到塔",body:"得到 [A:2, B:5] 这样的数组；若期间开了新代，数组长度对不上，返回 shape_mismatch_k 后重取。",sym:"span<node_id_t const> watermarks",msgs:[2]},
+ {title:"向 A 片散开并游走",body:"每片用自己水印下的 best-first 游走，结果落在 traversal.results 里，按距离升序。",sym:"shard[0].walk_(q, watermarks[0])",msgs:[3]},
+ {title:"向 B 片散开并游走",body:"B 的节点 0 与 A 的节点 0 不是同一条记录；它们各用自己的键表参与后面的 ID→键翻译。",sym:"shard[1].walk_(q, watermarks[1])",msgs:[3,4]},
+ {title:"结果回流并按距离归并",body:"每片回流局部 top-k，merge_search_results 用 lower_bound 找插入点、memmove 腾位，再写入翻译后的键；一旦插入点达到容量就 break。",sym:"merge_search_results(results, keys_of_ids, keys, distances, count)",msgs:[5,6,7]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("seq"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function pos(id){return ACTORS.filter(function(a){return a.id===id;})[0].x;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=svg.querySelector("defs");
+ if(!defs){defs=el("defs",{});svg.appendChild(defs);}
+ [["arrow","#8aa8a2"],["arrow-back","#d0604f"]].forEach(function(p){
+   var m=el("marker",{id:p[0],viewBox:"0 0 8 8",refX:7,refY:4,markerWidth:7,markerHeight:7,orient:"auto"});
+   m.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:p[1]}));defs.appendChild(m);
+ });
+ var s=STEPS[cur],shown={};(s.msgs||[]).forEach(function(i){shown[i]=true;});
+ ACTORS.forEach(function(a){
+   svg.appendChild(el("line",{x1:a.x,y1:52,x2:a.x,y2:404,"class":"life"}));
+   var g=el("g",{"class":"actor"});
+   g.appendChild(el("rect",{x:a.x-46,y:16,width:92,height:28,rx:5}));
+   g.appendChild(el("text",{x:a.x,y:34,"text-anchor":"middle"},a.label));
+   svg.appendChild(g);
+ });
+ MSGS.forEach(function(m,i){
+   svg.appendChild(el("rect",{x:22,y:m.y-13,width:706,height:26,fill:shown[i]?"rgba(23,107,85,.055)":"transparent"}));
+   var x1=pos(m.from),x2=pos(m.to),cls="msg"+(m.back?" back":"")+(shown[i]&&!m.back?" hot":"");
+   svg.appendChild(el("line",{x1:x1,y1:m.y,x2:x2,y2:m.y,"class":cls,"marker-end":m.back?"url(#arrow-back)":"url(#arrow)"}));
+   svg.appendChild(el("text",{x:(x1+x2)/2,y:m.y-5,"text-anchor":"middle","class":"msg-lab"+(m.back?" back":"")},m.label));
+   var bg=el("circle",{cx:(x1+x2)/2,cy:m.y,r:8,"class":"num-bg"+(shown[i]?" hot":"")});
+   svg.appendChild(bg);
+   svg.appendChild(el("text",{x:(x1+x2)/2,y:m.y+3,"text-anchor":"middle","class":"num"},String(m.n)));
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,messages:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

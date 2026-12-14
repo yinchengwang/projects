@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>node 与 namespace 同时给定时走哪张表的判定分叉</title>
+<!-- viz: project=vald feature=snapshot-query-copy-boundary
+     source: pkg/discoverer/k8s/service/discover.go#GetPods
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --dec:#f0d9a8;--leaf:#8fc9b6;--err:#f3b8ac;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+       padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:76px;font-size:12px;line-height:1.7;margin-top:10px}
+  .detail .t{font-weight:700;color:var(--accent)}
+</style>
+</head>
+<body>
+<h2>GetPods 的判定分叉</h2>
+<div class="sub">三步走：node 先收窄、namespace 再收窄、name 最后收窄。橙色是当前步骤，逐步点「下一步」。</div>
+<svg id="g" viewBox="0 0 900 400"></svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",g=document.getElementById("g"),cur=0;
+var N=[
+ {id:"n0",x:370,y:14,w:160,h:40,t:"GetPods 入口",s:"dec"},
+ {id:"n1",x:330,y:82,w:240,h:40,t:"node 非空且非 * ？",s:"dec"},
+ {id:"n2",x:40,y:150,w:240,h:40,t:"Load podsByNode[node]",s:"leaf"},
+ {id:"n3",x:330,y:150,w:240,h:40,t:"Load 全局 podsByNamespace",s:"leaf"},
+ {id:"n4",x:40,y:218,w:240,h:40,t:"namespace → podsByNode[node][ns]",s:"leaf"},
+ {id:"n5",x:330,y:218,w:240,h:40,t:"namespace → 全局[ns]",s:"leaf"},
+ {id:"n6",x:40,y:286,w:240,h:40,t:"name → 分组，逐个 responsePod",s:"leaf"},
+ {id:"n7",x:330,y:286,w:240,h:40,t:"name → podsByName 分组",s:"leaf"},
+ {id:"n8",x:620,y:150,w:240,h:40,t:"ErrNodeNotFound / ErrNamespace…",s:"err"},
+ {id:"n9",x:620,y:218,w:240,h:40,t:"命名命中：直接返回（已排序）",s:"leaf"},
+ {id:"n10",x:620,y:286,w:240,h:40,t:"跨分组收集：SortFunc(byMemoryUsage)",s:"leaf"}
+];
+var E=[[0,1],[1,2,"是"],[1,3,"否"],[2,4],[2,8,"缺失"],[3,5],[3,8,"缺失"],[4,6],[5,7],[6,9],[6,10],[7,9],[7,10]];
+var STEPS=[
+ {t:"① 入口与 node 判定",d:"GetPods 先建空响应，判 node 非空且非 *。给了 node 才 Load podsByNode，把范围从全集群收窄到一个节点；缺失返回 ErrNodeNotFound。",hot:[0,1]},
+ {t:"② namespace 在已收窄范围上叠加",d:"若上一步拿到了 node 的 per-namespace 表，namespace 条件直接 podsByNode[node][ns]——这正是「先 node 再 namespace」的层级收窄，不查全局表、不合并临时 map。只有没给 node 时才 Load 全局 podsByNamespace。",hot:[2,3,4,5]},
+ {t:"③ name 命中已收窄的分组",d:"此时 podsByName 若已因 namespace 取值，就直接在里面按 name 找；否则才 Load 全局 podsByName。命名命中返回单个分组的 responsePod 拷贝，因为分组在快照里已按 usage 升序排好，无需再排。",hot:[6,7,9]},
+ {t:"④ 跨分组收集才排序",d:"没给 name（或为 *）时遍历所有分组，逐个 responsePod 收集到响应切片，最后 SortFunc(byMemoryUsage) 排一次。这一步排的是响应拷贝，不碰共享快照。",hot:[10]},
+ {t:"⑤ 错误分家",d:"node / namespace / name 缺失分别返回 ErrNodeNotFound / ErrNamespaceNotFound / ErrPodNameNotFound，gRPC 层映射成 NotFound（不重试）；快照指针为 nil 则是 ErrInvalidDiscoveryCache，映射成 Unavailable（重试并计熔断）。",hot:[8]}
+];
+function el(tag,attrs){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);g.appendChild(e);return e;}
+function draw(){
+ g.innerHTML="";
+ E.forEach(function(e){
+   var a=N[e[0]],b=N[e[1]];
+   el("line",{x1:a.x+a.w/2,y1:a.y+a.h,x2:b.x+b.w/2,y2:b.y,stroke:"#c9dcd6","stroke-width":1.5});
+   if(e[2]){var t=el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2+5,y:(a.y+a.h+b.y)/2,fill:"#8a9a98","font-size":"9"});t.textContent=e[2];}
+ });
+ N.forEach(function(n,i){
+   var on=STEPS[cur].hot.indexOf(i)>=0;
+   var fill=n.s==="err"?(on?"#f3b8ac":"#f7e3de"):(on?"#f0d9a8":(n.s==="leaf"?"#cfe8de":"#e6f2ea"));
+   var r=el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7,fill:fill,stroke:on?"#176b55":"#c9dcd6","stroke-width":on?2:1});
+   var t=el("text",{x:n.x+n.w/2,y:n.y+25,fill:"#1b2f31","font-size":"11","text-anchor":"middle"});t.textContent=n.t;
+ });
+ document.getElementById("detail").innerHTML='<span class="t">'+STEPS[cur].t+'</span><div>'+STEPS[cur].d+'</div>';
+}
+document.getElementById("next").onclick=function(){cur=(cur+1)%STEPS.length;draw();};
+document.getElementById("prev").onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;draw();};
+document.getElementById("reset").onclick=function(){cur=0;draw();};
+draw();
+window.__viz={nodes:N.length,steps:STEPS.length};
+</script>
+</body>
+</html>

@@ -73,6 +73,8 @@ refs:
 
 - **v2 新增**：[`f13-chunk-image-grid-detection.md`](f13-chunk-image-grid-detection.md) —— chunk_image 图像切块：no-op/simple 网格/fastercnn 检测框三路分叉与坐标还原
 
+- **v2 新增**：[`f20-highlight-output-formats.md`](f20-highlight-output-formats.md) —— 高亮输出：simple 单键高亮与首块分数、preserving 多高亮与 _clean_doc 三删一补；默认只走 simple
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。
