@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OCC 条件写的指向关系</title>
+<!-- viz: project=chroma feature=occ-conditional-write
+     source: rust/api-types/src/get.rs#OccReadToken
+     source: rust/types/src/conditional_transaction.rs#ConditionalTransactionState
+     source: rust/frontend/src/impls/service_based_frontend.rs#PushLogsCondition
+     source: rust/log-service/src/lib.rs#ConditionalWriteRequest
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:320px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:80px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>条件写的指向关系 —— 位点与读集被谁持有、在哪被比对</h2>
+<div class="sub">点节点看它连到谁。边上的标签全是源码里真实存在的字段或调用关系。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>为什么两个客户端不会静默覆盖</b>：同一份"位点 + 读集"在链上换四次容器，最终在日志服务汇成
+  <code>conflict_ids = read_ids ∪ write_ids</code>，既扫已提交日志、又查在途 append。
+  边的标签只会是字段名或方法名，不写"关联"这种空话。
+</div>
+
+<script>
+var W = 680, H = 340;
+var NODES = [
+  { id: "tok", label: "OccReadToken", sub: "api-types/get.rs", x: 20, y: 30, w: 150, h: 48,
+    detail: { title: "捕获的快照锚点", meta: "rust/api-types/src/get.rs#OccReadToken",
+      lines: ["唯一字段 log_upper_bound_offset: u64，非零", "try_new(0) 返回 InvalidReadToken", "不参与序列化，只在进程内事务管线流动"] } },
+  { id: "state", label: "ConditionalTransactionState", sub: "types/conditional_transaction.rs", x: 210, y: 20, w: 200, h: 48,
+    detail: { title: "本地事务状态", meta: "rust/types/src/conditional_transaction.rs#ConditionalTransactionState",
+      lines: ["read_token 记住第一个令牌，后续读必须复用", "read_ids/known_present/known_absent 累积读集", "buffered_writes 按调用顺序暂存写，不立即下发"] } },
+  { id: "creq", label: "ConditionalCommitRequest", sub: "prepare_commit 产物", x: 450, y: 20, w: 210, h: 48,
+    detail: { title: "提交收敛", meta: "prepare_commit()",
+      lines: ["observed_log_offset: Option<i64>", "read_ids: Vec<String> + buffered_writes", "known_present/absent 不跨进程，只用于本地前置条件"] } },
+  { id: "cond", label: "PushLogsCondition", sub: "proto int64 + repeated string", x: 450, y: 150, w: 210, h: 48,
+    detail: { title: "跨进程契约", meta: "idl/chromadb/proto/logservice.proto#PushLogsCondition",
+      lines: ["observed_log_offset: int64", "read_ids: repeated string", "前端 conditional_commit_append 负责铸造"] } },
+  { id: "cwr", label: "ConditionalWriteRequest", sub: "log-service/src/lib.rs", x: 210, y: 230, w: 210, h: 48,
+    detail: { title: "服务内冲突集合", meta: "rust/log-service/src/lib.rs#ConditionalWriteRequest",
+      lines: ["observed_log_offset: u64 + read_ids/write_ids/conflict_ids", "conflict_ids = read_ids ∪ write_ids", "私有结构，不出现在 proto 里"] } },
+  { id: "scan", label: "validate_committed_log_for_conditional_write", sub: "扫 [start, tail)", x: 20, y: 230, w: 165, h: 48,
+    detail: { title: "'过去'那道校验", meta: "rust/log-service/src/lib.rs#validate_committed_log_for_conditional_write",
+      lines: ["从 validation_start 扫到 current_committed_tail", "命中 conflict_ids 里的 id → Aborted", "实读条数 != expected → failed_precondition"] } },
+  { id: "adm", label: "conditional_admission_predicate", sub: "在途 append 元数据", x: 20, y: 140, w: 165, h: 48,
+    detail: { title: "'正在发生'那道校验", meta: "rust/log-service/src/lib.rs#conditional_admission_predicate",
+      lines: ["闭包检查更早入队 append 的字节元数据", "命中 conflict_ids → false → AdmissionRejected", "与 with_required_fragment_start 一起挂进 AppendOptions"] } }
+];
+var EDGES = [
+  { from: "tok", to: "state", label: "read_token", curve: 0 },
+  { from: "state", to: "creq", label: "prepare_commit", curve: 0 },
+  { from: "creq", to: "cond", label: "条件翻译", curve: 0 },
+  { from: "cond", to: "cwr", label: "create_conditional_write_request", curve: 0 },
+  { from: "cwr", to: "scan", label: "conflict_ids", curve: 0 },
+  { from: "cwr", to: "adm", label: "conflict_ids(bytes)", curve: 0 },
+  { from: "adm", to: "tok", label: "Aborted → 重铸", curve: 30 }
+];
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,side){
+  if(side==="l")return{x:n.x,y:n.y+n.h/2};
+  if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};
+  if(side==="t")return{x:n.x+n.w/2,y:n.y};
+  return{x:n.x+n.w/2,y:n.y+n.h};
+}
+function edgePath(a,b,curve){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=center(a,dx>=0?"r":"l");to=center(b,dx>=0?"l":"r");}
+  else{from=center(a,dy>=0?"b":"t");to=center(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var cx=(from.x+to.x)/2+curve,cy=(from.y+to.y)/2-Math.abs(curve)*0.4;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render(){
+  var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var p=edgePath(a,b,e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+"</text>");
+  });
+  NODES.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+19)+'" text-anchor="middle">'+n.label+"</text>");
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+35)+'" text-anchor="middle">'+n.sub+"</text>");
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML=svg.join("");
+  document.querySelectorAll("[data-node]").forEach(function(g){
+    g.addEventListener("click",function(){var n=nodeById(g.dataset.node);highlight(n.id);showNode(n);});
+  });
+}
+function highlight(id){
+  document.querySelectorAll(".edge-line").forEach(function(line){
+    var e=EDGES[Number(line.dataset.edge)];line.classList.toggle("hot",e.from===id||e.to===id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function(g){
+    var related=g.dataset.node===id||EDGES.some(function(e){
+      return(e.from===id&&e.to===g.dataset.node)||(e.to===id&&e.from===g.dataset.node);
+    });
+    g.querySelector(".node-rect").classList.toggle("hot",g.dataset.node===id);
+    g.style.opacity=related?"1":"0.55";
+  });
+}
+function showNode(n){
+  var out=[];out.push('<span class="k">'+n.detail.title+"</span>");
+  out.push('<div class="meta">'+n.detail.meta+"</div>");
+  out.push("<ul>"+n.detail.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+"</ul>");
+  var into=EDGES.filter(function(e){return e.to===n.id;});
+  var outof=EDGES.filter(function(e){return e.from===n.id;});
+  if(into.length)out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被谁指向："+into.map(function(e){return nodeById(e.from).label+" <span style='color:#8a9a98'>("+e.label+")</span>";}).join("、")+"</div>");
+  if(outof.length)out.push("<div style='font-size:11px;color:#5d716e'>指向谁："+outof.map(function(e){return nodeById(e.to).label+" <span style='color:#8a9a98'>("+e.label+")</span>";}).join("、")+"</div>");
+  document.getElementById("detail").innerHTML=out.join("");
+}
+render();
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){highlight(id);showNode(nodeById(id));}};
+</script>
+</body>
+</html>

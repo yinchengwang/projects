@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>条件事务的逐步推进</title>
+<!-- viz: project=chroma feature=occ-conditional-write
+     source: rust/api-types/src/get.rs#OccReadToken
+     source: rust/types/src/conditional_transaction.rs#prepare_commit
+     source: rust/log-service/src/lib.rs#conditional_admission_predicate
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:110px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次条件事务的逐步推进 —— 每步只改一处</h2>
+<div class="sub">橙色段标出这一步动了的区域。A、B 两个客户端从同一个位点 42 出发，B 最终整批 Aborted。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>为什么 B 会被拒</b>：A 与 B 的 <code>observed_log_offset</code> 完全相同，单看位点无法区分。
+  真正拦住 B 的是 <code>conflict_ids = read_ids ∪ write_ids</code> 在已提交日志里命中了 A 写入的 <code>doc-1</code>。
+</div>
+
+<script>
+var STEPS = [
+  { title:"① 捕获：两个客户端都读到位点 42",
+    body:"A 与 B 各自发起点读 doc-1，返回空。GetResponse 的内部字段各塞进一个 OccReadToken(42)。42 是日志上界，不是时间戳，零不合法。",
+    sym:"OccReadToken::try_new(42)", fields:{token:"42 / 42", read:"{} / {}", known:"absent={doc-1}", buf:"0", off:"—", tail:"42"}, hot:"token" },
+  { title:"② 本地缓冲：A 先 add(doc-1)",
+    body:"buffer_write 检查前置条件：Add 要求 doc-1 在 known_absent 里，成立。写按调用顺序进 buffered_writes，buffered_write_ids 记下 doc-1，但一个字节都还没发到日志。",
+    sym:"ConditionalTransactionState::buffer_add()", fields:{token:"42 / 42", read:"{} / {}", known:"absent={doc-1}", buf:"A=[Add doc-1]", off:"—", tail:"42"}, hot:"buf" },
+  { title:"③ 本地缓冲：B 也 add(doc-1)",
+    body:"B 在自己的进程里做同样的事，读集与缓冲写与 A 一模一样。两边都没有锁，也不知道对方存在——这正是 OCC 的起点。",
+    sym:"validate_write_precondition()", fields:{token:"42 / 42", read:"{} / {}", known:"absent={doc-1}", buf:"A=[Add] / B=[Add]", off:"—", tail:"42"}, hot:"buf" },
+  { title:"④ prepare_commit：压成两个断言",
+    body:"A 调用 prepare_commit，把 read_token 转成 Option<i64>，连同 read_ids 与 buffered_writes 组成 ConditionalCommitRequest。B 随后也做同样的事，observed_log_offset 仍是 42。",
+    sym:"prepare_commit() → ConditionalCommitAction::Append", fields:{token:"42 / 42", read:"{} / {}", known:"absent={doc-1}", buf:"A=[Add] / B=[Add]", off:"42 / 42", tail:"42"}, hot:"off" },
+  { title:"⑤ 前端翻译：注入 PushLogsCondition",
+    body:"ServiceBasedFrontend 把 observed_log_offset 与 read_ids 装进 PushLogsCondition。重新读被禁止：B 若此时点读 doc-1 会触发 ReadAfterBufferedWrite。",
+    sym:"PushLogsCondition { observed_log_offset, read_ids }", fields:{token:"42 / 42", read:"{doc-1} / {doc-1}", known:"absent={doc-1}", buf:"A=[Add] / B=[Add]", off:"42 / 42", tail:"42"}, hot:"read" },
+  { title:"⑥ 服务构造 conflict_ids",
+    body:"create_conditional_write_request 把 read_ids 与本批每条记录的 id 规范化成集合并取并集。A 的 read_ids={doc-1}、write_ids={doc-1}，conflict_ids 只有 doc-1 一个元素。",
+    sym:"conflict_ids = read_ids ∪ write_ids", fields:{token:"42 / 42", read:"{doc-1} / {doc-1}", known:"—", buf:"—", off:"42 / 42", tail:"42"}, hot:"read" },
+  { title:"⑦ A 追加成功：尾部推进到 43",
+    body:"A 的校验起点 42 等于当前尾部，没有新记录可扫；准入谓词也看不到冲突的在途 append。append_many_with_options 成功，finish_commit 拿到 first_inserted_record_offset=43。",
+    sym:"append_many_with_options() → Ok(43)", fields:{token:"42 / 42", read:"{doc-1} / {doc-1}", known:"—", buf:"A 已提交", off:"42 / 42", tail:"43"}, hot:"tail" },
+  { title:"⑧ B 整批 Aborted：日志尾部不动",
+    body:"B 到服务时尾部已是 43。校验扫 [42,43) 命中 A 写的 doc-1，返回 Aborted(conditional write conflict)。B 的整批写没进日志，尾部停在 43——要么完整成功，要么明确失败。",
+    sym:"Status::aborted(CONDITIONAL_WRITE_CONFLICT_MESSAGE)", fields:{token:"42 / 42", read:"{doc-1} / {doc-1}", known:"—", buf:"B 整批拒绝", off:"42 / 42", tail:"43"}, hot:"buf" }
+];
+var index=0;
+var track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+var KEYS=[{k:"token",l:"read_token (A/B)"},{k:"read",l:"read_ids (A/B)"},{k:"known",l:"known_absent"},{k:"buf",l:"buffered_writes"},{k:"off",l:"observed (A/B)"},{k:"tail",l:"日志尾部"}];
+function render(){
+  var s=STEPS[index];
+  track.innerHTML=KEYS.map(function(x){
+    var on=s.hot===x.k?" hot":"";
+    return '<div class="seg '+x.k+on+'" title="'+x.l+'"><span class="lbl">'+x.l+'</span><span class="num">'+s.fields[x.k]+"</span></div>";
+  }).join("");
+  explain.innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");return'<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1700);
+});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

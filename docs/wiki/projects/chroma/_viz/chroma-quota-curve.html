@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DEFAULT_QUOTAS 的跨度</title>
+<!-- viz: project=chroma feature=quota-metering
+     source: rust/frontend/src/quota/mod.rs#DEFAULT_QUOTAS
+     source: rust/frontend/src/quota/mod.rs#default_quota
+     source: rust/frontend/src/quota/mod.rs#UsageType
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2;fill:none}
+  .band{fill:#e7f1ec;stroke:none}
+  .marker{fill:var(--c2)}
+  .marker-lab{font-size:9px;fill:var(--c2);font-weight:700;font-family:Consolas,monospace}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px;background:var(--c1)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>DEFAULT_QUOTAS 的真实上限跨度</h2>
+<div class="sub">横轴是 UsageType 按默认上限排序的序号（对数刻度），纵轴是 default_quota() 返回值。所有点都来自源码，不是实测性能曲线。</div>
+
+<svg id="plot" viewBox="0 0 700 310"></svg>
+<div class="legend"><span><i></i>29 个 usage_type 的默认上限（源码静态值）</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>跨度就是取舍</b>：结构性维度（数据库数、函数数）压到 10，存储容量维度（集合记录数）放到 1,000,000。
+  中间那条绿带是"每次操作"级别的上限（条数、维度、文档字节），它们决定单个请求要花多少 worker 资源。
+</div>
+
+<script>
+// 全部取自 rust/frontend/src/quota/mod.rs 的 DefaultQuota::default_quota()
+var VALS = [
+  ["NumDatabases",10],["NumFunctions",10],["NumSearchPayloads",5],["NumRankKnn",5],
+  ["NumWherePredicates",8],["NumWhereDocumentPredicates",8],["NumGroupByKeys",16],
+  ["NumAggregateKeys",16],["NumMetadataKeys",16],["NumForks",256],
+  ["NumQueryEmbeddings",20],["NumResults",100],["NumRecords",100],["NumQueryIDs",1000],
+  ["RegexPatternLength",256],["LimitValue",384],["RankKnnLimit",384],
+  ["UriSizeBytes",32],["MetadataKeySizeBytes",36],["MetadataValueSizeBytes",36],
+  ["WhereValueSizeBytes",36],["IdSizeBytes",128],["NameSizeBytes",128],
+  ["WhereDocumentValueLength",130],["DocumentSizeBytes",5000],["EmbeddingDimensions",4096],
+  ["SparseVectorPopulatedDimensions",4096],
+  ["CollectionSizeRecords",1000000],["NumCollections",1000000]
+];
+// 按数值排序，便于看跨度
+VALS.sort(function(a,b){return a[1]-b[1];});
+var STEPS = [
+  { title:"① 最严的一档：数量上限 5–10", body:"搜索 payload 数 5、rank knn 数 5、数据库数 10、附着函数数 10。这些是'结构性对象'——多了会让查询计划或元数据管理失控，所以用最紧的上限。", sym:"UsageType::NumDatabases => 10", mark:1 },
+  { title:"② 中间一档：单次操作的规模", body:"NumRecords=100、NumQueryEmbeddings=20、EmbeddingDimensions=4096、DocumentSizeBytes=5000。它们直接决定一个请求会占多少 worker 资源——这正是 quota 要在执行前检查的维度。", sym:"UsageType::NumRecords => 100", mark:11 },
+  { title:"③ 最松的一档：容量类 1,000,000", body:"集合记录数与集合数都给到 1,000,000。容量类上限放宽是合理的——它约束的是'能存多少'，不是'单次请求能花多少'。把两者用同一个数卡死会让大租户无法建集合。", sym:"UsageType::NumCollections => 1_000_000", mark:28 },
+  { title:"④ 跨度 = 五个数量级", body:"从最小的 5 到 1,000,000 跨了五个数量级。crate 用一张静态 HashMap 覆盖全部场景，不做运行时自适应；租户级定制只能靠注入的 QuotaEnforcer 返回 QuotaOverrides。", sym:"lazy_static DEFAULT_QUOTAS: HashMap<UsageType, usize>", mark:15 }
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:56,r:22,t:22,b:52},W=700,H=310;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(VALS.length-1));}
+function cy(v){var lg=Math.log10(Math.max(v,1));return H-PAD.b-lg/6*(H-PAD.t-PAD.b);}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  for(var g=0;g<=6;g++){
+    var y=PAD.t+g*(H-PAD.t-PAD.b)/6;
+    svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));
+    svg.appendChild(el("text",{x:8,y:y+3,"class":"axis-lab"},"10^"+g));
+  }
+  // 中间绿带：10^1 ~ 10^4（单次操作规模区）
+  svg.insertBefore(el("rect",{x:PAD.l,y:cy(10000),width:W-PAD.l-PAD.r,height:cy(10)-cy(10000),"class":"band"}),svg.firstChild);
+  var d=VALS.map(function(v,i){return(i?"L":"M")+cx(i)+","+cy(v[1]);}).join(" ");
+  svg.appendChild(el("path",{d:d,"class":"line1"}));
+  VALS.forEach(function(v,i){svg.appendChild(el("line",{x1:cx(i),y1:cy(v[1])-2,x2:cx(i),y2:cy(v[1])+2,"class":"axis"}));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"UsageType 按默认上限升序（共 29 项）"));
+  var mi=s.mark,mx=cx(mi),my=cy(VALS[mi][1]);
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:Math.min(mx+8,W-160),y:my-8,"class":"marker-lab"},VALS[mi][0]+" = "+VALS[mi][1]));
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={values:VALS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

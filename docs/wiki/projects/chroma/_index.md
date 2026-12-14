@@ -55,6 +55,9 @@ refs:
 - **v2 新增**：[`f02-service-frontend.md`](f02-service-frontend.md) —— 门面把读写请求翻译成发往 Executor、SysDb、Log 的 gRPC 调用，OCC 位点与跨分片扇出都在这一层收敛
 - **v2 新增**：[`f03-worker-query.md`](f03-worker-query.md) —— worker 的 QueryExecutor 入口把 plan 拆成过滤、近邻、投影与排序编排任务，用 buffered(32) 并发执行
 - **v2 新增**：[`f04-logservice-pushpull.md`](f04-logservice-pushpull.md) —— PushLogs/PullLogs 的 gRPC 契约、位点游标、条件写冲突判定与 PullLogs 的满批严格校验
+- **v2 新增**：[`f05-occ-conditional-write.md`](f05-occ-conditional-write.md) —— OccReadToken 快照锚点与 read_ids 读集如何翻译成 PushLogsCondition，在已提交日志与在途 append 上双向拦截并发覆盖
+- **v2 新增**：[`f06-quota-metering.md`](f06-quota-metering.md) —— Quota 借用视图在执行前挡下超限请求，Metering 线程本地上下文在执行中记账并提交 MeterEvent
+- **v2 新增**：[`f07-tenant-database-identity.md`](f07-tenant-database-identity.md) —— 路径裸字符串逐层升级为 AuthzResource 与身份响应，validate_name 只在建库生效，跨租户由 validate_collection_scope 以 NotFound 拒绝
 
 ## 关键取舍
 

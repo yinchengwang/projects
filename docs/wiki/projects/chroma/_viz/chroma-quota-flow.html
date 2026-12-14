@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Quota 闸门的分叉</title>
+<!-- viz: project=chroma feature=quota-metering
+     source: rust/frontend/src/quota/mod.rs#QuotaEnforcer
+     source: rust/frontend/src/server.rs#quota_enforcer
+     source: rust/frontend/src/server.rs#scorecard_request
+     source: rust/metering/src/core.rs#CollectionWriteContext
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Quota 闸门 —— 超限请求在执行前分叉</h2>
+<div class="sub">两种结局：enforce 通过才创建 metering 上下文、才调用 frontend；超限在 handler 层短路。</div>
+
+<svg id="flow" viewBox="0 0 760 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。
+  超限支路止于 422，下游那段全空——这就是"不占 worker 执行资源"的具体含义。
+</div>
+
+<script>
+var NODES = [
+  { id:"enter", kind:"term", x:295, y:12,  w:170, h:38, text:"add handler 进入" },
+  { id:"auth",  kind:"box",  x:290, y:76,  w:180, h:42, text:"鉴权 + scorecard", sub:"authenticate_and_authorize / scorecard_request" },
+  { id:"build", kind:"box",  x:290, y:144, w:180, h:42, text:"组装 QuotaPayload", sub:"with_ids / with_add_embeddings / …" },
+  { id:"enf",   kind:"dec",  x:270, y:212, w:220, h:58, text:"enforce 通过？" },
+  { id:"deny",  kind:"box",  x:20,  y:224, w:190, h:46, text:"短路返回 422", sub:"QuotaExceeded → UnprocessableEntity" },
+  { id:"ctx",   kind:"box",  x:290, y:296, w:180, h:42, text:"create + enter + start", sub:"CollectionWriteContext" },
+  { id:"exec",  kind:"box",  x:290, y:364, w:180, h:42, text:"frontend.add().meter()", sub:"下游写日志 / 占 worker" },
+  { id:"done",  kind:"term", x:550, y:224, w:180, h:42, text:"close + submit 事件" }
+];
+var EDGES = [
+  {from:"enter",to:"auth",label:"",kind:"normal"},
+  {from:"auth",to:"build",label:"",kind:"normal"},
+  {from:"build",to:"enf",label:"",kind:"normal"},
+  {from:"enf",to:"deny",label:"否",kind:"no"},
+  {from:"enf",to:"ctx",label:"是",kind:"yes"},
+  {from:"ctx",to:"exec",label:"",kind:"normal"},
+  {from:"exec",to:"done",label:"",kind:"normal",curve:60},
+  {from:"deny",to:"done",label:"无事件",kind:"no",curve:-50}
+];
+var STEPS = [
+  {node:"enter",title:"进入 add handler",body:"请求已经过 axum 路由，tenant/database/collection_id 从路径解析出来，body 反序列化成 payload。此时还没碰任何执行资源。",sym:"async fn collection_add(...)"},
+  {node:"auth",title:"鉴权与 scorecard",body:"authenticate_and_authorize 校验 API key 与权限；scorecard_request 按 op:add 和 tenant:<id> 要票，拿不到票返回 RateLimitError。这一层比 quota 更粗粒度。",sym:"scorecard_request(&[\"op:add\", ...])"},
+  {node:"build",title:"组装借用视图",body:"解码 embedding 后，with_* builder 把 ids、embeddings、metadatas、documents、uris、collection_uuid、schema 逐个塞进 QuotaPayload。字段都是 &T 借用，不复制向量。",sym:"QuotaPayload::new(Action::Add, tenant, api_token)"},
+  {node:"enf",title:"enforce：动作 × 维度 × 数值",body:"注入的 QuotaEnforcer 按 Action::Add 选资源维度，从 payload 抽 usage，与 DEFAULT_QUOTAS 或租户定制上限比。超限返回 QuotaExceededError。",sym:"server.quota_enforcer.enforce(&quota_payload).await?"},
+  {node:"deny",title:"超限：在 handler 层短路",body:"? 把 QuotaEnforcerError 转成 ServerError，code() 映射成 UnprocessableEntity(422)。metering 上下文从未创建，frontend.add 从未调用，worker 没有感知。",sym:"QuotaEnforcerError::code() → ErrorCodes::UnprocessableEntity"},
+  {node:"done",title:"通过：记账与执行并行",body:"create::<CollectionWriteContext> → enter → start_request，然后 frontend.add(request).meter(container).await。执行中 LogSizeBytes 被写入，完成后 close + submit 发 MeterEvent::CollectionWrite。失败路径没有这段事件。",sym:"MeterEvent::CollectionWrite(ctx).submit().await"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],hotEdge={},curNode=s.node;
+  EDGES.forEach(function(e,i){if(e.from===curNode)hotEdge[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var g=edgeGeom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hotEdge[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-3:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

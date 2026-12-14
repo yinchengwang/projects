@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>身份校验的分叉流程</title>
+<!-- viz: project=chroma feature=tenant-database-identity
+     source: rust/frontend/src/server.rs#create_database
+     source: rust/frontend/src/server.rs#authenticate_and_authorize_collection
+     source: rust/frontend/src/impls/service_based_frontend.rs#validate_collection_scope
+     source: rust/types/src/validators.rs#validate_name
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>身份校验的分叉流程</h2>
+<div class="sub">建库走命名正则，读请求走鉴权与范围校验；跨租户拒绝发生在"取集合后的范围校验"，不是入口。</div>
+
+<svg id="flow" viewBox="0 0 780 500"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  菱形是判定节点，两条出边都标了条件。注意 <b>NotFound 同时覆盖"UUID 不存在"与"属于别人"</b>——这是有意的信息隐藏。
+</div>
+
+<script>
+var NODES = [
+  { id:"enter", kind:"term", x:300, y:10,  w:180, h:36, text:"请求进入 handler" },
+  { id:"kind",  kind:"dec",  x:290, y:66,  w:200, h:54, text:"是建库请求？" },
+  { id:"name",  kind:"box",  x:20,  y:74,  w:200, h:44, text:"validate_name(name)", sub:"create_database 专用" },
+  { id:"bad",   kind:"term", x:20,  y:140, w:200, h:38, text:"InvalidArgument" },
+  { id:"shape", kind:"box",  x:300, y:142, w:180, h:42, text:"构造 newtype", sub:"DatabaseName / CollectionUuid" },
+  { id:"authz", kind:"box",  x:300, y:206, w:180, h:42, text:"AuthzResource + Action", sub:"发往 auth 服务" },
+  { id:"authok",kind:"dec",  x:290, y:270, w:200, h:54, text:"鉴权通过？" },
+  { id:"deny",  kind:"term", x:20,  y:280, w:200, h:38, text:"401 / 403" },
+  { id:"scope", kind:"dec",  x:290, y:346, w:200, h:54, text:"集合归属匹配？" },
+  { id:"nf",    kind:"term", x:20,  y:356, w:200, h:38, text:"NotFound（隐藏存在性）" },
+  { id:"ext",   kind:"box",  x:540, y:356, w:210, h:44, text:"外部读分叉", sub:"requester_tenant != tenant" },
+  { id:"ok",    kind:"term", x:540, y:440, w:210, h:38, text:"进入业务执行" }
+];
+var EDGES = [
+  {from:"enter",to:"kind",label:"",kind:"normal"},
+  {from:"kind",to:"name",label:"是",kind:"yes"},
+  {from:"name",to:"bad",label:"非法",kind:"no"},
+  {from:"kind",to:"shape",label:"否",kind:"no"},
+  {from:"name",to:"shape",label:"合法",kind:"yes",curve:-30},
+  {from:"shape",to:"authz",label:"",kind:"normal"},
+  {from:"authz",to:"authok",label:"",kind:"normal"},
+  {from:"authok",to:"deny",label:"否",kind:"no"},
+  {from:"authok",to:"scope",label:"是",kind:"yes"},
+  {from:"scope",to:"nf",label:"否",kind:"no"},
+  {from:"scope",to:"ext",label:"是",kind:"yes",curve:25},
+  {from:"ext",to:"ok",label:"",kind:"normal"}
+];
+var STEPS = [
+  {node:"enter",title:"handler 收到请求",body:"路径参数是裸字符串，body 已反序列化。所有 handler 先打 metrics 计数器，再进入身份链。",sym:"collection_add / create_database / get"},
+  {node:"kind",title:"建库请求走命名正则",body:"create_database 是唯一调用 validate_name 的生产路径：3–512 位、首尾字母数字、允许一个 + 分隔 topology、禁双点、禁纯 IP。其他请求跳过这一步。",sym:"if let Err(err) = validate_name(&name)"},
+  {node:"bad",title:"非法库名在鉴权前被拒",body:"validate_name 失败转成 InvalidDatabaseError，auth 服务不会被调用。这是便宜的本地校验先做的编排。",sym:"InvalidDatabaseError::from(err)"},
+  {node:"shape",title:"形状校验（所有请求）",body:"DatabaseName::new 只查长度≥3；CollectionUuid::from_str 只查 UUID 格式。newtype 提升让后续函数不必重复校验。",sym:"DatabaseName::new(&database) / CollectionUuid::from_str(&collection_id)"},
+  {node:"authz",title:"组装资源与动作",body:"AuthzResource 三个 Option<String> 描述资源层级，AuthzAction 的 Display 给出 collection:add 这类层级串。传给注入的 AuthenticateAndAuthorize 实现。",sym:"authenticate_and_authorize_collection(headers, action, resource, collection)"},
+  {node:"authok",title:"鉴权判定",body:"真实 auth 服务读 header 做权限决策，返回 GetUserIdentityResponse{user_id, tenant, databases}。默认 () 实现直接返回 default_identity()，不做检查。",sym:"Result<GetUserIdentityResponse, AuthError>"},
+  {node:"scope",title:"范围校验是真正的跨租户拒绝点",body:"get_cached_collection_for_tenant 取出集合后比 collection.tenant == tenant_id 且库名匹配。不一致返回 NotFound——即使前面缓存命中也逐请求重算。",sym:"validate_collection_scope() → GetCollectionWithSegmentsError::NotFound"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],hotEdge={},curNode=s.node;
+  EDGES.forEach(function(e,i){if(e.from===curNode)hotEdge[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var g=edgeGeom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hotEdge[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-3:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
