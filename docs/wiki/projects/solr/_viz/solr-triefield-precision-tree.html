@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TrieField 多精度层</title>
+<!-- viz: project=solr feature=triefield-range-index
+     source: solr/core/src/java/org/apache/solr/legacy/LegacyNumericTokenStream.java#incrementToken
+     source: solr/core/src/java/org/apache/solr/legacy/LegacyNumericUtils.java#intToPrefixCoded
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;--cur:#176b55;--hit:#c8705c;}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}.edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}.box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box text{font-size:11px;fill:#173d37}.cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}.cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>同一数值按精度递减生成多层词项</h2>
+<div class="sub">每一步点亮一层：shift 每增大一个 precisionStep，词项覆盖的数值区间就更宽一格。</div>
+<svg id="tree" viewBox="0 0 720 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+  {id:"s0",x:270,y:20,w:180,keys:["shift=0","400"],tag:"完整精度 · 覆盖 1"},
+  {id:"s8",x:270,y:96,w:180,keys:["shift=8","400>>8"],tag:"粗一层 · 覆盖 256"},
+  {id:"s16",x:270,y:172,w:180,keys:["shift=16","400>>16"],tag:"更粗 · 覆盖 65536"},
+  {id:"s24",x:270,y:248,w:180,keys:["shift=24","400>>24"],tag:"最粗 · 覆盖 2^24"}
+];
+var EDGES=[{from:"s0",to:"s8"},{from:"s8",to:"s16"},{from:"s16",to:"s24"}];
+var STEPS=[
+  {node:"s0",hit:"400",title:"shift=0：完整精度词项",body:"numericAtt 从 -precisionStep 起步，incShift 第一次给出 shift=0，intToPrefixCoded(400,0) 产出只代表 400 本身的词项，标记为 fullPrecNumeric。",sym:"intToPrefixCoded(400, 0, bytes)"},
+  {node:"s8",hit:"400>>8",title:"shift=8：削掉低 8 位",body:"shift 增加一个 precisionStep（默认 8），400 的低 8 位被移走，词项代表一个跨 256 的桶。标记 lowerPrecNumeric，positionIncrement 为 0。",sym:"numericAtt.incShift() → 8"},
+  {node:"s16",hit:"400>>16",title:"shift=16：覆盖 65536",body:"再削 8 位，词项更短、覆盖更宽。粗层词项用很少几个字节就能代表一大批文档，这是范围查询能整块命中的基础。",sym:"intToPrefixCoded(400, 16, bytes)"},
+  {node:"s24",hit:"400>>24",title:"shift=24：最粗一层",body:"int 的 valSize 是 32，shift=24 是最后一层；下一次 incShift 得到 32，不满足 shift<valSize，token stream 结束。一个 int 最多 4 层词项。",sym:"return shift < valSize"},
+  {node:"s24",hit:null,title:"长/double/date 有 8 层",body:"valSize 为 64 时 shift 可到 56，产出 8 层词项。层数是 valSize/precisionStep，理解这点才能估算索引膨胀与剪枝收益。",sym:"longToPrefixCoded(value, shift, bytes)"}
+];
+var svg=document.getElementById("tree"),NS="http://www.w3.org/2000/svg",cur=0,KEY_W=62,KEY_H=26,HEAD=18;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e){
+    var a=byId(e.from),b=byId(e.to),hot=(s.node===e.from||s.node===e.to);
+    svg.appendChild(el("path",{d:"M"+(a.x+a.w/2)+","+(a.y+HEAD+KEY_H)+" L"+(b.x+b.w/2)+","+b.y,"class":"edge"+(hot?" hot":"")}));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"box"+(n.id===s.node?" cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:HEAD+KEY_H,rx:4}));
+    g.appendChild(el("text",{x:n.x+6,y:n.y+12,"class":"tag"},n.tag));
+    n.keys.forEach(function(k,i){
+      var cx=n.x+6+i*(KEY_W+2),isHit=(s.hit===k&&n.id===s.node),cg=el("g",{"class":"cell"+(isHit?" hot":"")});
+      cg.appendChild(el("rect",{x:cx,y:n.y+HEAD,width:KEY_W,height:KEY_H}));
+      cg.appendChild(el("text",{x:cx+KEY_W/2,y:n.y+HEAD+17,"text-anchor":"middle"},k));
+      g.appendChild(cg);
+    });
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

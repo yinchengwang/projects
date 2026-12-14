@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>向量编码分支</title>
+<!-- viz: project=solr feature=densevectorfield-dimension-encoding
+     source: solr/core/src/java/org/apache/solr/schema/DenseVectorField.java#createField
+     source: solr/core/src/java/org/apache/solr/util/vector/DenseVectorParser.java#checkVectorDimension
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--dec:#fdf3e7;--hot:#176b55;}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:#b8ccc6;stroke-width:1.4}.n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:#d9b98a;stroke-width:1.4}.n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}.n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 2px var(--hot))}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}.edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .elab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一次向量写入的分叉路径</h2>
+<div class="sub">逐步看维度校验、编码分派与坏向量被拒的时点。</div>
+<svg id="flow" viewBox="0 0 720 410"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+  {id:"in",kind:"term",x:285,y:12,w:150,h:38,text:"createFields 入口",sub:"拿到 parser"},
+  {id:"dim",kind:"dec",x:270,y:76,w:180,h:56,text:"长度 == dimension？"},
+  {id:"rej",kind:"term",x:20,y:88,w:180,h:44,text:"BAD_REQUEST",sub:"坏向量被拒"},
+  {id:"enc",kind:"dec",x:270,y:158,w:180,h:56,text:"vectorEncoding？"},
+  {id:"f32",kind:"box",x:20,y:242,w:190,h:44,text:"float[dimension]",sub:"FloatDenseVectorParser"},
+  {id:"b8",kind:"box",x:510,y:242,w:190,h:44,text:"byte[dimension]",sub:"ByteDenseVectorParser"},
+  {id:"field",kind:"box",x:270,y:316,w:180,h:44,text:"包成 KNN 字段",sub:"createField"},
+  {id:"done",kind:"term",x:510,y:376,w:190,h:30,text:"进入索引"}
+];
+var EDGES=[
+  {from:"in",to:"dim"},
+  {from:"dim",to:"rej",label:"否",curve:34},
+  {from:"dim",to:"enc",label:"是"},
+  {from:"enc",to:"f32",label:"FLOAT32",curve:26},
+  {from:"enc",to:"b8",label:"BYTE",curve:-26},
+  {from:"f32",to:"field"},{from:"b8",to:"field",curve:30},{from:"field",to:"done"}
+];
+var STEPS=[
+  {node:"in",title:"入口：拿到 parser",body:"createFields 调 getVectorBuilder(value, INDEX)，按 vectorEncoding new 出 Float 或 Byte parser。此时还没解析、没校验。",sym:"getVectorBuilder(value, BuilderPhase.INDEX)"},
+  {node:"dim",title:"先校验维度",body:"getFloatVector / getByteVector 触发 parseVector，parseIndexVector 第一件事是 checkVectorDimension(input.length)。这一步在任何数组填充之前。",sym:"checkVectorDimension(input.length)"},
+  {node:"rej",title:"不符就直接拒绝",body:"长度不等于 dimension 时抛 BAD_REQUEST，消息写明实际大小与期望大小；createFields 的 catch 再包成 SERVER_ERROR。向量不会进入索引。",sym:"incorrect vector dimension: has size X, expected Y"},
+  {node:"enc",title:"校验通过，看编码",body:"vectorEncoding 决定 parser 子类：FLOAT32 用 FloatDenseVectorParser 写 float[]，BYTE 用 ByteDenseVectorParser 写 byte[]。编码在 init 时已锁定。",sym:"switch (vectorEncoding)"},
+  {node:"f32",title:"FLOAT32：4 字节一分量的定长数组",body:"new float[dimension] 后逐元素 floatValue() 写入。索引字段用 KnnFloatVectorField，存原文时按分量逐个加 StoredField。",sym:"new KnnFloatVectorField(name, float[], type)"},
+  {node:"field",title:"包装成 Lucene 字段",body:"createField 用匿名 FieldType（覆盖 vectorDimension/vectorEncoding/vectorSimilarityFunction）把定长数组交给 Lucene。维度错误在这一步之前已被挡住。",sym:"getDenseVectorFieldType()"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function geom(a,b,c){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r")}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b")}
+  if(!c)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var s=dx>=0?1:-1,cx=(from.x+to.x)/2+c*s,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var curNode=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true});
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"elab","text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    var cx=n.x+n.w/2,cy=n.y+n.h/2;
+    if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+16,y:n.y,width:n.w-32,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text))}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:cx,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:cx,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub))}
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

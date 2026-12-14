@@ -67,6 +67,12 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 
 - **v2 新增**：[`f07-dynamic-field-wildcard.md`](f07-dynamic-field-wildcard.md) —— 动态字段按模式长度降序匹配与现场生成缓存
 
+- **v2 新增**：[`f08-docvalues-column-store.md`](f08-docvalues-column-store.md) —— DocValues 按文档号排列的列式字段布局与随机访问缓存
+
+- **v2 新增**：[`f09-triefield-range-index.md`](f09-triefield-range-index.md) —— 数值按精度分层建索引与范围查询剪枝
+
+- **v2 新增**：[`f10-densevectorfield-dimension-encoding.md`](f10-densevectorfield-dimension-encoding.md) —— 固定维度声明、编码分派与维度不符的写入拒绝
+
 ## 关键取舍
 
 **源码事实：** `ConfigSet` 类注释写 "Immutable" 但 `schema` 字段是 `volatile`；`IndexSchema.isMutable()` 直接 `return false;`；`DirectUpdateHandler2.doNormalUpdate` 的注释写 tlog 写在索引之后，理由是「if we log it, it's definitely been added to the index」；`SolrIndexConfig` 默认 `ramBufferSizeMB = 100`、`useCompoundFile = false`；`QueryResultKey` 的过滤器哈希是 `h += filt.hashCode()`，注释说这是为了让不同顺序得同一哈希；`ShardTerms.canBecomeLeader` 是 `values.getOrDefault(coreNodeName, 0L) == maxTerm`；`SolrConfig` 里 `maxWarmingSearchers` 默认 1、`useColdSearcher` 默认 false；`FacetParams.FACET_OVERREQUEST_RATIO` 默认 1.5、`FACET_OVERREQUEST_COUNT` 默认 10。
