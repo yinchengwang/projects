@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>live_reload 触发时机与失败回退分叉</title>
+<!-- viz: project=qdrant feature=readonly-updateonly
+     source: lib/edge/src/read_only/live_reload.rs#LiveReloadOutcome
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#3ba17f;--hot:#f3b8ac;--hotline:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.flow{display:flex;flex-wrap:wrap;gap:8px}
+.node{flex:1 1 168px;min-width:150px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px;cursor:pointer}
+.node.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+.node .ttl{font-weight:700;font-size:11.5px;color:#123f39}
+.node .cond{font-size:10px;color:#8a5b50;margin-top:4px}
+.node .sym{font:9.5px/1.4 Consolas,monospace;color:#5d716e;margin-top:5px;word-break:break-all}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:76px}
+.detail .t{font-weight:700;color:#123f39;font-size:12px}
+.detail .b{font-size:11.5px;line-height:1.7;margin-top:4px}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>live_reload 触发时机与失败回退分叉</h2>
+<div class="sub">点任一节点看判定条件。关键分叉：文件/清单就绪才热换，失败保留旧段继续服务。</div>
+
+<div class="flow" id="flow"></div>
+<div class="detail" id="detail"></div>
+<div class="note">shard 层最多尝试 <code>MAX_ATTEMPTS</code> 次；不收敛也只是保留当前状态，<code>LiveReloadOutcome::ManifestChanged</code> 表示下次继续。</div>
+
+<script>
+var NODES = [
+  {id:"trigger",ttl:"宿主触发 live_reload",cond:"定时器 / flush 后 / FS watch",sym:"ReadOnlyEdgeShard::live_reload()",body:"调用方驱动，从不自发触发。宿主决定节奏：定时、已知 leader flush 后、或文件系统事件。"},
+  {id:"probe",ttl:"探测是否变化",cond:"probe.is_unchanged() && pending 为空",sym:"ReadOnlySegment::live_preload → probe_committed",body:"没变化就直接返回，跳过目录 LIST 与预取。稳态下这一步几乎零成本。"},
+  {id:"preload",ttl:"快照清单并预取",cond:"有变化 → cache_file_info_async",sym:"live_preload → fs.wait_all()",body:"锚定 max_committed_id 后快照目录，把 id_tracker、payload、向量等变化文件 staged 进预取池并等待就绪。"},
+  {id:"swap",ttl:"文件就绪 → 热换段",cond:"attempt.outcome == Complete",sym:"live_reload → publish_staged / swap",body:"把增量扇出到所有组件，成功后发布新插入、清空 pending；shard 层原子换入新段引用，读者无感。"},
+  {id:"changed",ttl:"清单变动 → 重试",cond:"ManifestChanged，次数 < MAX_ATTEMPTS",sym:"live_reload_impl 循环",body:"段在 reload 中被 leader 移除时，重读清单确认并重跑；最多 3 次，避免 leader  churn 比 follower 收敛更快时死循环。"},
+  {id:"keep",ttl:"失败 → 保留旧段",cond:"预取失败 / 不收敛",sym:"discard_prefetched / 保留旧状态",body:"预取失败就丢弃 staged 文件、段保持原状；不收敛则打 warn 返回 ManifestChanged，继续服务已达状态，下次重试。"}
+];
+var cur="trigger";
+var flow=document.getElementById("flow");
+function render(){
+  flow.innerHTML=NODES.map(function(n){return '<div class="node'+(n.id===cur?" hot":"")+'" data-id="'+n.id+'"><div class="ttl">'+n.ttl+'</div><div class="cond">'+n.cond+'</div><div class="sym">'+n.sym+'</div></div>';}).join("");
+  flow.querySelectorAll(".node").forEach(function(el){el.addEventListener("click",function(){cur=el.dataset.id;render();show();});});
+}
+function show(){var n=NODES.filter(function(x){return x.id===cur;})[0];document.getElementById("detail").innerHTML='<div class="t">'+n.ttl+'</div><div class="b">'+n.body+'</div>';}
+render();show();
+window.__viz={nodes:NODES,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

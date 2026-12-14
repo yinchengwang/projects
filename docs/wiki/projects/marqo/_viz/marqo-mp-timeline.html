@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多进程写入时间轴</title>
+<!-- viz: project=marqo feature=add-documents-mp
+     source: src/marqo/parallel.py#IndexChunk
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--wait:#eef4f2;--hot:#d0604f;--grid:#eef3f1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}.task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}.task.t3{fill:var(--t3)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}.task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>进程并行，进程内 batch 串行</h2>
+<div class="sub">四条时间轴代表四个进程；每个进程内部是 batch1→batch2 串行的，进程之间才在时间上重叠。</div>
+<svg id="gantt" viewBox="0 0 720 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：加速来自进程数，不是 batch。<code>batch_size</code> 只决定每进程内串行几批；<code>mp.Pool.map</code> 让多条轴线同时走。</div>
+<script>
+var LANES=[
+ {name:"process 0",tasks:[{s:0,e:5,label:"batch1",cls:"t1"},{s:5,e:10,label:"batch2",cls:"t2"}]},
+ {name:"process 1",tasks:[{s:0,e:6,label:"batch1",cls:"t2"},{s:6,e:10,label:"batch2",cls:"t3"}]},
+ {name:"process 2",tasks:[{s:0,e:4,label:"batch1",cls:"t3"},{s:4,e:9,label:"batch2",cls:"t1"}]},
+ {name:"process 3",tasks:[{s:0,e:5,label:"batch1",cls:"t1"},{s:5,e:10,label:"batch2",cls:"t2"}]}
+];
+var STEPS=[
+ {title:"① 四个进程同时启动",body:"add_documents_mp 算出进程数后，把文档 np.array_split 成四片、各包一个 IndexChunk，mp.Pool.map 同时投出去。四条轴线在 t=0 一起开始。",
+  sym:"with mp.Pool(n_processes) as pool: results = pool.map(_run_chunker, chunkers)",hot:{0:[0],1:[0],2:[0],3:[0]}},
+ {title:"② 每进程内部 batch 严格串行",body:"IndexChunk.process 里是 for 循环逐批调 neural_search.add_documents：batch1 写完才轮到 batch2。进程内部没有并发，日志按 process_id 区分来源。",
+  sym:"for n_processed, _doc in enumerate(np.array_split(self.docs, self.n_chunks)):",hot:{0:[0,1],1:[0,1],2:[0,1],3:[0,1]}},
+ {title:"③ 总耗时≈单进程耗时",body:"四条轴线在 t≈10 同时收尾。总耗时约等于最慢那条进程的 10 个单位，而不是 40 个单位——这就是进程并行换来的加速。",
+  sym:"logger.info(f'took {end - start} sec for {n_docs} documents')",hot:{0:[1],1:[1],2:[1],3:[1]}}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gantt"),cur=0,PAD={l:82,r:20,t:26,b:34},W=720,H=300,TMAX=11;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function tx(t){return PAD.l+t/TMAX*(W-PAD.l-PAD.r);}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur],laneH=(H-PAD.t-PAD.b)/LANES.length;
+ for(var t=0;t<=TMAX;t++){svg.appendChild(el("line",{x1:tx(t),y1:PAD.t,x2:tx(t),y2:H-PAD.b,"class":"grid"}));svg.appendChild(el("text",{x:tx(t),y:H-PAD.b+13,"class":"axis-lab","text-anchor":"middle"},String(t)));}
+ LANES.forEach(function(lane,li){var y=PAD.t+li*laneH;svg.appendChild(el("text",{x:8,y:y+laneH/2+3,"class":"lane-lab"},lane.name));
+  lane.tasks.forEach(function(task,ti){var hot=(s.hot[li]||[]).indexOf(ti)>=0,x=tx(task.s),w=Math.max(2,tx(task.e)-tx(task.s));
+   svg.appendChild(el("rect",{x:x,y:y+4,width:w,height:laneH-10,rx:3,"class":"task "+task.cls+(hot?" hot":"")}));
+   if(w>26)svg.appendChild(el("text",{x:x+3,y:y+laneH/2+3,"class":"task-lab"},task.label));});});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

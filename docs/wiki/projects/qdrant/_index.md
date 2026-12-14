@@ -72,6 +72,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f14-segment-construction.md`](f14-segment-construction.md) —— Segment 从 build_simple_segment 到版本文件落盘的建段链路、装配顺序与加载/新建分叉
 
+- **v2 新增**：[`f15-segment-flush.md`](f15-segment-flush.md) —— SegmentHolder 攒批刷盘、段内落盘顺序、up_to 钳位与 WAL 可确认水位的推进
+
+- **v2 新增**：[`f16-readonly-updateonly.md`](f16-readonly-updateonly.md) —— 只读段与更新段两种形态的文件布局、live_reload 失败回退与在线换段透明性
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

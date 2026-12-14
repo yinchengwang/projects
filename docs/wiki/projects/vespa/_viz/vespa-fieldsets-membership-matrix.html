@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>默认集与自定义集成员矩阵</title>
+<!-- viz: project=vespa feature=fieldsets
+     source: config-model/src/main/java/com/yahoo/schema/processing/BuiltInFieldSets.java#BuiltInFieldSets
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 7px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:7px}
+  td{border:1px solid var(--line);width:60px;height:26px;text-align:center;
+     font:10px/1 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>成员矩阵：集合行 × 字段列</h2>
+<div class="sub">绿格 = 该集合包含该字段；红格 = 张量字段与普通字段混在同一集合，会被 FieldSetSettings.checkTypes 拒绝。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i> 成员</span>
+  <span><i class="sw conflict"></i> 非法混用</span>
+  <span>点格子看解释</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>[document] 与 [search] 是内置集</b>：前者由 addDocumentFieldSet 从文档字段填充，后者由 addSearchFieldSet 从 extraFieldList 填充；
+  用户集 searchfields / vectoronly 来自 .sd 的 fieldset 块。
+</div>
+
+<script>
+var COLS=["title","body","price","brand","embedding"];
+var ROWS=["[document]","[search]","searchfields","vectoronly","badmix"];
+var M={
+  "[document]":    [1,1,1,1,0],
+  "[search]":      [0,0,0,0,1],
+  "searchfields":  [1,1,0,0,0],
+  "vectoronly":    [0,0,0,0,1],
+  "badmix":        [1,0,0,0,1]
+};
+var STEPS=[
+  {title:"① 内置集覆盖常用字段", row:"[document]", body:"BuiltInFieldSets.addDocumentFieldSet 把文档类型里的字段全部加入 [document]；[search] 则由 addSearchFieldSet 从 schema.extraFieldList() 填充。"},
+  {title:"② 用户集给特定查询分组", row:"searchfields", body:"searchfields 只含 title、body，前端搜索框传这个集合名；vectoronly 只含 embedding，推荐接口用它做向量召回，结果里两者看不出差别。"},
+  {title:"③ 张量与文本混用被拒", row:"badmix", body:"checkTypes 把 TensorDataType 成员与非张量成员分栈：两边都非空就抛 Illegal mixing of tensor fields ['embedding'] and non-tensor fields ['title']。"}
+];
+var cur=0;
+function makeGrid(){
+  var h="<tr><th class='rowh'>集合 \\ 字段</th>";
+  COLS.forEach(function(c){h+="<th>"+c+"</th>";});
+  h+="</tr>";
+  ROWS.forEach(function(r){
+    h+="<tr data-row='"+r+"'><th class='rowh'>"+r+"</th>";
+    M[r].forEach(function(v,ci){
+      var cls=v?"ok":"";
+      if(r==="badmix" && v && (ci===0||ci===4)) cls="conflict";
+      h+="<td class='"+cls+"' data-r='"+r+"' data-c='"+COLS[ci]+"'>"+(v?"●":"·")+"</td>";
+    });
+    h+="</tr>";
+  });
+  document.getElementById("grid").innerHTML=h;
+  var cells=document.querySelectorAll("td[data-r]");
+  for(var i=0;i<cells.length;i++){
+    cells[i].addEventListener("click",function(){
+      var r=this.getAttribute("data-r"),c=this.getAttribute("data-c");
+      var yes=M[r][COLS.indexOf(c)]===1;
+      document.getElementById("explain").innerHTML='<div class="title">'+r+' × '+c+'</div><div class="body">'+
+        (yes?(r==="badmix"?"非法：张量 embedding 与文本 title 在同一集合，checkTypes 抛 IllegalArgumentException。":"该字段是这个集合的成员；集合名会随 indexinfo.cfg / schema-info.cfg 一起下发。"):"不在集合里；集合只按 fieldNames 精确匹配字段名。")+"</div>";
+    });
+  }
+}
+function highlight(){
+  var rows=document.querySelectorAll("tr[data-row]");
+  for(var i=0;i<rows.length;i++){
+    rows[i].classList.toggle("row-hot",rows[i].getAttribute("data-row")===STEPS[cur].row);
+  }
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+makeGrid();highlight();
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;highlight();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;highlight();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;highlight();});
+window.__viz={rows:ROWS,columns:COLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));highlight();},get:function(){return cur;}};
+</script>
+</body>
+</html>

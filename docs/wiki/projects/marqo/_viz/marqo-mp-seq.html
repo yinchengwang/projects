@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Pool.map 写入时序</title>
+<!-- viz: project=marqo feature=add-documents-mp
+     source: src/marqo/parallel.py#add_documents_mp
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--back:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}.actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}.msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}.msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}.msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}.num-bg{fill:#7b8f8b}.num-bg.hot{fill:var(--hot)}.focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>主进程切分 → Pool.map → 子进程写入 → 汇总</h2>
+<div class="sub">IndexChunk 作为整对象投递，子进程各自深拷贝 Config 副本、覆写设备，再调用同一个 neural_search.add_documents。</div>
+<svg id="seq" viewBox="0 0 720 400">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么 Config 要深拷贝</b>：<code>IndexChunk.__init__</code> 先 <code>copy.deepcopy(config)</code>，再 <code>self.config.indexing_device = device</code>。共享 Config 会让所有进程都拿到最后一次写入的设备号。</div>
+<script>
+var ACTORS=[{id:"main",label:"主进程"},{id:"pool",label:"mp.Pool"},{id:"worker",label:"子进程"}];
+var MSGS=[
+ {from:"main",to:"main",label:"get_processes + get_device_ids",kind:"self",step:0},
+ {from:"main",to:"main",label:"建索引兜底 + np.array_split",kind:"self",step:1},
+ {from:"main",to:"pool",label:"Pool.map(_run_chunker, chunkers)",kind:"fwd",step:2},
+ {from:"pool",to:"worker",label:"投递 IndexChunk 整对象",kind:"fwd",step:2},
+ {from:"worker",to:"worker",label:"deepcopy Config → 改设备 → batch 循环写入",kind:"self",step:3},
+ {from:"worker",to:"pool",label:"results（翻译后的响应）",kind:"back",step:4},
+ {from:"pool",to:"main",label:"列表的列表",kind:"back",step:4}
+];
+var STEPS=[
+ {title:"① 主进程算并行度",body:"get_processes 按设备算出进程数，get_device_ids 生成设备号列表。文档少于进程数时把进程数降到文档数下限。",sym:"n_processes = get_processes(config.indexing_device)"},
+ {title:"② 建索引 + 切分片",body:"主进程先 get_index_info，缺索引就 create_vector_index。然后 np.array_split(docs, n_processes) 切成进程数份，各包一个 IndexChunk。",sym:"chunkers = [IndexChunk(...) for p_id,_docs in enumerate(np.array_split(docs,n_processes))]"},
+ {title:"③ Pool.map 投递整对象",body:"spawn 模式下 IndexChunk 被 pickle 投给子进程。_run_chunker 是模块级函数，保证可导入、可序列化。",sym:"results = pool.map(_run_chunker, chunkers)"},
+ {title:"④ 子进程各自写入",body:"IndexChunk.process 深拷贝 Config、覆写 indexing_device，内部 for 循环逐批调 neural_search.add_documents。CPU 进程还会限制 torch 线程数。",sym:"neural_search.add_documents(config=self.config, index_name=..., docs=_doc, ...)"},
+ {title:"⑤ 结果按输入顺序汇总",body:"pool.map 阻塞到全部完成，按 chunkers 的顺序返回结果。add_documents_mp 原样返回——是列表的列表，不扁平化。",sym:"return results  # [[dict0], [dict1], ...]"}
+];
+var X0=110,DX=255,TOP=16,ACTOR_H=34,Y0=76,DY=44;
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function actorX(i){return X0+i*DX;}
+function render(){var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+ var H=Y0+MSGS.length*DY+40;svg.setAttribute("viewBox","0 0 720 "+H);
+ var rows=MSGS.map(function(m,i){return{m:m,y:Y0+i*DY,i:i};}).filter(function(r){return r.m.step===cur;});
+ rows.forEach(function(r){svg.appendChild(el("rect",{x:26,y:r.y-21,width:668,height:38,"class":"focus-band"}));});
+ ACTORS.forEach(function(a,i){svg.appendChild(el("line",{x1:actorX(i),y1:TOP+ACTOR_H,x2:actorX(i),y2:H-20,"class":"life"}));});
+ ACTORS.forEach(function(a,i){var x=actorX(i),w=132,involved=rows.some(function(r){return r.m.from===a.id||r.m.to===a.id;});
+  var g=el("g",{"class":"actor"+(rows.length&&!involved?" dim":"")});g.appendChild(el("rect",{x:x-w/2,y:TOP,width:w,height:ACTOR_H}));g.appendChild(el("text",{x:x,y:TOP+22,"text-anchor":"middle"},a.label));svg.appendChild(g);});
+ MSGS.forEach(function(m,i){var y=Y0+i*DY,ia=ACTORS.findIndex(function(a){return a.id===m.from;}),ib=ACTORS.findIndex(function(a){return a.id===m.to;}),hot=m.step===cur;
+  if(m.kind==="self"){var x=actorX(ia);svg.appendChild(el("path",{d:"M"+x+","+(y-11)+" h44 v22 h-44","class":"msg"+(hot?" hot":"")}));
+   svg.appendChild(el("text",{x:x+52,y:y+2,"class":"msg-lab"},m.label));}
+  else{var xa=actorX(ia),xb=actorX(ib),back=m.kind==="back";
+   svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":"msg"+(back?" back":"")+(hot?" hot":"")}));
+   svg.appendChild(el("text",{x:(xa+xb)/2,y:y-6,"text-anchor":"middle","class":"msg-lab"+(back?" back":"")},m.label));}
+  var dotX=m.kind==="back"?actorX(ib)+24:actorX(ia)+24,g2=el("g",{});
+  g2.appendChild(el("circle",{cx:dotX,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")}));g2.appendChild(el("text",{x:dotX,y:y+3.5,"text-anchor":"middle","class":"num"},String(i+1)));svg.appendChild(g2);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

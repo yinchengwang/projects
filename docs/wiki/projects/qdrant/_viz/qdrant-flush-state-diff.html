@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 前后段在内存与磁盘上的状态差异</title>
+<!-- viz: project=qdrant feature=segment-flush
+     source: lib/segment/src/segment/entry.rs#flusher
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--mem:#e7dff3;--disk:#d8ecdf;--hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.state{display:flex;gap:12px;flex-wrap:wrap}
+.pane{flex:1 1 300px;border:1px solid var(--line);border-radius:8px;padding:10px}
+.pane.before{background:var(--mem)}
+.pane.after{background:var(--disk)}
+.pane .pt{font-weight:700;font-size:11.5px;color:#123f39;margin-bottom:7px}
+.row{display:flex;justify-content:space-between;border-top:1px dashed var(--line);padding:6px 3px;font-size:10.5px;cursor:pointer}
+.row.hot{background:var(--hot);box-shadow:inset 0 0 0 1px var(--hotline);border-radius:4px}
+.row .k{color:#3c5250}
+.row .v{font-family:Consolas,monospace;font-weight:700}
+.detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+.detail .t{font-weight:700;color:#123f39;font-size:12px}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>flush 前后段在内存与磁盘上的状态差异</h2>
+<div class="sub">点任一行看它在前后两态的含义。橙色标出当前对比项。</div>
+
+<div class="state" id="state"></div>
+<div class="detail" id="detail"></div>
+<div class="note">内存里 <code>version</code> 先走、<code>persisted_version</code> 后追；两者之间的差就是必须靠 WAL 回补的区间。</div>
+
+<script>
+var ROWS = [
+  {id:"version",k:"version（内存）",before:"10",after:"10",b:"最近应用的操作号。写入推进它，flush 不降低它。"},
+  {id:"persisted",k:"persisted_version",before:"None / 旧值",after:"10",b:"盘上确认的版本。flush 闭包走完并回写状态后才更新到 state.version。"},
+  {id:"vectors",k:"向量存储增量",before:"内存缓冲未落",after:"已写入 mmap 文件",b:"写入先进可追加存储的内存缓冲，flush 时才交给 flusher 落到文件。"},
+  {id:"mapping",k:"id 映射变更",before:"pending 待刷",after:"映射文件已落",b:"映射先于向量落盘，保证恢复时外部 id 能找到正确的段与行号。"},
+  {id:"statefile",k:"segment.json",before:"version=旧值",after:"version=10（或 up_to）",b:"全部组件成功后回写；带 up_to 时钳到已完整应用的操作号。"},
+  {id:"wal",k:"WAL 可确认区间",before:"全部保留",after:"可推进到 10",b:"水位取 persisted_version 最大值并被 ack_pin 压低；低于它的记录才可能回收。"}
+];
+var cur="version";
+var state=document.getElementById("state");
+function render(){
+  function pane(cls,title,field){return '<div class="pane '+cls+'"><div class="pt">'+title+'</div>'+ROWS.map(function(r){return '<div class="row'+(r.id===cur?" hot":"")+'" data-id="'+r.id+'"><span class="k">'+r.k+'</span><span class="v">'+r[field]+'</span></div>';}).join("")+'</div>';}
+  state.innerHTML=pane("before","flush 前（内存超前）","before")+pane("after","flush 后（盘上追平）","after");
+  state.querySelectorAll(".row").forEach(function(el){el.addEventListener("click",function(){cur=el.dataset.id;render();show();});});
+}
+function show(){var r=ROWS.filter(function(x){return x.id===cur;})[0];document.getElementById("detail").innerHTML='<div class="t">'+r.k+'</div><div>'+r.b+'</div>';}
+render();show();
+window.__viz={rows:ROWS,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

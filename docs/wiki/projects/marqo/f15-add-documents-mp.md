@@ -23,11 +23,15 @@ refs:
 
 ## 先讲个场景
 
-你手上有两万条商品文档要写进 `products` 索引，单机上逐条走 `neural_search.add_documents` 太慢。marqo 给你一个开关：`index.add_documents(documents, batch_size=50, use_parallel=True)`。`Index.add_documents` 看到 `batch_size` 不为 `None` 且 `use_parallel=True`，就把活转给 `parallel.add_documents_mp`。这个函数先按设备算出进程数——CPU 上取 `min(cpu_count, 6)`，CUDA 上直接用固定上限 4；再把两万条文档用 `np.array_split` 切成与进程数等份的分片；给每个分片包一层 `IndexChunk`，塞进 `mp.Pool`，让多个子进程各跑各的那份。每个子进程都执行与串行版完全相同的 `neural_search.add_documents`——切块、向量化、写 bulk——只是用不同的 `indexing_device`。这一页把这个并行包装层逐段拆开：进程数怎么算、设备号怎么分、为什么 Config 必须深拷贝、为什么并行加速来自进程而不是 batch。
+你按官方示例打开并行开关，两万条文档被切成若干份，扔进一个进程池。你以为「并行」指的是 batch 之间并发——于是把 `batch_size` 从 50 调到 5，期待批次数变多、速度更快。结果几乎没变，日志里却冒出一堆 `process=0/1/2/3` 前缀。三个疑问随之而来：进程数到底怎么算出来的？为什么每个进程都要重新导入一遍模型、而不是共享父进程已经加载好的那份？为什么 51 条文档配 `batch_size=50` 还是一次写进去，没有拆成 50+1？
+
+更让人困惑的是返回值的形状。串行版 `add_documents` 返回一个字典，并行版却返回列表的列表，调用方得自己按进程展开——这个差异源码里没有任何文档说明，只有读过 `parallel.py` 才知道。如果这几个问题不弄清楚，你很容易把并行开关用反：要么以为调 batch_size 能加速（不能），要么以为返回字典能直接读字段（会拿到一个列表）。
+
+这一页把 `add_documents_mp` 这个并行包装层逐段拆开：进程数由谁决定、设备号怎么循环分配、Config 为什么必须深拷贝、加速到底来自进程还是 batch、以及失败时已经写进去的分片会怎样。
 
 ## 一句话职责
 
-`add_documents_mp` 用 `torch.multiprocessing` 的进程池把大批文档按进程数切成分片，每片一个 `IndexChunk` 携带自己的 Config 副本、设备号和 batch 大小，子进程复用同一个 `neural_search.add_documents` 写入流程，主进程 `pool.map` 汇总每片的返回列表。
+`add_documents_mp` 用 `torch.multiprocessing` 的进程池把大批文档按进程数切成分片，每片一个 `IndexChunk` 携带自己的 Config 副本、设备号和 batch 大小，子进程复用同一个 `neural_search.add_documents` 写入流程，主进程 `pool.map` 汇总每片的返回列表。加速来自进程并行（绕开 GIL），不是 batch 切分——batch 大小在这个函数里只决定每个进程内部再切几批，不改变进程数与总并发度。
 
 ## 机制是什么
 
@@ -80,6 +84,14 @@ refs:
 ### Config 副本与设备字段
 
 `Config` 对象来自 `src/marqo/config.py`，携带集群 URL、集群类型判断和设备默认值。`IndexChunk` 深拷贝后覆写 `self.config.indexing_device = device`。子进程里 `neural_search.add_documents` 用 `config.indexing_device` 决定向量化在哪个设备跑（比如 `image_processor.chunk_image` 的 `device` 参数），所以这个字段必须与本进程分到的设备一致。深拷贝 + 覆写的组合让每个进程拿到"自己的"配置，互不干扰。
+
+### 进程数怎么算：设备决定上限
+
+`add_documents_mp` 不按 CPU 核数无脑开进程，而是看 `indexing_device`：CPU 上取 `min(cpu_count, 6)`，CUDA 上直接用固定上限 4。这个上限是为了避免进程过多压垮显存或把 CPU 切碎——它意味着同一台机器上的并行度是固定的，调 `batch_size` 不会改变进程数，也就不会提高并发上限。文档数再少也只是把进程数压到文档数下限，不会反向增加。
+
+### 设备号怎么分：循环复用
+
+`get_device_ids` 按进程序号对设备列表取模，进程 0/2 拿第一张卡、进程 1/3 拿第二张卡，循环往复。这不是排队——两张卡可以同时被两个进程写。好处是设备少也能开多进程，代价是同一张卡上的显存争用无人协调（没有锁或队列）。理解这一点才能明白为什么 4 进程 2 卡的配置在某些模型上会因显存不足而崩——并发度由进程数决定，但显存是每张卡独立的一份。
 
 ### 返回结果的形态
 
@@ -134,6 +146,18 @@ CPU 进程执行 `torch.set_num_threads(max_threads_per_process)`，值来自 `g
 主进程 `get_index_info` 发现索引在，跳过建索引。`np.array_split(docs, 4)` 把 100 条切成 25/25/25/25 四片。四个 `IndexChunk` 各自深拷贝 Config、把 `indexing_device` 改成对应设备、`n_docs=25`、`n_chunks = 25 // 50 = 0 → max(1,0)=1`，也就是每进程只跑一批。
 
 `pool.map` 把四个 chunk 投给 spawn 出的子进程。每个子进程跑 `_run_chunker → chunker.process`：设环境变量，GPU 进程不设线程数，把 25 条文档合成一批调 `neural_search.add_documents`。向量化设备取各自 Config 的 `indexing_device`——进程 0 和 2 用 `cuda:0`，进程 1 和 3 用 `cuda:1`，两张卡各被两个进程共用。每批完成后返回一个翻译过的响应字典，`results` 最终是 `[[dict0], [dict1], [dict2], [dict3]]` 这样的四元素列表。
+
+### 并行路径与串行路径的分界点
+
+这次执行里最关键的分界是 `Index.add_documents` 的那个判断：只有 `batch_size is not None and use_parallel` 同时成立才走 `add_documents_mp`，否则回落到主进程里的 `Index._batch_request` 串行循环。也就是说并行不是默认行为，是一个显式开关——调用方不传 `use_parallel=True`，哪怕给了 batch_size 也只是把 HTTP 请求体拆大，不会多出一个进程。开关的存在是因为并行有真实代价（spawn 启动、Config 深拷贝、结果不扁平化），不该强加给小批量调用。
+
+### 每一步只改一处
+
+从状态演进看，这条路径每步只改一个量：进程数由设备算出后不再变；`np.array_split` 只切文档数组、不动进程；`IndexChunk` 深拷贝只改自己的 Config 设备字段；子进程只写自己那片文档对应的索引数据；主进程只做汇总。没有任何一步会改其他进程的分片——这正是无需锁的原因：分片之间不共享可写状态。唯一的共享是集群里的索引本身，四个进程通过 HTTP 并发写同一个索引，靠集群的 bulk 接口保证写入原子性，而不是靠本地锁。
+
+### 失败时的状态
+
+`pool.map` 是阻塞且有序的：任何一个子进程抛异常，主进程会收到异常而不是部分结果，已写入的分片不会回滚——bulk 写入是逐进程独立的，没有跨进程的分布式事务。这意味着并行写入的失败语义比串行更弱：串行版可以在中途停下，并行版可能已经有几个分片写进去了。调用方若需要"全成功或全失败"，得自己在汇总后检查每个响应字典的 `items` 状态。
 
 若换成 CPU 且机器 32 核：`get_processes('cpu')` 算 `min(32, 6)=6`，`get_device_ids(6,'cpu')` 全给 `cpu`；每个进程再 `torch.set_num_threads(max(1, 30 // 6)) = 5`。日志里会出现 `restricting threads to 5 for process=...`，这就是 CPU 并行度与线程限制的联动。
 
@@ -201,5 +225,3 @@ CPU 进程执行 `torch.set_num_threads(max_threads_per_process)`，值来自 `g
 ## 与主核 / AI 的关系
 
 `add_documents_mp` 完全在客户端进程里跑，它不接触 marqo 服务的内部实现——派生的子进程最终仍然通过 `HttpRequests` 把 bulk 请求发给外部集群。因此这是"客户端并发写入"而非"服务端并行索引"：集群侧收到的是 N 个独立的 bulk 请求，跟串行版逐批发没有本质区别。从 AI 视角看，并行层不改变任何向量化语义——每个进程调用的是同一个 `neural_search.add_documents`，模型、切块、归一化设置都来自各自 Config 副本里的同一份索引设置。它优化的是吞吐，不是算法：把长任务切成几段同时在 CPU/GPU 上跑，让向量化这类计算密集步骤重叠起来。设备分片则把"同一台机器上多卡写同一索引"变成几行字符串拼接的结果——简单，但也意味着没有负载均衡，复用同一张卡的进程要自己抢资源。
-
-<figure class="wiki-viz" data-viz="marqo-mp-seq" data-kind="sequence-diagram" data-title="主进程切分、Pool.map 投递、子进程深拷贝 Config 并写入的往返"></figure>

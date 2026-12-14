@@ -58,6 +58,7 @@ refs:
 - **v2 新增**：[`f09-backend-get-index-info.md`](f09-backend-get-index-info.md) —— backend.get_index_info：三层结构校验、两种缺键拒绝、反解后写回缓存
 - **v2 新增**：[`f10-add-customer-field-properties.md`](f10-add-customer-field-properties.md) —— 动态加字段：knn_vector 方法块、双道命名校验、块层合并与缓存覆盖
 - **v2 新增**：[`f14-box-postprocess.md`](f14-box-postprocess.md) —— 检测框后处理：filter_boxes 按下标筛框、rescale_box 宽高各乘缩放因子、greedy_select 贪心选帧
+- **v2 新增**：[`f15-add-documents-mp.md`](f15-add-documents-mp.md) —— add_documents_mp 多进程写入：进程数按设备分叉、device 列表循环复用、Config 深拷贝与 Pool.map 投递
 
 ## 关键取舍
 

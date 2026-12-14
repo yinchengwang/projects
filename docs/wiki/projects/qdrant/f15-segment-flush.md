@@ -6,13 +6,13 @@ page_type: feature
 schema_version: 2
 refs:
   - path: lib/shard/src/segment_holder/flush.rs
-    symbols: [FlushMode, flush_all, flush_all_up_to, flush_segment_with_cow_destinations, with_flush_serialized, sort_segment_ids_by_flush_dependency]
+    symbols: [FlushMode, flush_all, flush_all_up_to, flush_segment_with_cow_destinations, with_flush_serialized, sort_segment_ids_by_flush_dependency, get_max_persisted_version, cap_ack]
   - path: lib/segment/src/entry/entry_point.rs
     symbols: [StorageSegmentEntry, flusher, flush, persistent_version]
   - path: lib/segment/src/segment/entry.rs
     symbols: [flusher, persistent_version, save_state, id_tracker_mapping_flusher, payload_index_flusher, id_tracker_versions_flusher]
   - path: lib/shard/src/segment_holder/mod.rs
-    symbols: [SegmentHolder, register_post_flush_action, get_max_persisted_version, flush_dependency, ack_pin]
+    symbols: [SegmentHolder, register_post_flush_action, flush_dependency, ack_pin, pending_post_flush_ack_cap, run_ready_post_flush_actions]
   - path: lib/segment/src/vector_storage/chunked_vectors/lifecycle.rs
     symbols: [flusher]
   - path: lib/collection/src/wal_delta.rs
@@ -83,19 +83,31 @@ flush 返回的版本不是简单的各段最大 `version`，而是「已持久�
 
 `flush_all(mode, force)` 只是 `flush_all_up_to(mode, force, None)` 的包装——它声称段拥有的一切都已应用，只能保证没有 update 操作在跑时调用。`flush_all_up_to` 多一个 `up_to` 参数，用于可能和 update 并发的 flush 路径。两者都返回 `SeqNumberType` 水位。`force` 为真时即使 `version == persisted_version` 也返回 flusher，用于强制刷（例如快照前）。
 
+`FlushMode` 的三个取值决定刷盘强度：`Sync` 表示刷完才返回（调用方可以据此确认 WAL），`Async` 把工作交给后台线程立即返回，`Immediate` 跳过某些缓冲直接写设备。三档共用同一条 flusher 流水线，差别只在「何时认为完成」——这也是为什么水位与模式是两个独立参数：模式决定等待策略，水位决定刷到哪里。
+
+### 谁持有 flusher、谁执行
+
+入口在 `SegmentHolder`，不在单个 `Segment`。原因是刷盘必须跨段协调：一个更新可能改了多个段，WAL 水位只能在所有相关段都刷完后推进。`flush_all_up_to` 先遍历所有段、逐个抓 flusher 闭包收进 `Vec`，再统一执行——两阶段设计让「抓取」阶段能在一把锁内完成，执行阶段则不必持锁。代价是抓取与执行之间段可能又被写入，所以抓取时记录的水位必须在执行时再次校验，这就是 `up_to` 钳制存在的原因。
+
 <figure class="wiki-viz" data-viz="qdrant-flush-sequence" data-kind="sequence-diagram" data-title="flush 触发到各组件同步完成的往返：锁段、抓 flusher、按序刷盘、回写水位"></figure>
 
 ### `Flusher` 闭包的形态
 
 `Flusher` 是 `Box<dyn FnOnce() -> OperationResult<()> + Send>` 那样的闭包（具体定义在 `common` 里），由各组件提供。`Segment::flusher` 把多个组件 flusher 收进 `Vec`，在 `flush_op` 里按顺序调用。捕获阶段与执行阶段的分离，让 holder 可以「先抓所有段、再统一执行」，但也要求整条流水线串行化——这是 `with_flush_serialized` 存在的理由。
 
+闭包有两个容易忽略的属性。其一，它是 `FnOnce`：捕获的 pending 状态被按值 move 进闭包，执行后即消耗，不能重放——所以执行失败也不会重试，靠 WAL 兜底。其二，它带 `Send`：background 模式要把一批 flusher 跨线程 move 进新线程，类型系统必须保证它们能安全转移。`Segment::flusher` 返回的闭包还额外捕获了 `is_alive_flush_lock.handle()` 与 `persisted_version` 的 `Arc<Mutex<...>>`——前者用于执行时判断段是否已被摘除，后者用于回写水位。
+
 ### 三个版本字段的关系
 
 段里有 `version`（内存里最近应用的操作号）、`persisted_version`（`Arc<Mutex<Option<SeqNumberType>>>`，盘上确认的版本）、`up_to`（外部传入的重演保护水位）。正常路径 `version >= persisted_version`，每次 flush 让后者追上前者。`up_to < version` 时写盘的版本被钳到 `up_to`，让段保持脏。恢复时，`version` 从 `segment.json` 读回，`persisted_version` 被设成同一个值——盘上段与它声明的版本始终自洽。
 
+这三个字段分别回答不同问题：`version` 说「内存里应用到哪了」，`persisted_version` 说「盘上能信到哪了」，`up_to` 说「调用方敢保证完整应用到哪了」。把三者混成一个，就会在并发 update 与 flush 交错的窗口里误判数据是否已持久化。
+
 ### 依赖图与 `ack_pin`
 
-`SegmentHolder` 持有一个 `flush_dependency`（按段 ID 记录 copy-on-write 边与版本）和一组 pending post-flush action，每个 action 带 `ready_at` 与 `ack_pin`。`pending_post_flush_ack_cap()` 返回所有未完成 action 里最小的 `ack_pin`：`flush_all_up_to` 最终把水位 `cap_ack` 到这个值。这套结构让「刷完」与「可确认 WAL」解耦——数据落盘了，但清理动作没完成，WAL 仍要留着。
+`SegmentHolder` 持有一个 `flush_dependency`（按段 ID 记录 copy-on-write 边与版本）和一组 pending post-flush action，每个 action 带 `ready_at` 与 `ack_pin`。`pending_post_flush_ack_cap()` 返回所有未完成 action 里最小的 `ack_pin`：`flush_all_up_to` 通过 `cap_ack` 把最终水位压到这个值，与 `get_max_persisted_version` 取到的段水位取较小者。这套结构让「刷完」与「可确认 WAL」解耦——数据落盘了，但清理动作没完成，WAL 仍要留着。
+
+`flush_dependency` 的边是在 copy-on-write 发生时注册的：源段指向目标段，边上带该操作号。flush 时 `sort_segment_ids_by_flush_dependency` 按它排拓扑序，flush 后 `retain(|_, _, version| *version > cleanup_up_to)` 回收已经安全的边。边只在「目标先落盘、源随后落盘」这个顺序被兑现之后才能删——这正是 `cleanup_up_to` 用本轮真正持久化水位来算的原因。
 
 ## 怎么实现的
 
@@ -158,7 +170,23 @@ sync 路径执行完后，`flush_dependency.lock().retain(|_, _, version| *versi
 
 关键在于第 3 与第 4 步之间：向量已经落盘，但 `persisted_version` 还是 `None`，WAL 不能确认。如果这时崩溃，重启后 `segment.json` 里版本还是旧的，WAL 会重演 op 1..10，用高版本覆盖已经落盘的向量——幂等保证重复写不产生副作用。
 
+### 为什么持久化版本最后写
+
+`persisted_version` 是「盘上数据已经完整到哪个操作号」的声明，它的写入必须排在所有数据组件之后。如果先写版本再写向量，崩溃在两者之间就会留下「声明已刷到 10、实际向量只到 8」的段，重启后 WAL 从 11 开始重演，op 9/10 的向量永久丢失。源码的顺序正好相反：先映射、向量、量化、payload 各自落盘，再写 id 版本与 `save_state`，最后才更新 `persisted_version`。这条顺序约束比任何锁都重要——它让崩溃点落在「数据多、声明少」的安全一侧，多出来的部分由 WAL 幂等重演补上。
+
+### 清理动作与 WAL 确认的解耦
+
+第 5 步里 WAL 水位能推进到 10，前提是「没有未完成的 post-flush action」。这些动作（例如 copy-on-write 段的旧文件删除）带 `ack_pin`：刷完数据但清理没完成时，水位被钳在最小的 `ack_pin`，WAL 必须继续保留。这不是保守，而是必需——重演可能还要用到旧文件里的版本。等清理动作完成、`ack_pin` 释放，水位才推进。
+
+### 一次 flush 谁改了什么
+
+从状态看，一次 flush 只改三个量：各组件的盘上字节、`segment.json` 里的 version、`persisted_version` 内存值。段内的 `version`（内存里最近应用的号）不变，WAL 水位由 holder 根据所有段的 `persisted_version` 与 `ack_pin` 统一计算。这个分工让单段只负责「把字节写下去并报告写到哪个号」，跨段的 WAL 推进逻辑集中在 holder——换一个段实现只要兑现 flusher 契约，不用碰 WAL。
+
 再看半刷场景：假设 op 10 的写入分两个加锁阶段，flush 卡在中间只抓到第一阶段的变更，`up_to` 是 9。`Segment::flusher` 把 `state.version` 钳到 9 写盘，`persisted_version` 更新成 9。WAL 确认到 9，op 10 完整保留；下次 flush 把第二阶段也刷下去，版本推进到 10。如果错误地把 10 写盘，WAL 确认越过 10，第二阶段的那半截数据就永久丢了。
+
+把 normal 路径与半刷路径并排看，会更能体会 `up_to` 的价值：normal 路径里 `up_to` 是 `None`，钳制分支不触发，盘上版本直接写 `state.version`；半刷路径里 `up_to` 是 9，钳制把盘上版本压低，让段在重新启动后仍被当作「未追上」。前者追求效率——一次 flush 把水位推到最新；后者追求安全——宁可多刷一次，也不让 WAL 提前丢掉没写完的操作。同一段代码靠一个可选参数切换两种语义，这正是 `flush_all` 与 `flush_all_up_to` 被拆成两个入口的原因：调用方必须显式选择自己处在哪一种场景里。
+
+flush 结束后还有一段「水位之下」的工作：post-flush 动作只在数据已经在新位置持久化后才运行，用来清理旧副本；在它完成之前，`ack_pin` 把 WAL 水位压住。这就是为什么第 5 步写的是「10（若无 ack pin）」——有未完成的清理动作时，实际水位会停在 `ack_pin`，哪怕段已经刷到 10。把刷盘回收与资源清理分成两道水位，是这套机制里最容易被忽略、但对崩溃恢复最关键的一层。
 
 <figure class="wiki-viz" data-viz="qdrant-flush-state-diff" data-kind="state-diff" data-title="flush 前后段在内存与磁盘上的状态差异：未落增量与 WAL 回补的关系"></figure>
 

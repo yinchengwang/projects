@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同段在只读与更新两种布局下的文件职责</title>
+<!-- viz: project=qdrant feature=readonly-updateonly
+     source: lib/segment/src/segment/read_only/mod.rs#ReadOnlyVectorData
+     kind: layer-graph
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ro:#d8ecdf;--w:#e7dff3;--hot:#f3b8ac;--hotline:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.cols{display:flex;gap:12px;flex-wrap:wrap}
+.col{flex:1 1 320px;border:1px solid var(--line);border-radius:8px;padding:10px}
+.col.read{background:var(--ro)}
+.col.write{background:var(--w)}
+.col .ct{font-weight:700;font-size:11.5px;color:#123f39;margin-bottom:7px}
+.layer{border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:7px 9px;margin:5px 0;cursor:pointer;transition:box-shadow .12s,background .12s}
+.layer.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+.layer .ln{font:10.5px/1.4 Consolas,monospace;color:#2c4a44;font-weight:700}
+.layer .ld{font-size:9.5px;color:#5d716e;margin-top:3px}
+.detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+.detail .t{font-weight:700;color:#123f39;font-size:12px}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>同段在两种布局下的文件职责对照分层图</h2>
+<div class="sub">左侧只读形态定长不可变，右侧更新形态带追加日志。点任一层看职责与为什么两种形态不可互写。</div>
+
+<div class="cols" id="cols"></div>
+<div class="detail" id="detail"></div>
+<div class="note">同样一批点，可以打开成只读视图或追加视图；但只读形态的定长文件与更新形态的追加日志不能互相当成对方使用。</div>
+
+<script>
+var COLS = [
+  {cls:"read",t:"只读形态 ReadOnlySegment",items:[
+    {id:"vec",n:"ReadOnlyVectorData",d:"定长向量 + 只读索引",b:"向量存储以只读模式打开，行号固定；索引是 VectorIndexReadEnum，图链接文件按固定行号索引，写入不会改变它。"},
+    {id:"tracker",n:"ReadOnlyIdTrackerEnum",d:"只读映射 + 删除位图",b:"只读映射表支持 live_reload 追赶增量；删除位图可为 immutable 或 disk-resident，供写相位恢复成 DeleteOnly tracker。"},
+    {id:"payload",n:"ReadOnly payload",d:"只读负载与字段索引",b:"payload 存储与字段索引以只读组件打开，过滤查询直接用，不参与追加。"},
+    {id:"reload",n:"pending_reload + reload_fs",d:"增量累积 + 缓存文件系统",b:"已消费但未扇出的增量留在 pending_reload；reload_fs 保留上次目录列表，让「没变化」探测有比较基准。"}
+  ]},
+  {cls:"write",t:"更新形态 UpdateOnly",items:[
+    {id:"lookup",n:"LookupSegment",d:"读相位：tracker + payload + vectors",b:"只打开解析更新所需的文件；不打开向量索引、量化向量、payload 索引，远程后端因此不拉那些文件。"},
+    {id:"delete",n:"DeleteOnlySegment",d:"写相位：只打墓碑",b:"带 DeleteOnlyIdTrackerEnum，只能给已有点打删除标记；对应不可变段，图不用重建。"},
+    {id:"append",n:"AppendableSegment",d:"写相位：可追加新行",b:"带 UpdateOnlyAppendableIdTracker，能分配新内部行号；背后是 append-only 组件，只为一个批次存活。"},
+    {id:"state",n:"WriterIdTrackerState",d:"两相位交接状态",b:"Appendable 态带 max_claimed_internal_id 等三字段（必须来自同一次映射日志读取）；DeleteOnly 态带已删点位图。"}
+  ]}
+];
+var all={};COLS.forEach(function(c){c.items.forEach(function(i){all[i.id]=i;});});
+var cur="vec";
+var cols=document.getElementById("cols");
+function render(){
+  cols.innerHTML=COLS.map(function(c){return '<div class="col '+c.cls+'"><div class="ct">'+c.t+'</div>'+c.items.map(function(i){return '<div class="layer'+(i.id===cur?" hot":"")+'" data-id="'+i.id+'"><div class="ln">'+i.n+'</div><div class="ld">'+i.d+'</div></div>';}).join("")+'</div>';}).join("");
+  cols.querySelectorAll(".layer").forEach(function(el){el.addEventListener("click",function(){cur=el.dataset.id;render();show();});});
+}
+function show(){var i=all[cur];document.getElementById("detail").innerHTML='<div class="t">'+i.n+'</div><div>'+i.b+'</div>';}
+render();show();
+window.__viz={cols:COLS,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

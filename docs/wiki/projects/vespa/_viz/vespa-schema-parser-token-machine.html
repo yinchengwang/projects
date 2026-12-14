@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>记号推进与归约机</title>
+<!-- viz: project=vespa feature=schema-parser-jj
+     source: config-model/src/main/javacc/SchemaParser.jj#rootSchema
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --tok:#d7e8f2;--tok-line:#9dbfcf;--obj:#c3e3d6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;min-height:66px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;align-items:stretch;overflow:auto;padding:6px}
+  .seg{position:relative;min-width:74px;padding:6px 8px;display:flex;flex-direction:column;
+       justify-content:center;border-right:1px solid #b8ccc6;font-size:10.5px;
+       color:#2c4a44;transition:background .18s}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.tok{background:var(--tok)}
+  .seg.obj{background:var(--obj)}
+  .seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .objbox{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:9px 11px;font-size:11px;line-height:1.7;min-height:52px}
+  .objbox b{color:#123f39}
+  .objbox .sym{color:var(--muted);font-family:Consolas,monospace;font-size:10.5px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;border-radius:2px;background:#e2eae8;cursor:pointer;flex:1}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>文法推进机：记号逐个吞入并归约</h2>
+<div class="sub">蓝色 = 还没吞的记号；绿色 = 已归约出的对象；橙色 = 本步动作。每步只推进一处。</div>
+
+<div class="track" id="track"></div>
+<div class="objbox" id="objbox"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>顺序硬约束</b>：schema() 开头只允许 rootSchema 或 rootDocument；rootSchema 里 schema 关键字必须在名字前，inherits 只能在名字后，<code>&lt;NL&gt;</code> 是独立 token，撑起每个块的边界。
+</div>
+
+<script>
+var TOKENS=[
+  {t:"<SCHEMA>",n:"schema"},
+  {t:"<IDENTIFIER>",n:"music"},
+  {t:"<LBRACE>",n:"{"},
+  {t:"<FIELDSET>",n:"fieldset"},
+  {t:"<IDENTIFIER>",n:"searchfields"},
+  {t:"<LBRACE>",n:"{"},
+  {t:"<FIELDS>",n:"fields"},
+  {t:"<COLON>",n:":"},
+  {t:"<IDENTIFIER>",n:"title"},
+  {t:"<COMMA>",n:","},
+  {t:"<IDENTIFIER>",n:"body"},
+  {t:"<RBRACE>",n:"}"},
+  {t:"<RBRACE>",n:"}"},
+  {t:"<EOF>",n:"EOF"}
+];
+var STEPS=[
+ {consumed:0,hot:-1,obj:"字符流就绪",sym:"new SimpleCharStream(input); new SchemaParser(stream, deployLogger)",
+  body:"schema() 先跳过开头换行，在 rootSchema() 与 rootDocument() 之间二选一。此时所有记号还没被吞入。"},
+ {consumed:2,hot:1,obj:"ParsedSchema(name=music)",sym:"schema = new ParsedSchema(name); if (inherited != null) schema.inherit(inherited)",
+  body:"<SCHEMA> 与 identifier() 归约出 schema 名 music；若有 inherits 只能在名字之后读。动作里构造 ParsedSchema。"},
+ {consumed:3,hot:2,obj:"ParsedSchema + lbrace",sym:"lbrace(): (<NL>)* <LBRACE> (<NL>)*",
+  body:"lbrace() 吞掉左大括号与两侧换行。换行是独立 token，块边界靠它撑着。"},
+ {consumed:5,hot:4,obj:"ParsedFieldSet(searchfields)",sym:"fieldSet = new ParsedFieldSet(name)",
+  body:"rootSchemaItem 选到 fieldSet 分支，<FIELDSET> + identifier() 归约出集合名 searchfields，再 lbrace() 进块。"},
+ {consumed:11,hot:10,obj:"fieldNames: [title, body]",sym:"fieldSet.addField(name); fieldSet.addField(name)",
+  body:"<FIELDS> <COLON> 后连续 identifier() → 逗号 → identifier()，title 与 body 被塞进 ParsedFieldSet.fieldNames。注意此处不查字段是否存在。"},
+ {consumed:14,hot:13,obj:"ParsedSchema 完整返回",sym:"schema.addFieldSet(fieldSet); return schema",
+  body:"两个 <RBRACE> 闭合集合块与 schema 块，<EOF> 结束。动作里 schema.addFieldSet(fieldSet)，ParsedSchema 交给 ConvertParsedSchemas 继续。"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("track").innerHTML=TOKENS.map(function(t,i){
+    var cls=i<s.consumed?(i===s.hot?"seg tok hot":"seg tok"):"seg free";
+    return '<div class="'+cls+'"><span class="lbl">'+t.t+'</span><span class="num">'+t.n+"</span></div>";
+  }).join("");
+  document.getElementById("objbox").innerHTML="<b>归约状态：</b>"+s.obj+"<br><span class='sym'>"+s.sym+"</span>";
+  document.getElementById("explain").innerHTML='<div class="title">'+(cur+1)+' · '+s.obj+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("dots").innerHTML=STEPS.map(function(_,i){
+    return '<div class="dot '+(i<cur?"done":(i===cur?"cur":""))+'" data-i="'+i+'"></div>';
+  }).join("");
+  var dots=document.querySelectorAll(".dot");
+  for(var i=0;i<dots.length;i++){dots[i].addEventListener("click",function(){cur=Number(this.getAttribute("data-i"));render();});}
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

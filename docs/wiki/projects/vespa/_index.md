@@ -58,6 +58,12 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f07-tensor-cross-end-bridge.md`](f07-tensor-cross-end-bridge.md) —— TensorFieldValue 跨端桥接、带类型头序列化与维度错配整体拒绝
 
+- **v2 新增**：[`f11-fieldsets.md`](f11-fieldsets.md) —— FieldSets 的名字清单与内置集/用户集两张表、继承覆盖与部署期校验
+
+- **v2 新增**：[`f12-imported-fields.md`](f12-imported-fields.md) —— ImportedFields 的三元组解析、属性字段强校验与跨类型取数的多跳代价
+
+- **v2 新增**：[`f13-schema-parser-jj.md`](f13-schema-parser-jj.md) —— SchemaParser.jj 的记号归约、嵌套字符流回退与语法/语义两条报错路径
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。
