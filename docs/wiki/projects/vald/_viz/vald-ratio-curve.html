@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ratio 与转发 k 的关系曲线</title>
+<!-- viz: project=vald feature=calculate-num-ratio
+     source: pkg/gateway/lb/handler/grpc/search.go#calculateNum
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--grid:#eef3f1;--cap:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2;fill:none;stroke-dasharray:5 3}
+  .hline{stroke:var(--cap);stroke-width:1.3;stroke-dasharray:4 3}
+  .marker{fill:var(--c1)}.marker-lab{font-size:10px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:15px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>ratio 从 0 到 1：转发 k 与最终 Top-k 的关系</h2>
+<div class="sub">num=10、三副本、五 agent。绿线是转发给每个 agent 的 k，虚线是覆盖率下界。</div>
+<svg id="plot" viewBox="0 0 700 280"></svg>
+<div class="legend">
+  <span style="color:var(--c1)"><i style="background:var(--c1)"></i>转发 k（calculateNum 返回）</span>
+  <span style="color:var(--c2)"><i style="background:var(--c2)"></i>覆盖率下界 ceil(num×minRatio)</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数值按源码公式算得；绿线在插值减一后低于下界时会被兜回下界，因此是一条折线而非纯直线。</div>
+
+<script>
+// minRatio=0.6, num=10：无 ratio 字段时 fnum=num(10)，显式 ratio 时 calculateNum 算
+var RS=[0,0.25,0.5,0.75,1];
+var FK=[6,6,7,8,9];        // ratio=0 走下界 6；0.25 插值 7-1=6 触底兜到 6；0.5→7；0.75→8；1→9
+var STEPS=[
+ {title:"① ratio=0（显式）：退到覆盖率下界",mark:0,
+  body:"ratio<=0 时 calculateNum 直接返回 ceil(10×0.6)=6，不减一。此时 ratio 字段是存在的，所以广播走全量——只是每个 agent 少回候选。",
+  sym:"return uint32(math.Ceil(float64(num) * minRatio))  // 6"},
+ {title:"② ratio=0.25：插值减一触底，兜回下界",mark:1,
+  body:"插值 0.6+0.4×0.25=0.7，n=ceil(7)=7，n-1=6 恰好等于下界 sn=6，返回 6。这段曲线贴着下界走。",
+  sym:"if n-1 < sn { return sn }  // 6"},
+ {title:"③ ratio=0.5：开始高于下界",mark:2,
+  body:"插值 0.8，n=ceil(8)=8，sn=6，n-1=7≥6，返回 7。每个 agent 回 7 条而不是 10 条，五个 agent 合计候选从 50 条降到 35 条。",
+  sym:"return n - 1  // 7"},
+ {title:"④ ratio=1：接近全量但仍少一条",mark:4,
+  body:"插值到 1，n=10，n-1=9≥6，返回 9。ratio=1 不是回满 num=10，而是 num-1=9；源码没有把 ratio 钳到一，超出一会继续外插。",
+  sym:"ratio=1 → ceil(10×1)-1 = 9"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:48,r:20,t:20,b:42},W=700,H=280;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(RS.length-1));}
+function cy(v){return H-PAD.b-(v-5)/5*(H-PAD.t-PAD.b);}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));}
+  RS.forEach(function(r,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},r.toFixed(2)));});
+  for(var v=5;v<=10;v++){svg.appendChild(el("text",{x:PAD.l-8,y:cy(v)+3,"class":"axis-lab","text-anchor":"end"},String(v)));}
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-6,"class":"axis-lab","text-anchor":"middle"},"ratio"));
+  svg.appendChild(el("line",{x1:PAD.l,y1:cy(6),x2:W-PAD.r,y2:cy(6),"class":"line2"}));
+  svg.appendChild(el("path",{d:FK.map(function(v,i){return(i?"L":"M")+cx(i)+","+cy(v);}).join(" "),"class":"line1"}));
+  var s=STEPS[cur],mx=cx(s.mark),my=cy(FK[s.mark]);
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,"class":"hline"}));
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:mx+8,y:my-7,"class":"marker-lab"},"k="+FK[s.mark]));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={ratios:RS,forwardK:FK,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>结果预分配上限空间占比</title>
+<!-- viz: project=vald feature=slice-pool-aggregator
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#preallocLen
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --bar:#b8dcce;--cap:#f0d9a8;--hot:#f8dfd7;--hot-line:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .case{margin-bottom:9px}
+  .case .hd{display:flex;justify-content:space-between;font-size:11px;color:#5d716e;margin-bottom:3px}
+  .case .hd b{color:var(--ink)}
+  .track{height:24px;background:var(--paper);border:1px solid var(--line);border-radius:5px;
+         position:relative;overflow:hidden}
+  .fill{height:100%;background:var(--bar);transition:width .25s;position:relative}
+  .cap{position:absolute;top:0;bottom:0;width:2px;background:#d0604f}
+  .fill.hot{background:var(--hot)}
+  .fill .txt{position:absolute;left:6px;top:3px;font:10px/1.4 Consolas,monospace;color:#2c4a44;white-space:nowrap}
+  .legend{font-size:10.5px;color:#5d716e;margin-top:6px}
+  .legend i{display:inline-block;width:11px;height:11px;background:var(--cap);border:1px solid var(--line);vertical-align:middle;margin-right:4px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:84px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>maxAggrPrealloc：num 再大，初始容量也只到 4096 格</h2>
+<div class="sub">横条长度按对数比例压缩显示；红线是 4096 上限。每步高亮一个 num 取值。</div>
+<div id="cases"></div>
+<div class="legend"><i></i>红线 = maxAggrPrealloc(4096) · 预分配只是容量提示，切片仍可 append 增长</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+// 横条按 sqrt 压缩，让 10 与 1,000,000 都能画在同一屏
+var CASES=[
+ {num:100,w:0.16,pre:"100"},{num:4096,w:0.55,pre:"4096（触顶）"},
+ {num:100000,w:0.82,pre:"4096（被钳）"},{num:1e9,w:0.98,pre:"4096（被钳）"}
+];
+var STEPS=[
+ {title:"num=100：未触顶，按 num*replica 预分配",hot:0,
+  body:"replica=3 时 num*replica=300，preallocLen 返回 300，远低于 4096。池化版本把 poolLen 抬到 300，之后同类请求借到的切片容量就够用。",
+  sym:"preallocLen(300) = max(min(300, 4096), 0) = 300"},
+ {title:"num=4096：恰好触顶",hot:1,
+  body:"num*replica 超过 4096，preallocLen 返回上限 4096。切片初始容量 4096 格，约 4096×DistPayload——几万字节量级，不是吉字节。",
+  sym:"preallocLen(n) // n >= 4096 → 4096"},
+ {title:"num=100000：原始需求被钳到 4096",hot:2,
+  body:"客户端给的 num 没有服务端上限。若不钳制，100000×3 格初始分配就能在 agent 回包前吃掉大量内存；钳位让它变成 4096 格，省下约 98%。",
+  sym:"maxAggrPrealloc = 1 << 12 = 4096"},
+ {title:"num=10^9：仍是 4096，但注意这是容量提示而非硬限",hot:3,
+  body:"钳位防的是「回包之前的初始大分配」，不是结果条数上限。切片后续仍会随 append 增长；池化版本归还时按 cap<=4096 判断是否放回池，超标数组直接丢弃。",
+  sym:"if cap(v.result) <= maxAggrPrealloc { Put(...) }"}
+];
+var cur=0,cases=document.getElementById("cases");
+function render(){
+  cases.innerHTML=CASES.map(function(c,i){
+    return '<div class="case"><div class="hd"><b>num = '+c.num+'</b><span>初始容量 '+c.pre+' 格</span></div>'+
+      '<div class="track"><div class="fill'+(i===STEPS[cur].hot?' hot':'')+'" style="width:'+(c.w*100)+'%"></div>'+
+      '<div class="cap" style="left:55%"></div></div></div>';
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={cases:CASES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

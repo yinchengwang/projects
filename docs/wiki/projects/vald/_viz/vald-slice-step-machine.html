@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>切片聚合器推进步骤</title>
+<!-- viz: project=vald feature=slice-pool-aggregator
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#buildResultLocked
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#cfe8de;--dup:#f8dfd7;--ok:#d8ecdf;--hot:#f3b8ac;--hot-line:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .lane{margin-bottom:9px;border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:7px 9px}
+  .lane .lab{font-size:10.5px;color:#5d716e;margin-bottom:5px}
+  .cells{display:flex;gap:5px;flex-wrap:wrap}
+  .cell{min-width:62px;border:1px solid #9cc6b8;border-radius:5px;background:var(--slot);
+        padding:4px 6px;text-align:center;font:10.5px/1.5 Consolas,monospace}
+  .cell.dup{background:var(--dup);border-color:#d0604f;color:#8a3a28}
+  .cell.ok{background:var(--ok);border-color:#4f9d78}
+  .cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700}
+  .cell.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);color:#9aaba7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>Send 只追加，Result 才去重排序：六步推进</h2>
+<div class="sub">上排是 result 切片，下排是最终返回的结果。点下一步看每步动了多少格。</div>
+<div class="lane"><div class="lab">result []DistPayload（Send 阶段可乱序、可重复）</div><div class="cells" id="resultCells"></div></div>
+<div class="lane"><div class="lab">Response.Results（收尾新建，与 result 不共享数组）</div><div class="cells" id="outCells"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+// 候选：[id, 距离]
+var ALL=[["x",0.10],["y",0.25],["z",0.05],["x",0.30]];
+var STEPS=[
+ {title:"① 起点：result 为空",shown:[],out:[],hot:-1,
+  body:"newSlice 按 preallocLen(num*replica) 定好容量，切片长度还是零。此时没有任何排序或去重状态——这是切片路径与另两种聚合器最大的结构差别。",
+  sym:"result: make([]DistPayload, 0, preallocLen(num*replica))"},
+ {title:"② agent A 回包：append 两条",shown:[0,1],out:[],hot:1,
+  body:"Send 逐条 rankable 检查后 append。x@0.10、y@0.25 进入切片，顺序就是到达顺序。没有二分、没有 seen 表。",
+  sym:"v.result = append(v.result, DistPayload{raw: dist, distance: ...})"},
+ {title:"③ agent B 回包：继续 append，允许乱序与重复",shown:[0,1,2,3],out:[],hot:3,
+  body:"z@0.05 距离更小却排在后面，x@0.30 与前面的 x 同 ID——切片路径容忍这种脏状态直到收尾。若此时调 uniqueCount，会现场建映射扫一遍。",
+  sym:"// Send 不做去重/排序，result 可乱序可重复"},
+ {title:"④ Result：dedupSortByID 按 ID 去重",shown:[0,1,2,3],out:[],hot:3,
+  body:"遍历 result，seen 记录已出现 ID。x 的第一次（0.10）留下，x@0.30 被跳过标记为重复；腾出的尾部 clear 清零。out=[x@0.10, y@0.25, z@0.05]。",
+  sym:"dedupSortByID: if _, ok := seen[id]; !ok { out = append(out, p) }"},
+ {title:"⑤ 稳定排序：按距离升序",shown:[2,0,1],out:[],hot:-1,
+  body:"slices.SortStableFunc(out, cmpDist) 把三条按距离排成 [z@0.05, x@0.10, y@0.25]。稳定排序保证同距离候选的到达顺序不变。",
+  sym:"slices.SortStableFunc(out, cmpDist)"},
+ {title:"⑥ 截断到 num 并新建结果切片",shown:[2,0,1],out:[2,0,1],hot:-1,
+  body:"num=3，长度正好 3 不截断；新建 []*Object_Distance 填入 z、x、y 的 raw 返回。池化版本随后 clear(result) 并归还 poolDist。",
+  sym:"top = top[:num]; res.Results = append(res.Results, r.raw)"}
+];
+var cur=0,rc=document.getElementById("resultCells"),oc=document.getElementById("outCells");
+function cell(idx,hit,cls){
+  var c=ALL[idx];
+  return '<div class="cell '+(cls||"")+(hit?' hot':'')+'">'+c[0]+'@'+c[1].toFixed(2)+'</div>';
+}
+function render(){
+  var s=STEPS[cur];
+  rc.innerHTML=s.shown.length?s.shown.map(function(idx,i){
+    return cell(idx,i===s.hot,i===3&&cur===3?"dup":"");
+  }).join(""):'<div class="cell gap">空</div>';
+  oc.innerHTML=s.out.length?s.out.map(function(idx){return cell(idx,-1,"ok");}).join(""):'<div class="cell gap">尚未生成</div>';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四种聚合算法对照矩阵</title>
+<!-- viz: project=vald feature=slice-pool-aggregator
+     source: pkg/gateway/lb/handler/grpc/search.go#selectAggregator
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --on:#cfe8de;--off:#eef4f2;--hot:#f8dfd7;--hot-line:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:7px 8px;text-align:center}
+  th{background:var(--paper);font-size:10.5px;color:#3c5250}
+  td.lab{text-align:left;font-weight:600;background:var(--paper);white-space:nowrap}
+  td.on{background:var(--on)}td.off{background:var(--off)}
+  td.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700;color:#8a3a28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>四种聚合算法 × 实现映射：selectAggregator 只按枚举分派</h2>
+<div class="sub">每步高亮一种算法所在的列。行为取自源码，不是主观评级。</div>
+<table id="tbl"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var HEAD=["对照维度","ConcurrentQueue / Unknown","SortSlice","SortPoolSlice","PairingHeap"];
+var ROWS=[
+ ["构造函数","newStd","newSlice","newPoolSlice","newPairingHeap"],
+ ["Send 时","二分插入+上界剪枝","只 append","只 append","换根+成对归并"],
+ ["去重时机","Send（seen 映射）","Result（dedupSortByID）","Result（同左）","Send（visited 映射）"],
+ ["排序时机","Send 二分插入","Result 稳定排序","Result 稳定排序","Result 倒填弹根"],
+ ["底层结构","有序切片+原子上界","裸切片","池化切片","数组式配对堆"],
+ ["切片来源","新建（钳到 4096）","新建（钳到 4096）","poolDist 借出","arena 池借出"],
+ ["uniqueCount","len(result) O(1)","现场建映射 O(n)","现场建映射 O(n)","len(visited) O(1)"]
+];
+var STEPS=[
+ {title:"ConcurrentQueue（含 Unknown）→ newStd",col:1,
+  body:"名字是历史遗留，底层已是有序切片+maxDist 原子上界，不是队列。Send 时二分插入、锁外整包快筛，收尾几乎零成本。",
+  sym:"case Search_Unknown, Search_ConcurrentQueue: return newStd(num, fnum, replica)"},
+ {title:"SortSlice → newSlice",col:2,
+  body:"本页主角之一。Send 只 append，Result 时 dedupSortByID 去重+稳定排序+截断。写入路径最简，成本集中到收尾。",
+  sym:"case Search_SortSlice: return newSlice(num, fnum, replica)"},
+ {title:"SortPoolSlice → newPoolSlice",col:3,
+  body:"嵌入 valdSliceAggr，语义完全一致；唯一差别是切片从 poolDist 借出、收尾清空归还。高 QPS 下省掉初始分配。",
+  sym:"case Search_SortPoolSlice: return newPoolSlice(num, fnum, replica)"},
+ {title:"PairingHeap → newPairingHeap",col:4,
+  body:"数组式左孩子右兄弟堆，换根加成对归并，摊还写入更轻。四者覆盖不同候选规模与 QPS，可随负载切换。",
+  sym:"case Search_PairingHeap: return newPairingHeap(num, fnum, replica)"}
+];
+var cur=0,tbl=document.getElementById("tbl");
+function render(){
+  var s=STEPS[cur];
+  tbl.innerHTML="<tr>"+HEAD.map(function(h,i){return "<th>"+h+"</th>";}).join("")+"</tr>"+
+    ROWS.map(function(r){return "<tr><td class='lab'>"+r[0]+"</td>"+r.slice(1).map(function(v,i){
+      return "<td class='"+(i+1===s.col?"hot":(i+1<s.col?"off":"on"))+"'>"+v+"</td>";
+    }).join("")+"</tr>";}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

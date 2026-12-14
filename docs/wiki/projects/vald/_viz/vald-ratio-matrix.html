@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>副本数与 agent 数的最小覆盖格</title>
+<!-- viz: project=vald feature=calculate-num-ratio
+     source: pkg/gateway/lb/handler/grpc/search.go#calculateNum
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --on:#cfe8de;--hot:#f8dfd7;--hot-line:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:10.5px}
+  th,td{border:1px solid var(--line);padding:6px 5px;text-align:center}
+  th{background:var(--paper);font-size:10px;color:#3c5250}
+  td.lab{text-align:left;font-weight:600;background:var(--paper);white-space:nowrap}
+  td.on{background:var(--on)}td.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700;color:#8a3a28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>副本数 × agent 数 → minRatio 与转发下界格</h2>
+<div class="sub">num=10。每格是 ceil(num×replica/agents)；比率越大，每个 agent 至少要回的候选越多。</div>
+<table id="tbl"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var AG=[3,5,10];
+var REP=[1,3,5];
+// 格值 = ceil(10 * rep / ag)，rep>ag 时按外插保留
+function cell(rep,ag){return Math.ceil(10*rep/ag);}
+var STEPS=[
+ {title:"① 副本 1 / agent 5：覆盖率最低，下界只有 2",r:0,c:1,
+  body:"minRatio=1/5=0.2，转发下界 ceil(10×0.2)=2。副本越少，同一向量出现在少数 agent 上，要凑出十条不重复结果，每个 agent 需回的最小候选反而更少——因为重复概率低。",
+  sym:"minRatio = s.replica / agents = 1/5"},
+ {title:"② 副本 3 / agent 5：默认副本数，下界 6",r:1,c:1,
+  body:"minRatio=0.6，下界 6。这是最常见的默认配置：五 agent、三副本、num=10，未给 ratio 时 calculateNum 返回 6（显式零 ratio）。",
+  sym:"ceil(10 × 3/5) = 6"},
+ {title:"③ 副本 3 / agent 10：agent 越多，每个回得越少",r:1,c:2,
+  body:"minRatio=0.3，下界 3。agent 多意味着覆盖更广，每个分片只需贡献少量候选。但全量广播要问十个 agent，RPC 次数上去了。",
+  sym:"ceil(10 × 3/10) = 3"},
+ {title:"④ 副本数超过 agent 数：minRatio>1",r:2,c:0,
+  body:"五副本三个 agent 时 minRatio=5/3>1，下界 ceil(10×5/3)=17 条，超过 num=10。这种情况配置本身不合理，但源码没有拦截——转发值会大于最终要的条数。",
+  sym:"minRatio = 5/3 → 下界 17 > num 10"}
+];
+var cur=0,tbl=document.getElementById("tbl");
+function render(){
+  var s=STEPS[cur];
+  tbl.innerHTML="<tr><th>副本 \\ agent</th>"+AG.map(function(a){return "<th>"+a+" agent</th>";}).join("")+"</tr>"+
+    REP.map(function(r,ri){return "<tr><td class='lab'>replica="+r+"</td>"+AG.map(function(a,ci){
+      return "<td class='"+(ri===s.r&&ci===s.c?"hot":"on")+"'>"+cell(r,a)+"</td>";
+    }).join("")+"</tr>";}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={agents:AG,replicas:REP,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

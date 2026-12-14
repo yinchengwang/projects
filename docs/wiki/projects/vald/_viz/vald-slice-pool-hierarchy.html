@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>池化切片流转层级</title>
+<!-- viz: project=vald feature=slice-pool-aggregator
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#valdPoolSliceAggr
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#f0d9a8;--l2:#cfe8de;--l3:#b8dcce;--hot:#f8dfd7;--hot-line:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .tiers{display:flex;flex-direction:column;gap:6px}
+  .tier{border:1px solid var(--line);border-radius:8px;padding:8px 12px;display:flex;align-items:center;gap:12px;
+        min-height:58px;transition:background .15s,box-shadow .15s}
+  .tier.l1{background:var(--l1)}.tier.l2{background:var(--l2)}.tier.l3{background:var(--l3)}
+  .tier.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .tier .what{font-weight:700;font-size:12px;min-width:150px}
+  .tier .data{font:10.5px/1.5 Consolas,monospace;color:#3c5250;flex:1}
+  .tier .tag{font-size:10px;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 7px}
+  .flow{display:flex;justify-content:center;font-size:16px;color:#9aaba7;line-height:1}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.75}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>池化切片的三层流转：借出 → 填满 → 清空归还</h2>
+<div class="sub">橙色高亮当前动了的那一层。返回结果另建切片，不与池对象共享数组。</div>
+<div class="tiers" id="tiers"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var TIERS=[
+ {cls:"l1",what:"L1  全局 poolDist",tag:"sync.Pool[[]DistPayload]"},
+ {cls:"l2",what:"L2  aggr.result",tag:"本次请求持有"},
+ {cls:"l3",what:"L3  Response.Results",tag:"新建切片，交调用方"}
+];
+var STEPS=[
+ {title:"① 借出：newPoolSlice 从池里取切片",hot:0,
+  data:["poolLen=峰值容量 · Get() 命中则 [:0]",
+        "result = 借出的 []DistPayload（长度 0）",
+        "—"],
+  body:"newPoolSlice 先算预分配长度 l=preallocLen(num*replica)，把 poolLen 抬到历史峰值，再 poolDist.Get()。命中就截断到零长度复用，未命中才按 l 新建。",
+  sym:"res := poolDist.Get(); res = res[:0]"},
+ {title:"② 填满：Send 把候选 append 进 L2",hot:1,
+  data:["池里其他切片仍空闲",
+        "[x@0.10, y@0.25, z@0.05, x@0.30]",
+        "—"],
+  body:"每个 agent 的回包经 Send 逐条 rankable 检查后 append 进 L2。此处只追加，不去重不排序——数组可以既乱序又有重复 ID。",
+  sym:"v.result = append(v.result, DistPayload{raw: dist, distance: ...})"},
+ {title:"③ 收尾：buildResultLocked 另造 L3 结果",hot:2,
+  data:["L2 仍在请求手里",
+        "dedupSortByID + 截断 → top",
+        "[z@0.05, x@0.10, y@0.25]"],
+  body:"Result 先去重稳定排序再截断，最后新建 []*Object_Distance 逐条填 raw。L3 与 L2 不共享底层数组——这是归还 L2 的前提。",
+  sym:"res.Results = append(res.Results, r.raw)"},
+ {title:"④ 归还：clear 后放回池，容量超标则丢弃",hot:0,
+  data:["Put(clear(result)[:0])  ← 归还",
+        "result = nil（不再持有）",
+        "结果已交调用方，与池无关"],
+  body:"若 cap(result) <= maxAggrPrealloc(4096)，clear 清零每个 DistPayload（切断 raw 引用）后 Put 回池；超容量的大数组直接丢弃，交给 GC。poolLen 只增不减，记住历史峰值。",
+  sym:"if cap(v.result) <= maxAggrPrealloc { clear(v.result); poolDist.Put(v.result[:0]) }"}
+];
+var cur=0,tiers=document.getElementById("tiers");
+function render(){
+  var s=STEPS[cur];
+  tiers.innerHTML=TIERS.map(function(t,i){
+    var flow=i<TIERS.length?'<div class="flow">↓</div>':'';
+    return '<div class="tier '+t.cls+(s.hot===i?' hot':'')+'"><span class="what">'+t.what+'</span>'+
+      '<span class="data">'+s.data[i]+'</span><span class="tag">'+t.tag+'</span></div>'+flow;
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={tiers:TIERS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -50,6 +50,12 @@ refs:
 - **v2 新增**：[`f03-search-quorum-early-stop.md`](f03-search-quorum-early-stop.md) —— 法定人数提前终止：answered 计满才挂 grace 定时器、只取消广播子 context、取消不算失败
 - **v2 新增**：[`f04-std-aggregator-distance-bound.md`](f04-std-aggregator-distance-bound.md) —— 标准聚合器：有序结果数组 + Float64bits 原子上界、锁外整包剪枝、二分插入搬移
 
+- **v2 新增**：[`f05-pairing-heap-merge.md`](f05-pairing-heap-merge.md) —— 配对堆聚合器：数组式左孩子右兄弟堆、换根加成对归并、filled 原子位把快筛挡在锁外
+
+- **v2 新增**：[`f06-slice-pool-aggregator.md`](f06-slice-pool-aggregator.md) —— 切片与池化切片聚合器：Send 只追加、Result 才 dedupSortByID 稳定排序截断，池化版本借还切片
+
+- **v2 新增**：[`f07-calculate-num-ratio.md`](f07-calculate-num-ratio.md) —— calculateNum 按 ratio 调转发 k：覆盖率下界 ceil(num×replica/agents)、ratio 插值减一、缺省与显式零分叉
+
 ## 关键取舍
 
 **Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。
