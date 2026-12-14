@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>字段类型 × 空值允许性判定格</title>
+<!-- viz: project=milvus feature=field-constraints
+     source: internal/proxy/ddl/util_ddl.go#validateDimension
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;font-size:11px}
+  th{background:var(--paper);border:1px solid var(--line);padding:6px 8px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px}
+  td{border:1px solid var(--line);padding:6px 9px;text-align:center;
+     color:#8a9a98;min-width:78px;font-size:10.5px}
+  td.ok{background:var(--ok);color:#14513f;font-weight:600}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>字段类型 × 空值允许性判定格</h2>
+<div class="sub">逐格看每类字段能否为空：主键列无条件禁空，普通标量可空，向量列可空但要按有效行数对齐。</div>
+
+<table id="grid"></table>
+<div class="legend">
+  <span><i class="sw ok"></i>允许空 / 走对应分支</span>
+  <span><i class="sw conflict"></i>拒绝空值</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var TYPES = ["主键(Int64/VarChar)", "普通标量", "稠密向量", "稀疏向量", "结构体数组"];
+var CELLS = [
+  ["禁空", "允许", "允许", "允许", "允许"],
+  ["禁空", "允许", "允许", "允许", "允许"],
+  ["禁空", "允许", "允许(按valid对齐)", "—", "允许"],
+  ["禁空", "允许", "—", "允许(无dim)", "允许"],
+  ["禁空", "允许", "允许", "允许", "允许"]
+];
+// 说明：第一列为主键角色贯穿各存储类型；行标签为"字段角色 × 存储类型"组合示例。
+// 真正按源码判死的是：主键列 Nullable 必拒（checkFieldSchema / checkPrimaryFieldData），
+// 稠密向量 Dim 必锁（validateDimension / CheckAligned），稀疏向量禁 dim（validateDimension）。
+var STEPS = [
+  { title: "① 主键列：无条件禁空", body: "checkFieldSchema 里 Nullable && IsPrimaryKey 直接报 'primary field not support null'；写入期 checkPrimaryFieldData 又查一次 GetNullable()。主键还禁止 DefaultValue。", row:0, col:0 },
+  { title: "② 普通标量：可空或缺省值", body: "checkFieldsDataBySchema 遇到缺字段时，若字段 Nullable 或有 DefaultValue，就用 GenEmptyFieldData 补全空列，ValidData 全 false；两者都没有才报缺字段。", row:1, col:1 },
+  { title: "③ 稠密向量：可空但维度锁定", body: "向量列可以 Nullable=true，C++ 侧 LogicalToPhysicalMapping 按 valid_count 压缩数据缓冲；但 Dim 必须与 schema 的 dim 相等，CheckAligned 不等就报 errDimMismatch。", row:2, col:2 },
+  { title: "④ 稀疏向量：不锁 dim", body: "validateDimension 见到稀疏列带 dim 就报 'dim should not be specified'；真实维度由 vec_dim_ 逐行取最大下标推导，这与是否可空是两件正交的事。", row:3, col:3 }
+];
+var cur = 0;
+function cls(v){
+  if(v.indexOf("禁空")>=0 || v.indexOf("拒绝")>=0) return "conflict";
+  if(v==="—") return "";
+  return "ok";
+}
+function render(){
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + TYPES.map(function(t,j){
+    return '<th'+(j===s.col?' style="color:#176b55"':'')+'>'+t+'</th>';
+  }).join('')+'</tr></thead>';
+  var body = '<tbody>'+TYPES.map(function(t,i){
+    var cells = CELLS[i].map(function(v,j){
+      var hot = (i===s.row && j===s.col) ? ' cell-hot':'';
+      return '<td class="'+cls(v)+hot+'">'+v+'</td>';
+    }).join('');
+    return '<tr'+(i===s.row?' class="row-hot"':'')+'><th class="rowh">'+t+'</th>'+cells+'</tr>';
+  }).join('')+'</tbody>';
+  document.getElementById('grid').innerHTML = head+body;
+  document.getElementById('explain').innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById('cur').textContent = cur+1;
+  document.getElementById('prev').disabled = cur===0;
+  document.getElementById('next').disabled = cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz = {types:TYPES, cells:CELLS, steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>

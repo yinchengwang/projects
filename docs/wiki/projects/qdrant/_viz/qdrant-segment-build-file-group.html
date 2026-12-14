@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段目录文件组清单与职责</title>
+<!-- viz: project=qdrant feature=segment-construction
+     source: lib/segment/src/segment_constructor/segment_constructor_base/paths.rs#get_vector_storage_path
+     kind: struct-layout
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#3ba17f;--hot:#f3b8ac;--hotline:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.layout{display:flex;flex-wrap:wrap;gap:8px}
+.group{flex:1 1 200px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:9px}
+.group .gt{font-weight:700;font-size:11px;color:#123f39;border-bottom:1px dashed var(--line);padding-bottom:5px;margin-bottom:6px}
+.file{border:1px solid #b8ccc6;border-radius:6px;background:#fff;padding:7px 9px;margin:5px 0;cursor:pointer;transition:box-shadow .15s,background .15s}
+.file:hover{border-color:var(--accent)}
+.file.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+.file .fn{font:10.5px/1.4 Consolas,monospace;color:#2c4a44;font-weight:700;word-break:break-all}
+.file .fd{font-size:9.5px;color:#5d716e;margin-top:3px}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:70px}
+.detail .t{font-weight:700;color:#123f39;font-size:12px}
+.detail .b{font-size:11.5px;line-height:1.7;margin-top:4px}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>段目录文件组清单与各自职责</h2>
+<div class="sub">点任一文件看它属于哪一组、由谁打开。向量文件与图链接文件分开存放，优化换段时整组一起替换。</div>
+
+<div class="layout" id="layout"></div>
+<div class="detail" id="detail"></div>
+<div class="note">路径由 <code>paths.rs</code> 的 <code>get_vector_storage_path</code> / <code>get_vector_index_path</code> / <code>get_payload_index_path</code> 拼出；命名向量会加 <code>-名字</code> 后缀。</div>
+
+<script>
+var GROUPS = [
+  {t:"向量存储组（vector_storage*）",files:[
+    {id:"vec",fn:"vector_storage / vector_storage-<name>",d:"行式向量文件，可追加；新段行数 0",body:"稠密向量按内部行号存放，可追加段的写入直接落在这一组文件里。命名向量各有独立文件，名字来自 get_vector_name_with_prefix。"},
+    {id:"quant",fn:"量化码（可选）",d:"仅在 quantization_config 存在时挂载",body:"open_dense_vector_data 只在配置给了量化方案时调 QuantizedVectors::load；Plain 起步的新段没有这一份。"}
+  ]},
+  {t:"向量索引组（vector_index*）",files:[
+    {id:"vidx",fn:"vector_index / vector_index-<name>",d:"Plain 无图文件；Hnsw 另带链接文件",body:"open_vector_index 接收 VectorIndexOpenArgs，把索引与 id_tracker、向量存储、payload 索引、量化向量接起来。新段是 Plain，不需要图链接文件。"}
+  ]},
+  {t:"映射与负载组",files:[
+    {id:"tracker",fn:"id_tracker 映射 + 版本",d:"外部 id ↔ 内部行号，带版本槽",body:"create_segment_id_tracker 按 Mutable / Immutable / Disk 三选一。可追加新段取 Mutable；flush 时映射先落、版本最后落。"},
+    {id:"payload",fn:"payload_storage",d:"点的 JSON 负载",body:"create_payload_storage 按 payload_storage_type 打开，是 payload 索引与读取路径的源。"},
+    {id:"pidx",fn:"payload_index",d:"字段索引，供过滤剪枝",body:"StructPayloadIndex::open 同时引用 payload 存储、id_tracker 与向量存储，按 StorageType::from_appendable 选形态。"}
+  ]},
+  {t:"元数据",files:[
+    {id:"state",fn:"segment.json",d:"SegmentConfig 与版本信息",body:"save_current_state 写入；load_state 读取。它记录了各向量名、距离、索引类型，是装配器的输入。"},
+    {id:"ver",fn:"version.info",d:"段完整性判据",body:"最后写入。没有它的目录会被 normalize_segment_dir 当崩溃残留删掉；ready:false 的段故意不写。"}
+  ]}
+];
+var all={};GROUPS.forEach(function(g){g.files.forEach(function(f){all[f.id]=f;});});
+var cur="vec";
+var layout=document.getElementById("layout");
+function render(){
+  layout.innerHTML=GROUPS.map(function(g){return '<div class="group"><div class="gt">'+g.t+'</div>'+g.files.map(function(f){return '<div class="file'+(f.id===cur?" hot":"")+'" data-id="'+f.id+'"><div class="fn">'+f.fn+'</div><div class="fd">'+f.d+'</div></div>';}).join("")+'</div>';}).join("");
+  layout.querySelectorAll(".file").forEach(function(el){el.addEventListener("click",function(){cur=el.dataset.id;render();show();});});
+}
+function show(){var f=all[cur];document.getElementById("detail").innerHTML='<div class="t">'+f.fn+'</div><div class="b">'+f.body+'</div>';}
+render();show();
+window.__viz={groups:GROUPS,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

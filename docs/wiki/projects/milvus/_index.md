@@ -65,6 +65,12 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f07-sparse-vector-field.md`](f07-sparse-vector-field.md) —— 稀疏行的下标值二元布局、维度由数据推导、按非零数计费的存储与 IP/BM25 检索分派
 
+- **v2 新增**：[`f11-field-constraints.md`](f11-field-constraints.md) —— 主键列禁空的两道闸、向量维度建集锁定与写入对齐、演进期维度不可改
+
+- **v2 新增**：[`f12-struct-array-fields.md`](f12-struct-array-fields.md) —— 结构子字段改名拆列、写入期元素数校验与摊平、按偏移段重组嵌套路径
+
+- **v2 新增**：[`f13-binlog-field-split.md`](f13-binlog-field-split.md) —— 按 schema 字段拆分事件日志、描述头与事件链格式、Finish 一次性提交与选择性读取
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

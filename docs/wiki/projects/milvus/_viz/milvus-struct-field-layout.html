@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>结构字段按子字段拆开的列布局</title>
+<!-- viz: project=milvus feature=struct-array-fields
+     source: internal/core/src/common/Schema.cpp#struct_field_children_
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .box rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3;rx:5}
+  .box text{font-size:11px;fill:#173d37}
+  .box.cur rect{fill:#d8ecdf;stroke:var(--hot);stroke-width:2.4}
+  .box.cur text{font-weight:700;fill:#14513f}
+  .box.nullcol rect{fill:#f8dfd7;stroke:#c8705c}
+  .box.nullcol text{fill:#8a3a28}
+  .link{stroke:#a8c4be;stroke-width:1.3;fill:none}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>结构字段按子字段拆开的列布局</h2>
+<div class="sub">一个 `author` 结构在建集后变成三列；空的子字段仍占一列，靠偏移段长度为 0 表达"空"。</div>
+<svg id="lay" viewBox="0 0 720 360"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var BOXES = [
+  {id:"parent", x:36,y:30,w:150,h:48,text:"author (StructArray)",sub:"StructArrayFieldSchema"},
+  {id:"name", x:260,y:20,w:200,h:44,text:"author[name]",sub:"Array<String> · 每行1元素"},
+  {id:"tags", x:260,y:100,w:200,h:44,text:"author[tags]",sub:"Array<String> · 每行3元素"},
+  {id:"emb",  x:260,y:180,w:200,h:44,text:"author[embeddings]",sub:"ArrayOfVector<Float> · 3向量"},
+  {id:"map",  x:40,y:250,w:420,h:70,text:"Schema 父子映射",sub:"struct_field_children_[\"author\"] = [id(name), id(tags), id(emb)]"}
+];
+var LINKS = [["parent","name"],["parent","tags"],["parent","emb"],["parent","map"]];
+var STEPS = [
+  { box:"parent", title:"① 结构字段只是声明", body:"StructArrayFieldSchema 声明 author 有 name/tags/embeddings 三个子字段，类型只能是 Array 或 ArrayOfVector；父字段 Nullable 会传给每个子字段。", sym:"validateStructArrayFieldDataType(schema.GetStructArrayFields())" },
+  { box:"name", title:"② 改名后独立成列", body:"transformStructFieldNames 把 name 改成 author[name]。存储层没有名为 author 的整列，只有拆开的数组列。", sym:"ConcatStructFieldName(\"author\", \"name\")" },
+  { box:"emb", title:"③ 空子字段仍占位", body:"name 子字段这次没给值，fillOmittedStructSubFields 会补一列空值数据；它的偏移段 begin=end，不需要在父行里存额外标记。", sym:"newNullStructSubFieldData(child, counts, rowValidity)" },
+  { box:"map", title:"④ 组语义保存在映射表", body:"C++ Schema.cpp 用 struct_field_children_ 记录结构名到子字段 id 的列表，读取时按它找到全部子列，再逐列定位同一父行。", sym:"schema->struct_field_children_[child.name()].emplace_back(field.fieldid())" }
+];
+var svg=document.getElementById("lay"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<BOXES.length;i++)if(BOXES[i].id===id)return BOXES[i];}
+function render(){
+  svg.innerHTML="";
+  LINKS.forEach(function(l){
+    var a=byId(l[0]), b=byId(l[1]);
+    svg.appendChild(el("path",{d:`M${a.x+a.w/2},${a.y+a.h} C${a.x+a.w/2},${a.y+a.h+25} ${b.x+b.w/2},${b.y-25} ${b.x+b.w/2},${b.y}`, "class":"link"}));
+  });
+  BOXES.forEach(function(b){
+    var cls="box"+(b.id===STEPS[cur].box?" cur":"")+(b.id==="name"&&cur===2?" nullcol":"");
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:b.x,y:b.y,width:b.w,height:b.h,rx:5}));
+    g.appendChild(el("text",{x:b.x+b.w/2,y:b.y+(b.sub?18:28),"text-anchor":"middle"},b.text));
+    if(b.sub)g.appendChild(el("text",{x:b.x+b.w/2,y:b.y+34,"text-anchor":"middle","font-size":"9.5","fill":"#6b8f85"},b.sub));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={boxes:BOXES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

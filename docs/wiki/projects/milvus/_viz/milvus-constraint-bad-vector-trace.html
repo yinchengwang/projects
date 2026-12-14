@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条坏向量从写入到被拒的完整轨迹</title>
+<!-- viz: project=milvus feature=field-constraints
+     source: internal/proxy/dml/task_insert.go#InsertTask
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .rail{stroke:#cfded9;stroke-width:2}
+  .node rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3;rx:5}
+  .node text{font-size:10.5px;fill:#173d37}
+  .node.cur rect{fill:#d8ecdf;stroke:var(--hot);stroke-width:2.4}
+  .node.cur text{font-weight:700;fill:#14513f}
+  .node.fail rect{fill:#f8dfd7;stroke:#c8705c;stroke-width:2}
+  .node.fail text{fill:#8a3a28;font-weight:700}
+  .mark{font:10px Consolas,monospace;fill:#7b8f8b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>一条坏向量从写入到被拒的完整轨迹</h2>
+<div class="sub">第 42 行 vec 只有 767 个数：沿真实调用顺序走一遍，看它在哪一步被挡、报的是哪类错。</div>
+<svg id="trace" viewBox="0 0 720 300"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var STOPS = [
+  {x:30, y:30, label:"① PreExecute", sym:"InsertTask.PreExecute"},
+  {x:170,y:105, label:"② 结构校验", sym:"checkFieldsDataBySchema"},
+  {x:310,y:30, label:"③ 主键取值", sym:"checkPrimaryFieldData"},
+  {x:450,y:105, label:"④ 值校验分派", sym:"ValidateUtil.Validate"},
+  {x:590,y:30, label:"⑤ 维度对齐", sym:"CheckAligned → errDimMismatch"}
+];
+var STEPS = [
+  { stop:0, title:"① 请求进入写入任务", body:"InsertTask 拿到 schema，先 GetPrimaryFieldSchema 判断主键是否自增，分配系统 RowID 与时间戳；此时还没碰字段值。", sym:"InsertTask.PreExecute(ctx, insertMsg)" },
+  { stop:1, title:"② 先做字段齐全与主键形状检查", body:"checkFieldsDataBySchema 查重复字段、系统字段、主键数量、缺字段。清单说'先查维度再查空值'与实际不符：主键缺失会先在这里被挡。", sym:"fieldSchema(%s) has no corresponding fieldData pass in" },
+  { stop:2, title:"③ 主键列禁空复查 + IDs 生成", body:"checkPrimaryFieldData 的 GetNullable() 复查只在建集漏防时触发；正常路径为主键取值、生成返回给客户端的 IDs。", sym:"parsePrimaryFieldData2IDs(primaryFieldData)" },
+  { stop:3, title:"④ 字段值分派", body:"validateFieldDataColumns 之后，ValidateUtil.Validate 按 DataType 分派。checkFloatVectorFieldData 检查向量字段的取值形态，但还不比维度。", sym:"checkFloatVectorFieldData(field, fieldSchema)" },
+  { stop:4, title:"⑤ 维度对齐失败，整批被拒", body:"CheckAligned 取 schema dim=768 与请求 Dim=767 比较，不等就返回参数错误。没有补零分支，也没有逐维定位——只有两个数字。", sym:"the dim (767) of field data(vec) is not equal to schema dim (768)" }
+];
+var svg=document.getElementById("trace"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  for(var i=0;i<STOPS.length-1;i++){
+    var a=STOPS[i],b=STOPS[i+1];
+    svg.appendChild(el("line",{x1:a.x+55,y1:a.y+22,x2:b.x+55,y2:b.y+22,"class":"rail"}));
+  }
+  STOPS.forEach(function(s,i){
+    var cls="node"+(i===cur?" cur":"")+(i===4&&cur===4?" fail":"");
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:s.x,y:s.y,width:110,height:44,rx:5}));
+    g.appendChild(el("text",{x:s.x+55,y:s.y+18,"text-anchor":"middle"},s.label));
+    g.appendChild(el("text",{x:s.x+55,y:s.y+34,"text-anchor":"middle","class":"mark"},s.sym));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={stops:STOPS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

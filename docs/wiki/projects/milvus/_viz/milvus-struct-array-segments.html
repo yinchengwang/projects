@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>组列的偏移段与子列数据段</title>
+<!-- viz: project=milvus feature=struct-array-fields
+     source: internal/core/src/common/ArrayValue.h#ArrayValueView
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .rowlab{font-size:10.5px;fill:#728182}
+  .seg rect{stroke:#b8ccc6;stroke-width:1.2;rx:3}
+  .seg.cur rect{stroke:var(--hot);stroke-width:2.4}
+  .seg text{font-size:9px;fill:#173d37}
+  .off{font:9px Consolas,monospace;fill:#7b8f8b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>组列的偏移段与子列数据段</h2>
+<div class="sub">同一父行的三个子列各有自己的 [begin,end) 偏移段；空子字段 begin=end，不需要特殊 null 标记。</div>
+<svg id="segs" viewBox="0 0 720 310"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var ROWS = [
+  { key:"父行 0", segs:[{x:130,w:0,c:"#f8dfd7"},{x:130,w:72,c:"#d8ecdf"},{x:130,w:72,c:"#dcebe4"}] },
+  { key:"父行 1", segs:[{x:130,w:48,c:"#d8ecdf"},{x:202,w:72,c:"#d8ecdf"},{x:202,w:72,c:"#dcebe4"}] },
+  { key:"父行 2", segs:[{x:178,w:48,c:"#d8ecdf"},{x:274,w:72,c:"#d8ecdf"},{x:274,w:72,c:"#dcebe4"}] }
+];
+var COLS = [{name:"name[0→1)",x:130},{name:"tags[0→3)",x:130},{name:"embeddings[0→3)",x:130}];
+var STEPS = [
+  { row:0, col:0, title:"① 父行 0 的 name 子字段为空", body:"name 列的偏移段 begin=end（宽度 0），读取时 get_data_unchecked 会得到空；这正是'空子字段不用特殊标记'的实现——没有 null 标志位，只有区间长度为 0。", sym:"ArrayValueView::size() == end_ - begin_" },
+  { row:0, col:1, title:"② 同一父行的 tags 有 3 个元素", body:"tags 列在父行 0 的偏移段覆盖 3 个值。各子列的行数一致、但每行的元素数可以不同——校验只保证跨父行同子列的元素数对齐。", sym:"get_data_unchecked(index) → element" },
+  { row:1, col:0, title:"③ 父行 1 的 name 有 1 个元素", body:"偏移段在 name 列上向后推进一格。每个子列独立维护自己的偏移序列，所以 name 列第 1 行的起点不等于 tags 列第 1 行的起点。", sym:"ArrayOffset begin/end" },
+  { row:2, col:2, title:"④ 向量子列同样按段取", body:"embeddings 是 ArrayOfVector，偏移段覆盖的是向量元素；每个向量再按 schema 的 dim 解读。段的定位逻辑与字符串数组完全相同。", sym:"ArrayValueView::get_data_unchecked<Vector>" }
+];
+var svg=document.getElementById("segs"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  var s=STEPS[cur];
+  ["name","tags","embeddings"].forEach(function(n,j){
+    svg.appendChild(el("text",{x:20,y:52+j*74,"class":"rowlab"},n));
+  });
+  ROWS.forEach(function(r,i){
+    var y=34+i*74;
+    svg.appendChild(el("text",{x:80,y:y+20,"class":"rowlab"},r.key));
+    r.segs.forEach(function(g,j){
+      var cls="seg"+((i===s.row&&j===s.col)?" cur":"");
+      var grp=el("g",{"class":cls});
+      grp.appendChild(el("rect",{x:g.x,y:y,width:Math.max(g.w,3),height:32,fill:g.c}));
+      if(g.w>44)grp.appendChild(el("text",{x:g.x+g.w/2,y:y+20,"text-anchor":"middle"},j===2?"vec×3":j===1?"s×3":"s×1"));
+      svg.appendChild(grp);
+    });
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

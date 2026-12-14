@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按结构路径查询时跨子列取数的往返</title>
+<!-- viz: project=milvus feature=struct-array-fields
+     source: internal/proxy/dml/util_dml.go#checkAndFlattenStructFieldData
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:#b8ccc6;stroke-width:1.2}
+  .life.cur{stroke:var(--hot);stroke-width:2}
+  .lifetxt{font-size:10.5px;fill:#3c5250}
+  .msg{stroke:#a8c4be;stroke-width:1.2;fill:none}
+  .msg.cur{stroke:var(--hot);stroke-width:2.2}
+  .msgtxt{font:9.5px Consolas,monospace;fill:#5d716e}
+  .act rect{fill:#d8ecdf;stroke:#8fbfa8;stroke-width:1.2;rx:4}
+  .act.cur rect{fill:#ffedcc;stroke:#d9b98a;stroke-width:2}
+  .act text{font-size:9.5px;fill:#173d37}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>按结构路径查询时跨子列取数的往返</h2>
+<div class="sub">路径 author[name] → 子列名 → 列定位 → 整行读取 → 路径重组；代价主要在列定位，不在谓词计算。</div>
+<svg id="seq" viewBox="0 0 720 360"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var LANES=[{x:60,t:"表达式层"},{x:230,t:"Schema 映射"},{x:400,t:"子列存储"},{x:590,t:"结果重组"}];
+var MSGS=[
+ {from:0,to:1,y:60,t:"author[name] = 'Alice'"},
+ {from:1,to:2,y:110,t:"field id → 列偏移段"},
+ {from:2,to:1,y:160,t:"取出第 i 行元素"},
+ {from:1,to:3,y:210,t:"按 struct_field_children_ 汇总"},
+ {from:3,to:0,y:260,t:"组装嵌套对象"}
+];
+var STEPS=[
+ {msg:0,title:"① 路径翻译成子列名",body:"查询里的 author[name] 在 schema 里对应改名后的子字段；结构层把路径拆成结构名与子字段名，定位到唯一列。",sym:"storedStructSubFieldName(structName, fieldName)"},
+ {msg:1,title:"② 按 field id 找到列",body:"C++ Schema 的 struct_field_children_ 告诉引擎 author 有哪些子列；子列的 field id 决定读哪个数组列，再按父行号定位偏移段。",sym:"schema->struct_field_children_[child.name()]"},
+ {msg:2,title:"③ 子列返回该行元素",body:"ArrayValueView 用 begin/end 取出第 i 行的元素区间；空子字段区间长度为 0，直接返回空，不需要 null 位。",sym:"get_data_unchecked(index)"},
+ {msg:3,title:"④ 跨子列汇总",body:"要读整个 author 对象，需按映射表把 name/tags/embeddings 三列都定位到同一父行，再分别取值。代价在列定位次数。",sym:"struct_field_children_[\"author\"] = [id…]"},
+ {msg:4,title:"⑤ 按路径重组对象",body:"结果层把各子列的值塞回嵌套对象的对应路径，返回给客户端。过滤通常只命中少数子列，因此全对象读取是可选路径。",sym:"author.name / author.tags / author.embeddings"}
+];
+var svg=document.getElementById("seq"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  LANES.forEach(function(l,i){
+    svg.appendChild(el("line",{x1:l.x+40,y1:30,x2:l.x+40,y2:300,"class":"life"+(cur===i?" cur":"")}));
+    svg.appendChild(el("text",{x:l.x+40,y:20,"text-anchor":"middle","class":"lifetxt"},l.t));
+  });
+  MSGS.forEach(function(m,i){
+    var a=LANES[m.from].x+40,b=LANES[m.to].x+40;
+    svg.appendChild(el("line",{x1:a,y1:m.y,x2:b,y2:m.y,"class":"msg"+(i===cur?" cur":"")}));
+    svg.appendChild(el("text",{x:(a+b)/2,y:m.y-5,"text-anchor":"middle","class":"msgtxt"},m.t));
+  });
+  var s=STEPS[cur], m=MSGS[s.msg];
+  var g=el("g",{"class":"act cur"});
+  g.appendChild(el("rect",{x:LANES[m.to].x-10,y:m.y+8,width:100,height:24,rx:4}));
+  g.appendChild(el("text",{x:LANES[m.to].x+40,y:m.y+23,"text-anchor":"middle"},"step "+(cur+1)));
+  svg.appendChild(g);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

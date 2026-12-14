@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同批数据按字段拆开后的总占用构成</title>
+<!-- viz: project=milvus feature=binlog-field-split
+     source: internal/storage/data_codec.go#Serialize
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .bar rect{stroke:#b8ccc6;stroke-width:1.2;rx:3}
+  .bar.cur rect{stroke:var(--hot);stroke-width:2.4}
+  .bar text{font-size:10px;fill:#173d37}
+  .lab{font-size:11px;fill:#3c5250}
+  .val{font:10px Consolas,monospace;fill:#7b8f8b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>同批数据按字段拆开后的总占用构成</h2>
+<div class="sub">1000 行、四字段：向量占大头、字段头占比极小；选择性读取省的是那 3MB，不是头。</div>
+<svg id="scale" viewBox="0 0 720 280"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+// 示意规模（字节）：描述头固定，向量占绝对大头
+var BARS=[
+ {name:"pk.binlog",     head:220, data:8000,   color:"#d8ecdf"},
+ {name:"title.binlog",  head:220, data:48000,  color:"#d8ecdf"},
+ {name:"price.binlog",  head:220, data:8000,   color:"#d8ecdf"},
+ {name:"vec.binlog",    head:240, data:3072000,color:"#f8dfd7"}
+];
+var STEPS=[
+ {bar:0,title:"① 每个文件都有固定头开销",body:"四个文件各写一份魔数 + 描述事件（约 220~240 字节）。头占比极小，但换来每份文件独立校验与字段身份自描述。",sym:"binary.Write(buffer, common.Endian, MagicNumber)"},
+ {bar:1,title:"② 标量列体量很小",body:"主键 8KB、价格 8KB、标题约 48KB；三者加起来不到向量列的 2%。只读标量的查询如果走行式单文件，就得连向量一起读。",sym:"AddFieldDataToPayload(eventWriter, field.DataType, singleData)"},
+ {bar:3,title:"③ 向量列是空间大头",body:"768 维 float × 1000 行 = 3,072,000 字节。按字段拆分的主要收益不是压缩，而是让不需要向量的查询完全不打开这个文件。",sym:"WithDim(int(dim))"},
+ {bar:3,title:"④ 头占比随数据增大而稀释",body:"向量文件里 240 字节的头不到 0.01%；小字段文件里头占比稍高。这是固定头设计的普遍规律——大文件摊薄元数据成本。",sym:"EventLength / NextPosition"}
+];
+var svg=document.getElementById("scale"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  var max=3072000, barW=460, x0=180;
+  BARS.forEach(function(b,i){
+    var y=30+i*62;
+    svg.appendChild(el("text",{x:10,y:y+18,"class":"lab"},b.name));
+    var w=Math.max(3,(b.head+b.data)/max*barW);
+    var g=el("g",{"class":"bar"+(i===STEPS[cur].bar?" cur":"")});
+    g.appendChild(el("rect",{x:x0,y:y,width:w,height:32,fill:b.color}));
+    g.appendChild(el("text",{x:x0+w+8,y:y+20,"class":"val"},((b.head+b.data)/1024).toFixed(1)+" KB"));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={bars:BARS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

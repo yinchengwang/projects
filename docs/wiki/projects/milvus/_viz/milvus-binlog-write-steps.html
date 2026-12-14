@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一批写入逐字段落盘的推进步骤</title>
+<!-- viz: project=milvus feature=binlog-field-split
+     source: internal/storage/binlog_writer.go#Finish
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .slot rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.2;rx:4}
+  .slot.cur rect{fill:#d8ecdf;stroke:var(--hot);stroke-width:2.2}
+  .slot.done rect{fill:#e6efec;stroke:#b8ccc6}
+  .slot text{font-size:10px;fill:#173d37}
+  .arrow{stroke:#a8c4be;stroke-width:1.2;fill:none}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>一批写入逐字段落盘的推进步骤</h2>
+<div class="sub">从建 writer 到 GetBuffer：先写事件头、再写数据段，段满切新事件；buffer 只在 Finish 后一次性可见。</div>
+<svg id="machine" viewBox="0 0 720 250"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var SLOTS=[
+ {t:"① 建 writer",s:"NewInsertBinlogWriter"},
+ {t:"② 建事件",s:"NextInsertEventWriter"},
+ {t:"③ 填 payload",s:"AddFieldDataToPayload"},
+ {t:"④ Finish 头",s:"EventLength / NextPosition"},
+ {t:"⑤ Write 三段",s:"header + data + payload"},
+ {t:"⑥ GetBuffer",s:"完成才可见"}
+];
+var STEPS=[
+ {slot:0,title:"① 每个字段建一条通道",body:"InsertCodec.Serialize 按 schema 字段循环，为每个字段建 InsertBinlogWriter，字段身份写进描述事件。",sym:"NewInsertBinlogWriter(field.DataType, collectionID, partitionID, segmentID, field.FieldID, ...)"},
+ {slot:1,title:"② 按 block 建事件",body:"每个 block 调一次 NextInsertEventWriter，先查 isClosed，再新建事件；时间戳用 SetEventTimestamp 写入头。",sym:"writer.NextInsertEventWriter(payloadWriterOpts...)"},
+ {slot:2,title:"③ 追加字段数据",body:"AddFieldDataToPayload 把该字段的 FieldData 写进 payload；同一字段多个 block 形成多个事件，靠 NextPosition 串联。",sym:"AddFieldDataToPayload(eventWriter, field.DataType, singleData)"},
+ {slot:3,title:"④ Finish 固化头",body:"baseEventWriter.Finish 置 isFinish，封口 payload，填 EventLength 与 NextPosition；重复调用幂等。",sym:"writer.EventLength = eventLength; writer.NextPosition = eventLength + writer.offset"},
+ {slot:4,title:"⑤ Write 按三段写出",body:"外层 Finish 先写魔数与描述头，再逐事件 SetOffset → Finish → Write；Write 内部依次写头、事件固定部分、payload。",sym:"eventHeader.Write → writeEventData → payload"},
+ {slot:5,title:"⑥ buffer 一次性可见",body:"GetBuffer 只在 buffer != nil（即 Finish 完成）后返回；未完成报 'please close binlog before get buffer'。崩溃时这批要么完整可见、要么不可见。",sym:"return writer.buffer.Bytes(), nil"}
+];
+var svg=document.getElementById("machine"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  SLOTS.forEach(function(s,i){
+    var x=10+i*118;
+    var cls="slot"+(i===cur?" cur":(i<cur?" done":""));
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:x,y:60,width:106,height:72,rx:4}));
+    g.appendChild(el("text",{x:x+53,y:86,"text-anchor":"middle","font-weight":"600"},s.t));
+    g.appendChild(el("text",{x:x+53,y:106,"text-anchor":"middle","font-size":"8.5","fill":"#728182"},s.s));
+    svg.appendChild(g);
+    if(i<SLOTS.length-1)svg.appendChild(el("path",{d:`M${x+106},96 L${x+118},96`,"class":"arrow"}));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={slots:SLOTS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

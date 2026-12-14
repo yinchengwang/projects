@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>空段创建推进过程</title>
+<!-- viz: project=qdrant feature=segment-construction
+     source: lib/segment/src/segment_constructor/segment_constructor_base/create_segment.rs#create_segment
+     kind: step-machine
+     steps: 7 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--built:#b8dcce;--hot:#f3b8ac;--hotline:#d0604f;--free:#eef4f2;--accent:#176b55;--ok:#3ba17f}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.track{position:relative;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:11px;display:flex;gap:6px;flex-wrap:wrap;min-height:96px}
+.cell{flex:1 1 90px;min-width:84px;border:1px solid #b8ccc6;border-radius:6px;background:var(--free);padding:8px;text-align:center;transition:background .18s,box-shadow .18s}
+.cell .nm{font-weight:700;font-size:11px;white-space:nowrap}
+.cell .ds{font-size:9px;color:#5d716e;margin-top:3px}
+.cell.built{background:var(--built)}
+.cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+.explain .body{font-size:12px;line-height:1.75}
+.explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+.dots{display:flex;gap:4px;margin-top:12px}
+.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+.note{margin-top:12px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>空段创建推进过程 —— 每步只建一组文件</h2>
+<div class="sub">绿色=已建好，橙色=这一步在建，灰色=尚未建。点「下一步」逐帧看文件组如何补齐。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">对应源码 <code>create_segment</code> 的装配顺序：payload 存储 → id_tracker → 向量存储 → payload 索引 → 向量索引 → 写状态 → 写版本。</div>
+
+<script>
+var FILES = [
+  {k:"dir",nm:"UUID 目录",ds:"segments_path/<uuid>"},
+  {k:"payload",nm:"payload_storage",ds:"负载存储"},
+  {k:"tracker",nm:"id_tracker",ds:"映射 + 版本"},
+  {k:"vector",nm:"vector_storage",ds:"行式向量"},
+  {k:"pidx",nm:"payload_index",ds:"字段索引"},
+  {k:"vidx",nm:"vector_index",ds:"Plain 索引"},
+  {k:"state",nm:"segment.json",ds:"配置 + 版本信息"},
+  {k:"version",nm:"version.info",ds:"就绪判据"}
+];
+var STEPS = [
+  {title:"起点：空目录还不存在",body:"build_simple_segment 只拼出一份 SegmentConfig：默认向量名、dim、distance、Indexes::Plain{}，稀疏表与量化都为空。磁盘上还没有任何目录。",sym:"build_simple_segment(path, dim, distance)" ,hot:null},
+  {title:"第 1 步：建 UUID 目录",body:"build_segment 生成 Uuid::new_v4()，用 UUID 字符串作为目录名，fs::create_dir_all 建出目录。此刻目录是空的。",sym:"build_segment → fs::create_dir_all(&segment_path)",hot:"dir"},
+  {title:"第 2 步：建 payload 存储",body:"create_segment 的第一个组件是 payload 存储，按 config.payload_storage_type 打开或创建。后续 payload 索引要引用它，所以必须最先建。",sym:"create_payload_storage(segment_path, config)",hot:"payload"},
+  {title:"第 3 步：建 id_tracker",body:"探测 IdTrackerFormat 后按 Mutable / Immutable / Disk 三选一。新段是可追加段，取 Mutable 形态；deferred_internal_id 为 None。",sym:"create_segment_id_tracker(format, segment_path, …)",hot:"tracker"},
+  {title:"第 4 步：开向量存储",body:"遍历稠密向量配置调 open_vector_storage；稀疏配置走 create_sparse_vector_storage。新段行数为 0，prefill_vector_storage 是空操作。",sym:"open_vector_storage(vector_config, &vector_storage_path, …)",hot:"vector"},
+  {title:"第 5 步：开 payload 索引",body:"StructPayloadIndex::open 同时拿到 payload 存储、id_tracker 与向量存储三者，按 StorageType::from_appendable 选形态。依赖齐了才轮到它。",sym:"StructPayloadIndex::open(…, StorageType::from_appendable(…))",hot:"pidx"},
+  {title:"第 6 步：开向量索引",body:"open_vector_index 收到 VectorIndexOpenArgs（id_tracker、vector_storage、payload_index、quantized_vectors）。Plain 索引不需要图文件，所以新段没有 links 文件。",sym:"open_vector_index(vector_config, VectorIndexOpenArgs { … })",hot:"vidx"},
+  {title:"第 7 步：写状态与版本",body:"save_current_state 写 segment.json；ready 为真时最后写版本文件。版本文件是段完整的判据——没它，启动清洗会把目录当残留删掉。",sym:"segment.save_current_state(); SegmentVersion::save(&segment_path)",hot:"version"}
+];
+var index=0;
+var track=document.getElementById("track");
+var explain=document.getElementById("explain");
+var dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length-1);
+function builtCount(){return index;}
+function render(){
+  var built=builtCount(), hot=STEPS[index].hot;
+  track.innerHTML=FILES.map(function(f,i){
+    var cls="cell";
+    if(i<built) cls+=" built";
+    if(f.k===hot) cls+=" hot";
+    else if(i<built) cls+=" built";
+    if(i>built && f.k!==hot) cls="cell";
+    return '<div class="'+cls+'"><div class="nm">'+f.nm+'</div><div class="ds">'+f.ds+'</div></div>';
+  }).join("");
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(index);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var c=i<index?"dot done":(i===index?"dot cur":"dot");return '<div class="'+c+'" data-go="'+i+'"></div>';}).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);});
+dots.addEventListener("click",function(e){var g=e.target.dataset.go;if(g===undefined)return;stopAuto();index=parseInt(g,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

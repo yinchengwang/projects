@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>内存写入经 flush 落到磁盘的层级</title>
+<!-- viz: project=qdrant feature=segment-flush
+     source: lib/shard/src/segment_holder/flush.rs#flush_all_up_to
+     kind: cache-hierarchy
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55;--cold:#d8ecdf}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.hier{display:flex;flex-direction:column;gap:7px}
+.level{border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--paper);cursor:pointer;transition:box-shadow .15s,background .15s}
+.level.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+.level .lh{display:flex;align-items:baseline;gap:9px}
+.level .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+.level .nm{font-weight:700;font-size:11.5px;color:#123f39}
+.level .ds{font-size:9.5px;color:#7b8f8b;margin-left:auto}
+.level .body{font-size:11px;line-height:1.7;margin-top:6px;color:#3c5250}
+.detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:62px;font-size:11.5px;line-height:1.7}
+.detail b{color:#123f39}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>内存写入经 flush 落到磁盘文件的层级</h2>
+<div class="sub">点任一层看它持有什么、掉电时丢什么。橙色标出当前讲解的层级。</div>
+
+<div class="hier" id="hier"></div>
+<div class="detail" id="detail"></div>
+<div class="note">掉电窗口：越靠上越易失。只有 flush 闭包走完并回写 <code>persisted_version</code>，这段数据才算「可确认」；之前的区间靠 WAL 重演补回。</div>
+
+<script>
+var LEVELS = [
+  {id:"mem",tag:"L0",nm:"写入内存缓冲",ds:"易失",body:"向量新行先到 appendable 存储的内存缓冲，id_tracker 映射与 payload 索引变更也先攒在内存。掉电即丢，全靠 WAL。",detail:"L0 · 写入缓冲：这里的变更还没交给 flusher，崩溃后只能从 WAL 重演。"},
+  {id:"page",tag:"L1",nm:"操作系统页缓存 / mmap",ds:"半持久",body:"flusher 执行时把向量块与映射写进 mmap 文件，数据进入页缓存。掉电时是否落盘取决于操作系统，qdrant 不把它当成已确认。",detail:"L1 · 页缓存：数据离开了进程，但还没拿到「持久化版本」这个承诺。"},
+  {id:"comp",tag:"L2",nm:"段内组件 flush 顺序",ds:"可恢复",body:"id 映射先落 → 向量/量化/payload → id 版本最后落。顺序把「哪些可信」编码进落盘次序：版本写了就代表前面都就绪。",detail:"L2 · 组件 flush：顺序错了崩溃后无法靠 WAL 恢复，所以源码用大段注释锁死顺序。"},
+  {id:"state",tag:"L3",nm:"segment.json 状态回写",ds:"持久",body:"所有组件成功后 save_state 写 segment.json，把 version 落到盘上。带 up_to 时版本被钳到已完整应用的操作号，让段保持脏。",detail:"L3 · 状态文件：带 up_to 钳位，防止把半截操作的版本当成已持久化（#10402 的坑）。"},
+  {id:"ver",tag:"L4",nm:"persisted_version 水位",ds:"内存标记",body:"状态回写成功后更新段内的 persisted_version。它是内存里的水位标记，表示「盘上段可信任到哪个操作号」。",detail:"L4 · 持久化水位：WAL 确认看的是它，不是段的 version。"},
+  {id:"wal",tag:"L5",nm:"WAL 可确认水位",ds:"回收边界",body:"holder 取各段 persisted_version 最大值，再被 ack_pin 压低，得到可推进的 WAL 水位。低于它的记录才可能被回收。",detail:"L5 · WAL 回收：已刷盘但 post-flush 清理未完成时，ack_pin 压住水位，保留重演所需的旧数据。"}
+];
+var cur="mem";
+var hier=document.getElementById("hier");
+function render(){
+  hier.innerHTML=LEVELS.map(function(l){return '<div class="level'+(l.id===cur?" hot":"")+'" data-id="'+l.id+'"><div class="lh"><span class="tag">'+l.tag+'</span><span class="nm">'+l.nm+'</span><span class="ds">'+l.ds+'</span></div><div class="body">'+l.body+'</div></div>';}).join("");
+  hier.querySelectorAll(".level").forEach(function(el){el.addEventListener("click",function(){cur=el.dataset.id;render();show();});});
+}
+function show(){var l=LEVELS.filter(function(x){return x.id===cur;})[0];document.getElementById("detail").innerHTML="<b>"+l.nm+"</b> — "+l.detail;}
+render();show();
+window.__viz={levels:LEVELS,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

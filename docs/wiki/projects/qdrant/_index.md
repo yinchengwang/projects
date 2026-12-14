@@ -70,6 +70,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f13-segment-entry-contract.md`](f13-segment-entry-contract.md) —— 四层段 trait 的能力分层、可追加段与只读段的互换，以及 holder 按能力分流的读写路径
 
+- **v2 新增**：[`f14-segment-construction.md`](f14-segment-construction.md) —— Segment 从 build_simple_segment 到版本文件落盘的建段链路、装配顺序与加载/新建分叉
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

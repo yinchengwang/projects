@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 触发到各组件同步完成的往返</title>
+<!-- viz: project=qdrant feature=segment-flush
+     source: lib/shard/src/segment_holder/flush.rs#flush_all
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.seq{display:flex;gap:9px;flex-wrap:wrap}
+.actor{flex:1 1 130px;min-width:120px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px}
+.actor .an{font-weight:700;font-size:11.5px;color:#123f39;text-align:center}
+.actor .msgs{margin-top:7px;display:flex;flex-direction:column;gap:4px}
+.msg{border:1px solid #b8ccc6;border-radius:5px;background:#fff;padding:5px 7px;font-size:10px;cursor:pointer;transition:box-shadow .12s,background .12s}
+.msg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+.msg .num{font:9px/1 Consolas,monospace;color:#8a9a98;margin-right:4px}
+.detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+.detail .t{font-weight:700;color:#123f39;font-size:12px}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>flush 触发到各组件同步完成的往返</h2>
+<div class="sub">点任一条消息看这一步谁调用谁、做了什么。橙色是当前选中的往返。</div>
+
+<div class="seq" id="seq"></div>
+<div class="detail" id="detail"></div>
+<div class="note">全程保持 <code>[segment locks → flush lock]</code> 顺序；flusher 先捕获再执行，整条流水线由 <code>with_flush_serialized</code> 串行化。</div>
+
+<script>
+var ACTORS = [
+  {n:"调用方",msgs:[
+    {id:"m1",t:"flush_all_up_to(mode, force, up_to)",b:"入口：调用方给出模式、是否强制、以及已知完整应用的操作号 up_to。"}
+  ]},
+  {n:"SegmentHolder",msgs:[
+    {id:"m2",t:"读锁所有段 + 拓扑排序",b:"按不可追加在前的顺序拿段读锁，再按 copy-on-write 依赖图重排，保证目标段先于源段 flush。"},
+    {id:"m3",t:"抓所有 flusher",b:"遍历各段调 flusher(force, up_to)，把待刷状态按值捕获成闭包；没有变更的段返回 None。"},
+    {id:"m4",t:"逐个执行 flusher()",b:"sync 在当前线程、background 在新线程，依次执行闭包。任一失败直接返回错误，不回滚已刷组件。"},
+    {id:"m8",t:"算 WAL 水位",b:"get_max_persisted_version 取各段已持久化版本最大值，run_ready_post_flush_actions 后 cap_ack 到 ack_pin。"}
+  ]},
+  {n:"Segment",msgs:[
+    {id:"m5",t:"捕获组件 pending 状态",b:"flusher 捕获 id 映射、各向量存储、量化、payload 索引、id 版本的 flusher，并按需钳制 state.version 到 up_to。"}
+  ]},
+  {n:"磁盘",msgs:[
+    {id:"m6",t:"映射→向量→量化→payload→版本",b:"闭包执行时按固定顺序落盘；id 版本最后写，表示前面组件都已就绪。"},
+    {id:"m7",t:"save_state + persisted_version",b:"写 segment.json 并更新内存里的 persisted_version；若已被别的 flush 抢先则不回写。"}
+  ]}
+];
+var all={};ACTORS.forEach(function(a){a.msgs.forEach(function(m){all[m.id]=m;});});
+var cur="m1";
+var seq=document.getElementById("seq");
+function render(){
+  seq.innerHTML=ACTORS.map(function(a){return '<div class="actor"><div class="an">'+a.n+'</div><div class="msgs">'+a.msgs.map(function(m){return '<div class="msg'+(m.id===cur?" hot":"")+'" data-id="'+m.id+'"><span class="num">'+(Object.keys(all).indexOf(m.id)+1)+'</span>'+m.t+'</div>';}).join("")+'</div></div>';}).join("");
+  seq.querySelectorAll(".msg").forEach(function(el){el.addEventListener("click",function(){cur=el.dataset.id;render();show();});});
+}
+function show(){var m=all[cur];document.getElementById("detail").innerHTML='<div class="t">'+m.t+'</div><div>'+m.b+'</div>';}
+render();show();
+window.__viz={actors:ACTORS,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

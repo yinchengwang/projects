@@ -57,6 +57,7 @@ refs:
 - **v2 新增**：[`f08-meta-cache-runtime.md`](f08-meta-cache-runtime.md) —— 进程内索引元数据缓存：命中补拉、后台刷新、预热时吞非神经索引异常
 - **v2 新增**：[`f09-backend-get-index-info.md`](f09-backend-get-index-info.md) —— backend.get_index_info：三层结构校验、两种缺键拒绝、反解后写回缓存
 - **v2 新增**：[`f10-add-customer-field-properties.md`](f10-add-customer-field-properties.md) —— 动态加字段：knn_vector 方法块、双道命名校验、块层合并与缓存覆盖
+- **v2 新增**：[`f14-box-postprocess.md`](f14-box-postprocess.md) —— 检测框后处理：filter_boxes 按下标筛框、rescale_box 宽高各乘缩放因子、greedy_select 贪心选帧
 
 ## 关键取舍
 

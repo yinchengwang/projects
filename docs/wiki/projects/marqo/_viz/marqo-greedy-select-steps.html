@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>greedy_select 贪心选帧推进</title>
+<!-- viz: project=marqo feature=box-postprocess
+     source: src/marqo/processing/image.py#greedy_select
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --idle:#eef4f2;--sel:#b8dcce;--ref:#f8dfd7;--ref-line:#d0604f;--hot:#d0604f;
+    --accent:#176b55;--ok:#3ba17f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#c9dcd6;stroke-width:1;fill:none}
+  .pt circle{stroke:#7b8f8b;stroke-width:1.2;fill:var(--idle)}
+  .pt text{font-size:9px;fill:#5d716e;font-family:Consolas,monospace}
+  .pt.sel circle{fill:var(--sel);stroke:var(--ok);stroke-width:2}
+  .pt.sel text{font-weight:700;fill:#14513f}
+  .pt.ref circle{fill:var(--ref);stroke:var(--ref-line);stroke-width:2.4}
+  .pt.ref text{fill:#8a3a28;font-weight:700}
+  .radius{fill:none;stroke:var(--ref-line);stroke-width:1;stroke-dasharray:4 3;opacity:.6}
+  .cap{font-size:9px;fill:#8a3a28;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>greedy_select：从起点到前三均值参考中心</h2>
+<div class="sub">每轮算参考点到所有点的距离，取最远者；参考点在前三轮取已选点均值，之后锁定在前三点重心。</div>
+<svg id="stage" viewBox="0 0 720 340"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>为什么选出来的点彼此分散</b>：每轮取"离参考中心最远"的点，再把已选点塌缩到参考中心，
+  下一轮它们距离为零不会被重选。参考中心 = <code>np.mean(vectors_orig[out_inds][:3], axis=0)</code>，
+  只取已选前三，第四轮之后就固定了。
+</div>
+
+<script>
+var NS = "http://www.w3.org/2000/svg";
+var PTS = [
+  { id: 0, x: 90,  y: 70 },
+  { id: 1, x: 300, y: 60 },
+  { id: 2, x: 560, y: 90 },
+  { id: 3, x: 130, y: 260 },
+  { id: 4, x: 350, y: 290 },
+  { id: 5, x: 600, y: 270 }
+];
+var STEPS = [
+  { title: "① 从下标 0 起步", sel: [0], ref: 0,
+    body: "start_ind = inds[0]，把第 0 个点放进 out_inds，参考向量 v 就取它本身。此刻只有起点被选中。",
+    sym: "start_ind = inds[0]; out_inds.append(start_ind); v = vectors[start_ind]" },
+  { title: "② 算到所有点的距离，取最远者", sel: [0, 5], ref: 5,
+    body: "distance_matrix(v, vectors) 对全部点算平方差之和，np.argmax 取到最远的 5 号点。把它加进 out_inds，本轮最大距离进 largest_distances。",
+    sym: "distances = distance_matrix(v, vectors); next_ind = inds[np.argmax(distances)]" },
+  { title: "③ 参考中心变成已选两点的均值", sel: [0, 5, 3], ref: 3,
+    body: "v = np.mean(vectors_orig[out_inds][:3], axis=0)，此刻只有两个已选点，均值就是 0 与 5 的中点。再算一次最远点，取到 3 号。",
+    sym: "v = np.mean(vectors_orig[out_inds][:3], axis=0)" },
+  { title: "④ 前三均值锁定，继续找最远", sel: [0, 5, 3, 2], ref: 2,
+    body: "已选满三个，参考中心固定为 0、5、3 的重心。下一轮最远的是 2 号点。注意参考点不再随新选点移动——这是 [:3] 切片的效果。",
+    sym: "vectors[out_inds] = v  # 已选点塌缩，距离归零" },
+  { title: "⑤ 重复到全部选中，顺序即分散度", sel: [0, 5, 3, 2, 4, 1], ref: null,
+    body: "while 循环直到 len(out_inds) == len(inds)。返回的顺序 [0,5,3,2,4,1] 就是按'彼此最远'贪心排出来的代表帧次序，前面几个最分散。",
+    sym: "return out_inds, largest_distances" }
+];
+
+var svg = document.getElementById("stage");
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function refCenter(ids) {
+  var pts = ids.map(function (i) { return PTS[i]; });
+  return { x: pts.reduce(function (a,p){return a+p.x;},0)/pts.length,
+           y: pts.reduce(function (a,p){return a+p.y;},0)/pts.length };
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var ref = refCenter(s.sel.slice(0,3));
+  // 连点成淡网格，帮助看空间分布
+  for (var i = 0; i < PTS.length; i++) {
+    for (var j = i+1; j < PTS.length; j++) {
+      svg.appendChild(el("line", { x1: PTS[i].x, y1: PTS[i].y, x2: PTS[j].x, y2: PTS[j].y, "class": "edge" }));
+    }
+  }
+  // 参考圈：显示当前最远距离的视觉半径
+  var far = PTS[s.ref !== null ? s.ref : s.sel[0]];
+  var r = Math.sqrt(Math.pow(far.x-ref.x,2)+Math.pow(far.y-ref.y,2));
+  svg.appendChild(el("circle", { cx: ref.x, cy: ref.y, r: r, "class": "radius" }));
+  svg.appendChild(el("text", { x: ref.x+6, y: ref.y-8, "class": "cap" }, "参考中心 v"));
+  PTS.forEach(function (p) {
+    var cls = "pt";
+    if (s.sel.indexOf(p.id) >= 0) cls += " sel";
+    if (s.ref === p.id) cls += " ref";
+    var g = el("g", { "class": cls });
+    g.appendChild(el("circle", { cx: p.x, cy: p.y, r: 13 }));
+    g.appendChild(el("text", { x: p.x, y: p.y+3, "text-anchor": "middle" }, String(p.id)));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  document.getElementById("dots").innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i<cur?"done":i===cur?"cur":"") + '" data-go="' + i + '" title="第 ' + (i+1) + ' 步"></div>';
+  }).join("");
+}
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (cur>0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (cur<STEPS.length-1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); cur=0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (cur >= STEPS.length-1) { cur = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (cur>=STEPS.length-1) { stopAuto(); return; } cur++; render(); }, 1500);
+});
+document.getElementById("dots").addEventListener("click", function (e) {
+  var go = e.target.dataset.go; if (go === undefined) return;
+  stopAuto(); cur = parseInt(go,10); render();
+});
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer=null; } document.getElementById("auto").textContent="自动播放"; }
+render();
+window.__viz = { pts: PTS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length-1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

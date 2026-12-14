@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BinlogWriter 的事件文件与字段通道排布</title>
+<!-- viz: project=milvus feature=binlog-field-split
+     source: internal/storage/binlog_writer.go#InsertBinlogWriter
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .box rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3;rx:5}
+  .box text{font-size:10.5px;fill:#173d37}
+  .box.cur rect{fill:#d8ecdf;stroke:var(--hot);stroke-width:2.4}
+  .box.cur text{font-weight:700;fill:#14513f}
+  .box.hotf rect{fill:#ffedcc;stroke:#d9b98a}
+  .box.hotf text{fill:#6b4f28}
+  .seg{stroke:#a8c4be;stroke-width:1;fill:#f7faf9}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>BinlogWriter 的事件文件与字段通道排布</h2>
+<div class="sub">一批插入按 schema 字段拆成四个文件；每份自带描述头与事件链，头标记类型与长度。</div>
+<svg id="lay" viewBox="0 0 720 360"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var FILES=[
+ {name:"pk.binlog",  y:20,  desc:"field_id=101 · Int64",    ev:"事件头(Timestamp/Type/Len/Next) + 主键 payload"},
+ {name:"title.binlog",y:105, desc:"field_id=102 · VarChar",  ev:"事件头 + 标题 payload"},
+ {name:"price.binlog",y:190, desc:"field_id=103 · Double",   ev:"事件头 + 价格 payload"},
+ {name:"vec.binlog",  y:275, desc:"field_id=104 · FloatVec", ev:"事件头 + 768维向量 payload（大头）"}
+];
+var STEPS=[
+ {file:0,title:"① 按字段建四份 writer",body:"InsertCodec.Serialize 遍历 schema.Fields，对每个字段调 NewInsertBinlogWriter，把 collection/partition/segment/field id 写进描述事件；文件之间互不知晓。",sym:"NewInsertBinlogWriter(field.DataType, collectionID, partitionID, segmentID, field.FieldID, ...)"},
+ {file:0,title:"② 每份文件先写魔数与描述头",body:"Finish 先 binary.Write 魔数 0xfffabc，再写 descriptorEvent；读端 NewBinlogReader 先验魔数，再读描述事件得到字段身份。",sym:"if magicNumber != MagicNumber { … }"},
+ {file:3,title:"③ 向量通道是空间大头",body:"四个文件里向量文件约占 3MB，三个标量加起来不到 30KB。按字段拆分的主要收益是只读标量的查询完全不碰向量文件。",sym:"AddFieldDataToPayload(eventWriter, field.DataType, singleData)"},
+ {file:3,title:"④ 头标记类型与长度",body:"baseEventHeader 的 TypeCode 标事件类型，EventLength 标字节数，NextPosition 指向同文件下一事件起点，Timestamp 是批次时间。",sym:"Timestamp / TypeCode / EventLength / NextPosition"}
+];
+var svg=document.getElementById("lay"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  FILES.forEach(function(f,i){
+    var cls="box"+(i===STEPS[cur].file?" cur":"");
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:20,y:f.y,width:680,height:70,rx:5}));
+    g.appendChild(el("text",{x:35,y:f.y+18,"font-size":"11","font-weight":"600"},f.name));
+    g.appendChild(el("text",{x:160,y:f.y+18,"font-size":"10","fill":"#728182"},f.desc));
+    g.appendChild(el("rect",{x:35,y:f.y+30,width:130,height:28,rx:3,"class":"seg"}));
+    g.appendChild(el("text",{x:100,y:f.y+48,"text-anchor":"middle","font-size":"9.5"},"描述头"));
+    g.appendChild(el("rect",{x:175,y:f.y+30,width:510,height:28,rx:3,"class":"seg"}));
+    g.appendChild(el("text",{x:430,y:f.y+48,"text-anchor":"middle","font-size":"9.5"},f.ev));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={files:FILES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
