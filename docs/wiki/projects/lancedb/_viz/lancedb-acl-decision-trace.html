@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>权限判定的分层轨迹</title>
+<!-- viz: project=lancedb feature=acl-role-bindings
+     source: rust/lancedb/src/authz/subject.rs#validate_role_member
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.resolve{background:var(--vis);color:#14513f}
+  .tag.bind{background:var(--cand);color:#7a5a2a}
+  .tag.expand{background:var(--best);color:#fff}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>权限判定的分层轨迹</h2>
+<div class="sub">把一次「张三能否读 events 表」的判定逐层列出，看每一步发生在客户端还是服务端。</div>
+
+<table>
+  <thead><tr><th>层</th><th>处理点</th><th>执行方</th><th>动作</th><th>为什么</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>组只读不写</b>：组成员关系来自身份提供者，LanceDB 只消费不修改；角色绑定可以绑到组上，但不能把角色绑到另一个角色上。</div>
+
+<script>
+var ROWS=[
+  {hop:1,v:"P:张三",who:"客户端",act:"构造选择器",tag:"resolve",why:"用 principal_name 生成 P: 前缀；本地只校验非空，不解析名字是否存在。"},
+  {hop:2,v:"p:usr-42",who:"服务端",act:"解析规范身份",tag:"resolve",why:"把名字解析成规范主体 ID；歧义、不存在、未配置各自报不同错误。"},
+  {hop:3,v:"G:Engineering",who:"服务端",act:"取组与直接角色",tag:"bind",why:"get_principal 返回组列表与角色列表；组关系由身份提供者维护，这里只读。"},
+  {hop:4,v:"SELECT / INSERT",who:"服务端",act:"展开权限集合",tag:"expand",why:"把直接角色与组继承角色展开成权限；角色不能嵌套，validate_role_member 在写入时就挡住了。"},
+  {hop:5,v:"table:...$events",who:"服务端",act:"比对对象 ACL",tag:"skip",why:"SELECT 通过、INSERT 不通过；判定结果与请求 ID 一起返回，客户端不参与规则。"}
+];
+var CUT=[1,2,3,4,5];
+var STEPS=[
+  {title:"① 客户端构造选择器",body:"客户端用 Subject::principal_name 生成 P:张三，本地只校验形态。名字是否真实、是否歧义，客户端一概不知道。",sym:"Subject::principal_name(\"张三\")",cut:1},
+  {title:"② 服务端解析规范身份",body:"服务端把 P:张三 解析成 p:usr-42；规范主体只接受 p:/g:/r:/未知前缀，返回时不会出现名字或 API key 选择器。",sym:"Subject::from_canonical(...)",cut:2},
+  {title:"③ 组关系只读消费",body:"get_principal 返回主体所在组与有效角色，get_group 返回组成员与直接角色；两者都不提供写组关系的方法，身份提供者是唯一事实源。",sym:"get_principal(GetPrincipalRequest)",cut:3},
+  {title:"④ 角色展开为权限",body:"直接绑定与通过组继承的角色合并成有效权限集合。角色不能成为其他角色的成员，写入时 validate_role_member 会把 r: 前缀主体挡下。",sym:"validate_role_member()",cut:4},
+  {title:"⑤ 与对象 ACL 比对",body:"最后在目标对象上比对权限集合：SELECT 允许读行、INSERT 不在集合里。判定完全在服务端，客户端只收到允许或拒绝。",sym:"add_acl(...Privilege::Select)",cut:5}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur],cut=s.cut;
+  document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){
+    var cls=i===cut-1?"step-now":"step-done";
+    return '<tr class="'+cls+'">'+
+      "<td>"+r.hop+"</td><td>"+r.v+"</td><td>"+r.who+"</td>"+
+      '<td><span class="tag '+r.tag+'">'+r.act+"</span></td><td>"+r.why+"</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

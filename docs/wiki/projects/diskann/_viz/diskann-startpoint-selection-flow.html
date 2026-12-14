@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>构建期按策略挑选图起点的分叉</title>
+<!-- viz: project=diskann feature=start-point-strategy
+     source: diskann-benchmark/src/index/build.rs#set_start_points
+     kind: flow-chart -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#d8ecdf;--hot:#176b55;--dec:#fdf1d8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .node rect{fill:#fff;stroke:var(--line);stroke-width:1.4;rx:6}
+  .node.dec rect{fill:var(--dec)}
+  .node.hot rect{fill:var(--ok);stroke:var(--hot);stroke-width:2}
+  .node text{font:12px "Segoe UI","Microsoft YaHei",sans-serif;fill:var(--ink);text-anchor:middle}
+  .edge path{fill:none;stroke:#9aaca9;stroke-width:1.4}
+  .edge text{font:10px Consolas,monospace;fill:#7a8c89;text-anchor:middle}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>构建期：配置文件 → 策略分支 → 起点向量 → 冻结槽位</h2>
+<div class="sub">样本类策略先采样/计算再定起点，单点类策略直接取；四条路都汇到 set_start_points，写进 provider 后才插入普通点。</div>
+
+<svg viewBox="0 0 980 430" role="img" aria-label="起点选择流程图">
+  <g class="node" id="n0"><rect x="360" y="10" width="260" height="42"/><text x="490" y="36">配置文件 start_point_strategy（字符串）</text></g>
+  <g class="node dec" id="n1"><rect x="360" y="74" width="260" height="42"/><text x="490" y="100">StartPointStrategy 分支</text></g>
+  <g class="node" id="n2"><rect x="20" y="160" width="190" height="56"/><text x="115" y="183">样本类：RandomSamples</text><text x="115" y="201">LatinHyperCube</text></g>
+  <g class="node" id="n3"><rect x="250" y="160" width="190" height="56"/><text x="345" y="183">RandomVectors</text><text x="345" y="201">合成球面向量</text></g>
+  <g class="node" id="n4"><rect x="480" y="160" width="190" height="56"/><text x="575" y="183">Medoid</text><text x="575" y="201">质心行（唯一）</text></g>
+  <g class="node" id="n5"><rect x="710" y="160" width="250" height="56"/><text x="835" y="183">FirstVector</text><text x="835" y="201">第 0 行（唯一）</text></g>
+  <g class="node" id="n6"><rect x="250" y="258" width="460" height="42"/><text x="480" y="284">compute() → rowmajor::Owned 起点向量矩阵</text></g>
+  <g class="node" id="n7"><rect x="250" y="332" width="460" height="42"/><text x="480" y="358">provider.set_start_points() → 冻结槽位，邻接表置空</text></g>
+  <g class="node" id="n8"><rect x="250" y="398" width="460" height="28"/><text x="480" y="416">之后才开始 single_or_multi_insert 插入普通点</text></g>
+  <g class="edge">
+    <path d="M490 52 L490 74"/><text x="500" y="66">serde</text>
+    <path d="M430 116 L115 160"/><text x="255" y="140">nsamples+seed</text>
+    <path d="M455 116 L345 160"/><text x="380" y="142">norm+nsamples+seed</text>
+    <path d="M525 116 L575 160"/><text x="560" y="142">无参</text>
+    <path d="M550 116 L835 160"/><text x="700" y="140">无参</text>
+    <path d="M115 216 L300 258"/>
+    <path d="M345 216 L400 258"/>
+    <path d="M575 216 L560 258"/>
+    <path d="M835 216 L660 258"/>
+    <path d="M480 300 L480 332"/><text x="490" y="322">先算后写</text>
+    <path d="M480 374 L480 398"/>
+  </g>
+</svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS=[
+ {node:"n0",title:"① 配置反序列化",body:"IndexBuild 的 start_point_strategy 字段用 #[serde(with=\"StartPointStrategyRef\")]，配置文件里写 snake_case 字符串，还原成 StartPointStrategy 枚举。"},
+ {node:"n1",title:"② 按策略分支",body:"枚举五个变体分两类：样本类（RandomSamples/LatinHyperCube/RandomVectors）要采样或合成后产出多个起点；单点类（Medoid/FirstVector）直接取唯一一行。"},
+ {node:"n2",title:"③ 样本类先采样",body:"RandomSamples 用 seed 固定的 rng 抽不重复下标再整行复制；LatinHyperCube 分段抽样后打乱维度。两者都校验 nsamples 不超过行数。"},
+ {node:"n4",title:"④ 单点类直接取",body:"Medoid 求均值后用 SquaredL2 找最近的真实行；FirstVector 直接取第 0 行。两者 count() 都是 1，无需 seed 与 nsamples。"},
+ {node:"n6",title:"⑤ compute 产出起点矩阵",body:"所有分支都返回 rowmajor::Owned：行数=起点数，列数=数据维度。起点向量此时还在内存里，尚未进入 provider。"},
+ {node:"n7",title:"⑥ 写入冻结槽位",body:"set_start_points 把矩阵行写进 provider 预留的 frozen_points 槽，并把起点邻接表初始化为空。之后插入普通点时，起点已是合法入口。"}
+];
+var cur=0;
+function render(){
+  STEPS.forEach(function(s,i){
+    var el=document.getElementById(s.node);
+    if(el) el.classList.toggle("hot",i===cur);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>对象类型与可授予权限的对应矩阵</title>
+<!-- viz: project=lancedb feature=acl-role-bindings
+     source: rust/lancedb/src/authz/privilege.rs#valid_for_table
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--no:#f2f4f3;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px}
+  td{border:1px solid var(--line);height:25px;text-align:center;
+     font:10px/1 Consolas,monospace;color:#9aa5a3;padding:0 5px}
+  td.ok{background:var(--ok);color:#14513f}
+  td.unknown{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.unknown{background:var(--conflict);border-color:var(--confline)}
+  .sw.no{background:var(--no)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>对象类型与可授予权限的对应矩阵</h2>
+<div class="sub">每一格是「该权限能否挂到该对象类型上」的本地白名单判定，来自 <code>valid_for_*</code> 系列方法。未知权限对所有对象都返回合法，但一律算写。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>合法</span>
+  <span><i class="sw unknown"></i>未知权限：本地放行、服务端判定</span>
+  <span><i class="sw no"></i>不允许</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>越权在哪一层被拒</b>：形态上就不合法的权限（如表上 CREATE_TABLE）在本地 serialize 前就被拒；形态合法但无权的请求打到服务端，由 OWNERSHIP / OPERATE 检查挡下。</div>
+
+<script>
+var COLS=["Ownership","Usage","Select","Insert","Update","Delete","CreateTable","CreateSecret","Operate","Unknown"];
+var ROWS=["System","Database","Namespace","Table","View","Secret","Function"];
+// 1=合法，-1=未知权限特殊放行，0=不允许
+var YES=[
+  [0,1,0,0,0,0,0,0,1,-1],
+  [1,1,0,0,0,0,0,0,0,-1],
+  [1,1,0,0,0,0,1,1,0,-1],
+  [1,0,1,1,1,1,0,0,0,-1],
+  [1,0,1,0,0,0,0,0,0,-1],
+  [1,1,0,0,1,0,0,0,0,-1],
+  [1,1,0,0,0,0,0,0,0,-1]
+];
+var STEPS=[
+  {title:"① 表：只有读写行的权限",body:"valid_for_table 只认 Ownership、Select、Insert、Update、Delete 与 Unknown。CREATE_TABLE 挂不到表上——建表权限属于命名空间，这是越权最容易被本地挡掉的一类。",row:3,col:6},
+  {title:"② 命名空间：各种 Create* 的家",body:"valid_for_namespace 认 CreateNamespace / CreateTable / CreateView / CreateMaterializedView / CreateSecret / CreateFunction / CreateStorageIntegration，允许委派创建而不转移命名空间所有权。",row:2,col:7},
+  {title:"③ 数据库与系统：编目级权限",body:"数据库只认 Ownership、Usage、CreateNamespace；系统只认 Operate、CreateDatabase、Usage。把 SELECT 挂到数据库或建库权限挂到表上都是形态错误。",row:1,col:2},
+  {title:"④ 未知权限保守放行",body:"Unknown 对所有对象返回合法，但 is_write 把它一律算成写权限：宁可让服务端拒绝，也不在本地静默放行一个还不认识的权限名。",row:3,col:9}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var head='<thead><tr><th></th>'+COLS.map(function(m,j){
+    return '<th class="'+(s.col===j?"col-hot":"")+'">'+m+"</th>";}).join("")+"</tr></thead>";
+  var body="<tbody>"+ROWS.map(function(m,i){
+    var rowCls=s.row===i?' class="row-hot"':"";
+    var cells=COLS.map(function(_,j){
+      var v=YES[i][j],cls=v===1?"ok":v===-1?"unknown":"no";
+      var hot=(i===s.row&&j===s.col)?" cell-hot":"";
+      return '<td class="'+cls+hot+'" title="'+m+" × "+COLS[j]+'">'+(v===1?"●":v===-1?"?":"—")+"</td>";
+    }).join("");
+    return "<tr"+rowCls+'><th class="rowh">'+m+"</th>"+cells+"</tr>";}).join("")+"</tbody>";
+  document.getElementById("grid").innerHTML=head+body;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,cols:COLS,matrix:YES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -87,6 +87,12 @@ refs:
 
 - **v2 新增**：[`f08-workingset-cache-reuse.md`](f08-workingset-cache-reuse.md) —— 工作集缓存复用：generation 标记与 seed 的零拷贝命中
 
+- **v2 新增**：[`f09-start-point-strategy.md`](f09-start-point-strategy.md) —— 起点选择策略：五种入口向量的参数、计算与写入 provider 冻结槽位
+
+- **v2 新增**：[`f10-saturate-adjacency-list.md`](f10-saturate-adjacency-list.md) —— 饱和插入补齐邻接表：剪枝后按候选池原序贪心回填到目标度数，换定长存储
+
+- **v2 新增**：[`f11-inner-product-occluding-prune.md`](f11-inner-product-occluding-prune.md) —— 内积遮挡剪枝变体：PruneKind 按度量分流，内积走相似度倍数比较，余弦归一化仍走距离比
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。

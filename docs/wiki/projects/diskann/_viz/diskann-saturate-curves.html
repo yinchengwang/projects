@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>开启补齐后度数分布与召回的变化曲线</title>
+<!-- viz: project=diskann feature=saturate-adjacency-list
+     source: diskann/src/graph/config/mod.rs#saturate_after_prune
+     kind: curve-plot -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--off:#176b55;--on:#d0604f;--grid:#edf2f0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .axis{stroke:#9aaca9;stroke-width:1;fill:none}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lbl{font:10px Consolas,monospace;fill:#7a8c89}
+  .curve{fill:none;stroke-width:2.5}
+  .curve.off{stroke:var(--off)}.curve.on{stroke:var(--on)}
+  .dot{r:4}
+  .legend{display:flex;gap:18px;margin-top:7px;font-size:11px;color:#5d716e}
+  .legend i{display:inline-block;width:16px;height:3px;margin-right:5px;vertical-align:middle}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{font-size:10.5px;color:#8a9a98;margin-top:7px}
+</style>
+</head>
+<body>
+<h2>度数分布（左）与召回示意（右）：饱和压平分布</h2>
+<div class="sub">绿=关闭饱和（默认），红=开启饱和。示意曲线，依据源码事实推导，非基准实测。</div>
+
+<svg viewBox="0 0 980 360" role="img" aria-label="度数分布与召回变化曲线">
+  <g id="deg"></g>
+  <g id="rec"></g>
+</svg>
+<div class="legend">
+  <span><i style="background:#176b55"></i>饱和关闭（默认）</span>
+  <span><i style="background:#d0604f"></i>饱和开启</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">注：源码能直接读到的是默认值 false、磁盘构建显式 true、alpha&gt;1.0 闸与"贪心补齐不保证最优"；召回的具体降幅仓库未给出实测数据，本图只表达方向。</div>
+
+<script>
+function pathFor(vals,x0,x1,y0,y1,maxV){
+  return vals.map(function(v,i){
+    var x=x0+(x1-x0)*i/(vals.length-1);
+    var y=y1-(y1-y0)*v/maxV;
+    return (i?"L":"M")+x.toFixed(1)+" "+y.toFixed(1);
+  }).join(" ");
+}
+var DEG_OFF=[2,5,9,14,18,20,16,10,6,3,1,0,0,0];
+var DEG_ON =[0,0,0,1,2,4,26,54,9,2,0,0,0,0];
+var REC_OFF=[0.72,0.80,0.86,0.90,0.925,0.94,0.95];
+var REC_ON =[0.70,0.77,0.83,0.87,0.895,0.91,0.92];
+var STEPS=[
+ {title:"① 关闭饱和：度数长尾",body:"RobustPrune 的 found 随点的邻域密度波动，度数分布是一条有长尾的曲线——有的点连满，有的点只剩几条。"},
+ {title:"② 开启饱和：分布压成尖峰",body:"几乎所有点都被补到 degree，分布集中在目标度数附近。磁盘节点长度按 max_degree 定死，尖峰正合 O(1) 扇区寻址。"},
+ {title:"③ 召回方向：略降",body:"补进来的边是被遮挡规则判为冗余的候选，没做二次质量评估。源码的默认值 false 与磁盘显式 true 是能读到的事实，降幅没有实测。"},
+ {title:"④ 为什么默认关",body:"内存后端不需要定长，关掉饱和保住剪枝质量；磁盘后端必须定长，显式打开换存储形态。同一开关两种策略，正是配置的价值。"}
+];
+function render(){
+  var d="",r="";
+  // degree panel
+  d+='<text class="lbl" x="30" y="24">节点度数分布（示意）</text>';
+  var x0=40,x1=450,y0=45,y1=310,maxV=60;
+  for(var g=0;g<=3;g++){var y=y1-(y1-y0)*g/3;d+='<line class="grid" x1="'+x0+'" y1="'+y+'" x2="'+x1+'" y2="'+y+'"/><text class="lbl" x="10" y="'+(y+3)+'">'+(g*20)+"</text>";}
+  d+='<path class="axis" d="M40 45 L40 310 L450 310"/>';
+  d+='<path class="curve off" d="'+pathFor(DEG_OFF,x0,x1,y0,y1,maxV)+'"/>';
+  d+='<path class="curve on" d="'+pathFor(DEG_ON,x0,x1,y0,y1,maxV)+'"/>';
+  d+='<text class="lbl" x="230" y="330">度数 →</text>';
+  // recall panel
+  r+='<text class="lbl" x="520" y="24">召回率（示意）</text>';
+  var a0=520,a1=940,b0=45,b1=310;
+  for(var h=0;h<=3;h++){var yy=b1-(b1-b0)*h/3;r+='<line class="grid" x1="'+a0+'" y1="'+yy+'" x2="'+a1+'" y2="'+yy+'"/><text class="lbl" x="488" y="'+(yy+3)+'">'+(0.7+h*0.1).toFixed(2)+"</text>";}
+  r+='<path class="axis" d="M520 45 L520 310 L940 310"/>';
+  r+='<path class="curve off" d="'+pathFor(REC_OFF,a0,a1,b0,b1,1.0)+'"/>';
+  r+='<path class="curve on" d="'+pathFor(REC_ON,a0,a1,b0,b1,1.0)+'"/>';
+  r+='<text class="lbl" x="720" y="330">搜索窗口 l →</text>';
+  document.getElementById("deg").innerHTML=d;
+  document.getElementById("rec").innerHTML=r;
+  document.getElementById("explain").innerHTML='<div class="title">'+(cur+1)+". "+STEPS[cur].title+"</div><div class=\"body\">"+STEPS[cur].body+"</div>";
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

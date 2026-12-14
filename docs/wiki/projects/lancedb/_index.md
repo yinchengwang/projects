@@ -61,6 +61,12 @@ refs:
 
 - **v2 新增**：[`f08-oauth-refresh-token-cache.md`](f08-oauth-refresh-token-cache.md) —— OAuth 与刷新令牌缓存：只落刷新令牌到私有目录，跨进程锁串行化续期，交互登录不持锁
 
+- **v2 新增**：[`f09-named-secrets.md`](f09-named-secrets.md) —— 具名密钥按名分发：函数只记密钥名与交付变量，轮换不改版本，任何读取接口都不返回值
+
+- **v2 新增**：[`f10-acl-role-bindings.md`](f10-acl-role-bindings.md) —— ACL 与角色绑定：主体—对象—权限三元组、对象白名单与服务端名字解析判定，组关系只读不写
+
+- **v2 新增**：[`f11-create-table-modes.md`](f11-create-table-modes.md) —— create_table 三种模式：先试建、已存在才分派 Create/ExistOk/Overwrite，覆盖在写参数层换成 Overwrite
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

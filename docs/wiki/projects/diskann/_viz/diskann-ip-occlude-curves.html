@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>内积场景下遮挡阈值放宽时的边数与召回曲线</title>
+<!-- viz: project=diskann feature=inner-product-occluding-prune
+     source: diskann/src/graph/config/mod.rs#update_occlude_factor
+     kind: curve-plot -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--tri:#2f6f9e;--occ:#c25a3f;--grid:#edf2f0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .axis{stroke:#9aaca9;stroke-width:1;fill:none}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lbl{font:10px Consolas,monospace;fill:#7a8c89}
+  .curve{fill:none;stroke-width:2.5}
+  .curve.tri{stroke:var(--tri)}.curve.occ{stroke:var(--occ)}
+  .legend{display:flex;gap:16px;margin-top:7px;font-size:11px;color:#5d716e}
+  .legend i{display:inline-block;width:16px;height:3px;margin-right:5px;vertical-align:middle}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{font-size:10.5px;color:#8a9a98;margin-top:7px}
+</style>
+</head>
+<body>
+<h2>内积路径：alpha 越严图越稀，召回先升后平</h2>
+<div class="sub">蓝=距离比（L2/余弦），红=内积倍数比较。示意曲线，依据两条公式推导，非基准实测。</div>
+
+<svg viewBox="0 0 980 360" role="img" aria-label="内积场景边数与召回随 alpha 变化曲线">
+  <g id="deg"></g><g id="rec"></g>
+</svg>
+<div class="legend">
+  <span><i style="background:#2f6f9e"></i>距离比（L2/Cos/CosNorm）</span>
+  <span><i style="background:#c25a3f"></i>内积倍数比较</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">注：两式都能从源码逐字读到；内积在 distance_ik 接近 0 时淘汰更激进，是从 distance_jk &lt; alpha*distance_ik 直接推导。曲线只表达方向，仓库未给出专门对比基准。</div>
+
+<script>
+function pathFor(vals,x0,x1,y0,y1,minV,maxV){
+  return vals.map(function(v,i){
+    var x=x0+(x1-x0)*i/(vals.length-1);
+    var y=y1-(y1-y0)*(v-minV)/(maxV-minV);
+    return (i?"L":"M")+x.toFixed(1)+" "+y.toFixed(1);
+  }).join(" ");
+}
+var DEG_TRI=[64,61,58,54,50,47,45];
+var DEG_OCC=[62,55,47,38,30,24,20];
+var REC_TRI=[0.90,0.925,0.94,0.95,0.955,0.957,0.958];
+var REC_OCC=[0.88,0.91,0.93,0.94,0.945,0.947,0.948];
+var STEPS=[
+ {title:"① alpha 变大：两条规则都让图变密",body:"渐近 alpha 从 1.0 乘到目标值。alpha 越大，淘汰门槛越高，更多候选入选，平均度数上升。"},
+ {title:"② 内积路径更稀",body:"倍数比较在分数接近 0 时特别激进：alpha*distance_ik 接近 0，几乎任何更负的 distance_jk 都触发淘汰。同等 alpha 下边数明显低于距离比路径。"},
+ {title:"③ 召回先升后平",body:"边数太少时召回偏低；alpha 放宽让图变密，召回上升；到一定密度后增益趋平。内积路径起点更低，上升更陡。"},
+ {title:"④ 为什么更容易剪过头",body:"当 p 与 k 几乎不相似，distance_ik≈0，倍数阈值≈0——候选容易被误判为被邻居代表。这就是内积场景调 alpha 要更谨慎的原因。"}
+];
+function render(){
+  var d="",r="";
+  d+='<text class="lbl" x="30" y="24">平均边数（示意）</text>';
+  var x0=40,x1=450,y0=45,y1=310;
+  for(var g=0;g<=3;g++){var y=y1-(y1-y0)*g/3;d+='<line class="grid" x1="'+x0+'" y1="'+y+'" x2="'+x1+'" y2="'+y+'"/><text class="lbl" x="10" y="'+(y+3)+'">'+(20+g*15)+"</text>";}
+  d+='<path class="axis" d="M40 45 L40 310 L450 310"/><text class="lbl" x="230" y="330">alpha →</text>';
+  d+='<path class="curve tri" d="'+pathFor(DEG_TRI,x0,x1,y0,y1,20,65)+'"/>';
+  d+='<path class="curve occ" d="'+pathFor(DEG_OCC,x0,x1,y0,y1,20,65)+'"/>';
+  r+='<text class="lbl" x="520" y="24">召回率（示意）</text>';
+  var a0=520,a1=940,b0=45,b1=310;
+  for(var h=0;h<=3;h++){var yy=b1-(b1-b0)*h/3;r+='<line class="grid" x1="'+a0+'" y1="'+yy+'" x2="'+a1+'" y2="'+yy+'"/><text class="lbl" x="488" y="'+(yy+3)+'">'+(0.85+h*0.05).toFixed(2)+"</text>";}
+  r+='<path class="axis" d="M520 45 L520 310 L940 310"/><text class="lbl" x="720" y="330">alpha →</text>';
+  r+='<path class="curve tri" d="'+pathFor(REC_TRI,a0,a1,b0,b1,0.85,1.0)+'"/>';
+  r+='<path class="curve occ" d="'+pathFor(REC_OCC,a0,a1,b0,b1,0.85,1.0)+'"/>';
+  document.getElementById("deg").innerHTML=d;
+  document.getElementById("rec").innerHTML=r;
+  document.getElementById("explain").innerHTML='<div class="title">'+(cur+1)+". "+STEPS[cur].title+"</div><div class=\"body\">"+STEPS[cur].body+"</div>";
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
