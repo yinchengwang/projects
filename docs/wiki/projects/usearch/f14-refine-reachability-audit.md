@@ -135,7 +135,7 @@ plan 的析构 `release_()` 会把发放器 `reopen_()`。所以一个中途被�
 
 ### 第四步：抽 hub 让邻域装进一核缓存
 
-`hubs_k` 阶段按 `refine_config_t::cache_bytes` 决定 hub 数。`cache_bytes` 为零时取执行器的每核缓存字节数；hub 太多装不进缓存，restitch 时就会反复换出。抽 hub 用带种子的随机，种子来自开审计的结果，因此 hub 集合对同一图稳定。
+`hubs_k` 阶段按 `cache_bytes` 决定 hub 数。`cache_bytes` 为零时取执行器的每核缓存字节数；hub 太多装不进缓存，restitch 时就会反复换出。抽 hub 用带种子的随机，种子来自开审计的结果，因此 hub 集合对同一图稳定。
 
 ### 第五步：gather 归邻域并切分宽邻域
 
@@ -165,7 +165,7 @@ restitch 之后 `open_health_(phase_t::restitch_k)` 把 closing 审计挂上，`
 
 ### 第十一步：分片索引上的精修
 
-`ram_indexes::plan_refine` 给每片各开一个 `refine_plan_t`，装在 `shard_plans_` 里；`drain_tasks_` 按 `pick_home_shard_` 让线程从本地片开始跑，每片一个轮次。`finish()` 停掉所有轮次、跑各自的 closing 审计，再用 `fold_shard_plans_` 把各片的 `refine_report_t` 相加。`reachability_t::operator+=` 让跨片审计的计数相加、深度取各片最大，于是分片索引的 `refine` 拿到的报告和单片语义一致。
+分片索引的 `plan_refine` 给每片各开一个 `refine_plan_t`，装在 `shard_plans_` 里；`drain_tasks_` 按 `pick_home_shard_` 让线程从本地片开始跑，每片一个轮次。`finish()` 停掉所有轮次、跑各自的 closing 审计，再用 `fold_shard_plans_` 把各片的 `refine_report_t` 相加。`reachability_t::operator+=` 让跨片审计的计数相加、深度取各片最大，于是分片索引的 `refine` 拿到的报告和单片语义一致。
 
 ### 第十二步：与 reshard 共用计划骨架
 

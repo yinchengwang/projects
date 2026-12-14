@@ -146,6 +146,26 @@ USearch 给出的答案藏在 `ram_indexes` 里：它是「一组同构分片当
 
 `pick_home_shard_(thread, executor)` 找第一个内存域等于该线程域的分片，让批量任务尽量从本地片开始 `drain_tasks_`；找不到就退回 `thread % shards`。这是下一页 NUMA 绑定的伏笔——分片与线程钉在同一域时，调度才知道谁是「主场」。
 
+### 第十三步：close 与 reopen 按片序封印
+
+`close(first)` 从 `max(first, retired_shards())` 起按片序调每片的 `close_()`；某片若还有在飞批次或未发放完的声明就回答 `contended_k`，此时把之前已经关掉的片逐片 `reopen_()` 回滚，一片不留。全部关完后才把 `sealed_k` 位置到 `shards_count_` 上——这个顺序保证批插入看到的是「要么整组片可写、要么一片都不可写」。`reopen()` 反过来从最后一片往前 `reopen_()`，最后才清封印位：先关后开、后关先开，批插入按片序申请时不会撞上一个「后面已开、前面还关着」的中间态。退休片一开始就已关，既不计入也不重开。
+
+### 第十四步：epoch 窗口与两种读重试
+
+`begin_window()` 让 `epoch_` 从偶数变奇数，用一次 release 栅栏把窗口内所有写入挡在后面；`end_window()` 再 +1 回到偶数。读者 `read_epoch()` 只在偶数上返回，奇数就通过 `wait_type_` 等它变偶。`still_valid(epoch)` 加一道 acquire 栅栏再读一次纪元，相等才说明读到的东西没被窗口改过。分片集提供两种读包装：`read_retrying_once` 最多重试一次，第二次还被窗口重叠就返回 `contended_k`；`read_until_settled` 无限重试直到读到一个既没窗口重叠、也没跨片提交穿过的切面，用于 `count`、`contains` 这类必须给出确切答案的调用。两者的取舍很清楚——查询宁可报错也不返回撕裂结果，而精确计数宁可多等一会也要给出确定值。
+
+### 第十五步：跨片读取与已访问位图
+
+`find_each(key, callback)` 逐片调各自的 `find_each`，不带快照、不重试，回调可能听到同一节点多次；注释明说「需要跨片一致视图的调用方请用 snapshot」。带 `visible` 水印的版本则按水印数组逐片查 `keys().find_each`，只回调水印之下的节点。`get_(key, vectors, wanted)` 按片顺序把结果填进调用方缓冲：已填数量 `total` 决定下一片从第几行开始写，片内 `get` 返回真实总数，所以重复键能跨片聚齐。`sample_plan` 更严格，它在 `read_retrying_once` 里先 `snapshot(watermarks)` 拿到水印，再让各片只走水印之下的节点，保证抽样点来自同一个切面。
+
+### 第十六步：pack 的最大片优先装箱
+
+重分片的 `pack` 先把所有源片按行数从大到小排（同 size 时自己的片排前面，于是原地打包能留在原位），每次取还没放置的最大片，扫描目标片找 `rank` 最小且装得下的一格。`placement_match_t` 在这里比较源片与目标片的内存域，同域得低排名。`rank_first_fit` 让同域目标无条件优先、`rank_fewest_entries` 先按现有行数排再同域加分——前者收敛到少片、后者收敛到均匀。目标全满时调 `open()` 开一代新片再试；若源片本身就超过 `bound`，直接 `unsupported_k`，让调用方先切分它。整个过程不改源片，只写 `moves` 数组记录「第 from 片搬到第 into 片」。
+
+### 第十七步：空闲分片与分块地址
+
+`forget_entries()` 把第 1 代之后的分片留成空闲片：片数缩回第一代宽度、路由计数归零、每片在原地 `forget_` 行与键但保留容量，且都关着。下一次 `open_shard_generation_` 发现目标槽位已有构造好的空闲片，就只需 `reopen_()` 再发布计数，不重新分配——这是清空与拆分之后能快速重建的原因。`at_(shard)` 用 `bit_width(shard + 1)` 算出片落在第几个块：`std::array<shard_t*, digits>` 的每一块装 `2^c` 个片，块一旦分配就不搬。于是「开新代」不会让任何读者手里的分片指针失效，退休片的存在才有意义。
+
 ## 一次操作里数据怎么变
 
 设两片 A、B，每片容量 5，`routed_entries_` 初始为 0。调用方连续插 7 行：
