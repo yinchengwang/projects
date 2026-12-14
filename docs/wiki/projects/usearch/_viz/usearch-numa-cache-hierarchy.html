@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>NUMA 绑定层级</title>
+<!-- viz: project=usearch feature=numa-domain-binding
+     source: include/usearch/utilities/ram_device.hpp#forkunion_allocator
+     kind: cache-hierarchy
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;--disk:#f7faf9;
+    --hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:4px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;
+      display:flex;align-items:center;gap:12px;transition:all .15s}
+  .lv.L1{background:var(--l1)}.lv.L2{background:var(--l2)}
+  .lv.L3{background:var(--l3)}.lv.mem{background:var(--mem)}.lv.disk{background:var(--disk)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:100px}
+  .lv .sz{font-size:9.5px;color:#5d716e;min-width:70px;font-family:Consolas,monospace}
+  .lv .lat{font-size:9.5px;color:#7b8f8b;min-width:82px;font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;
+           border:1px solid var(--line);position:relative}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:9.5px;color:#5d716e;min-width:190px}
+  .lv.dim{opacity:.4}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>内存域、分片、线程 arena 与缓存的绑定层级</h2>
+<div class="sub">条形长度表示相对访存代价（对数），不是容量；每一步点亮当前正在绑定的那一层。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>红色条</b> = 当前绑定动作影响的层。换一个不带 memory_domain 的分配器，下面四层的绑定全部失效；线程绑得再好也救不回来。</div>
+<script>
+var LEVELS=[
+ {key:"cpu",nm:"计算域 / worker",sz:"spawn_near",lat:"线程起点",ms:6,cls:"L1",why:"线程被拉到域本地核心"},
+ {key:"arena",nm:"每线程 arena",sz:"scratch",lat:"acquire 定域",ms:10,cls:"L2",why:"暂存落在 worker 本地域"},
+ {key:"cache",nm:"每核缓存",sz:"cache_bytes",lat:"~ 4-20 ns",ms:20,cls:"L3",why:"refine 的 hub 数与邻域容量"},
+ {key:"domain",nm:"本地内存域",sz:"D0 / D1",lat:"~ 80 ns",ms:80,cls:"mem",why:"向量列与邻居表在此映射"},
+ {key:"remote",nm:"跨域内存",sz:"QPI / UPI",lat:"~ 130 ns",ms:130,cls:"disk",why:"主场不匹配时的客场访问"}
+];
+var STEPS=[
+ {title:"线程先钉到计算域",body:"spawn 按 memory_domain 决定 spawn 还是 spawn_near；给了具体域却没有本地核时返回 invalid_argument_k，不会静默飘走。",sym:"ram_executor::spawn(topology, threads, ..., domain)",hot:["cpu"]},
+ {title:"每线程 arena 定家",body:"acquire 用 fu_local_memory_of 与 fu_memory_domain_id_at_index 查每个 worker 最近的本地内存域，再按该域建 arena；memory_domain(thread) 从此是固定字段。",sym:"arena_t{forkunion_allocator_t(domain), limit}",hot:["arena"]},
+ {title:"分片存储钉在域上",body:"build_(memory_domain) 把同一个带域分配器交给向量列、邻居表和键表；超过一页的块才走域映射，小块继续走堆。",sym:"fu_allocate_on_domain_id / pages_allocator_t",hot:["domain"]},
+ {title:"缓存预算同源采集",body:"smallest_cache_bytes_per_core 与域探测来自同一份拓扑；refine 的 cache_bytes 为零时据此定 hub 与邻域大小。",sym:"smallest_cache_bytes_per_core(topology)",hot:["cache"]},
+ {title:"主场匹配决定走哪条路",body:"pick_home_shard_ 比较分片的 vectors_allocator_.memory_domain 与线程的 memory_domain(thread)；相等就是本地，否则退回 thread % shards 走跨域。",sym:"pick_home_shard_(thread, executor)",hot:["remote"]}
+];
+var root=document.getElementById("levels"),cur=0;
+function render(){
+ root.innerHTML="";
+ var s=STEPS[cur],hot={};(s.hot||[]).forEach(function(k){hot[k]=true;});
+ LEVELS.forEach(function(l){
+   var d=document.createElement("div");d.className="lv "+l.cls+(hot[l.key]?" hot":"");
+   d.innerHTML='<span class="nm">'+l.nm+'</span><span class="sz">'+l.sz+'</span><span class="lat">'+l.lat+'</span>'+
+     '<span class="bar"><span class="fill'+(hot[l.key]?" hot":"")+'" style="width:'+(l.ms/130*100)+'%"></span></span>'+
+     '<span class="why">'+l.why+'</span>';
+   root.appendChild(d);
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={levels:LEVELS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

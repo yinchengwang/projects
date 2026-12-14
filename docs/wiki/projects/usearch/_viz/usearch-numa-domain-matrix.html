@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>内存域与分片矩阵</title>
+<!-- viz: project=usearch feature=numa-domain-binding
+     source: include/usearch/dense/ram_indexes.hpp#pick_home_shard_
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --none:#eef2f0;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  td{border:1px solid var(--line);width:60px;height:30px;text-align:center;
+     font:9.5px/1 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f;font-weight:700}
+  td.remote{background:var(--conflict);color:#8a3a28}
+  td.gap{background:var(--none);color:#9aa8a5}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.remote{background:var(--conflict);border-color:var(--confline)}
+  .sw.gap{background:var(--none)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>内存域编号 × 分片编号：谁能当主场</h2>
+<div class="sub">每格是一次相等判定：<code>shard.memory_domain == executor.memory_domain(thread)</code>。绿格 = 主场，红格 = 客场，灰格 = 该域没有对应线程。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>同域（主场）</span>
+  <span><i class="sw remote"></i>跨域（退回取模）</span>
+  <span><i class="sw gap"></i>域上无 worker</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>倾斜来自不对称</b>：域比线程少时多枚线程共用一个主场；域比线程多时有些分片永远没有主场。两种不对称都无法靠调度修复，只能调整线程布局或重分片。</div>
+<script>
+var THREADS=["T0 → D0","T1 → D0","T2 → D2"];
+var SHARDS=["S0 (D0)","S1 (D1)","S2 (D2)"];
+// 每格: ok=同域, remote=跨域, gap=该域无线程（全局属性，按列标灰底色）
+var CELLS=[
+ ["ok","ok","remote"],
+ ["ok","ok","remote"],
+ ["remote","gap","ok"]
+];
+var STEPS=[
+ {title:"域比线程少：两枚线程共用一个主场",body:"T0 与 T1 的 memory_domain 都是 D0，S0 对两者都是主场。负载会同时压到 D0 的通道上，D1 上的 S1 没有任何线程认领。",sym:"pick_home_shard_(T1) == 0  // S0",row:1,col:0},
+ {title:"域比线程多：有分片永远没有主场",body:"D1 上挂着 S1，但三枚线程查到的本地域只有 D0/D2。对 S1 的比较全部失败，pick_home_shard_ 只能退回 thread % shards。",sym:"no home → thread % shards",row:1,col:1},
+ {title:"完美匹配：每域一枚线程一片",body:"若每枚线程查到本地域都不同，且每片所在域恰好有一枚线程，矩阵对角线全绿，所有游走都在本地内存完成。",sym:"shard.domain == thread.domain",row:2,col:2}
+];
+var root=document.getElementById("grid"),cur=0;
+function render(){
+ root.innerHTML="";
+ var s=STEPS[cur];
+ var thead=document.createElement("thead"),tr=document.createElement("tr");
+ tr.appendChild(document.createElement("th"));
+ SHARDS.forEach(function(h,i){var th=document.createElement("th");th.textContent=h;if(i===s.col)th.className="col-hot";tr.appendChild(th);});
+ thead.appendChild(tr);root.appendChild(thead);
+ var tbody=document.createElement("tbody");
+ THREADS.forEach(function(h,r){
+   var row=document.createElement("tr"),th=document.createElement("th");
+   th.className="rowh"+(r===s.row?" row-hot":"");th.textContent=h;row.appendChild(th);
+   SHARDS.forEach(function(_,c){
+     var td=document.createElement("td"),v=CELLS[r][c];
+     td.className=v+(r===s.row&&c===s.col?" cell-hot":"");
+     td.textContent=v==="ok"?"同域":v==="remote"?"跨域":"缺口";
+     row.appendChild(td);
+   });
+   tbody.appendChild(row);
+ });
+ root.appendChild(tbody);
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={threads:THREADS,shards:SHARDS,cells:CELLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

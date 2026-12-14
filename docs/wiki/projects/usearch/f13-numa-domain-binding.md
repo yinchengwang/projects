@@ -14,7 +14,7 @@ refs:
   - path: include/usearch/utilities/ram_shards.hpp
     symbols: [shard_set, emplace, open_shard_generation_, rank_first_fit, rank_fewest_entries, placement_match_t]
   - path: include/usearch/utilities/types.hpp
-    symbols: [status_code_t, fu_memory_domain_id_t]
+    symbols: [status_code_t, default_alignment_k]
 ---
 
 # 内存域绑定：把分片与线程钉在同一颗 NUMA 上
