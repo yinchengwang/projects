@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>残差切段逐段编码布局</title>
+<!-- viz: project=faiss feature=ivfpq-residual-pq
+     source: faiss/impl/ProductQuantizer.cpp#set_derived_values
+     source: faiss/IndexIVFPQ.cpp#encode_vectors
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55;--res:#c3e3d6;--code:#fdf3e7;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:11.5px}
+  select{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;overflow:hidden;white-space:nowrap;cursor:pointer}
+  .cell.res{background:var(--res)}.cell.code{background:var(--code);color:#7a5a2a;font-weight:700}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:11.5px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:3px}
+  .explain .sym{margin-top:5px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>残差切 M 段，每段一个字节编号</h2>
+<div class="sub">点任一格看它是什么。d 与 M 可调，dsub = d/M。</div>
+<div class="toolbar"><label for="d">d</label><select id="d"><option value="64">64</option><option value="128" selected>128</option><option value="256">256</option></select>
+<label for="m">M</label><select id="m"><option value="8">8</option><option value="16" selected>16</option><option value="32">32</option></select></div>
+<div class="row"><div class="lbl">残差向量 r（减粗中心后，d 个 float）</div><div class="strip" id="res"></div></div>
+<div class="row"><div class="lbl">PQ 字节码 code（code_size = ceil(nbits*M/8) 字节）</div><div class="strip" id="code"></div></div>
+<div class="explain" id="explain"></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b>/<span id="total">4</span> 步</span></div>
+<div class="note"><b>有损在哪</b>：每段 8 维真实切片被替换为该段码本里最近的子中心，编码时写入子中心编号。d=128、M=16 时 code_size=16B，是原向量 512B 的 1/32。</div>
+<script>
+var state={d:128,m:16,cur:0,hot:-1};
+var STEPS=[
+ {title:"① d 必须被 M 整除",body:"set_derived_values 先校验 d % M == 0，不满足直接抛异常。dsub = d/M 决定每段多少维；nbits=8 时每段写 1 字节。",sym:"dsub = d / M;  ksub = 1 << nbits;  code_size = (nbits*M+7)/8"},
+ {title:"② 残差按段切开",body:"compute_residual 先算出 d 维残差（原向量减粗中心）。编码时第 m 段只取 r[m*dsub .. (m+1)*dsub)，不跨段。",sym:"xslice[j*dsub+k] = r[j*d + m*dsub + k]"},
+ {title:"③ 每段找一个最近子中心",body:"第 m 段在 ksub=256 个 dsub 维子中心里找 L2 最近者，把它的编号写进 code[m]。这一步 replace 真实切片，产生量化误差。",sym:"compute_1_code<PQEncoder8>(pq, r, code)"},
+ {title:"④ 编码长度 = 段数",body:"nbits=8 时每段 1 字节，code_size = M。M 越大误差越小但码越长；M=16 时一条 128 维向量只留 16 字节。",sym:"code_size = 16 B  vs  4*d = 512 B"}
+];
+function render(){
+ var d=state.d,m=state.m,dsub=d/m,hot=state.hot;
+ var rs='',cs='';
+ for(var i=0;i<m;i++){
+  rs+='<div class="cell res'+(i===hot?' hot':'')+'" style="flex:1" title="第'+i+'段 '+dsub+'维">段'+i+'</div>';
+  cs+='<div class="cell code'+(i===hot?' hot':'')+'" style="flex:1" title="code['+i+'] 子中心编号">c'+i+'</div>';
+ }
+ document.getElementById('res').innerHTML=rs;document.getElementById('code').innerHTML=cs;
+ Array.prototype.forEach.call(document.querySelectorAll('#res .cell, #code .cell'),function(c,i){c.onclick=function(){state.hot=i%m;render();};});
+ var s=STEPS[state.cur];
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=state.cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=state.cur===0;document.getElementById('next').disabled=state.cur===STEPS.length-1;
+}
+document.getElementById('d').addEventListener('change',function(e){state.d=parseInt(e.target.value,10);render();});
+document.getElementById('m').addEventListener('change',function(e){state.m=parseInt(e.target.value,10);state.hot=-1;render();});
+document.getElementById('prev').addEventListener('click',function(){if(state.cur>0){state.cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(state.cur<STEPS.length-1){state.cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){state.cur=0;state.hot=-1;render();});
+render();
+window.__viz={state:state,steps:STEPS,set:function(i){state.cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return state.cur;}};
+</script>
+</body>
+</html>

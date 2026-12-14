@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>粗中心加近似残差的关系</title>
+<!-- viz: project=faiss feature=ivfpq-residual-pq
+     source: faiss/IndexIVFPQ.cpp#reconstruct_from_offset
+     source: faiss/impl/ProductQuantizer.cpp#decode
+     kind: graph-relate
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#cfe8de;--node2:#b8dcce;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);min-height:280px;overflow:auto}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}.node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.5;fill:none;transition:stroke .15s}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px;font-size:11.5px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:10.5px;font-family:Consolas,monospace;margin-top:2px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>解码 = 近似残差 + 粗中心</h2>
+<div class="sub">点边看它对应哪句源码。少了 list_no（桶号），就取不回粗中心，只剩残差。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"></div>
+<div class="controls"><button id="next" class="primary">下一步：高亮下一条边</button><button id="reset">重来</button></div>
+<div class="note"><b>关键</b>：桶里只存 PQ 字节码，不存粗中心；<code>reconstruct_from_offset(list_no, offset, recons)</code> 必须先用 list_no 调 <code>quantizer->reconstruct</code> 取回中心，再逐维加回。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg,cure=0;
+var NODES=[
+ {id:"code",x:40,y:110,w:140,h:46,t:"PQ 字节码",s:"code_size = M 字节"},
+ {id:"pq",x:250,y:40,w:150,h:46,t:"pq.decode",s:"按编号取子中心"},
+ {id:"resid",x:250,y:180,w:150,h:46,t:"近似残差",s:"M 段子中心拼成 d 维"},
+ {id:"key",x:470,y:40,w:140,h:46,t:"list_no 桶号",s:"来自直接映射/扫描"},
+ {id:"cent",x:470,y:180,w:150,h:46,t:"粗中心",s:"quantizer->reconstruct"},
+ {id:"final",x:680,y:110,w:150,h:46,t:"近似原向量",s:"残差 + 中心"}
+];
+var EDGES=[
+ {a:"code",b:"pq",lab:"pq.decode(code)",why:"每段编号索引该段子中心表 get_centroids(m, c_m)，拷出 dsub 个 float。",sym:"pq.decode(sc.get(), recons)"},
+ {a:"pq",b:"resid",lab:"拼成 d 维",why:"M 段各 dsub 维拼成 d 维近似残差。此时还不是原向量——没加中心。",sym:"x[m*dsub+k] = centroid(m,c_m)[k]"},
+ {a:"key",b:"cent",lab:"reconstruct(list_no)",why:"用桶号从粗量化器取回该桶中心。粗量化器必须支持 reconstruct，否则残差路径不成立。",sym:"quantizer->reconstruct(list_no, centroid)"},
+ {a:"resid",b:"final",lab:"+ 中心",why:"recons[i] += centroid[i] 逐维加回，得到近似原向量。误差来自子中心近似与粗中心重构两处。",sym:"recons[i] += centroid[i]"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+ var c=document.getElementById('canvas');c.innerHTML='';svg=el('svg',{viewBox:"0 0 860 270",width:"100%",height:"270"});c.appendChild(svg);
+ NODES.forEach(function(n){var g=el('g',{});g.appendChild(el('rect',{x:n.x,y:n.y,width:n.w,height:n.h,rx:7,class:"node-rect",fill:"var(--node)"}));g.appendChild(el('text',{x:n.x+9,y:n.y+20,class:"node-label"},n.t));g.appendChild(el('text',{x:n.x+9,y:n.y+37,class:"node-sub"},n.s));svg.appendChild(g);});
+ EDGES.forEach(function(e,i){var a=NODES.filter(function(n){return n.id===e.a;})[0],b=NODES.filter(function(n){return n.id===e.b;})[0];
+  var x1=a.x+a.w/2,y1=a.y+a.h/2,x2=b.x+b.w/2,y2=b.y+b.h/2;
+  svg.appendChild(el('line',{x1:x1,y1:y1,x2:x2,y2:y2,class:"edge-line"+(i===cure?' hot':'')}));
+  svg.appendChild(el('text',{x:(x1+x2)/2,y:(y1+y2)/2-4,class:"edge-label","text-anchor":"middle"},e.lab));});
+ var e=EDGES[cure];document.getElementById('detail').innerHTML='<div class="k">'+e.lab+'</div><div>'+e.why+'</div><div class="meta">'+e.sym+'</div>';
+}
+document.getElementById('next').addEventListener('click',function(){cure=(cure+1)%EDGES.length;render();});
+document.getElementById('reset').addEventListener('click',function(){cure=0;render();});
+render();window.__viz={nodes:NODES,edges:EDGES,set:function(i){cure=Math.max(0,Math.min(EDGES.length-1,i));render();},get:function(){return cure;}};
+</script>
+</body>
+</html>

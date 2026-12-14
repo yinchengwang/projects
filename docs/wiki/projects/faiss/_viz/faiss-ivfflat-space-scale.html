@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IVFFlat 与编码型倒排的占用比例</title>
+<!-- viz: project=faiss feature=ivfflat-raw-codes
+     source: faiss/IndexIVFFlat.cpp#code_size
+     source: faiss/impl/ProductQuantizer.cpp#code_size
+     kind: space-scale
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--raw:#176b55;--code:#c8705c;--id:#e5d9f2;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:11.5px}
+  select{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:60px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden;margin-bottom:4px}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;border-right:1px solid #b8ccc6;overflow:hidden;text-align:center;transition:flex-basis .18s}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.raw{background:#8fc9b6}.seg.code{background:#e8b9ac}.seg.id{background:var(--id)}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:10px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}.stat b{display:block;font-size:15px;color:#14705a}.stat span{font-size:10.5px;color:var(--muted)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:3px}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一库规模：原向量一段 vs 字节码一段</h2>
+<div class="sub">横条按真实字节数比例；原向量每维 4B，IVFPQ 每维不足 1B。</div>
+<div class="toolbar"><label for="dim">维度 d</label><select id="dim"><option value="64">64</option><option value="128" selected>128</option><option value="768">768</option></select>
+<label for="pq">PQ 段数 M</label><select id="pq"><option value="8">8</option><option value="16" selected>16</option><option value="32">32</option></select></div>
+<div class="track" id="flat"></div><div class="track" id="pq"></div>
+<div class="stats" id="stats"></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b>/<span id="total">3</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>注意</b>：这里只算每条向量的码段，不含共同的 id 与粗中心表。比值 <code>4d / M</code>：d=128、M=16 时 <b>32 倍</b>。</div>
+<script>
+var state={d:128,m:16,cur:0};
+var STEPS=[
+ {title:"① 字段宽度来自源码",body:"IVFFlat 的 code_size = sizeof(float)*d；IVFPQ(nbits=8) 的 code_size = M 字节。两者共用同一套倒排列表骨架，差别只在每条码多长。",sym:"code_size = 4*d  vs  M",vals:[128,16]},
+ {title:"② 128 维时的比例",body:"原向量 512B，PQ16 只有 16B——32 倍差距。百万条库里这就是 512MB 对 16MB（不含 id 与中心表）。",sym:"4*128 / 16 = 32×",vals:[128,16]},
+ {title:"③ 维数越高差得越悬殊",body:"d 从 128 升到 768，原向量段翻 6 倍到 3072B，PQ 段只由 M 决定不变。高维向量几乎必然要编码型倒排。",sym:"4*768 / 16 = 192×",vals:[768,16]}
+];
+function segs(flat){var d=state.d,m=state.m;return flat?[{cls:'id',lbl:'id',bytes:8},{cls:'raw',lbl:'原向量',bytes:4*d}]:[{cls:'id',lbl:'id',bytes:8},{cls:'code',lbl:'PQ 码',bytes:m}];}
+function draw(id,flat){var s=segs(flat),tot=s.reduce(function(a,x){return a+x.bytes;},0);document.getElementById(id).innerHTML=s.map(function(x){return '<div class="seg '+x.cls+'" style="flex:0 0 '+(x.bytes/tot*100)+'%" title="'+x.lbl+' '+x.bytes+'B"><span class="lbl">'+x.lbl+'</span><span class="num">'+x.bytes+'B</span></div>';}).join('');}
+function render(){draw('flat',true);draw('pq',false);var d=state.d,m=state.m,s=STEPS[state.cur];
+ document.getElementById('stats').innerHTML='<div class="stat"><b>'+(4*d)+' B</b><span>IVFFlat 码段</span></div><div class="stat"><b>'+m+' B</b><span>IVFPQ 码段</span></div><div class="stat"><b>'+(4*d/m).toFixed(0)+'×</b><span>内存比例</span></div><div class="stat"><b>'+(d*m/8)+'</b><span>PQ 每段维数 d/M</span></div>';
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym" style="font-family:Consolas,monospace;font-size:10.5px;color:#728182;margin-top:5px">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=state.cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=state.cur===0;document.getElementById('next').disabled=state.cur===STEPS.length-1;}
+document.getElementById('dim').addEventListener('change',function(e){state.d=parseInt(e.target.value,10);render();});
+document.getElementById('pq').addEventListener('change',function(e){state.m=parseInt(e.target.value,10);render();});
+document.getElementById('prev').addEventListener('click',function(){if(state.cur>0){state.cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(state.cur<STEPS.length-1){state.cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){state.cur=0;render();});
+render();
+window.__viz={state:state,steps:STEPS,set:function(i){state.cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return state.cur;}};
+</script>
+</body>
+</html>

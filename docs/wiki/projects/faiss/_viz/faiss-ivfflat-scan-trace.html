@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IVFFlat 查询扫描轨迹</title>
+<!-- viz: project=faiss feature=ivfflat-raw-codes
+     source: faiss/IndexIVF.cpp#scan_one_list
+     source: faiss/utils/simd_impl/IVFFlatScanner-inl.h#distance_to_code
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--vis:#c3e3d6;--cand:#fdf3e7;--best:#176b55;--skip:#eef1f0;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}tr.step-now td{font-weight:700}tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.scan{background:var(--vis);color:#14513f}.tag.push{background:var(--cand);color:#7a5a2a}.tag.skip{background:var(--skip);color:#8a9a98}.tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>只扫最近列表：未探查的桶一条都不读</h2>
+<div class="sub">IVF4,Flat：4 个桶共 8 条，nprobe=2 探桶 0 与桶 1；桶 2/3 完全不碰。</div>
+<table><thead><tr><th>序</th><th>列表</th><th>条目</th><th class="num">距离</th><th>动作</th><th>说明</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b>/<span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>判据</b>：<code>invlists-&gt;is_empty(key)</code> 跳过空桶；非空桶取 <code>list_size</code> 后逐条 <code>distance_to_code</code>；未探查桶连 <code>get_codes</code> 都不调用。<code>scan_cnt</code> 只统计真正算距离的条数。</div>
+<script>
+var ROWS=[
+ {i:1,list:0,e:"a",d:0.72,act:"scan",tag:"scan",why:"桶 0 第 1 条：distance_to_code 把码当 float 读，算真实距离，进堆"},
+ {i:2,list:0,e:"b",d:0.31,act:"push",tag:"push",why:"更近，替换堆顶并下沉，threshold 刷新为 0.31"},
+ {i:3,list:0,e:"c",d:0.88,act:"scan",tag:"scan",why:"比阈值远，算一次距离就被丢弃，不进堆"},
+ {i:4,list:1,e:"d",d:0.19,act:"best",tag:"best",why:"桶 1 第 1 条：目前最近，进堆并刷新阈值到 0.19"},
+ {i:5,list:1,e:"e",d:0.55,act:"scan",tag:"scan",why:"比 0.19 远，丢弃"},
+ {i:6,list:2,e:"—",d:null,act:"skip",tag:"skip",why:"nprobe=2 不探桶 2：连 is_empty/list_size 都不调用，3 条完全不读"},
+ {i:7,list:3,e:"—",d:null,act:"skip",tag:"skip",why:"桶 3 本来就是空桶；即便 nprobe 调大也只被 is_empty 一次跳过"}
+];
+var CUT=[3,5,6,7];
+var STEPS=[
+ {title:"① 探桶 0 的三条",body:"粗量化器先算出 q 到 4 个中心的距离，取最近 2 个桶。桶 0 三条逐条算真实距离；第 2 条更近进堆，第 3 条远于阈值被丢弃。",sym:"nscan += scan_one_list(keys[i*nprobe+0], ...)",cut:3},
+ {title:"② 探桶 1 的两条",body:"桶 1 第 1 条距离 0.19，是目前最优；第 2 条 0.55 被丢。此时 scan_cnt=5，nheap_updates=2——5 次距离计算只换来 2 次堆更新。",sym:"float dis = scanner.distance_to_code(codes);",cut:5},
+ {title:"③ 桶 2 根本不在探查集里",body:"nprobe=2 时桶 2 的 3 条向量完全不读：这是扫描量从 8 降到 5 的来源，也是召回漏检的来源——真近邻若恰好在桶 2 就找不到。",sym:"for (idx_t ik = 0; ik < cur_nprobe; ik++)",cut:6},
+ {title:"④ 空桶只被 is_empty 挡一次",body:"桶 3 是空桶。即便把 nprobe 调到 4，scan_one_list 也只用 is_empty 一次判断就返回 0，不进扫描循环。",sym:"if (invlists->is_empty(key, ctx)) return 0;",cut:7}
+];
+var cur=0;
+function render(){var s=STEPS[cur],cut=s.cut;
+ document.getElementById('rows').innerHTML=ROWS.slice(0,cut).map(function(r,i){return '<tr class="'+(i===cut-1?'step-now':'step-done')+'"><td>'+r.i+'</td><td>'+r.list+'</td><td>'+r.e+'</td><td class="num">'+(r.d==null?'—':r.d.toFixed(2))+'</td><td><span class="tag '+r.tag+'">'+r.act+'</span></td><td>'+r.why+'</td></tr>';}).join('');
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

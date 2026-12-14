@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>nprobe 召回与扫描量曲线</title>
+<!-- viz: project=faiss feature=nprobe-search-budget
+     source: faiss/IndexIVF.cpp#search_preassigned
+     source: faiss/impl/expanded_scanners.h#run_scan_codes1
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--grid:#eef3f1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}.line2{stroke:var(--c2);stroke-width:2.4;fill:none}
+  .marker{fill:var(--c1)}.marker2{fill:var(--c2)}.marker-lab{font-size:9.5px;fill:#14705a;font-weight:700}
+  .vline{stroke:#d0604f;stroke-width:1;stroke-dasharray:3 3}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:3px}.explain .body{font-size:11.5px;line-height:1.7}.explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>nprobe ↑：召回先陡升后趋平，扫描量持续上升</h2>
+<div class="sub">横轴 nprobe（对数刻度），左纵轴召回，右纵轴相对扫描量。虚线是当前步所在位置。</div>
+<svg id="plot" viewBox="0 0 700 290"></svg>
+<div class="legend"><span class="l1"><i></i>召回 recall@k</span><span class="l2"><i></i>相对扫描量（ndis）</span></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b>/<span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>趋平点</b>取决于数据分布与聚类质量，不是固定值。过了趋平点再增大 nprobe 只涨延迟，不涨召回——这是 <code>AutoTune</code> 要找的工作点。</div>
+<script>
+var NP=[1,2,4,8,16,32,64,128,256,512,1024,2048,4096];
+var RECALL=[0.63,0.91,0.96,0.975,0.98,0.982,0.983,0.983,0.983,0.983,0.983,0.983,0.983];
+var SCAN=[1,2,4,8,16,32,64,128,256,512,1024,2048,4096];
+var STEPS=[
+ {title:"① nprobe=1：默认偏低",body:"只探最近的一个桶。真近邻若在相邻桶（边界向量）就漏掉，召回约 0.63——这是新建 IVF 索引不改 nprobe 的典型起点。",sym:"cur_nprobe = min(nlist, params->nprobe)",mark:0},
+ {title:"② 1→2 的跃升最大",body:"桶 1 把边界近邻拉回来，召回从 0.63 跳到 0.91，而扫描量只翻一倍。这一跳通常性价比最高。",sym:"nscan += scan_one_list(keys[i*nprobe+1], ...)",mark:1},
+ {title:"③ 平台段：再探也不涨",body:"nprobe 从 8 到 4096，召回停在 0.983——真近邻所在桶已被覆盖，多探的桶无关。扫描量却线性涨上去，延迟同步涨。",sym:"if (nscan >= effective_max_codes) break;  // 第二道预算",mark:7},
+ {title:"④ nprobe=nlist 回到全探查",body:"4096 是桶数上限，cur_nprobe 被钳制到 nlist。对 IVFFlat 桶内精确比较，此时无漏检；但 IVFPQ 的量化误差仍在，召回不一定到 1。",sym:"cur_nprobe = std::min((idx_t)nlist, cur_nprobe)",mark:12}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:46,r:48,t:22,b:42},W=700,H=290;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function cx(i){return PAD.l+i*(W-PAD.l-PAD.r)/(NP.length-1);}
+function cyR(v){return H-PAD.b-(v-0.6)/0.4*(H-PAD.t-PAD.b);}
+function cyS(v){return H-PAD.b-Math.log(v)/Math.log(4096)*(H-PAD.t-PAD.b);}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ for(var g=0;g<=4;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/4;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));svg.appendChild(el("text",{x:6,y:y+3,"class":"axis-lab"},(0.6+g*0.1).toFixed(1)));}
+ NP.forEach(function(v,i){if(i%2===0||i===NP.length-1)svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+14,"class":"axis-lab","text-anchor":"middle"},String(v)));});
+ svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("text",{x:W/2-30,y:H-6,"class":"axis-lab"},"nprobe（对数刻度）"));
+ function path(vals,fn,cls){svg.appendChild(el("path",{d:vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+fn(v);}).join(" "),"class":cls}));}
+ path(RECALL,cyR,"line1");path(SCAN,cyS,"line2");
+ var mi=s.mark,mx=cx(mi);
+ svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,"class":"vline"}));
+ svg.appendChild(el("circle",{cx:mx,cy:cyR(RECALL[mi]),r:5,"class":"marker"}));
+ svg.appendChild(el("text",{x:mx+7,y:cyR(RECALL[mi])-6,"class":"marker-lab"},RECALL[mi].toFixed(3)));
+ svg.appendChild(el("circle",{cx:mx,cy:cyS(SCAN[mi]),r:5,"class":"marker2"}));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={np:NP,recall:RECALL,scan:SCAN,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

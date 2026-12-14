@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>残差到字节码的编码推进</title>
+<!-- viz: project=faiss feature=ivfpq-residual-pq
+     source: faiss/impl/ProductQuantizer.cpp#compute_code
+     source: faiss/impl/ProductQuantizer.cpp#decode
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#f3b8ac;--line2:#d0604f;--ok:#3ba17f;--res:#c3e3d6;--code:#fdf3e7;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden;margin-bottom:4px}
+  .seg{height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;border-right:1px solid #b8ccc6;overflow:hidden;transition:background .18s}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.res{background:var(--res)}.seg.code{background:var(--code)}.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--line2)}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px;font-size:12px;line-height:1.75}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .sym{margin-top:7px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一段段推进：找子中心 → 写编号 → 解码拼回</h2>
+<div class="sub">上排是残差各段，下排是写出的字节码；高亮格是当前推进的那一段。</div>
+<div class="track" id="res"></div><div class="track" id="code"></div>
+<div class="dots" id="dots"></div>
+<div class="explain" id="explain"></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b>/<span id="total">5</span> 步</span></div>
+<div class="note"><b>steps=5</b>：① 减粗中心得残差 ② 切第一段 ③ 在子码本里找最近中心写码 ④ 逐段推进直到 M 段全编码 ⑤ 解码时按编号取子中心拼回近似残差（再加回中心才是近似原向量）。</div>
+<script>
+var M=8,state={cur:0};
+var STEPS=[
+ {title:"① 原向量减粗中心",body:"quantizer->compute_residual(x, r, key) 用粗量化器 reconstruct 出中心再逐维相减，得到 d 维残差。粗中心必须可重构。",sym:"r[j] = x[j] - centroid[j]",hot:-1},
+ {title:"② 切出第 0 段",body:"第 0 段取 r[0..dsub)，只在这 dsub 维里量化。不能与其他段的子中心混选——这是乘积量化的独立性假设。",sym:"xslice = r[0 .. dsub)",hot:0},
+ {title:"③ 找最近子中心写码",body:"在第 0 段的 ksub 个子中心里找 L2 最近者，编号 c0 写进 code[0]。真实切片被替换为该子中心，量化误差在此刻产生。",sym:"code[0] = argmin_j ||xslice - centroid(0,j)||²",hot:0},
+ {title:"④ 推进到所有 M 段",body:"对 m=1..M-1 重复切段与选码。nbits=8 时每段 1 字节，M 段写完得到 M 字节码，桶里只留这段编码。",sym:"for m in 0..M-1: code[m] = nearest_centroid(r[m*dsub:])",hot:4},
+ {title:"⑤ 解码拼回近似残差",body:"pq.decode 每段用 PQDecoder 读一个编号，memcpy 对应子中心的 dsub 个 float 到输出。拼出的是近似残差，加回粗中心才是近似原向量。",sym:"x[m*dsub+k] = get_centroids(m, code[m])[k]",hot:7}
+];
+function render(){var s=STEPS[state.cur];var rs='',cs='';
+ for(var i=0;i<M;i++){rs+='<div class="seg res'+(i===s.hot?' hot':'')+'"><span class="lbl">段'+i+'</span><span class="num">'+'dsub维'+'</span></div>';cs+='<div class="seg code'+(i===s.hot?' hot':'')+'"><span class="lbl">c'+i+'</span><span class="num">'+(i===s.hot?'← 写码':'字节码')+'</span></div>';}
+ document.getElementById('res').innerHTML=rs;document.getElementById('code').innerHTML=cs;
+ document.getElementById('dots').innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i===state.cur?'cur':i<state.cur?'done':'')+'" data-i="'+i+'"></div>';}).join('');
+ Array.prototype.forEach.call(document.querySelectorAll('.dot'),function(d){d.onclick=function(){state.cur=parseInt(d.dataset.i,10);render();};});
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=state.cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=state.cur===0;document.getElementById('next').disabled=state.cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(state.cur>0){state.cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(state.cur<STEPS.length-1){state.cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){state.cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){state.cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return state.cur;}};
+</script>
+</body>
+</html>

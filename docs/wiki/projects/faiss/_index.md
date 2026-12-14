@@ -68,6 +68,12 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f10-ivf-two-stage-train.md`](f10-ivf-two-stage-train.md) —— IVF 训两段：train_q1 先学粗中心，train_encoder 再学残差细码本，类型与维度前置拒绝分支
 
+- **v2 新增**：[`f11-ivfflat-raw-codes.md`](f11-ivfflat-raw-codes.md) —— IVFFlat 倒排存原向量：桶内精确比较、每维四字节的最高内存占用、只扫探查列表的轨迹
+
+- **v2 新增**：[`f12-ivfpq-residual-pq.md`](f12-ivfpq-residual-pq.md) —— IVFPQ 残差乘积量化：减粗中心后切段编码、有损发生在子中心替换、ADC 查表估距与预计算表取舍
+
+- **v2 新增**：[`f13-nprobe-search-budget.md`](f13-nprobe-search-budget.md) —— nprobe 探查预算：粗距离最近选桶、扫描量随探查桶数上升、召回曲线趋平、nprobe=nlist 才是全探查
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
