@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一维值域切档与档位中点的分段布局</title>
+<!-- viz: project=faiss feature=scalar-quantizer-lut
+     source: faiss/impl/scalar_quantizer/training.cpp#train_Uniform
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --b0:#c3e3d6;--b1:#a8d5c3;--b2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:10px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:40px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:9.5px/1.25 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden}
+  .cell.b0{background:var(--b0)}.cell.b1{background:var(--b1)}.cell.b2{background:var(--b2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .val{font-size:10px}.cell .lab{font-size:8px;color:#5d716e}
+  .cell.hot .lab{color:#8a3a28}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一维值域切档与档位中点的分段布局</h2>
+<div class="sub"><code>RS_minmax</code>、<code>QT_4bit</code>：把一维范围 <code>[vmin, vmax]</code> 切成 16 档，每档存一个代表值。点下一步看异常值怎么改变切档。</div>
+
+<div class="row">
+  <div class="lbl">正常值区间 [0, 1] 切成 16 档 —— 每档代表值 = 档位中点</div>
+  <div class="strip" id="normal"></div>
+</div>
+<div class="row">
+  <div class="lbl" id="outLabel">混入异常值 100 后的区间切档 —— 正常值全挤在前几档</div>
+  <div class="strip" id="outlier"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>误差的两个来源</b>：档数越少（bits 小）档越宽；范围越宽（异常值撑大）正常值越挤。
+  解码时用档位中点还原，原值与中点之差就是量化误差——异常值通过撑大范围把误差放大到每一维。
+</div>
+
+<script>
+var N = 16;
+var STEPS = [
+  { title:"① 定范围：扫训练集取 min / max",
+    body:"RS_minmax 初始化 vmin=+∞、vmax=-∞，扫一遍训练数据取极值。正常数据落在 [0,1]，于是 vmin=0、vmax=1。range = vmax - vmin 存进 trained[1]。",
+    sym:"vmin = HUGE_VAL; vmax = -HUGE_VAL; /* scan */", hotNormal:[], hotOutlier:[], markMode:"none" },
+  { title:"② 等距切 16 档，取档位中点当代表值",
+    body:"档宽 = (vmax - vmin) / 16 = 0.0625。第 c 档的代表值 = vmin + (c+0.5)*档宽。编码时把值映射到最近档，解码时还原成这个中点——原值与中点的差就是误差。",
+    sym:"vdiff = vmax - vmin; /* 16 bins */", hotNormal:[0,1,2], hotOutlier:[], markMode:"mid" },
+  { title:"③ 混入一个异常值 100",
+    body:"训练集里加一个 100，RS_minmax 的 vmax 立刻变成 100——它只看两个极值。范围撑到 [0,100]，16 档每档宽 6.25，而所有正常值仍在 [0,1]。",
+    sym:"if (x[i] > vmax) vmax = x[i];", hotNormal:[], hotOutlier:[15], markMode:"outlier" },
+  { title:"④ 正常值全挤在第 0 档，分辨率归零",
+    body:"[0,1] 的值现在只落在第 0 档（覆盖 [0,6.25]），解码全被还原成 3.125。这一维对正常数据几乎没有区分度。换成 RS_quantiles 取分位数能把范围拉回 [0,1] 附近。",
+    sym:"RS_quantiles → nth_element(Q(0.05), Q(0.95))", hotNormal:[], hotOutlier:[0,1,2], markMode:"collapse" }
+];
+function midOf(c, max) { return (max / N) * (c + 0.5); }
+function strip(id, max, hot) {
+  var el = document.getElementById(id);
+  var cells = [];
+  for (var c = 0; c < N; c++) {
+    var cls = "cell b" + (c % 3);
+    if (hot.indexOf(c) >= 0) cls += " hot";
+    cells.push('<div class="' + cls + '" title="档 ' + c + ' · 覆盖 [' + (max*c/N).toFixed(2) + ',' + (max*(c+1)/N).toFixed(2) + '] · 代表值 ' + midOf(c,max).toFixed(2) + '">' +
+      '<span class="val">' + midOf(c,max).toFixed(2) + "</span><span class=\"lab\">档" + c + "</span></div>");
+  }
+  el.innerHTML = cells.join("");
+}
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  strip("normal", 1, s.hotNormal);
+  strip("outlier", 100, s.hotOutlier);
+  document.getElementById("outLabel").textContent =
+    s.markMode === "none" ? "未混入异常值：[0, 100] 区间（与正常区间相同用于对照）" :
+    "混入异常值 100 后：[0, 100] 区间切成 16 档";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, bins: N,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

@@ -76,6 +76,12 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f14-ivflib-maintain.md`](f14-ivflib-maintain.md) —— IVFlib 维护原语：兼容性检查、merge_into 移动语义、区间搬运与编号置换，合并分裂的全量重分配边界
 
+- **v2 新增**：[`f15-independent-quantizer.md`](f15-independent-quantizer.md) —— 子空间聚类与独立量化器：换粗量化器不改倒排结构，量化器与载荷走两条通道仅靠中心编号对接
+
+- **v2 新增**：[`f16-product-quantizer-adc.md`](f16-product-quantizer-adc.md) —— 乘积量化与 ADC：d 维切 M 段逐段量化成字节码，查询预计算距离表再查表累加，非对称距离比对称编码更准
+
+- **v2 新增**：[`f17-scalar-quantizer-lut.md`](f17-scalar-quantizer-lut.md) —— 标量量化与查找表：每维独立切成档位、用档位中点近似，训练统计范围，搜索预计算逐维距离表查表累加
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

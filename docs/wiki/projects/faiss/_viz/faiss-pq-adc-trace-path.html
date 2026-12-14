@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询预计算距离表再逐条累加子距离的轨迹</title>
+<!-- viz: project=faiss feature=product-quantizer-adc
+     source: faiss/impl/ProductQuantizer.cpp#pq_knn_search_with_tables
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.table{background:var(--vis);color:#14513f}
+  .tag.lookup{background:var(--cand);color:#7a5a2a}
+  .tag.heap{background:#e4d9f0;color:#5a3a7a}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>ADC 轨迹：先建距离表，再逐条查表累加</h2>
+<div class="sub"><code>d=128, M=8, nbits=8</code>：一次查询、扫两条库向量。每行是一次真实动作，标出查了哪张表、加了什么。</div>
+
+<table>
+  <thead><tr><th>步</th><th>动作</th><th class="num">段</th><th class="num">编号</th><th>查表值</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：距离表只算一次（8 段 × 256 中心），之后每条库向量只做 8 次「取编号 → 查表 → 累加」。
+  查询向量全程保持原值——这是 ADC 比对称编码准的全部原因。
+</div>
+
+<script>
+var ROWS = [
+  { step:1, act:"compute_distance_table", m:"—", idx:"—", val:"—", tag:"table",
+    why:"对查询 q 的 8 段各算一次到 256 个子中心的距离，写入 8×256 的 dis_table。这是唯一的浮点密集步骤，发生在扫库之前。" },
+  { step:2, act:"heap_heapify", m:"—", idx:"—", val:"—", tag:"heap",
+    why:"初始化最大堆（k 个槽）。后续每扫一条码，若近似距离小于堆顶就替换。" },
+  { step:3, act:"查表·库向量 A", m:"0", idx:"37", val:"0.12", tag:"lookup",
+    why:"码 A 第 0 字节是 37，查 dis_table[0*256+37]=0.12。依次取 8 个字节的编号，累加 8 个表值。" },
+  { step:4, act:"累加·库向量 A", m:"1..7", idx:"200,...", val:"+0.31...", tag:"lookup",
+    why:"第 1 段编号 200 查表得 0.31，继续累加其余 6 段。8 个表值之和就是 A 到 q 的近似平方距离——全程没有一次 d 维浮点乘法。" },
+  { step:5, act:"查表·库向量 B", m:"0..7", idx:"...", val:"sum", tag:"heap",
+    why:"对 B 重复同样 8 次查表累加，把距离塞进堆。扫完所有码后 heap_reorder 排序输出 TopK。" }
+];
+var CUT = [1, 2, 3, 4, 5];
+var STEPS = [
+  { title:"① 建表：8 段 × 256 中心", body:"compute_distance_table 对每段调 fvec_L2sqr_ny，把查询第 m 段到该段 256 个子中心的平方距离写进 dis_table + m*ksub。表只算一次，nx 条查询各一张。", sym:"compute_distance_tables(nx, x, dis_tables)", cut:1 },
+  { title:"② 初始化 TopK 最大堆", body:"pq_knn_search_with_tables 为每条查询 heap_heapify 一个最大堆。堆顶是当前最差的候选，新距离比它小才替换。", sym:"heap_heapify<C>(k, heap_dis, heap_ids)", cut:2 },
+  { title:"③ 取码 A 的第 0 字节当编号", body:"nbits=8 时 PQDecoder8::decode 直接读一个 uint8_t。第 0 字节是 37，用它索引 dis_table[0*256+37] 得到 0.12。编码时这个 37 就是该段最近中心的编号。", sym:"pq_scan_8bit(M, dis_table, codes, ncodes, k, ...)", cut:3 },
+  { title:"④ 累加 8 个子距离", body:"对码 A 的 8 个字节重复「取编号、查表、累加」，得到近似平方距离。8 次整数索引 + 8 次浮点加法，替代了 128 维的浮点距离计算。", sym:"dis = Σ_m dis_table[m*ksub + code[m]]", cut:4 },
+  { title:"⑤ 扫下一条码、维护堆", body:"库向量 B 同样查表累加，结果塞进堆。扫完 ncodes 条后 heap_reorder 输出 TopK。表始终复用，所以扫描速度与 M（累加次数）线性相关。", sym:"heap_reorder<C>(k, heap_dis, heap_ids)", cut:5 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur], cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '"><td>' + r.step + "</td><td>" + r.act + "</td>" +
+      '<td class="num">' + r.m + '</td><td class="num">' + r.idx + "</td><td>" + r.val +
+      '</td><td><span class="tag ' + r.tag + '">' + r.tag + "</span> " + r.why + "</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

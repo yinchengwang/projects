@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子段数 M 与每段位数 nbits 的组合矩阵</title>
+<!-- viz: project=faiss feature=product-quantizer-adc
+     source: faiss/impl/ProductQuantizer.cpp#set_derived_values
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  td{border:1px solid var(--line);height:40px;padding:3px 6px;text-align:center;
+     font:10.5px/1.4 "Microsoft YaHei",sans-serif;color:#8a9a98;min-width:104px}
+  td.ok{background:var(--ok);color:#14513f}
+  td.warn{background:var(--conflict);color:#8a3a28}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.warn{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>M × nbits 组合矩阵：码长、码本大小与训练代价</h2>
+<div class="sub">行是子段数 M，列是每段位数 nbits。每格写 <code>code_size / ksub / dsub</code>——段数决定码长，位数决定码本大小，两个参数的代价来源不同。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>常用可行配置</span>
+  <span><i class="sw warn"></i>码本偏大 / 需位打包</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>d = 128 固定</b>：<code>dsub = d / M</code> 必须整除，所以 M 只能取 128 的因子。
+  格子里 <code>ksub = 2^nbits</code>，<code>code_size = ceil(nbits*M/8)</code>——这就是两个旋钮的全部代价。
+</div>
+
+<script>
+var COLS = ["nbits=4", "nbits=8", "nbits=12", "nbits=16"];
+var ROWS = ["M=4", "M=8", "M=16", "M=32"];
+// 每格: [文本, 1=常用配置, 0=代价高]
+var CELL = [
+  [["2B / 16 / 32",1], ["4B / 256 / 32",1], ["6B / 4096 / 32",0], ["8B / 65536 / 32",0]],
+  [["4B / 16 / 16",1], ["8B / 256 / 16",1], ["12B / 4096 / 16",0], ["16B / 65536 / 16",0]],
+  [["8B / 16 / 8",1],  ["16B / 256 / 8",1], ["24B / 4096 / 8",0], ["32B / 65536 / 8",0]],
+  [["16B / 16 / 4",0], ["32B / 256 / 4",0], ["48B / 4096 / 4",0], ["64B / 65536 / 4",0]]
+];
+var STEPS = [
+  { title: "① nbits=8 是甜点：每段一字节，ksub=256",
+    body: "看列 nbits=8：M=8 时 code_size=8 字节、ksub=256、dsub=16，是最常见配置。每段索引正好 8 位，PQEncoder8 直接写字节、pq_scan_8bit 走 SIMD。nbits=8 让码本大小与码长同时落在合理区间。",
+    row: 1, col: 1 },
+  { title: "② M 增大让码变长、每段变短",
+    body: "沿 M=4→8→16 看 nbits=8 列：code_size 从 4B 涨到 16B，dsub 从 32 缩到 8。段越短，每段 k-means 越容易学准，但每条码查表累加的次数从 4 涨到 16——扫描变慢。这就是 M 换误差与速度的权衡。",
+    row: 2, col: 1 },
+  { title: "③ nbits 增大让码本指数膨胀",
+    body: "沿列看 nbits=4→8→12→16：ksub 从 16 涨到 65536。码本内存 M×ksub×dsub 与建表成本 M×ksub×dsub 都指数上升。nbits=16 虽然码本更细，但每张查询表就有 M×65536 个 float，代价极高。",
+    row: 0, col: 3 },
+  { title: "④ nbits=4 省空间但走位打包",
+    body: "nbits=4 时 ksub=16、每段只需 4 位，两个段挤进一字节，必须走 PQEncoderGeneric 跨字节拼接——没有 PQEncoder8 的快路径。M=32,nbits=4 的 code_size=16B，比 M=8,nbits=8 还长，扫描更慢。",
+    row: 3, col: 0 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var head = "<thead><tr><th></th>" + COLS.map(function (c) {
+    return "<th>" + c + "</th>"; }).join("") + "</tr></thead>";
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = CELL[i].map(function (cell, j) {
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      return '<td class="' + (cell[1] ? "ok" : "warn") + hot + '">' + cell[0] + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, cols: COLS, cells: CELL, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

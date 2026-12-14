@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>换量化器前后中心分布与列表长短的差异</title>
+<!-- viz: project=faiss feature=independent-quantizer
+     source: faiss/IndexIVF.cpp#add_core
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:8px}
+  .bars{display:flex;align-items:flex-end;gap:3px;height:120px;border-bottom:1px solid var(--cell-line);padding:0 2px}
+  .bar{flex:1;background:#bcd8cc;border:1px solid #8fbfa8;border-bottom:0;position:relative;min-height:3px}
+  .bar.hot{background:var(--chg);border-color:var(--chg-line)}
+  .bar .cap{position:absolute;top:-14px;left:50%;transform:translateX(-50%);font-size:8px;color:#8a9a98}
+  .stat{margin-top:8px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.norm{background:#bcd8cc;border-color:#8fbfa8}
+  .sw.hot{background:var(--chg);border-color:var(--chg-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>换量化器前后：中心分布与列表长短的差异</h2>
+<div class="sub">左右并排是同一批 4096 条向量在两种粗量化器下的桶长分布。红柱是最长列表——它直接决定扫描工作量的极值。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>前：IndexFlatL2 默认 k-means</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bars" id="before"></div>
+    <div class="stat" id="beforeStat"></div>
+  </div>
+  <div class="panel">
+    <h3>后：可替换量化器</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bars" id="after"></div>
+    <div class="stat" id="afterStat"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw norm"></i>普通列表</span>
+  <span><i class="sw hot"></i>最长列表（扫描极值）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读的是趋势，不是精确数值</b>：示例柱高示意「桶长分布」的相对形状。要点是中心分布变化 → 列表长短极值变化 → 同样 nprobe 下扫描成本变化。
+</div>
+
+<script>
+// 每步两套归一化桶长（示意相对分布），1 = 该列标红为最长列表
+var STEPS = [
+  {
+    title: "① 默认扁平 k-means：桶长相对均匀",
+    before: [0.45,0.52,0.48,0.55,0.50,0.47,0.53,0.49,0.51,0.46,0.50,0.48], hotB: 3,
+    after:  [0.62,0.55,0.70,0.48,0.92,0.44,0.58,0.50,0.75,0.42,0.53,0.60], hotA: 4,
+    body: "换成组合式中心（MultiIndexQuantizer）后，部分笛卡尔积中心吸引远超其他的向量，出现明显长尾。中心分布变了，最长列表从约 0.55 抬到 0.92。",
+    stat: "最长桶 0.55 → 0.92 · 分布从均匀转为长尾"
+  },
+  {
+    title: "② HNSW 粗量化器：图节点中心改变归属",
+    before: [0.45,0.52,0.48,0.55,0.50,0.47,0.53,0.49,0.51,0.46,0.50,0.48], hotB: 3,
+    after:  [0.38,0.44,0.86,0.40,0.47,0.52,0.42,0.78,0.45,0.50,0.43,0.49], hotA: 2,
+    body: "HNSW 的中心来自建图后的节点，加上 level-0 补边会改变可达性，向量归属跟着变。某些桶被撑大（0.86），另一些缩小——召回与扫描量同时受影响的根因在这里。",
+    stat: "最长桶 0.55 → 0.86 · 中心从球状分界改为图邻接分界"
+  },
+  {
+    title: "③ 独立量化器：主空间与载荷空间不同",
+    before: [0.45,0.52,0.48,0.55,0.50,0.47,0.53,0.49,0.51,0.46,0.50,0.48], hotB: 3,
+    after:  [0.30,0.36,0.42,0.95,0.40,0.34,0.38,0.44,0.31,0.37,0.41,0.35], hotA: 3,
+    body: "主量化器在原始空间指路、载荷在变换空间存码，中心搬运后两份中心表的对应关系决定桶长。第 4 号桶变成绝对热点（0.95），nprobe 扫到它时成本最高。",
+    stat: "最长桶 0.55 → 0.95 · 编号对应性靠训练时中心搬运保证"
+  }
+];
+var cur = 0;
+function renderBars(container, vals, hotIdx) {
+  container.innerHTML = vals.map(function (v, i) {
+    return '<div class="bar' + (i === hotIdx ? " hot" : "") + '" style="height:' + (v * 100) + '%" title="桶 ' + i + ' · 相对长度 ' + v.toFixed(2) + '"></div>';
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  renderBars(document.getElementById("before"), s.before, s.hotB);
+  renderBars(document.getElementById("after"), s.after, s.hotA);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · 默认 k-means";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · 替换后";
+  document.getElementById("beforeStat").textContent = "最长桶 " + s.before[s.hotB].toFixed(2);
+  document.getElementById("afterStat").textContent = "最长桶 " + s.after[s.hotA].toFixed(2);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
