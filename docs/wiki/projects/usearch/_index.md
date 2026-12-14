@@ -63,6 +63,7 @@ refs:
 - **v2 新增**：[`f11-dot-norm-derived-metrics.md`](f11-dot-norm-derived-metrics.md) —— 内积/角距/欧氏共用点积核，预存范数把每距离算术从 6×D 压到 2×D
 - **v2 新增**：[`f12-shard-rotation-merge.md`](f12-shard-rotation-merge.md) —— 多 shard 索引：shard_set 轮转路由、跨片提交括号与按距离归并
 - **v2 新增**：[`f13-numa-domain-binding.md`](f13-numa-domain-binding.md) —— 内存域绑定：带域分配器在分配时落页，执行器按拓扑给每线程定家，主场按域相等选择
+- **v2 新增**：[`f14-refine-reachability-audit.md`](f14-refine-reachability-audit.md) —— refine 精修：七阶段重选邻居，锁内整行改写，开合两次审计修孤岛
 
 ## 关键取舍
 

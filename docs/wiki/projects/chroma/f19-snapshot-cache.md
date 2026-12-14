@@ -148,6 +148,18 @@ cache: Option<Arc<dyn SnapshotCache>>,
 
 `Option` 而非裸 `Arc` 让"没有缓存"能免掉一次 `Arc` 克隆与虚调用。`with_cache(&mut self, cache: Arc<dyn SnapshotCache>)` 在 reader 构造后注入缓存——`get_log_reader` 创建 reader 后再注入是常见顺序。
 
+### 缓存条目的物理形态
+
+底层 `PersistentCache<String, CachedBytes>` 把每个快照序列化成 JSON 字节数组后交给缓存服务。键是 `{collection_id}::snapshot::{path}`，值是 `CachedBytes`，其 `version` 字段恒为 1——这是给底层缓存做乐观并发用的，但快照不可变，所以版本从不递增。`weight()` 返回 `bytes.len()`，底层按总字节数做淘汰。若一个集合有深度三、每层四个节点的快照树，整棵树展开后约几十兆字节，会占掉相应大小的缓存配额——这就是为什么权重必须按字节而不是按条目算。
+
+### 与清单缓存的对照
+
+`LogService` 里还有一条独立的清单缓存路径：`cache_key_for_manifest_and_etag(collection_id)` 缓存 `ManifestAndWitness`，读时先 `cache.get` 再 `log_reader.verify(c)` 发一次 S3 HEAD 校验 ETag，命中才复用，否则全量 GET。快照缓存完全没有 HEAD 校验这一步——因为快照不可变，键本身就唯一确定内容。这个对照把两类缓存的根本差异摆得很清楚：会变的对象需要"缓存 + 校验"，不变的对象只需要"缓存"。
+
+### 测试替身如何锁住行为
+
+`rust/wal3/tests/` 下的 `TestingSnapshotCache` 与 `MockSnapshotCache` 都用 `Mutex<HashMap<String, Snapshot>>` 实现 get/put，让测试能断言两件事：其一，`scan_with_cache` 展开树时确实把每个回源的快照写进了缓存；其二，第二次扫描相同位点时 `get` 被调用而 `snapshot_load` 没有被调用。这些测试把"命中即跳过对象存储"从一句注释变成可回归验证的性质——若有人误删了 `cache.put` 调用，测试会立刻发现缓存始终为空。
+
 <figure class="wiki-viz" data-viz="chroma-sc-trace" data-kind="trace-path" data-title="一次命中缓存的快照展开轨迹：走过的点与跳过的对象存储 GET"></figure>
 
 ## 怎么实现的
@@ -211,6 +223,8 @@ cache: Option<Arc<dyn SnapshotCache>>,
 第 3 步有个细节：`try_join_all` 并发展开 S1 与 S2，两个 `get` 同时未命中，两个回源请求同时发出。这意味着"并发展开"并不等于"只读一次"——若很多请求在同一时刻冷启动展开同一棵树，它们会各自回源、各自写缓存。这是缓存冷启动的轻微浪费，但因为快照不可变，多个副本内容一致，不会造成错误。
 
 再考虑缓存服务故障。假设第 3 步的 `cache.get(S1)` 返回错误：`PersistentSnapshotCache` 记 `get_errors` 计数、记 warn、返回 `Ok(None)`；reader 把它当未命中，回源取 S1，`put` 时若底层缓存仍报错，序列化后 `insert` 失败不返回错误。整次查询仍然成功——缓存完全降级为透明层。这也是为什么三个 OTel 计数器存在：它们把"降级发生"变成可观测信号，而不是静默吞掉。
+
+最后看一个冷启动的极端情形：十个查询同时落在 S0 覆盖的位点上，缓存为空。十个 reader 各自 `cache.get(S0)` 都返回 `None`，于是十份并发的 `uncached_snapshot_load` 同时打向对象存储。这不是 bug——快照不可变保证十份结果逐字节相同，十个 `put` 写入的是同一个键、同一份值，后写覆盖先写没有任何语义差异。代价是冷启动时多花了几倍往返，但这笔开销只付一次：第十一个查询开始就能命中。若部署在意冷启动尖峰，可以在服务启动后预热热点集合的快照缓存——不过源码里没有这样的预热机制，这是上层可以自行添加的运维手段，而不是 wal3 的内建能力。
 
 ## 关键取舍
 

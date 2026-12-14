@@ -174,7 +174,7 @@ unsafe { into.set_unchecked(i, code as u8) };
 
 ### 第十一步：`reverse` 分解：解码就是缩放加法
 
-`compress` 没有对应的 `decompress` 方法，但逆变换可以从公式直接写出：`original ≈ shift[i] + code[i] × (scale / bit_scale::<NBITS>())`，即 `x ≈ a × code + shift[i]`。这条式子解释了三件事：其一，为什么 `shift` 必须是逐维向量——还原时每维都要加回自己的基准；其二，为什么 `scale` 存的是全宽——乘 `inverse_bit_scale` 才是步长；其三，为什么补偿公式里 `X = a × X' + B` 用 `B = shift`（见 `vectors.rs` 的文档注释）——`B` 就是这里的逐维平移。注意这个还原是有损的：round 带来的误差最大半个步长，clamp 带来的误差可能更大。
+`compress` 没有对应的解码方法，但逆变换可以从公式直接写出：`original ≈ shift[i] + code[i] × (scale / bit_scale::<NBITS>())`，即 `x ≈ a × code + shift[i]`。这条式子解释了三件事：其一，为什么 `shift` 必须是逐维向量——还原时每维都要加回自己的基准；其二，为什么 `scale` 存的是全宽——乘 `inverse_bit_scale` 才是步长；其三，为什么补偿公式里 `X = a × X' + B` 用 `B = shift`（见 `vectors.rs` 的文档注释）——`B` 就是这里的逐维平移。注意这个还原是有损的：round 带来的误差最大半个步长，clamp 带来的误差可能更大。
 
 ### 第十二步：`compare` 保证两个量化器同参
 

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>快照展开的实际轨迹</title>
+<!-- viz: project=chroma feature=snapshot-cache
+     source: rust/wal3/src/reader.rs#scan_with_cache
+     source: rust/wal3/src/interfaces/s3/mod.rs#snapshot_load
+     source: rust/log-service/src/lib.rs#PersistentSnapshotCache
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--ok:#4f9d78;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge.done{stroke:var(--accent);stroke-width:1.8}
+  .box rect{fill:#eef4f2;stroke:#9cc7b7;stroke-width:1.2}
+  .box.hot rect{fill:#f8dfd7;stroke:var(--hot);stroke-width:2.2}
+  .box.done rect{fill:#d8ecdf;stroke:var(--ok);stroke-width:1.6}
+  .box text{font-size:10px;fill:#1b3f39}
+  .elabel{font-size:9px;fill:#6f837f}
+  .skip{opacity:.35}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>一次命中缓存的快照展开：走过的点与跳过的 GET</h2>
+<div class="sub">点下一步看轨迹。半透明的点表示被跳过——这一步没有访问对象存储。</div>
+<svg id="chart" width="760" height="230" viewBox="0 0 760 230" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var N=[
+ {id:"scan",x:14,y:80,w:96,h:40,t:"scan_with_cache"},
+ {id:"get",x:132,y:80,w:92,h:40,t:"cache.get(S0)"},
+ {id:"hit",x:246,y:22,w:96,h:40,t:"命中→Snapshot"},
+ {id:"load",x:246,y:90,w:96,h:40,t:"snapshot_load"},
+ {id:"s3",x:366,y:90,w:96,h:40,t:"对象存储 GET"},
+ {id:"put",x:486,y:90,w:88,h:40,t:"cache.put"},
+ {id:"kids",x:596,y:80,w:140,h:40,t:"展开子快照/片段"}
+];
+var E=[
+ {f:"scan",t:"get",l:"",steps:[0,1,2,3]},
+ {f:"get",t:"hit",l:"Some",steps:[1,2,3]},
+ {f:"get",t:"load",l:"None",steps:[0],skip:true},
+ {f:"load",t:"s3",l:"",steps:[0],skip:true},
+ {f:"s3",t:"put",l:"",steps:[0],skip:true},
+ {f:"put",t:"kids",l:"",steps:[0],skip:true},
+ {f:"hit",t:"kids",l:"",steps:[1,2,3]}
+];
+function byId(id){return N.filter(function(n){return n.id===id;})[0];}
+function draw(){var s=['<svg width="760" height="230" viewBox="0 0 760 230" xmlns="http://www.w3.org/2000/svg">'];
+ E.forEach(function(e){var active=e.steps.indexOf(cur)>=0,sk=e.skip;
+  var a=byId(e.f),b=byId(e.t),f={x:a.x+a.w,y:a.y+a.h/2},t={x:b.x,y:b.y+b.h/2};
+  cls="edge"+(active?(sk?' skip':' hot'):'');
+  s.push('<line class="'+cls+'" x1="'+f.x+'" y1="'+f.y+'" x2="'+t.x+'" y2="'+t.y+'"/>');
+  if(e.l)s.push('<text class="elabel" x="'+((f.x+t.x)/2+3)+'" y="'+((f.y+t.y)/2-3)+'">'+e.l+'</text>');});
+ N.forEach(function(n){var hot=false,skip=false;
+  E.forEach(function(e){if(e.steps.indexOf(cur)>=0&&(e.f===n.id||e.t===n.id)){if(e.skip)skip=true;else hot=true;}});
+  var cls=hot?'box hot':(skip?'box skip':'box');
+  s.push('<g class="'+cls+'"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"/><text x="'+(n.x+5)+'" y="'+(n.y+25)+'">'+n.t+'</text></g>');});
+ s.push('</svg>');document.getElementById("chart").innerHTML=s.join("");document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===3;}
+var T=[
+ ["① 冷启动：缓存未命中","scan_with_cache 对 S0 调 cache.get 返回 None，走 snapshot_load → 对象存储 GET → cache.put → 继续展开。这一串半透明的点表示冷路径，本步走过。"],
+ ["② 热读：命中缓存","第二次查询再查 S0，PersistentSnapshotCache 反序列化成功，直接返回 Snapshot。snapshot_load、GET、put 三点被跳过——这就是热读省掉的往返。"],
+ ["③ 展开子层继续查","拿到 S0 后，它指向的子快照 S1、S2 同样逐个 cache.get。若也命中，整棵树展开过程不产生任何快照 GET。"],
+ ["④ GC 复用同一份","Garbage::drop_snapshot 展开同一批快照时也查这份缓存。读热的快照在回收路径上直接命中，省掉重复展开。"]
+];
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}});
+document.getElementById("next").addEventListener("click",function(){if(cur<3){cur++;draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}});
+draw();document.getElementById("explain").innerHTML='<div class="t">'+T[0][0]+'</div>'+T[0][1];
+window.__viz={steps:4,go:function(i){cur=Math.max(0,Math.min(3,i));draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}};
+</script>
+</body>
+</html>

@@ -67,6 +67,12 @@ refs:
 
 - **v2 新增**：[`f11-create-table-modes.md`](f11-create-table-modes.md) —— create_table 三种模式：先试建、已存在才分派 Create/ExistOk/Overwrite，覆盖在写参数层换成 Overwrite
 
+- **v2 新增**：[`f12-open-table-handle.md`](f12-open-table-handle.md) —— open_table 句柄解析：请求内选项与请求外分支版本分层，execute 先打开再按分支版本分派
+
+- **v2 新增**：[`f13-consistency-wrapper-state.md`](f13-consistency-wrapper-state.md) —— 一致性包装状态单元：数据集、分支身份、钉住版本与内部快照如何共存并决定读路径
+
+- **v2 新增**：[`f14-checkout-restore-time-travel.md`](f14-checkout-restore-time-travel.md) —— checkout 与 restore：签出只改本句柄只读视图，恢复才发布新版本改分支指针
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

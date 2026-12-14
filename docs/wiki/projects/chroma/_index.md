@@ -79,6 +79,8 @@ refs:
 
 - **v2 新增**：[`f18-exponential-backoff.md`](f18-exponential-backoff.md) —— 退避窗口按 elapsed × 吞吐/余量 × 随机比率计算，用吞吐余量补偿停机损失；next_capped 封顶复制写入，GC 删除另设 600 秒双上限，随机采样打散重试时刻防风暴
 
+- **v2 新增**：[`f19-snapshot-cache.md`](f19-snapshot-cache.md) —— SnapshotCache 把指针映射到展开后的快照，读路径与 GC 共享缓存；缓存错误降级为未命中，快照不可变免失效，热读跳过对象存储 GET 与 JSON 解析
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

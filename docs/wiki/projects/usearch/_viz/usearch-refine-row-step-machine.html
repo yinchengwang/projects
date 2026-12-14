@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>精修行状态推进</title>
+<!-- viz: project=usearch feature=refine-reachability-audit
+     source: include/usearch/basic/ram_index.hpp#rewrite_list_
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:76px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:11px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.old{background:var(--slot)}.seg.new{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.lock{background:var(--head)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>被改写行在读者正走它时的状态推进</h2>
+<div class="sub">读者与写者都要拿同一把行锁；拿到的要么是完整旧行，要么是完整新行，不存在清空到一半的中间态。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>浅绿</b> = 旧邻居 A/B/C/D，<b>深绿</b> = 新邻居 B/C/E/F/D，<b>斜纹</b> = 空槽。<b>红色一行</b> = 当前步持有的锁与写入区域。D 被 keep_reach_ 补回，保住通往主分量的边。</div>
+<script>
+var STEPS=[
+ {title:"初始：旧邻居完整可见",body:"节点 X 的邻居表是 A/B/C/D，其中 D 是唯一通向主分量的边。读者此刻读到的就是这完整四项。",sym:"node.neighbors = {A, B, C, D}",state:["A","B","C","D"],hot:-1,who:"读者"},
+ {title:"读者拷走整张表",body:"copy_neighbors_ 在 node.lock() 下把四项完整拷进 staged_ids，然后解锁。它读的是一个一致切面，不是逐项偷看。",sym:"copy_neighbors_(X, context) · node.lock()",state:["A","B","C","D"],hot:-1,who:"读者持锁"},
+ {title:"写者在锁内清空",body:"rewrite_list_ 拿到同一把行锁，先 node.neighbors.clear()。此刻读者若来，必须等这把锁，绝不会看到清到一半的表。",sym:"node.neighbors.clear()",state:[null,null,null,null],hot:0,who:"写者持锁"},
+ {title:"写入选中的新邻居",body:"从 selected_neighbors 逐条 push_back_reserved：B、C、E、F。这四项是新选出来的，E/F 比 A 更分散。",sym:"push_back_reserved(selected_neighbors[k])",state:["B","C","E","F"],hot:1,who:"写者持锁"},
+ {title:"keep_reach_ 补回连通边",body:"D 被显式补回——它更远，但保住 X 到主分量的通路。写完解锁，新行一次生效。",sym:"keep_link_into_component_ → D · node.unlock()",state:["B","C","E","F","D"],hot:2,who:"写者持锁"},
+ {title:"后来的读者看到新行",body:"下一个 copy_neighbors_ 拿锁拷走 B/C/E/F/D。前后两版都完整；changed_nodes 加一，added/dropped 各记两条。",sym:"verdict = improved_k · changed_nodes++",state:["B","C","E","F","D"],hot:-1,who:"读者"}
+];
+var track=document.getElementById("track"),dots=document.getElementById("dots"),cur=0;
+function render(){
+ track.innerHTML="";dots.innerHTML="";
+ STEPS[cur].state.forEach(function(v,i){
+   var d=document.createElement("div");
+   d.className="seg"+(v==null?" free":(i>=4?" new":" old"))+(STEPS[cur].hot===i?" hot":"");
+   d.innerHTML='<span class="lbl">'+(v==null?"∅":v)+'</span><span class="num">槽 '+(i+1)+'</span>';
+   track.appendChild(d);
+ });
+ STEPS.forEach(function(s,i){
+   var d=document.createElement("div");d.className="dot"+(i<cur?" done":i===cur?" cur":"");
+   d.addEventListener("click",function(){cur=i;render();});dots.appendChild(d);
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+STEPS[cur].title+' <span style="color:#176b55">（'+STEPS[cur].who+'）</span></div><div class="body">'+STEPS[cur].body+'</div><div class="sym">'+STEPS[cur].sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

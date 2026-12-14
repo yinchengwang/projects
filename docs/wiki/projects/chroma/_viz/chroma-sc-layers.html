@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SnapshotCache 在各层的副本</title>
+<!-- viz: project=chroma feature=snapshot-cache
+     source: rust/log-service/src/lib.rs#PersistentSnapshotCache
+     source: rust/wal3/src/reader.rs#scan_with_cache
+     source: rust/wal3/src/gc.rs#drop_snapshot
+     kind: layer-graph
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .layers{display:flex;flex-direction:column;gap:7px}
+  .layer{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 11px;display:flex;gap:11px;align-items:center;cursor:pointer}
+  .layer.hot{border-color:var(--hot);box-shadow:inset 3px 0 0 var(--hot)}
+  .layer .no{font:12px Consolas,monospace;color:#9aa8a5;width:20px}
+  .layer .who{font-weight:700;color:#123f39;font-size:11.5px;width:170px}
+  .layer .how{font-size:11px;color:#5d716e;flex:1}
+  .layer .tag{border:1px solid #9cc7b7;border-radius:5px;padding:3px 7px;font:10px Consolas,monospace;color:#3c5250;background:#fff}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>同一份 SnapshotCache 在三层各存一份的差异</h2>
+<div class="sub">点下一步逐层点亮。三层共享同一个 Arc&lt;dyn SnapshotCache&gt;，但持有的副本形态不同。</div>
+<div class="layers" id="layers"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var L=[
+ {no:"L1",who:"LogService",how:"按集合构造适配器：有缓存→PersistentSnapshotCache，无缓存→Arc<()>",tag:"Arc<dyn SnapshotCache>",
+  t:"L1 · 构造层",b:"snapshot_cache_for_collection 按集合 ID 造一份适配器，把底层缓存句柄与三个 OTel 计数器克隆进去。没配置缓存时返回 Arc<()>——空实现，调用方完全同形。"},
+ {no:"L2",who:"LogReader",how:"scan_with_cache 逐层展开快照树时，每个指针先 cache.get，未命中回源后 cache.put",tag:"Option<Arc<...>>",
+  t:"L2 · 读路径",b:"reader 持 Option<Arc>，通过 with_cache 注入。展开每层时用 try_join_all 并发查缓存；命中即跳过对象存储 GET 与 JSON 解析。"},
+ {no:"L3",who:"GarbageCollector",how:"drop_snapshot / replace_snapshot 展开快照时也先 cache.get，未命中才 snapshot_load",tag:"&dyn SnapshotCache",
+  t:"L3 · 回收路径",b:"GC 与读请求共享同一个缓存适配器，所以读热的快照在 GC 展开时往往直接命中——一份缓存同时降低读延迟与回收成本。"}
+];
+var STEPS=[
+ {t:"① 构造层决定用哪种实现",b:"LogService 根据配置选 PersistentSnapshotCache 或空实现，统一成 Arc<dyn SnapshotCache> 交给下游。",hi:0},
+ {t:"② 读路径注入并逐层查",b:"LogReader::with_cache 注入后，scan_with_cache 每层并发 get/put，让热读跳过对象存储。",hi:1},
+ {t:"③ 回收路径复用同一份",b:"GC 的 drop_snapshot/replace_snapshot 也查同一个缓存——读过的快照不必为算删除计划再展开一遍。",hi:2}
+];
+var cur=0;
+function render(){var s=STEPS[cur],box=document.getElementById("layers");
+ box.innerHTML=L.map(function(g,i){
+  return '<div class="layer'+(i<=s.hi?' hot':'')+'" data-i="'+i+'"><span class="no">'+g.no+'</span>'+
+   '<span class="who">'+g.who+'</span><span class="how">'+g.how+'</span><span class="tag">'+g.tag+'</span></div>';}).join("");
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===2;}
+document.getElementById("layers").addEventListener("click",function(ev){var el=ev.target.closest(".layer");if(!el)return;var g=L[parseInt(el.getAttribute("data-i"),10)];
+ document.getElementById("explain").innerHTML='<div class="t">'+g.t+'</div>'+g.b;});
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<2){cur++;render();}});
+document.getElementById("total").textContent="3";render();
+window.__viz={steps:3,go:function(i){cur=Math.max(0,Math.min(2,i));render();}};
+</script>
+</body>
+</html>

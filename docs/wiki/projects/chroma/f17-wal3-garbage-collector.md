@@ -214,7 +214,7 @@ phase 1 收到 `keep_at_least` 参数后做 `keep_at_least.min(cutoff)`。这个
 
 集合语义在 UUID 模式下更有意思。假设 F1 是 UUID 编号且已被 phase 1 确认，`collected_uuids` 含它，phase 3 无条件删。另有孤儿 F0（已上传但未入清单），其 UUID 编码的创建时间只有 10 分钟，小于 3600 秒宽限期，被保留；若它是 5 小时前创建的，则作为老孤儿删除。这个区分让"上传与发布清单之间的短暂窗口"受到保护，同时不会让真正的孤儿永久堆积。
 
-再看一个失败分支。假设 phase 1 算出计划、写入 `gc/GARBAGE`、返回令牌后，另一个写入方并发追加了 F4（位点 301–400），把清单更新到新版本。此时 phase 2 若直接应用旧计划，会不会删掉 F4？不会——旧计划的 `fragments_to_drop_limit` 只覆盖 F1 的区间，F4 不在其中；但更关键的是 phase 1 安装计划时带的 ETag 指向旧清单版本，phase 2 应用时会做条件校验，而 phase 3 的 `garbage_is_applied` 与 ETag 比对会确认计划对应的清单版本。如果并发写入让计划不再干净，phase 1 的下一轮会通过 `garbage_applies_cleanly` 检测到并复位重算。
+再看一个失败分支。假设 phase 1 算出计划、写入 `gc/GARBAGE`、返回令牌后，另一个写入方并发追加了 F4（位点 301–400），把清单更新到新版本。此时旧计划会不会误删 F4？不会——计划的 `fragments_to_drop_limit` 只覆盖到 F1 的末尾，F4 的位点与编号都在区间之外，`prefixed_paths_to_delete` 展开出的路径里没有它。更关键的是并发写可能让这份计划"不再干净"：phase 1 安装垃圾时会把计划与当时 `gc/GARBAGE` 的 ETag 绑定，并生成新快照；若清单随后变化到计划无法干净应用，下一轮 phase 1 加载垃圾时 `garbage_applies_cleanly` 会判定为假，复位后重算。phase 3 又在删除前用 `garbage_is_applied` 确认清单不再引用这份计划、并比对 ETag，任一不符就要求"restart from phase 1"。三处合起来保证并发写入不会让旧计划删到新数据。
 
 另一个容易忽略的状态是"删到一半崩掉"。phase 3 按 100 个一批删除，若在第 5 批时进程退出，`gc/GARBAGE` 文件仍然存在（复位是最后一步）。重启后 phase 0 不会盲目清空它——phase 0 只复位一次，随后 phase 1 加载这份计划、发现 `garbage_applies_cleanly` 为真就复用它，phase 3 重新跑到删除步骤。前面已删的批次因为 `NotFound` 被当作成功，所以重跑是安全的。这份"计划留在盘上直到收尾"的持久性，是四阶段协议能跨进程崩溃恢复的根本原因——若计划只活在内存里，重启后既不知道删到哪，也无法证明剩余文件属于同一份计划。
 

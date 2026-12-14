@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>精修前后邻居集合</title>
+<!-- viz: project=usearch feature=refine-reachability-audit
+     source: include/usearch/basic/ram_index.hpp#restitch_neighborhoods_
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--inward:#d8ecdf;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:56px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .slot.inward{box-shadow:inset 0 0 0 2px #3ba17f;background:var(--inward)}
+  .slot .tag{font-size:7.5px;color:#8a9a98;position:absolute;bottom:2px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>精修前后：一个节点的邻居集合</h2>
+<div class="sub">红框 = 将被剪掉，绿框 = 新选进来的分散邻居，深绿框 = 被 keep_reach_ 特意保住的连通边。</div>
+<div class="panel">
+  <div class="hd"><b>精修前 X.neighbors</b><span>{A, B, C, D}</span></div>
+  <div class="slots" id="before"></div>
+  <div class="meter" id="beforeMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>精修后 selected_neighbors</b><span>{B, C, E, F, D}</span></div>
+  <div class="slots" id="after"></div>
+  <div class="meter" id="afterMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：E/F 往往比 A 更远，但离 B/C 更分散；D 更远却被保留，因为它是 X 通往主分量的唯一边。精修换的是连通不是精度。</div>
+<script>
+var STEPS=[
+ {title:"初始邻居集合",body:"X 的邻居是 A/B/C/D。A/B/C 彼此很近，D 是唯一一条通向主分量的边。",sym:"node.neighbors = {A, B, C, D}",before:["A","B","C","D"],after:[null,null,null,null,null],focus:"before"},
+ {title:"候选打分与多样性剪枝",body:"score_mates_ 打分后，selector 把很近的 A 剪掉，换进同邻域更分散的 E、F；B/C 因距离仍留在集合里。",sym:"selector(*index_, metric, context) → {B, C, E, F}",before:["A","B","C","D"],after:["B","C","E","F",null],focus:"after"},
+ {title:"保连通：补回 D",body:"keep_reach_ 发现若丢掉 D，X 又会从根不可达；按深度归纳的规则把 D 补回，即使它比 E 更远。",sym:"keep_reach_(X, live, selected, connectivity, health)",before:["A","B","C","D"],after:["B","C","E","F","D"],focus:"after"},
+ {title:"写入并计数",body:"rewrite_list_ 在锁内整行写入新集合；报告记 added_links=2、dropped_links=2、changed_nodes=1，verdict 为 improved_k。",sym:"rewrite_list_ · refine_report_t::improved_k",before:["A","B","C","D"],after:["B","C","E","F","D"],focus:"after"}
+];
+function renderSlots(container,vals,step,focus){
+ container.innerHTML="";
+ vals.forEach(function(v,i){
+   var d=document.createElement("div");
+   var cls="slot"+(v==null?" empty":" used");
+   if(focus==="before"&&step.before[i]==="A")cls+=" hot";
+   if(focus==="after"&&(v==="E"||v==="F"))cls+=" pick";
+   if(focus==="after"&&v==="D")cls+=" inward";
+   d.className=cls;
+   d.innerHTML='<span class="id">'+(v==null?"∅":v)+'</span>'+(v==="D"?'<span class="tag">连通</span>':"");
+   container.appendChild(d);
+ });
+}
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ renderSlots(document.getElementById("before"),s.before,s,"before");
+ renderSlots(document.getElementById("after"),s.after,s,"after");
+ document.getElementById("beforeMeter").textContent="A/B/C/D · 四项，D 是唯一连通边";
+ document.getElementById("afterMeter").textContent=cur>=1?"added=2 dropped=2 changed=1":"尚未重选";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SnapshotCache 缓存键分段</title>
+<!-- viz: project=chroma feature=snapshot-cache
+     source: rust/log-service/src/lib.rs#cache_key
+     source: rust/log-service/src/lib.rs#CachedBytes
+     source: rust/wal3/src/snapshot_cache.rs#SnapshotPointer
+     kind: array-segments
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--a:#cfe8de;--b:#d8ecdf;--c:#f8dfd7;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .bar{display:flex;border:1px solid #9cc7b7;border-radius:7px;overflow:hidden;background:#fff}
+  .seg{min-height:74px;padding:9px 8px;display:flex;flex-direction:column;justify-content:center;gap:3px;border-right:1px solid #9cc7b7;cursor:pointer}
+  .seg:last-child{border-right:0}
+  .seg.a{background:var(--a);flex:1.1}
+  .seg.b{background:var(--b);flex:1}
+  .seg.c{background:var(--c);flex:2}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .seg .role{font-size:9.5px;color:#5d716e}
+  .seg .val{font:11px Consolas,monospace;color:#1b3f39;word-break:break-all}
+  .seg .off{font-size:8.5px;color:#849592}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid #9cc7b7}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>缓存键被切成的三段连续区域</h2>
+<div class="sub">点下一步逐段点亮；也可以点任意段看它承担什么。每段下方的偏移表示它在键字符串里的先后位置。</div>
+<div class="bar" id="bar"></div>
+<div class="legend"><span><i class="sw" style="background:#cfe8de"></i>集合 ID</span><span><i class="sw" style="background:#d8ecdf"></i>固定分隔符</span><span><i class="sw" style="background:#f8dfd7"></i>快照路径</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var SEGS=[
+ {cls:"a",role:"第一段 · 命名空间",val:"9f3c…c1a7",off:"offset 0",t:"集合 ID",b:"CollectionUuid 放在最前，保证不同集合的快照即使路径相同也不会串到同一缓存条目。"},
+ {cls:"b",role:"第二段 · 类型隔离",val:"::snapshot::",off:"offset 37",t:"固定字面量",b:"固定分隔符把快照命名空间与清单缓存（{collection_id}::manifest）隔开，同一个底层缓存可装两类对象。"},
+ {cls:"c",role:"第三段 · 内容寻址",val:"snapshot/SNAPSHOT.25bdf4e2…",off:"offset 50",t:"快照路径",b:"路径本身内嵌内容摘要，快照不可变，键相同必然内容相同——所以不需要 TTL 或版本校验。"}
+];
+var STEPS=[
+ {t:"① 三段拼成一个键",b:"cache_key(ptr) = format!(\"{collection_id}::snapshot::{path_to_snapshot}\")。三段各自承担命名空间、类型隔离与内容寻址，缺一不可。",hi:0},
+ {t:"② 键指向 CachedBytes",b:"命中后值被反序列化成 Snapshot。CachedBytes 的 weight() 返回 bytes.len()，底层缓存按字节数淘汰；version 恒为 1，快照不可变所以从不递增。",hi:1},
+ {t:"③ 不可变性让缓存免失效",b:"快照写入后永不改变，内容变化必然产生新路径新键。旧条目靠底层容量淘汰清理，无需主动失效——这是快照缓存比清单缓存简单的根本原因。",hi:2}
+];
+var cur=0;
+function render(){var s=STEPS[cur],bar=document.getElementById("bar");
+ bar.innerHTML=SEGS.map(function(g,i){
+  return '<div class="seg '+g.cls+(i<=s.hi?' hot':'')+'" data-i="'+i+'"><span class="role">'+g.role+'</span><span class="val">'+g.val+'</span><span class="off">'+g.off+'</span></div>';}).join("");
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div>'+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===2;}
+bar=document.getElementById("bar");
+bar.addEventListener("click",function(ev){var el=ev.target.closest(".seg");if(!el)return;var g=SEGS[parseInt(el.getAttribute("data-i"),10)];
+ document.getElementById("explain").innerHTML='<div class="t">'+g.t+'</div>'+g.b;});
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<2){cur++;render();}});
+document.getElementById("total").textContent="3";
+render();window.__viz={steps:3,go:function(i){cur=Math.max(0,Math.min(2,i));render();}};
+</script>
+</body>
+</html>
