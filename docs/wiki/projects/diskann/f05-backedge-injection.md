@@ -8,7 +8,7 @@ refs:
   - path: diskann/src/graph/internal/backedge.rs
     symbols: [BackedgeBuffer, Inner, None, One, Two, Three, Four, Many, new, push, push_slow]
   - path: diskann/src/graph/index.rs
-    symbols: [insert, add_edge_and_prune, aggregate_backedges, PendingEdge, max_back_edges, multi_insert, set_neighbors_bulk]
+    symbols: [insert, add_edge_and_prune, aggregate_backedges, PendingEdge, num_back_edges, multi_insert, set_neighbors_bulk]
   - path: diskann/src/graph/config/mod.rs
     symbols: [Config, max_backedges, BackedgeSpec, pruned_degree, max_degree]
   - path: diskann/src/graph/adjacencylist.rs
@@ -65,7 +65,7 @@ Vamana 建图的核心循环是"搜索—剪枝—补边"三步（见 f01）。�
 - **下游**：`add_edge_and_prune` 经 `extend_from_slice` 判重追加、`last(num_new_edges)` 取新增尾部，必要时 `robust_prune_list` 重剪。
 - **配置**：`Config::max_backedges` 限制单次插入最多回填几条反向边，默认等于 `pruned_degree`，且构造期校验不得超过它。
 
-<figure class="wiki-viz" data-viz="diskann-backed-injection-array" data-kind="array-segments" data-title="反向边缓冲区分档存放的六种内联形态"></figure>
+<figure class="wiki-viz" data-viz="diskann-backedge-buffer-array" data-kind="array-segments" data-title="反向边缓冲区分档存放的六种内联形态"></figure>
 
 ## 数据结构长什么样
 
@@ -93,7 +93,7 @@ Vamana 建图的核心循环是"搜索—剪枝—补边"三步（见 f01）。�
 
 `BackedgeBuffer` 与 `AdjacencyList`（f04）是两层不同的容器。前者只活在图更新的短暂窗口里，是聚合期的临时小集合；后者是持久的邻接表，读写由 provider 负责。`BackedgeBuffer` 在第五个元素时才借 `AdjacencyList` 承载，并因此继承它的判重追加能力。两者都用"包装 + 约定"的思路，但 `AdjacencyList` 的唯一性是软约束（unsafe 代码不能依赖），`BackedgeBuffer` 的 unique 则是 `push` 逐档检查实打实维护的——两条路径在写回时还会再判重一次，形成双保险。
 
-<figure class="wiki-viz" data-viz="diskann-backed-injection-collection" data-kind="collection-state" data-title="一个热老点邻接表在反向边回填前后的集合快照"></figure>
+<figure class="wiki-viz" data-viz="diskann-backedge-adj-collection" data-kind="collection-state" data-title="一个热老点邻接表在反向边回填前后的集合快照"></figure>
 
 ## 怎么实现的
 
@@ -145,7 +145,7 @@ Vamana 建图的核心循环是"搜索—剪枝—补边"三步（见 f01）。�
 
 反向边注入的最终目的是让图保持可达。f01 讲过搜索是从起点沿邻接表游走的；如果只写出边不补反向边，从老点出发的搜索会漏掉所有新点，召回率随插入持续下降。`max_backedges` 就是把"图对称性"与"写入成本"之间的旋钮交到调用方手里：默认等于 `pruned_degree`（全对称），调小则省写入但牺牲一部分可达性。批量路径通过聚合把写入成本再压一截，才让"每次插入都全对称回填"在实践中可接受。这就是这个机制在整个建图流程中的位置——它是让持续写入不破坏图连通性的那道补丁。
 
-<figure class="wiki-viz" data-viz="diskann-backed-injection-flow" data-kind="flow-chart" data-title="反向边注入时判重、追加与重剪的分叉"></figure>
+<figure class="wiki-viz" data-viz="diskann-backedge-inject-flow" data-kind="flow-chart" data-title="反向边注入时判重、追加与重剪的分叉"></figure>
 
 ## 一次操作里数据怎么变
 
