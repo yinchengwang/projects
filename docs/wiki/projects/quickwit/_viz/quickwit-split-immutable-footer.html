@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>打开 split 的 footer 定位路径</title>
+<!-- viz: project=quickwit feature=split-immutable-unit
+     source: quickwit/quickwit-storage/src/bundle_storage.rs#open_from_storage
+     source: quickwit/quickwit-storage/src/bundle_storage.rs#locate_split_footer_range
+     kind: flow-chart -->
+<style>
+:root{--ink:#17342f;--muted:#6f847f;--line:#dbe8e5;--bg:#fff;--paper:#f6faf9;--hot:#126b52;--alt:#c47a52;}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.flow{display:flex;flex-direction:column;gap:7px;align-items:stretch;max-width:760px}
+.node{border:1px solid #9dbdb5;border-radius:7px;background:var(--paper);padding:8px 12px;cursor:pointer;transition:.15s}
+.node:hover{border-color:var(--hot)}.node.hot{box-shadow:0 0 0 2px var(--hot) inset;background:#e8f5ef}
+.node.decide{border-style:dashed;border-color:var(--alt)}
+.node .t{font-size:12px;font-weight:700;color:#124a3c}.node .d{font-size:10.5px;color:#68807a;margin-top:2px}
+.branch{display:flex;gap:12px;margin-left:26px}.branch .node{flex:1}
+.desc{color:#839793;font-size:10px;margin:2px 0 2px 26px}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:70px}
+.detail .k{font-weight:700;color:#126b52}.detail .b{font-size:11.5px;margin-top:4px;line-height:1.7}
+.bar{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+button{font:11px "Segoe UI",sans-serif;border:1px solid #9dbdb5;border-radius:5px;background:#fff;color:#264a43;padding:5px 10px;cursor:pointer}
+button:hover{background:#e7f3ee}.note{margin-top:10px;font-size:10.5px;color:#839793;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>open_from_storage：footer 定位的两条路径</h2>
+<div class="sub">点节点看细节；「逐步演示」按真实调用顺序把当前节点点亮。新格式优先读固定 trailer，老格式倒推回退。</div>
+<div class="flow" id="flow">
+ <div class="node" data-id="num"><div class="t">file_num_bytes</div><div class="d">先拿 .split 对象总长度</div></div>
+ <div class="node decide" data-id="trailer"><div class="t">判定：最后 16 字节是固定 trailer？</div><div class="d">u64 footer 起始偏移 + u32 版本 + 魔数 QWFT</div></div>
+ <div class="branch">
+  <div class="node" data-id="newpath"><div class="t">是 → 直接取 footer 起始偏移</div><div class="d">新格式：一次尾部读即可定位</div></div>
+  <div class="node" data-id="oldpath"><div class="t">否 → 倒推回退</div><div class="d">读末四字节 hotcache 长度，再往前读 bundle 元数据长度</div></div>
+ </div>
+ <div class="node" data-id="range"><div class="t">得到 split_footer_range</div><div class="d">Footer 的 [start,end) 字节区间；metastore 若已给 footer_offsets 可跳过探测</div></div>
+ <div class="node" data-id="slice"><div class="t">get_slice → open_from_split_bytes</div><div class="d">一次范围请求拉回 footer，解出 BundleFileRanges 与 hotcache</div></div>
+</div>
+<div class="detail" id="detail"><div class="k">选择节点</div><div class="b">从对象长度到可查询目录的完整路径。</div></div>
+<div class="bar" id="bar"></div>
+<div class="note">write 侧默认仍产老格式；要写 trailer 需 QW_ENABLE_SPLIT_FOOTER_TRAILER=true，且要求所有 reader 先升级。</div>
+<script>
+var INFO={
+ num:["file_num_bytes","拿到对象总长度是所有后续偏移计算的前提；locate_split_footer_range 用它判断 footer 区间是否越界。"],
+ trailer:["固定 trailer 判定","trailer 定长 16 字节：footer 起始偏移(u64)、格式版本(u32)、魔数 QWFT。定长让 reader 从文件末尾一次定位。"],
+ newpath:["新格式路径","QWFT 魔数存在时直接用 trailer 里的 footer 起始偏移，无需向前遍历。reader 必须升级后才能识别。"],
+ oldpath:["老格式回退","没有 trailer 时，末尾四字节被解释为 hotcache 长度，再往前四字节是 bundle 元数据长度，据此倒推出 footer 起点。"],
+ range:["split_footer_range","这是 locate_split_footer_range 的返回值。若 metastore 记录的 footer_offsets 可用，可直接用它而省掉 trailer 探测。"],
+ slice:["一次范围请求打开 split","get_slice 只拉 footer 这段字节；open_from_split_bytes 解出 BundleFileRanges，tantivy 随后按区间读 segment。"]
+};
+var ORDER=["num","trailer","newpath","range","slice"];
+var ALT=["num","trailer","oldpath","range","slice"];
+var nodes={};document.querySelectorAll(".node").forEach(function(el){nodes[el.dataset.id]=el;
+ el.addEventListener("click",function(){var i=INFO[el.dataset.id];detail.innerHTML='<div class="k">'+i[0]+'</div><div class="b">'+i[1]+'</div>';});});
+var detail=document.getElementById("detail"),bar=document.getElementById("bar"),idx=0,path=ORDER;
+function step(){
+ Object.keys(nodes).forEach(function(k){nodes[k].classList.remove("hot");});
+ if(idx<path.length){var id=path[idx],i=INFO[id];nodes[id].classList.add("hot");
+  detail.innerHTML='<div class="k">步骤 '+(idx+1)+'：'+i[0]+'</div><div class="b">'+i[1]+'</div>';idx++;}
+}
+var b1=document.createElement("button");b1.textContent="逐步演示：新 trailer";b1.addEventListener("click",function(){path=ORDER;idx=0;step();});bar.appendChild(b1);
+var b2=document.createElement("button");b2.textContent="逐步演示：老格式回退";b2.addEventListener("click",function(){path=ALT;idx=0;step();});bar.appendChild(b2);
+window.__viz={paths:{new:ORDER,legacy:ALT},info:Object.keys(INFO)};
+</script>
+</body>
+</html>

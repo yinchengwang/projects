@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Solr 三层归属</title>
+<!-- viz: project=solr feature=solr-core-lifecycle
+     source: solr/core/src/java/org/apache/solr/core/CoreContainer.java#CoreContainer
+     source: solr/core/src/java/org/apache/solr/core/SolrCore.java#SolrCore
+     source: solr/core/src/java/org/apache/solr/core/StandardIndexReaderFactory.java#newReader
+     kind: arch-layers -->
+<style>
+:root{--ink:#20313a;--muted:#6d7f88;--line:#dce6ea;--bg:#fff;--paper:#f6fafb;
+ --l0:#cfe1f0;--l1:#b9d4e8;--l2:#a6c8e0;--hot:#1c628f;--warm:#e6b98a;}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.layers{display:flex;flex-direction:column;gap:6px}
+.layer{border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--paper);transition:.15s}
+.layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}
+.layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+.hd{display:flex;align-items:baseline;gap:8px;margin-bottom:5px}
+.tag{font:10px/1 Consolas,monospace;color:#4c626d;background:#fff;border:1px solid var(--line);border-radius:3px;padding:3px 6px}
+.name{font-size:12px;font-weight:700;color:#154b6d}.desc{font-size:10px;color:#6f848d}
+.boxes{display:flex;gap:6px;flex-wrap:wrap}
+.bx{border:1px solid #a2bfd0;border-radius:5px;background:#fff;padding:5px 9px;font-size:10.5px;color:#26485b;cursor:pointer;transition:.12s}
+.bx:hover{border-color:var(--hot);color:var(--hot)}.bx.hot{background:var(--hot);border-color:var(--hot);color:#fff;font-weight:700}
+.bx .sm{display:block;font-size:8.5px;color:#83959e}.bx.hot .sm{color:#d6e8f3}
+.arrows{text-align:center;font-size:10px;color:#7c9099;margin:5px 0}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:76px}
+.detail .t{font-weight:700;color:#154b6d;font-size:12.5px}.detail .b{font-size:11.5px;line-height:1.7;margin-top:4px}
+.detail .s{font:10px Consolas,monospace;color:#38607a;background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 6px;display:inline-block;margin-top:6px}
+.bar{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+button{font:11px "Segoe UI",sans-serif;border:1px solid #a2bfd0;border-radius:5px;background:#fff;color:#26485b;padding:5px 10px;cursor:pointer}
+button:hover{background:#e9f2f8}.note{margin-top:10px;font-size:10.5px;color:#83959e}
+</style>
+</head>
+<body>
+<h2>CoreContainer → SolrCore → IndexReader：三层归属</h2>
+<div class="sub">点击盒子看职责；下方按钮演示「一次查询穿过三层」。容器管生命周期，核心才持有索引。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows">▼ 容器登记 core　│　core 持有索引与读写器　│　reader 真正读 Lucene 段 ▼</div>
+<div class="detail" id="detail"><div class="t">选择一层开始</div><div class="b">容器只管生命周期，隔离发生在 core 这一层，共享发生在容器这一层。</div></div>
+<div class="bar" id="bar"></div>
+<div class="note">要点：卸载先摘牌（容器层），再释放（core 层）；多租户隔离边界就在 SolrCore 这个对象上。</div>
+<script>
+var LAYERS=[
+ {cls:"L0",tag:"L0 容器",name:"CoreContainer（登记与集群单例）",desc:"不持有索引",
+  boxes:[
+   {id:"cores",name:"core 登记表",sm:"SolrCores / putCore / remove",detail:"CoreContainer 通过 SolrCores 维护「名字到 core」的映射，负责 create、getCore、unload，但从不访问索引文件。",sym:"CoreContainer"},
+   {id:"cluster",name:"集群级单例",sm:"ZkController / metricManager",detail:"ZooKeeper 控制器、指标管理器、Jersey 处理器缓存都挂在容器上，所以一个节点的多个 core 能共享同一条 overseer 连接。",sym:"getCore"}]},
+ {cls:"L1",tag:"L1 核心",name:"SolrCore（配置 + 索引的绑定）",desc:"多租户隔离边界",
+  boxes:[
+   {id:"cfg",name:"ConfigSet",sm:"getSolrConfig / getIndexSchema",detail:"core 从 ConfigSet 取配置与 schema，但 core 不等于配置：每个 core 有自己的数据目录、searcher 与更新处理器。",sym:"ConfigSet"},
+   {id:"searcher",name:"_searcher",sm:"RefCounted<SolrIndexSearcher>",detail:"每个 core 持有自己的 searcher；查询通过 getSearcher 拿引用，用完 decref。卸载释放的就是这一层资源。",sym:"SolrCore"}]},
+ {cls:"L2",tag:"L2 reader",name:"IndexReader（Lucene 索引）",desc:"只读，随 searcher 生灭",
+  boxes:[
+   {id:"factory",name:"reader 工厂",sm:"StandardIndexReaderFactory.newReader",detail:"core 把「怎么打开 reader」委托给可插拔的 IndexReaderFactory，生命周期逻辑不依赖具体 reader 实现。",sym:"newReader"},
+   {id:"reader",name:"IndexReader",sm:"getIndexReader",detail:"SolrIndexSearcher 持有只读 IndexReader，缓存（filterCache/queryResultCache）挂在 searcher 上，换 searcher 即缓存失效。",sym:"getIndexReader"}]}
+];
+var STEPS=[
+ {t:"第 1 步：按名查找",b:"getCore 在 SolrCores 登记表里查 core，命中就 open() 加引用。",hot:["cores"]},
+ {t:"第 2 步：进入 core",b:"请求拿着 SolrCore 引用，从 core 取 searcher 与配置；不同 core 的 schema 互不影响。",hot:["cfg","searcher"]},
+ {t:"第 3 步：读索引",b:"searcher 通过 IndexReaderFactory 打开的 IndexReader 读 Lucene 段，命中缓存直接在 searcher 层返回。",hot:["factory","reader"]},
+ {t:"第 4 步：卸载",b:"容器先从登记表 remove 摘牌，core 再 closeSearcher、减引用；在途请求靠引用计数跑完。",hot:["cores","searcher"]}
+];
+var layers=document.getElementById("layers"),detail=document.getElementById("detail"),bar=document.getElementById("bar"),nodes={};
+LAYERS.forEach(function(L){
+ var layer=document.createElement("div");layer.className="layer "+L.cls;
+ var hd=document.createElement("div");hd.className="hd";
+ hd.innerHTML='<span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span>';layer.appendChild(hd);
+ var bx=document.createElement("div");bx.className="boxes";
+ L.boxes.forEach(function(o){var el=document.createElement("div");el.className="bx";el.dataset.id=o.id;
+  el.innerHTML=o.name+'<span class="sm">'+o.sm+'</span>';
+  el.addEventListener("click",function(){show(o,el);});bx.appendChild(el);nodes[o.id]=el;});
+ layer.appendChild(bx);layers.appendChild(layer);
+});
+function show(o,el){detail.innerHTML='<div class="t">'+o.name+'</div><div class="b">'+o.detail+'</div><div class="s">'+o.sym+'</div>';
+ Object.keys(nodes).forEach(function(k){nodes[k].classList.remove("hot");});if(el)el.classList.add("hot");}
+STEPS.forEach(function(s){var b=document.createElement("button");b.textContent=s.t;
+ b.addEventListener("click",function(){detail.innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div>';
+  Object.keys(nodes).forEach(function(k){nodes[k].classList.remove("hot");});s.hot.forEach(function(k){if(nodes[k])nodes[k].classList.add("hot");});});bar.appendChild(b);});
+window.__viz={layers:LAYERS,steps:STEPS};
+</script>
+</body>
+</html>

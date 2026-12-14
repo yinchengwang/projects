@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>getCore 与 unload 两条分支</title>
+<!-- viz: project=solr feature=solr-core-lifecycle
+     source: solr/core/src/java/org/apache/solr/core/CoreContainer.java#getCore
+     source: solr/core/src/java/org/apache/solr/core/CoreContainer.java#unloadWithoutCoreOp
+     kind: flow-chart -->
+<style>
+:root{--ink:#20313a;--muted:#6d7f88;--line:#dce6ea;--bg:#fff;--paper:#f6fafb;--hot:#1c628f;--alt:#b5654a;}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.cols{display:flex;gap:16px;flex-wrap:wrap}
+.col{flex:1;min-width:320px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px}
+.col h3{font-size:12px;margin:0 0 8px;color:#154b6d}
+.node{border:1px solid #a2bfd0;border-radius:6px;background:#fff;padding:6px 10px;margin:5px 0;cursor:pointer;transition:.15s;font-size:11px}
+.node:hover{border-color:var(--hot)}.node.hot{box-shadow:0 0 0 2px var(--hot) inset;background:#e7f1f7}
+.node.decide{border-style:dashed;border-color:var(--alt)}
+.node .n{font-weight:700;color:#154b6d}.node .d{font-size:10px;color:#6f848d;margin-top:2px}
+.indent{margin-left:18px}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:70px}
+.detail .t{font-weight:700;color:#154b6d}.detail .b{font-size:11.5px;line-height:1.7;margin-top:4px}
+.bar{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+button{font:11px "Segoe UI",sans-serif;border:1px solid #a2bfd0;border-radius:5px;background:#fff;color:#26485b;padding:5px 10px;cursor:pointer}
+button:hover{background:#e9f2f8}.note{margin-top:10px;font-size:10.5px;color:#83959e;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>getCore 查找分支 与 unload 卸载分支</h2>
+<div class="sub">点节点看细节；按钮逐步点亮两条流程。两者都用 pending-ops 作栅栏，都以「登记表变更先于引用变化」为次序。</div>
+<div class="cols">
+ <div class="col"><h3>A — 按名取 core（getCore）</h3>
+  <div class="node" data-id="a1"><div class="n">① getCoreFromAnyList(name, true, id)</div><div class="d">无锁快路；命中即 open() 加引用并返回</div></div>
+  <div class="node decide" data-id="a2"><div class="n">② 命中？</div><div class="d">命中 → 直接返回；未命中 → 进入慢路</div></div>
+  <div class="node" data-id="a3"><div class="n">③ 查 descriptor / 失败缓存</div><div class="d">无 descriptor 或云模式返回 null；有 CoreLoadFailure 抛初始化异常</div></div>
+  <div class="node" data-id="a4"><div class="n">④ waitAddPendingCoreOps(name)</div><div class="d">串行化同名加载；随后检查 isShutDown</div></div>
+  <div class="node" data-id="a5"><div class="n">⑤ createFromDescriptor → open()</div><div class="d">真正加载并加引用，finally 撤销 pending-ops</div></div>
+ </div>
+ <div class="col"><h3>B — 卸载 core（unloadWithoutCoreOp）</h3>
+  <div class="node decide" data-id="b1"><div class="n">① coreInitFailures.remove(name)？</div><div class="d">命中失败记录 → 直接删目录、返回，不走引用计数</div></div>
+  <div class="node" data-id="b2"><div class="n">② cd == null → BAD_REQUEST</div><div class="d">描述符不存在说明 core 从未存在</div></div>
+  <div class="node" data-id="b3"><div class="n">③ solrCores.remove(name) 摘牌</div><div class="d">新请求再也拿不到；同时删 descriptor 与 core.properties</div></div>
+  <div class="node" data-id="b4"><div class="n">④ 取消恢复 / 停复制 / 删指标</div><div class="d">云模式取消 recovery 与 replication，删专属指标注册表</div></div>
+  <div class="node" data-id="b5"><div class="n">⑤ unloadOnClose → closeAndWait</div><div class="d">减引用；到 0 才 doClose 释放全部资源</div></div>
+ </div>
+</div>
+<div class="detail" id="detail"><div class="t">选择节点</div><div class="b">加载让 core 可见，卸载让 core 不可见；资源释放与可见性切换不在同一时刻。</div></div>
+<div class="bar" id="bar"></div>
+<div class="note">对称规律：加载「先入表再加引用」，卸载「先摘牌再减引用」。pending-ops 把同名操作的检查与登记串成原子区间。</div>
+<script>
+var INFO={
+ a1:["快路查找","getCoreFromAnyList 的 incRefCount=true 让命中时已经加好引用，调用方用完只需 close() 归还。"],
+ a2:["命中判定","绝大多数请求在这一步返回；源码注释强调两阶段设计是为了「不让加载动作把 core 访问锁住」。"],
+ a3:["失败缓存","con descriptor + CoreLoadFailure 命中时抛 SolrCoreInitializationException，把首次失败的根因带给后来者。"],
+ a4:["pending-ops 栅栏","waitAddPendingCoreOps 等别人同名的创建/卸载完成。注释警告：把它挪进 createFromDescriptor 会引入竞态。"],
+ a5:["加载并加引用","createFromDescriptor 造 core 并 registerCore 入表；core.open() 把 refCount 加一，finally 撤销 pending-ops。"],
+ b1:["失败 core 分支","若上次加载失败过，core 对象根本不存在，直接 deleteUnloadedCore 清目录，不需要引用计数。"],
+ b2:["不存在的 core","descriptor 为 null 说明名字从未注册过，抛 BAD_REQUEST。"],
+ b3:["先摘牌","remove 把 core 从登记表摘掉后，新请求 getCore 只能重新加载或返回 null；在途请求不受影响。"],
+ b4:["云模式清理","cancelRecovery 取消恢复、stopReplicationFromLeader 停主从复制、metricManager.removeRegistry 删指标。"],
+ b5:["延迟释放","closeAndWait 只减引用；refCount 到 0 才 doClose，所以卸载不打断在途查询。"]
+};
+var PA=["a1","a2","a3","a4","a5"],PB=["b1","b2","b3","b4","b5"],nodes={};
+document.querySelectorAll(".node").forEach(function(el){nodes[el.dataset.id]=el;
+ el.style.cursor="pointer";el.addEventListener("click",function(){show(el.dataset.id);});});
+var detail=document.getElementById("detail"),bar=document.getElementById("bar");
+function show(id){var i=INFO[id];detail.innerHTML='<div class="t">'+i[0]+'</div><div class="b">'+i[1]+'</div>';
+ Object.keys(nodes).forEach(function(k){nodes[k].classList.remove("hot");});nodes[id].classList.add("hot");}
+function play(path,i){if(i<path.length){show(path[i]);setTimeout(function(){play(path,i+1);},650);}}
+var b1=document.createElement("button");b1.textContent="演示：取 core";
+b1.addEventListener("click",function(){play(PA,0);});bar.appendChild(b1);
+var b2=document.createElement("button");b2.textContent="演示：卸载 core";
+b2.addEventListener("click",function(){play(PB,0);});bar.appendChild(b2);
+window.__viz={getCore:PA,unload:PB};
+</script>
+</body>
+</html>

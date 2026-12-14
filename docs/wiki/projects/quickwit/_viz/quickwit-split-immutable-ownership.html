@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Split 三层拥有关系</title>
+<!-- viz: project=quickwit feature=split-immutable-unit
+     source: quickwit/quickwit-metastore/src/split_metadata.rs#SplitMetadata
+     source: quickwit/quickwit-storage/src/bundle_storage.rs#BundleStorage
+     kind: arch-layers -->
+<style>
+:root{--ink:#173b3a;--muted:#6b807e;--line:#dbe8e5;--bg:#fff;--paper:#f5faf8;
+ --l0:#cfe8df;--l1:#b9ddd0;--l2:#a3d2c0;--hot:#126b52;--warm:#f0c987;}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.layers{display:flex;flex-direction:column;gap:6px}
+.layer{border:1px solid var(--line);border-radius:8px;padding:9px 11px;background:var(--paper);transition:.15s}
+.layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}
+.layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+.hd{display:flex;align-items:baseline;gap:8px;margin-bottom:5px}
+.tag{font:10px/1 Consolas,monospace;color:#4d6562;background:#fff;border:1px solid var(--line);border-radius:3px;padding:3px 6px}
+.name{font-size:12px;font-weight:700;color:#0f4b3c}.desc{font-size:10px;color:#6f8581}
+.boxes{display:flex;gap:6px;flex-wrap:wrap}
+.bx{border:1px solid #9dbdb5;border-radius:5px;background:#fff;padding:5px 9px;font-size:10.5px;color:#264a43;cursor:pointer;transition:.12s}
+.bx:hover{border-color:var(--hot);color:var(--hot)}.bx.hot{background:var(--hot);border-color:var(--hot);color:#fff;font-weight:700}
+.bx .sm{display:block;font-size:8.5px;color:#839793}.bx.hot .sm{color:#d3ece3}
+.arrows{text-align:center;font-size:10px;color:#7c918d;margin:5px 0}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:76px}
+.detail .t{font-weight:700;color:#0f4b3c;font-size:12.5px}.detail .b{font-size:11.5px;line-height:1.7;margin-top:4px}
+.detail .s{font:10px Consolas,monospace;color:#3d6b60;background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 6px;display:inline-block;margin-top:6px}
+.bar{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+button{font:11px "Segoe UI",sans-serif;border:1px solid #9dbdb5;border-radius:5px;background:#fff;color:#264a43;padding:5px 10px;cursor:pointer}
+button:hover{background:#e7f3ee}.note{margin-top:10px;font-size:10.5px;color:#839793}
+</style>
+</head>
+<body>
+<h2>索引 → split → segment：三层拥有关系</h2>
+<div class="sub">点击任一层里的盒子看职责；下方按钮按顺序点亮「合并以谁为单位」。源码：split_metadata.rs 与 bundle_storage.rs。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows">▼ 索引只持有 split 列表　│　split 内部才持有 tantivy segment ▼</div>
+<div class="detail" id="detail"><div class="t">选择一层开始</div><div class="b">索引不直接拥有文档，它只持有一张 split 记录列表。</div></div>
+<div class="bar" id="bar"></div>
+<div class="note">要点：发布、缓存、租约、GC 都发生在 split 这一层；segment 只对 tantivy 可见。</div>
+<script>
+var LAYERS=[
+ {cls:"L0",tag:"L0 索引",name:"Index（metastore 里的索引条目）",desc:"逻辑表，不存正文",
+  boxes:[
+   {id:"idx",name:"split 列表",sm:"Split 记录数组",detail:"索引在 metastore 中表现为一串 Split 记录。每条记录指向一个对象存储上的 .split 文件；索引自身不持有任何文档字节。",sym:"Split"},
+   {id:"state",name:"三态外壳",sm:"Staged / Published / MarkedForDeletion",detail:"Split 只有状态与两个时间戳是可变的；改状态只动 metastore 记录，不改正文文件。",sym:"SplitState"}]},
+ {cls:"L1",tag:"L1 split",name:"Split / SplitMetadata（不可变单元）",desc:"一个 .split 单文件",
+  boxes:[
+   {id:"meta",name:"元数据字段",sm:"split_id / num_docs / time_range / footer_offsets",detail:"SplitMetadata 的十几个字段全部冻结：身份、文档数、时间范围、tag、footer 区间、删除水位线与文档映射身份。",sym:"SplitMetadata"},
+   {id:"bundle",name:"bundle",sm:"BundleStorage + BundleFileRanges",detail:".split 是单文件小型文件系统：BundleFileRanges 把文件名映射到字节区间，tantivy 以为自己在读目录。",sym:"BundleStorage"}]},
+ {cls:"L2",tag:"L2 segment",name:"tantivy segment（文件内部）",desc:"只对 tantivy 可见",
+  boxes:[
+   {id:"seg",name:"segment 文件",sm:".idx / .pos / .term",detail:"一个 split 内部通常只有一个 tantivy segment；合并时由 merge_executor 读入多个 split 的目录产出一个新 split。",sym:"segment"},
+   {id:"hot",name:"hotcache",sm:"启动必读集",detail:"packager 用 write_hotcache 固化打开索引必须预读的文件段，让查询端少量范围请求即可打开 split。",sym:"build_hotcache"}]}
+];
+var STEPS=[
+ {t:"第 1 步：写入",b:"生成 split A，正文上传对象存储，metastore 记一条 Staged 记录。",hot:["idx","meta","bundle"]},
+ {t:"第 2 步：发布",b:"A 的状态从 Staged 变成 Published；正文文件一个字节不动。",hot:["state"]},
+ {t:"第 3 步：查询",b:"leaf 节点凭 footer_offsets 打开 A 的 bundle，读其中的 tantivy segment。",hot:["bundle","seg","hot"]},
+ {t:"第 4 步：合并",b:"读入 A 与 B 的 segment，生成一个新 split C，在 metastore 用 replaced_split_ids 换掉旧记录——合并以 split 为单位。",hot:["idx","meta","seg"]}
+];
+var layers=document.getElementById("layers"),detail=document.getElementById("detail"),bar=document.getElementById("bar");
+var nodes={};
+LAYERS.forEach(function(L){
+ var layer=document.createElement("div");layer.className="layer "+L.cls;
+ var hd=document.createElement("div");hd.className="hd";
+ hd.innerHTML='<span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span>';
+ layer.appendChild(hd);
+ var bx=document.createElement("div");bx.className="boxes";
+ L.boxes.forEach(function(o){
+  var el=document.createElement("div");el.className="bx";el.dataset.id=o.id;
+  el.innerHTML=o.name+'<span class="sm">'+o.sm+'</span>';
+  el.addEventListener("click",function(){show(o);});
+  bx.appendChild(el);nodes[o.id]=el;
+ });
+ layer.appendChild(bx);layers.appendChild(layer);
+});
+function show(o){detail.innerHTML='<div class="t">'+o.name+'</div><div class="b">'+o.detail+'</div><div class="s">'+o.sym+'</div>';}
+STEPS.forEach(function(s,i){
+ var b=document.createElement("button");b.textContent=s.t;
+ b.addEventListener("click",function(){
+  detail.innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div>';
+  Object.keys(nodes).forEach(function(k){nodes[k].classList.remove("hot");});
+  s.hot.forEach(function(k){if(nodes[k])nodes[k].classList.add("hot");});
+ });bar.appendChild(b);
+});
+window.__viz={layers:LAYERS,steps:STEPS,nodes:Object.keys(nodes)};
+</script>
+</body>
+</html>

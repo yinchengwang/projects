@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SplitMetadata 字段排布</title>
+<!-- viz: project=quickwit feature=split-immutable-unit
+     source: quickwit/quickwit-metastore/src/split_metadata.rs#SplitMetadata
+     kind: struct-layout -->
+<style>
+:root{--ink:#1b3030;--muted:#728180;--line:#dfe9e7;--bg:#fff;--paper:#f6faf9;
+ --id:#cfe8df;--time:#cfe0f2;--cost:#f3e2bd;--sys:#e8d7f0;--hole:#eef2f0;}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.row{display:flex;flex-wrap:wrap;gap:4px}
+.cell{width:calc(20% - 4px);min-height:56px;border:1px solid #bcd0cb;border-radius:6px;padding:6px 8px;cursor:pointer;transition:.12s;overflow:hidden}
+.cell:hover{outline:2px solid #2b8b6d;outline-offset:-2px;z-index:2}.cell.hot{box-shadow:0 0 0 2px #126b52 inset}
+.cell .n{font-weight:700;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell .t{font-size:9.5px;color:#526863;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell.id{background:var(--id)}.cell.time{background:var(--time)}.cell.cost{background:var(--cost)}.cell.sys{background:var(--sys)}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:74px}
+.detail .k{font-weight:700;color:#126b52}.detail .m{font-size:11px;color:var(--muted);margin-top:4px}
+.legend{display:flex;gap:13px;margin-top:12px;flex-wrap:wrap;font-size:10.5px;color:#5d716e}
+.legend span{display:flex;align-items:center;gap:5px}.sw{width:12px;height:12px;border-radius:3px;border:1px solid #bcd0cb}
+.bar{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+button{font:11px "Segoe UI",sans-serif;border:1px solid #9dbdb5;border-radius:5px;background:#fff;color:#264a43;padding:5px 10px;cursor:pointer}
+button:hover{background:#e7f3ee}.note{margin-top:10px;font-size:10.5px;color:#839793;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>SplitMetadata 的十六个字段（按声明顺序）</h2>
+<div class="sub">点字段看它的作用；下方按钮按用途分组高亮。这不是 Rust 内存布局图，而是序列化记录里的字段清单。</div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+<div class="bar" id="bar"></div>
+<div class="legend">
+ <span><i class="sw" style="background:var(--id)"></i>身份</span>
+ <span><i class="sw" style="background:var(--time)"></i>时间/剪枝</span>
+ <span><i class="sw" style="background:var(--cost)"></i>成本/定位</span>
+ <span><i class="sw" style="background:var(--sys)"></i>系统血缘</span>
+</div>
+<div class="note">字段清单来自 split_metadata.rs 的 SplitMetadata 声明；footer_offsets 让打开 split 只需一次 get_slice。</div>
+<script>
+var FIELDS=[
+ {n:"split_id",t:"SplitId",g:"id",d:"与 index URI 拼成唯一地址，定位对象存储上的正文文件。"},
+ {n:"index_uid",t:"IndexUid",g:"id",d:"所属索引身份，含 incarnation；老格式用别名 index_id 读入。"},
+ {n:"partition_id",t:"u64",g:"id",d:"分区号，通常按 tenant_id 之类字段隔离文档，不同分区的 split 不该合并。"},
+ {n:"source_id",t:"SourceId",g:"id",d:"来源标识；老格式缺省时填 unknown。"},
+ {n:"node_id",t:"String",g:"id",d:"生成 split 的节点；老格式里 {node_id}/{pipeline_ord} 被砍掉序号以兼容。"},
+ {n:"num_docs",t:"usize",g:"cost",d:"分片内文档数；查询成本评分与结果规模都读它，注释里写着 TODO make u64。"},
+ {n:"uncompressed_docs_size_in_bytes",t:"u64",g:"cost",d:"原始 JSON 载荷字节和，不是 split 文件大小；老格式别名 size_in_bytes。"},
+ {n:"time_range",t:"Option<RangeInclusive<i64>>",g:"time",d:"有时间戳字段时的闭区间，单位秒；查询带时间过滤时用于剪枝。"},
+ {n:"create_timestamp",t:"i64",g:"time",d:"创建时间，也是成熟度计算的起点；反序列化缺省时取 utc_now_timestamp。"},
+ {n:"maturity",t:"SplitMaturity",g:"time",d:"Mature 或带 maturation_period 的 Immature，只决定能否被合并，不是可见性开关。"},
+ {n:"tags",t:"BTreeSet<String>",g:"time",d:"{field}:{value} 形式的唯一 tag 集合，查询带 tag 过滤时用于剪枝。"},
+ {n:"footer_offsets",t:"Range<u64>",g:"cost",d:"打开 split 必须下载的 footer 字节区间，让 footer 在单次 get_slice 里被拉回。"},
+ {n:"delete_opstamp",t:"u64",g:"sys",d:"删除水位线；合并时取所有参与 split 的最小值。"},
+ {n:"num_merge_ops",t:"usize",g:"sys",d:"经历过的合并次数，由合并器递增。"},
+ {n:"doc_mapping_uid",t:"DocMappingUid",g:"sys",d:"创建时的文档映射身份，只有相同 UID 的 split 才能互相合并。"}
+];
+var GROUPS={id:"身份字段",time:"时间与剪枝",cost:"成本与定位",sys:"系统血缘"};
+var row=document.getElementById("row"),detail=document.getElementById("detail"),bar=document.getElementById("bar"),cells=[];
+FIELDS.forEach(function(f){
+ var el=document.createElement("div");el.className="cell "+f.g;
+ el.innerHTML='<div class="n">'+f.n+'</div><div class="t">'+f.t+'</div>';
+ el.addEventListener("click",function(){show(f,el);});row.appendChild(el);cells.push(el);
+});
+function show(f,el){detail.innerHTML='<span class="k">'+f.n+'</span> — '+f.d+'<div class="m">类型 '+f.t+'</div>';
+ cells.forEach(function(c){c.classList.remove("hot");});if(el)el.classList.add("hot");}
+var ORDER=["id","time","cost","sys"];
+ORDER.forEach(function(g){
+ var b=document.createElement("button");b.textContent="高亮："+GROUPS[g];
+ b.addEventListener("click",function(){
+  detail.innerHTML='<span class="k">'+GROUPS[g]+'</span> — 这一类字段共同决定 split 能被谁搜到、要花多少成本打开。';
+  cells.forEach(function(c,i){c.classList.toggle("hot",FIELDS[i].g===g);});
+ });bar.appendChild(b);
+});
+window.__viz={fields:FIELDS,groups:ORDER};
+</script>
+</body>
+</html>

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SolrCore 创建与卸载的状态差别</title>
+<!-- viz: project=solr feature=solr-core-lifecycle
+     source: solr/core/src/java/org/apache/solr/core/SolrCore.java#refCount
+     source: solr/core/src/java/org/apache/solr/core/CoreContainer.java#unloadWithoutCoreOp
+     kind: state-diff -->
+<style>
+:root{--ink:#20313a;--muted:#6d7f88;--line:#dce6ea;--bg:#fff;--paper:#f6fafb;
+ --create:#dcebdd;--live:#d3e6f2;--unload:#f3e0cd;--closed:#efd8d8;--hot:#1c628f;}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+table{border-collapse:collapse;width:100%;font-size:11px}
+th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
+th{background:#eef3f6;font-size:10.5px;color:#4c626d}
+td.res{font-weight:700;white-space:nowrap;width:120px}
+tr.create td{background:var(--create)}tr.live td{background:var(--live)}
+tr.unload td{background:var(--unload)}tr.closed td{background:var(--closed)}
+tr.hot td{box-shadow:inset 0 0 0 2px var(--hot)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px}
+.y{background:#3ba17f}.n{background:#c8705c}.p{background:#d9a441}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:72px}
+.detail .t{font-weight:700;color:#154b6d}.detail .b{font-size:11.5px;line-height:1.7;margin-top:4px}
+.bar{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+button{font:11px "Segoe UI",sans-serif;border:1px solid #a2bfd0;border-radius:5px;background:#fff;color:#26485b;padding:5px 10px;cursor:pointer}
+button:hover{background:#e9f2f8}.note{margin-top:10px;font-size:10.5px;color:#83959e;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>创建 / 运行 / 卸载 / 释放：四个状态的资源差别</h2>
+<div class="sub">点行看这个阶段发生了什么；按钮按生命周期顺序高亮。注意卸载 ≠ 释放——中间隔着引用计数。</div>
+<table id="tbl">
+<thead><tr><th>阶段</th><th>登记表</th><th>refCount</th><th>searcher / reader</th><th>descriptor / properties</th><th>updateHandler / 目录工厂</th></tr></thead>
+<tbody>
+<tr class="create" data-id="create"><td class="res">创建中</td><td>pending-ops 登记，未入表</td><td>构造后 = 1</td><td><span class="dot p"></span>initSearcher 准备</td><td>core.properties 先落盘</td><td>逐个初始化</td></tr>
+<tr class="live" data-id="live"><td class="res">运行中</td><td>putCore 已入表</td><td>1 + 在途请求数</td><td><span class="dot y"></span>已注册，缓存可用</td><td>存在</td><td>打开并服务写入</td></tr>
+<tr class="unload" data-id="unload"><td class="res">卸载中</td><td>remove 摘牌，新请求看不到</td><td>减 1，可能仍 &gt; 0</td><td><span class="dot y"></span>在途请求仍可读</td><td>descriptor / properties 已删</td><td>unloadOnClose 标记删数据</td></tr>
+<tr class="closed" data-id="closed"><td class="res">已释放</td><td>无</td><td>减到 0</td><td><span class="dot n"></span>closeSearcher 已关</td><td>已删</td><td>doClose 释放全部资源</td></tr>
+</tbody>
+</table>
+<div class="detail" id="detail"><div class="t">选择一行</div><div class="b">卸载先摘牌、后减引用；释放要等最后一个引用归还。</div></div>
+<div class="bar" id="bar"></div>
+<div class="note">关键：旧引用在「卸载中」仍可用（refCount&gt;0），到「已释放」后对象还在但资源已关，继续用会抛异常。</div>
+<script>
+var INFO={
+ create:["创建中：先写 core.properties","create 用 inFlightCreations 抢占名字、assertPathAllowed 校验路径、coresLocator.create 先落盘属性文件，最后 createFromDescriptor 造 core 并 registerCore 入表。任一步失败都会三处回滚。"],
+ live:["运行中：core 可被按名找到","getCore 的快路命中登记表并 open() 加引用。每个 core 持有独立的 schema、searcher 与 updateHandler，多租户隔离就在这一层。"],
+ unload:["卸载中：先摘牌后减引用","unloadWithoutCoreOp 先 solrCores.remove(name) 摘牌、删 descriptor 与属性文件，再 cancelRecovery / stopReplication，最后 core.closeAndWait() 只减 1。在途请求靠引用计数继续读。"],
+ closed:["已释放：refCount 归零才 doClose","最后一个引用归还后 doClose 按序关执行器、熔断器、指标、插件、updateHandler、searcher，最后按 coreStateClosed 决定是否关目录工厂。旧引用此时指向空壳对象。"]
+};
+var ORDER=["create","live","unload","closed"],rows={};
+document.querySelectorAll("tr[data-id]").forEach(function(el){rows[el.dataset.id]=el;
+ el.style.cursor="pointer";el.addEventListener("click",function(){show(el.dataset.id);});});
+var detail=document.getElementById("detail"),bar=document.getElementById("bar"),idx=0;
+function show(id){var i=INFO[id];detail.innerHTML='<div class="t">'+i[0]+'</div><div class="b">'+i[1]+'</div>';
+ Object.keys(rows).forEach(function(k){rows[k].classList.remove("hot");});rows[id].classList.add("hot");}
+ORDER.forEach(function(id,i){var b=document.createElement("button");b.textContent="阶段 "+(i+1)+"："+INFO[id][0].split("：")[0];
+ b.addEventListener("click",function(){show(id);});bar.appendChild(b);});
+window.__viz={states:ORDER,info:Object.keys(INFO)};
+</script>
+</body>
+</html>
