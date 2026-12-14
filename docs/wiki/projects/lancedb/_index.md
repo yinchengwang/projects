@@ -55,6 +55,9 @@ refs:
 - **v2 新增**：[`f02-connect-options-merge.md`](f02-connect-options-merge.md) —— ConnectBuilder 的三层选项合并：显式值、环境变量与默认值如何按 contains_key 定优先级
 - **v2 新增**：[`f03-read-consistency-three-modes.md`](f03-read-consistency-three-modes.md) —— 读一致性三档：懒、强、最终如何决定一次读是否触达版本更新
 - **v2 新增**：[`f04-listing-database-directory-tables.md`](f04-listing-database-directory-tables.md) —— 目录即表：common_prefixes 剥后缀成表名，validate_table_name 先于路径拼接
+- **v2 新增**：[`f05-namespace-pushdown.md`](f05-namespace-pushdown.md) —— Namespace 下推：操作集合决定执行地点，order_by 等专有语义回退本地要求存储访问权
+- **v2 新增**：[`f06-catalog-multiple-databases.md`](f06-catalog-multiple-databases.md) —— Catalog 多库：连接只持 catalog 引用按需派生库句柄，exist_ok/ignore_missing/cascade 分三种失败模式
+- **v2 新增**：[`f07-remote-table-identifier.md`](f07-remote-table-identifier.md) —— 远端标识拼接：$ 连接命名空间路径与表名，缓存键用长度前缀避免分隔符碰撞
 
 ## 关键取舍
 

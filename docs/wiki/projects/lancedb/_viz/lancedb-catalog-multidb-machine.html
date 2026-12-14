@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lancedb catalog multidb step machine</title>
+<!-- viz: project=lancedb feature=catalog-multiple-databases
+     source: rust/lancedb/src/catalog.rs#CreateDatabaseRequest
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--warn:#c8705c}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.track{display:flex;gap:4px;align-items:stretch;flex-wrap:wrap}
+.cell{flex:1;min-width:88px;border:1px solid var(--box-line);border-radius:7px;background:var(--box);padding:8px;cursor:pointer;text-align:center}
+.cell.hot{background:#176b55;border-color:#176b55;color:#fff}
+.cell .n{font:10px Consolas,monospace;color:#5d716e}
+.cell .t{font-size:11px;font-weight:700;margin:3px 0}
+.cell.hot .n,.cell.hot .t{color:#dff2e9}
+.cell .s{font-size:9px;color:#7b8f8b}
+.cell.hot .s{color:#c9e6db}
+.arrow{display:flex;align-items:center;color:#a8c4be;font-size:12px}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:90px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.explain .fail{margin-top:6px;font-size:10.5px;color:var(--warn)}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>create_database 到 connect_database 的状态推进</h2>
+<div class="sub">六格状态机。点格子或用按钮推进；每格说明一种失败模式与对应的请求字段。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>失败模式分字段</b>：exist_ok 管重复建库，ignore_missing 管缺库，cascade 管非空库；三者互不合并。</div>
+<script>
+var STEPS=[
+ {t:"构造请求",s:"name + exist_ok",body:"CreateDatabaseRequest 默认 exist_ok=false；从字符串构造时走 From<T>。",sym:"CreateDatabaseRequest::new(name)",fail:""},
+ {t:"校验库名",s:"validate_database_name",body:"远端实现先校验逻辑库名，非法名字在发请求前被拒。",sym:"validate_database_name(&request.name)",fail:"非法名字：InvalidInput"},
+ {t:"建 namespace",s:"exist_ok → mode",body:"调 root.create_namespace，id=[name]，mode 由 exist_ok 决定为 ExistOk 或 Create。",sym:"root.create_namespace(...)",fail:"同名 + exist_ok=false：HTTP 409 → DatabaseAlreadyExists"},
+ {t:"派生库连接",s:"database(name)",body:"成功后用 RemoteDatabase::for_catalog(endpoint, Some(name), options) 派生库连接，装 ScopedHeaderProvider。",sym:"self.database(&request.name)",fail:""},
+ {t:"连接已有库",s:"describe 确认",body:"connect_database 先 describe_namespace 确认存在，再派生带作用域头的连接；它不创建库。",sym:"connect_database(name)",fail:"缺库：404 → DatabaseNotFound"},
+ {t:"删除库",s:"ignore/cascade",body:"drop_database 把 ignore_missing 映射成 Skip/Fail，把 cascade 映射成 Cascade/Restrict。",sym:"root.drop_namespace(...)",fail:"缺库且 ignore_missing=false：DatabaseNotFound；非空且 cascade=false：被服务端拒绝"}
+];
+var cur=0;
+function render(){
+ document.getElementById('track').innerHTML=STEPS.map(function(s,i){
+  return '<div class="cell'+(i===cur?' hot':'')+'" data-i="'+i+'"><div class="n">'+(i+1)+'</div><div class="t">'+s.t+'</div><div class="s">'+s.s+'</div></div>';
+ }).join('');
+ document.querySelectorAll('.cell').forEach(function(el){el.addEventListener('click',function(){cur=parseInt(el.dataset.i,10);render();});});
+ var s=STEPS[cur];document.getElementById('explain').innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>'+(s.fail?'<div class="fail">失败模式：'+s.fail+'</div>':'');
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lancedb namespace pushdown 分层</title>
+<!-- viz: project=lancedb feature=namespace-pushdown
+     source: rust/lancedb/src/database/namespace.rs#LanceNamespaceDatabase
+     kind: arch-layers -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.layers{display:flex;flex-direction:column;gap:5px}
+.layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);transition:background .15s,box-shadow .15s}
+.layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+.layer.hot{box-shadow:0 0 0 2px var(--hot) inset}.layer.dim{opacity:.42}
+.layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+.layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+.layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+.layer .desc{font-size:9.5px;color:#7b8f8b}
+.boxes{display:flex;gap:5px;flex-wrap:wrap}
+.bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+.bx:hover{border-color:var(--accent);color:var(--accent)}
+.bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+.bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+.bx.hot .sm{color:#c9e6db}
+.arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+.arrows .up{color:var(--up)}.arrows .down{color:var(--down)}
+.detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+.detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.detail .body{font-size:11.5px;line-height:1.7}
+.detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.detail .empty{color:#9aa8a5;font-size:11px}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一份表 API 的两条执行路径</h2>
+<div class="sub">点任一模块看它在下推链路里的职责。上层 API 不随执行地点改变；下推与本地两条路在最底层分叉。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows">
+<span class="up">↑ 调用只能向上（下层不依赖上层）</span>
+<span class="down">↓ 请求数据流向下</span>
+</div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note"><b>核心边界</b>：L3/L2 完全相同；分叉只发生在最底层的「查询执行引擎」——下推走命名空间客户端，本地走对象存储扫描。</div>
+<script>
+var LAYERS=[
+ {tag:"L3",name:"开发者 API",desc:"与执行地点无关",boxes:[
+  {id:"conn",label:"connect(...)",sub:"连接入口",title:"connect(...)",meta:"L3 · 用户代码",body:"写法不因是否下推而改；下推由连接上的操作集合决定，不是新的接口。",sym:"DBConnection"},
+  {id:"query",label:"search().limit(10)",sub:"查询构建器",title:"查询构建器",meta:"L3 · 结果形态统一",body:"同一份 Query 对象，下推与本地都产出 RecordBatchReader；构建器不感知执行地点。",sym:"Query"}
+ ]},
+ {tag:"L2",name:"连接与表句柄",desc:"持有下推配置",boxes:[
+  {id:"dbconn",label:"LanceNamespaceDBConnection",sub:"集合与路由",title:"命名空间连接",meta:"L2 · 配置持有者",body:"保存 pushdown_operations 集合与 _route_pushdown_to_rust 标志，决定下推走 Rust 内层还是 Python 直连。",sym:"_route_pushdown_to_rust"},
+  {id:"table",label:"LanceTable / NativeTable",sub:"表级状态",title:"表句柄",meta:"L2 · 下推前提",body:"只有集合含 QueryTable 且 namespace_client 存在时才保留客户端引用；钉住版本会移除该操作。",sym:"pushdown_operations"}
+ ]},
+ {tag:"L1",name:"判定与翻译",desc:"确定能否下推、翻译请求",boxes:[
+  {id:"fallback",label:"_requires_local_...",sub:"回退判定",title:"本地回退判定",meta:"L1 · 宁严勿松",body:"order_by、scan_in_order、子查询过滤、钉住版本等命中任一条就回退，避免服务端丢语义。",sym:"_requires_local_namespace_execution"},
+  {id:"translate",label:"_query_to_namespace_request",sub:"请求翻译",title:"Query → QueryTableRequest",meta:"L1 · 字段映射",body:"把 Query 拆成 id/k/vector/filter/full_text_query…；请求里没有 order 字段，这正是回退的原因。",sym:"QueryTableRequest"}
+ ]},
+ {tag:"L0",name:"执行引擎",desc:"两条路在这里分叉",boxes:[
+  {id:"push",label:"namespace.query_table()",sub:"服务端执行",title:"下推：命名空间服务端",meta:"L0 · 省数据搬运不省协议",body:"请求仍是一次 RPC，响应仍是 Arrow IPC 字节流；省掉的是把整表数据拉到客户端再算。",sym:"query_table(request)"},
+  {id:"local",label:"本地扫描",sub:"客户端执行",title:"回退：本地对象存储",meta:"L0 · 需要存储访问权",body:"带排序/按序扫描/钉住版本的查询在本地扫描，客户端必须能直接访问表存储。",sym:"LOOP.run(table.to_arrow())"}
+ ]}
+];
+var boxes={};LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var curId=null;
+function render(){
+ var wrap=document.getElementById("layers");
+ wrap.innerHTML=LAYERS.map(function(L){
+  var hot=L.boxes.some(function(b){return b.id===curId;});
+  var dim=curId&&!hot;
+  return '<div class="layer '+L.tag+(hot?' hot':'')+(dim?' dim':'')+'">'+
+   '<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span></div>'+
+   '<div class="boxes">'+L.boxes.map(function(b){
+    return '<span class="bx'+(b.id===curId?' hot':'')+'" data-id="'+b.id+'">'+b.label+'<span class="sm">'+b.sub+'</span></span>';
+   }).join('')+'</div></div>';
+ }).join('');
+ wrap.querySelectorAll('.bx').forEach(function(el){el.addEventListener('click',function(){curId=el.dataset.id;render();showDetail();});});
+}
+function showDetail(){
+ var d=document.getElementById("detail");
+ if(!curId){d.innerHTML='<div class="empty">点上方任一模块</div>';return;}
+ var b=boxes[curId];
+ d.innerHTML='<div class="title">'+b.title+'</div><div class="sym">'+b.meta+'</div><div class="body">'+b.body+'</div><div class="sym">'+b.sym+'</div>';
+}
+render();showDetail();
+window.__viz={layers:LAYERS,set:function(id){curId=id;render();showDetail();},get:function(){return curId;}};
+</script>
+</body>
+</html>

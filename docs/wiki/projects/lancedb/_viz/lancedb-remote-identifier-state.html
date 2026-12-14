@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lancedb remote identifier state diff</title>
+<!-- viz: project=lancedb feature=remote-table-identifier
+     source: rust/lancedb/src/remote/db.rs#build_cache_key
+     kind: state-diff -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#176b55;--chg:#d0604f;--add:#3ba17f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.pair{display:flex;gap:12px;flex-wrap:wrap}
+.panel{flex:1;min-width:300px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+.panel h3{font-size:12px;margin:0 0 6px;color:#123f39}
+.when{font-size:10.5px;color:#5d716e;font-family:Consolas,monospace;margin-bottom:8px}
+.kv{display:flex;justify-content:space-between;border-bottom:1px dashed var(--line);padding:5px 2px;font-size:11px}
+.kv .k{color:#5d716e;font-family:Consolas,monospace}
+.kv .v{font-family:Consolas,monospace;font-weight:700}
+.kv.chg .v{color:var(--chg)}.kv.add .v{color:var(--add)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>命名空间路径变化前后的标识与缓存键</h2>
+<div class="sub">左右并排看同一张表在不同路径下的差异。点「下一步」切换路径深度与分隔符碰撞两种情形。</div>
+<div class="pair">
+<div class="panel"><h3>路径 A</h3><div class="when" id="whenA"></div><div id="kvA"></div></div>
+<div class="panel"><h3>路径 B</h3><div class="when" id="whenB"></div><div id="kvB"></div></div>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>不是主动失效</b>：换路径只是换了标识与缓存键，旧键自然查不到；不是一次显式的缓存清理操作。</div>
+<script>
+var STEPS=[
+ {title:"路径深度变化",whenA:"namespace = [team, search]",whenB:"namespace = [team, recs]",
+  a:[{k:"table",v:"events"},{k:"identifier",v:"team$search$events",cls:"chg"},{k:"cache key",v:"04...search06...events",cls:"chg"}],
+  b:[{k:"table",v:"events"},{k:"identifier",v:"team$recs$events",cls:"chg"},{k:"cache key",v:"04...recs06...events",cls:"chg"}],
+  body:"表名没变，命名空间第二段变了：标识与缓存键同时改变，客户端查缓存时自然落空。",stat:"路径深度相同 · 标识与键都变 · 无显式清理"},
+ {title:"从根命名空间到两层路径",whenA:"namespace = []",whenB:"namespace = [team, search]",
+  a:[{k:"table",v:"events"},{k:"identifier",v:"events",cls:"chg"},{k:"namespace id",v:"$",cls:"chg"}],
+  b:[{k:"table",v:"events"},{k:"identifier",v:"team$search$events",cls:"chg"},{k:"namespace id",v:"team$search",cls:"chg"}],
+  body:"空路径的表标识就是表名；非空路径每多一段就多一个 $ 分隔符。空 namespace 的命名空间标识是根标记 $。",stat:"标识长度随路径深度增长 · 根路径用 $ 表示"},
+ {title:"表名含 $ 的碰撞",whenA:"namespace = [], name = a$b",whenB:"namespace = [a], name = b",
+  a:[{k:"identifier",v:"a$b",cls:"chg"},{k:"cache key",v:"03...a$b",cls:"chg"}],
+  b:[{k:"identifier",v:"a$b",cls:"chg"},{k:"cache key",v:"01...a01...b",cls:"chg"}],
+  body:"两种逻辑表拼出同一个标识 a$b，但 build_cache_key 的长度前缀不同：缓存键不碰撞。这正是缓存键独立于标识的原因。",stat:"标识相同 · 缓存键不同 · 靠长度前缀消歧"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById('whenA').textContent=s.whenA;document.getElementById('whenB').textContent=s.whenB;
+ document.getElementById('kvA').innerHTML=s.a.map(function(x){return '<div class="kv '+(x.cls||'')+'"><span class="k">'+x.k+'</span><span class="v">'+x.v+'</span></div>';}).join('');
+ document.getElementById('kvB').innerHTML=s.b.map(function(x){return '<div class="kv '+(x.cls||'')+'"><span class="k">'+x.k+'</span><span class="v">'+x.v+'</span></div>';}).join('');
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

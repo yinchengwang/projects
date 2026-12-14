@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lancedb remote identifier 结构布局</title>
+<!-- viz: project=lancedb feature=remote-table-identifier
+     source: rust/lancedb/src/remote/db.rs#build_compound_identifier
+     kind: struct-layout -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--seg:#d8ecdf;--seg2:#c3e3d6;--accent:#176b55;--hot:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.sec{margin:10px 0 4px;font-size:11.5px;font-weight:700;color:#1d4a41}
+.layout{display:flex;gap:4px;align-items:stretch;flex-wrap:wrap}
+.seg{border:1px solid #a8c4be;border-radius:6px;background:var(--seg);padding:8px 10px;cursor:pointer;text-align:center;min-width:82px}
+.seg:nth-child(even){background:var(--seg2)}
+.seg.hot{outline:2px solid var(--hot);outline-offset:-2px;background:#176b55;color:#fff}
+.seg .lab{font-size:10px;color:#5d716e}
+.seg.hot .lab{color:#c9e6db}
+.seg .val{font:12px Consolas,monospace;font-weight:700;color:#173d37;margin-top:3px}
+.seg.hot .val{color:#fff}
+.sep{display:flex;align-items:center;color:#c8705c;font:14px Consolas,monospace}
+.detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px;margin-top:6px}
+.detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.detail .body{font-size:11.5px;line-height:1.7}
+.detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>复合标识的分段拼装与缓存键布局</h2>
+<div class="sub">上排是给服务端用的标识（按 $ 连接），下排是给本地缓存用的键（长度前缀）。点任一段看职责。</div>
+<div class="sec">表标识：namespace 各段 + $ + 表名（build_table_identifier）</div>
+<div class="layout" id="idlayout"></div>
+<div class="sec">缓存键：每段 [u32 长度][字节]，最后整段转十六进制（build_cache_key）</div>
+<div class="layout" id="keylayout"></div>
+<div class="detail" id="detail"><div class="body">点任一段</div></div>
+<div class="note"><b>为什么分开</b>：表名含 $ 时可能与路径段冲突；缓存键用长度前缀，不受分隔符影响，避免碰撞。</div>
+<script>
+var IDSEGS=[
+ {lab:"namespace[0]",val:"team",title:"命名空间首段",body:"路径第一段，先经 validate_namespace 校验；只有 URL 安全字符才能进入标识。",sym:"namespace.join(ID_DELIMITER)"},
+ {lab:"分隔符",val:"$",title:"分隔符",body:"ID_DELIMITER，也表示根命名空间。表名里的 $ 会与它冲突，靠校验规避。",sym:"ID_DELIMITER = \"$\""},
+ {lab:"namespace[1]",val:"search",title:"命名空间第二段",body:"路径深度可变；每多一段标识就多一个 $。",sym:"namespace[1..]"},
+ {lab:"分隔符",val:"$",title:"分隔符",body:"非空路径追加最后一个 $，之后才是表名。",sym:"identifier.push('$')"},
+ {lab:"table name",val:"events",title:"表名",body:"先 validate_table_name(name)，然后 push_str 到标识末尾。",sym:"validate_table_name(name)"}
+];
+var KEYSEGS=[
+ {lab:"len",val:"04 00 00 00",title:"u32 小端长度",body:"第一段字节数按 u32 小端写入，占 4 字节。",sym:"(bytes.len() as u32).to_le_bytes()"},
+ {lab:"bytes",val:"team",title:"原始字节",body:"命名空间段原始字节直接追加，不做分隔符连接。",sym:"key.extend_from_slice(bytes)"},
+ {lab:"len + bytes",val:"06 00 00 00 search",title:"后续段",body:"每个 namespace 段都重复长度前缀 + 字节。",sym:"for ns in namespace { ... }"},
+ {lab:"len + name",val:"06 00 00 00 events",title:"表名段",body:"表名同样带长度前缀；整段最终转成十六进制字符串当缓存键。",sym:"key.iter().map(|b| format!(\"{:02x}\", b))"}
+];
+function make(container,segs,prefix){
+ document.getElementById(container).innerHTML=segs.map(function(s,i){
+  var part='<div class="seg" data-k="'+prefix+i+'"><div class="lab">'+s.lab+'</div><div class="val">'+s.val+'</div></div>';
+  if(i<segs.length-1)part+='<div class="sep">·</div>';
+  return part;}).join('');
+}
+function show(id){var all=IDSEGS.concat(KEYSEGS);var s=all.find(function(x){return x.k===id;});if(!s)return;
+ var d=document.getElementById('detail');d.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';}
+IDSEGS.forEach(function(s,i){s.k='id'+i;});KEYSEGS.forEach(function(s,i){s.k='key'+i;});
+make('idlayout',IDSEGS,'id');make('keylayout',KEYSEGS,'key');
+document.querySelectorAll('.seg').forEach(function(el){el.addEventListener('click',function(){
+ document.querySelectorAll('.seg').forEach(function(x){x.classList.remove('hot');});el.classList.add('hot');show(el.dataset.k);});});
+window.__viz={idSegments:IDSEGS,keySegments:KEYSEGS,set:function(k){var el=document.querySelector('.seg[data-k="'+k+'"]');if(el)el.click();},get:function(){var e=document.querySelector('.seg.hot');return e?e.dataset.k:null;}};
+</script>
+</body>
+</html>
