@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一致性间隔的权衡</title>
+<!-- viz: project=lancedb feature=read-consistency-three-modes
+     source: rust/lancedb/src/table/dataset.rs#new_latest
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一致性间隔 TTL 增大：延迟下降，陈旧窗口变宽</h2>
+<div class="sub">横轴是 read_consistency_interval，纵轴是相对量。强一致（TTL=0）每次刷新，延迟最高、陈旧为零。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>平均读延迟（相对值，越低越好）</span>
+  <span class="l2"><i></i>陈旧窗口上界（秒）</span>
+  <span class="l3"><i></i>刷新窗口长度（秒，min(3, TTL/4)）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>曲线是机制示意，不是实测基准</b>：绿线代表 Strong 的每次 checkout 代价与 Eventual 的快路径差异；红线是 TTL 直接决定的陈旧上界；灰线是写死的刷新窗口公式。</div>
+
+<script>
+var XS=[0,1,4,10,30,60];
+var LAT=[100,32,20,15,12,11];
+var STALE=[0,1,4,10,30,60];
+var WIN=[0,0.25,1,2.5,3,3];
+var STEPS=[
+  {title:"① TTL=0（Strong）：延迟最高，陈旧为零",body:"零秒映射成 Strong，每次 get 都 checkout_latest。延迟最高但读到的一定是刚查到的最新版本，没有陈旧窗口。",sym:"Some(Duration::ZERO) => ConsistencyMode::Strong",mark:0},
+  {title:"② TTL=4s：多数读零等待，陈旧上界 4 秒",body:"refresh_window = min(3s, 4/4) = 1s。前 3 秒读直接返回缓存；第 3 到 4 秒间的读触发后台刷新仍拿旧值；超过 4 秒才同步等待。延迟大降，但外部写入最多 4 秒不可见。",sym:"refresh_window = min(3s, d/4)",mark:2},
+  {title:"③ TTL=60s：窗口封顶 3 秒，陈旧 60 秒",body:"刷新窗口被 3 秒上限钳住，不再是 TTL/4=15 秒。读者最多接触 3 秒的刷新窗口，但陈旧窗口上界升到 60 秒——这个参数本质是延迟与新鲜度的兑换率。",sym:"std::cmp::min(Duration::from_secs(3), d / 4)",mark:5}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:56,r:22,t:22,b:46},W=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cy(v,max){return H-PAD.b-(v/max)*(H-PAD.t-PAD.b);}
+function path(vals,max,cls){var d=vals.map(function(v,i){return(i?"L":"M")+cx(i)+","+cy(v,max);}).join(" ");svg.appendChild(el("path",{d:d,"class":cls}));}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  for(var g=0;g<=5;g++)svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t+g*(H-PAD.t-PAD.b)/5,x2:W-PAD.r,y2:PAD.t+g*(H-PAD.t-PAD.b)/5,"class":"grid"}));
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"read_consistency_interval（秒）"));
+  path(LAT,100,"line1");path(STALE,60,"line2");path(WIN,60,"line3");
+  var mi=s.mark,mx=cx(mi),my=cy(LAT[mi],100);
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:mx+8,y:my-6,"class":"marker-lab"},"TTL="+XS[mi]+"s"));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,latency:LAT,stale:STALE,window:WIN,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

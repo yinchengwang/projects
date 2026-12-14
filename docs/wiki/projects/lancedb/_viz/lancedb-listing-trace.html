@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>open_table 的路径轨迹</title>
+<!-- viz: project=lancedb feature=listing-database-directory-tables
+     source: rust/lancedb/src/database/listing.rs#table_uri
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;--skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>open_table：从表名走到表目录的轨迹</h2>
+<div class="sub">三步合法路径 + 两步失败：非法名字在拼路径前就被挡下，表目录误当库目录则由错误提示兜住。</div>
+<table>
+  <thead><tr><th>步</th><th>输入</th><th>检查点</th><th>动作</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>校验在前，拼接在后</b>：table_uri 第一行就是 validate_table_name，../etc/passwd 因含斜杠到不了 push_str。</div>
+<script>
+var ROWS=[
+  {step:1,input:"request.name = users",check:"namespace_path 为空",act:"aggr:root",tag:"best",why:"根命名空间才走目录列举；带 namespace 参数会转给 LanceNamespaceDatabase。"},
+  {step:1,input:"request.location = None",check:"derived_location = true",act:"derive",tag:"new",why:"没有显式 location，才用 table_uri(&name) 从表名派生路径。"},
+  {step:1,input:"validate_table_name(users)",check:"字符集/长度/.,..",act:"pass",tag:"new",why:"合法表名：ASCII 字母数字与 - _ .，长度在上限内。"},
+  {step:1,input:"/data/search_db + users",check:"补分隔符 + .lance",act:"push",tag:"push",why:"uri 无 scheme 用平台分隔符，拼出 /data/search_db/users.lance，再附 query_string。"},
+  {step:1,input:"/data/search_db/users.lance",check:"NativeTable::open_with_params",act:"open",tag:"best",why:"URI 与读参数交给底层 Lance；listing 层不参与数据集内部实现。"},
+  {step:2,input:"open_table(../etc/passwd)",check:"validate_table_name",act:"reject",tag:"skip",why:"含斜杠 → InvalidTableName。路径拼接根本没发生，目录穿越在这一层被挡下。"},
+  {step:3,input:"connect(/data/users.lance)",check:"lance_dataset_path_hint",act:"hint",tag:"push",why:"目录末段可剥 .lance，生成提示：连父目录 /data 再打开表 users。"}
+];
+var CUT=[2,5,6,7,7];
+var STEPS=[
+  {title:"① 判定路径",body:"namespace_path 为空才走目录实现；记录 derived_location = request.location.is_none()，决定失败时是否附加表目录误连提示。",sym:"if !request.namespace_path.is_empty() { return namespace_database.open_table(...) }",cut:2},
+  {title:"② 校验名字",body:"table_uri 第一行 validate_table_name：空串、.、..、超长、非允许字符集全部拒绝。这一道保证后面拼出来的路径不含路径穿越或控制字符。",sym:"validate_table_name(name)?",cut:3},
+  {title:"③ 拼后缀与 query",body:"按 uri 是否含 :// 决定补 / 还是平台分隔符，再拼 <name>.lance，若有 query_string 续上 ? 与原串。对象存储路径不会混入反斜杠。",sym:"uri.push_str(&format!(\"{}.{}\", name, LANCE_FILE_EXTENSION))",cut:5},
+  {title:"④ 非法名字被挡在拼接前",body:"../etc/passwd 含斜杠，validate_table_name 直接返回 InvalidTableName；push_str 从未执行。这是「名字先过校验、再拼后缀」的实际含义。",sym:"Err(Error::InvalidTableName { .. })",cut:6},
+  {title:"⑤ 表目录误连的提示",body:"若连接 URI 以 .lance 结尾且由表名派生路径时打开失败，lance_dataset_path_hint 把末段剥成表名，提示改连父目录。显式给 location 时不加这条提示。",sym:"Err(TableNotFound) if derived_location => TableNotFoundHint::new(hint, source)",cut:7}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("rows").innerHTML=ROWS.slice(0,s.cut).map(function(r,i){
+    var cls=i===s.cut-1?"step-now":"step-done";
+    return '<tr class="'+cls+'"><td>'+r.step+'</td><td>'+r.input+'</td><td>'+r.check+'</td><td><span class="tag '+r.tag+'">'+r.act+'</span></td><td>'+r.why+'</td></tr>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

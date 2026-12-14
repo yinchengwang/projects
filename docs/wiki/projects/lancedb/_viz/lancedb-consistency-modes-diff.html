@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三档一致性读差异</title>
+<!-- viz: project=lancedb feature=read-consistency-three-modes
+     source: rust/lancedb/src/table/dataset.rs#ConsistencyMode
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-direction:column;gap:3px}
+  .byte{display:flex;align-items:center;justify-content:space-between;min-height:24px;padding:2px 6px;
+        font:10.5px/1.4 Consolas,monospace;color:#3d5a55;border:1px solid var(--cell-line);
+        border-radius:4px;background:#fff}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .src{font-size:9px;color:#9aa8a5;margin-left:6px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三档下「一次读」的动作差异</h2>
+<div class="sub">外部进程已提交 v2，本句柄缓存仍是 v1。左右对比这次 get 有没有触达 checkout_latest。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>读之前：句柄缓存 v1</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>读之后：返回什么、state 变成什么</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw chg"></i>触达版本更新</span>
+  <span><i class="sw add"></i>新增后台刷新</span>
+  <span><i class="sw del"></i>不触达</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>共同前置</b>：三档都先检查 pinned_version，钉住版本时一律短路返回，后面的分叉都不执行。</div>
+
+<script>
+var STEPS=[
+  {
+    title:"Lazy（None）：直接返回缓存",
+    before:[{v:"state.dataset = v1",src:"seed / update",cls:""}],
+    after:[{v:"return state.dataset.clone()",src:"v1 · 零 I/O",cls:"del"}],
+    body:"Lazy 分支只加锁克隆 state.dataset，完全不调用 checkout_latest。别的进程写了 v2，这个句柄永远不会知道。",
+    stat:"触达 checkout_latest：否 · 延迟：最低 · 陈旧窗口：无限"
+  },
+  {
+    title:"Strong（ZERO）：每次都校验",
+    before:[{v:"state.dataset = v1",src:"seed / update",cls:""}],
+    after:[{v:"refresh_latest → checkout_latest → v2",src:"三道守卫写回 state",cls:"chg"}],
+    body:"Strong 分支每次 get 都调 refresh_latest。它 checkout_latest 拿到 v2，再按 pinned/branch/version 三道守卫决定是否写回 state；返回值是 v2。",
+    stat:"触达 checkout_latest：是，每次 · 延迟：最高 · 陈旧窗口：零"
+  },
+  {
+    title:"Eventual（正数）：三段判定",
+    before:[{v:"State::Current(v1, t0)",src:"seed",cls:""},{v:"fresh_threshold = TTL - window",src:"min(3s, TTL/4)",cls:""}],
+    after:[{v:"t < threshold → 返回 v1",src:"快路径",cls:"del"},{v:"threshold ≤ t < TTL → 后台 fetch + 返回 v1",src:"spawn",cls:"add"},{v:"t ≥ TTL → Wait → 返回 v2",src:"同步",cls:"chg"}],
+    body:"Eventual 先 try_get 命中就返回旧值；未命中由 determine_action 分三段：新鲜直接回、刷新窗口启动后台任务仍回旧值、过期才同步等待。只要有读落在刷新窗口，后台就会在 TTL 前刷新完成。",
+    stat:"触达 checkout_latest：仅窗口触发或过期时 · 延迟：多数零等待"
+  }
+];
+var cur=0;
+function renderBytes(container,items){
+  container.innerHTML=items.map(function(it){return '<div class="byte '+(it.cls||"")+'"><span>'+it.v+'</span><span class="src">'+it.src+'</span></div>';}).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderBytes(document.getElementById("before"),s.before);
+  renderBytes(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div>'+(s.stat?'<div class="stat">'+s.stat+'</div>':"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

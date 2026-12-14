@@ -52,6 +52,9 @@ refs:
 **盘点范围**：`rust/` 192 个 rs 文件约 18.76 万行、`python/` 261 个 py 文件约 16.27 万行（源码为 codeload tarball，1571 文件）。`nodejs/` / `java/` 绑定、`docs/` 与 `tests/` 不建页。每个写入 spec 的符号都先用词边界正则脚本验证真实存在。
 
 - **v2 新增**：[`f01-connect-uri.md`](f01-connect-uri.md) —— connect 与 URI 方言分发：本地路径、对象存储桶与 db:// 企业版三条分支如何落到不同实现
+- **v2 新增**：[`f02-connect-options-merge.md`](f02-connect-options-merge.md) —— ConnectBuilder 的三层选项合并：显式值、环境变量与默认值如何按 contains_key 定优先级
+- **v2 新增**：[`f03-read-consistency-three-modes.md`](f03-read-consistency-three-modes.md) —— 读一致性三档：懒、强、最终如何决定一次读是否触达版本更新
+- **v2 新增**：[`f04-listing-database-directory-tables.md`](f04-listing-database-directory-tables.md) —— 目录即表：common_prefixes 剥后缀成表名，validate_table_name 先于路径拼接
 
 ## 关键取舍
 
