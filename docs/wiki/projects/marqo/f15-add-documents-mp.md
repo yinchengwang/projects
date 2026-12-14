@@ -145,7 +145,7 @@ CPU 进程执行 `torch.set_num_threads(max_threads_per_process)`，值来自 `g
 
 主进程 `get_index_info` 发现索引在，跳过建索引。`np.array_split(docs, 4)` 把 100 条切成 25/25/25/25 四片。四个 `IndexChunk` 各自深拷贝 Config、把 `indexing_device` 改成对应设备、`n_docs=25`、`n_chunks = 25 // 50 = 0 → max(1,0)=1`，也就是每进程只跑一批。
 
-`pool.map` 把四个 chunk 投给 spawn 出的子进程。每个子进程跑 `_run_chunker → chunker.process`：设环境变量，GPU 进程不设线程数，把 25 条文档合成一批调 `neural_search.add_documents`。向量化设备取各自 Config 的 `indexing_device`——进程 0 和 2 用 `cuda:0`，进程 1 和 3 用 `cuda:1`，两张卡各被两个进程共用。每批完成后返回一个翻译过的响应字典，`results` 最终是 `[[dict0], [dict1], [dict2], [dict3]]` 这样的四元素列表。
+`pool.map` 把四个 chunk 投给 spawn 出的子进程。每个子进程跑 `_run_chunker → chunker.process`：设环境变量，GPU 进程不设线程数，把 25 条文档合成一批调 `neural_search.add_documents`。向量化设备取各自 Config 的 `indexing_device`——进程 0 和 2 用 `cuda:0`，进程 1 和 3 用 `cuda:1`，两张卡各被两个进程共用。每批完成后返回一个翻译过的响应字典，`results` 最终是四个进程各一个列表、每个列表含一份响应字典的嵌套结构。
 
 ### 并行路径与串行路径的分界点
 

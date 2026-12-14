@@ -59,6 +59,7 @@ refs:
 - **v2 新增**：[`f10-add-customer-field-properties.md`](f10-add-customer-field-properties.md) —— 动态加字段：knn_vector 方法块、双道命名校验、块层合并与缓存覆盖
 - **v2 新增**：[`f14-box-postprocess.md`](f14-box-postprocess.md) —— 检测框后处理：filter_boxes 按下标筛框、rescale_box 宽高各乘缩放因子、greedy_select 贪心选帧
 - **v2 新增**：[`f15-add-documents-mp.md`](f15-add-documents-mp.md) —— add_documents_mp 多进程写入：进程数按设备分叉、device 列表循环复用、Config 深拷贝与 Pool.map 投递
+- **v2 新增**：[`f16-search-entry-dispatch.md`](f16-search-entry-dispatch.md) —— search 入口分发：条数与字段校验、后台刷新线程、NEURAL/LEXICAL 两分支与 500/100 上限错配
 
 ## 关键取舍
 

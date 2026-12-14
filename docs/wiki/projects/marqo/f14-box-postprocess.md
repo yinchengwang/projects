@@ -159,7 +159,7 @@ refs:
 
 4. **`rescale_box` 不裁剪、不取整**。它纯做乘法，结果可能带小数、可能超出 `to_size`。要整数坐标得调用方自己转——注意 `PatchifyPytorch.process` 是在**缩放图**上用 `.astype(int)` 转整图框和检测框，再对整图框列表做 rescale，顺序不能反。
 
-5. **`aspect` 遇零宽或零高会除零**。`max(w, h) / min(w, h)` 在 `min(w, h) == 0` 时抛 `ZeroDivisionError`（numpy/Tensor 场景下得到 inf 或 nan），检测头理论上不该给退化框，但自定义框输入要自己防。
+5. **`aspect` 遇零宽或零高会除零**。`max(w, h) / min(w, h)` 在 `min(w, h) == 0` 时除零失败（Python 浮点数会抛 `ZeroDivisionError`，numpy/Tensor 场景下得到 inf 或 nan），检测头理论上不该给退化框，但自定义框输入要自己防。
 
 6. **`_mse` 名不副实**。它是平方差之和，没有取平均。用于 `argmax` 排序没问题，但别把返回的 `largest_distances` 当真正的均方误差读。
 
