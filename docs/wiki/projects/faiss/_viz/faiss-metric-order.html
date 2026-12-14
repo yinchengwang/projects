@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>度量下的结果顺序差异</title>
+<!-- viz: project=faiss feature=metric-selection
+     source: faiss/IndexFlat.cpp#search
+     kind: state-diff -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .list{display:flex;flex-direction:column;gap:3px}
+  .rank{display:flex;align-items:center;gap:6px;padding:4px 6px;border:1px solid var(--cell-line);
+        border-radius:5px;background:#fff;font:10.5px/1.4 Consolas,monospace}
+  .rank .no{width:16px;color:#8a9a98}
+  .rank .id{font-weight:700;color:#3d5a55}
+  .rank .val{margin-left:auto;color:#7b8f8b}
+  .rank.chg{background:var(--chg);border-color:var(--chg-line)}
+  .rank.add{background:var(--add);border-color:var(--add-line)}
+  .rank.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一查询，两种度量的返回顺序</h2>
+<div class="sub">左 L2（距离越小越好），右内积（越大越好）；红色是名次变化，绿色是进入 Top-1 的新向量。</div>
+<div class="pair">
+  <div class="panel"><h3>METRIC_L2（最大堆）</h3><div class="when" id="beforeWhen"></div><div class="list" id="before"></div></div>
+  <div class="panel"><h3>METRIC_INNER_PRODUCT（最小堆）</h3><div class="when" id="afterWhen"></div><div class="list" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw chg"></i>名次变了</span>
+  <span><i class="sw add"></i>新进 Top-1</span>
+  <span><i class="sw"></i>未变</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">选错度量不是小误差，而是<b>结果集本身变了</b>：未归一化时大范数向量被内积抬高、被 L2 惩罚。</div>
+<script>
+var STEPS=[
+ {title:"未归一化：Top-1 换了人",
+  before:[{id:"a",v:"dist 0",cls:""},{id:"b",v:"dist 0.8",cls:""},{id:"c",v:"dist 4",cls:"del"}],
+  after:[{id:"c",v:"dot 3.0",cls:"add"},{id:"a",v:"dot 1.0",cls:"chg"},{id:"b",v:"dot 0.6",cls:""}],
+  body:"q=(1,0)，a=(1,0)、b=(0.6,0.8)、c=(3,0)。c 范数为 3：内积 3.0 最大排第一，平方 L2 距离 4 最大排最后。最近邻集合第一名完全不同。",
+  stat:"a: L2#1 → IP#2 · b: #2 → #3 · c: #3 → #1"},
+ {title:"归一化后：顺序一致，数值不同",
+  before:[{id:"a",v:"dist 0",cls:""},{id:"c",v:"dist 0",cls:""},{id:"b",v:"dist 0.8",cls:""}],
+  after:[{id:"a",v:"dot 1.0",cls:""},{id:"c",v:"dot 1.0",cls:""},{id:"b",v:"dot 0.6",cls:""}],
+  body:"把 c 归一化成 (1,0) 后，内积 a=c=1.0、b=0.6；平方 L2 a=c=0、b=0.8。顺序完全相同（并列由 id 次级比较决定），但返回的距离数值一个是 2−2·dot、一个是 dot。",
+  stat:"id 顺序一致 · 数值不同 · range_search 阈值不可照搬"},
+ {title:"只归一一侧：等价再次失效",
+  before:[{id:"a",v:"dist 0",cls:""},{id:"c",v:"dist 4",cls:"chg"}],
+  after:[{id:"c",v:"dot 3.0",cls:"add"},{id:"a",v:"dot 1.0",cls:""}],
+  body:"常见错误是只对查询做 L2norm、库向量没做。此时 ||y||≠1，2−2·dot 不再等于 L2，两个排序再次分叉。faiss 不检查两侧是否都归一，调用方必须在构造索引时把 L2norm 挂在链上。",
+  stat:"前提：查询与库两侧都归一化 · 且无零向量"}
+];
+var cur=0;
+function renderList(c,items){c.innerHTML=items.map(function(v,i){return '<div class="rank '+(v.cls||"")+'"><span class="no">'+(i+1)+'</span><span class="id">#'+v.id+"</span><span class=\"val\">"+v.v+"</span></div>";}).join("");}
+function render(){var s=STEPS[cur];renderList(document.getElementById("before"),s.before);renderList(document.getElementById("after"),s.after);
+ document.getElementById("beforeWhen").textContent="case "+(cur+1)+" · L2 最小优先";
+ document.getElementById("afterWhen").textContent="case "+(cur+1)+" · IP 最大优先";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.stat?'<div class="stat">'+s.stat+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

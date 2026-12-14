@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全扫描推进</title>
+<!-- viz: project=faiss feature=flat-scan
+     source: faiss/IndexFlat.cpp#search
+     source: faiss/utils/Heap.h#heap_replace_top
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}.cell.lv1{background:var(--lv1)}.cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .tag{border:1px solid var(--line);border-radius:4px;padding:2px 6px;background:var(--paper)}
+  .tag.hot{border-color:var(--idx-line);background:var(--idx);color:#7a5a2a}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次查询扫过的向量分段</h2>
+<div class="sub">上排是数据库向量（按行号），下排是 k=2 的堆内容；橙色标出当前扫描行。</div>
+<div class="row"><div class="lbl">codes[] —— 逐行推进，每条算一次距离</div><div class="strip" id="db"></div></div>
+<div class="row"><div class="lbl">heap (k=2) —— 两项，左为堆顶即当前最差候选</div><div class="strip" id="heap"></div></div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">精确结果不是靠聪明结构，而是靠<b>全表遍历 + 每次都与堆顶正确比较</b>。L2 用最大堆、内积用最小堆，堆顶始终是「当前最差」。</div>
+<script>
+var DB=[{d:"4.2",i:"0"},{d:"1.1",i:"1"},{d:"7.8",i:"2"},{d:"0.6",i:"3"},{d:"9.3",i:"4"},{d:"2.4",i:"5"},{d:"5.0",i:"6"},{d:"3.3",i:"7"}];
+var STEPS=[
+ {hot:0,heap:[{v:"4.2",i:"0"},{v:"1.1",i:"1"}],title:"初始化：取前两条进堆",body:"heap_heapify 把前两条整理成最大堆：堆顶 4.2 是当前最差（最远）候选。距离越小越优。",sym:"heap_heapify<C>(k, val, ids)"},
+ {hot:1,heap:[{v:"4.2",i:"0"},{v:"1.1",i:"1"}],title:"扫第 1 条：1.1 优于堆顶",body:"C::cmp(thresh, dis) 为真（4.2 > 1.1），替换堆顶并下沉。堆内仍是两条最优。",sym:"heap_replace_top(k, val, ids, 1.1, 1)"},
+ {hot:2,heap:[{v:"4.2",i:"0"},{v:"1.1",i:"1"}],title:"扫第 2 条：7.8 被拒绝",body:"7.8 比堆顶 4.2 还差，不替换。注意扫描没有提前退出——这一条依然完整算了距离。",sym:"if (C::cmp(thresh, dis))"},
+ {hot:3,heap:[{v:"1.1",i:"1"},{v:"0.6",i:"3"}],title:"扫第 3 条：0.6 替换堆顶",body:"0.6 优于 4.2，堆顶换成 0.6，下沉后 1.1 成为新的最差候选。",sym:"thresh = heap_dis[0]"},
+ {hot:7,heap:[{v:"1.1",i:"1"},{v:"0.6",i:"3"}],title:"扫到最后一条：结果已稳定",body:"第 4～7 条都不如当前堆顶。遍历完 ntotal 条后，堆中 0.6 与 1.1 就是全局最近的两条——精确性来自完整遍历。",sym:"return Top-K = [3, 1]"}
+];
+var cur=0,db=document.getElementById("db"),heap=document.getElementById("heap"),bar=document.getElementById("bar");
+function render(){var s=STEPS[cur];
+ db.innerHTML=DB.map(function(v,i){return '<div class="cell '+(i===s.hot?"hot":i<s.hot?"lv1":"lv0")+'" title="行 '+v.i+' · 距离 '+v.d+'">'+
+  'i'+v.i+'<br>'+v.d+(i===s.hot?'<span class="tick"></span>':"")+"</div>";}).join("");
+ heap.innerHTML=s.heap.map(function(v,i){return '<div class="cell '+(i===0?"idx":"lv2")+'">'+v.v+' <small>#'+v.i+"</small></div>";}).join("");
+ bar.innerHTML='<span class="tag">已扫 '+(s.hot+1)+' / '+DB.length+'</span><span class="tag hot">堆顶(最差) '+s.heap[0].v+"</span>"+s.heap.map(function(v){return '<span class="tag">#'+v.i+"="+v.v+"</span>";}).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={db:DB,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

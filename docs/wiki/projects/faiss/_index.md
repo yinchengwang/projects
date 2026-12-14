@@ -52,6 +52,9 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 **盘点范围**：`.cache/repos/faiss` 浅克隆 `ee640eefc8a46e241d0d374c23ff5e4d90ce6ce7`；源码主体 `faiss/` 606 文件 / 约 18.7 万行（`impl/` 185 文件 / 6.2 万行，根 124 文件 / 4.3 万行，`gpu/` 137 文件 / 3.2 万行，`utils/` 94 文件 / 2.6 万行，`invlists/` 14 文件 / 4593 行）。`tests/` 167 文件 / 6.5 万行不建页。
 
 - **v2 新增**：[`f01-train-add.md`](f01-train-add.md) —— 索引抽象的三步契约：train 产生码本、add 消耗码本、search 复用码本，而检查责任全部下放给子类
+- **v2 新增**：[`f02-index-factory.md`](f02-index-factory.md) —— 一行字符串 DSL 拼出复合索引：正则前缀逐层剥离、预处理变换改写维度、括号递归回填与三类错误时机
+- **v2 新增**：[`f03-flat-scan.md`](f03-flat-scan.md) —— IndexFlat 全扫描：codes 连续数组、L2 最大堆与内积最小堆的 Top-K、线性代价与精确基准
+- **v2 新增**：[`f04-metric-selection.md`](f04-metric-selection.md) —— 距离度量选择：is_similarity_metric 决定排序方向、归一化后余弦等价于内积、选错度量改变结果集
 
 ## 关键取舍
 

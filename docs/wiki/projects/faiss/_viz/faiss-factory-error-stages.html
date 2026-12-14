@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>错误时机对比</title>
+<!-- viz: project=faiss feature=index-factory
+     source: faiss/index_factory.cpp#parse_coarse_quantizer
+     kind: state-diff -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .byte{width:auto;min-width:22px;padding:0 5px;height:30px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);color:#8aa8a2;font-size:9px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>改一个数字，错在哪一步</h2>
+<div class="sub">左右并排：绿=已解析，红=这一步失败的位置，灰=后续未到达。三张对比覆盖解析期、构造期、训练期三个窗口。</div>
+<div class="pair">
+  <div class="panel"><h3>正确描述</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>改动后</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw add"></i>正常通过</span>
+  <span><i class="sw chg"></i>失败点</span>
+  <span><i class="sw"></i>未变</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  工厂只保证字符串可拆解：<b>解析期</b>抛 could not parse，<b>构造期</b>校验维度与子空间，
+  <b>训练期</b>才校验数据量。`IVF4096k` 属于第四种——解析构造都过，训练时规模失控。
+</div>
+<script>
+var STEPS=[
+ {title:"维度数字被换成 k 后缀",before:[{v:"IVF4096",cls:"add"},{v:"PQ16",cls:""}],
+  after:[{v:"IVF4096k",cls:"chg"},{v:"PQ16",cls:""}],
+  body:"parse_nlist 遇到尾部 k 时弹出它并乘 1024。IVF4096k 得到 nlist=4194304，是原意的 1024 倍。工厂不校验这个数是否超出训练预算。",
+  stat:"nlist: 4096 → 4194304 · 解析期通过 · 构造期通过 · 训练期内存失控"},
+ {title:"PQ 段缺少维度参数",before:[{v:"IVF4096",cls:"add"},{v:"PQ16",cls:""}],
+  after:[{v:"IVF4096",cls:""},{v:"PQ",cls:"chg"}],
+  body:"parse_IndexIVF 里 PQ([0-9]+)(x[0-9]+)?(np)? 要求至少一位数字。PQ 匹配落空，parse_IndexIVF 返回 nullptr，外层抛 could not parse code description PQ in IVF4096,PQ。",
+  stat:"失败点：parse_IndexIVF · 异常：could not parse code description"},
+ {title:"内积度量撞上 IMI 粗量化器",before:[{v:"IMI2x8",cls:"add"},{v:"PQ16",cls:""}],
+  after:[{v:"IMI2x8",cls:"chg"},{v:"PQ16",cls:""}],
+  body:"IMI2x8 只实现于 L2。parse_coarse_quantizer 用 FAISS_THROW_IF_NOT_MSG(mt == METRIC_L2, ...) 直接拒绝内积度量，异常文案是 MultiIndex not implemented for inner prod search。",
+  stat:"失败点：parse_coarse_quantizer · 异常：MultiIndex not implemented for inner prod search"}
+];
+var cur=0;
+function renderBytes(c,items){c.innerHTML=items.map(function(it){var cls="byte"+(it.cls?" "+it.cls:"");
+ return '<div class="'+cls+'">'+it.v+"</div>";}).join("");}
+function render(){var s=STEPS[cur];renderBytes(document.getElementById("before"),s.before);
+ renderBytes(document.getElementById("after"),s.after);
+ document.getElementById("beforeWhen").textContent="case "+(cur+1)+" · 正确";
+ document.getElementById("afterWhen").textContent="case "+(cur+1)+" · 改动";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.stat?'<div class="stat">'+s.stat+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
