@@ -147,9 +147,25 @@ DocValues 为字段另存一份按文档号对齐的取值列，让排序、分�
 
 真正定位时调用 `dv.advance(localId)` 而不是 `advanceExact`。注释解释得很清楚：advance 对复用没有额外代价，因为 miss 的信息已经由 `noMatchSince` 跟踪。`found == localId` 时设 `noMatchSince = NO_MORE_DOCS` 并返回迭代器；`found == NO_MORE_DOCS` 时收紧 `ceilingIds`、把 `noMatchSince` 设为当前 id 并返回 null。这一整套逻辑的目的，是把乱序的随机请求尽量折叠成少量有序的 advance。
 
-### 第十四步：分面走列式计数
+### 第十五步：checkFieldCacheSource 的完整判断
 
-`FacetFieldProcessorByHashDV` 是 docValues 在分面上的落点。`collectDocs` 用 `SortedDocValues`，在 `DocSetUtil.collectSortedDocSet` 的回调里 `docValues.advanceExact(segDoc)`，命中后取 `docValues.ordValue()`，经全局 ord 映射 `toGlobal.get(...)` 转成全局槽位，再调 `collectValFirstPhase`。构造期还检查 `fieldInfo.getDocValuesType()` 只允许 numeric、sorted、sorted numeric，否则抛异常说只支持单值数值或字符串。分面因此是对一列值做计数，而不是逐文档解析内容。
+`FieldType` 的注释专门说明了"没有 docValues 但字段 indexed 时，仍可以从索引构造 docvalues"的路径。`SchemaField.checkFieldCacheSource` 把这条规则落成两个条件：字段有 docValues，或者同时满足 `indexed()`、`isUninvertible()` 且类型返回非空的 `getUninversionType`。任一条件不成立就抛 `BAD_REQUEST`。这条判断把 `SchemaField` 的排序检查与函数查询检查统一到一个入口——排序与 `FunctionValues` 都要求"值能被按文档号高效取到"，docValues 是直接来源，uninvert 是间接来源。理解这一点才能解释为什么属性位 `UNINVERTIBLE` 与 `DOC_VALUES` 在 `setArgs` 里按 schema 版本此消彼长：1.7 以前靠反推，1.7 以后靠列。
+
+### 第十六步：把列当存储值用
+
+`useDocValuesAsStored()` 读的是与 `DOC_VALUES` 并列的另一个属性位。字段开了这个开关，查询返回的 stored 字段就从 docValues 列里取，而不必再存一份原文。`DocValuesIteratorCache` 的类注释明确把 `useDocValuesAsStored` 与 `/export` 并列为它服务的两个场景——它们共同的特点是"按任意文档号取字段值"，恰好是列式结构不擅长的访问模式。因此这个类不是给顺序扫描用的，而是给这两条随机访问路径兜底：没有它，每次取字段都要重新定位迭代器。
+
+### 第十七步：启动期校验编码格式
+
+`SolrCore` 在核心初始化时检查字段类型的 docValues 格式：若 `ft.getDocValuesFormat()` 非空，就确认当前 codec 支持该格式，否则报错说字段"configured with a docValues format, but the codec does not support it"。这一步与 `SchemaCodecFactory.getDocValuesFormatForField` 首尾呼应——后者把字段名解析成格式名，前者确保这个格式名在运行期真的可用。格式校验发生在建索引之前，因此"配了一个不存在的编码格式"会在核心加载阶段暴露，而不是等到第一次写入才失败。
+
+### 第十八步：原子更新与版本字段的依赖
+
+`AtomicUpdateDocumentMerger` 在合并增量时检查 `schemaField.hasDocValues()`——原子更新要取旧值再合并，列是能按文档号取旧值的来源之一。`VersionInfo` 的要求更严格：版本字段必须在 schema 中存在、可搜索（indexed 或 docValues）、可检索（stored 或 docValues）且不能多值，代码里分别有 `if (!sf.indexed() && !sf.hasDocValues())` 与 `if (!sf.stored() && !sf.hasDocValues())` 两道检查。这两处说明 docValues 不只是排序分面的加速器，它还是更新链路里"取回单字段值"的正式通道——关掉它，某些依赖旧值的功能会直接不可用。
+
+### 第十九步：分片分裂时的兜底
+
+`SolrIndexSplitter` 在分裂分片时通常按某字段的 term 索引切分；若字段只有 docValues 没有倒排，就走 `splitUsingDocValues`，用列里的值派生路由键。它同样先检查 `field.hasDocValues()`，否则抛错说字段"has no term index to split by and lacks docValues; unable to split shard"。这条兜底把 docValues 的能力边界又往外推了一层：当倒排不存在时，列是唯一还能按值分组的表示。但代价是必须遍历列而不是跳 term 字典——所以它是兜底，不是首选。
 
 <figure class="wiki-viz" data-viz="solr-docvalues-access-flow" data-kind="flow-chart" data-title="随机访问 DocValues 时迭代器的初始化、剪枝与复用分支"></figure>
 
