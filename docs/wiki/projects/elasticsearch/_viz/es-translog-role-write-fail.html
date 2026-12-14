@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES translog 写入失败分支</title>
+<!-- viz: project=elasticsearch feature=translog-role
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#closeOnTragicEvent
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#closeWithTragicEvent
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#innerNoOp
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--ok:#dcefe6;--warn:#f1d7d2;--mid:#f4e6c9}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--ok);font-weight:700}
+.flow{display:flex;flex-wrap:wrap;align-items:stretch;gap:5px}.node{border:1px solid var(--line);border-radius:6px;padding:7px 10px;background:var(--paper);min-width:118px;cursor:pointer;font-size:12px}
+.node:hover{border-color:#6ea58c}.node.on{background:var(--ok);border-color:#6ea58c}.node.w{background:var(--warn);border-color:#c98d80}.node.m{background:var(--mid);border-color:#c7a75f}
+.node .t{font-weight:700}.node .d{color:var(--mut);font-size:11px;margin-top:2px}
+.arrow{align-self:center;color:var(--mut);font-size:14px}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:52px}
+</style>
+</head>
+<body>
+<h2>translog 写入失败时的请求处理分支</h2>
+<div class="sub">切换四种失败场景，看每条异常走哪条分支、是否关闭 translog、是否降级为 NoOp。</div>
+<button class="on" data-s="0">① IO 异常</button><button data-s="1">② 任期倒灌</button><button data-s="2">③ 文档写失败但有序号</button><button data-s="3">④ 引擎已关闭</button>
+<div class="flow" id="flow"></div><div class="detail" id="detail"></div>
+<script>
+var B=[
+ [
+  {c:'',t:'add 序列化 / writer 抛 IOException',d:'底层写或序列化阶段发生 IO 错误'},
+  {c:'w',t:'closeOnTragicEvent(ex)',d:'先记录悲剧异常，再关闭 translog'},
+  {c:'w',t:'原样重抛 IOException',d:'catch 分支：AlreadyClosedException | IOException'},
+  {c:'m',t:'后续所有操作带同一病因',d:'TragicExceptionHolder 把根因附到每次失败上'},
+  {c:'ok',t:'请求失败返回',d:'上层收到 IO 异常，分片进入不可用态'}
+ ],
+ [
+  {c:'',t:'operation.primaryTerm 更高',d:'操作的任期大于 current.getPrimaryTerm()'},
+  {c:'w',t:'assert false + 抛 IllegalArgumentException',d:'"Operation term is newer than the current term"'},
+  {c:'',t:'closeOnTragicEvent(ex)',d:'其他 Exception 分支：关闭 translog'},
+  {c:'w',t:'包成 TranslogException',d:'"Failed to write operation [...]"'},
+  {c:'ok',t:'请求被拒绝',d:'任期倒灌视为不可能状态，直接失败'}
+ ],
+ [
+  {c:'',t:'indexResult 非 SUCCESS',d:'版本冲突等文档级失败，但 seqNo 已分配'},
+  {c:'m',t:'构造 NoOp(seqNo, ...)',d:'innerNoOp 把失败结果转成一条 NoOp'},
+  {c:'ok',t:'translog.add(NoOp)',d:'填住序号空洞，恢复时不会漏位'},
+  {c:'',t:'setTranslogLocation',d:'NoOp 的结果也挂上 Location'},
+  {c:'ok',t:'请求返回文档级失败',d:'写入路径继续，引擎不受影响'}
+ ],
+ [
+  {c:'',t:'ensureOpen() 检查失败',d:'translog 已关闭或处于悲剧态'},
+  {c:'w',t:'抛出 AlreadyClosedException',d:'带 TragicExceptionHolder 里的根因'},
+  {c:'',t:'closeOnTragicEvent(ex)',d:'再次确认关闭（幂等）'},
+  {c:'w',t:'原样重抛',d:'不包 TranslogException，保留原始类型'},
+  {c:'m',t:'请求失败',d:'调用方据此判断分片不可写'}
+ ]
+];
+var cur=0;
+function render(){var h='';B[cur].forEach(function(n,i){if(i)h+='<span class="arrow">→</span>';h+='<div class="node '+n.c+(i===0?' on':'')+'" data-i="'+i+'"><div class="t">'+n.t+'</div><div class="d">'+n.d+'</div></div>'});document.getElementById('flow').innerHTML=h;document.getElementById('detail').textContent=B[cur][0].d+' ｜ 末态：'+B[cur][4].d}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){cur=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render()})});
+document.getElementById('flow').addEventListener('click',function(e){var n=e.target.closest('.node');if(!n)return;[].forEach.call(document.querySelectorAll('.node'),function(x){x.classList.toggle('on',x===n)});document.getElementById('detail').textContent=B[cur][+n.dataset.i].d});
+render();window.__viz={branches:4,set:function(i){cur=i;render()}};
+</script>
+</body>
+</html>

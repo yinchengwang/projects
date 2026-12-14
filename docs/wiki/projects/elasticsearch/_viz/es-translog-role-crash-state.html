@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES 崩溃前后状态</title>
+<!-- viz: project=elasticsearch feature=translog-role
+     source: server/src/main/java/org/elasticsearch/index/translog/Checkpoint.java#maxEffectiveSeqNo
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#recoverFromTranslogInternal
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#readRecordBody
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--old:#f1d7d2;--new:#dcefe6}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--new);font-weight:700}
+.grid{display:flex;gap:12px;margin-top:12px}
+.pane{flex:1;border:1px solid var(--line);border-radius:7px;padding:11px;background:var(--paper)}
+.pane.before{background:#fdf7f6}.pane.after{background:#f4faf7}
+.pane h3{font-size:12px;margin:0 0 8px}.row{border:1px solid var(--line);border-radius:5px;padding:6px 9px;margin:5px 0;background:#fff;font-size:12px}
+.row .k{font-weight:700}.row .v{color:var(--mut)}
+.row.chg{background:#fff8e8;border-color:#c7a75f}.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:44px}
+</style>
+</head>
+<body>
+<h2>崩溃前后：translog 与索引的同步状态</h2>
+<div class="sub">切换三个状态，看哪些数据被崩溃抹掉、哪些靠 translog 保住、重放后如何重新对齐。</div>
+<div>
+<button class="on" data-s="0">① 崩溃前</button><button data-s="1">② 崩溃后重启</button><button data-s="2">③ 重放并 flush 后</button>
+</div>
+<div class="grid">
+<div class="pane before"><h3>崩溃前</h3><div id="before"></div></div>
+<div class="pane after"><h3 id="afterTitle">当前状态</h3><div id="after"></div></div>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var ROWS=[
+ {k:'IndexWriter 内存 buffer',b:'有两条未提交文档',a:'已丢失（纯内存）'},
+ {k:'Lucene 提交点',b:'segments_N = gen 7',a:'仍是 gen 7'},
+ {k:'translog.ckp',b:'generation=9, offset 已 fsync',a:'保留，原子写入'},
+ {k:'translog-9.tlog',b:'含两条 Index 记录',a:'完好，可顺序扫'},
+ {k:'localCheckpoint',b:'= 41',a:'= 41（来自提交点）'}
+];
+var AFTER=[
+ [{v:'两条文档在内存，尚未 refresh',c:''},{v:'gen 7，落后于 translog',c:''},{v:'路标完好',c:''},{v:'两条记录待重放',c:''},{v:'= 41',c:''}],
+ [{v:'已丢失 → 文档暂时不可见',c:'chg'},{v:'仍是 gen 7',c:''},{v:'从检查点恢复 generation=9',c:'chg'},{v:'按 readRecordBody 解码',c:'chg'},{v:'从 42 开始重放',c:'chg'}],
+ [{v:'重放文档重新进入内存',c:'chg'},{v:'flush 后前进到 gen 8',c:'chg'},{v:'滚到 generation=10',c:'chg'},{v:'旧代被 trimUnreferencedReaders 回收',c:'chg'},{v:'追平到 43',c:'chg'}]
+];
+var TITLES=['崩溃前（对照）','崩溃后重启','重放并 flush 后'];
+function render(s){var a='',b='';ROWS.forEach(function(r,i){b+='<div class="row"><span class="k">'+r.k+'</span> · <span class="v">'+r.b+'</span></div>';a+='<div class="row '+(AFTER[s][i].c)+'"><span class="k">'+r.k+'</span> · <span class="v">'+AFTER[s][i].v+'</span></div>'});document.getElementById('before').innerHTML=b;document.getElementById('afterTitle').textContent=TITLES[s];document.getElementById('after').innerHTML=a;document.getElementById('detail').textContent=TITLES[s]+'：'+['请求已同步返回，但段还没提交。','内存清空，提交点落后；translog 的 ckp 与 tlog 完好无损。','从 localCheckpoint+1 重放，flush 固化成新提交点，追平后回收旧代。'][s]}
+[].forEach.call(document.querySelectorAll('button'),function(x){x.addEventListener('click',function(){var s=+x.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(y){y.classList.toggle('on',y===x)});render(s)})});
+render(0);window.__viz={states:3,set:render};
+</script>
+</body>
+</html>

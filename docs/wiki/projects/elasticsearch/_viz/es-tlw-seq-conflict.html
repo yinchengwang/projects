@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES translog 序号冲突分支</title>
+<!-- viz: project=elasticsearch feature=translog-writer-append
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#assertNoSeqNumberConflict
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#seenSequenceNumbers
+     source: server/src/main/java/org/elasticsearch/index/seqno/SequenceNumbers.java#UNASSIGNED_SEQ_NO
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--ok:#dcefe6;--warn:#f1d7d2;--mid:#f4e6c9}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--ok);font-weight:700}
+.flow{display:flex;flex-wrap:wrap;align-items:stretch;gap:5px}.node{border:1px solid var(--line);border-radius:6px;padding:7px 10px;background:var(--paper);min-width:112px;cursor:pointer;font-size:12px}
+.node:hover{border-color:#6ea58c}.node.on{background:var(--ok);border-color:#6ea58c}.node.w{background:var(--warn);border-color:#c98d80}.node.m{background:var(--mid);border-color:#c7a75f}
+.node .t{font-weight:700}.node .d{color:var(--mut);font-size:11px;margin-top:2px}
+.arrow{align-self:center;color:var(--mut);font-size:14px}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:52px}
+</style>
+</head>
+<body>
+<h2>序号不连续 / 冲突时的处理分支</h2>
+<div class="sub">切换四种情况，看序号如何被更新、重复如何被断言、空洞如何被填补、裁剪如何生效。</div>
+<button class="on" data-s="0">① 首次写 seqNo=42</button><button data-s="1">② 重复同内容</button><button data-s="2">③ 重复不同内容</button><button data-s="3">④ 失败文档 / 裁剪</button>
+<div class="flow" id="flow"></div><div class="detail" id="detail"></div>
+<script>
+var B=[
+ [
+  {c:'',t:'seqNo 进入 addRecord',d:'非 UNASSIGNED_SEQ_NO'},
+  {c:'',t:'seenSequenceNumbers 无记录',d:'断言开启时查 Map'},
+  {c:'m',t:'put(seqNo, data+栈)',d:'捕获 "stack capture previous op"'},
+  {c:'ok',t:'min/max 更新',d:'SequenceNumbers.min / max 范围扩大'},
+  {c:'ok',t:'记录追加成功',d:'返回 Location'}
+ ],
+ [
+  {c:'',t:'相同 seqNo 再次出现',d:'副本重传等场景'},
+  {c:'m',t:'Map 命中，字节相同',d:'previous.v1().equals(data)'},
+  {c:'ok',t:'直接返回 true',d:'视为合法重复，不追加断言失败'},
+  {c:'',t:'记录仍会追加',d:'写入路径不因断言通过而跳过'},
+  {c:'ok',t:'恢复时两条都被读出',d:'重放靠 seqNo 与版本幂等'}
+ ],
+ [
+  {c:'',t:'相同 seqNo 字节不同',d:'Map 命中但内容不一致'},
+  {c:'w',t:'反序列化两条 Operation',d:'readOperation 得到 newOp / prvOp'},
+  {c:'w',t:'类型分派比较',d:'Index→assertSameIndexOperation；Delete→equals；其余→false'},
+  {c:'w',t:'sameOp=false → assert 失败',d:'抛出 AssertionError，附 prvOp/newOp/source'},
+  {c:'m',t:'附第一次写入的栈',d:'Tuple.v2() 定位谁先写了这条序号'}
+ ],
+ [
+  {c:'',t:'文档写失败但有 seqNo',d:'indexResult 非 SUCCESS'},
+  {c:'m',t:'innerNoOp 构造 NoOp',d:'用失败文档的 seqNo 填洞'},
+  {c:'ok',t:'translog.add(NoOp)',d:'恢复时不再出现序号空洞'},
+  {c:'',t:'快照扫描遇 trimmedAboveSeqNo',d:'TranslogSnapshot.next() 判断 seqNo <= 上界'},
+  {c:'w',t:'超出上界则 skippedOperations++',d:'裁剪的操作被跳过，不参与重放'}
+ ]
+];
+var cur=0;
+function render(){var h='';B[cur].forEach(function(n,i){if(i)h+='<span class="arrow">→</span>';h+='<div class="node '+n.c+(i===0?' on':'')+'" data-i="'+i+'"><div class="t">'+n.t+'</div><div class="d">'+n.d+'</div></div>'});document.getElementById('flow').innerHTML=h;document.getElementById('detail').textContent=B[cur][0].d+' ｜ 末态：'+B[cur][4].d}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){cur=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render()})});
+document.getElementById('flow').addEventListener('click',function(e){var n=e.target.closest('.node');if(!n)return;[].forEach.call(document.querySelectorAll('.node'),function(x){x.classList.toggle('on',x===n)});document.getElementById('detail').textContent=B[cur][+n.dataset.i].d});
+render();window.__viz={branches:4,set:function(i){cur=i;render()}};
+</script>
+</body>
+</html>

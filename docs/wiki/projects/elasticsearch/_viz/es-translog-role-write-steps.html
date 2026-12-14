@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES Translog 写入步骤</title>
+<!-- viz: project=elasticsearch feature=translog-role
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#add
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#addRecord
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#syncUpTo
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--ok:#dcefe6;--warn:#f1d7d2;--mid:#f4e6c9}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--ok);font-weight:700}
+.row{display:flex;gap:12px;margin-top:12px}
+.col{flex:1;border:1px solid var(--line);border-radius:7px;padding:11px;background:var(--paper);min-height:150px}
+.col h3{font-size:12px;margin:0 0 8px;color:var(--mut);font-weight:700}
+.st{border:1px solid var(--line);border-radius:6px;padding:7px 9px;margin:5px 0;background:#fff;font-size:12px;opacity:.35;transition:.2s}
+.st.on{opacity:1;background:var(--ok);border-color:#6ea58c}.st.w{background:var(--warn);border-color:#c98d80}.st.m{background:var(--mid);border-color:#c7a75f}
+.st .t{font-weight:700}.st .d{color:var(--mut);font-size:11px;margin-top:2px}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:46px}
+</style>
+</head>
+<body>
+<h2>一次写入：先记日志再进内存</h2>
+<div class="sub">按步推进，看 translog 侧与内存 / Lucene 侧各自的状态变化。最后一步完成 fsync，请求才可安全返回。</div>
+<div>
+<button class="on" data-s="0">① 序列化</button><button data-s="1">② 加锁校验</button><button data-s="2">③ 追加缓冲</button>
+<button data-s="3">④ 摘取缓冲</button><button data-s="4">⑤ fsync + 检查点</button><button data-s="5">⑥ 返回成功</button>
+</div>
+<div class="row">
+<div class="col"><h3>Translog 侧</h3><div id="tl"></div></div>
+<div class="col"><h3>内存 / Lucene 侧</h3><div id="lu"></div></div>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var TL=[
+ {t:'writeHeaderWithSize + CRC',d:'序列化头与 source，算 CRC32，得到 Serialized',c:''},
+ {t:'readLock.lock + 任期校验',d:'ensureOpen；primaryTerm > current 则拒绝',c:''},
+ {t:'writer.addRecord',d:'totalOffset 前进，记录写入 RecyclerBytesStreamOutput buffer',c:''},
+ {t:'pollOpsToWrite',d:'syncUpTo 在 writeLock 内把缓冲摘下',c:'m'},
+ {t:'channel.force + Checkpoint.write',d:'fsync 落到磁盘，写 translog.ckp',c:'w'},
+ {t:'Location 已 durable',d:'persistedSequenceNumbersConsumer 收到本批序号',c:'ok'}
+];
+var LU=[
+ {t:'请求到达',d:'分配 seqNo，形成 Engine.Index',c:''},
+ {t:'indexIntoLucene',d:'文档进入 IndexWriter 内存 buffer',c:''},
+ {t:'尚未 refresh',d:'文档不可搜索；提交点仍是旧的',c:''},
+ {t:'尚未 refresh',d:'内存状态未变',c:'m'},
+ {t:'仍不可搜索',d:'durability 已满足，但可见性要等 refresh',c:'w'},
+ {t:'返回 201',d:'REQUEST 档下确认写入不丢',c:'ok'}
+];
+function render(s){var a='',b='';TL.forEach(function(x,i){a+='<div class="st '+(i===s?x.c:'')+'"><div class="t">'+x.t+'</div><div class="d">'+x.d+'</div></div>'});LU.forEach(function(x,i){b+='<div class="st '+(i===s?x.c:'')+'"><div class="t">'+x.t+'</div><div class="d">'+x.d+'</div></div>'});document.getElementById('tl').innerHTML=a;document.getElementById('lu').innerHTML=b;document.getElementById('detail').textContent='第 '+(s+1)+' 步：'+TL[s].d+' ｜ Lucene：'+LU[s].d}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){var s=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render(s)})});
+render(0);window.__viz={steps:6,set:render};
+</script>
+</body>
+</html>

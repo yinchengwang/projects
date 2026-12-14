@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES 并发追加时间轴</title>
+<!-- viz: project=elasticsearch feature=translog-writer-append
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#addRecord
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#syncUpTo
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogWriter.java#writeLock
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--w:#dbe8f0;--s:#dcefe6;--f:#f4e6c9;--a:#f1d7d2}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--s);font-weight:700}
+.gantt{margin-top:12px;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.lane{display:flex;border-bottom:1px solid var(--line);min-height:38px}.lane:last-child{border-bottom:0}
+.lane .lab{width:120px;flex-shrink:0;padding:8px;background:var(--paper);font-weight:700;font-size:11.5px;border-right:1px solid var(--line)}
+.lane .track{flex:1;display:flex;align-items:center;padding:4px 6px;gap:3px}
+.bar{height:24px;border-radius:4px;padding:4px 7px;font-size:11px;cursor:pointer;white-space:nowrap;border:1px solid var(--line)}
+.bar:hover{box-shadow:0 0 0 2px #6ea58c}.bar.w{background:var(--w)}.bar.s{background:var(--s)}.bar.f{background:var(--f)}.bar.a{background:var(--a)}
+.bar.on{box-shadow:0 0 0 2px #6ea58c;font-weight:700}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:52px}
+.legend{display:flex;flex-wrap:wrap;gap:4px;margin-top:10px}
+.lg{border:1px solid var(--line);border-radius:4px;padding:5px 8px;font-size:11px;background:var(--paper)}
+.lg.w{background:var(--w)}.lg.s{background:var(--s)}.lg.f{background:var(--f)}.lg.a{background:var(--a)}
+</style>
+</head>
+<body>
+<h2>并发写入按序号追加的时间轴</h2>
+<div class="sub">切换视图，看三个线程如何按锁序交错：写线程拿 synchronized(this) 追加，sync 线程按 syncLock → writeLock → this 摘取并刷盘。</div>
+<div>
+<button class="on" data-s="0">① 两条写并发追加</button><button data-s="1">② sync 摘取缓冲</button><button data-s="2">③ 背压触发强制刷写</button>
+</div>
+<div class="gantt" id="gantt"></div>
+<div class="legend" id="legend"></div>
+<div class="detail" id="detail"></div>
+<script>
+var V=[
+ [
+  {lab:'写线程 A',bars:[{c:'w',t:'seqNo=41 追加',x:'synchronized(this)：offset=1000 → 1040，buffer 写入 Index 记录'}]},
+  {lab:'写线程 B',bars:[{c:'w',t:'seqNo=42 追加',x:'synchronized(this)：等 A 释放后 offset=1040 → 1075，buffer 写入 Delete 记录'}]},
+  {lab:'sync 线程',bars:[{c:'s',t:'等待',x:'此时 syncNeeded() 可能为 true，但写线程持有 this，sync 按锁序排队'}]},
+  {lab:'文件 channel',bars:[{c:'a',t:'未变化',x:'add 不直接写 channel，数据仍在 RecyclerBytesStreamOutput 缓冲里'}]}
+ ],
+ [
+  {lab:'写线程 A/B',bars:[{c:'w',t:'继续追加',x:'sync 线程还没拿到 this，写线程可以继续追加新记录'}]},
+  {lab:'sync 线程',bars:[{c:'s',t:'syncLock',x:'① 拿 syncLock（普通 Object 监视器）'},
+                          {c:'s',t:'writeLock',x:'② 拿 ReleasableLock(ReentrantLock)'},
+                          {c:'s',t:'synchronized(this)',x:'③ 拿 this；getCheckpoint() + pollOpsToWrite() 摘下缓冲'}]},
+  {lab:'文件 channel',bars:[{c:'f',t:'writeAndReleaseOps',x:'在 writeLock 内把摘下的字节写入 FileChannel，断言 position == checkpointToSync.offset'}]},
+  {lab:'sync 线程',bars:[{c:'f',t:'force + ckp 写',x:'释放锁后 channel.force(false)，再 Checkpoint.write；最后更新 lastSyncedCheckpoint'}]}
+ ],
+ [
+  {lab:'写线程 A',bars:[{c:'a',t:'bufferedBytes >= 1MB',x:'addRecord 入口发现积压已达 forceWriteThreshold'}]},
+  {lab:'写线程 A',bars:[{c:'a',t:'tryAcquire writeLock',x:'未达 4×阈值时用 tryAcquire：拿到就刷，拿不到跳过，不阻塞前台'}]},
+  {lab:'写线程 B',bars:[{c:'w',t:'继续追加',x:'新记录写进刚懒创建的新 buffer，与待刷缓冲完全分离'}]},
+  {lab:'文件 channel',bars:[{c:'f',t:'刷旧缓冲',x:'writeBufferedOps 把摘下的旧缓冲写入 channel；内存有上界，写入不停顿'}]}
+ ]
+];
+var cur=0;
+function render(){var h='';var all=[];V[cur].forEach(function(l){h+='<div class="lane"><div class="lab">'+l.lab+'</div><div class="track">';l.bars.forEach(function(b){h+='<div class="bar '+b.c+'" data-x="'+b.x+'">'+b.t+'</div>';all.push(b)});h+='</div></div>'});document.getElementById('gantt').innerHTML=h;var lg='';all.forEach(function(b){lg+='<div class="lg '+b.c+'">'+b.t+'</div>'});document.getElementById('legend').innerHTML=lg;document.getElementById('detail').textContent=V[cur][0].bars[0].x}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){cur=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render()})});
+document.getElementById('gantt').addEventListener('click',function(e){var n=e.target.closest('.bar');if(!n)return;[].forEach.call(document.querySelectorAll('.bar'),function(x){x.classList.toggle('on',x===n)});document.getElementById('detail').textContent=n.dataset.x});
+render();window.__viz={views:3,set:function(i){cur=i;render()}};
+</script>
+</body>
+</html>
