@@ -55,6 +55,7 @@ refs:
 - **v2 新增**：[`f04-neighbor-selector.md`](f04-neighbor-selector.md) —— keep_closest_t 最近优先与 keep_diverse_t 相对邻域剪枝、长边保留与补边
 - **v2 新增**：[`f05-batch-transaction.md`](f05-batch-transaction.md) —— insert 批量事务：一次发放整段 ID、逐条接线不发布、按序等轮后一次水印推整批可见
 - **v2 新增**：[`f06-visibility-watermark.md`](f06-visibility-watermark.md) —— 可见性水印：size 一次原子加载即切面，游走与键表共用同一边界
+- **v2 新增**：[`f07-synchronization-contract.md`](f07-synchronization-contract.md) —— 同步契约：concurrent/immutable/exclusive 三档编译期裁剪锁与原子，共享互斥量快照认证违背即返回 contended_k
 
 ## 关键取舍
 
