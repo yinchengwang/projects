@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SQ 逐维编码推进</title>
+<!-- viz: project=diskann feature=sq-scale-shift
+     source: diskann-quantization/src/scalar/quantizer.rs#compress
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--slot:#cfe0f5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:6px}
+.cell{flex:1;border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:6px;text-align:center;font:11px Consolas,monospace}
+.cell.head{font-weight:700;background:var(--slot)}
+.cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+.cell .sm{display:block;font-size:9.5px;color:#7a8c89}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.formula{margin-top:8px;font:11px Consolas,monospace;color:#456; background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一个向量从原始浮点到整数码的六步推进</h2>
+<div class="sub">示例：4 维，scale=8、shift=[46,-24,-4,-4]、x=[52,-19,0.6,-0.6]、8 位。点“下一步”逐维看缩放→平移→取整。</div>
+<div id="grid"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var DIM=["维 0","维 1","维 2","维 3"];
+var X=[52.0,-19.0,0.6,-0.6], SH=[46.0,-24.0,-4.0,-4.0];
+var CODE=[191,159,148,108];
+var STEPS=[
+ {title:"① 取参数与维度",body:"compress 先取 len = shift.len()，断言 from.len() == into.len() == len。步长由 bit_scale::<NBITS>() / scale 算出，8 位时分母是 255。"},
+ {title:"② 取输入与平移，逐维减",body:"对维 i 取 f = x[i] 与 s = shift[i]，算 (f − s)。维 0：52 − 46 = 6；维 1：−19 − (−24) = 5。这一步把数据搬到以 0 为中心。"},
+ {title:"③ 乘步长倒数",body:"乘 inverse_scale = 255 / 8 = 31.875。维 0：6 × 31.875 = 191.25；维 1：5 × 31.875 = 159.375。大方差维占的码区间更满。"},
+ {title:"④ clamp 到无符号域",body:"Unsigned::domain_const::<8>() = [0,255]。只在越界时截断；本例各维都在域内。先 clamp 再 round，保证取整后仍在域内。"},
+ {title:"⑤ round 成整数码",body:"round 后写入码值：维 0=191、维 1=159、维 2=148、维 3=108。NaN 会全程传播并被报告 InputContainsNaN；无穷值在这里被 clamp。"},
+ {title:"⑥ 写位切片与补偿回调",body:"set_unchecked(i, code as u8) 把码写进位切片。走 CompensatedVector 路径时回调同时累积 dot = <code, shift>，末尾存成 Compensation(scale × inverse_bit_scale × dot) 供内积求距。"}
+];
+var grid=document.getElementById("grid");
+function cell(txt,sm){var d=document.createElement("div");d.className="cell";d.innerHTML=txt+(sm?'<span class="sm">'+sm+'</span>':'');return d;}
+var rows=[];
+function addRow(label,vals,sm){
+  var r=document.createElement("div");r.className="row";
+  var h=document.createElement("div");h.className="cell head";h.textContent=label;r.appendChild(h);
+  vals.forEach(function(v){r.appendChild(cell(v,sm));});
+  grid.appendChild(r);rows.push(r);
+}
+addRow("x（原值）",X.map(String));
+addRow("shift",SH.map(String));
+addRow("f − s",X.map(function(x,i){return (x-SH[i]).toFixed(2);}));
+addRow("× 31.875",X.map(function(x,i){return ((x-SH[i])*31.875).toFixed(2);}));
+addRow("code",CODE.map(String));
+var cur=0;
+function render(){
+  rows.forEach(function(r){Array.prototype.forEach.call(r.children,function(c,i){if(i>0)c.classList.remove("hot");});});
+  var hi=Math.min(cur,4);
+  rows.forEach(function(r,ri){var c=r.children[hi+1];if(c)c.classList.add("hot");});
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="formula">code = round(clamp((x − shift) × (2^n − 1) / scale, 0, 2^n − 1))</div>';
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

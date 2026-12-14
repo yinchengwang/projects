@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SQ 量化器字段布局</title>
+<!-- viz: project=diskann feature=sq-scale-shift
+     source: diskann-quantization/src/scalar/quantizer.rs#ScalarQuantizer
+     kind: struct-layout -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+.fld{transition:opacity .2s}.fld.dim{opacity:.18}.fld.hot rect{stroke:#d0604f;stroke-width:3}
+.fld rect{fill:#fff;stroke:#9aaca9;stroke-width:1.4;rx:5}
+.fld .name{font:12px Consolas,monospace;fill:#123f39;font-weight:700}
+.fld .ty{font:10.5px Consolas,monospace;fill:#7a8c89}
+.fld .desc{font:10.5px "Segoe UI","Microsoft YaHei",sans-serif;fill:#455e5a}
+.controls{display:flex;gap:8px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px}
+.explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>ScalarQuantizer 的四个字段</h2>
+<div class="sub">scale 是全宽而非步长；shift 是逐维向量；shift_square_norm 是构造时预计算的内积；mean_norm 仅供查询重缩放。</div>
+<svg viewBox="0 0 980 400" role="img" aria-label="ScalarQuantizer 字段布局">
+  <g class="fld" id="f0"><rect x="40" y="30" width="900" height="72"/><text class="name" x="60" y="55">scale: f32</text><text class="ty" x="60" y="75">dyn = 2 × S × max_std</text><text class="desc" x="60" y="93">全动态范围；步长 a = scale / (2^n − 1)，由 compress 现算</text></g>
+  <g class="fld" id="f1"><rect x="40" y="116" width="900" height="72"/><text class="name" x="60" y="141">shift: Vec&lt;f32&gt;</text><text class="ty" x="60" y="161">length = dim</text><text class="desc" x="60" y="179">逐维平移 B[i] = mean[i] − S × max_std；把每维搬进无符号区间</text></g>
+  <g class="fld" id="f2"><rect x="40" y="202" width="900" height="72"/><text class="name" x="60" y="227">shift_square_norm: f32</text><text class="ty" x="60" y="247">&lt;shift, shift&gt;</text><text class="desc" x="60" y="265">new() 构造时算好；CompensatedIP 的常量项 &lt;B,B&gt;</text></g>
+  <g class="fld" id="f3"><rect x="40" y="288" width="900" height="72"/><text class="name" x="60" y="313">mean_norm: Option&lt;f32&gt;</text><text class="ty" x="60" y="333">Some(训练平均范数) | None</text><text class="desc" x="60" y="351">仅为 rescale 查询向量用；训练产出一定带 Some</text></g>
+</svg>
+<div class="controls">
+  <button type="button" id="all" class="primary">全部字段</button>
+  <button type="button" id="b0">看 scale</button>
+  <button type="button" id="b1">看 shift</button>
+  <button type="button" id="b2">看 shift_square_norm</button>
+  <button type="button" id="b3">看 mean_norm</button>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var T=[
+ {id:"f0",title:"scale：全动态范围",body:"train 算 scale = 2 × standard_deviations × max_std。编码步长 a 由 bit_scale::<NBITS>() 现算，所以同一份参数能编成不同位数。"},
+ {id:"f1",title:"shift：逐维平移向量",body:"shift[i] = mean[i] − p，p = S × max_std。逐维减均值把各维质心拉回 0，再减 p 把区间左端搬到 0，对齐无符号整数起点。dim() 返回它的长度。"},
+ {id:"f2",title:"shift_square_norm：预计算常量",body:"ScalarQuantizer::new 里用 InnerProduct::evaluate(shift, shift) 算出。f14 的内积补偿公式把 <B,B> 当作常量项，求距时不再做 O(d) 自内积。"},
+ {id:"f3",title:"mean_norm：查询侧旋钮",body:"训练时 compute_means_and_average_norm 顺手算出每行范数的平均。rescale() 拿它把查询向量拉到训练集范数，只对内积/余弦有用；None 时返回 MeanNormMissing。"}
+];
+function show(mode){
+  ["f0","f1","f2","f3"].forEach(function(id){
+    var g=document.getElementById(id);g.classList.remove("dim","hot");
+    if(mode!=="all"){if(id===mode)g.classList.add("hot");else g.classList.add("dim");}
+  });
+  var t=mode==="all"?null:T.filter(function(x){return x.id===mode;})[0];
+  document.getElementById("explain").innerHTML='<div class="title">'+(t?t.title:"四个字段各司其职")+'</div><div class="body">'+(t?t.body:"scale 定范围、shift 定平移、shift_square_norm 定补偿常量、mean_norm 定查询重缩放。点击字段看细节。")+'</div>';
+}
+["all","b0","b1","b2","b3"].forEach(function(id){
+  document.getElementById(id).addEventListener("click",function(){show(id==="all"?"all":"f"+id[1]);});
+});
+show("all");
+window.__viz={mode:"all",set:function(m){show(m=="all"?"all":"f"+m[1]);this.mode=m;},get:function(){return this.mode;}};
+</script>
+</body>
+</html>

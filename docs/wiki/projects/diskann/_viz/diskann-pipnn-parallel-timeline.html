@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PiPNN 并行时间轴</title>
+<!-- viz: project=diskann feature=pipnn-overlap-leaves
+     source: diskann/src/graph/pipnn/partitioning.rs#partition
+     kind: timeline-gantt -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .bar{transition:opacity .2s}
+  .bar rect{stroke-width:1.2;rx:3}
+  .bar.dim{opacity:.14}
+  .bar.hot rect{stroke:#d0604f;stroke-width:3}
+  .bar text{font:10px "Segoe UI","Microsoft YaHei",sans-serif;fill:#123f39;dominant-baseline:middle}
+  .axis text{font:10px Consolas,monospace;fill:#7a8c89}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>叶内构建彼此独立，只有最后剪枝是全局同步点</h2>
+<div class="sub">同层簇并行、簇内条纹并行、叶任务并行；点击高亮每一组，看并行度如何受叶数/簇数限制。</div>
+<svg viewBox="0 0 980 420" role="img" aria-label="多个叶子内核并行构建的重叠时间轴">
+  <g class="axis">
+    <text x="40" y="28">时间 →</text>
+    <text x="40" y="60">切叶 L0</text><text x="40" y="105">切叶 L1</text>
+    <text x="40" y="150">条纹</text><text x="40" y="195">叶构建</text>
+    <text x="40" y="240">候选合并</text><text x="40" y="285">剪枝</text>
+  </g>
+  <g id="bars"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="all" class="primary">全部</button>
+  <button type="button" id="split">高亮切叶并行</button>
+  <button type="button" id="leaf">高亮叶构建</button>
+  <button type="button" id="prune">高亮剪枝同步</button>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var BARS=[
+ {id:"s0a",g:"split",x:110,y:42,w:260,h:24,c:"#8ec1e8",t:"cluster A"},
+ {id:"s0b",g:"split",x:110,y:42,w:260,h:24,c:"#8ec1e8",t:"cluster B"},
+ {id:"s0c",g:"split",x:110,y:42,w:260,h:24,c:"#8ec1e8",t:"cluster C"},
+ {id:"s1a",g:"split",x:380,y:87,w:260,h:24,c:"#6fa8d8",t:"child A1"},
+ {id:"s1b",g:"split",x:380,y:87,w:260,h:24,c:"#6fa8d8",t:"child A2"},
+ {id:"s1c",g:"split",x:380,y:87,w:260,h:24,c:"#6fa8d8",t:"child B1"},
+ {id:"st1",g:"split",x:650,y:132,w:80,h:24,c:"#bcd8ef",t:"stripe"},
+ {id:"st2",g:"split",x:735,y:132,w:80,h:24,c:"#bcd8ef",t:"stripe"},
+ {id:"st3",g:"split",x:820,y:132,w:80,h:24,c:"#bcd8ef",t:"stripe"},
+ {id:"lf1",g:"leaf",x:660,y:177,w:120,h:24,c:"#f0c989",t:"leaf a"},
+ {id:"lf2",g:"leaf",x:660,y:177,w:120,h:24,c:"#f0c989",t:"leaf b"},
+ {id:"lf3",g:"leaf",x:660,y:177,w:120,h:24,c:"#f0c989",t:"leaf c"},
+ {id:"lf4",g:"leaf",x:790,y:177,w:120,h:24,c:"#f0c989",t:"leaf d"},
+ {id:"mg",g:"merge",x:915,y:222,w:50,h:24,c:"#c7d6d3",t:"合并"},
+ {id:"pr1",g:"prune",x:400,y:267,w:120,h:24,c:"#d6e9c9",t:"point 0..m"},
+ {id:"pr2",g:"prune",x:525,y:267,w:120,h:24,c:"#d6e9c9",t:"point m..2m"},
+ {id:"pr3",g:"prune",x:650,y:267,w:120,h:24,c:"#d6e9c9",t:"point 2m..n"}
+];
+var bg=document.getElementById("bars"),rows={split:42,leaf:177,merge:222,prune:267},yoff={split:0,leaf:0,merge:0,prune:0};
+BARS.forEach(function(b){
+  var y=b.y;
+  if(b.id==="s0b")y=b.y+0; // overlap intentionally shown stacked via opacity
+  var g=document.createElementNS("http://www.w3.org/2000/svg","g");
+  g.setAttribute("class","bar");g.setAttribute("data-g",b.g);g.setAttribute("data-id",b.id);
+  var r=document.createElementNS("http://www.w3.org/2000/svg","rect");
+  r.setAttribute("x",b.x);r.setAttribute("y",y);r.setAttribute("width",b.w);r.setAttribute("height",b.h);
+  r.setAttribute("fill",b.c);r.setAttribute("fill-opacity","0.45");r.setAttribute("stroke",b.c);
+  var t=document.createElementNS("http://www.w3.org/2000/svg","text");
+  t.setAttribute("x",b.x+6);t.setAttribute("y",y+b.h/2+1);t.textContent=b.t;
+  g.appendChild(r);g.appendChild(t);bg.appendChild(g);
+});
+function show(mode){
+  Array.prototype.forEach.call(bg.children,function(g){
+    g.classList.remove("dim","hot");
+    if(mode!=="all"){ if(g.getAttribute("data-g")===mode)g.classList.add("hot"); else g.classList.add("dim"); }
+  });
+  var txt={
+    all:"三段流水线：先切叶，再叶内取近邻，最后统一剪枝。段内并行，段间才需要合并/移交。",
+    split:"同层各簇并行分裂（into_par_iter），簇内 256 点条纹也并行；对象池只在借还时加锁。并行度受簇数限制。",
+    leaf:"叶任务并行：每个叶 gather、top-k 独立进行；候选按点加锁合并。并行度受叶数限制，叶越多越能铺满核。",
+    prune:"剪枝逐点并行且是最后的全局同步点：所有候选必须先合并完才能剪。剪完得到最终图，无需再回填反向边。"
+  }[mode];
+  document.getElementById("explain").innerHTML='<div class="title">'+({all:"全部阶段",split:"切叶并行",leaf:"叶构建并行",prune:"剪枝同步"}[mode])+'</div><div class="body">'+txt+'</div>';
+}
+document.getElementById("all").addEventListener("click",function(){show("all");});
+document.getElementById("split").addEventListener("click",function(){show("split");});
+document.getElementById("leaf").addEventListener("click",function(){show("leaf");});
+document.getElementById("prune").addEventListener("click",function(){show("prune");});
+show("all");
+window.__viz={mode:"all",set:function(m){show(m);this.mode=m;},get:function(){return this.mode;}};
+</script>
+</body>
+</html>

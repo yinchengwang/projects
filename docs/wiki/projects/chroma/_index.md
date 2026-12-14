@@ -77,6 +77,8 @@ refs:
 
 - **v2 新增**：[`f17-wal3-garbage-collector.md`](f17-wal3-garbage-collector.md) —— GarbageCollector 四阶段回收：游标最小值圈定可删片段，Garbage 计划落盘 gc/GARBAGE，GarbageCollectionState 令牌绑定 ETag，phase 3 校验世代后按批删除，UUID 孤儿靠宽限期保护
 
+- **v2 新增**：[`f18-exponential-backoff.md`](f18-exponential-backoff.md) —— 退避窗口按 elapsed × 吞吐/余量 × 随机比率计算，用吞吐余量补偿停机损失；next_capped 封顶复制写入，GC 删除另设 600 秒双上限，随机采样打散重试时刻防风暴
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PiPNN 三段推进</title>
+<!-- viz: project=diskann feature=pipnn-overlap-leaves
+     source: diskann/src/graph/pipnn/mod.rs#build
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--s1:#cfe0f5;--s2:#f5dfbf;--s3:#d7ecd6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .track{display:flex;gap:8px}
+  .seg{flex:1;min-height:150px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px;transition:background .2s,box-shadow .2s;cursor:pointer}
+  .seg.s1{background:var(--s1)}.seg.s2{background:var(--s2)}.seg.s3{background:var(--s3)}
+  .seg.hot{box-shadow:inset 0 0 0 3px var(--hot-line)}
+  .seg .lab{font-weight:700;font-size:12px;color:#123f39}
+  .seg .fn{font:10px Consolas,monospace;color:#5d716e;display:block;margin:4px 0 8px}
+  .seg .rows{font-size:11px;line-height:1.9;color:#2c4a44}
+  .seg .rows b{color:#14705a}
+  .arrow{display:flex;align-items:center;color:var(--muted);font-size:18px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>切叶 → 叶内近邻 → 统一剪枝：三段独占上一步输出</h2>
+<div class="sub">每段整批并行，段间按值移交并释放上一步内存。点“下一步”看六步推进，关注每一步的并行边界。</div>
+<div class="track">
+  <div class="seg s1" id="s1"><div class="lab">① 切叶</div><span class="fn">partition()</div><div class="rows">同层簇并行<br>簇内条纹并行<br>产出 <b>leaves</b></div></div>
+  <div class="arrow">→</div>
+  <div class="seg s2" id="s2"><div class="lab">② 叶内近邻</div><span class="fn">build_leaf_candidates()</span><div class="rows">叶任务并行<br>候选双向对称<br>产出 <b>candidates</b></div></div>
+  <div class="arrow">→</div>
+  <div class="seg s3" id="s3"><div class="lab">③ 统一剪枝</div><span class="fn">prune_overfull()</span><div class="rows">逐点并行<br>共享 RobustPrune<br>产出 <b>graph</b></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {seg:"s1",title:"① 数据集校验与建叶",body:"build() 先查 nrows/dimensions/u32 上限，再取 kernels；nrows<=c_max 时整个数据集直接当一个叶。"},
+ {seg:"s1",title:"② 递归切叶（并行）",body:"每层 pending 簇 into_par_iter 并行分裂，每簇按 seed 采样 leader，每点加入最近 fanout 个 leader 的子簇；叶表按父序收集。"},
+ {seg:"s1",title:"③ 条纹缓冲复用",body:"每条纹 256 点（测试 8），从 ObjectPool 借 StripeBuffers；借还时短暂加锁、数值计算不持锁。max_depth 后仍过大的簇按点序切叶并告警。"},
+ {seg:"s2",title:"④ 叶内 top-k（并行）",body:"leaves.into_par_iter() 每叶自带 LeafBuffers：gather→select_leaf_neighbors 选 leaf_k 近邻；NaN/无穷空槽跳过，不自连。"},
+ {seg:"s2",title:"⑤ 双向候选与逐点加锁",body:"每对选中边写进两端候选表；每个点一把 Mutex，叶任务先把边按点分组再每点锁一次。候选表无序无重复，排序推迟到剪枝。"},
+ {seg:"s3",title:"⑥ 统一 RobustPrune（并行）",body:"prune_overfull 逐点并行：未超 degree 原样通过；超了按 max_occlusion_size 截断排序，调共享 robust_prune，resize/finish 定长回填。叶表此时已释放。"}
+];
+var cur=0;
+function render(){
+  ["s1","s2","s3"].forEach(function(id){document.getElementById(id).classList.remove("hot");});
+  var s=STEPS[cur];document.getElementById(s.seg).classList.add("hot");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

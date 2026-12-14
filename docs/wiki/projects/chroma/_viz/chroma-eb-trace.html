@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Garbage::load 的退避轨迹</title>
+<!-- viz: project=chroma feature=exponential-backoff
+     source: rust/wal3/src/gc.rs#load
+     source: rust/wal3/src/backoff.rs#next
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--ok:#4f9d78;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge.done{stroke:var(--accent);stroke-width:1.8}
+  .box rect{fill:#eef4f2;stroke:#9cc7b7;stroke-width:1.2}
+  .box.hot rect{fill:#f8dfd7;stroke:var(--hot);stroke-width:2.2}
+  .box.done rect{fill:#d8ecdf;stroke:var(--ok);stroke-width:1.6}
+  .box text{font-size:10px;fill:#1b3f39}
+  .elabel{font-size:9px;fill:#6f837f}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>一次限流错误从 Garbage::load 走到 sleep 的实际轨迹</h2>
+<div class="sub">点下一步看请求走过哪些点、跳过哪些点。红色=当前跳，绿色=已走过。"跳过"的点意味着这一步根本没执行。</div>
+<svg id="chart" width="760" height="230" viewBox="0 0 760 230" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var N=[
+ {id:"read",x:14,y:80,w:112,h:42,t:"read_json_file"},
+ {id:"ok",x:148,y:14,w:100,h:40,t:"Ok → 返回垃圾"},
+ {id:"notfound",x:148,y:80,w:100,h:40,t:"NotFound → None"},
+ {id:"err",x:148,y:150,w:100,h:40,t:"其他 StorageError"},
+ {id:"next",x:282,y:150,w:100,h:40,t:"exp_backoff.next()"},
+ {id:"sleep",x:412,y:150,w:100,h:40,t:"sleep(backoff)"},
+ {id:"retry",x:542,y:150,w:94,h:40,t:"retries += 1"},
+ {id:"give",x:660,y:150,w:86,h:40,t:"超过3次→Err"}
+];
+var E=[
+ {f:"read",t:"ok",l:"成功",steps:[0]},
+ {f:"read",t:"notfound",l:"无文件",steps:[0]},
+ {f:"read",t:"err",l:"限流",steps:[0,1,2,3]},
+ {f:"err",t:"next",l:"可恢复",steps:[1,2,3]},
+ {f:"next",t:"sleep",l:"Duration",steps:[2,3]},
+ {f:"sleep",t:"retry",l:"",steps:[2,3]},
+ {f:"retry",t:"err",l:"再读一次",steps:[2,3]},
+ {f:"retry",t:"give",l:">3",steps:[3]}
+];
+function byId(id){return N.filter(function(n){return n.id===id;})[0];}
+function draw(){var s=['<svg width="760" height="230" viewBox="0 0 760 230" xmlns="http://www.w3.org/2000/svg">'];
+ E.forEach(function(e){var hot=e.steps.indexOf(cur)>=0,done=e.steps.indexOf(cur)>0;
+  var a=byId(e.f),b=byId(e.t),f={x:a.x+a.w,y:a.y+a.h/2},t={x:b.x,y:b.y+b.h/2};
+  if(e.f==="retry"&&e.t==="err"){f={x:a.x+a.w/2,y:a.y};t={x:b.x+b.w/2,y:b.y+b.h};}
+  if(e.f==="retry"&&e.t==="give"){f={x:a.x+a.w,y:a.y+a.h/2};t={x:b.x,y:b.y+b.h/2};}
+  s.push('<line class="edge'+(hot?(done?' done':' hot'):'')+'" x1="'+f.x+'" y1="'+f.y+'" x2="'+t.x+'" y2="'+t.y+'"/>');
+  if(e.l)s.push('<text class="elabel" x="'+((f.x+t.x)/2)+'" y="'+((f.y+t.y)/2-3)+'">'+e.l+'</text>');});
+ N.forEach(function(n){var hot=false,done=false;
+  E.forEach(function(e){if(e.steps.indexOf(cur)>=0){if(e.f===n.id||e.t===n.id){if(e.steps.indexOf(cur)>0)done=true;else hot=true;}}});
+  var cls=hot?'box hot':(done?'box done':'box');
+  s.push('<g class="'+cls+'"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"/><text x="'+(n.x+6)+'" y="'+(n.y+25)+'">'+n.t+'</text></g>');});
+ s.push('</svg>');document.getElementById("chart").innerHTML=s.join("");document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===3;}
+var T=[
+ ["① 读文件失败","Garbage::load 调 read_json_file 返回 StorageError（如 429 限流）。若成功则直接返回垃圾，若 NotFound 则返回 None——这两条支路此刻都没走。"],
+ ["② 判断可恢复并取等待","非 NotFound 的错误进入退避分支。构造好的 exp_backoff 调 next()：按 elapsed × 吞吐/余量 × 随机比率算出本次 Duration。"],
+ ["③ sleep 后重试","tokio::time::sleep 等完，retries 加一，回到 read_json_file 再读一次。注意 start 没有重置——第二次 next() 的窗口从退避器构造时刻算起，更长。"],
+ ["④ 超过三次返回错误","若重试计数超过 3，直接返回原错误。有限重试避免无限挂住；上层可以据此决定是否重启整轮 GC，而 Garbage::load 自身不做业务决策。"]
+];
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}});
+document.getElementById("next").addEventListener("click",function(){if(cur<3){cur++;draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}});
+draw();document.getElementById("explain").innerHTML='<div class="t">'+T[0][0]+'</div>'+T[0][1];
+window.__viz={steps:4,go:function(i){cur=Math.max(0,Math.min(3,i));draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}};
+</script>
+</body>
+</html>

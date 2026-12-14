@@ -93,6 +93,12 @@ refs:
 
 - **v2 新增**：[`f11-inner-product-occluding-prune.md`](f11-inner-product-occluding-prune.md) —— 内积遮挡剪枝变体：PruneKind 按度量分流，内积走相似度倍数比较，余弦归一化仍走距离比
 
+- **v2 新增**：[`f12-pipnn-overlap-leaves.md`](f12-pipnn-overlap-leaves.md) —— PiPNN 无搜索建图：重叠叶子并行成图，叶内取近邻后统一 RobustPrune 剪枝
+
+- **v2 新增**：[`f13-sq-scale-shift.md`](f13-sq-scale-shift.md) —— 标量量化 SQ 的缩放平移：逐维平移搬进无符号区间，全局步长统一尺度
+
+- **v2 新增**：[`f14-sq-compensated-distance.md`](f14-sq-compensated-distance.md) —— 补偿距离：内积靠预存补偿项修正，平方距离按 B 相消只需乘 a²
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。
