@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四种 Distance 的方向对照矩阵</title>
+<!-- viz: project=qdrant feature=vector-params
+     source: lib/segment/src/types.rs#Distance
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --large:#d8ecdf;--largeline:#5f9f83;--small:#fdf0dd;--smallline:#c9945f;
+    --same:#eef2f4;--sameline:#a9bcc2;--hot:#176b55;--warn:#b4593f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px;width:100%;table-layout:fixed}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;font-size:10px;line-height:1.35}
+  th.rowh{text-align:left;width:96px;font:11px/1.35 Consolas,monospace;color:#14513f}
+  td{border:1px solid var(--line);padding:5px 6px;vertical-align:top;
+     font:9.5px/1.45 Consolas,monospace;color:#4a605d;word-break:break-word}
+  td.large{background:var(--large);color:#14513f}
+  td.small{background:var(--small);color:#7d5327}
+  td.same{background:var(--same);color:#4a5f66}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700;background:#e7f2ec}
+  tr.row-hot td{font-weight:600}
+
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.large{background:var(--large);border-color:var(--largeline)}
+  .sw.small{background:var(--small);border-color:var(--smallline)}
+  .sw.same{background:var(--same);border-color:var(--sameline)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block;max-width:100%}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>四种 Distance 的方向对照矩阵</h2>
+<div class="sub">每一行是一个度量，每一列是它在流水线上的一站。绿色=越大越好，橙色=越小越好，灰色=与方向无关。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw large"></i>LargeBetter（越大越好）</span>
+  <span><i class="sw small"></i>SmallBetter（越小越好）</span>
+  <span><i class="sw same"></i>恒等 / 无方向</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>看这一列就够</b>：<code>similarity</code> 一列全是「越大越近」——四个度量在引擎内部方向统一，
+  靠的是 Euclid / Manhattan 的 <code>similarity</code> 返回负值。真正的方向分歧只出现在最后一列
+  <code>distance_order</code>，以及第三列 <code>postprocess</code> 的翻正动作上。
+</div>
+
+<script>
+var COLS = [
+  "similarity 返回什么",
+  "preprocess（写入前）",
+  "postprocess（返回前）",
+  "distance_order",
+  "用户看到的 score"
+];
+
+// 每行一个度量；每格 {t:文字, cls:large|small|same}
+var ROWS = [
+  { name: "Cosine", cells: [
+      { t: "复用 DotProductMetric::similarity（裸点积）", cls: "large" },
+      { t: "cosine_preprocess：除以模长；零或已归一化则短路", cls: "large" },
+      { t: "CosineMetric::postprocess → 恒等", cls: "same" },
+      { t: "LargeBetter", cls: "large" },
+      { t: "余弦相似度，越大越像", cls: "large" }
+  ]},
+  { name: "Euclid", cells: [
+      { t: "负的平方距离：-Σ(a-b)²", cls: "large" },
+      { t: "恒等，原样返回", cls: "same" },
+      { t: "score.abs().sqrt() → 真正欧氏距离", cls: "small" },
+      { t: "SmallBetter", cls: "small" },
+      { t: "欧氏距离，越小越近", cls: "small" }
+  ]},
+  { name: "Dot", cells: [
+      { t: "裸点积：Σa·b", cls: "large" },
+      { t: "恒等，原样返回", cls: "same" },
+      { t: "DotProductMetric::postprocess → 恒等", cls: "same" },
+      { t: "LargeBetter", cls: "large" },
+      { t: "点积，越大越像", cls: "large" }
+  ]},
+  { name: "Manhattan", cells: [
+      { t: "负的绝对差之和：-Σ|a-b|", cls: "large" },
+      { t: "恒等，原样返回", cls: "same" },
+      { t: "score.abs() → 真正曼哈顿距离", cls: "small" },
+      { t: "SmallBetter", cls: "small" },
+      { t: "曼哈顿距离，越小越近", cls: "small" }
+  ]}
+];
+
+var STEPS = [
+  { title: "① 起点：similarity 一律「越大越近」",
+    body: "Metric trait 的注释写死了约定：Greater the value - closer the vectors。所以四个度量的 similarity 都必须返回越大越近的数。Dot 与 Cosine 天然如此，Euclid 与 Manhattan 靠加负号做到。",
+    sym: "fn similarity(v1: &[T], v2: &[T]) -> ScoreType", row: -1, col: 0 },
+  { title: "② Cosine 与 Dot 的唯一差别在 preprocess",
+    body: "两者 similarity 完全一样（Cosine 直接复用 Dot 的实现）。差别只有一处：Cosine 在写入前把向量除以模长。所以 Cosine 槽位里存的不是原始向量，是归一化后的向量。",
+    sym: "cosine_preprocess(vector) / fn preprocess(vector: DenseVector) -> DenseVector", row: 0, col: 1 },
+  { title: "③ Euclid 与 Manhattan 的符号翻转",
+    body: "它们的 similarity 返回负值：负平方距离、负绝对差之和。这一步把「距离小」翻译成「数值大」，于是引擎内部的排序、优先级队列、HNSW 图比较全都只需要一种方向。",
+    sym: "-v1.iter().zip(v2).map(|(a, b)| (a - b).powi(2)).sum::<ScoreType>()", row: 1, col: 0 },
+  { title: "④ postprocess 把分数翻回真距离",
+    body: "Euclid 用 score.abs().sqrt() 把负平方距离还原成正的欧氏距离，Manhattan 用 score.abs()。Cosine 与 Dot 的 postprocess 是恒等。后处理只在 QueryEnum::Nearest 上跑——推荐类查询的分数本就越大越好，不需要翻。",
+    sym: "distance.postprocess_score(scored_point.score)", row: 1, col: 2 },
+  { title: "⑤ distance_order 才是方向的真值来源",
+    body: "Cosine 与 Dot 归 LargeBetter，Euclid 与 Manhattan 归 SmallBetter。合并、分组、阈值裁切都拿它分叉。注意它作用在已经 postprocess 过的分数上——所以「引擎内部一种方向、对外两种方向」并不矛盾，是两个不同的阶段。",
+    sym: "match self { Cosine | Dot => Order::LargeBetter, Euclid | Manhattan => Order::SmallBetter }", row: 2, col: 3 }
+];
+
+var cur = 0;
+function clsFor(s, i, j) {
+  var base = ROWS[i].cells[j].cls;
+  if (s.row === i && s.col === j) return base + " cell-hot";
+  if (s.row === i) return base;
+  return base;
+}
+
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th class="rowh">Distance</th>' + COLS.map(function (c, j) {
+    return '<th' + (s.col === j ? ' style="color:#176b55"' : '') + '>' + c + '</th>';
+  }).join("") + '</tr></thead>';
+
+  var body = '<tbody>' + ROWS.map(function (r, i) {
+    var trCls = s.row === i ? ' class="row-hot"' : '';
+    var cells = r.cells.map(function (c, j) {
+      return '<td class="' + clsFor(s, i, j) + '">' + c.t + '</td>';
+    }).join('');
+    return '<tr' + trCls + '><th class="rowh">' + r.name + '</th>' + cells + '</tr>';
+  }).join('') + '</tbody>';
+
+  document.getElementById("grid").innerHTML = head + body;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    (s.sym ? '<div class="sym">' + s.sym + '</div>' : '');
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, cols: COLS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

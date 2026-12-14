@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>维度不符的写入在哪一层被拒</title>
+<!-- viz: project=qdrant feature=vector-params
+     source: lib/segment/src/common/mod.rs#check_named_vectors
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-bad rect{fill:#f8dfd7;stroke:#d0604f;stroke-width:1.4}
+  .n-bad text{font-size:11.5px;fill:#8a3a28;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block;max-width:100%}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>维度不符的写入在哪一层被拒</h2>
+<div class="sub">一次 upsert 走过三道关卡：API 只拦空向量，segment 拦维度，存储层断言永远走不到。</div>
+<svg id="flow" viewBox="0 0 740 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/终端、<b>方框</b>=动作、<b>菱形</b>=判定、<b>红框</b>=拒绝。
+  判定节点的两条出边都标了条件——不标的判定等于没画。
+</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 270, y: 8,   w: 190, h: 38, text: "PUT /collections/x/points" },
+  { id: "api",   kind: "box",  x: 262, y: 66,  w: 206, h: 44, text: "反序列化 + validate", sub: "validate_non_empty_dense" },
+  { id: "zero",  kind: "dec",  x: 268, y: 130, w: 194, h: 58, text: "向量长度是 0？" },
+  { id: "rej0",  kind: "bad",  x: 540, y: 138, w: 176, h: 44, text: "400 ValidationErrors", sub: "dense 不能为空" },
+  { id: "cnv",   kind: "box",  x: 250, y: 208, w: 230, h: 50, text: "check_named_vectors", sub: "lib/segment/src/common/mod.rs" },
+  { id: "dim",   kind: "dec",  x: 262, y: 278, w: 206, h: 60, text: "len == config.size ？" },
+  { id: "rej1",  kind: "bad",  x: 540, y: 288, w: 184, h: 52, text: "WrongVectorDimension", sub: "→ CollectionError::BadInput（400）" },
+  { id: "pre",   kind: "box",  x: 262, y: 358, w: 206, h: 44, text: "vectors.preprocess()", sub: "Cosine 在此归一化" },
+  { id: "store", kind: "box",  x: 262, y: 420, w: 206, h: 42, text: "insert_many 写 chunk", sub: "assert_eq! 不变量断言" }
+];
+
+var EDGES = [
+  { from: "start", to: "api",   label: "",   kind: "normal" },
+  { from: "api",   to: "zero",  label: "",   kind: "normal" },
+  { from: "zero",  to: "rej0",  label: "是",  kind: "no", curve: 26 },
+  { from: "zero",  to: "cnv",   label: "否",  kind: "yes" },
+  { from: "cnv",   to: "dim",   label: "",   kind: "normal" },
+  { from: "dim",   to: "rej1",  label: "否",  kind: "no", curve: 26 },
+  { from: "dim",   to: "pre",   label: "是",  kind: "yes" },
+  { from: "pre",   to: "store", label: "",   kind: "normal" }
+];
+
+var STEPS = [
+  { node: "api", title: "① 入口只做「绝对非法」的检查",
+    body: "REST 反序列化之后跑 validate。这一层能判断的只有与集合配置无关的错：向量长度是否为 0、payload 类型对不对。维度是否等于 768 它判断不了——那要集合配置，而配置不在这层手里。",
+    sym: "validate_non_empty_dense(vector: &[f32])" },
+  { node: "zero", title: "② 为什么空向量必须在 API 层拦",
+    body: "如果放进去，wait=false 的 upsert 会先被静默排队，然后要么在 segment 的维度检查里被丢弃，要么走到断言非零长度的代码上 panic。所以这一道是为「不让服务端崩」而设的，不是为用户体验。",
+    sym: "dense vector must not be empty" },
+  { node: "dim", title: "③ 真正的维度关卡在 check_named_vectors",
+    body: "四条写入路径（upsert_point、insert_new_vectors、replace_all_vectors、update_vectors）都在改存储之前调它。它按名字取到 VectorDataConfig，比较 len 与 size，不等就返回 WrongVectorDimension。名字对不上则更早返回 VectorNameNotExists——两条不同的失败路径。",
+    sym: "if vector.len() != dim { return Err(WrongVectorDimension { expected_dim: dim, received_dim: vector.len() }) }" },
+  { node: "rej1", title: "④ 为什么客户端看到 400 而不是 500",
+    body: "WrongVectorDimension 在 CollectionError 的 From<OperationError> 里被显式映射成 BadInput。这条三行映射是契约：维度错是用户错。同一批被映射成 BadInput 的还有 MalformedVectorBlob 与 MalformedPayloadBlob，理由是坏数据在 replay 时应当被跳过，而不是让恢复陷入崩溃循环。",
+    sym: "OperationError::WrongVectorDimension { .. } => Self::BadInput { description: err.to_string() }" },
+  { node: "store", title: "⑤ 存储层的 assert_eq! 为什么正常路径走不到",
+    body: "insert_many 里有 assert_eq!(vectors.len(), count * config.dim, \"Vector size mismatch\")。它是 assert 而不是 Result——不变量断言，不是用户错误处理。看到它 panic 说明有内部代码绕过了 check_named_vectors，那是 bug。它存在的意义是在写错时立刻炸，而不是把错位数据静默写进 chunk。",
+    sym: "assert_eq!(vectors.len(), count * self.inner.config.dim)" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var hotEdge = {};
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function (e, i) {
+    if (e.from === curNode) hotEdge[i] = true;
+  });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y - 4,
+                           "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var hot = (n.id === curNode);
+    var g = el("g", { "class": "n-" + n.kind + (hot ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 18, y: n.y, width: n.w - 36, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      drawPlainNode(g, n);
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    (s.sym ? '<div class="sym">' + s.sym + '</div>' : '');
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+function drawPlainNode(g, n) {
+  var rx = n.kind === "term" ? 14 : 6;
+  g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: rx }));
+  var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+  g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+  if (n.sub) {
+    g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 15, "text-anchor": "middle",
+                               "font-size": 9, fill: "#5d716e",
+                               "font-family": "Consolas,monospace" }, n.sub));
+  }
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

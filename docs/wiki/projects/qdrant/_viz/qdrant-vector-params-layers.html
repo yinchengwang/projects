@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Collection 的规格分层</title>
+<!-- viz: project=qdrant feature=vector-params
+     source: lib/collection/src/operations/types.rs#VectorParams
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Collection 的规格分层</h2>
+<div class="sub">点任一模块看它的职责边界。核心信息是「点这一层没有规格」——维度与度量只存在于最上面两层。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 依赖只能向上：点不知道规格，规格不知道存储</span>
+  <span class="down">↓ 数据向下投影：VectorParams → VectorDataConfig → 存储</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>为什么画成四层</b>：一份声明要穿过用户面类型、集合元数据、引擎配置三层才落到存储。
+  每一层都只保留自己需要的信息，所以 <code>size</code> 只有一份真值，而 <code>on_disk</code>
+  只活在最上面那一层。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "用户面规格", desc: "API 怎么写、哪些能改", boxes: [
+    { id: "vparams", label: "VectorParams", sub: "size + distance",
+      title: "VectorParams", meta: "L3 · lib/collection/src/operations/types.rs",
+      body: "八个字段，size 与 distance 必填。size 是 NonZeroU64，校验区间 [1, 65536]；distance 是四值枚举。其余字段都是可选的覆盖项。",
+      sym: "size: NonZeroU64 / distance: Distance" },
+    { id: "vconfig", label: "VectorsConfig", sub: "Single | Multi",
+      title: "VectorsConfig", meta: "L3 · serde untagged",
+      body: "untagged 枚举：能解析成 VectorParams 就是 Single，否则试 BTreeMap 的 Multi。Single 的键是常量空字符串 DEFAULT_VECTOR_NAME。",
+      sym: "Single(VectorParams) | Multi(BTreeMap<VectorNameBuf, VectorParams>)" },
+    { id: "vdiff", label: "VectorParamsDiff", sub: "能改什么",
+      title: "VectorParamsDiff", meta: "L3 · PATCH 用的结构",
+      body: "只有 hnsw_config、quantization_config、on_disk、memory 四个字段。没有 size，没有 distance——改维度在类型层面就写不出来。",
+      sym: "hnsw_config / quantization_config / on_disk / memory" }
+  ]},
+  { tag: "L2", name: "集合元数据", desc: "一份声明管住整个集合", boxes: [
+    { id: "cparams", label: "CollectionParams", sub: "vectors + 分片参数",
+      title: "CollectionParams", meta: "L2 · lib/collection/src/config.rs",
+      body: "承载 VectorsConfig，跟 shard_number、replication_factor、payload 配置一起成为集合级参数。它随集合元数据走共识并持久化。",
+      sym: "pub vectors: VectorsConfig" },
+    { id: "todata", label: "to_base_vector_data", sub: "单向投影",
+      title: "to_base_vector_data", meta: "L2 · 语义降解发生在这里",
+      body: "把每个 VectorParams 投影成 VectorDataConfig。index 一律填 Plain，storage_type 从 memory/on_disk 推，datatype 换成 segment 侧类型。",
+      sym: "size.get() as usize / Indexes::Plain {}" },
+    { id: "getdist", label: "get_distance", sub: "度量查询",
+      title: "get_distance", meta: "L2 · 稀疏槽位固定 Dot",
+      body: "按名字取 dense 的 distance；取不到就查 sparse 名字，命中则一律返回 Distance::Dot（稀疏只有点积语义）；两处都没有才报 missing_vector_error。",
+      sym: "Some(params) => Ok(params.distance)" }
+  ]},
+  { tag: "L1", name: "引擎面规格", desc: "持久化到磁盘的那份", boxes: [
+    { id: "vdconfig", label: "VectorDataConfig", sub: "size / distance / 存储",
+      title: "VectorDataConfig", meta: "L1 · lib/segment/src/types.rs",
+      body: "七个字段。check_compatible 只比 size、distance、datatype、multivector_config 四项——注释明写存储类型、索引、量化可以不同。这就是规格的不变式集合。",
+      sym: "check_compatible(&self, other: &Self)" },
+    { id: "vstype", label: "VectorStorageType", sub: "六种存储形态",
+      title: "VectorStorageType", meta: "L1 · appendable_from_memory",
+      body: "Memory、Mmap、ChunkedMmap、InRamChunkedMmap、InRamMmap、GraphInline。用户面的 on_disk 在这里没有对应概念，只有内存位置。",
+      sym: "appendable_from_memory(memory: Memory) -> Self" },
+    { id: "mvcfg", label: "MultiVectorConfig", sub: "comparator",
+      title: "MultiVectorConfig", meta: "L1 · 只有一个字段",
+      body: "comparator: MultiVectorComparator，目前唯一取值 MaxSim（ColBERT 风格）。它是槽位级规则，不进点。",
+      sym: "comparator: MultiVectorComparator" }
+  ]},
+  { tag: "L0", name: "点与存储", desc: "点这一层没有规格", boxes: [
+    { id: "point", label: "PointStruct", sub: "只有数据",
+      title: "PointStruct", meta: "L0 · 不带 size、不带 distance",
+      body: "一条点只带自己的向量数组和 payload。长度是多少由调用方决定，服务端拿它去和 VectorDataConfig.size 比。点自己无法声明维度。",
+      sym: "vectors: NamedVectors + payload" },
+    { id: "chunk", label: "chunked_vectors", sub: "定长切片",
+      title: "chunked_vectors", meta: "L0 · dim 是构造时常量",
+      body: "存储按 dim 做定长切片，insert_many 只需 count * dim 就能算出字节长度。里面那句 assert_eq! 是不变量断言，正常路径走不到。",
+      sym: "assert_eq!(vectors.len(), count * self.inner.config.dim)" },
+    { id: "pre", label: "NamedVectors::preprocess", sub: "按槽位变形",
+      title: "NamedVectors::preprocess", meta: "L0 · 逐槽位按度量",
+      body: "在维度检查之后调用，按每个槽位自己的 VectorDataConfig 做变形：Cosine 槽位归一化，Euclid 槽位原样。同一个点上两个槽位可以有不同的变换。",
+      sym: "distance.preprocess_vector::<T>(vector)" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) {
+  L.boxes.forEach(function (b) { boxes[b.id] = b; });
+});
+
+var curId = "vparams";
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>
