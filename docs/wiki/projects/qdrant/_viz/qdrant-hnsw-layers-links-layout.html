@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GraphLinks 邻居表与入口点存储布局</title>
+<!-- viz: project=qdrant feature=hnsw-layers-overview
+     source: lib/segment/src/index/hnsw_index/graph_links/view.rs#GraphLinksView
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:76px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .blocks{display:flex;gap:6px;margin-top:12px;flex-wrap:wrap}
+  .blk{flex:1;min-width:90px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);
+       padding:8px;font-size:10.5px;color:#5d716e}
+  .blk b{display:block;color:#123f39;font-size:11px;margin-bottom:3px}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>入口点记录与逐层链接表在文件里的排布</h2>
+<div class="sub">点任一字段看它记的是什么。<code>graph.bin</code> 写入口点与建图参数，邻居表单独放链接文件。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+
+<div class="blocks">
+  <div class="blk"><b>graph.bin</b>GraphLayerData：m / m0 / ef_construct / entry_points</div>
+  <div class="blk"><b>links.bin</b>未压缩：扁平 u32 邻居数组 + offsets</div>
+  <div class="blk"><b>links_compressed.bin</b>位压缩邻居字节 + 有序偏移读取器</div>
+  <div class="blk"><b>links_comp_vec.bin</b>压缩邻居 + 内联量化向量</div>
+</div>
+<div class="note">宽度是概念性示意，不是字节精确值。真实字节数随点数与压缩格式变化——不要把这里的比例当成源码常量。</div>
+
+<script>
+var FIELDS = [
+  { name:"m", type:"usize", note:"每层的基础连接数，决定邻居表目标长度。" },
+  { name:"m0", type:"usize", note:"零层的连接数，通常是上层的两倍。" },
+  { name:"ef_construct", type:"usize", note:"建图时插入搜索的宽度，影响邻居质量。" },
+  { name:"entry_points", type:"Cow&lt;EntryPoints&gt;", note:"入口点集合，查询第一步从这里选起点；主列表按 level 排序，备用队列兜底。" },
+  { name:"level_offsets", type:"Vec&lt;u64&gt;", note:"链接视图里的每层偏移数组，标出每个点每层邻居段的起点。" },
+  { name:"neighbors", type:"u32[] / u8[]", note:"邻居 id 序列，按点、按层连续摆放；未压缩为 u32，压缩为位打包字节。" },
+  { name:"reindex", type:"&amp;[PointOffsetType]", note:"链接视图里的点 id 重映射表，用于压缩格式的 id 变换。" }
+];
+var TOTAL = FIELDS.length;
+var row = document.getElementById("row"), detail = document.getElementById("detail");
+FIELDS.forEach(function (f, i) {
+  var cell = document.createElement("div");
+  cell.className = "cell " + (i % 2 ? "field-alt" : "field");
+  cell.style.width = (100/TOTAL) + "%";
+  cell.innerHTML = '<span class="name">'+f.name+'</span><span class="type">'+f.type+'</span>';
+  cell.addEventListener("mouseenter", function(){show(f);});
+  cell.addEventListener("click", function(){show(f);});
+  row.appendChild(cell);
+});
+function show(f) {
+  detail.innerHTML = '<span class="k">'+f.name+'</span><div class="meta">'+f.type+'</div><div>'+f.note+'</div>';
+}
+var ruler = document.getElementById("ruler");
+for (var i = 0; i <= TOTAL; i++) {
+  var t = document.createElement("div"); t.className="tick"; t.style.left=(i/TOTAL*100)+"%"; t.textContent=i;
+  ruler.appendChild(t);
+}
+show(FIELDS[3]);
+window.__viz = { fields: FIELDS };
+</script>
+</body>
+</html>

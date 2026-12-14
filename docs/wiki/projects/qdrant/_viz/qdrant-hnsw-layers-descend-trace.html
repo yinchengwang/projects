@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询逐层下降轨迹</title>
+<!-- viz: project=qdrant feature=hnsw-layers-overview
+     source: lib/segment/src/index/hnsw_index/graph_layers.rs#search_entry
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.enter{background:var(--vis);color:#14513f}
+  .tag.greedy{background:var(--cand);color:#7a5a2a}
+  .tag.push{background:var(--vis);color:#14513f}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>从入口逐层下降到零层的查询轨迹</h2>
+<div class="sub">高层只交换 current 一个点，candidates 始终为空；到零层才展开候选集。</div>
+
+<table>
+  <thead><tr><th>步</th><th>层</th><th>访问点</th><th class="num">similarity</th><th>动作</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>分数越大越近。</b>上层用 <code>score &gt; current.score</code> 判断是否更新；零层用 <code>lower_bound()</code> 提前终止。ef=max(ef, top)。</div>
+
+<script>
+var ROWS = [
+  { step:1, lv:"L2", v:0, s:0.42, act:"enter", tag:"enter", why:"从 EntryPoints 取最高层入口点 0，算一次分数作为 current" },
+  { step:2, lv:"L2→L1", v:0, s:0.42, act:"descend", tag:"greedy", why:"L2 只有点 0，没有更近邻居，沿同一点下降到 L1" },
+  { step:3, lv:"L1", v:3, s:0.61, act:"set current", tag:"greedy", why:"L1 邻居 3 的分数 0.61 > 0.42，更新 current；再看无更近，下降" },
+  { step:4, lv:"L0", v:3, s:0.61, act:"push", tag:"push", why:"search_entry 返回 3 作为零层起点，进 candidates 与 nearest" },
+  { step:5, lv:"L0", v:7, s:0.74, act:"set+push", tag:"push", why:"弹 3 扩邻居，7 更近，同时进 nearest 与 candidates，打 visited" },
+  { step:6, lv:"L0", v:9, s:0.88, act:"set+push", tag:"best", why:"弹 7 扩邻居，9 更近成为当前最优；nearest 现有 3 个" },
+  { step:7, lv:"L0", v:12, s:0.31, act:"skip", tag:"skip", why:"点 12 已访问过，check 命中直接跳过，不打分——防止环路打转" },
+  { step:8, lv:"L0", v:5, s:0.20, act:"break", tag:"skip", why:"堆顶候选 5 分数 0.20 < lower_bound(9)=0.88，提前终止" }
+];
+var CUT = [1, 2, 3, 6, 8];
+var STEPS = [
+  { title:"① 从最高层入口点进入", body:"EntryPoints::get_entry_point 按过滤检查挑出层最高的入口点 0。search_entry 把它构造成 ScoredPointOffset 并算一次分数，这就是高层贪心的 current。", sym:"search_entry(entry_point.point_id, entry_point.level, 0, ...)", cut:1 },
+  { title:"② 顶层无可走就下降", body:"L2 只有点 0，search_entry_on_level 收集邻居为空，changed 保持 false，循环退出。沿 rev_range 从 level 2 降到 level 1，current 仍是点 0。", sym:"for level in rev_range(top_level, target_level)", cut:2 },
+  { title:"③ L1 贪心走到更近点", body:"L1 里点 3 的 similarity 0.61 大于 current 的 0.42，changed 置真、current 更新为 3。下一轮没有更近的邻居，再降一层。注意高层始终只有一个点，没有候选堆。", sym:"if score_point.score > current_point.score { changed = true; ... }", cut:3 },
+  { title:"④ 到零层才建候选集", body:"search_entry 返回 3，search 把它作为 level_entries 传给 search_on_level。SearchContext::with_entries 把 3 标记为已访问并送进 nearest 与 candidates。ef 取 max(ef, top)，保证装得下 top 个结果。", sym:"SearchContext::with_entries(ef, level_entries, &mut visited_list)", cut:4 },
+  { title:"⑤ 零层扩散并被 lower_bound 截断", body:"每轮弹最近候选、扩邻居、批量打分、process_candidate。点 12 已访问就跳过；当堆顶候选 5 的分数低于 lower_bound（最差已选点 9 的分数）时 break——这就是提前终止，不是扫完整张图。", sym:"if candidate.score < search_context.lower_bound() { break; }", cut:8 }
+];
+var cur = 0;
+function render() {
+  var cut = CUT[cur], s = STEPS[cur];
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="'+cls+'"><td>'+r.step+'</td><td>'+r.lv+'</td><td>'+r.v+'</td>'+
+      '<td class="num">'+r.s.toFixed(2)+'</td><td><span class="tag '+r.tag+'">'+r.act+'</span></td><td>'+r.why+'</td></tr>';
+  }).join("");
+  document.getElementById("explain").innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click", function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click", function(){cur=0;render();});
+render();
+window.__viz = { rows:ROWS, steps:STEPS, set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>
