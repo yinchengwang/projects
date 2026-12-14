@@ -61,7 +61,7 @@ Bleve 仓里有两种英文词干器，容易混淆。**`stemmer_porter`** 由 `
 
 ### 查询期扩展：从查询树到 context
 
-查询侧的入口是 `ExtractSynonyms`。它接收 `mapping.SynonymMapping`、`index.ThesaurusReader`、查询树和一个 `FieldTermSynonymMap`，递归遍历 `BooleanQuery` 的四个子句、`ConjunctionQuery`、`DisjunctionQuery`，以及 `FuzzyQuery`、`MatchQuery`/`MatchPhraseQuery`、`TermQuery` 等叶子。对每个词项，先用 `SynonymSourceForPath(field)` 找到该字段绑定的同义词源，再用 `AnalyzerNameForPath(field)` 找到分析器（空名时用默认搜索字段），从词典读取器里取出同义词列表填进 map。结果通过 `search.FieldTermSynonymMapKey` 写进 context，`TermSearcher`、`PrefixSearcher`、`PhraseSearcher`、`FuzzySearcher`、`RegexpSearcher` 各自在 `Next` 之前从 context 取回扩展表，把词项展开成一组成员一起搜。
+查询侧的入口是 `ExtractSynonyms`。它接收 `mapping.SynonymMapping`、`index.ThesaurusReader`、查询树和一个 `FieldTermSynonymMap`，递归遍历 `BooleanQuery` 的四个子句、`ConjunctionQuery`、`DisjunctionQuery`，以及 `FuzzyQuery`、`MatchQuery`/`MatchPhraseQuery`、`TermQuery` 等叶子。对每个词项，先用 `SynonymSourceForPath(field)` 找到该字段绑定的同义词源，再用 `AnalyzerNameForPath(field)` 找到分析器（空名时用默认搜索字段），从词典读取器里取出同义词列表填进 map。结果通过 `search.FieldTermSynonymMapKey` 写进 context，`TermSearcher`、`PhraseSearcher` 等最终执行词项匹配的 searcher 在起手时从 context 取回扩展表，把词项展开成一组成员一起搜——前缀、模糊、正则查询最终都落到 `TermSearcher` 上消费这张表。
 
 ## 数据结构长什么样
 
@@ -133,7 +133,7 @@ type SynonymField struct {
 
 ### 第三步：porter 词干与关键字保护
 
-`PorterStemmer.Filter` 对每个 token 先判 `token.KeyWord`，为真则原样放过；否则把 `token.Term` 用 `bytes.Runes` 转成 rune 切片，调 `porterstemmer.StemWithoutLowerCasing` 归约，再用 `analysis.BuildTermFromRunes` 写回。名字里的 `WithoutLowerCasing` 说明它假设输入已小写——这正是 lowercase 过滤器排在它前面的原因。
+`PorterStemmer.Filter` 对每个 token 先判 `token.KeyWord`，为真则原样放过；否则把 `token.Term` 用 `bytes.Runes` 转成 rune 切片，调 `porterstemmer.StemWithoutLowerCasing` 归约，再用 `analysis.BuildTermFromRunes` 写回。名字里的 `StemWithoutLowerCasing` 说明它假设输入已小写——这正是 lowercase 过滤器排在它前面的原因。
 
 ### 第四步：plural 词干的后缀规则
 
@@ -149,7 +149,7 @@ type SynonymField struct {
 
 ### 第七步：searcher 消费扩展表
 
-`TermSearcher.Next`、`PrefixSearcher.Next`、`PhraseSearcher.Next` 等在起手时从 `ctx.Value(search.FieldTermSynonymMapKey)` 取出 `FieldTermSynonymMap`，若该字段该词项有同义词，就把它们一起纳入搜索。这样查询扩展对上层查询类型透明——查询树不必改写，只在执行层多搜几个词。中间若有预搜索，`synonymPreSearchResultProcessor` 负责把各索引的 `SynonymResult` 通过 `MergeWith` 合并后写回，避免多索引各自扩展结果不一致。
+`TermSearcher.Next`、`PhraseSearcher.Next` 等在起手时从 `ctx.Value(search.FieldTermSynonymMapKey)` 取出 `FieldTermSynonymMap`，若该字段该词项有同义词，就把它们一起纳入搜索。前缀、模糊与正则查询最终生成的 `TermSearcher` 也走同一条取表路径。这样查询扩展对上层查询类型透明——查询树不必改写，只在执行层多搜几个词。中间若有预搜索，`synonymPreSearchResultProcessor` 负责把各索引的 `SynonymResult` 通过 `MergeWith` 合并后写回，避免多索引各自扩展结果不一致。
 
 <figure class="wiki-viz" data-viz="bleve-analyzer-registry-share" data-kind="graph-relate" data-title="查询侧与索引侧共用同一分析器注册：名字一换两边都查不到"></figure>
 

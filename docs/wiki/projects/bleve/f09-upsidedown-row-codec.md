@@ -109,39 +109,59 @@ d|0000|beer             → count=2
 
 ### 第一步：文档分析成行
 
-`UpdateWithAnalysis` 接收文档与已算好的 `AnalysisResult`。它先开一个 KV reader 查这篇文档的 `BackIndexRow`（`backIndexRowForDoc`），拿到旧行清单；然后遍历分析结果里的每个字段，调 `indexField` 把每个 token 频率变成一条 `TermFrequencyRow`（带 fieldNorm 与可选 vectors），调 `storeField` 把需要 stored 的字段变成 `StoredRow`，同时收集新的 `BackIndexTermsEntry` 与 `BackIndexStoreEntry`。最后造一条新的 `BackIndexRow` 加入行集。整个过程的产物是「这篇文档现在应该有哪些行」的完整列表，还没有碰 KV。
+`UpdateWithAnalysis` 接收文档与已算好的 `AnalysisResult`，是整个写路径的入口。它先开一个 KV reader，用 `backIndexRowForDoc` 按 DocId 查这篇文档的旧 `BackIndexRow`——这是「这篇文档上一次写进了哪些行」的账本。查不到说明首次写入，查到就带着旧行清单往下走。随后它遍历分析结果里的每个字段：对每个字段调 `indexField`，把 `index.TokenFrequencies` 里的每个 token 频率变成一条 `TermFrequencyRow`（带 fieldNorm 与可选的 term vectors）；对需要 stored 的字段调 `storeField`，变成一条 `StoredRow`。两路都往同一个 `rows` 切片里追加，同时分别收集 `BackIndexTermsEntry`（字段号 + 该字段的词项列表）与 `BackIndexStoreEntry`（字段号 + 数组位置）。循环结束后造一条新的 `BackIndexRow`，把两份 entry 列表塞进去，加入 `rows`。此刻的产物是「这篇文档现在应该有哪些行」的完整列表，KV 里一行都还没动——分析、编码与提交被清楚地分成三段。
 
 ### 第二步：backindex 对账
 
-`mergeOldAndNew` 接旧 backindex 行与新行集。旧 backindex 为空（首次写入）时，全部新行进 `addRows` 直接返回。非空时，先把 `AllTermKeys()` 与 `AllStoredKeys()` 各转成 `map[string]struct{}`；再逐条检查新行：`TermFrequencyRow`/`StoredRow` 若键命中旧集合，进 `updateRows` 并从旧集合删除该键，否则进 `addRows`；其他类型行一律进 `updateRows`。循环结束后，旧集合里剩下的键就是「新文档不再有」的行，转成 `deleteRows`。对账完成，三个集合互不重叠，且覆盖旧新两态的全部差异。
+`mergeOldAndNew` 接旧 `BackIndexRow` 与新行集。旧行为 nil（首次写入）时走快路径：全部新行直接进 `addRows` 返回，update/delete 两个切片保持 nil。非空时先把旧账本展开成两个集合：`AllTermKeys()` 把每个旧词项重建为 `TermFrequencyRow` 的键、`AllStoredKeys()` 把每个旧 stored 字段重建为 `StoredRow` 的键，各自装进 `map[string]struct{}`。然后逐条检查新行——`TermFrequencyRow` 与 `StoredRow` 用行 buffer 算出自己的键，若命中旧集合就进 `updateRows` 并从旧集合删掉该键（表示该旧行已被新文档覆盖），否则进 `addRows`；其他类型的行（如 `BackIndexRow` 自身）一律进 `updateRows`。循环结束后，旧集合里剩下的键就是「这次更新后再也不该存在」的行，用 `NewTermFrequencyRowK`/`NewStoredRowK` 从键反解出行对象，转成 `deleteRows`。三个切片互不重叠，合起来恰好覆盖旧态与新态的全部差异——这是「按行集合做差集更新」的完整语义。
 
 ### 第三步：字典增量的推导
 
-`batchRows` 遍历 `addRows` 与 `deleteRows`（**不含 updateRows**），对每个 `TermFrequencyRow` 用 `DictionaryRowKeyTo` 造出词典键：`add` 记 +1，`delete` 记 −1，累加进 `dictionaryDeltas`。`update` 不改变某词的文档频次——同一篇文档改写前后都含这个词，posting 长度不变，所以不动词典计数。这个细节说明「更新」在行式倒排里的语义是「同一键的值被覆盖」，不是删旧加新。
+`batchRows` 遍历 `addRows` 与 `deleteRows`（**明确不含 updateRows**），对每个 `TermFrequencyRow` 用 `DictionaryRowKeyTo` 造出词典键：add 记 +1、delete 记 −1，累加进 `dictionaryDeltas` 这个 `map[string]int64`。`update` 不计入的原因是 posting 长度不变——同一篇文档改写前后都含这个词，词典计数（文档频次）自然不变，变的只是那一行的 freq 值。这个细节说明「更新」在行式倒排里的语义是「同一键的值被覆盖」，而不是删旧加新；只有文档集合层面的变化才动词典。接着把 `dictionaryDeltas` 里每个键变成一个 merge operand：+1 或 −1 的 8 字节小端片（`dictionaryTermIncr`/`dictionaryTermDecr`）。这样一批写里同一个词的多次增删先合并成一个净增量，交给后端一次 merge。
 
 ### 第四步：一次批量提交
 
-`batchRows` 先做一次容量预扫描，统计三类行的数量与键/值字节总长，算出 `totBytes` 与 `NumSets`/`NumDeletes`/`NumMerges`，调 `writer.NewBatchEx(KVBatchOptions{...})` 一次申请足够大的批缓冲。然后逐条把行编码进共用 `buf`：add/update 走 `wb.Set`，delete 走 `wb.Delete`，字典增量走 `wb.Merge`。共用缓冲区由 `rowBufferPool` 池化，`defer wb.Close()` 保证归还。这一步把「几十次 KV 写」压成「一次批量提交」，是把行式倒排做得可用的关键——每行很短，但行很多。
+`batchRows` 先做一次容量预扫描，分别统计三类行的条数、键字节与值字节，再加上 merge 的键值开销，算出 `totBytes` 与 `NumSets`/`NumDeletes`/`NumMerges`，调 `writer.NewBatchEx(KVBatchOptions{...})` 一次申请足够大的共用缓冲 `buf`。然后逐条把行编码进去：`row.KeyTo(buf)` 写键、`row.ValueTo(buf[keySize:])` 写值，add/update 走 `wb.Set`，delete 走 `wb.Delete`，词典增量走 `wb.Merge`。编码全部落在这块复用缓冲上，`rowBuffer` 由 `rowBufferPool` 池化，`defer wb.Close()` 保证归还。最后 `writer.ExecuteBatch(wb)` 一次提交。这一步把「几十次乃至上千次 KV 写」压成「一次批量提交」——每行很短但行很多，若逐条开事务，日志与提交开销会把倒排写拖垮；批提交是把行式倒排做得可用的关键。
 
 ### 第五步：boltdb 后端如何落实批
 
-boltdb 的 `Writer.NewBatchEx` 返回一个自己实现的 batch，把 Set/Delete/Merge 收进切片，在 `ExecuteBatch` 里开一个 `bolt.Tx` 写事务，循环调用 bucket 的 `Put`/`Delete`。因为 bolt 没有 merge 算子，`Merge` 被展开为「读旧值—解析字典计数—加上 operand—写回」，在同一写事务内完成，仍然是原子的。moss 后端则原生支持 merge 算子，走另一条更快路径。索引层不关心差别——这正是 KV 可插拔的价值。
+boltdb 的 `Writer.NewBatchEx` 返回一个 `store.NewEmulatedBatch(mo)` 与一块 `make([]byte, TotalBytes)` 的缓冲。`EmulatedBatch` 把 Set/Delete 收进 `Ops` 切片、把 Merge 收进按 key 聚合的 `Merger.Merges`。`ExecuteBatch` 断言批类型是 `*store.EmulatedBatch`（不是就返回 `wrong type of batch`），开一个 `bolt.Tx(true)` 写事务，`defer` 里按 err 决定 Commit 还是 Rollback。它先遍历 `Merger.Merges`：对每个键 `bucket.Get` 旧值，调索引注入的 `mo.FullMerge` 算出新值（词典计数在这里完成 ±N 并做下溢钳位），再 `bucket.Put` 写回；随后遍历 `Ops`，值非 nil 走 `bucket.Put`、nil 走 `bucket.Delete`。`bucket.FillPercent` 用建索引时的配置值，影响 B+tree 页分裂阈值。因为 bolt 没有原生 merge 算子，整个增量合并被展开成事务内的读改写，但仍在同一个写事务里，原子性不打折。moss 后端则走原生 merge 路径，不读旧值——索引层不关心这条差别，这正是 KV 可插拔的价值。
 
 ### 第六步：读词项的两段式
 
-`TermFieldReader` 构造期做词典 `Get` 拿 `count`；`Next` 从前缀迭代器取一条 `t` 行，先 `parseKDoc(key, term)` 从键尾切出 DocId，再 `parseV(val, includeTermVectors)` 解析标量，填进 `index.TermFieldDoc` 的 `ID`/`Freq`/`Norm`/`Vectors`。`preAlloced` 参数让调用方复用结果对象，避免每条 posting 分配一次——读取热路径上的零分配优化与写入侧的缓冲池是同一个思路。
+`newUpsideDownCouchTermFieldReader` 先用 `dictionaryRowKeyTo` 拼出词典键做一次 `Get`；取不到就返回一个 `count=0`、`iterator` 为 nil 的空 reader（`tfrNext` 指向预分配的 `tfrPrealloc`，`Next` 直接返回 nil），不建迭代器。取到就用 `dictionaryRowParseV` 解出 `count`，再用 `termFrequencyRowKeyTo(field, term, nil)` 造出只到 `0xff` 分隔符的前缀键，调 `kvreader.PrefixIterator` 拿到有序迭代器。这就是「精确查词是两次 KV 操作」：一次定位词典行拿 posting 长度，一次建前缀迭代拿 posting 本身。`Next` 有个巧妙的初始化约定：`tfrNext` 为 nil 时只把它设成 `&tfrPrealloc`、不调 `iterator.Next()`，直接取 `Current()`——否则会跳过第一条；之后每次才先推进再取。取到后用 `parseKDoc` 从键尾切出 DocId、`parseV` 解析 freq/norm/vectors，填进 `index.TermFieldDoc` 的 `ID`/`Freq`/`Norm`/`Vectors`。`preAlloced` 参数让调用方复用结果对象，省掉每条 posting 一次分配——读取热路径的零分配优化与写入侧的缓冲池是同一思路。
 
 ### 第七步：Advance 的 Seek 对齐
 
-`Advance(docID)` 用 `InitTermFrequencyRow` 造一个临时行，把目标 DocId 编成完整键尾，`KeyAppendTo` 复用 `keyBuf`，然后 `iterator.Seek(keyBuf)`。由于 posting 按 DocId 有序，Seek 一次就跳到第一个不小于目标的文档。`ConjunctionSearcher` 靠多个 term reader 的 `Advance` 互相对齐求交，行式倒排的有序键空间让 leapfrog 算法不需要额外的排序步骤。
+`Advance(docID)` 不做线性扫描。它用 `InitTermFrequencyRow` 造一个临时行，把目标 DocId 编成完整键 `t|field|term|0xff|docID`，`KeyAppendTo` 复用调用方的 `keyBuf`（容量不够才重新分配），然后 `iterator.Seek(keyBuf)`。由于 posting 按 DocId 字节序递增，Seek 一次就跳到第一个不小于目标的文档，取 `Current()` 解析返回。`ConjunctionSearcher` 的 leapfrog 求交就是靠多个 `TermSearcher` 各自 `Advance` 到当前最大 DocId 来对齐——行式倒排的有序键空间让这个算法不需要额外的排序步骤，对齐成本接近对数级。`Count()` 直接返回构造期解析的词典计数，打分器算 IDF 时不必扫一遍 posting。
 
 ### 第八步：字典遍历与字段字典
 
-`FieldDict` 用 `FieldDictPrefix` 或 `FieldDictRange` 构造 `UpsideDownCouchFieldDict`，它同样靠前缀迭代器扫 `d` 行，`Next` 返回 `DictEntry{Term, Count}`。因为词典键是 `d|field|term`，同字段的词按字节序连续，范围查询与前缀查询都退化成 KV 的迭代边界。自动补全与模糊查询最初就从这里拿到候选词集合。
+`FieldDictPrefix` 与 `FieldDictRange` 构造 `UpsideDownCouchFieldDict`，它内部同样靠前缀迭代器扫 `d` 行：`Next` 用 `parseDictionaryK`/`parseDictionaryV` 把键值解成 `DictEntry{Term, Count}`，`Cardinality` 返回字段的词项数。因为词典键是 `d|field|term`，同字段的词在键空间里连续，范围与前缀查询都退化成迭代边界的设定。自动补全、模糊查询与前缀查询最初就从这里拿到候选词集合，再交给各自的 searcher 精确匹配。词典行和词频行共享 `0xff` 分隔符与字段号定长编码的约定——`parseK` 用 `bytes.IndexByte(key[3:], ByteSeparator)` 找 term 的边界，两侧编码函数必须严格对称，否则解析出的 term 会错位。
 
 ### 第九步：删除路径复用同一套对账
 
-`Delete(id)` 先查 backindex，取不到就直接记一次删除计数返回；取到就造一份「只含 BackIndexRow 删除」的操作，把 backindex 里列的所有 term 键与 stored 键转成 deleteRows，并把 `BackIndexRow` 本身删掉。词典计数通过 `dictionaryTermDecr` 减 1。删除与更新共用 `batchRows` 的提交通道，不一致只可能来自并发写——`udc.writeMutex` 把整个「读 backindex → 对账 → 提交」串成临界区，保证同一文档不会交错。
+`Delete(id)` 先查 backindex，取不到就直接记一次删除计数返回，不碰 KV。取到就造一份「只含 `BackIndexRow` 删除」的操作：`AllTermKeys()`/`AllStoredKeys()` 把账本里列的所有 term 键与 stored 键转成 `deleteRows`，并把 `BackIndexRow` 自身也加入删除。词典计数通过 `dictionaryTermDecr` 各减 1（合并进 `dictionaryDeltas`）。删除与更新复用同一个 `batchRows` 提交通道，唯一的不一致来源是并发写——`udc.writeMutex` 把整个「读 backindex → 对账 → 提交」串成临界区，保证同一文档不会被两个写者交错更新。值得注意的是删除从不重写其他文档的行：一篇文档被删，只动它自己 backindex 列出的键，其余文档的 posting 原封不动。
+
+### 第十步：值编码的可逆性
+
+`ValueTo` 用 `binary.PutUvarint` 写 freq，把 `norm` 经 `math.Float32bits` 转成 uint32 再写成一个 uvarint，然后对每个 `TermVector` 依次写 field、pos、start、end、arrayPositions 长度与每个位置。`ValueSize` 按最坏情况预留（`binary.MaxVarintLen64 × 4` 加位置数组），让调用方一次分配就够。读侧 `parseV` 用 `binary.Uvarint` 逆向读回，norm 用 `math.Float32frombits` 还原。编码完全可逆，且把接近 0 的小 norm 压到 1 字节——这是为高维 posting 省空间的刻意选择。任何一侧改动编码顺序，都会让另一侧解析出错，所以 row.go 里 `ValueTo` 与 `parseV` 必须成对维护。
+
+### 第十一步：版本门禁放在读之前
+
+`Open()` 在构造完 KVStore 后第一件事就是开 reader 读 `VersionKey`，取到值 (`v`) 就 `loadSchema` 并 `countDocs`，取不到就当新索引写初始行（版本行、字段行等）。若版本不等于 `Version`（当前 7），返回 `IncompatibleVersion`，读写全部拒绝。这个门禁发生在任何倒排解析之前——避免用老格式的行结构去解析新数据。它把兼容成本压到零，代价是老索引无法原地升级，必须重建。
+
+### 第十二步：字段号的分配与复用
+
+每行键里的字段号不是业务字段名本身，而是 `uint16` 的内部编号，由 `FieldCache` 分配。`FieldCache.FieldNamed(field, createIfMissing)` 先查 `map[string]uint16`，命中就返回；未命中且允许创建时，从一个 `next` 计数器取号并缓存，同时把反向映射写进 `FieldIndexed(index)` 供读取时还原字段名。字段号随 `FieldRow` 持久化到 KV——`NewFieldRow(index, name)` 造出的键是 `f`+字段号、值是字段名加 `0xff` 分隔符，`loadSchema` 时把它们读回缓存。这个间接层让每行键只需 2 字节表示字段，代价是字段号与具体索引绑定：换一个索引要重新分配，字段名相同也未必是同一个号。对倒排键空间来说这是必要的压缩——若把字段名原样塞进每行键，短词 posting 的键会比值还长。
+
+### 第十三步：文档计数与统计口径
+
+`Open()` 读到版本行后会调 `countDocs(kvreader)` 遍历 backindex 行数，得到 `docCount` 供搜索侧做 IDF 与结果统计。每篇文档恰好一条 `b` 行，因此 backindex 行数就是文档数——这也是为什么 backindex 既是删除账本又是计数来源，一份数据两用。写入统计（updates/deletes/errors/indexTime）用 `atomic` 累加，避免锁竞争；读统计（termSearchersStarted/Finished）也在 reader 构造与关闭时原子递增。这些计数器不参与正确性，只供 `StatsMap` 暴露给运维——与词典计数那种「漂移就排序失真」的关键数字不同，它们是纯诊断数据。
+
+### 第十四步：编码与解析的对称约束
+
+整个行式编码能成立，靠的是每对编码/解析函数严格对称：`termFrequencyRowKeyTo` 对 `parseK`、`ValueTo` 对 `parseV`、`dictionaryRowKeyTo` 对 `parseDictionaryK`、`NewStoredRowK` 对 `StoredRow.KeyTo`。对称性一旦破坏，读出来的 term、DocId 或计数就会错位，而且往往不报错——解析出的字符串仍合法，只是内容错了，查询静默漏命中。这也是为什么 `row.go` 把编码与解析放在同一文件、相邻位置维护：`row_test.go` 的 `TestRows` 用一批已知的键值字节直接锁住这套对称关系，任一侧改动都会让测试失败。对读者来说，理解这页最实用的两点是：键里 `0xff` 之后全是 DocId（或词典行里 `0xff` 之后全是 term），以及值里 freq 与 norm 都是 varint——这两条约定解释了为什么前缀迭代能直接得到 posting，也解释了为什么同一词的多篇文档能按 DocId 自然有序。
 
 <figure class="wiki-viz" data-viz="bleve-upside-merge-machine" data-kind="step-machine" data-title="一次文档更新穿过 mergeOldAndNew 的行集对账：读旧 backindex、分三组、一次提交"></figure>
 
