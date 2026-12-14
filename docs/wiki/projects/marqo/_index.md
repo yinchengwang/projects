@@ -54,6 +54,9 @@ refs:
 - **v2 新增**：[`f05-create-vector-index.md`](f05-create-vector-index.md) —— create_vector_index：knn 映射、_meta 自描述与建完即写缓存
 - **v2 新增**：[`f06-autofill-neural-settings.md`](f06-autofill-neural-settings.md) —— 半填设置的逐层补全：四层判空、CLIP 特例与浅拷贝的副作用
 - **v2 新增**：[`f07-index-info-fields.md`](f07-index-info-fields.md) —— IndexInfo 与字段切分：向量列下钻块层、文本字段排除保护名
+- **v2 新增**：[`f08-meta-cache-runtime.md`](f08-meta-cache-runtime.md) —— 进程内索引元数据缓存：命中补拉、后台刷新、预热时吞非神经索引异常
+- **v2 新增**：[`f09-backend-get-index-info.md`](f09-backend-get-index-info.md) —— backend.get_index_info：三层结构校验、两种缺键拒绝、反解后写回缓存
+- **v2 新增**：[`f10-add-customer-field-properties.md`](f10-add-customer-field-properties.md) —— 动态加字段：knn_vector 方法块、双道命名校验、块层合并与缓存覆盖
 
 ## 关键取舍
 

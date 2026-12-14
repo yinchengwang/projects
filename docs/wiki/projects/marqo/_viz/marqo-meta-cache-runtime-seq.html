@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>search 缓存未命中的补拉与后台刷新时序</title>
+<!-- viz: project=marqo feature=meta-cache-runtime
+     source: src/marqo/neural_search/neural_search.py#search
+     source: src/marqo/neural_search/index_meta_cache.py#refresh_index
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--back:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}.num-bg{fill:#7b8f8b}.num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>search 缓存未命中的补拉与后台刷新时序</h2>
+<div class="sub">实线=同步调用；红虚线=返回；橙色=后台线程另开一路，不等它结束。</div>
+<svg id="seq" viewBox="0 0 760 420">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键：</b>同步补拉只做一次（缺才拉）；后台刷新无条件起、不 join。当前查询用旧快照，新字段下一次查询才生效。</div>
+<script>
+var ACTORS=[
+ {id:"caller",label:"调用方"},
+ {id:"search",label:"search"},
+ {id:"cache",label:"index_info_cache"},
+ {id:"backend",label:"backend.get_index_info"},
+ {id:"cluster",label:"集群 _mapping"}
+];
+var MSGS=[
+ {from:"caller",to:"search",label:"search(index, text)",kind:"fwd",step:0},
+ {from:"search",to:"cache",label:"in cache?",kind:"fwd",step:0},
+ {from:"cache",to:"search",label:"miss",kind:"back",step:1},
+ {from:"search",to:"backend",label:"同步补拉一次",kind:"fwd",step:1},
+ {from:"backend",to:"cluster",label:"GET {index}/_mapping",kind:"fwd",step:2},
+ {from:"cluster",to:"backend",label:"mapping 响应",kind:"back",step:2},
+ {from:"backend",to:"cache",label:"回填 IndexInfo",kind:"fwd",step:3},
+ {from:"search",to:"search",label:"起后台线程 refresh_index",kind:"self",step:3},
+ {from:"search",to:"caller",label:"返回结果(用旧快照)",kind:"back",step:4},
+ {from:"backend",to:"cache",label:"后台覆盖(不 join)",kind:"fwd",step:4}
+];
+var STEPS=[
+ {title:"① 调用方发起检索",body:"search 先做参数校验（result_count、searchable_attributes），然后检查缓存里有没有这个索引。",sym:"if result_count > 500 ... raise MarqoError"},
+ {title:"② 未命中：同步补拉一次",body:"键不在缓存里，search 直接调 backend.get_index_info 补拉。这一步是同步的，必须完成后本轮查询才有向量字段可用。",sym:"if index_name not in index_meta_cache.get_cache(): backend.get_index_info(...)"},
+ {title:"③ backend 发 HTTP 拉映射",body:"backend 发 GET {index}/_mapping，从 mappings._meta 拆出 model 与 neural_settings，从 mappings.properties 取字段映射。这是一次真实网络往返，所以首次检索慢一点。",sym:"HttpRequests(config).get(path=f'{index_name}/_mapping')"},
+ {title:"④ 回填 + 起后台线程",body:"backend 把构造好的 IndexInfo 写进缓存；search 随后无条件起一个 threading.Thread 跑 refresh_index——命中与否都会起。",sym:"threading.Thread(target=index_meta_cache.refresh_index, args=(config, index_name)).start()"},
+ {title:"⑤ 主查询返回，后台慢慢刷新",body:"线程不 join，主查询继续走 _vector_text_search / _lexical_search 并先返回；后台线程稍后从集群拉回新 mapping 覆盖缓存，供下一次查询使用。",sym:"refresh_index: get_cache()[index_name] = backend.get_index_info(...)"}
+];
+var X0=80,DX=150,TOP=16,ACTOR_H=34,Y0=76,DY=38;
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function actorX(i){return X0+i*DX;}
+function render(){
+ var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+ var H=Y0+MSGS.length*DY+44;svg.setAttribute("viewBox","0 0 760 "+H);
+ var rows=MSGS.map(function(m,i){return{m:m,y:Y0+i*DY,i:i};}).filter(function(r){return r.m.step===cur;});
+ rows.forEach(function(r){svg.appendChild(el("rect",{x:20,y:r.y-19,width:720,height:38,"class":"focus-band"}));});
+ ACTORS.forEach(function(a,i){var x=actorX(i);svg.appendChild(el("line",{x1:x,y1:TOP+ACTOR_H,x2:x,y2:H-20,"class":"life"}));});
+ ACTORS.forEach(function(a,i){var x=actorX(i),w=136;var involved=rows.some(function(r){return r.m.from===a.id||r.m.to===a.id;});
+  var g=el("g",{"class":"actor"+(rows.length&&!involved?" dim":"")});g.appendChild(el("rect",{x:x-w/2,y:TOP,width:w,height:ACTOR_H}));
+  g.appendChild(el("text",{x:x,y:TOP+22,"text-anchor":"middle"},a.label));svg.appendChild(g);});
+ MSGS.forEach(function(m,i){var y=Y0+i*DY,ia=ACTORS.findIndex(function(a){return a.id===m.from;}),ib=ACTORS.findIndex(function(a){return a.id===m.to;}),hot=m.step===cur;
+  if(m.kind==="self"){var x=actorX(ia);svg.appendChild(el("path",{d:"M"+x+","+(y-10)+" h40 v20 h-40","class":"msg"+(hot?" hot":"")}));
+   var t=el("text",{x:x+48,y:y+2,"class":"msg-lab"},m.label);svg.appendChild(t);}
+  else{var xa=actorX(ia),xb=actorX(ib),back=m.kind==="back";svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":"msg"+(back?" back":"")+(hot?" hot":"")}));
+   var lab=el("text",{x:(xa+xb)/2,y:y-5,"text-anchor":"middle","class":"msg-lab"+(back?" back":"")},m.label);svg.appendChild(lab);}
+  var dotX=m.kind==="back"?actorX(ib)+22:actorX(ia)+22;var g2=el("g",{});
+  g2.appendChild(el("circle",{cx:dotX,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")}));g2.appendChild(el("text",{x:dotX,y:y+3.5,"text-anchor":"middle","class":"num"},String(i+1)));svg.appendChild(g2);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

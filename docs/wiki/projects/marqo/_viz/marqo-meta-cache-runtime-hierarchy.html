@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>索引元数据缓存的三层数据位置</title>
+<!-- viz: project=marqo feature=meta-cache-runtime
+     source: src/marqo/neural_search/index_meta_cache.py#get_cache
+     source: src/marqo/neural_search/backend.py#get_index_info
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:5px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:8px 11px;display:flex;align-items:center;gap:12px;transition:all .15s}
+  .lv.L1{background:var(--l1)}.lv.L2{background:var(--l2)}.lv.L3{background:var(--l3)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:104px}
+  .lv .where{font-size:9.5px;color:#5d716e;min-width:120px;font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:15px;background:#fff;border-radius:4px;overflow:hidden;border:1px solid var(--line)}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6);transition:width .2s}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:10px;color:#5d716e;min-width:210px}
+  .lv.dim{opacity:.38}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>索引元数据缓存的三层数据位置</h2>
+<div class="sub">条形长度 = 命中该层要付出的代价（相对值）。读出真值永远在下层集群，进程内字典只是加速副本。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点：</b>每个 Python 进程各有自己的第 1 层，彼此不共享；第 3 层 `_mapping` 才是唯一真值，靠 `refresh_index` 往回同步。</div>
+<script>
+var LEVELS=[
+ {key:"L1",nm:"调用方",where:"search / add_documents",cost:1,why:"先问缓存里有没有 IndexInfo"},
+ {key:"L2",nm:"进程内字典",where:"index_info_cache = dict()",cost:2,why:"命中即返回，未命中才下探"},
+ {key:"L3",nm:"集群 _mapping",where:"GET {index}/_mapping",cost:80,why:"唯一真值，一次真实 HTTP 往返"}
+];
+var STEPS=[
+ {title:"① 命中：一次哈希查找就够",hot:["L1","L2"],dim:[],body:"get_index_info 先看 index_name 在不在 index_info_cache 里。命中就直接 return，连一次 HTTP 都不发——这就是缓存带来的全部加速。",sym:"if index_name in index_info_cache: return index_info_cache[index_name]"},
+ {title:"② 未命中：下探集群并回填",hot:["L3","L2"],dim:[],body:"键不在时调用 backend.get_index_info 发 GET {index}/_mapping，把 _meta.model、_meta.neural_settings 与 properties 解成 IndexInfo，再写回进程内字典。",sym:"found = backend.get_index_info(...); index_info_cache[index_name] = found"},
+ {title:"③ search 的额外一路：后台刷新",hot:["L1","L3"],dim:[],body:"无论命中与否，search 都起一个 threading.Thread 跑 refresh_index。它不 join，本轮查询用旧快照，新值留给下一次查询。",sym:"threading.Thread(target=index_meta_cache.refresh_index, args=(config, index_name)).start()"},
+ {title:"④ 多进程为什么会看到不同字段集",hot:["L2"],dim:[],body:"第 1、2 层存在于每个进程自己的内存里。进程 A 写新字段只更新 A 的字典；进程 B 的字典仍是旧的，直到 B 自己触发刷新。三层之间没有失效通知。",sym:"# 没有 TTL / 版本号 / 变更通知"}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("levels").innerHTML=LEVELS.map(function(l){
+  var cls="lv "+l.key; if(s.dim.indexOf(l.key)>=0) cls+=" dim";
+  var hot=s.hot.indexOf(l.key)>=0;
+  var w=Math.min(100,Math.log(l.cost+1)/Math.log(81)*100);
+  return '<div class="'+cls+'"><span class="nm">'+l.nm+'</span><span class="where">'+l.where+'</span>'+
+   '<span class="bar"><span class="fill'+(hot?' hot':'')+'" style="width:'+w+'%"></span></span>'+
+   '<span class="why">'+l.why+'</span></div>';
+ }).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={levels:LEVELS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
