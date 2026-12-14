@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Client 到 Index 再到 neural_search 的三层委托</title>
+<!-- viz: project=marqo feature=client-punkt
+     source: src/marqo/client.py#Client
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三层门面：Client → Index → neural_search</h2>
+<div class="sub">点任一模块看它的职责。注意两条删除入口（Client.delete_index 与 Index.delete）最终落到同一个函数。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 授权方向：上层依赖下层</span>
+  <span class="down">↓ 委托方向：入口逐层下沉</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>没有跨层直连</b>：Client 不自己拼请求体，Index 不自己发 HTTP；真正的请求体与 URL path 由 neural_search 决定，最终统一从 HttpRequests 出口发出。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L2", name: "用户入口 Client", desc: "构造期副作用 + 顶层门面", boxes: [
+    { id: "client", label: "Client", sub: "顶层门面",
+      title: "Client", meta: "L2 · 持有 Config 与 HttpRequests，不持有 Index 对象",
+      body: "构造期做六件事：补 punkt、嵌凭证、建 Config、建 HttpRequests、预热索引缓存、非 s2search 集群关自动建索引。index() 与 get_index() 在此现场创建 Index 门面。",
+      sym: "Client.__init__ / index / get_index" },
+    { id: "create_index", label: "create_index", sub: "建索引入口",
+      title: "Client.create_index", meta: "L2 → L1 → L0",
+      body: "把七个参数打包成 neural_settings，转给 Index.create；后者再下沉到 neural_search.create_vector_index。用户看不到请求体。",
+      sym: "Client.create_index → Index.create" },
+    { id: "delete_index", label: "delete_index", sub: "删索引入口 A",
+      title: "Client.delete_index", meta: "L2 → L0，跳过 Index 层",
+      body: "直接把 index_name 交给 neural_search.delete_index，与 Index.delete 完全合流。这是两条删除入口行为一致的原因。",
+      sym: "neural_search.delete_index(config, index_name)" }
+  ]},
+  { tag: "L1", name: "索引门面 Index", desc: "单索引的路由包装", boxes: [
+    { id: "index", label: "Index", sub: "门面对象",
+      title: "Index", meta: "L1 · __init__ 新建自己的 HttpRequests，共享同一个 Config",
+      body: "持有 config、index_name、primary_key 与时间字段。index() / get_index() 创建时不传时间字段，二者恒为 None。字段本身不验证索引是否存在。",
+      sym: "Index.__init__ / _maybe_datetime" },
+    { id: "index_delete", label: "delete", sub: "删索引入口 B",
+      title: "Index.delete", meta: "L1 → L0，与 Client.delete_index 合流",
+      body: "实例方法，只把 self.index_name 交给 neural_search.delete_index。行为与 Client 上的同名方法逐字一致。",
+      sym: "neural_search.delete_index(config, self.index_name)" },
+    { id: "index_ops", label: "search / add_documents", sub: "文档与检索",
+      title: "Index 的实例方法", meta: "L1 → L0，每个方法转发一个模块函数",
+      body: "search、add_documents、get_document、delete_documents、get_stats、refresh 都只是对 neural_search 函数或 HttpRequests 的一行转发，门面层不做业务逻辑。",
+      sym: "neural_search.search / add_documents / get_stats" }
+  ]},
+  { tag: "L0", name: "neural_search 与 HTTP", desc: "拼请求体、维护缓存、唯一出口", boxes: [
+    { id: "create_vec", label: "create_vector_index", sub: "建索引实现",
+      title: "create_vector_index", meta: "L0 · 拼请求体并 PUT",
+      body: "组装 knn=True、ef_search=100、number_of_shards=5 与 mappings，经 _autofill_neural_settings 补全后 HttpRequests(config).put(path=index_name)，最后写 index_info_cache。",
+      sym: "HttpRequests(config).put(path=index_name)" },
+    { id: "del_vec", label: "delete_index", sub: "删索引实现（合流点）",
+      title: "neural_search.delete_index", meta: "L0 · 两个删除入口的合流点",
+      body: "HttpRequests(config).delete(path=index_name) 后从模块级 index_info_cache 删掉该项。Client 与 Index 两条路径在此变成同一串代码。",
+      sym: "HttpRequests(config).delete(path=index_name)" },
+    { id: "http", label: "HttpRequests", sub: "唯一 HTTP 出口",
+      title: "HttpRequests", meta: "L0 · 所有请求收口到 send_request",
+      body: "get/post/put/delete 把 callable 交给 send_request；校验 ALLOWED_OPERATIONS，拼 config.url + '/' + path，按 body 类型决定 data，用 cluster_is_remote 当 TLS verify，错误归一成 marqo 异常。",
+      sym: "send_request / ALLOWED_OPERATIONS" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () { curId = el.dataset.id; render(); showDetail(); });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

@@ -47,6 +47,8 @@ refs:
 
 **盘点范围**：83 个文件；`src/marqo/` 38 个 py / 约 7.6k 行（`neural_search/` 12、`s2_inference/` 10、`processing/` 4、顶层 12），`tests/` 33 个 py。源码锚点 `marqo@967d8fa`（codeload tarball）。
 
+- **v2 新增**：[`f01-client-punkt.md`](f01-client-punkt.md) —— Client 入口与启动自举：索引门面、构造期 punkt 检查和非 s2search 集群关自动建索引
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。
