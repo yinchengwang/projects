@@ -79,6 +79,12 @@ refs:
 
 - **v2 新增**：[`f04-adjacency-dedup.md`](f04-adjacency-dedup.md) —— 邻接表用一层 Vec 包装把判重做进追加 API，反向边反复回填不会撑爆表
 
+- **v2 新增**：[`f05-backedge-injection.md`](f05-backedge-injection.md) —— 反向边按目标点聚合后一次写回，BackedgeBuffer 六档内联让常见情形零分配
+
+- **v2 新增**：[`f06-insert-retry.md`](f06-insert-retry.md) —— 候选不够时 search_l 翻倍重试，受 max_retries 与阈值双闸约束，末轮可饱和兜底
+
+- **v2 新增**：[`f07-multi-insert-batch.md`](f07-multi-insert-batch.md) —— 批量插入三阶段并行，批内相邻项注入候选池避免同批相关向量漏边
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。

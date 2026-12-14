@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重试阈值与建图时间、平均度数的定性曲线</title>
+<!-- viz: project=diskann feature=insert-retry
+     source: diskann/src/graph/config/experimental.rs#retry_if_candidates_shorter_than
+     kind: curve-plot -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>阈值越松越容易接受稀疏邻域，建图越快</h2>
+<div class="sub">横轴是 retry_if_candidates_shorter_than（阈值，越高越"严"，越容易触发重试）。纵轴是建图时间与平均出度的定性趋势。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>建图时间（相对值）</span>
+  <span class="l2"><i></i>平均出度（相对值）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>定性示意，非实测数据</b>：源码只定义判定逻辑（<code>should_retry</code> / <code>should_saturate</code>），不含任何性能曲线。这里展示的是阈值松紧与"重试概率 → 时间/度数"之间的方向性关系，用于理解取舍点，不代表具体数值。</div>
+<script>
+var XS=[8,16,32,64,128];
+var TIME=[1.0,1.4,2.1,3.2,4.6];
+var DEG=[0.74,0.82,0.90,0.95,0.97];
+var STEPS=[
+ {title:"① 阈值低（≥64 就不重试）：快但稀疏",body:"阈值很低时，绝大多数点一轮就接受。建图最快，但稀疏角落的点只有很少出边，图的可达性与召回会受影响。",sym:"num_candidates < retry_if_candidates_shorter_than()",mark:0},
+ {title:"② 阈值中（≈32）：时间与质量的交换点",body:"只有候选明显不足的点才翻倍窗口重试。多数点零额外成本，少数难点补回邻域——这正是按需升级的设计意图。",sym:"search_l *= 2; scratch.resize(search_l); scratch.clear()",mark:2},
+ {title:"③ 阈值高（≤16 也重试）：质量趋于饱和",body:"阈值很高时几乎每个点都重试多轮，建图时间涨得很快，平均出度却早已趋平——再严的阈值换不来多少质量，只换来成本。",sym:"should_retry(attempt, num_candidates)",mark:4}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0,PAD={l:56,r:22,t:22,b:46},W=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cyT(v){return H-PAD.b-(v/5)*(H-PAD.t-PAD.b);}
+function cyD(v){return H-PAD.b-((v-0.7)/0.3)*(H-PAD.t-PAD.b);}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));}
+ XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+ svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"retry_if_candidates_shorter_than"));
+ function path(vals,map,cls){svg.appendChild(el("path",{d:vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+map(v);}).join(" "),"class":cls}));}
+ path(TIME,cyT,"line1");path(DEG,cyD,"line2");
+ var mi=s.mark,mx=cx(mi);
+ svg.appendChild(el("circle",{cx:mx,cy:cyT(TIME[mi]),r:5,"class":"marker"}));
+ svg.appendChild(el("circle",{cx:mx,cy:cyD(DEG[mi]),r:5,"class":"marker2"}));
+ svg.appendChild(el("text",{x:mx+8,y:cyT(TIME[mi])-6,"class":"marker-lab"},"阈值 "+XS[mi]+"  时间 ×"+TIME[mi].toFixed(1)));
+ svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,time:TIME,deg:DEG,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

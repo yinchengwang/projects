@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>搜索窗口随重试翻倍推进</title>
+<!-- viz: project=diskann feature=insert-retry
+     source: diskann/src/graph/index.rs#search_l
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>候选不够 → search_l 翻倍 → scratch 扩容</h2>
+<div class="sub">橙色标出这一步动的区域。队列宽度随 L 增长；容量按当前 L 比例缩放，方便看出"越试越贵"。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>示意：</b> 左段为 best 队列容量（正比于 <code>search_l</code>），中段为访问集合预留，右段为剩余预算。每轮翻倍只改这两段的相对宽度，对应源码的 <code>search_l *= 2</code> + <code>scratch.resize</code> + <code>scratch.clear</code>。</div>
+<script>
+var STEPS=[
+ {title:"起点：按 l_build 建 scratch",body:"search_scratch(self.l_build(), num_start_ids) 构造 SearchScratch，best 队列宽度 = L=16。尚未开始任何一轮搜索。",sym:"let search_l = scratch.best.search_l();",L:16,cand:"—",hot:"free",clear:false},
+ {title:"第 0 轮：搜到 9 条候选",body:"按 L=16 搜索并剪枝，只得到 9 条候选。9 < 阈值 32，且不是末轮，判定重试。注意 best 队列（橙色）仍是 16 宽。",sym:"should_retry(0, 9) == true",L:16,cand:"9",hot:"slot",clear:false},
+ {title:"第 1 步：窗口翻倍并扩容",body:"search_l 从 16 翻倍到 32；scratch.resize(32) 把 best 队列扩到 32 宽，访问集合预留也更大。这一步只动暂存区，还没搜索。",sym:"search_l *= 2; scratch.resize(search_l);",L:32,cand:"9",hot:"head",clear:false},
+ {title:"清掉上一轮的访问标记",body:"scratch.clear() 清空 visited/状态。不做这一步，下一轮会跳过上一轮访问过的点，翻倍就白翻。队列宽度保持 32。",sym:"scratch.clear();",L:32,cand:"9",hot:"free",clear:true},
+ {title:"第 1 轮：再搜得 21 条",body:"按 L=32 重新搜索，候选涨到 21（仍 < 32）。若还有下一轮会再翻倍到 64；末轮则按 should_saturate 决定是否饱和补边。",sym:"should_retry(1, 21) == true（非末轮）",L:64,cand:"21",hot:"data",clear:false}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){var s=STEPS[index];
+ var total=120,best=Math.round(s.L/1.2),visit=Math.round(best*0.9),free=total-best-visit;
+ var segs=[{cls:"head",label:"best 队列",num:"L="+s.L,bytes:best,key:"head"},
+           {cls:"slot",label:"访问预留",num:String(visit),bytes:visit,key:"slot"},
+           {cls:"free",label:"预算余量",num:String(free),bytes:free,key:"free"},
+           {cls:"data",label:"候选",num:s.cand,bytes:Math.max(6,Math.min(24,parseInt(s.cand)||6)),key:"data"}];
+ track.innerHTML=segs.map(function(g){var pct=(g.bytes/total*100).toFixed(2);var on=g.key===s.hot?" hot":"";
+   return '<div class="seg '+g.cls+on+'" style="flex:0 0 '+pct+'%" title="'+g.label+' '+g.num+'"><span class="lbl">'+g.label+'</span><span class="num">'+g.num+'</span></div>';}).join("");
+ explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=String(index+1);
+ document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot'+(i===index?" cur":i<index?" done":"")+'" data-i="'+i+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(d){d.addEventListener("click",function(){index=parseInt(d.getAttribute("data-i"));render();});});}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>

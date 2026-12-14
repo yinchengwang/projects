@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>候选不足时的重试判定分叉</title>
+<!-- viz: project=diskann feature=insert-retry
+     source: diskann/src/graph/config/experimental.rs#should_retry
+     kind: flow-chart -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 2px var(--hot))}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.3}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>候选不够时：先比候选数，再比重试次数</h2>
+<div class="sub">每一步高亮当前节点与其出的边。判定节点的两条出边分别标「是 / 否」。</div>
+<svg id="flow" viewBox="0 0 720 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>源码依据：</b> <code>should_retry</code> 先判 <code>attempt != max_retries-1</code>，再判 <code>num_candidates &lt; threshold</code>；末轮不重试。末轮是否饱和由 <code>should_saturate</code> 单独决定。</div>
+<script>
+var NODES = [
+  { id:"start", kind:"term", x:275, y:12,  w:170, h:38, text:"搜索 → 剪枝完成" },
+  { id:"last",  kind:"dec",  x:265, y:82,  w:190, h:58, text:"已是最后一轮？" },
+  { id:"few",   kind:"dec",  x:265, y:172, w:190, h:58, text:"候选数 < 阈值？" },
+  { id:"grow",  kind:"box",  x:60,  y:274, w:180, h:48, text:"search_l ×= 2", sub:"resize + clear" },
+  { id:"sat",   kind:"box",  x:280, y:274, w:170, h:48, text:"末轮饱和补边", sub:"should_saturate" },
+  { id:"accept",kind:"term", x:490, y:274, w:180, h:48, text:"写出 new_neighbors" }
+];
+var EDGES = [
+  { from:"start", to:"last", label:"" },
+  { from:"last", to:"few", label:"否", kind:"yes" },
+  { from:"last", to:"sat", label:"是", kind:"no", curve:70 },
+  { from:"few", to:"grow", label:"是（重试）", kind:"yes", curve:40 },
+  { from:"few", to:"accept", label:"否（接受）", kind:"no", curve:40 },
+  { from:"grow", to:"start", label:"下一轮", kind:"normal", curve:80 },
+  { from:"sat", to:"accept", label:"", kind:"normal" }
+];
+var STEPS = [
+  { node:"start", title:"每轮先做搜索与剪枝", body:"按当前 search_l 在图上做 best-first 搜索，访问点组成候选池，robust_prune 剪枝后得到 new_neighbors。初始 search_l 来自 l_build。", sym:"search_internal(...); robust_prune(...)" },
+  { node:"last", title:"第一道闸：是不是最后一轮", body:"should_retry 先判 attempt != max_retries-1。若为末轮，直接放弃重试——哪怕候选数极低，也没有下一轮可用。", sym:"attempt != (self.max_retries().get() - 1)" },
+  { node:"few", title:"第二道闸：候选数够不够", body:"非末轮才比候选数：num_candidates < retry_if_candidates_shorter_than。两个条件同时成立才重试；任一不成立就接受当前邻域。", sym:"num_candidates < self.retry_if_candidates_shorter_than().get()" },
+  { node:"grow", title:"放大窗口再试", body:"search_l 翻倍，scratch.resize 扩 best 队列，scratch.clear 清访问标记，然后回到起点进入下一轮搜索。窗口越大，候选通常越多，代价也越高。", sym:"search_l *= 2; scratch.resize(search_l); scratch.clear()" },
+  { node:"sat", title:"末轮的兜底：强制饱和", body:"末轮不重试，但若 saturate_on_last_attempt 为真，should_saturate 让 robust_prune 的 Options.force_saturate 打开，从已有候选里贪心补齐到接近目标度。", sym:"insert_retry.is_some_and(|v| v.should_saturate(attempt))" },
+  { node:"accept", title:"写出边，重试到此为止", body:"无论哪条路径收场，最终都只写一次 set_neighbors；重试只发生在写图之前。后续反向边回填与 guard.complete 照常执行。", sym:"prune_accessor.neighbors().set_neighbors(internal_id, &new_neighbors)" }
+];
+var svg=document.getElementById("flow"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anc(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anc(a,dx>=0?"r":"l");t=anc(b,dx>=0?"l":"r");}else{f=anc(a,dy>=0?"b":"t");t=anc(b,dy>=0?"t":"b");}
+ if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var cn=STEPS[cur].node;
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  var hot=(e.from===cn)?true:false;svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+  if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+16,y:n.y,width:n.w-32,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+   g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

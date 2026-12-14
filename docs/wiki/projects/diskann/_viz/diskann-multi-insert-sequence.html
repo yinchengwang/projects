@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>multi_insert 三阶段时序</title>
+<!-- viz: project=diskann feature=multi-insert-batch
+     source: diskann/src/graph/index.rs#multi_insert
+     kind: sequence-diagram -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --actor:#dcebe4;--actor-line:#8fbfa8;--bar:#176b55;--msg:#5d716e;
+    --hot:#d0604f;--hotbg:#fdf0ec;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:#b8ccc6;stroke-width:1.2;stroke-dasharray:4 3}
+  .actor rect{fill:var(--actor);stroke:var(--actor-line);stroke-width:1.4;rx:6}
+  .actor text{font-size:11px;fill:#14513f;font-weight:600;text-anchor:middle}
+  .msg{stroke:var(--msg);stroke-width:1.3;fill:none}
+  .msg.hot{stroke:var(--hot);stroke-width:2.2}
+  .msg-lab{font-size:9.5px;fill:#5d716e;font-family:Consolas,monospace;text-anchor:middle}
+  .msg-lab.hot{fill:var(--hot);font-weight:700}
+  .self{stroke:var(--msg);stroke-width:1.2;fill:none}
+  .self.hot{stroke:var(--hot);stroke-width:2.1}
+  .phase{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一批向量：攒齐边 → 批量写 → 并行补反向边</h2>
+<div class="sub">四个参与者：调用方、主任务、候选生成任务、反向边任务。每步高亮当前消息。</div>
+<svg id="seq" viewBox="0 0 760 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>三阶段：</b> Set Elements（并行写入）→ Candidate Generation（并行搜剪 + 批内候选）→ Graph Update（顺序写出边 + 并行补反向边）。单条搜索耗时不变，并行只压缩整批总时长。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("seq"),cur=0;
+var ACTORS=[{x:70,n:"调用方"},{x:250,n:"主任务"},{x:440,n:"候选任务×N"},{x:640,n:"反向边任务×N"}];
+var MSGS=[
+ {from:0,to:1,y:80,t:"vectors + ids + strategy",sym:"index.multi_insert(strategy, ctx, vectors, ids)",title:"提交整批向量",body:"调用方把一批向量、外部 id 与 MultiInsertStrategy 交给 multi_insert。这一层拿的是 Arc，便于克隆给并行任务。"},
+ {from:1,to:1,y:112,self:true,t:"set_elements(...) → guards",sym:"let guards = self.set_elements(ctx, &vectors, &ids, num_tasks).await?;",title:"阶段一：并行写入拿 id",body:"主任务并行把向量写进 Provider，拿到每个 guard（含 internal id）。guards 留到最后 complete。"},
+ {from:1,to:2,y:152,t:"work + seed",sym:"DynamicBalancer::new(ids); strategy.finish(...)",title:"阶段二：分发工作",body:"主任务把 id 包进 DynamicBalancer，生成 seed，启动 num_tasks-1 个候选任务；本地也跑一份。任务动态取项，负载自动均衡。"},
+ {from:2,to:2,y:190,self:true,t:"around(ids, i, IBC)",sym:"robust_prune_with(..., async_tools::around(ids, position, candidates), ...)",title:"剪枝前注入批内候选",body:"每个任务搜索图后，用 around 按当前项的位置取批内相邻项（默认 All 取整批），作为额外候选一起参与 robust_prune_with。"},
+ {from:2,to:1,y:228,t:"Vec<PendingEdge>",sym:"PendingEdge::new(internal_id, prune_scratch.neighbors)",title:"攒齐整批的边",body:"各任务把 (source, 剪后邻居) 汇总成 PendingEdge 列表。错误只记日志，已产出的边仍保留。随后 aggregate_backedges 折叠反向边。"},
+ {from:1,to:3,y:278,t:"set_neighbors_bulk + backedges",sym:"set_neighbors_bulk(edges); partition(backedges.len(), num_tasks, i)",title:"阶段三：批量写 + 并行补边",body:"主任务顺序提交所有出边；再把反向边按 target 切成不相交区间分给各任务。每个任务排序后 add_edge_and_prune，无写冲突。"},
+ {from:3,to:1,y:330,t:"done → guard.complete()",sym:"for guard in guards { guard.complete().await; }",title:"收口",body:"反向边任务 join 后（错误只记日志），主任务逐个 guard.complete，标记这批向量完全接入图。插入生命周期结束。"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function xOf(i){return ACTORS[i].x;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ ACTORS.forEach(function(a){svg.appendChild(el("line",{x1:a.x,y1:50,x2:a.x,y2:380,"class":"life"}));
+  svg.appendChild(el("rect",{x:a.x-56,y:16,width:112,height:30,rx:6}));
+  svg.appendChild(el("text",{x:a.x,y:36},a.n));});
+ svg.appendChild(el("text",{x:70,y:66,"class":"phase"},"Set Elements"));
+ svg.appendChild(el("text",{x:70,y:140,"class":"phase"},"Candidate Generation"));
+ svg.appendChild(el("text",{x:70,y:266,"class":"phase"},"Graph Update"));
+ MSGS.forEach(function(m,i){var hot=i===cur,x1=xOf(m.from),x2=xOf(m.to),cls="msg"+(hot?" hot":"");
+  if(m.self){var d="M"+x1+","+m.y+" h26 v18 h-26";svg.appendChild(el("path",{d:d,"class":m.self?"self hot":m.self,"class":"self"+(hot?" hot":"")}));
+   svg.appendChild(el("text",{x:x1-30,y:m.y+12,"class":"msg-lab"+(hot?" hot":"")},m.t));}
+  else{svg.appendChild(el("line",{x1:x1,y1:m.y,x2:x2,y2:m.y,"class":cls}));
+   svg.appendChild(el("text",{x:(x1+x2)/2,y:m.y-6,"class":"msg-lab"+(hot?" hot":"")},m.t));}});
+ var s=MSGS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=MSGS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===MSGS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<MSGS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={msgs:MSGS,actors:ACTORS,set:function(i){cur=Math.max(0,Math.min(MSGS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
