@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>范围查询轨迹</title>
+<!-- viz: project=weaviate feature=roaring-set-range-query
+     source: adapters/repos/db/roaringsetrange/segment_reader.go#mergeGreaterThanEqual
+     kind: trace-path
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --hit:#d8ecdf;--or:#b8dcce;--skip:#eef4f2;--hot:#d0604f;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.track{display:flex;gap:2px;align-items:stretch;flex-wrap:wrap}
+.node{width:66px;min-height:54px;border:1px solid #c9dcd6;border-radius:6px;display:flex;flex-direction:column;align-items:center;justify-content:center;font:10px/1.4 Consolas,monospace;color:#2c4a44;transition:background .18s}
+.node.hit{background:var(--hit)}.node.or{background:var(--or)}.node.skip{background:var(--skip);color:#9aa8a5}
+.node.hot{background:#f8e3dd;box-shadow:inset 0 0 0 2px var(--hot);color:#8a3a28;font-weight:700}
+.node .b{font-size:11px;font-weight:700}
+.stat{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin-top:14px}
+.box{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.box b{display:block;font-size:14px;color:#14705a}.box span{font-size:10px;color:var(--muted)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+.explain .body{font-size:12px;line-height:1.75}
+.explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+.dots{display:flex;gap:4px;margin-top:12px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8}.dot.done{background:#b8dcce}.dot.cur{background:var(--accent)}
+</style>
+</head>
+<body>
+<h2>范围查询轨迹 —— 目标 ≥ 128 时扫过与跳过的位节点</h2>
+<div class="sub">绿色=命中并 And，浅绿=已进入「大于」区整段 Or，灰=跳过不打开。目标值 128 = 10000000b。</div>
+<div class="track" id="track"></div>
+<div class="stat" id="stat"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var BITS=[7,6,5,4,3,2,1,0];
+var STEPS=[
+ {title:"① 起点：firstLayer 取累加基底",body:"SegmentReader.firstLayer 读 key 0 节点：deletions 克隆下来，additions 作为累加器。若第一层没有加入，结果为空。",sym:"base = firstLayer.Additions.clone()",state:["hit","skip","skip","skip","skip","skip","skip","skip"],hot:0,opened:1,skipped:7,desc:"只读 key 0"},
+ {title:"② bit7：目标位为 1 → And",body:"目标 128 的 bit7=1，结果与该位节点 additions 取 And，只保留 bit7 同为 1 的 docID。ANDed 标志置为真。",sym:"if value&(1<<(bit-1))!=0: result.AndConc(layer.Additions); ANDed=true",state:["hit","hit","skip","skip","skip","skip","skip","skip"],hot:1,opened:2,skipped:6,desc:"bit7 节点被打开并 And"},
+ {title:"③ bit6：目标位为 0 且已 And → Or",body:"bit6=0 而 ANDed 为真，说明更高位已严格大于的分支都应纳入，结果与该节点整段 Or。之后所有低位都走这条 Or 分支。",sym:"else if ANDed: result.OrConc(layer.Additions)",state:["hit","hit","or","skip","skip","skip","skip","skip"],hot:2,opened:3,skipped:5,desc:"bit6 整段 Or 纳入"},
+ {title:"④ 继续扫到 bit1：逐位 Or",body:"bit5..bit1 目标位都是 0、ANDed 仍为真，逐位 Or 进来。每个位节点一次位运算处理一整组 docID，不必知道具体值是多少。",sym:"for each lower bit: OrConc(layer.Additions)",state:["hit","hit","or","or","or","or","or","skip"],hot:5,opened:7,skipped:1,desc:"bit1 也 Or 进来"},
+ {title:"⑤ bit0 扫完，得到 ≥128 的候选",body:"8 个位节点中 7 个被打开、1 个（bit0）因更高位全同且目标位为 0 且尚未「大于」而跳过。返回 additions 交给上层合并。",sym:"return result  // ≥128 的 docID 位图",state:["hit","hit","or","or","or","or","or","skip"],hot:7,opened:7,skipped:1,desc:"查询结束"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById("track").innerHTML=BITS.map(function(b,i){return '<div class="node '+(s.state[i]==="hit"?"hit":s.state[i]==="or"?"or":"skip")+(i===s.hot?" hot":"")+'"><span class="b">bit'+b+'</span><span>'+(s.state[i]==="hit"?"And":s.state[i]==="or"?"Or":"跳过")+'</span></div>';}).join("");
+ document.getElementById("stat").innerHTML='<div class="box"><b>'+s.opened+' / 8</b><span>已打开位节点</span></div><div class="box"><b>'+s.skipped+'</b><span>整段跳过的节点</span></div><div class="box"><b>'+s.desc+'</b><span>本步动作</span></div>';
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("dots").innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'"></div>';}).join("");
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

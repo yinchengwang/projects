@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>范围位图查询成本差异</title>
+<!-- viz: project=weaviate feature=roaring-set-range-query
+     source: adapters/repos/db/roaringsetrange/segment_reader.go#mergeBetween
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;--add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+.panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+.panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+.bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff;min-height:40px}
+.byte{width:34px;height:32px;display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line)}
+.byte:last-child{border-right:0}
+.byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+.byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+.legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:4px}.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+.sw.chg{background:var(--chg);border-color:var(--chg-line)}.sw.add{background:var(--add);border-color:var(--add-line)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>全量逐值查 vs 范围位图 —— 同一区间查询的段访问次数</h2>
+<div class="sub">左：用 f21 位图按区间内每个整数各查一次。右：Range 位图按二进制位组合。橙色=被迫打开的桶，绿色=按位命中/整段纳入。</div>
+<div class="pair">
+  <div class="panel"><h3>全量位图逐值查</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>范围位图按位剪枝</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw"></i>跳过</span><span><i class="sw chg"></i>逐值打开</span><span><i class="sw add"></i>按位命中/Or</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"窄区间 [130,131]",body:"逐值查只打开 2 个值桶，Range 也要扫若干位节点，差距不大。Range 的优势还没显现。",before:"打开 130、131 两个值桶",after:"扫 8 个位节点并组合",
+  b:[["127",""],["128",""],["129",""],["130","chg"],["131","chg"],["132",""]],a:[["bit7","add"],["bit6",""],["bit2",""],["bit1","add"],["bit0","add"]],stat:"逐值 2 次 vs 按位 ~8 次：窄区间未必占优"},
+ {title:"中区间 [128,200]",body:"逐值查要打开 73 个值桶；Range 在最高位 bit7 命中后把低位整段 Or 纳入，只扫 8 个位节点。差距开始明显。",before:"打开 128..200 共 73 个值桶",after:"bit7 And + 低位 Or，共 8 个位节点",
+  b:[["128","chg"],["…","chg"],["200","chg"],["201",""]],a:[["bit7","add"],["bit6","add"],["bit5","add"],["bit4","add"],["bit3","add"],["bit2","add"],["bit1","add"],["bit0","add"]],stat:"逐值 73 次 vs 按位 8 次：区间越宽优势越大"},
+ {title:"宽区间 [128, MaxUint64]",body:"逐值查的桶数随区间宽度爆炸到不可行；Range 的代价只与整数位数(64)相关，完全不随区间宽度增长。这就是多一层区间结构换来的剪枝。",before:"打开 128..Max 无数个值桶",after:"固定扫 64 个位节点，区间外跳过",
+  b:[["128","chg"],["…","chg"],["Max","chg"]],a:[["bit63","add"],["…","add"],["bit7","add"],["bit0","skip"]],stat:"逐值 ∝ 区间宽度 vs 按位 ∝ 位数：代价从区间宽度解耦"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById("beforeWhen").textContent=s.before;
+ document.getElementById("afterWhen").textContent=s.after;
+ document.getElementById("before").innerHTML=s.b.map(function(x){return '<div class="byte '+x[1]+'">'+x[0]+'</div>';}).join("");
+ document.getElementById("after").innerHTML=s.a.map(function(x){return '<div class="byte '+x[1]+'">'+x[0]+'</div>';}).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

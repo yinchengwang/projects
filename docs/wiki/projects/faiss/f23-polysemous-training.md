@@ -181,6 +181,26 @@ PQ 码是 M 个字节，每字节是某段的中心编号（0..255）。汉明�
 
 把前面串起来：`IndexPQ::train` 决定要不要多义训练 → 常规 PQ 训练得到码本 → `optimize_pq_for_hamming` 按目标分派 → 每个子量化器算距离表、构造目标 → 模拟退火求 `perm` → 按 `perm` 重排中心 → `pq.compute_sdc_table()` 重算码间距离。查询侧：`IndexPQ::search` 看到 `ST_polysemous` → 断言 L2 与 8 位 → 算 ADC 表与查询码 → `polysemous_inner_loop` 逐码算 hamming → `hd < ht` 者进 ADC 并维护 TopK → 统计 `n_hamming_pass`。训练改的是「编号到向量的映射」，查询用的是「编号的位差异」——两者通过重排后的编号对齐，这就是多义性从训练传到搜索的唯一通道。
 
+### 第二十步：广义汉明的分派细节
+
+`ST_polysemous` 用标准 `HammingComputer`，对 `code_size` 字节码逐字节异或计数；`ST_polysemous_generalize` 换用 `GenHammingComputer` 系列，按 `pq.code_size` 做 `DISPATCH(8)`、`DISPATCH(16)`、`DISPATCH(32)` 三个固定尺寸特化，其余 `code_size % 8 == 0` 的落 `GenHammingComputerM8_tpl`，都不满足就累加 `bad_code_size`。两条路径都在 `with_simd_level` 下选具体 SIMD 实现。广义汉明放松了「每字节恰好 8 位编号」的假设，让位差异不必对应字节边界——但当 nbits 固定 8 时，标准汉明已经够用，广义分支更多是给变体留的扩展点。读搜索代码时要先确认 `search_type` 走的是哪一支，否则会误以为分派表里的尺寸都能命中。
+
+### 第二十一步：查询码为什么用 compute_code_from_distance_table
+
+`search_core_polysemous` 里有一段 `if (false) { pq.compute_codes(x, q_codes, n); } else { ... compute_code_from_distance_table(dis_tables + qi*M*ksub, q_codes + qi*code_size); }`。那个恒假的分支是历史遗留——现在一律走 else。后者直接复用已经算好的 ADC 距离表：对每个子量化器，在 `dis_table` 里找距离最小的那个中心编号，拼成查询码。它与 `pq.compute_codes(x)` 的结果等价（都选每段最近中心），但省掉了重新算一遍查询到中心的距离——那张表本来就要为 ADC 精算而算，这里顺手复用。这是「一次计算、多处复用」的优化，也提醒我们：查询码不是拿原始向量和码本重新比出来的，而是查表查出来的。
+
+### 第二十二步：polysemous_ht 的回退值为什么是 nbits*M+1
+
+`IndexPQ` 构造时把 `polysemous_ht` 设成 `nbits*M + 1`，`search_core_polysemous` 里 `param_polysemous_ht == 0` 也回落到同一个值。为什么是 `+1` 而不是 `nbits*M`？因为判据是 `hd < ht`（严格小于），`nbits*M` 是 M 字节码的最大汉明距离，若 `ht = nbits*M`，最远那种码的 hd = nbits*M < ht 不成立——会被漏掉。加 1 后 `ht = nbits*M+1`，最大 hd = nbits*M < ht 成立，全通过。这个 `+1` 是「默认不开启过滤」的精确表达：阈值设成比理论最大距离还大 1，等于让所有候选都进 ADC。要加速就必须手动把它调到最大值以下。
+
+### 第二十三步：多义编码与 ADC 的距离一致性
+
+一个容易忽略的正确性问题：`hd < ht` 筛出来的候选，最终排序用的仍是 ADC 距离 `dis += dis_table[b_code[m]]`，而不是汉明距离。汉明只做「要不要算 ADC」的门票，不参与最终排序。所以即便重排不完美、某些真邻居的 hd 偏大，只要它没被筛掉，它的排序仍由精确的 ADC 距离决定——多义性影响的是「召回上限」（谁有机会进候选集），不影响「排序质量」（进了候选集之后谁排前面）。这正是它能作为加速手段的理由：用近似判据缩小候选，用精确判据定序。阈值调小的代价是召回上限下降（真邻居被筛掉），不是排序错乱——排障时要把这两类错误分开看。
+
+### 第二十四步：与 f01 三步契约的呼应
+
+回看 f01 讲的 train/add/search 三步：多义训练把「train」这一步拆成了「常规 PQ 训练 + 编号重排」两个子阶段，但都收在 `IndexPQ::train` 一次调用里，收尾置 `is_trained = true`——调用方看不到中间态，三步契约不变。搜索侧的 `search_type` 与 `polysemous_ht` 挂在 `SearchParametersPQ` 上，复用 f01 讲的「参数对象不进索引、调用方持有生命周期」纪律。`is_trained` 在这里同样只表示「码本（含重排后的编号）就绪」，不校验阈值是否合理——阈值设成 0 会让索引宣称已训练却退化为全扫描。这再次说明 `is_trained` 是「码本在位」的布尔摘要，不是「配置最优」的保证。
+
 <figure class="wiki-viz" data-viz="faiss-poly-search-fork" data-kind="flow-chart" data-title="搜索后按汉明阈值决定是否进入 ADC 精算的分叉"></figure>
 
 ## 一次操作里数据怎么变
