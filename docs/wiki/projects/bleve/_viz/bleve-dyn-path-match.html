@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>动态字段的路径逐级匹配</title>
+<!-- viz: project=bleve feature=dyn-fields-default
+     source: mapping/document.go#documentMappingForPathElements
+     source: mapping/document.go#processProperty
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;--dyn:#f0d9a8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.dyn rect{fill:var(--dyn);stroke:#c9a227;stroke-width:1.8}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .cell.miss rect{fill:#f4f6f5;stroke:var(--done);stroke-dasharray:4 3}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>debug_note 的路径逐级匹配：精确未中 → 回退根 Dynamic</h2>
+<div class="sub">索引一个没有显式映射的键时，documentMappingForPathElements 沿 Properties 逐段走，走不通就返回最近一层。</div>
+<svg id="tree" viewBox="0 0 720 340"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">灰虚线格 = 该段路径在 Properties 里没有对应子映射；<b>黄色节点</b> = 被返回的最近 DocumentMapping，它的 Dynamic 决定兜底。</div>
+
+<script>
+var BASE_NODES = [
+  { id: "root", x: 270, y: 20, w: 200, keys: ["Properties", "Dynamic=true"], tag: "根 DocumentMapping" },
+  { id: "prod", x: 60, y: 150, w: 200, keys: ["title→text", "Properties"], tag: "product 类型映射" },
+  { id: "dflt", x: 460, y: 150, w: 200, keys: ["Dynamic=true", "DefaultAnalyzer"], tag: "DefaultMapping" },
+  { id: "note", x: 60, y: 260, w: 200, keys: ["debug_note?"], tag: "路径第 1 段" }
+];
+var BASE_EDGES = [ { from: "root", to: "prod" }, { from: "root", to: "dflt" }, { from: "prod", to: "note" } ];
+var STEPS = [
+  { cur: "root", hit: null, miss: false,
+    title: "从根映射出发，路径是 [debug_note]",
+    body: "walkDocument 把这个键作为路径交给 processProperty。第一步在根的 Properties 里查 'debug_note'——它不是一个子映射名，所以精确匹配暂时为空。",
+    sym: "documentMappingForPathElements(path)" },
+  { cur: "prod", hit: null, miss: false,
+    title: "沿 product 类型映射的 Properties 继续找",
+    body: "根命中的是 product 类型映射（determineType 的结果）。在它的 Properties 里同样找不到 'debug_note'，但找到了显式的 title 子映射——那是别的键，与本路径无关。",
+    sym: "current.Properties[pathElement]" },
+  { cur: "note", hit: "debug_note?", miss: true,
+    title: "走不通：返回 nil, current",
+    body: "第一段路径就走不通，函数返回精确匹配 nil 和最近匹配 current。这里的 current 是 product 映射；若它的 Dynamic 开着，就用它兜底。注意它并没有继续往下找 DefaultMapping——最近匹配停在断点所在的那一层。",
+    sym: "return nil, current" },
+  { cur: "dflt", hit: null, miss: false, dyn: true,
+    title: "最近匹配的 Dynamic 决定字段去向",
+    body: "product 映射若 Dynamic=false，这个键静默丢弃；若开着（或从根继承 true），processProperty 走自动规则：先试默认日期解析器，'debug_note' 的值解析成日期就建 datetime，否则建 text。字段开关取 im 的三个全局 Dynamic 变量。",
+    sym: "closestDocMapping.Dynamic" }
+];
+var svg = document.getElementById("tree");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+var KEY_W = 92, KEY_H = 26, HEAD = 18;
+function el(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function nodeById(list, id) { for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i]; return null; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  BASE_EDGES.forEach(function (e) {
+    var a = nodeById(BASE_NODES, e.from), b = nodeById(BASE_NODES, e.to);
+    var x1 = a.x + a.w/2, y1 = a.y + HEAD + KEY_H, x2 = b.x + b.w/2, y2 = b.y;
+    var hot = (s.cur === e.from || s.cur === e.to);
+    svg.appendChild(el("path", { d: "M"+x1+","+y1+" C"+x1+","+(y1+40)+" "+x2+","+(y2-40)+" "+x2+","+y2, "class":"edge"+(hot?" hot":"") }));
+  });
+  BASE_NODES.forEach(function (n) {
+    var cls = "box";
+    if (n.id === s.cur) cls += " cur";
+    if (s.dyn && n.id === s.cur) cls += " dyn";
+    var g = el("g", { "class": cls });
+    g.appendChild(el("rect", { x:n.x, y:n.y, width:n.w, height:HEAD+KEY_H, rx:4 }));
+    g.appendChild(el("text", { x:n.x+6, y:n.y+12, "class":"tag" }, n.tag));
+    n.keys.forEach(function (k, i) {
+      var cx = n.x + 6 + i*(KEY_W+2);
+      var isHot = (s.hit === k && n.id === s.cur);
+      var isMiss = (s.miss && n.id === s.cur);
+      var cg = el("g", { "class":"cell"+(isHot?" hot":"")+(isMiss?" miss":"") });
+      cg.appendChild(el("rect", { x:cx, y:n.y+HEAD, width:KEY_W, height:KEY_H }));
+      cg.appendChild(el("text", { x:cx+KEY_W/2, y:n.y+HEAD+17, "text-anchor":"middle" }, k));
+      g.appendChild(cg);
+    });
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { nodes: BASE_NODES, edges: BASE_EDGES, steps: STEPS,
+  set: function(i){ cur=Math.max(0,Math.min(STEPS.length-1,i)); render(); }, get: function(){ return cur; } };
+</script>
+</body>
+</html>

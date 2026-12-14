@@ -92,6 +92,12 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 
 - **v2 新增**：[`f01-mapping-field-types.md`](f01-mapping-field-types.md) —— Mapping 字段类型与文档解析：三层映射、反射遍历、Options 位集与静默跳过边界
 
+- **v2 新增**：[`f02-dyn-fields-default.md`](f02-dyn-fields-default.md) —— 动态字段与默认字段：Dynamic 路径回退、三级分析器继承与 DefaultField 的查询落地
+
+- **v2 新增**：[`f03-doc-id-stored.md`](f03-doc-id-stored.md) —— 文档 ID 与 Store 字段：id 身份、两路写入与回传字段投影
+
+- **v2 新增**：[`f04-multivalue-nested.md`](f04-multivalue-nested.md) —— 多值字段与嵌套文档：数组展开共享 DocId、Nested 父子归并、类型拒绝分层
+
 ## 关键取舍
 
 **源码事实：** 主接口 `Index` 只声明读写与生命周期方法，能力扩展全部走独立的单方法接口，由调用点用类型断言探测。**源码事实：** 两代索引共存，`index_meta.json` 的 `index_type` 决定开哪个；元数据里 `IndexType` 为空的老索引会静默回退成 `upside_down`。**源码事实：** scorch 的段文件名是 `%012x.zap` 格式的纪元号，删除从不改段文件、只改 roaring 位图。**源码事实：** BM25 与 tf-idf 的切换判据是 `avgDocLength > 0` 这个数值阈值，而 `BM25_k1`/`BM25_b` 是包级可变变量（1.2 / 0.75），全进程共享。**源码事实：** 最弱的 KV 后端（gtreap）没有持久化、没有批事务，而索引层把「批是否原子」的责任完全交给后端。
