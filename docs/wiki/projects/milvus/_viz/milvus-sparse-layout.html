@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稀疏行字节布局</title>
+<!-- viz: project=milvus feature=sparse-vector-field
+     source: internal/core/src/common/Utils.h#ValidateSparseRow
+     kind: struct-layout
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+  --idx:#b8dcce;--val:#8fc9b6;--hot:#f3b8ac;--hot-line:#d0604f;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.row{display:flex;flex-wrap:wrap;gap:0;border:1px solid #c9dcd6;border-radius:8px;overflow:hidden;background:var(--paper);margin-bottom:10px;padding:6px}
+.pair{display:flex;gap:0;border:1px solid #c9dcd6;border-radius:6px;overflow:hidden;background:#fff;margin-right:8px}
+.cell{padding:6px 9px;min-width:52px;text-align:center;font:10px/1.3 Consolas,monospace;color:#2c4a44;border-right:1px solid #c9dcd6}
+.cell:last-child{border-right:0}.cell.idx{background:var(--idx)}.cell.val{background:var(--val)}
+.cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#8a3a28;font-weight:700}
+.cell .lab{display:block;font-size:8px;color:#5d716e;margin-bottom:2px}
+.cap{font-size:11px;color:#5d716e;margin-bottom:8px}.cap b{color:var(--accent)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:84px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}.explain .body{font-size:12px;line-height:1.75}
+.legend{display:flex;gap:12px;font-size:10px;color:#5d716e;flex-wrap:wrap;margin-top:4px}
+.legend span{display:flex;align-items:center;gap:4px}.sw{width:11px;height:11px;border-radius:2px;border:1px solid #c9dcd6}
+.sw.idx{background:var(--idx)}.sw.val{background:var(--val)}.sw.hot{background:var(--hot)}
+</style>
+</head>
+<body>
+<h2>稀疏行在内存与 binlog 里的排布</h2>
+<div class="sub">每行是连续的「下标:值」二元组，严格升序。步进看一行三元组如何存入、校验、再取出。</div>
+<div class="legend"><span><i class="sw idx"></i>uint32 下标</span><span><i class="sw val"></i>float 值</span><span><i class="sw hot"></i>当前校验项</span></div>
+<div class="row" id="layout"></div>
+<div class="cap" id="cap"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"① 一行稀疏向量 = 有序二元组序列",pairs:[[3,0.5],[17,1.2],[42,0.3]],hot:-1,
+  cap:"本行 3 个非零项，占 3 × 8 = 24 字节；十万维里其余 99997 项一个字节都不占。",
+  body:"底层元素是 SparseRow<SparseValueType>，ValueType 是 float。每项 8 字节：4 字节 uint32 下标 + 4 字节 float 值。"},
+ {title:"② ValidateSparseRow 逐条校验",pairs:[[3,0.5],[17,1.2],[42,0.3]],hot:1,
+  cap:"步长 element_size()=8；先查 size % 8 == 0，再逐条 memcpy 出 index 与 value。",
+  body:"值必须有限、非负；下标不能是 uint32 最大值；且必须严格大于前一项。红框标出正在校验的 [17,1.2]：17 > 3，通过。"},
+ {title:"③ CopyAndWrapSparseRow 整段包装",pairs:[[3,0.5],[17,1.2],[42,0.3]],hot:2,
+  cap:"FastMemcpy 整段复制，不展开稠密数组；vec_dim_ 更新为最大行维度。",
+  body:"按字节数除以 8 得到条目数，构造 SparseRow 后一次 memcpy 复制整段。稀疏行与稠密行共用列式骨架，差别只在元素类型和 DataSize 算法。"}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur],html="";
+ s.pairs.forEach(function(p,i){
+   html+='<div class="pair"><div class="cell idx'+(i===s.hot?" hot":"")+'"><span class="lab">下标 u32</span>'+p[0]+'</div>'+
+         '<div class="cell val'+(i===s.hot?" hot":"")+'"><span class="lab">值 f32</span>'+p[1]+'</div></div>';
+ });
+ document.getElementById("layout").innerHTML=html;
+ document.getElementById("cap").innerHTML="<b>布局要点</b>："+s.cap;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

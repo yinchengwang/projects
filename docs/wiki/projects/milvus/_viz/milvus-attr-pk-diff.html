@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重复主键写入前后状态</title>
+<!-- viz: project=milvus feature=field-attributes
+     source: internal/proxy/dml/util_dml.go#checkPrimaryFieldData
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+  --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;--add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+.panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250}
+.panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+.row{display:flex;gap:3px;margin-bottom:5px}
+.cell{height:26px;min-width:44px;display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;color:#3d5a55;border:1px solid var(--cell-line);border-radius:4px;background:#fff}
+.cell.add{background:var(--add);border-color:var(--add-line);color:#215c42}
+.cell.chg{background:var(--chg);border-color:var(--chg-line);color:#8a3a28;font-weight:700}
+.legend{display:flex;gap:11px;margin-top:8px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:4px}.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+.sw.add{background:var(--add);border-color:var(--add-line)}.sw.chg{background:var(--chg);border-color:var(--chg-line)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>重复主键写入：原行为何不被静默覆盖</h2>
+<div class="sub">主键是行身份载体。步进比较「已有行」与「带重复主键的写入」两侧，看校验在哪一步拦下。</div>
+<div class="pair">
+  <div class="panel"><h3>已有行</h3><div class="when" id="lWhen"></div><div id="left"></div></div>
+  <div class="panel"><h3>重复主键的写入</h3><div class="when" id="rWhen"></div><div id="right"></div></div>
+</div>
+<div class="legend"><span><i class="sw add"></i>有效行</span><span><i class="sw chg"></i>冲突被拒</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"① 主键唯一性在建集期定型",l:["pk=1001","vec=…"],r:["pk=1001","vec=…"],
+  body:"validatePrimaryKey 保证一张表只有一个主键字段；写入前 schema 已经合法，冲突判定只需围绕这一列。"},
+ {title:"② 重复主键写入被入口拦下",l:["pk=1001","vec=…"],r:["pk=1001 ✗","vec=…"],
+  body:"checkPrimaryFieldData 取值阶段就发现重复主键；开启自增时客户端自己带主键也会被拒（除非 allow_insert_auto_id）。冲突在追加 FieldsData 之前被挡住。"},
+ {title:"③ 原行保持不变",l:["pk=1001 ✓","vec=…"],r:["整行丢弃","无副作用"],
+  body:"被拒的写入不会生成半段数据：主键字段数据没写进 InsertMsg，原行照旧可读。主键冲突不是覆盖语义，而是拒绝语义。"}
+];
+var cur=0;
+function renderRows(el,arr){el.innerHTML=arr.map(function(v){
+  var cls=v.indexOf("✗")>=0?" chg":v.indexOf("✓")>=0?" add":"";
+  return '<div class="cell'+cls+'">'+v+'</div>';}).join("");}
+function render(){
+ var s=STEPS[cur];renderRows(document.getElementById("left"),s.l);renderRows(document.getElementById("right"),s.r);
+ document.getElementById("lWhen").textContent="step "+(cur+1)+" · existing";
+ document.getElementById("rWhen").textContent="step "+(cur+1)+" · incoming";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

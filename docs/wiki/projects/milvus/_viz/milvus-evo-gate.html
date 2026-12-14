@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>加删字段安全检查分支</title>
+<!-- viz: project=milvus feature=schema-evolution
+     source: internal/proxy/ddl/task.go#validateDropField
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+  --ok:#d8ecdf;--okline:#8fbfa8;--no:#f8dfd7;--noline:#d0604f;--hot:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}
+.node rect{fill:var(--paper);stroke:var(--line);stroke-width:1.3;rx:7}
+.node text{font-size:10.5px;fill:#2c4a44}
+.node.ok rect{fill:var(--ok);stroke:var(--okline)}
+.node.no rect{fill:var(--no);stroke:var(--noline)}
+.node.hot rect{stroke:var(--hot);stroke-width:2.6}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#fa)}
+.edge.hot{stroke:var(--hot);stroke-width:2.2}
+.edge-lab{font-size:9px;fill:#5d716e}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>加字段与删字段：安全检查分别挡在哪一层</h2>
+<div class="sub">蓝点为当前步进聚焦的判定。删字段要连过引用检查，加字段主要卡可空与受保护角色。</div>
+<svg id="flow" viewBox="0 0 720 430"><defs>
+  <marker id="fa" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8aa8a2"/></marker>
+</defs></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",x:360,y:28,w:150,h:34,label:"AlterSchema 请求"},
+ {id:"branch",x:360,y:92,w:150,h:34,label:"加 or 删？"},
+ {id:"add",x:180,y:158,w:160,h:36,label:"加：可空校验",kind:"ok"},
+ {id:"drop",x:540,y:158,w:160,h:36,label:"删：引用检查",kind:"ok"},
+ {id:"addrole",x:180,y:232,w:160,h:36,label:"受保护角色？",kind:"no"},
+ {id:"dropref",x:540,y:232,w:160,h:36,label:"函数/TTL/主键引用？",kind:"no"},
+ {id:"addok",x:180,y:310,w:160,h:36,label:"追加字段·版本+1",kind:"ok"},
+ {id:"dropok",x:540,y:310,w:160,h:36,label:"删字段·版本+1",kind:"ok"},
+ {id:"broadcast",x:360,y:380,w:160,h:34,label:"广播到各虚拟通道"}
+];
+var EDGES=[
+ {from:"start",to:"branch"},{from:"branch",to:"add",label:"Add"},{from:"branch",to:"drop",label:"Drop"},
+ {from:"add",to:"addrole"},{from:"drop",to:"dropref"},
+ {from:"addrole",to:"addok",label:"无"},{from:"dropref",to:"dropok",label:"无"},
+ {from:"addok",to:"broadcast"},{from:"dropok",to:"broadcast"}
+];
+var STEPS=[
+ {title:"① 请求按 action 分派",nodes:["start","branch"],edges:[0],
+  body:"preExecute 看 action 的 op 类型：AddRequest 进加字段路径，DropRequest 进删字段路径。"},
+ {title:"② 加法：强制可空",nodes:["add"],edges:[1],
+  body:"validateAddFieldRequest 与 ValidateField 校验字段定义；preExecuteAdd 最后要求新字段 Nullable 为真，否则拒绝。"},
+ {title:"③ 删除：引用检查先挡",nodes:["drop","dropref"],edges:[2,4],
+  body:"validateDropField 依次查 TTL 属性、系统字段、主键/分区键/聚类键、动态、最后一个向量列、函数输入输出；任何命中都先拒绝。"},
+ {title:"④ 两侧都通过才广播",nodes:["addok","dropok","broadcast"],edges:[5,6,7,8],
+  body:"通过后 RootCoord 构建新 schema、Version 加一，广播到集合所有虚拟通道；删请求此前还要过 waitUntilSchemaDropReady。"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function byId(id){return NODES.find(function(n){return n.id===id;});}
+function render(){
+ var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+ var s=STEPS[cur];
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);
+  svg.appendChild(el("line",{x1:a.x,y1:a.y+a.h/2,x2:b.x,y2:b.y-b.h/2,"class":"edge"+(s.edges.indexOf(i)>=0?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:(a.x+b.x)/2+6,y:(a.y+b.y)/2,"class":"edge-lab"},e.label));});
+ NODES.forEach(function(n){var hot=s.nodes.indexOf(n.id)>=0;var g=el("g",{"class":"node "+(n.kind||"")+(hot?" hot":"")});
+  g.appendChild(el("rect",{x:n.x-n.w/2,y:n.y-n.h/2,width:n.w,height:n.h}));
+  g.appendChild(el("text",{x:n.x,y:n.y+3.5,"text-anchor":"middle"},n.label));svg.appendChild(g);});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
