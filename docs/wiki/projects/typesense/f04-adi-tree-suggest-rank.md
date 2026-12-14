@@ -147,7 +147,7 @@ refs:
 
 ### 第六步：排序字段的写入与读取
 
-`Index::initialize` 遍历 schema 时，对 `fname_field.second.sort && type == field_types::STRING` 的字段建 `adi_tree_t` 并放进 `str_sort_index`。`index_field_in_memory` 在 `afield.is_str_sortable()` 分支里对每条 `iter_batch` 记录检查 `record.indexed.ok()` 与 `document.count(name) != 0`，取字符串转小写后 `str_tree->index(seq_id, raw_str)`。新字段动态加入时 `alter_index` 也走同样的 `new adi_tree_t` 建树逻辑。
+`Index::initialize` 遍历 schema 时，对 `fname_field.second.sort && type == field_types::STRING` 的字段建 `adi_tree_t` 并放进 `str_sort_index`。`index_field_in_memory` 在 `afield.is_str_sortable()` 分支里对每条 `iter_batch` 记录检查 `record.indexed.ok()` 与 `document.count(name) != 0`，取字符串转小写后 `str_tree->index(seq_id, raw_str)`。新字段动态加入时 `Index::refresh_schemas` 也走同样的 `new adi_tree_t` 建树逻辑。
 
 查询侧 `compute_sort_scores` 把 rank 当成整数排序键：字符串字段走 `rank(seq_id)`，数值字段走 `sort_index` map，地理字段走距离，文本匹配走 `max_field_match_score`，`seq_id` 走文档序号。五种来源统一成 `int64_t scores[3]`，再由 Topster 按分排序。adi_tree 的贡献就是把字符串映射成这个整数。
 
