@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>达到深度上限停展开的分叉判定</title>
+<!-- viz: project=weaviate feature=reference-depth-planning
+     source: usecases/traverser/traverser_get.go#probeForRefDepthLimit
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:#c8705c}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>深度护栏：递归计算到上限就拒绝</h2>
+<div class="sub">橙色菱形是判定。determineDepth 在 currDepth > depthLimit 时提前返回 0，取各分支最大深度，顶层超过上限就整条拒绝。</div>
+<svg id="flow" viewBox="0 0 740 520"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>深度护栏挡的是纵深，不是宽度。</b>determineDepth 取各分支的最大值而不是求和；宽而浅的请求不会被拦，它的代价由逐层批量加载与去重来消化。
+</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:290,y:12,w:170,h:36,text:"GetClass 入口"},
+  {id:"rest",kind:"box",x:280,y:66,w:190,h:44,text:"REST 镜像 refDepth",sub:"请求解析层先拦一次"},
+  {id:"probe",kind:"box",x:280,y:130,w:190,h:44,text:"probeForRefDepthLimit",sub:"业务层再拦一次"},
+  {id:"rec",kind:"box",x:270,y:196,w:210,h:48,text:"determineDepth 递归",sub:"取各分支最大深度"},
+  {id:"gate",kind:"dec",x:290,y:266,w:170,h:56,text:"depth > limit?"},
+  {id:"reject",kind:"term",x:510,y:276,w:170,h:44,text:"拒绝并返回错误"},
+  {id:"pass",kind:"term",x:70,y:276,w:170,h:44,text:"放行"},
+  {id:"exec",kind:"box",x:270,y:348,w:210,h:44,text:"explorer.GetClass",sub:"执行逐层展开"},
+  {id:"resolve",kind:"box",x:270,y:412,w:210,h:44,text:"ResolveReferences",sub:"每层一次 MultiGet"},
+  {id:"done",kind:"term",x:290,y:476,w:170,h:36,text:"返回嵌套对象树"}
+];
+var EDGES=[
+  {from:"start",to:"rest",label:""},{from:"rest",to:"probe",label:"通过",kind:"yes"},
+  {from:"probe",to:"rec",label:""},{from:"rec",to:"gate",label:""},
+  {from:"gate",to:"reject",label:"是",kind:"no"},{from:"gate",to:"pass",label:"否",kind:"yes",curve:20},
+  {from:"pass",to:"exec",label:""},{from:"exec",to:"resolve",label:""},
+  {from:"resolve",to:"done",label:""}
+];
+var STEPS=[
+  {node:"start",title:"入口：GetClass",body:"限流与指标 defer 已注册，校验鉴权之前先做引用形状检查，畸形请求不进入昂贵的过滤与索引路径。",sym:"t.GetClass(ctx, principal, params)"},
+  {node:"rest",title:"REST 层镜像检查",body:"validateReturnReferences 用 refDepth 递归算深度，超过 crossRefDepthLimit 就报错；注释指明它与 traverser 的探针是镜像逻辑。",sym:"refDepth(props, 0, limit)"},
+  {node:"probe",title:"业务层探针",body:"probeForRefDepthLimit 用配置 QueryCrossReferenceDepthLimit（默认 5），在 explorer.GetClass 之前再拦一次，防止绕过 REST 直调。",sym:"t.probeForRefDepthLimit(params.Properties)"},
+  {node:"rec",title:"递归取最大分支",body:"determineDepth 在 currDepth > depthLimit 时返回 0 提前剪枝；遍历每个 prop 的 Refs 递归，取 maxDepth，返回 maxDepth+1。",sym:"maxDepth = max(maxDepth, determineDepth(child, currDepth))"},
+  {node:"gate",title:"顶层判定",body:"顶层 determineDepth(props,0) 的结果与 depthLimit 比较。超过就返回带 QUERY_CROSS_REFERENCE_DEPTH_LIMIT 的错误，整条请求拒绝。",sym:"if depth > depthLimit { return error }"},
+  {node:"resolve",title:"放行后逐层展开",body:"通过护栏才进 explorer.GetClass；ResolveReferences 按层批量加载，请求数随深度线性增长——深度限制正是卡住这个系数。",sym:"DB.ResolveReferences → Cacher.Build"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+  var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+  return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var cn=STEPS[cur].node,he={};
+  EDGES.forEach(function(e,i){if(e.from===cn)he[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(he[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

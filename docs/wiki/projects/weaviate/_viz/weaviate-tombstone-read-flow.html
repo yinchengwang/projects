@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除后读路径跳过墓碑的分叉</title>
+<!-- viz: project=weaviate feature=object-delete-tombstone
+     source: adapters/repos/db/lsmkv/bucket.go#getWithConsistentView
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>删除后读路径：墓碑在哪一层被短路</h2>
+<div class="sub">橙色菱形是判定。memtable 层一旦读到墓碑就直接返回，磁盘段根本不会被打开——这就是删除即时生效的全部机制。</div>
+<svg id="flow" viewBox="0 0 760 560"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  关键在两处「立即返回」：<b>memtable 命中墓碑</b>与<b>段组命中墓碑</b>都直接返回 <code>Deleted</code>，外层 <code>Bucket.Get</code> 折叠成 <code>nil</code>。旧值仍在磁盘上，但读路径根本走不到它。
+</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:300,y:12,w:170,h:36,text:"Bucket.Get(idBytes)"},
+  {id:"view",kind:"box",x:290,y:66,w:190,h:44,text:"GetConsistentView",sub:"固定 memtable + 段"},
+  {id:"gate1",kind:"dec",x:300,y:130,w:170,h:56,text:"memtable 命中？"},
+  {id:"tomb",kind:"box",x:510,y:140,w:170,h:48,text:"命中墓碑",sub:"errorFromTombstonedValue"},
+  {id:"short1",kind:"term",x:520,y:220,w:160,h:38,text:"立即返回 Deleted"},
+  {id:"val",kind:"box",x:90,y:140,w:150,h:48,text:"命中值"},
+  {id:"ret",kind:"term",x:90,y:220,w:150,h:38,text:"返回值，结束"},
+  {id:"gate2",kind:"dec",x:300,y:300,w:170,h:56,text:"段组命中？"},
+  {id:"scan",kind:"box",x:290,y:374,w:190,h:44,text:"从最新段往前扫",sub:"getWithSegmentList"},
+  {id:"segTomb",kind:"box",x:510,y:390,w:170,h:48,text:"段里命中墓碑"},
+  {id:"short2",kind:"term",x:520,y:468,w:160,h:38,text:"立即返回 Deleted"},
+  {id:"segVal",kind:"box",x:90,y:390,w:150,h:48,text:"段里命中值"},
+  {id:"ret2",kind:"term",x:90,y:468,w:150,h:38,text:"返回值，结束"},
+  {id:"fold",kind:"term",x:290,y:530,w:190,h:38,text:"外层折叠为 nil（不可见）"}
+];
+var EDGES=[
+  {from:"start",to:"view",label:"",kind:"normal"},
+  {from:"view",to:"gate1",label:"",kind:"normal"},
+  {from:"gate1",to:"tomb",label:"墓碑",kind:"yes",curve:24},
+  {from:"tomb",to:"short1",label:"",kind:"normal"},
+  {from:"gate1",to:"val",label:"值",kind:"normal"},
+  {from:"val",to:"ret",label:"",kind:"normal"},
+  {from:"gate1",to:"gate2",label:"NotFound",kind:"no"},
+  {from:"gate2",to:"scan",label:"",kind:"normal"},
+  {from:"scan",to:"segTomb",label:"墓碑",kind:"yes",curve:24},
+  {from:"segTomb",to:"short2",label:"",kind:"normal"},
+  {from:"scan",to:"segVal",label:"值",kind:"normal"},
+  {from:"segVal",to:"ret2",label:"",kind:"normal"},
+  {from:"short1",to:"fold",label:"",kind:"normal",curve:0},
+  {from:"short2",to:"fold",label:"",kind:"normal",curve:0}
+];
+var STEPS=[
+  {node:"start",title:"入口：按 UUID 查询",body:"Bucket.Get 把 idBytes 交给内部 b.get；读路径先拿一个一致性视图，把活动 memtable、刷盘中 memtable 与磁盘段固定住。",sym:"Bucket.Get(key []byte)"},
+  {node:"view",title:"固定一致性视图",body:"GetConsistentView 保证读的过程中不会因为刷盘切换而漏掉成员；viewMemtables 把内存表按新旧排成有序切片。",sym:"view := b.GetConsistentView()"},
+  {node:"gate1",title:"先查 memtable",body:"getWithConsistentView 从最新 memtable 开始逐个查。命中值就返回；命中墓碑立即返回；只有 NotFound 才继续往下一层。",sym:"for i := range count { getFromMemtable(...) }"},
+  {node:"tomb",title:"墓碑被还原成错误",body:"binarySearchNode.get 命中 tombstone 节点时调 errorFromTombstonedValue，把存下的删除时间还原成 ErrDeleted，它 Unwrap 成 Deleted。",sym:"errorFromTombstonedValue(n.value)"},
+  {node:"short1",title:"第一处短路：不再看磁盘",body:"memtable 总是最新层，既然它说删除了，旧段里再有什么也无意义。IsDeleted(err) 分支立即返回，段组根本不会被打开。",sym:"if lsmkv.IsDeleted(err) { return nil, err }"},
+  {node:"gate2",title:"只有 NotFound 才下探段组",body:"所有 memtable 都没命中时，才调 getFromSegmentGroup。段组从最新段往前扫，方向与此前 memtable 从新到旧一致。",sym:"b.getFromSegmentGroup(key, view.Disk)"},
+  {node:"segTomb",title:"第二处短路：段里遇墓碑也返回",body:"SegmentGroup.getWithSegmentList 遇到 IsDeleted 同样立即返回；只有更老段里没有新版本、且没有墓碑时才继续。两处短路合起来让删除即时生效。",sym:"if lsmkv.IsDeleted(err) { return nil, err }"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+  var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+  return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var cn=STEPS[cur].node,he={};
+  EDGES.forEach(function(e,i){if(e.from===cn)he[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(he[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次写穿过桶到落盘的跨组件时序</title>
+<!-- viz: project=weaviate feature=bucket-multi-strategy
+     source: adapters/repos/db/lsmkv/bucket.go#flushAndSwitchLocked
+     kind: sequence-diagram
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4;marker-end:url(#arrow-hot)}
+  .msg-lab{font-size:9.5px;fill:#456863}
+  .msg-lab.hot{fill:var(--hot);font-weight:700}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次写穿过桶到落盘：谁先谁后，崩溃靠哪层保住</h2>
+<div class="sub">绿色箭头是当前步骤。前 3 步是写路径，后 4 步是刷盘路径——WAL 先落盘这一刻决定了数据不丢。</div>
+<svg id="seq" viewBox="0 0 780 470">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#176b55"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>崩溃的分界点在第 2 步：</b>WAL 落盘完成后，即使 memtable 还没刷段，重启也能按日志重放恢复。第 6 步段持久化后才删 WAL。
+</div>
+<script>
+var ACTORS=[
+  {id:"caller",x:70,label:"写调用方"},
+  {id:"bucket",x:220,label:"Bucket"},
+  {id:"wal",x:370,label:"commitlog/WAL"},
+  {id:"mem",x:520,label:"active memtable"},
+  {id:"disk",x:670,label:"SegmentGroup"}
+];
+var MSGS=[
+  {i:0,from:"caller",to:"bucket",y:56,label:"Put / RoaringSetAddOne"},
+  {i:1,from:"bucket",to:"wal",y:110,label:"commitlog.put/append/add（先落盘）"},
+  {i:2,from:"bucket",to:"mem",y:164,label:"put/append/appendMapSorted（再改内存）"},
+  {i:3,from:"bucket",to:"bucket",y:218,label:"阈值触发 FlushAndSwitch"},
+  {i:4,from:"bucket",to:"mem",y:272,label:"atomicallySwitchMemtable：换指针"},
+  {i:5,from:"bucket",to:"disk",y:326,label:"flushFlushingLocked → 刷成段"},
+  {i:6,from:"disk",to:"wal",y:380,label:"段持久化后删除 WAL"}
+];
+var STEPS=[
+  {i:0,title:"写请求进入桶",body:"调用方按数据形态选写方法：对象用 Put、位图用 RoaringSetAddOne、倒排用 InvertedSet。Store.Bucket(name) 取到的桶已经锁定策略。",sym:"bucket.Put(key, value)"},
+  {i:1,title:"WAL 先落盘——崩溃不丢的分界点",body:"memtable 方法先写 commitlog：put 写 Replace 节点、append 写集合节点、add 写位图节点。日志落盘完成后，数据就有了持久副本。",sym:"m.commitlog.put(node)"},
+  {i:2,title:"再改内存结构",body:"WAL 之后才更新内存：红黑树插入、位图加整数、帖子列表追加。写者计数在整段期间加一，保证刷盘不会并发改这张表。",sym:"m.key.insert(key, value, ...)"},
+  {i:3,title:"阈值触发刷盘",body:"size 越过 memtableThreshold 或 flushDirtyAfter 到期，周期回调调 FlushAndSwitch；flushAndSwitchMu 全程串行化，避免两个触发者竞争。",sym:"flushAndSwitchIfThresholdsMet"},
+  {i:4,title:"切换只是换指针",body:"atomicallySwitchMemtable 把 active 切成 flushing、新建 active。旧表等 writer 归零；新写入立刻落到新 active，写路径几乎不停顿。",sym:"atomicallySwitchMemtable(...)"},
+  {i:5,title:"刷成段并原子加入 disk",body:"flushFlushingLocked 对旧表刷盘、预计算索引，再 atomicallyAddDiskSegmentAndRemoveFlushing 原子加入段组并清空 flushing。此时不变量成立：调用前写入都在段里。",sym:"flushFlushingLocked(...)"},
+  {i:6,title:"段持久化后删 WAL",body:"段文件落盘且校验通过后，旧 WAL 文件被删除——恢复不再需要它。若在第 2 步之后、第 6 步之前崩溃，重启按 WAL 重放未刷盘记录。",sym:"commitlog.delete()"}
+];
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(id){for(var i=0;i<ACTORS.length;i++)if(ACTORS[i].id===id)return ACTORS[i].x+55;return 0;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var defs=el("defs",{});
+  var a1=el("marker",{id:"arrow",viewBox:"0 0 8 8",refX:7,refY:4,markerWidth:7,markerHeight:7,orient:"auto"});a1.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#8aa8a2"}));defs.appendChild(a1);
+  var a2=el("marker",{id:"arrow-hot",viewBox:"0 0 8 8",refX:7,refY:4,markerWidth:7,markerHeight:7,orient:"auto"});a2.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#176b55"}));defs.appendChild(a2);svg.appendChild(defs);
+  ACTORS.forEach(function(a){svg.appendChild(el("line",{x1:a.x+55,y1:36,x2:a.x+55,y2:410,"class":"life"}));
+    var g=el("g",{"class":"actor"});g.appendChild(el("rect",{x:a.x,y:8,width:110,height:26,rx:5}));
+    g.appendChild(el("text",{x:a.x+55,y:25,"text-anchor":"middle"},a.label));svg.appendChild(g);});
+  var active=STEPS[cur].i;
+  MSGS.forEach(function(m){
+    var x1=cx(m.from),x2=cx(m.to),hot=m.i===active;
+    if(m.from===m.to){svg.appendChild(el("path",{d:"M"+x1+","+m.y+" h30 v18 h-30","class":"msg"+(hot?" hot":""),"marker-end":"url(#"+(hot?"arrow-hot":"arrow")+")"}));}
+    else{svg.appendChild(el("line",{x1:x1,y1:m.y,x2:x2,y2:m.y,"class":"msg"+(hot?" hot":""),"marker-end":"url(#"+(hot?"arrow-hot":"arrow")+")"}));}
+    var mx=Math.min(x1,x2)+Math.abs(x2-x1)/2;
+    svg.appendChild(el("rect",{x:mx-9,y:m.y-9,width:18,height:18,rx:9,"class":"num-bg"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:mx,y:m.y+3,"text-anchor":"middle","class":"num"},String(m.i+1)));
+    svg.appendChild(el("text",{x:mx,y:m.y-13,"text-anchor":"middle","class":"msg-lab"+(hot?" hot":"")},m.label));});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

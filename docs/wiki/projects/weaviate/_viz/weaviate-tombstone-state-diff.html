@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>墓碑写入前后同一键的差异</title>
+<!-- viz: project=weaviate feature=object-delete-tombstone
+     source: adapters/repos/db/lsmkv/memtable.go#setTombstone
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{width:30px;height:32px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一键 K 的三态：旧值 → 墓碑覆盖 → 合并清除</h2>
+<div class="sub">每个格子是桶里键 K 的一个节点。墓碑写入后旧值还在磁盘上；只有最老段参与合并时，两者才一起消失。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3 id="beforeTitle">操作前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3 id="afterTitle">操作后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw add"></i>新增墓碑</span>
+  <span><i class="sw del"></i>被遮蔽/丢弃</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>逻辑删不等于物理删。</b>第 2 步里键 K 已经「查不到」，但旧值字节仍躺在磁盘段；只有第 3 步的最老段合并才让字节真正回收。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "删除前：桶里只有旧值",
+    beforeTitle: "删除前",
+    afterTitle: "删除后（写入墓碑）",
+    beforeWhen: "memtable + 段 0",
+    afterWhen: "memtable + 段 0",
+    before: [
+      { v: "K", off: 0, cls: "" }, { v: "V0", off: 16, cls: "" },
+      { gap: "…" }
+    ],
+    after: [
+      { v: "K", off: 0, cls: "add" }, { v: "T", off: 16, cls: "add" },
+      { v: "K", off: 40, cls: "del" }, { v: "V0", off: 56, cls: "del" }
+    ],
+    body: "DeleteWith 在活动 memtable 里追加一条 tombstone=true、value=nil 的节点，旧值 V0 仍在段 0，没有动一个字节。",
+    stat: "新增墓碑节点 1 · value=nil · secondaryKey=docID"
+  },
+  {
+    title: "读路径：墓碑遮蔽旧值",
+    beforeTitle: "物理存储",
+    afterTitle: "读路径看到的",
+    beforeWhen: "memtable 有 T，段 0 有 V0",
+    afterWhen: "getWithConsistentView",
+    before: [
+      { v: "K", off: 0, cls: "add" }, { v: "T", off: 16, cls: "add" },
+      { v: "K", off: 40, cls: "del" }, { v: "V0", off: 56, cls: "del" }
+    ],
+    after: [
+      { v: "K", off: 0, cls: "add" }, { v: "T", off: 16, cls: "add" },
+      { v: "Deleted", off: 40, cls: "" }
+    ],
+    body: "memtable 命中墓碑后立即返回 Deleted，段 0 根本不会被打开。Bucket.Get 把 Deleted 折叠成 nil——对象即时不可见，但字节还在。",
+    stat: "短路点：IsDeleted(err) → return · 段 0 未读取"
+  },
+  {
+    title: "合并最老段：墓碑与旧值一起丢弃",
+    beforeTitle: "合并前（段 0 + 段 1）",
+    afterTitle: "合并后（段 01）",
+    beforeWhen: "cleanupTombstones = true",
+    afterWhen: "pair[0] == 0",
+    before: [
+      { v: "K", off: 0, cls: "del" }, { v: "V0", off: 16, cls: "del" },
+      { v: "K", off: 40, cls: "del" }, { v: "T", off: 56, cls: "del" }
+    ],
+    after: [
+      { v: "—", off: 0, cls: "" }
+    ],
+    body: "只有 !keepTombstones 且左段是最老段（下标 0）时，cleanupTombstones 才为真。writeKeys 跳过被墓碑遮蔽的旧值，也不写墓碑本身，键 K 彻底消失。",
+    stat: "旧值 V0 丢弃 · 墓碑 T 丢弃 · 空间真正回收"
+  }
+];
+
+var cur = 0;
+function renderBytes(container, items) {
+  container.innerHTML = items.map(function (it) {
+    if (it.gap) return '<div class="byte gap">' + it.gap + "</div>";
+    var cls = "byte" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '" title="偏移 ' + it.off + '">' +
+      '<span class="off">' + it.off + "</span>" + it.v + "</div>";
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("beforeTitle").textContent = s.beforeTitle;
+  document.getElementById("afterTitle").textContent = s.afterTitle;
+  renderBytes(document.getElementById("before"), s.before);
+  renderBytes(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = s.beforeWhen;
+  document.getElementById("afterWhen").textContent = s.afterWhen;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

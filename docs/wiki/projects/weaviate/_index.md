@@ -56,6 +56,10 @@ refs:
 
 - **v2 新增**：[`f07-inverted-analyzer.md`](f07-inverted-analyzer.md) —— 文本到倒排帖子列表的分析管线、三桶分发与词元分段布局
 
+- **v2 新增**：[`f11-object-delete-tombstone.md`](f11-object-delete-tombstone.md) —— 删除即时不可见的两层短路、带时戳墓碑与最老段合并才回收
+- **v2 新增**：[`f12-reference-depth-planning.md`](f12-reference-depth-planning.md) —— 深度护栏取分支最大值、逐层 MultiGet 与请求级去重缓存
+- **v2 新增**：[`f13-bucket-multi-strategy.md`](f13-bucket-multi-strategy.md) —— 六种策略共用的 LSM 入口、三把锁锁序与 WAL 先落盘的写盘路径
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

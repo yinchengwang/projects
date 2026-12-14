@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>嵌套展开逐层加载的层级推进</title>
+<!-- viz: project=weaviate feature=reference-depth-planning
+     source: adapters/repos/db/refcache/cacher.go#parseAndStore
+     kind: layer-graph
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#b8ccc6;--ref:#fdf3e7;--ref-line:#d9b98a;
+    --hit:#d8ecdf;--hit-line:#4f9d78;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-node rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.3}
+  .n-node text{font-size:10.5px;fill:#173d37}
+  .n-ref rect{fill:var(--ref);stroke:var(--ref-line);stroke-width:1.3}
+  .n-ref text{font-size:10px;fill:#6b4f28}
+  .n-hit rect{fill:var(--hit);stroke:var(--hit-line);stroke-width:1.3;rx:12}
+  .n-hit text{font-size:10px;fill:#215c42;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .layer-lab{font-size:10px;fill:#9aa8a5;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>嵌套展开的层级推进：每层一次 MultiGet</h2>
+<div class="sub">绿色是命中的对象，橙色是引用 beacon。每推进一层只发一次批量读；请求数随深度增长，不随对象数增长。</div>
+<svg id="layers" viewBox="0 0 760 520"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>请求数 = 有引用的层数。</b>第 2 步把两篇文章的 author 引用去重成 X、Y 两项，一次 MultiGet 全捞回；第 4 步再对作者层的 affiliation 引用发第二次。
+</div>
+<script>
+var NODES=[
+  {id:"a1",kind:"node",x:70,y:70,w:130,h:40,text:"Article A"},
+  {id:"a2",kind:"node",x:70,y:130,w:130,h:40,text:"Article B"},
+  {id:"r1",kind:"ref",x:250,y:70,w:130,h:40,text:"author → X"},
+  {id:"r2",kind:"ref",x:250,y:130,w:130,h:40,text:"author → X, Y"},
+  {id:"x",kind:"hit",x:440,y:70,w:130,h:40,text:"Author X"},
+  {id:"y",kind:"hit",x:440,y:150,w:130,h:40,text:"Author Y"},
+  {id:"rx",kind:"ref",x:620,y:70,w:120,h:40,text:"affil → I1"},
+  {id:"ry",kind:"ref",x:620,y:150,w:120,h:40,text:"affil → I2"},
+  {id:"i1",kind:"hit",x:440,y:300,w:130,h:40,text:"Institution I1"},
+  {id:"i2",kind:"hit",x:440,y:380,w:130,h:40,text:"Institution I2"},
+  {id:"batch1",kind:"hit",x:200,y:240,w:200,h:44,text:"MultiGet #1: X,Y"},
+  {id:"batch2",kind:"hit",x:200,y:340,w:200,h:44,text:"MultiGet #2: I1,I2"}
+];
+var EDGES=[
+  {from:"a1",to:"r1",label:""},{from:"a2",to:"r2",label:""},
+  {from:"r1",to:"x",label:""},{from:"r2",to:"x",label:""},{from:"r2",to:"y",label:""},
+  {from:"r1",to:"batch1",label:""},{from:"r2",to:"batch1",label:""},
+  {from:"batch1",to:"x",label:""},{from:"batch1",to:"y",label:""},
+  {from:"x",to:"rx",label:""},{from:"y",to:"ry",label:""},
+  {from:"rx",to:"batch2",label:""},{from:"ry",to:"batch2",label:""},
+  {from:"batch2",to:"i1",label:""},{from:"batch2",to:"i2",label:""}
+];
+var STEPS=[
+  {nodes:["a1","a2"],title:"根结果进入 ResolveReferences",body:"两篇文章带着 SelectProperties 声明进来。Cacher 是空的，Resolver.Do 先 Build 构建缓存。",sym:"Resolver.Do → cacher.Build"},
+  {nodes:["r1","r2"],title:"第一层：收集 author 引用",body:"findJobsFromResponse 解析出三个 author 引用（A→X，B→X，B→Y）。addJob 按 multi.Identifier 记录首次位置。",sym:"addJob(si, props)"},
+  {nodes:["batch1","x","y"],title:"去重后一次批量加载",body:"dedupJobList 把两个 X 合成一个，fetchJobs 发一次 MultiGet([X,Y])。标记完成后递归进入下一层。",sym:"MultiGet → parseAndStore"},
+  {nodes:["rx","ry","batch2"],title:"第二层：展开作者的 affiliation",body:"parseAndStore 递归 Build，用 ReplaceInitialPropertiesWithSpecific 还原 affiliation 子属性，收集到 I1、I2，发第二次 MultiGet。",sym:"Build(authors, nil, ...)"},
+  {nodes:["i1","i2"],title:"回填：从缓存组装对象树",body:"机构没有要展开的引用，incompleteJobs 为空，递归收敛。Resolver.parseSchema 从 store 取对象，把 beacon 换成嵌套结构。",sym:"cacher.Get(si) → parseSchema"}
+];
+var svg=document.getElementById("layers"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+  return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var active=STEPS[cur].nodes,hotEdge={};
+  EDGES.forEach(function(e,i){if(active.indexOf(e.from)>=0||active.indexOf(e.to)>=0)hotEdge[i]=true;});
+  ["根结果 / 第 0 层","第 1 层：author","批量读","第 2 层：affiliation","回填结果"].forEach(function(t,i){var y=[46,54,224,286,470][i];svg.appendChild(el("text",{x:12,y:y,"class":"layer-lab"},t));});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var g=geom(a,b);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hotEdge[i]?" hot":"")}));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(active.indexOf(n.id)>=0?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="hit"?12:5}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

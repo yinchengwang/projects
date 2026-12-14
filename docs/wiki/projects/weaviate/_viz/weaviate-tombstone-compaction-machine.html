@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>墓碑随段合并被清理的推进过程</title>
+<!-- viz: project=weaviate feature=object-delete-tombstone
+     source: adapters/repos/db/lsmkv/compactor_replace.go#writeKeys
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slot-line:#c9dcd6;--old:#e8e5e2;--old-line:#9aaba7;
+    --tomb:#f8dfd7;--tomb-line:#d0604f;--new:#d8ecdf;--new-line:#4f9d78;
+    --accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .lanes{display:flex;flex-direction:column;gap:9px}
+  .lane{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .lane .name{font-size:11px;font-weight:700;color:#3c5250;margin-bottom:7px}
+  .lane .name span{font:10px Consolas,monospace;color:#9aa8a5;margin-left:6px}
+  .cells{display:flex;gap:7px;flex-wrap:wrap}
+  .cell{min-width:66px;padding:5px 8px;border-radius:6px;border:1px solid var(--slot-line);
+        background:var(--slot);font:10.5px Consolas,monospace;color:#3d5a55;text-align:center}
+  .cell.old{background:var(--old);border-color:var(--old-line);color:#6b7b77}
+  .cell.tomb{background:var(--tomb);border-color:var(--tomb-line);color:#8a3a28;font-weight:700}
+  .cell.new{background:var(--new);border-color:var(--new-line);color:#215c42;font-weight:700}
+  .cell.hot{outline:2px solid var(--hot);outline-offset:1px}
+  .cell.gone{opacity:.3;text-decoration:line-through}
+  .legend{display:flex;gap:11px;margin-top:10px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--slot-line)}
+  .sw.old{background:var(--old);border-color:var(--old-line)}
+  .sw.tomb{background:var(--tomb);border-color:var(--tomb-line)}
+  .sw.new{background:var(--new);border-color:var(--new-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>段合并推进机：墓碑什么时候才被真正清掉</h2>
+<div class="sub">六个步骤从墓碑写入走到最老段合并。注意第 4 步：合并两个较新段时墓碑必须保留，只有第 6 步左段是最老段才丢弃。</div>
+
+<div class="lanes" id="lanes"></div>
+<div class="legend">
+  <span><i class="sw"></i>普通节点</span>
+  <span><i class="sw old"></i>旧值（被遮蔽）</span>
+  <span><i class="sw tomb"></i>墓碑</span>
+  <span><i class="sw new"></i>新写入的值</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>回收的判据是两个条件的合取：</b><code>!keepTombstones</code> 且 <code>pair[0] == 0</code>。左段不是最老段时，前面还有旧值等着被遮蔽，墓碑不能丢。
+</div>
+
+<script>
+// 每个 cell: {v:显示, cls:"old|tomb|new|", hot:true, gone:true}
+var STEPS = [
+  {
+    title: "步 1：写入旧值 V0",
+    lanes: [
+      {name:"活动 memtable", tag:"active", cells:[{v:"K:V0",cls:"new",hot:true}]},
+      {name:"磁盘段", tag:"disk", cells:[{v:"（空）",cls:""}]}
+    ],
+    body: "put 先把节点写进 commitlog，再插入红黑树。此时墓碑还不存在，读路径命中值直接返回。",
+    stat: "tombstone=false · value=V0"
+  },
+  {
+    title: "步 2：刷盘成段 0",
+    lanes: [
+      {name:"活动 memtable", tag:"active", cells:[{v:"（空）",cls:""}]},
+      {name:"段 0（最老）", tag:"disk[0]", cells:[{v:"K:V0",cls:"old",hot:true}]}
+    ],
+    body: "memtable 刷成不可变段 0。对象字节现在落在磁盘上，仍是可读的活值。",
+    stat: "段 0 含 K 的旧值 V0"
+  },
+  {
+    title: "步 3：删除，追加墓碑 T",
+    lanes: [
+      {name:"活动 memtable", tag:"active", cells:[{v:"K:T",cls:"tomb",hot:true}]},
+      {name:"段 0（最老）", tag:"disk[0]", cells:[{v:"K:V0",cls:"old"}]}
+    ],
+    body: "DeleteWith 追加 tombstone=true 的节点，先写 WAL 再改内存树。读路径命中 T 立即返回 Deleted，段 0 不会被打开。",
+    stat: "墓碑在内存 · 旧值仍在磁盘 · 对象已不可见"
+  },
+  {
+    title: "步 4：刷盘成段 1（墓碑仍保留）",
+    lanes: [
+      {name:"活动 memtable", tag:"active", cells:[{v:"（空）",cls:""}]},
+      {name:"段 0（最老）", tag:"disk[0]", cells:[{v:"K:V0",cls:"old"}]},
+      {name:"段 1（较新）", tag:"disk[1]", cells:[{v:"K:T",cls:"tomb",hot:true}]}
+    ],
+    body: "墓碑刷成段 1。段组从最新段往前扫，先命中 T 返回删除。此时磁盘上两个字节都在，空间的账还没结。",
+    stat: "段 0=旧值 · 段 1=墓碑 · 读命中段 1"
+  },
+  {
+    title: "步 5：合并段 1 + 段 2，墓碑不能丢",
+    lanes: [
+      {name:"段 0（最老）", tag:"disk[0]", cells:[{v:"K:V0",cls:"old",hot:true}]},
+      {name:"段 1 + 段 2", tag:"pair[0]=1", cells:[{v:"K:T",cls:"tomb"},{v:"K:V2",cls:"gone"}]},
+      {name:"合并产物段 12", tag:"disk[12]", cells:[{v:"K:T",cls:"tomb",hot:true}]}
+    ],
+    body: "pair[0]=1，不是最老段，cleanupTombstones=false。段 0 里还有 V0 等着被遮蔽，墓碑必须原样写进合并段，否则旧值会复活。",
+    stat: "cleanupTombstones=false · 墓碑保留"
+  },
+  {
+    title: "步 6：合并最老段，墓碑与旧值一起清除",
+    lanes: [
+      {name:"段 0 + 段 12", tag:"pair[0]=0", cells:[{v:"K:V0",cls:"old"},{v:"K:T",cls:"tomb",hot:true}]},
+      {name:"合并产物段 012", tag:"disk[012]", cells:[{v:"键 K 已消失",cls:"new",hot:true}]}
+    ],
+    body: "pair[0]=0 且 !keepTombstones，cleanupTombstones=true。writeKeys 跳过被墓碑遮蔽的旧值，也不写墓碑本身——键 K 彻底消失，空间才真正回收。",
+    stat: "cleanupTombstones=true · 旧值丢弃 · 墓碑丢弃"
+  }
+];
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var html = "";
+  s.lanes.forEach(function (lane) {
+    html += '<div class="lane"><div class="name">' + lane.name +
+      '<span>' + lane.tag + "</span></div><div class=\"cells\">";
+    lane.cells.forEach(function (c) {
+      html += '<div class="cell ' + (c.cls || "") + (c.hot ? " hot" : "") + (c.gone ? " gone" : "") + '">' + c.v + "</div>";
+    });
+    html += "</div></div>";
+  });
+  document.getElementById("lanes").innerHTML = html;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="stat">' + s.stat + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

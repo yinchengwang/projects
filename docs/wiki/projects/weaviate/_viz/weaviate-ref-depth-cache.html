@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>展开过程中的请求级缓存状态</title>
+<!-- viz: project=weaviate feature=reference-depth-planning
+     source: adapters/repos/db/refcache/cacher.go#storeResults
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slot-line:#c9dcd6;--store:#d8ecdf;--store-line:#4f9d78;
+    --job:#fdf3e7;--job-line:#d9b98a;--new:#f8dfd7;--new-line:#d0604f;
+    --accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:13px}
+  @media (max-width:680px){.grid{grid-template-columns:1fr}}
+  .box{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .box h3{margin:0 0 6px;font-size:11.5px;color:#3c5250}
+  .box .cnt{font:10px Consolas,monospace;color:#9aa8a5;margin-bottom:7px}
+  .items{display:flex;flex-direction:column;gap:5px}
+  .item{display:flex;align-items:center;justify-content:space-between;border:1px solid var(--slot-line);
+        border-radius:5px;background:#fff;padding:5px 8px;font:10.5px Consolas,monospace;color:#3d5a55}
+  .item.store{background:var(--store);border-color:var(--store-line);color:#215c42;font-weight:700}
+  .item.job{background:var(--job);border-color:var(--job-line);color:#6b4f28}
+  .item.new{background:var(--new);border-color:var(--new-line);color:#8a3a28}
+  .item .flag{font-size:9px;color:#83938f}
+  .item.hot{outline:2px solid var(--hot);outline-offset:1px}
+  .legend{display:flex;gap:11px;margin-top:10px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--slot-line)}
+  .sw.store{background:var(--store);border-color:var(--store-line)}
+  .sw.job{background:var(--job);border-color:var(--job-line)}
+  .sw.new{background:var(--new);border-color:var(--new-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>请求级缓存：jobs 与 store 的五次状态推进</h2>
+<div class="sub">同一对象 X 通过两条引用路径出现时，jobIdx 记首次位置、dedupJobList 去重，store 只存一份——这就是「先去重再展开」。</div>
+
+<div class="grid">
+  <div class="box">
+    <h3>jobs（当前层待加载任务）</h3>
+    <div class="cnt" id="jobsCnt"></div>
+    <div class="items" id="jobs"></div>
+  </div>
+  <div class="box">
+    <h3>store（本次请求缓存）</h3>
+    <div class="cnt" id="storeCnt"></div>
+    <div class="items" id="store"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>已完成任务</span>
+  <span><i class="sw job"></i>待加载任务</span>
+  <span><i class="sw new"></i>新发现</span>
+  <span><i class="sw store"></i>已缓存对象</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>缓存随请求而建、随请求而弃。</b>它是 `NewCacher` 创建的实例字段，不做跨请求复用——同一次查询里同一对象只加载一次，不同查询之间互不影响。
+</div>
+
+<script>
+// item: {id, cls:"job|new|store|", flag, hot}
+var STEPS=[
+  {
+    title:"步 1：空 Cacher 建立",
+    jobs:[],store:[],
+    body:"ResolveReferences 为本次查询新建 Cacher：jobs 空、jobIdx 空、store 空。Resolver.Do 调用 Build 开始第一层收集。",
+    stat:"store=0 · jobs=0"
+  },
+  {
+    title:"步 2：收集到三个 author 引用",
+    jobs:[
+      {id:"Article.Author/X",cls:"new",flag:"incomplete",hot:true},
+      {id:"Article.Author/X",cls:"new",flag:"dup",hot:true},
+      {id:"Article.Author/Y",cls:"new",flag:"incomplete",hot:true}
+    ],
+    store:[],
+    body:"findJobsFromResponse 解析两篇文章，addJob 三次：X 出现两次，jobIdx 只记 X 的首次位置 0。列表里暂时保留三项。",
+    stat:"jobs=3 · jobIdx[X]=0 · store=0"
+  },
+  {
+    title:"步 3：去重后一次 MultiGet",
+    jobs:[
+      {id:"Article.Author/X",cls:"job",flag:"complete",hot:true},
+      {id:"Article.Author/Y",cls:"job",flag:"complete",hot:true}
+    ],
+    store:[],
+    body:"dedupJobList 把重复的 X 去掉并 reindexJobs；fetchJobs 发一次 MultiGet([X,Y])。parseAndStore 随后 markAllJobsAsDone，两个任务都置 complete。",
+    stat:"jobs=2 · 去重 1 项 · MultiGet #1"
+  },
+  {
+    title:"步 4：递归第二层，缓存写入作者",
+    jobs:[
+      {id:"Author.Institution/I1",cls:"new",flag:"incomplete",hot:true},
+      {id:"Author.Institution/I2",cls:"new",flag:"incomplete",hot:true}
+    ],
+    store:[
+      {id:"Author/X",cls:"store",flag:"saved",hot:true},
+      {id:"Author/Y",cls:"store",flag:"saved",hot:true}
+    ],
+    body:"storeResults 把 X、Y 按 {ID,ClassName} 存进 store。递归 Build 解析作者的 affiliation，发现 I1、I2 两个新任务——这就是下一层。",
+    stat:"store=2 · jobs=2（新层）"
+  },
+  {
+    title:"步 5：机构层收敛，缓存完成",
+    jobs:[],
+    store:[
+      {id:"Author/X",cls:"store",flag:""},
+      {id:"Author/Y",cls:"store",flag:""},
+      {id:"Institution/I1",cls:"store",flag:"saved",hot:true},
+      {id:"Institution/I2",cls:"store",flag:"saved",hot:true}
+    ],
+    body:"第二次 MultiGet 捞回机构，markAllJobsAsDone 后递归 Build 发现没有新引用，incompleteJobs 为空，fetchJobs 跳过。store 里四份对象供 Resolver 回填。",
+    stat:"store=4 · jobs=0 · 递归终止"
+  }
+];
+
+var cur=0;
+function renderList(el,items){el.innerHTML=items.length?items.map(function(it){
+  return '<div class="item '+(it.cls||"")+(it.hot?" hot":"")+'"><span>'+it.id+'</span><span class="flag">'+(it.flag||"")+'</span></div>';
+}).join(""):'<div class="item"><span>（空）</span><span class="flag">—</span></div>';}
+function render(){var s=STEPS[cur];
+  renderList(document.getElementById("jobs"),s.jobs);
+  renderList(document.getElementById("store"),s.store);
+  document.getElementById("jobsCnt").textContent="共 "+s.jobs.length+" 项";
+  document.getElementById("storeCnt").textContent="共 "+s.store.length+" 项";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

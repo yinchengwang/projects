@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>六种存储策略的对照矩阵</title>
+<!-- viz: project=weaviate feature=bucket-multi-strategy
+     source: adapters/repos/db/lsmkv/strategies.go#StrategyReplace
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#eef4f2;--head-line:#b8ccc6;--cell:#fff;--hot:#d8ecdf;--hot-line:#4f9d78;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+  th{background:var(--head);border-color:var(--head-line);color:#3c5250;font-weight:700;font-size:10.5px}
+  td{background:var(--cell)}
+  td .sym{font:10px Consolas,monospace;color:#5d716e}
+  tr.hot td{background:var(--hot);border-color:var(--hot-line)}
+  tr{transition:background .15s}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>六种策略 × 写入方法 × 键值形态 × 二级索引</h2>
+<div class="sub">点「下一步」逐行高亮。一个桶构造期锁定一行——策略不是记录标签，而是桶的属性。</div>
+<table>
+  <thead><tr><th>策略常量</th><th>写入入口</th><th>memtable 方法</th><th>键值形态</th><th>共享索引 writer</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>三种策略不走共享索引 writer：</b>RoaringSet、RoaringSetRange、Inverted 不产生二级索引偏移表。`strategyUsesSharedIndexWriter` 与 `NewBucket` 的二级索引拒绝用同一个函数，保证两处答案不漂移。
+</div>
+<script>
+var ROWS=[
+  {s:"StrategyReplace",w:"Bucket.Put",m:"put",k:"主键 → 单值 + 二级键",ix:"是",body:"对象桶用这个策略：UUID 为主键、docID 为二级键，值是可替换的对象二进制。Get/GetBySecondary 只对它有效。"},
+  {s:"StrategySetCollection",w:"Bucket.SetAdd",m:"append",k:"主键 → 一组值的集合",ix:"是",body:"老策略，一个键追加多个值。SetAdd 完全 append-only，不关心键是否已存在。"},
+  {s:"StrategyMapCollection",w:"Bucket.MapSet",m:"appendMapSorted",k:"行键 → 有序键值对",ix:"是",body:"按键排序追加，让两路段流在合并时能线性归并。MapSetMulti 一次追加多对。"},
+  {s:"StrategyRoaringSet",w:"RoaringSetAddOne",m:"roaringSetAddOne",k:"键 → uint64 成员位图",ix:"否",body:"新策略，用 sroar 位图压缩整数集合。入口先过 CheckStrategyRoaringSet 与 checkRoaringSetKey 两道守卫。"},
+  {s:"StrategyRoaringSetRange",w:"range 游标接口",m:"—",k:"键 → 按区间切分位图",ix:"否",body:"在位图之上再按区间切分，支持整段跳过。常驻内存以加速范围过滤。"},
+  {s:"StrategyInverted",w:"Bucket.InvertedSet",m:"appendInverted",k:"词项 → (docID,词频,属性长度)",ix:"否",body:"倒排帖子列表，段头带属性长度偏移供 BM25 打分。合并器重算 k1/b 相关的长度统计。"}
+];
+var cur=0,tbody=document.getElementById("rows");
+function render(){tbody.innerHTML=ROWS.map(function(r,i){
+  return '<tr class="'+(i===cur?"hot":"")+'"><td class="sym">'+r.s+'</td><td class="sym">'+r.w+'</td><td class="sym">'+r.m+'</td><td>'+r.k+'</td><td>'+r.ix+'</td></tr>';
+}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+ROWS[cur].s+'</div><div class="body">'+ROWS[cur].body+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=ROWS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===ROWS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<ROWS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,set:function(i){cur=Math.max(0,Math.min(ROWS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

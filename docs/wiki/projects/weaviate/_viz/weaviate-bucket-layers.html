@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入路径从 memtable 到 Segment 的架构分层</title>
+<!-- viz: project=weaviate feature=bucket-multi-strategy
+     source: adapters/repos/db/lsmkv/bucket.go#Bucket
+     kind: arch-layers
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#eef4f2;--l1-line:#b8ccc6;--l2:#fdf3e7;--l2-line:#d9b98a;
+    --l3:#dcebe4;--l3-line:#8fbfa8;--l4:#e8eef4;--l4-line:#9db6cf;
+    --accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .layer rect{fill:var(--l1);stroke:var(--l1-line);stroke-width:1.4;rx:7}
+  .layer.l2 rect{fill:var(--l2);stroke:var(--l2-line)}
+  .layer.l3 rect{fill:var(--l3);stroke:var(--l3-line)}
+  .layer.l4 rect{fill:var(--l4);stroke:var(--l4-line)}
+  .layer .tag{font:10px Consolas,monospace;fill:#7b8f8b}
+  .layer .ttl{font-size:11px;fill:#173d37;font-weight:600}
+  .layer .det{font-size:9.5px;fill:#5d716e}
+  .layer.hot rect{stroke:var(--hot);stroke-width:2.6}
+  .arrow{fill:none;stroke:#a8c4be;stroke-width:1.4;marker-end:url(#ah)}
+  .lock{font:9px Consolas,monospace;fill:#8a9a98}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一个 Bucket 的四层存储：写从上往下，读按新到旧</h2>
+<div class="sub">active 在最上、段文件在最下。三把锁分别管住读生命周期、memtable 切换与刷盘串行化。</div>
+<svg id="arch" viewBox="0 0 760 500">
+  <defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#a8c4be"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一层</button>
+  <button type="button" id="next" class="primary">下一层</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>锁序是硬契约：</b><code>lifetimeLock OUTER, flushLock INNER</code>，且 <code>flushAndSwitchMu MUST be acquired BEFORE flushLock</code>。反序会死锁或让读漏掉 flushing 里的数据。
+</div>
+<script>
+var LAYERS=[
+  {id:"active",cls:"",y:30,title:"active memtable（当前写入层）",tag:"b.active",det:"六种策略各有内存结构：红黑树 / 多值树 / 排序映射 / sroar 位图 / 帖子列表"},
+  {id:"wal",cls:"l2",y:125,title:"commitlog / WAL（先落盘）",tag:"walPath = path + \".wal\"",det:"put / append / add 三种记录形态；lazyCommitLogger 首次写入才创建"},
+  {id:"flushing",cls:"l3",y:220,title:"flushing memtable（刷盘中）",tag:"b.flushing",det:"切换只换指针；等 writer 数归零后才整表刷成段"},
+  {id:"disk",cls:"l4",y:315,title:"disk SegmentGroup（不可变段）",tag:"b.disk",det:"段头记策略枚举，配布隆过滤器与稀疏索引；多段按新旧排序"},
+  {id:"read",cls:"",y:410,title:"读路径：GetConsistentView 固定成员",tag:"active → flushing → disk",det:"Replace 取最新值即返回；集合类跨段合并取并集"}
+];
+var STEPS=[
+  {node:"active",title:"写入先落 active memtable",body:"getActiveMemtableForWrite 加 flushLock.RLock 拿到 active 并增写者计数，按策略调 put/append/appendMapSorted/roaringSetAddOne/appendInverted。",sym:"active, err := b.getActiveMemtableForWrite()"},
+  {node:"wal",title:"WAL 先落盘，保证崩溃可重放",body:"memtable 的各写方法都先 commitlog.put/append/add 再改内存结构。顺序反了就会「内存改了、日志没写」，崩溃即丢数据。",sym:"m.commitlog.put(node) → m.key.insert(...)"},
+  {node:"flushing",title:"切换与刷盘分离",body:"atomicallySwitchMemtable 把 active 换成 flushing 并新建 active；flushFlushingLocked 等旧表 writer 归零，才刷成段。写路径在刷盘期间几乎不停顿。",sym:"atomicallySwitchMemtable(b.createNewActiveMemtable)"},
+  {node:"disk",title:"段文件按策略编码",body:"flushFlushingLocked 原子地把段加入 disk 并清空 flushing。段头写策略枚举，不同策略的段编码、布隆与索引各不相同。",sym:"atomicallyAddDiskSegmentAndRemoveFlushing"},
+  {node:"read",title:"一致性视图缝合三层",body:"GetConsistentView 固定 active/flushing/disk 成员，读按新到旧查；lifetimeLock 保证整个读生命周期里段不会被 Shutdown 释放。",sym:"view := b.GetConsistentView()"}
+];
+var svg=document.getElementById("arch"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var defs=svg.querySelector("defs")||el("defs",{});
+  var mk=el("marker",{id:"ah",markerWidth:8,markerHeight:8,refX:7,refY:4,orient:"auto"});
+  mk.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#a8c4be"}));defs.appendChild(mk);svg.appendChild(defs);
+  var cn=STEPS[cur].node;
+  for(var i=0;i<LAYERS.length-1;i++){
+    var y=LAYERS[i].y+72;svg.appendChild(el("path",{d:"M380,"+y+" L380,"+(LAYERS[i+1].y-6),"class":"arrow"}));}
+  LAYERS.forEach(function(l){
+    var g=el("g",{"class":"layer "+l.cls+(l.id===cn?" hot":"")});
+    g.appendChild(el("rect",{x:70,y:l.y,width:620,height:66,rx:7}));
+    g.appendChild(el("text",{x:86,y:l.y+18,"class":"tag"},l.tag));
+    g.appendChild(el("text",{x:86,y:l.y+38,"class":"ttl"},l.title));
+    g.appendChild(el("text",{x:86,y:l.y+55,"class":"det"},l.det));svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={layers:LAYERS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
