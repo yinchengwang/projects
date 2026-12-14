@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Search 扇出分叉流程</title>
+<!-- viz: project=vald feature=search
+     source: pkg/gateway/lb/handler/grpc/search.go#prepareSearch
+     kind: flow-chart -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>doSearch 的四段分叉：配置校验、聚合器选择、广播、收尾定性</h2>
+<div class="sub">每一步高亮当前节点及其出边。红花色的「否」边是错误出口；绿色的「是」边继续往下走。点「下一步」看一个失败请求在哪一步被定型。</div>
+<svg id="flow" viewBox="0 0 860 560"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">9</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回，<b>方框</b>=动作，<b>菱形</b>=判定。
+  子集广播与法定人数是<b>互斥</b>两条路：有 subsetCount 就不算 quorum，没有才可能启用 grace 定时器。
+</div>
+
+<script>
+var NODES = [
+  { id: "entry",  kind: "term", x: 345, y: 12,  w: 170, h: 34, text: "进入 doSearch" },
+  { id: "cfg",    kind: "dec",  x: 330, y: 70,  w: 200, h: 56, text: "config 非 nil？" },
+  { id: "badcfg", kind: "box",  x: 590, y: 76,  w: 210, h: 44, text: "InvalidSearchConfig", sub: "InvalidArgument 返回" },
+  { id: "prep",   kind: "box",  x: 345, y: 152, w: 170, h: 48, text: "prepareSearch", sub: "算 fnum / 选聚合器" },
+  { id: "fwd",    kind: "box",  x: 345, y: 226, w: 170, h: 48, text: "forwardSearchConfig", sub: "Num=fnum, MinNum=0" },
+  { id: "subset", kind: "dec",  x: 330, y: 302, w: 200, h: 56, text: "subsetCount > 0？" },
+  { id: "twowave",kind: "box",  x: 55,  y: 310, w: 215, h: 48, text: "两波 BroadCastSlice", sub: "不足则 READ_PRIMARY 补波" },
+  { id: "quorum", kind: "box",  x: 590, y: 310, w: 215, h: 48, text: "BroadCast + quorum", sub: "grace 定时器取消慢节点" },
+  { id: "aggr",   kind: "box",  x: 345, y: 384, w: 170, h: 46, text: "aggr.Send / Result", sub: "去重 + 升序 + 截 num" },
+  { id: "final",  kind: "dec",  x: 330, y: 456, w: 200, h: 56, text: "够 num/minNum 且无超时？" },
+  { id: "err",    kind: "box",  x: 590, y: 462, w: 215, h: 44, text: "NotFound / Deadline", sub: "有结果只留 bcErr" },
+  { id: "ok",     kind: "term", x: 345, y: 540, w: 170, h: 34, text: "返回全局 Top-k" }
+];
+
+var EDGES = [
+  { from: "entry",  to: "cfg",     label: "",          kind: "normal" },
+  { from: "cfg",    to: "badcfg",  label: "否",        kind: "no" },
+  { from: "cfg",    to: "prep",    label: "是",        kind: "yes" },
+  { from: "prep",   to: "fwd",     label: "",          kind: "normal" },
+  { from: "fwd",    to: "subset",  label: "",          kind: "normal" },
+  { from: "subset", to: "twowave", label: "是（子集）", kind: "yes", curve: 30 },
+  { from: "subset", to: "quorum",  label: "否（全量）", kind: "no", curve: 30 },
+  { from: "twowave",to: "aggr",    label: "",          kind: "normal", curve: 30 },
+  { from: "quorum", to: "aggr",    label: "",          kind: "normal", curve: 30 },
+  { from: "aggr",   to: "final",   label: "",          kind: "normal" },
+  { from: "final",  to: "err",     label: "否",        kind: "no" },
+  { from: "final",  to: "ok",      label: "是",        kind: "yes" }
+];
+
+var STEPS = [
+  { node: "entry",   title: "进入扇出主链", body: "Search 与 SearchByID 都汇到泛型 doSearch。它负责准备聚合器、构造一次转发请求、再交给 aggregationSearch 广播。", sym: "doSearch[Q](ctx, s, rpc, cfg, buildReq, f)" },
+  { node: "cfg",     title: "第一道关：配置不能为空", body: "prepareSearch 首先检查 config；为空就把 InvalidSearchConfig 包成 InvalidArgument，连 trace span 都记上错误，广播根本不会开始。", sym: "prepareSearch(ctx, span, cfg)" },
+  { node: "badcfg",  title: "错误出口：早期失败", body: "配置错误属于请求本身的问题，不能退化成空结果。此时没有 agent 被调用，也没有聚合器被创建。", sym: "status.WrapWithInvalidArgument(...)" },
+  { node: "prep",    title: "算 fnum 并选聚合器", body: "replica = GetAgentCount；按 minRatio 与 ratio 算出转发 top-k；selectAggregator 按 aggregation_algorithm 选出四种实现之一。", sym: "selectAggregator(algo, num, fnum, replica)" },
+  { node: "fwd",     title: "只构造一次转发请求", body: "CloneVT 复制配置，Num 改成 fnum、MinNum 清零。sreq 在循环外构造一次，所有 agent 收到同一份指针。", sym: "buildReq(forwardSearchConfig(cfg, aggr.GetFnum()))" },
+  { node: "subset",  title: "分叉点：子集还是全量", body: "副本数大于一、无 ratio、且（grace 关闭或线性搜索）时先算 searchSubsetCount；只有它为 0 才算 quorum。两条路互斥。", sym: "searchSubsetCount() / searchQuorum()" },
+  { node: "twowave", title: "第一波不够就补第二波", body: "首波只发给 agents-replica+1 个 agent，起点用 NextRotateOffset 轮转。若出现不可容忍失败、未触达、或结果不够 num/minNum，用 READ_PRIMARY 广播剩下的地址。", sym: "BroadCastSlice(READ_PRIMARY, remOffset, len(addrs)-subsetCount, cb)" },
+  { node: "quorum",  title: "全量广播加 grace 定时器", body: "answered 到达 quorum 时挂 time.AfterFunc(grace, bcancel)。bcastCtx 只包住广播；到点取消剩余 agent 调用，已经吞进聚合器的结果不动。", sym: "time.AfterFunc(s.searchQuorumGrace, ...)" },
+  { node: "aggr",    title: "边收边合并", body: "四种聚合器按各自的去重与排序策略把局部结果压成候选池，Result() 置 closed 并截到 num。失败信息由 searchTargetTracker 同时记账。", sym: "aggr.Send(sctx, r) → aggr.Result()" },
+  { node: "final",   title: "收尾定性", body: "finalizeAggregationResponse 按 num、minNum、bctxErr、广播错误与 failures 定结果。有结果时广播错误降级为 bcErr；零结果或不够 minNum 才返回 NotFound/DeadlineExceeded。", sym: "finalizeAggregationResponse(...)" },
+  { node: "err",     title: "错误出口：具体错误码", body: "超时且零结果是 DeadlineExceeded；有广播错误但零结果时把解析后的错误返回；minNum 不满足返回 ErrInsuffcientSearchResult。", sym: "status.WrapWithNotFound / WrapWithDeadlineExceeded" },
+  { node: "ok",      title: "返回成功结果", body: "写回 request_id；failures 达到副本数才记召回受损。客户端拿到按距离升序的全局 Top-k。", sym: "res.RequestId = bcfg.GetRequestId()" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+                       mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  svg.setAttribute("viewBox", "0 0 860 590");
+  // 四段淡色分区底纹：既提升可读性，也让「配置校验/准备/广播/收尾」四段一眼可辨
+  var bands = [
+    { y: 0,   h: 132, c: "#eef6f2", lab: "① 校验与准备" },
+    { y: 132, h: 160, c: "#e9f4ee", lab: "② 构造转发请求" },
+    { y: 292, h: 168, c: "#eef6f2", lab: "③ 广播分叉" },
+    { y: 460, h: 130, c: "#f5f9f7", lab: "④ 收尾定性" }
+  ];
+  bands.forEach(function (b) {
+    svg.appendChild(el("rect", { x: 0, y: b.y, width: 860, height: b.h, fill: b.c }));
+    svg.appendChild(el("text", { x: 8, y: b.y + 14, "font-size": 9, fill: "#8a9a98" }, b.lab));
+  });
+  var hotEdge = {};
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y - 4,
+                           "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 14, y: n.y, width: n.w - 28, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 3 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 14, "text-anchor": "middle",
+                                            "font-size": 8.8, fill: "#5d716e",
+                                            "font-family": "Consolas,monospace" }, n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

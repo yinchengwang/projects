@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lb 网关的分层位置</title>
+<!-- viz: project=vald feature=search
+     source: pkg/gateway/lb/service/gateway.go#Gateway
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Search 请求经过的四层：lb 只分发与合并，索引在 agent</h2>
+<div class="sub">点任一模块看它做什么。高亮的是当前焦点层；这张图的核心信息是「建索引不在网关层」——扩容时加的是最下面那层 agent。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 请求自上而下；响应自下而上</span>
+  <span class="down">↓ 索引只在 agent，网关不持有向量</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>分层不是画着好看</b>：L3 的客户端不认识 agent，L2 的 handler 不建索引，L1 的 Gateway 只做地址级扇出，L0 的 agent 才碰 NGT / Faiss。
+  任意一层跨层直连都会让「加 agent 不用改网关」这条性质失效。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "客户端层", desc: "只认识一个 lb 入口", boxes: [
+    { id: "sdk", label: "客户端 SDK", sub: "一次 Search",
+      title: "客户端 SDK", meta: "L3 · 只调 lb 的 Search",
+      body: "发一次 Search(vector, num, ratio, minNum)。它不知道有几个 agent、向量按几副本存、结果是怎么合并的。",
+      sym: "Search(req)" },
+    { id: "stream", label: "Stream/Multi", sub: "复用同一条主链",
+      title: "StreamSearch / MultiSearch", meta: "L3 · 最终都汇到 doSearch",
+      body: "流式搜索把每次请求转给 s.Search；Multi 用有界 errgroup 并发跑多次 Search，结果按位置回填。",
+      sym: "streamSearch() / multiSearch()" }
+  ]},
+  { tag: "L2", name: "lb handler 层", desc: "校验、准备、聚合、定性", boxes: [
+    { id: "prep", label: "prepareSearch", sub: "fnum 与聚合器",
+      title: "prepareSearch", meta: "L2 · 配置校验与转发值计算",
+      body: "取 agent 数当副本数，按 minRatio 与 ratio 算 fnum，selectAggregator 按算法枚举选出四种实现之一；配置为空直接 InvalidArgument。",
+      sym: "prepareSearch(ctx, span, cfg)" },
+    { id: "aggsearch", label: "aggregationSearch", sub: "两波 / 法定人数",
+      title: "aggregationSearch", meta: "L2 · 决定广播模式并记账",
+      body: "算 timeout、subsetCount 与 quorum，调 executeSearchBroadcast；完成后算 unreached 与 failures，把部分成功交给收尾函数。",
+      sym: "aggregationSearch(ctx, rpc, agents, aggr, bcfg, call)" },
+    { id: "aggr", label: "Aggregator", sub: "四种合并实现",
+      title: "Aggregator", meta: "L2 · 在网关进程内，不发 RPC",
+      body: "valdStdAggr 二分插入有序切片；valdPairingHeapAggr 用配对堆；valdSliceAggr 与 valdPoolSliceAggr 延迟到 Result 去重排序。",
+      sym: "Send(ctx, *payload.Search_Response)" },
+    { id: "final", label: "finalize", sub: "成功/错误码定型",
+      title: "finalizeAggregationResponse", meta: "L2 · 唯一收尾出口",
+      body: "按 num、minNum、bctxErr、广播错误与 failures 决定返回 Top-k、NotFound 还是 DeadlineExceeded，并写回 request_id。",
+      sym: "finalizeAggregationResponse(...)" }
+  ]},
+  { tag: "L1", name: "Gateway 服务层", desc: "地址级扇出，不碰向量", boxes: [
+    { id: "gw", label: "Gateway", sub: "广播原语接口",
+      title: "Gateway", meta: "L1 · 唯一认识 agent 地址的层",
+      body: "BroadCast 对全部地址并发执行回调；BroadCastSlice 对轮转起点后的 count 个地址执行；DoMulti 只命中 num 个目标并顺序兜底。",
+      sym: "BroadCast / BroadCastSlice / DoMulti" },
+    { id: "kind", label: "BroadCastKind", sub: "READ/WRITE/READ_PRIMARY",
+      title: "BroadCastKind", meta: "L1 · 决定选哪个 discoverer 客户端",
+      body: "READ 用读客户端做首波；READ_PRIMARY 用主客户端补第二波缺口；WRITE 还要求把未触达的目标报成 Unavailable。",
+      sym: "clientForKind(kind)" },
+    { id: "breaker", label: "circuitbreaker", sub: "半开奇偶闸门",
+      title: "circuitbreaker.breaker", meta: "L1 之下 · Client 层直接拒绝",
+      body: "isReady 在半开时按 Total()%2==0 拒一半，拒绝记 onIgnore 翻转奇偶；被熔断的目标根本不会执行广播回调。",
+      sym: "breaker.isReady()" }
+  ]},
+  { tag: "L0", name: "agent 层", desc: "真正建索引、算距离", boxes: [
+    { id: "a1", label: "agent A", sub: "NGT / Faiss",
+      title: "agent A", meta: "L0 · 持有向量分片",
+      body: "在本地索引上查自己的 Top-fnum，按距离升序返回。它不知道全局 num，也不知道别的 agent 在查什么。",
+      sym: "vald.Client.Search" },
+    { id: "a2", label: "agent B", sub: "副本组 1",
+      title: "agent B", meta: "L0 · 与 A/C 构成三副本",
+      body: "同一向量按三副本分散在不同 agent。正因为有副本，网关才敢用 agents-replica+1 个结果提前收工。",
+      sym: "replica = 3" },
+    { id: "a3", label: "agent C", sub: "副本组 2",
+      title: "agent C", meta: "L0 · 扩容时加的就是这一层",
+      body: "新增 agent 后 discoverer 更新地址列表，网关的 GetAgentCount 与广播目标自动变多，handler 与聚合逻辑无需改动。",
+      sym: "GetAddrs(ctx)" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () { curId = el.dataset.id; render(); showDetail(); });
+  });
+}
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

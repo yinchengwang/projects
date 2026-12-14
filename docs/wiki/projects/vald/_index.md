@@ -45,6 +45,8 @@ refs:
 
 **E 组讲「数据通路增强」。** Sidecar 备份那一篇讲 **metadata 前后 stat 防混合索引代次**、**errSaveInProgress 检测仍在保存的文件**、**restorer 的 tar-slip 路径逃逸防护与失败清理**。过滤链那一篇讲 **ingress/egress 目标地址合并与 `filterAddrs`**、**errgroup 信号量的有界 fan-out、`limit==1` 时内联执行**。
 
+- **v2 新增**：[`f01-search.md`](f01-search.md) —— Search 广播聚合全流程：num 按副本覆盖率缩成 fnum、两波 BroadCastSlice 与四种聚合器的合并时机
+
 ## 关键取舍
 
 **Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。
