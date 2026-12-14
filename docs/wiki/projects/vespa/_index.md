@@ -64,6 +64,10 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f13-schema-parser-jj.md`](f13-schema-parser-jj.md) —— SchemaParser.jj 的记号归约、嵌套字符流回退与语法/语义两条报错路径
 
+- **v2 新增**：[`f09-bucket-id-space.md`](f09-bucket-id-space.md) —— BucketId 的 6 位计数+58 位标识布局、分裂与前缀包含判定，以及 BucketSpace 的独立命名空间维
+
+- **v2 新增**：[`f10-document-update.md`](f10-document-update.md) —— DocumentUpdate 的两类增量更新容器、字段路径编译与树上应用、单字段原子与整次不原子的边界
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。
