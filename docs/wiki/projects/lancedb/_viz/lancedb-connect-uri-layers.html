@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>连接受理层到三种数据库实现的分层</title>
+<!-- viz: project=lancedb feature=connect-uri
+     source: rust/lancedb/src/database.rs#Database
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>连接受理层 → Database trait → 三种实现</h2>
+<div class="sub">点任一模块看它的职责边界。核心事实：<code>ConnectBuilder</code> 只装配请求，真正打开库发生在 <code>execute()</code> 分派之后。</div>
+
+<div class="layers" id="layers"></div>
+<div class="arrows">
+  <span class="up">↑ 调用只能向上（下层不依赖上层）</span>
+  <span class="down">↓ 请求向下装配，实现向上返回 Connection</span>
+</div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note">
+  <b>分发的意义</b>：三个实现都装进同一个 <code>Arc&lt;dyn Database&gt;</code>，上层 <code>Connection.create_table</code> / <code>open_table</code> 只转发，不感知落地后端。
+</div>
+
+<script>
+var LAYERS = [
+  { tag:"L3", name:"调用方", desc:"只写一个 URI", boxes:[
+    { id:"user", label:"应用代码", sub:"connect(uri)",
+      title:"应用代码", meta:"L3 · 只依赖公开入口",
+      body:"开发者写一个 URI、调几个 builder 方法，再 execute。本地、对象存储、企业版三种场景的调用代码形态一致。",
+      sym:'connect("./db") / connect("s3://b/db") / connect("db://x")' }
+  ]},
+  { tag:"L2", name:"受理与装配", desc:"ConnectBuilder / ConnectRequest", boxes:[
+    { id:"connect", label:"connect + ConnectBuilder", sub:"语法糖与选项收集",
+      title:"connect + ConnectBuilder", meta:"L2 · 不碰 IO",
+      body:"connect(uri) 只是 ConnectBuilder::new(uri)。api_key / region / storage_options 等方法只往扁平 options map 插键，session 与 client_config 写入独立字段。",
+      sym:"ConnectBuilder::new(uri)" },
+    { id:"request", label:"ConnectRequest", sub:"uri + options + 开关",
+      title:"ConnectRequest", meta:"L2 · 纯数据容器",
+      body:"保存 uri、options、namespace_client_properties、manifest_enabled、read_consistency_interval、session，以及仅 remote 下的 client_config。",
+      sym:"pub struct ConnectRequest" },
+    { id:"exec", label:"execute 分派", sub:"三个分支",
+      title:"ConnectBuilder::execute", meta:"L2 · 唯一的分派点",
+      body:"先看 uri 是否以 db 开头，再看 manifest_enabled，否则走 ListingDatabase::connect_with_options。只有这里决定用哪个 Database 实现。",
+      sym:"starts_with(\"db\") / manifest_enabled" }
+  ]},
+  { tag:"L1", name:"Database 抽象", desc:"trait Database / CreateTableMode", boxes:[
+    { id:"connection", label:"Connection", sub:"Arc<dyn Database>",
+      title:"Connection", meta:"L1 · 薄包装",
+      body:"持有 internal: Arc<dyn Database> 与 embedding_registry。create_table / open_table / table_names 全部转发到 internal；embedding registry 不跨连接持久化。",
+      sym:"Connection { internal, embedding_registry }" },
+    { id:"trait", label:"Database trait", sub:"统一表操作接口",
+      title:"Database trait", meta:"L1 · 三种实现共同遵守",
+      body:"定义 uri、read_consistency、list_namespaces、table_names、create_table、clone_table、open_table、namespace_client_config 等方法。换后端不改上层调用的前提就是这条 trait。",
+      sym:"#[async_trait] pub trait Database" },
+    { id:"mode", label:"CreateTableMode", sub:"Create / ExistOk / Overwrite",
+      title:"CreateTableMode", meta:"L1 · 建表请求的属性",
+      body:"默认 Create，同名表报 TableAlreadyExists；ExistOk 打开已有表忽略传入数据；Overwrite 覆盖。模式属于建表请求，不属于连接或 URI。",
+      sym:"CreateTableMode::default() == Create" }
+  ]},
+  { tag:"L0", name:"三种落地实现", desc:"真正的 IO 与元数据管理", boxes:[
+    { id:"listing", label:"ListingDatabase", sub:"本地 + s3/gs/az",
+      title:"ListingDatabase", meta:"L0 · 原生路径",
+      body:"把表当对象存储目录下的 *.lance 条目。持有 object_store、base_path、query_string、storage_options 与内部 namespace_database；建表时继承连接级存储选项。",
+      sym:"ListingDatabase::connect_with_options" },
+    { id:"ns", label:"LanceNamespaceDatabase", sub:"manifest 真相源",
+      title:"LanceNamespaceDatabase", meta:"L0 · manifest_enabled 路径",
+      body:"用 \"dir\" 实现名连目录命名空间，强制目录列表到 manifest 的迁移。URI 不能带 + scheme、engine 或 mirrored_store 参数。",
+      sym:"connect_with_new_table_config" },
+    { id:"remote", label:"RemoteDatabase", sub:"db:// 企业版 / Cloud",
+      title:"RemoteDatabase", meta:"L0 · 远端路径",
+      body:"用 RestfulLanceDbClient 把操作翻译成 REST 调用，带 table_cache、db_name、namespace_headers 与 sql_client。先校验 host override 与认证，再构造客户端。",
+      sym:"RemoteDatabase::try_new(...)" }
+  ]}
+];
+var boxes={};
+LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var curId=null;
+function render(){
+  var wrap=document.getElementById("layers");
+  wrap.innerHTML=LAYERS.map(function(L){
+    var hot=L.boxes.some(function(b){return b.id===curId;});
+    var dim=curId&&!hot;
+    return '<div class="layer '+L.tag+(hot?" hot":"")+(dim?" dim":"")+'">'+
+      '<div class="hd"><span class="tag">'+L.tag+"</span>"+
+      '<span class="name">'+L.name+"</span>"+
+      '<span class="desc">'+L.desc+"</span></div>"+
+      '<div class="boxes">'+L.boxes.map(function(b){
+        return '<span class="bx'+(b.id===curId?" hot":"")+'" data-id="'+b.id+'">'+
+          b.label+'<span class="sm">'+b.sub+"</span></span>";
+      }).join("")+"</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function(el){
+    el.addEventListener("click",function(){curId=el.dataset.id;render();showDetail();});
+  });
+}
+function showDetail(){
+  var d=document.getElementById("detail");
+  if(!curId){d.innerHTML='<div class="empty">点上方任一模块</div>';return;}
+  var b=boxes[curId];
+  d.innerHTML='<div class="title">'+b.title+"</div>"+
+    '<div class="sym">'+b.meta+"</div>"+
+    '<div class="body">'+b.body+"</div>"+
+    (b.sym?'<div class="sym">'+b.sym+"</div>":"");
+}
+render();
+showDetail();
+window.__viz={layers:LAYERS,
+  set:function(id){curId=id;render();showDetail();},
+  get:function(){return curId;}};
+</script>
+</body>
+</html>
