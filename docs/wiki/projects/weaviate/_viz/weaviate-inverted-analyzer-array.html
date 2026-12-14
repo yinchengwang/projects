@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>倒排桶里词元与帖子列表的分段布局</title>
+<!-- viz: project=weaviate feature=inverted-analyzer
+     source: adapters/repos/db/lsmkv/strategies_inverted.go#invertedPair
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --key:#c3e3d6;--post:#a8d5c3;--gap:#f0f4f2;--idx:#fdf3e7;--idx-line:#d9b98a;
+    --hot:#d0604f;--accent:#176b55;--tomb:#e8e5e2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:40px;border:1px solid var(--line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;flex-direction:column;
+        font:10px/1.25 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap;padding:0 2px}
+  .cell.key{background:var(--key);font-weight:700}
+  .cell.post{background:var(--post)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.tomb{background:var(--tomb);color:#8f9f9b}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>倒排桶：词元作行键，帖子列表按 docID 连续排布</h2>
+<div class="sub">行键是词元，行内每条帖子 = docID + tf + propLen；按词定位行、按 docID 在行内二分。</div>
+<div class="row"><div class="lbl">rowKey[] —— 每个词元一行的行键</div><div class="strip" id="keys"></div></div>
+<div class="row"><div class="lbl">offsets[] —— 每个词元的帖子列表从哪开始（边界数组）</div><div class="strip" id="offsets"></div></div>
+<div class="row"><div class="lbl">postings[] —— 所有词元的帖子挤在一个连续数组里</div><div class="strip" id="posts"></div></div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：<code>postings</code> 只有一份，长度是所有词元帖子数之和。查词 <code>hello</code> 时先由行键定位到 offsets[0]，再取 <code>postings[0:offsets[1]]</code> 这一段——行间用偏移切分，行内按 docID 排序。
+</div>
+<script>
+var KEYS=[{t:"hello"},{t:"world"},{t:"the"}];
+var OFFSETS=[0,3,5,6];
+var POSTS=[
+  {t:"d42\n tf1",k:"post"},{t:"d57\n tf2",k:"post"},{t:"d91\n tf1",k:"post"},
+  {t:"d42\n tf1",k:"post"},{t:"d88\n tf1",k:"post"},
+  {t:"d42\n tf1",k:"tomb"}
+];
+var STEPS=[
+  { title:"先看行键：三个词元各占一行", body:"Inverted 桶把每个词元作为 rowKey，hello 的行里有三条帖子，the 只有一条（且是墓碑）。查询先按词元找到行。",
+    sym:"bucket.InvertedSet(rowKey, docID, tf, propLen)", hot:{keys:[0],posts:[]} },
+  { title:"offsets 切出每行的帖子范围", body:"offsets[i] 到 offsets[i+1] 就是第 i 个词元的帖子区间：hello 是 [0,3)，world 是 [3,5)，the 是 [5,6)。行间边界只存偏移，不存重复的行键。",
+    sym:"offsets[i+1] - offsets[i] = 该词的帖子数", hot:{keys:[0,1],offsets:[0,1,2,3]} },
+  { title:"行内按 docID 排序，可以二分定位", body:"invertedPair 里 docID 是大端读的 uint64，compareInvertedPairByKey 按它排序。sortAndDedup 在帖子已升序时能跳过排序，同一 docID 只保留最新写入。",
+    sym:"sortAndDedup(values) · compareInvertedPairByKey", hot:{posts:[0,1,2]} },
+  { title:"墓碑是追加的一条特殊帖子", body:"删除对象时 InvertedDeleteDoc 追加 tombstone:true 的 invertedPair，再 SetTombstone(docID)。重放时按持久化记录重建，所以 WAL 必须先写成功。",
+    sym:"InvertedDeleteDoc → active.appendInverted(..., tombstone:true)", hot:{posts:[5]} }
+];
+var cur=0;
+function renderStrip(el,items,kind,hotSet){
+  el.innerHTML=items.map(function(it,i){var cls="cell "+(it.k||kind)+(hotSet&&hotSet.indexOf(i)>=0?" hot":"");
+    return '<div class="'+cls+'" title="idx '+i+'">'+it.t.replace(/\n/g,"<br>")+"</div>";}).join("");
+}
+function render(){
+  var s=STEPS[cur],h=s.hot||{};
+  renderStrip(document.getElementById("keys"),KEYS,"key",h.keys);
+  renderStrip(document.getElementById("offsets"),OFFSETS.map(function(v){return {t:String(v),k:"idx"};}),"idx",h.offsets);
+  renderStrip(document.getElementById("posts"),POSTS,"post",h.posts);
+  document.getElementById("bar").innerHTML="<span>3 个词元行</span><span>·</span><span>6 条帖子</span><span>·</span><span>每行 = 词元 → 按 docID 排序的帖子列表</span>";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={keys:KEYS,offsets:OFFSETS,posts:POSTS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

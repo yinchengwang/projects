@@ -50,6 +50,12 @@ refs:
 - **v2 新增**：[`f03-reference-refcache.md`](f03-reference-refcache.md) —— beacon 正反向链接、refcache 按层批量去重，以及目标缺失的静默跳过边界
 - **v2 新增**：[`f04-object-validation.md`](f04-object-validation.md) —— 三道校验门、DataType 与值形态对照，以及"必填"在源码里并不存在的自审修正
 
+- **v2 新增**：[`f05-batch-ingest.md`](f05-batch-ingest.md) —— 批量对象与引用的两级分组、逐条错误槽与整批拒绝边界
+
+- **v2 新增**：[`f06-tokenizer-modes.md`](f06-tokenizer-modes.md) —— word/whitespace/field 三种切分规则，以及写入与查询必须同模式的命中边界
+
+- **v2 新增**：[`f07-inverted-analyzer.md`](f07-inverted-analyzer.md) —— 文本到倒排帖子列表的分析管线、三桶分发与词元分段布局
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

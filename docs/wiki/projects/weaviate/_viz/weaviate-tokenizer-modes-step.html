@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>tokenizeWord 的切分推进</title>
+<!-- viz: project=weaviate feature=tokenizer-modes
+     source: entities/tokenizer/tokenizer.go#tokenizeWord
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;min-height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden;align-items:stretch;flex-wrap:wrap}
+  .seg{position:relative;min-height:64px;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:12px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       padding:4px 6px;transition:background .18s}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap;font-family:Consolas,monospace}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.chunk{background:var(--data)}
+  .sep{color:#b05a45;font-family:Consolas,monospace;font-size:13px;font-weight:700}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .out{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .out .hd{font-size:11px;color:#5d716e;margin-bottom:6px}
+  .tokens{display:flex;gap:5px;flex-wrap:wrap}
+  .tok{padding:4px 9px;border:1px solid #8fbfa8;border-radius:5px;background:#d8ecdf;
+       font:11px Consolas,monospace;color:#215c42}
+  .tok.hot{border-color:var(--hot-line);background:#f8e3dd;color:#8a3a28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>"Hello, World!" 如何被切成两个词元</h2>
+<div class="sub">橙色标出本步正在处理的片段；逗号、空格、感叹号都是 word 模式的切口。</div>
+<div class="track" id="track"></div>
+<div class="out">
+  <div class="hd">已产出的词元（appendFieldsFunc 的 span 结果）</div>
+  <div class="tokens" id="tokens"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <code>isNotAlphanumeric</code> 对字母和数字返回 false、其余字符返回 true。连续分隔符只形成一个切口，不产出空词元——这是 <code>appendFieldsFunc</code> 的 span 扫描保证的。
+</div>
+<script>
+var STEPS = [
+  { title:"起点：整段输入", parts:[{t:"Hello",c:"chunk"},{t:",",c:"sep"},{t:" ",c:"sep"},{t:"World",c:"chunk"},{t:"!",c:"sep"}], out:[], hot:-1,
+    body:"tokenizeWord 拿到原始字符串，appendFieldsFunc 准备逐 rune 扫描。此时还没有任何词元产出。",
+    sym:"tokenizeWord(in, dst)" },
+  { title:"第 1 步：扫到逗号，产出第一个 span", parts:[{t:"Hello",c:"chunk"},{t:",",c:"sep"},{t:" ",c:"sep"},{t:"World",c:"chunk"},{t:"!",c:"sep"}], out:["Hello"], hot:1,
+    body:"isNotAlphanumeric(',') 为真，前面累积的 Hello 被记成一个 span（起止索引），逗号成为切口。注意 span 先记索引，稍后才切片。",
+    sym:"spans = append(spans, span{start, end})" },
+  { title:"第 2 步：连续分隔符不产空词元", parts:[{t:"Hello",c:"chunk"},{t:",",c:"sep"},{t:" ",c:"sep"},{t:"World",c:"chunk"},{t:"!",c:"sep"}], out:["Hello"], hot:2,
+    body:"空格紧接逗号，但 start 已经是 -1，不会记入空 span。连续多个分隔符在 word 模式下只算一个切口。",
+    sym:"else if start < 0 { start = end }" },
+  { title:"第 3 步：扫到结尾，产出第二个 span", parts:[{t:"Hello",c:"chunk"},{t:",",c:"sep"},{t:" ",c:"sep"},{t:"World",c:"chunk"},{t:"!",c:"sep"}], out:["Hello","World"], hot:4,
+    body:"扫描结束时 start >= 0，最后一个 span 覆盖到 len(in)；随后感叹号作为尾部分隔符结束扫描。两个词元已经被 append 进 dst。",
+    sym:"spans = append(spans, span{start, len(in)})" },
+  { title:"第 4 步：小写化，得到最终词元", parts:[{t:"hello",c:"chunk"},{t:",",c:"sep"},{t:" ",c:"sep"},{t:"world",c:"chunk"},{t:"!",c:"sep"}], out:["hello","world"], hot:-1,
+    body:"lowercase(dst[prev:]) 只处理本轮新增的那段，把 Hello / World 变成 hello / world。写入侧按这两个词元建倒排，查询 hello 才能命中。",
+    sym:"lowercase(dst[prev:])" }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("track").innerHTML=s.parts.map(function(p,i){
+    return '<div class="seg '+(p.c==="sep"?"head":p.c)+(i===s.hot?" hot":"")+'"><span class="lbl">'+p.t+'</span><span class="num">'+(p.c==="sep"?"分隔":"非字母数字"===p.c?"":"")+'</span></div>';
+  }).join("");
+  document.getElementById("tokens").innerHTML=s.out.length?s.out.map(function(t,i){
+    return '<span class="tok'+(i===s.hot-2?" hot":"")+'">'+t+"</span>";
+  }).join(""):'<span style="font-size:10px;color:#b8c8c4">（尚无）</span>';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>批次分组状态：class 与 shard 两级</title>
+<!-- viz: project=weaviate feature=batch-ingest
+     source: adapters/repos/db/batch.go#batchQueue
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--err:#e8e5e2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:82px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9.5px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.err{background:var(--err);color:#8f9f9b}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot .orig{position:absolute;top:-1px;right:2px;font-size:7.5px;color:#7b8f8b}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两级分组：每个槽带着 originalIndex 走完全程</h2>
+<div class="sub">同 class 的先聚成一组，再由 Index 按 shard 拆开；灰色槽表示已带 Err、下游跳过。</div>
+<div class="panel">
+  <div class="hd"><b>请求槽位</b><span>BatchObjects，顺序与请求一一对应</span></div>
+  <div class="slots" id="req"></div>
+  <div class="meter" id="reqMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>class 分组</b><span>objectByClass，键是 item.Object.Class</span></div>
+  <div class="slots" id="cls"></div>
+  <div class="meter" id="clsMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>shard 分组</b><span>byShard，键是 ResolveShard 的目标分片</span></div>
+  <div class="slots" id="shard"></div>
+  <div class="meter" id="shardMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  每个槽右上角的 <b>#n</b> 是 <code>originalIndex</code>。分组打乱了处理顺序，但错误靠它回到原槽——这是并发结果归位的最小机制。
+</div>
+<script>
+var STEPS = [
+  { title: "请求到达：三个槽，均无错",
+    req: [{id:"A1",tag:"A"},{id:"B1",tag:"B"},{id:"A2",tag:"A"}],
+    cls: [], shard: [],
+    body: "BatchObjects 与原请求逐位对齐，每条带 OriginalIndex、Err、Object、UUID。此时还没有任何分组。",
+    sym: "BatchObjects[i].OriginalIndex = i" },
+  { title: "校验：第 2 条 UUID 非法，只标记该槽",
+    req: [{id:"A1",tag:"A"},{id:"B1",tag:"B",err:1},{id:"A2",tag:"A"}],
+    cls: [], shard: [],
+    body: "validateAndGetVector 给槽 1 打 Err 后 continue，槽 1 的 Object 仍保留在响应里。批次没有被拒绝。",
+    sym: "batchObjects[i].Err = err; continue" },
+  { title: "DB 层按 class 分组：错误槽被跳过",
+    req: [{id:"A1",tag:"A"},{id:"B1",tag:"B",err:1},{id:"A2",tag:"A"}],
+    cls: [{id:"A1",tag:"A",orig:0},{id:"A2",tag:"A",orig:2},{id:"B1",tag:"B",err:1,orig:1}],
+    shard: [],
+    body: "objectByClass 只收 Err == nil 的对象；batchQueue 里 objects 与 originalIndex 两个切片平行，错误槽被丢弃在分组之外。",
+    sym: "objectByClass[obj.Class].objects = append(..., storobj.FromObject(obj))" },
+  { title: "Index 层按 shard 再分组",
+    req: [{id:"A1",tag:"A"},{id:"B1",tag:"B",err:1},{id:"A2",tag:"A"}],
+    cls: [{id:"A1",tag:"A",orig:0},{id:"A2",tag:"A",orig:2}],
+    shard: [{id:"A1",tag:"shard-1",orig:0},{id:"A2",tag:"shard-2",orig:2}],
+    body: "putObjectBatch 按 ResolveShard 把 A 类对象拆到两个分片，每个分片起一个协程；originalIndex 随行到每个组。",
+    sym: "byShard[target.Shard].pos = append(..., pos)" },
+  { title: "响应：错误按 originalIndex 归位",
+    req: [{id:"A1",tag:"A"},{id:"B1",tag:"B",err:1},{id:"A2",tag:"A"}],
+    cls: [], shard: [],
+    body: "两个分片各返回与输入等长的 []error，Index 按 group.pos 写回原槽；最终三个槽原序返回，第 2 条仍带错误。",
+    sym: "out[desiredPos] = err" }
+];
+var cur = 0;
+function renderSlots(el, items, label) {
+  if (!items.length) { el.innerHTML = '<span style="font-size:10px;color:#b8c8c4">（空）</span>'; return; }
+  el.innerHTML = items.map(function (it) {
+    var cls = "slot" + (it.err ? " err" : " used") + (it.hot ? " hot" : "");
+    return '<div class="' + cls + '"><span class="orig">#' + (it.orig != null ? it.orig : "·") + '</span>' +
+      '<span class="id">' + it.id + '</span><span>' + (it.tag || "") + "</span></div>";
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("req"), s.req);
+  renderSlots(document.getElementById("cls"), s.cls);
+  renderSlots(document.getElementById("shard"), s.shard);
+  document.getElementById("reqMeter").textContent = "请求槽：" + s.req.length +
+    (s.req.filter(function(x){return x.err;}).length ? " · 1 条带 Err" : " · 全部有效");
+  document.getElementById("clsMeter").textContent = "class 分组：" + (s.cls.length ? "A 组 2 条 / B 组 1 条（带 Err）" : "尚未分组");
+  document.getElementById("shardMeter").textContent = "shard 分组：" + (s.shard.length ? "shard-1 ×1 / shard-2 ×1" : "尚未分组");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>
