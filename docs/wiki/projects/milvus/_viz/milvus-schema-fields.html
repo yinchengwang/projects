@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CollectionSchema 的字段数组与 EnableDynamicField 开关</title>
+<!-- viz: project=milvus feature=collection-schema
+     source: internal/rootcoord/create_collection_task.go#appendDynamicField
+     source: internal/rootcoord/create_collection_task.go#assignFieldAndFunctionID
+     source: internal/rootcoord/create_collection_task.go#appendSysFields
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --user:#cfe8de;--user2:#b8dcce;--dyn:#f6e0b4;--dynline:#d8b271;
+    --sys:#dfe6ef;--sysline:#a9b8cc;--hot:#14705a;--off:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  .toggle{display:flex;align-items:center;gap:9px;margin-bottom:10px;
+          border:1px solid var(--line);border-radius:8px;padding:7px 11px;background:var(--paper)}
+  .toggle .lab{font-size:11.5px;color:#3c5250}
+  .sw-btn{position:relative;width:42px;height:21px;border-radius:11px;background:#cfd8d6;
+          border:1px solid #bcc9c6;cursor:pointer;transition:background .15s}
+  .sw-btn::after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;
+                 border-radius:50%;background:#fff;transition:left .15s}
+  .sw-btn.on{background:var(--hot);border-color:var(--hot)}
+  .sw-btn.on::after{left:23px}
+  .toggle code{font:11px/1.4 Consolas,monospace;background:#fff;border:1px solid var(--line);
+               border-radius:4px;padding:1px 5px}
+  .toggle .val{margin-left:auto;font:11.5px/1.4 Consolas,monospace;color:var(--hot);font-weight:700}
+
+  .ruler{position:relative;height:19px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:17px}
+
+  .row{position:relative;display:flex;height:64px;border:1px solid #c9dcd6;
+       border-radius:6px;overflow:hidden;background:#fff}
+  .cell{position:relative;height:100%;border-right:1px solid #c3d3d0;display:flex;
+        flex-direction:column;justify-content:center;padding:0 6px;overflow:hidden;
+        cursor:pointer;transition:box-shadow .12s,opacity .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+              font-family:Consolas,monospace}
+  .cell.user{background:var(--user)}
+  .cell.user2{background:var(--user2)}
+  .cell.dyn{background:repeating-linear-gradient(45deg,#fbf0d8,#fbf0d8 6px,#f6e6c4 6px,#f6e6c4 12px)}
+  .cell.sys{background:var(--sys)}
+  .cell.ghost{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px);
+              color:#9aa8a6}
+  .cell:hover{box-shadow:inset 0 0 0 2px #3ba17f}
+  .cell.on{box-shadow:inset 0 0 0 2px var(--hot)}
+  .cell.pk::before{content:"PK";position:absolute;top:3px;right:4px;font:8.5px/1 Consolas,monospace;
+                   background:#14705a;color:#fff;border-radius:3px;padding:2px 3px}
+
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:86px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:var(--hot);font-size:12.5px}
+  .detail .meta{color:var(--muted);font-size:11px;margin:2px 0 5px;font-family:Consolas,monospace}
+
+  .ctrl{display:flex;gap:9px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .ctrl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+               padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctrl button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .ctrl button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .ctrl button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+
+  .legend{display:flex;gap:13px;margin-top:11px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.user{background:var(--user)}
+  .sw.dyn{background:repeating-linear-gradient(45deg,#fbf0d8,#fbf0d8 4px,#f6e6c4 4px,#f6e6c4 8px)}
+  .sw.sys{background:var(--sys)}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>CollectionSchema —— fields 数组 + enable_dynamic_field</h2>
+<div class="sub">
+  <code>enable_dynamic_field</code> 不是一个旁挂的开关：打开它会在 fields 末尾真实追加一列 <code>$meta</code>。
+  点任一格子看它的 field_id 从哪来；也可以按「下一步」走完建集时数组被改写的过程。
+</div>
+
+<div class="toggle">
+  <span class="lab">enable_dynamic_field</span>
+  <div class="sw-btn on" id="sw" role="switch" aria-checked="true"></div>
+  <code>enable_dynamic_field</code>
+  <span class="val" id="swVal">true</span>
+</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"></div>
+
+<div class="ctrl">
+  <button id="prev">上一步</button>
+  <button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="legend">
+  <span><i class="sw user"></i>用户声明的标量字段</span>
+  <span><i class="sw user"></i>用户声明的向量字段</span>
+  <span><i class="sw dyn"></i>RootCoord 追加的 <code>$meta</code></span>
+  <span><i class="sw sys"></i>系统字段 RowID / Timestamp</span>
+</div>
+<div class="note">
+  数组顺序 = field_id 分配顺序（<b>assignFieldAndFunctionID</b> 按下标加 <code>StartOfUserFieldID</code>=100 递增），
+  也是动态字段能插在中间的原因。<b>appendSysFields</b> 最后追加 0 与 1 两个系统列。
+</div>
+
+<script>
+// 每个字段：name / type / origin(user|dyn|sys) / pk / id(阶段相关) / note
+var BASE = [
+  { name: "id",    type: "Int64",       origin: "user",  pk: true,
+    note: "主键。validatePrimaryKey 保证全局唯一，且类型只能是 Int64 或 VarChar。AutoID 也标在这一层（FieldSchema.auto_id），不是集合级。" },
+  { name: "title", type: "VarChar",     origin: "user",  pk: false,
+    note: "变长字符串。建集时必须给 max_length，validateMaxLengthPerRow 要求它落在 (0, MaxVarCharLength] 区间；Text 类型换用 MaxTextLength。" },
+  { name: "vec",   type: "FloatVector", origin: "user",  pk: false,
+    note: "向量字段。validateDimension 从 type_params 里找 dim：缺失报错、dim<=1 报错、二进制向量还要求是 8 的倍数。稀疏向量反过来禁止写 dim。" }
+];
+
+var DYN = { name: "$meta", type: "JSON", origin: "dyn", pk: false,
+  note: "enable_dynamic_field 打开时 appendDynamicField 追加的真实字段：IsDynamic=true、Nullable=true、DefaultValue 是字节串 \"{}\"。它有自己的 field_id，会进 FieldMap，也会出现在段文件的列里。" };
+
+var SYS = [
+  { name: "RowID",     type: "Int64", origin: "sys", pk: false, fixedId: 0,
+    note: "appendSysFields 追加的系统列，field_id 固定为 0（common.RowIDField）。不可用户写入，segcore 用来做行定位。" },
+  { name: "Timestamp", type: "Int64", origin: "sys", pk: false, fixedId: 1,
+    note: "appendSysFields 追加的系统列，field_id 固定为 1（common.TimeStampField）。MVCC 的可见性判定挂在它上面。" }
+];
+
+// 五个阶段：数组形态与 field_id 归属
+var STEPS = [
+  { key: "raw",   title: "① 用户声明刚被反序列化",
+    body: "Proxy 的 PreExecute 里 proto.Unmarshal 把请求字节解成 CollectionSchema。此刻三个字段的 field_id 全是 0 —— 客户端根本不该指定 ID，也无从指定。集合级的 AutoID 会被清成 false，DbName 被写进 schema。",
+    dynOn: true, showSys: false, ids: [0, 0, 0, 0] },
+  { key: "check", title: "② 校验只读，数组一个元素都没变",
+    body: "validatePrimaryKey 判主键唯一与类型；ValidateField 逐字段判 dim 与 max_length；validateDuplicatedFieldName 判重名（在 transformStructFieldNames 之后跑，所以结构体子字段已被改写成 结构体名[子字段名] 形态）。这些函数都不改数组。",
+    dynOn: true, showSys: false, ids: [0, 0, 0, 0] },
+  { key: "dyn",   title: "③ appendDynamicField 把 $meta 追加进来",
+    body: "注意顺序：先校验用户声明，再注入系统列。若反过来，用户自己写的 $meta 就会和注入的撞名，报错会指向「重复」而不是「保留名」。动态字段此刻仍未分配 ID。",
+    dynOn: true, showSys: false, ids: [0, 0, 0, 0] },
+  { key: "assign", title: "④ assignFieldAndFunctionID 按下标发号",
+    body: "idx 从 0 递增，field_id = idx + 100。于是 id=100、title=101、vec=102、$meta=103。这个映射此后被所有节点共用，恢复路径（preserve_field_ids）正是因为要保住它，才需要单独还原动态字段的 ID。",
+    dynOn: true, showSys: false, ids: [100, 101, 102, 103] },
+  { key: "sys",   title: "⑤ appendSysFields 补两个固定 ID 的系统列",
+    body: "RowID=0、Timestamp=1 追加在末尾。它们不参与分配，ID 由 common.RowIDField / common.TimeStampField 写死。至此 fields 定型，随 metadata 一起发布。",
+    dynOn: true, showSys: true, ids: [100, 101, 102, 103] }
+];
+
+var cur = 0;
+var dynOn = true;              // 开关状态，与步骤的 dynOn 取与
+var selected = null;           // 当前点选的下标（在当前布局里）
+var flowDoOn = true;
+
+var rowEl = document.getElementById("row");
+var detailEl = document.getElementById("detail");
+var rulerEl = document.getElementById("ruler");
+
+function layout() {
+  var s = STEPS[cur];
+  var list = BASE.map(function (f, i) {
+    return { f: f, id: s.ids[i] };
+  });
+  if (dynOn && s.dynOn) {
+    list.push({ f: DYN, id: s.ids[3] });
+  } else {
+    list.push({ f: DYN, id: -1, ghost: true });
+  }
+  if (s.showSys) {
+    list.push({ f: SYS[0], id: 0 });
+    list.push({ f: SYS[1], id: 1 });
+  }
+  return list;
+}
+
+function render() {
+  var s = STEPS[cur];
+  var list = layout();
+  rowEl.innerHTML = "";
+
+  var w = 100 / list.length;
+  list.forEach(function (item, i) {
+    var f = item.f;
+    var cell = document.createElement("div");
+    var cls = "cell";
+    if (item.ghost) cls += " ghost";
+    else if (f.origin === "user") cls += (i % 2 ? " user2" : " user");
+    else if (f.origin === "dyn") cls += " dyn";
+    else cls += " sys";
+    if (f.pk) cls += " pk";
+    if (selected === i) cls += " on";
+    cell.className = cls;
+    cell.style.width = w + "%";
+    var idTxt = item.ghost ? "未追加" : (item.id > 0 || (f.origin === "sys") ? "#" + item.id : "id 未分配");
+    cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' +
+      f.type + " · " + idTxt + "</span>";
+    cell.addEventListener("click", function () { selected = i; render(); });
+    cell.addEventListener("mouseenter", function () {
+      detailEl.innerHTML = '<span class="k">' + f.name + "</span>" +
+        '<div class="meta">' + f.type + " · " + idTxt + "</div>" +
+        "<div>" + f.note + "</div>";
+    });
+    rowEl.appendChild(cell);
+  });
+
+  // 刻度尺：按字段槽位标下标
+  rulerEl.innerHTML = "";
+  for (var i = 0; i < list.length; i++) {
+    var tick = document.createElement("div");
+    tick.className = "tick";
+    tick.style.left = (i / list.length * 100) + "%";
+    tick.textContent = "[" + i + "]";
+    rulerEl.appendChild(tick);
+  }
+
+  if (selected !== null && selected < list.length) {
+    var it = list[selected];
+    var idTxt2 = it.ghost ? "未追加" : (it.id > 0 || it.f.origin === "sys" ? "#" + it.id : "id 未分配");
+    detailEl.innerHTML = '<span class="k">' + it.f.name + "</span>" +
+      '<div class="meta">' + it.f.type + " · " + idTxt2 + "</div><div>" + it.f.note + "</div>";
+  } else {
+    detailEl.innerHTML = '<span class="k">' + s.title + "</span>" +
+      '<div class="meta">fields.length = ' + list.length + "</div><div>" + s.body + "</div>";
+  }
+
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  document.getElementById("swVal").textContent = dynOn ? "true" : "false";
+  document.getElementById("sw").classList.toggle("on", dynOn);
+  document.getElementById("sw").setAttribute("aria-checked", dynOn ? "true" : "false");
+}
+
+document.getElementById("sw").addEventListener("click", function () {
+  dynOn = !dynOn;
+  selected = null;
+  render();
+});
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; selected = null; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; selected = null; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; dynOn = true; selected = null; render();
+});
+
+render();
+
+window.__viz = {
+  base: BASE, dynamic: DYN, sys: SYS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); selected = null; render(); },
+  get: function () { return cur; },
+  setDynamic: function (v) { dynOn = !!v; selected = null; render(); },
+  isDynamic: function () { return dynOn; },
+  layout: function () { return layout().map(function (x) { return { name: x.f.name, id: x.id, ghost: !!x.ghost }; }); }
+};
+</script>
+</body>
+</html>

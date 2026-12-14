@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>字段类型矩阵：标量、向量、稀疏与动态字段的组合</title>
+<!-- viz: project=milvus feature=collection-schema
+     source: internal/proxy/util.go#validatePrimaryKey
+     source: internal/proxy/util.go#validateMultipleVectorFields
+     source: pkg/util/typeutil/schema.go#IsClusteringKeyType
+     source: internal/rootcoord/util.go#checkFieldSchema
+     source: internal/proxy/ddl/util_ddl.go#ValidateField
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--no:#f4e2dd;--noline:#cf9080;--warn:#fbf0d8;--warnline:#d8b271;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 5px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:left;padding:4px 7px;font-size:10.5px}
+  th.colh{writing-mode:vertical-rl;text-orientation:mixed;height:104px;
+          vertical-align:bottom;transform:rotate(180deg);font-size:10px}
+  td{border:1px solid var(--line);width:26px;height:21px;text-align:center;
+     font:10px/1 Consolas,monospace;color:#8a9a98;background:#fcfdfd}
+  td.ok{background:var(--ok);color:#14513f;font-weight:700}
+  td.no{background:var(--no);color:#a4503c;font-weight:700}
+  td.warn{background:var(--warn);color:#8a6420;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700;background:#eaf5f0}
+  th.col-hot{color:var(--hot);background:#eaf5f0}
+  td.cell-dim{opacity:.42}
+
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.no{background:var(--no);border-color:var(--noline)}
+  .sw.warn{background:var(--warn);border-color:var(--warnline)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 7px;
+                display:inline-block}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:5px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>字段类型 × 能扮演的角色</h2>
+<div class="sub">每一格是一次建集判定。横着看一个类型「能干什么」，竖着看一个角色「允许谁来当」。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>允许（✓）</span>
+  <span><i class="sw no"></i>建集时拒绝（✗）</span>
+  <span><i class="sw warn"></i>有条件 / 相反要求（!）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>不是凭印象填的矩阵</b>：主键列来自 <code>validatePrimaryKey</code> 的双类型判定；聚类键列来自
+  <code>IsClusteringKeyType</code> 的 switch；默认值列来自 <code>checkFieldSchema</code> 对
+  <code>ValueField</code> 联合类型的分支；「必须带 dim」列来自 <code>validateDimension</code>，它同时
+  说明了稀疏向量为什么在那一列是反例。
+</div>
+
+<script>
+// 类型族。每个带 real 标记它在 schemapb.DataType 里的真实枚举名。
+var ROWS = [
+  { key: "int",    label: "Int8/16/32/64",  enum: "Int8, Int16, Int32, Int64" },
+  { key: "bool",   label: "Bool",           enum: "Bool" },
+  { key: "float",  label: "Float/Double",   enum: "Float, Double" },
+  { key: "varchar",label: "VarChar",        enum: "VarChar" },
+  { key: "text",   label: "Text",           enum: "Text" },
+  { key: "tstz",   label: "Timestamptz",    enum: "Timestamptz" },
+  { key: "json",   label: "JSON",           enum: "JSON" },
+  { key: "geom",   label: "Geometry",       enum: "Geometry" },
+  { key: "array",  label: "Array",          enum: "Array" },
+  { key: "aov",    label: "ArrayOfVector",  enum: "ArrayOfVector" },
+  { key: "dense",  label: "稠密向量",        enum: "FloatVector, Float16Vector, BFloat16Vector, Int8Vector" },
+  { key: "binary", label: "BinaryVector",   enum: "BinaryVector" },
+  { key: "sparse", label: "SparseFloatVector", enum: "SparseFloatVector" },
+  { key: "meta",   label: "$meta（动态）",   enum: "JSON + IsDynamic" }
+];
+
+var COLS = [
+  { key: "pk",   label: "可做主键" },
+  { key: "part", label: "可做分区键" },
+  { key: "clus", label: "可做聚类键" },
+  { key: "null", label: "可 nullable" },
+  { key: "dflt", label: "可带 default_value" },
+  { key: "vec",  label: "算向量类型" },
+  { key: "dim",  label: "必须带 dim" },
+  { key: "sa",   label: "可作结构体子字段" },
+  { key: "elem", label: "可作 Array 元素" }
+];
+
+// 'y' 允许 / 'n' 拒绝 / 'w' 有条件或相反要求
+var M = {
+  int:    { pk:"w", part:"w", clus:"y", null:"y", dflt:"y", vec:"n", dim:"n", sa:"n", elem:"y" },
+  bool:   { pk:"n", part:"n", clus:"n", null:"y", dflt:"y", vec:"n", dim:"n", sa:"n", elem:"y" },
+  float:  { pk:"n", part:"n", clus:"y", null:"y", dflt:"y", vec:"n", dim:"n", sa:"n", elem:"y" },
+  varchar:{ pk:"y", part:"y", clus:"y", null:"y", dflt:"y", vec:"n", dim:"n", sa:"n", elem:"y" },
+  text:   { pk:"n", part:"n", clus:"n", null:"y", dflt:"n", vec:"n", dim:"n", sa:"n", elem:"n" },
+  tstz:   { pk:"n", part:"n", clus:"y", null:"y", dflt:"y", vec:"n", dim:"n", sa:"n", elem:"n" },
+  json:   { pk:"n", part:"n", clus:"n", null:"y", dflt:"w", vec:"n", dim:"n", sa:"n", elem:"n" },
+  geom:   { pk:"n", part:"n", clus:"n", null:"y", dflt:"w", vec:"n", dim:"n", sa:"n", elem:"n" },
+  array:  { pk:"n", part:"n", clus:"n", null:"y", dflt:"n", vec:"n", dim:"n", sa:"y", elem:"n" },
+  aov:    { pk:"n", part:"n", clus:"n", null:"y", dflt:"n", vec:"y", dim:"y", sa:"y", elem:"n" },
+  dense:  { pk:"n", part:"n", clus:"w", null:"y", dflt:"n", vec:"y", dim:"y", sa:"n", elem:"n" },
+  binary: { pk:"n", part:"n", clus:"n", null:"y", dflt:"n", vec:"y", dim:"y", sa:"n", elem:"n" },
+  sparse: { pk:"n", part:"n", clus:"n", null:"y", dflt:"n", vec:"y", dim:"w", sa:"n", elem:"n" },
+  meta:   { pk:"n", part:"n", clus:"n", null:"y", dflt:"y", vec:"n", dim:"n", sa:"n", elem:"n" }
+};
+
+var STEPS = [
+  { title: "① 主键列只有两格绿：Int64 与 VarChar",
+    body: "validatePrimaryKey 里那句 if 写得死死的：data_type 必须是 DataType_Int64 或 DataType_VarChar，别的全部返回 the data type of primary key should be Int64 or VarChar。所以 Int8、Int32 这些「看起来也行」的整数在主键列都是红的。注意 Int64 那格标的是有条件：整数只能当 Int64，Int8/16/32 不行。",
+    col: "pk", row: null,
+    sym: "if field.DataType != schemapb.DataType_Int64 && field.DataType != schemapb.DataType_VarChar" },
+  { title: "② 默认值列：Array、向量、非动态 JSON 全被拒",
+    body: "checkFieldSchema 先判主键——主键不许有 default_value；再判类型：Array 与所有向量类型都不许带默认值（根本没有合理的默认向量），JSON 只有在 is_dynamic 为真时才允许（那正是 $meta 的 DefaultValue 是 \"{}\" 的原因）。所以 JSON 那格是有条件，$meta 那格才真的绿。",
+    col: "dflt", row: "json",
+    sym: "if dtype == schemapb.DataType_JSON && !fieldSchema.IsDynamic" },
+  { title: "③ 结构体子字段列只收 Array 与 ArrayOfVector",
+    body: "结构体数组不是「随便几个字段打包」，而是「一组长度可变的行」。所以 validateStructArrayFieldDataType 要求每个子字段的数据类型必须是 Array 或 ArrayOfVector，元素类型还得是合法枚举。标量想进结构体，得先包成单元素 Array——这不是语法糖，是列式存储对变长的统一要求。",
+    col: "sa", row: "array",
+    sym: "fields in StructArrayField can only be array or array of vector" },
+  { title: "④ dim 列最反常的一格：稀疏向量不许写 dim",
+    body: "validateDimension 对 IsVectorType 的字段都要求 type_params 里有 dim，唯独 SparseFloatVector 反过来判：一旦发现 dim 就报 dim should not be specified for sparse vector field。稀疏向量的维度由数据里最大的下标决定，声明一个固定维度会与数据自相矛盾。所以那一格画的是「有条件」，语义和其他向量格正好相反。",
+    col: "dim", row: "sparse",
+    sym: "dim should not be specified for sparse vector field" },
+  { title: "⑤ 元素列：Array 只收七种标量",
+    body: "ValidateArrayElementType 的 switch 里只有 Bool、Int8、Int16、Int32、Int64、Float、Double、VarChar 八个数（外加对 String 与 None 的显式拒绝），其余一律 element type %s is not supported。所以 Timestamptz、JSON、Geometry 这些「标量」都不能当数组元素——它们本身已经是变长编码，再嵌一层长度前缀会让列式读取失去定长跳读。",
+    col: "elem", row: "tstz",
+    sym: "case schemapb.DataType_Bool, ... DataType_VarChar: return nil" }
+];
+
+var cur = 0;
+var gridEl = document.getElementById("grid");
+
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th class="rowh" style="min-width:118px">类型族 / 枚举名</th>' +
+    COLS.map(function (c) {
+      return '<th class="colh' + (s.col === c.key ? " col-hot" : "") + '">' + c.label + "</th>";
+    }).join("") + "</tr></thead>";
+
+  var body = "<tbody>" + ROWS.map(function (r) {
+    var rowCls = s.row === r.key ? ' class="row-hot"' : "";
+    var cells = COLS.map(function (c) {
+      var v = M[r.key][c.key];
+      var cls = v === "y" ? "ok" : v === "n" ? "no" : "warn";
+      var mark = v === "y" ? "✓" : v === "n" ? "✗" : "!";
+      var hot = (s.col === c.key || s.row === r.key) ? " cell-hot" : "";
+      var dim = (s.col !== c.key && s.row !== r.key) ? " cell-dim" : "";
+      return '<td class="' + cls + hot + dim + '" title="' + r.label + " × " + c.label + '">' + mark + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r.label +
+      '<div style="font:9px/1.3 Consolas,monospace;color:#8a9a98;font-weight:400">' + r.enum + "</div></th>" +
+      cells + "</tr>";
+  }).join("") + "</tbody>";
+
+  gridEl.innerHTML = head + body;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  rows: ROWS, cols: COLS, matrix: M, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; },
+  cell: function (rowKey, colKey) { return (M[rowKey] || {})[colKey]; }
+};
+</script>
+</body>
+</html>

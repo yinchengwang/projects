@@ -51,6 +51,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 **E 组讲「语义与原语」。** schema 那一篇讲**构造时校验与偏移缓存**，*三种特殊键的 O(1) 查询*，*大小估算的启发式常量*，*以及源列/manifest 列的分离*。distance 那一篇讲**三个 Pure 函数的真实公式**，*度量校验与参数错误*，*按左向量并发的距离矩阵*，*以及 goroutine 无上限的 TODO*。
 
+- **v2 新增**：[`f01-collection-schema.md`](f01-collection-schema.md) —— CollectionSchema 的字段数组、主键标记与动态字段开关，以及建集那一刻把约束一次定型的三层校验
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

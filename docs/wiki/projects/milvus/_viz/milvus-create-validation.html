@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>建集校验：主键唯一与向量字段的两条分支</title>
+<!-- viz: project=milvus feature=collection-schema
+     source: internal/proxy/ddl/task.go#PreExecute
+     source: internal/proxy/util.go#validatePrimaryKey
+     source: internal/proxy/util.go#ValidateFieldAutoID
+     source: internal/proxy/ddl/util_ddl.go#ValidateField
+     kind: flow-chart
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-err rect{fill:#f8e2dc;stroke:#d08e7c;stroke-width:1.4}
+  .n-err text{font-size:10.5px;fill:#8a3a28;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>CreateCollectionTask.PreExecute 的判定链</h2>
+<div class="sub">顺序就是源码里的顺序：先判规模，再判主键，再判字段，最后判重名与多向量。哪一步先失败，返回的就是哪个错误。</div>
+<svg id="flow" viewBox="0 0 760 560"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定、<b>红框</b>=直接返回错误的出口。
+  判定节点的两条出边都标了条件——没标的话读者不知道该看哪条。
+</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 300, y: 12,  w: 160, h: 36, text: "PreExecute 入口" },
+  { id: "parse", kind: "box",  x: 285, y: 68,  w: 190, h: 44, text: "proto.Unmarshal 解 schema", sub: "失败即返回" },
+  { id: "cap",   kind: "dec",  x: 275, y: 132, w: 210, h: 58, text: "分片数、字段数、向量数超上限？" },
+  { id: "capErr",kind: "err",  x: 545, y: 139, w: 190, h: 44, text: "maximum ... should be limited to", sub: "ProxyCfg 上限" },
+  { id: "resv",  kind: "box",  x: 275, y: 210, w: 210, h: 44, text: "validateReservedFieldNames", sub: "保留名先判" },
+  { id: "pk",    kind: "dec",  x: 265, y: 274, w: 230, h: 62, text: "主键个数 = 1？类型 Int64/VarChar？" },
+  { id: "pkErr", kind: "err",  x: 545, y: 283, w: 190, h: 44, text: "primary key is not specified / more than one", sub: "外部表可无主键" },
+  { id: "auto",  kind: "dec",  x: 265, y: 356, w: 230, h: 58, text: "auto_id 字段 ≤1 且必须是主键？" },
+  { id: "autoErr",kind:"err",  x: 545, y: 363, w: 190, h: 44, text: "only primary field can speficy AutoID", sub: "注意源码拼写" },
+  { id: "field", kind: "box",  x: 275, y: 434, w: 210, h: 44, text: "ValidateField 逐字段", sub: "dim / max_length / max_capacity" },
+  { id: "dup",   kind: "box",  x: 275, y: 500, w: 210, h: 44, text: "改名后去重 + 多向量判定", sub: "transformStructFieldNames 之后" }
+];
+
+var EDGES = [
+  { from: "start", to: "parse", kind: "normal" },
+  { from: "parse", to: "cap",   kind: "normal" },
+  { from: "cap",   to: "resv",  label: "否", kind: "yes" },
+  { from: "cap",   to: "capErr",label: "是", kind: "no" },
+  { from: "resv",  to: "pk",    kind: "normal" },
+  { from: "pk",    to: "auto",  label: "是", kind: "yes" },
+  { from: "pk",    to: "pkErr", label: "否", kind: "no", curve: 34 },
+  { from: "auto",  to: "field", label: "是", kind: "yes" },
+  { from: "auto",  to: "autoErr",label:"否", kind: "no", curve: 34 },
+  { from: "field", to: "dup",   kind: "normal" }
+];
+
+var STEPS = [
+  { node: "start", title: "① 入口：请求已经被反序列化过一次",
+    body: "Proxy 的 CreateCollection 只做三件事：建任务、入 DdQueue、等结果。真正的第一道校验在 CreateCollectionTask.PreExecute。注意方法名叫 PreExecute 而不是 validate —— 它同时负责校验与「把 schema 改写成服务端认定形态」。",
+    sym: "func (t *CreateCollectionTask) PreExecute(ctx context.Context) error" },
+  { node: "parse", title: "② 先解字节，顺手清掉两个历史字段",
+    body: "proto.Unmarshal 失败直接返回 failed to parse schema for collection。成功之后立刻写 t.schema.AutoID = false 与 t.schema.DbName = t.GetDbName()：前者把集合级的 AutoID 清掉（这个版本它在 FieldSchema 上），后者把库名统一到 schema 里，让后面所有环节不必再回头问请求。",
+    sym: "proto.Unmarshal(t.Schema, t.schema)" },
+  { node: "cap", title: "③ 规模上限先拦，不看内容",
+    body: "GetTotalFieldsNum 与 proxy.maxFieldNum 比（结构体数组算「1 加子字段数」），GetVectorFieldSchemas 的长度与 proxy.maxVectorFieldNum 比，shards 数与 proxy.maxShardNum 比。同一段里还有一条硬约束：向量字段数为 0 且 common.enableCollectionWithoutVector 为假时直接返回 schema does not contain vector field。",
+    sym: "if vectorFields == 0 && !paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool()" },
+  { node: "resv", title: "④ 保留字必须在注入之前判",
+    body: "validateReservedFieldNames 拦的是 RowID、Timestamp、__virtual_pk__ 三个名字。它必须跑在 injectVirtualPKForExternalCollection 之前，否则外部表注入的那个 __virtual_pk__ 会被当成用户字段判一遍，而且用户自己写一个同名就能骗过检查。",
+    sym: "reserved := map[string]struct{}{common.RowIDFieldName: {}, ...}" },
+  { node: "pk", title: "⑤ 主键：唯一 + 类型只有两种",
+    body: "validatePrimaryKey 一次遍历里做三件事：找到第一个主键记下标；遇到第二个立刻报 more than one primary key（错误信息里同时带前后两个字段名）；对唯一那个判类型只允许 Int64 与 VarChar。遍历完下标仍是 -1 时，普通集合报 primary key is not specified，外部表例外。",
+    sym: "if field.DataType != schemapb.DataType_Int64 && field.DataType != schemapb.DataType_VarChar" },
+  { node: "auto", title: "⑥ AutoID 是主键的附属属性",
+    body: "ValidateFieldAutoID 扫 auto_id 为真的字段：最多一个，且必须是主键。所以 AutoID 不是「可以让任何字段自动生成」的便利开关，它的语义严格绑在主键上。源码里的错误串把 specify 拼成了 speficy，这个拼写错误会原样出现在用户看到的报错里。",
+    sym: "only one field can speficy AutoID with true" },
+  { node: "field", title: "⑦ 逐字段参数：dim 与 max_length 都在这里",
+    body: "ValidateField 对每个字段过一遍：向量走 validateDimension（缺 dim 报错、dim<=1 报错、二进制向量要 8 的倍数、稀疏向量反过来禁 dim），VarChar 走 validateMaxLengthPerRow（必须有 max_length 且落在 (0, MaxVarCharLength]），Array 走 validateArrayFieldSchema（max_capacity 必填）。",
+    sym: "if dim <= 1 { ... should be in range 2 ~ ... }" },
+  { node: "dup", title: "⑧ 去重在改名之后，多向量判定其实是死代码",
+    body: "transformStructFieldNames 把结构体子字段改名成 结构体名[子字段名]，之后才调 validateDuplicatedFieldName —— 顺序反了会把两个不同结构体下的同名子字段误判为重复。最后 validateMultipleVectorFields 读的是包级常量 enableMultipleVectorFields，硬编码 true，所以它的报错分支永远走不到。",
+    sym: "enableMultipleVectorFields = true" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var curNode = STEPS[cur].node;
+  var hotEdge = {};
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var t = el("text", { x: g.mid.x, y: g.mid.y - 4,
+                           "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+                           "text-anchor": "middle" }, e.label);
+      svg.appendChild(t);
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 16, y: n.y, width: n.w - 32, height: n.h, rx: 8 }));
+      var lines = n.text.split("？");
+      if (lines.length === 2) {
+        g.appendChild(el("text", { x: cx, y: cy - 2, "text-anchor": "middle" }, lines[0] + "？"));
+        g.appendChild(el("text", { x: cx, y: cy + 14, "text-anchor": "middle",
+                                   "font-size": 10 }, lines[1]));
+      } else {
+        g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+      }
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h,
+                                 rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 5 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 15, "text-anchor": "middle",
+                                   "font-size": 9.5, fill: "#5d716e",
+                                   "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
