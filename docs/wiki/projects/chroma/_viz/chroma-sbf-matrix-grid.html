@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>执行器×日志实现的条件矩阵</title>
+<!-- viz: project=chroma feature=service-frontend
+     source: rust/log/src/log.rs#supports_conditional_transactions
+     source: rust/frontend/src/impls/service_based_frontend.rs#retryable_push_logs
+     source: rust/frontend/src/executor/mod.rs#Executor
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --yes:#c3e3d6;--no:#eef1f0;--cond:#fdf3e7;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:8px;text-align:center}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.rowhead{text-align:left;font-family:Consolas,monospace;font-size:10.5px;background:var(--paper)}
+  td.cell{cursor:pointer;font-weight:700}
+  td.yes{background:var(--yes);color:#14513f}
+  td.no{background:var(--no);color:#8a9a98}
+  td.cond{background:var(--cond);color:#7a5a2a}
+  td.hot{box-shadow:inset 0 0 0 2px var(--hot);z-index:2}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>执行器 × 日志实现的判定矩阵</h2>
+<div class="sub">行是 <code>Executor</code> 变体，列是 <code>Log</code> 变体。格子回答三件事：写前是否校验本地索引、是否支持条件事务、scout_log_fragments 是否可用。</div>
+
+<table>
+  <thead><tr><th>Executor \ Log</th><th>Grpc</th><th>Sqlite</th><th>InMemory</th></tr></thead>
+  <tbody id="grid"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>绿格</b> = 成立，<b>灰格</b> = 不成立，<b>黄格</b> = 要看额外开关。点任一格看它是哪段源码决定的。
+</div>
+
+<script>
+var ROWS = [
+  { row:"Distributed", cells:[
+    { cls:"no", v:"不校验", note:"只有 Executor::Local 才走 validate_index；分布式模式下索引在 worker，frontend 无从校验。" },
+    { cls:"cond", v:"支持？", note:"supports_conditional_transactions() 只看 Log 变体：Sqlite 返回假，即使 enable_transactions 开着也不支持。" },
+    { cls:"no", v:"不支持", note:"InMemory 同样不支持条件事务，也拿不到 fragment。" } ] },
+  { row:"Local", cells:[
+    { cls:"yes", v:"校验", note:"Executor::Local 且 Log::Grpc：Local 分支成立，会取 HNSW 配置并 validate_index；这一步只看 executor 变体，与日志实现无关。", note2:"条件事务本身仍由日志列决定（Grpc 才支持）。" },
+    { cls:"yes", v:"校验", note:"Executor::Local 且 Log::Sqlite：retryable_push_logs 里取 HNSW 配置并 validate_index，失败则拒绝继续追加日志。" },
+    { cls:"yes", v:"校验", note:"Executor::Local 且 Log::InMemory：同样走 Local 分支做索引校验。" } ] }
+];
+var STEPS = [
+  { title:"① 先看列：日志实现决定能力", body:"supports_conditional_transactions() 对 Log::Grpc 返回真，对 Sqlite 与 InMemory 返回假。implementation_name() 把 \"grpc\"/\"sqlite\"/\"in-memory\" 带进错误信息。", sym:"Log::supports_conditional_transactions()", hot:[] },
+  { title:"② 再看行：执行器决定写前校验", body:"retryable_push_logs 的 if matches!(self.executor, Executor::Local(_)) 是唯一条件；日志是哪种实现并不影响这一段是否执行。", sym:"if matches!(self.executor, Executor::Local(_))", hot:[1] },
+  { title:"③ 两个条件叠加才得到能力", body:"条件事务要「日志是 Grpc」；写前索引校验要「执行器是 Local」。两者独立，组合起来得到六种不同的前置条件。", sym:"ensure_conditional_commit_supported + validate_index", hot:[0,1] },
+  { title:"④ 白名单还能再开一层", body:"should_enable_transactions_for_tenant 是 enable_transactions || tenant_list_contains(...)，所以全局开关与租户白名单是或关系，但两者都绕不过日志实现的 supports_conditional_transactions。", sym:"enable_transactions || tenant_list_contains(...)", hot:[0] }
+];
+var grid=document.getElementById("grid"),cur=0;
+ROWS.forEach(function(r){
+  var tr=document.createElement("tr");
+  var th=document.createElement("td");th.className="rowhead";th.textContent=r.row;tr.appendChild(th);
+  r.cells.forEach(function(c,j){
+    var td=document.createElement("td");td.className="cell "+c.cls;td.textContent=c.v;
+    td.addEventListener("click",function(){showCell(r.row,j,c);});tr.appendChild(td);
+  });
+  grid.appendChild(tr);
+});
+function showCell(row,col,c){
+  document.getElementById("explain").innerHTML='<div class="title">'+row+" × "+['Grpc','Sqlite','InMemory'][col]+'</div><div class="body">'+c.note+'</div><div class="sym">'+c.cls+"</div>";
+}
+function render(){
+  var s=STEPS[cur],tds=grid.querySelectorAll("td.cell");
+  for(var i=0;i<tds.length;i++)tds[i].classList.remove("hot");
+  s.hot.forEach(function(i){if(tds[i])tds[i].classList.add("hot");});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,rows:ROWS,current:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>LogService 消息字段的判定矩阵</title>
+<!-- viz: project=chroma feature=logservice-pushpull
+     source: idl/chromadb/proto/logservice.proto#PushLogsRequest
+     source: idl/chromadb/proto/logservice.proto#PullLogsRequest
+     source: idl/chromadb/proto/logservice.proto#PushLogsCondition
+     source: rust/log-service/src/lib.rs#create_conditional_write_request
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--bad:#f8dfd7;--warn:#fdf3e7;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:7px;text-align:center}
+  th{background:var(--paper);font-weight:600;font-size:10px;color:#3c5250}
+  td.rowh{text-align:left;font-family:Consolas,monospace;font-size:10px;background:var(--paper)}
+  td.cell{cursor:pointer;font-size:10px;font-weight:700}
+  td.ok{background:var(--ok);color:#14513f}
+  td.bad{background:var(--bad);color:#8a3a28}
+  td.warn{background:var(--warn);color:#7a5a2a}
+  td.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .legend{display:flex;gap:12px;margin-top:8px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;display:inline-block;margin-right:4px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>LogService 消息字段的判定矩阵</h2>
+<div class="sub">行是三个消息里的关键字段组合，列是服务端的判定结果。点格子看它对应哪段校验。</div>
+
+<table>
+  <thead><tr><th>字段 / 条件组合</th><th>接受</th><th>invalid_argument</th><th>其他状态</th></tr></thead>
+  <tbody id="grid"></tbody>
+</table>
+
+<div class="legend">
+  <span><i class="sw ok" style="background:var(--ok)"></i>接受</span>
+  <span><i class="sw bad" style="background:var(--bad)"></i>invalid_argument</span>
+  <span><i class="sw warn" style="background:var(--warn)"></i>其他状态</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：PushLogs 的校验在入口处完成，PullLogs 的"满批且起点匹配"校验在读完 fragment 之后做——前者挡非法输入，后者挡已被清理的位点。</div>
+
+<script>
+var ROWS = [
+  { name:"records = 空", col:1, note:"push_logs 入口检查 records.is_empty()，直接返回 invalid_argument \"Too few records\"。空批不写入。" },
+  { name:"records > i32::MAX", col:1, note:"记录数超过 i32 上限时返回 \"Too many records\"，因为 record_count 是 int32。" },
+  { name:"observed_log_offset < 0", col:1, note:"create_conditional_write_request 校验 offset 非负，负数报 invalid_argument。它随后被转成 u64。" },
+  { name:"read_ids / record.id 为空串", col:1, note:"normalize_conditional_ids 检查每个 id 非空，空 id 报 invalid_argument；write_ids 来自 record.id，同样校验。" },
+  { name:"condition 缺省", col:0, note:"condition 为 None 时走非条件写分支，只构造带 write_id_metadata 的 AppendOptions，一次 append 完成。" },
+  { name:"条件写冲突", col:2, note:"admission_predicate 命中在途冲突 id 时返回 AdmissionRejected，服务端映射成 Aborted 并带固定冲突消息。" },
+  { name:"PullLogs 满批且首条 offset 匹配", col:0, note:"records.len()==batch_size 且首条 offset==start_from_offset，返回 PullLogsResponse；这是唯一的成功路径。" },
+  { name:"PullLogs 记录缺失/位点不符", col:2, note:"批次不满或首条 offset 不等于起点，返回 purged_logs_status()：NotFound 且带 PULL_LOGS_REASON_PURGED 元数据。" },
+  { name:"backpressure 命中", col:2, note:"check_for_backpressure 复查后仍需要压缩，返回 ResourceExhausted，metadata 里 reason=compaction。" }
+];
+var STEPS = [
+  { title:"① PushLogs 入口校验", body:"ensure_write_mode 先确认可写；再解析 collection_id 与 database_name、解析 topology、校验批大小上限与下限。任何一项失败都在写之前返回。", hot:[0,1], sym:"ensure_write_mode + parse + size checks" },
+  { title:"② 条件字段的归一化", body:"create_conditional_write_request 把 observed_log_offset 转 u64，把 read_ids 与 record.id 归一化成集合，合并出 conflict_ids。空 id 与负 offset 在这里被拒。", hot:[2,3,4], sym:"create_conditional_write_request(...)" },
+  { title:"③ 条件写的冲突判定", body:"admission_predicate 用 conflict_ids 的字节集检查在途 append 的 metadata，命中则 AdmissionRejected → Aborted；fragment pin 与日志尾部校验处理跨进程竞争。", hot:[5,8], sym:"with_admission_predicate + validate_committed_log" },
+  { title:"④ PullLogs 的位点对齐", body:"读完 fragment 后做严格的满批与首条 offset 校验；不满足就报 purged。调用方由此确信拿到的每一批都是连续的。", hot:[6,7], sym:"purged_logs_status()" }
+];
+var grid=document.getElementById("grid"),cur=0;
+ROWS.forEach(function(r,i){
+  var tr=document.createElement("tr");
+  var th=document.createElement("td");th.className="rowh";th.textContent=r.name;tr.appendChild(th);
+  ["ok","bad","warn"].forEach(function(cls,j){
+    var td=document.createElement("td");
+    var chosen=r.col===j;
+    td.className="cell "+(chosen?({0:"ok",1:"bad",2:"warn"}[j]):"")+(chosen?" hot":"");
+    td.textContent=chosen?(["接受","拒绝","状态"][j]):"·";
+    td.addEventListener("click",function(){show(r,i);});
+    tr.appendChild(td);
+  });
+  grid.appendChild(tr);
+});
+function show(r,i){
+  document.getElementById("explain").innerHTML='<div class="title">'+r.name+'</div><div class="body">'+r.note+'</div><div class="sym">判定项 '+(i+1)+" / "+ROWS.length+"</div>";
+}
+function render(){
+  var s=STEPS[cur],trs=grid.querySelectorAll("tr");
+  for(var i=1;i<trs.length;i++)trs[i].classList.remove("row-hot");
+  s.hot.forEach(function(i){if(trs[i+1])trs[i+1].classList.add("row-hot");});
+  var cells=grid.querySelectorAll("td.cell");
+  for(var j=0;j<cells.length;j++)cells[j].classList.remove("hot");
+  s.hot.forEach(function(i){var c=trs[i+1]&&trs[i+1].querySelector("td.cell.hot");if(c)c.classList.add("hot");});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={rows:ROWS,steps:STEPS,current:function(){return cur;}};
+</script>
+</body>
+</html>

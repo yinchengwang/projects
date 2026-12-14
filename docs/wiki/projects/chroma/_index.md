@@ -52,6 +52,9 @@ refs:
 **盘点范围**：仓内 1173 个代码文件、约 44.7 万行（`rust/` 927 文件；`rust/worker` 4.5 万行、`rust/wal3` 3.55 万行、`rust/types` 3.51 万行、`rust/index` 3.08 万行、`rust/segment` 2.4 万行；`chromadb/api` 1.6 万行）。
 
 - **v2 新增**：[`f01-frontend-http.md`](f01-frontend-http.md) —— v2 路由表、心跳响应体与「四层 layer 里没有一层是鉴权」的分层真相
+- **v2 新增**：[`f02-service-frontend.md`](f02-service-frontend.md) —— 门面把读写请求翻译成发往 Executor、SysDb、Log 的 gRPC 调用，OCC 位点与跨分片扇出都在这一层收敛
+- **v2 新增**：[`f03-worker-query.md`](f03-worker-query.md) —— worker 的 QueryExecutor 入口把 plan 拆成过滤、近邻、投影与排序编排任务，用 buffered(32) 并发执行
+- **v2 新增**：[`f04-logservice-pushpull.md`](f04-logservice-pushpull.md) —— PushLogs/PullLogs 的 gRPC 契约、位点游标、条件写冲突判定与 PullLogs 的满批严格校验
 
 ## 关键取舍
 

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Worker 一次 query 的规模展开</title>
+<!-- viz: project=chroma feature=worker-query
+     source: rust/worker/src/server.rs#orchestrate_knn
+     source: rust/worker/src/server.rs#orchestrate_search_batch
+     source: rust/worker/src/server.rs#fetch_log
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --filter:#cfe8de;--knn:#b8dcce;--proj:#8fc9b6;--rank:#e5d9f2;--free:#eef4f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .18s ease;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.filter{background:var(--filter)}
+  .seg.knn{background:var(--knn)}
+  .seg.proj{background:var(--proj)}
+  .seg.rank{background:var(--rank)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.grow{outline:2px solid #d98b3f;outline-offset:-2px;z-index:2}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.filter{background:var(--filter)}.sw.knn{background:var(--knn)}
+  .sw.proj{background:var(--proj)}.sw.rank{background:var(--rank)}
+  .sw.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:60px;font-size:11.5px;line-height:1.7}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 query 在 worker 里的规模展开</h2>
+<div class="sub">条宽按"编排任务数"比例铺开：过滤一次，每个查询向量各串 KNN 与投影，搜索再多一层排序。切换向量数与 payload 数看并发如何叠加。</div>
+
+<div class="toolbar">
+  <label for="vectors">查询向量数</label>
+  <select id="vectors">
+    <option value="1">1 个</option>
+    <option value="3" selected>3 个</option>
+    <option value="8">8 个</option>
+    <option value="40">40 个</option>
+  </select>
+  <label for="payloads">payload 数</label>
+  <select id="payloads">
+    <option value="1" selected>1 个</option>
+    <option value="4">4 个</option>
+    <option value="40">40 个</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>过滤</span><span id="mid"></span><span>排序</span></div>
+
+<div class="stats" id="stats"></div>
+
+<div class="legend">
+  <span><i class="sw filter"></i>KnnFilterOrchestrator（一次）</span>
+  <span><i class="sw knn"></i>KnnOrchestrator（每向量一条）</span>
+  <span><i class="sw proj"></i>ProjectionOrchestrator（每向量一条）</span>
+  <span><i class="sw rank"></i>RankOrchestrator（每 payload 一条）</span>
+  <span><i class="sw free"></i>buffered(32) 并发窗口</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：并发上限写死为 32（<code>buffered(32)</code>），与向量数、payload 数无关。任务数超过 32 时排队，不足 32 时全部并发启动。</div>
+
+<script>
+var track=document.getElementById("track"),explain=document.getElementById("explain");
+function render(){
+  var v=parseInt(document.getElementById("vectors").value,10);
+  var p=parseInt(document.getElementById("payloads").value,10);
+  var knnTasks=v*p, projTasks=v*p, rankTasks=p;
+  var total=1+knnTasks+projTasks+rankTasks;
+  track.innerHTML="";
+  var parts=[
+    {cls:"filter",lbl:"过滤",num:"1 次"},
+    {cls:"knn",lbl:"KNN",num:knnTasks+" 条"},
+    {cls:"proj",lbl:"投影",num:projTasks+" 条"},
+    {cls:"rank",lbl:"排序",num:rankTasks+" 条"}
+  ];
+  parts.forEach(function(pt){
+    var seg=document.createElement("div");
+    seg.className="seg "+pt.cls+(pt.cls==="knn"&&knnTasks>32?" grow":"");
+    // 按任务数分配宽度，最小 8% 保证可读
+    var basis=Math.max(8, pt.cls==="filter"?100/total:(pt.num.match(/\d+/)[0]*100/total));
+    seg.style.flex=basis+" 1 0%";
+    seg.innerHTML='<span class="lbl">'+pt.lbl+'</span><span class="num">'+pt.num+'</span>';
+    seg.addEventListener("click",function(){show(pt,v,p);});
+    track.appendChild(seg);
+  });
+  var concurrent=Math.min(32,knnTasks);
+  document.getElementById("mid").textContent="并发窗口 "+concurrent+" / 32";
+  document.getElementById("stats").innerHTML=
+    '<div class="stat"><b>'+v+'</b><span>查询向量数</span></div>'+
+    '<div class="stat"><b>'+p+'</b><span>payload 数</span></div>'+
+    '<div class="stat"><b>'+total+'</b><span>编排任务总数</span></div>'+
+    '<div class="stat '+(knnTasks>32?"warn":"")+'"><b>'+concurrent+'</b><span>KNN 并发数（上限 32）</span></div>';
+  var note=knnTasks>32?"KNN 任务超过 32，将分批执行；多出来的任务在队列里等待。":"KNN 任务不超过 32，全部可同时启动。";
+  explain.innerHTML="<b>规模展开</b>："+note+" 一次 search 先跑一次过滤，然后每个 payload 内的每个向量各串 KNN 与投影，最后每个 payload 一条排序编排。";
+}
+function show(pt,v,p){
+  var map={
+    "过滤":"KnnFilterOrchestrator 先跑一次，产出 matching_records；它的 pulled_log_bytes 成为整次请求的日志字节数。",
+    "KNN":"每个查询向量各起一条任务，按 segment 类型选 HNSW/SPANN/Sparse 编排器之一。",
+    "投影":"每条 KNN 任务后面串一个 ProjectionOrchestrator，把距离对应的记录投影成最终输出。",
+    "排序":"RankOrchestrator 合并 knn 结果，做 rank、group-by、limit 与 select；每个 payload 一条。"
+  };
+  explain.innerHTML="<b>"+pt.lbl+"</b>："+map[pt.lbl];
+}
+["vectors","payloads"].forEach(function(id){document.getElementById(id).addEventListener("change",render);});
+document.getElementById("reset").addEventListener("click",function(){document.getElementById("vectors").value="3";document.getElementById("payloads").value="1";render();});
+render();
+window.__viz={render:render,current:function(){return {v:document.getElementById("vectors").value,p:document.getElementById("payloads").value};}};
+</script>
+</body>
+</html>

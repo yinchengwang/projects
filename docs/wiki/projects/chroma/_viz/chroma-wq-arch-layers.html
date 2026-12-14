@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Worker 查询服务的分层位置</title>
+<!-- viz: project=chroma feature=worker-query
+     source: rust/worker/src/server.rs#WorkerServer
+     source: rust/worker/src/server.rs#orchestrate_search_batch
+     source: rust/worker/src/lib.rs#query_service_entrypoint
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s;cursor:pointer}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Worker 查询服务的架构层次</h2>
+<div class="sub">L3 入口 → L2 编排 → L1 系统调度 → L0 存储后端。点任一模块看它的职责边界；注意 L0 从不反向依赖 L3。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 请求只能向下层投递</span>
+  <span class="down">↓ 结果沿原路返回</span>
+</div>
+
+<div class="detail" id="detail"><div class="body">点上方任一模块看细节。</div></div>
+
+<div class="note">
+  <b>关键边界</b>：worker 这一层只做"接收 plan → 构造编排器 → 投到 dispatcher → 收结果"。
+  真正的扫描在编排器里，真正的字节在 provider 与日志里。
+</div>
+
+<script>
+var LAYERS = [
+  { tag:"L3", name:"入口", desc:"gRPC 协议边界", boxes:[
+    {id:"grpc",label:"QueryExecutorServer",sub:"4 个 rpc",title:"QueryExecutorServer",
+     body:"tonic 生成的 gRPC 服务，WorkerServer 实现 count/get/knn/search 四个方法，每个一行转发到 orchestrate_*。",sym:"QueryExecutor for WorkerServer"},
+    {id:"health",label:"health service",sub:"is_ready",title:"health service",
+     body:"tonic_health 的 health_reporter 由每毫秒轮询 worker.is_ready() 驱动，为真才 set_serving。is_ready 只看 log.is_ready()。",sym:"fn is_ready(&self) -> bool"}
+  ]},
+  { tag:"L2", name:"编排", desc:"一次请求拆成任务图", boxes:[
+    {id:"filter",label:"KnnFilterOrchestrator",sub:"过滤",title:"KnnFilterOrchestrator",
+     body:"先跑一次，产出满足 where 条件的 matching_records；pulled_log_bytes 从这里取。",sym:"orchestrate_knn / orchestrate_search"},
+    {id:"knn",label:"Knn*Orchestrator",sub:"近邻搜索",title:"Knn/Spann/Sparse 编排器",
+     body:"按 vector segment 类型分派：HNSW、Spann、QuantizedSpann、Sparse 四种之一，每个查询向量一条任务。",sym:"buffered(32)"},
+    {id:"rank",label:"RankOrchestrator",sub:"排序+分组",title:"RankOrchestrator",
+     body:"合并 knn 结果，处理 rank、group_by、limit、select；search 的每个 payload 各跑一条。",sym:"RankOrchestratorOutput"}
+  ]},
+  { tag:"L1", name:"调度", desc:"chroma_system", boxes:[
+    {id:"dispatcher",label:"Dispatcher",sub:"任务队列",title:"ComponentHandle<Dispatcher>",
+     body:"由 query_service_entrypoint 先于 server 创建，通过 set_dispatcher 注入；未注入时 clone_dispatcher 返回 internal 错误。",sym:"system.start_component(dispatcher)"},
+    {id:"system",label:"System",sub:"组件生命周期",title:"System",
+     body:"编排器 run(system) 把任务投递进去；退出时依次 stop/join dispatcher 与 system。",sym:"system.join().await"}
+  ]},
+  { tag:"L0", name:"存储", desc:"真正的字节在这里", boxes:[
+    {id:"log",label:"Log / WAL3",sub:"fetch_log",title:"FetchLogOperator",
+     body:"从集合 log_position+1 起读日志，上界来自 frontend 传来的 log_upper_bound_offset；可走 FragmentFetcher 直读对象存储。",sym:"fetch_log(...)"},
+    {id:"providers",label:"Providers",sub:"HNSW/SPANN/blockfile",title:"Index & Segment Providers",
+     body:"HnswIndexProvider、SpannProvider、BlockfileProvider 提供具体索引与 segment 访问；bloom filter 是可选加速。",sym:"WorkerServer::try_from_config"}
+  ]}
+];
+var layersEl=document.getElementById("layers"),detail=document.getElementById("detail");
+LAYERS.forEach(function(L){
+  var div=document.createElement("div");div.className="layer L"+L.tag[1];
+  div.innerHTML='<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span></div>';
+  var boxes=document.createElement("div");boxes.className="boxes";
+  L.boxes.forEach(function(b){
+    var bx=document.createElement("div");bx.className="bx";
+    bx.innerHTML=b.label+'<span class="sm">'+b.sub+'</span>';
+    bx.addEventListener("click",function(e){e.stopPropagation();show(b);});
+    boxes.appendChild(bx);
+  });
+  div.appendChild(boxes);
+  div.addEventListener("click",function(){div.classList.toggle("hot");});
+  layersEl.appendChild(div);
+});
+function show(b){
+  detail.innerHTML='<div class="title">'+b.title+'</div><div class="body">'+b.body+'</div><div class="sym">'+b.sym+"</div>";
+}
+window.__viz={layers:LAYERS,show:show,countLayers:function(){return LAYERS.length;}};
+</script>
+</body>
+</html>

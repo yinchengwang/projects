@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 add 的真实轨迹</title>
+<!-- viz: project=chroma feature=service-frontend
+     source: rust/frontend/src/impls/service_based_frontend.rs#add
+     source: rust/frontend/src/impls/service_based_frontend.rs#retryable_push_logs
+     source: rust/log/src/grpc_log.rs#push_logs
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--skip:#eef1f0;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.exec{background:var(--vis);color:#14513f}
+  .tag.retry{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:var(--hot);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 add 走过的点与跳过的点</h2>
+<div class="sub">这是一条真实的写路径：<code>add</code> → 校验 → <code>retryable_push_logs</code> → <code>Log::push_logs</code>。步进看每一步走到哪个判定。</div>
+
+<table>
+  <thead><tr><th>步</th><th>访问点</th><th>动作</th><th>命中</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：本地执行器多一道 <code>validate_index</code>（第 3 步），分布式执行器整段跳过。
+  <code>Backoff</code> 是唯一触发重试的错误，其他错误一律直接返回。
+</div>
+
+<script>
+var ROWS = [
+  { step:1, at:"DatabaseName::new", act:"判定", tag:"exec", why:"数据库名不足 3 字符直接返回 InvalidDatabaseName，不进任何下游。" },
+  { step:2, at:"validate_embedding", act:"校验", tag:"exec", why:"从缓存取集合，比对所有 embedding 长度。缺维度时经 sysdb 写回并清缓存。" },
+  { step:3, at:"retryable_push_logs", act:"判定 Local", tag:"skip", why:"若 Executor::Local，多做 get_internal_hnsw_config 与 validate_index；分布式模式整段跳过。" },
+  { step:4, at:"Log::push_logs", act:"调用", tag:"exec", why:"按 Log 枚举分派到 Sqlite/Grpc/InMemory，真正把 OperationRecord 追加出去。" },
+  { step:5, at:"backon when Backoff", act:"重试", tag:"retry", why:"只有 PushLogsError::Backoff 会再跑一次，最多 5 次、因子 2.0 带抖动；其他错误原样返回。" },
+  { step:5, at:"MeterEvent::CollectionWrite", act:"收尾", tag:"hot", why:"成功后 close::<CollectionWriteContext>() 提交计量事件，计数 metering_write_counter。" }
+];
+var CUT = [1,2,4,5,6];
+var STEPS = [
+  { title:"① 入口判定：名字与维度", body:"add 先构造 DatabaseName，再 validate_embedding。任一失败都在发日志之前返回，因此不会留下半条写。", sym:"DatabaseName::new → validate_embedding", cut:1 },
+  { title:"② 转记录并算日志字节", body:"to_records 把 ids/embeddings/documents/uris/metadatas 转成 Vec<OperationRecord>，同时算出 log_size_bytes 供后面计量使用。", sym:"to_records(..., Operation::Add)", cut:2 },
+  { title:"③ 本地模式才做的索引校验", body:"retryable_push_logs 里只有 matches!(self.executor, Executor::Local(_)) 时才校验 HNSW 配置与持久化索引是否可读。gRPC 执行器下这两步被整段跳过——这就是图上标成 skip 的点。", sym:"if matches!(self.executor, Executor::Local(_))", cut:4 },
+  { title:"④ 走到真正的日志后端", body:"Log::push_logs 在枚举上 match：Sqlite 写本地库，Grpc 发 PushLogsRequest 给日志服务，InMemory 写内存。frontend 自己不碰磁盘。", sym:"self.log_client.push_logs(...)", cut:5 },
+  { title:"⑤ 只有 Backoff 才重试", body:"backon 的 when 条件只认 PushLogsError::Backoff；成功则提交 CollectionWrite 计量事件。网络层的 Unavailable 不在重试集合里，不会放大成五次。", sym:".when(|e| matches!(e, PushLogsError::Backoff))", cut:6 }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur],tb=document.getElementById("rows");
+  tb.innerHTML="";
+  ROWS.forEach(function(r,i){
+    var tr=document.createElement("tr");
+    tr.className=i<s.cut?(i===s.cut-1?"step-now":"step-done"):"";
+    tr.innerHTML="<td>"+r.step+"</td><td>"+r.at+"</td><td>"+r.act+
+      '</td><td><span class="tag '+r.tag+'">'+(r.tag==="skip"?"跳过":r.tag==="retry"?"重试":r.tag==="hot"?"完成":"执行")+
+      "</span></td><td>"+r.why+"</td>";
+    tb.appendChild(tr);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,rows:ROWS,current:function(){return cur;}};
+</script>
+</body>
+</html>

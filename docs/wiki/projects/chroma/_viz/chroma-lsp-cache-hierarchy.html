@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>LogService 的缓存层级与读路径</title>
+<!-- viz: project=chroma feature=logservice-pushpull
+     source: rust/log-service/src/lib.rs#read_fragments
+     source: rust/log-service/src/lib.rs#read_fragments_via_cache
+     source: rust/log-service/src/lib.rs#read_fragments_via_log_reader
+     source: idl/chromadb/proto/logservice.proto#LogFragmentPointer
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;--disk:#f7faf9;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:5px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:8px 10px;
+      display:flex;align-items:center;gap:10px;transition:all .15s;cursor:pointer}
+  .lv.mem{background:var(--mem)}
+  .lv.disk{background:var(--disk)}
+  .lv.l1{background:var(--l1)}
+  .lv.l2{background:var(--l2)}
+  .lv.l3{background:var(--l3)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:118px}
+  .lv .sz{font-size:9.5px;color:#5d716e;min-width:76px;font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;
+           border:1px solid var(--line);position:relative}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:10px;color:#5d716e;min-width:210px}
+  .lv.dim{opacity:.4}
+  .lv.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>PullLogs 的缓存层级与逐级下沉</h2>
+<div class="sub">条形长度是相对延迟（示意）。读路径先查内存里的 manifest 缓存，miss 才回落到对象存储读 manifest 与 fragment。</div>
+
+<div class="levels" id="levels"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：写路径顺手把 `manifest_and_witness` 写进缓存；读路径优先用它算 fragment 列表，缓存 miss 或 topology 日志则走 log reader 的 `scan_partial` / `scan_from_manifest`。</div>
+
+<script>
+var LEVELS = [
+  { id:"req", cls:"l1", nm:"PullLogsRequest", sz:"2 个 int", ms:1,
+    why:"起点 42、批大小 100，不含存储路径" },
+  { id:"cache", cls:"mem", nm:"manifest 缓存", sz:"持久缓存", ms:10,
+    why:"cache_key_for_manifest_and_etag 命中即 scan_from_manifest" },
+  { id:"reader", cls:"l2", nm:"LogReader", sz:"manifest", ms:60,
+    why:"缓存 miss 时读 manifest；topology 日志先试 scan_partial" },
+  { id:"fragment", cls:"l3", nm:"parquet fragment", sz:"对象存储", ms:800,
+    why:"read_fragment_record_bytes 并发读每片的字节" },
+  { id:"record", cls:"disk", nm:"LogRecord", sz:"batch=100", ms:900,
+    why:"decode 后按位点窗口过滤，满批且首条 offset 匹配才返回" }
+];
+var STEPS = [
+  { title:"① 请求只带位点，不带路径", body:"PullLogsRequest 有 collection_id、database_name、start_from_offset、batch_size、end_timestamp。服务自己解析 topology 与存储前缀，调用方不碰 fragment 路径。", hot:["req"], sym:"start_from_offset=42, batch_size=100" },
+  { title:"② 先查 manifest 缓存", body:"read_fragments_via_cache 用 cache_key_for_manifest_and_etag(collection_id) 取 ManifestAndWitness，再用 scan_from_manifest 与 Limits{max_files:101,max_records:100} 圈出 fragment。", hot:["cache"], sym:"read_fragments_via_cache(...)" },
+  { title:"③ miss 回落到 LogReader", body:"缓存没有就用 read_fragments_via_log_reader：make_log_reader 后，topology 日志先试 scan_partial，否则读 manifest 走 scan_from_manifest，并把结果写回缓存。", hot:["reader"], sym:"read_fragments_via_log_reader(...)" },
+  { title:"④ 下沉到 fragment 与记录", body:"每个 fragment 的字节用 try_join_all 并发读出，OperationRecord::decode 解码，按 [42,142) 窗口过滤，凑满 100 且首条 offset 为 42 才返回；否则报 purged。", hot:["fragment","record"], sym:"purged_logs_status()" }
+];
+var levelsEl=document.getElementById("levels"),explain=document.getElementById("explain"),cur=0;
+LEVELS.forEach(function(L){
+  var d=document.createElement("div");d.className="lv "+L.cls;d.id="lv-"+L.id;
+  d.innerHTML='<span class="nm">'+L.nm+'</span><span class="sz">'+L.sz+'</span>'+
+    '<div class="bar"><div class="fill" style="width:'+Math.min(100,L.ms/9)+'%"></div></div>'+
+    '<span class="why">'+L.why+"</span>";
+  d.addEventListener("click",function(){show(L);});
+  levelsEl.appendChild(d);
+});
+function show(L){
+  explain.innerHTML='<div class="title">'+L.nm+'</div><div class="body">'+L.why+'</div><div class="sym">相对延迟 '+L.ms+"（示意，非实测）</div>";
+}
+function render(){
+  var s=STEPS[cur];
+  LEVELS.forEach(function(L){
+    var d=document.getElementById("lv-"+L.id);
+    d.classList.toggle("hot",s.hot.indexOf(L.id)>=0);
+    d.classList.toggle("dim",s.hot.indexOf(L.id)<0);
+    d.querySelector(".fill").classList.toggle("hot",s.hot.indexOf(L.id)>=0);
+  });
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={levels:LEVELS,steps:STEPS,current:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ServiceBasedFrontend 的方法分段</title>
+<!-- viz: project=chroma feature=service-frontend
+     source: rust/frontend/src/impls/service_based_frontend.rs#ServiceBasedFrontend
+     source: rust/frontend/src/impls/service_based_frontend.rs#fan_out_get
+     source: rust/frontend/src/executor/mod.rs#Executor
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --exec:#c3e3d6;--log:#a8d5c3;--sysdb:#8cc7b0;--meta:#fdf3e7;--gap:#f0f4f2;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:9.5px/1.25 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;cursor:pointer}
+  .cell.exec{background:var(--exec)}
+  .cell.log{background:var(--log)}
+  .cell.sysdb{background:var(--sysdb)}
+  .cell.meta{background:var(--meta);color:#7a5a2a;font-weight:700}
+  .cell.gap{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .bar span{padding:2px 6px;border-radius:3px;border:1px solid var(--line)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>ServiceBasedFrontend 的连续方法分段</h2>
+<div class="sub">把 <code>service_based_frontend.rs</code> 里同一个 impl 的方法按职责切成连续段。点色块看它打到哪个下游；步进看调用如何跨段。</div>
+
+<div class="row">
+  <div class="lbl">方法段（每段宽度 = 该类方法个数，非源码行数）</div>
+  <div class="strip" id="methods"></div>
+</div>
+<div class="row">
+  <div class="lbl">偏移标记：impl 内四段_method 的起点（示意索引，非行号）</div>
+  <div class="strip" id="offsets"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：这些分段不是源码里的物理数组，而是同一结构体内方法的职责切分。
+  正因为每个下游只占一段，<code>Frontend</code> 这个类型别名换成另一个实现时，handler 那一段才不用动。
+</div>
+
+<script>
+var METHODS = [
+  { name: "heartbeat", cls: "meta", dst: "本机时钟", note: "只读 SystemTime，不碰任何下游。" },
+  { name: "get_max_batch_size", cls: "meta", dst: "log_client", note: "从日志后端取批大小上限。" },
+  { name: "count", cls: "exec", dst: "Executor", note: "把 Count 计划交给本地或分布式执行器。" },
+  { name: "get", cls: "exec", dst: "Executor", note: "侦察位点、构造 Get 计划、按 shard 扇出。" },
+  { name: "knn", cls: "exec", dst: "Executor", note: "向量近邻计划，worker 侧分派到 HNSW/SPANN。" },
+  { name: "search", cls: "exec", dst: "Executor", note: "多 payload 搜索，worker 侧再排序。" },
+  { name: "add", cls: "log", dst: "Log", note: "校验维度后把记录推给日志，带 backon 重试。" },
+  { name: "update", cls: "log", dst: "Log", note: "同 add，操作标记为 Update。" },
+  { name: "upsert", cls: "log", dst: "Log", note: "同 add，操作标记为 Upsert。" },
+  { name: "delete", cls: "log", dst: "Log", note: "重试包装后推删除记录。" },
+  { name: "create_tenant", cls: "sysdb", dst: "SysDb", note: "租户元数据直接转发。" },
+  { name: "create_database", cls: "sysdb", dst: "SysDb", note: "数据库元数据直接转发。" },
+  { name: "get_collection", cls: "sysdb", dst: "SysDb", note: "单集合查询，enable_schema 时对齐 schema。" },
+  { name: "create_collection", cls: "sysdb", dst: "SysDb + 规划", note: "先 plan_create_collection，再写 sysdb。" },
+  { name: "reset", cls: "gap", dst: "清缓存 + 三下游", note: "只有 allow_reset 为真才可用。" },
+  { name: "delete_database", cls: "gap", dst: "SysDb + Executor", note: "本地模式额外清理 segment 与缓存。" }
+];
+var OFFSETS = [0, 2, 6, 10, 14, 16];
+var STEPS = [
+  { title: "先按职责切四段", body: "前两个方法是观测/限额，接着四个读方法打 Executor，再四个写方法打 Log，随后四个元数据方法打 SysDb，最后是两个跨下游的特殊操作。", sym: "ServiceBasedFrontend impl（按方法职责分段）", hot: [0,2,6,10,14] },
+  { title: "读段与写段互不重叠", body: "count/get/knn/search 只读日志位点、不发追加；add/update/upsert/delete 只追加日志、不发查询。两段的分界就是 ServiceBasedFrontend 不自己存数据这件事。", sym: "executor.*(plan, replan_closure) / log_client.push_logs(...)", hot: [2,3,4,5,6,7,8,9] },
+  { title: "偏移只是分段起点，不是行号", body: "第二段从索引 2 起、第三段从 6 起、第四段从 10 起，最后特殊段从 14 起。这些边界帮你快速定位「某类调用去哪里找」，不对应文件里的具体行。", sym: "OFFSETS = [0, 2, 6, 10, 14, 16]", hot: [0,2,6,10,14] },
+  { title: "一次 add 横跨三段", body: "add（第 6 格）先读 meta 段的 get_max_batch_size 检查批大小，再调 log 段推记录，失败时由 retryable_push_logs 决定是否重试。没有一段会自己去碰 SysDb。", sym: "add → validate_embedding → retryable_push_logs → Log::push_logs", hot: [1,6,10,14] }
+];
+
+var methodsEl = document.getElementById("methods");
+var offsetsEl = document.getElementById("offsets");
+var barEl = document.getElementById("bar");
+var cur = 0;
+var LL = "http://www.w3.org/2000/svg";
+
+METHODS.forEach(function (m, i) {
+  var c = document.createElement("div");
+  c.className = "cell " + m.cls;
+  c.style.width = (100 / METHODS.length) + "%";
+  c.innerHTML = "<span>" + m.name + "</span><span>" + m.dst + "</span>";
+  c.addEventListener("click", function () {
+    showDetail(m, c);
+  });
+  methodsEl.appendChild(c);
+});
+
+for (var i = 0; i < METHODS.length; i++) {
+  var o = document.createElement("div");
+  o.className = "cell " + (OFFSETS.indexOf(i) >= 0 ? "meta" : "gap");
+  o.style.width = (100 / METHODS.length) + "%";
+  o.textContent = OFFSETS.indexOf(i) >= 0 ? OFFSETS.indexOf(i) : "";
+  offsetsEl.appendChild(o);
+}
+[["exec","走 Executor"],["log","走 Log"],["sysdb","走 SysDb"],["meta","本机/限额"],["gap","跨下游"]].forEach(function (p) {
+  var s = document.createElement("span");
+  s.innerHTML = '<i class="swatch ' + p[0] + '" style="display:inline-block;width:9px;height:9px;background:var(--' + (p[0]==="meta"?"meta":p[0]) + ');border-radius:2px;margin-right:4px"></i>' + p[1];
+  barEl.appendChild(s);
+});
+
+var explain = document.getElementById("explain");
+function showDetail(m, c) {
+  var all = methodsEl.querySelectorAll(".cell.hot");
+  for (var i = 0; i < all.length; i++) all[i].classList.remove("hot");
+  if (c) c.classList.add("hot");
+  explain.innerHTML = '<div class="title">' + m.name + " → " + m.dst + '</div><div class="body">' +
+    m.note + '</div><div class="sym">method ' + m.name + " in ServiceBasedFrontend</div>";
+}
+function render() {
+  var s = STEPS[cur];
+  var hot = {};
+  (s.hot || []).forEach(function (i) { hot[i] = true; });
+  var cells = methodsEl.querySelectorAll(".cell");
+  for (var i = 0; i < cells.length; i++) {
+    if (hot[i]) cells[i].classList.add("hot");
+    else cells[i].classList.remove("hot");
+  }
+  explain.innerHTML = '<div class="title">' + s.title + '</div><div class="body">' +
+    s.body + '</div><div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+document.getElementById("total").textContent = STEPS.length;
+render();
+window.__viz = { steps: STEPS, methods: METHODS, offsets: OFFSETS,
+  current: function () { return cur; } };
+</script>
+</body>
+</html>

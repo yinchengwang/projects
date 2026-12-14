@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ServiceBasedFrontend 在四层上的副本</title>
+<!-- viz: project=chroma feature=service-frontend
+     source: rust/frontend/src/impls/service_based_frontend.rs#ServiceBasedFrontend
+     source: rust/frontend/src/executor/mod.rs#Executor
+     source: rust/log/src/log.rs#Log
+     source: rust/sysdb/src/sysdb.rs#SysDb
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#a8d5c3;--l2:#8cc7b0;--edge:#9ab8b1;
+    --hot:#d0604f;--hit:#176b55;--dim:#dfe8e5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge{stroke:var(--edge);stroke-width:1.2;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge.dim{stroke:var(--dim);stroke-width:1}
+  .node rect{fill:var(--l0);stroke:#8fbfa8;stroke-width:1.3}
+  .node.l1 rect{fill:var(--l1)}
+  .node.l2 rect{fill:var(--l2)}
+  .node.dim rect{fill:var(--dim);stroke:#c8d4d1}
+  .node.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .node.hit rect{fill:var(--hit);stroke:var(--hit);stroke-width:2.6}
+  .node.hit text{fill:#fff}
+  .node text{font-size:9px;fill:#14513f;font-family:Consolas,monospace;
+             text-anchor:middle;dominant-baseline:middle;pointer-events:none}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一请求在四层上的副本</h2>
+<div class="sub">L3 handler 把请求解成类型，L2 门面做校验与扇出，L1 三个下游门面按枚举分派，L0 是具体后端。点节点看这一层持有什么。</div>
+
+<svg id="cg" viewBox="0 0 720 340"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>灰色块</b> = 这一层确有一份数据，但当前步骤没用到。<b>红色边</b> = 本步跨层的调用。
+  注意 L2 始终只有一份 <code>ServiceBasedFrontend</code> 实例，它的"副本"是指对三个下游各持有一个句柄。
+</div>
+
+<script>
+var NODES = [
+  { id:"h.get",  lv:3, x:120, y:38, w:120, label:"get handler", note:"把 HTTP 请求解成 GetRequest，调用 Frontend::get。" },
+  { id:"h.add",  lv:3, x:360, y:38, w:120, label:"add handler", note:"解成 AddCollectionRecordsRequest，调用 Frontend::add。" },
+  { id:"h.meta", lv:3, x:600, y:38, w:120, label:"sysdb handler", note:"租户/数据库/集合的 CRUD handler。" },
+  { id:"f",      lv:2, x:360, y:128, w:190, label:"ServiceBasedFrontend", note:"唯一门面实例：校验、扇出、重试、重规划、计量。自身不存业务数据。" },
+  { id:"exe",    lv:1, x:120, y:216, w:150, label:"Executor 枚举", note:"Distributed 走 worker gRPC；Local 在本进程执行。" },
+  { id:"log",    lv:1, x:360, y:216, w:150, label:"Log 枚举", note:"Sqlite / Grpc / InMemory 三选一，只有 Grpc 支持条件事务。" },
+  { id:"sys",    lv:1, x:600, y:216, w:150, label:"SysDb 枚举", note:"Grpc 或本地实现，承载集合与租户元数据。" },
+  { id:"worker", lv:0, x:120, y:300, w:150, label:"Worker QueryExecutor", note:"orchestrate_get/knn/search，真正跑算子图。" },
+  { id:"wal",    lv:0, x:360, y:300, w:150, label:"LogService / WAL3", note:"PushLogs/PullLogs，位点与 fragment 在对象存储。" },
+  { id:"sqldb",  lv:0, x:600, y:300, w:150, label:"SysDb 后端", note:"持久化元数据。" }
+];
+var EDGES = [
+  { a:"h.get", b:"f" }, { a:"h.add", b:"f" }, { a:"h.meta", b:"sys" },
+  { a:"f", b:"exe" }, { a:"f", b:"log" }, { a:"f", b:"sys" },
+  { a:"exe", b:"worker" }, { a:"log", b:"wal" }, { a:"sys", b:"sqldb" }
+];
+var STEPS = [
+  { title:"L3：handler 只翻译类型", body:"三条入口线在 handler 层就分开了。get 与 add 都进同一个门面实例；元数据 handler 直接打 SysDb，根本不经过 ServiceBasedFrontend。", hot:["h.get","h.add","h.meta"], edges:[0,1,2] },
+  { title:"L2：门面做扇出而不存数据", body:"ServiceBasedFrontend 只持有枚举句柄与缓存。它把 GetRequest 变成 Get 计划，按 record_segment.num_shards() 复制并发；把 AddCollectionRecordsRequest 变成 OperationRecord 推给日志。", hot:["f"], edges:[3,4,5] },
+  { title:"L1：三个下游门面各自 match", body:"Executor 在 count/get/knn/search 里 match 自己；Log 在 push_logs/scout_logs 里 match 自己；SysDb 同理。这个 match 就是这一层的服务发现——配置在启动时把变体定死，没有运行期注册中心。", hot:["exe","log","sys"], edges:[3,4,5] },
+  { title:"L0：读落到 worker，写落到日志", body:"读计划最终由 QueryExecutor 的 orchestrate_* 展开成多条任务；追加最终由 LogService 写进 WAL3 fragment。元数据落到持久化 sysdb。frontend 自己从不打开 blockfile 或 parquet。", hot:["worker","wal","sqldb"], edges:[6,7,8] }
+];
+var NS="http://www.w3.org/2000/svg";
+var svg=document.getElementById("cg");
+var cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){
+  while(svg.firstChild) svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],hot={},he={};
+  (s.hot||[]).forEach(function(k){hot[k]=true;});
+  (s.edges||[]).forEach(function(i){he[i]=true;});
+  [[3,16,60],[2,86,60],[1,156,60],[0,226,60]].forEach(function(b){
+    svg.appendChild(el("rect",{x:20,y:b[1],width:680,height:b[2],rx:8,"class":"band"}));
+    svg.appendChild(el("text",{x:28,y:b[1]+14,"class":"band-lab"},"L"+b[0]+" "+["具体后端","下游门面","业务门面","HTTP handler"][b[0]]));
+  });
+  EDGES.forEach(function(e,i){
+    var a=NODES.filter(function(n){return n.id===e.a;})[0],b=NODES.filter(function(n){return n.id===e.b;})[0];
+    var cls="edge"+(he[i]?" hot":(hot[e.a]||hot[e.b]?"":" dim"));
+    svg.appendChild(el("path",{d:"M "+(a.x+a.w/2)+" "+(a.y+14)+" C "+(a.x+a.w/2)+" "+((a.y+b.y)/2)+" "+(b.x+b.w/2)+" "+((a.y+b.y)/2)+" "+(b.x+b.w/2)+" "+b.y,"class":cls}));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"node "+(hot[n.id]?"hot":(cur>0?"":"l"+n.lv))});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:28,rx:5}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+14},n.label));
+    g.addEventListener("click",function(){showNode(n);});
+    svg.appendChild(g);
+  });
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.hot.join(" · ")+"</div>";
+}
+function showNode(n){
+  document.getElementById("explain").innerHTML='<div class="title">'+n.label+'</div><div class="body">'+n.note+'</div><div class="sym">layer L'+n.lv+" · "+n.id+"</div>";
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,current:function(){return cur;}};
+</script>
+</body>
+</html>
