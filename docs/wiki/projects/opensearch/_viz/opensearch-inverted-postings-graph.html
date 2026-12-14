@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>倒排索引与 postings：OpenSearch</title>
+<!-- viz: project=opensearch feature=inverted-postings
+     source: server/src/main/java/org/opensearch/index/codec/PerFieldMappingPostingFormatCodec.java#getPostingsFormatForField
+     source: server/src/main/java/org/opensearch/index/codec/CodecService.java#DEFAULT_CODEC
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:330px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>OpenSearch 词项查询到 postings 的指向关系</h2>
+<div class="sub">点节点看它做什么、连到谁。边上的文字是真实方法名或字段身份，不是「关联」。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note"><b>与 Elasticsearch 的分岔点：</b>这里没有 <code>PerFieldFormatSupplier</code> 那样庞大的版本分档表；默认 codec 是 <code>PerFieldMappingPostingFormatCodec</code>，逐字段分派只有 Completion、<code>_id</code> 的 fuzzy 分支与 Lucene 默认三条。</div>
+
+<script>
+var W=700,H=360;
+var NODES=[
+  {id:"q",label:"TermQueryBuilder",sub:"doToQuery → termQuery",x:18,y:150,w:140,h:48,
+    detail:{title:"查询入口",meta:"index/query/TermQueryBuilder.java#doToQuery",lines:["从 QueryShardContext.fieldMapper 取 MappedFieldType","取不到就抛 Rewrite first","大小写不敏感时转 termQueryCaseInsensitive"]}},
+  {id:"ft",label:"MappedFieldType",sub:"termQuery 抽象方法",x:196,y:150,w:140,h:48,
+    detail:{title:"字段语义层",meta:"index/mapper/MappedFieldType.java#termQuery",lines:["抽象方法，由具体字段类型实现","termsQuery 默认用 SHOULD 把多个 termQuery 组合起来","它不认识 codec，只产出 Lucene Query"]}},
+  {id:"cs",label:"CodecService",sub:"DEFAULT_CODEC 映射",x:374,y:150,w:140,h:48,
+    detail:{title:"codec 名字表",meta:"index/codec/CodecService.java",lines:["default / lz4 → BEST_SPEED 的 PerFieldMappingPostingFormatCodec","best_compression / zlib → BEST_COMPRESSION","mapperService 为空时退化成裸 Lucene104Codec"]}},
+  {id:"codec",label:"PerFieldMappingPostingFormatCodec",sub:"getPostingsFormatForField",x:538,y:150,w:146,h:48,
+    detail:{title:"默认逐字段 codec",meta:"index/codec/PerFieldMappingPostingFormatCodec.java",lines:["继承 Lucene104Codec","三个分支：无 mapper / Completion / _id fuzzy","其余回落到 super 的 Lucene 默认格式"]}},
+  {id:"comp",label:"Completion 专用",sub:"CompletionFieldType.postingsFormat()",x:374,y:24,w:150,h:44,
+    detail:{title:"自动补全格式",meta:"getPostingsFormatForField",lines:["fieldType.unwrap() 是 CompletionFieldType 时选中","直接取 postingsFormat() 静态工厂","不经过 fuzzy / 默认分支"]}},
+  {id:"fuzzy",label:"FuzzyFilterPostingsFormat",sub:"_id + fuzzy set",x:538,y:262,w:146,h:44,
+    detail:{title:"_id 的模糊过滤器",meta:"index/codec/fuzzy/FuzzyFilterPostingsFormat.java",lines:["isEnableFuzzySetForDocId() 打开时生效","包装 super.getPostingsFormatForField(_id)","读 .fzd 反序列化 FuzzySet，按字段过滤词项"]}},
+  {id:"lucene",label:"Lucene104 默认",sub:"super → .tim/.doc/.pos/.pay",x:374,y:262,w:150,h:44,
+    detail:{title:"通用倒排格式",meta:"Lucene104Codec#getPostingsFormatForField",lines:["未命中任何特殊分支的字段走这里","词项字典 + 文档号 + 位置 + payload 分文件","fuzzy 分支也以它为 delegate"]}}
+];
+var EDGES=[
+  {from:"q",to:"ft",label:"getFieldType",curve:0},
+  {from:"ft",to:"cs",label:"fieldType 决定语义",curve:0},
+  {from:"cs",to:"codec",label:"default",curve:0},
+  {from:"codec",to:"comp",label:"CompletionFieldType",curve:-14},
+  {from:"codec",to:"fuzzy",label:"_id + fuzzy",curve:14},
+  {from:"codec",to:"lucene",label:"super",curve:0},
+  {from:"fuzzy",to:"lucene",label:"delegate",curve:0}
+];
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgePath(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=center(a,dx>=0?"r":"l");t=center(b,dx>=0?"l":"r");}else{f=center(a,dy>=0?"b":"t");t=center(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+  var cx=(f.x+t.x)/2+c,cy=(f.y+t.y)/2-Math.abs(c)*0.4;
+  return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var p=edgePath(a,b,e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+'</text>');});
+  NODES.forEach(function(n){svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+19)+'" text-anchor="middle">'+n.label+'</text>');
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+34)+'" text-anchor="middle">'+n.sub+'</text>');
+    svg.push('</g>');});
+  svg.push('</svg>');document.getElementById("canvas").innerHTML=svg.join("");bind();}
+function bind(){document.querySelectorAll("[data-node]").forEach(function(g){g.addEventListener("click",function(){var n=nodeById(g.dataset.node);highlight(n.id);showNode(n);});});}
+function highlight(id){document.querySelectorAll(".edge-line").forEach(function(line){var e=EDGES[Number(line.dataset.edge)];line.classList.toggle("hot",e.from===id||e.to===id);});
+  document.querySelectorAll("[data-node]").forEach(function(g){var r=g.dataset.node===id||EDGES.some(function(e){return(e.from===id&&e.to===g.dataset.node)||(e.to===id&&e.from===g.dataset.node);});
+    g.querySelector(".node-rect").classList.toggle("hot",g.dataset.node===id);g.style.opacity=r?"1":"0.55";});}
+function showNode(n){var o=['<span class="k">'+n.detail.title+'</span>','<div class="meta">'+n.detail.meta+'</div>'];
+  if(n.detail.lines)o.push("<ul>"+n.detail.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+"</ul>");
+  document.getElementById("detail").innerHTML=o.join("");}
+render();showNode(nodeById("codec"));
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){highlight(id);showNode(nodeById(id));}};
+</script>
+</body>
+</html>

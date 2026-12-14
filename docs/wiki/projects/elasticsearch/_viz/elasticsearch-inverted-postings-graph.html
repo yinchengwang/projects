@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>倒排表逐字段分派关系图</title>
+<!-- viz: project=elasticsearch feature=inverted-postings
+     source: server/src/main/java/org/elasticsearch/index/codec/PerFieldFormatSupplier.java#getPostingsFormatForField
+     source: server/src/main/java/org/elasticsearch/index/codec/PerFieldFormatSupplier.java#internalGetPostingsFormatForField
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:340px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>词项查询到 postings 文件：逐字段分派关系</h2>
+<div class="sub">点任一节点看它做什么、连到谁。边上的文字是真实方法名或文件后缀，不是「关联」。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>读图顺序：</b>左侧是查询入口，中间是三次「你是谁」的分派，右侧是最终落地的五类格式与文件。同一个 <code>_id</code> 字段在不同索引版本下会走到不同分支——这正是本图要表达的重点。
+</div>
+
+<script>
+var W = 700, H = 390;
+var NODES = [
+  { id:"q", label:"TermQueryBuilder", sub:"doToQuery → termQuery", x:18, y:160, w:140, h:48,
+    detail:{title:"查询入口",meta:"index/query/TermQueryBuilder.java#doToQuery",
+      lines:["从 SearchExecutionContext 取 MappedFieldType","取不到就抛 Rewrite first","常量字段在 rewrite 阶段被短路成 match_all / match_none"]} },
+  { id:"ft", label:"MappedFieldType", sub:"TextFieldType.termQuery", x:196, y:160, w:142, h:48,
+    detail:{title:"字段语义层",meta:"index/mapper/TextFieldMapper.java#TextFieldType",
+      lines:["hasTerms() 为真 → super.termQuery 走倒排","为假 → 尝试 doc values 精确查询","再不行才报 failIfNotIndexedNorDocValuesFallback"]} },
+  { id:"codec", label:"PerFieldMapperCodec", sub:"getPostingsFormatForField", x:374, y:160, w:156, h:48,
+    detail:{title:"段级 codec",meta:"index/codec/PerFieldMapperCodec.java",
+      lines:["三个 get*ForField 全部一行转发给 formatSupplier","断言 Lucene.LATEST_CODEC 的 delegate 类","升级忘换底座会在启动期失败"]} },
+  { id:"sup", label:"PerFieldFormatSupplier", sub:"三道短路分派", x:552, y:160, w:130, h:48,
+    detail:{title:"决策中心",meta:"index/codec/PerFieldFormatSupplier.java#getPostingsFormatForField",
+      lines:["① _id + useTimeSeriesSyntheticId → syntheticId","② useBloomFilter(_id) → Bloom 装饰器","③ 其余 → internalGetPostingsFormatForField"]} },
+  { id:"comp", label:"Completion104", sub:"CompletionFieldMapper", x:552, y:30, w:130, h:44,
+    detail:{title:"Completion 专用格式",meta:"internalGetPostingsFormatForField",
+      lines:["mapping 里是 CompletionFieldMapper 时选中","自动补全字段有独立的词项结构","不进通用 .doc/.pos 路径"]} },
+  { id:"bloom", label:"Bloom 装饰器", sub:"ES87BloomFilterPostingsFormat", x:552, y:258, w:130, h:44,
+    detail:{title:"_id 的 Bloom 包装",meta:"useBloomFilter(field)",
+      lines:["只在 _id 字段且设置打开时生效","时序索引要求 tsdb 模式或节点级设置","底层仍回调 internalGetPostingsFormatForField"]} },
+  { id:"default", label:"默认格式", sub:"Lucene104 / ES812", x:374, y:30, w:156, h:44,
+    detail:{title:"按索引创建版本分档",meta:"getDefaultPostingsFormat",
+      lines:["创建版本 ≥ UPGRADE_TO_LUCENE_10_3_0 且设置关 → Lucene104","更早版本 → ES812（保留 PFOR）","logsdb / tsdb 默认也走 ES812"]} },
+  { id:"es812", label:"ES812PostingsFormat", sub:".tim/.tip/.doc/.pos/.pay", x:374, y:258, w:156, h:44,
+    detail:{title:"ES 自维护的 PFOR 格式",meta:"index/codec/postings/ES812PostingsFormat.java",
+      lines:["基于 Lucene 9.0，9.9 切回 FOR 后保留 PFOR","BLOCK_SIZE = 128 = ForUtil.BLOCK_SIZE","词项字典 + 文档号 + 位置 + payload/偏移五文件"]} }
+];
+var EDGES = [
+  {from:"q",to:"ft",label:"getFieldType",curve:0},
+  {from:"ft",to:"codec",label:"hasTerms()",curve:0},
+  {from:"codec",to:"sup",label:"delegate",curve:0},
+  {from:"sup",to:"comp",label:"instanceof Completion",curve:-16},
+  {from:"sup",to:"bloom",label:"useBloomFilter",curve:16},
+  {from:"sup",to:"es812",label:"default / ES812",curve:0},
+  {from:"default",to:"es812",label:"版本分档",curve:0},
+  {from:"sup",to:"default",label:"Lucene104",curve:-24}
+];
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgePath(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=center(a,dx>=0?"r":"l");to=center(b,dx>=0?"l":"r");}
+  else{from=center(a,dy>=0?"b":"t");to=center(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var cx=(from.x+to.x)/2+curve,cy=(from.y+to.y)/2-Math.abs(curve)*0.4;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var p=edgePath(a,b,e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+'</text>');});
+  NODES.forEach(function(n){svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+19)+'" text-anchor="middle">'+n.label+'</text>');
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+34)+'" text-anchor="middle">'+n.sub+'</text>');
+    svg.push('</g>');});
+  svg.push('</svg>');document.getElementById("canvas").innerHTML=svg.join("");bind();}
+function bind(){document.querySelectorAll("[data-node]").forEach(function(g){g.addEventListener("click",function(){var n=nodeById(g.dataset.node);highlight(n.id);showNode(n);});});}
+function highlight(id){document.querySelectorAll(".edge-line").forEach(function(line){var e=EDGES[Number(line.dataset.edge)];line.classList.toggle("hot",e.from===id||e.to===id);});
+  document.querySelectorAll("[data-node]").forEach(function(g){var related=g.dataset.node===id||EDGES.some(function(e){return(e.from===id&&e.to===g.dataset.node)||(e.to===id&&e.from===g.dataset.node);});
+    g.querySelector(".node-rect").classList.toggle("hot",g.dataset.node===id);g.style.opacity=related?"1":"0.55";});}
+function showNode(n){var out=[];out.push('<span class="k">'+n.detail.title+'</span>');out.push('<div class="meta">'+n.detail.meta+'</div>');
+  if(n.detail.lines&&n.detail.lines.length)out.push("<ul>"+n.detail.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+"</ul>");
+  var into=EDGES.filter(function(e){return e.to===n.id;}),outof=EDGES.filter(function(e){return e.from===n.id;});
+  if(into.length)out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被指向："+into.map(function(e){return nodeById(e.from).label+" <span style='color:#8a9a98'>("+e.label+")</span>";}).join("、")+"</div>");
+  if(outof.length)out.push("<div style='font-size:11px;color:#5d716e'>指向谁："+outof.map(function(e){return nodeById(e.to).label+" <span style='color:#8a9a98'>("+e.label+")</span>";}).join("、")+"</div>");
+  document.getElementById("detail").innerHTML=out.join("");}
+render();showNode(nodeById("sup"));
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){highlight(id);showNode(nodeById(id));}};
+</script>
+</body>
+</html>

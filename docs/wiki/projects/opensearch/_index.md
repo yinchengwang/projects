@@ -57,6 +57,8 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 
 **盘点数据**：仓内 19533 个文件；`server/src/main/java/org/opensearch/` 下 5110 个 `.java`、约 94.4 万行。按包：`index/` 1030 文件 / 221493 行、`search/` 909 / 175118、`action/` 1056 / 148230、`cluster/` 341 / 89373、`indices/` 162 / 32774、`gateway/` 67 / 19144、`snapshots/` 30 / 11119、`repositories/` 37 / 12532。`index/` 内部最大的是 `mapper/`（132 / 38977）与 `engine/`（163 / 33744）；`search/` 内部 `aggregations/` 独占 540 文件 / 105034 行。
 
+- **v2 新增**：[`f01-inverted-postings.md`](f01-inverted-postings.md) —— 倒排表词项查询到 Lucene 格式与 _id fuzzy 短路的分派链
+
 ## 关键取舍
 
 **源码事实：** `MergePolicyProvider` 的 `INDEX_MERGE_ENABLED`；`OpenSearchConcurrentMergeScheduler.maybeStall` 直接 `return true` 并把限流责任交给 `InternalEngine`；`InternalEngine` 的注释「it is intentional that we never refresh both internal / external together」；`Publication.onPossibleCommitFailure` 的「non-failed nodes do not form a quorum」；`PersistedClusterStateService` 用裸 Lucene 索引存元数据（`TYPE_FIELD_NAME` / `DATA_FIELD_NAME` / `GLOBAL_TYPE_NAME` / `INDEX_TYPE_NAME`）；`ShardsBatchGatewayAllocator` 的 `DEFAULT_SHARD_BATCH_SIZE = 2000`；`TieredMergePolicyProvider.DEFAULT_FLOOR_SEGMENT` 是 16MB 并注明对齐 Lucene PR 14189。

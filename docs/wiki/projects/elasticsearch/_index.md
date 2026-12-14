@@ -50,6 +50,8 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 
 **盘点范围**：codeload tarball 共 **38894 文件**，其中 Java **26160 文件**。核心子树行数：`index/` 1142 文件 / 286767 行（codec 312、mapper 285、query 101、engine 58、shard 49、analysis 40、store 23、translog 21、similarity 7）、`search/` 867 文件 / 156067 行（aggregations 458、fetch 61、internal 34、sort 16、query 10、searchafter 1）、`cluster/` 408 文件 / 115985 行（routing 155、routing/allocation 106、metadata 83、coordination 62、service 10）、`gateway/` 18 文件 / 6298 行、`indices/` 114 文件 / 28301 行。源码锚点 `elasticsearch@codeload-tarball`（无 .git）。`--src-prefix` 用单前缀 `server/src/main/java`。
 
+- **v2 新增**：[`f01-inverted-postings.md`](f01-inverted-postings.md) —— 倒排表词项到文档号的逐字段分派与 ES812 打包块布局
+
 ## 关键取舍
 
 **源码事实：** `ElasticsearchCodec` 的类注释写「of the eleven formats a codec supplies only postings, doc values and knn vectors are NamedSPI and recorded per field. The name selects the other eight」，并且只覆写这三个逐字段格式。`LegacyBM25Similarity.scorer` 是 `bm25Similarity.scorer(boost * (1 + bm25Similarity.getK1()), ...)`。`MergePolicyConfig.DEFAULT_MERGE_FACTOR = 32` 的注释写明与 Lucene 默认的 8 不同；`DEFAULT_MAX_TIME_BASED_MERGED_SEGMENT` 是 `ByteSizeValue.of(100, ByteSizeUnit.GB)`。`ElasticsearchConcurrentMergeScheduler.maybeStall` 恒 `return true` 并注释指向 `InternalEngine.IndexThrottle`。`Translog` 注释写 `.ckp`「is designed to fit in a single disk block such that a write of the file is atomic」。`CoordinationState.handlePublishRequest` 只 `setLastAcceptedState`，`handleCommit` 才 `markLastAcceptedStateAsCommitted`。`RecoveryState.Stage.CREATED` 的注释写「The recovery timer is not running at this stage」。`SearchService.DEFAULT_KEEPALIVE_SETTING` 默认 5 分钟、`MAX_OPEN_SCROLL_CONTEXT` 默认 500。
