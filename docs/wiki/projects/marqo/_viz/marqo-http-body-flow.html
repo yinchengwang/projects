@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>send_request 的 body 三路分支</title>
+<!-- viz: project=marqo feature=http-requests
+     source: src/marqo/_httprequests.py#send_request
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--branch:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .flow{display:flex;flex-direction:column;align-items:center;gap:0}
+  .node{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:7px 12px;cursor:pointer;min-width:260px;text-align:center;transition:all .15s}
+  .node.hot{box-shadow:0 0 0 2px var(--hot) inset;background:#eef7f3}
+  .node .c{font:10.5px/1.5 Consolas,monospace;color:#123f39}
+  .node .d{font-size:10px;color:#5d716e;margin-top:2px}
+  .arrow{color:var(--muted);font-size:12px;line-height:1.1}
+  .branches{display:flex;gap:10px;justify-content:center;width:100%;margin:4px 0}
+  .branch{flex:1;max-width:290px}
+  .branch .lbl{font:9.5px/1 Consolas,monospace;color:var(--branch);text-align:center;margin-bottom:3px}
+  .node.small{min-width:0;font-size:10.5px}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;gap:9px;margin-top:8px;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>body 类型决定序列化责任</h2>
+<div class="sub">点任一节点或按“下一步”。str 直接进 data，是 JSONL 不被二次序列化的关键。</div>
+
+<div class="flow">
+  <div class="node hot" data-k="0"><div class="c">send_request(method, path, body)</div><div class="d">白名单校验 + 深拷贝 headers</div></div>
+  <div class="arrow">↓ isinstance(body, ?)</div>
+  <div class="branches">
+    <div class="branch"><div class="lbl">bytes</div><div class="node small" data-k="1"><div class="c">data = body</div><div class="d">原样，不序列化</div></div></div>
+    <div class="branch"><div class="lbl">str</div><div class="node small" data-k="2"><div class="c">data = body</div><div class="d">JSONL / 预序列化字符串原样</div></div></div>
+    <div class="branch"><div class="lbl">dict / list / None</div><div class="node small" data-k="3"><div class="c">data = json.dumps(body) if body else None</div><div class="d">空值走 None</div></div></div>
+  </div>
+  <div class="arrow">↓ 统一带 timeout / headers / verify</div>
+  <div class="node" data-k="4"><div class="c">http_method(url + '/' + path, ...)</div><div class="d">三种形态最终合成同一个 requests 调用</div></div>
+</div>
+
+<div class="detail" id="detail"><div class="title">入口</div><div class="body">点节点查看。</div></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <span class="stepno" id="stepno">1 / 5</span>
+</div>
+
+<script>
+var STEPS=[
+ {t:"入口：白名单与请求头",b:"send_request 先把 cluster_is_remote 读成 to_verify，再校验 http_method 在 ALLOWED_OPERATIONS 里，最后 copy.deepcopy(self.headers)。这三步对任何 body 形态都一样。"},
+ {t:"bytes 分支",b:"isinstance(body, bytes) 命中时直接 data=body。图片二进制等场景走这里。注意参数类型标注里并没有 bytes，但实现里有这条分支。"},
+ {t:"str 分支",b:"字符串同样直接 data=body，不经过 json.dumps。dicts_to_jsonl 产出的 JSONL 字符串正是靠这条分支保持一行行独立 JSON，不被二次序列化。"},
+ {t:"其余分支",b:"dict / list / None 走 json.dumps(body) if body else None。空 dict、空 list、None 都因真值判断而变成 data=None——想发空 JSON 对象会落空。"},
+ {t:"合成请求",b:"三个分支都带同一组 timeout=config.timeout、headers=req_headers、verify=to_verify。差异只在 data。URL 是 config.url + '/' + path 的裸拼接。"}
+];
+var cur=0;
+function render(){
+ document.querySelectorAll('.node').forEach(function(n){n.classList.toggle('hot',parseInt(n.dataset.k,10)===cur)});
+ document.getElementById('detail').innerHTML='<div class="title">'+STEPS[cur].t+'</div><div class="body">'+STEPS[cur].b+'</div>';
+ document.getElementById('stepno').textContent=(cur+1)+' / '+STEPS.length;
+}
+document.querySelectorAll('.node').forEach(function(n){n.addEventListener('click',function(){cur=parseInt(n.dataset.k,10);render()})});
+document.getElementById('prev').addEventListener('click',function(){cur=(cur+STEPS.length-1)%STEPS.length;render()});
+document.getElementById('next').addEventListener('click',function(){cur=(cur+1)%STEPS.length;render()});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=i;render()},get:function(){return cur}};
+</script>
+</body>
+</html>

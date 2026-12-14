@@ -48,6 +48,9 @@ refs:
 **盘点范围**：83 个文件；`src/marqo/` 38 个 py / 约 7.6k 行（`neural_search/` 12、`s2_inference/` 10、`processing/` 4、顶层 12），`tests/` 33 个 py。源码锚点 `marqo@967d8fa`（codeload tarball）。
 
 - **v2 新增**：[`f01-client-punkt.md`](f01-client-punkt.md) —— Client 入口与启动自举：索引门面、构造期 punkt 检查和非 s2search 集群关自动建索引
+- **v2 新增**：[`f02-config.md`](f02-config.md) —— Config 的 URL 归因与设备默认值：两个布尔的 URL 子串推断、cpu 默认设备与警告副作用
+- **v2 新增**：[`f03-http-send-request.md`](f03-http-send-request.md) —— HttpRequests 统一四动词与错误翻译：send_request 的 body 三路分支、内容类型策略与三类错误归一
+- **v2 新增**：[`f04-error-model.md`](f04-error-model.md) —— 错误分层：五种 MarqoError 的继承关系、MarqoApiError 响应体解析与按类型分派排障
 
 ## 关键取舍
 

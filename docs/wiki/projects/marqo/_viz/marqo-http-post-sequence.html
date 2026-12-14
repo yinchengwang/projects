@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 post 的往返时序</title>
+<!-- viz: project=marqo feature=http-requests
+     source: src/marqo/_httprequests.py#__validate
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--err:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .actors{display:flex;justify-content:space-around;margin-bottom:6px}
+  .actor{border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:5px 10px;font:10.5px Consolas,monospace;color:#123f39;cursor:pointer}
+  .actor.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .seq{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px}
+  .msg{display:flex;align-items:center;gap:8px;border-radius:6px;padding:6px 8px;margin-bottom:5px;cursor:pointer;opacity:.55}
+  .msg.done{opacity:1}.msg.hot{box-shadow:0 0 0 2px var(--hot) inset;opacity:1;background:#fff}
+  .msg.err.hot{box-shadow:0 0 0 2px var(--err) inset}
+  .msg .n{font:9px/1 Consolas,monospace;color:#8a9a98;width:18px}
+  .msg .from{font:9.5px Consolas,monospace;color:#3c5250;width:90px}
+  .msg .txt{flex:1;font-size:10.5px;color:#123f39}
+  .msg .txt code{font:10px Consolas,monospace;color:#176b55}
+  .detail{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;gap:9px;margin-top:8px;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>post → __validate → MarqoApiError 的往返</h2>
+<div class="sub">点消息或按“下一步”。红框那一步是状态码失败的分叉：raise_for_status 在解 JSON 之前。</div>
+<div class="actors">
+  <div class="actor hot" data-a="caller">调用方</div>
+  <div class="actor" data-a="http">HttpRequests</div>
+  <div class="actor" data-a="req">requests</div>
+  <div class="actor" data-a="srv">集群</div>
+</div>
+<div class="seq" id="seq"></div>
+<div class="detail" id="detail"><div class="title">1 · 调用方发起</div><div class="body">点消息查看。</div></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <span class="stepno" id="stepno">1 / 6</span>
+</div>
+<script>
+var MSGS=[
+ {from:"调用方",a:"caller",t:"post(path, body) 定 content_type=application/json",d:"便捷方法只决定类型头，然后把 requests.post 这个 callable 交给 send_request。"},
+ {from:"调用方→HTTP",a:"http",t:"白名单校验 + deepcopy(headers) + 拼 url + '/' + path",d:"to_verify 先读成 cluster_is_remote；body 是 str 就直接 data=body，不走 json.dumps。"},
+ {from:"HTTP→集群",a:"req",t:"requests.post(url, timeout, headers, data, verify)",d:"一次真正的 HTTP 往返。timeout=None 表示不设超时；verify 由 URL 子串推断决定。"},
+ {from:"集群→HTTP",a:"srv",t:"返回 Response（含 status_code 与 text）",d:"响应先落到 Response 对象里，raise_for_status 与 JSON 解析都还没发生。"},
+ {from:"HTTP 内部",a:"http",t:"__validate：raise_for_status() 先判状态码",d:"400/500 时 requests 抛 HTTPError，控制流立刻跳到 except，后面的 __to_json 不会执行。这就是“先抛错再解 JSON”。",err:true},
+ {from:"HTTP→调用方",a:"caller",t:"MarqoApiError(str(err), request)，异常里带原响应",d:"构造器从 request.status_code 和 request.text 抽出 code 与 error.root_cause[0].type，调用方 except 时能读到结构化字段。",err:true}
+];
+var cur=0;
+function render(){
+ document.getElementById('seq').innerHTML=MSGS.map(function(m,i){
+  return '<div class="msg'+(i<cur?' done':'')+(i===cur?' hot':'')+(m.err?' err':'')+'" data-i="'+i+'">'+
+   '<span class="n">'+(i+1)+'</span><span class="from">'+m.from+'</span><span class="txt">'+m.t+'</span></div>';
+ }).join('');
+ document.querySelectorAll('.msg').forEach(function(el){el.addEventListener('click',function(){cur=parseInt(el.dataset.i,10);render()})});
+ var actorOf=cur<2?'caller':cur===2?'req':cur===3?'srv':cur===4?'http':'caller';
+ document.querySelectorAll('.actor').forEach(function(a){a.classList.toggle('hot',a.dataset.a===actorOf)});
+ document.getElementById('detail').innerHTML='<div class="title">'+(cur+1)+' · '+MSGS[cur].from+'</div><div class="body">'+MSGS[cur].d+'</div>';
+ document.getElementById('stepno').textContent=(cur+1)+' / '+MSGS.length;
+}
+document.getElementById('prev').addEventListener('click',function(){cur=(cur+MSGS.length-1)%MSGS.length;render()});
+document.getElementById('next').addEventListener('click',function(){cur=(cur+1)%MSGS.length;render()});
+render();
+window.__viz={msgs:MSGS,set:function(i){cur=i;render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>set_url 前后的警告状态差异</title>
+<!-- viz: project=marqo feature=config
+     source: src/marqo/config.py#warnings
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --local:#d8ecdf;--remote:#f8dfd7;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:flex;gap:12px}
+  .col{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--paper)}
+  .col h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .row{border:1px solid var(--line);border-radius:6px;background:#fff;padding:7px 9px;margin-bottom:7px;cursor:pointer}
+  .row.local{background:var(--local)} .row.remote{background:var(--remote)}
+  .row.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .row .tag{font:9px/1 Consolas,monospace;color:#5d716e}
+  .row .val{font-size:10.5px;color:#2c4a44;margin-top:3px}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;gap:9px;margin-top:8px;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>同一份代码，两种部署下的警告差异</h2>
+<div class="sub">点任一状态块。关键：set_url 里的差异只发生在构造那一瞬，末尾 filterwarnings("ignore") 之后两类 URL 状态相同。</div>
+
+<div class="cols">
+  <div class="col">
+    <h3>本机 URL（localhost / 0.0.0.0）</h3>
+    <div class="row local hot" data-k="0"><span class="tag">构造开头</span><div class="val">两个布尔先置 False</div></div>
+    <div class="row local" data-k="1"><span class="tag">set_url → if 分支</span><div class="val">urllib3.disable_warnings()；cluster_is_remote=False</div></div>
+    <div class="row local" data-k="2"><span class="tag">__init__ 末尾</span><div class="val">warnings.filterwarnings("ignore")</div></div>
+  </div>
+  <div class="col">
+    <h3>远端 URL</h3>
+    <div class="row remote" data-k="3"><span class="tag">构造开头</span><div class="val">两个布尔先置 False</div></div>
+    <div class="row remote" data-k="4"><span class="tag">set_url → else 分支</span><div class="val">warnings.resetwarnings()；cluster_is_remote=True</div></div>
+    <div class="row remote" data-k="5"><span class="tag">__init__ 末尾</span><div class="val">warnings.filterwarnings("ignore")</div></div>
+  </div>
+</div>
+
+<div class="detail" id="detail"><div class="title">本机 · set_url</div><div class="body">点上方状态块查看细节。</div></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <span class="stepno" id="stepno">2 / 6</span>
+</div>
+<div class="note"><b>结论</b>：verify 取值不同（False / True）是持久差异；警告抑制的差异只在 set_url 内部短暂存在。</div>
+
+<script>
+var STEPS = [
+  {t:"本机 · 构造开头", b:"cluster_is_remote 与 cluster_is_s2search 都先置 False。这是为了让 set_url 只把布尔往 True 翻，不残留旧值。"},
+  {t:"本机 · set_url if 分支", b:"lowered_url 含 localhost 或 0.0.0.0 → 调 urllib3.disable_warnings()，cluster_is_remote 保持 False。注意 s2search.io 的判断在 else 分支，本机 URL 永远不会检查它。"},
+  {t:"本机 · __init__ 末尾", b:"warnings.filterwarnings(\"ignore\") 无条件执行，压制整个进程的警告。于是本机这边的 disable_warnings 与末尾的全局忽略叠加。"},
+  {t:"远端 · 构造开头", b:"同样先把两个布尔置 False，起点与本机一模一样。"},
+  {t:"远端 · set_url else 分支", b:"两个本机子串都不命中 → warnings.resetwarnings() 清掉已有过滤器，cluster_is_remote=True；再判 s2search.io 决定是否置 cluster_is_s2search。"},
+  {t:"远端 · __init__ 末尾", b:"同一句 filterwarnings(\"ignore\") 又把警告压掉。所以构造完成后两类 URL 的警告状态相同——差异只在 set_url 那一瞬。"}
+];
+var cur = 1;
+function render(){
+  document.querySelectorAll(".row").forEach(function(r){ r.classList.toggle("hot", parseInt(r.dataset.k,10)===cur); });
+  document.getElementById("detail").innerHTML = '<div class="title">'+STEPS[cur].t+'</div><div class="body">'+STEPS[cur].b+'</div>';
+  document.getElementById("stepno").textContent = (cur+1)+" / "+STEPS.length;
+}
+document.querySelectorAll(".row").forEach(function(r){ r.addEventListener("click",function(){ cur=parseInt(r.dataset.k,10); render(); }); });
+document.getElementById("prev").addEventListener("click",function(){ cur=(cur+STEPS.length-1)%STEPS.length; render(); });
+document.getElementById("next").addEventListener("click",function(){ cur=(cur+1)%STEPS.length; render(); });
+render();
+window.__viz = { steps: STEPS, set: function(i){ cur=i; render(); }, get: function(){ return cur; } };
+</script>
+</body>
+</html>
