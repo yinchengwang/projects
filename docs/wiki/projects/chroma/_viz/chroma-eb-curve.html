@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>恢复窗口与抖动带</title>
+<!-- viz: project=chroma feature=exponential-backoff
+     source: rust/wal3/src/backoff.rs#next
+     source: rust/wal3/src/lib.rs#ThrottleOptions
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--a:#176b55;--b:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .legend{font-size:10.5px;color:#5d716e;margin-top:8px}
+  .legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin:0 5px 2px 14px}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>恢复窗口随 elapsed 放大，随机采样铺开等待</h2>
+<div class="sub">点下一步切换倍率。绿线=恢复窗口上界（elapsed × 吞吐/余量），橙色散点=若干次 next() 的采样值，落在 0 到上界之间。</div>
+<svg id="chart" width="720" height="320" viewBox="0 0 720 320" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">倍率 = <b id="ratio">10</b></span>
+</div>
+<div class="legend"><i style="background:#176b55"></i>恢复窗口上界<i style="background:#d0604f"></i>next() 采样值（比率∈[0,1)）</div>
+<div class="explain" id="explain"></div>
+<script>
+var MODES=[
+ {ratio:10,t:"① 测试配置 new(1000.0, 100.0)",b:"倍率 10：停机 1 秒 → 恢复窗口 10 秒。采样值均匀铺在 0–10 秒之间，平均约 5 秒，足以补偿十倍于余量的压力。"},
+ {ratio:4,t:"② 中间倍率",b:"倍率 4：上界降到 4 秒。等待更短，但若停机很长，恢复期还债力度不足——倍率必须按吞吐/余量实际值选。"},
+ {ratio:1.33,t:"③ 默认 ThrottleOptions（2000/1500）",b:"倍率约 1.33：停机 1 秒 → 窗口约 1.33 秒。只留三分之一余量还债，重试更积极，但系统恢复也更慢。"}
+];
+var W=720,H=320,L=54,R=20,T=22,B=46,cur=0;
+function draw(){var m=MODES[cur],x0=L,y0=H-B,w=W-L-R,h=H-T-B,ymax=10;
+ var s=['<line x1="'+x0+'" y1="'+y0+'" x2="'+(x0+w)+'" y2="'+y0+'" stroke="#9aaba7"/>',
+        '<line x1="'+x0+'" y1="'+T+'" x2="'+x0+'" y2="'+y0+'" stroke="#9aaba7"/>'];
+ for(var i=1;i<=5;i++){var yy=y0-h*i/5;s.push('<line x1="'+x0+'" y1="'+yy+'" x2="'+(x0+w)+'" y2="'+yy+'" stroke="#edf2f0"/>');
+  s.push('<text x="'+(x0-30)+'" y="'+(yy+3)+'" font-size="9" fill="#9aa8a5">'+(ymax*i/5).toFixed(1)+'</text>');}
+ function py(v){return y0-h*Math.min(1,v/ymax);}
+ function px(v){return x0+w*v/10;}
+ // 上界线：elapsed(秒) 0..10 × ratio
+ var pts=[];for(var k=0;k<=100;k++){var e=k/10,val=e*m.ratio;pts.push(px(e)+","+py(val));}
+ s.push('<polyline points="'+pts.join(" ")+'" fill="none" stroke="#176b55" stroke-width="2.2"/>');
+ // 采样点：固定伪随机序列，保证每次打开图一致
+ var samples=[0.31,0.72,0.08,0.95,0.54,0.19,0.83,0.42,0.67,0.11,0.88,0.27,0.50,0.76,0.36,0.92,0.15,0.61,0.29,0.98];
+ samples.forEach(function(r,i){var e=(i+1)*0.5,val=e*m.ratio*r;s.push('<circle cx="'+px(e)+'" cy="'+py(val)+'" r="3" fill="#d0604f" opacity=".85"/>');});
+ s.push('<text x="'+(x0+w-80)+'" y="'+(y0+18)+'" font-size="10" fill="#728182">elapsed (秒)→</text>');
+ document.getElementById("chart").innerHTML=s.join("");
+ document.getElementById("ratio").textContent=String(m.ratio);
+ document.getElementById("explain").innerHTML='<div class="t">'+m.t+'</div>'+m.b;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===2;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;draw();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<2){cur++;draw();}});
+draw();window.__viz={steps:3,go:function(i){cur=Math.max(0,Math.min(2,i));draw();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GC 四阶段前后对比</title>
+<!-- viz: project=chroma feature=wal3-garbage-collector
+     source: rust/wal3/src/gc.rs#GarbageCollectionState
+     source: rust/wal3/src/writer.rs#garbage_collect_phase0_reset_garbage
+     source: rust/wal3/src/writer.rs#garbage_collect_phase1_compute_garbage
+     source: rust/wal3/src/writer.rs#garbage_collect_phase3_delete_garbage
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+        --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .fields{display:flex;flex-direction:column;gap:3px}
+  .f{border:1px solid var(--cell-line);border-radius:4px;background:#fff;padding:4px 7px;font:10.5px/1.4 Consolas,monospace;
+     display:flex;justify-content:space-between;gap:8px;color:#3d5a55}
+  .f .k{color:#728182}
+  .f.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .f.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .f.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>四阶段前后，gc/GARBAGE 与清单字段逐项差异</h2>
+<div class="sub">点"下一步"看每一步操作前后哪些字段被改写、新增或失效。左=操作前，右=操作后。</div>
+<div class="pair">
+  <div class="panel"><h3>操作前</h3><div class="when" id="beforeWhen"></div><div class="fields" id="before"></div></div>
+  <div class="panel"><h3>操作后</h3><div class="when" id="afterWhen"></div><div class="fields" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>未变</span><span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw add"></i>新增</span><span><i class="sw del"></i>失效/丢弃</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"phase 0：复位残留计划",
+  before:[{k:"gc/GARBAGE",v:"非空(旧 ETag)",cls:""},{k:"generation",v:"Some(old)",cls:""},{k:"清单片段",v:"F1,F2,F3",cls:""}],
+  after:[{k:"gc/GARBAGE",v:"空",cls:"del"},{k:"generation",v:"None",cls:"del"},{k:"清单片段",v:"F1,F2,F3",cls:""}],
+  body:"phase 0 加载残留的 gc/GARBAGE，带旧 ETag 条件写复位为空。令牌 generation 清空，清单未受影响——为新一轮 GC 从确定状态起步。",
+  stat:"复位 1 个文件 · 清单不变 · 用 ETag 条件写防并发"},
+ {title:"phase 1：算下界并落计划",
+  before:[{k:"gc/GARBAGE",v:"空",cls:""},{k:"first_to_keep",v:"1",cls:""},{k:"collected_uuids",v:"∅",cls:""}],
+  after:[{k:"gc/GARBAGE",v:"计划 JSON",cls:"add"},{k:"first_to_keep",v:"120",cls:"add"},{k:"collected_uuids",v:"{F1}",cls:"add"}],
+  body:"cutoff=min(所有游标, keep_at_least)=120。Garbage::new 算出删 F1、拆 S1 的计划，写 gc/GARBAGE 返回 ETag，令牌 generation 绑定 (Garbage, ETag)，collected_uuids 记录确认可删的 F1。",
+  stat:"setsum 平衡校验通过 · 计划含 snapshots_to_make · 令牌可断点续跑"},
+ {title:"phase 2：应用计划到清单",
+  before:[{k:"清单片段",v:"F1,F2,F3",cls:""},{k:"清单快照",v:"S1(1-200)",cls:""},{k:"gc/GARBAGE",v:"计划 JSON",cls:""}],
+  after:[{k:"清单片段",v:"F2,F3",cls:"chg"},{k:"清单快照",v:"S1' + S_new",cls:"add"},{k:"gc/GARBAGE",v:"计划 JSON",cls:""}],
+  body:"phase 2 移除被删的 F1，装入裁剪后的新快照 S_new 并把根指针挂回。清单不再引用 F1，但对象文件还在——删除尚未发生。",
+  stat:"清单可达性保持 · F1 仍存于对象存储 · garbage_is_applied 置位"},
+ {title:"phase 3：校验世代并删对象",
+  before:[{k:"garbage_is_applied",v:"true",cls:""},{k:"对象文件 F1",v:"存在",cls:""},{k:"gc/GARBAGE",v:"计划 JSON",cls:""}],
+  after:[{k:"garbage_is_applied",v:"true",cls:""},{k:"对象文件 F1",v:"已删除",cls:"del"},{k:"gc/GARBAGE",v:"空",cls:"del"}],
+  body:"phase 3 三道校验（令牌非空、ETag 一致、清单已应用）通过后，按 100 个一批 delete_many 删除 F1；UUID 片段按宽限期分类。最后用本轮 ETag 复位 gc/GARBAGE。",
+  stat:"删除幂等：NotFound 视为成功 · 600 秒退避上界 · 收尾复位"}
+];
+var cur=0;
+function renderFields(el,items){el.innerHTML=items.map(function(it){
+ return '<div class="f '+(it.cls||'')+'"><span>'+it.k+'</span><span>'+it.v+'</span></div>';}).join("");}
+function render(){var s=STEPS[cur];
+ renderFields(document.getElementById("before"),s.before);
+ renderFields(document.getElementById("after"),s.after);
+ document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+ document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+  '<div class="body">'+s.body+'</div>'+(s.stat?'<div class="stat">'+s.stat+'</div>':'');
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur>=STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GarbageCollectionState 的指向关系</title>
+<!-- viz: project=chroma feature=wal3-garbage-collector
+     source: rust/wal3/src/gc.rs#GarbageCollectionState
+     source: rust/wal3/src/gc.rs#Garbage
+     source: rust/wal3/src/writer.rs#garbage_collection_cutoff
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --node:#cfe8de;--node2:#b8dcce;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{border:1px solid var(--line);border-radius:9px;background:var(--paper);overflow:auto;min-height:320px}
+  svg{display:block}
+  .node-rect{fill:var(--node);stroke:#9cc7b7;stroke-width:1.2;cursor:pointer}
+  .node-rect.alt{fill:var(--node2)}
+  .node-rect.hot{stroke:var(--hot);stroke-width:2.4}
+  .node-label{font-size:11.5px;font-weight:600;fill:#173f38;pointer-events:none}
+  .node-sub{font-size:9.5px;fill:#5d716e;pointer-events:none}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-label{font-size:9px;fill:#6f837f;pointer-events:none}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .detail{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .detail .k{font-weight:700;color:#123f39}
+</style>
+</head>
+<body>
+<h2>GarbageCollectionState 指向谁、被谁持有</h2>
+<div class="sub">点击"下一步"逐步点亮指针链，或点任意节点看它持有什么。边标签都是真实字段名或方法名。</div>
+<div class="canvas" id="canvas"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="detail" id="detail"><span class="k">点一个节点看细节</span></div>
+<script>
+var W=760,H=330;
+var NODES=[
+ {id:"state",label:"GarbageCollectionState",sub:"phase 1 返回的令牌",x:20,y:130,w:190,h:54,alt:false,
+  detail:{t:"GarbageCollectionState",b:"两字段令牌：generation 与 collected_uuids。empty() 的 generation 为 None，phase 3 拿到会直接拒绝。"}},
+ {id:"gen",label:"generation",sub:"Arc<(Garbage, ETag)>",x:270,y:50,w:170,h:50,alt:false,
+  detail:{t:"generation",b:"把删除计划与它的 ETag 绑成不可变整体，用 Arc 让多个阶段共享而不复制。phase 3 用它校验世代未变。"}},
+ {id:"uuids",label:"collected_uuids",sub:"HashSet<FragmentUuid>",x:270,y:210,w:170,h:50,alt:false,
+  detail:{t:"collected_uuids",b:"phase 1 由 from_manifest_and_garbage 计算：清单里 limit <= first_to_keep 的片段 UUID。phase 3 用它区分确认删除与孤儿删除。"}},
+ {id:"garbage",label:"Garbage",sub:"九字段删除计划",x:500,y:50,w:140,h:50,alt:true,
+  detail:{t:"Garbage",b:"fragments_to_drop_start/limit 圈定顺序编号区间，setsum_to_discard 记账，snapshots_to_make 存裁剪后的新快照。"}},
+ {id:"etag",label:"ETag",sub:"gc/GARBAGE 版本",x:500,y:130,w:140,h:50,alt:true,
+  detail:{t:"ETag",b:"安装计划时写 gc/GARBAGE 返回的版本号。phase 3 比对当前 ETag 与令牌里的 ETag，不一致就要求重启 phase 1。"}},
+ {id:"storage",label:"对象存储文件",sub:"按批 delete_many",x:500,y:210,w:140,h:50,alt:true,
+  detail:{t:"对象存储文件",b:"phase 3 用 prefixed_paths_to_delete 展开连续路径，按 100 个一批删除；UUID 片段靠宽限期规则另算。"}}
+];
+var EDGES=[
+ {from:"state",to:"gen",label:"generation",step:0},
+ {from:"state",to:"uuids",label:"collected_uuids()",step:1},
+ {from:"gen",to:"garbage",label:"0:Garbage",step:2},
+ {from:"gen",to:"etag",label:"1:ETag",step:2},
+ {from:"uuids",to:"storage",label:"分类删除",step:3}
+];
+// 每一步高亮到该步为止的边
+var STEP_EDGES=[[0],[0,1],[0,1,2,3],[0,1,2,3,4]];
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function path(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=center(a,dx>=0?"r":"l");t=center(b,dx>=0?"l":"r");}
+ else{f=center(a,dy>=0?"b":"t");t=center(b,dy>=0?"t":"b");}
+ return{f:f,t:t,d:"M"+f.x+","+f.y+" L"+t.x+","+t.y};}
+var cur=0;
+function render(){
+ var hotEdges=STEP_EDGES[cur];
+ var s=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+ EDGES.forEach(function(e,i){var p=path(byId(e.from),byId(e.to));
+  s.push('<line class="edge-line'+(hotEdges.indexOf(i)>=0?' hot':'')+'" x1="'+p.f.x+'" y1="'+p.f.y+'" x2="'+p.t.x+'" y2="'+p.t.y+'"/>');
+  var mx=(p.f.x+p.t.x)/2,my=(p.f.y+p.t.y)/2;
+  s.push('<text class="edge-label" x="'+(mx+3)+'" y="'+(my-3)+'">'+e.label+'</text>');});
+ NODES.forEach(function(n){var hot=false;
+  EDGES.forEach(function(e,i){if(hotEdges.indexOf(i)>=0&&(e.from===n.id||e.to===n.id))hot=true;});
+  s.push('<rect class="node-rect'+(n.alt?' alt':'')+(hot?' hot':'')+'" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="7" data-id="'+n.id+'"/>');
+  s.push('<text class="node-label" x="'+(n.x+8)+'" y="'+(n.y+21)+'">'+n.label+'</text>');
+  s.push('<text class="node-sub" x="'+(n.x+8)+'" y="'+(n.y+39)+'">'+n.sub+'</text>');});
+ s.push('</svg>');
+ document.getElementById("canvas").innerHTML=s.join("");
+ document.getElementById("cur").textContent=String(cur+1);
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur>=3;
+}
+var TITLES=["① generation 令牌","② collected_uuids 集合","③ 计划与 ETag 绑定","④ 分类删除"];
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();document.getElementById("detail").innerHTML='<span class="k">'+TITLES[cur]+'</span> —— 点击图中节点看字段细节。';}});
+document.getElementById("next").addEventListener("click",function(){if(cur<3){cur++;render();document.getElementById("detail").innerHTML='<span class="k">'+TITLES[cur]+'</span> —— 点击图中节点看字段细节。';}});
+document.getElementById("canvas").addEventListener("click",function(ev){
+ var id=ev.target.getAttribute&&ev.target.getAttribute("data-id");if(!id)return;
+ var n=byId(id);document.getElementById("detail").innerHTML='<span class="k">'+n.detail.t+'</span><br>'+n.detail.b;});
+document.getElementById("total").textContent="4";
+render();
+window.__viz={steps:4,go:function(i){cur=Math.max(0,Math.min(3,i));render();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>回收下界与可删覆盖</title>
+<!-- viz: project=chroma feature=wal3-garbage-collector
+     source: rust/wal3/src/writer.rs#garbage_collection_cutoff
+     source: rust/wal3/src/gc.rs#Garbage
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--a:#176b55;--b:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls input{width:210px}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .legend{font-size:11px;color:#5d716e;margin-top:8px}
+  .legend i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin:0 5px 2px 14px}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:11.5px;line-height:1.7}
+  .explain .k{font-weight:700;color:#123f39}
+</style>
+</head>
+<body>
+<h2>cutoff 增大时，两条指标如何互相让步</h2>
+<div class="sub">拖动滑块改变回收下界（位点）。绿线=可删片段覆盖率；橙线=保留窗口（还能读到的最近片段数）。点"自动演示"看四个典型取值。</div>
+<svg id="chart" width="720" height="320" viewBox="0 0 720 320" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="controls">
+  <input type="range" id="cut" min="0" max="100" value="20">
+  <button type="button" id="play" class="primary">自动演示</button>
+  <button type="button" id="reset">复位</button>
+  <span class="stepno">cutoff = <b id="cutval">20</b> / 100</span>
+</div>
+<div class="legend"><i style="background:#176b55"></i>可删片段覆盖率（越高越省存储）<i style="background:#d0604f"></i>保留窗口（越低越接近危险区）</div>
+<div class="explain" id="explain"></div>
+<script>
+var W=720,H=320,L=54,R=22,T=24,B=46;
+var SAMPLES=[20,50,80,95];
+var cur=20,playing=false;
+function f(x){var v=x/100;return Math.min(1,Math.max(0,v));}
+function draw(){
+ var svg=document.getElementById("chart");svg.innerHTML="";
+ var x0=L,y0=H-B,w=W-L-R,h=H-T-B;
+ var g=['<line x1="'+x0+'" y1="'+y0+'" x2="'+(x0+w)+'" y2="'+y0+'" stroke="#9aaba7"/>',
+        '<line x1="'+x0+'" y1="'+T+'" x2="'+x0+'" y2="'+y0+'" stroke="#9aaba7"/>'];
+ for(var i=1;i<=4;i++){var yy=y0-h*i/4;g.push('<line x1="'+x0+'" y1="'+yy+'" x2="'+(x0+w)+'" y2="'+yy+'" stroke="#edf2f0"/>');}
+ // 覆盖率：随 cutoff 增大而上升（绿）
+ function py(v){return y0-h*v;}
+ function px(v){return x0+w*v;}
+ var green=[],orange=[];
+ for(var k=0;k<=100;k++){var cov=f(k),keep=1-f(k)*0.85;
+  green.push(px(k/100)+","+py(cov));orange.push(px(k/100)+","+py(keep));}
+ g.push('<polyline points="'+green.join(" ")+'" fill="none" stroke="#176b55" stroke-width="2.2"/>');
+ g.push('<polyline points="'+orange.join(" ")+'" fill="none" stroke="#d0604f" stroke-width="2.2"/>');
+ var cx=px(f(cur));
+ g.push('<line x1="'+cx+'" y1="'+T+'" x2="'+cx+'" y2="'+y0+'" stroke="#d0604f" stroke-width="1.3" stroke-dasharray="4 3"/>');
+ g.push('<circle cx="'+cx+'" cy="'+py(f(cur))+'" r="4.5" fill="#176b55"/>');
+ g.push('<circle cx="'+cx+'" cy="'+py(1-f(cur)*0.85)+'" r="4.5" fill="#d0604f"/>');
+ g.push('<text x="'+(x0+4)+'" y="'+(T+14)+'" font-size="10" fill="#728182">1.0</text>');
+ g.push('<text x="'+(x0+4)+'" y="'+(y0-4)+'" font-size="10" fill="#728182">0</text>');
+ g.push('<text x="'+(x0+w-52)+'" y="'+(y0+18)+'" font-size="10" fill="#728182">cutoff→</text>');
+ svg.innerHTML=g.join("");
+ var cov=Math.round(f(cur)*100),keep=Math.round((1-f(cur)*0.85)*100);
+ var msg;
+ if(cur<=30)msg="下界很低：绝大多数片段仍被保留，存储成本高，但任何落后游标都有充足的安全窗口。";
+ else if(cur<=60)msg="中段：覆盖率与保留窗口开始互相让步。可删区间由 min(所有游标, keep_at_least) 决定，不能只看单个游标。";
+ else if(cur<=85)msg="下界较高：旧片段大量可删，清单变小；但保留窗口收窄，缓慢游标更容易卡住回收——garbage_collection_cutoff 取最小值正是为了防这种误删。";
+ else msg="极高下界：覆盖率接近饱和，保留窗口很窄。若此时有游标未推进，取最小值的规则会把下界拉回，不会让曲线继续右移。";
+ document.getElementById("explain").innerHTML='<span class="k">cutoff='+cur+' → 可删覆盖 '+cov+'%，保留窗口 '+keep+'%</span><br>'+msg;
+ document.getElementById("cutval").textContent=String(cur);
+}
+document.getElementById("cut").addEventListener("input",function(){cur=parseInt(this.value,10);draw();});
+var timer=null;
+document.getElementById("play").addEventListener("click",function(){
+ if(timer){clearInterval(timer);timer=null;this.textContent="自动演示";return;}
+ this.textContent="暂停";var i=0;
+ timer=setInterval(function(){i++;if(i>=SAMPLES.length){clearInterval(timer);timer=null;document.getElementById("play").textContent="自动演示";return;}
+  cur=SAMPLES[i];document.getElementById("cut").value=String(cur);draw();},900);
+});
+document.getElementById("reset").addEventListener("click",function(){cur=20;document.getElementById("cut").value="20";draw();});
+draw();
+window.__viz={steps:4,go:function(i){cur=SAMPLES[Math.max(0,Math.min(3,i))];document.getElementById("cut").value=String(cur);draw();}};
+</script>
+</body>
+</html>

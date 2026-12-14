@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>退避重试分叉流程</title>
+<!-- viz: project=chroma feature=exponential-backoff
+     source: rust/wal3/src/backoff.rs#next
+     source: rust/wal3/src/backoff.rs#next_capped
+     source: rust/wal3/src/gc.rs#load
+     source: rust/wal3/src/writer.rs#delete_paths_in_batches
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--hot:#f8dfd7;--ok:#d8ecdf;--accent:#176b55;--hotline:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .box rect{fill:var(--node);stroke:#9cc7b7;stroke-width:1.2}
+  .box.hot rect{fill:var(--hot);stroke:var(--hotline);stroke-width:2}
+  .box.done rect{fill:var(--ok);stroke:#4f9d78;stroke-width:1.6}
+  .box text{font-size:10.5px;fill:#1b3f39}
+  .edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}
+  .edge.hot{stroke:var(--hotline);stroke-width:2}
+  .edge.done{stroke:#4f9d78;stroke-width:1.8}
+  .elabel{font-size:9px;fill:#6f837f}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:11.5px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>一次限流失败后的分叉：重试、封顶、放弃</h2>
+<div class="sub">点下一步沿真实控制流推进。绿色=已走过，红色=当前步。退避器只回答"等多久"，"要不要等"由调用方判断。</div>
+<svg id="chart" width="760" height="360" viewBox="0 0 760 360" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var N=[
+ {id:"op",x:20,y:150,w:120,h:42,t:"存储操作失败"},
+ {id:"rec",x:180,y:150,w:120,h:42,t:"错误可恢复?"},
+ {id:"next",x:350,y:70,w:130,h:42,t:"next() / next_capped"},
+ {id:"cap",x:350,y:150,w:130,h:42,t:"调用方检查上限"},
+ {id:"sleep",x:530,y:150,w:120,h:42,t:"sleep 后重试"},
+ {id:"give",x:350,y:250,w:130,h:42,t:"返回 Err 放弃"}
+];
+var E=[
+ {f:"op",t:"rec",l:"Err(e)",step:0},
+ {f:"rec",t:"next",l:"是",step:1},
+ {f:"next",t:"cap",l:"Duration",step:2},
+ {f:"cap",t:"sleep",l:"未超限",step:3},
+ {f:"cap",t:"give",l:"超限/三次",step:4},
+ {f:"rec",t:"give",l:"否",step:4}
+];
+var STEP_HI=[[0],[0,1],[0,1,2],[0,1,2,3],[0,1,2,4,5]];
+function byId(id){return N.filter(function(n){return n.id===id;})[0];}
+function center(n,s){if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="b")return{x:n.x+n.w/2,y:n.y+n.h};return{x:n.x+n.w/2,y:n.y};}
+function draw(){
+ var hi=STEP_HI[cur],s=['<svg width="760" height="360" viewBox="0 0 760 360" xmlns="http://www.w3.org/2000/svg">'];
+ E.forEach(function(e,i){var a=byId(e.f),b=byId(e.t),f=center(a,"r"),t=center(b,"l");
+  if(e.f==="cap"&&e.t==="give"){f=center(a,"b");t=center(b,"t");}
+  if(e.f==="rec"&&e.t==="give"){f=center(a,"b");t={x:byId("give").x+20,y:byId("give").y};}
+  cls="edge"+(hi.indexOf(i)>=0?(i===4||i===5?" hot":" done"):"");
+  s.push('<line class="'+cls+'" x1="'+f.x+'" y1="'+f.y+'" x2="'+t.x+'" y2="'+t.y+'"/>');
+  s.push('<text class="elabel" x="'+((f.x+t.x)/2+2)+'" y="'+((f.y+t.y)/2-3)+'">'+e.l+'</text>');});
+ N.forEach(function(n){var cls="box";
+  E.forEach(function(e,i){if(hi.indexOf(i)>=0&&(e.f===n.id||e.t===n.id)){cls=i===4||i===5?"box hot":"box done";}});
+  s.push('<g class="'+cls+'"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"/>'+
+   '<text x="'+(n.x+7)+'" y="'+(n.y+26)+'">'+n.t+'</text></g>');});
+ s.push('</svg>');document.getElementById("chart").innerHTML=s.join("");document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===4;
+}
+var T=[
+ ["① 操作返回错误","存储操作失败后，调用方拿到 Err(e)。这一步退避器还没有参与——它只在被告知要重试时才计算等待。"],
+ ["② 判断可恢复性","文件头范式先查 e.is_recoverable()。可恢复才走 next()；不可恢复直接返回错误，不进入退避。"],
+ ["③ 计算等待时长","next() 按 elapsed × 吞吐/余量 × 随机比率算 Duration；next_capped(max) 再把单次等待截到 max（复制模式为 10 秒）。"],
+ ["④ 调用方检查上限","Garbage::load 用三次计数，GC 删除用 600 秒总截止。未超限就 sleep 后重试——退避器本身不知道这些上限。"],
+ ["⑤ 超限则放弃","重试次数超限或总时长超 600 秒，返回 Err。有限重试让失败可观测；配合令牌世代校验，上层可以安全重启整轮任务。"]
+];
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}});
+document.getElementById("next").addEventListener("click",function(){if(cur<4){cur++;draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}});
+document.getElementById("total").textContent="5";
+draw();document.getElementById("explain").innerHTML='<div class="t">'+T[0][0]+'</div>'+T[0][1];
+window.__viz={steps:5,go:function(i){cur=Math.max(0,Math.min(4,i));draw();document.getElementById("explain").innerHTML='<div class="t">'+T[cur][0]+'</div>'+T[cur][1];}};
+</script>
+</body>
+</html>
