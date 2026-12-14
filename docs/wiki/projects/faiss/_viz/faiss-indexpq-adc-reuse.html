@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全表 ADC 扫描中距离表的复用轨迹</title>
+<!-- viz: project=faiss feature=indexpq-flat-pq
+     source: faiss/impl/ProductQuantizer.cpp#compute_distance_table
+     source: faiss/impl/ProductQuantizer.cpp#pq_knn_search_with_tables
+     source: faiss/utils/Heap.h#float_maxheap_array_t
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--table:#cfe8de;--code:#b8dcce;--heap:#f0d9a8;--hot:#e8b04b}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .bar{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  button{border:1px solid #b8ccc6;background:var(--paper);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:11.5px;color:var(--ink)}
+  button.on{background:#cfe8de;border-color:#7ab89f;font-weight:700}
+  .cols{display:flex;gap:12px;flex-wrap:wrap}
+  .box{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;flex:1;min-width:260px}
+  .box h3{font-size:12px;margin:0 0 8px;color:#14705a}
+  .tbl{display:grid;grid-template-columns:repeat(8,1fr);gap:2px;font-size:9px;text-align:center}
+  .tbl div{padding:3px 0;background:var(--table);border-radius:2px}
+  .tbl div.hi{background:var(--hot);outline:1px solid #b9781f}
+  .codes{display:flex;flex-direction:column;gap:3px;max-height:150px;overflow:hidden}
+  .code{display:flex;gap:2px;padding:3px;border-radius:4px}
+  .code.on{background:var(--hot)}.code.off{opacity:.5}
+  .code span{width:22px;text-align:center;font-size:9px;background:var(--code);border-radius:2px}
+  .heap{display:flex;gap:3px;align-items:flex-end;height:54px;margin-top:6px}
+  .heap i{flex:1;background:var(--heap);border:1px solid #c9a24a;border-radius:3px 3px 0 0;display:block}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 13px;min-height:58px;margin-top:12px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .m{color:var(--muted);font-size:11px;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>ADC 全表扫描：表算一次，扫全库只查表累加</h2>
+<div class="sub">M=8 段、ksub=16 档（示意，真实常用 256 档）。逐步看距离表何时生成、扫码时如何被反复复用、堆如何只留 TopK。</div>
+<div class="bar" id="bar"></div>
+<div class="cols">
+  <div class="box"><h3>① 查询距离表 M×ksub（一次算好，反复读）</h3><div class="tbl" id="tbl"></div></div>
+  <div class="box"><h3>② codes 全表（顺序扫，只读）</h3><div class="codes" id="codes"></div></div>
+  <div class="box"><h3>③ TopK 最大堆（唯一被写）</h3><div class="heap" id="heap"></div><div class="m" id="heapInfo" style="font-size:10px;color:#728182"></div></div>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var M=8,K=16,NC=24,KEEP=4,step=0;
+var steps=[
+ "建表：对每段每档算查询到子中心的距离",
+ "扫第 1 条：取每段字节、查表累加 M 次",
+ "扫第 2 条：表原封不动，再查 M 次",
+ "扫到第 12 条：堆里只保留最优 KEEP 个",
+ "扫完 NC 条：ncode += n*ntotal，全表代价"
+];
+var bar=document.getElementById("bar");
+steps.forEach(function(s,i){var b=document.createElement("button");b.textContent=(i+1)+"";b.title=s;b.onclick=function(){step=i;render();};bar.appendChild(b);});
+var tbl=document.getElementById("tbl"),codes=document.getElementById("codes"),heap=document.getElementById("heap"),detail=document.getElementById("detail");
+for(var m=0;m<M;m++)for(var c=0;c<K;c++){var d=document.createElement("div");d.textContent=".";d.dataset.m=m;d.dataset.c=c;tbl.appendChild(d);}
+for(var i=0;i<NC;i++){var row=document.createElement("div");row.className="code";for(var m=0;m<M;m++){var s=document.createElement("span");s.textContent=(m*5+i*3)%K;row.appendChild(s);}codes.appendChild(row);}
+function codeOf(i,m){return (m*5+i*3)%K;}
+function render(){
+  Array.prototype.forEach.call(bar.children,function(b,i){b.className=i===step?"on":"";});
+  var built=step>=0, scanned=step===0?0:(step===1?1:(step===2?2:(step===3?12:NC)));
+  Array.prototype.forEach.call(tbl.children,function(d){
+    var m=+d.dataset.m,c=+d.dataset.c;
+    d.textContent=built?((c*3+m*2)%97+"").padStart(2,"0"):"·";
+    d.className=(step>=1&&scanned>0&&c===codeOf(Math.min(scanned,NC)-1,m))?"hi":"";
+  });
+  Array.prototype.forEach.call(codes.children,function(r,i){r.className=i<scanned?"on":"off";});
+  heap.innerHTML="";var shown=Math.min(scanned,KEEP);
+  for(var h=0;h<KEEP;h++){var bar2=document.createElement("i");bar2.style.height=(h<shown?(12+((h*17+step*5)%40)):4)+"px";heap.appendChild(bar2);}
+  document.getElementById("heapInfo").textContent="堆内 "+shown+" / "+KEEP+" 个候选";
+  var t=[
+    "算一张 M×ksub 表：成本 M*ksub*dsub 次运算，一次查询只付一次。",
+    "扫第 1 条码：第 m 字节给子中心编号，查表 t[m][编号] 累加 M 次，不解码 128 维。",
+    "扫第 2 条码：距离表完全不变，仍是那张 8×16 的表——这就是复用。",
+    "扫到第 12 条：每条只更新一次堆顶，堆里始终只留最优的 "+KEEP+" 个。",
+    "扫完 "+NC+" 条：nq +1、ncode +="+NC+"。全表扫描，没有任何剪枝，但每条只有查表加法。"
+  ][step];
+  detail.innerHTML='<span class="k">步骤 '+(step+1)+' / '+steps.length+'</span><div class="m">scanned = '+scanned+' / '+NC+' codes · table reusable = '+built+'</div><div>'+t+'</div>';
+}
+render();
+window.__viz={name:"faiss-indexpq-adc-reuse",M:M,ksub:K,ncodes:NC,steps:steps,tableBuilt:true,current:step};
+</script>
+</body>
+</html>

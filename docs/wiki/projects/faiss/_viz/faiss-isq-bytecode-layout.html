@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SQ 字节码按维平铺的数组布局</title>
+<!-- viz: project=faiss feature=sq-index-flat-scan
+     source: faiss/IndexScalarQuantizer.cpp#sa_encode
+     source: faiss/impl/ScalarQuantizer.cpp#compute_codes
+     source: faiss/IndexFlatCodes.cpp#ntotal
+     kind: array-segments
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--b8:#cfe8de;--b4:#e8b04b;--hot:#f0a04b}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .bar{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  button{border:1px solid #b8ccc6;background:var(--paper);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:11.5px;color:var(--ink)}
+  button.on{background:#cfe8de;border-color:#7ab89f;font-weight:700}
+  .row{display:flex;gap:2px;margin-bottom:5px;align-items:center}
+  .lab{width:52px;font-size:10px;color:var(--muted);text-align:right;padding-right:6px}
+  .cell{height:34px;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;border-radius:3px;cursor:pointer;font-size:10px;transition:background .12s}
+  .cell.q8{background:var(--b8)}.cell.q4{background:var(--b4)}
+  .cell.half{position:relative;overflow:hidden}
+  .cell.half::after{content:"";position:absolute;left:50%;top:0;bottom:0;border-left:1px dashed #a56f22}
+  .cell.hot{outline:2px solid #c25b17;outline-offset:-2px;z-index:2}
+  .meta{font-size:9px;color:#5d716e}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 13px;min-height:62px;margin-top:12px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .m{color:var(--muted);font-size:11px;font-family:Consolas,monospace}
+  .note{font-size:11px;color:#8a9a98;margin-top:10px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>SQ 字节码：每一维一个档号，紧挨着排成一行</h2>
+<div class="sub">d=8 的一条向量。切到 4 位看两个档号如何挤进一个字节；点格子看它对应的维度与档号。</div>
+<div class="bar" id="bar"></div>
+<div id="rows"></div>
+<div class="detail" id="detail"></div>
+<div class="note">8 位：<code>codes[i*d + j]</code> 直接是第 j 维档号，一字节一档。4 位：<code>codes[i*(d+1)/2 + j/2]</code> 的高/低 4 位分别是第 j、j+1 维档号。两种布局都让「取第 j 维档号」成为 O(1)。</div>
+<script>
+var d=8,step=0,steps=["QT_8bit：每维一字节","QT_4bit：两维挤一字节","QT_6bit：位打包跨字节"];
+var bar=document.getElementById("bar"),rows=document.getElementById("rows"),detail=document.getElementById("detail");
+steps.forEach(function(s,i){var b=document.createElement("button");b.textContent=(i+1)+" · "+s;b.onclick=function(){step=i;render();};bar.appendChild(b);});
+function show(j,val){var bits=[8,4,6][step],size=step===0?d:(step===1?(d+1)/2:Math.ceil(d*6/8));
+  detail.innerHTML='<span class="k">第 '+j+' 维</span><div class="m">档号 '+val+' · '+bits+' 位 · 该维 '+Math.pow(2,bits)+' 档</div><div>代表值由 <code>vmin + (c+0.5)*vdiff/2^'+bits+'</code> 还原。查表距离与解码重构共用这个中点定义——近似距离与重构向量自洽。</div>';}
+function render(){
+  Array.prototype.forEach.call(bar.children,function(b,i){b.className=i===step?"on":"";});
+  rows.innerHTML="";
+  var cells=step===0?d:(step===1?d/2:Math.ceil(d*6/8));
+  for(var i=0;i<2;i++){
+    var r=document.createElement("div");r.className="row";var lab=document.createElement("div");lab.className="lab";lab.textContent="向量"+i;r.appendChild(lab);
+    for(var c=0;c<cells;c++){
+      var el=document.createElement("div");el.className="cell "+(step===0?"q8":"q4")+(step>0&&c%2===0?" half":"");
+      var txt=step===0?((c*37+i*11)%256):step===1?(((c*7+i*3)%16)+"|"+((c*13+i*5)%16)):(((c*29+i*17)%64));
+      el.innerHTML='<span>'+txt+'</span><span class="meta">'+(step===0?"维"+c:step===1?"维"+c*2+"-"+ (c*2+1):"字节"+c)+'</span>';
+      (function(j,t){var v=step===0?t:step===1?parseInt(t.split("|")[0]):t;el.onclick=function(){show(j,v);};})(c,txt);
+      r.appendChild(el);
+    }
+    rows.appendChild(r);
+  }
+  var size=step===0?d:step===1?(d+1)/2:Math.ceil(d*6/8);
+  detail.innerHTML='<span class="k">'+steps[step]+'</span><div class="m">d=8 · code_size='+size+' B · 两条向量共 '+(2*size)+' B</div><div>码长由 qtype 决定；<code>IndexFlatCodes::add</code> 先把 codes resize 到 ntotal*code_size，再由 sa_encode 逐行写入。点格子看它装什么。</div>';
+}
+render();
+window.__viz={name:"faiss-isq-bytecode-layout",d:d,step:step,steps:steps,codeSizes:[d,(d+1)/2,Math.ceil(d*6/8)]};
+</script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>贪心编码逐层选码减残差的推进过程</title>
+<!-- viz: project=faiss feature=additive-quantizer-framework
+     source: faiss/impl/ResidualQuantizer.cpp#train
+     source: faiss/impl/ResidualQuantizer.cpp#beam_search_encode_step
+     source: faiss/impl/ResidualQuantizer.h#max_beam_size
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--res:#e8b04b;--code:#cfe8de;--done:#a2cfbc}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .bar{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  button{border:1px solid #b8ccc6;background:var(--paper);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:11.5px;color:var(--ink)}
+  button.on{background:#cfe8de;border-color:#7ab89f;font-weight:700}
+  .machine{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
+  .bay{flex:1;min-width:260px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px}
+  .bay h3{font-size:11.5px;margin:0 0 8px;color:#14705a}
+  .resid{display:flex;gap:3px;height:50px;align-items:flex-end}
+  .resid i{flex:1;border-radius:2px 2px 0 0;background:var(--res);transition:height .2s}
+  .codes{display:flex;gap:5px;margin-top:10px;flex-wrap:wrap}
+  .codes span{background:var(--code);border-radius:4px;padding:3px 7px;font-size:10px;font-family:Consolas,monospace}
+  .codes span.new{background:var(--done);outline:1px solid #5a9c82}
+  .st{font-size:10px;color:var(--muted);margin-top:6px;font-family:Consolas,monospace}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 13px;min-height:62px;margin-top:12px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .m{color:var(--muted);font-size:11px;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>残差量化的贪心编码：每层只处理当前残差</h2>
+<div class="sub">d=8、M=3、max_beam_size=1（贪心）。逐步看每层选码本向量、减残差、推进到下一层。</div>
+<div class="bar" id="bar"></div>
+<div class="machine">
+  <div class="bay"><h3>当前残差 r_m（黄色柱=残余误差）</h3><div class="resid" id="resid"></div><div class="st" id="residSt"></div></div>
+  <div class="bay"><h3>已选码字序列</h3><div class="codes" id="codes"></div><div class="st" id="codeSt"></div></div>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var steps=["初始化：残差 = 原向量，码字序列为空","第 0 层：在 C0 里选最近码字 i0","减掉 C0[i0]：残差变小","第 1、2 层：继续选码、减残差","编码完成：三层码字打包进 code_size 字节"];
+var bar=document.getElementById("bar"),resid=document.getElementById("resid"),codes=document.getElementById("codes"),detail=document.getElementById("detail"),step=0;
+steps.forEach(function(s,i){var b=document.createElement("button");b.textContent=(i+1)+"";b.title=s;b.onclick=function(){step=i;render();};bar.appendChild(b);});
+for(var j=0;j<8;j++){var e=document.createElement("i");resid.appendChild(e);}
+var profiles=[[40,35,38,42,36,39,41,37],[15,12,14,11,13,16,12,14],[6,4,5,7,3,5,4,6],[2,1,2,1,2,1,1,2],[2,1,2,1,2,1,1,2]];
+function render(){
+  Array.prototype.forEach.call(bar.children,function(b,i){b.className=i===step?"on":"";});
+  Array.prototype.forEach.call(resid.children,function(e,j){e.style.height=profiles[step][j]+"px";});
+  codes.innerHTML="";var selected=Math.min(step-1,3);
+  var names=["C0[i0]","C1[i1]","C2[i2]"];
+  for(var i=0;i<selected;i++){var s=document.createElement("span");s.className=i===selected-1?"new":"";s.textContent=names[i];codes.appendChild(s);}
+  if(codes.children.length===0){codes.innerHTML='<span style="background:#eee">（空）</span>';}
+  document.getElementById("residSt").textContent="step "+step+" · 残差范数逐渐下降";
+  document.getElementById("codeSt").textContent="已选 "+selected+" / 3 层 · 每层只处理当前残差";
+  var t=["residuals 初始化为训练向量；码字数组为空。beam=1 表示每层只保一个候选。",
+         "第 0 层对当前残差跑 k-means，选最近的 C0[i0]（贪心：只看当前最优）。",
+         "残差 = 原向量 − C0[i0]；把新残差交给第 1 层。选错的码字会影响后续所有层——这是贪心的局部最优风险。",
+         "第 1、2 层重复同样动作；每层残差更小，各层 nbits 可不同（这里 8/4/4）。",
+         "pack_codes 用 BitstringWriter 按 8/4/4 位把三个码字写进 2 字节。解码时逐层取码本向量累加还原近似。"];
+  detail.innerHTML='<span class="k">步骤 '+(step+1)+' / 5</span><div class="m">beam_size=1 · 选中的层 '+selected+' / 3</div><div>'+t[step]+'</div>';
+}
+render();
+window.__viz={name:"faiss-aq-greedy-beam-steps",steps:steps,current:step,maxBeamSize:1,nbits:[8,4,4]};
+</script>
+</body>
+</html>

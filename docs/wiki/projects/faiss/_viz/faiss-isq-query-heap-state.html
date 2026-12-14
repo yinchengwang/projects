@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>搜索时距离表、候选堆与库码的状态</title>
+<!-- viz: project=faiss feature=sq-index-flat-scan
+     source: faiss/IndexScalarQuantizer.cpp#scan_codes
+     source: faiss/impl/ScalarQuantizer.h#SQDistanceComputer
+     source: faiss/utils/Heap.h#maxheap_heapify
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--lut:#cfe8de;--code:#d9e7f2;--heap:#f0d9a8;--hot:#e8b04b}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .bar{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  button{border:1px solid #b8ccc6;background:var(--paper);border-radius:6px;padding:5px 10px;cursor:pointer;font-size:11.5px;color:var(--ink)}
+  button.on{background:#cfe8de;border-color:#7ab89f;font-weight:700}
+  .cols{display:flex;gap:12px;flex-wrap:wrap}
+  .card{flex:1;min-width:250px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .card h3{font-size:12px;margin:0 0 6px;color:#14705a}
+  .card .st{font-size:10px;color:var(--muted);margin-bottom:8px}
+  .lut{display:grid;grid-template-columns:repeat(8,1fr);gap:2px}
+  .lut div{background:var(--lut);font-size:8.5px;text-align:center;padding:3px 0;border-radius:2px}
+  .lut div.hi{background:var(--hot)}
+  .codes{display:flex;flex-direction:column;gap:2px;max-height:124px;overflow:hidden}
+  .codes div{display:flex;gap:2px;padding:2px;border-radius:3px}
+  .codes div.on{background:var(--hot)}.codes div.off{opacity:.45}
+  .codes span{width:19px;text-align:center;background:var(--code);font-size:8px;border-radius:2px}
+  .heap{display:flex;align-items:flex-end;gap:3px;height:70px}
+  .heap i{flex:1;background:var(--heap);border:1px solid #c9a24a;border-radius:3px 3px 0 0}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 13px;min-height:58px;margin-top:12px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .m{color:var(--muted);font-size:11px;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>一次搜索里三块状态：表写一次、堆反复改、码只读</h2>
+<div class="sub">d=8、8 位、256 档（示意用 8 档格）。逐步看距离表何时生成、库码如何被扫、堆如何只留 TopK。</div>
+<div class="bar" id="bar"></div>
+<div class="cols">
+  <div class="card"><h3>① 查询距离表 d×档</h3><div class="st" id="lutSt">未建</div><div class="lut" id="lut"></div></div>
+  <div class="card"><h3>② codes 全库（只读，顺序扫）</h3><div class="st" id="codeSt"></div><div class="codes" id="codes"></div></div>
+  <div class="card"><h3>③ TopK 堆（唯一被写）</h3><div class="st" id="heapSt"></div><div class="heap" id="heap"></div></div>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var d=8,K=8,NC=20,KEEP=4,step=0;
+var steps=["入口守卫：k、is_trained、度量","set_query：建 d×档 距离表","scan_codes 第 1 码：逐维查表累加","扫到第 10 码：堆只留最优 KEEP 个","扫完 reorder：输出有序 TopK"];
+var bar=document.getElementById("bar"),lut=document.getElementById("lut"),codes=document.getElementById("codes"),heap=document.getElementById("heap"),detail=document.getElementById("detail");
+steps.forEach(function(s,i){var b=document.createElement("button");b.textContent=(i+1)+"";b.title=s;b.onclick=function(){step=i;render();};bar.appendChild(b);});
+for(var j=0;j<d;j++)for(var c=0;c<K;c++){var e=document.createElement("div");e.textContent="·";e.dataset.j=j;e.dataset.c=c;lut.appendChild(e);}
+for(var i=0;i<NC;i++){var r=document.createElement("div");for(var j=0;j<d;j++){var s=document.createElement("span");s.textContent=(j*3+i*5)%K;r.appendChild(s);}codes.appendChild(r);}
+function codeVal(i,j){return (j*3+i*5)%K;}
+function render(){
+  Array.prototype.forEach.call(bar.children,function(b,i){b.className=i===step?"on":"";});
+  var tableBuilt=step>=1,scanned=step<=1?0:(step===2?1:(step===3?10:NC));
+  Array.prototype.forEach.call(lut.children,function(e){var j=+e.dataset.j,c=+e.dataset.c;e.textContent=tableBuilt?String((c*11+j*7)%97).padStart(2,"0"):"·";e.className=(step>=2&&scanned>0&&c===codeVal(scanned-1,j))?"hi":"";});
+  Array.prototype.forEach.call(codes.children,function(r,i){r.className=i<scanned?"on":"off";});
+  heap.innerHTML="";var shown=Math.min(scanned,KEEP);
+  for(var h=0;h<KEEP;h++){var b=document.createElement("i");b.style.height=(h<shown?14+((h*13+step*7)%42):4)+"px";heap.appendChild(b);}
+  document.getElementById("lutSt").textContent=tableBuilt?"已建：一次写，全程只读":"未建（入口守卫刚过）";
+  document.getElementById("codeSt").textContent="已扫 "+scanned+" / "+NC+" 条 · 只读";
+  document.getElementById("heapSt").textContent="堆内 "+shown+" / "+KEEP+" 候选 · 反复写";
+  var t=["k>0、is_trained、度量∈{L2,IP} 三道守卫在并行区之前，失败不启动线程。",
+         "set_query 为每条查询算一张 d×档表：成本 d*2^bits，一次查询只付一次。",
+         "第 1 条码：第 j 维取档号 c，查表 t[j][c] 累加 d 次，得到近似距离，不解码。",
+         "扫到第 10 条：每条最多触发一次 heap_replace_top，堆里始终只留最优的 "+KEEP+" 个。",
+         "reorder 把堆整理成有序结果。距离表、sq.trained、codes 全程未被改动。"];
+  detail.innerHTML='<span class="k">步骤 '+(step+1)+' / '+steps.length+'</span><div class="m">scanned='+scanned+'/'+NC+' · table='+tableBuilt+' · heapWrites≤'+scanned+'</div><div>'+t[step]+'</div>';
+}
+render();
+window.__viz={name:"faiss-isq-query-heap-state",d:d,steps:steps,current:step,ncodes:NC,keep:KEEP};
+</script>
+</body>
+</html>
