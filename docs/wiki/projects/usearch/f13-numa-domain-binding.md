@@ -137,7 +137,7 @@ USearch 的做法是在**分配时**就把这件事定下来：`forkunion_alloca
 
 ### 第八步：缓存字节也从拓扑来
 
-`smallest_cache_bytes_per_core(topology)` 遍历所有计算域，取各域声明的最小每核缓存字节数。`cache_bytes` 为零时，进而决定 hub 数与邻域容量。缓存大小与域绑定一起来自同一次拓扑采集，避免「页在本地但算法按另一台机器的缓存 sizing」。
+`smallest_cache_bytes_per_core(topology)` 遍历所有计算域，取各域声明的最小每核缓存字节数。`cache_bytes` 为零时，分片索引拿执行器的这个值作为每核缓存预算，进而决定 hub 数与邻域容量。缓存大小与域绑定一起来自同一次拓扑采集，避免「页在本地但算法按另一台机器的缓存 sizing」。
 
 ### 第九步：重分片按域排名
 

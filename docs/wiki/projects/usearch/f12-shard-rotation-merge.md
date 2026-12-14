@@ -94,13 +94,13 @@ USearch 给出的答案藏在 `ram_indexes` 里：它是「一组同构分片当
 
 ### `insert_plan_t` 与四张表
 
-`ram_indexes::insert_plan_t` 持有 `claims_`（每片容量声明）、`ranges_`（每片被发放的 ID 区间）、`executor_claim_`（执行器独占）、`batch_split_`、已放置行数 `inserted_entries_` 与遥测 `spent_`。`finish` 里 `await_turn_` 按片顺序等轮、`publish_keys_` 填键表，若批跨多片则先 `begin_commit()` 再逐片 `publish_()`，最后 `end_commit()`。注意 `finish` 里 `touched_shards` 只统计非空区间——批只落单片时不需要提交括号。
+`insert_plan_t` 持有 `claims_`（每片容量声明）、`ranges_`（每片被发放的 ID 区间）、`executor_claim_`（执行器独占）、`batch_split_`、已放置行数 `inserted_entries_` 与遥测 `spent_`。`finish` 里 `await_turn_` 按片顺序等轮、`publish_keys_` 填键表，若批跨多片则先 `begin_commit()` 再逐片 `publish_()`，最后 `end_commit()`。注意 `finish` 里 `touched_shards` 只统计非空区间——批只落单片时不需要提交括号。
 
 ## 怎么实现的
 
 ### 第一步：构造与放片
 
-`ram_indexes` 构造时只记下几何与距离核，`shards_` 是空的。调用方按内存域逐个 `emplace(memory_domain)`：`build_(memory_domain)` 用 `forkunion_allocator_t{memory_domain}` 建一个空分片，再交给 `shard_set::emplace`。塔复核分片的 `kernel()` 与 `geometry()` 与自己的一致，否则 `config_mismatch_k`。分片可以共享同一个内存域——每片是图的一个切片而不是副本。
+`ram_indexes` 构造时只记下几何与距离核，`shards_` 是空的。调用方按内存域逐个 `emplace(memory_domain)`：`build_(memory_domain)` 用 `forkunion_allocator_t{memory_domain}` 建一个空分片，再交给分片集的 `emplace`。塔复核分片的 `kernel()` 与 `geometry()` 与自己的一致，否则 `config_mismatch_k`。分片可以共享同一个内存域——每片是图的一个切片而不是副本。
 
 ### 第二步：绑定每片容量
 
@@ -184,7 +184,7 @@ USearch 给出的答案藏在 `ram_indexes` 里：它是「一组同构分片当
 
 第 8 步是重要细节：批只落 B 一片时，`touched_shards == 1`，`finish` 不调 `begin_commit` / `end_commit`。单片的可见性由 B 自己的水印一次发布保证，跨片括号只在真正跨片时才需要。这里的「批」是可见性单位，不是调度单位：同一个批里的行被多线程 `drain_in_order_` 并行放置，但按行号升序领取 ID，所以相邻行大概率落在相邻分片上，游走时能读到同一批里已经接好的前序行。
 
-再设查询 `search(q, k=3)`。读者先 `snapshot_` 得 `[2,5]`；A 的 `walk_` 返回局部榜单 `[a4(d=0.10), a0(d=0.30)]`（A 只有 2 个可见节点），B 返回 `[b3(0.05), b1(0.20), b2(0.40)]`。归并时先把 B 的结果按 `lower_bound` 插入：`b3` 在 0，`b1` 在 1，`b2` 在 2；再插 A 的 `a4(0.10)`，它落在 `b3` 与 `b1` 之间，榜单变 `[b3, a4, b1]`，`b2` 被挤出；`a0(0.30)` 比当前最差 `b1(0.20)` 还远，`lower_bound` 返回容量上限，直接 `break`。最终返回的键是翻译后的调用方键，不是 `b3`、`a4` 这种片内 ID。
+再设查询 `search(q, k=3)`。读者先 `snapshot_` 得 `[2,5]`；A 的 `walk_` 返回局部榜单 a4(d=0.10)、a0(d=0.30)（A 只有 2 个可见节点），B 返回 b3(0.05)、b1(0.20)、b2(0.40)。归并时先把 B 的结果按 `lower_bound` 插入：b3 落在位置 0，b1 落在 1，b2 落在 2；再插 A 的 a4(0.10)，它落在 b3 与 b1 之间，榜单变成 b3、a4、b1，b2 被挤出；a0(0.30) 比当前最差 b1(0.20) 还远，`lower_bound` 返回容量上限，直接 `break`。最终返回的键是翻译后的调用方键，不是 a4、b3 这种片内节点别名。
 
 这个例子里有一点容易忽略：B 的结果先被插进榜单，A 的结果后插，但顺序不影响最终结果——`merge_search_results` 每次都按距离找插入点，谁先谁后只是 `memmove` 的次数不同。真正依赖顺序的是「局部结果必须升序」：`lower_bound` 与 `break` 都建立在这个前提上。分片内的 `walk_` 用 best-first 收敛，结果数组正是升序的，所以归并可以简单到一次线性扫描加二分定位。
 
