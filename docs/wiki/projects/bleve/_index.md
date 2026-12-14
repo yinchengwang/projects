@@ -102,6 +102,7 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 - **v2 新增**：[`f07-cjk-tokenization.md`](f07-cjk-tokenization.md) —— 中文与 CJK 分词：单字切分 + bigram 环形滑窗、偏移还原与 output_unigram 体积/召回取舍
 - **v2 新增**：[`f08-stop-stem-synonym.md`](f08-stop-stem-synonym.md) —— 停用词、词干与同义词：en 过滤链顺序、porter/plural 两条归约路径与查询期同义词扩展
 - **v2 新增**：[`f09-upsidedown-row-codec.md`](f09-upsidedown-row-codec.md) —— Upsidedown 行式倒排编码：七种行布局、(term,doc) 键空间、backindex 对账与字典 merge 计数
+- **v2 新增**：[`f10-kvstore-pluggable-backends.md`](f10-kvstore-pluggable-backends.md) —— KV Store 可插拔后端：注册表装配、boltdb/leveldb/moss/gtreap 四种语义与批量提交
 
 ## 关键取舍
 

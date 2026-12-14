@@ -86,9 +86,25 @@ refs:
 
 后端配置存在 `index_meta.json` 里，随索引持久化。重建索引时用同一份配置打开同一个后端。`boltdb.New` 从 config 读 `path`、`bucket`、`nosync`、`fillPercent`、`read_only`、`initialMmapSize`；`moss.New` 读 `mossCollectionOptions`（一个 JSON 对象）、`mossCollectionOptionsName`（指向 `RegistryCollectionOptions` 里的预设）、`mossLowerLevelStoreName` 与 `mossLowerLevelMaxBatchSize`。配置可以嵌套——moss 的下层存储本身也是按名注册的 `KVStore`，`lower.go` 再查一次注册表。这种「后端套后端」组合让内存缓存 + 持久化落盘的混合形态不用写新代码。
 
+### 写路径与读路径各自只用一个对象
+
+倒排代码里没有一个变量叫「boltdb」或「leveldb」。写侧只有一个 `store.KVWriter`，由 `udc.store.Writer()` 返回；读侧只有一个 `store.KVReader`，由 `udc.store.Reader()` 返回。前者负责开批、填操作、提交；后者负责 `Get`、`PrefixIterator`、`Close`。`batchRows` 接收的 writer 参数是从 `UpsideDownCouch.Batch` 一路传下来的，中间没有任何类型断言——直到 `ExecuteBatch` 内部，后端才把 `KVBatch` 断言回自己的具体类型（boltdb 断言成 `*store.EmulatedBatch`，goleveldb 断言成 `*Batch`，moss 断言成 `*Batch`）。断言失败返回 `wrong type of batch`，这是接口边界上唯一一处运行时类型 Checks——它保证传进来的批确实是同一后端造出来的。
+
+### EmulatedBatch 与 EmulatedMerge 的分工
+
+`upsidedown_store_api` 提供两个通用辅助：`NewEmulatedBatch(mo)` 把 Set/Delete 收进 `Ops` 切片、把 Merge 收进一个 `EmulatedMerge`；后者按 key 把多个 operand 聚成 `map[string][][]byte`。boltdb 与 gtreap 的 Writer 直接用 `NewEmulatedBatch`，goleveldb 与 moss 的 Batch 里则嵌一个 `EmulatedMerge`，但 Set/Delete 走后端原生批。分工规则很清楚：**后端有原生批就用原生批存 Set/Delete，没有就用通用 Ops 切片；merge 几乎都先模拟收集，除非后端自己有 merge 通道**。moss 的 `AllocMerge` 是唯一的例外——它把模拟收集到的 operand 逐个转成原生 merge 调用，但收集这一步仍复用 `EmulatedMerge`。
+
 ### 两个默认值
 
 `Config` 提供 `DefaultKVStore` 与 `DefaultMemKVStore` 两个默认名，测试里分别对应 file 与 mem 两条路径。用户用 `NewUsing(path, mapping, indexType, kvstore, kvconfig)` 显式指定后端名；`New(path, mapping)` 走默认。后端名一旦写进元数据，打开索引时就从元数据读回，不是每次都让用户传——这保证了「建索引时选的存储， reopen 时还是同一个」。
+
+### 接口为什么这么窄
+
+`KVStore` 只暴露 `Get`/`Set`/`Delete`/`Merge`/`NewBatchEx`/`ExecuteBatch`/`Reader`/`Writer` 这些动词，没有事务嵌套、没有范围扫描、没有二级索引。倒排索引真正需要的就是「按键写字节、按键读字节、批量提交、词典计数做加法」——接口窄到刚好覆盖这些需求，不多一分。好处是四个后端都用极少代码就能接入：gtreap 只要一把锁加一棵 treap，moss 直接把原生集合包一层。代价是任何需要新能力的场景（比如按前缀批量删除）都得绕道：索引层要么把它表达成多次单键 Delete，要么给接口加方法——而加方法意味着四个后端都要补实现。这个取舍把复杂度压在「接口稳定」上，宁可让个别操作笨一点，也不让后端实现膨胀。
+
+### 一个批次的结构
+
+`KVBatch` 里的操作不是对象数组，而是编进共用字节缓冲的键值对序列：每个 Set 是一条 `key bytes → value bytes`，每条 Merge 是一个 `key → operand`，Delete 只需 key。`NewBatchEx` 拿到的 `KVBatchOptions` 提前告知总字节数与各类操作数量，让后端能在真正写入前一次性分配好缓冲与原生批。这个设计意味着索引层与后端之间传递的是「已经序列化好的字节」，而不是待序列化的对象——键值编码只做一次，四个后端拿到的是同一份字节流。代价是后端无法理解值的语义（它看到的是不透明的 `[]byte`），这也正是 merge 算子必须由索引注入的原因：只有索引知道某个键的值该怎么加。
 
 ## 怎么实现的
 
@@ -124,6 +140,14 @@ refs:
 
 `boltdb.Store` 额外提供 `Compact()`/`CompactWithBatchSize(batchSize)`：循环扫 `'d'` 前缀的词典行，把值为 `{0}` 的项删掉，每批最多 batchSize 个，直到某一批一个都没删。这是 issue #374 的 workaround——词典计数减到 0 后行留着会积累垃圾。这个能力不在 KVStore 通用契约里，是 boltdb 实现额外暴露的；索引层不依赖它，运维可以单独调。goleveldb 也有自己的 `Compact`，语义类似但批次不同——「通用接口 + 后端专属逃生舱」在这里体现得很清楚。
 
+### 组合：moss 套一个下层后端
+
+`moss.New` 里有一段「后端套后端」的组合逻辑：若配置给了 `mossLowerLevelStoreName`，且 `options.LowerLevelInit`/`LowerLevelUpdate` 都为空，就调 `lower.go` 的 `initLowerLevelStore`——它再次用 `registry.KVStoreConstructorByName(name)` 查注册表，构造一个真实的 KVStore 作为 moss 的下层，再把它的 Init/Update 回调填进 moss options，`maxBatchSize` 控制往下刷的批大小。`LowerLevelStore()` 把这个下层存储暴露出来供统计与诊断。结果是「内存集合 + 持久化落盘」的混合形态不用写新后端代码——只要注册表里已有可用的持久化实现。moss 的 `mossAbortCloseEnabled` 还允许 Close 时以 Abort 模式关掉下层，用于异常退出测试。
+
+### 一次装配的完整调用链
+
+从用户调用看：用户传 store name 给 `NewUsing` → `newIndexUsing` 把名字写进 `indexMeta` → `indexTypeConstructor` 造出 `UpsideDownCouch` → `Open()` 用 `KVStoreConstructorByName` 查构造器 → 构造器用 `mo` 与 config 造出具体 Store → `Reader()` 读 VersionKey 判断新老索引 → 老索引 `loadSchema`，新索引写初始行。整个链条里，store name 只出现在用户入参与元数据里，倒排代码从不接触它。这正是「换存储不改业务代码」在调用链上的落点。
+
 <figure class="wiki-viz" data-viz="bleve-kvstore-restart-diff" data-kind="state-diff" data-title="持久化后端与内存后端在重启后的索引可见性：gtreap 重启即空"></figure>
 
 ## 一次操作里数据怎么变
@@ -146,6 +170,22 @@ refs:
 ### 内存后端的适用场景
 
 gtreap 与默认 moss 适合单元测试、临时索引、一次性建完就丢的中转场景：启动快、无文件 IO、无需清理磁盘。`NewMemOnly` 走的就是内存后端。生产场景若要求重启可见，就必须选 boltdb/goleveldb 或给 moss 配下层存储——`New` 时写进元数据的后端名决定了 `Open` 时重新构造哪一个。
+
+### 批量写与逐条写的量化差别
+
+假设一批写要落 1,000 行：逐条路径是 1,000 次 `Writer()` 调用、1,000 次 `wb.Set`、1,000 次 `ExecuteBatch`，每次都开事务、写日志、等提交；批量路径只有 1 次 `NewBatchEx`、1,000 次 `Set` 到共用缓冲、1 次 `ExecuteBatch`。对 boltdb 来说，后者意味着一个写事务里连续 Put 1,000 次，页分裂与 freelist 更新在同一事务内完成；对 goleveldb 来说，1,000 条操作进一个 `leveldb.Batch`，一次 `db.Write`；对 moss 来说，一个 `moss.Batch` 原子执行。IO 次数从 O(N) 降到 O(1)，这是 `batchRows` 宁可先做一遍容量预扫描也要用批的根本原因。
+
+### 多索引共享进程时的语义隔离
+
+同一进程可以打开多个索引，各自选不同后端——`registry` 是进程级的构造器表，但 `Store` 实例是每索引一份。boltdb 用一个文件路径锁定一个后端实例，goleveldb 同理；gtreap/moss 是纯内存实例，互不共享。索引层通过 `udc.store` 持有自己的实例，不依赖任何全局变量（除了注册表本身）。这让「一个进程里，索引 A 落盘、索引 B 只存内存」成为可行配置——对 agent 这类同时需要长期记忆与临时会话索引的场景很实用。
+
+### 从选后端到重启恢复的完整链路
+
+把六步连起来看：建索引时 `NewUsing` 把后端名与配置写进 `index_meta.json`；`UpsideDownCouch.Open` 读元数据、查注册表拿构造器、把 `upsideDownMerge` 作为 merge 算子传进去，后端实例就此定型；写入时每批文档先 `NewBatchEx` 申请共用缓冲、编码六条操作、调一次 `ExecuteBatch`；读取时 `Reader()` 拿到的快照屏蔽了并发写；关闭时 `Close()` 由后端决定要不要 fsync；重启后重复第二部，从同一份元数据构造出同一后端，再读 `VersionKey` 判断索引版本。这条链里「后端名」是唯一的持久化工——它一旦写进元数据，后续每次 reopen 都自动复现同一个存储选择，用户不必再传。
+
+### 同一接口下的失败语义差异
+
+四个后端对「批中途失败」的处理并不相同。boltdb 用 `bolt.Tx` 把整批包在一个写事务里，失败 `Rollback`，一批要么全落要么全不落。goleveldb 的 `leveldb.Batch` 是原子写，`db.Write` 失败则整批不生效。moss 的 `ExecuteBatch` 对集合的更新是一次性的，但它默认内存、失败后重启即丢。gtreap 在锁内逐条应用，没有事务概念——若中途 panic，前几条已经改了 treap，不存在回滚。索引层不感知这些差异：它只看到 `ExecuteBatch` 返回 error 与否。对需要严格原子性的调用方，这意味着「换后端」不只是换性能，也换失败语义——这是窄接口刻意隐藏的细节，选后端时得自己清楚。
 
 ## 关键取舍
 
