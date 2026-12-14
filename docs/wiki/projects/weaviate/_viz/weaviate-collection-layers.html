@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Collection 模式到分片与索引的分层</title>
+<!-- viz: project=weaviate feature=collection
+     source: usecases/schema/class.go#AddClass
+     source: adapters/repos/db/index.go#withEachLoadedShard
+     source: usecases/sharding/state.go#InitState
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Collection 模式 → 分片 → 索引：四层</h2>
+<div class="sub">点任一模块看它在哪一层、被谁消费。重点看 L2 到 L1 那条边：它只通向「已加载」的分片。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 上层的改动只能通过日志下发</span>
+  <span class="down">↓ 配置与模式向下流动</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>为什么这四层不能压平</b>：L3 存的是「一条可复制的日志」，L0 存的是「一堆已经落盘的字节」。
+  两者之间必须有人负责把前者翻译成后者，而翻译的代价（要不要唤醒冷分片）正是 L1 那一层存在的理由。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "模式定义与提交", desc: "models.Class、校验、RAFT 日志", boxes: [
+    { id: "model", label: "models.Class", sub: "模式本体",
+      title: "models.Class —— 模式的唯一权威形态",
+      meta: "L3 · 被序列化成 AddClassRequest 提交",
+      body: "十三个字段：集合名、属性列表、集合级向量三件套、命名向量表、倒排/分片/复制/多租户/模块配置。它不是一个内存对象，而是一条日志的载荷。",
+      sym: "entities/models/class.go#Class" },
+    { id: "handler", label: "Handler.AddClass", sub: "补默认值 + 校验",
+      title: "Handler.AddClass —— 补默认值、逐项校验、生成分片状态",
+      meta: "L3 · 唯一入口，先填后验",
+      body: "顺序不能换：先 UppercaseClassName 与 LowercaseAllPropertyNames，再 QualifyForCreate，然后 setNewClassDefaults / setClassDefaults，最后 validateCanAddClass。名字规范化必须先于授权，否则大小写能绕过按名授权。",
+      sym: "usecases/schema/class.go#AddClass" },
+    { id: "parser", label: "Parser.ParseClass", sub: "map → 类型",
+      title: "Parser.ParseClass —— 把 interface{} 解析成类型化配置",
+      meta: "L3 · 提交前的最后一次整形",
+      body: "ShardingConfig 变成 sharding.Config，VectorIndexConfig 变成 hnsw/flat/dynamic/hfresh 各自的 UserConfig。索引类型白名单与「多向量只支持 hnsw 与 hfresh」都在这里判。",
+      sym: "usecases/schema/parser.go#ParseClass" },
+    { id: "initstate", label: "sharding.InitState", sub: "分片状态",
+      title: "sharding.InitState —— 把 DesiredCount 摊成物理与虚拟分片",
+      meta: "L3 · 产出 *sharding.State，与 Class 一起提交",
+      body: "多租户集合留空物理分片表，等租户创建时再填；单租户按 DesiredCount 建物理、按 DesiredCount × VirtualPerPhysical 建虚拟，再把虚拟均分给物理。查询时 murmur3 取 token 落虚拟分片。",
+      sym: "usecases/sharding/state.go#InitState" }
+  ]},
+  { tag: "L2", name: "日志重放与装配", desc: "executor、Migrator、分片状态落地", boxes: [
+    { id: "executor", label: "executor.AddClass", sub: "FSM 回调",
+      title: "executor.AddClass —— 每个节点各自重放",
+      meta: "L2 · 提交成功后各节点都会走到这里",
+      body: "重放不重新校验，因为校验已在 L3 做完且必须保持确定性。它只负责调 Migrator 把模式变成真实的目录与索引。",
+      sym: "usecases/schema/executor.go#AddClass" },
+    { id: "migrator", label: "Migrator.AddClass", sub: "建 Index",
+      title: "Migrator.AddClass —— 用 NewIndex 建出一个集合级 Index",
+      meta: "L2 · 带 classLocks 按集合串行",
+      body: "先查本地是否已注册同名 Index（重复则报错），再按复制因子、多租户、懒加载开关算出 IndexConfig，最后把 Index 放进 db.indices。",
+      sym: "adapters/repos/db/migrator.go#AddClass" }
+  ]},
+  { tag: "L1", name: "集合级 Index 与分片遍历", desc: "配置缓存、分片 map、推送范围", boxes: [
+    { id: "index", label: "Index", sub: "配置副本",
+      title: "Index —— 缓存两份配置给热路径读",
+      meta: "L1 · vectorIndexUserConfig + invertedIndexConfig",
+      body: "Index 持有一份 vectorIndexUserConfig 与一份 invertedIndexConfig 的副本。热路径读配置不查 schema，所以更新模式时必须把新值推到 Index 上，否则查询还在用旧参数。",
+      sym: "adapters/repos/db/index.go#Index" },
+    { id: "loaded", label: "withEachLoadedShard", sub: "只推已加载",
+      title: "withEachLoadedShard —— 「广播」的真实范围",
+      meta: "L1 · 冷分片不推，等加载时从 schema 读",
+      body: "更新向量配置与新加属性都走这条。未加载的分片不接收推送，下次加载时自己从 schema 取最新值。源码注释把理由写死了：冷分片此前只是被强制拉起来建空桶，而它下次加载本来就会建。",
+      sym: "adapters/repos/db/index.go#withEachLoadedShard" },
+    { id: "allshard", label: "ForEachShard", sub: "全量 + 强制加载",
+      title: "ForEachShard —— 真正全量的那一类",
+      meta: "L1 · 配 pinLoadedShard 与 _NUMCPU 并发上限",
+      body: "属性更新裁剪与命名向量索引删除走全量遍历，会为冷分片付出强制加载的代价。所以它们配了并发上限——这不是风格问题，是一次可能拉起上万个分片的操作。",
+      sym: "adapters/repos/db/index.go#ForEachShard" }
+  ]},
+  { tag: "L0", name: "分片与存储", desc: "LSM 桶、向量索引、属性索引", boxes: [
+    { id: "shard", label: "Shard", sub: "桶的容器",
+      title: "Shard —— 一个分片就是一个 LSM store",
+      meta: "L0 · 属性开几个开关就建几个桶",
+      body: "initPropertyBuckets 按属性逐个建桶：indexFilterable 建 RoaringSet 值桶、indexSearchable 建可写倒排桶、indexRangeFilters 建 RoaringSetRange 范围桶。三个都关且不是 geo 时一个桶都不建。",
+      sym: "adapters/repos/db/shard_init_properties.go#initPropertyBuckets" },
+    { id: "vecidx", label: "VectorIndex", sub: "hnsw/flat/…",
+      title: "VectorIndex —— 维度由第一次写入决定",
+      meta: "L0 · 模式里没有维度字段",
+      body: "维度不在 models.Class 里。它由第一次写入时的向量长度推出来存进 dims，之后所有写入按它比较，不一致就报 wrong dimensions。所以维度错误从「建集合期」推迟到了「第一次写入期」。",
+      sym: "adapters/repos/db/vector/hnsw/insert.go#ValidateBeforeInsert" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) {
+  L.boxes.forEach(function (b) { boxes[b.id] = b; });
+});
+
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id;
+      render();
+      showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

@@ -45,6 +45,8 @@ refs:
 
 **盘点范围**：6239 文件、约 165.1 万行 Go；`adapters/repos/db/` 1511 文件/56.8 万行（`vector/` 472、`lsmkv/` 299）。测试与生成代码不建页。
 
+- **v2 新增**：[`f01-collection.md`](f01-collection.md) —— Class/Collection 的结构、命名向量与 legacy 两条路径，以及 validateCanAddClass 的硬互斥校验
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。
