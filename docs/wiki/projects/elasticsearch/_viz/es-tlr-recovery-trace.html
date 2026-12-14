@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES translog 恢复扫描轨迹</title>
+<!-- viz: project=elasticsearch feature=translog-recovery
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogSnapshot.java#nextOperation
+     source: server/src/main/java/org/elasticsearch/index/translog/BaseTranslogReader.java#getFirstOperationOffset
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#readRecord
+     kind: trace-path
+     steps: 6 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--head:#dbe8f0;--op:#dcefe6;--batch:#f4e6c9;--skip:#f1d7d2}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--op);font-weight:700}
+.file{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px;margin-top:12px}
+.file .name{font-weight:700;font-size:12px;margin-bottom:8px}
+.seq{display:flex;flex-wrap:wrap;gap:3px}
+.b{border:1px solid var(--line);border-radius:5px;padding:6px 8px;font-size:11px;cursor:pointer;min-width:64px}
+.b:hover{box-shadow:0 0 0 2px #6ea58c}.b.on{box-shadow:0 0 0 2px #2f6f57;font-weight:700}
+.b.head{background:var(--head)}.b.op{background:var(--op)}.b.batch{background:var(--batch)}.b.skip{background:var(--skip);opacity:.7}
+.b .t{font-weight:700}.b .d{color:var(--mut);font-size:10px}
+.pointer{color:#2f6f57;font-weight:700;font-size:14px;margin-top:6px}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:10px;font-size:12px;background:#fff;min-height:54px}
+</style>
+</head>
+<body>
+<h2>恢复时从 translog 头扫到尾的轨迹</h2>
+<div class="sub">按步推进游标，看 position 如何跳过文件头、顺序读记录、展开 batch、跳过被裁剪操作，直到 readOperations 达到 totalOperations。</div>
+<div>
+<button class="on" data-s="0">① 定位文件头</button><button data-s="1">② 读第一条</button><button data-s="2">③ 读 batch</button>
+<button data-s="3">④ 展开 batch</button><button data-s="4">⑤ 跳过裁剪</button><button data-s="5">⑥ 扫到尾</button>
+</div>
+<div class="file"><div class="name">translog-9.tlog（单代快照，position 单调递增）</div><div class="seq" id="seq"></div><div class="pointer" id="ptr"></div></div>
+<div class="detail" id="detail"></div>
+<script>
+var SEGS=[
+ {c:'head',t:'HEADER',d:'sizeInBytes()',x:'getFirstOperationOffset() = header.sizeInBytes()，游标 position 从文件头之后开始，跳过 translog_uuid 与 primaryTerm。'},
+ {c:'op',t:'INDEX #41',d:'seqNo=41',x:'readSize 读长度 → checksummedStream 建校验流 → readRecord 解出 Record；CRC 在读体前先验（markSupported 时）。position += opSize，readOperations=1。'},
+ {c:'batch',t:'BATCH #42-44',d:'3 行',x:'遇到 Record.Type.BATCH(5)：batch.explode() 展开成 3 条 Operation 放进 pendingExploded，本次 nextOperation 返回 null，循环继续。'},
+ {c:'op',t:'#42',d:'pending 弹出',x:'下一次 nextOperation 从 pendingExploded.pollFirst() 取一条，readOperations++ 直接返回，不再读磁盘。三条依次吐出。'},
+ {c:'skip',t:'DELETE #99',d:'> trimmed',x:'next() 判断 seqNo > checkpoint.trimmedAboveSeqNo：不返回，skippedOperations++；该操作因旧任期裁剪被跳过。'},
+ {c:'op',t:'EOF / null',d:'扫到尾',x:'readOperations 达到 totalOperations，reuse = null 释放校验流 buffer，next() 返回 null，本代扫描结束。'}
+];
+var STEPS=[0,1,2,2,4,5];
+function render(s){var h='';SEGS.forEach(function(g,i){var cls=g.c;var on=(i===s)?' on':'';if(i===3&&s===3)cls='op';h+='<div class="b '+cls+on+'" data-i="'+i+'"><div class="t">'+g.t+'</div><div class="d">'+g.d+'</div></div>'});document.getElementById('seq').innerHTML=h;document.getElementById('ptr').textContent='游标 ► '+(s<2?'position = header 之后':s===2?'position 指向 batch 记录':s===3?'从 pendingExploded 弹出，position 已前进':s===4?'跳过裁剪记录，position 继续':'到达 totalOperations，扫描结束');document.getElementById('detail').textContent=SEGS[s].x}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){var s=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render(s===3?3:s)})});
+document.getElementById('seq').addEventListener('click',function(e){var n=e.target.closest('.b');if(!n)return;document.getElementById('detail').textContent=SEGS[+n.dataset.i].x});
+render(0);window.__viz={steps:6,set:function(i){render(i)}};
+</script>
+</body>
+</html>

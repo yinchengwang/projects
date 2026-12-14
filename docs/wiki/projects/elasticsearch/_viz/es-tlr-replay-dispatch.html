@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES 记录类型分派重放</title>
+<!-- viz: project=elasticsearch feature=translog-recovery
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#readRecordBody
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#Record
+     source: server/src/main/java/org/elasticsearch/index/translog/MultiSnapshot.java#next
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--ok:#dcefe6;--warn:#f1d7d2;--mid:#f4e6c9}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--ok);font-weight:700}
+.flow{display:flex;flex-wrap:wrap;align-items:stretch;gap:5px}.node{border:1px solid var(--line);border-radius:6px;padding:7px 10px;background:var(--paper);min-width:112px;cursor:pointer;font-size:12px}
+.node:hover{border-color:#6ea58c}.node.on{background:var(--ok);border-color:#6ea58c}.node.w{background:var(--warn);border-color:#c98d80}.node.m{background:var(--mid);border-color:#c7a75f}
+.node .t{font-weight:700}.node .d{color:var(--mut);font-size:11px;margin-top:2px}
+.arrow{align-self:center;color:var(--mut);font-size:14px}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:52px}
+</style>
+</head>
+<body>
+<h2>按记录类型分派重放的分支</h2>
+<div class="sub">readRecordBody 读一个类型字节后 switch；每条最终变成 Engine 操作重放。切换五种类型看分派与去重结果。</div>
+<button class="on" data-s="0">① INDEX/CREATE</button><button data-s="1">② DELETE</button><button data-s="2">③ NO_OP</button><button data-s="3">④ BATCH</button><button data-s="4">⑤ 重复序号被覆盖</button>
+<div class="flow" id="flow"></div><div class="detail" id="detail"></div>
+<script>
+var B=[
+ [
+  {c:'',t:'类型字节 2 (或 1)',d:'Record.Type.INDEX / CREATE'},
+  {c:'m',t:'Index.readFrom(input)',d:'CREATE 反序列化与 INDEX 相同'},
+  {c:'ok',t:'Engine.Index',d:'origin = LOCAL_TRANSLOG_RECOVERY'},
+  {c:'',t:'isFromTranslog = true',d:'重放不写回 translog'},
+  {c:'ok',t:'文档进入内存索引',d:'版本 seqNo 对齐 localCheckpoint'}
+ ],
+ [
+  {c:'',t:'类型字节 3',d:'Record.Type.DELETE'},
+  {c:'m',t:'Delete.readFrom(input)',d:'读 uid / version / seqNo / term'},
+  {c:'ok',t:'Engine.Delete',d:'tombstone 重放'},
+  {c:'',t:'isFromTranslog = true',d:'不写回 translog'},
+  {c:'ok',t:'文档被软删除',d:'序号标记 processed'}
+ ],
+ [
+  {c:'',t:'类型字节 4',d:'Record.Type.NO_OP'},
+  {c:'m',t:'new NoOp(input)',d:'读 seqNo / term / reason'},
+  {c:'ok',t:'Engine.NoOp',d:'填补失败文档的序号空洞'},
+  {c:'',t:'不写回 translog',d:'origin 标记为恢复来源'},
+  {c:'ok',t:'序号被标记 processed',d:'恢复后不留空洞'}
+ ],
+ [
+  {c:'',t:'类型字节 5',d:'Record.Type.BATCH'},
+  {c:'m',t:'TranslogRecord.readFrom',d:'读批头，payload 含多行'},
+  {c:'ok',t:'batch.explode()',d:'放进 pendingExploded 队列'},
+  {c:'',t:'逐条 nextOperation 吐出',d:'每条贡献一个 readOperations'},
+  {c:'ok',t:'多行各自重放',d:'一个物理记录 → 多个逻辑操作'}
+ ],
+ [
+  {c:'',t:'新代先被扫到',d:'MultiSnapshot 从最新代往老代'},
+  {c:'m',t:'seenSeqNo.getAndSet(seq)',d:'首次见 → false → 放行'},
+  {c:'w',t:'老代同序号出现',d:'getAndSet 返回 true'},
+  {c:'w',t:'overriddenOperations++',d:'视为被覆盖，不返回'},
+  {c:'ok',t:'只保留最新值',d:'先到先得，无需版本二次比较'}
+ ]
+];
+var cur=0;
+function render(){var h='';B[cur].forEach(function(n,i){if(i)h+='<span class="arrow">→</span>';h+='<div class="node '+n.c+(i===0?' on':'')+'" data-i="'+i+'"><div class="t">'+n.t+'</div><div class="d">'+n.d+'</div></div>'});document.getElementById('flow').innerHTML=h;document.getElementById('detail').textContent=B[cur][0].d+' ｜ 末态：'+B[cur][4].d}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){cur=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render()})});
+document.getElementById('flow').addEventListener('click',function(e){var n=e.target.closest('.node');if(!n)return;[].forEach.call(document.querySelectorAll('.node'),function(x){x.classList.toggle('on',x===n)});document.getElementById('detail').textContent=B[cur][+n.dataset.i].d});
+render();window.__viz={branches:5,set:function(i){cur=i;render()}};
+</script>
+</body>
+</html>

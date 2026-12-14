@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES 重放前后索引状态</title>
+<!-- viz: project=elasticsearch feature=translog-recovery
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#recoverFromTranslogInternal
+     source: server/src/main/java/org/elasticsearch/index/shard/IndexShard.java#runTranslogRecovery
+     source: server/src/main/java/org/elasticsearch/index/translog/Translog.java#trimUnreferencedReaders
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--before:#f1d7d2;--after:#dcefe6;--chg:#fff8e8}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--after);font-weight:700}
+.grid{display:flex;gap:12px;margin-top:12px}
+.pane{flex:1;border:1px solid var(--line);border-radius:7px;padding:11px;background:var(--paper)}
+.pane h3{font-size:12px;margin:0 0 8px}
+.row{border:1px solid var(--line);border-radius:5px;padding:6px 9px;margin:5px 0;background:#fff;font-size:12px}
+.row.chg{background:var(--chg);border-color:#c7a75f}
+.row .k{font-weight:700}.row .v{color:var(--mut)}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:44px}
+</style>
+</head>
+<body>
+<h2>重放前后内存索引的状态</h2>
+<div class="sub">切换四个状态，看操作集合如何从多代日志收敛成新提交点，以及每一步的关键不变量。</div>
+<div>
+<button class="on" data-s="0">① 崩溃后</button><button data-s="1">② 去重重放中</button><button data-s="2">③ flush 后</button><button data-s="3">④ 回收旧代</button>
+</div>
+<div class="grid">
+<div class="pane" style="background:#fdf7f6"><h3>重放前（崩溃后）</h3><div id="before"></div></div>
+<div class="pane" style="background:#f4faf7"><h3 id="afterTitle">当前状态</h3><div id="after"></div></div>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var ROWS=[
+ {k:'Lucene 提交点',b:'segments_N = gen 7（旧）'},
+ {k:'本地检查点',b:'localCheckpoint = 41'},
+ {k:'translog 文件',b:'gen 8,9 + 孤立残留'},
+ {k:'内存索引',b:'空（刚重建 engine）'},
+ {k:'去重/裁剪',b:'尚未进行'}
+];
+var AFTER=[
+ [{v:'仍是 gen 7，落后于日志',c:''},{v:'= 41，作为恢复下界',c:''},{v:'按代倒序打开 reader',c:''},{v:'尚无文档',c:''},{v:'快照窗口 (42, gcp]',c:'chg'}],
+ [{v:'未变',c:''},{v:'逐条前进',c:'chg'},{v:'MultiSnapshot 去重中',c:'chg'},{v:'文档逐条重放进入内存',c:'chg'},{v:'同序号只留最新，裁剪跳过',c:'chg'}],
+ [{v:'前进到 gen 8（新提交点）',c:'chg'},{v:'追平到 43',c:'chg'},{v:'滚到 generation=10',c:'chg'},{v:'状态固化，下次崩溃不必重放',c:'chg'},{v:'重放完成',c:'chg'}],
+ [{v:'稳定在 gen 8',c:''},{v:'稳定',c:''},{v:'旧代 reader 被回收',c:'chg'},{v:'内存中状态与提交点一致',c:''},{v:'pendingTranslogRecovery=false',c:''}]
+];
+var TITLES=['崩溃后','去重重放中','flush 固化提交点后','回收旧代后'];
+function render(s){var a='',b='';ROWS.forEach(function(r,i){b+='<div class="row"><span class="k">'+r.k+'</span> · <span class="v">'+r.b+'</span></div>';a+='<div class="row '+AFTER[s][i].c+'"><span class="k">'+r.k+'</span> · <span class="v">'+AFTER[s][i].v+'</span></div>'});document.getElementById('before').innerHTML=b;document.getElementById('afterTitle').textContent=TITLES[s];document.getElementById('after').innerHTML=a;document.getElementById('detail').textContent=TITLES[s]+'：'+['提交点落后，内存空，日志完好。','从 lc+1 扫到 gcp，按序号去重、按裁剪上界过滤后重放。','flush 把内存状态固化成新提交点，恢复状态持久化。','trimUnreferencedReaders 回收已被新提交点覆盖的旧代。'][s]}
+[].forEach.call(document.querySelectorAll('button'),function(x){x.addEventListener('click',function(){var s=+x.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(y){y.classList.toggle('on',y===x)});render(s)})});
+render(0);window.__viz={states:4,set:render};
+</script>
+</body>
+</html>
