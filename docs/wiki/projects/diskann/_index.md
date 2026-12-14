@@ -85,6 +85,8 @@ refs:
 
 - **v2 新增**：[`f07-multi-insert-batch.md`](f07-multi-insert-batch.md) —— 批量插入三阶段并行，批内相邻项注入候选池避免同批相关向量漏边
 
+- **v2 新增**：[`f08-workingset-cache-reuse.md`](f08-workingset-cache-reuse.md) —— 工作集缓存复用：generation 标记与 seed 的零拷贝命中
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。

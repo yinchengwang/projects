@@ -73,6 +73,12 @@ pub struct AttachFunctionRequest {
 }
 ```
 
+### 请求字段的序列化细节
+
+`params` 上的 `#[serde(default = "default_empty_json_object")]` 值得单独说：客户端可以不带这个字段，反序列化时得到一个空 JSON 对象而不是 `null`。这让所有函数实现都能无条件读 `params` 里的键，不必先判空——代价是「没有参数」与「显式空对象」在请求层不可区分。对挂载接口来说这个区分没有意义，所以是合理的简化。
+
+`function_id` 用字符串而非 UUID 类型，是因为它先要过 `ensure_function_attachment_allowed` 的白名单门控——白名单按字符串名字匹配，`Uuid` 类型反而要在门控前先解析一次，把「格式错误」与「不在白名单」两种失败混在一起。保持字符串让门控先跑，解析留到共享创建逻辑里，错误信息更精确。
+
 `function_id` 是字符串而不是 UUID 类型，因为前端要先把它交给 `ensure_function_attachment_allowed` 做白名单式门控，再交给共享创建逻辑。返回体 `AttachFunctionResponse` 只含 `AttachedFunctionInfo { id, name, function_name }` 与 `created` 布尔；它不暴露 `completion_offset`。查询路径的 `AttachedFunctionApiResponse` 才通过 `from_attached_function` 把内部 `AttachedFunction` 映射出来，并把 `function_id` UUID 翻译成 `function_name`（如 `FUNCTION_RECORD_COUNTER_NAME`、`FUNCTION_HTTP_GENERATE_NAME`），同时带上 `completion_offset` 与 `min_records_for_invocation`。
 
 ### AttachedFunction 的持久字段与运行期字段

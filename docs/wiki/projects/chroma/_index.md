@@ -65,6 +65,8 @@ refs:
 
 - **v2 新增**：[`f13-logreader-scan-from-manifest.md`](f13-logreader-scan-from-manifest.md) —— scan_from_manifest 在内存里按位点筛片段、Limits 三维截断、scan_with_cache 按需展开快照树实现续读
 
+- **v2 新增**：[`f08-attached-function.md`](f08-attached-function.md) —— 挂载函数：AttachFunctionRequest 与后端编排的位点推进
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

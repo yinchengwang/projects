@@ -1,6 +1,6 @@
 ---
 project: usearch
-feature: capacity-growth
+feature: chunk-schedule-growth
 title: 容量增长：1024 行起步的倍增分块
 page_type: feature
 schema_version: 2

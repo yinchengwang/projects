@@ -57,6 +57,8 @@ refs:
 - **v2 新增**：[`f06-visibility-watermark.md`](f06-visibility-watermark.md) —— 可见性水印：size 一次原子加载即切面，游走与键表共用同一边界
 - **v2 新增**：[`f07-synchronization-contract.md`](f07-synchronization-contract.md) —— 同步契约：concurrent/immutable/exclusive 三档编译期裁剪锁与原子，共享互斥量快照认证违背即返回 contended_k
 
+- **v2 新增**：[`f08-chunk-schedule-growth.md`](f08-chunk-schedule-growth.md) —— 容量增长：1024 行起步的倍增分块与 chunk_schedule 的覆盖策略
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。
