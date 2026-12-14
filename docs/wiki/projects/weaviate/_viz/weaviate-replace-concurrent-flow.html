@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同 UUID 并发替换分叉</title>
+<!-- viz: project=weaviate feature=replace-strategy-secondary-index
+     source: adapters/repos/db/shard_write_put.go#putObjectLSM
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-dec rect{fill:#fdf3e7;stroke:#d9b98a;stroke-width:1.4}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>同一 UUID 的替换 —— 锁池串行与三态短路</h2>
+<div class="sub">源码没有乐观 CAS 重试：同键写按 UUID 哈希进同一把锁排队，第二份写在锁内读到第一份的新值再裁决。</div>
+<svg id="flow" viewBox="0 0 760 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+  {id:"start",x:285,y:12,w:190,h:36,text:"putObjectLSM(UUID, obj)"},
+  {id:"hash",x:285,y:78,w:190,h:40,text:"uuidToIdLockPoolId",sub:"按 UUID 哈希选槽"},
+  {id:"lock",x:285,y:148,w:190,h:40,text:"lock.Lock()",sub:"同槽写串行"},
+  {id:"fetch",x:285,y:218,w:190,h:40,text:"fetchObject 取旧值",sub:"锁内读最新"},
+  {id:"state",x:285,y:288,w:190,h:46,text:"determineInsertStatus",sub:"三态裁决"},
+  {id:"skip",x:40,y:288,w:180,h:46,text:"skipUpsert",sub:"全同→不写"},
+  {id:"pres",x:555,y:288,w:160,h:46,text:"docIDPreserved",sub:"属性变、向量不变"},
+  {id:"chg",x:555,y:370,w:160,h:40,text:"docIDChanged",sub:"向量/geo 变"},
+  {id:"wait",x:40,y:370,w:180,h:40,text:"第二写排队等锁",sub:"非 CAS 重试"}
+];
+var EDGES=[
+  {from:"start",to:"hash",label:"",kind:"normal"},
+  {from:"hash",to:"lock",label:"",kind:"normal"},
+  {from:"lock",to:"fetch",label:"",kind:"normal"},
+  {from:"fetch",to:"state",label:"",kind:"normal"},
+  {from:"state",to:"skip",label:"全同",kind:"yes"},
+  {from:"state",to:"pres",label:"属性变",kind:"no"},
+  {from:"state",to:"chg",label:"向量变",kind:"no",curve:40},
+  {from:"lock",to:"wait",label:"同 UUID 并发",kind:"no",curve:-60}
+];
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function path(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+  var fx=dx>=0?a.x+a.w:a.x,fy=a.y+a.h/2,tx=dx>=0?b.x:b.x+b.w,ty=b.y+b.h/2;
+  if(!curve)return{d:"M"+fx+","+fy+" L"+tx+","+ty,mid:{x:(fx+tx)/2,y:(fy+ty)/2}};
+  var cx=(fx+tx)/2+curve,cy=(fy+ty)/2-Math.abs(curve)*0.4;
+  return{d:"M"+fx+","+fy+" Q"+cx+","+cy+" "+tx+","+ty,mid:{x:(fx+2*cx+tx)/4,y:(fy+2*cy+ty)/4}};}
+function draw(){var s=['<svg viewBox="0 0 760 420" width="100%" height="420" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);var p=path(a,b,e.curve);
+    s.push('<path class="edge" data-edge="'+i+'" d="'+p.d+'"></path>');
+    s.push('<text class="edge-lab '+e.kind+'" x="'+p.mid.x+'" y="'+(p.mid.y-4)+'" text-anchor="middle">'+e.label+"</text>");});
+  NODES.forEach(function(n){var cx=n.x+n.w/2,cy=n.y+n.h/2;
+    s.push('<g data-node="'+n.id+'" class="n-'+(n.kind==="dec"?"dec":"box")+'">');
+    s.push('<rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"></rect>');
+    s.push('<text x="'+cx+'" y="'+(cy-2)+'" text-anchor="middle" style="font-size:11px;fill:#173d37">'+n.text+"</text>");
+    if(n.sub)s.push('<text x="'+cx+'" y="'+(cy+12)+'" text-anchor="middle" style="font-size:9.5px;fill:#7b8f8b">'+n.sub+"</text>");
+    s.push("</g>");});
+  s.push("</svg>");document.getElementById("flow").innerHTML=s.join("");}
+var STEPS=[
+  {title:"① 入口校验",body:"putOne 拒被删向量、ValidateBeforeInsert 校验每个目标向量；缺索引直接失败，避免写进去后重试跳过。",sym:"rejectDroppedObjectVectors(...); ValidateBeforeInsert(vector)"},
+  {title:"② 哈希选锁槽",body:"uuidToIdLockPoolId(idBytes) 把 UUID 映射到 docIdLock 的一个槽。不同 UUID 走不同槽并行，同一 UUID 落到同一槽。",sym:"lock := &s.docIdLock[s.uuidToIdLockPoolId(idBytes)]"},
+  {title:"③ 同键排队拿锁",body:"asyncReplicationRWMux.RLock() 下 lock.Lock()。第二份同 UUID 的写在这里阻塞等待——这就是「并发冲突」的处理方式：排队，而不是比对版本后重试。",sym:"s.asyncReplicationRWMux.RLock(); lock.Lock(); defer lock.Unlock()"},
+  {title:"④ 锁内取旧值",body:"fetchObject(bucket, idBytes) 在锁内读。第二份写拿到锁时，读到的已是第一份写的新值——串行让状态裁决天然正确。",sym:"prevObj, err = fetchObject(bucket, idBytes)"},
+  {title:"⑤ 三态裁决短路",body:"determineInsertStatus 产出 skipUpsert（全同，不写）/ docIDPreserved（属性变，复用 docID）/ docIDChanged（向量变，领新号）。更新时间戳前进时 skip 转 preserved。",sym:"status, err = s.determineInsertStatus(prevObj, obj)"},
+  {title:"⑥ 按状态推进",body:"skip 直接返回；preserved 写对象桶与倒排差量、跳向量；changed 换号并删旧 docID 的所有引用。没有 CAS 失败回滚——冲突在锁处已被消解。",sym:"if status.skipUpsert { return }; upsertObjectDataLSM(...); updateInvertedIndexLSM(...)"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+draw();render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

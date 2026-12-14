@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>替换对象推进过程</title>
+<!-- viz: project=weaviate feature=replace-strategy-secondary-index
+     source: adapters/repos/db/shard_write_put.go#putObjectLSM
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;overflow:hidden;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.skip{background:#eef1f0;color:#9aa8a5}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>替换一个对象 —— 校验、写桶、刷索引的推进</h2>
+<div class="sub">橙色标出这一步动的结构；灰色是因状态裁决而被跳过的步骤。向量不变时整段向量工作都不做。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var LABELS=["向量校验","分片锁+取旧","状态裁决","对象桶+二级键","变更日志/哈希树","倒排差量+向量"];
+var STEPS=[
+  {title:"第 0 步：入口校验",body:"putOne 先拒被删向量，putObjectLSM 对每个目标向量 ValidateBeforeInsert。缺索引就是失败——否则对象写进去后重试会把它当未变化跳过，永远建不上索引。",sym:"rejectDroppedObjectVectors(...); vectorIndex.ValidateBeforeInsert(vector)",hot:0,skip:[]},
+  {title:"第 1 步：分片锁内取旧对象",body:"docIdLock 按 UUID 哈希选槽，lock.Lock() 后 fetchObject(bucket, idBytes) 取旧值。变更日志重放时 localIsNewer 若判本地更新则 skipUpsert 短路。",sym:"lock := &s.docIdLock[s.uuidToIdLockPoolId(idBytes)]; prevObj, err = fetchObject(bucket, idBytes)",hot:1,skip:[]},
+  {title:"第 2 步：裁决 docID 三态",body:"determineInsertStatus 比较新旧：向量/geo 变→docIDChanged 领新号；普通属性变→docIDPreserved；全同→skipUpsert（更新时间戳前进时例外转 preserved）。",sym:"status, err = s.determineInsertStatus(prevObj, obj)",hot:2,skip:[]},
+  {title:"第 3 步：写对象桶与二级键",body:"MarshalBinaryDisk（或 raw 路径 PatchDocID）得到新二进制，upsertObjectDataLSM 以 UUID 为键、docID 为二级键 Put 进 Replace 桶。skipUpsert 时此步整段跳过。",sym:"bucket.Put(id, data, WithSecondaryKey(ObjectsBucketLSMDocIDSecondaryIndex, docIDBytes))",hot:3,skip:[]},
+  {title:"第 4 步：变更日志与哈希树",body:"AppendChangeLogPut 追加同步日志；upsertObjectHashTree 先擦除旧 (uuid,oldTime) 摘要、再聚合新 (uuid,newTime)，按需折叠 checkpoint。先更新 live tree 保证不撕叶。",sym:"s.AppendChangeLogPut(...); s.hashtree.AggregateLeafWith(leaf, digest)",hot:4,skip:[]},
+  {title:"第 5 步：倒排差量，向量按状态跳过",body:"updateInvertedIndexLSM 用 Delta（preserved）或 DedupItems（换号）算增删帖子，同步属性长度与位图工厂。改标题、向量不变时 updateVectorIndex 因 docIDPreserved 直接返回。",sym:"deleteFromInvertedIndicesLSM(propsToDel,...); extendInvertedIndicesLSM(propsToAdd,...)",hot:5,skip:[]}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+  document.getElementById("track").innerHTML=LABELS.map(function(l,i){return '<div class="seg '+(i===s.hot?"hot":s.skip.indexOf(i)>=0?"skip":"data")+'"><span class="lbl">'+l+"</span><span class=\"num\">"+(i===s.hot?"本步":"")+"</span></div>";}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("dots").innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'" data-i="'+i+'"></div>';}).join("");
+  document.querySelectorAll(".dot").forEach(function(d){d.addEventListener("click",function(){cur=Number(d.dataset.i);render();});});
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

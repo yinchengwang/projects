@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并前后版本与墓碑差异</title>
+<!-- viz: project=weaviate feature=segment-group-compaction
+     source: adapters/repos/db/lsmkv/compactor_replace.go#cleanupTombstones
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --old:#f6e3dd;--old-line:#d9a898;--new:#d9ecdf;--new-line:#8fc0a5;
+    --hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .col{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 12px}
+  .col h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .metric{display:flex;justify-content:space-between;align-items:baseline;padding:5px 0;border-bottom:1px dashed var(--line);font-size:11.5px}
+  .metric:last-child{border-bottom:0}
+  .metric b{font-size:15px;font-family:Consolas,monospace}
+  .oldv b{color:#a4503a}.newv b{color:var(--accent)}
+  .delta{font-size:10.5px;padding:1px 5px;border-radius:4px;margin-left:6px}
+  .delta.down{background:#d9ecdf;color:#176b55}.delta.same{background:#eef1f0;color:#8a9a98}
+  .keys{margin-top:8px;font-size:10.5px;font-family:Consolas,monospace;line-height:1.8;color:#5d716e}
+  .keys .gone{color:#a4503a;text-decoration:line-through}
+  .keys .live{color:#176b55}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>合并前后：版本数与墓碑数的差异</h2>
+<div class="sub">同键多版本归并成一份，墓碑在最老段参与时清除——收益体现在「段数 / 版本数 / 墓碑数」三项指标上。</div>
+<div class="cols">
+  <div class="col"><h3>合并前：两段</h3>
+    <div class="metric oldv"><span>段数</span><b>2</b></div>
+    <div class="metric oldv"><span>k 的版本数</span><b>2</b></div>
+    <div class="metric oldv"><span>g 墓碑 + 旧值</span><b>2</b></div>
+    <div class="keys" id="oldkeys"></div>
+  </div>
+  <div class="col"><h3>合并后：一段</h3>
+    <div class="metric newv"><span>段数</span><b>1<span class="delta down">-1</span></b></div>
+    <div class="metric newv"><span>k 的版本数</span><b>1<span class="delta down">-1</span></b></div>
+    <div class="metric newv"><span>g 墓碑 + 旧值</span><b>0<span class="delta down">-2</span></b></div>
+    <div class="keys" id="newkeys"></div>
+  </div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+  {title:"① 合并前：版本散落",body:"s_old 有 k→v1 与 g→vg；s_new 有 k→v2 与 g→墓碑。Get(k) 要倒序先查 s_new，Get(g) 命中墓碑才短路。",sym:"pair, level := sg.findCompactionCandidates()  // 选中 s_old, s_new",old:["s_old: k→v1, g→vg","s_new: k→v2, g→墓碑"],neww:["(尚未写入)"]},
+  {title:"② k 归并：v2 胜出",body:"两游标都在 k 上相等，只写 c2(新段)的 v2，c1 的 v1 被丢弃。版本数从 2 降到 1，无需时间戳比较。",sym:"if bytes.Equal(key1,key2) { writeIndividualNode(res2); advance both }",old:["s_old: <span class='gone'>k→v1</span>, g→vg","s_new: k→v2, g→墓碑"],neww:["tmp: k→v2"]},
+  {title:"③ g 归并：墓碑清理",body:"pair[0]==0 且 !keepTombstones → cleanupTombstones 为真；c2 的 g 是墓碑，连墓碑带旧值都不写。注意若 pair[0]>0，墓碑必须保留，否则更老段旧值复活。",sym:"if !(c.cleanupTombstones && lsmkv.IsDeleted(err2)) { writeIndividualNode(...) }",old:["s_old: k→v1, <span class='gone'>g→vg</span>","s_new: k→v2, <span class='gone'>g→墓碑</span>"],neww:["tmp: k→v2, g 不存在"]},
+  {title:"④ 原子换段：老段待删",body:"switchOnDisk + switchInMemory 把新段换进段组，老段挂进 awaitingDrop 等引用归零。段数 2→1，读探测少一段，空间同时下降。",sym:"replacer.switchOnDisk(...); replacer.switchInMemory(); sg.addSegmentsToAwaitingDrop(oldLeft,oldRight)",old:["(老段已换出)","待删：引用归零后移除"],neww:["<span class='live'>segment: k→v2</span>","level=1, 带校验和"]}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+  document.getElementById("oldkeys").innerHTML=s.old.join("<br>");
+  document.getElementById("newkeys").innerHTML=s.neww.join("<br>");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

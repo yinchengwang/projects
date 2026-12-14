@@ -71,6 +71,12 @@ refs:
 
 - **v2 新增**：[`f16-segment-immutable-checksum.md`](f16-segment-immutable-checksum.md) —— 不可变段布局、稀疏索引跳读与加载期 CRC32 校验
 
+- **v2 新增**：[`f17-segment-group-multiread.md`](f17-segment-group-multiread.md) —— 段组倒序并查、最新版本裁决、墓碑短路与一致性视图引用固定
+
+- **v2 新增**：[`f18-segment-group-compaction.md`](f18-segment-group-compaction.md) —— 候选段两两挑选、双游标有序归并、墓碑清理条件与原子换段
+
+- **v2 新增**：[`f19-replace-strategy-secondary-index.md`](f19-replace-strategy-secondary-index.md) —— 对象按 UUID 替换、docID 三态裁决、倒排与二级索引差量同步、锁池串行
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

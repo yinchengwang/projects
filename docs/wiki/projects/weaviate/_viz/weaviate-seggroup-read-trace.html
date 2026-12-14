@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨段读最新版本轨迹</title>
+<!-- viz: project=weaviate feature=segment-group-multiread
+     source: adapters/repos/db/lsmkv/segment_group.go#getWithSegmentList
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;--skip:#eef1f0;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>一次读跨段查找的轨迹</h2>
+<div class="sub">同一键 k 在 s1 有旧值、s3 有更 newValue：看倒序遍历怎么裁决，墓碑又怎么短路。</div>
+<table>
+  <thead><tr><th>步</th><th>访问段</th><th>段内返回</th><th>动作</th><th>裁决说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+  {hop:1,seg:"s3（最新）",ret:"value v2",act:"return v2",tag:"best",why:"s3 有 k 的新版本；倒序第一段就命中，立即返回 v2，s1 的旧值不再被看到"},
+  {hop:1,seg:"s3（最新）",ret:"Deleted（墓碑）",act:"return Deleted",tag:"push",why:"若 s3 里 k 是墓碑，IsDeleted 为真立刻短路：键已删，更老段的旧值屏蔽"},
+  {hop:1,seg:"s3（最新）",ret:"NotFound",act:"continue",tag:"skip",why:"布隆过滤器先否掉不可能的键，NotFound 才继续往前段；这一步没碰磁盘索引"},
+  {hop:2,seg:"s2（中间）",ret:"NotFound",act:"continue",tag:"skip",why:"s2 同样没有 k，继续往前；每段各自用摘要做快速预筛"},
+  {hop:3,seg:"s1（最老）",ret:"value v1",act:"return v1",tag:"new",why:"所有新段都没有时，s1 的旧值才被返回——没有更新版本时旧值依然可用"}
+];
+var CUT=[1,2,3,4,5];
+var STEPS=[
+  {title:"① 固定段集合",body:"getConsistentViewOfSegments 在 maintenanceLock.RLock 下复制 [s1,s2,s3] 并逐段 incRef，查询期间集合不会被压缩换掉。",sym:"segments, release := sg.getConsistentViewOfSegments()",cut:1},
+  {title:"② 先看最新段 s3",body:"倒序循环从 len-1 开始。s3.get(k) 先过布隆过滤器，再在稀疏索引里定位——命中真实值就返回，这是最常见路径。",sym:"for i := len(segments)-1; i >= 0; i-- { v, err := segments[i].get(key) }",cut:2},
+  {title:"③ 墓碑是短路信号",body:"若 s3 返回 Deleted，getWithSegmentList 直接返回错误给上层，不再查 s2/s1。Bucket.Get 把 Deleted 归一成「不存在」；GetErrDeleted 保留原始信号。",sym:"if lsmkv.IsDeleted(err) { return nil, err }",cut:3},
+  {title:"④ NotFound 才继续往前",body:"s3 未命中、s2 未命中，循环继续。注意 IsNotFound 之外的错误会上抛，绝不当成「没有」吞掉。",sym:"if !lsmkv.IsNotFound(err) { return ... fmt.Errorf(...) }",cut:4},
+  {title:"⑤ 最老段兜底",body:"走完所有段才返回 s1 的旧值；若全都没有则返回 lsmkv.NotFound。release() 逐段 decRef，引用归零后老段才可能被压缩删除。",sym:"return nil, lsmkv.NotFound  // defer release()",cut:5}
+];
+var cur=0;
+function render(){var s=STEPS[cur],cut=s.cut;
+  document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){var cls=i===cut-1?"step-now":"step-done";
+    return '<tr class="'+cls+'"><td>'+r.hop+"</td><td>"+r.seg+"</td><td>"+r.ret+"</td>"+
+      '<td><span class="tag '+r.tag+'">'+r.act+"</span></td><td>"+r.why+"</td></tr>";}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并候选段挑选流程</title>
+<!-- viz: project=weaviate feature=segment-group-compaction
+     source: adapters/repos/db/lsmkv/segment_group_compaction.go#findCompactionCandidates
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-dec rect{fill:#fdf3e7;stroke:#d9b98a;stroke-width:1.4}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 1px var(--hot))}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>挑哪两个段参与本次合并</h2>
+<div class="sub">从最新段往老段扫，同层且尺寸合规优先；不同层但尺寸相近作零头兜底；都不中就放弃或先修层级。</div>
+<svg id="flow" viewBox="0 0 760 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+  {id:"start",x:290,y:12,w:180,h:36,text:"取 RLock 扫描相邻对",sub:"从 len-2 递减"},
+  {id:"ro",x:40,y:84,w:150,h:52,text:"分片只读？",kind:"dec"},
+  {id:"few",x:230,y:84,w:150,h:52,text:"段数 < 2？",kind:"dec"},
+  {id:"same",x:420,y:84,w:150,h:52,text:"两层相同？",kind:"dec"},
+  {id:"size",x:600,y:84,w:140,h:52,text:"尺寸合规？",kind:"dec"},
+  {id:"pick",x:600,y:190,w:140,h:44,text:"选为 matching pair",sub:"新层级 = lvl+1"},
+  {id:"left",x:420,y:190,w:150,h:44,text:"零头段兜底",sub:"尺寸相近且开启"},
+  {id:"fix",x:230,y:190,w:150,h:44,text:"层级乱序修复",sub:"懒修复 lvl 顺序"},
+  {id:"none",x:40,y:190,w:150,h:44,text:"返回 nil",sub:"本次无可合"},
+  {id:"done",x:290,y:300,w:180,h:40,text:"compactOnce 继续",sub:"内存/中止检查后归并"}
+];
+var EDGES=[
+  {from:"start",to:"ro",label:"",kind:"normal"},
+  {from:"ro",to:"few",label:"否",kind:"no"},
+  {from:"ro",to:"none",label:"是",kind:"yes",curve:30},
+  {from:"few",to:"same",label:"否",kind:"no"},
+  {from:"few",to:"none",label:"是",kind:"yes"},
+  {from:"same",to:"size",label:"是",kind:"yes"},
+  {from:"same",to:"left",label:"否",kind:"no"},
+  {from:"size",to:"pick",label:"是",kind:"yes"},
+  {from:"size",to:"fix",label:"否",kind:"no",curve:50},
+  {from:"pick",to:"done",label:"",kind:"normal"},
+  {from:"left",to:"done",label:"",kind:"normal"},
+  {from:"fix",to:"done",label:"",kind:"normal"}
+];
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function path(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+  var fx=dx>=0?a.x+a.w:a.x,fy=a.y+a.h/2,tx=dx>=0?b.x:b.x+b.w,ty=b.y+b.h/2;
+  if(!curve)return{d:"M"+fx+","+fy+" L"+tx+","+ty,mid:{x:(fx+tx)/2,y:(fy+ty)/2}};
+  var cx=(fx+tx)/2+curve,cy=(fy+ty)/2-Math.abs(curve)*0.4;
+  return{d:"M"+fx+","+fy+" Q"+cx+","+cy+" "+tx+","+ty,mid:{x:(fx+2*cx+tx)/4,y:(fy+2*cy+ty)/4}};}
+function draw(){var s=['<svg viewBox="0 0 760 420" width="100%" height="420" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);var p=path(a,b,e.curve);
+    s.push('<path class="edge" data-edge="'+i+'" d="'+p.d+'"></path>');
+    s.push('<text class="edge-lab '+e.kind+'" x="'+p.mid.x+'" y="'+(p.mid.y-4)+'" text-anchor="middle">'+e.label+"</text>");});
+  NODES.forEach(function(n){var cx=n.x+n.w/2,cy=n.y+n.h/2;
+    s.push('<g data-node="'+n.id+'" class="n-'+(n.kind==="dec"?"dec":"box")+'">');
+    s.push('<rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"></rect>');
+    s.push('<text x="'+cx+'" y="'+(cy-2)+'" text-anchor="middle" style="font-size:11px;fill:#173d37">'+n.text+"</text>");
+    if(n.sub)s.push('<text x="'+cx+'" y="'+(cy+12)+'" text-anchor="middle" style="font-size:9.5px;fill:#7b8f8b">'+n.sub+"</text>");
+    s.push("</g>");});
+  s.push("</svg>");document.getElementById("flow").innerHTML=s.join("");}
+var STEPS=[
+  {title:"① 上读锁从新往老扫",body:"findCompactionCandidates 在 maintenanceLock.RLock 下从数组尾部倒数第二位往前，逐对看 getLevel()。",sym:"for i := len(segments)-2; i >= 0; i-- { lSeg, rSeg := sg.segments[i], sg.segments[i+1] }"},
+  {title:"② 只读分片直接放弃",body:"isReadyOnly() 为真说明父分片进入只读，合并整体暂停，返回 nil。段数不足两段也无的可合。",sym:"if sg.isReadyOnly() { return nil, 0 }; if len(sg.segments)<2 { return nil, 0 }"},
+  {title:"③ 同层优先",body:"lLvl==rLvl 是正常配对条件：两个同级段合并成 lvl+1（keepLevelCompaction 时保持原级）。",sym:"if lLvl == rLvl { if sg.compactionFitsSizeLimit(lSeg,rSeg) { matchingPairFound = true } }"},
+  {title:"④ 尺寸合规判定",body:"compactionFitsSizeLimit 检查合并后是否超过 maxSegmentSize；超限就不选，但已找到 matching pair 时把新层级压回 lLvl。",sym:"matchingLvl = lLvl + 1  // or lLvl if keepLevelCompaction"},
+  {title:"⑤ 零头段兜底",body:"不同层且开启 compactLeftOverSegments 时，isSimilarSegmentSizes 按 MiB/GiB 分档判断尺寸是否相近，作为次选 leftover pair。",sym:"if sg.compactLeftOverSegments && isSimilarSegmentSizes(lSeg.Size(),rSeg.Size()) { leftoverPairFound = true }"},
+  {title:"⑥ 层级乱序懒修复",body:"若发现 lLvl<rLvl（历史顺序错乱），且没找到正常配对，就挑乱序对合并来恢复递减层级——段数组顺序就是版本优先级，必须修。",sym:"if lLvl < rLvl { isUnordered = true }"},
+  {title:"⑦ 返回配对交给合并",body:"matching pair 优先于 leftover，leftover 优先于乱序修复；都没有就返回 nil。选中的 pair 与 level 交给 compactOnceAbortable。",sym:"return []int{matchingPos, matchingPos+1}, matchingLvl"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+draw();render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
