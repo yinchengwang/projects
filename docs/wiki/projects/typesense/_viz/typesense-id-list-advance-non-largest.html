@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>advance_non_largest 的推进</title>
+<!-- viz: project=typesense feature=id-list-segment-filter
+     source: src/id_list.cpp#advance_non_largest
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--slot:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.lanes{display:flex;flex-direction:column;gap:8px}
+.lane{display:flex;align-items:center;gap:8px}
+.lane .lab{width:42px;font-weight:700;font-size:11.5px;color:#3c5250}
+.track{position:relative;flex:1;height:38px;border:1px solid #c9dcd6;border-radius:7px;background:var(--paper);display:flex;overflow:hidden}
+.seg{flex:1;display:flex;align-items:center;justify-content:center;font-size:11px;border-right:1px solid #d7e4e0;font-family:Consolas,monospace;transition:background .16s}
+.seg:last-child{border-right:0}.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700}
+.seg.eq{background:var(--slot)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:15px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:12px;line-height:1.75}
+.explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace}
+.dots{display:flex;gap:4px;margin-top:12px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+.note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>三个过滤迭代器求交：advance_non_largest 的一轮</h2>
+<div class="sub">每次只把「不是最大的」迭代器跳到当前最大值；最大的那条原地等。橙色是本轮被推进的迭代器。</div>
+<div class="lanes" id="lanes"></div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><button id="auto">自动播放</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">前提：三条列表各自有序、无重复。A=[3,9,12,20]、B=[5,9,20]、C=[9,12,20]。交集是 [9,20]。</div>
+<script>
+var ALL={
+ A:[3,9,12,20],
+ B:[5,9,20],
+ C:[9,12,20]
+};
+var KEYS=["A","B","C"];
+// 每步给出各迭代器当前下标（null=耗尽），本轮推进谁，说明
+var STEPS=[
+ {idx:{A:0,B:0,C:0},push:[],t:"起点：三条列表的当前 id",b:"A=3、B=5、C=9。求交先问：三个当前 id 相等吗？不等，最大是 9。",sym:"at_end(its) / equals(its)"},
+ {idx:{A:0,B:0,C:0},push:["A","B"],t:"找最大值：greatest_value = 9",b:"扫一遍三个迭代器，C 的 9 最大。接着把 A 和 B 跳到 9——它们的小 id 3、5 不可能是交集成员。",sym:"greatest_value = max(id())"},
+ {idx:{A:1,B:1,C:0},push:[],t:"推进后：A=9、B=9、C=9",b:"A 的 skip_to(9) 从 3 跳到 9，B 从 5 跳到 9。三者相等，可以输出 9 了。",sym:"advance_non_largest(its)"},
+ {idx:{A:1,B:1,C:0},push:["A","B","C"],t:"相等 → 输出 9，三者全推进",b:"equals 成立，take_id 过滤通过后输出 9，advance_all 把三个迭代器都 next()：A→12、B→20、C→12。",sym:"advance_all(its)"},
+ {idx:{A:2,B:2,C:1},push:["A","C"],t:"又不等：最大是 20，A、C 追赶",b:"A=12、B=20、C=12。B 的 20 最大，A 与 C 都 skip_to(20)。",sym:"skip_to(greatest_value)"},
+ {idx:{A:3,B:2,C:2},push:["A","B","C"],t:"相等 → 输出 20，交集结束",b:"三者都到 20，输出 20并全部 next()。此时三条都耗尽，at_end 成立，循环停止。交集 = [9,20]。",sym:"at_end(its) → true"}
+];
+var i=0,lanes=document.getElementById('lanes');
+function render(){
+ var s=STEPS[i];lanes.innerHTML="";
+ KEYS.forEach(function(k){
+   var arr=ALL[k],cur=s.idx[k],wrap=document.createElement('div');wrap.className="lane";
+   var lab=document.createElement('div');lab.className="lab";lab.textContent=k;wrap.appendChild(lab);
+   var tr=document.createElement('div');tr.className="track";
+   arr.forEach(function(v,j){
+     var seg=document.createElement('div');seg.className="seg";
+     if(cur!==null && j===cur)seg.className+=" eq";
+     if(s.push.indexOf(k)>=0 && cur!==null && j===cur)seg.className+=" hot";
+     seg.textContent=v;tr.appendChild(seg);
+   });
+   wrap.appendChild(tr);lanes.appendChild(wrap);
+ });
+ document.getElementById('explain').innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=i+1;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===STEPS.length-1;
+ document.getElementById('dots').innerHTML=STEPS.map(function(_,j){return '<div class="dot '+(j<i?'done':(j===i?'cur':''))+'" data-j="'+j+'"></div>';}).join('');
+ Array.prototype.forEach.call(document.getElementById('dots').children,function(d){d.addEventListener('click',function(){i=+d.dataset.j;render();});});
+}
+document.getElementById('total').textContent=STEPS.length;
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('reset').addEventListener('click',function(){i=0;render();});
+var timer=null;document.getElementById('auto').addEventListener('click',function(){if(timer){clearInterval(timer);timer=null;this.textContent='自动播放';return;}this.textContent='暂停';timer=setInterval(function(){if(i>=STEPS.length-1){clearInterval(timer);timer=null;return;}i++;render();},1600);});
+render();window.__viz={steps:STEPS,go:function(n){i=Math.max(0,Math.min(STEPS.length-1,n));render();}};
+</script>
+</body>
+</html>
