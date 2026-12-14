@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文档数增长时位图体积与查询延迟</title>
+<!-- viz: project=meilisearch feature=roaring-bitmap
+     source: crates/milli/src/heed_codec/roaring_bitmap/cbo_roaring_bitmap_codec.rs#serialized_size
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}.legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>文档数增长：位图体积与查询延迟怎么变</h2>
+<div class="sub">横轴是文档总数（对数级），两条曲线分别表示倒排位图总体积与一次布尔查询延迟。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>倒排位图总体积（示意）</span>
+  <span class="l2"><i></i>一次 AND 查询延迟（示意）</span>
+  <span class="l3"><i></i>无压缩整数数组体积（对照）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var STEPS=[
+  {at:0,title:"小规模：小集合走裸字节序",
+   body:"文档数少时，多数词的倒排只有几个 docid。Cbo 层直接写 4 字节整数，连 Roaring 头都没有，体积几乎等于整数数组；查询也只在短字节流上逐个判断。",
+   sym:"CboRoaringBitmapCodec::serialized_size()"},
+  {at:1,title:"中等规模：容器开始分化",
+   body:"热门词的桶跨过约 4096 元素阈值，从 array 容器切到 8 KB bitmap 容器，体积增速明显放缓；冷门词仍停在 array 模式。曲线在这里开始分开。",
+   sym:"RoaringBitmap::serialize_into()"},
+  {at:2,title:"大规模：体积按桶数增长，而非按命中数",
+   body:"文档数继续涨，密集桶数增加但每桶封顶 8 KB，位图总体积远低于无压缩整数数组。查询延迟主要看候选集大小，与语料总文档数弱相关。",
+   sym:"intersection_with_serialized_unchecked()"},
+  {at:3,title:"结论：规模上去仍可承受",
+   body:"体积曲线被压缩压平、延迟曲线随候选集而非总量增长。加上 FST 把查词收敛到一次 key 查找，未命中的词根本不读位图——这是大规模倒排仍能实时响应的原因。",
+   sym:"compute_query_term_subset_docids()"}
+];
+var X0=60,X1=660,Y0=30,Y1=250;
+function px(i){return X0+(X1-X0)*i/9;}
+function py(v){return Y1-(Y1-Y0)*v/100;}
+function pathFrom(vals){return vals.map(function(v,i){return (i?"L":"M")+px(i)+","+py(v);}).join(" ");}
+var V1=[6,10,16,24,34,46,58,68,76,82];
+var V2=[4,6,9,13,17,21,25,28,31,34];
+var V3=[7,13,25,42,62,78,90,95,98,100];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);
+  for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=0;g<=4;g++){var y=Y0+(Y1-Y0)*g/4;
+    svg.appendChild(el("line",{x1:X0,y1:y,x2:X1,y2:y,"class":"grid"}));}
+  svg.appendChild(el("line",{x1:X0,y1:Y0,x2:X0,y2:Y1,"class":"axis"}));
+  svg.appendChild(el("line",{x1:X0,y1:Y1,x2:X1,y2:Y1,"class":"axis"}));
+  [0,2,4,6,8].forEach(function(i){svg.appendChild(el("text",{x:px(i),y:Y1+16,"class":"axis-lab","text-anchor":"middle"},
+    ["1万","3万","10万","30万","100万"][i/2]));});
+  svg.appendChild(el("path",{d:pathFrom(V3),"class":"line3"}));
+  svg.appendChild(el("path",{d:pathFrom(V1),"class":"line1"}));
+  svg.appendChild(el("path",{d:pathFrom(V2),"class":"line2"}));
+  var at=STEPS[cur].at;
+  [[V1,"#176b55"],[V2,"#c8705c"]].forEach(function(pair){
+    svg.appendChild(el("circle",{cx:px(at),cy:py(pair[0][at]),r:4,"class":"marker",fill:pair[1]}));});
+  svg.appendChild(el("text",{x:px(at),y:Y0-8,"class":"marker-lab","text-anchor":"middle"},STEPS[cur].title.slice(0,10)));
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,sizeSeries:V1,latencySeries:V2,rawSeries:V3,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>

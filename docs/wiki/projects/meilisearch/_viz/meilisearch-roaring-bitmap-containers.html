@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Roaring 位图里桶与容器的层次结构</title>
+<!-- viz: project=meilisearch feature=roaring-bitmap
+     source: crates/milli/src/heed_codec/roaring_bitmap/cbo_roaring_bitmap_codec.rs#THRESHOLD
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;--hot:#f3b8ac;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .row{position:relative;height:58px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:10px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 8px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .cell:hover,.cell.hot{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .cell.hot{background:var(--hot)}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>Roaring 位图的桶与容器层次</h2>
+<div class="sub">文档 id 是高 16 位桶号 + 低 16 位偏移；密集桶走位图容器，稀疏桶走数组容器。</div>
+
+<div class="row" id="r0"></div>
+<div class="row" id="r1"></div>
+<div class="row" id="r2"></div>
+
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<script>
+var ROWS = [
+  { id:"r0", label:"docid (u32)", cells:[
+    {name:"高 16 位", type:"桶 key", w:50, cls:"field"},
+    {name:"低 16 位", type:"桶内偏移 0..65535", w:50, cls:"field-alt"}]},
+  { id:"r1", label:"密集桶 container", cells:[
+    {name:"key", type:"u16 桶号", w:16, cls:"field"},
+    {name:"type=bitmap", type:"容器标记", w:20, cls:"pad"},
+    {name:"8192 字节位图", type:"每个低 16 位一位", w:64, cls:"field-alt"}]},
+  { id:"r2", label:"稀疏桶 container", cells:[
+    {name:"key", type:"u16 桶号", w:16, cls:"field"},
+    {name:"type=array", type:"容器标记", w:20, cls:"pad"},
+    {name:"排序低 16 位数组", type:"每个 2 字节", w:64, cls:"hole"}]}
+];
+var STEPS = [
+  { hot:null, title:"先按高 16 位切桶",
+    body:"一个 u32 文档号被拆成高 16 位与低 16 位。高 16 位相同的所有 docid 进同一个桶，每个桶只需处理 65536 个可能的低位值。",
+    sym:"RoaringBitmap（roaring crate）" },
+  { hot:"r1", title:"密集桶：位图容器，固定 8 KB",
+    body:"一个桶里元素多到约 4096 个以上时，改存 2^16 位的位图。桶占用固定 8 KB，不再随元素数增长；按位与/或可以一次处理 64 位。",
+    sym:"CboRoaringBitmapCodec::serialize_into_writer()" },
+  { hot:"r2", title:"稀疏桶：数组容器，按元素付费",
+    body:"元素少时存排序后的低 16 位整数，每个 2 字节。冷门词只命中零星 docid，走这条路径几乎不花额外空间。",
+    sym:"roaring::RoaringBitmap" },
+  { hot:null, title:"再套一层条件编码",
+    body:"milli 在 Roaring 之上加了 Cbo 层：整个位图元素数 ≤7 时，连 Roaring 头都省掉，直接写 4 字节整数；超过 7 才用标准 Roaring 序列化。字节长度本身就是格式标识。",
+    sym:"THRESHOLD = 7" }
+];
+var cur=0;
+function drawRow(row,hot){
+  var el=document.getElementById(row.id);el.innerHTML="";
+  var lab=document.createElement("div");
+  lab.style.cssText="position:absolute;left:0;top:-15px;font-size:10px;color:#7b8f8b;font-family:Consolas,monospace";
+  lab.textContent=row.label;el.appendChild(lab);
+  row.cells.forEach(function(c){
+    var d=document.createElement("div");
+    d.className="cell "+c.cls+(hot===row.id?" hot":"");d.style.width=c.w+"%";
+    d.innerHTML='<span class="name">'+c.name+'</span><span class="type">'+c.type+'</span>';
+    el.appendChild(d);
+  });
+}
+function render(){
+  ROWS.forEach(function(r){drawRow(r,STEPS[cur].hot);});
+  var s=STEPS[cur];
+  document.getElementById("detail").innerHTML='<div class="k">'+s.title+'</div><div>'+s.body+'</div>'+
+    '<div class="meta">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={rows:ROWS,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>

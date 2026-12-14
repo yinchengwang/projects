@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词项经字典映射成 word_docids 键再取位图的布局</title>
+<!-- viz: project=meilisearch feature=fst-dictionary
+     source: crates/milli/src/search/new/db_cache.rs#get_db_word_docids
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+    --hot:#f3b8ac;--hot-line:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:10px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 8px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .cell:hover,.cell.hot{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .cell.hot{background:var(--hot)}
+  .detail{margin-top:6px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>词项经字典映射成键、再取回文档位图的字段布局</h2>
+<div class="sub">点「下一步」逐段看 key 与 value 的字节切分；同一词在不同库里的 key 编码方向不同。</div>
+
+<div class="ruler"><span class="tick" style="left:0%">0</span><span class="tick" style="left:25%">词</span><span class="tick" style="left:55%">分隔/字段号</span><span class="tick" style="left:100%">末字节</span></div>
+
+<div class="row" id="r0"></div>
+<div class="row" id="r1"></div>
+<div class="row" id="r2"></div>
+
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<script>
+var ROWS = [
+  { id:"r0", label:"word_docids", cells:[
+    {name:"word_bytes", type:"UTF-8 词", w:46, cls:"field"},
+    {name:"value", type:"CboRoaringBitmapCodec 字节", w:54, cls:"field-alt"}]},
+  { id:"r1", label:"word_fid_docids", cells:[
+    {name:"word_bytes", type:"词", w:34, cls:"field"},
+    {name:"0x00", type:"分隔符", w:12, cls:"pad"},
+    {name:"fid (BE u16)", type:"大端字段号", w:20, cls:"field-alt"},
+    {name:"bitmap", type:"位图值", w:34, cls:"field-alt"}]},
+  { id:"r2", label:"field_id_word_count_docids", cells:[
+    {name:"fid (BE u16)", type:"大端字段号", w:30, cls:"field-alt"},
+    {name:"count (u8)", type:"词数", w:24, cls:"pad"},
+    {name:"bitmap", type:"位图值", w:46, cls:"field-alt"}]}
+];
+var STEPS = [
+  { hot:null, title:"词是字典与倒排库之间的桥",
+    body:"FST 只回答词在不在；真正存文档集合的是 word_docids 这张 LMDB 库。get_db_word_docids 拿 interner 里的词字符串作 key，做一次精确查找。",
+    sym:"get_db_word_docids() → index.word_docids.get()" },
+  { hot:"r0", title:"word_docids：词 → 位图",
+    body:"key 是词的 UTF-8 字节，value 是 CboRoaringBitmapCodec 编出来的字节。长度 ≤7×4 时直接按 NativeEndian 存 u32，否则才用 Roaring 头部——字节长度同时告诉解码器用了哪种格式。",
+    sym:"CboRoaringBitmapCodec::deserialize_from()" },
+  { hot:"r1", title:"word_fid_docids：词与字段号一起入键",
+    body:"key 是 word_bytes + [0] + fid.to_be_bytes()。0 字节是安全分隔符，因为词经分词不含 0；get_db_word_fids 就是拿 word + [0] 做 prefix_iter 反查全部字段。",
+    sym:"word_fid_docids.remap_key_type::<StrBEU16Codec>()" },
+  { hot:"r2", title:"field_id_word_count_docids：字段在前、词数在后",
+    body:"这张表的 key 是 (fid, count u8)，value 仍是位图。它回答「该字段恰好有 N 个词的文档集合」，exact_attribute 排名规则用它做精确属性匹配——注意编码方向与上一行相反。",
+    sym:"FieldIdWordCountCodec" }
+];
+var cur=0;
+function drawRow(row, hot){
+  var el=document.getElementById(row.id);el.innerHTML="";
+  var lab=document.createElement("div");
+  lab.style.cssText="position:absolute;left:0;top:-15px;font-size:10px;color:#7b8f8b;font-family:Consolas,monospace";
+  lab.textContent=row.label;el.appendChild(lab);
+  row.cells.forEach(function(c){
+    var d=document.createElement("div");
+    d.className="cell "+c.cls+(hot===row.id?" hot":"");
+    d.style.width=c.w+"%";
+    d.innerHTML='<span class="name">'+c.name+'</span><span class="type">'+c.type+'</span>';
+    el.appendChild(d);
+  });
+}
+function render(){
+  ROWS.forEach(function(r){drawRow(r,STEPS[cur].hot);});
+  var s=STEPS[cur];
+  document.getElementById("detail").innerHTML='<div class="k">'+s.title+'</div><div>'+s.body+'</div>'+
+    '<div class="meta">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={rows:ROWS,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>

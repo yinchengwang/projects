@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FST 里公共前缀共享状态的遍历路径</title>
+<!-- viz: project=meilisearch feature=fst-dictionary
+     source: crates/milli/src/update/new/word_fst_builder.rs#register_word
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.6;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:3}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.8;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.8;fill:#f8e3dd}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:11px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .accept{font-size:10px;fill:#4f9d78;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>FST 里词项前缀共享状态的遍历路径</h2>
+<div class="sub">词 <b>car / cat / cart</b> 的公共前缀 <b>ca</b> 只在状态图里存一份；逐步走字节，看状态怎么迁移、接受态在哪里。</div>
+<svg id="tree" viewBox="0 0 720 320"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">绿色节点是当前状态，红色格子是本步读入的字节；<b>✓</b> 表示从根走到该状态恰好构成完整词。高亮边是本步走过的迁移。</div>
+
+<script>
+var NODES = [
+  { id:"s0", x:310, y:20,  w:100, keys:[], tag:"起始状态" },
+  { id:"s1", x:310, y:105, w:100, keys:["c"], tag:"状态 c" },
+  { id:"s2", x:310, y:190, w:100, keys:["a"], tag:"状态 ca" },
+  { id:"s3", x:110, y:265, w:110, keys:["r"], tag:"状态 car", accept:"car" },
+  { id:"s4", x:310, y:265, w:110, keys:["t"], tag:"状态 cat", accept:"cat" },
+  { id:"s5", x:520, y:265, w:110, keys:["t"], tag:"状态 cart", accept:"cart" }
+];
+var EDGES = [
+  { from:"s0", to:"s1", byte:"c" }, { from:"s1", to:"s2", byte:"a" },
+  { from:"s2", to:"s3", byte:"r" }, { from:"s2", to:"s4", byte:"t" },
+  { from:"s3", to:"s5", byte:"t" }
+];
+var STEPS = [
+  { cur:"s0", edge:0, hit:null,
+    title:"从起始状态出发",
+    body:"FST 不是一个字符串数组，而是一台按字节迁移的状态机。查词时先落在起始状态，代价与字典有多少个词无关。",
+    sym:"fst::Set::contains()" },
+  { cur:"s1", edge:0, hit:"c",
+    title:"读入 c，迁移到状态 c",
+    body:"三个词 car、cat、cart 都以 c 开头，所以这份字节只在图里存一份。哈希表中三个词会各自保留完整字符串，FST 在这里省下两份。",
+    sym:"register_word(DelAdd::Addition, word)" },
+  { cur:"s2", edge:1, hit:"a",
+    title:"读入 a，来到共享前缀 ca",
+    body:"ca 这个前缀只对应一个状态，后面的 r 与 t 才分叉。前缀越长、共享的词越多，FST 相对逐字符串存储省的字节越可观。",
+    sym:"FstMergerBuilder::compare_and_insert()" },
+  { cur:"s3", edge:2, hit:"r",
+    title:"读入 r，落在接受态 car",
+    body:"car 被标记为接受态：从根走到这里恰好构成一个完整词。若查询到 r 就结束，自动机直接判定命中，不必再读后续字节。",
+    sym:"fst::Automaton::is_match()" },
+  { cur:"s5", edge:4, hit:"t",
+    title:"car 之后再读 t，得到 cart",
+    body:"cart 复用 car 的路径，只多出一个 t 迁移。注意 cart 与 cat 是不同的接受态：前缀共享不等于词合并，每个完整词各有自己的终点。",
+    sym:"PrefixFstBuilder::insert_word()" }
+];
+var svg=document.getElementById("tree"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);
+  for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function cy(n){return n.y+17;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from),b=nodeById(e.to);
+    if(!a||!b)return;
+    var x1=a.x+a.w/2,y1=cy(a),x2=b.x+b.w/2,y2=cy(b);
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+x1+","+(y1+28)+" "+x2+","+(y2-28)+" "+x2+","+y2,
+      "class":"edge"+(s.edge===i?" hot":"")}));
+    svg.appendChild(el("text",{x:(x1+x2)/2+7,y:(y1+y2)/2,"class":"tag"},e.byte));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"box"+(n.id===s.cur?" cur":"")+(s.hit&&n.id===s.cur?" hit":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:35,rx:5}));
+    g.appendChild(el("text",{x:n.x+6,y:n.y+12,"class":"tag"},n.tag));
+    n.keys.forEach(function(k,i){
+      var cx=n.x+8+i*24;
+      var hot=(k===s.hit&&n.id===s.cur);
+      var cg=el("g",{"class":"cell"+(hot?" hot":"")});
+      cg.appendChild(el("rect",{x:cx,y:n.y+18,width:21,height:14}));
+      cg.appendChild(el("text",{x:cx+10.5,y:n.y+29,"text-anchor":"middle"},k));
+      g.appendChild(cg);
+    });
+    if(n.accept)g.appendChild(el("text",{x:n.x+n.w-22,y:n.y+30,"class":"accept"},"✓"));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>

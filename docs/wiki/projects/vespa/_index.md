@@ -68,6 +68,12 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f10-document-update.md`](f10-document-update.md) —— DocumentUpdate 的两类增量更新容器、字段路径编译与树上应用、单字段原子与整次不原子的边界
 
+- **v2 新增**：[`f14-index-schema.md`](f14-index-schema.md) —— IndexSchema 的声明到 posting 三段装配、类型展平与属性字段跳过分叉
+
+- **v2 新增**：[`f15-attribute-fields.md`](f15-attribute-fields.md) —— 属性清单的两张 map 汇总、复杂字段拆列与类型到列编码的映射
+
+- **v2 新增**：[`f16-attribute-type.md`](f16-attribute-type.md) —— Attribute 的类型/多值声明、单值与多值存储对比及配置期校验分叉
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

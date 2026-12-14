@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>抽取器逐字段累加词数、换文档时结算写入的步骤</title>
+<!-- viz: project=meilisearch feature=word-field-count
+     source: crates/milli/src/update/new/extract/searchable/extract_word_docids.rs#flush_fid_word_count
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .stage{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+        padding:8px 11px;min-width:120px}
+  .card .t{font-size:10px;color:var(--muted);font-family:Consolas,monospace}
+  .card .v{font-size:13px;font-weight:700;color:#173d37}
+  .card.hot{border-color:var(--hot-line);background:#fdf0ec}
+  .card.hot .v{color:#8a3a28}
+  .track{position:relative;height:60px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       overflow:hidden;padding:0 3px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}.seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>抽取器统计每篇文档字段词数：从累加到结算</h2>
+<div class="sub">文档 docid=7、字段 fid=3，三个词 <b>pretty / flower / pretty</b> 依次进来，看内存计数与结算键怎么变。</div>
+
+<div class="stage" id="stage"></div>
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS=[
+  { docid:7,fid:3,count:0,hot:0,title:"词 pretty 进来，new_count 加 1",
+    body:"insert_add_u32 把 pretty 写进 word_docids / word_fid_docids / word_position_docids 三张缓存；同时在 fid_word_count 的 HashMap 里给字段 3 的 new_count 加 1。此刻不写任何库。",
+    sym:"fid_word_count.entry(fid).and_modify(|(_, n)| *n += 1)" },
+  { docid:7,fid:3,count:1,hot:1,title:"词 flower 进来，new_count 到 2",
+    body:"第二词仍落在同一文档同一字段，只是把内存计数再加 1。注意 word_fid_docids 里每个词的位图都只有 docid=7 一位——重复与否不影响这张表。",
+    sym:"insert_add_u32(field_id, position, word, …, docid, bump)" },
+  { docid:7,fid:3,count:2,hot:2,title:"pretty 再出现一次，new_count 到 3",
+    body:"第三个词让字段 3 的新计数变成 3。三次 pretty 在 word_position_docids 里对应三个位置键，但字段词数只是一个数字：3。",
+    sym:"current_docid = Some(docid)" },
+  { docid:8,fid:3,count:3,hot:3,title:"换到文档 8，触发 flush",
+    body:"current_docid 从 7 变成 8，flush_fid_word_count 被调用：drain 整个 HashMap，发现字段 3 的 (current=None, new=Some(3)) 两侧不等，且 3 ≤ MAX_COUNTED_WORDS。",
+    sym:"if current_docid.is_some_and(|id| docid != id)" },
+  { docid:8,fid:3,count:3,hot:4,title:"写出 key (3, 3) 的 add 增量",
+    body:"以 fid.to_be_bytes() + [3u8] 为 key，把 docid=7 写进 field_id_word_count_docids 缓存的 add 侧；归并后文档 7 出现在「字段 3 恰好 3 词」的位图里。",
+    sym:"fid_word_count_docids.insert_add_u32(buffer, docid)" }
+];
+var stage=document.getElementById("stage"),track=document.getElementById("track"),cur=0;
+function render(){
+  var s=STEPS[cur];
+  stage.innerHTML="";
+  [["当前文档",s.docid],["字段 fid",s.fid],["内存 new_count",s.count],
+   ["current_docid",s.hot>=3?8:7]].forEach(function(p,i){
+    var d=document.createElement("div");d.className="card"+(s.hot===i?" hot":"");
+    d.innerHTML='<div class="t">'+p[0]+'</div><div class="v">'+p[1]+'</div>';stage.appendChild(d);});
+  track.innerHTML="";
+  var segs=[["分词器", "3 个词"],["HashMap 累加", "fid 3 → new_count"],
+            ["flush 触发", "换文档"],["key 编码", "fid+count"],["位图缓存", "add(docid=7)"]];
+  segs.forEach(function(p,i){var d=document.createElement("div");
+    d.className="seg "+(i===0?"head":i===1||i===2?"data":i===3?"slot":"free")+(i===s.hot?" hot":"");
+    d.innerHTML='<span class="lbl">'+p[0]+'</span><span class="num">'+p[1]+'</span>';track.appendChild(d);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>

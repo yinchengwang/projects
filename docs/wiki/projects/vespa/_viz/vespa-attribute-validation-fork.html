@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>类型冲突的校验分叉</title>
+<!-- viz: project=vespa feature=attribute-type
+     source: config-model/src/main/java/com/yahoo/schema/document/Attribute.java#setFastRank
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>类型与多值开关冲突的校验分叉</h2>
+<div class="sub">map/array-of-struct 在构造期就拒，fast-rank/label-postings 按张量维度检查。按步骤看非法配置在哪一步被挡下。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键结论</b>：所有冲突都在<b>构造与 setter 阶段</b>挡下，早于 AttributeFields 汇总——派生清单里根本不会出现非法属性，因此不会建出用不了的列。</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 275, y: 12,  w: 170, h: 38, text: "构造 Attribute" },
+  { id: "valid", kind: "dec",  x: 260, y: 74,  w: 200, h: 56, text: "map 或 array<struct>?" },
+  { id: "failtype", kind: "box", x: 515, y: 80, w: 185, h: 44, text: "抛 IllegalArgumentException", sub: "改用 struct 子字段" },
+  { id: "map", kind: "box",  x: 265, y: 158, w: 190, h: 46, text: "convertDataType / CollectionType", sub: "拆成类型与集合形态" },
+  { id: "flag", kind: "dec",  x: 265, y: 230, w: 190, h: 58, text: "配 fast-rank / label-postings?" },
+  { id: "rank", kind: "dec",  x: 20, y: 322, w: 200, h: 66, text: "fast-rank:\n至少一个 mapped 维?" },
+  { id: "label", kind: "dec",  x: 265, y: 322, w: 190, h: 66, text: "label-postings:\n恰好一个 mapped 且无 indexed?" },
+  { id: "failrank", kind: "box", x: 510, y: 330, w: 190, h: 44, text: "抛异常（维度不满足）", sub: "orElseThrow(badGen)" },
+  { id: "ok", kind: "term", x: 280, y: 426, w: 160, h: 36, text: "属性声明成立" }
+];
+var EDGES = [
+  { from: "start", to: "valid", label: "", kind: "normal" },
+  { from: "valid", to: "failtype", label: "是", kind: "no", curve: 24 },
+  { from: "valid", to: "map", label: "否", kind: "yes" },
+  { from: "map", to: "flag", label: "", kind: "normal" },
+  { from: "flag", to: "rank", label: "是", kind: "yes", curve: 30 },
+  { from: "flag", to: "ok", label: "否", kind: "no", curve: 40 },
+  { from: "rank", to: "failrank", label: "否", kind: "no", curve: 24 },
+  { from: "rank", to: "label", label: "是", kind: "yes", curve: 26 },
+  { from: "label", to: "failrank", label: "否", kind: "no", curve: 20 },
+  { from: "label", to: "ok", label: "是", kind: "yes" }
+];
+var STEPS = [
+  { node: "start", title: "① 构造期进入校验", body: "SDField 解析 indexing: attribute 时构造 Attribute。类型与集合形态在这一刻就被拆出，后续不再回头查 DataType。", sym: "new Attribute(schemaName, fieldName, name, fieldType)" },
+  { node: "valid", title: "② validateDataType 先挡形状", body: "MapDataType 与 array<StructDataType> 整类被拒，异常消息引导用户改用 struct 子字段声明属性——那是 ComplexAttributeFieldUtils 的拆分路径。", sym: "validateDataType(schemaName, fieldName, fieldType)" },
+  { node: "failtype", title: "③ 非法形状直接失败", body: "map 与 array-of-struct 在这一步抛 IllegalArgumentException，不会进入后续类型映射，更不会进派生清单。", sym: "failDataType(schemaName, fieldName, ...)" },
+  { node: "map", title: "④ 合法类型四维拆分", body: "convertDataType 递归剥集合、按值类映射 Type；convertCollectionType 定 SINGLE/ARRAY/WEIGHTEDSET；convertTensorType 与 convertTargetType 抽张量与引用目标。", sym: "convertDataType / convertCollectionType / convertTensorType" },
+  { node: "rank", title: "⑤ fast-rank 要 mapped 维", body: "setFastRank 取 tensorType，遍历维度找 isMapped()。纯 indexed 张量（如 tensor<float>(d[3])）找不到，orElseThrow 抛出带说明的异常。", sym: "tensorType.orElseThrow(badGen)" },
+  { node: "label", title: "⑥ label-postings 更严格", body: "setLabelPostings 要求恰好一个 mapped 维且无 indexed 维。两个条件分支任一不满足都在配置期抛异常，保证不会建出用不了的列。", sym: "tt.dimensions().size() != 1 || !tt.dimensions().get(0).isMapped()" }
+];
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; }
+function draw() {
+  svg.innerHTML = "";
+  var active = STEPS[cur].node;
+  EDGES.forEach(function (e) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    var x1 = a.x + a.w / 2, y1 = a.y + a.h, x2 = b.x + b.w / 2, y2 = b.y;
+    var hot = (e.from === active || e.to === active);
+    if (e.curve) {
+      var d = "M " + x1 + " " + y1 + " C " + x1 + " " + (y1 + e.curve) + ", " + x2 + " " + (y2 - e.curve) + ", " + x2 + " " + y2;
+      svg.appendChild(el("path", { d: d, "class": "edge" + (hot ? " hot" : "") }));
+    } else {
+      svg.appendChild(el("line", { x1: x1, y1: y1, x2: x2, y2: y2, "class": "edge" + (hot ? " hot" : "") }));
+    }
+    if (e.label) {
+      var lx = (x1 + x2) / 2 + (e.curve ? 10 : 0), ly = (y1 + y2) / 2;
+      svg.appendChild(el("text", { x: lx, y: ly, "class": "edge-lab " + (e.kind === "yes" ? "yes" : (e.kind === "no" ? "no" : "")), "text-anchor": "middle" }, e.label));
+    }
+  });
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === active ? " n-cur" : "") });
+    var lines = n.text.split("\n");
+    g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: (n.kind === "term" ? 14 : 6) }));
+    lines.forEach(function (ln, i) {
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + (i - (lines.length - 1) / 2) * 12 + 3, "text-anchor": "middle" }, ln));
+    });
+    if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h - 5, "class": "edge-lab", "text-anchor": "middle" }, n.sub));
+    svg.appendChild(g);
+  });
+}
+function show() {
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div><div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(cur + 1);
+  draw();
+}
+function step(i) { cur = (i + STEPS.length) % STEPS.length; show(); }
+document.getElementById("next").addEventListener("click", function () { step(cur + 1); });
+document.getElementById("prev").addEventListener("click", function () { step(cur - 1); });
+document.getElementById("reset").addEventListener("click", function () { step(0); });
+document.getElementById("total").textContent = String(STEPS.length);
+show();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS, step: step, get: function () { return cur; } };
+</script>
+</body>
+</html>

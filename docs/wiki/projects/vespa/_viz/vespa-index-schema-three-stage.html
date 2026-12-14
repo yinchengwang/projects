@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>声明到 posting 的三段装配</title>
+<!-- viz: project=vespa feature=index-schema
+     source: config-model/src/main/java/com/yahoo/schema/derived/IndexSchema.java#IndexSchema
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .ctrl{display:flex;gap:8px;align-items:center;margin:10px 0 2px}
+  .ctrl button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;
+               padding:4px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctrl button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .ctrl .step{margin-left:auto;font-size:11px;color:var(--muted)}
+  .ctrl .step b{color:#14705a}
+</style>
+</head>
+<body>
+<h2>声明 → 派生 → posting 三段装配</h2>
+<div class="sub">声明只说要不要索引，派生才定分词与字典结构，proton 才建 posting。点模块看职责，按步骤走一遍装配顺序。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 依赖只能向上（下层不反向依赖上层）</span>
+  <span class="down">↓ 数据向下流动</span>
+</div>
+
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="step">装配步 <b id="cur">1</b> / <span id="total">4</span></span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块，或用「下一步」逐步看</div></div>
+
+<div class="note">
+  <b>三段各管什么</b>：声明层只写 <b>indexing: index</b>；派生层把它翻成 Indexfield 结构定义（名称、类型、集合、位置/前缀开关）；proton 层照定义建字典与 posting。属性字段在派生层就被跳过，所以永远到不了 posting。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L2", name: "声明层（.sd / SDField）", desc: "用户写下索引意图", boxes: [
+    { id: "indexing", label: "indexing: index", sub: "SDField",
+      title: "索引声明", meta: "L2 · 字段标记 doesIndexing / isIndexStructureField",
+      body: "用户在 .sd 里写 indexing: index 或把字段设为索引结构字段。这一层只表达意图，完全不提字典、posting、位置这些词。",
+      sym: "SDField.doesIndexing()" },
+    { id: "indexblock", label: "index 块", sub: "com.yahoo.schema.Index",
+      title: "索引块设置", meta: "L2 · prefix / interleaved features",
+      body: "可选的 index 块携带 prefix 与交错特征开关。它不单独产出字段，只在派生时按字段名被查到。",
+      sym: "schema.getIndex(name)" },
+    { id: "tensor", label: "张量字段", sub: "TensorDataType",
+      title: "被排除的张量", meta: "L2 · isTensorField 一票否决",
+      body: "张量字段即使写了索引也绝不进文本倒排派生；近邻索引走另一条属性配置路径。",
+      sym: "isTensorField(field)" }
+  ]},
+  { tag: "L1", name: "派生层（IndexSchema）", desc: "翻成结构定义 cfg", boxes: [
+    { id: "walk", label: "Derived.derive", sub: "遍历骨架",
+      title: "父类遍历", meta: "L1 · document / explicit / extra / imported",
+      body: "Derived 负责遍历字段，IndexSchema 只覆写单字段钩子。setName 设为 schema 名，再逐字段分派。",
+      sym: "Derived.derive(Schema)" },
+    { id: "deriveif", label: "deriveIndexFields", sub: "跳过与展平",
+      title: "单字段派生", meta: "L1 · 三重跳过 + flattenField",
+      body: "未开索引、非索引结构字段、张量字段被跳过；其余经 flattenField 展平成标量字段，再逐条产出 IndexField。",
+      sym: "deriveIndexFields(ImmutableSDField, Schema)" },
+    { id: "type", label: "Index.convertType", sub: "类型映射",
+      title: "DataType → Index.Type", meta: "L1 · TEXT / INT64 / BOOLEANTREE",
+      body: "数值映射 INT64，字符串映射 TEXT，raw/predicate 映射 BOOLEANTREE，集合类型递归剥嵌套；导出时折成 STRING/INT64。",
+      sym: "Index.convertType(DataType)" },
+    { id: "cfg", label: "getConfig", sub: "indexschema.cfg",
+      title: "结构定义导出", meta: "L1 · positions=true phrases=false",
+      body: "把 IndexField 列表写成 IndexschemaConfig：name、datatype、prefix、collectiontype、positions(true) 等，落盘成 cfg。",
+      sym: "IndexSchema.getConfig(Builder)" }
+  ]},
+  { tag: "L0", name: "proton / searchlib（C++）", desc: "照定义建物理结构", boxes: [
+    { id: "dict", label: "字典", sub: "词项 → posting",
+      title: "词项字典", meta: "L0 · 按 cfg 的 Indexfield 建",
+      body: "C++ 核读 indexschema.cfg，为每条文本索引字段建词项字典；纯属性字段没有对应条目，因此不在字典里。",
+      sym: "indexschema.cfg" },
+    { id: "posting", label: "posting 段", sub: "文档号 + 位置",
+      title: "posting 链", meta: "L0 · positions(true) 触发位置数据",
+      body: "posting 里除文档号外还带位置序列，短语查询靠它判断相邻；collectiontype=ARRAY 让位置按值分段。",
+      sym: "positions(true)" }
+  ]}
+];
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+var curStep = 0;
+var STEPS = [
+  { id: "indexing", title: "第 1 步：声明索引意图", body: "用户在 .sd 写 indexing: index。声明层只表达「这个字段要建索引」，不含任何物理结构词汇。" },
+  { id: "deriveif", title: "第 2 步：派生逐字段处理", body: "Derived 遍历到字段后进入 deriveIndexFields：未开索引/张量字段被跳过，其余展平并产出 IndexField。" },
+  { id: "type", title: "第 3 步：映射类型与开关", body: "Index.convertType 把 DataType 映射成 TEXT/INT64，index 块补上 prefix 与交错特征，集合类型单列记录。" },
+  { id: "posting", title: "第 4 步：proton 建 posting", body: "cfg 里的 positions(true) 让 C++ 核为每段 posting 附带位置序列，短语查询据此判断词项相邻。" }
+];
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span><span class=\"desc\">" + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () { curId = el.dataset.id; render(); showDetail(); });
+  });
+}
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块，或用「下一步」逐步看</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    '<div class="sym">' + b.meta + " · " + b.sym + "</div>";
+}
+function setStep(i) {
+  curStep = (i + STEPS.length) % STEPS.length;
+  curId = STEPS[curStep].id;
+  document.getElementById("cur").textContent = String(curStep + 1);
+  render();
+  var s = STEPS[curStep];
+  document.getElementById("detail").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>";
+}
+document.getElementById("next").addEventListener("click", function () { setStep(curStep + 1); });
+document.getElementById("prev").addEventListener("click", function () { setStep(curStep - 1); });
+document.getElementById("reset").addEventListener("click", function () { setStep(0); });
+document.getElementById("total").textContent = String(STEPS.length);
+render();
+setStep(0);
+window.__viz = { layers: LAYERS, steps: STEPS, set: function (id) { curId = id; render(); showDetail(); }, step: setStep, get: function () { return curId; } };
+</script>
+</body>
+</html>
