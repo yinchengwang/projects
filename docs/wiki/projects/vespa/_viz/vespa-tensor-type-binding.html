@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>张量字段值到 TensorType 的绑定</title>
+<!-- viz: project=vespa feature=tensor-cross-end-bridge
+     source: document/src/main/java/com/yahoo/document/datatypes/TensorFieldValue.java#assignTypeFrom
+     kind: graph-relate -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:340px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>TensorFieldValue → TensorType 的绑定关系</h2>
+<div class="sub">点节点看它连到谁。值里带着完整类型（维度名、长度、元素类型），两端靠同一份类型字符串对齐，而不是靠约定维度。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  边标签是真实字段名/方法名：<code>getTensorType()</code> / <code>isAssignableTo</code> / <code>isConvertibleTo</code> / <code>getSerializedTensor</code> / <code>assignSerializedTensor</code>。
+  核心判据在 <code>assignTypeFrom</code>：类型不合就抛「Type mismatch」，不做部分写入。
+</div>
+
+<script>
+var W = 740, H = 380;
+var NODES = [
+  { id:"tfv", label:"TensorFieldValue", sub:"三 Optional：tensor / bytes / dataType", x:22,y:150,w:186,h:50,
+    detail:{title:"TensorFieldValue",meta:"document/datatypes/TensorFieldValue.java",
+      lines:["tensor：内存中的 Tensor 对象","serializedTensor：带类型头的二进制缓存","dataType：Optional<TensorDataType>，里面是 TensorType"]} },
+  { id:"type", label:"TensorType", sub:"tensor<float>(x[768])", x:270,y:34,w:200,h:50,
+    detail:{title:"TensorType",meta:"vespajlib/eval/TensorType（Java 侧）",
+      lines:["维度名 x、维度长度 768、元素类型 FLOAT","toString() 产出的类型字符串是两端契约","isAssignableTo / isConvertibleTo 是兼容判据"]} },
+  { id:"assign", label:"assignTypeFrom", sub:"类型绑定与校验", x:270,y:150,w:200,h:50,
+    detail:{title:"assignTypeFrom",meta:"TensorFieldValue.java#assignTypeFrom",
+      lines:["dataType 空时先建 TensorDataType(newType)","!newType.isAssignableTo(curType) 且不可 cast → 抛 Type mismatch","类型一旦绑定就固定，不再改"]} },
+  { id:"cast", label:"canCastFloatToBFloat16", sub:"唯一的放宽通道", x:270,y:270,w:200,h:50,
+    detail:{title:"canCastFloatToBFloat16",meta:"TensorFieldValue.java#canCastFloatToBFloat16",
+      lines:["源 FLOAT、目标 BFLOAT16","要求 dimensions().equals()，维度必须一致","服务量化属性列，别处一律拒绝"]} },
+  { id:"bytes", label:"TypedBinaryFormat", sub:"带类型头的字节", x:530,y:150,w:190,h:50,
+    detail:{title:"TypedBinaryFormat",meta:"vespajlib/.../TypedBinaryFormat.java",
+      lines:["格式码 1/2/3 与 5/6/7（是否带 celltype）","元素类型 DOUBLE/FLOAT/BFLOAT16/INT8","decode(empty, buffer) 让字节里的类型头自描述"]} },
+  { id:"cpp", label:"C++ TensorAttribute", sub:"ValueType::from_spec", x:530,y:270,w:190,h:50,
+    detail:{title:"TensorAttribute",meta:"searchlib/.../tensor_attribute.cpp",
+      lines:["类型来自 schema 配置的 ValueType::from_spec","checkTensorType 用 isAssignableType 校验","internal_set_tensor 写 store 并更新 ref vector"]} }
+];
+
+var EDGES = [
+  { from:"tfv", to:"type", label:"getTensorType()", curve:0 },
+  { from:"type", to:"assign", label:"isAssignableTo", curve:0 },
+  { from:"assign", to:"cast", label:"例外通道", curve:0 },
+  { from:"tfv", to:"bytes", label:"getSerializedTensor", curve:0 },
+  { from:"bytes", to:"tfv", label:"assignSerializedTensor", curve:28 },
+  { from:"bytes", to:"cpp", label:"类型字符串", curve:0 },
+  { from:"assign", to:"tfv", label:"绑定 dataType", curve:-28 }
+];
+
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,side){
+  if(side==="l")return{x:n.x,y:n.y+n.h/2};
+  if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};
+  if(side==="t")return{x:n.x+n.w/2,y:n.y};
+  return{x:n.x+n.w/2,y:n.y+n.h};
+}
+function edgePath(a,b,curve){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2), dy=(b.y+b.h/2)-(a.y+a.h/2), from, to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=center(a,dx>=0?"r":"l");to=center(b,dx>=0?"l":"r");}
+  else{from=center(a,dy>=0?"b":"t");to=center(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var cx=(from.x+to.x)/2+curve, cy=(from.y+to.y)/2-Math.abs(curve)*0.4;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render(){
+  var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var p=edgePath(a,b,e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+"</text>");});
+  NODES.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+'" text-anchor="middle">'+n.label+"</text>");
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+36)+'" text-anchor="middle">'+n.sub+"</text>");
+    svg.push("</g>");});
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML=svg.join("");bind();
+}
+function bind(){document.querySelectorAll("[data-node]").forEach(function(g){
+  g.addEventListener("click",function(){var n=nodeById(g.dataset.node);highlight(n.id);showNode(n);});});}
+function highlight(id){
+  document.querySelectorAll(".edge-line").forEach(function(line){var e=EDGES[Number(line.dataset.edge)];line.classList.toggle("hot",e.from===id||e.to===id);});
+  document.querySelectorAll("[data-node]").forEach(function(g){var rel=g.dataset.node===id||EDGES.some(function(e){return(e.from===id&&e.to===g.dataset.node)||(e.to===id&&e.from===g.dataset.node);});
+    g.querySelector(".node-rect").classList.toggle("hot",g.dataset.node===id);g.style.opacity=rel?"1":"0.55";});
+}
+function showNode(n){
+  var out=[];out.push('<span class="k">'+n.detail.title+"</span>");out.push('<div class="meta">'+n.detail.meta+"</div>");
+  if(n.detail.lines&&n.detail.lines.length)out.push("<ul>"+n.detail.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+"</ul>");
+  var into=EDGES.filter(function(e){return e.to===n.id;}), outof=EDGES.filter(function(e){return e.from===n.id;});
+  if(into.length)out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被谁指向："+into.map(function(e){return nodeById(e.from).label+" ("+e.label+")";}).join("、")+"</div>");
+  if(outof.length)out.push("<div style='font-size:11px;color:#5d716e'>指向谁："+outof.map(function(e){return nodeById(e.to).label+" ("+e.label+")";}).join("、")+"</div>");
+  document.getElementById("detail").innerHTML=out.join("");
+}
+render();
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){highlight(id);showNode(nodeById(id));}};
+</script>
+</body>
+</html>

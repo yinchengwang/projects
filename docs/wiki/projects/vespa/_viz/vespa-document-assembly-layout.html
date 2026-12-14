@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Document 字段值分段布局</title>
+<!-- viz: project=vespa feature=document-assembly
+     source: document/src/main/java/com/yahoo/document/datatypes/Struct.java#Struct
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --def:#c3e3d6;--val:#a8d5c3;--gap:#f0f4f2;--idx:#fdf3e7;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;flex:1}
+  .cell.def{background:var(--def)}.cell.val{background:var(--val)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:5px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>Document 字段值：按字段 ID 分段摆放</h2>
+<div class="sub">字段值跟在字段表的对应 ID 位置；没赋值的字段在表里留空位，读取端按 ID 定位，不会错位。</div>
+
+<div class="row">
+  <div class="lbl">字段表（DocumentType.contentStruct 的 Field，键是整数 ID）</div>
+  <div class="strip" id="defs"></div>
+</div>
+<div class="row">
+  <div class="lbl">Struct.values（Hashlet&lt;Integer, FieldValue&gt;，按 ID 升序）</div>
+  <div class="strip" id="vals"></div>
+</div>
+<div class="row">
+  <div class="lbl">有序缓存 order[]（getInOrder，序列化遍历用它）</div>
+  <div class="strip" id="order"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<script>
+var IDS = [0, 1, 2, 3, 4];
+var NAMES = ["title", "year", "album", "embedding", "score"];
+var VALUES = ["StringFieldValue(\"Hello\")", "IntegerFieldValue(2020)", null, "TensorFieldValue", null];
+var TYPES = ["string", "int", "string", "tensor<float>(x[768])", "double"];
+
+var STEPS = [
+  { title: "字段表先定好每个字段的 ID 与类型",
+    body: "DocumentType.contentStruct() 是一张 StructDataType，字段按名字声明、按整数 ID 编号。这张表在类型注册后就冻结：ID 一旦发布不能改，否则历史数据读不回来。此时 Struct 值容器还是空的。",
+    sym: "content = type.contentStruct().createFieldValue()", hot: { defs: [0,1,2,3,4] } },
+  { title: "给 title 与 year 赋值，按 ID 落槽",
+    body: "setFieldValue(\"title\", \"Hello\") 先把名字解析成 Field(id=0)，再写进 values.get(0)。year 传的是字符串 \"2020\"，但字段声明是 int，setFieldValue 会造一个 IntegerFieldValue 再 assign，最终槽里是整数 2020。",
+    sym: "values.put(field.getId(), value)", hot: { defs: [0,1], vals: [0,1], order: [0,1] } },
+  { title: "album 与 score 没赋值，在表里留空位",
+    body: "字段表定义了 5 个字段，但只有 3 个有值。Struct.values 里没有 id=2 与 id=4 的键，它们是空位，不是 0 值。序列化遍历时按 ID 升序走，遇到空位就跳过——读取端凭 ID 定位，跳过不会让后面的字段错位。",
+    sym: "if (index == -1) values.put(...); invalidateOrder();", hot: { defs: [2,4], vals: [2,4] } },
+  { title: "张量值落槽，order 缓存重建",
+    body: "embedding 是张量字段，TensorFieldValue 自带 TensorType，写槽前由 TensorDataType.isValueCompatible 校验类型。每次新键写入都会 invalidateOrder()，下次 getInOrder() 把全部键排序重建；序列化就按这个升序数组逐槽写。",
+    sym: "getInOrder() → Arrays.sort(order)", hot: { defs: [3], vals: [3], order: [0,1,3] } }
+];
+
+function renderStrip(el, items, kind, hotSet) {
+  el.innerHTML = items.map(function (it, i) {
+    var cls = "cell " + (it.cls || kind);
+    if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot";
+    return '<div class="' + cls + '" title="' + (it.tip || "") + '">' + it.text + "</div>";
+  }).join("");
+}
+
+var cur = 0;
+
+function render() {
+  var s = STEPS[cur], hot = s.hot || {};
+  renderStrip(document.getElementById("defs"),
+    IDS.map(function (id, i) { return { text: NAMES[i] + "\nid=" + id, cls: "def", tip: TYPES[i] }; }),
+    "def", hot.defs);
+  var valItems = VALUES.map(function (v, i) {
+    return v ? { text: v, cls: "val", tip: "id=" + IDS[i] } : { text: "（空位）", cls: "empty", tip: "id=" + IDS[i] + " 未赋值" };
+  });
+  renderStrip(document.getElementById("vals"), valItems, "val", hot.vals);
+  var ordered = [0, 1, 3];
+  var ordItems = IDS.map(function (id, i) {
+    return ordered.indexOf(id) >= 0 ? { text: "id=" + id, cls: "idx" } : { text: "—", cls: "empty" };
+  });
+  renderStrip(document.getElementById("order"), ordItems, "idx", hot.order);
+  document.getElementById("bar").innerHTML =
+    '<span>字段表 5 项</span><span>·</span><span>已赋值 3 槽</span>' +
+    '<span>·</span><span>空位 2 个（id=2,4）</span><span>·</span><span>SERIALIZED_VERSION = 8</span>';
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  ids: IDS, values: VALUES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

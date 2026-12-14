@@ -52,6 +52,12 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f04-sdfield.md`](f04-sdfield.md) —— SDField 的索引/属性开关集合、派生期校验分叉与三种声明组合
 
+- **v2 新增**：[`f05-document-assembly.md`](f05-document-assembly.md) —— 文档构造、按字段 ID 落槽、类型错配拒绝与序列化落盘
+
+- **v2 新增**：[`f06-field-value-family.md`](f06-field-value-family.md) —— FieldValue 值类分层、字段类型匹配矩阵与语言词元指向关系
+
+- **v2 新增**：[`f07-tensor-cross-end-bridge.md`](f07-tensor-cross-end-bridge.md) —— TensorFieldValue 跨端桥接、带类型头序列化与维度错配整体拒绝
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文档装配推进过程</title>
+<!-- viz: project=vespa feature=document-assembly
+     source: document/src/main/java/com/yahoo/document/datatypes/StructuredFieldValue.java#setFieldValue
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.slot.hot{background:#e8b3a6}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>逐字段赋值：从空 Struct 到完整文档</h2>
+<div class="sub">每步只写一格；类型不符当场停住，不会产生装了一半的文档。橙色标出这一步动的地方。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>关键点</b>：<code>setFieldValue</code> 先做类型归一化，<code>Struct.doSetFieldValue</code> 再按字段 ID 落槽。
+  任一步失败都在赋值这一行抛异常，调用方拿不到部分填充的文档。
+</div>
+
+<script>
+var SLOTS = [
+  { name: "docId", sub: "id:music:1" },
+  { name: "title", sub: "StringFieldValue" },
+  { name: "year", sub: "IntegerFieldValue" },
+  { name: "album", sub: "（未赋值）" },
+  { name: "embedding", sub: "TensorFieldValue" }
+];
+
+var STEPS = [
+  { title: "构造：造空值容器并校验 ID", cls: "head", at: [0],
+    body: "new Document(musicType, id) 依次做三件事：super(docType) 设类型，setNewType 用 contentStruct().createFieldValue() 造出空 Struct，internalSetId 校验 id 里的类型名 music 与 docType 一致。此时五个槽位都空。",
+    sym: "content = type.contentStruct().createFieldValue()" },
+  { title: "写 title：名字解析成 Field，按 ID 落槽", cls: "data", at: [1],
+    body: "setFieldValue(\"title\", \"Hello\") 先 getField(\"title\") 得到 Field(id=0)，StringFieldValue 与字段类型兼容，直接写进 values 的第 0 槽。getInOrder 缓存被作废。",
+    sym: "values.put(field.getId(), value); invalidateOrder()" },
+  { title: "写 year：字符串被归一化成整数", cls: "data", at: [2],
+    body: "传进来的是 \"2020\"（StringFieldValue），但 year 声明为 int。setFieldValue 发现类型不兼容，造一个 IntegerFieldValue 再 assign(\"2020\")，Integer.parseInt 把字符串变成 2020，落进第 1 槽。这一步展示了「错配先归一化」。",
+    sym: "tmp = type.createFieldValue(); tmp.assign(value)" },
+  { title: "album 留空：没赋值就是空槽", cls: "free", at: [3],
+    body: "字段表定义了 album，但没有赋值就不会出现在 Struct.values 里。它是空位，不是 0 值。序列化按字段 ID 升序遍历时跳过它，读取端凭 ID 定位，后面的 embedding 不会错位。",
+    sym: "getFieldValue(field) → values.get(field.getId())" },
+  { title: "写 embedding：张量值自带类型，落槽后重建 order", cls: "data", at: [4],
+    body: "TensorFieldValue 带着完整 TensorType，写槽前由 TensorDataType.isValueCompatible 校验维度与元素类型；不兼容当场抛「Type mismatch」。通过后写进第 3 槽，下次 getInOrder() 把所有键排序重建，序列化按这个顺序写出。",
+    sym: "getInOrder() → Arrays.sort(order)" }
+];
+
+var cur = 0, timer = null;
+
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("track").innerHTML = SLOTS.map(function (sl, i) {
+    var cls = "seg " + (s.at.indexOf(i) >= 0 ? s.cls + " hot" : (i === 3 && cur < 3 ? "free" : "slot"));
+    return '<div class="' + cls + '"><span class="lbl">' + sl.name + '</span><span class="num">' + sl.sub + '</span></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  document.getElementById("dots").innerHTML = STEPS.map(function (_, i) {
+    var d = "dot" + (i === cur ? " cur" : (i < cur ? " done" : ""));
+    return '<div class="' + d + '" data-i="' + i + '"></div>';
+  }).join("");
+  Array.prototype.forEach.call(document.querySelectorAll(".dot"), function (el) {
+    el.addEventListener("click", function () { cur = +el.getAttribute("data-i"); render(); });
+  });
+}
+
+function step(delta) { cur = Math.max(0, Math.min(STEPS.length - 1, cur + delta)); render(); }
+document.getElementById("prev").addEventListener("click", function () { step(-1); });
+document.getElementById("next").addEventListener("click", function () { step(1); });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { clearInterval(timer); timer = null; return; }
+  timer = setInterval(function () {
+    if (cur >= STEPS.length - 1) { clearInterval(timer); timer = null; return; }
+    step(1);
+  }, 1200);
+});
+render();
+window.__viz = {
+  slots: SLOTS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
