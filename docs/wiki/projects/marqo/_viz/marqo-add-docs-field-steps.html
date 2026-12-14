@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>逐字段判定到向量化的推进</title>
+<!-- viz: project=marqo feature=add-documents-main
+     source: src/marqo/neural_search/neural_search.py#add_documents
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e2;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--slot-line:#b8ccc6;--hot:#176b55;--ok:#2f8f6e;--bad:#c0563f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .box{fill:var(--slot);stroke:var(--slot-line);stroke-width:1.4}
+  .box.hot{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px rgba(23,107,85,.3))}
+  .lbl{font-size:11px;fill:#173d37}
+  .val{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .arr{fill:none;stroke:#a8c4be;stroke-width:1.3;marker-end:url(#arrow)}
+  .arr.hot{stroke:var(--hot);stroke-width:2.2}
+  .st-num{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>逐字段：类型判定 → 切块 → 向量化 → 长度校验</h2>
+<div class="sub">字符串且不像图像才走 split_text；否则一律当图像处理。向量数与块数必须相等，否则整批写入抛 RuntimeError。</div>
+<svg id="machine" viewBox="0 0 760 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg", svg=document.getElementById("machine"), cur=0;
+var SLOTS=[
+ {id:"field", x:20,  y:60,  w:130, h:56, lbl:"当前字段", val:"copied[field]"},
+ {id:"type",  x:190, y:60,  w:130, h:56, lbl:"类型门", val:"str / PIL.Image"},
+ {id:"image", x:190, y:160, w:130, h:56, lbl:"_is_image", val:"后缀 / URL"},
+ {id:"text",  x:360, y:60,  w:130, h:56, lbl:"split_text", val:"split_by / length"},
+ {id:"imgch", x:360, y:160, w:130, h:56, lbl:"chunk_image", val:"simple / fastercnn"},
+ {id:"vec",   x:530, y:110, w:130, h:56, lbl:"vectorise", val:"model + device"},
+ {id:"check", x:530, y:230, w:130, h:56, lbl:"len 相等？", val:"RuntimeError"},
+ {id:"chunk", x:360, y:300, w:300, h:56, lbl:"__chunks.append", val:"vector + content + field_name"}
+];
+var EDGES=[
+ {from:"field",to:"type"},
+ {from:"type",to:"text",lab:"str 且非图"},
+ {from:"type",to:"image",lab:"其它"},
+ {from:"image",to:"imgch"},
+ {from:"text",to:"vec"},
+ {from:"imgch",to:"vec"},
+ {from:"vec",to:"check"},
+ {from:"check",to:"chunk",lab:"相等"}
+];
+var STEPS=[
+ {slots:["field"], title:"遍历文档的每一个字段", body:"copied 是文档的浅拷贝，_id 已被删掉。循环逐个字段处理，只有 str 与 PIL.Image.Image 两类值会进入后续流程，其他类型直接跳过。", sym:"for field in copied: field_content = copied[field]"},
+ {slots:["field","type"], title:"第一道门：值类型", body:"isinstance(field_content, (str, Image.Image)) 决定这个字段要不要向量化。数字、布尔、列表等不满足，字段原样留在父文档但不产生块。", sym:"if isinstance(field_content, (str, Image.Image)):"},
+ {slots:["type","image"], title:"第二道门：像不像图片", body:"只有字符串才需要再判 _is_image：后缀在 .jpg/.png/.bmp/.jpeg 里，或本身是合法 URL，就算图像；否则才算普通文本。PIL 图像对象跳过这一步。", sym:"if isinstance(field_content, str) and not _is_image(field_content):"},
+ {slots:["text","type"], title:"文本路径：从 neural_settings 取参数", body:"split_method、split_length、split_overlap 三个参数全从索引的 neural_settings 里取，调用方无法在单次写入时覆盖它们。", sym:"split_length = index_info.neural_settings[...][NsField.split_length]"},
+ {slots:["imgch","image"], title:"图像路径：方法与设备", body:"patch_method 从 image_preprocessing 取，device 用 Config.indexing_device。方法为空时 chunk_image 走 no-op，把原图当唯一块。", sym:"image_processor.chunk_image(field_content, device=config.indexing_device, method=image_method)"},
+ {slots:["vec","text","imgch"], title:"两条路径汇入同一个 vectorise", body:"文本块与图像 patch 都交给 vectorise，只是文本走文本编码器、图像走视觉编码器。输出统一是二维浮点列表，每行对应一个块。", sym:"vector_chunks = s2_inference.vectorise(model_name=index_info.model_name, content=content_chunks, ...)"},
+ {slots:["check","vec"], title:"长度一致性是硬门", body:"比较向量行数与块内容数。任何一边多或少都抛 RuntimeError，消息带上两个长度——这是防止 zip 静默截断的安全阀。", sym:"if (len(vector_chunks) != len(text_chunks)): raise RuntimeError(...)"},
+ {slots:["chunk","check"], title:"zip 组装块字典", body:"通过的块逐一写入 __chunks：向量列、块文本、来源字段名三项。文档所有字段处理完后，这个数组就被挂进父文档正文。", sym:"chunks.append({utils.generate_vector_name(field): vector_chunk, NeuralField.field_content: text_chunk, NeuralField.field_name: field})"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<SLOTS.length;i++)if(SLOTS[i].id===id)return SLOTS[i];return null;}
+function edgePath(a,b){var x1=a.x+a.w,y1=a.y+a.h/2,x2=b.x,y2=b.y+b.h/2,mx=(x1+x2)/2;return "M"+x1+","+y1+" C"+mx+","+y1+" "+mx+","+y2+" "+x2+","+y2;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=el("defs",{}),mark=el("marker",{id:"arrow",viewBox:"0 0 10 10",refX:"9",refY:"5",markerWidth:"6",markerHeight:"6",orient:"auto"});
+ mark.appendChild(el("path",{d:"M0,0 L10,5 L0,10 z",fill:"#a8c4be"}));defs.appendChild(mark);svg.appendChild(defs);
+ var hotSlots=STEPS[cur].slots;
+ EDGES.forEach(function(e){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;
+  var on=hotSlots.indexOf(e.from)>=0&&hotSlots.indexOf(e.to)>=0;
+  svg.appendChild(el("path",{d:edgePath(a,b),"class":"arr"+(on?" hot":"")}));
+  if(e.lab){var m=byId(e.to);svg.appendChild(el("text",{x:(a.x+a.w+m.x)/2,y:m.y-6,"class":"st-num","text-anchor":"middle"},e.lab));}});
+ SLOTS.forEach(function(s,i){var on=hotSlots.indexOf(s.id)>=0,g=el("g",{});
+  g.appendChild(el("rect",{x:s.x,y:s.y,width:s.w,height:s.h,rx:6,"class":"box"+(on?" hot":"")}));
+  g.appendChild(el("text",{x:s.x+10,y:s.y+22,"class":"lbl"},s.lbl));
+  g.appendChild(el("text",{x:s.x+10,y:s.y+42,"class":"val"},s.val));
+  g.appendChild(el("text",{x:s.x+s.w-14,y:s.y+14,"class":"st-num","text-anchor":"end"},String(i+1)));
+  svg.appendChild(g);});
+ var t=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+t.title+'</div><div class="body">'+t.body+'</div>'+(t.sym?'<div class="sym">'+t.sym+'</div>':"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={slots:SLOTS,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

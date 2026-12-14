@@ -67,6 +67,8 @@ refs:
 
 - **v2 新增**：[`f19-multi-field-merge-sort.md`](f19-multi-field-merge-sort.md) —— 多字段结果合并：按 _id 归并块、块内按分数降序、文档间按首块分数降序
 
+- **v2 新增**：[`f11-add-documents-main.md`](f11-add-documents-main.md) —— add_documents 主链路：404 兜底建索引、逐字段切块向量化、校验块向量数相等后 bulk 写入
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。
