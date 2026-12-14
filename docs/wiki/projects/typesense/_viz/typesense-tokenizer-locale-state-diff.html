@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ja locale 分词前后对比</title>
+<!-- viz: project=typesense feature=tokenizer-locale-separators
+     source: src/tokenizer.cpp#next
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;--add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px}
+.panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250}
+.panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:8px}
+.token{display:inline-block;padding:5px 9px;margin:2px;border:1px solid var(--cell-line);border-radius:5px;background:#fff;font-size:12px}
+.token.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+.token.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+.legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line);display:inline-block;vertical-align:-2px;margin-right:3px}
+.sw.chg{background:var(--chg)}.sw.add{background:var(--add)}
+.controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;margin-top:12px;min-height:74px}
+.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}.explain .stat{font-size:10.5px;color:#5d716e;font-family:Consolas,monospace;margin-top:6px}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>同一句日文，locale=ja 前后的分词差异</h2>
+<div class="sub">输入「退屈」。左：默认 locale 走字节路径，整段一个 token；右：ja 走 kakasi 假名化 + ICU 断词。</div>
+<div class="pair">
+ <div class="panel"><h3>默认 locale（空）</h3><div class="when">Tokenizer(text,true,false) → 字节路径</div><div id="before"></div></div>
+ <div class="panel"><h3>locale="ja"</h3><div class="when">Tokenizer(text,true,false,"ja") → ICU 路径</div><div id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw"></i>相同</span><span><i class="sw chg"></i>被假名化改写</span><span><i class="sw add"></i>新切出的 token</span></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note">测试 ShouldTokenizeLocaleText 断言：「退屈」在 ja 下切成 [た, いくつ]。默认 locale 下汉字作为非 ASCII 字节流被 iconv 转写失败后原样保留，整段出一个 token。假名化由 kakasi 完成（-JH/-KH 转平假名），断词由 ICU BreakIterator("ja") 完成。</div>
+<script>
+var STEPS=[
+ {before:[{t:"退屈",c:""}],after:[],t:"① 默认 locale：整段一个 token",b:"字节路径逐字节读，汉字是非 ASCII 字节流，iconv 转写失败（EILSEQ）后原样累积进 out，到输入结束才吐出整段「退屈」。",s:"get_stream_mode → 非 ASCII → iconv(EILSEQ) → out += inbuf"},
+ {before:[{t:"退屈",c:""}],after:[{t:"たいくつ",c:"chg"}],t:"② ja：kakasi 先假名化",b:"init() 里 locale==ja 调 JapaneseLocalizer::normalize(input)，kakasi 把汉字按读音转成平假名「たいくつ」，写入 normalized_text，text 指向它。",s:"JapaneseLocalizer::normalize → kakasi_do"},
+ {before:[{t:"退屈",c:""}],after:[{t:"た",c:"add"},{t:"いくつ",c:"add"}],t:"③ ICU 断词：切成两个 token",b:"BreakIterator(\"ja\") 在假名文本上按日文词边界断词：た / いくつ。位置下标按归一化后文本计算，高亮需用假名串而非原文。",s:"bi->setText(unicode_text); token = tempSubStringBetween(start,end)"}
+];
+var i=0;
+function render(){var s=STEPS[i];
+ document.getElementById('before').innerHTML=s.before.map(function(x){return '<span class="token '+x.c+'">'+x.t+'</span>';}).join('')||'<span style="color:#9aa8a5;font-size:11px">—</span>';
+ document.getElementById('after').innerHTML=s.after.map(function(x){return '<span class="token '+x.c+'">'+x.t+'</span>';}).join('')||'<span style="color:#9aa8a5;font-size:11px">—</span>';
+ document.getElementById('explain').innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="stat">'+s.s+'</div>';
+ document.getElementById('cur').textContent=i+1;
+ document.getElementById('prev').disabled=i===0;document.getElementById('next').disabled=i===STEPS.length-1;
+}
+document.getElementById('total').textContent=STEPS.length;
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('reset').addEventListener('click',function(){i=0;render();});
+render();window.__viz={steps:STEPS,go:function(n){i=Math.max(0,Math.min(STEPS.length-1,n));render();}};
+</script>
+</body>
+</html>
