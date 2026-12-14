@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入校验通过与维度失败两种收尾</title>
+<!-- viz: project=qdrant feature=upsert
+     source: lib/segment/src/common/mod.rs#check_vector_against_config
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-bad rect{fill:#f8e3dd;stroke:var(--no);stroke-width:1.4;rx:14}
+  .n-bad text{font-size:11px;fill:#8a3a28;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge.bad{stroke:var(--no);stroke-width:2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>写入校验通过与维度失败两种收尾</h2>
+<div class="sub">切换步骤看一条 Upsert 在哪一层被拦下。空向量不进 WAL；维度错进 WAL 但在段层被拒，回放也不会死循环。</div>
+<svg id="flow" viewBox="0 0 720 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>两类失败</b>：长度为零的稠密向量在 <code>validate_non_empty_dense</code> 就拒（不占 WAL 序号）；非空维度错在段内 <code>check_vector_against_config</code> 拒，映射成 <code>BadInput</code>，非 transient 不重试。</div>
+
+<script>
+// 节点：id / 文本 / 类型 / x,y,w,h。坐标写死，读者记住的是位置。
+var NODES = [
+  {id:"in", t:"Upsert 请求", k:"n-box", x:24, y:36, w:130, h:40},
+  {id:"empty", t:"空向量？", k:"n-dec", x:210, y:36, w:120, h:44},
+  {id:"api", t:"validate_non_empty_dense\n拒绝，不进 WAL", k:"n-bad", x:400, y:30, w:180, h:52},
+  {id:"wal", t:"lock_and_write\n写 WAL 拿 op_num", k:"n-box", x:210, y:140, w:150, h:48},
+  {id:"segchk", t:"段内 check_named_vectors\n维度 == config.size？", k:"n-dec", x:210, y:242, w:180, h:52},
+  {id:"dim", t:"WrongVectorDimension\n→ BadInput，非 transient", k:"n-bad", x:470, y:242, w:200, h:52},
+  {id:"write", t:"write_point_parts\n三份结构 + 版本戳", k:"n-box", x:210, y:344, w:170, h:48},
+  {id:"done", t:"提交成功 / 可重放", k:"n-term", x:470, y:344, w:170, h:48}
+];
+// 边：from,to,label,cls(yes/no/""),step
+var EDGES = [
+  {f:"in", t:"empty", l:"", step:0},
+  {f:"empty", t:"api", l:"是", cls:"no", step:1},
+  {f:"empty", t:"wal", l:"否", cls:"yes", step:2},
+  {f:"wal", t:"segchk", l:"worker 应用", step:2},
+  {f:"segchk", t:"dim", l:"否", cls:"no", step:3},
+  {f:"segchk", t:"write", l:"是", cls:"yes", step:4},
+  {f:"write", t:"done", l:"", step:4}
+];
+var STEPS = [
+  {title:"入口：请求进来", cur:["in","empty"], es:[0],
+   body:"请求到达后先被判定是否含空向量。这一步在 API 层完成，还不涉及集合配置——只检查与配置无关的绝对非法。", sym:"validate_non_empty_dense"},
+  {title:"空向量：API 层直接拒", cur:["empty","api"], es:[1],
+   body:"长度为零的稠密向量在 API 层就被拒，不写 WAL、不占操作序号、不留段内痕迹。注释说明：否则 wait=false 的空向量会进队列、后触发断言 panic。", sym:"Err: empty dense vector → 不产生 WAL 条目"},
+  {title:"非空：先写 WAL", cur:["wal"], es:[2],
+   body:"非空向量放行。lock_and_write 先写 WAL 拿到 op_num，再投递 worker。注意此时维度还没校验——非空但维度错的操作会进 WAL。", sym:"wal.lock_and_write → operation_id"},
+  {title:"段层校验：维度不符被拒", cur:["segchk","dim"], es:[3,4],
+   body:"worker 应用到段时，check_named_vectors → check_vector_against_config 比长度，不符报 WrongVectorDimension，映射成 BadInput。它是非 transient 错误：只记日志、不重试，恢复时同样被拒后跳过，不会形成崩溃循环。", sym:"WrongVectorDimension → CollectionError::BadInput"},
+  {title:"校验通过：整点写入", cur:["write","done"], es:[5,6],
+   body:"维度与名字都合法时，write_point_parts 一次写向量、payload 与版本戳；崩溃后 WAL 重放靠版本比较幂等完成。", sym:"write_point_parts → set_internal_version"}
+];
+var NS="http://www.w3.org/2000/svg";
+function el(tag, attrs){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);return e;}
+function build(){
+  var svg=document.getElementById("flow");
+  EDGES.forEach(function(e,i){
+    var a=NODES.filter(function(n){return n.id===e.f;})[0], b=NODES.filter(function(n){return n.id===e.t;})[0];
+    var x1=a.x+a.w/2, y1=a.y+a.h, x2=b.x+b.w/2, y2=b.y;
+    var p=el("path",{class:"edge"+(e.cls==="no"?" bad":""),"data-e":i,d:"M"+x1+","+y1+" C"+x1+","+((y1+y2)/2)+" "+x2+","+((y1+y2)/2)+" "+x2+","+y2});
+    svg.appendChild(p);
+    if(e.l){var t=el("text",{class:"edge-lab"+(e.cls?" "+e.cls:""),x:(x1+x2)/2+8,y:(y1+y2)/2,fill:e.cls==="no"?"#c8705c":"#3ba17f"});t.textContent=e.l;svg.appendChild(t);}
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{class:n.k,"data-n":n.id});
+    var r=el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.k.indexOf("term")>=0||n.k.indexOf("bad")>=0?14:6});
+    g.appendChild(r);
+    n.t.split("\n").forEach(function(line,i){
+      var tx=el("text",{x:n.x+n.w/2,y:n.y+18+i*15,"text-anchor":"middle"});tx.textContent=line;g.appendChild(tx);
+    });
+    svg.appendChild(g);
+  });
+}
+build();
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.querySelectorAll("[data-n]").forEach(function(g){
+    g.classList.toggle("n-cur",s.cur.indexOf(g.dataset.n)>=0);
+    g.classList.toggle("n-dim",s.cur.indexOf(g.dataset.n)<0);
+  });
+  document.querySelectorAll("[data-e]").forEach(function(p){
+    var hot=s.es.indexOf(Number(p.dataset.e))>=0;
+    p.classList.toggle("hot",hot);
+    p.classList.toggle("bad",hot&&EDGES[Number(p.dataset.e)].cls==="no");
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

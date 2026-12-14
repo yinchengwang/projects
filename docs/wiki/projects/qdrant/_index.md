@@ -51,6 +51,9 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 **盘点范围**：`lib/` 2061 个 `.rs` 约 59.4 万行、`src/` 131 个约 3.55 万行；`openapi/` 的 ytt spec、`proto` 与 `tests/` 不建页。`--src-prefix` 取 `lib,src`。
 
 - **v2 新增**：[`f01-vector-params.md`](f01-vector-params.md) —— VectorParams 的维度与距离如何定义整个集合，以及四种度量的排序方向分歧只在边界
+- **v2 新增**：[`f02-named-vectors.md`](f02-named-vectors.md) —— 多路命名向量如何按名分槽同居一点，以及 upsert 整点替换对缺失名字的清空语义
+- **v2 新增**：[`f03-upsert.md`](f03-upsert.md) —— Upsert 先写 WAL 再进段、整点替换三份结构、版本戳如何保证回放幂等
+- **v2 新增**：[`f04-delete-version.md`](f04-delete-version.md) —— 删除如何只置删除位与版本戳、物理数据留给优化器、删后重写靠高版本生效
 
 ## 关键取舍
 

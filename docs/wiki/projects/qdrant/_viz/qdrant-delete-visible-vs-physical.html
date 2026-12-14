@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除前与删除后同点的差异</title>
+<!-- viz: project=qdrant feature=delete-version
+     source: lib/segment/src/id_tracker/point_mappings.rs#is_deleted_point
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .cells{display:flex;flex-wrap:wrap;gap:5px}
+  .cell{border:1px solid var(--cell-line);border-radius:5px;background:#fff;padding:6px 8px;
+        font:10.5px/1.5 Consolas,monospace;color:#3d5a55;min-width:88px}
+  .cell.chg{background:var(--chg);border-color:var(--chg-line);color:#8a3a28;font-weight:700}
+  .cell.add{background:var(--add);border-color:var(--add-line);color:#215c42}
+  .cell.del{background:var(--del);border-color:var(--del-line);color:#8f9f9b;text-decoration:line-through}
+  .cell .lb{font-size:8.5px;color:#8a9a98;display:block;text-decoration:none}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>删除前与删除后同点的差异</h2>
+<div class="sub">左右逐项对比。切换步骤看删除如何「改了可见性、几乎没动物理数据」。</div>
+
+<div class="pair">
+  <div class="panel"><h3>删除前</h3><div class="when" id="beforeWhen"></div><div class="cells" id="before"></div></div>
+  <div class="panel"><h3>删除后</h3><div class="when" id="afterWhen"></div><div class="cells" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>未变</span><span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw add"></i>新增/置位</span><span><i class="sw del"></i>摘除/不可见</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>可见性 ≠ 物理存在</b>：删除位图置位让点从检索结果消失，向量字节与图节点仍在文件里，直到 <code>VacuumOptimizer</code> 重建段才被回收。</div>
+
+<script>
+var STEPS = [
+  {
+    title:"按 id 删除：只动可见性",
+    before:[ {lb:"映射",v:"42→7"}, {lb:"deleted[7]",v:"0"}, {lb:"行版本",v:"100"}, {lb:"向量字节",v:"在"}, {lb:"payload",v:"在"} ],
+    after: [ {lb:"映射",v:"已摘除",c:"del"}, {lb:"deleted[7]",v:"1",c:"add"}, {lb:"行版本",v:"101",c:"chg"}, {lb:"向量字节",v:"在"}, {lb:"payload",v:"已清",c:"del"} ],
+    body:"delete_point_internal 摘掉映射、置删除位、清 payload（普通段），把行版本推进到删除操作号 101。向量字节一个没动——这是软删除的核心。",
+    stat:"改动 4 处可见性相关状态 · 向量字节 0 字节改动"
+  },
+  {
+    title:"追加型删除段：更极简的 tombstone",
+    before:[ {lb:"映射",v:"42→7"}, {lb:"deleted[7]",v:"0"}, {lb:"行版本",v:"100"}, {lb:"payload",v:"在"} ],
+    after: [ {lb:"映射",v:"已摘除",c:"del"}, {lb:"deleted[7]",v:"1",c:"add"}, {lb:"行版本",v:"101",c:"chg"}, {lb:"payload",v:"在"} ],
+    body:"is_append_only_delete() 为真时更克制：只调 drop_internal 打 tombstone，payload 行和字段索引条目原样保留，读路径靠 deleted_point_bitslice 过滤。保持磁盘结构纯追加。",
+    stat:"只动 id tracker 一处 · payload 与索引都不碰"
+  },
+  {
+    title:"优化器重建：物理数据才真正消失",
+    before:[ {lb:"行 7 向量",v:"在文件里"}, {lb:"deleted[7]",v:"1"}, {lb:"外部映射",v:"无"} ],
+    after: [ {lb:"行 7 向量",v:"被丢弃",c:"del"}, {lb:"行 7 行号",v:"消失",c:"del"}, {lb:"磁盘占用",v:"下降",c:"add"} ],
+    body:"VacuumOptimizer 挑软删除比例高的段重建，只搬运活行号。行 7 无映射、删除位为 1，向量字节在重建时被丢弃——这才是删除真正释放空间的时刻。",
+    stat:"物理回收发生在后台优化 · 不是 delete 调用当场"
+  }
+];
+var cur = 0;
+function renderCells(container, items){
+  container.innerHTML = items.map(function(it){
+    return '<div class="cell '+(it.c||'')+'"><span class="lb">'+it.lb+'</span>'+it.v+'</div>';
+  }).join("");
+}
+function render(){
+  var s = STEPS[cur];
+  renderCells(document.getElementById("before"), s.before);
+  renderCells(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur+1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur+1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    (s.stat ? '<div class="stat">'+s.stat+'</div>' : "");
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

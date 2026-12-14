@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>只写一路与两路都写的状态差异</title>
+<!-- viz: project=qdrant feature=named-vectors
+     source: lib/segment/src/segment/segment_ops.rs#replace_all_vectors
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{min-width:58px;height:34px;display:flex;align-items:center;justify-content:center;
+        font:10px/1.2 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        padding:0 5px;text-align:center}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>只写一路与两路都写时点的状态差异</h2>
+<div class="sub">左右逐槽对比。切换步骤看整点替换如何让缺失的向量名在槽里留空、点本身仍可检索。</div>
+
+<div class="pair">
+  <div class="panel"><h3>操作前</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>操作后</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>未变</span><span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw add"></i>新增</span><span><i class="sw del"></i>标记删除</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>两种写法的差别在循环起点</b>：<code>replace_all_vectors</code> 遍历所有配置槽，未提及的名字传 <code>None</code>；<code>update_vectors</code> 只遍历点给出的名字，未提及的保留。</div>
+
+<script>
+var STEPS = [
+  {
+    title: "新建点，只给 text 一路",
+    before: [ {v:"text: —",cls:""}, {v:"image: —",cls:""} ],
+    after:  [ {v:"text: [.5×4]",cls:"add"}, {v:"image: None",cls:"del"} ],
+    body: "insert_new_vectors 遍历所有配置槽：给了 text 的写入归一化后的值；没给 image 的传 None，槽位被长出来并标记删除。点 id=1 建立映射，可检索。",
+    stat: "text 写入 · image 标记删除 · id 映射建立"
+  },
+  {
+    title: "整点替换，两路都给",
+    before: [ {v:"text: [.5×4]",cls:""}, {v:"image: None",cls:""} ],
+    after:  [ {v:"text: [1,0,0,0]",cls:"chg"}, {v:"image: [3,4]",cls:"add"} ],
+    body: "upsert 走 replace_all_vectors，逐配置槽写新值。text 被覆盖为新的归一化结果，image 从删除态变成有效值——同一个内部行号上两槽都更新。",
+    stat: "text 覆盖 · image 由删除转有效 · 版本戳前进"
+  },
+  {
+    title: "整点替换，只给 image（text 被清空）",
+    before: [ {v:"text: [1,0,0,0]",cls:""}, {v:"image: [3,4]",cls:""} ],
+    after:  [ {v:"text: None",cls:"del"}, {v:"image: [1,0]",cls:"chg"} ],
+    body: "这次 upsert 没给 text。replace_all_vectors 对 text 传 None，把它标记删除；image 被改写。若改走 update_vectors，text 会保持原值——这正是整点替换与局部更新的分界。",
+    stat: "text 标记删除 · image 覆盖 · 查询 using=text 不再命中"
+  }
+];
+var cur = 0;
+function renderBytes(c, items) {
+  c.innerHTML = items.map(function (it) {
+    return '<div class="byte ' + it.cls + '">' + it.v + "</div>";
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  renderBytes(document.getElementById("before"), s.before);
+  renderBytes(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class="body\">" + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

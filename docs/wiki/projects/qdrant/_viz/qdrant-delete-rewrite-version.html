@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删后重写同 id 时高版本最后生效</title>
+<!-- viz: project=qdrant feature=delete-version
+     source: lib/segment/src/segment/segment_ops.rs#handle_point_version
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;gap:8px}
+  .col{flex:1;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);overflow:hidden}
+  .col h3{margin:0;padding:7px 9px;font-size:11px;color:#123f39;background:var(--head);border-bottom:1px solid #c9dcd6}
+  .slot{height:62px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+        border-bottom:1px solid #e0e9e7;font:10.5px/1.5 Consolas,monospace;color:#2c4a44;
+        padding:3px;transition:background .18s;text-align:center}
+  .slot:last-child{border-bottom:0}
+  .slot.old{background:#f4f6f5;color:#8a9a98}
+  .slot.new{background:var(--data)}
+  .slot.del{background:#f8e3dd;color:#8a3a28}
+  .slot.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700;color:#8a3a28}
+  .slot .k{font-size:9px;color:#5d716e;display:block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>删后重写同 id 时高版本最后生效</h2>
+<div class="sub">每步只推进一处状态。看映射、删除位与版本比较怎么一起决定「最后谁可见」。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>最新版本胜出靠版本比较</b>，不靠重放顺序：<code>handle_point_version</code> 里 <code>current_version > op_num</code> 就跳过。删除摘掉映射，让旧操作按 id 根本找不到行。</div>
+
+<script>
+var STEPS = [
+  { title:"起点：id=42 在行 7", col:null,
+    vals:{m:"42 → 7", d:"deleted[7]=0", v:"行 7 ver=100"},
+    body:"删除前：外部 id 42 映射到内部行号 7，删除位为 0，行版本 100。", sym:"internal_id=7, version=100" },
+  { title:"删除 op=101：摘映射、置位", col:"m",
+    vals:{m:"映射已摘除", d:"deleted[7]=1", v:"行 7 ver=101"},
+    body:"delete_point(101) 调 drop_internal：mappings.drop(42) 摘掉映射并置删除位，handle_point_version 把行 7 版本推进到 101。向量物理数据仍在。", sym:"drop_internal(7) + set_internal_version(101)" },
+  { title:"重写 op=102：找不到映射，分配新行 8", col:"m",
+    vals:{m:"42 → 8", d:"行 7 仍=1", v:"行 8 ver=102"},
+    body:"upsert(42, 102) 用 internal_id_with_behavior 找不到 42（映射已摘），走新点分支：insert_new_vectors 分配行号 8、写向量、set_link(42, 8)。", sym:"insert_new_vectors(42, 102) → new_index=8" },
+  { title:"崩溃恢复：重放删除 101", col:"d",
+    vals:{m:"42 → 8", d:"行 8 命中删除", v:"行 8 ver=102 > 101"},
+    body:"重放删除 101 时，delete_point(42) 找到映射 42→8，handle_point_version 看到行 8 版本 102 大于 101，直接跳过——删除 101 被挡住。", sym:"current_version(8)=102 > op_num=101 → skip" },
+  { title:"崩溃恢复：重放重写 102", col:"v",
+    vals:{m:"42 → 8", d:"deleted[7]=1", v:"行 8 ver=102（最新）"},
+    body:"重放重写 102 时，行 8 版本已是 102，不大于 102，版本检查放行；写入结果仍是新点。若换一种顺序先重放 102 再重放 101，结果也一样——重写始终最后生效。", sym:"handle_point_version: 不跳过 → 应用重写" },
+  { title:"优化器重建：孤儿行 7 被回收", col:"d",
+    vals:{m:"42 → 8", d:"行 7 行号消失", v:"行 8 ver=102"},
+    body:"VacuumOptimizer 重建段时只搬运活行号：行 7 的删除位为 1、无外部映射指向它，其向量字节被物理丢弃。至此删除完成空间回收。", sym:"VacuumOptimizer → 只保留 active internal ids" }
+];
+var COLS = [
+  {key:"m", label:"外部映射"},
+  {key:"d", label:"删除位 / 可见性"},
+  {key:"v", label:"行版本"}
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("track").innerHTML = COLS.map(function(c){
+    var hot = s.col === c.key;
+    var cls = hot ? "hot" : (cur >= 1 && c.key === "d" && s.vals.d.indexOf("1") >= 0 ? "del" : "");
+    return '<div class="col"><h3>'+c.label+'</h3>'+
+      '<div class="slot '+cls+'"><span>'+s.vals[c.key]+'</span></div></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+  document.getElementById("dots").innerHTML = STEPS.map(function(_,i){
+    return '<div class="dot '+(i===cur?'cur':(i<cur?'done':''))+'" data-i="'+i+'"></div>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(d){
+    d.addEventListener("click", function(){cur=Number(d.dataset.i);render();});
+  });
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Upsert 经 WAL 到段的往返</title>
+<!-- viz: project=qdrant feature=upsert
+     source: lib/collection/src/shards/local_shard/shard_ops.rs#append_and_dispatch
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+    --back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Upsert 经 WAL 到段的往返</h2>
+<div class="sub">切换步骤看一次 wait=true 写入走过的来回。关键是 WAL 先拿序号，段最后才抬点版本。</div>
+<svg id="seq" viewBox="0 0 720 420">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/>
+    </marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>WAL 先于段</b>：<code>lock_and_write</code> 拿到 <code>operation_id</code> 后才投递 worker，<code>_wal_lock</code> 一直持到 send 完成，保证 WAL 顺序与段内应用顺序一致。</div>
+
+<script>
+var ACTORS = [
+  {id:"cli", label:"客户端", x:70},
+  {id:"shard", label:"LocalShard", x:230},
+  {id:"wal", label:"WAL", x:390},
+  {id:"worker", label:"update worker", x:520},
+  {id:"seg", label:"Segment", x:660}
+];
+function ax(id){ return ACTORS.filter(function(a){return a.id===id;})[0].x; }
+// 每一步一条消息：from → to，y 由步号决定，label 是真实方法名/字段。
+var MSGS = [
+  { from:"cli", to:"shard", label:"submit_update(req)", step:0 },
+  { from:"shard", to:"wal", label:"lock_and_write → id=100", step:0 },
+  { from:"shard", to:"worker", label:"OperationData{op_num:100}", step:1 },
+  { from:"worker", to:"wal", label:"回读（积压时）", step:1, back:true },
+  { from:"worker", to:"worker", label:"process_point_operation", step:2 },
+  { from:"worker", to:"seg", label:"upsert_moved_point(100)", step:3 },
+  { from:"seg", to:"seg", label:"write_point_parts + set_version", step:3 },
+  { from:"worker", to:"cli", label:"回调确认 (wait=true)", step:4, back:true }
+];
+var STEPS = [
+  { title:"提交：写 WAL 拿序号", focus:"wal",
+    body:"submit_update 检查磁盘后进入 append_and_dispatch：先 reserve 通道名额，再 wal.lock_and_write 拿到 operation_id（这里是 100）。_wal_lock 一直持有到投递完成，保证顺序。",
+    sym:"wal.lock_and_write → operation_id = 100" },
+  { title:"投递：OperationData 带 op_num", focus:"worker",
+    body:"操作被封成 UpdateSignal::Operation(OperationData{op_num:100, ...}) 发给 worker。积压多时 operation_in_ram=None，worker 按 op_num 回 WAL 读回操作内容——WAL 此时就是操作的实际载体。",
+    sym:"channel_permit.send(UpdateSignal::Operation(...))" },
+  { title:"应用：CollectionUpdater 分派", focus:"worker",
+    body:"worker 调 CollectionUpdater::update → apply → process_point_operation。UpsertPoints 分支转成点向量、去重分块，apply_points_with_conditional_replace 先删旧版本，再逐点 upsert_into。",
+    sym:"process_point_operation → upsert_points" },
+  { title:"写段：三份结构一次写", focus:"seg",
+    body:"Segment.upsert_moved_point 先校验维度、预处理，再 write_point_parts：遍历每一具名槽写向量，overwrite_payload 换整份 payload，各存储盖版本戳。追加型段会写新行号再 set_link。",
+    sym:"write_point_parts(internal_id, op_num, ...)" },
+  { title:"收尾：抬点版本、回传客户端", focus:"cli", back:true,
+    body:"handle_point_version 最后对受影响行号 set_internal_version(op_num)。崩溃后重放同一条时，current_version>op_num 直接跳过。wait=true 的回调此时返回，客户端拿到确认。",
+    sym:"set_internal_version(offset, 100) → 回调确认" }
+];
+var W = 720, TOP = 62, GAP = 56;
+function buildSvg() {
+  var s = ['<svg viewBox="0 0 '+W+' 420" width="100%" height="420" xmlns="http://www.w3.org/2000/svg">'];
+  ACTORS.forEach(function(a){
+    s.push('<line class="life" x1="'+a.x+'" y1="'+TOP+'" x2="'+a.x+'" y2="382"></line>');
+    s.push('<g class="actor" data-actor="'+a.id+'"><rect x="'+(a.x-52)+'" y="14" width="104" height="32"></rect>'+
+      '<text x="'+a.x+'" y="34" text-anchor="middle">'+a.label+'</text></g>');
+  });
+  MSGS.forEach(function(m, i){
+    var y = 90 + m.step * GAP + (i % 2) * 14;
+    var x1 = ax(m.from), x2 = ax(m.to);
+    var cls = "msg" + (m.back ? " back" : "");
+    var labCls = "msg-lab" + (m.back ? " back" : "");
+    if (x1 === x2) {
+      s.push('<path class="'+cls+'" data-msg="'+i+'" d="M'+(x1-8)+','+y+' q-18,-18 0,-26 q18,-18 16,0"></path>');
+      s.push('<text class="'+labCls+'" x="'+(x1+14)+'" y="'+(y-8)+'">'+m.label+'</text>');
+    } else {
+      s.push('<line class="'+cls+'" data-msg="'+i+'" x1="'+x1+'" y1="'+y+'" x2="'+x2+'" y2="'+y+'"></line>');
+      s.push('<text class="'+labCls+'" x="'+((x1+x2)/2)+'" y="'+(y-5)+'" text-anchor="middle">'+m.label+'</text>');
+    }
+  });
+  s.push('<rect id="band" class="focus-band" x="0" y="72" width="'+W+'" height="46"></rect>');
+  s.push('</svg>');
+  return s.join("");
+}
+svg.innerHTML = buildSvg();
+var cur = 0;
+function render() {
+  var st = STEPS[cur];
+  var band = document.getElementById("band");
+  if (band) band.setAttribute("y", 72 + cur * GAP);
+  document.querySelectorAll("[data-msg]").forEach(function(el){
+    var m = MSGS[Number(el.dataset.msg)];
+    el.style.stroke = m.step === cur ? "var(--hot)" : "";
+    el.style.strokeWidth = m.step === cur ? "2.4" : "";
+  });
+  document.querySelectorAll(".msg-lab").forEach(function(el){
+    el.style.fontWeight = "400";
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + st.title + "</div><div class=\"body\">" + st.body + "</div>" +
+    '<div class="sym">' + st.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

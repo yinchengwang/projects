@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除这一刻段内的状态</title>
+<!-- viz: project=qdrant feature=delete-version
+     source: lib/segment/src/segment/segment_ops.rs#delete_point_internal
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:64px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.done{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .slot .tag{position:absolute;top:-1px;right:2px;font-size:7.5px;color:var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>删除这一刻段内的状态</h2>
+<div class="sub">切换步骤看删除操作推进时三份结构的实际状态。核心是：只有 id tracker 被改，向量字节始终留在原处。</div>
+
+<div class="panel">
+  <div class="hd"><b>外部 id → 内部行号映射</b><span>mappings / deleted 位图</span></div>
+  <div class="slots" id="map"></div>
+  <div class="meter" id="mapMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>行 7 版本戳</b><span>internal_to_version[7]</span></div>
+  <div class="slots" id="ver"></div>
+  <div class="meter" id="verMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>行 7 物理数据</b><span>向量 + payload 文件</span></div>
+  <div class="slots" id="data"></div>
+  <div class="meter" id="dataMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>软删除</b>：删除只改映射与位图、清 payload（普通段），向量字节原样保留。物理回收交给 <code>VacuumOptimizer</code> 重建段时完成。</div>
+
+<script>
+// 四步，每步给三块面板各一个槽位显示 + 说明。
+var STEPS = [
+  { title:"删除前", map:{v:"42 → 7", cls:"used"}, ver:{v:"100", cls:"used"}, data:{v:"向量 + payload", cls:"used"},
+    body:"id=42 映射到内部行号 7，行版本 100，向量与 payload 物理数据都在。此时 retrieve(42) 能查到点。",
+    sym:"internal_id_with_behavior(42) = Some(7)" },
+  { title:"delete_point(op=101) 进段", map:{v:"42 → 7", cls:"hot", tag:"待删"}, ver:{v:"100", cls:"hot", tag:"待改"}, data:{v:"向量 + payload", cls:"used"},
+    body:"delete_point 找到行号 7，包进 handle_point_version_and_failure。版本比较通过（100 不大于 101），准备执行 delete_point_internal。物理数据这一步不碰。",
+    sym:"handle_point_version_and_failure(op_num=101, offset=7)" },
+  { title:"drop_internal：摘映射、置位、改版本", map:{v:"已摘除", cls:"hot", tag:"deleted=1"}, ver:{v:"101", cls:"hot", tag:"删除号"}, data:{v:"向量仍在 · payload 已清", cls:"hot"},
+    body:"mappings.drop(42) 摘掉映射并置删除位；set_internal_version(7, 0) 先写删除哨兵，随后 handle_point_version 用删除操作号 101 覆盖。普通段还会 clear_payload——但向量字节刻意不删。",
+    sym:"drop_internal(7) → DELETED_POINT_VERSION / set_internal_version(101)" },
+  { title:"删除完成，等待优化器回收", map:{v:"查不到 42", cls:"empty"}, ver:{v:"101（删除态）", cls:"done"}, data:{v:"向量字节仍在", cls:"empty"},
+    body:"按 id 查找找不到映射，遍历读路径被删除位挡住，所以 retrieve(42) 与搜索都看不见它。物理向量仍在文件里，直到 VacuumOptimizer 重建段才被丢弃。",
+    sym:"is_deleted_point(7) = true → 读路径过滤" }
+];
+function slot(o){
+  return '<div class="slot '+(o.cls||'')+'"><span class="id">'+o.v+'</span>'+
+    (o.tag?'<span class="tag">'+o.tag+'</span>':'')+'</div>';
+}
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("map").innerHTML=slot(s.map);
+  document.getElementById("ver").innerHTML=slot(s.ver);
+  document.getElementById("data").innerHTML=slot(s.data);
+  document.getElementById("mapMeter").textContent="deleted 位[7] = "+(cur>=2?"1":"0");
+  document.getElementById("verMeter").textContent="internal_to_version[7] = "+(cur>=2?"101（删除操作号）":"100");
+  document.getElementById("dataMeter").textContent=cur>=2?"向量未物理删除 · payload 已清（普通段）":"向量 + payload 完整";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

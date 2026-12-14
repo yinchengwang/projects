@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>名字作为两处索引的键</title>
+<!-- viz: project=qdrant feature=named-vectors
+     source: lib/segment/src/segment/segment_ops.rs#replace_all_vectors
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:320px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>名字作为两处索引的键</h2>
+<div class="sub">点节点看它连到谁。写入把点内的名字映射到段内的槽，查询用同一个名字只打开一个槽。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="note">
+  <b>边的标签是真实方法名</b>：<code>vectors.get(name)</code>、<code>vector_data.get(name)</code>、
+  <code>vector_index().search</code>。同一个名字在点内、段配置、段存储三处对上，才叫「按名分槽」。
+</div>
+
+<script>
+var W = 640, H = 340;
+var NODES = [
+  { id: "nv", label: "NamedVectors", sub: "点内 map", x: 24, y: 130, w: 150, h: 52,
+    detail: { title: "NamedVectors", meta: "data_types/named_vectors.rs",
+      lines: ["字段只有 map: TinyMap<CowKey, CowVector>", "名字是点的局部键，不带 size/distance"] } },
+  { id: "name", label: "\"image\"", sub: "名字", x: 216, y: 130, w: 110, h: 52,
+    detail: { title: "VectorName", meta: "VectorNameBuf",
+      lines: ["同一个字符串在点内、段配置、查询里都要一致", "不存在则报 vector_name_not_exists"] } },
+  { id: "cfg", label: "VectorDataConfig", sub: "集合配置", x: 380, y: 40, w: 165, h: 52,
+    detail: { title: "VectorDataConfig", meta: "SegmentConfig.vector_data[name]",
+      lines: ["size / distance / 存储类型在此", "check_vector_against_config 拿它比维度"] } },
+  { id: "storage", label: "VectorStorage", sub: "image 槽", x: 380, y: 130, w: 165, h: 52,
+    detail: { title: "段内 image 槽", meta: "Segment.vector_data[name]",
+      lines: ["update_vector(internal_id, vector) 写这里", "image 槽只装 image，不混进 text"] } },
+  { id: "index", label: "vector_index", sub: "image 的 HNSW", x: 380, y: 220, w: 165, h: 52,
+    detail: { title: "vector_index().search", meta: "read_view/search.rs",
+      lines: ["search_batch 按 vector_name 取一份 VectorData", "只调这一个槽的 search，其他槽不读"] } },
+  { id: "query", label: "NamedQuery", sub: "using=image", x: 130, y: 250, w: 150, h: 52,
+    detail: { title: "NamedQuery", meta: "data_types/vectors.rs",
+      lines: ["using 给出名字；缺省回退 DEFAULT_VECTOR_NAME", "get_name() 统一两种形态"] } }
+];
+var EDGES = [
+  { from: "nv", to: "name", label: "vectors.get(name)", curve: 0 },
+  { from: "name", to: "cfg", label: "get_vector_config_or_error", curve: 0 },
+  { from: "name", to: "storage", label: "vector_data.get(name)", curve: 0 },
+  { from: "name", to: "index", label: "只打开一槽", curve: 0 },
+  { from: "query", to: "name", label: "using", curve: 0 }
+];
+function nodeById(id) { return NODES.filter(function (n) { return n.id === id; })[0]; }
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgePath(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l"); to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t"); to = center(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+    mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  var cx = (from.x + to.x) / 2 + curve, cy = (from.y + to.y) / 2 - Math.abs(curve) * 0.4;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+    mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+function render() {
+  var svg = ['<svg viewBox="0 0 ' + W + " " + H + '" width="100%" height="' + H + '" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var p = edgePath(a, b, e.curve);
+    svg.push('<path class="edge-line" data-edge="' + i + '" d="' + p.d + '"></path>');
+    svg.push('<text class="edge-label" x="' + p.mid.x + '" y="' + (p.mid.y - 5) +
+      '" text-anchor="middle">' + e.label + "</text>");
+  });
+  NODES.forEach(function (n) {
+    svg.push('<g data-node="' + n.id + '">');
+    svg.push('<rect class="node-rect" x="' + n.x + '" y="' + n.y + '" width="' + n.w +
+      '" height="' + n.h + '" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 20) +
+      '" text-anchor="middle">' + n.label + "</text>");
+    svg.push('<text class="node-sub" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 37) +
+      '" text-anchor="middle">' + n.sub + "</text>");
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML = svg.join("");
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    g.addEventListener("click", function () { show(nodeById(g.dataset.node)); });
+  });
+}
+function show(n) {
+  document.querySelectorAll(".edge-line").forEach(function (line) {
+    var e = EDGES[Number(line.dataset.edge)];
+    line.classList.toggle("hot", e.from === n.id || e.to === n.id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    var related = g.dataset.node === n.id || EDGES.some(function (e) {
+      return (e.from === n.id && e.to === g.dataset.node) || (e.to === n.id && e.from === g.dataset.node);
+    });
+    g.querySelector(".node-rect").classList.toggle("hot", g.dataset.node === n.id);
+    g.style.opacity = related ? "1" : "0.55";
+  });
+  var out = ['<span class="k">' + n.detail.title + "</span>", '<div class="meta">' + n.detail.meta + "</div>"];
+  out.push("<ul>" + n.detail.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>");
+  document.getElementById("detail").innerHTML = out.join("");
+}
+render();
+show(NODES[1]);
+window.__viz = { nodes: NODES, edges: EDGES, show: function (id) { show(nodeById(id)); } };
+</script>
+</body>
+</html>
