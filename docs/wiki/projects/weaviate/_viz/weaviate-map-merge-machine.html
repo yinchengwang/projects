@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Map 两路归并推进</title>
+<!-- viz: project=weaviate feature=map-strategy-key-value-merge
+     source: adapters/repos/db/lsmkv/strategies_map_sorted_merger.go#findSegmentWithLowestKey
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --c1:#cfe8de;--c2:#b8dcce;--out:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.track{display:flex;gap:2px;align-items:stretch;margin-bottom:10px}
+.lane{display:flex;align-items:center;gap:4px}
+.lane .tag{font:10px/1 Consolas,monospace;color:#5d716e;width:42px;flex:none}
+.seg{min-width:42px;height:40px;display:flex;flex-direction:column;align-items:center;justify-content:center;font:10px/1.3 Consolas,monospace;color:#2c4a44;border:1px solid #b8ccc6;border-radius:4px;transition:background .18s}
+.seg.c1{background:var(--c1)}.seg.c2{background:var(--c2)}.seg.out{background:var(--out)}
+.seg.free{background:var(--free);color:#a8b6b3}
+.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#8a3a28;font-weight:700}
+.seg.taken{opacity:.35;text-decoration:line-through}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+.explain .body{font-size:12px;line-height:1.75}
+.explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+.dots{display:flex;gap:4px;margin-top:12px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>两路有序段流归并 —— 小的先出，同键取最新段</h2>
+<div class="sub">c1 较老、c2 较新。橙色是本步取出的子键；划掉表示游标已越过。输出行按子键升序累积。</div>
+<div id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var C1=["a","c","e","g"],C2=["b","c","f","h"];
+var STEPS=[
+ {title:"① 两个游标各指向首个子键",body:"writeKeys 先让 c1.first() 与 c2.first() 取出两侧首对。归并器 init 把 offsets 全置 0，output 预分配为两侧长度之和。",sym:"c1.first()→a ; c2.first()→b ; offsets=[0,0]",hot:0,c1n:0,c2n:0,out:[],t1:[],t2:[]},
+ {title:"② 取最小的 a",body:"findSegmentWithLowestKey 扫两侧：a<b，选 c1 的 a，c1 游标 ++。输出第一对。",sym:"best=c1[a]; offsets[0]++ → [1,0]",hot:0,c1n:1,c2n:0,out:["a"],t1:[0],t2:[]},
+ {title:"③ 取 b，再遇到同键 c",body:"下一轮 b<c，取 c2 的 b。随后两侧同时指向 c——这是最有趣的重复键情形。",sym:"best=c2[b]; offsets[1]++ → [1,1]; 两侧现同为 c",hot:0,c1n:1,c2n:1,out:["a","b"],t1:[0],t2:[0]},
+ {title:"④ 同键 c：最右（最新）优先",body:"cmp==0 时先把较早层的游标 ++ 丢弃旧 c，再把 best 指针换成较新层。因此最新段的 c 胜出，旧的 c 永远不再被找到。",sym:"cmp==0: offsets[bestSeg]++; bestSeg=newer",hot:0,c1n:2,c2n:2,out:["a","b","c(新)"],t1:[0,1],t2:[0]},
+ {title:"⑤ 继续线性扫到尾",body:"e<f 取 c1 的 e，f<g 取 c2 的 f，接着 g、h。整个过程只是移动游标与比较字节，没有任何全量重排。",sym:"best=c1[e]→c2[f]→c1[g]→c2[h]",hot:0,c1n:4,c2n:4,out:["a","b","c(新)","e","f","g","h"],t1:[0,1,2,3],t2:[0,1,2,3]},
+ {title:"⑥ 两路耗尽，归并结束",body:"两侧 offsets 都到达末尾，findSegmentWithLowestKey 返回 false。输出行键有序、同键已去重；在合并路径里墓碑会被保留，交给 cleanupValues 决定是否清掉整行。",sym:"doKeepTombstonesReusable → output[:i] ; 再 cleanupValues",hot:0,c1n:4,c2n:4,out:["a","b","c(新)","e","f","g","h"],t1:[0,1,2,3],t2:[0,1,2,3]}
+];
+var cur=0;
+function lane(arr,cls,n,taken){return '<div class="lane"><span class="tag">'+cls+'</span>'+arr.map(function(k,i){return '<div class="seg '+cls+(i<n?" hot":"")+(taken.indexOf(i)>=0?" taken":"")+(i>=n?" free":"")+'">'+k+'</div>';}).join("")+'</div>';}
+function render(){var s=STEPS[cur];
+ document.getElementById("track").innerHTML=lane(C1,"c1",s.c1n,s.t1)+lane(C2,"c2",s.c2n,s.t2)+'<div class="lane"><span class="tag">out</span>'+(s.out.length?s.out.map(function(k){return '<div class="seg out">'+k+'</div>';}).join(""):'<div class="seg free">（空）</div>')+'</div>';
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("dots").innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'" data-i="'+i+'"></div>';}).join("");
+ document.querySelectorAll(".dot").forEach(function(d){d.addEventListener("click",function(){cur=Number(d.dataset.i);render();});});
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

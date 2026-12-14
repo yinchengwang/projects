@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Map 键值对布局</title>
+<!-- viz: project=weaviate feature=map-strategy-key-value-merge
+     source: adapters/repos/db/lsmkv/strategies_map.go#MapPair
+     kind: array-segments
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --key:#c3e3d6;--val:#a8d5c3;--len:#fdf3e7;--gap:#eef4f2;--hot:#d0604f;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+.strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+.cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+.cell.key{background:var(--key)}.cell.val{background:var(--val)}.cell.len{background:var(--len);color:#7a5a2a;font-weight:700}
+.cell.gap{background:var(--gap);color:#b8c8c4}.cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>映射桶的键值对布局 —— 键长、键、值长、值逐段平铺</h2>
+<div class="sub">橙色高亮每一步讨论的字段。看同一个 <code>MapPair</code> 怎么在编码缓冲与段节点里排开。</div>
+<div id="rows"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"① MapPair 的四个字段",body:"MapPair 只有 Key、Value、Tombstone 三个字段。Size() = 2+len(Key)+2+len(Value)：两个 uint16 长度前缀加裸字节，没有对齐填充。",sym:"MapPair.Size() = 2+len(Key)+2+len(Value)",rows:[
+   {label:"编码后的 MapPair 字节流",cells:[["lenK 2B","len",0],["key","key",0],["lenV 2B","len",1],["value","val",1]]}]},
+ {title:"② EncodeBytes 写出顺序",body:"EncodeBytes 依次写键长（uint16 小端）、键字节、值长（uint16 小端）、值字节。键与值都做 >= MaxUint16 溢出检查，超了直接报错。",sym:"EncodeBytes: [uint16 keyLen][key][uint16 valLen][value]",rows:[
+   {label:"keyLen",cells:[["2B","len",0]]},
+   {label:"key / valLen / value",cells:[["doc7","key",0],["2B","len",1],["0.9","val",1]]}]},
+ {title:"③ FromBytes 反向切分",body:"FromBytes 先读 keyLen 切出 Key，再读 valLen 切出 Value，最后校验 read==len(in)——不一致就报 inconsistent map pair，防止损坏段被静默误读。",sym:"FromBytes: read keyLen → Key → valLen → Value; check read == len(in)",rows:[
+   {label:"按长度切",cells:[["lenK→key","key",0],["lenV→val","val",1],["校验尾","len",1]]}]},
+ {title:"④ 段节点里一行挂多对",body:"段里一个行键对应一个 segmentCollectionNode：先 8B 写 values 个数，每对再写 1B 墓碑标志 + 8B 值长 + 编码后的 MapPair，最后 4B 写主键长度与主键。",sym:"segmentCollectionNode.KeyIndexAndWriteTo: [count:8][tomb:1][vlen:8][pair]…[keyLen:4][key]",rows:[
+   {label:"段内一行（行键 props）",cells:[["count 8B","len",0],["tomb+vlen 9B","len",1],["pair1","key",0],["pair2","val",0],["props 主键","key",1]]}]}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById("rows").innerHTML=s.rows.map(function(r){return '<div class="row"><div class="lbl">'+r.label+'</div><div class="strip">'+r.cells.map(function(c){return '<div class="cell '+c[1]+(c[2]?" hot":"")+'" style="flex:2">'+c[0]+'</div>';}).join("")+'</div></div>';}).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
