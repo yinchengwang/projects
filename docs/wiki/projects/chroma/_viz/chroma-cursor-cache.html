@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CursorWitness 缓存层级</title>
+<!-- viz: project=chroma feature=cursor-intrinsic
+     source: rust/log-service/src/lib.rs#cache_key_for_cursor
+     source: rust/wal3/src/cursors.rs#CursorStore
+     source: rust/wal3/src/interfaces/repl/manifest_manager.rs#update_intrinsic_cursor
+     kind: cache-hierarchy
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .tiers{display:flex;flex-direction:column;gap:7px}
+  .tier{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;
+        display:flex;gap:12px;align-items:center;transition:border-color .2s}
+  .tier.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(208,96,79,.15)}
+  .tier .badge{font:10.5px Consolas,monospace;color:#fff;background:#8fbfa8;border-radius:4px;padding:2px 6px;min-width:48px;text-align:center}
+  .tier.hot .badge{background:var(--hot)}
+  .tier .name{font-weight:700;color:#123f39;font-size:12px;min-width:130px}
+  .tier .desc{font:11px Consolas,monospace;color:#5d716e}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>CursorWitness 从缓存到存储的五层搬运</h2>
+<div class="sub">点击"下一步"逐层点亮一次游标读写经过的位置。写入后必须使 verified 缓存失效，否则 compaction 背压会读到旧位点。</div>
+<div class="tiers" id="tiers"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var TIERS=[
+ {badge:"L0",name:"LogService 内存缓存",desc:"cache_key_for_cursor → CachedBytes(witness JSON)",
+  t:"L0 · 进程内缓存",b:"rollup 与更新路径先查 PersistentCache：命中就反序列化 witness 直接返回，不碰存储。键是 {collection_id}::cursor::{path}。"},
+ {badge:"L1",name:"verified 缓存键",desc:"{collection_id}::cursor::{path}:verified",
+  t:"L1 · 背压验证缓存",b:"compaction 背压用这个键缓存位点验证结果。update_collection_log_offset 成功后必须先删它，再写新 witness——否则背压会拿旧验证结果做决策。"},
+ {badge:"L2",name:"CursorStore 信号量",desc:"Semaphore(concurrency=10) + ETag 票据",
+  t:"L2 · 游标门面",b:"未命中缓存就走 CursorStore：先 acquire 一个 permit（上限 10），load 用 get_with_e_tag 拿数据加 ETag，save 用 IfMatch 做 CAS。"},
+ {badge:"L3a",name:"S3 对象存储",desc:"{prefix}/cursor/{name}.json",
+  t:"L3a · S3 落点",b:"S3 部署下游标是 cursor 目录下的 JSON 文件。INTRINSIC_CURSOR 在这里就是 cursor/compaction.json，与具名游标同构。"},
+ {badge:"L3b",name:"Spanner 列",desc:"manifest_regions.intrinsic_cursor (i64)",
+  t:"L3b · 复制模式落点",b:"复制模式下内建游标不在文件里，而是 Spanner 表的一列。update_intrinsic_cursor 在读写事务里检查 allow_rollback，冲突时按指数退避重试三段。"}
+];
+var tiers=document.getElementById("tiers"),explain=document.getElementById("explain");
+function render(index){
+  tiers.innerHTML="";TIERS.forEach(function(t,i){
+    var d=document.createElement("div");d.className="tier"+(i===index?" hot":"");
+    d.innerHTML='<span class="badge">'+t.badge+"</span>"+'<span class="name">'+t.name+"</span>"+'<span class="desc">'+t.desc+"</span>";
+    tiers.appendChild(d);
+  });
+  var s=TIERS[index];
+  explain.innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=TIERS.length-1;
+}
+var index=0;
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render(index);}});
+document.getElementById("next").addEventListener("click",function(){if(index<TIERS.length-1){index++;render(index);}});
+document.getElementById("total").textContent=String(TIERS.length);
+render(index);
+window.__viz={steps:TIERS,go:function(i){index=Math.max(0,Math.min(TIERS.length-1,i));render(index);}};
+</script>
+</body>
+</html>

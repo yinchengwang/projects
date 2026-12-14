@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Serialize 逐字段编码的推进步骤</title>
+<!-- viz: project=milvus feature=datacodec-columnar-serde
+     source: internal/storage/data_codec.go#Serialize
+     source: internal/storage/data_codec.go#AddFieldDataToPayload
+     source: internal/storage/payload_writer.go#FinishPayloadWriter
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .slot rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.2;rx:4}
+  .slot text{font-size:9px;fill:#173d37}
+  .slot.cur rect{fill:#d8ecdf;stroke:var(--hot);stroke-width:2.4}
+  .slot.done rect{fill:#e6f0ec}
+  .arrow{fill:none;stroke:#a8c4be;stroke-width:1.1}
+  .controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>Serialize 逐字段编码的推进步骤</h2>
+<div class="sub">从扫时间范围到 GetBuffer：每步只改一处，定长/向量/变长三条路径在 AddFieldDataToPayload 处分流。</div>
+<svg id="svg" viewBox="0 0 960 210"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var SLOTS=[
+  {t:"① 扫时间",s:"startTs/endTs"},{t:"② 建 writer",s:"NewInsertBinlogWriter"},
+  {t:"③ 装配选项",s:"WithDim/Nullable"},{t:"④ 建事件",s:"NextInsertEventWriter"},
+  {t:"⑤ 分流编码",s:"AddFieldDataToPayload"},{t:"⑥ 收口成表",s:"FinishPayloadWriter"},
+  {t:"⑦ 封事件",s:"writer.Finish"},{t:"⑧ 取 buffer",s:"GetBuffer → Blob"}
+];
+var STEPS=[
+  {slot:0,title:"① 扫整批时间范围",body:"遍历 block 的时间戳字段，扫出 startTs/endTs 与总行数；缺时间戳直接报错。",sym:"startTs,endTs = MaxUint64,0 → 扫描 Tss"},
+  {slot:1,title:"② 为字段建 binlog writer",body:"按 schema 字段循环，先校验存在性（全有/全无/部分缺且 nullable），再 NewInsertBinlogWriter 注入字段身份。",sym:"NewInsertBinlogWriter(datatype, collID, partID, segID, fieldID, nullable, ...)"},
+  {slot:2,title:"③ 装配 payload 选项",body:"基础 WithNullable + WithWriterProps；向量加 WithDim，ArrayOfVector 加 WithElementType。选项决定 Arrow builder 类型。",sym:"opts := [WithNullable, WithWriterProps, WithDim]"},
+  {slot:3,title:"④ 建事件并预留容量",body:"NextInsertEventWriter 构造 insertEventWriter；SetEventTimestamp 写起止时间；Reserve(rowNum) 让 builder 预分配。",sym:"eventWriter.Reserve(int(rowNum))"},
+  {slot:4,title:"⑤ 按类型分流编码",body:"AddFieldDataToPayload 的 switch：定长标量 AppendValues 整段拷；向量逐行转定宽字节；变长文本逐元素 Append。",sym:"AddInt64ToPayload / AddFloatVectorToPayload / AddOneStringToPayload"},
+  {slot:5,title:"⑥ 把 Arrow 列写成 Parquet",body:"FinishPayloadWriter 构造单列 schema（列名 val），把 builder NewArray 成表，pqarrow.WriteTable 用 Zstd 写进 output。",sym:"pqarrow.WriteTable(table, output, ...)"},
+  {slot:6,title:"⑦ 事件与 binlog 封口",body:"外层 Finish 写魔数与描述事件，逐事件 SetOffset→Finish（算 EventLength/NextPosition）→Write（头+固定部分+payload）。",sym:"baseEventWriter.Finish → EventLength,NextPosition"},
+  {slot:7,title:"⑧ 交付 Blob",body:"GetBuffer 只在完成后返回字节；组装 Blob{Key:<fieldID>, Value, RowNum, MemorySize}。4 字段产出 4 个 Blob。",sym:"blobs = append(blobs, &Blob{Key:fieldID, ...})"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("svg"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  SLOTS.forEach(function(s,i){
+    var x=6+i*120;
+    var g=el("g",{"class":"slot"+(i===cur?" cur":(i<cur?" done":""))});
+    g.appendChild(el("rect",{x:x,y:70,width:108,height:70,rx:4}));
+    g.appendChild(el("text",{x:x+54,y:96,"text-anchor":"middle","font-weight":"600"},s.t));
+    g.appendChild(el("text",{x:x+54,y:118,"text-anchor":"middle","font-size":"8","fill":"#728182"},s.s));
+    svg.appendChild(g);
+    if(i<SLOTS.length-1)svg.appendChild(el("path",{d:"M"+(x+108)+",105 L"+(x+120)+",105","class":"arrow"}));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={slots:SLOTS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

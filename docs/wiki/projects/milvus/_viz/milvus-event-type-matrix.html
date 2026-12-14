@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>八种事件类型码的编码格</title>
+<!-- viz: project=milvus feature=event-header-format
+     source: internal/storage/event_writer.go#EventTypeCode
+     source: internal/storage/event_data.go#getEventFixPartSize
+     kind: matrix-grid
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;font-size:11px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right}
+  td{border:1px solid var(--line);padding:4px 7px;text-align:center;font-size:10.5px}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  td.short{background:#fdf3e7;color:#8a5a28}
+  td.long{background:#d8ecdf;color:#14513f}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}
+  .controls{display:flex;gap:9px;margin-top:9px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>EventTypeCode 编码格：八种合法类型码</h2>
+<div class="sub">点行或用按钮切换类型。所有数据事件的固定部分都是 16 字节（两个时间戳），差异全在 payload：删除只装主键+时间，插入装整列值。</div>
+<table>
+  <thead><tr><th class="rowh">类型码</th><th>事件类型</th><th>固定部分</th><th>payload 形态</th><th>C++ 镜像</th></tr></thead>
+  <tbody id="tbody"></tbody>
+</table>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一个</button>
+  <button type="button" id="next" class="primary">下一个</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 种</span>
+</div>
+<div class="note">EventTypeEnd (8) 是哨兵，不在表内；readData 的 default 分支对未知码报 "unknown header type code"。</div>
+<script>
+var ROWS=[
+  {code:0,name:"DescriptorEventType",fix:"52 B（七字段）",pay:"extras JSON + 长度表",cpp:"DescriptorEvent",cls:"long",note:"描述事件：CollectionID/PartitionID/SegmentID/FieldID 四个 int64 + 两个时间戳 + DataType，后接 PostHeaderLengths 与 ExtraBytes。"},
+  {code:1,name:"InsertEventType",fix:"16 B（起止时间）",pay:"字段列编码字节",cpp:"InsertEvent=BaseEvent",cls:"long",note:"插入事件：payload 是一整列的字段值，Int64 列每行 8 字节，768 维 FloatVector 每行约 3KB。"},
+  {code:2,name:"DeleteEventType",fix:"16 B（起止时间）",pay:"pk,ts JSON 字符串",cpp:"DeleteEvent=BaseEvent",cls:"short",note:"删除事件：DeleteCodec.Serialize 把每条删除写成 NewDeleteLog(pk,ts) 的 JSON 字符串，通常几十字节，远短于插入。"},
+  {code:3,name:"CreateCollectionEventType",fix:"16 B（起止时间）",pay:"String 或 Int64",cpp:"CreateCollectionEvent",cls:"short",note:"DDL 事件：writer 构造时拒绝非 String/Int64 数据类型，报 incorrect data type。"},
+  {code:4,name:"DropCollectionEventType",fix:"16 B（起止时间）",pay:"String 或 Int64",cpp:"DropCollectionEvent",cls:"short",note:"DDL 事件：与建集合事件同构，固定部分只有起止时间戳。"},
+  {code:5,name:"CreatePartitionEventType",fix:"16 B（起止时间）",pay:"String 或 Int64",cpp:"CreatePartitionEvent",cls:"short",note:"DDL 事件：分区创建，固定部分两个时间戳，payload 是标识值。"},
+  {code:6,name:"DropPartitionEventType",fix:"16 B（起止时间）",pay:"String 或 Int64",cpp:"DropPartitionEvent",cls:"short",note:"DDL 事件：分区删除，与其余 DDL 事件共用 BaseEventData 布局。"},
+  {code:7,name:"IndexFileEventType",fix:"16 B（起止时间）",pay:"索引二进制块",cpp:"IndexEvent=BaseEvent",cls:"long",note:"索引文件事件：payload 是序列化的索引二进制块，长度由 EventLength 界定。"}
+];
+var tbody=document.getElementById("tbody"),cur=0;
+ROWS.forEach(function(r,i){
+  var tr=document.createElement("tr");
+  tr.innerHTML='<th class="rowh">'+r.code+'</th><td>'+r.name+'</td><td class="'+r.cls+'">'+r.fix+'</td><td>'+r.pay+'</td><td>'+r.cpp+'</td>';
+  (function(k){tr.addEventListener("click",function(){cur=k;render();});})(i);
+  tbody.appendChild(tr);
+});
+function render(){
+  Array.prototype.forEach.call(tbody.children,function(tr,i){tr.className=(i===cur?"row-hot":"");});
+  var r=ROWS[cur];
+  document.getElementById("explain").innerHTML='<b>码 '+r.code+' · '+r.name+'</b><br>'+r.note;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===ROWS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<ROWS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=ROWS.length;
+render();
+window.__viz={rows:ROWS,set:function(i){cur=Math.max(0,Math.min(ROWS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

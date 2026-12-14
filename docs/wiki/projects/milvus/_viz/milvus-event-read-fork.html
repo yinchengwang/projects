@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读事件时的两层分叉</title>
+<!-- viz: project=milvus feature=event-header-format
+     source: internal/storage/binlog_reader.go#NewBinlogReader
+     source: internal/storage/event_reader.go#readData
+     source: internal/storage/data_codec.go#DeserializeInto
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#d8ecdf;--bad:#f8dfd7;--dec:#fdf3e7;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3;rx:5}
+  .n-box text{font-size:10px;fill:#173d37}
+  .n-dec polygon{fill:var(--dec);stroke:#d9b98a;stroke-width:1.3}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-ok rect{fill:var(--ok);stroke:#8fbfa8;stroke-width:1.3;rx:12}
+  .n-ok text{font-size:10px;fill:#14513f;font-weight:600}
+  .n-bad rect{fill:var(--bad);stroke:#d0604f;stroke-width:1.3;rx:5}
+  .n-bad text{font-size:10px;fill:#8a3a28;font-weight:600}
+  .n-cur rect,.n-cur polygon{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 0 2px #176b5533)}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.2}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:8.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .sym{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}
+  .controls{display:flex;gap:9px;margin-top:11px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>读事件的两层分叉：头错 / 体错</h2>
+<div class="sub">步进看六个节点。注意：头错在打开阶段拒掉整个文件；体错在事件边界被识别，但调用方 DeserializeInto 选择关闭 reader 并上抛，整批作废。</div>
+<svg id="svg" viewBox="0 0 960 300"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("svg"),cur=0;
+var NODES=[
+  {x:20,y:115,w:120,h:56,t:"开始读",s:"bytes.Buffer(data)",cls:"n-box",title:"① 打开已有字节",body:"NewBinlogReader 把对象存储取回的字节包进 bytes.Buffer，读端从这里开始，不依赖任何外部索引。",sym:"NewBinlogReader(data, opts...)"},
+  {x:180,y:115,w:120,h:56,t:"验魔数",s:"readMagicNumber",cls:"n-dec",title:"② 头校验第一关",body:"读 4 字节 int32，与 MagicNumber=0xfffabc 比较。不符或底层读失败都归类为数据完整性错误。",sym:"if magicNumber != MagicNumber → ErrDataIntegrity"},
+  {x:340,y:40,w:134,h:52,t:"拒整个文件",s:"头错",cls:"n-bad",title:"③A 头错：整文件拒绝",body:"魔数不符 → NewBinlogReader 直接返回错误，连描述事件都不再读。文件根本进不了后续流程。",sym:"parse binlog magic number failed"},
+  {x:340,y:115,w:134,h:52,t:"解描述事件",s:"ReadDescriptorEvent",cls:"n-box",title:"③B 头对：解描述事件",body:"读描述头与 data，拿到 FieldID、PayloadDataType、nullable、extras。字段身份从此确定。",sym:"binlogReader.FieldID / PayloadDataType"},
+  {x:510,y:115,w:134,h:52,t:"逐事件读",s:"NextEventReader",cls:"n-box",title:"④ 逐事件推进游标",body:"先 readHeader 再 readData 按 TypeCode 分派；用 EventLength 减头与固定部分算 payload 长度，buffer.Next 切窗口。",sym:"next = EventLength - 17 - fixSize"},
+  {x:690,y:115,w:140,h:52,t:"体错上抛",s:"整批作废",cls:"n-bad",title:"⑤ 体错：事件边界识别",body:"未知类型码或 payload 解码失败 → WrapErrDataIntegrityMsg。DeserializeInto 关闭 reader 并上抛，不跳过坏事件。",sym:"parse binlog event failed → ErrDataIntegrity"},
+  {x:870,y:115,w:76,h:52,t:"读完",s:"nil",cls:"n-ok",title:"⑥ 正常结束",body:"buffer.Len() 归零时 NextEventReader 返回 nil，循环自然退出，整批列数据作为成功结果交付。",sym:"if reader.buffer.Len() <= 0 → nil, nil"}
+];
+var EDGES=[
+  [0,1,""],[1,2,"不符"],[1,3,"相符"],[3,4,""],[4,5,"解析失败"],[4,6,"读完"]
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  EDGES.forEach(function(e,i){
+    var a=NODES[e[0]],b=NODES[e[1]];
+    var x1=a.x+a.w,y1=a.y+a.h/2,x2=b.x,y2=b.y+b.h/2;
+    var hot=(i<cur-1)||(i===cur-1);
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+((x1+x2)/2)+","+y1+" "+((x1+x2)/2)+","+y2+" "+x2+","+y2,"class":"edge"+(hot?" hot":"")}));
+    if(e[2])svg.appendChild(el("text",{x:(x1+x2)/2,y:(y1+y2)/2-5,"class":"edge-lab"},e[2]));
+  });
+  NODES.forEach(function(n,i){
+    var g=el("g",{"class":n.cls+(i===cur?" n-cur":"")});
+    if(n.cls==="n-dec"){
+      g.appendChild(el("polygon",{points:(n.x)+","+(n.y+n.h/2)+" "+(n.x+14)+","+n.y+" "+(n.x+n.w)+","+n.y+" "+(n.x+n.w)+","+(n.y+n.h)+" "+(n.x+14)+","+(n.y+n.h)}));
+      g.appendChild(el("text",{x:n.x+n.w/2+7,y:n.y+n.h/2+3,"text-anchor":"middle"},n.t));
+    }else{
+      g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.cls==="n-ok"?14:5}));
+      g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+22,"text-anchor":"middle"},n.t));
+      g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+39,"text-anchor":"middle","font-size":"8.5","fill":"#728182"},n.s));
+    }
+    svg.appendChild(g);
+  });
+  var n=NODES[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+n.title+'</div>'+n.body+'<div class="sym">'+n.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===NODES.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<NODES.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=NODES.length;
+render();
+window.__viz={nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(NODES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

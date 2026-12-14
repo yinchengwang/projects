@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>列式拼批的连续段布局</title>
+<!-- viz: project=milvus feature=datacodec-columnar-serde
+     source: internal/storage/data_codec.go#Serialize
+     source: internal/storage/payload_writer.go#MilvusDataTypeToArrowType
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .lane{margin-bottom:10px;border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:8px 10px}
+  .lane.cur{border-color:var(--hot);box-shadow:0 0 0 2px #176b5522}
+  .lane h3{margin:0 0 5px;font-size:11.5px;color:#123f39;font-weight:600}
+  .seg-row{display:flex;gap:2px;height:26px;align-items:stretch}
+  .seg{display:flex;align-items:center;justify-content:center;font-size:9px;border-radius:3px;color:#173d37;min-width:0;overflow:hidden;white-space:nowrap}
+  .seg.pk{background:#d9e8f1;flex:1}
+  .seg.title{background:#f7e6c8;flex:1.4}
+  .seg.price{background:#d8ecdf;flex:1}
+  .seg.vec{background:#eadcf1;flex:4}
+  .seg.off{background:repeating-linear-gradient(45deg,#eef1f0,#eef1f0 4px,#dde3e1 4px,#dde3e1 8px);flex:0.5}
+  .meta{font-size:10px;color:var(--muted);font-family:Consolas,monospace;margin-top:4px}
+  .desc{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .desc b{color:#123f39}
+  .controls{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>行数据转置后各列的连续段布局</h2>
+<div class="sub">4 字段 1000 行：同列的值紧排、类型一致。定长列无偏移表，变长标题靠 offsets 索引每行起点，向量按固定宽度整块拷入。</div>
+<div id="lanes"></div>
+<div class="desc" id="desc"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var LANES=[
+  {name:"主键 Int64（定长）",cls:"pk",note:"AddInt64ToPayload 一次 AppendValues 拷整段：1000 个 int64 连续排列，每行 8 字节、无偏移表。",meta:"pk payload: 8B × 1000 = 8000B，Arrow Int64Builder"},
+  {name:"标题 VarChar（变长）",cls:"title",note:"逐元素 AddOneStringToPayload：值连续存放，Arrow StringBuilder 内部的 offsets 记录每行起点——这就是多出来的长度表。",meta:"title payload: 值区 + offsets 区（每行一个起点），Arrow StringBuilder"},
+  {name:"价格 Double（定长）",cls:"price",note:"与主键同理：AddDoubleToPayload 整段 AppendValues，1000 个 float64 紧排。定长列天然可批量拷贝。",meta:"price payload: 8B × 1000 = 8000B，Arrow Float64Builder"},
+  {name:"向量 FloatVector×4（定宽大块）",cls:"vec",note:"AddFloatVectorToPayload：每行 4 个 float32 = 16 字节，FixedSizeBinaryType{ByteWidth:16}，整块拷入、无逐行偏移。",meta:"vec payload: 16B × 1000 = 16000B，dim=4 写进 schema metadata"}
+];
+var DESC=[
+  "<b>① 按字段循环</b>：Serialize 的循环单位是 schema 字段，不是行。每个字段的所有 block 值合并到一列。",
+  "<b>② 定长列批量写</b>：Int64/Double 走 AppendValues 整段拷贝，validData 与值等长（nullable 时）。",
+  "<b>③ 变长列逐项写</b>：VarChar 逐条 Append，Arrow builder 维护 offsets；SQL 里的\"长度表\"在这里是 Arrow 固有结构。",
+  "<b>④ 向量定宽写</b>：每行向量转成 dim*4 字节的定宽块，每行等长，宽度由 WithDim 注入并写进 Arrow schema。"
+];
+var lanes=document.getElementById("lanes"),cur=0;
+LANES.forEach(function(l,i){
+  var d=document.createElement("div");d.className="lane";d.id="lane"+i;
+  var segs="";for(var k=0;k<8;k++)segs+='<div class="seg '+l.cls+'">'+l.cls+(k+1)+'</div>';
+  if(l.cls==="title")segs+='<div class="seg off">offsets</div>';
+  d.innerHTML='<h3>'+l.name+'</h3><div class="seg-row">'+segs+'</div><div class="meta">'+l.meta+'</div>';
+  (function(k){d.addEventListener("click",function(){cur=k;render();});})(i);
+  lanes.appendChild(d);
+});
+function render(){
+  LANES.forEach(function(l,i){document.getElementById("lane"+i).className="lane"+(i===cur?" cur":"");});
+  document.getElementById("desc").innerHTML="<b>"+LANES[cur].name+"</b><br>"+LANES[cur].note;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===LANES.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<LANES.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=LANES.length;
+render();
+window.__viz={lanes:LANES,set:function(i){cur=Math.max(0,Math.min(LANES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>游标条目的空间占用</title>
+<!-- viz: project=chroma feature=cursor-intrinsic
+     source: rust/wal3/src/cursors.rs#Cursor
+     source: rust/wal3/src/cursors.rs#CursorWitness
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:left}
+  th{background:var(--paper);color:#123f39;font-size:11px}
+  td.num{font-family:Consolas,monospace}
+  tr.hot td{background:#fdf1ed}
+  tr.hot td:first-child{font-weight:700;color:var(--hot)}
+  .barwrap{background:#eef4f2;border-radius:4px;height:9px;width:100%;margin-top:3px}
+  .barwrap i{display:block;height:100%;background:var(--accent);border-radius:4px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>Cursor 相关结构在不同规模下的空间占用</h2>
+<div class="sub">点击"下一步"切换规模档位。橙色行是当前强调的字段。数字是示意性的相对字节数，用于理解结构是定长还是随游标数线性增长。</div>
+<table>
+  <thead><tr><th>结构 / 项</th><th>字段构成</th><th>相对占用（示意）</th></tr></thead>
+  <tbody id="tb"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一档</button>
+  <button type="button" id="next" class="primary">下一档</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 档</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var SCALES=[
+ {n:"单个 Cursor",hot:0,rows:[
+   ["Cursor.position","LogPosition（u64 位点）",8],
+   ["Cursor.epoch_us","u64 微秒时间戳",8],
+   ["Cursor.writer","String（成员 ID）",24],
+   ["JSON 序列化后","大括号 + 字段名 + 引号",110]],
+  t:"单个游标的三个字段",b:"Cursor 本体只有 position、epoch_us、writer 三个字段——两个定长数字加一个字符串。JSON 序列化会带上字段名与引号，单条记录约百字节量级。"},
+ {n:"CursorWitness",hot:1,rows:[
+   ["witness.e_tag","ETag(String)，私有",40],
+   ["witness.cursor","内嵌 Cursor",110],
+   ["合计（JSON）","e_tag + cursor 一起序列化",170]],
+  t:"Witness 多了一层版本票据",b:"CursorWitness 在 Cursor 外面套了一个私有的 e_tag。序列化后比裸 Cursor 多约一个 ETag 字符串的长度——这份额外开销换来的是乐观并发的版本校验。"},
+ {n:"10 个具名游标",hot:2,rows:[
+   ["单游标 JSON","约 110 字节",110],
+   ["10 个游标文件","10 × 110",1100],
+   ["CursorName 路径","cursor/{name}.json",200],
+   ["semaphore permits","10 个并发上限（内存）",10]],
+  t:"游标数线性增长",b:"每个具名游标一个文件，占用随消费方数量线性增长。CursorStore 的信号量只有固定 10 个 permit，与游标数无关——它控制的是并发流量而不是存储。"},
+ {n:"INTRINSIC_CURSOR",hot:3,rows:[
+   ["S3：cursor/compaction.json","与具名游标同构",110],
+   ["Spanner：intrinsic_cursor 列","单行 i64",8],
+   ["LogService 缓存条目","CachedBytes(witness JSON)",170],
+   ["verified 缓存键","仅一个字符串键",60]],
+  t:"内建游标的两种落点",b:"S3 模式下内建游标就是一个普通游标文件；复制模式下退化为 Spanner 表里的一列 i64，占用最小。LogService 额外缓存 witness 与一个 verified 键。"}
+];
+var tb=document.getElementById("tb"),explain=document.getElementById("explain");
+function render(index){
+  var s=SCALES[index];tb.innerHTML="";
+  s.rows.forEach(function(r,i){
+    var tr=document.createElement("tr");if(i===s.hot)tr.className="hot";
+    tr.innerHTML="<td>"+r[0]+"</td><td>"+r[1]+'</td><td class="num">≈'+r[2]+' B'+
+      '<span class="barwrap"><i style="width:'+Math.min(100,r[2]/1200*100)+'%"></i></span></td>';
+    tb.appendChild(tr);
+  });
+  explain.innerHTML='<div class="title">'+s.n+" · "+s.t+"</div><div class=\"body\">"+s.b+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=SCALES.length-1;
+}
+var index=0;
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render(index);}});
+document.getElementById("next").addEventListener("click",function(){if(index<SCALES.length-1){index++;render(index);}});
+document.getElementById("total").textContent=String(SCALES.length);
+render(index);
+window.__viz={steps:SCALES,go:function(i){index=Math.max(0,Math.min(SCALES.length-1,i));render(index);}};
+</script>
+</body>
+</html>

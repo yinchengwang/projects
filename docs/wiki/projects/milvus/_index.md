@@ -77,6 +77,12 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f13-binlog-field-split.md`](f13-binlog-field-split.md) —— 按 schema 字段拆分事件日志、描述头与事件链格式、Finish 一次性提交与选择性读取
 
+- **v2 新增**：[`f14-event-header-format.md`](f14-event-header-format.md) —— EventHeader 的四字段定长头、八种事件类型码、魔数与描述事件校验，以及读端的两层错误分叉
+
+- **v2 新增**：[`f15-binlog-reader-replay.md`](f15-binlog-reader-replay.md) —— BinlogReader 的逐事件游标、事件头/payload 三层推进、按 FieldID 顺序追加成列与关闭清理路径
+
+- **v2 新增**：[`f16-datacodec-columnar-serde.md`](f16-datacodec-columnar-serde.md) —— DataCodec 按字段转置、定长/定宽/变长三条 payload 编码路径、Arrow 到 Parquet 的收口与读端按列恢复行序
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

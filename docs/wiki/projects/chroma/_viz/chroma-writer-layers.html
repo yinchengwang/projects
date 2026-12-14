@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Writer 写入分层</title>
+<!-- viz: project=chroma feature=writer-batch
+     source: rust/wal3/src/writer.rs#LogWriter
+     source: rust/wal3/src/interfaces/batch_manager.rs#BatchManager
+     source: rust/wal3/src/interfaces/mod.rs#FragmentPublisher
+     kind: arch-layers
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .layer{border:1px solid var(--line);border-radius:8px;background:var(--paper);margin-bottom:8px;
+         padding:8px 12px;position:relative;transition:border-color .2s,box-shadow .2s}
+  .layer.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(208,96,79,.15)}
+  .lab{font-weight:700;color:#123f39;font-size:12px}
+  .idx{color:#9aa9a7;font-size:10.5px;font-family:Consolas,monospace;margin-right:8px}
+  .boxes{display:flex;gap:7px;flex-wrap:wrap;margin-top:6px}
+  .box{border:1px solid #bcd4cc;background:#fff;border-radius:5px;padding:4px 8px;
+       font:10.5px/1.4 Consolas,monospace;color:#3c5550}
+  .box.hot{border-color:var(--hot);color:var(--hot);font-weight:700}
+  .arrowdown{text-align:center;color:#9aa9a7;font-size:14px;line-height:8px;margin:-2px 0 6px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>从调用方到对象存储：append 的五层依赖</h2>
+<div class="sub">点击"下一步"逐层点亮。橙色是当前讲解的层与其中的关键类型。依赖方向自上而下，下层不反向持有上层。</div>
+<div id="stack"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LAYERS=[
+ {lab:"① 调用方 / LogService",boxes:["append","append_many","acquire_fragment_pin"],
+  title:"调用方层：简单契约",body:"调用方只看到 append 与 append_many：调一次拿到一条位点。条件写会先 acquire_fragment_pin 占住一代片段，确保读到与写到同一代。"},
+ {lab:"② LogWriter（门面 + 代际）",boxes:["LogWriter","EpochWriter","OnceLogWriter"],
+  title:"门面层：争用恢复",body:"LogWriter 持有工厂与 epoch；EpochWriter 记住代际号；OnceLogWriter 是真正干活的那一代。争用时关闭当前代并重建，调用方无感（普通 append）。"},
+ {lab:"③ BatchManager 队列",boxes:["ManagerState","push_work","take_work","FragmentPin"],
+  title:"攒批层：摊销中心",body:"BatchManager 把 AppendWork 攒进 enqueued，用字节阈值、时间窗口、pin、限流四道闸门决定何时选一批。这就是零散 append 合成 Fragment 的聚合点。"},
+ {lab:"④ 片段发布接口",boxes:["FragmentPublisher","upload_parquet","ManifestPublisher"],
+  title:"发布层：上传与清单",body:"upload_parquet 把批字节写成 parquet 对象，publish_fragment 把片段写进 manifest。位点来自 assign_timestamp，BatchManager 只传记录数，不自己算位点。"},
+ {lab:"⑤ 对象存储 / Manifest",boxes:["parquet 对象","manifest 清单","LogPosition"],
+  title:"存储层：一次批写一份片段",body:"一次批写只产生一个 parquet 对象与一次清单追加。批内每条 append 的位点连续且互不重叠——单条 append 的上传成本被整批摊薄。"}
+];
+var stack=document.getElementById("stack"),explain=document.getElementById("explain");
+function render(index){
+  stack.innerHTML="";
+  LAYERS.forEach(function(l,i){
+    var hot=i===index;
+    var d=document.createElement("div");d.className="layer"+(hot?" hot":"");
+    var lab=document.createElement("div");lab.className="lab";
+    lab.innerHTML='<span class="idx">L'+i+'</span>'+l.lab;d.appendChild(lab);
+    var bx=document.createElement("div");bx.className="boxes";
+    l.boxes.forEach(function(b){var s=document.createElement("span");s.className="box"+(hot?" hot":"");s.textContent=b;bx.appendChild(s);});
+    d.appendChild(bx);stack.appendChild(d);
+    if(i<LAYERS.length-1){var a=document.createElement("div");a.className="arrowdown";a.textContent="▼ 依赖向下";stack.appendChild(a);}
+  });
+  var s=LAYERS[index];
+  explain.innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=LAYERS.length-1;
+}
+var index=0;
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render(index);}});
+document.getElementById("next").addEventListener("click",function(){if(index<LAYERS.length-1){index++;render(index);}});
+document.getElementById("total").textContent=String(LAYERS.length);
+render(index);
+window.__viz={steps:LAYERS,go:function(i){index=Math.max(0,Math.min(LAYERS.length-1,i));render(index);}};
+</script>
+</body>
+</html>

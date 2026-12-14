@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>编码前后的字节差异</title>
+<!-- viz: project=milvus feature=datacodec-columnar-serde
+     source: internal/storage/payload_writer.go#FinishPayloadWriter
+     source: internal/storage/data_codec.go#AddFieldDataToPayload
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .pair{display:flex;gap:12px;flex-wrap:wrap}
+  .side{flex:1 1 380px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px}
+  .side h3{margin:0 0 8px;font-size:12px;color:#123f39}
+  .side.after{border-color:var(--hot);box-shadow:0 0 0 2px #176b5518}
+  .row{display:flex;align-items:center;gap:6px;margin-bottom:6px;font-size:10.5px}
+  .row .lab{width:96px;color:var(--muted);flex-shrink:0}
+  .blocks{display:flex;gap:2px;flex-wrap:wrap;flex:1}
+  .b{font-size:8.5px;border-radius:3px;padding:3px 5px;white-space:nowrap}
+  .b.hdr{background:#e5eaef;color:#5a6a7a}
+  .b.val{background:#d8ecdf;color:#14513f}
+  .b.off{background:#f7e6c8;color:#8a5a28}
+  .b.dup{background:#f8dfd7;color:#8a3a28}
+  .note{font-size:10.5px;color:var(--muted);margin-top:6px}
+  .desc{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .desc b{color:#123f39}
+  .controls{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>编码前后同批数据的字节差异</h2>
+<div class="sub">左侧假想行式布局：每行重复字段名与类型；右侧列式：字段名只在描述头一次，值按列紧排。步进看每类字段省在哪。</div>
+<div class="pair">
+  <div class="side">
+    <h3>行式（假想对照）</h3>
+    <div id="before"></div>
+    <div class="note">每行重复 header，随机读一列要扫全表</div>
+  </div>
+  <div class="side after">
+    <h3>列式（DataCodec 实际）</h3>
+    <div id="after"></div>
+    <div class="note">头写一次，每列独立成文件可单独打开</div>
+  </div>
+</div>
+<div class="desc" id="desc"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var STEPS=[
+  {
+    before:[["行1","hdr","pk:int","title:str","price:double","vec:float"],["行2","dup","pk:int","title:str","price:double","vec:float"],["行3","dup","pk:int","title:str","price:double","vec:float"]],
+    after:[["描述头","hdr","pk/Int64","— 每行只写一次 —"],["pk 列","val","1","2","3"]],
+    title:"① 元数据只写一次",body:"行式每行重复字段名与类型标记（红色）；列式把这些放进描述事件一次，payload 只留值。省下的是每行重复的 header 开销。"
+  },
+  {
+    before:[["行1","hdr","pk:int","title:str"],["行2","dup","pk:int","title:str"],["行3","dup","pk:int","title:str"]],
+    after:[["标题列","val","a","bb","ccc"],["offsets","off","0","1","3"]],
+    title:"② 变长列多一层偏移",body:"变长文本的值连续存放，但每行起点靠 offsets 索引（橙色）。这是定长列没有的额外结构，换来变长值的正确切分。"
+  },
+  {
+    before:[["行1","hdr","vec:dim=768"],["行2","dup","vec:dim=768"],["行3","dup","vec:dim=768"]],
+    after:[["向量列","val","v1(3072B)","v2(3072B)","v3(3072B)"],["schema","hdr","ByteWidth=dim×4"]],
+    title:"③ 向量定宽整块拷入",body:"稠密向量每行等长，固定宽度写进 Arrow schema 的 ByteWidth，不需要逐行偏移。整行作为一段定宽二进制 Append。"
+  },
+  {
+    before:[["读全行","hdr","解 4 字段","丢弃 3 字段"],["读向量","dup","仍扫整行","IO 放大"]],
+    after:[["只读向量","val","开 vec.binlog","跳过其余 3 份"],["拼行","off","上层按下标对齐"]],
+    title:"④ 选择性读取省在 IO",body:"只读向量的查询在行式里必须扫全行再丢列；列式里直接不开其他字段文件，连魔数都不验。这是列存的主要收益。"
+  }
+];
+function renderSide(id,rows){
+  var host=document.getElementById(id);host.innerHTML="";
+  rows.forEach(function(r){
+    var row=document.createElement("div");row.className="row";
+    var lab=document.createElement("span");lab.className="lab";lab.textContent=r[0];row.appendChild(lab);
+    var blocks=document.createElement("div");blocks.className="blocks";
+    for(var i=1;i<r.length;i++){var b=document.createElement("span");b.className="b "+r[i];b.textContent=r[i];blocks.appendChild(b);}
+    row.appendChild(blocks);host.appendChild(row);
+  });
+}
+var cur=0;
+function render(){
+  renderSide("before",STEPS[cur].before);
+  renderSide("after",STEPS[cur].after);
+  document.getElementById("desc").innerHTML="<b>"+STEPS[cur].title+"</b><br>"+STEPS[cur].body;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

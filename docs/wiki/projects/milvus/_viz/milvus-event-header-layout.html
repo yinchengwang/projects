@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>EventHeader 的 17 字节定长布局</title>
+<!-- viz: project=milvus feature=event-header-format
+     source: internal/storage/event_header.go#baseEventHeader
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;color:#8a9a98;padding-left:2px;line-height:16px}
+  .row{position:relative;height:54px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);display:flex;overflow:hidden}
+  .cell{height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;cursor:pointer;transition:background .12s;overflow:hidden}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.ts{background:#d9e8f1}.cell.tc{background:#f7e6c8}.cell.len{background:#d8ecdf}.cell.nxt{background:#eadcf1}
+  .cell.cur{outline:2px solid var(--hot);outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .controls{display:flex;gap:9px;margin-top:11px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:10px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>EventHeader —— 事件信封的 17 字节定长头</h2>
+<div class="sub">点字段或用按钮步进，看四个字段如何把"时间戳、类型、长度、下一位置"排在负载前面。宽度来自 Go 类型，binary.Write 小端逐字段写、不插 padding。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一字段</button>
+  <button type="button" id="next" class="primary">下一字段</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">字段 <b id="cur">1</b> / <span id="total">4</span></span>
+</div>
+<div class="note">初值：Timestamp=ComposeTS(now,0)、TypeCode=构造参数、EventLength=-1、NextPosition=-1。两个 -1 是"未封口"哨兵，到 Finish 才换成真实值。</div>
+<script>
+var FIELDS=[
+  {name:"Timestamp",type:"uint64",size:8,off:0,cls:"ts",note:"逻辑时间戳，8 字节。由 tsoutil.ComposeTS(毫秒,0) 合成，标记事件的时间下界；构造时定好，之后不再改。"},
+  {name:"TypeCode",type:"int8",size:1,off:8,cls:"tc",note:"事件类型码，1 字节闭集枚举 EventTypeCode。0=描述、1=插入、2=删除、3~6=DDL、7=索引；读端据此分派固定部分解析器。"},
+  {name:"EventLength",type:"int32",size:4,off:9,cls:"len",note:"本事件总字节数（头+固定部分+payload）。newEventHeader 里置 -1，baseEventWriter.Finish 用 GetMemoryUsageInBytes 填入真值。"},
+  {name:"NextPosition",type:"int32",size:4,off:13,cls:"nxt",note:"下一条事件相对文件开头的起点。Finish 时算成 eventLength+offset；描述事件则算成魔数宽度+描述长度。"}
+];
+var ruler=document.getElementById("ruler"),row=document.getElementById("row"),cur=0;
+(function(){
+  [0,8,9,13,17].forEach(function(x){var t=document.createElement("div");t.className="tick";t.style.left=(x/17*100)+"%";t.textContent=x;ruler.appendChild(t);});
+  FIELDS.forEach(function(f,i){
+    var c=document.createElement("div");c.className="cell "+f.cls;c.style.width=(f.size/17*100)+"%";
+    c.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+' · '+f.size+'B</span>';
+    (function(k){c.addEventListener("click",function(){cur=k;render();});})(i);
+    row.appendChild(c);
+  });
+})();
+function render(){
+  Array.prototype.forEach.call(row.children,function(c,i){c.className="cell "+FIELDS[i].cls+(i===cur?" cur":"");});
+  var f=FIELDS[cur];
+  document.getElementById("detail").innerHTML='<span class="k">'+f.name+' · 偏移 '+f.off+' · '+f.size+' 字节</span><br>'+f.note+'<div class="meta">binary.Write(common.Endian=LittleEndian, header) → 8+1+4+4=17</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===FIELDS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<FIELDS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=FIELDS.length;
+render();
+window.__viz={fields:FIELDS,set:function(i){cur=Math.max(0,Math.min(FIELDS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

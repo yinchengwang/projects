@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>enqueued 队列的字节切分</title>
+<!-- viz: project=chroma feature=writer-batch
+     source: rust/wal3/src/interfaces/batch_manager.rs#take_work
+     source: rust/wal3/src/interfaces/batch_manager.rs#count_compatible_required_fragment_starts
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;--fill:#c3e3d6;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{display:flex;gap:4px;height:62px;align-items:stretch;margin:10px 0}
+  .seg{flex:1;border:1px solid #9cc7b7;background:var(--fill);border-radius:6px;
+       padding:6px 5px;position:relative;display:flex;flex-direction:column;justify-content:space-between;
+       font:10px/1.4 Consolas,monospace;color:#2c4a44;min-width:0;transition:opacity .2s,transform .2s}
+  .seg .nm{font-weight:700;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .seg .kb{font-size:9.5px;color:#5a7d70}
+  .seg.sel{background:#8cc7b0;border-color:var(--accent)}
+  .seg.left{background:#eef4f2;border-color:#c4d6d0;color:#869995}
+  .seg.rej{background:#f6cdbe;border-color:var(--hot);color:#8c3b2c}
+  .seg.hot{box-shadow:0 0 0 2px var(--hot);transform:translateY(-3px)}
+  .cursor{display:flex;align-items:center;gap:6px;font:10.5px Consolas,monospace;color:var(--muted);margin:4px 0}
+  .cursor .mark{color:var(--hot);font-weight:700}
+  .bar{height:10px;background:#eef4f2;border-radius:5px;position:relative;overflow:hidden}
+  .bar > i{display:block;height:100%;background:var(--accent)}
+  .bar > i.rej{background:var(--hot)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>enqueued 队列：按 64MB 阈值切出的 split_off 分段</h2>
+<div class="sub">五个工作项依次入队；点击"下一步"看 take_work 如何累加字节、在哪一项 break、以及强制起点不兼容时如何缩短 split_off。</div>
+<div id="track" class="track"></div>
+<div class="cursor">累计字节条：<span class="mark" id="acc">0</span> / <span id="cap">64</span> MB ；split_off = <span class="mark" id="split">0</span></div>
+<div class="bar"><i id="barfill" style="width:0%"></i></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ITEMS=[
+ {nm:"W1 · 10 条",kb:"10MB",v:10},{nm:"W2 · 10 条",kb:"10MB",v:10},
+ {nm:"W3 · 10 条",kb:"10MB",v:10},{nm:"W4 · 35 条",kb:"35MB",v:35},
+ {nm:"W5 · 10 条",kb:"10MB",v:10}
+];
+var STEPS=[
+ {acc:0,split:0,sel:[],hot:-1,t:"① 五个工作项入队",b:"push_work 依次把 AppendWork 压入 enqueued，admission_metadata 同步压入。此时 split_off=0，还没开始选批。",s:"enqueued.len() = 5"},
+ {acc:30,split:3,sel:[0,1,2],hot:2,t:"② 累加：10+10+10 = 30MB",b:"take_work 从队首累加 byte_count 与 record_count，每累加一项 split_off 加一。30MB 未触 64MB 阈值，也没有必要提前 break。",s:"acc_bytes = 30MB < batch_size_bytes"},
+ {acc:30,split:3,sel:[0,1,2],hot:3,t:"③ 第四项触发字节提前 break",b:"W4 携带 35MB。take_work 判定 split_off>0 且 acc_bytes+cur_bytes=30+35=65>=64MB，置 did_split 并 break——W4 不入这一批，split_off 停在 3；字节阈值已到，跳过时间窗口检查。",s:"acc_bytes + cur_bytes = 65MB >= 64MB → did_split"},
+ {acc:60,split:3,sel:[0,1,2],hot:2,t:"④ 兼容起点把 split_off 缩短到 3",b:"count_compatible_required_fragment_starts 发现 W4 带不同的 required_fragment_start，在第 3 项处切分：只有 W1..W3 成批，W4/W5 留在队列。acc_count 随之重算。",s:"count_compatible_required_fragment_starts → (3, Some(pos))"}
+];
+var track=document.getElementById("track"),explain=document.getElementById("explain");
+function render(index){
+  var s=STEPS[index];track.innerHTML="";
+  ITEMS.forEach(function(it,i){
+    var cls="seg";
+    if(s.sel.indexOf(i)>=0)cls+=" sel";
+    if(index===3&&i>=3)cls+=" rej";
+    if(i===s.hot)cls+=" hot";
+    var d=document.createElement("div");d.className=cls;
+    d.innerHTML='<span class="nm">'+it.nm+'</span><span class="kb">'+it.kb+'</span>';
+    track.appendChild(d);
+  });
+  document.getElementById("acc").textContent=String(s.acc);
+  document.getElementById("split").textContent=String(s.split);
+  document.getElementById("cap").textContent="64";
+  var bar=document.getElementById("barfill");bar.style.width=Math.min(100,s.acc/64*100)+"%";
+  bar.className=s.acc>=64?"rej":"";
+  explain.innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div>"+'<div class="sym">'+s.s+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+}
+var index=0;
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render(index);}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render(index);}});
+document.getElementById("total").textContent=String(STEPS.length);
+render(index);
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render(index);}};
+</script>
+</body>
+</html>

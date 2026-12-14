@@ -69,6 +69,10 @@ refs:
 - **v2 新增**：[`f09-read-request-dispatch.md`](f09-read-request-dispatch.md) —— Count/Get/Search 三条读路径在 handler 处静态分派，各自走向不同 plan 与编排器，Count 最短
 - **v2 新增**：[`f10-fork-collection.md`](f10-fork-collection.md) —— 集合分叉：目标 UUID 在重试单元外生成，wal3 复制未压缩日志尾部后由两个减一位点让 sysdb 建出独立新集合
 
+- **v2 新增**：[`f14-writer-batch.md`](f14-writer-batch.md) —— Writer 经 LogWriter 三层门面把 append 包装成 AppendWork，BatchManager 用字节/时间/pin 闸门攒批，一次上传 parquet 并发布清单后逐个回送位点
+
+- **v2 新增**：[`f15-cursor-intrinsic.md`](f15-cursor-intrinsic.md) —— CursorName 把消费方命名成 cursor/{name}.json，CursorStore 用 ETag 乐观并发读写位点，INTRINSIC_CURSOR 是内建 compaction 游标，S3 存文件、复制模式存 Spanner 列并参与 GC 下界计算
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

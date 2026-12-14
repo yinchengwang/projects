@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读完一个字段后各列填充状态</title>
+<!-- viz: project=milvus feature=binlog-reader-replay
+     source: internal/storage/insert_data.go#InsertData
+     source: internal/storage/data_codec.go#DeserializeInto
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:flex;gap:12px;flex-wrap:wrap}
+  .col{flex:1 1 200px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-width:180px}
+  .col.cur{border-color:var(--hot);box-shadow:0 0 0 2px #176b5522}
+  .col h3{margin:0 0 6px;font-size:12px;color:#123f39}
+  .bar{height:18px;border-radius:4px;background:#eef2f0;overflow:hidden;position:relative;margin:6px 0}
+  .bar i{display:block;height:100%;background:#7fc1a5;transition:width .2s}
+  .bar span{position:absolute;left:6px;top:1px;font-size:9px;color:#14513f;font-style:normal}
+  .meta{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .status{margin-top:10px;font-size:11px;color:#5d716e}
+  .desc{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .desc b{color:#123f39}
+  .controls{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>读完一个字段后 InsertData 各列的填充状态</h2>
+<div class="sub">步进看四个字段槽如何逐一填满。已读列满、新列待读——按需加载时只开热点列，未开的列根本不出现在 map 里。</div>
+<div class="cols" id="cols"></div>
+<div class="status" id="status"></div>
+<div class="desc" id="desc"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var COLS=[
+  {id:"0",name:"主键 Int64",type:"Int64FieldData"},
+  {id:"1",name:"时间戳 Int64",type:"Int64FieldData"},
+  {id:"100",name:"标题 VarChar",type:"StringFieldData"},
+  {id:"102",name:"向量 FloatVector",type:"FloatVectorFieldData"}
+];
+// 每一步各列的填充行数：null 表示尚未打开该文件
+var FILL=[
+  [null,null,null,null],
+  [600,null,null,null],
+  [1000,null,null,null],
+  [1000,1000,null,null],
+  [1000,1000,1000,1000]
+];
+var DESC=[
+  "<b>① 初始状态</b>：InsertData.Data 是空 map。调用方只把需要读的字段 blob 传进 DeserializeInto。",
+  "<b>② 主键读到事件一</b>：Data[0] 建容器并 append 600 行，预分配容量 1000（来自时间戳 RowNum）。",
+  "<b>③ 主键读完</b>：事件二再 append 400 行，Data[0] 满 1000 行，主键 reader 关闭。",
+  "<b>④ 时间戳列完成</b>：Data[1] 满 1000 行，同时往 Infos 追加 BlobInfo{Length:1000}。",
+  "<b>⑤ 全部列完成</b>：四个槽各是一整列。上层按行号下标把同位置的值拼回记录；未传的字段 blob 不会出现在这里。"
+];
+var cols=document.getElementById("cols"),cur=0;
+COLS.forEach(function(c){
+  var d=document.createElement("div");d.className="col";d.id="col-"+c.id;
+  d.innerHTML='<h3>'+c.name+'</h3><div class="bar"><i></i><span></span></div><div class="meta">FieldID='+c.id+' · '+c.type+'</div>';
+  cols.appendChild(d);
+});
+function render(){
+  FILL[cur].forEach(function(n,i){
+    var d=document.getElementById("col-"+COLS[i].id);
+    d.className="col"+(n!==null && i===Math.min(cur,COLS.length-1)?" cur":"");
+    var bar=d.querySelector(".bar i"),lab=d.querySelector(".bar span");
+    if(n===null){bar.style.width="0%";lab.textContent="未打开";}
+    else{bar.style.width=(n/1000*100)+"%";lab.textContent=n+" / 1000 行";}
+  });
+  var opened=FILL[cur].filter(function(n){return n!==null;}).length;
+  document.getElementById("status").textContent="已打开字段 "+opened+" / 4；InsertData.Data 的键数 = "+opened;
+  document.getElementById("desc").innerHTML=DESC[cur];
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===FILL.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<FILL.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=FILL.length;
+render();
+window.__viz={cols:COLS,fill:FILL,set:function(i){cur=Math.max(0,Math.min(FILL.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多游标时间线</title>
+<!-- viz: project=chroma feature=cursor-intrinsic
+     source: rust/wal3/src/cursors.rs#CursorStore
+     source: rust/wal3/src/writer.rs#garbage_collection_cutoff
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;--grid:#eef3f1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .bar{stroke:#8fbfa8;stroke-width:1;cursor:pointer}
+  .bar.hot{stroke:var(--hot);stroke-width:2.4}
+  .b0{fill:#c3e3d6}.b1{fill:#a8d5c3}.b2{fill:#8cc7b0}.b3{fill:#f6cdbe}
+  .lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>多个具名游标与内建游标的时间线</h2>
+<div class="sub">四条泳道分别是 compactor、func_runner、内建 compaction 游标与 gc 计算。点击"下一步"看位点如何各自推进、GC 如何取最小值。</div>
+<svg id="svg" viewBox="0 0 820 320" aria-label="游标时间线"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("svg"),explain=document.getElementById("explain");
+var LANES=["compactor","func_runner","INTRINSIC(compaction)","gc cutoff"];
+var STEPS=[
+ {t:"① 初始位点",b:"三个游标各自从 load 得到位点：compactor=100、func_runner=150、内建=120。它们写在不同文件或不同列，互不干扰。",hi:0,
+  bars:[[100,100,"100"],[150,100,"150"],[120,100,"120"],[110,120,"min=110"]]},
+ {t:"② compactor 推进到 110",b:"compactor 处理完数据后 save(pos=110, witness A)，IfMatch 成功。func_runner 与内建游标不动。",hi:1,
+  bars:[[110,100,"110"],[150,100,"150"],[120,100,"120"],[110,120,"min=110"]]},
+ {t:"③ func_runner 的 save 冲突",b:"func_runner 拿旧 witness 写 160，ETag 已变 → Precondition 失败。LogService retry 后重新 load 再写，最终成功到 160。",hi:2,
+  bars:[[110,100,"110"],[160,100,"160"],[120,100,"120"],[110,120,"min=110"]]},
+ {t:"④ GC 取最小位点",b:"garbage_collection_cutoff 遍历所有游标取最小：min(110,160,120)=110。内建游标也纳入计算。超过 110 的片段才可被安全删除。",hi:3,
+  bars:[[110,100,"110"],[160,100,"160"],[120,100,"120"],[110,120,"cutoff=110"]]}
+];
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!==undefined)e.textContent=txt;return e;}
+function render(index){
+  svg.innerHTML="";svg.appendChild(el("rect",{x:0,y:0,width:820,height:320,fill:"#f7faf9"}));
+  var s=STEPS[index],x0=180,x1=780,w=x1-x0;
+  for(var tick=0;tick<=4;tick++){
+    var x=x0+w*tick/4;svg.appendChild(el("line",{x1:x,y1:36,x2:x,y2:290,class:"grid"}));
+    svg.appendChild(el("text",{x:x,y:28,class:"axis","text-anchor":"middle"},(90+tick*20)+""));
+  }
+  LANES.forEach(function(name,li){
+    var y=56+li*58;
+    svg.appendChild(el("text",{x:12,y:y+16,class:"lane"},name));
+    svg.appendChild(el("line",{x1:x0,y1:y+20,x2:x1,y2:y+20,class:"grid"}));
+    var b=s.bars[li],pos=b[0],off=(pos-90)/80*w,bw=18;
+    var hot=li===s.hi;
+    svg.appendChild(el("rect",{x:x0+off-bw/2,y:y+3,width:bw,height:26,rx:4,class:"bar "+(li===3?"b3":"b"+li)+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:x0+off,y:y+20,class:"lab","text-anchor":"middle"},b[2]));
+  });
+  explain.innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+}
+var index=0;
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render(index);}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render(index);}});
+document.getElementById("total").textContent=String(STEPS.length);
+render(index);
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render(index);}};
+</script>
+</body>
+</html>

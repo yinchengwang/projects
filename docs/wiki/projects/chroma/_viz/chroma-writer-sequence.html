@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条 append 的完整写入时序</title>
+<!-- viz: project=chroma feature=writer-batch
+     source: rust/wal3/src/writer.rs#append
+     source: rust/wal3/src/writer.rs#append_batch
+     source: rust/wal3/src/interfaces/batch_manager.rs#take_work
+     source: rust/wal3/src/writer.rs#append_batch_internal
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;--lane:#eaf3f0;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .lane{stroke:var(--line);stroke-width:1;stroke-dasharray:3 3}
+  .lifeline{stroke:#9fb7b1;stroke-width:1.5}
+  .head{fill:var(--lane);stroke:var(--accent);stroke-width:1}
+  .headtxt{font-size:11px;fill:#123f39;font-weight:700;text-anchor:middle;font-family:"Microsoft YaHei",sans-serif}
+  .arrow{stroke:#477c6c;stroke-width:1.5;fill:none}
+  .arrow.hot{stroke:var(--hot);stroke-width:2.6}
+  .lbl{font-size:9.5px;fill:#3c5550;font-family:Consolas,monospace;text-anchor:middle}
+  .lbl.hot{fill:var(--hot);font-weight:700}
+  .dot{fill:#477c6c}.dot.hot{fill:var(--hot)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>一条 append 从入队到位点回送的六步时序</h2>
+<div class="sub">橙色标出当前步的箭头。五个参与者：调用方、LogWriter、BatchManager、后台 flusher、对象存储与清单。批内在途时调用方一直挂在 oneshot 上。</div>
+<svg id="seq" viewBox="0 0 880 400" aria-label="append 写入时序图"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="auto">自动播放</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var COLS=[{x:80,n:"调用方"},{x:265,n:"LogWriter"},{x:455,n:"BatchManager"},{x:640,n:"flusher"},{x:825,n:"存储/清单"}];
+var STEPS=[
+ {t:"① append 包装成 AppendWork",b:"调用方调 append，LogWriter 经 append_with_options → append_many_with_options 包成一条消息；决定是否内部重试争用后转给 OnceLogWriter::append。",s:"LogWriter::append → append_many_with_options",from:0,to:1},
+ {t:"② push_work 入队",b:"OnceLogWriter 构造带 oneshot Sender 的 AppendWork，push_work 过准入闸门后压入 enqueued；调用方随即 await rx，事务挂起。",s:"BatchManager::push_work(AppendWork, pin)",from:1,to:2},
+ {t:"③ take_work 攒批",b:"后台 flusher 被 Notify 唤醒，take_work 从队首累加字节，超过 batch_size_bytes 或等到 next_write 时刻，assign_timestamp 拿到片段指针后取出一批。",s:"take_work → select_for_write → assign_timestamp",from:3,to:2},
+ {t:"④ append_batch 合并",b:"append_batch 解构每个 AppendWork，把 messages 顺序拼成一个大向量，记录每个 tx 对应的条数；一次 append_batch_internal 上传 parquet。",s:"append_batch → append_batch_internal → upload_parquet",from:2,to:4},
+ {t:"⑤ 发布片段到清单",b:"publish_fragment 把片段路径、记录数、字节、setsum 写进 manifest 并拿到起始位点 1000；finish_write 释放 writers_active。",s:"ManifestPublisher::publish_fragment → 起始位点 1000",from:4,to:2},
+ {t:"⑥ oneshot 回送位点",b:"append_batch 按 notifies 顺序逐个 tx.send(Ok(log_position))，每发一条把位点加上该 append 的消息数：三条 append 分别拿到 1000 / 1010 / 1020。",s:"tx.send(Ok(1000 / 1010 / 1020))",from:1,to:0}
+];
+var svg=document.getElementById("seq"),explain=document.getElementById("explain");
+function node(tag,attrs,txt){var e=document.createElementNS("http://www.w3.org/2000/svg",tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(txt!==undefined)e.textContent=txt;return e;}
+function draw(index){
+  svg.innerHTML="";
+  svg.appendChild(node("rect",{x:0,y:0,width:880,height:400,fill:"#f7faf9"}));
+  COLS.forEach(function(c,i){
+    svg.appendChild(node("rect",{x:c.x-62,y:12,width:124,height:30,rx:6,class:"head"}));
+    svg.appendChild(node("text",{x:c.x,y:31,class:"headtxt"},c.n));
+    svg.appendChild(node("line",{x1:c.x,y1:42,x2:c.x,y2:380,class:"lifeline"}));
+  });
+  STEPS.forEach(function(s,i){
+    var y=72+i*52,hot=i===index;
+    var a=COLS[s.from].x,b=COLS[s.to].x,dir=b>a?1:-1;
+    var x1=a+dir*10,x2=b-dir*10;
+    var ln=node("line",{x1:x1,y1:y,x2:x2,y2:y,class:"arrow"+(hot?" hot":"")});
+    svg.appendChild(ln);
+    var mx=(x1+x2)/2;
+    svg.appendChild(node("polygon",{points:(dir>0?(mx+7)+","+y+" "+(mx-3)+","+(y-5)+" "+(mx-3)+","+(y+5):(mx-7)+","+y+" "+(mx+3)+","+(y-5)+" "+(mx+3)+","+(y+5)),class:"arrow"+(hot?" hot":"")}));
+    svg.appendChild(node("text",{x:mx,y:y-8,class:"lbl"+(hot?" hot":"")},(i+1)+" · "+s.t.replace(/^[①②③④⑤⑥] /,"")));
+    svg.appendChild(node("circle",{cx:x1,cy:y,r:3,class:"dot"+(hot?" hot":"")}));
+    svg.appendChild(node("circle",{cx:x2,cy:y,r:3,class:"dot"+(hot?" hot":"")}));
+  });
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div>"+'<div class="sym">'+s.s+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+}
+var index=0,timer=null;
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();if(index>0){index--;draw(index);}});
+document.getElementById("next").addEventListener("click",function(){stop();if(index<STEPS.length-1){index++;draw(index);}});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stop();return;}if(index>=STEPS.length-1){index=0;draw(index);}
+  this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stop();return;}index++;draw(index);},1600);
+});
+document.getElementById("total").textContent=String(STEPS.length);
+draw(index);
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));stop();draw(index);}};
+</script>
+</body>
+</html>

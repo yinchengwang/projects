@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨两条事件的读取轨迹与偏移续接</title>
+<!-- viz: project=milvus feature=binlog-reader-replay
+     source: internal/storage/binlog_reader.go#NextEventReader
+     source: internal/storage/data_codec.go#AddInsertData
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .lane{fill:#f7faf9;stroke:#c9dcd6;stroke-width:1}
+  .node rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.1;rx:4}
+  .node text{font-size:9.5px;fill:#173d37}
+  .node.cur rect{fill:#d8ecdf;stroke:var(--hot);stroke-width:2.2}
+  .node.skip rect{fill:#f2f4f3;stroke-dasharray:3 2;opacity:.5}
+  .path{fill:none;stroke:var(--hot);stroke-width:2.2;stroke-dasharray:5 3}
+  .path.dim{stroke:#b8ccc6;stroke-width:1.2;stroke-dasharray:2 3}
+  .lab{font-size:9px;fill:#7b8f8b}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .sym{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}
+  .controls{display:flex;gap:9px;margin-top:11px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>同一批行跨两条事件的读取轨迹</h2>
+<div class="sub">事件边界与行边界不对齐：事件一装 600 行、事件二装 400 行。读端按头切事件、按 payload 取片段，靠追加偏移续接成连续列。</div>
+<svg id="svg" viewBox="0 0 920 270"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("svg"),cur=0;
+var STEPS=[
+  {title:"① 打开主键字段文件",body:"buffer 指向描述事件起点，事件链尚未消费。描述事件给出 FieldID=0、类型 Int64、nullable=false。",sym:"NewBinlogReader → buffer 未消费"},
+  {title:"② 读事件一（600 行）",body:"readHeader 读头、readData 读固定部分，buffer.Next 切出 payload；GetDataFromPayload 解出 600 个主键值。",sym:"data₁ = [10,20,...,609]（600 项）"},
+  {title:"③ 追加到列容器",body:"AddInsertData 第一次遇到 FieldID=0，建 Int64FieldData，append 600 个值，返回 length=600；buffer 游标落在事件二头。",sym:"Data[0] = [10..609]，累计 600 行"},
+  {title:"④ 读事件二（400 行）",body:"NextEventReader 关掉上一个 eventReader，再读事件二的头与 payload，解出 400 个主键值。事件边界≠行边界。",sym:"data₂ = [610,620,...,1000]（400 项）"},
+  {title:"⑤ 续接成完整列",body:"AddInsertData 复用同一个容器 append 400 个值，totalLength=1000。行身份由数组下标决定，没有显式行号索引。",sym:"Data[0].Data = [10..1000]（1000 行）"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  svg.appendChild(el("rect",{x:20,y:30,width:880,height:210,rx:8,"class":"lane"}));
+  var boxes=[
+    {x:40,y:60,w:120,h:56,t:"描述事件",s:"头 + 字段身份",i:0},
+    {x:200,y:60,w:140,h:56,t:"事件一",s:"600 行主键",i:1},
+    {x:380,y:60,w:140,h:56,t:"事件二",s:"400 行主键",i:3},
+    {x:200,y:150,w:320,h:56,t:"Data[0] Int64FieldData",s:"按事件顺序 append",i:4}
+  ];
+  boxes.forEach(function(b){
+    var g=el("g",{"class":"node"+(b.i===cur?" cur":"")});
+    g.appendChild(el("rect",{x:b.x,y:b.y,width:b.w,height:b.h,rx:4}));
+    g.appendChild(el("text",{x:b.x+b.w/2,y:b.y+24,"text-anchor":"middle","font-weight":"600"},b.t));
+    g.appendChild(el("text",{x:b.x+b.w/2,y:b.y+43,"text-anchor":"middle","font-size":"8.5","fill":"#728182"},b.s));
+    svg.appendChild(g);
+  });
+  svg.appendChild(el("path",{d:"M160,88 L200,88","class":"path"}));
+  svg.appendChild(el("path",{d:"M340,88 L380,88","class":"path"}));
+  svg.appendChild(el("path",{d:"M270,116 C270,136 360,136 360,150","class":"path"+(cur>=2?"":" dim")}));
+  svg.appendChild(el("path",{d:"M450,116 C450,136 400,136 400,150","class":"path"+(cur>=4?"":" dim")}));
+  svg.appendChild(el("text",{x:640,y:90,"class":"lab"},"buffer 游标：描述 → 事件一 → 事件二 → EOF"));
+  svg.appendChild(el("text",{x:640,y:178,"class":"lab"},"列偏移：0 → 600 → 1000"));
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+s.body+'<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
