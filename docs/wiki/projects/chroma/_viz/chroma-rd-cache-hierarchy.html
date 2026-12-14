@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三条读路径触及的数据层级</title>
+<!-- viz: project=chroma feature=read-request-dispatch
+     source: rust/frontend/src/server.rs#collection_count
+     kind: cache-hierarchy
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+  .lane{flex:1;min-width:170px;border:1px solid var(--line);border-radius:7px;padding:7px 8px;background:var(--paper)}
+  .lane .hd{font-size:11.5px;font-weight:700;color:#123f39;margin-bottom:5px;border-bottom:1px solid var(--line);padding-bottom:4px}
+  .node{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 7px;font-size:10.5px;
+    color:#2c4a44;cursor:pointer;margin-bottom:4px;transition:all .12s}
+  .node:hover{border-color:var(--accent)}
+  .node.hot{background:var(--hot);border-color:var(--hot);color:#fff;font-weight:700}
+  .node .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .node.hot .sm{color:#c9e6db}
+  .level{display:flex;align-items:center;gap:8px;margin:3px 0;font-size:10.5px;color:#5d716e}
+  .level .tag{font:9.5px/1 Consolas,monospace;background:#fff;border:1px solid var(--line);
+    border-radius:3px;padding:2px 5px;color:#5d716e;min-width:34px;text-align:center}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三条读路径触及的数据层级</h2>
+<div class="sub">点任一节点看它属于哪一层：同一条读请求从集合缓存逐级下沉，Count 在段层就停住，Get 还要投影，Search 再叠加索引与近邻。</div>
+<div class="row" id="lanes"></div>
+<div class="detail" id="detail"><div class="body" style="color:#9aa8a5">点上方任一节点</div></div>
+<div class="note"><b>越往下越慢</b>：内存缓存 → 块缓存 → WAL 日志 → 对象存储片段。计数查询之所以不必走完整条向量搜索链，是因为它数完段里的记录就返回，从未进入 HNSW 近邻层。</div>
+<script>
+var NODES = [
+  {id:"cas",lane:"Count",level:"L0",label:"集合与段缓存",sm:"CollectionAndSegments",
+   title:"集合与段缓存",body:"三条路的第一步都是取集合与段。命中缓存就不用回 sysdb；未命中才取，NotFound 时按重计划闭包清缓存重建。",
+   sym:"get_collection_with_segments_for_tenant()"},
+  {id:"count",lane:"Count",level:"L1",label:"段记录计数",sm:"CountOrchestrator",
+   title:"段记录计数",body:"按 read_level 决定读不读未索引日志，数出 Scan 位点内的记录条数。没有 where、没有 rank，数完就返回 u32。",
+   sym:"orchestrate_count()"},
+  {id:"get",lane:"Get",level:"L1",label:"过滤与投影",sm:"GetOrchestrator",
+   title:"过滤与投影",body:"按 ids 与 where 过滤，再按 include 投影 document / embedding / metadata。带 OCC 位点检查，确保读钉在旧快照上。",
+   sym:"orchestrate_get()"},
+  {id:"wal",lane:"Get",level:"L2",label:"WAL 日志片段",sm:"FetchLogOperator",
+   title:"WAL 日志片段",body:"位点从 log_position+1 起，上界来自 scout_logs 或 OCC 令牌。读未索引的新写入必须拉这段日志。",
+   sym:"fetch_log()"},
+  {id:"search",lane:"Search",level:"L1",label:"过滤 + 近邻",sm:"KnnFilterOrchestrator",
+   title:"过滤与近邻",body:"搜索先找满足 where 的匹配记录，再为每个 payload 串起 KNN 与投影任务，最后用 RankOrchestrator 合并排序。",
+   sym:"orchestrate_search_batch()"},
+  {id:"hnsw",lane:"Search",level:"L3",label:"HNSW / 索引层",sm:"索引近邻搜索",
+   title:"索引近邻层",body:"向量近邻只在搜索路径上出现。Count 与 Get 都不进这一层——这是「计数不必走向量搜索整条链」的落点。",
+   sym:"KnnOrchestrator"},
+  {id:"s3",lane:"Search",level:"L4",label:"对象存储片段",sm:"不可变 parquet",
+   title:"对象存储片段",body:"索引未命中或需要读历史日志时，才下沉到对象存储上的 WAL3 片段。这是最慢的一层，Count 在绝大多数情况下到不了。",
+   sym:"log_upper_bound_offset"}
+];
+var byId={};NODES.forEach(function(n){byId[n.id]=n;});
+var cur=null;
+function render(){
+  var lanes=["Count","Get","Search"];
+  document.getElementById("lanes").innerHTML=lanes.map(function(name){
+    var ns=NODES.filter(function(n){return n.lane===name;});
+    return '<div class="lane"><div class="hd">'+name+' 路径</div>'+ns.map(function(n){
+      return '<div class="node'+(n.id===cur?' hot':'')+'" data-id="'+n.id+'">'+n.label+
+        '<span class="sm">'+n.level+' · '+n.sm+'</span></div>';
+    }).join("")+'</div>';
+  }).join("");
+  document.querySelectorAll(".node").forEach(function(el){
+    el.addEventListener("click",function(){cur=el.dataset.id;render();show();});
+  });
+}
+function show(){
+  var d=document.getElementById("detail");
+  if(!cur){d.innerHTML='<div class="body" style="color:#9aa8a5">点上方任一节点</div>';return;}
+  var n=byId[cur];
+  d.innerHTML='<div class="title">'+n.title+'</div><div class="body">'+n.body+'</div><div class="sym">'+n.sym+'</div>';
+}
+render();show();
+window.__viz={nodes:NODES,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

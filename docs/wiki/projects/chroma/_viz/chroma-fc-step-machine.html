@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ForkCollection 的逐步状态变化</title>
+<!-- viz: project=chroma feature=fork-collection
+     source: rust/frontend/src/impls/service_based_frontend.rs#retryable_fork
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 fork 的逐步状态：每步只改一处字段</h2>
+<div class="sub">橙色标出这一步新就绪的状态。位点是「下一个位置」还是「最后一条」在倒数第二步才揭晓。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>步数与正文「一次操作里数据怎么变」对应</b>：状态条的 6 段依次是目标 UUID、源游标、复制片段、目标 manifest、两个位点、缓存。每步只推进一段，便于看清因果。</div>
+<script>
+var STEPS=[
+  {title:"起点：只有源集合",body:"源集合已 compaction 到位点 1000，日志写入到 1200。目标集合还不存在，缓存里也没有它的条目。",sym:"（尚未调用 fork_collection）",upto:0,hot:"uuid"},
+  {title:"第 1 步：生成目标 UUID",body:"handler 准入通过后，retryable_fork 第一行用 CollectionUuid::new() 造出目标 ID。它在重试单元之外，所以后续重试始终复用同一个 ID。",sym:"CollectionUuid::new()",upto:1,hot:"uuid"},
+  {title:"第 2 步：读出源压缩游标",body:"log service 的 load_intrinsic_cursor 返回源集合的压缩位点 1000（下一个位置语义）。它决定 copy 从哪条记录开始搬。",sym:"log_reader.load_intrinsic_cursor() → LogPosition(1000)",upto:2,hot:"cursor"},
+  {title:"第 3 步：复制未压缩尾部片段",body:"wal3::copy 从 1000 开始扫描，逐片段 read_parquet 再 upload_parquet 到目标前缀。已压缩的 1000 条完全不搬运——这是分叉快的真正原因。",sym:"wal3::copy(...) → upload_parquet(...)",upto:3,hot:"frag"},
+  {title:"第 4 步：初始化目标 manifest",body:"复制完成后按片段 setsum 累加、字节求和、取最小 start/seq_no 构造 manifest，init_manifest 写入目标前缀。无片段分支则写 writer=\"zero-copy task\" 的空 manifest。",sym:"manifest_factory.init_manifest(&manifest)",upto:4,hot:"manifest"},
+  {title:"第 5 步：两个位点减一后交给 sysdb",body:"回读目标 manifest 得到 cursor=1000 与 max_offset=1200。返回 sysdb 前各减一变成 999 与 1199——sysdb 需要「最后一条已处理记录」语义。随后建集合与三段，并写入缓存。",sym:"compaction_offset = cursor-1; enumeration_offset = max_offset-1",upto:6,hot:"cache"}
+];
+var SEGS=[
+  {key:"uuid",label:"目标 UUID",num:"新建"},
+  {key:"cursor",label:"源游标",num:"1000"},
+  {key:"frag",label:"复制片段",num:"尾部"},
+  {key:"manifest",label:"目标 manifest",num:"已初始化"},
+  {key:"offset",label:"两个位点",num:"999/1199"},
+  {key:"cache",label:"缓存",num:"新集合"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var s=STEPS[index],n=s.upto;
+  track.innerHTML=SEGS.map(function(seg,i){
+    var ready=i<n,hot=s.hot===seg.key;
+    return '<div class="seg '+(i===0?"head":(i===SEGS.length-1?"data":"slot"))+(hot?" hot":"")+'" style="opacity:'+(ready?"1":"0.35")+'">'+
+      '<span class="lbl">'+seg.label+'</span><span class="num">'+(ready?seg.num:"未就绪")+'</span></div>';
+  }).join("");
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){
+    var cls=i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);
+});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();},get:function(){return index;}};
+</script>
+</body>
+</html>

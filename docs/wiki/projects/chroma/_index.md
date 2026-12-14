@@ -66,6 +66,8 @@ refs:
 - **v2 新增**：[`f13-logreader-scan-from-manifest.md`](f13-logreader-scan-from-manifest.md) —— scan_from_manifest 在内存里按位点筛片段、Limits 三维截断、scan_with_cache 按需展开快照树实现续读
 
 - **v2 新增**：[`f08-attached-function.md`](f08-attached-function.md) —— 挂载函数：AttachFunctionRequest 与后端编排的位点推进
+- **v2 新增**：[`f09-read-request-dispatch.md`](f09-read-request-dispatch.md) —— Count/Get/Search 三条读路径在 handler 处静态分派，各自走向不同 plan 与编排器，Count 最短
+- **v2 新增**：[`f10-fork-collection.md`](f10-fork-collection.md) —— 集合分叉：目标 UUID 在重试单元外生成，wal3 复制未压缩日志尾部后由两个减一位点让 sysdb 建出独立新集合
 
 ## 关键取舍
 
