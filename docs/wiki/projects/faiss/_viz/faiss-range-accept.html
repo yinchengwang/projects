@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>半径内外的接纳分叉</title>
+<!-- viz: project=faiss feature=range-search
+     source: faiss/impl/ResultHandler.h#add_results
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#a8c4be;--yes:#176b55;--no:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.5}
+  .node text{font-size:11px;fill:#173d37}
+  .node code{font:10px Consolas,monospace;fill:#14513f}
+  .node.on rect{stroke:var(--yes);stroke-width:2.8;fill:#e2f0ea}
+  .node.no rect{stroke:var(--no);stroke-width:2.8;fill:#f8e3dd}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.on{stroke:var(--yes);stroke-width:2.6}
+  .edge.off{stroke:var(--no);stroke-width:2.6}
+  .elabel{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>距离在半径内 / 外的接纳分叉</h2>
+<div class="sub">L2 · CMax · radius = 0.3 · 判据 C::cmp(radius, dis) 即 0.3 > dis。命中直接写缓冲，没有堆、没有替换。</div>
+<svg id="flow" viewBox="0 0 720 330"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>与 Top-K 的分水岭</b>：Top-K 的判据是 <code>C::cmp(threshold, dis)</code>，门槛随扫描收紧；半径查询用固定的 <code>radius</code>，命中就 append。
+  内积度量时 C 切成 <code>CMin</code>，同一个 radius 变成相似度下限，方向相反。
+</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"start", x:270,y:14,w:180,h:42, t1:"扫描距离矩阵", t2:"取出一个 dis = f(x, y_j)"},
+  {id:"sel",   x:270,y:86,w:180,h:42, t1:"掩码判定", t2:"is_in_selection(j) ?"},
+  {id:"cmp",   x:270,y:158,w:180,h:42, t1:"半径判定", t2:"C::cmp(radius, dis) ?"},
+  {id:"add",   x:40, y:232,w:180,h:52, t1:"命中：写入缓冲", t2:"qres.add(dis, j) → BufferList"},
+  {id:"skip",  x:500,y:232,w:180,h:52, t1:"跳过", t2:"不做任何写入"}
+];
+var EDGES=[
+  {from:"start",to:"sel", label:""},
+  {from:"sel",to:"cmp", label:"通过"},
+  {from:"sel",to:"skip",label:"被掩码挡住", side:"right"},
+  {from:"cmp",to:"add", label:"是（dis < radius）"},
+  {from:"cmp",to:"skip",label:"否（dis ≥ radius）"}
+];
+var STEPS=[
+  { title:"① 每条候选先算距离", node:["start"], edge:[],
+    body:"RangeSearchBlockResultHandler::add_results 遍历一批距离 dis_tab。对每个候选 j 取出 dis，此刻还不知道它会不会留下。",
+    sym:"for (j = j0; j < j1; j++) { float dis = *ip_line++; ... }" },
+  { title:"② 先过 IDSelector 掩码", node:["start","sel"], edge:[0],
+    body:"若调用方传了 sel，use_sel 为 true，is_in_selection(j) 会调 sel->is_member(j)。掩码不通过就走右侧跳过分支——注意这一步发生在半径判定之前，被掩码挡住的候选根本不算半径内的结果。",
+    sym:"bool is_in_selection(idx_t i) const { return !use_sel || sel->is_member(i); }" },
+  { title:"③ 核心分叉：绝对值比较", node:["sel","cmp"], edge:[1],
+    body:"C::cmp(radius, dis) 是固定的绝对比较：L2 下 CMax 判 0.3 > dis。它不像 Top-K 的 threshold 那样随扫描变化——没有门槛收紧，也没有堆调整。",
+    sym:"if (C::cmp(radius, dis)) { ... }" },
+  { title:"④ 命中：一次 append 写入缓冲", node:["cmp","add"], edge:[3], branch:"yes",
+    body:"命中后 qres.add(dis, j) 让 nres++ 并把 (id, dis) 追加到 BufferList。缓冲块满了就 append_buffer 开新块。写入的是候选的列号 j，也就是数据库向量序号。",
+    sym:"void RangeQueryResult::add(float dis, idx_t id) { nres++; pres->add(id, dis); }" },
+  { title:"⑤ 半径外：直接跳过", node:["cmp","skip"], edge:[4], branch:"no",
+    body:"dis ≥ radius 时什么都不做，循环继续看下一个候选。整个半径查询里没有替换、没有淘汰——这是它和 Top-K 最本质的区别，也是为什么它不需要堆。",
+    sym:"// 命中才写，未命中无分支副作用" }
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function pathBetween(a,b){
+  var p1=nodeById(a),p2=nodeById(b);
+  var x1=p1.x+p1.w/2,y1=p1.y+p1.h,x2=p2.x+p2.w/2,y2=p2.y;
+  return "M"+x1+","+y1+" C"+x1+","+(y1+25)+" "+x2+","+(y2-25)+" "+x2+","+y2;
+}
+var svg=document.getElementById("flow"),cur=0;
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e,i){
+    var cls="edge";
+    if(s.edge.indexOf(i)>=0) cls += (e.to==="skip" ? " off" : " on");
+    svg.appendChild(el("path",{d:pathBetween(e.from,e.to),"class":cls}));
+    if(e.label) svg.appendChild(el("text",{x:(nodeById(e.from).x+nodeById(e.to).x)/2+95,
+      y:(nodeById(e.from).y+nodeById(e.to).y)/2+28,"class":"elabel"},e.label));
+  });
+  NODES.forEach(function(n){
+    var cls="node";
+    if(s.node.indexOf(n.id)>=0) cls += (s.branch==="no"&&n.id==="skip") ? " no" : (s.branch==="yes"&&n.id==="add" ? " on" : " on");
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5}));
+    g.appendChild(el("text",{x:n.x+10,y:n.y+17},n.t1));
+    g.appendChild(el("text",{x:n.x+10,y:n.y+34,"class":"code"},n.t2));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+render();
+</script>
+</body>
+</html>

@@ -56,6 +56,12 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 - **v2 新增**：[`f03-flat-scan.md`](f03-flat-scan.md) —— IndexFlat 全扫描：codes 连续数组、L2 最大堆与内积最小堆的 Top-K、线性代价与精确基准
 - **v2 新增**：[`f04-metric-selection.md`](f04-metric-selection.md) —— 距离度量选择：is_similarity_metric 决定排序方向、归一化后余弦等价于内积、选错度量改变结果集
 
+- **v2 新增**：[`f05-topk-heap.md`](f05-topk-heap.md) —— 有序堆只保留当前最优的 k 个候选：CMax/CMin 方向、堆顶门槛一次比较淘汰、替换下沉与多线程归并
+
+- **v2 新增**：[`f06-range-search.md`](f06-range-search.md) —— 半径查询返回变长结果集：lims 前缀和切分区间、分块缓冲收集命中、并行 partial result 合并
+
+- **v2 新增**：[`f07-id-selector-mask.md`](f07-id-selector-mask.md) —— IDSelector 掩码在搜索期过滤候选：进堆前放行/拦截、选择器代价矩阵、删除时 DirectMap 两种模式的成本差异
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

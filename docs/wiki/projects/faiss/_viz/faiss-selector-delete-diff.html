@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>直接映射开关下的删除差异</title>
+<!-- viz: project=faiss feature=id-selector-mask
+     source: faiss/invlists/DirectMap.cpp#remove_ids
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --del:#d0604f;--keep:#c3e3d6;--moved:#fdf3e7;--hot:#d98b3f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:flex;gap:10px;flex-wrap:wrap}
+  .col{flex:1;min-width:310px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .col h3{font-size:12px;margin:0 0 4px;color:#123f39}
+  .col .meta{font-size:10.5px;color:var(--muted);margin-bottom:8px}
+  .bucket{display:flex;gap:4px;margin:6px 0}
+  .slot{width:40px;height:38px;border:1px solid #c9dcd6;border-radius:4px;background:var(--keep);
+        display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#14513f}
+  .slot.del{background:#f8e3dd;border-color:var(--del);color:#8a3a28;text-decoration:line-through}
+  .slot.moved{background:var(--moved);border-color:var(--hot);color:#7a5a2a;font-weight:700}
+  .slot.empty{background:#fff;color:#c0ccc9;border-style:dashed}
+  .legend{display:flex;gap:12px;margin-top:8px;font-size:10px;color:#8a9a98;flex-wrap:wrap}
+  .legend b{color:#5d716e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>直接映射开启 / 关闭：删除的两种成本</h2>
+<div class="sub">待删 id = {3,7}。左：NoMap 逐桶穷举交换-压缩；右：Hashtable 按 id 直接定位（要求 IDSelectorArray）。</div>
+
+<div class="cols">
+  <div class="col">
+    <h3>type == NoMap（默认，零额外内存）</h3>
+    <div class="meta">代价 O(倒排链总条目) · 多桶 omp 并行 · resize 串行</div>
+    <div class="bucket" id="nomap"></div>
+  </div>
+  <div class="col">
+    <h3>type == Hashtable（全库 id→LO 表）</h3>
+    <div class="meta">代价 O(待删 id 数) · 只接受 IDSelectorArray · 不支持 BlockInvertedLists</div>
+    <div class="bucket" id="hash"></div>
+  </div>
+</div>
+<div class="legend"><b>绿</b>=保留 · <b>红删除线</b>=待删 · <b>黄</b>=本步被搬到该位置 · <b>虚线</b>=已释放</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>共同点</b>：两条路径都用「桶尾元素填到被删位置」的交换-压缩，桶内顺序必然改变，faiss 只保证集合语义。
+  <code>Array</code> 类型直接抛异常——顺序 id 映射无法在交换-压缩后正确更新。
+</div>
+
+<script>
+// 桶初始 ids = [1,3,5,7,9]，删 {3,7}
+var STEPS=[
+  { title:"① 初始桶：五个 id，待删 3 与 7",
+    nomap:[1,3,5,7,9], nomapCls:["","del","","del",""],
+    hash:[1,3,5,7,9], hashCls:["","del","","del",""],
+    body:"两条路径面对同一份倒排桶。NoMap 不知道 id 3、7 在哪，得从头扫；Hashtable 里存着 id→LO 编码，能直接算出桶号与偏移。",
+    sym:"lo_build(list_no, offset) = list_no << 32 | offset" },
+  { title:"② NoMap：扫到 3，把末尾 9 搬过来；Hashtable：先删 3",
+    nomap:[1,9,5,7,9], nomapCls:["","moved","","del","empty"],
+    hash:[1,9,5,7,9], hashCls:["","moved","","del","empty"],
+    body:"两条路径的第一步结果一样：位置 1 换成桶尾的 9，桶长从 5 减到 4。NoMap 是扫到 j=1 发现被删后做的；Hashtable 是 find(3) 拿到偏移 1 后做的，并同步更新 hashtable[9] 的 LO 编码。",
+    sym:"invlists->update_entry(i, j, get_single_id(i, l), ScopedCodes(i, l).get());" },
+  { title:"③ 继续：7 也被删，用当前末尾 5 填位",
+    nomap:[1,9,5,5,5], nomapCls:["","","","moved","empty"],
+    hash:[1,9,5,5,5], hashCls:["","","","moved","empty"],
+    body:"位置 3 的 7 被删，桶尾（现在的 l-1=3 位置是 5）被搬到位置 3，桶长减到 3。注意 NoMap 的循环里 j 不推进——搬来的元素还要再检查一次。",
+    sym:"if (sel.is_member(idsi[j])) { l--; update_entry(i,j,id at l); } else { j++; }" },
+  { title:"④ resize 收尾：桶缩到 3 条",
+    nomap:[1,9,5], nomapCls:["","",""],
+    hash:[1,9,5], hashCls:["","",""],
+    body:"两条路径最终桶内容一致 [1,9,5]，顺序已变。差别在成本：NoMap 扫了整个桶并需要串行 resize；Hashtable 只按 2 个 id 定位，但每步要改哈希项，且前置条件苛刻。",
+    sym:"invlists->resize(list_no, last);  // 两条路径都走这里" }
+];
+function draw(elId,vals,cls){
+  document.getElementById(elId).innerHTML=vals.map(function(v,i){
+    var c="slot "+(cls[i]||"");
+    return '<div class="'+c+'">'+(cls[i]==="empty"?"—":v)+"</div>";}).join("");
+}
+var cur=0;
+function render(){var s=STEPS[cur];
+  draw("nomap",s.nomap,s.nomapCls); draw("hash",s.hash,s.hashCls);
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>候选先过 IDSelector 再进堆</title>
+<!-- viz: project=faiss feature=id-selector-mask
+     source: faiss/impl/ResultHandler.h#is_in_selection
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--boxline:#a8c4be;--yes:#176b55;--no:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.5}
+  .node text{font-size:11px;fill:#173d37}
+  .node code{font:10px Consolas,monospace;fill:#14513f}
+  .node.on rect{stroke:var(--yes);stroke-width:2.8;fill:#e2f0ea}
+  .node.no rect{stroke:var(--no);stroke-width:2.8;fill:#f8e3dd}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.on{stroke:var(--yes);stroke-width:2.6}
+  .edge.off{stroke:var(--no);stroke-width:2.6}
+  .elabel{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>候选先过选择器，再进堆</h2>
+<div class="sub">k=3 · 待删集合 {3,7} · 距离 0.1 的 id=3 与 0.05 的 id=7 被挡住，最终 k 个结果全有效。</div>
+<svg id="flow" viewBox="0 0 720 330"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>顺序不能反</b>：掩码判定在 <code>add_result</code> 之前，被挡住的候选不进堆、不占名额、不刷新门槛。
+  若先取 Top-K 再过滤，两个最近邻都是被删 id，补位逻辑就会很麻烦。
+</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"cand", x:20, y:20,w:180,h:44,t1:"候选 (id, dis)",t2:"距离已算出"},
+  {id:"sel",  x:270,y:20,w:180,h:44,t1:"掩码判定",t2:"is_in_selection(id)?"},
+  {id:"heap", x:520,y:20,w:180,h:44,t1:"堆准入",t2:"C::cmp(threshold, dis)?"},
+  {id:"push", x:520,y:170,w:180,h:54,t1:"进堆 / 替换",t2:"heap_replace_top(...)"},
+  {id:"drop", x:270,y:170,w:180,h:54,t1:"拦截",t2:"无堆写、不占名额"}
+];
+var EDGES=[
+  {from:"cand",to:"sel",label:""},
+  {from:"sel",to:"heap",label:"通过"},
+  {from:"sel",to:"drop",label:"被掩码挡住"},
+  {from:"heap",to:"push",label:"更近"},
+  {from:"heap",to:"drop",label:"不够好"}
+];
+var STEPS=[
+  { title:"① 每条候选带着 id 与距离进入", node:["cand"], edge:[],
+    body:"扫描器算出候选距离后，先不急着交给结果处理器。此刻它带着 (id, dis) 站在第一道关卡前——距离计算照付，但结果准入还没开始。",
+    sym:"if (C::cmp(dis_in[j], ...))  // 还没到这里" },
+  { title:"② 第一关：IDSelector 判定", node:["cand","sel"], edge:[0],
+    body:"is_in_selection(id) 展开成 !use_sel || sel->is_member(id)。use_sel 是编译期参数，不带掩码时这一句消失；带掩码时每个候选付一次虚调用。id=3、id=7 属于待删集合，判定为假。",
+    sym:"bool is_in_selection(idx_t i) const { return !use_sel || sel->is_member(i); }" },
+  { title:"③ 被拦截：不进堆、不刷新门槛", node:["sel","drop"], edge:[2], branch:"no",
+    body:"id=3 距离 0.1、id=7 距离 0.05，都比当前门槛好，但掩码拦下后它们连 add_result 都不会调用。堆里仍是此前的三个有效结果——这就是「删除后仍得 k 个有效候选」。",
+    sym:"// 拦截发生在 add_result 之前，堆状态不变" },
+  { title:"④ 通过的候选才进第二关：堆比较", node:["sel","heap"], edge:[1],
+    body:"id=9 距离 0.2 通过掩码，才轮到堆比较 C::cmp(threshold, 0.2)。这是两层正交判定：选择器管「id 有没有资格」，堆管「距离够不够好」。",
+    sym:"if (C::cmp(threshold, dis)) { ... }" },
+  { title:"⑤ 更近才替换堆顶", node:["heap","push"], edge:[3], branch:"yes",
+    body:"0.2 优于门槛，heap_replace_top 替换并下沉，threshold 刷新。被掩码挡住的 0.05 从未参与竞争，所以不会挤掉有效结果。",
+    sym:"bool add_result(T dis, TI idx) final { if (C::cmp(threshold, dis)) { heap_replace_top(...); ... } }" }
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function edgePath(a,b){var p=byId(a),q=byId(b);var x1=p.x+p.w/2,y1=p.y+p.h,x2=q.x+q.w/2,y2=q.y;
+  return "M"+x1+","+y1+" C"+x1+","+(y1+25)+" "+x2+","+(y2-25)+" "+x2+","+y2;}
+var svg=document.getElementById("flow"),cur=0;
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e,i){var cls="edge";
+    if(s.edge.indexOf(i)>=0) cls += (e.to==="drop"?" off":" on");
+    svg.appendChild(el("path",{d:edgePath(e.from,e.to),"class":cls}));
+    if(e.label){var p=byId(e.from),q=byId(e.to);
+      svg.appendChild(el("text",{x:(p.x+q.x)/2+92,y:(p.y+q.y)/2+20,"class":"elabel"},e.label));}
+  });
+  NODES.forEach(function(n){var cls="node";
+    if(s.node.indexOf(n.id)>=0) cls += (s.branch==="no"&&n.id==="drop")?" no":(s.branch==="yes"&&n.id==="push"?" on":" on");
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5}));
+    g.appendChild(el("text",{x:n.x+10,y:n.y+18},n.t1));
+    g.appendChild(el("text",{x:n.x+10,y:n.y+35,"class":"code"},n.t2));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+render();
+</script>
+</body>
+</html>

@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条候选的准入轨迹</title>
+<!-- viz: project=faiss feature=topk-heap
+     source: faiss/impl/ResultHandler.h#HeapResultHandler
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;
+       font-family:Consolas,monospace}
+  .tag.replace{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条向量从全表扫描到被接纳 / 淘汰</h2>
+<div class="sub">L2 · CMax · k=4 · 距离序列 2.4, 1.1, 3.8, 0.6, 2.0, 2.5。门槛收紧后，大部分候选只做一次比较。</div>
+
+<table>
+  <thead><tr><th>候选</th><th class="num">距离</th><th class="num">进入前门槛</th><th>动作</th><th>进入后门槛</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>省下的不是距离计算，是排序</b>：每条候选的距离照样要算，但「进不进堆」只是 <code>C::cmp(threshold, dis)</code> 一次标量比较。
+  门槛单调收紧（L2 越来越小），所以越往后被拒的候选越多——这一步正是全扫描里 most candidates 只比一次的原因。
+</div>
+
+<script>
+var ROWS = [
+  { id:"a", d:2.4, before:"+∞",  act:"push",  tag:"push",    after:"+∞", why:"堆未满，heap_push 落位，门槛不动" },
+  { id:"b", d:1.1, before:"+∞",  act:"push",  tag:"push",    after:"+∞", why:"堆仍未满" },
+  { id:"c", d:3.8, before:"+∞",  act:"push",  tag:"push",    after:"+∞", why:"第 4 条，堆填满；3.8 是当前最差，成为根" },
+  { id:"d", d:0.6, before:"3.8", act:"replace", tag:"replace", after:"3.8", why:"0.6 优于门槛，替换后 3.8 仍在堆里，门槛不变" },
+  { id:"e", d:2.0, before:"3.8", act:"replace", tag:"replace", after:"2.4", why:"2.0 优于 3.8，替换堆顶并下沉；门槛收紧到 2.4" },
+  { id:"f", d:2.5, before:"2.4", act:"skip", tag:"skip",   after:"2.4", why:"2.5 不优于门槛 2.4，一次比较直接丢弃，零堆写" }
+];
+var CUT = [3, 4, 5, 6, 6];
+var STEPS = [
+  { title: "① 前四条：堆从空到满",
+    body: "堆未满时门槛是 +∞，任何距离都准入，走 heap_push 从尾部往上冒。第 4 条 3.8 落位后，根就是当前最差值——门槛此刻才真正开始起作用。",
+    sym: "heap_heapify<C>(k, bh_val, bh_ids)  // 门槛 = C::neutral()", cut: 3 },
+  { title: "② 0.6 替换，但门槛不变",
+    body: "0.6 < 3.8，触发 heap_replace_top。但被踢的 3.8 本来就是门槛，换进来的 0.6 更好，下沉后根仍是 3.8。替换不一定收紧门槛——只有新候选没有直接替掉旧根时门槛才变。",
+    sym: "if (C::cmp(thresh, dis)) { heap_replace_top(...); thresh = heap_dis[0]; }", cut: 4 },
+  { title: "③ 2.0 替换，门槛从 3.8 收到 2.4",
+    body: "2.0 比 3.8 好，替换后 3.8 被挤出堆，剩下的最差是 2.4。门槛于是收紧。这是最有价值的一次替换：它把后续候选的准入线整体抬高了一档。",
+    sym: "thresh = heap_dis[0];  // 3.8 → 2.4", cut: 5 },
+  { title: "④ 2.5 一次比较就被丢弃",
+    body: "2.5 大于门槛 2.4，C::cmp(2.4, 2.5) 为假（CMax 需要 threshold > dis），add_result 直接返回 false。没有 heap_replace_top、没有数组写——这就是「全扫描里大部分向量只做一次比较」。",
+    sym: "bool add_result(T dis, TI idx) final { if (!C::cmp(threshold, dis)) return false; ... }", cut: 6 },
+  { title: "⑤ 收尾：heap_reorder 输出有序结果",
+    body: "扫描结束后堆里是 [2.4, 1.1, 2.0, 0.6]（根 2.4 最差）。heap_reorder 反复把堆顶搬到尾部，得到 [0.6, 1.1, 2.0, 2.4]——从好到差，nel=4。整个过程中从未对 n 个候选做过整体排序。",
+    sym: "size_t nel = heap_reorder<C>(k, heap_dis, heap_ids)", cut: 6 }
+];
+var cur = 0;
+function render(){
+  var s = STEPS[cur];
+  document.getElementById("rows").innerHTML = ROWS.slice(0, s.cut).map(function(r,i){
+    var cls = i === s.cut-1 ? "step-now" : "step-done";
+    return '<tr class="'+cls+'"><td>'+r.id+"</td>"+
+      '<td class="num">'+r.d.toFixed(1)+"</td><td class=\"num\">"+r.before+"</td>"+
+      '<td><span class="tag '+r.tag+'">'+r.act+"</span></td>"+
+      '<td class="num">'+r.after+"</td><td>"+r.why+"</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click", function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click", function(){cur=0;render();});
+render();
+window.__viz = { rows: ROWS, steps: STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

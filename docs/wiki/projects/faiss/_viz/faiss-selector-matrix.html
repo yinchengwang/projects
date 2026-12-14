@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>选择器判定矩阵</title>
+<!-- viz: project=faiss feature=id-selector-mask
+     source: faiss/impl/IDSelector.h#IDSelectorBatch
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--yes:#176b55;--no:#d0604f;--hot:#d98b3f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.kind{font-weight:700;background:var(--cell);white-space:nowrap}
+  td.fast{color:#14513f} td.slow{color:#8a3a28}
+  tr.hot td{background:#fdf8f2}
+  tr.hot td.kind{box-shadow:inset 0 0 0 2px var(--hot)}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;
+       font-family:Consolas,monospace;background:#e2f0ea;color:#14513f}
+  .tag.warn{background:#f8e3dd;color:#8a3a28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>选择器判定矩阵：每格一种代价</h2>
+<div class="sub">所有选择器都只有一个 is_member 接口，但判定代价差两个数量级。点「下一步」逐格看它们的字段与适用场景。</div>
+
+<table>
+  <thead><tr><th>选择器</th><th>数据成员</th><th>is_member 判定</th><th>代价 / 特点</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>统一接口、分层优化</b>：抽象层只有 <code>is_member</code>，具体算法可用 <code>dynamic_cast</code> 对 <code>IDSelectorRange</code> / <code>IDSelectorArray</code> 走快路，其它实现事后过滤。
+  组合器（Not/And/Or/XOr）不改数据成员，只把几个指针的逻辑运算套在别人的判定外面。
+</div>
+
+<script>
+var ROWS=[
+  {kind:"IDSelectorRange",fields:"imin, imax, assume_sorted",test:"id >= imin && id < imax",cost:"两次整数比较",cls:"fast",tag:"可缩桶区间"},
+  {kind:"IDSelectorBitmap",fields:"n, const uint8_t* bitmap",test:"bitmap[i>>3] >> (i&7) & 1",cost:"一次位测试",cls:"fast",tag:"id 密集"},
+  {kind:"IDSelectorBatch",fields:"unordered_set + bloom + mask",test:"bloom 位测试 → set.count",cost:"布隆挡哈希，n=1M 时 nbits=25",cls:"fast",tag:"大规模集合"},
+  {kind:"IDSelectorArray",fields:"n, const idx_t* ids",test:"for i: ids[i]==id",cost:"线性扫描，头文件自认低效",cls:"slow",tag:"remove_ids 必需"},
+  {kind:"IDSelectorNot/And/Or/XOr",fields:"1~2 个 IDSelector*",test:"!a / a&&b / a||b / a^b",cost:"一次逻辑运算 + 内部判定",cls:"",tag:"可嵌套组合"}
+];
+var STEPS=[
+  {title:"① 先看最便宜的两种",cut:2,
+   body:"Range 只存两个边界，两次比较；Bitmap 存一个位图指针，一次位测试。它们适合 id 稠密、范围已知的情形，判定几乎不花时间。",
+   sym:"bool IDSelectorRange::is_member(idx_t id) const { return id >= imin && id < imax; }"},
+  {title:"② 批量集合用两级过滤",cut:3,
+   body:"Batch 先查布隆位，位没置就直接返回 false；只有可能命中才查 unordered_set。构造时 nbits 从集合大小推出再加 5，注释说 n=100 万时 25 最优。绝大多数「不在集合里」的候选在布隆这一层就被挡掉。",
+   sym:"idx_t im = i & mask; if (!(bloom[im>>3] & (1<<(im&7)))) return false; return set.count(i);"},
+  {title:"③ 数组选择器最慢但删除必需",cut:4,
+   body:"Array 线性扫描 n 次，头文件自己承认 is_member 很低效。但 DirectMap::remove_ids 的 Hashtable 分支要求必须是这个类型——它要直接用这串 id 逐个定位，而不是对每个候选做判定。",
+   sym:"FAISS_THROW_IF_NOT_MSG(sela, \"remove with hashtable works only with IDSelectorArray\");"},
+  {title:"④ 组合器把判定叠起来",cut:5,
+   body:"Not/And/Or/XOr 只存指针，把别人的 is_member 做一次逻辑组合。给 Batch 套一个 Not 就得到「保留其余所有」的删除语义——不需要为「反集合」写新类。",
+   sym:"bool is_member(idx_t id) const final { return !sel->is_member(id); }"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("rows").innerHTML=ROWS.slice(0,s.cut).map(function(r,i){
+    var cls=i===s.cut-1?"hot":"";
+    return '<tr class="'+cls+'"><td class="kind">'+r.kind+"</td><td>"+r.fields+"</td>"+
+      '<td class="'+r.cls+'">'+r.test+"</td><td>"+r.cost+' <span class="tag'+(r.cls==="slow"?" warn":"")+'">'+r.tag+"</span></td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

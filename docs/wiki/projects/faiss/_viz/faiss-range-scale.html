@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>半径放宽时的空间占用</title>
+<!-- viz: project=faiss feature=range-search
+     source: faiss/impl/AuxIndexStructures.cpp#do_allocation
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hit:#8fc9b6;--miss:#eef4f2;--hot:#d98b3f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg.hit{background:var(--hit)}
+  .seg.miss{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#4f6b64;white-space:nowrap}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.hit{background:var(--hit)}
+  .sw.miss{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>半径放宽：命中数与结果数组占用</h2>
+<div class="sub">库大小固定 10000 条、距离近似均匀。半径微增，命中数可能陡增——结果数组按实际命中数分配，占用接近整库时风险最大。</div>
+
+<div class="toolbar">
+  <label for="radius">半径 radius</label>
+  <select id="radius">
+    <option value="0.10">0.10（很紧）</option>
+    <option value="0.20">0.20</option>
+    <option value="0.30" selected>0.30</option>
+    <option value="0.45">0.45</option>
+    <option value="0.70">0.70（很松）</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>结果数组起点</span><span id="mid"></span><span>10000 条（整库）</span></div>
+<div class="stats" id="stats"></div>
+<div class="legend">
+  <span><i class="sw hit"></i>命中（写入结果数组）</span>
+  <span><i class="sw miss"></i>半径外（不写入）</span>
+</div>
+<div class="note">
+  <b>关键差别</b>：Top-K 的空间固定为 <code>nq × k</code>，调用方可控；半径查询的空间是 <code>O(m)</code>，m 由半径与数据分布共同决定。
+  命中写入走 <code>BufferList::add</code>，缓冲块满了就 <code>append_buffer</code>，收尾 <code>do_allocation</code> 按总命中数一次性分配 <code>labels</code>/<code>distances</code>。
+</div>
+
+<script>
+var TOTAL=10000;
+var RADII=[0.10,0.20,0.30,0.45,0.70];
+// 示意用的命中比例曲线：均匀分布平方半径近似 ∝ r²，接近 1 时趋于饱和
+function hitRatio(r){ return Math.min(0.98, Math.pow(r,2)*1.9); }
+var track=document.getElementById("track"),stats=document.getElementById("stats");
+var state={r:0.30};
+function render(){
+  var ratio=hitRatio(state.r);
+  var hits=Math.round(TOTAL*ratio);
+  track.innerHTML=
+    '<div class="seg hit" style="flex-basis:'+(ratio*100)+'%"><span class="lbl">命中 '+hits+' 条</span><span class="num">'+(ratio*100).toFixed(1)+'% 的库</span></div>'+
+    '<div class="seg miss" style="flex-basis:'+((1-ratio)*100)+'%"><span class="lbl">半径外 '+(TOTAL-hits)+' 条</span><span class="num">一次比较即跳过</span></div>';
+  document.getElementById("mid").textContent="命中区 "+(ratio*100).toFixed(1)+"%";
+  var bytes=hits*(4+8);
+  stats.innerHTML=
+    '<div class="stat"><b>'+hits+'</b><span>命中条数 m</span></div>'+
+    '<div class="stat"><b>'+(ratio*100).toFixed(1)+'%</b><span>结果数组占整库比例</span></div>'+
+    '<div class="stat'+(ratio>0.5?' warn':'')+'"><b>'+(bytes/1024).toFixed(0)+' KB</b><span>labels+distances 估算</span></div>'+
+    '<div class="stat"><b>'+(state.r===0.10?'少':state.r>=0.45?'多':'中')+'</b><span>BufferList 追加缓冲块数</span></div>';
+}
+document.getElementById("radius").addEventListener("change",function(e){state.r=parseFloat(e.target.value);render();});
+document.getElementById("reset").addEventListener("click",function(){state.r=0.30;document.getElementById("radius").value="0.30";render();});
+render();
+window.__viz={state:state,radii:RADII,set:function(i){var idx=Math.max(0,Math.min(RADII.length-1,i));state.r=RADII[idx];document.getElementById("radius").value=String(RADII[idx]);render();},get:function(){return RADII.indexOf(state.r);}};
+</script>
+</body>
+</html>

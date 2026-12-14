@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有序堆此刻装了什么</title>
+<!-- viz: project=faiss feature=topk-heap
+     source: faiss/utils/Heap.h#heap_replace_top
+     kind: collection-state
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:64px;height:48px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"堆顶=最差";position:absolute;top:-1px;right:2px;
+                   font-size:7px;color:var(--hot);letter-spacing:.2px}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>有序堆里此刻装了什么</h2>
+<div class="sub">L2 距离 · C = CMax（大顶堆）· k = 4 · 堆顶永远是「当前最差但仍在候选内」那一个。</div>
+
+<div class="panel">
+  <div class="hd"><b>heap val / ids</b><span>float_maxheap_array_t，容量 k=4</span></div>
+  <div class="slots" id="cand"></div>
+  <div class="meter" id="candMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么用大顶堆</b>：要踢掉的正是「最差的那个」，把它放在堆顶就能 O(1) 定位，替换只付一次向下 sift。
+  空槽填 <code>CMax::neutral()</code>（正无穷）与 id <code>-1</code>，所以准入判断永远只有一次 <code>C::cmp(threshold, dis)</code>。
+</div>
+
+<script>
+var STEPS = [
+  { title: "① heap_heapify：四个空槽",
+    items: [{v:"∞", id:"-1"},{v:"∞", id:"-1"},{v:"∞", id:"-1"},{v:"∞", id:"-1"}],
+    body: "k=4，尚未见到任何真实候选。四个槽全部填 neutral()=+∞ 与 id=-1，堆顶门槛是 +∞——任何有限距离都能准入。此时不需要计数「堆里有几个元素」。",
+    sym: "heap_heapify<CMax<float,int64_t>>(k, bh_val, bh_ids)", hot: [] },
+  { title: "② 距离 2.4、1.1 进堆：槽 0、槽 1",
+    items: [{v:"2.4", id:"a"},{v:"1.1", id:"b"},{v:"∞", id:"-1"},{v:"∞", id:"-1"}],
+    body: "堆还没满，新候选经 heap_push 从尾部往上冒。容量未满时门槛仍是 +∞，所有候选都进。此时根就是刚进来的 2.4（当前最差）。",
+    sym: "heap_push<C>(i+1, bh_val, bh_ids, x[i], ids[i])", hot: [0,1] },
+  { title: "③ 距离 3.8 进堆：堆满，根变成最差值",
+    items: [{v:"3.8", id:"c"},{v:"1.1", id:"b"},{v:"2.4", id:"a"},{v:"∞", id:"-1"}],
+    body: "3.8 比 2.4 差，被 heap_push 冒到根，2.4 下沉为它的子节点。第 4 个真实候选进来后才填满 k 个槽——注意此时门槛仍是 +∞，因为第 4 槽还是空的。",
+    sym: "heap_push<C>(k, bh_val, bh_ids, 3.8, c)", hot: [0] },
+  { title: "④ 距离 0.6 填满：门槛收紧到 3.8",
+    items: [{v:"3.8", id:"c"},{v:"1.1", id:"b"},{v:"2.4", id:"a"},{v:"0.6", id:"d"}],
+    body: "堆第一次满员，threshold = heap_dis[0] = 3.8。从这一刻起，任何距离 ≥3.8 的候选都只做一次比较就被丢弃，不再触发堆调整。",
+    sym: "T thresh = heap_dis[0];  // 3.8", hot: [0] },
+  { title: "⑤ 距离 2.0 准入：替换堆顶 3.8，门槛收到 2.4",
+    items: [{v:"2.4", id:"a"},{v:"1.1", id:"b"},{v:"2.0", id:"e"},{v:"0.6", id:"d"}],
+    body: "2.0 < 3.8，C::cmp 成立 → heap_replace_top 把 2.0 放到根，沿较好的子节点一路下沉，把旧的 2.4 顶到根。门槛从 3.8 收紧到 2.4——之后 2.5 这样的候选一次比较就被拒。",
+    sym: "if (C::cmp(thresh, dis)) { heap_replace_top(k, heap_dis, heap_ids, dis, j); thresh = heap_dis[0]; }", hot: [0,2] },
+  { title: "⑥ heap_reorder：整理成有序数组",
+    items: [{v:"0.6", id:"d"},{v:"1.1", id:"b"},{v:"2.0", id:"e"},{v:"2.4", id:"a"}],
+    body: "搜索结束时反复把堆顶（最差）搬到数组尾部，得到从好到差的 [0.6, 1.1, 2.0, 2.4]，nel=4。若 k>真实条数，尾部会留 id=-1 的哨兵，有效前缀靠 id!=-1 判断。",
+    sym: "size_t nel = heap_reorder<C>(k, bh_val, bh_ids)", hot: [0,1,2,3] }
+];
+var cur = 0;
+function renderSlots(el, s) {
+  var html = "";
+  s.items.forEach(function(it, i){
+    var cls = "slot";
+    if (it.id === "-1") cls += " empty"; else cls += " used";
+    if (i === 0 && s.title.indexOf("reorder") < 0) cls += " top";
+    if (s.hot.indexOf(i) >= 0) cls += " pick";
+    html += '<div class="'+cls+'">' +
+      (it.id === "-1" ? '<span>空</span>' : '<span class="id">'+it.id+'</span><span>'+it.v+'</span>') +
+      "</div>";
+  });
+  el.innerHTML = html;
+  var used = s.items.filter(function(it){return it.id!=="-1";}).length;
+  document.getElementById("candMeter").textContent =
+    "占用 " + used + " / 4 · 堆顶门槛 = " + (used ? (s.title.indexOf("reorder")>=0 ? "已整理" : s.items[0].v) : "+∞");
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("cand"), s);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    (s.sym ? '<div class="sym">'+s.sym+"</div>" : "");
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get: function(){return cur;} };
+</script>
+</body>
+</html>

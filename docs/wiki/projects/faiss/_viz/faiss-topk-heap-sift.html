@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>替换堆顶并下沉</title>
+<!-- viz: project=faiss feature=topk-heap
+     source: faiss/utils/Heap.h#heap_replace_top
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#d0604f;--done:#9aa8a5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.6}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:11px;fill:#173d37}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .val{font-size:13px;fill:#14513f;font-family:Consolas,monospace;font-weight:700}
+  .val.hot{fill:#8a3a28}
+  .incoming{font-size:10.5px;fill:var(--hit);font-family:Consolas,monospace;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>heap_replace_top：沿较好子节点下沉</h2>
+<div class="sub">L2 · CMax · k=4 · 新候选 (2.0, e) 替换堆顶 (3.8, c)。每步只看两个子节点里「较好」的那个。</div>
+<svg id="tree" viewBox="0 0 700 300"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>与 heap_push 相反</b>：建堆时新元素从尾部往上冒；堆满后替换堆顶是从根往下沉。
+  循环用 <code>cmp2</code> 先选较好的子节点，再用 <code>cmp2(val, child)</code> 判断新值该不该停——距离相等时由 id 破平局，保证多线程合并结果稳定。
+</div>
+
+<script>
+var NS = "http://www.w3.org/2000/svg";
+var POS = {
+  0: {x:280, y:20}, 1: {x:110, y:150}, 2: {x:450, y:150}, 3: {x:40, y:250}
+};
+var STEPS = [
+  { title: "① 堆满：堆顶 3.8 是要被替换的那个",
+    vals: [3.8, 1.1, 2.4, 0.6], ids: ["c","b","a","d"],
+    cur: 0, hit: [], edge: [], incoming: "(2.0, e) 待插入",
+    body: "根的值 3.8 是当前最差。新候选 2.0 比它好，准入成立。heap_replace_top 不删除根，而是把新值从根往下沉——一路把挡路的节点向上挪。",
+    sym: "if (!C::cmp2(val, bh_val[i1], id, bh_ids[i1])) break;  // 新值更好才继续下沉" },
+  { title: "② 比较两个子节点：1.1 与 2.4，取较好的 2.4",
+    vals: [3.8, 1.1, 2.4, 0.6], ids: ["c","b","a","d"],
+    cur: 0, hit: [2], edge: [2], incoming: "val = 2.0",
+    body: "i1=1、i2=2 都存在。CMax::cmp2(1.1, 2.4) 为假，所以选右边的 2.4（较大者较好）。后面只拿新值跟这一个比较，不需要再管 1.1。",
+    sym: "if ((i2 == k+1) || C::cmp2(bh_val[i1], bh_val[i2], bh_ids[i1], bh_ids[i2])) ..." },
+  { title: "③ 2.0 不如 2.4：把 2.4 上移到根，继续下沉",
+    vals: [2.4, 1.1, 2.4, 0.6], ids: ["a","b","a","d"],
+    cur: 0, hit: [2], edge: [2], incoming: "val = 2.0 仍在手里",
+    body: "CMax 下 cmp2(2.0, 2.4) 为假（2.0 不大于 2.4），所以不 break：把 2.4 复制到根，当前位置下移到槽 2。新值 2.0 还拿着，继续往下找落点。",
+    sym: "bh_val[i] = bh_val[i2]; bh_ids[i] = bh_ids[i2]; i = i2;" },
+  { title: "④ 节点 2 没有子节点：把 2.0 落到空位",
+    vals: [2.4, 1.1, 2.0, 0.6], ids: ["a","b","e","d"],
+    cur: 2, hit: [2], edge: [2], incoming: "",
+    body: "i=2 的子节点是 4、5，都大于 k=4，循环 break。新值 (2.0, e) 落到槽 2。注意 1.1 从未被触碰——每一步只比较一个兄弟，不是把整棵树重排。",
+    sym: "i1 = i << 1; if (i1 > k) break; bh_val[i] = val; bh_ids[i] = id;" },
+  { title: "⑤ 重新整理为有序数组（heap_reorder）",
+    vals: [0.6, 1.1, 2.0, 2.4], ids: ["d","b","e","a"],
+    cur: -1, hit: [], edge: [], incoming: "", sorted: true,
+    body: "搜索收尾时反复把堆顶（当前最差）搬到数组尾部：先搬 2.4，再搬 2.0，依次得到从好到差的 [0.6, 1.1, 2.0, 2.4]。注意这是另一趟独立操作，不属于替换本身。",
+    sym: "heap_reorder<C>(k, bh_val, bh_ids)  // 返回有效结果数 nel" }
+];
+var svg = document.getElementById("tree");
+function el(tag, attrs, text){
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function edgePath(a,b){
+  var p1=POS[a], p2=POS[b];
+  var x1=p1.x, y1=p1.y+46, x2=p2.x, y2=p2.y;
+  return "M"+x1+","+y1+" C"+x1+","+(y1+35)+" "+x2+","+(y2-35)+" "+x2+","+y2;
+}
+function render(){
+  while(svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[window.__viz ? cur : 0];
+  [[0,1],[0,2],[1,3]].forEach(function(pair){
+    svg.appendChild(el("path", {d:edgePath(pair[0],pair[1]),
+      "class":"edge"+(s.edge.indexOf(pair[1])>=0?" hot":"")}));
+  });
+  [0,1,2,3].forEach(function(i){
+    var cls = "box";
+    if (i===s.cur) cls += " cur";
+    if (s.hit.indexOf(i)>=0) cls += " hit";
+    if (s.sorted && i===0) cls += " done";
+    var g = el("g", {"class":cls});
+    var x = POS[i].x - 52, y = POS[i].y, w = 104, h = 46;
+    g.appendChild(el("rect", {x:x,y:y,width:w,height:h,rx:5}));
+    g.appendChild(el("text", {x:x+6,y:y+13,"class":"tag"}, "槽 "+i+(i===0?" · 根":"")));
+    g.appendChild(el("text", {x:x+w/2,y:y+35,"class":"val"+(s.hit.indexOf(i)>=0?" hot":""),
+      "text-anchor":"middle"}, s.vals[i].toFixed(1)+" / "+s.ids[i]));
+    svg.appendChild(g);
+  });
+  if (s.incoming) svg.appendChild(el("text",{x:520,y:56,"class":"incoming"},s.incoming));
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+var cur = 0;
+document.getElementById("prev").addEventListener("click", function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click", function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click", function(){cur=0;render();});
+window.__viz = { steps: STEPS, set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+render();
+</script>
+</body>
+</html>

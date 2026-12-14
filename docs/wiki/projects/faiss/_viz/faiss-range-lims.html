@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lims 切分变长结果</title>
+<!-- viz: project=faiss feature=range-search
+     source: faiss/impl/AuxIndexStructures.cpp#do_allocation
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--q0:#c3e3d6;--q1:#fdf3e7;--q2:#d8ecdf;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .band{margin-bottom:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .band .hd{font-size:11px;color:#123f39;font-weight:700;margin-bottom:6px}
+  .cells{display:flex;gap:3px}
+  .cell{min-width:34px;height:38px;border:1px solid var(--cell-line);border-radius:4px;
+        background:var(--cell);display:flex;align-items:center;justify-content:center;
+        font:11px Consolas,monospace;color:#3c5250}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd;color:#8a3a28;font-weight:700}
+  .cell.q0{background:var(--q0)} .cell.q1{background:var(--q1)} .cell.q2{background:var(--q2)}
+  .legend{font-size:10px;color:#8a9a98;margin-top:5px}
+  .legend b{color:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>lims 数组怎么切分变长结果</h2>
+<div class="sub">3 条查询命中数分别是 2、0、4。看同一个 lims 数组如何从「全 0」变成「计数」再变成「偏移」。</div>
+
+<div class="band"><div class="hd">lims（长度 nq+1 = 4）</div><div class="cells" id="lims"></div></div>
+<div class="band"><div class="hd">labels / distances 连续数组（命中平铺）</div><div class="cells" id="data"></div></div>
+<div class="legend"><b>绿</b>=查询0（2条） · <b>黄</b>=查询1（0条） · <b>淡绿</b>=查询2（4条） · <b>红框</b>=本步变化的槽位</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：<code>lims</code> 在 <code>set_lims</code> 后装的是「每条命中数」，在 <code>do_allocation</code> 后原地变成「每条起始偏移」，<code>lims[nq]</code> 始终是总数。调用方读的是后者，<code>lims[i+1]-lims[i]</code> 就是第 i 条查询的命中数。
+</div>
+
+<script>
+var STEPS = [
+  { title: "① 构造：lims 全 0，结果数组还不存在",
+    lims: [0,0,0,0], hot:[], data:[], dataCls:[],
+    body: "RangeSearchResult(3) 把 lims memset 成全 0，labels/distances 都是空指针，buffer_size 默认 1024*256。此时还不知道任何查询会命中多少条。",
+    sym: "memset(lims, 0, sizeof(*lims) * (nq_in + 1))" },
+  { title: "② 扫描期：命中写进分块缓冲，lims 不动",
+    lims: [0,0,0,0], hot:[], data:["q0:a","q0:b","q2:x","q2:y","q2:z","q2:w"], dataCls:["q0","q0","q2","q2","q2","q2"],
+    body: "每条命中经 RangeQueryResult::add 写进 BufferList 的分块缓冲。查询0命中2条、查询1命中0条、查询2命中4条，这些数暂存在各 partial result 的 qres.nres 里，lims 仍是全 0。",
+    sym: "void RangeQueryResult::add(float dis, idx_t id) { nres++; pres->add(id, dis); }" },
+  { title: "③ set_lims：把 nres 写进 lims[qno]",
+    lims: [2,0,4,0], hot:[0,1,2], data:["q0:a","q0:b","q2:x","q2:y","q2:z","q2:w"], dataCls:["q0","q0","q2","q2","q2","q2"],
+    body: "set_lims 遍历 partial result 里的每条 RangeQueryResult，把 qres.nres 写进 res->lims[qres.qno]。此刻 lims 装的是「各查询命中数」：2、0、4，末位还是 0。",
+    sym: "res->lims[qres.qno] = qres.nres;" },
+  { title: "④ do_allocation：计数前缀化成偏移",
+    lims: [0,2,2,6], hot:[0,1,2,3], data:["q0:a","q0:b","q2:x","q2:y","q2:z","q2:w"], dataCls:["q0","q0","q2","q2","q2","q2"],
+    body: "就地改写：n=lims[i]; lims[i]=ofs; ofs+=n。lims 变成起始偏移 [0,2,2,6]，末位 6 是总数。随后按 ofs 一次性分配 labels 与 distances 各 6 个元素。注意这一步只能做一次——函数开头断言两个数组必须是空。",
+    sym: "size_t ofs=0; for(i=0;i<nq;i++){ size_t n=lims[i]; lims[i]=ofs; ofs+=n; } lims[nq]=ofs;" },
+  { title: "⑤ copy_result：把分块缓冲线性拷进区间",
+    lims: [0,2,2,6], hot:[], data:["q0:a","q0:b","q2:x","q2:y","q2:z","q2:w"], dataCls:["q0","q0","q2","q2","q2","q2"],
+    body: "copy_result 按 lims[qno] 定位目的偏移，用 BufferList::copy_range 把每条查询的命中拷进去。查询0占 [0,2)，查询1占 [2,2) 空区间，查询2占 [2,6)。结果按扫描顺序平铺，不按距离排序。",
+    sym: "copy_range(ofs, qres.nres, res->labels + res->lims[qres.qno], res->distances + res->lims[qres.qno])" }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("lims").innerHTML=s.lims.map(function(v,i){
+    return '<div class="cell'+(s.hot.indexOf(i)>=0?" hot":"")+'">'+v+"</div>";}).join("");
+  document.getElementById("data").innerHTML=s.data.length
+    ? s.data.map(function(v,i){return '<div class="cell '+s.dataCls[i]+'">'+v+"</div>";}).join("")
+    : '<div class="cell" style="width:auto;padding:0 10px">（尚未分配）</div>';
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
