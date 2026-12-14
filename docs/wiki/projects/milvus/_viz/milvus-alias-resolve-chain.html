@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>别名解析到真实集合的指向链</title>
+<!-- viz: project=milvus feature=alias-namespace
+     source: internal/proxy/metacache/meta_cache.go#ResolveCollectionAlias
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:280px}
+  svg{display:block}
+  .node-rect{cursor:pointer}.node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none}.edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.4}.node-rect.hot{stroke:var(--hot);stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:10.5px;font-family:Consolas,monospace}
+  .detail li{margin:2px 0}
+  .controls{display:flex;gap:9px;margin-top:10px}.controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+</style>
+</head>
+<body>
+<h2>查询名字 → 真实集合名 → 集合 ID 的指向链</h2>
+<div class="sub">点节点看职责。边标签是真实的函数名与映射名。<b>切换别名只改最后一条指针的 ID，前面两步不变。</b></div>
+<div class="canvas" id="canvas"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button></div>
+<div class="detail" id="detail"><span class="k">点一个节点或走下一步</span></div>
+<script>
+var W=660,H=300;
+var NODES=[
+  {id:"user",label:"products_online",sub:"用户传入的名字",x:20,y:110,w:135,h:50,
+   lines:["客户端配置里写死的别名","ResolveCollectionAlias 的输入","未知名字原样返回"]},
+  {id:"cache",label:"MetaCache",sub:"ResolveCollectionAlias",x:200,y:40,w:140,h:50,
+   lines:["先 getCollection 查本地缓存","未命中走 GetCollectionInfo 回填","没有专门别名 RPC"]},
+  {id:"real",label:"真实集合名",sub:"products_v4_...",x:400,y:40,w:150,h:50,
+   lines:["缓存命中返回 schema.Name","DDL 任务拿它去取元数据","别名与真实名都在库内"]},
+  {id:"id",label:"集合 ID = 102",sub:"aliases 表指针",x:400,y:190,w:150,h:50,
+   lines:["AlterAlias 只改这个 ID","按 ID 路由段与分区","切换瞬间无需搬数据"]}
+];
+var EDGES=[
+  {from:"user",to:"cache",label:"ResolveCollectionAlias",step:0},
+  {from:"cache",to:"real",label:"schema.GetName()",step:1},
+  {from:"user",to:"id",label:"aliases.get(db,alias)",step:2,curve:35},
+  {from:"id",to:"real",label:"collID2Meta[ID]",step:3}
+];
+var STEPS=[
+  {node:"cache",edge:0,title:"第一步：解析输入名字",body:"ResolveCollectionAlias 先查本地集合缓存；命中就返回缓存里的真实名。"},
+  {node:"real",edge:1,title:"第二步：未命中则回填",body:"缓存未命中调 GetCollectionInfo，结果连同别名提示一起缓存，下次直接命中。"},
+  {node:"id",edge:2,title:"第三步：别名指向集合 ID",body:"RootCoord 的 aliases 表存的是「别名 → 集合 ID」。切换只改这个 ID。"},
+  {node:"real",edge:3,title:"第四步：按 ID 取真实名",body:"DescribeAlias 用 ID 去 collID2Meta 找集合模型，只有 Created 状态才返回真实名。"}
+];
+var cur=0;
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=center(a,dx>=0?"r":"l");t=center(b,dx>=0?"l":"r");}else{f=center(a,dy>=0?"b":"t");t=center(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+  var cx=(f.x+t.x)/2+c,cy=(f.y+t.y)/2-Math.abs(c)*0.4;
+  return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){
+  var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'">'];
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to),p=geom(a,b,e.curve||0);
+    svg.push('<path class="edge-line'+(i===STEPS[cur].edge?" hot":"")+'" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+"</text>");});
+  NODES.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'"><rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+'" text-anchor="middle">'+n.label+"</text>");
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+36)+'" text-anchor="middle">'+n.sub+"</text></g>");});
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML=svg.join("");
+  document.querySelectorAll("[data-node]").forEach(function(g){g.addEventListener("click",function(){show(byId(g.dataset.node));});});
+  var s=STEPS[cur];
+  document.getElementById("detail").innerHTML='<div class="k">'+s.title+"</div><div>"+s.body+"</div>";
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function show(n){document.getElementById("detail").innerHTML='<span class="k">'+n.label+"</span><ul>"+n.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+"</ul>";}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

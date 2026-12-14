@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>JSON 源值类型与 cast 目标类型</title>
+<!-- viz: project=milvus feature=json-dynamic-column
+     source: internal/core/src/common/JsonCastType.cpp#ToMilvusDataType
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:11px}
+  th{background:var(--paper);border:1px solid var(--line);padding:6px 8px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px}
+  td{border:1px solid var(--line);min-width:74px;height:34px;text-align:center;font:11px Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>JSON 源值类型 × cast 目标类型</h2>
+<div class="sub">绿格=能归一到该列类型；红格=类型域不匹配，取不到值（返回空）。点单元格看判定。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>归一成功（写入投影列）</span>
+  <span><i class="sw conflict"></i>类型不匹配（空值）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var COLS=["DOUBLE","VARCHAR","BOOL"];
+var ROWS=["JSON number","JSON string","JSON bool","JSON array","JSON object"];
+// 每格：ok/conflict + 说明；HOT 步骤 controlling highlight
+var CELLS={
+  "JSON number|DOUBLE":{s:"ok",d:"整数走 cast<double,int64_t>，浮点走 cast<double,double>，归一到 DOUBLE 列。"},
+  "JSON number|VARCHAR":{s:"conflict",d:"number 没有到 string 的 cast，取不到值。"},
+  "JSON number|BOOL":{s:"conflict",d:"number 不能转 bool。"},
+  "JSON string|DOUBLE":{s:"ok",d:"STRING_TO_DOUBLE 用 std::stod，失败返回空。"},
+  "JSON string|VARCHAR":{s:"ok",d:"字符串原样写入 VARCHAR 列。"},
+  "JSON string|BOOL":{s:"conflict",d:"字符串不能转 bool。"},
+  "JSON bool|DOUBLE":{s:"conflict",d:"cast<double,bool> 直接返回空。"},
+  "JSON bool|VARCHAR":{s:"conflict",d:"bool 没有到 VARCHAR 的 cast。"},
+  "JSON bool|BOOL":{s:"ok",d:"bool 原样写入 BOOL 列。"},
+  "JSON array|DOUBLE":{s:"ok",d:"ARRAY_DOUBLE：数组元素逐个取数（需 cast 到元素类型）。"},
+  "JSON array|VARCHAR":{s:"ok",d:"ARRAY_VARCHAR：数组元素逐个取字符串。"},
+  "JSON array|BOOL":{s:"ok",d:"ARRAY_BOOL：数组元素逐个取 bool。"},
+  "JSON object|DOUBLE":{s:"conflict",d:"object 不是一个标量，不能投影到 DOUBLE。"},
+  "JSON object|VARCHAR":{s:"conflict",d:"object 不能投影到 VARCHAR。"},
+  "JSON object|BOOL":{s:"conflict",d:"object 不能投影到 BOOL。"}
+};
+var STEPS=[
+  {title:"标量源值",body:"number、string、bool 是最常见的源类型。doube 列接受 number 与可转的字符串；bool 列只接受 bool。",cell:"JSON string|DOUBLE"},
+  {title:"数组源值",body:"ARRAY_* cast 把数组的每个元素投影成独立条目，写索引时一个值变成多条 posting。",cell:"JSON array|VARCHAR"},
+  {title:"不匹配时返回空",body:"类型域不匹配的格子（红格）取不到值，该行等价于缺值。把数值路径 cast 成 VARCHAR 是常见的误配。",cell:"JSON number|VARCHAR"}
+];
+var cur=0;
+function render(){
+  var t=document.getElementById("grid");
+  var html="<tr><th class='rowh'>源 \\ 目标</th>"+COLS.map(function(c){return "<th>"+c+"</th>";}).join("")+"</tr>";
+  ROWS.forEach(function(r){
+    html+="<tr><th class='rowh'>"+r+"</th>";
+    COLS.forEach(function(c){
+      var key=r+"|"+c,cell=CELLS[key];
+      var cls=cell.s==="ok"?"ok":"conflict";
+      if(key===STEPS[cur].cell)cls+=" cell-hot";
+      html+="<td class='"+cls+"' data-k='"+key+"'>"+(cell.s==="ok"?"✓":"∅")+"</td>";
+    });
+    html+="</tr>";
+  });
+  t.innerHTML=html;
+  var s=STEPS[cur],c=CELLS[s.cell];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"body\" style=\"color:#14705a;margin-top:4px\">"+s.cell+" · "+c.d+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={cols:COLS,rows:ROWS,cells:CELLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

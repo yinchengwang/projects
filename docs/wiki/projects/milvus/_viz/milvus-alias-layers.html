@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>数据库、集合名、集合 ID 与别名分层</title>
+<!-- viz: project=milvus feature=alias-namespace
+     source: internal/rootcoord/name_db.go#nameDb
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper)}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}.bx.hot .sm{color:#c9e6db}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;gap:9px;margin-top:9px}.controls button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+</style>
+</head>
+<body>
+<h2>四层命名依赖：库 → 集合名 → 集合 ID → 别名</h2>
+<div class="sub">点模块看职责。别名指向的是整数 ID，不是字符串名字——这是改名与别名互不干扰的根源。</div>
+<div class="layers" id="layers"></div>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button></div>
+<div class="detail" id="detail"></div>
+<script>
+var LAYERS=[
+  {tag:"L0",name:"数据库（db_name）",boxes:[
+    {id:"db",text:"nameDb.db2Name2ID",sm:"map[db][name]→ID",d:"第一层键是库名。CheckIfAliasCreatable 先判库存在，库不存在直接报 ErrDatabaseNotFound。别名只在所属库内有意义。"}]},
+  {tag:"L1",name:"集合名 → 集合 ID",boxes:[
+    {id:"names",text:"MetaTable.names",sm:"nameDb 实例",d:"发布集合名到 ID 的映射。RenameCollection 改的是这一层的名字键；removeIfMatched 按 ID 校验归属，防止老集合 GC 误删重建后的同名新条目。"},
+    {id:"id",text:"CollectionID",sm:"集群唯一整数",d:"内部路由的真正身份。分区缓存、段、消息通道都按这个 ID 寻址，与名字无关。"}]},
+  {tag:"L2",name:"别名（数据库内）",boxes:[
+    {id:"alias",text:"MetaTable.aliases",sm:"nameDb 实例，键为别名",d:"另一张独立的表，结构同 names 但第二层键放别名。AlterAlias 只改这条指针的 ID，不涉及数据。"}]},
+  {tag:"L3",name:"客户端可见名",boxes:[
+    {id:"client",text:"products_online",sm:"用户传入的名字",d:"用户用别名访问。ResolveCollectionAlias 把它归一化成真实集合名，后续按 ID 路由。切换瞬间无需搬数据。"}]}
+];
+var STEPS=[
+  {id:"db",title:"库隔开同名集合",body:"db2Name2ID 是两层 map：库 A 的 orders 与库 B 的 orders 各有各的 ID。别名查询一律带库名。"},
+  {id:"names",title:"集合名发布到 ID",body:"names 表把真实集合名映射到集群唯一 ID。改名只动这里的键，不动别名表。"},
+  {id:"alias",title:"别名指向 ID",body:"aliases 是独立的 nameDb。切换别名只改指针 ID；CheckIfAliasCreatable 会拒绝用已有真实集合名当别名。"},
+  {id:"client",title:"用户用别名访问",body:"ResolveCollectionAlias 先查缓存、未命中回填，把别名归一化成真实名。未知名字原样返回，让后续任务报 not-found。"}
+];
+var cur=0;
+var host=document.getElementById("layers");
+function render(){
+  host.innerHTML=LAYERS.map(function(l){
+    return '<div class="layer '+l.tag+'"><div class="hd"><span class="tag">'+l.tag+'</span><span class="name">'+l.name+"</span></div><div class=\"boxes\">"+
+      l.boxes.map(function(b){var on=b.id===STEPS[cur].id?' hot':'';return '<div class="bx'+on+'" data-id="'+b.id+'">'+b.text+'<span class="sm">'+b.sm+"</span></div>";}).join("")+"</div></div>";
+  }).join("");
+  host.querySelectorAll(".bx").forEach(function(el){el.addEventListener("click",function(){
+    var b=null;LAYERS.forEach(function(l){l.boxes.forEach(function(x){if(x.id===el.dataset.id)b=x;});});
+    if(b)document.getElementById("detail").innerHTML='<div class="title">'+el.dataset.id+"</div><div class=\"body\">"+b.d+"</div>";
+  });});
+  var s=STEPS[cur];
+  document.getElementById("detail").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={layers:LAYERS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

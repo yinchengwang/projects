@@ -65,6 +65,12 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f07-sparse-vector-field.md`](f07-sparse-vector-field.md) —— 稀疏行的下标值二元布局、维度由数据推导、按非零数计费的存储与 IP/BM25 检索分派
 
+- **v2 新增**：[`f08-text-analyzer.md`](f08-text-analyzer.md) —— 文本字段分析器的建集校验、运行时切词、Tantivy 索引构建与词项匹配/短语位置校验两条 reader 路径
+
+- **v2 新增**：[`f09-json-dynamic-column.md`](f09-json-dynamic-column.md) —— JSON 路径切成 token 逐层取数、cast 类型投影成标量列、缺字段三态记账与路径过滤
+
+- **v2 新增**：[`f10-alias-namespace.md`](f10-alias-namespace.md) —— 数据库/集合名/集合 ID/别名四层命名空间、别名 DDL 判定与解析链、删集合按 ID 清理别名
+
 - **v2 新增**：[`f11-field-constraints.md`](f11-field-constraints.md) —— 主键列禁空的两道闸、向量维度建集锁定与写入对齐、演进期维度不可改
 
 - **v2 新增**：[`f12-struct-array-fields.md`](f12-struct-array-fields.md) —— 结构子字段改名拆列、写入期元素数校验与摊平、按偏移段重组嵌套路径

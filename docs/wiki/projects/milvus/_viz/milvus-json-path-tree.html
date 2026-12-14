@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>JSON 路径展开成标量列</title>
+<!-- viz: project=milvus feature=json-dynamic-column
+     source: internal/core/src/common/JsonUtils.cpp#parse_json_pointer
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node2:#b8dcce;--leaf:#f3dcc9;--leaf-line:#d09060;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px;overflow:auto;min-height:300px}
+  svg{display:block}
+  .edge{stroke:#9ab8b0;stroke-width:1.5;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .box rect{fill:var(--node);stroke:#9cc5b7;stroke-width:1.3}
+  .box.leaf rect{fill:var(--leaf);stroke:var(--leaf-line);stroke-width:1.4}
+  .box text{font-size:11px;fill:#1b3f39;font-weight:600}
+  .box .meta{font-size:9px;fill:#5d716e;font-weight:400}
+  .box.cur rect{stroke:var(--hot);stroke-width:2.4}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>JSON 路径逐层展开：从文档到标量列</h2>
+<div class="sub">路径 <code>/product_info/price</code> 被切成 token，逐层穿过对象节点，叶子按 cast 类型 (DOUBLE) 投影成标量值。</div>
+<div class="canvas" id="canvas"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"doc",x:24,y:60,w:150,h:44,text:"JSON 文档",meta:"dom_doc()",leaf:false},
+  {id:"pi",x:222,y:20,w:150,h:44,text:"product_info",meta:"OBJECT token",leaf:false},
+  {id:"cat",x:222,y:96,w:150,h:44,text:"category",meta:"其他键",leaf:false},
+  {id:"price",x:222,y:172,w:150,h:44,text:"price",meta:"末级 token",leaf:false},
+  {id:"val",x:440,y:172,w:170,h:44,text:"3999.0",meta:"DOUBLE 投影列",leaf:true}
+];
+var EDGES=[
+  {from:"doc",to:"pi",label:"at_key",step:1},
+  {from:"doc",to:"cat",label:"",step:0},
+  {from:"doc",to:"price",label:"",step:0},
+  {from:"pi",to:"price",label:"at_key",step:2},
+  {from:"price",to:"val",label:"cast DOUBLE",step:3}
+];
+var STEPS=[
+  {node:"doc",title:"起点：JSON Pointer 切成 token",body:"/product_info/price 经 parse_json_pointer 切成 [product_info, price]。根路径为空串时指向整个文档。",sym:"parse_json_pointer(pointer)"},
+  {node:"pi",title:"第一层：进入 product_info 对象",body:"path_exists 取根节点的 object，再 at_key(product_info)。token 必须匹配对象键，否则返回 NoValue。",sym:"path_exists(root, tokens)"},
+  {node:"price",title:"第二层：取到 price 键",body:"在当前对象上 at_key(price) 成功，路径存在。若这一层没有 price，整行标记 NoValue，投影列写空。",sym:"document.exist(nested_path)"},
+  {node:"val",title:"叶子：按 cast 类型投影",body:"源值是 number 整数 3999，CastJsonValue<double> 走 cast<double,int64_t> 归一到 3999.0。字符串 \"299\" 会走 stod，同样落到 DOUBLE 列。",sym:"ProcessJsonFieldData / CastJsonValue<double>"}
+];
+var canvas=document.getElementById("canvas");
+var cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function render(){
+  while(canvas.firstChild)canvas.removeChild(canvas.firstChild);
+  var svg=el("svg",{viewBox:"0 0 640 250",width:"100%",height:"250"});
+  var hotEdges=EDGES.filter(function(e){return e.step<=cur;});
+  EDGES.forEach(function(e){
+    var a=nodeById(e.from),b=nodeById(e.to);
+    var x1=a.x+a.w,y1=a.y+a.h/2,x2=b.x,y2=b.y+b.h/2;
+    var on=hotEdges.indexOf(e)>=0;
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+(x1+40)+","+y1+" "+(x2-40)+","+y2+" "+x2+","+y2,"class":"edge"+(on?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:(x1+x2)/2,y:(y1+y2)/2-4,"font-size":9,fill:"#6b8a84","text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"box"+(n.leaf?" leaf":"")+(n.id===STEPS[cur].node?" cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+18},n.text));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+34,"class":"meta"},n.meta));
+    svg.appendChild(g);
+  });
+  canvas.appendChild(svg);
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

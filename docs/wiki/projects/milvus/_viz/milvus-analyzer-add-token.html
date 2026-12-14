@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入时切词并追加词项</title>
+<!-- viz: project=milvus feature=text-analyzer
+     source: internal/core/src/index/scalar/text/TextIndexBuilder.cpp#AddBatch
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.slot.hot{background:#e8b3a6}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>AddBatch 逐行切词：词项表随写入单调增长</h2>
+<div class="sub">每步只推进一行。橙色标出这一步动了的区域；count_ 只增不减，词项随写入累积。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  骨架说明：<code>STEPS</code> 是唯一数据源。每步给出 <code>state</code>（这一帧的已写行数）
+  与 <code>sym</code>（对应源码符号）。<b>每步只追加一行</b>——词项只有进、没有出，
+  这就是为什么词频随写入单调增长。null 行走空数组分支，记入 <code>null_offsets_</code>。
+</div>
+
+<script>
+var TOTAL = 4;
+var STEPS = [
+  { title:"起点：空文本索引", body:"AddBatch 还没收到任何批次。writer 已按字段声明注册了分析器，但没有一行文本进来。count_ 为 0，词项表为空。",
+    sym:"TextIndexBuilder(TextIndexBuildParams)", rows:0, terms:[], hot:"free" },
+  { title:"第 1 步：写入「向量检索系统」", body:"validity 为真，把文本拷进 scratch，调用 add_data(&scratch, 1, offset=0)。writer 内部用注册好的分析器切成三个词项并连同位置写进索引。count_ 变 1。",
+    sym:"engine_->add_data(&scratch, 1, 0)", rows:1, terms:["向量","检索","系统"], hot:"data" },
+  { title:"第 2 步：写入「分布式数据库的向量检索」", body:"第二个有效行落在 offset=1。切词后「向量」「检索」再次出现——注意词项表里同一个词项的第二条 posting 被追加进来，而不是覆盖前一条。count_ 变 2。",
+    sym:"engine_->add_data(&scratch, 1, 1)", rows:2, terms:["向量","检索","系统","分布式","数据库","的","向量","检索"], hot:"data" },
+  { title:"第 3 步：写入一个 null 行", body:"validity 为假，不把文本交给分析器，而是调用 add_array_data 传空数组并记下 offset=2 到 null_offsets_。count_ 仍加一，词项表不变——null 行占行坐标但没有词项。",
+    sym:"add_array_data(&empty, 0, offset); null_offsets_.push_back(offset)", rows:3, terms:["向量","检索","系统","分布式","数据库","的","向量","检索"], hot:"slot" },
+  { title:"第 4 步：Finish 提交并注册 tokenizer", body:"断言行数一致后 finish() 提交，reload() 打开读视图，register_tokenizer 把分析器名字与参数注册给读者。查询时用同一规则切词，才能拿到正确的词项与位置。",
+    sym:"engine->finish(); engine->reload(); register_tokenizer(...)", rows:3, terms:["向量","检索","系统","分布式","数据库","的","向量","检索"], hot:"head" }
+];
+
+var index=0;
+var track=document.getElementById("track");
+var explain=document.getElementById("explain");
+var dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+
+function render(){
+  var step=STEPS[index];
+  var used=step.rows, free=TOTAL-used;
+  var hot=step.hot;
+  var segs=[
+    {cls:"head",label:"分析器注册",num:"tokenizer",key:"head",rows:1},
+    {cls:"slot",label:"null 偏移",num:step.rows===3?"1 条":"0 条",key:"slot",rows:step.rows===3?0.55:0.35},
+    {cls:"data",label:"已写词项",num:step.terms.length+" 项",key:"data",rows:Math.max(0.35,used*1.15)},
+    {cls:"free",label:"空闲",num:free+" 行",key:"free",rows:Math.max(0.35,free*1.15)}
+  ];
+  var sum=segs.reduce(function(a,s){return a+s.rows;},0);
+  track.innerHTML=segs.map(function(seg){
+    var pct=(seg.rows/sum*100).toFixed(3);
+    var on=hot===seg.key?" hot":"";
+    return '<div class="seg '+seg.cls+on+'" style="flex:0 0 '+pct+'%" title="'+seg.label+" "+seg.num+'"><span class="lbl">'+seg.label+'</span><span class="num">'+seg.num+"</span></div>";
+  }).join("");
+  explain.innerHTML=
+    '<div class="title">'+step.title+"</div>"+
+    '<div class="body">'+step.body+"</div>"+
+    '<div class="body" style="color:#14705a;margin-top:4px">当前词项：['+step.terms.join(" · ")+"]</div>"+
+    '<div class="sym">'+step.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){
+    var cls=i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+var timer=null;
+function stopAuto(){
+  if(timer){clearInterval(timer);timer=null;}
+  document.getElementById("auto").textContent="自动播放";
+}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);
+});
+dots.addEventListener("click",function(e){
+  var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();
+});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>
