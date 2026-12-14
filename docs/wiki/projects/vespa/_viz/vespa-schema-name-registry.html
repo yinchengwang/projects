@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一份 .sd 如何变成三张按名注册表</title>
+<!-- viz: project=vespa feature=schema
+     source: config-model/src/main/java/com/yahoo/schema/Application.java#schemas
+     kind: graph-relate -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:300px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#6d8480;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:76px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#7d8f8b;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一份名字，三个地方各登记一次</h2>
+<div class="sub">点节点看它按什么样的键装东西。边上的标签一律是真实方法名或真实字段名——写「关联」的边等于没标。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>看点有两个</b>：一是 <code>Schema</code> 与 <code>RankProfileRegistry</code> 之间那条边——注册表的持有者是
+  <code>Application</code>，<code>Schema</code> 只在注册时贡献自己的名字当键；所以「跨 schema 统一注册」成立，
+  但「在 Schema 里查所有 profile」不成立。二是右下那个<b>孤立节点</b>：运行期的
+  <code>DocumentTypeManager</code> 和部署期的 <code>DocumentTypeRepo</code> 长得像、名字像，却不是同一条链上的上下游。
+</div>
+
+<script>
+var W = 880, H = 400;
+
+var NODES = [
+  { id: "file", label: ".sd 文件", sub: "music.sd", x: 24, y: 36, w: 168, h: 52,
+    detail: { title: "schema 文件", meta: "IntermediateCollection",
+      lines: ["文件名必须等于 schema 块里声明的名字，否则抛「The file containing schema 'X' must be named 'X.sd'」。",
+              "一份 .sd 只允许一个 document 块——ParsedSchema 里只有一个 myDocument 槽位。"] } },
+  { id: "parsed", label: "ParsedSchema", sub: "中间格式", x: 240, y: 36, w: 168, h: 52,
+    detail: { title: "ParsedSchema", meta: "addSchemaFromReader",
+      lines: ["JavaCC 语法器的产物，还没建任何配置对象。",
+              "addDocument 的前置检查就是「已经有一个 document 就不能再加」。"] } },
+  { id: "sddoc", label: "SDDocumentType", sub: "文档形状", x: 456, y: 36, w: 168, h: 52,
+    detail: { title: "SDDocumentType", meta: "new SDDocumentType(parsed.name())",
+      lines: ["convertDocument 里建出来，依次 addType 装 struct、inherit 接父类型、addField 装字段。",
+              "内部还有 ownedTypes 与 annotationTypes 两张表，但它们都不是并列的文档类型。"] } },
+  { id: "schema", label: "Schema", sub: "schema 名 = 注册键", x: 672, y: 36, w: 168, h: 52,
+    detail: { title: "Schema", meta: "schema.addDocument(document)",
+      lines: ["documentType 是单数字段，addDocument 第二次调用抛「Schema cannot have more than one document」。",
+              "Schema 里没有任何 rankProfiles 字段——排序配置不挂在它身上。"] } },
+  { id: "dtrepo", label: "DocumentTypeRepo", sub: "typeByName + typeById", x: 240, y: 186, w: 168, h: 52,
+    detail: { title: "DocumentTypeRepo", meta: "DocumentModelBuilder.convert",
+      lines: ["键是 NewDocumentType.Name 与类型 id，双索引。",
+              "重名或重 id 都抛「Document type ... is already registered」。",
+              "它是配置模型内部的类型仓库；运行期喂数据走的是 com.yahoo.document 里那个 DocumentTypeManager 的 getDocumentType(String)。"] } },
+  { id: "searchmgr", label: "SearchManager", sub: "TreeMap&lt;String, SchemaDef&gt;", x: 456, y: 186, w: 168, h: 52,
+    detail: { title: "SearchManager", meta: "addToModel → SchemaDef",
+      lines: ["每个 schema 一个 SchemaDef，装字段、索引名、别名。",
+              "重名抛「There already exist a schema with this content」——schema 名在第三处登记。"] } },
+  { id: "rpr", label: "RankProfileRegistry", sub: "Map&lt;schemaName, Map&lt;name, profile&gt;&gt;", x: 672, y: 186, w: 168, h: 52,
+    detail: { title: "RankProfileRegistry", meta: "extractName(search)",
+      lines: ["第一层键是 schema 名；schema 为 null 时用字符串 [global]。",
+              "每个 schema 各自加一份 DefaultRankProfile 与 UnrankedRankProfile，只对这两个名字放行重名覆盖。",
+              "resolve 的三级回落：文档类型名 → getInheritedTypes() → [global]。"] } },
+  { id: "runtime", label: "运行期 DocumentTypeManager", sub: "孤立节点：与上面无调用边", x: 240, y: 314, w: 200, h: 52,
+    detail: { title: "运行期喂数据", meta: "com.yahoo.document.DocumentTypeManager",
+      lines: ["故意画成孤立节点：它和 DocumentTypeRepo 是两个模块的两个类，之间没有调用边。",
+              "DocumentTypeManager 的 getDocumentType(String) 查自己的 Map<DataTypeName, DocumentType>。",
+              "运行期不再解析 .sd——改 .sd 必须重新部署。"] } }
+];
+
+var EDGES = [
+  { from: "file", to: "parsed", label: "addSchemaFromReader", curve: 0 },
+  { from: "parsed", to: "sddoc", label: "convertDocument", curve: 0 },
+  { from: "sddoc", to: "schema", label: "addDocument（唯一槽位）", curve: 0 },
+  { from: "sddoc", to: "dtrepo", label: "DocumentModelBuilder.convert", curve: 0 },
+  { from: "schema", to: "searchmgr", label: "addToModel", curve: 0 },
+  { from: "schema", to: "rpr", label: "extractName 当键", curve: -70 }
+];
+
+function nodeById(id) { return NODES.filter(function (n) { return n.id === id; })[0]; }
+
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgePath(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var cx = (from.x + to.x) / 2 + curve;
+  var cy = (from.y + to.y) / 2 - Math.abs(curve) * 0.4;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  var svg = ['<svg viewBox="0 0 ' + W + " " + H + '" width="100%" height="' + H + '" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var p = edgePath(a, b, e.curve);
+    svg.push('<path class="edge-line" data-edge="' + i + '" d="' + p.d + '" marker-end="url(#ar)"></path>');
+    svg.push('<text class="edge-label" x="' + p.mid.x + '" y="' + (p.mid.y - 5) +
+             '" text-anchor="middle">' + e.label + "</text>");
+  });
+  svg.push('<defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">' +
+           '<path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"></path></marker></defs>');
+  NODES.forEach(function (n) {
+    svg.push('<g data-node="' + n.id + '">');
+    svg.push('<rect class="node-rect" x="' + n.x + '" y="' + n.y + '" width="' + n.w +
+             '" height="' + n.h + '" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 22) +
+             '" text-anchor="middle">' + n.label + "</text>");
+    svg.push('<text class="node-sub" x="' + (n.x + n.w / 2) + '" y="' + (n.y + 38) +
+             '" text-anchor="middle">' + n.sub + "</text>");
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML = svg.join("");
+  bind();
+}
+
+function bind() {
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    g.addEventListener("click", function () {
+      var n = nodeById(g.dataset.node);
+      highlight(n.id);
+      showNode(n);
+    });
+  });
+}
+
+function highlight(id) {
+  document.querySelectorAll(".edge-line").forEach(function (line) {
+    var e = EDGES[Number(line.dataset.edge)];
+    line.classList.toggle("hot", e.from === id || e.to === id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function (g) {
+    var related = g.dataset.node === id || EDGES.some(function (e) {
+      return (e.from === id && e.to === g.dataset.node) || (e.to === id && e.from === g.dataset.node);
+    });
+    g.querySelector(".node-rect").classList.toggle("hot", g.dataset.node === id);
+    g.style.opacity = related ? "1" : "0.5";
+  });
+}
+
+function showNode(n) {
+  var out = [];
+  out.push('<span class="k">' + n.detail.title + "</span>");
+  out.push('<div class="meta">' + n.detail.meta + "</div>");
+  if (n.detail.lines && n.detail.lines.length) {
+    out.push("<ul>" + n.detail.lines.map(function (l) { return "<li>" + l + "</li>"; }).join("") + "</ul>");
+  }
+  var into = EDGES.filter(function (e) { return e.to === n.id; });
+  var outof = EDGES.filter(function (e) { return e.from === n.id; });
+  if (into.length) {
+    out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被谁指向：" +
+      into.map(function (e) { return nodeById(e.from).label + " <span style='color:#8a9a98'>(" + e.label + ")</span>"; }).join("、") + "</div>");
+  }
+  if (outof.length) {
+    out.push("<div style='font-size:11px;color:#5d716e'>指向谁：" +
+      outof.map(function (e) { return nodeById(e.to).label + " <span style='color:#8a9a98'>(" + e.label + ")</span>"; }).join("、") + "</div>");
+  }
+  document.getElementById("detail").innerHTML = out.join("");
+}
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES,
+  show: function (id) { highlight(id); showNode(nodeById(id)); },
+  get: function () { return NODES.map(function (n) { return n.id; }); }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>rank-profile 注册键 × 取用方式</title>
+<!-- viz: project=vespa feature=schema
+     source: config-model/src/main/java/com/yahoo/schema/RankProfileRegistry.java#extractName
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --maybe:#fbf0d5;--maybeline:#c9a94f;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:9.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 5px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:7px}
+  th.colh{writing-mode:vertical-rl;text-orientation:mixed;height:118px;
+          vertical-align:bottom;transform:rotate(180deg);text-align:left}
+  td{border:1px solid var(--line);width:30px;height:26px;text-align:center;
+     font:9px/1 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f;font-weight:700}
+  td.miss{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.fallback{background:var(--maybe);color:#7a6220;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.miss{background:var(--conflict);border-color:var(--confline)}
+  .sw.fallback{background:var(--maybe);border-color:var(--maybeline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain code{background:#fff;border:1px solid var(--line);border-radius:3px;padding:0 3px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#7d8f8b;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>profile 声明在哪 × 你用什么方式取</h2>
+<div class="sub">行是 profile 声明的归属，列是五种取用方式。同一份 profile 在不同列里结果不同——这就是「按 schema 隔离」的全部含义。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>命中（键完全对上）</span>
+  <span><i class="sw fallback"></i>兜底命中（靠继承或 [global] 回落）</span>
+  <span><i class="sw miss"></i>取不到（null，无任何提示）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>矩阵不对称，是因为三张表根本不同构</b>：<code>get(schema, name)</code> 只查一层 map；
+  <code>resolve(docType, name)</code> 会沿文档类型继承链递归再回落 <code>[global]</code>；
+  <code>rankProfilesOf(schema)</code> 反过来沿 schema 的 <code>inherited()</code> 向上合并。
+  三种「取」在代码里是三段不同的逻辑，不是同一份数据的三种视图。
+</div>
+
+<script>
+// 行：profile 的归属
+var ROWS = [
+  "music 下声明 default",
+  "music 下声明 fresh",
+  "video 下声明 fresh",
+  "[global] 下声明 shared"
+];
+
+// 列：五种取用方式
+var COLS = [
+  "get(\"music\", name)",
+  "get(\"video\", name)",
+  "getGlobal(name)",
+  "resolve(musicDocType, name)",
+  "rankProfilesOf(music)"
+];
+
+// 1 = 命中, 2 = 兜底命中, 0 = 取不到
+// 每行对应一个具体的 profile 名
+var CELLS = [
+  // music 的 default
+  [1, 0, 0, 1, 1],
+  // music 的 fresh
+  [1, 0, 0, 1, 1],
+  // video 的 fresh
+  [0, 1, 0, 0, 0],
+  // [global] 的 shared
+  [0, 0, 1, 2, 0]
+];
+
+var STEPS = [
+  { title: "① 第一行：music 自己声明的 default",
+    body: "get(\"music\", \"default\") 命中。注意 default 不是全局共享的一份——每个 schema 在 ConvertParsedSchemas 里各加一份 DefaultRankProfile，它们的 schema() 各指向自己的 schema。注册表的 checkForDuplicate 只对 default 与 unranked 放行覆盖，其它名字重名一律抛 Duplicate rank profile。另外 resolve 的第一级键是 docType.getName()（文档类型名），不是 schema 名；平时两者相等，名字不一致时会分叉。",
+    row: 0, col: 0 },
+  { title: "② 第二行：music 的 fresh，在 video 那一列是空的",
+    body: "get(\"video\", \"fresh\") 返回 null，不抛错、不提示「你是不是想要 music.fresh」。这格红色是整个注册表结构的直接后果：第一层键是 schema 名，两个 schema 的两个 fresh 是两个互不相干的条目。",
+    row: 1, col: 1 },
+  { title: "③ 第三行：video 的 fresh 对 music 的任何取法都不可见",
+    body: "五列里只有 get(\"video\", \"fresh\") 命中。resolve(musicDocType, ...) 虽然会沿文档类型继承链递归，但那条链上是 document 与 music，永远走不到 video——文档类型继承是另一条独立的边，跟 schema 名无关。",
+    row: 2, col: 3 },
+  { title: "④ 第四行：只有 [global] 那一列是兜底",
+    body: "extractName(search) 在 schema 为 null 时返回字符串 [global]。getGlobal(\"shared\") 命中；resolve 在前两级都落空后回落到 get(globalRankProfilesKey, name)，于是拿到黄格。而 get(\"music\", \"shared\") 与 rankProfilesOf(music) 都取不到——严格按 schema 名取的地方不会去看全局表。",
+    row: 3, col: 4 },
+  { title: "⑤ 反过来：rankProfilesOf 沿 schema 继承向上合并",
+    body: "如果 music 声明了 inherits video，那么 rankProfilesOf(music) 会把 video 的整张 profile 表 putIfAbsent 合并进来（子 schema 已有的不覆盖）。这是唯一一处「跨 schema 看得见」的读取路径，而它靠的是 schema 继承，不是 profile 名相同。",
+    row: 1, col: 4 }
+];
+
+var cur = 0;
+
+function cellClass(v) { return v === 1 ? "ok" : (v === 2 ? "fallback" : "miss"); }
+function cellChar(v) { return v === 1 ? "✓" : (v === 2 ? "~" : "✕"); }
+
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + COLS.map(function (c, j) {
+    return '<th class="colh' + (s.col === j ? " col-hot" : "") + '">' + c + "</th>";
+  }).join("") + "</tr></thead>";
+
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = COLS.map(function (_, j) {
+      var v = CELLS[i][j];
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      return '<td class="' + cellClass(v) + hot + '" title="' + ROWS[i] + " × " + COLS[j] + '">' +
+        cellChar(v) + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, cols: COLS, cells: CELLS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -44,6 +44,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 **盘点范围**：codeload tarball 共 **22684 文件 / 约 349 万行**，其中 Java 8212 文件约 100 万行、C++ 4076 文件约 66 万行、头文件 3585 个约 25 万行。主要分区：`searchlib/` 38 万行、`vespalib/` 31 万行、`config-model/` 20 万行、`container-search/` 19 万行、`searchcore/` 14 万行、`storage/` 11 万行、`document/` 10 万行、`eval/` 5 万行。源码锚点 `vespa@codeload-tarball`（无 .git，refs 指向该 tarball 的真实源码路径）。`--src-prefix` 用逗号分隔多前缀：document/searchcore/searchlib/eval/container-search/config-model/storage。
 
+- **v2 新增**：[`f01-schema.md`](f01-schema.md) —— Schema 持有的五张表与 .sd 的三端约束，以及 rank-profile 跨 schema 注册的两套键口径
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。
