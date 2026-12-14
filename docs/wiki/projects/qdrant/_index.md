@@ -82,6 +82,12 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f19-segment-load-validate.md`](f19-segment-load-validate.md) —— load_segment 按版本与段内配置逐份打开校验组件、任一步失败整体放弃不返回半装配段
 
+- **v2 新增**：[`f20-deferred-internal-id.md`](f20-deferred-internal-id.md) —— deferred_internal_id 水位线如何把未建图的新点先写后藏、优化建图后再放出
+
+- **v2 新增**：[`f21-deleted-point-tombstone.md`](f21-deleted-point-tombstone.md) —— 删除点如何靠墓碑、删除位图与版本戳实现逻辑不可见，物理清理留给 vacuum 重建
+
+- **v2 新增**：[`f22-point-counts.md`](f22-point-counts.md) —— 三种可用点数如何排除墓碑与延迟点、驱动采样预算与 vacuum 优化
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。
