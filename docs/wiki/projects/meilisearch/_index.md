@@ -46,6 +46,7 @@ refs:
 **盘点范围**：1755 文件 / 52.67 万行；`crates/meilisearch` 13.26 万行、`crates/milli` 10.29 万行、`crates/index-scheduler` 3.72 万行、`crates/dump` 4.29 万行、`crates/meilisearch-types` 1.05 万行、`crates/filter-parser` 0.32 万行；另有 `external-crates` 85 文件 1.21 万行与 `workloads` 28 文件 0.76 万行。源码锚点 `meilisearch@本地 codeload tarball`（无 git 元数据）。
 
 - **v2 新增**：[`f01-schema-field-id-allocation.md`](f01-schema-field-id-allocation.md) —— 字段 ID 分配：名字压缩成 u16、删除留空洞与并发分配
+- **v2 新增**：[`f02-external-internal-docid-mapping.md`](f02-external-internal-docid-mapping.md) —— 文档 ID 映射：业务主键换 u32、空洞号复用与映射位图同事务提交
 
 ## 关键取舍
 

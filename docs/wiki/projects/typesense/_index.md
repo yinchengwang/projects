@@ -93,6 +93,8 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 | [`e02-match-scoring-ranking.md`](e02-match-scoring-ranking.md) | 匹配分位打包与排序聚合 |
 
 - **v2 新增**：[`f01-art-node-growth.md`](f01-art-node-growth.md) —— 自适应基数树四档节点升级：字段排布、copy_header 保留 max_score 与插入下降路径
+- **v2 新增**：[`f02-art-fuzzy-search-pruning.md`](f02-art-fuzzy-search-pruning.md) —— 编辑距离剪枝：三行 DP、fuzzy_search_state 三态与 max_score 候选收窄
+- **v2 新增**：[`f03-art-exact-range-search.md`](f03-art-exact-range-search.md) —— 数字有序编码 + 四路比较器三态遍历，与 num_tree 旁路范围过滤划清边界
 
 ## 关键取舍
 

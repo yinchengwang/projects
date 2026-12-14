@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除时映射与位图变更</title>
+<!-- viz: project=meilisearch feature=external-internal-docid-mapping
+     source: crates/milli/src/external_documents_ids.rs#apply
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.node rect{fill:var(--node);stroke:#9ecdbd;stroke-width:1.3;rx:6}
+.node text{font-size:10.5px;fill:#173d37}
+.node.hot rect{fill:var(--hot);stroke:#d0604f;stroke-width:2}
+.edge{stroke:var(--edge);stroke-width:1.4;fill:none;marker-end:url(#ar)}
+.edge.hot{stroke:#d0604f;stroke-width:2}
+.elabel{font-size:9.5px;fill:#5d716e}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>删除主键：映射与位图一起变</h2>
+<div class="sub">实线 = 正常路径；高亮 = 当前步。删不存在的文档会在 apply 里 panic。</div>
+<svg id="flow" viewBox="0 0 720 420">
+<defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker></defs>
+</svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">同一事务里 <code>apply(Delete)</code> 与 <code>put_documents_ids</code> 一起提交，不留中间态。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow");
+var NODES=[
+{id:"start",x:300,y:14,w:120,h:38,t:"收到删除主键 b"},
+{id:"get",x:290,y:88,w:140,h:38,t:"get(b) → 内部号 1"},
+{id:"found",x:280,y:162,w:160,h:38,t:"映射命中？"},
+{id:"panic",x:520,y:162,w:160,h:38,t:"panic（不存在）"},
+{id:"delmap",x:120,y:240,w:180,h:38,t:"apply(Delete) 删映射项"},
+{id:"delbits",x:380,y:240,w:180,h:38,t:"docids.remove(1)"},
+{id:"write",x:270,y:320,w:180,h:38,t:"同事务提交两处"}
+];
+var EDGES=[
+{a:"start",b:"get",s:0,l:""},
+{a:"get",b:"found",s:0,l:""},
+{a:"found",b:"panic",s:1,l:"否"},
+{a:"found",b:"delmap",s:1,l:"是"},
+{a:"found",b:"delbits",s:2,l:"是"},
+{a:"delmap",b:"write",s:3,l:""},
+{a:"delbits",b:"write",s:3,l:""}
+];
+var STEPS=[
+{title:"收到删除请求",body:"用户按业务主键 b 请求删除；映射库还没动，位图仍含内部号 1。",sym:"delete_document(external_id = \"b\")"},
+{title:"查映射",body:"external_documents_ids.get(rtxn, \"b\") 返回内部号 1；查不到则走不存在分支。",sym:"ExternalDocumentsIds::get"},
+{title:"映射命中，删两处",body:"apply 的 Delete 分支删掉 b→1 映射项；同时 docids.remove(1) 把 1 从主位图移除。",sym:"apply(Delete) + docids.remove(1)"},
+{title:"提交，空洞号待复用",body:"两张表在同一 LMDB 写事务提交；之后 AvailableIds 把 1 当空洞复用，倒排位图求交时不再含 1。",sym:"put_documents_ids + AvailableIds::new"}
+];
+var cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function center(id){var n=NODES.find(function(x){return x.id===id;});return{x:n.x+n.w/2,y:n.y+n.h/2,n:n};}
+function render(){while(svg.lastChild&&svg.lastChild.tagName!=="defs")svg.removeChild(svg.lastChild);
+EDGES.forEach(function(e){var a=center(e.a),b=center(e.b),hot=e.s===cur;
+var x1=a.x,y1=a.y+a.n.h/2,x2=b.x,y2=b.y-b.n.h/2;
+svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":"edge"+(hot?" hot":"")}));
+if(e.l)svg.appendChild(el("text",{x:(x1+x2)/2+4,y:(y1+y2)/2,"class":"elabel"},e.l));});
+NODES.forEach(function(n){var hot=(cur<=2&&(n.id==="start"&&cur===0||n.id==="get"&&cur===1||(n.id==="found"||n.id==="panic"||n.id==="delmap"||n.id==="delbits")&&cur===2))||(cur===3&&n.id==="write");
+var g=el("g",{"class":"node"+(hot?" hot":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));svg.appendChild(g);});
+var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+document.getElementById("cur").textContent=String(cur+1);document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur>=STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();window.__viz={steps:STEPS,nodes:NODES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
