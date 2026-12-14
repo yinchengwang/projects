@@ -69,6 +69,8 @@ refs:
 
 - **v2 新增**：[`f15-snapshot-query-copy-boundary.md`](f15-snapshot-query-copy-boundary.md) —— 四张快照表的查询语义：node/namespace/name 组合过滤逐级收窄走对应索引，responsePod/responseNode 响应专用拷贝隔离共享快照
 
+- **v2 新增**：[`f16-by-memory-usage-sort.md`](f16-by-memory-usage-sort.md) —— byMemoryUsage 按 metrics usage 升序：三 goroutine 并发排序三张快照、metrics 缺失与命名空间不匹配时零值丢弃、客户端按同键跨节点轮转
+
 ## 关键取舍
 
 **Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。

@@ -47,11 +47,13 @@ discoverer 客户端的 `discoverNodes` 用 `compareNodeMemory` 给节点列表�
 
 ### usage 是怎么填进 Pod 和 Node 的
 
-`toPodMetricsMap` 把 metrics API 的 `PodMetricsList` 转成 `map[string]PodMetrics`，键是 Pod 名，值里的 `Mem` 是所有容器 usage 的平均值。Node 侧 `toNodeMetricsMap` 按节点名索引，`Mem` 直接取 `node.Usage.Memory().Value()`。`refreshSnapshots` 构造 `Info_Pod` 时，只有 `d.podMetrics.Load(p.Name)` 命中且 `pm.Namespace == "" || pm.Namespace == p.Namespace` 时才把 `pm.Mem` 写进 `GetMemory().Usage`；节点则读 `d.nodeMetrics.Load(nodeName)` 后写 `nm.Mem`。不匹配时不写，usage 保持默认的零值。
+`toPodMetricsMap` 把 metrics API 的 `PodMetricsList` 转成 `map[string]PodMetrics`，键是 Pod 名，值里的 `Mem` 是所有容器 usage 的平均值——累加每个 `container.Usage.Memory().Value()` 再除以容器数。这意味着一个多容器 Pod 的排序键是容器平均内存，而不是容器总和：两个同样总占用但容器数不同的 Pod 会得到不同的 usage，排在曲线的不同位置。`toNodeMetricsMap` 按节点名索引，`Mem` 直接取 `node.Usage.Memory().Value()`，节点不做容器平均。
+
+`refreshSnapshots` 构造 `Info_Pod` 时，只有 `d.podMetrics.Load(p.Name)` 命中且 `pm.Namespace == "" || pm.Namespace == p.Namespace` 时才把 `pm.Mem` 写进 `GetMemory().Usage`；节点则读 `d.nodeMetrics.Load(nodeName)` 后写 `nm.Mem`。不匹配时不写，usage 保持默认的零值。注意 `Cpu` 与 `Memory` 是两条独立的线：`pm.CPU` 写进 `GetCpu().Usage`，`pm.Mem` 写进 `GetMemory().Usage`，但 `byMemoryUsage` 只看后者。一个 CPU 吃紧但内存很闲的 Pod 在这个排序里会排到前面，因为比较器根本不看 CPU——这是"按内存排序"这个名字的字面含义。
 
 ### 为什么只给 Pod metrics 加命名空间校验
 
-`podMetrics` 用裸 Pod 名做键，而 `toPodMetricsMap` 写键时用的是 `pod.GetObjectMeta().GetName()`，不含命名空间。运维若开启全 namespace 发现，不同命名空间里同名的 Pod 会撞到同一个键。于是 `refreshSnapshots` 在挂载时额外比对 `pm.Namespace`，只接受 namespace 为空或与 Pod 自身一致的那条。缺了这道校验，A 命名空间的 Pod 会挂上 B 命名空间的内存用量，排出来的"热点"完全是假数据。
+`podMetrics` 用裸 Pod 名做键，而 `toPodMetricsMap` 写键时用的是 `pod.GetObjectMeta().GetName()`，不含命名空间。运维若开启全 namespace 发现，不同命名空间里同名的 Pod 会撞到同一个键。于是 `refreshSnapshots` 在挂载时额外比对 `pm.Namespace`，只接受 namespace 为空或与 Pod 自身一致的那条。缺了这道校验，A 命名空间的 Pod 会挂上 B 命名空间的内存用量，排出来的"热点"完全是假数据。注意这道校验只作用于 Pod metrics：Node 是集群级资源，名字天然全局唯一，`toNodeMetricsMap` 以节点名做键不会撞，因此节点挂载 metrics 时不需要类似的命名空间判断。两道门都不产生错误——metrics 缺失只是让 usage 停在零值，服务照常返回 Pod 列表。这种"宽容降级"是服务发现的常态：监控组件短暂不可用不该拖垮拓扑发现，代价是这段时间内所有看起来"零用量"的条目既可能是真闲，也可能是没数据，调用方只能结合外部指标区分。
 
 ### 三张表共享元素、不共享切片
 
@@ -77,6 +79,8 @@ discoverer 客户端的 `discoverNodes` 用 `compareNodeMemory` 给节点列表�
 
 `refreshSnapshots` 里 `pm, ok := d.podMetrics.Load(p.Name)` 是第一道门：metrics 还没 reconcile 到，usage 保持零。`ok && (pm.Namespace == "" || pm.Namespace == p.Namespace)` 是第二道门：同名不同命名空间的 metrics 不被挂上。两道门都不报错，只是不写 usage——这是有意的宽容：服务发现不能因为 metrics 组件短暂缺失就拒绝返回 Pod。排序照常进行，只是键失去了区分度。
 
+<figure class="wiki-viz" data-viz="vald-mem-drop-flow" data-kind="flow-chart" data-title="metrics 缺失与命名空间不匹配时的丢弃分叉"></figure>
+
 ### 第五步：客户端的跨节点轮转
 
 `discoverAddrs` 先遍历所有节点，对每个节点的 `GetPods().GetPods()` 调 `slices.SortFunc(..., comparePodMemory)`，并记下 `maxPodLen`。然后外层 `for i := 0; i < maxPodLen; i++`，内层遍历节点取第 i 个 Pod 的 IP 拼地址。因为每个节点的 Pod 都按 usage 升序，第 i 个在不同节点上代表相同的热点排名。**这个顺序服务的是"看热点"**：第 0 个是最闲的，最后一个是最吃紧的；把它直接当负载均衡顺序会适得其反——所有节点的最闲 Pod 先被连一轮，热点反而是最后才碰到。
@@ -89,19 +93,19 @@ discoverer 客户端的 `discoverNodes` 用 `compareNodeMemory` 给节点列表�
 
 ## 一次操作里数据怎么变
 
-集群里 `agent` 应用有四个 Pod，usage 分别是 0、200Mi、900Mi、300Mi，其中 900Mi 那个来自另一个命名空间的同名 metrics（不该被挂上）。
+集群里 `agent` 应用有四个 Pod：两个带正常 metrics（usage 分别是 200Mi、300Mi），一个没有 metrics，一个带着来自另一个命名空间的同名 metrics（900Mi，不该被挂上）。节点侧另有 `node-a`、`node-b` 两个节点，各自带着 agent 的若干 Pod。下面按一次完整周期看 usage 字段与顺序怎么变。
 
-1. **watch 汇聚**：`podMetrics` reconciler 把四条 metrics 存进 `sync.Map`，四条里有一条 namespace 与 Pod 不符。`pods` reconciler 把四个 Pod 转成 `Pod` 领域结构，按 `app` 标签归到 `agent` 组。
+1. **watch 汇聚**：`podMetrics` reconciler 把 metrics 列表转成 `map[string]PodMetrics`，其中那条错误的 900Mi 也以裸 Pod 名存了进去；`pods` reconciler 把四个 Pod 转成 `Pod` 领域结构，按 `app` 标签归到 `agent` 组，`nodes` reconciler 同步填好两个节点。这一步只改内部 `sync.Map`，对外快照不变。
 
-2. **快照构建**：`refreshSnapshots` 构造四个 `Info_Pod`。前三个 metrics 命中且 namespace 一致，`GetMemory().Usage` 分别写成 0、200Mi、300Mi；第四个虽然 `Load` 命中，但 namespace 不符，usage 保持零。`Limit` / `Request` 来自 Pod spec，与 usage 无关。
+2. **快照构建**：`refreshSnapshots` 遍历 `d.nodes` 构造 `Info_Node`，`nodeMetrics` 命中则把 `nm.Mem` 写进 `GetMemory().Usage`。遍历 `d.pods` 构造四个 `Info_Pod`：`Cpu.Limit`/`Memory.Limit` 来自 Pod spec，`Request` 同样来自 spec（节点则用 `capacity - remain` 反推）；两个正常的 Pod 把 200Mi、300Mi 写进 `GetMemory().Usage`，没 metrics 的那个 usage 保持零，namespace 不符的那个虽然 `Load` 命中但被校验挡住，usage 也保持零。`Limit` / `Request` 不参与排序，它们只决定面板上显示的配额。
 
-3. **排序**：三个 goroutine 各自对分组调 `slices.SortFunc(p, byMemoryUsage)`。按 usage 升序，两个零值 Pod 排在最前，接着 200Mi、300Mi。那条本该是 900Mi 的假数据因为没有挂载，没有出现在"热点"位置。快照发布后分组顺序即固定。
+3. **排序**：三个 goroutine 各自对 `podsByNode`、`podsByNamespace`、`podsByName` 的分组调 `slices.SortFunc(p, byMemoryUsage)`。比较器对每对 Pod 取 `GetMemory().GetUsage()` 比较——两个零值并列最前，接着 200Mi、300Mi。那条本该是 900Mi 的假数据没有挂载，因此没有出现在"热点"位置。三个分组的切片各自独立，并发原地排序不会互相踩；排完 `wg.Wait()`，三个 `Store` 发布新快照。
 
-4. **读请求**：`GetPods` 只给 `name=agent` 时命中单个分组，直接返回 `responsePod` 拷贝的有序列表。运维在面板上看到最后一条是 300Mi——真正的热点；第一条是没有 metrics 或用量为零的 Pod。
+4. **读请求**：`GetPods` 只给 `name=agent` 时命中单个分组，直接返回 `responsePod` 拷贝的有序列表，不再排序。运维在面板上看到最后一条是 300Mi——真正的热点；开头两条是零值（真闲或没数据，面板无法区分）。若他改用 `GetNodes`，节点响应也按 `cmp.Compare(GetMemory().GetUsage())` 排好，最吃紧的节点在末尾。
 
-5. **客户端**：discoverer 客户端 `discoverAddrs` 若从 `GetNodes` 拿到跨节点数据，会用 `comparePodMemory` 给每个节点的 Pod 再排一遍，然后按第 i 个轮转取地址。顺序在各节点间对齐，但它的用途是让"第 i 个"含义一致，而不是把第 0 个作为首选连接目标。
+5. **客户端**：discoverer 客户端 `discoverNodes` 拿到节点列表后用 `compareNodeMemory` 再排一遍，`discoverAddrs` 对每个节点的 Pod 用 `comparePodMemory` 排序并记下 `maxPodLen`，然后按 `for i := 0; i < maxPodLen; i++` 跨节点取第 i 个 Pod 的 IP。每个节点的第 i 个代表相同的热点排名，这让轮转的索引含义一致；但它不是负载均衡权重——第 0 个是最闲的，热点在末尾。
 
-6. **metrics 恢复**：下一 tick 若 metrics 组件恢复，usage 被写入真实值，重新排序后热点位置随之变化。可见性延迟最多一个 tick，这正是周期快照模型的代价。
+6. **metrics 恢复**：下一 tick 若 metrics 组件恢复、namespace 也对齐，第四个 Pod 的 900Mi 被真正挂上，重新排序后它取代 300Mi 出现在热点位置。可见性延迟最多一个 tick——这正是周期全量快照模型的代价，换来了构建期间读请求零阻塞。
 
 ## 关键取舍
 
@@ -116,7 +120,8 @@ discoverer 客户端的 `discoverNodes` 用 `compareNodeMemory` 给节点列表�
 ## 边界与常见误解
 
 - **以为排序键是 Pod 声明的 request，其实是 metrics 的 usage**：`byMemoryUsage` 只看 `GetMemory().GetUsage()`，`Limit` 与 `Request` 不参与比较。一个 request 很大但很闲的 Pod 会排在前面。
-- **以为没有 metrics 时会保持原来的顺序，其实零值让所有这类 Pod 落在同一档**：`slices.SortFunc` 不保证稳定，不能从这个比较器推断相等键元素的原始次序。
+- **以为没有 metrics 时会保持原来的顺序，其实零值让所有这类 Pod 落在同一档**：`slices.SortFunc` 不保证稳定，不能从这个比较器推断相等键元素的原始次序。真正需要稳定保序的场景不能使用这个比较器。
+- **以为这个比较器只用于快照构建，其实读路径与客户端都在用**：`refreshSnapshots` 的三个 goroutine、`GetPods` 的跨分组收集、客户端的 `comparePodMemory` / `compareNodeMemory` 都用同一个 usage 键，才让快照序、响应序与跨节点序保持一致。若某处改用别的比较器，数据看似正常但语义已经漂移。
 - **以为升序列表的第一条是最吃紧的，其实最后一条才是**：`cmp.Compare` 给出升序，最大值在末尾；运维面板若按第一条展示热点就完全反了。
 - **以为全 namespace 发现下 metrics 按 Pod 名挂载不会串数据，其实会撞键**：`podMetrics` 以裸 Pod 名为键，源码用 namespace 校验挡住同名不同命名空间的 usage，否则热点是假的。
 - **以为这个顺序可以直接拿去做负载均衡，其实它服务的是热点观察**：客户端按第 i 个跨节点轮转是为了让索引含义一致，不是把排在最前的当首选连接。

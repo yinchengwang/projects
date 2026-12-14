@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>metrics 缺失与命名空间不匹配时的丢弃分叉</title>
+<!-- viz: project=vald feature=by-memory-usage-sort
+     source: pkg/discoverer/k8s/service/discover.go#refreshSnapshots
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --dec:#f0d9a8;--yes:#8fc9b6;--drop:#f3b8ac;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  svg{width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .controls{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+       padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:74px;font-size:12px;line-height:1.7;margin-top:10px}
+  .detail .t{font-weight:700;color:var(--accent)}
+</style>
+</head>
+<body>
+<h2>usage 挂载的两道门</h2>
+<div class="sub">metrics 缺失或 namespace 不匹配都不报错，只是不写 usage——零值参与排序。逐步点「下一步」看分叉。</div>
+<svg id="g" viewBox="0 0 900 360"></svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+</div>
+<div class="detail" id="detail"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",g=document.getElementById("g"),cur=0;
+var N=[
+ {id:0,x:350,y:12,w:200,h:38,t:"构造 Info_Pod",s:"dec"},
+ {id:1,x:350,y:78,w:220,h:38,t:"podMetrics.Load(name)",s:"dec"},
+ {id:2,x:40,y:150,w:230,h:38,t:"未命中 → usage = 0",s:"drop"},
+ {id:3,x:350,y:150,w:230,h:38,t:"pm.Namespace 匹配？",s:"dec"},
+ {id:4,x:640,y:150,w:220,h:38,t:"不匹配 → 丢弃，usage = 0",s:"drop"},
+ {id:5,x:350,y:224,w:230,h:38,t:"写 GetMemory().Usage = pm.Mem",s:"yes"},
+ {id:6,x:350,y:294,w:230,h:38,t:"byMemoryUsage 排序照常",s:"yes"}
+];
+var E=[[0,1],[1,2,"否"],[1,3,"是"],[3,4,"否"],[3,5,"是"],[5,6],[2,6],[4,6]];
+var STEPS=[
+ {t:"① 构造 Pod 时准备挂载",d:"refreshSnapshots 构造 Info_Pod，Cpu/Memory 的 limit/request 已来自 Pod spec，usage 还是默认零，等待 metrics 填充。",hot:[0]},
+ {t:"② 第一道门：metrics 是否存在",d:"podMetrics 以裸 Pod 名为键。Load 未命中说明 metrics 组件还没 reconcile 到，usage 保持零，不报错——服务发现不能因监控短暂缺失就拒绝返回 Pod。",hot:[1,2]},
+ {t:"③ 第二道门：namespace 是否匹配",d:"全 namespace 发现下，同名不同命名空间的 Pod 会撞到同一个 metrics 键。只有 pm.Namespace 为空或与 Pod 一致才挂上，否则丢弃这条 usage。缺这道校验，热点就是假的。",hot:[3,4]},
+ {t:"④ 通过两道门才写 usage",d:"命中且 namespace 一致，才把 pm.Mem 写进 GetMemory().Usage。随后排序照常进行，无论 usage 是实测值还是零值。零值让未挂 metrics 的 Pod 落在同一档。",hot:[5,6]}
+];
+function el(t,a){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);g.appendChild(e);return e;}
+function draw(){
+ g.innerHTML="";
+ E.forEach(function(e){var a=N[e[0]],b=N[e[1]];el("line",{x1:a.x+a.w/2,y1:a.y+a.h,x2:b.x+b.w/2,y2:b.y,stroke:"#c9dcd6","stroke-width":1.5});
+  if(e[2]){var t=el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2+8,y:(a.y+a.h+b.y)/2,fill:"#8a9a98","font-size":"9"});t.textContent=e[2];}});
+ N.forEach(function(n,i){var on=STEPS[cur].hot.indexOf(i)>=0;
+  var fill=n.s==="drop"?(on?"#f3b8ac":"#f7e3de"):(n.s==="yes"?(on?"#8fc9b6":"#e0f0e8"):(on?"#f0d9a8":"#e6f2ea"));
+  el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7,fill:fill,stroke:on?"#176b55":"#c9dcd6","stroke-width":on?2:1});
+  var t=el("text",{x:n.x+n.w/2,y:n.y+24,fill:"#1b2f31","font-size":"11","text-anchor":"middle"});t.textContent=n.t;});
+ document.getElementById("detail").innerHTML='<span class="t">'+STEPS[cur].t+'</span><div>'+STEPS[cur].d+'</div>';
+}
+document.getElementById("next").onclick=function(){cur=(cur+1)%STEPS.length;draw();};
+document.getElementById("prev").onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;draw();};
+document.getElementById("reset").onclick=function(){cur=0;draw();};
+draw();
+window.__viz={nodes:N.length,steps:STEPS.length};
+</script>
+</body>
+</html>
