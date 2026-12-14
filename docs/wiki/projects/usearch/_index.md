@@ -58,6 +58,9 @@ refs:
 - **v2 新增**：[`f07-synchronization-contract.md`](f07-synchronization-contract.md) —— 同步契约：concurrent/immutable/exclusive 三档编译期裁剪锁与原子，共享互斥量快照认证违背即返回 contended_k
 
 - **v2 新增**：[`f08-chunk-schedule-growth.md`](f08-chunk-schedule-growth.md) —— 容量增长：1024 行起步的倍增分块与 chunk_schedule 的覆盖策略
+- **v2 新增**：[`f09-frozen-geometry.md`](f09-frozen-geometry.md) —— 冻结的几何：维度与连通度写进一行，构造后只读且与所有列共享同一把尺子
+- **v2 新增**：[`f10-metric-reset-push-drain.md`](f10-metric-reset-push-drain.md) —— 度量概念：reset/push/drain 三步一轮，昂贵距离按自持暂存批量结算、满则排空再塞
+- **v2 新增**：[`f11-dot-norm-derived-metrics.md`](f11-dot-norm-derived-metrics.md) —— 内积/角距/欧氏共用点积核，预存范数把每距离算术从 6×D 压到 2×D
 
 ## 关键取舍
 
