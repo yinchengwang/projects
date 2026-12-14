@@ -74,6 +74,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f13-nprobe-search-budget.md`](f13-nprobe-search-budget.md) —— nprobe 探查预算：粗距离最近选桶、扫描量随探查桶数上升、召回曲线趋平、nprobe=nlist 才是全探查
 
+- **v2 新增**：[`f14-ivflib-maintain.md`](f14-ivflib-maintain.md) —— IVFlib 维护原语：兼容性检查、merge_into 移动语义、区间搬运与编号置换，合并分裂的全量重分配边界
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

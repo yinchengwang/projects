@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IVFlib 分裂前后分段边界</title>
+<!-- viz: project=faiss feature=ivflib-maintain
+     source: faiss/invlists/InvertedLists.cpp#permute_invlists
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;
+        color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}.cell.lv1{background:var(--lv1)}.cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>分裂前后倒排分段边界</h2>
+<div class="sub">一个热桶切成两个，边界处编号整体搬移；<code>perm</code> 必须同时改中心与桶。</div>
+
+<div class="row">
+  <div class="lbl">centroids[] —— 粗量化器中心编号</div>
+  <div class="strip" id="levels"></div>
+</div>
+<div class="row">
+  <div class="lbl">invlists[] —— 每个编号对应的桶（数字为原桶号）</div>
+  <div class="strip" id="offsets"></div>
+</div>
+<div class="row">
+  <div class="lbl">codes[] —— 桶内条目按新编号重新归位</div>
+  <div class="strip" id="neighbors"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：分裂不是把一段数组剪开就完事——中心表多出一行、桶编号整体后移，
+  <code>add_preassigned</code> 还要按新中心把向量重新编码。只换编号不重编码叫置换，叫不了分裂。
+</div>
+
+<script>
+var STEPS = [
+  { title: "起点：三个桶，中间那个是热桶",
+    body: "中心表有 c0、c1、c2 三行；桶 1 聚了 6 条样本，远多于两侧。ntotal 与中心数、桶数三者相等。",
+    sym: "IndexIVF.nlist = 3; invlists.nlist = 3", hot: { levels: [1], offsets: [1], neighbors: [] } },
+  { title: "第 1 步：给热桶生成两个新中心",
+    body: "对热桶样本重新聚类，得到两个中心。索引骨架必须扩容到 4 个中心与 4 个桶——这一步不能靠 set_invlist_range 完成，因为它要求 src->nlist 等于目标区间长度。",
+    sym: "get_invlist_range(index, i0, i1) 导出热桶", hot: { levels: [1, 2], offsets: [], neighbors: [] } },
+  { title: "第 2 步：置换编号，边界处整体搬移",
+    body: "perm[new] = old 是一个真置换。quantizer.permute_entries(perm) 改中心顺序，invlists.permute_invlists(perm) 改桶顺序，两处必须成对，否则热桶会错配到冷中心的编号。",
+    sym: "permute_invlists(index_ivf, perm)", hot: { levels: [2, 3], offsets: [2, 3], neighbors: [2, 3] } },
+  { title: "第 3 步：按新分配回填并重编码",
+    body: "add_preassigned 按新分配号调 add_core，PQ/SQ 码依赖 by_residual 与新中心，必须重算。做完这一步，两个新桶各装 3 条，中心表也扩到 4 行。",
+    sym: "add_preassigned(index_ivf, x, a)", hot: { levels: [3], offsets: [3], neighbors: [0, 1, 2, 3, 4, 5] } }
+];
+
+var LEVELS = ["c0", "c1", "c2", "c3"];
+var OFFSETS = ["桶0", "桶1", "桶2", "桶3"];
+var NEIGHBORS = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+function renderStrip(el, items, kind, hotSet) {
+  el.innerHTML = items.map(function (it, i) {
+    var cls = "cell " + (it.cls || kind);
+    if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot";
+    return '<div class="' + cls + '" title="idx ' + i + '">' + it.text + "</div>";
+  }).join("");
+}
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var hot = s.hot || {};
+  var levelItems = LEVELS.map(function (v, i) {
+    return { text: i < 3 || cur >= 2 ? v : "—", cls: "lv" + (i % 3) };
+  });
+  var offsetItems = OFFSETS.map(function (v, i) {
+    var active = i < 3 || cur >= 2;
+    return { text: active ? v : "—", cls: active ? "lv1" : "empty" };
+  });
+  var neighborItems = NEIGHBORS.map(function (v, i) {
+    return { text: i < 6 ? v : "·", cls: i < 6 ? "lv0" : "empty" };
+  });
+  renderStrip(document.getElementById("levels"), levelItems, "lv0", hot.levels);
+  renderStrip(document.getElementById("offsets"), offsetItems, "lv1", hot.offsets);
+  renderStrip(document.getElementById("neighbors"), neighborItems, "lv0", hot.neighbors);
+  document.getElementById("bar").innerHTML =
+    '<span>nlist = ' + (cur >= 2 ? 4 : 3) + '</span><span>·</span>' +
+    '<span>桶数 = ' + (cur >= 2 ? 4 : 3) + '</span><span>·</span>' +
+    '<span>perm[new] = old</span>';
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  levels: LEVELS, offsets: OFFSETS, neighbors: NEIGHBORS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
