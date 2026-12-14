@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>usearch best-first 扩展轨迹</title>
+<!-- viz: project=usearch feature=best-first-walk
+     source: include/usearch/basic/ram_index.hpp#search_around_
+     kind: trace-path
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次查询实际走了哪些点</h2>
+<div class="sub">每步只展开 frontier 堆顶节点的邻居；新节点按距离插入 results 与 frontier。点「下一步」逐行推进。</div>
+
+<table>
+  <thead>
+    <tr><th>轮</th><th>动作</th><th class="num">节点</th><th class="num">距离</th><th>标记</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>怎么读</b>：<code>pop</code> 是从 frontier 取出最近待扩展点，<code>set+push</code> 是「标记 visited 并按距离插入两个容器」，
+  <code>skip</code> 是已访问或不准入。<code>best.distance &gt; results.top()</code> 一成立，游走立刻收敛——这就是为什么它天然贪心。
+</div>
+
+<script>
+var ROWS = [
+  { r:1, act:"seed", v:3, d:0.21, tag:"new",
+    why:"sample_landmarks_ 抽到的随机种子，先标记 visited 再按距离进入两个容器" },
+  { r:1, act:"seed", v:9, d:0.62, tag:"new",
+    why:"同一批种子中的另一个，种子阶段就落下 visited 标记，展开时不会重复评分" },
+  { r:2, act:"pop", v:3, d:0.21, tag:"best",
+    why:"frontier.top() 是距离最近的 3 号，expand_frontier_ 复制它的邻居表" },
+  { r:2, act:"set+push", v:2, d:0.15, tag:"new",
+    why:"3 号的邻居，比当前最远候选还近，改进 results 并进入 frontier" },
+  { r:2, act:"skip", v:9, d:0.62, tag:"skip",
+    why:"9 号是已标记的种子，visited.contains 命中，直接跳过不重复评分" },
+  { r:3, act:"pop", v:2, d:0.15, tag:"best",
+    why:"现在堆顶是 2 号；展开它，继续按距离优先扩散" },
+  { r:4, act:"stop", v:11, d:0.79, tag:"skip",
+    why:"候选已满 6 个，最远候选 d=0.74；堆顶 11 号 d=0.79 更远，返回 exhausted_k 收敛" }
+];
+var STEPS = [
+  { title:"① 播种阶段：随机种子先进两个容器", upto:2,
+    body:"游走的第一步不是从固定入口，而是从一批随机 landmark 出发。sample_landmarks_ 先预留 visited，抽种子、标记、批量评分，再按距离写进 results 与 frontier。",
+    sym:"sample_landmarks_(query, metric, admission, wanted, cap, context, fold, seeds)" },
+  { title:"② 展开最近的种子 3 号", upto:3,
+    body:"frontier.top() 取最近的 3 号，copy_neighbors_ 在锁内复制它的邻居表，随后 pop。best-first 的「最佳」就是靠每次 pop 后堆自动重排得到的。",
+    sym:"best = context.frontier.top(); copy_neighbors_(best.node_id, context);" },
+  { title:"③ 邻居 2 号改进候选，9 号因已访问被跳过", upto:5,
+    body:"新邻居逐个 push 进度量暂存；已访问的直接跳过。2 号距离 0.15 优于当前最远候选，进入 results 与 frontier。9 号虽是种子但已标记，不再评分。",
+    sym:"if (context.visited.contains(neighbor_id)) continue;" },
+  { title:"④ 展开 2 号，继续贪心扩散", upto:6,
+    body:"rank_round_ 排名后，frontier 堆顶变成 2 号。下一轮展开它——游走始终朝当前最近的方向走，而不是按广度一层层铺开。",
+    sym:"rank_round_(metric, scored_count, expansion_factor, stopping, context, fold);" },
+  { title:"⑤ 候选满，半径收紧", upto:6,
+    body:"results 攒满 6 个后，round_radius_ 把评分半径设为最远候选的距离。此后度量层只要求算出「是否优于 0.74」，可以更早掐断不可能的候选。",
+    sym:"radius = stopping.top().distance" },
+  { title:"⑥ 下一堆顶已不优于最远候选", upto:7,
+    body:"待扩展队列里最近的 11 号距离 0.79，已经比 results 里最远的 0.74 还差。既然连它都进不了前 6，后面的更不可能——停止条件成立。",
+    sym:"if (stopping_full && best.distance > stopping.top().distance) break;" },
+  { title:"⑦ 游走收敛，返回 6 条升序结果", upto:7,
+    body:"results 是升序缓冲，直接就是 Top-6。这一趟的 computed_distances、visited_members 由 telemetry 快照差给出，调用方据此衡量这次游走的代价。",
+    sym:"return {found, status_code_t::success_k};" }
+];
+var cur = 0;
+function $(id){return document.getElementById(id);}
+function render(){
+  var s = STEPS[cur];
+  var body = $("rows"); body.innerHTML = "";
+  for (var i=0;i<ROWS.length;i++){
+    var tr = document.createElement("tr");
+    var r = ROWS[i];
+    if (i < s.upto-1) tr.className = "step-done";
+    else if (i === s.upto-1) tr.className = "step-now";
+    tr.innerHTML = "<td class='num'>"+r.r+"</td><td><span class='tag "+r.tag+"'>"+r.act+"</span></td>"+
+      "<td class='num'>"+r.v+"</td><td class='num'>"+r.d.toFixed(2)+"</td>"+
+      "<td><span class='tag "+r.tag+"'>"+(r.tag==="best"?"堆顶":r.tag==="new"?"新增":r.tag==="skip"?"跳过":"停止")+"</span></td>"+
+      "<td>"+r.why+"</td>";
+    body.appendChild(tr);
+  }
+  $("explain").innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  $("cur").textContent = (cur+1);
+  $("total").textContent = STEPS.length;
+  $("prev").disabled = cur===0;
+  $("next").disabled = cur===STEPS.length-1;
+}
+$("prev").onclick = function(){ if(cur>0){cur--;render();} };
+$("next").onclick = function(){ if(cur<STEPS.length-1){cur++;render();} };
+$("reset").onclick = function(){ cur=0;render(); };
+window.__viz = { steps: STEPS.length, rows: ROWS.length, current: function(){return cur;} };
+render();
+</script>
+</body>
+</html>

@@ -50,6 +50,9 @@ refs:
 **盘点范围**：650 文件 / 41.97 万行；`include/` 94 文件 14.18 万行、`src/` 157 文件 2.12 万行、`test/` 66 文件 3.47 万行、`python/` 16 文件 2.10 万行、`cpp/` 10 文件 5663 行；另有 c/rust/node/java/go/swift 等绑定。源码锚点 `usearch@3.0.0-rc.1`（codeload tarball，无 .git）。
 
 - **v2 新增**：[`f01-basic.md`](f01-basic.md) —— 头文件即库：basic 层只依赖标准库，以及 basic 到 dense 的模态×驻留二维结构
+- **v2 新增**：[`f02-best-first-walk.md`](f02-best-first-walk.md) —— best-first 图游走：results 升序缓冲与 frontier 距离堆双容器、按距离展开与提前停止判据
+- **v2 新增**：[`f03-landmark-seeding.md`](f03-landmark-seeding.md) —— 随机起点、landmark 提示优先与 frontier 饥饿重开（visited 不清零）
+- **v2 新增**：[`f04-neighbor-selector.md`](f04-neighbor-selector.md) —— keep_closest_t 最近优先与 keep_diverse_t 相对邻域剪枝、长边保留与补边
 
 ## 关键取舍
 

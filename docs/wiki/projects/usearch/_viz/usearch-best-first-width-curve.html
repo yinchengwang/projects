@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>usearch best-first 宽度曲线</title>
+<!-- viz: project=usearch feature=best-first-walk
+     source: include/usearch/utilities/types.hpp#default_expansion_factor
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>expansion_factor 与召回、访问节点数</h2>
+<div class="sub">示意曲线：宽度增大时访问节点数近似线性上升，召回在某个宽度后趋平。点「下一步」看各段的取舍。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>召回率 recall@10（示意）</span>
+  <span class="l2"><i></i>computed_distances（示意）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么画这张图</b>：代码只能告诉你 <code>expansion_factor</code> 是候选宽度，<code>computed_distances</code> 会累加。
+  两者放在一起才能看出「涨到多少开始不值」。曲线形状是示意，不是某数据集的实测——真实数值由 telemetry 在你自己的数据上量。
+</div>
+
+<script>
+var XS=[16,32,64,128,256,512];
+var RECALL=[0.71,0.83,0.92,0.965,0.982,0.989];
+var DIST=[210,400,780,1540,3060,6100];
+var STEPS=[
+  { title:"① 默认宽度 = connectivity × 2", body:"connectivity=32 时默认 expansion_factor=64。此时候选 64、每轮展开 ceil(64/32)=2 个节点，是一个平衡的起点。", sym:"default_expansion_factor(32) = 64", mark:2 },
+  { title:"② 收窄到 16：延迟低，召回明显掉", body:"宽度 16 让候选更早满、半径更早收紧、停止判据更早成立，访问节点约 210 次——比默认少 3.7 倍，但召回从 0.92 掉到 0.71。", sym:"search_config_t{.expansion_factor = 16}", mark:0 },
+  { title:"③ 调到 128：召回接近平台，代价翻倍", body:"64→128 召回涨约 4.5 个点，访问节点从 780 涨到 1540。这一段还值；再往上，召回增益越来越小而访问数持续翻倍。", sym:"round_radius_ = results.top().distance", mark:3 },
+  { title:"④ 过了 256 就不值：曲线趋平", body:"256→512 召回只涨不到 1 个点，距离计算却翻倍。宽度越大，frontier 裁剪得越晚，评分半径收紧得越慢——三个效应叠在一起就是这条趋平曲线。", sym:"telemetry.computed_distances - before", mark:5 }
+];
+var W=700,H=300,PAD=44,X0=PAD,X1=W-PAD,Y0=PAD,Y1=H-PAD;
+function sx(i){return X0+(X1-X0)*i/(XS.length-1);}
+function syR(v){return Y1-(Y1-Y0)*(v-0.65)/(1.0-0.65);}
+function syD(v){return Y1-(Y1-Y0)*v/6500;}
+var svg=document.getElementById("plot");
+var NS="http://www.w3.org/2000/svg";
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=0;g<=4;g++){
+    var y=Y0+(Y1-Y0)*g/4;
+    svg.appendChild(el("line",{x1:X0,y1:y,x2:X1,y2:y,"class":"grid"}));
+    svg.appendChild(el("text",{x:X0-6,y:y+3,"class":"axis-lab","text-anchor":"end"},(1-0.35*g/4).toFixed(2)));
+  }
+  svg.appendChild(el("line",{x1:X0,y1:Y0,x2:X0,y2:Y1,"class":"axis"}));
+  svg.appendChild(el("line",{x1:X0,y1:Y1,x2:X1,y2:Y1,"class":"axis"}));
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:sx(i),y:Y1+15,"class":"axis-lab","text-anchor":"middle"},x));});
+  svg.appendChild(el("text",{x:X0-8,y:Y0-12,"class":"axis-lab"},"召回"));
+  svg.appendChild(el("text",{x:X1,y:Y0-12,"class":"axis-lab","text-anchor":"end"},"访问数"));
+  var pr="",pd="";
+  XS.forEach(function(x,i){pr+=(i?" L":"M")+sx(i)+","+syR(RECALL[i]);pd+=(i?" L":"M")+sx(i)+","+syD(DIST[i]);});
+  svg.appendChild(el("path",{d:pr,"class":"line1"}));
+  svg.appendChild(el("path",{d:pd,"class":"line2"}));
+  var m=STEPS[cur].mark;
+  svg.appendChild(el("circle",{cx:sx(m),cy:syR(RECALL[m]),r:5,"class":"marker"}));
+  svg.appendChild(el("circle",{cx:sx(m),cy:syD(DIST[m]),r:5,"class":"marker2"}));
+  svg.appendChild(el("text",{x:sx(m),y:syR(RECALL[m])-10,"class":"marker-lab","text-anchor":"middle"},"recall "+RECALL[m].toFixed(3)));
+  svg.appendChild(el("text",{x:sx(m),y:syD(DIST[m])+16,"class":"marker-lab","text-anchor":"middle",fill:"#c8705c"},"dist "+DIST[m]));
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+var cur=0;
+render();
+window.__viz={steps:STEPS.length,xs:XS,recall:RECALL,dist:DIST,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

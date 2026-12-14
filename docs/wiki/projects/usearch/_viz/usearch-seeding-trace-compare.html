@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>usearch 提示与随机起点轨迹</title>
+<!-- viz: project=usearch feature=landmark-seeding
+     source: include/usearch/basic/ram_index.hpp#sample_landmarks_
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hint:#cfe8de;--rnd:#fdf3e7;--best:#176b55;--skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.hint{background:var(--hint);color:#14513f}
+  .tag.rnd{background:var(--rnd);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>提示起点 vs 默认随机起点</h2>
+<div class="sub">上半段是带 landmark 提示的种子队列，下半段是纯随机。两者之后走完全相同的距离展开与收敛判据。</div>
+
+<table>
+  <thead>
+    <tr><th>来源</th><th>动作</th><th class="num">节点</th><th class="num">距离</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：<code>seeds</code> 非空时先取提示节点，耗尽后才走 <code>uniform_below</code> 随机；
+  两种起点都被标记 visited 并按距离进入 results 与 frontier。<b>提示只改变起点，不改变停止条件</b>。
+</div>
+
+<script>
+var ROWS = [
+  { src:"提示", act:"stage_hints_", v:17, d:null, tag:"hint", why:"提示 key A 解析到节点 17，写进 hinted_ids 首位" },
+  { src:"提示", act:"取 seeds.front", v:17, d:0.31, tag:"hint", why:"提示节点优先评分，标记 visited 后进入两个容器" },
+  { src:"提示", act:"取 seeds.front", v:42, d:0.52, tag:"hint", why:"第二个提示节点；之后 seeds 队列耗尽" },
+  { src:"随机", act:"uniform_below", v:8,  d:0.14, tag:"rnd", why:"seed 用尽，改由 splitmix64_t 抽样；8 号恰是最近起点" },
+  { src:"随机", act:"环形探测", v:17, d:null, tag:"skip", why:"抽到已访问的 17 号，环形向前探测跳过" },
+  { src:"收敛", act:"pop", v:8, d:0.14, tag:"best", why:"后续展开与判据与纯随机起点完全相同；提示并未钉住最终结果" }
+];
+var STEPS = [
+  { title:"① 提示解析：key → 节点 ID", upto:1, body:"stage_hints_ 用 key_map_.find_each 把提示 key 解析成节点，按提示顺序压进 hinted_ids，并在 hinted_held 记命中位。", sym:"key_map_.find_each(hints[hint], watermark, callback)" },
+  { title:"② 提示节点先评分", upto:2, body:"sample_landmarks_ 发现 seeds 非空，先取 17 号。它在评分前就被标记 visited，展开阶段不会重复评分。", sym:"if (!seeds.empty()) { draw = seeds.front(); seeds = seeds.subspan(1); }" },
+  { title:"③ 第二个提示，seeds 耗尽", upto:3, body:"42 号也走提示分支。两个提示取完后，seeds 为空，循环从此转入随机分支。", sym:"draw = seeds.front();" },
+  { title:"④ 随机补齐：splitmix64_t 抽样", upto:4, body:"uniform_below 把随机生成器输出映射到采样区间，抽到 8 号——它比两个提示都近，成为新的堆顶。", sym:"uniform_below<node_id_t>{span}(context.random_generator)" },
+  { title:"⑤ 已访问的随机落点被环形跳过", upto:5, body:"抽到 17 号时 visited.contains 命中，draw 环形向前探测到下一个未访问 ID。抽样保持确定性且不在热点上打转。", sym:"while (visited.contains(draw)) draw = draw + 1 == bound ? first : draw + 1;" },
+  { title:"⑥ 收敛判据与起点无关", upto:6, body:"无论起点来自提示还是随机，之后都是同一套 best-first 展开与 round_radius_ 停止判据。提示只是「先手」，不是结果约束。", sym:"if (stopping_full && best.distance > stopping.top().distance) return exhausted_k;" }
+];
+var cur=0;
+function $(id){return document.getElementById(id);}
+function render(){
+  var s=STEPS[cur], body=$("rows"); body.innerHTML="";
+  ROWS.forEach(function(r,i){
+    var tr=document.createElement("tr");
+    if(i<s.upto-1) tr.className="step-done"; else if(i===s.upto-1) tr.className="step-now";
+    tr.innerHTML="<td>"+r.src+"</td><td><span class='tag "+r.tag+"'>"+r.act+"</span></td>"+
+      "<td class='num'>"+r.v+"</td><td class='num'>"+(r.d===null?"—":r.d.toFixed(2))+"</td><td>"+r.why+"</td>";
+    body.appendChild(tr);
+  });
+  $("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  $("cur").textContent=cur+1; $("total").textContent=STEPS.length;
+  $("prev").disabled=cur===0; $("next").disabled=cur===STEPS.length-1;
+}
+$("prev").onclick=function(){if(cur>0){cur--;render();}};
+$("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+$("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS.length,rows:ROWS.length,current:function(){return cur;}};
+</script>
+</body>
+</html>

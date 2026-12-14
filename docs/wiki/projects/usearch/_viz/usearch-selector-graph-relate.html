@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>usearch 多样性剪枝前后邻居分布</title>
+<!-- viz: project=usearch feature=neighbor-selector
+     source: include/usearch/basic/ram_index.hpp#keep_diverse_t
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --query:#f3b8ac;--query-line:#d0604f;--kept:#cfe8de;--kept-line:#4f9d78;
+    --dropped:#e8e5e2;--dropped-line:#9aaba7;--edge:#8aa8a2;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:360px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-line.kept{stroke:var(--kept-line);stroke-width:2}
+  .edge-line.dropped{stroke:var(--dropped-line);stroke-width:1;stroke-dasharray:3 3}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .controls{display:flex;gap:9px;margin-top:11px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>keep_diverse_t 剪枝前后：谁留下、谁被挡住</h2>
+<div class="sub">中心红色是被插入的新节点（查询）；绿色是保留的邻居，灰色虚线是被遮挡丢弃的候选。点节点看判据。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span>看它为什么被保留或丢弃。</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="note">
+  <b>判据</b>：候选只有在「到查询的距离 &lt; 到每个已保留邻居的距离」时才保留。
+  被丢的候选都躲在已留邻居身后——从那个邻居可达，不必单独连边。<b>长边因此被保住</b>。
+</div>
+
+<script>
+var W=680,H=370;
+var NODES=[
+  {id:"q", label:"新节点 Q", sub:"被插入", x:300,y:158,w:84,h:48,kind:"query",
+   detail:{title:"新节点 Q",meta:"incoming value / query",lines:["所有候选按到 Q 的距离升序排好","selector 决定把哪些候选连成 Q 的邻居"]}},
+  {id:"n2",label:"2 号 d=0.10",sub:"最近",x:96,y:40,w:104,h:42,kind:"kept",
+   detail:{title:"2 号 — 保留",meta:"d(query)=0.10",lines:["第一个候选，没有已保留邻居能遮挡它","直接选中，并把它的值设为度量查询去筛后续候选"]}},
+  {id:"n5",label:"5 号 d=0.14",sub:"被遮挡",x:250,y:24,w:110,h:42,kind:"dropped",
+   detail:{title:"5 号 — 丢弃",meta:"d(query)=0.14 · d(2)=0.12",lines:["到已留邻居 2 的距离 0.12 < 到 Q 的 0.14","离 2 比离 Q 还近，从 2 可达","nearest_kept[5] < d(5) 成立，永不重新考虑"]}},
+  {id:"n1",label:"1 号 d=0.19",sub:"保留",x:470,y:52,w:104,h:42,kind:"kept",
+   detail:{title:"1 号 — 保留",meta:"d(query)=0.19",lines:["到 2 的距离 0.25 > 到 Q 的 0.19","2 挡不住它，选中并成为新的筛选源"]}},
+  {id:"n8",label:"8 号 d=0.24",sub:"被遮挡",x:556,y:150,w:104,h:42,kind:"dropped",
+   detail:{title:"8 号 — 丢弃",meta:"d(query)=0.24 · d(1)=0.15",lines:["到已留邻居 1 的距离比到 Q 更近","被 1 遮挡"]}},
+  {id:"n11",label:"11 号 d=0.71",sub:"长边·保留",x:506,y:282,w:112,h:42,kind:"kept",
+   detail:{title:"11 号 — 保留（长边）",meta:"d(query)=0.71",lines:["到所有已留邻居的距离都 > 0.71","没有邻居能遮挡它，作为跨簇长边保住","keep_closest_t 会把它丢掉——这是两种策略的核心差别"]}}
+];
+var EDGES=[
+  {from:"q",to:"n2",label:"0.10 · 保留",kind:"kept"},
+  {from:"q",to:"n5",label:"0.14 · 遮挡",kind:"dropped"},
+  {from:"q",to:"n1",label:"0.19 · 保留",kind:"kept"},
+  {from:"q",to:"n8",label:"0.24 · 遮挡",kind:"dropped"},
+  {from:"q",to:"n11",label:"0.71 · 长边",kind:"kept"}
+];
+var STEPS=[
+  {title:"① 候选就位：按到 Q 的距离升序", visible:["n2","n5","n1","n8","n11"], active:"",
+   body:"search_around_ 找出候选填进 results，按距离升序。此时还没有任何已保留邻居，nearest_kept 的初值就是各候选到 Q 的距离。",
+   sym:"context.results: [2(0.10),5(0.14),1(0.19),8(0.24),11(0.71)]"},
+  {title:"② 保留最近的 2 号", visible:["n2","n5","n1","n8","n11"], active:"n2",
+   body:"第一个候选没有遮挡者，直接保留。随后 metric.reset(published_value_of(candidate)) 把 2 号的值设为查询，用它给后续候选评分。",
+   sym:"selected.push_back_reserved(candidate)"},
+  {title:"③ 5 号和 8 号被已留邻居遮挡", visible:["n2","n5","n1","n8","n11"], active:"n5",
+   body:"5 号到 2 号的距离 0.12 < 到 Q 的 0.14，被 2 挡住；8 号到 1 号比到 Q 近，被 1 挡住。nearest_kept 取最小值、单调下降，被拒者永不翻身。",
+   sym:"if (nearest_kept[position] < candidate.distance) continue;"},
+  {title:"④ 远处 11 号作为长边保住", visible:["n2","n5","n1","n8","n11"], active:"n11",
+   body:"11 号到任何已留邻居都比 0.71 远，无人能挡，于是作为连接远端簇的长边保留。keep_closest_t 在这个输入下会取 [2,5,1,8]，长边 11 被丢。",
+   sym:"keep_diverse_t 保连通 · keep_closest_t 保精度"}
+];
+var canvas=document.getElementById("canvas"), svg=null, NS="http://www.w3.org/2000/svg", cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function render(){
+  if(!svg){svg=el("svg",{viewBox:"0 0 "+W+" "+H,width:"100%"});canvas.appendChild(svg);}
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e){
+    var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var x1=a.x+a.w/2,y1=a.y+a.h/2,x2=b.x+b.w/2,y2=b.y+b.h/2;
+    svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":"edge-line "+e.kind}));
+    svg.appendChild(el("text",{x:(x1+x2)/2,y:(y1+y2)/2-4,"class":"edge-label","text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){
+    if(n.id!=="q"&&s.visible.indexOf(n.id)<0)return;
+    var fill=n.kind==="query"?"#f8e3dd":n.kind==="kept"?"var(--kept)":"var(--dropped)";
+    var stroke=n.kind==="query"?"var(--query-line)":n.kind==="kept"?"var(--kept-line)":"var(--dropped-line)";
+    var g=el("g",{});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,fill:fill,stroke:stroke,"stroke-width":n.id===s.active?3:1.6,"class":"node-rect"}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+18,"class":"node-label","text-anchor":"middle"},n.label));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+33,"class":"node-sub","text-anchor":"middle"},n.sub));
+    g.addEventListener("click",function(){
+      document.getElementById("detail").innerHTML='<div class="k">'+n.detail.title+'</div><div>'+n.detail.lines.join("<br>")+'</div><div class="meta">'+n.detail.meta+'</div>';
+    });
+    svg.appendChild(g);
+  });
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("detail").innerHTML='<div class="k">'+s.title+'</div><div>'+s.body+'</div><div class="meta">'+s.sym+'</div>';
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,current:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

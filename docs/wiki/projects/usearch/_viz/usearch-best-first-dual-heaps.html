@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>usearch best-first 双堆状态</title>
+<!-- viz: project=usearch feature=best-first-walk
+     source: include/usearch/basic/ram_index.hpp#traversal_context
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--front:#fdf3e7;--frontline:#d9b98a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:58px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot .d{font-size:9px;color:#7b8f8b}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.front{background:var(--front);border-color:var(--frontline)}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>results 有序缓冲 与 frontier 距离优先堆</h2>
+<div class="sub">两个容器装着同一批节点，却一个按距离升序、一个按距离优先出队。点「下一步」看它们如何一起推进。</div>
+
+<div class="panel">
+  <div class="hd"><b>results</b><span>sorted_buffer / closer_t · cap = expansion_factor（示例 6） · top() = 最远候选</span></div>
+  <div class="slots" id="res"></div>
+  <div class="meter" id="resMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>frontier</b><span>max_heap_dary&lt;8&gt; / further_t · top() = 最近的待扩展点</span></div>
+  <div class="slots" id="front"></div>
+  <div class="meter" id="frontMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么方向相反</b>：<code>results.top()</code> 是「第 k 名」的阈值，要踢掉最远的；<code>frontier.top()</code> 是下一步要展开的最近节点，要优先出队。
+  两者共用一批 ID，却用 <code>closer_t</code> 与 <code>further_t</code> 两个相反比较器，各自 <code>top()</code> 都是 O(1)。
+</div>
+
+<script>
+var CAP = 6;
+function R(id,d,hot,top){return {id:id,d:d,hot:!!hot,top:!!top};}
+var STEPS = [
+  { title:"① 播种：随机种子先占满 results",
+    res:[R(3,0.21,false,false),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,false),R(12,0.88,false,true)],
+    front:[R(3,0.21,false,true),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,false),R(12,0.88,false,false)],
+    body:"sample_landmarks_ 抽 6 个种子，按距离升序写进 results（top 是 12，距离 0.88），同一批也压进 frontier。此刻两个容器装的是完全相同的节点。",
+    sym:"results.insert(scored, expansion_factor); frontier.insert(scored);" },
+  { title:"② 展开堆顶 3 号，发现邻居 2 号",
+    res:[R(2,0.15,true,false),R(3,0.21,false,false),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,true)],
+    front:[R(2,0.15,true,true),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,false)],
+    body:"frontier.top() 是 3 号（0.21），expand_frontier_ 展开它，发现邻居 2 号距离 0.15。2 号改进了候选，挤掉原来的最远者 12 号，同时进入 frontier 成为新的堆顶。",
+    sym:"best = frontier.top(); expand_frontier_(best); results.insert(scored, cap);" },
+  { title:"③ results 满，radius 收紧到 0.74",
+    res:[R(2,0.15,false,false),R(3,0.21,false,false),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,true)],
+    front:[R(2,0.15,false,true),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,false)],
+    body:"results 已攒满 6 个，round_radius_ 把本轮评分半径设为 results.top()=0.74。比 0.74 更远的候选在度量层就能被掐断，不必算精确距离。",
+    sym:"round_radius_() { return stopping.size()==cap ? stopping.top().distance : infinity; }" },
+  { title:"④ erase_below 裁掉比阈值更远的待扩展点",
+    res:[R(2,0.15,false,false),R(3,0.21,false,false),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,true)],
+    front:[R(2,0.15,false,true),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,false)],
+    body:"frontier 里若有距离大于 0.74 的节点，rank_round_ 会在腾位时调用 erase_below(results.top()) 把它们一次清掉。留下来的都是还有机会改进候选的节点。",
+    sym:"frontier.erase_below(results.top());" },
+  { title:"⑤ 停止：堆顶 0.79 > 最远候选 0.74",
+    res:[R(2,0.15,false,false),R(3,0.21,false,false),R(7,0.38,false,false),R(1,0.45,false,false),R(9,0.62,false,false),R(4,0.74,false,true)],
+    front:[R(11,0.79,true,true),R(15,0.83,false,false)],
+    body:"下一步要展开的最近节点 11 号距离 0.79，已经比 results 里最远的 4 号（0.74）还差。既然连最近的待扩展点都进不了前 6，其余更不用看——expand_frontier_ 返回 exhausted_k，游走收敛。",
+    sym:"if (stopping_full && best.distance > stopping.top().distance) return exhausted_k;" }
+];
+var cur = 0;
+function $(id){return document.getElementById(id);}
+function renderSlots(el, arr, cap, isFront){
+  el.innerHTML = "";
+  var shown = arr.slice();
+  while(shown.length < cap) shown.push(null);
+  for (var i=0;i<shown.length;i++){
+    var d = document.createElement("div");
+    var s = shown[i];
+    var cls = "slot";
+    if (!s) cls += " empty";
+    else {
+      if (isFront) cls += " front";
+      if (s.hot) cls += " hot";
+      if (s.top) cls += " top";
+    }
+    d.className = cls;
+    d.innerHTML = s ? ('<span class="id">'+s.id+'</span><span class="d">d='+s.d.toFixed(2)+'</span>')
+                    : '<span class="id">·</span><span class="d">空</span>';
+    el.appendChild(d);
+  }
+}
+function render(){
+  var s = STEPS[cur];
+  renderSlots($("res"), s.res, CAP, false);
+  renderSlots($("front"), s.front, 6, true);
+  $("resMeter").textContent = "results.size = " + s.res.length + " / " + CAP + " · top = " + (s.res.length ? s.res[s.res.length-1].d.toFixed(2) : "—");
+  $("frontMeter").textContent = "frontier.size = " + s.front.length + " · top(distance 最近) = " + (s.front.length ? s.front[0].d.toFixed(2) : "—");
+  $("explain").innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  $("cur").textContent = (cur+1);
+  $("total").textContent = STEPS.length;
+  $("prev").disabled = cur===0;
+  $("next").disabled = cur===STEPS.length-1;
+}
+$("prev").onclick = function(){ if(cur>0){cur--;render();} };
+$("next").onclick = function(){ if(cur<STEPS.length-1){cur++;render();} };
+$("reset").onclick = function(){ cur=0;render(); };
+window.__viz = { steps: STEPS.length, current: function(){return cur;} };
+render();
+</script>
+</body>
+</html>
