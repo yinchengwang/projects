@@ -58,6 +58,12 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f06-payload-clear.md`](f06-payload-clear.md) —— DeletePayload 按名摘键与 ClearPayload 全清的粒度差别、索引回收顺序与 null 索引接管
 - **v2 新增**：[`f07-overwrite-payload.md`](f07-overwrite-payload.md) —— OverwritePayload 整份换 payload 不合并旧字段、全量刷新索引与向量不动的边界
 
+- **v2 新增**：[`f08-retrieve-count.md`](f08-retrieve-count.md) —— Retrieve 按 id 经行号直取、跨段版本去重与 Count 的 exact 精确/近似双路径
+
+- **v2 新增**：[`f09-vector-params-diff.md`](f09-vector-params-diff.md) —— VectorParamsDiff 的 Option 字段逐项覆盖与 ConfigMismatchOptimizer 后台重建收敛
+
+- **v2 新增**：[`f10-batch-point-ops.md`](f10-batch-point-ops.md) —— 批量点操作一条 WAL 记录的粒度、32 点分块 Apply 与按操作号回放记账
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

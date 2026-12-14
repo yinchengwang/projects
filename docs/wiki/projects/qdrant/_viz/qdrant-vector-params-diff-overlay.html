@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Diff 字段逐项覆盖基准配置</title>
+<!-- viz: project=qdrant feature=vector-params-diff
+     source: lib/collection/src/operations/config_diff.rs#update
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--old:#eef1f0;--new:#c3e3d6;--skip:#fdf3e7;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 8px;text-align:left}
+  th{background:var(--paper);font-size:10.5px;color:#3c5250}
+  td.sym{font-family:Consolas,monospace;color:#5d716e}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  .cell-new{background:var(--new);color:#14513f;font-weight:700}
+  .cell-old{background:var(--old)}
+  .cell-skip{background:var(--skip);color:#7a5a2a}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>VectorParamsDiff 逐字段覆盖基准配置</h2>
+<div class="sub">逐步切换：看每个字段是「继承旧值」还是「被 diff 顶替」。</div>
+<table>
+  <thead><tr><th>字段</th><th>基准配置（旧）</th><th>diff 给出</th><th>合并结果</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FIELDS=[
+  {f:"m",old:16,d:"32",merged:32,cls:"new",why:"diff 给了 Some(32)，顶替旧值 16"},
+  {f:"ef_construct",old:100,d:"None",merged:100,cls:"old",why:"diff 是 None，走 or(self.ef_construct) 继承旧值"},
+  {f:"full_scan_threshold",old:10,d:"None",merged:10,cls:"old",why:"未指定即不动"},
+  {f:"memory",old:"cached",d:"None",merged:"cached",cls:"old",why:"未指定即不动"},
+  {f:"quantization_config",old:"None",d:"Scalar",merged:"Scalar",cls:"new",why:"量化配置整份替换，不是逐字段合并"}
+];
+var CUT=[1,2,3,4,5];
+var STEPS=[
+  {title:"① m 被顶替",body:"请求只写 hnsw_config.m=32。m 是 None 之外唯一被给定的字段，合并时 unwrap_or 取到新值 32。",sym:"m: m.unwrap_or(self.m)"},
+  {title:"② ef_construct 继承",body:"HnswConfigDiff 的其余九个字段反序列化成 None。or(self.ef_construct) 取旧值 100——这就是「未给字段继承旧值」。",sym:"ef_construct: ef_construct.or(self.ef_construct)"},
+  {title:"③ 阈值与内存继承",body:"full_scan_threshold、memory 等字段同理不动。只有显式给定的字段才出现在新配置里。",sym:"full_scan_threshold: full_scan_threshold.unwrap_or(self.full_scan_threshold)"},
+  {title:"④ 量化整份替换",body:"quantization_config 与 HNSW 不同：它是整份替换，Scalar/Product/Binary/Turbo/Disabled 五选一，Disabled 映射成 None 即关闭。",sym:"QuantizationConfigDiff::Scalar(s) => Some(QuantizationConfig::Scalar(s))"},
+  {title:"⑤ 合并完成并落盘",body:"CollectionParams::update_vectors_from_diff 逐字段合并后 config.save 落盘。此时配置已变，段物理结构还没变——等后台优化器收敛。",sym:"config.save(&self.path)?"}
+];
+var cur=0;
+function render(){
+  var cut=STEPS[cur].cut;
+  document.getElementById("rows").innerHTML=FIELDS.slice(0,cut).map(function(f,i){
+    var cls=i===cut-1?"step-now":"";
+    return '<tr class="'+cls+'"><td class="sym">'+f.f+'</td><td>'+f.old+'</td><td>'+f.d+'</td><td class="cell-'+f.cls+'">'+f.merged+'</td></tr>';
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

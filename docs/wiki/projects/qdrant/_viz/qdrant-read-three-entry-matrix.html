@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三种读入口的路径矩阵</title>
+<!-- viz: project=qdrant feature=retrieve-count
+     source: lib/shard/src/count.rs#CountRequestInternal
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55;--yes:#c3e3d6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:6px 8px;text-align:center}
+  th{background:var(--paper);font-size:10.5px;color:#3c5250}
+  td.rowh{text-align:left;font-weight:700;color:#123f39;background:#f7faf9}
+  td.on{background:var(--yes);font-weight:700}
+  td.off{color:#b7c3c0}
+  td.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>Retrieve / Count / Search 三条读路的路径矩阵</h2>
+<div class="sub">逐列高亮：每一步点亮一条读入口，看它在各行是否依赖该能力。</div>
+<table>
+  <thead><tr><th>能力维度</th><th id="h-retrieve">Retrieve</th><th id="h-count">Count(exact)</th><th id="h-search">Search</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var DIMS=[
+  {k:"按外部 id 定位行号",r:[1,0,0]},
+  {k:"读向量字节",r:[1,0,1]},
+  {k:"读 payload",r:[1,1,1]},
+  {k:"计算向量距离",r:[0,0,1]},
+  {k:"走 HNSW 图 / 全扫描",r:[0,0,1]},
+  {k:"跨段去重手段",r:["版本","BTreeSet","TopK合并"]},
+  {k:"限流成本键",r:["id 数","过滤成本","搜索数"]}
+];
+var COLS=["retrieve","count","search"];
+var STEPS=[
+  {col:"retrieve",title:"Retrieve：按 id 直取",body:"经 PointRequestInternal 下发 id 列表，段内 resolve_external_ids 转内部行号，retrieve_resolved 按行取向量与 payload。不计算距离、不碰图；跨段靠 point_versions 取高版本去重。",sym:"retrieve_blocking → retrieve_over → retrieve_resolved"},
+  {col:"count",title:"Count：逐点计数",body:"exact=true 时 read_filtered 遍历各段命中集合，flatten 收进 BTreeSet 再取 len。它复用过滤条件校验，但不取向量、不算距离；去重靠集合语义。",sym:"count → read_filtered → BTreeSet.len()"},
+  {col:"search",title:"Search：近邻搜索",body:"唯一会计算向量距离并走 HNSW 图或全扫描的路径。它维护候选集与 TopK，跨段靠分数合并——与 Retrieve 的版本去重、Count 的集合去重都不同。",sym:"search → RawScorer → 候选集/TopK"}
+];
+var cur=0;
+function render(){
+  var active=COLS[cur];
+  document.getElementById("rows").innerHTML=DIMS.map(function(d,i){
+    return '<tr><td class="rowh">'+d.k+'</td>'+COLS.map(function(c,j){
+      var cls=j===COLS.indexOf(active)?"hot":"";
+      var v=d.r[j];
+      if(v===1){cls+=" on";v="●";}
+      else if(v===0){cls+=" off";v="—";}
+      else {cls+=" on";}
+      return '<td class="'+cls+'">'+v+'</td>';
+    }).join("")+'</tr>';
+  }).join("");
+  COLS.forEach(function(c,j){
+    var el=document.getElementById("h-"+c);
+    el.style.color=j===COLS.indexOf(active)?"#d0604f":"#3c5250";
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

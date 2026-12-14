@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>新配置触发优化器重建的推进</title>
+<!-- viz: project=qdrant feature=vector-params-diff
+     source: lib/shard/src/optimizers/config_mismatch_optimizer.rs#has_config_mismatch
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--slot:#eef4f2;--used:#c3e3d6;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .stage{display:flex;gap:5px;margin-bottom:10px;flex-wrap:wrap}
+  .box{min-width:118px;border:1px solid var(--line);border-radius:7px;background:var(--slot);padding:6px 9px;font-size:10.5px;position:relative}
+  .box b{display:block;font-size:11px;color:#123f39}
+  .box .s{color:#8a9a98;font-family:Consolas,monospace;font-size:9px}
+  .box.done{background:var(--used)}
+  .box.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .box .arrow{color:#9bb0ac}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>新配置下发后优化器按需重建索引的推进</h2>
+<div class="sub">逐步点亮：从配置落盘到物理收敛，中间隔着一次后台换段。</div>
+<div class="stage" id="stage"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var BOXES=[
+  {t:"配置落盘",s:"config.save()"},
+  {t:"重建优化器",s:"recreate_optimizers"},
+  {t:"扫描段",s:"plan_optimizations"},
+  {t:"比对 mismatch",s:"has_config_mismatch"},
+  {t:"建新段",s:"planner.plan()"},
+  {t:"原子换段",s:"ProxySegment"}
+];
+var STEPS=[
+  {title:"① 配置写入",body:"diff 合并后 config.save 把新配置写到磁盘查询与段物理结构都还没变。",sym:"config.save(&self.path)?"},
+  {title:"② 重建优化器集合",body:"recreate_optimizers_background 用新配置重建优化器，让 ConfigMismatchOptimizer 看到新的目标参数。",sym:"recreate_optimizers_background()"},
+  {title:"③ 规划优化",body:"plan_optimizations 遍历 planner.remaining() 里的每个段，准备逐一比对。",sym:"planner.remaining().iter()"},
+  {title:"④ 发现不一致",body:"has_config_mismatch 比较段内生效配置与目标配置：HNSW 参数、量化、内存放置等。mismatch_requires_rebuild 判定是否需要重建。",sym:"effective_hnsw.mismatch_requires_rebuild(&target_hnsw)"},
+  {title:"⑤ 建新段",body:"有 mismatch 的段按向量字节数从大到小排序，逐个交给规划器重建——新图或新量化码在这时生成。",sym:"sorted_by_key(Reverse(vector_size)) → planner.plan(vec![segment_id])"},
+  {title:"⑥ 换段收敛",body:"优化期间写入由 ProxySegment 承接，新段就绪后原子替换。至此段生效配置与新配置一致，物理收敛完成。",sym:"ProxySegment → 原子替换"}
+];
+var cur=0;
+function render(){
+  var step=cur;
+  document.getElementById("stage").innerHTML=BOXES.map(function(b,i){
+    var cls="box"+(i<step?" done":"")+(i===step?" hot":"");
+    return '<div class="'+cls+'"><b>'+b.t+'</b><span class="s">'+b.s+'</span></div>';
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

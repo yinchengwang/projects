@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>批内逐点应用与统一版本戳时间轴</title>
+<!-- viz: project=qdrant feature=batch-point-ops
+     source: lib/shard/src/update/points/upsert.rs#upsert_points_impl
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--t1:#c3e3d6;--t2:#a8d5c3;--wait:#eef4f2;--ver:#fdf3e7;--lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.ver{fill:var(--ver);stroke:#d9b98a}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>100 点批次的 Apply 时间轴：分块写入、块间让锁、版本最后统一</h2>
+<div class="sub">切换步骤看四个 32 点分块如何依次写入，以及版本戳何时统一抬高。</div>
+<svg id="gantt" viewBox="0 0 720 270"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>斜纹块 = 块间释放段锁（读请求可插入）</b>，<b>黄色块 = 版本戳 =1 统一盖章</b>。批里所有点共用 op_num=1，读路径不会看到半批状态。</div>
+<script>
+var LANES=[
+  {name:"chunk 1 (32点)",tasks:[{s:0,e:4,label:"写段",cls:"t1"},{s:4,e:5,label:"让锁",cls:"wait"}]},
+  {name:"chunk 2 (32点)",tasks:[{s:5,e:9,label:"写段",cls:"t2"},{s:9,e:10,label:"让锁",cls:"wait"}]},
+  {name:"chunk 3 (32点)",tasks:[{s:10,e:14,label:"写段",cls:"t1"},{s:14,e:15,label:"让锁",cls:"wait"}]},
+  {name:"chunk 4 (4点)",tasks:[{s:15,e:17,label:"写段",cls:"t2"}]},
+  {name:"version",tasks:[{s:17,e:20,label:"op_num=1 统一盖章",cls:"ver"}]}
+];
+var STEPS=[
+  {title:"① 第一块写入",body:"for ids_chunk in ids.chunks(32)：第一块 32 个点定位行号、写向量与 payload。持锁时间只覆盖这一块。",sym:"for ids_chunk in ids.chunks(UPDATE_OP_CHUNK_SIZE)"},
+  {title:"② 块间释放锁",body:"每块之间释放段锁，读请求能插进来——切块的目的就是避免大批写入把读饿死。",sym:"// avoid locking segments for too long"},
+  {title:"③ 四块依次写完",body:"100 点切成 32+32+32+4 四块，依次应用。物理写入不是同一瞬间，但四块都用同一个版本号。",sym:"chunks(32) → 4 个批次"},
+  {title:"④ 统一版本戳",body:"整批用 op_num=1 盖章。读路径按版本去重时，批里所有点表现为一致的状态——不会看到半批写入。",sym:"version_tracker.set_payload(Some(op_num))"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gantt"),cur=0;
+var PAD={l:96,r:20,t:24,b:30},W=720,H=270,TMAX=21;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function tx(t){return PAD.l+t/TMAX*(W-PAD.l-PAD.r);}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],laneH=(H-PAD.t-PAD.b)/LANES.length;
+  for(var t=0;t<=TMAX;t+=2){svg.appendChild(el("line",{x1:tx(t),y1:PAD.t,x2:tx(t),y2:H-PAD.b,"class":"grid"}));svg.appendChild(el("text",{x:tx(t),y:H-PAD.b+12,"class":"axis-lab","text-anchor":"middle"},String(t)));}
+  LANES.forEach(function(lane,li){
+    var y=PAD.t+li*laneH;
+    svg.appendChild(el("text",{x:6,y:y+laneH/2+3,"class":"lane-lab"},lane.name));
+    lane.tasks.forEach(function(task,ti){
+      var hot=(s.hot&&(s.hot[li]||[]).indexOf(ti)>=0)||li===cur;
+      var x=tx(task.s),w=Math.max(2,tx(task.e)-tx(task.s));
+      svg.appendChild(el("rect",{x:x,y:y+4,width:w,height:laneH-10,rx:3,"class":"task "+task.cls+(hot?" hot":"")}));
+      if(w>30)svg.appendChild(el("text",{x:x+3,y:y+laneH/2+3,"class":"task-lab"},task.label));
+    });
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

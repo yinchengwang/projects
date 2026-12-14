@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一批点在 WAL 里的段落布局</title>
+<!-- viz: project=qdrant feature=batch-point-ops
+     source: lib/collection/src/wal_delta.rs#lock_and_write
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--batch:#c3e3d6;--del:#f8e3dd;--idx:#fdf3e7;--hot:#d0604f;--accent:#176b55;--gap:#f0f4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;min-height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1.2 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap;padding:2px}
+  .cell.batch{background:var(--batch)}
+  .cell.del{background:var(--del);color:#8a3a28}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一批点在 WAL 里的段落布局：一条记录装整批，不同操作各占一条</h2>
+<div class="sub">切换步骤逐条点亮 WAL 记录。记录 #1 把 100 个点打包在一条里，记录 #2 是独立的删除操作。</div>
+<div class="row">
+  <div class="lbl">op_num[] —— 每条 WAL 记录的序号（一条 = 一次操作）</div>
+  <div class="strip" id="opnums"></div>
+</div>
+<div class="row">
+  <div class="lbl">record[] —— 记录载荷（整批点 / 删除 id 集）</div>
+  <div class="strip" id="records"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：批里 100 个点都在记录 #1 这一条里，共用 op_num=1；删除是记录 #2，独立操作号。崩溃恢复按记录重演——粒度是整个操作，不是单个点。</div>
+<script>
+var OPS=[{n:"#1",t:"1",kind:"batch"},{n:"#2",t:"2",kind:"del"},{n:"#3",t:"3",kind:"batch"}];
+var RECS=[
+  {txt:"UpsertPoints: 100 点（整批一条）",cls:"batch"},
+  {txt:"DeletePoints: ids=[7,19]",cls:"del"},
+  {txt:"UpsertPoints: 32 点",cls:"batch"}
+];
+var STEPS=[
+  {title:"① 提交批量 upsert",body:"一次 UpsertPoints 提交 100 个点。它们被包进一个 PointOperations::UpsertPoints 变体，WalRawRecord::new 把整个操作序列化成一条记录。",sym:"WalRawRecord::new(operation)"},
+  {title:"② 拿到操作号",body:"wal.write(&record) 返回 op_num=1。批里 100 个点共用这一个版本号，没有各自的记录。",sym:"let (op_num, wal_lock) = wal_lock.write(&record)?"},
+  {title:"③ 删除是独立记录",body:"DeletePoints 是 PointOperations 的另一个变体，单独占记录 #2、操作号 =2。它与前面的 upsert 按提交顺序落盘。",sym:"CollectionUpdateOperations::PointOperation(PointOperations::DeletePoints{..})"},
+  {title:"④ 崩溃恢复按条重演",body:"load_from_wal 按序读回 #1、#2、#3，replay 用相同的 apply 重演每条操作。要么整批 100 点都在，要么都不在——这就是按操作回放的原子性边界。",sym:"CollectionUpdater::replay(op_num, operation, ..., replay=true)"}
+];
+var cur=0;
+function render(){
+  var cut=cur+1;
+  document.getElementById("opnums").innerHTML=OPS.slice(0,cut).map(function(o,i){
+    return '<div class="cell idx'+(i===cut-1?" hot":"")+'">'+o.n+'</div>';
+  }).join("");
+  document.getElementById("records").innerHTML=RECS.slice(0,cut).map(function(r,i){
+    return '<div class="cell '+r.cls+(i===cut-1?" hot":"")+'">'+r.txt+'</div>';
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
