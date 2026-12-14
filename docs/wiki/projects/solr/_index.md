@@ -61,6 +61,11 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 - **v2 新增**：[`f03-index-schema-load-validate.md`](f03-index-schema-load-validate.md) —— IndexSchema 先类型后字段的加载与校验
 
 - **v2 新增**：[`f04-schema-field-type-binding.md`](f04-schema-field-type-binding.md) —— SchemaField 类型引用与 createField 行为
+- **v2 新增**：[`f05-fieldtype-analyzer-trio.md`](f05-fieldtype-analyzer-trio.md) —— FieldType 索引/查询/多词项三套分析器的分路径取用
+
+- **v2 新增**：[`f06-copyfield-doc-build.md`](f06-copyfield-doc-build.md) —— 建 Document 阶段的字段复制：多对一汇聚与目标分析器
+
+- **v2 新增**：[`f07-dynamic-field-wildcard.md`](f07-dynamic-field-wildcard.md) —— 动态字段按模式长度降序匹配与现场生成缓存
 
 ## 关键取舍
 
