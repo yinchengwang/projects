@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>索引到 segment 的层级（OpenSearch）</title>
+<!-- viz: project=opensearch feature=immutable-segment
+     source: server/src/main/java/org/opensearch/index/engine/Engine.java#getSegmentInfo
+     source: server/src/main/java/org/opensearch/index/shard/IndexShard.java#publishMergedSegment
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);transition:all .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}.layer.dim{opacity:.4}
+  .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .name{font-size:11.5px;font-weight:700;color:#123f39}.desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}.bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}.bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}.detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>索引 → segment → Lucene 段的层级</h2>
+<div class="sub">点任一模块看职责。核心分层：<code>IndexShard</code> 管许可，<code>InternalEngine</code> 管刷新与提交，合并策略管重写，<code>Store</code> 管提交点读回。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows"><span>↑ 调用向下层</span><span>↓ 段集合向上回流</span></div>
+<div class="detail" id="detail"></div>
+<div class="note"><b>关键点</b>：<code>search</code> 与 <code>committed</code> 是两个正交标记，一个段可以可搜未提交，也可以已提交但当前 reader 未加载。</div>
+<script>
+var LAYERS=[
+ {tag:"L3",name:"分片门面",desc:"来源与操作许可",boxes:[
+  {id:"shard",label:"IndexShard",sub:"applyIndexOperationOnPrimary",title:"IndexShard",meta:"L3 · 分片级写入口",body:"接收主/副本/恢复三种来源的写操作，做版本与许可检查后交给引擎；合并完成后通过 publishMergedSegment 把新段发布给段复制路径。",sym:"IndexShard.applyIndexOperationOnPrimary"}]},
+ {tag:"L2",name:"引擎",desc:"可见性与提交点",boxes:[
+  {id:"engine",label:"InternalEngine",sub:"indexIntoLucene / refresh / flush",title:"InternalEngine",meta:"L2 · 把操作翻译成 Lucene 文档",body:"indexIntoLucene 追加文档到内存缓冲，refresh 刷段并换 reader，flush 写提交点。段不可变让这三条路径互不干扰。",sym:"InternalEngine.refresh"},
+  {id:"view",label:"Engine.getSegmentInfo",sub:"Segment 视图对齐",title:"Engine.getSegmentInfo",meta:"L2 · 合并两份视图",body:"遍历外部与内部 reader 的叶子，再与 lastCommittedSegmentInfos 关联，给每个段标上 search/committed、删除计数与 generation。",sym:"Engine.getSegmentInfo"}]},
+ {tag:"L1",name:"合并与发布",desc:"何时重写、如何预热",boxes:[
+  {id:"merge",label:"OpenSearchTieredMergePolicy",sub:"findForcedMerges",title:"合并策略",meta:"L1 · 挑出待合并段",body:"按段大小、层数与删除比例挑待合并段；OnGoingMerge 记录进行中的合并，让运行期状态可查。",sym:"OpenSearchTieredMergePolicy.findForcedMerges"},
+  {id:"warm",label:"MergedSegmentWarmer",sub:"warm / shouldWarm",title:"MergedSegmentWarmer",meta:"L1 · 发布前预热",body:"在 mergeMiddle 阶段按开关与大小阈值判断是否预热；失败只记 warn，合并照常。成功后由 IndexShard 发布。",sym:"MergedSegmentWarmer.warm"}]},
+ {tag:"L0",name:"提交点与文件",desc:"哪些文件有效、何时回收",boxes:[
+  {id:"del",label:"CombinedDeletionPolicy",sub:"safeCommit / lastCommit",title:"CombinedDeletionPolicy",meta:"L0 · 提交点回收",body:"onCommit 时重算 lastCommit 与 safeCommit；有快照或安全提交引用的段文件不能删。",sym:"CombinedDeletionPolicy.onCommit"},
+  {id:"store",label:"Store",sub:"readLastCommittedSegmentsInfo",title:"Store",meta:"L0 · 从提交点读回段集合",body:"从 segments_N 读回当前有效的段集合与每个段的文件元数据，供重启恢复与校验使用。",sym:"Store.readLastCommittedSegmentsInfo"}]}
+];
+var boxes={};LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;})});
+var cur=null,wrap=document.getElementById("layers"),detail=document.getElementById("detail");
+function render(){wrap.innerHTML=LAYERS.map(function(L){var hot=L.boxes.some(function(b){return b.id===cur;});var dim=cur&&!hot;
+ return '<div class="layer '+L.tag+(hot?' hot':'')+(dim?' dim':'')+'"><div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span></div><div class="boxes">'+L.boxes.map(function(b){return '<span class="bx'+(b.id===cur?' hot':'')+'" data-id="'+b.id+'">'+b.label+'<span class="sm">'+b.sub+'</span></span>';}).join('')+'</div></div>';}).join('');
+ wrap.querySelectorAll(".bx").forEach(function(el){el.addEventListener("click",function(){cur=el.dataset.id;render();show();});});
+}
+function show(){if(!cur){detail.innerHTML='<div class="empty">点上方任一模块</div>';return;}var b=boxes[cur];
+ detail.innerHTML='<div class="title">'+b.title+'</div><div class="sym">'+b.meta+'</div><div class="body">'+b.body+'</div><div class="sym">'+b.sym+'</div>';}
+render();show();
+window.__viz={layers:LAYERS,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

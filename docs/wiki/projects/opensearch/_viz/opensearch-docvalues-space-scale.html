@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>倒排与 DocValues 空间占比（OpenSearch）</title>
+<!-- viz: project=opensearch feature=docvalues-columnar
+     source: server/src/main/java/org/opensearch/index/mapper/NumberFieldMapper.java#createFields
+     source: server/src/main/java/org/opensearch/index/codec/PerFieldMappingPostingFormatCodec.java#getDocValuesFormatForField
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--special:#e5d9f2;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:72px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .18s ease;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}.seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.special{background:var(--special)}.seg.grow{outline:2px solid #d98b3f;outline-offset:-2px;z-index:2}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}.stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}.stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}.legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}.sw.head{background:var(--head)}.sw.slot{background:var(--slot)}.sw.data{background:var(--data)}.sw.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}.sw.special{background:var(--special)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一字段的两份额外存储</h2>
+<div class="sub">倒排表与 doc values 各占一份；切换「doc_values 开关」看空间与能力的取舍。数值是示意，真实字节由 Lucene codec 决定。</div>
+<div class="toolbar"><label for="dv">doc_values</label><select id="dv"><option value="on">开启（默认）</option><option value="off">关闭</option></select>
+<label for="fields">字段数</label><select id="fields"><option value="1">1 个字段</option><option value="4" selected>4 个字段</option><option value="8">8 个字段</option></select>
+<button id="reset">复位</button></div>
+<div class="track" id="track"></div>
+<div class="stats" id="stats"></div>
+<div class="legend"><span><i class="sw head"></i>倒排表</span><span><i class="sw data"></i>DocValues 列</span><span><i class="sw special"></i>字典（字符串列）</span><span><i class="sw free"></i>其他段文件</span></div>
+<div class="note"><b>取舍</b>：关掉 doc values 省一份空间，但排序与聚合不可用；<b>数值仅为示意</b>，OpenSearch 不定义这些字节布局，由 Lucene 的 <code>Lucene90DocValuesFormat</code> 决定。</div>
+<script>
+var state={dv:"on",fields:4},track=document.getElementById("track"),stats=document.getElementById("stats");
+function render(){
+ var n=state.fields,post=n*30,dv=state.dv==="on"?n*22:0,dict=state.dv==="on"?n*6:0,other=100-post-dv-dict;
+ var segs=[{cls:"head",label:"倒排表",num:post+"%",v:post},{cls:"data",label:"DocValues",num:dv+"%",v:dv},{cls:"special",label:"字典",num:dict+"%",v:dict},{cls:"free",label:"其他",num:other+"%",v:other}];
+ track.innerHTML=segs.map(function(s){var pct=Math.max(1,s.v);return '<div class="seg '+s.cls+(s.cls==="data"&&state.dv==="on"?" grow":"")+'" style="flex:0 0 '+pct+'%" title="'+s.label+'"><span class="lbl">'+s.label+'</span><span class="num">'+s.num+'</span></div>';}).join("");
+ var total=post+dv+dict;
+ stats.innerHTML='<div class="stat"><b>'+n+'</b><span>字段数</span></div>'+
+  '<div class="stat"><b>'+post+'%</b><span>倒排表（示意）</span></div>'+
+  '<div class="stat '+(dv?"":"warn")+'"><b>'+dv+'%</b><span>DocValues 列</span></div>'+
+  '<div class="stat"><b>'+(state.dv==="on"?"可用":"不可用")+'</b><span>排序 / 聚合</span></div>';
+}
+document.getElementById("dv").addEventListener("change",function(){state.dv=this.value;render();});
+document.getElementById("fields").addEventListener("change",function(){state.fields=parseInt(this.value,10);render();});
+document.getElementById("reset").addEventListener("click",function(){state={dv:"on",fields:4};document.getElementById("dv").value="on";document.getElementById("fields").value="4";render();});
+render();window.__viz={state:state,set:function(dv,n){state.dv=dv;state.fields=n;document.getElementById("dv").value=dv;document.getElementById("fields").value=String(n);render();},get:function(){return state;}};
+</script>
+</body>
+</html>

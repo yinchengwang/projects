@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DocValues 按文档号排列的列布局（OpenSearch）</title>
+<!-- viz: project=opensearch feature=docvalues-columnar
+     source: server/src/main/java/org/opensearch/index/mapper/NumberFieldMapper.java#createFields
+     source: server/src/main/java/org/opensearch/index/fielddata/LeafFieldData.java#getBytesValues
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--field:#cfe8de;--field-alt:#b8dcce;--ud:#fdf3e7;--ud-line:#d9b98a;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;color:#8a9a98;padding-left:2px;line-height:17px}
+  .row{margin-bottom:8px}.lbl{font-size:10px;color:#5d716e;margin-bottom:2px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:40px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden}
+  .cell{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font:9.5px/1.2 Consolas,monospace;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;white-space:nowrap;cursor:pointer}
+  .cell:last-child{border-right:0}.cell.hot{background:var(--hot);color:#fff;font-weight:700}
+  .cell.idx{background:#fdf3e7;color:#7a5a2a}.cell.ord{background:#dcebe4}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>DocValues：文档号即下标的列布局</h2>
+<div class="sub">点「下一步」看同一字段的三份数据怎样分工：文档号、倒排词项、列值。点任一格看细节。</div>
+<div class="row"><div class="lbl">docId[] —— 段内文档号（列的下标）</div><div class="strip" id="docids"></div></div>
+<div class="row"><div class="lbl">values[] —— 数值列（排序编码后的值）</div><div class="strip" id="values"></div></div>
+<div class="row"><div class="lbl">ord[] —— 字符串列（字典序编号，另存字典）</div><div class="strip" id="ords"></div></div>
+<div class="detail" id="detail"><span class="k">选一格或按「下一步」</span></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="note"><b>关键点</b>：doc values 在写入期落盘，读取时 <code>advanceExact(doc)</code> 定位；倒排表答「哪些文档」，doc values 答「这些文档的值」，两者各有自己的文件。</div>
+<script>
+var DOCIDS=[0,1,2,3,4,5,6,7],VALUES=[120,95,130,88,120,105,140,95],ORDS=[3,1,4,0,3,2,5,1];
+var STEPS=[
+ {title:"文档号是列的下标",body:"段内文档号 0..7 顺序排列，每个位置对应一个文档。doc values 不存文档号本身，读取时靠 advanceExact(doc) 直接定位到该位置。",sym:"advanceExact(docId)",hot:[0,1,2]},
+ {title:"数值列：排序编码后的值",body:"response_time 的整数值直接存列里；浮点会先转成可比较的 sortable int/long。列按文档号排列，不按值排序——排序发生在读取端。",sym:"SortedNumericDocValuesField",hot:[2,3,4]},
+ {title:"字符串列存 ord 不是原文",body:"keyword 字段的每行值是字典序编号（ord），字典单独存一份。比较器按整数 ord 比较，lookupOrd 才还原成 BytesRef。",sym:"SortedSetDocValuesField / lookupOrd",hot:[1,2,3]},
+ {title:"多值：一个文档号多个值",body:"一个文档可写多个值，列在同一文档号下追加多个编码值；docValueCount 给出个数，MultiValueMode 决定比较时取 MIN/MAX/SUM 哪个。",sym:"docValueCount() / MultiValueMode.MIN",hot:[0,4,5]},
+ {title:"格式化在输出边界",body:"列里存可比较编码，DocValueFormat.format(long) 在结果输出时才转成用户看到的值。日期字段把同一个 long 格式化成时间字符串。",sym:"DocValueFormat.format(long)",hot:[6,7]}
+];
+var cur=0;
+function renderStrip(el,items,hot){el.innerHTML=items.map(function(v,i){return '<div class="cell '+(hot&&hot.indexOf(i)>=0?'hot':'')+'" title="doc '+DOCIDS[i]+'">'+v+'</div>';}).join('');}
+function render(){var s=STEPS[cur];renderStrip(document.getElementById("docids"),DOCIDS,null);renderStrip(document.getElementById("values"),VALUES,s.hot);renderStrip(document.getElementById("ords"),ORDS,s.hot);
+ document.getElementById("detail").innerHTML='<div class="k">'+s.title+'</div><div>'+s.body+'</div><div class="meta">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={docids:DOCIDS,values:VALUES,ords:ORDS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

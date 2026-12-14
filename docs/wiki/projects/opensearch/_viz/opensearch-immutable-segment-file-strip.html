@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段内逻辑文件分段（OpenSearch）</title>
+<!-- viz: project=opensearch feature=immutable-segment
+     source: server/src/main/java/org/opensearch/index/engine/Engine.java#getSegmentInfo
+     source: server/src/main/java/org/opensearch/index/store/Store.java#getSegmentMetadataMap
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;--idx:#fdf3e7;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.f0{background:var(--lv0)}.cell.f1{background:var(--lv1)}.cell.f2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.gap{background:var(--gap);color:#9bb0aa}.cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一个段内部的逻辑文件分段</h2>
+<div class="sub">每段一组文件，彼此不共享；文件内容一旦写出不再改写。点「下一步」看不同访问模式各自落在哪一类文件。</div>
+<div class="row"><div class="lbl">segment _0 —— 逻辑文件（按访问模式分段）</div><div class="strip" id="files"></div></div>
+<div class="row"><div class="lbl">generation / 段名 —— 提交点引用单位</div><div class="strip" id="gens"></div></div>
+<div class="bar" id="bar"></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>边界</b>：这里展示的是逻辑文件类别，不是 Lucene 的真实字节布局；具体编码由 Lucene codec 决定，不在 OpenSearch 仓内。</div>
+<script>
+var FILES=[
+ {t:"倒排表",c:"f0",n:"词项→文档号，服务 term 查询"},
+ {t:"DocValues",c:"f1",n:"按文档号排列的列，服务排序聚合"},
+ {t:"Stored Fields",c:"f2",n:"原始 _source 取回"},
+ {t:"Norms",c:"f0",n:"字段长度归一化因子，服务评分"},
+ {t:"删除标记",c:"f1",n:"逻辑删除的文档号，独立文件"}
+];
+var GENS=[{t:"_0",c:"idx"},{t:"_1",c:"gap"},{t:"_2",c:"gap"}];
+var STEPS=[
+ {title:"段是一组独占文件",body:"倒排、doc values、stored fields、norms、删除标记各有自己的文件；这些文件由该段独占，不跨段共享。Engine.getSegmentInfo 把段的删除计数与文档数汇总呈现。",sym:"SegmentCommitInfo → Segment",hot:[0,1,2,3,4]},
+ {title:"倒排表只服务词项查询",body:"词项字典与文档号列表写在一起，term 查询按词项找文档；它不保存原始正文，也不负责排序。",sym:"PostingsFormat / TermsEnum",hot:[0]},
+ {title:"DocValues 是另一份列式数据",body:"同一字段的值按文档号排列成列，排序与聚合直接读它，不必从倒排表逐文档取值。它与倒排表并存，空间上各占一份。",sym:"DocValuesFormat",hot:[1]},
+ {title:"删除与合并才改变文件集合",body:"删除只在独立文件里记文档号；合并把若干段整体重写成新段 _2，老文件随后才能被删除策略回收。",sym:"CombinedDeletionPolicy.onCommit",hot:[4]}
+];
+var cur=0;
+function strip(el,items,hot){el.innerHTML=items.map(function(it,i){return '<div class="cell '+it.c+(hot&&hot.indexOf(i)>=0?' hot':'')+'" title="'+it.n+'">'+it.t+'</div>';}).join('');}
+function render(){var s=STEPS[cur];strip(document.getElementById("files"),FILES,s.hot);strip(document.getElementById("gens"),GENS,cur===3?[0,2]:[0]);
+ document.getElementById("bar").innerHTML='<span>5 类逻辑文件</span><span>·</span><span>generation 递增</span><span>·</span><span>合并把 _0/_1 重写为 _2</span>';
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={files:FILES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
