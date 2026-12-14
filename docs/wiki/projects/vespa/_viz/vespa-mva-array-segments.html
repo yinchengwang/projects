@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多值属性分段布局</title>
+<!-- viz: project=vespa feature=multi-value-attribute
+     source: searchlib/src/vespa/searchlib/attribute/multi_value_mapping.h#MultiValueMapping
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --idx:#fdf3e7;--idxline:#d9b98a;--seg:#c3e3d6;--seg2:#a8d5c3;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .idx-strip{height:34px}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.seg{background:var(--seg)}
+  .cell.seg2{background:var(--seg2)}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .wcell{display:flex;flex-direction:column;align-items:center;justify-content:center}
+  .wcell .w{font-size:8px;color:#7a4a3a}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>多值属性：每文档一段，段内值 + 权重成对排布</h2>
+<div class="sub"><code>_indices</code> 按 docid 指向 <code>ArrayStore</code> 里的一个 <code>EntryRef</code>；段内元素是 <code>WeightedValue&lt;T&gt;(_v, _w)</code>。点「下一步」看一次按权重筛选如何只在目标文档段内遍历。</div>
+
+<div class="row">
+  <div class="lbl">_indices[docid] —— 每篇文档一个引用</div>
+  <div class="strip idx-strip" id="indices"></div>
+</div>
+<div class="row">
+  <div class="lbl">_mvMapping store —— 所有文档的段挤在一个连续数组里</div>
+  <div class="strip" id="store"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：docid=7 的段是 <code>[(sports,9),(news,3),(ai,7)]</code>。按权重阈值筛成员时，<code>IWeightedSetReadView&lt;T&gt;::get_values(7)</code> 只返回这一段 span，不会读 docid=1 或 3 的段。<code>getWeight(doc,idx)</code> 越界返回 1。</div>
+
+<script>
+var DOCS = [
+  { id: 1, vals: [["book",5]],            ref: "ref-A" },
+  { id: 3, vals: [["ai",2],["dev",8]],    ref: "ref-B" },
+  { id: 7, vals: [["sports",9],["news",3],["ai",7]], ref: "ref-C" }
+];
+var FLAT = [];
+DOCS.forEach(function(d, di) {
+  d.vals.forEach(function(v, vi) {
+    FLAT.push({ doc: d.id, v: v[0], w: v[1], cls: di === 2 ? "seg2" : "seg" });
+  });
+});
+var STEPS = [
+  { title: "先看 _indices：docid 只存一个引用",
+    body: "每篇文档在 _indices 里只有一项，指向 ArrayStore 里的 EntryRef。docid=7 指向 ref-C；这篇文档有几个成员，_indices 里记录不了，要看 ref 指向的段长度。",
+    sym: "get(uint32_t docId) → _store.get(acquire_entry_ref(docId))", hotIdx: [2], hotStore: [] },
+  { title: "段内每个元素是 值 + 权重",
+    body: "ref-C 指向的段是 [(sports,9),(news,3),(ai,7)]，每个 WeightedValue<T> 把 _v 与 int32_t _w 排在一起。get_weight(WeightedValue<T>) 返回 value.weight()；对裸值返回 1。",
+    sym: "WeightedValue<T>(T v, int32_t w)", hotIdx: [2], hotStore: [2,3,4] },
+  { title: "阈值筛成员只遍历目标段",
+    body: "假设阈值是 5：读视图取 get_values(7) 得到 docid=7 的 span，逐成员比较 weight 与 5，sports(9) 与 ai(7) 命中，news(3) 被挡掉。docid=1 与 3 的段根本不在 span 里，不需要读。",
+    sym: "IWeightedSetReadView<T>::get_values(docid)", hotIdx: [2], hotStore: [2,3,4] },
+  { title: "改一个权重要重写整段",
+    body: "把 news 的权重从 3 改成 6：写入侧先把旧段读进 hash map，改完再整段物化写回 store。虽然值变了，但只影响 docid=7 这一段，其他文档的段不动——写放大被限制在单文档内。",
+    sym: "apply_attribute_changes_to_wset()", hotIdx: [2], hotStore: [2,3,4] }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var idxEl = document.getElementById("indices");
+  idxEl.innerHTML = DOCS.map(function(d, i) {
+    var hot = s.hotIdx.indexOf(i) >= 0 ? " hot" : "";
+    return '<div class="cell idx' + hot + '" title="docid ' + d.id + '">' + d.ref + "</div>";
+  }).join("");
+  var storeEl = document.getElementById("store");
+  storeEl.innerHTML = FLAT.map(function(e, i) {
+    var hot = s.hotStore.indexOf(i) >= 0 ? " hot" : "";
+    return '<div class="cell ' + e.cls + hot + '" title="docid ' + e.doc + '"><span class="wcell">' +
+      '<span>' + e.v + '</span><span class="w">w=' + e.w + '</span></span></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+function step(i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }
+document.getElementById("prev").addEventListener("click", function () { step(cur - 1); });
+document.getElementById("next").addEventListener("click", function () { step(cur + 1); });
+document.getElementById("reset").addEventListener("click", function () { step(0); });
+render();
+window.__viz = { docs: DOCS, flat: FLAT, steps: STEPS, set: step, get: function () { return cur; } };
+</script>
+</body>
+</html>

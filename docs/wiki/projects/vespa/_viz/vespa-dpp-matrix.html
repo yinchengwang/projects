@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>处理器覆盖矩阵</title>
+<!-- viz: project=vespa feature=derived-processor-pipeline
+     source: config-model/src/main/java/com/yahoo/schema/processing/Processing.java#processors
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:10.5px}
+  th,td{border:1px solid var(--line);padding:5px 4px;text-align:center}
+  .rowh{text-align:left;background:#f2f7f5;font-size:10px;white-space:nowrap}
+  .colh{font-size:9px;background:#f2f7f5;white-space:nowrap}
+  .col-hot{background:#d8ecdf;color:#123f39}
+  .row-hot{background:rgba(216,236,223,.5)}
+  .cov{color:var(--accent);font-weight:700}
+  .none{color:#c8705c;font-weight:700}
+  .cell-hot{outline:2px solid #d0604f;outline-offset:-2px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>处理器与检查对象的覆盖矩阵</h2>
+<div class="sub">行是几类典型处理器，列是声明对象。钩表示该类处理器会读或改这一列；空表示不覆盖。没有任何处理器覆盖的声明就是盲区。</div>
+<table id="grid"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：矩阵只读地映射「哪类处理器管哪类声明」，不是源码里的正式表。<code>IntegerIndex2Attribute</code> 管数值字段的 indexing 脚本，<code>IndexingValidation</code> 管脚本的类型与冲突，<code>RankProfileValidator</code> 管 rank profile 的互斥参数——未被覆盖的组合在部署期不会被任何处理器检查。</div>
+<script>
+var COLS=["indexing脚本","属性表","rank profile","字段类型","summary字段","内置field set"];
+var ROWS=["IntegerIndex2Attribute","IndexingInputs","AttributeProperties","IndexingValidation","RankProfileValidator","BuiltInFieldSets"];
+var COV=[
+  [1,0,0,1,0,0],
+  [1,1,0,0,0,0],
+  [0,1,0,0,0,0],
+  [1,0,0,1,0,0],
+  [0,0,1,0,0,0],
+  [0,0,0,0,1,1]
+];
+var STEPS=[
+  {row:0,col:0,title:"变换型：数值字段 indexing 脚本",body:"IntegerIndex2Attribute 只看数值字段的 indexing 脚本，把 IndexExpression 换成 AttributeExpression；它不碰属性表本身，也不读 rank profile。",sym:"field.getDataType().getPrimitiveType() instanceof NumericDataType"},
+  {row:2,col:1,title:"校验型：属性是否被创建",body:"AttributeProperties 只读属性表（field.getAttributes()），检查每个属性是否被某条 indexing 语句创建。它不检查脚本语法，也不看 rank profile——那由别的处理器管。",sym:"attributeCreated(field, attribute.getName())"},
+  {row:3,col:0,title:"校验型：脚本类型与冲突赋值",body:"IndexingValidation 解析 indexing 脚本的每个 statement，向同一个输出字段赋冲突值时抛 VerificationException；它不管属性是否被创建，那是 AttributeProperties 的职责。",sym:"Attempting to assign conflicting values to field"},
+  {row:4,col:2,title:"盲区示例：没被覆盖的组合不会被检查",body:"矩阵里空格代表该类处理器不读不写那一列。一个声明若恰好落在所有处理器的空格交叉处，它在部署期不会被校验——只能靠后续派生阶段或运行期暴露。从这个角度看，覆盖矩阵是排查「为什么这个错没被拦住」的第一张图。",sym:"processors() // 顺序写死在 List<ProcessorFactory> 中"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var head='<thead><tr><th></th>'+COLS.map(function(c,j){return'<th class="colh'+(s.col===j?" col-hot":"")+'">'+c+'</th>';}).join('')+'</tr></thead>';
+  var body='<tbody>'+ROWS.map(function(r,i){
+    var rc=s.row===i?' class="row-hot"':'';
+    var cells=COLS.map(function(_,j){
+      var hot=(i===s.row&&j===s.col)?' cell-hot':'';
+      return'<td class="'+(COV[i][j]?'cov':'none')+hot+'">'+(COV[i][j]?'✓':'·')+'</td>';
+    }).join('');
+    return'<tr'+rc+'><th class="rowh">'+r+'</th>'+cells+'</tr>';
+  }).join('')+'</tbody>';
+  document.getElementById("grid").innerHTML=head+body;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={cols:COLS,rows:ROWS,cov:COV,steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>

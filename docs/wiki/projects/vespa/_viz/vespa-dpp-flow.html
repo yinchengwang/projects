@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>校验与变换两条路径</title>
+<!-- viz: project=vespa feature=derived-processor-pipeline
+     source: config-model/src/main/java/com/yahoo/schema/processing/Processor.java#Processor
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node2:#f0d9a8;--node3:#f8e3dd;--accent:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--node);stroke:#7fae9e;stroke-width:1.3;rx:7}
+  .node.transform rect{fill:var(--node2);stroke:#c9a15f}
+  .node.check rect{fill:#d8ecdf;stroke:#7fae9e}
+  .node.fail rect{fill:var(--node3);stroke:#c8705c}
+  .node text{font-size:11px;fill:#173d37;font-weight:600}
+  .node .subtxt{font-size:9px;fill:#5d716e;font-weight:400}
+  .node.hot rect{stroke:var(--hot);stroke-width:2.6}
+  .node.dim{opacity:.35}
+  .edge{stroke:#8aa8a2;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9.5px;fill:#456863}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>校验型处理器与变换型处理器的两条路径</h2>
+<div class="sub">两类处理器都继承 <code>Processor</code>、共用同一个可变 <code>Schema</code>。变换改状态，校验读状态——校验排在变换之后才看得到最终形态。</div>
+<svg id="flow" viewBox="0 0 720 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>IndexingInputs</code> 是混合型——先补缺省输入（变换），再验证输入存在（校验）。若把验证挪到补齐之前，自动补上的输入会被误报为「字段不存在」。</div>
+<script>
+var NODES=[
+  {id:"in",x:280,y:16,w:160,h:38,text:"Processor.process(validate, documentsOnly)",sub:"共享同一个 Schema",kind:""},
+  {id:"int2",x:70,y:90,w:200,h:48,text:"变换型 IntegerIndex2Attribute",sub:"改 indexing 脚本",kind:"transform"},
+  {id:"idxin",x:450,y:90,w:200,h:48,text:"混合型 IndexingInputs",sub:"先补后验",kind:"transform"},
+  {id:"attrp",x:70,y:190,w:200,h:48,text:"校验型 AttributeProperties",sub:"只读：属性是否被创建",kind:"check"},
+  {id:"valid",x:450,y:190,w:200,h:48,text:"校验型 IndexingValidation",sub:"只读：类型与冲突赋值",kind:"check"},
+  {id:"fail",x:280,y:285,w:160,h:42,text:"fail() → 整条管线停住",sub:"stream forEach 中断",kind:"fail"}
+];
+var EDGES=[
+  {from:"in",to:"int2",label:"改",step:1},
+  {from:"in",to:"idxin",label:"补+验",step:2},
+  {from:"int2",to:"attrp",label:"之后校验",step:3},
+  {from:"idxin",to:"valid",label:"之后校验",step:3},
+  {from:"attrp",to:"fail",label:"validate && !created",step:4},
+  {from:"valid",to:"fail",label:"VerificationException",step:4}
+];
+var STEPS=[
+  {node:"in",title:"所有处理器共用一个基类",body:"Processor 持有 schema、deployLogger、rankProfileRegistry、queryProfiles。process 由子类实现，validate 与 documentsOnly 控制强度。",sym:"abstract void process(boolean validate, boolean documentsOnly)"},
+  {node:"int2",title:"变换型：只改不查",body:"IntegerIndex2Attribute 用 MyVisitor 收集已有 attribute 名，再用 MyConverter 把 IndexExpression 换成 AttributeExpression，setIndexingScript 写回。它从不抛异常，只 warn。",sym:"new AttributeExpression(indexName)"},
+  {node:"idxin",title:"混合型：先补后验",body:"IndexingInputs 先 DefaultToCurrentField 补缺省输入，再 EnsureInputExpression 补必要输入，最后 VerifyInputExpression 检查字段存在。三步顺序不能倒。",sym:"new InputExpression(field.getName())"},
+  {node:"attrp",title:"校验型：只查不改，但必须排在变换之后",body:"AttributeProperties 遍历 field.getAttributes()，看属性是否真被 indexing 语句创建。它依赖前面的处理器先把属性建出来——提前就会假阳性。",sym:"if (validate && !created) throw …"},
+  {node:"fail",title:"fail 输出：异常即终止",body:"IndexingValidation 捕获 VerificationException 后 fail；AttributeProperties 直接抛 IllegalArgumentException。三者都可经 deployLogger 写 warning/info，但只有 fail 会中断整条管线。",sym:"fail(schema, field, msg) → IllegalArgumentException"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var hotNode=STEPS[cur].node;
+  EDGES.forEach(function(e){
+    var g=edgeGeom(nodeById(e.from),nodeById(e.to));
+    var hot=e.step===cur;
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"text-anchor":"middle","class":"edge-lab"},e.label));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"node "+n.kind+(n.id===hotNode?" hot":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+19,"text-anchor":"middle"},n.text));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+35,"text-anchor":"middle","class":"subtxt"},n.sub));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>

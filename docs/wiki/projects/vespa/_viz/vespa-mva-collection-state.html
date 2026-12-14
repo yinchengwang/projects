@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一篇文档的多值集合状态</title>
+<!-- viz: project=vespa feature=multi-value-attribute
+     source: searchlib/src/vespa/searchcommon/attribute/multivalue.h#WeightedValue
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:78px;height:44px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+    font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot .w{color:#7a4a3a}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:#f8faf9;color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.drop{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd;opacity:.5}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>docid=7 的多值集合此刻的成员与权重</h2>
+<div class="sub">值是身份、权重是附加属性：<code>WeightedValue&lt;T&gt;::operator==</code> 只比 <code>_v</code>。按阈值筛时逐成员比 <code>weight()</code>。</div>
+
+<div class="panel">
+  <div class="hd"><b>段里的成员（值, 权重）</b><span>_mvMapping.get(7)</span></div>
+  <div class="slots" id="members"></div>
+  <div class="meter" id="meter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：权重经 <code>applyWeightChange</code> 改完后，整段被重新物化写回。改权重要重写整段，但只重写这一篇文档的段。</div>
+<script>
+var MEMBERS = [{v:"sports",w:9},{v:"news",w:3},{v:"ai",w:7}];
+var STEPS = [
+  { title:"此刻的三个成员", body:"docid=7 的段里有三个 WeightedValue<T>：sports(9)、news(3)、ai(7)。值与权重一一对应，成员身份由值决定，权重只是附加的整数。", hot:[], cls:[] },
+  { title:"阈值 5：筛掉低权重成员", body:"逐成员取 weight() 与阈值 5 比较：sports(9) 与 ai(7) 命中，news(3) 被挡掉。IWeightedSetReadView<T>::get_values(7) 只返回这段，不扫别的文档。", hot:[0,2], cls:[0,2] },
+  { title:"更新 news 权重 3 → 6", body:"写入侧把旧段读进 hash map {sports:9, news:3, ai:7}，MULWEIGHT 命中 news，applyWeightChange 算 3*2=6，map 变成 {sports:9, news:6, ai:7}。", hot:[1], cls:[1] },
+  { title:"整段物化写回，段内顺序按哈希", body:"for_each 把 map 重新变成段，每个元素经 ValueBuilder<WeightedValue<T>>::build(value, weight) 构造。段内顺序不保证与插入顺序一致；若 removeIfZero() 为真且权重变 0，该成员会被删掉。", hot:[], cls:[] }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("members").innerHTML=MEMBERS.map(function(m,i){
+    var c=s.cls.indexOf(i)>=0?" hot":"";
+    return '<div class="slot used'+c+'"><span class="id">'+m.v+'</span><span class="w">w='+m.w+'</span></div>';
+  }).join("");
+  document.getElementById("meter").textContent="命中阈值 5 的成员数：" + (cur===1?2:3) + " / 3";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={members:MEMBERS,steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>

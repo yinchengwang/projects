@@ -74,6 +74,12 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f16-attribute-type.md`](f16-attribute-type.md) —— Attribute 的类型/多值声明、单值与多值存储对比及配置期校验分叉
 
+- **v2 新增**：[`f17-multi-value-attribute.md`](f17-multi-value-attribute.md) —— 多值属性按文档分段的值+权重布局、权重阈值过滤与改权重整段重算
+
+- **v2 新增**：[`f18-derived-processor-pipeline.md`](f18-derived-processor-pipeline.md) —— 处理器固定顺序、共享可变 Schema、校验排变换之后与异常即终止的管线语义
+
+- **v2 新增**：[`f19-hnsw-index-params.md`](f19-hnsw-index-params.md) —— 三项图参数的可选声明、overrideFrom 默认继承与留空/设零之别，以及 Java 到 C++ 的传递链
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。
