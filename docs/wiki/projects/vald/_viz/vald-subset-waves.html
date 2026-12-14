@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两波广播时间轴</title>
+<!-- viz: project=vald feature=search-subset-fallback
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#executeSearchBroadcast
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--t4:#6fb69a;--wait:#eef4f2;
+    --lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+  .task.t3{fill:var(--t3)}.task.t4{fill:var(--t4)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.lock{fill:var(--lock);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两波广播：首波 8 个 + 补波 4 个（12 agent / 5 副本）</h2>
+<div class="sub">时间轴显示首波 READ 与补波 READ_PRIMARY 的先后。两段在环形地址上首尾相接、不重复，所以同一 agent 不会被问两次。</div>
+
+<svg id="gantt" viewBox="0 0 720 320"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>斜纹块 = 空闲/等待</b>，<b>橙色 = 被高亮的当前动作</b>。补波起点 = (off + count) % len(addrs)，
+  因此和首波地址窗口正好拼成一个完整环。
+</div>
+
+<script>
+// 12 个 agent 分成两条泳道展示：首波 8 个（3..10），补波 4 个（11,0,1,2）
+var LANES = [
+  { name: "addr 3..10", tasks: [
+      { s: 0, e: 2, label: "prepare", cls: "t1" },
+      { s: 2, e: 9, label: "wave1 READ", cls: "t2" },
+      { s: 9, e: 11, label: "idle", cls: "wait" } ] },
+  { name: "addr 11,0,1,2", tasks: [
+      { s: 0, e: 9, label: "idle (not asked)", cls: "wait" },
+      { s: 9, e: 14, label: "wave2 READ_PRIMARY", cls: "t3" } ] },
+  { name: "aggregator", tasks: [
+      { s: 2, e: 9, label: "Send ×8", cls: "t4" },
+      { s: 9, e: 14, label: "Send ×4", cls: "t4" } ] },
+  { name: "fallback check", tasks: [
+      { s: 9, e: 9.6, label: "decide", cls: "lock" } ] }
+];
+
+var STEPS = [
+  { title: "① 起点：算出首波窗口",
+    body: "searchSubsetCount 给出 subsetCount = 12 - 5 + 1 = 8。NextRotateOffset(12) 给出环形起点 off=3，于是首波覆盖 addr 3..10，剩下 11,0,1,2 先不打。",
+    sym: "offset = s.gateway.NextRotateOffset(len(addrs))",
+    hot: { 0: [0], 1: [0], 2: [], 3: [] } },
+  { title: "② 首波 READ 广播 8 次 RPC",
+    body: "BroadCastSlice 用 READ 类型向 addr 3..10 并发广播。每个回调把局部 Top-fnum 送进同一个 Aggregator，fastReached 累加；其余四个地址此时完全空闲。",
+    sym: "BroadCastSlice(bctxPolicy, READ, addrs, offset, subsetCount, cb)",
+    hot: { 0: [1], 1: [], 2: [0], 3: [] } },
+  { title: "③ 回退判定：够用就收工，不够才补",
+    body: "若 fastReached=8、wave1Incomplete=false、去重后达到 minNum，就直接返回，addr 11,0,1,2 永远不会被问——这正是延迟收益的来源。只要有不可容忍错误或内容不达标，才进入下一步。",
+    sym: "needFallback = err != nil || tr.wave1Incomplete.Load() || fastReached < subsetCount",
+    hot: { 0: [], 1: [], 2: [], 3: [0] } },
+  { title: "④ 补波从 off+count 接上，不与首波重复",
+    body: "remOffset = (3 + 8) % 12 = 11，BroadCastSlice 用 READ_PRIMARY 打 addr 11,0,1,2，正好是首波没覆盖的四个。两波地址拼成完整环，没有重复计权。",
+    sym: "remOffset := (offset + subsetCount) % len(addrs)",
+    hot: { 0: [], 1: [1], 2: [1], 3: [] } }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("gantt");
+var cur = 0;
+var PAD = { l: 96, r: 20, t: 26, b: 34 };
+var W = 720, H = 320;
+var TMAX = 15;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function tx(t) { return PAD.l + t / TMAX * (W - PAD.l - PAD.r); }
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var laneH = (H - PAD.t - PAD.b) / LANES.length;
+
+  for (var t = 0; t <= TMAX; t += 2) {
+    svg.appendChild(el("line", { x1: tx(t), y1: PAD.t, x2: tx(t), y2: H - PAD.b, "class": "grid" }));
+    svg.appendChild(el("text", { x: tx(t), y: H - PAD.b + 13, "class": "axis-lab",
+                                  "text-anchor": "middle" }, String(t)));
+  }
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab",
+                                "text-anchor": "middle" }, "相对时间（12 agent / 5 副本的一次 Search）"));
+
+  LANES.forEach(function (lane, li) {
+    var y = PAD.t + li * laneH;
+    svg.appendChild(el("text", { x: 6, y: y + laneH / 2 + 3, "class": "lane-lab" }, lane.name));
+    svg.appendChild(el("line", { x1: PAD.l, y1: y + laneH - 2, x2: W - PAD.r, y2: y + laneH - 2,
+                                 "class": "grid" }));
+    lane.tasks.forEach(function (task, ti) {
+      var hot = (s.hot[li] || []).indexOf(ti) >= 0;
+      var x = tx(task.s), w = Math.max(2, tx(task.e) - tx(task.s));
+      svg.appendChild(el("rect", { x: x, y: y + 4, width: w, height: laneH - 10, rx: 3,
+                                   "class": "task " + task.cls + (hot ? " hot" : "") }));
+      if (w > 30) {
+        svg.appendChild(el("text", { x: x + 3, y: y + laneH / 2 + 3, "class": "task-lab" }, task.label));
+      }
+    });
+  });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  lanes: LANES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

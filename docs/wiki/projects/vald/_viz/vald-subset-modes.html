@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子集路由 vs 全量广播</title>
+<!-- viz: project=vald feature=search-subset-fallback
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#searchSubsetCount
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{width:26px;height:30px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>子集路由 vs 全量广播：请求了多少个 agent</h2>
+<div class="sub">左右逐格对齐：每格是一个 agent 地址。目标集从 8 个变成 12 个只由副本数与 ratio 决定。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>子集路由（replica&gt;1, ratio 为空）</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>全量广播（ratio 已配 / 开 grace）</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>不打</span>
+  <span><i class="sw chg"></i>首波 READ</span>
+  <span><i class="sw add"></i>补波 READ_PRIMARY</span>
+  <span><i class="sw del"></i>全量 READ</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两侧格子按地址对齐</b>：同一地址在左右表示同一个 agent。补波接在首波之后，二者互不重叠。
+</div>
+
+<script>
+function cells(count, from, cls) {
+  var out = [];
+  for (var i = 0; i < 12; i++) {
+    var hit = (i >= from && i < from + count);
+    out.push({ v: String(i), off: i, cls: hit ? cls : "" });
+  }
+  return out;
+}
+var STEPS = [
+  {
+    title: "子集模式：首波只打 8 个（addr 3..10）",
+    before: cells(8, 3, "chg"),
+    after: cells(12, 0, "del"),
+    body: "12 agent、5 副本、未配 ratio、grace 关闭时，subsetCount = 12 - 5 + 1 = 8。首波从轮转起点 3 取连续 8 个地址，addr 11、0、1、2 先不打。",
+    stat: "targets = 8 / 12 · 省下 4 次 RPC（33%）"
+  },
+  {
+    title: "回退时补打剩余 4 个（addr 11,0,1,2）",
+    before: (function () {
+      var a = cells(8, 3, "chg");
+      for (var i = 0; i < 12; i++) if (!(i >= 3 && i < 11)) a[i].cls = "add";
+      return a;
+    })(),
+    after: cells(12, 0, "del"),
+    body: "首波有不可容忍错误、覆盖不足或去重后不够 minNum 时，补波从 remOffset = (3 + 8) % 12 = 11 起取 4 个地址，READ_PRIMARY 类型，与首波不重叠。",
+    stat: "wave1 = 8 (READ) · wave2 = 4 (READ_PRIMARY) · 合计 12"
+  },
+  {
+    title: "ratio 一给就退回全量：12 个一起打",
+    before: cells(12, 0, "chg"),
+    after: cells(12, 0, "del"),
+    body: "bcfg.GetRatio() != nil 让 searchSubsetCount 直接返回 0，走 BroadCast 全量广播。配了 ratio 表示要每个 agent 多回候选，再砍 agent 数会互相打架，所以两条路互斥。",
+    stat: "subsetCount = 0 · quorum 可能被计算 · 无补波"
+  }
+];
+
+var cur = 0;
+function renderBytes(container, items) {
+  container.innerHTML = items.map(function (it) {
+    var cls = "byte" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '" title="addr ' + it.off + '">' +
+      '<span class="off">' + it.off + "</span>" + it.v + "</div>";
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  renderBytes(document.getElementById("before"), s.before);
+  renderBytes(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · subset";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · full";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

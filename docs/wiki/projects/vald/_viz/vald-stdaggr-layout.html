@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>valdStdAggr 字段布局</title>
+<!-- viz: project=vald feature=std-aggregator-distance-bound
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#valdStdAggr
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.atomic{background:#f5d9c9}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.atomic{background:#f5d9c9}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>valdStdAggr —— 七个字段，锁外只读两个</h2>
+<div class="sub">点任一格看职责。橙色的两个字段是原子的，Send 在进锁前就能读；其余字段必须由 mu 保护。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>锁内字段（mu 保护）</span>
+  <span><i class="swatch atomic"></i>原子字段（锁外可读）</span>
+</div>
+<div class="note">
+  骨架说明：字段顺序按源码声明排列；宽度是示意，不代表真实内存字节数。
+  理解重点是<b>哪些字段锁外可读</b>——这正是整包剪枝能发生在锁外的结构前提。
+</div>
+
+<script>
+var FIELDS = [
+  { name:"maxDist", type:"atomic.Uint64", size:16, offset:0, cls:"atomic",
+    note:"当前距离上界，存的是 math.Float64bits(fmax)。Send 在锁外读它、用 Float64frombits 转回浮点做整包快筛；只有插入后末位变优才回写，单调不增。" },
+  { name:"seen", type:"map[string]struct{}", size:16, offset:16, cls:"field",
+    note:"已入选 ID 的去重表。Send 进锁后用 dist.GetId() 查它，重复 ID 直接跳过；Result 经 putAggrSeen 归还 aggrSeenPool。" },
+  { name:"result", type:"[]*Object_Distance", size:24, offset:32, cls:"field-alt",
+    note:"始终按距离升序的结果切片，长度不超过 num。二分找插入点、copy 右移搬移、尾部截断都发生在这里。" },
+  { name:"mu", type:"sync.Mutex", size:8, offset:56, cls:"field",
+    note:"保护 result 与 seen 的互斥锁。两者总是一起改，必须在同一临界区保持一致，否则会出现候选进了结果但 ID 没进 seen 的窗口。" },
+  { name:"num", type:"int", size:8, offset:64, cls:"field-alt",
+    note:"客户端要的 Top-k 条数。构造时写一次，之后只读；num==0 表示不限制条数，此时不做上界剪枝也不截断。" },
+  { name:"fnum", type:"int", size:8, offset:72, cls:"field",
+    note:"转发给每个 agent 的 Top-k。Send 若收到超过 fnum 条回包只取前 fnum 条，与 forwardSearchConfig 的转发值对齐。" },
+  { name:"closed", type:"atomic.Bool", size:8, offset:80, cls:"atomic",
+    note:"Result 置真，标记结果已交付。Send 进锁前后各查一次，防止把候选写进已归还 aggrSeenPool 的映射造成跨请求污染。" }
+];
+var TOTAL = 88;
+var row=document.getElementById("row"), detail=document.getElementById("detail");
+FIELDS.forEach(function(f){
+  var cell=document.createElement("div");
+  cell.className="cell "+f.cls;
+  cell.style.width=(f.size/TOTAL*100)+"%";
+  cell.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+"</span>";
+  cell.addEventListener("mouseenter",function(){show(f);});
+  cell.addEventListener("click",function(){show(f);});
+  row.appendChild(cell);
+});
+function show(f){
+  detail.innerHTML='<span class="k">'+f.name+"</span>"+
+    '<div class="meta">'+f.type+" · 偏移 "+f.offset+" · "+(f.cls==="atomic"?"锁外可读":"mu 保护")+"</div>"+
+    "<div>"+f.note+"</div>";
+}
+var ruler=document.getElementById("ruler");
+for(var off=0;off<=TOTAL;off+=8){
+  var tick=document.createElement("div");tick.className="tick";
+  tick.style.left=(off/TOTAL*100)+"%";tick.textContent=off;ruler.appendChild(tick);
+}
+show(FIELDS[0]);
+window.__viz={fields:FIELDS,total:TOTAL};
+</script>
+</body>
+</html>

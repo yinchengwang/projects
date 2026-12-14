@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>结果数组二分插入搬移</title>
+<!-- viz: project=vald feature=std-aggregator-distance-bound
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#valdStdAggr
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}
+  .cell.lv1{background:var(--lv1)}
+  .cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>二分插入：元素怎么搬移、尾部怎么截断</h2>
+<div class="sub">num=3。看新候选 0.05 插到头部时，原数组怎么右移一格、尾部的 0.42 怎么被挤出去。</div>
+
+<div class="row">
+  <div class="lbl">result[] —— 始终按距离升序，长度 ≤ num</div>
+  <div class="strip" id="result"></div>
+</div>
+<div class="row">
+  <div class="lbl">seen{} —— 已入选 ID（去重表）</div>
+  <div class="strip" id="seen"></div>
+</div>
+<div class="row">
+  <div class="lbl">maxDist —— 当前上界（Float64bits 原子位）</div>
+  <div class="strip" id="bound"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：<code>copy(result[i+1:num], result[i:num-1])</code> 把插入点之后整体右移一格，尾部被截断；
+  Go 的 copy 处理重叠区间是安全的，原地搬移不会破坏数据。
+</div>
+
+<script>
+var STEPS = [
+  { title:"起点：榜已满，上界 0.42",
+    body:"result = [0.10, 0.25, 0.42]，num=3，榜已满。maxDist 存着 Float64bits(0.42)。seen 里有三个已入选 ID。",
+    sym:"fmax := math.Float64frombits(v.maxDist.Load()) // 0.42",
+    result:[{v:"0.10",cls:"lv0"},{v:"0.25",cls:"lv0"},{v:"0.42",cls:"lv0"}],
+    seen:[{v:"IDa",cls:"idx"},{v:"IDb",cls:"idx"},{v:"IDc",cls:"idx"}],
+    bound:[{v:"0.42",cls:"lv2"}], hotR:[], hotB:[0] },
+  { title:"快筛：第一条 0.05 < 0.42，值得进锁",
+    body:"回包 [0.05, 0.30, 0.90] 的第一条优于上界，通过锁外快筛。若第一条是 0.50，整包立即被跳过，后面三步都不发生。",
+    sym:"float64(result[0].GetDistance()) >= fmax ? no → proceed",
+    result:[{v:"0.10",cls:"lv0"},{v:"0.25",cls:"lv0"},{v:"0.42",cls:"lv0"}],
+    seen:[{v:"IDa",cls:"idx"},{v:"IDb",cls:"idx"},{v:"IDc",cls:"idx"}],
+    bound:[{v:"0.42",cls:"lv2"}], hotR:[0], hotB:[0] },
+  { title:"二分定位 i=0，右移一格并写入",
+    body:"0.05 比首元素还小，二分得插入点 i=0。copy 把 0.10、0.25 右移一格到位置 1、2，尾部 0.42 被挤出去；result[0] 写入 0.05。",
+    sym:"copy(result[i+1:num], result[i:num-1]); result[i] = dist",
+    result:[{v:"0.05",cls:"lv2"},{v:"0.10",cls:"lv1"},{v:"0.25",cls:"lv1"}],
+    seen:[{v:"IDz",cls:"idx"},{v:"IDa",cls:"idx"},{v:"IDb",cls:"idx"}],
+    bound:[{v:"0.42",cls:"lv2"}], hotR:[0,1,2], hotB:[] },
+  { title:"上界回写：末位从 0.42 收紧到 0.25",
+    body:"插入后末位距离 0.25 小于旧的 fmax 0.42，dirtyMax 置真，循环末尾 Store(Float64bits(0.25))。下个回包若第一条 ≥0.25 就被整包跳过。",
+    sym:"v.maxDist.Store(math.Float64bits(fmax)) // 0.42 → 0.25",
+    result:[{v:"0.05",cls:"lv0"},{v:"0.10",cls:"lv0"},{v:"0.25",cls:"lv0"}],
+    seen:[{v:"IDz",cls:"idx"},{v:"IDa",cls:"idx"},{v:"IDb",cls:"idx"}],
+    bound:[{v:"0.25",cls:"lv2"}], hotR:[], hotB:[0] }
+];
+function renderStrip(el,items,hot){
+  el.innerHTML=items.map(function(it,i){
+    var cls="cell "+it.cls+(hot&&hot.indexOf(i)>=0?" hot":"");
+    return '<div class="'+cls+'" title="idx '+i+'">'+it.v+"</div>";}).join("");
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  renderStrip(document.getElementById("result"),s.result,s.hotR);
+  renderStrip(document.getElementById("seen"),s.seen,[]);
+  renderStrip(document.getElementById("bound"),s.bound,s.hotB);
+  document.getElementById("bar").innerHTML="<span>num = 3</span><span>·</span><span>回包 [0.05, 0.30, 0.90]</span><span>·</span><span>0.30 ≥ 新上界 0.25 → break</span>";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>grace 定时器状态推进</title>
+<!-- viz: project=vald feature=search-quorum-early-stop
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#executeSearchBroadcast
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>grace 定时器状态推进：从启动到 bcancel</h2>
+<div class="sub">每步只推进一步。橙色高亮这一步动了的区域；其余结果继续进聚合器，直到定时器触发才切断广播。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>状态条含义</b>：已答 agent 数（绿）、定时器状态（蓝）、广播子 context（浅绿）。<b>橙色</b>标出当前动作。
+  宽限期内 context 仍是活的，结果继续进门；到点才变成 canceled。
+</div>
+
+<script>
+var TOTAL = 12;
+var STEPS = [
+  { title:"起点：广播开始，定时器为空",
+    body:"12 个 agent 的回调并发执行，answered=0，qtimer 为 nil，bcastCtx 尚未被取消。此时与普通全量广播完全一样。",
+    sym:"bcastCtx, bcancel = context.WithCancelCause(bctx)", answered:0, timer:"nil", ctx:"active", hot:"free" },
+  { title:"前 9 个结果进来，answered=9",
+    body:"每个非空结果先 aggr.Send 再 answered.Add(1)。quorum=10 还没到，定时器不挂；9 份局部候选已经在聚合器里排好序。",
+    sym:"tr.answered.Add(1) → 9", answered:9, timer:"nil", ctx:"active", hot:"data" },
+  { title:"第 10 个：恰好等于 quorum，挂定时器",
+    body:"answered.Add(1) 返回 10，等于 quorum。time.AfterFunc(5ms, ...) 挂上定时器，句柄存进 qtimer 原子指针。此刻 bcastCtx 仍然活着。",
+    sym:"int(tr.answered.Add(1)) == quorum", answered:10, timer:"armed", ctx:"active", hot:"slot" },
+  { title:"宽限期内第 11 个结果照常进门",
+    body:"广播没停。第 11 个 agent 的候选继续 Send 进聚合器，answered 到 11 但不再挂定时器（== 条件不成立）。它的候选若更优，会更新最终 Top-k。",
+    sym:"// grace 窗口内 cb 继续处理", answered:11, timer:"armed", ctx:"active", hot:"data" },
+  { title:"grace 到点：bcancel 取消广播子 context",
+    body:"定时器触发，bcancel(errSearchQuorumReached) 把 bcastCtx 标记为 canceled。第 12 个还在跑的回调被掐断；它既没进 reached 也没进 failed。父 bctx 不受影响。",
+    sym:"bcancel(errSearchQuorumReached)", answered:11, timer:"fired", ctx:"canceled", hot:"head" },
+  { title:"收尾：停定时器、判 Cause、清 Canceled",
+    body:"广播返回后 qtimer.Stop()（已触发则无效），context.Cause 是 errSearchQuorumReached 说明是计划内取消，err 若为 context.Canceled 就清空。quorumReached 为真让 unreached 保持 0。",
+    sym:"if quorumReached && errors.Is(err, context.Canceled) { err = nil }", answered:11, timer:"stopped", ctx:"canceled", hot:"head" }
+];
+var index=0, track=document.getElementById("track"), explain=document.getElementById("explain"), dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var s=STEPS[index];
+  var segs=[
+    {cls:"data", label:"已答 "+s.answered, num:"agents", key:"data", w:Math.max(8, s.answered/TOTAL*60)},
+    {cls:"slot", label:"定时器", num:s.timer, key:"slot", w:22},
+    {cls:s.ctx==="canceled"?"head":"free", label:"广播 ctx", num:s.ctx, key:"head", w:18}
+  ];
+  track.innerHTML=segs.map(function(seg){
+    var on=hotMatch(s.hot,seg.key)?" hot":"";
+    return '<div class="seg '+seg.cls+on+'" style="flex:0 0 '+seg.w+'%" title="'+seg.label+' '+seg.num+'">'+
+      '<span class="lbl">'+seg.label+'</span><span class="num">'+seg.num+'</span></div>';
+  }).join("");
+  explain.innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+function hotMatch(hot,key){return hot===key;}
+var timer=null;
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);
+});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+render();
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

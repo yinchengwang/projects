@@ -46,6 +46,9 @@ refs:
 **E 组讲「数据通路增强」。** Sidecar 备份那一篇讲 **metadata 前后 stat 防混合索引代次**、**errSaveInProgress 检测仍在保存的文件**、**restorer 的 tar-slip 路径逃逸防护与失败清理**。过滤链那一篇讲 **ingress/egress 目标地址合并与 `filterAddrs`**、**errgroup 信号量的有界 fan-out、`limit==1` 时内联执行**。
 
 - **v2 新增**：[`f01-search.md`](f01-search.md) —— Search 广播聚合全流程：num 按副本覆盖率缩成 fnum、两波 BroadCastSlice 与四种聚合器的合并时机
+- **v2 新增**：[`f02-search-subset-fallback.md`](f02-search-subset-fallback.md) —— 子集路由与两波回退：首波 agents-replica+1、缺口才用 READ_PRIMARY 补波、三套错误分类各管一段
+- **v2 新增**：[`f03-search-quorum-early-stop.md`](f03-search-quorum-early-stop.md) —— 法定人数提前终止：answered 计满才挂 grace 定时器、只取消广播子 context、取消不算失败
+- **v2 新增**：[`f04-std-aggregator-distance-bound.md`](f04-std-aggregator-distance-bound.md) —— 标准聚合器：有序结果数组 + Float64bits 原子上界、锁外整包剪枝、二分插入搬移
 
 ## 关键取舍
 

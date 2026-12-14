@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子集回退分叉</title>
+<!-- viz: project=vald feature=search-subset-fallback
+     source: pkg/gateway/lb/handler/grpc/aggregation.go#executeSearchBroadcast
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));
+              stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>子集路由的分叉：什么时候收工，什么时候补第二波</h2>
+<div class="sub">圆角=进入/返回，方框=动作，菱形=判定。判定节点的两条出边标了条件，跟着高亮边走一遍就能看到首波够用与补波的差异。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：记账维度（<code>wave1Incomplete</code> / <code>fastReached</code> / <code>failed</code>）与内容维度
+  （<code>hasResults</code> / <code>uniqueCount</code>）任一不达标就补波；<code>sliced=false</code> 表示 READ 已降级成全量，直接收工。
+</div>
+
+<script>
+var NODES = [
+  { id: "entry",  kind: "term", x: 265, y: 14,  w: 190, h: 40, text: "aggregationSearch 入口" },
+  { id: "gate",   kind: "dec",  x: 230, y: 80,  w: 260, h: 56, text: "replica>1 且 ratio 空 且 (grace<=0 或线性)？" },
+  { id: "count",  kind: "box",  x: 260, y: 164, w: 200, h: 46, text: "算 subsetCount", sub: "agents - replica + 1" },
+  { id: "wave1",  kind: "box",  x: 260, y: 238, w: 200, h: 46, text: "首波 READ 广播", sub: "BroadCastSlice(off, count)" },
+  { id: "sliced", kind: "dec",  x: 255, y: 312, w: 210, h: 56, text: "sliced == true？" },
+  { id: "full",   kind: "box",  x: 500, y: 320, w: 180, h: 44, text: "已全量：改 expectedAgents", sub: "直接返回，不补波" },
+  { id: "fallback", kind: "dec", x: 245, y: 396, w: 230, h: 56, text: "needFallback？" },
+  { id: "wave2",  kind: "box",  x: 20,  y: 396, w: 190, h: 46, text: "补波 READ_PRIMARY", sub: "remOffset, 剩余地址" },
+  { id: "done",   kind: "term", x: 510, y: 404, w: 170, h: 40, text: "收工：结果定型" }
+];
+var EDGES = [
+  { from: "entry", to: "gate", label: "", kind: "normal" },
+  { from: "gate", to: "count", label: "是", kind: "yes" },
+  { from: "gate", to: "done", label: "否 → 全量/quorum", kind: "no", curve: 80 },
+  { from: "count", to: "wave1", label: "", kind: "normal" },
+  { from: "wave1", to: "sliced", label: "", kind: "normal" },
+  { from: "sliced", to: "full", label: "否", kind: "no", curve: 30 },
+  { from: "sliced", to: "fallback", label: "是", kind: "yes" },
+  { from: "fallback", to: "wave2", label: "是", kind: "yes", curve: 30 },
+  { from: "fallback", to: "done", label: "否（够用）", kind: "no" },
+  { from: "wave2", to: "done", label: "", kind: "normal", curve: -40 },
+  { from: "full", to: "done", label: "", kind: "normal" }
+];
+var STEPS = [
+  { node: "entry", title: "入口：先看三个前置条件",
+    body: "只有副本数>1、未配 ratio、且（grace 关闭或这是线性搜索）才进入子集路由。否则 addrs 为空、subsetCount=0，直接走全量或 quorum。",
+    sym: "s.replica > 1 && bcfg.GetRatio() == nil && (grace<=0 || linear)" },
+  { node: "gate", title: "三道前置缺一不可",
+    body: "没有冗余、用户要 ratio 插值、或 grace 打开走法定人数——任一成立就退出子集路径。子集与 quorum 两条提前收工机制互斥。",
+    sym: "if s.replica > 1 && bcfg.GetRatio() == nil && ..." },
+  { node: "count", title: "算首波目标数",
+    body: "公式 agents - replica + 1，那个 +1 来自常量 searchExtraReplicaCover，是最坏情况下覆盖每个副本组的下界。12 agent / 5 副本时为 8。",
+    sym: "searchSubsetCount(rpc, len(addrs), bcfg)" },
+  { node: "wave1", title: "首波：轮转起点 + READ 广播",
+    body: "NextRotateOffset 给出环形起点，BroadCastSlice 用 READ 向 subsetCount 个连续地址广播；回调把局部结果送进同一个聚合器。",
+    sym: "BroadCastSlice(bctxPolicy, READ, addrs, offset, subsetCount, cb)" },
+  { node: "sliced", title: "sliced true 才做回退判定",
+    body: "若 READ 落到 ReadReplica 客户端，DNS 名与 pod IP 对不上，BroadCastSlice 返回 sliced=false 且已全量广播——此时改 expectedAgents 后直接返回，绝不补波。",
+    sym: "if !sliced { expectedAgents = 实际答复数; return }" },
+  { node: "fallback", title: "记账 + 内容两维判定",
+    body: "快路径看 fastReached 与 wave1Incomplete；慢路径还要看 failed 与 reached 覆盖数；再补一条 hasResults/uniqueCount。任一不达标就补波。",
+    sym: "needFallback = err != nil || wave1Incomplete || reached < subsetCount || ..." },
+  { node: "wave2", title: "补波：READ_PRIMARY 从 off+count 接上",
+    body: "remOffset = (offset + subsetCount) % len(addrs)，补打剩余地址，类型必须是 READ_PRIMARY。两波地址不重叠，同一 agent 不会被问两次。",
+    sym: "BroadCastSlice(bctxPolicy, READ_PRIMARY, addrs, remOffset, len(addrs)-subsetCount, cb)" }
+];
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) { for (var i=0;i<NODES.length;i++) if (NODES[i].id===id) return NODES[i]; return null; }
+function anchor(n, side) {
+  if (side==="l") return {x:n.x,y:n.y+n.h/2};
+  if (side==="r") return {x:n.x+n.w,y:n.y+n.h/2};
+  if (side==="t") return {x:n.x+n.w/2,y:n.y};
+  return {x:n.x+n.w/2,y:n.y+n.h};
+}
+function edgeGeom(a,b,curve) {
+  var dx=(b.x+b.w/2)-(a.x+a.w/2), dy=(b.y+b.h/2)-(a.y+a.h/2), from, to;
+  if (Math.abs(dx)>=Math.abs(dy)) { from=anchor(a,dx>=0?"r":"l"); to=anchor(b,dx>=0?"l":"r"); }
+  else { from=anchor(a,dy>=0?"b":"t"); to=anchor(b,dy>=0?"t":"b"); }
+  if (!curve) return {d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,
+                      mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1, cx=(from.x+to.x)/2+curve*sign, cy=(from.y+to.y)/2;
+  return {d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,
+          mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var hotEdges = {};
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function(e,i){ if (e.from===curNode) hotEdges[i]=true; });
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from), b=nodeById(e.to);
+    if (!a||!b) return;
+    var g=edgeGeom(a,b,e.curve||0);
+    var path=el("path",{d:g.d,"class":"edge"+(hotEdges[i]?" hot":"")});
+    if (e.kind==="normal"&&!hotEdges[i]) path.setAttribute("stroke-dasharray","3 3");
+    svg.appendChild(path);
+    if (e.label) svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,
+      "class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if (n.kind==="dec") {
+      var cx=n.x+n.w/2, cy=n.y+n.h/2;
+      g.appendChild(el("rect",{x:n.x+12,y:n.y,width:n.w-24,height:n.h,rx:8}));
+      g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));
+    } else {
+      g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if (n.sub) g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>
