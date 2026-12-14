@@ -48,6 +48,12 @@ refs:
 - **v2 新增**：[`f01-schema-field-id-allocation.md`](f01-schema-field-id-allocation.md) —— 字段 ID 分配：名字压缩成 u16、删除留空洞与并发分配
 - **v2 新增**：[`f02-external-internal-docid-mapping.md`](f02-external-internal-docid-mapping.md) —— 文档 ID 映射：业务主键换 u32、空洞号复用与映射位图同事务提交
 
+- **v2 新增**：[`f05-settings-configurable-fields.md`](f05-settings-configurable-fields.md) —— Settings 三态、异步 task 与按字段判定的后台重索引
+
+- **v2 新增**：[`f06-field-distribution-stats.md`](f06-field-distribution-stats.md) —— 字段分布：BTreeMap 计数、delta 累计与全量重算
+
+- **v2 新增**：[`f07-inverted-index-batch-extract-merge.md`](f07-inverted-index-batch-extract-merge.md) —— 倒排批量抽取：五张缓存、DelAdd 增量与有序归并写库
+
 ## 关键取舍
 
 **源码事实：** 倒排被拆成库族而非索引树 —— `crates/milli/src/index.rs` 的 `Index` 持有 27 个数据库并写死 `NUMBER_OF_DBS = 27 + Cellulite::nb_dbs()`，`CboRoaringBitmapCodec` 的 `THRESHOLD = 7` 让字节长度同时决定编码方式。排序不是算总分 —— `crates/milli/src/search/new/bucket_sort.rs` 的 `max_len_to_evaluate` 在默认路径上只等于 `length`，够一页就停。写路径全异步 —— `crates/index-scheduler/src/lib.rs` 的 `TASK_SCHEDULER_SIZE_THRESHOLD_PERCENT_INT = 40` 与三态 `TickOutcome` 界定了队列行为。增量更新是集合运算 —— `crates/milli/src/update/new/merger.rs` 的 `merge_cbo_bitmaps` 用 `(&current - (&del - &add)) | (add - del)` 一步算出新位图。

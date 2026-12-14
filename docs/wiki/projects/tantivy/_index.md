@@ -60,6 +60,12 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 - **v2 新增**：[`f03-term-delete-alive-bitset.md`](f03-term-delete-alive-bitset.md) —— 删除按 term 广播重放、alive 位图清位与 num_docs 计数
 - **v2 新增**：[`f04-merge-docid-remap.md`](f04-merge-docid-remap.md) —— 段合并：DocId 映射表、三路插件重写与段清单原子替换
 
+- **v2 新增**：[`f05-directory-lock-meta-commit.md`](f05-directory-lock-meta-commit.md) —— 目录锁与 meta.json 原子提交：两把文件锁、段清单与崩溃恢复
+
+- **v2 新增**：[`f06-tokenizer-chain-terms.md`](f06-tokenizer-chain-terms.md) —— tokenizer 链：切分、过滤、Token 字段与管理器注册
+
+- **v2 新增**：[`f07-postings-128-block-encoding.md`](f07-postings-128-block-encoding.md) —— 128 文档块：差分位打包、词频减一与跳表跳读
+
 ## 关键取舍
 
 **源码事实：** ARCHITECTURE.md 的「by no means a port of Lucene」「Search should be O(1) in memory」「handle these updates in large batches」「The relevance score implemented in the tantivy is not configurable」；`src/indexer/log_merge_policy.rs` 的 `DEFAULT_DEL_DOCS_RATIO_BEFORE_MERGE = 1.0f32` 与「for backward compatibility」自述；`src/postings/compression/mod.rs` 的 `COMPRESSION_BLOCK_SIZE = BitPacker4x::BLOCK_LEN`；`src/fieldnorm/code.rs` 的 `FIELD_NORMS_TABLE` 末项 `2_013_265_944` 与「(This function is not injective)」；`src/indexer/index_writer.rs` 的 `PIPELINE_MAX_SIZE_IN_DOCS = 10_000` 与 `MEMORY_BUDGET_NUM_BYTES_MIN` 的 15 倍余量推导；`src/termdict/mod.rs` 的 `// TODO in the future this should become an enum of supported dictionaries`；`src/tokenizer/tokenizer_manager.rs` 的「The stemmer does not lowercase」。
