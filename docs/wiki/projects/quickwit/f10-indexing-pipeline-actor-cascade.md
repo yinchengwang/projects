@@ -188,6 +188,12 @@ refs:
 
 值得把本页的主角与 f07 讲过的 `DeleteTaskPipeline` 对照：后者用 `quickwit-actors` 的通用 `Supervisor` 包住 planner 与 executor，监管策略是标准的「失败就重启单个 actor」；前者自己实现 `SuperviseLoop`，聚合八个 actor 的健康、保留跨代统计、在失败时杀整代。两种风格并存于同一个仓，说明 quickwit 并没有把通用 supervisor 当银弹——当一条管道的各段紧耦合、需要整代一致性时，手写监管更合适；当两个 actor 职责独立、失败互不影响时，通用 supervisor 更省事。这个对比也解释了为什么 `Health` 三档与 `Supervisable` trait 既能被通用 supervisor 用，也能被 `IndexingPipeline` 自己用——它们是 actor 层提供的公共词汇，服务于两种不同的监管策略。
 
+两者虽然风格不同，但都把「恢复」建模成持久化状态加幂等动作，而不是内存中的一次性标志：`IndexingPipeline` 靠 `shard_ids` 与 `indexing_plan_id`，`DeleteTaskPipeline` 靠 `delete_opstamp` 水位。这暗示了一条更普遍的原则——actor 系统的自愈能力，最终取决于「重启后从哪里继续」能否从持久化状态里重建，而不是取决于监管器本身有多聪明。
+
+### 第十八步：为什么把监管放在父 actor 而不是每个子 actor
+
+一种看似更简单的设计是让每个子 actor 自己检测失败并重启邻居。quickwit 没有这么做，原因藏在数据流的结构里：`DocProcessor` 失败时，`Indexer` 的邮箱里可能已经堆了半批文档，`Uploader` 可能正在上传上一批 split。此刻若让 `Indexer` 自己重启，它无法判断邮箱里哪些文档已被处理、哪些是孤儿。只有站在父 actor 的视角，才能同时看到「八个邮箱的状态 + 持久化的 publish token + 上一代统计」，做出「杀整代、重建、从 token 继续」的一致决策。监管权上移一层，换的是恢复决策的一致性。代价是父 actor 本身成为单点——若它崩溃，八个子 actor 的 kill switch 也会随之关闭（因为子 switch 是它的后代），整条管道消失。这意味着父 actor 必须足够简单、只处理三类控制消息，不能承载业务逻辑——这正是本页反复强调「父 actor 不转发文档」的原因：让它保持逻辑极简、失败率极低，才配当整条管道的监管者。
+
 ## 一次操作里数据怎么变
 
 以「首次启动一条管道，随后控制面给它分配 shard-1，之后 indexer 短暂失败」为例：
