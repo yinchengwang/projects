@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>更新前后一行各列的版本来源</title>
+<!-- viz: project=milvus feature=upsert-partial-update
+     source: internal/proxy/dml/task_upsert.go#queryPreExecute
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+        --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .row{display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--line);
+       padding:5px 0;font-size:11px}
+  .row:last-child{border-bottom:0}
+  .row .col{width:64px;color:#5d716e;font-weight:600}
+  .row .val{flex:1;font-family:Consolas,monospace;color:#3d5a55}
+  .row .val.new{background:var(--chg);color:#8a3a28;font-weight:700;border-radius:3px;padding:1px 5px}
+  .row .val.old{color:#8f9f9b}
+  .row .src{width:74px;text-align:right;font-size:9px;color:#8a9a98;font-family:Consolas,monospace}
+  .row .src.newsrc{color:var(--chg-line);font-weight:700}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>更新前后：哪些列来自新文件</h2>
+<div class="sub">同一行的三个字段并排。改动的列取自新段，未改的列由 proxy 从旧行读回后原样写进新段——拼行时来源一目了然。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>更新前 · 主键 42</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>更新后 · 主键 42</h3>
+    <div class="when" id="afterWhen"></div>
+    <div id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>来源未变</span>
+  <span><i class="sw chg"></i>改动列，来自新值</span>
+  <span><i class="sw add"></i>缺席列，从旧行回填</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两侧逐列对齐</b>：同一行的字段来自不同物理文件。用户只上传了 price 列，
+  但查询看到的整行里，向量列是 proxy 从旧行读回来再写进新段的——窄写省的是上行，不是段里的字节。
+</div>
+
+<script>
+var STEPS=[
+  {title:"更新前：三个列都在旧段",
+   before:[{c:"pk",v:"42",s:"旧段"},{c:"price",v:"9.9",s:"旧段"},{c:"vec",v:"V0 (768d)",s:"旧段"}],
+   after:[{c:"pk",v:"42",s:"旧段"},{c:"price",v:"9.9",s:"旧段"},{c:"vec",v:"V0 (768d)",s:"旧段"}],
+   body:"主键 42 的三个列分别存在不同 binlog 里，旧版本在时间 T 之前可见。",
+   stat:"可见版本：ts=10 · 3 列全部来自旧段"},
+  {title:"部分更新：只提交 price 新值",
+   before:[{c:"pk",v:"42",s:"旧段"},{c:"price",v:"9.9",s:"旧段"},{c:"vec",v:"V0 (768d)",s:"旧段"}],
+   after:[{c:"pk",v:"42",s:"回填"},{c:"price",v:"19.9",s:"新值",cls:"new"},{c:"vec",v:"V0 (768d)",s:"回填"}],
+   body:"请求只带 pk=42 与 price=19.9。proxy 读回旧行，price 列写新值，pk 与 vec 列从旧行原样回填，拼出完整新行。",
+   stat:"用户上传 2 列 · 拼整行 3 列 · price 来自新值，vec 来自旧行"},
+  {title:"查询 ts>T：只见新版本",
+   before:[{c:"pk",v:"42",s:"旧段"},{c:"price",v:"9.9",s:"旧段"},{c:"vec",v:"V0 (768d)",s:"旧段"}],
+   after:[{c:"pk",v:"42",s:"新段"},{c:"price",v:"19.9",s:"新段",cls:"new"},{c:"vec",v:"V0 (768d)",s:"新段"}],
+   body:"DeleteMsg(42,T) 让旧版本在 ts>T 时被过滤，InsertMsg 写入的完整新行接替它。用户看到价格已改、向量未变的那一行。",
+   stat:"旧版本被删除标记遮蔽 · 新行 3 列全部来自新段 · 磁盘旧字节仍在"}
+];
+var cur=0;
+function renderRows(el,items,whenEl,label){
+  whenEl.textContent=label;
+  el.innerHTML=items.map(function(it){
+    var cls=it.cls==="new"?" new":(it.s==="回填"?" old":"");
+    var srcCls=it.cls==="new"?" newsrc":"";
+    return '<div class="row"><span class="col">'+it.c+'</span><span class="val '+cls+'">'+it.v+
+      '</span><span class="src '+srcCls+'">'+it.s+"</span></div>";
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderRows(document.getElementById("before"),s.before,document.getElementById("beforeWhen"),"step "+(cur+1)+" · before");
+  renderRows(document.getElementById("after"),s.after,document.getElementById("afterWhen"),"step "+(cur+1)+" · after");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    (s.stat?'<div class="stat">'+s.stat+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

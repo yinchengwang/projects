@@ -65,7 +65,7 @@ refs:
 
 ### 上下游是谁
 
-上游是 `InsertData`（由 proxy/datanode 组装）；`Serialize` 产出 `[]*Blob`，每个 blob 带 `Key`（字段 id 字符串）、`Value`（binlog 字节）、`RowNum`、`MemorySize`。下游是对象存储上的 binlog 文件，以及读端 `DeserializeInto`/`Deserialize` 还原出的 `InsertData`。邻居：`DeleteCodec` 用同骨架写删除事件，`IndexDataCodec` 写索引事件，payload 层共享 `NativePayloadWriter`。
+上游是 `InsertData`（由 proxy/datanode 组装）；`Serialize` 产出 `[]*Blob`，每个 blob 带 `Key`（字段 id 字符串）、`Value`（binlog 字节）、`RowNum`、`MemorySize`。下游是对象存储上的 binlog 文件，以及读端 `DeserializeInto`/`Deserialize` 还原出的 `InsertData`。邻居：`DeleteCodec` 用同骨架写删除事件，`IndexCodec` 写索引事件，payload 层共享 `NativePayloadWriter`。
 
 <figure class="wiki-viz" data-viz="milvus-datacodec-column-segments" data-kind="array-segments" data-title="一批行转置后各列的连续段布局：同类型值紧排、偏移索引每列起点"></figure>
 
@@ -81,7 +81,7 @@ refs:
 
 ### 类型到 Arrow 类型的映射
 
-`MilvusDataTypeToArrowType` 是编码路径的总表：Bool→`BooleanType`，各宽度整数→对应 `IntXTYpe`，Float/Double→`Float32Type`/`Float64Type`，String/VarChar/Text→`StringType`，Array/JSON/Geometry→`BinaryType`，SparseFloatVector→`BinaryType`，各稠密向量→`FixedSizeBinaryType{ByteWidth: ...}`。`ArrayOfVector` 单独走 `VectorArrayToArrowType`（需要 elementType），否则 panic。这张表决定了 builder 的类型，也就决定了编码走定长还是变长路径。
+`MilvusDataTypeToArrowType` 是编码路径的总表：Bool→`BooleanType`，各宽度整数→对应的 Arrow 整数类型（如 `Int64Type`），Float/Double→`Float32Type`/`Float64Type`，String/VarChar/Text→`StringType`，Array/JSON/Geometry→`BinaryType`，SparseFloatVector→`BinaryType`，各稠密向量→`FixedSizeBinaryType{ByteWidth: ...}`。`ArrayOfVector` 单独走 `VectorArrayToArrowType`（需要 elementType），否则 panic。这张表决定了 builder 的类型，也就决定了编码走定长还是变长路径。
 
 ### 三个选项如何注入配置
 
@@ -165,7 +165,47 @@ refs:
 
 ### 第十五步：类型一致性由两侧契约保证
 
-编码时 `AddFieldDataToPayload` 按 `DataType` 选 writer，解码时 `AddInsertData` 按同一 `DataType` 断言具体切片类型。两侧必须对同一个字段得出同一个类型，否则 `data.([]int64)` 会 panic 或 `AddXxxToPayload` 的 builder 断言失败。这个一致性没有运行时协商，靠 schema 与事件头的 `PayloadDataType` 双向对齐——又是一条跨层隐式契约。
+编码时 `AddFieldDataToPayload` 按 `DataType` 选 writer，解码时 `AddInsertData` 按同一 `DataType` 断言具体切片类型。两侧必须对同一个字段得出同一个类型，否则 `data.([]int64)` 会 panic 或 `AddInt64ToPayload` 的 builder 断言失败。这个一致性没有运行时协商，靠 schema 与事件头的 `PayloadDataType` 双向对齐——又是一条跨层隐式契约。
+
+### 第十六步：稀疏向量走完全独立的路径
+
+`DataType_SparseFloatVector` 不进 `FixedSizeBinaryType` 那条路。`AddSparseFloatVectorToPayload` 接收的是 `*SparseFloatVectorFieldData`，它的值不是扁平浮点数组，而是 `Contents`（每行一个序列化的稀疏结构）。非 nullable 时行数是 `len(data.Contents)`，nullable 时按 `validateNullableVectorValidData(data.ValidData)` 算有效行数，并要求 `len(data.Contents)` 等于有效数，否则报长度不一致。它用 `*array.BinaryBuilder` 而非定宽 builder，逐行 `builder.Append(data.Contents[dataIdx])`，空值位置 `AppendNull`。`NewPayloadWriter` 还特意跳过稀疏向量的维度校验——代码注释写着 "writer for sparse float vector doesn't require dim"，因为稀疏向量每行长度本就不同，没有统一宽度可标。这是"变长"路径在向量家族里的另一个实例。
+
+### 第十七步：各向量类型的宽度对照
+
+`MilvusDataTypeToArrowType` 把向量家族分成两支。定长稠密向量全部映射到 `FixedSizeBinaryType`，宽度各按元素大小算：FloatVector 是 `dim*4`（float32），BinaryVector 是 `dim/8`（位打包），Float16/BFloat16Vector 是 `dim*2`，Int8Vector 是 `dim`。SparseFloatVector 落到 `BinaryType`，因为每行长度不同。ArrayOfVector 不走这张表，而是由 `VectorArrayToArrowType(*elementType, dim)` 算出元素类型后用 `arrow.ListOf(elemType)` 包装成列表类型，builder 也换成 `array.NewListBuilder`。这组映射说明"向量"在 payload 层不是一个类型，而是五种宽度与两种布局；用同一套编码会既浪费空间又解不开。
+
+### 第十八步：行数从 builder 里数出来
+
+`GetPayloadLengthFromWriter` 只有一句 `return w.flushedRows + w.builder.Len(), nil`。`flushedRows` 在 `FinishPayloadWriter` 里被加上 `builder.Len()`，所以多次 flush 的行数会累加，未 flush 的部分直接取 builder 当前长度。这个值就是 `AddInsertData` 拿到的 `length`，`DeserializeInto` 用它累加 `totalLength`，在调用方传入 `rowNum <= 0` 时回填成最终行数。注意它数的是逻辑行数，不是字节数：`AppendValues` 一批 int64 与逐条 Append 字符串，只要追加了 N 行，返回值都是 N。这把"行数"与"字节数"彻底解耦，让上层不必理解 Arrow 内部的 offsets 与 validity 就能知道这一列有多少行。
+
+### 第十九步：资源释放用 once 守住
+
+`NativePayloadWriter` 有一个 `releaseOnce sync.Once` 字段。`ReleasePayloadWriter` 用 `w.releaseOnce.Do(func(){ w.builder.Release() })` 释放底层 Arrow builder，`Close()` 直接转发给它。Arrow 的 builder 持有原生内存，重复 Release 会出问题，而 `Close()` 在读写两侧的错误路径上都可能被调用多次——`sync.Once` 把"释放一次"变成结构体自己的不变式，调用方不必记。这一点与事件 reader 的 `isClosed` 布尔异曲同工：都是把幂等性下沉到被管理的对象，而不是靠调用方自律。
+
+### 第二十步：压缩与 schema 存储由 writer properties 决定
+
+`NewPayloadWriter` 默认用 `parquet.NewWriterProperties(parquet.WithCompression(compress.Codecs.Zstd), parquet.WithCompressionLevel(3))`。构造期注册的自定义 zstd codec（通过 `internal/storage/compress` 包的副作用导入）负责实际控制内存占用。`WithWriterProps` 可以让字段覆盖这套默认配置——`Serialize` 里传的 `getFieldWriterProps(field)` 就是按字段定制的入口。写表时还有一层开关：ArrayOfVector 与 nullable 稠密向量会用 `pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema())`，把带 `dim`/`elementType` 的 schema 一起写进 Parquet 文件；其他类型用 `pqarrow.DefaultWriterProps()`。这样读端解向量时不必猜维度——它从文件自己的 schema 里读回来，而不是靠调用方记得传对参数。
+
+### 第二十一步：二值向量按字节宽度切行
+
+`AddBinaryVectorToPayload` 与浮点向量走的是两条不同的字节路径。它先算 `byteLength := dim/8`——二值向量把每个分量压成一位，所以每行宽度是维度除以八，而不是浮点数那样乘四。非 nullable 时 `numRows = len(data)/byteLength`，nullable 时按有效行数算 `expectedDataLen = validCount*byteLength` 并校验数据长度。builder 仍是 `*array.FixedSizeBinaryBuilder`，逐行 `builder.Append(data[i*byteLength:(i+1)*byteLength])`——直接切字节片段，不需要像浮点向量那样用 `math.Float32bits` 逐个转换。这解释了为什么 `MilvusDataTypeToArrowType` 里 BinaryVector 的 `ByteWidth` 是 `dim/8`：它是位打包布局，跟 FloatVector 的 `dim*4` 是两种量纲。
+
+### 第二十二步：半精度与有符号向量直接拷字节
+
+`AddFloat16VectorToPayload` 与 `AddBFloat16VectorToPayload` 接收的 `data` 本身就是 `[]byte`——上游已经把半精度值编码成两字节，所以这里 `byteLength = dim*2`，逐行切 `(i*byteLength, (i+1)*byteLength)` 直接 Append，不做任何数值转换。对照第九步的 FloatVector：它拿到的是 `[]float32`，必须逐元素转成 4 字节小端。两类路径的差别不在 Arrow 层（都用 `FixedSizeBinaryBuilder`），而在进入 payload 前数据是否已是字节形态。`AddInt8VectorToPayload` 同理，`byteLength = dim`，每个分量一个字节。三者共用同一个定宽 builder，只在切行宽度与是否需要数值转换上分叉。
+
+### 第二十三步：变长复合类型的 protobuf 序列化
+
+`AddOneArrayToPayload` 与 JSON/Geometry 路径处理的是"值本身就该当一段字节"的类型。Array 路径先用 `proto.Marshal(data)` 把 `*schemapb.ScalarField` 序列化成字节，再 `builder.Append(bytes)`；JSON 与 Geometry 直接 `Append([]byte)`。它们都用 `*array.BinaryBuilder`（变长二进制），走的是与字符串相同的 offsets 机制。这段说明 `MilvusDataTypeToArrowType` 为什么把 Array/JSON/Geometry/SparseFloatVector 都映射到 `BinaryType`：这四类在 payload 层是同一形态——一段长度不定的字节，只靠 Arrow 的变长偏移区分每行。于是三条编码路径可以进一步归约为两类：定长值（定长标量 + 定宽向量）走定长 builder，变长值（文本 + 二进制块）走变长 builder；类型分派的多数分支只是决定每个值进 builder 前如何变成字节。
+
+### 第二十四步：向量数组的列表编码
+
+`DataType_ArrayOfVector` 是唯一在 `NewPayloadWriter` 里另起炉灶的类型：它不走 `MilvusDataTypeToArrowType`，而是用 `VectorArrayToArrowType(*elementType, dim)` 算出元素类型，再 `arrow.ListOf(elemType)` 包成列表，`array.NewListBuilder` 建 builder。写的时候 `AddVectorArrayFieldDataToPayload` 先把 builder 断言成 `*array.ListBuilder`，按 `data.ElementType` 二次分派到 `addFloatVectorArrayToPayload` 等五个内部函数。每行先 `builder.Append(true)` 起一个列表槽，再用 `builder.ValueBuilder().(*array.FixedSizeBinaryBuilder)` 往里追加该行的若干个向量。V1 格式在这里有两道 Explicit 拒绝：`element nullable` 与 `nullable` 的 ArrayOfVector 都会报 "not supported in V1 storage format"。这说明列表编码不是"变长二进制"的一种，而是独立的嵌套布局——偏移量之外还有一层"每行含几个元素"的列表边界。
+
+### 第二十三步：变长复合类型的 protobuf 序列化
+
+`AddOneArrayToPayload` 与 JSON/Geometry 路径处理的是"值本身就该当一段字节"的类型。Array 路径先用 `proto.Marshal(data)` 把 `*schemapb.ScalarField` 序列化成字节，再 `builder.Append(bytes)`；JSON 与 Geometry 直接 `Append([]byte)`。它们都用 `*array.BinaryBuilder`（变长二进制），走的是与字符串相同的 offsets 机制。这段说明 `MilvusDataTypeToArrowType` 为什么把 Array/JSON/Geometry/SparseFloatVector 都映射到 `BinaryType`：这四类在 payload 层是同一形态——一段长度不定的字节，只靠 Arrow 的变长偏移区分每行。于是三条编码路径可以进一步归约为两类：定长值（定长标量 + 定宽向量）走定长 builder，变长值（文本 + 二进制块）走变长 builder；类型分派的多数分支只是决定每个值进 builder 前如何变成字节。
 
 <figure class="wiki-viz" data-viz="milvus-datacodec-state-diff" data-kind="state-diff" data-title="编码前后同批数据的字节差异：列式去掉每行重复的类型与字段名标记"></figure>
 

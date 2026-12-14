@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全行写入与部分更新的路径选择</title>
+<!-- viz: project=milvus feature=upsert-partial-update
+     source: internal/proxy/dml/task_upsert.go#UpsertTask
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>写入宽度决定存储路径</h2>
+<div class="sub">判断是否带 FieldOp、是否显式 partial，以及主键是否已存在——三条分叉决定走全量写、部分更新合并，还是拒绝残缺行。</div>
+<svg id="flow" viewBox="0 0 760 420"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>更新宽度决定路径</b>：请求只给主键 + 少数列走 partial（服务端读旧行再合并）；整行给齐走全量（跳过合并）。
+  缺失主键 + 部分字段会被 <code>LackOfFieldsDataBySchema</code> 拒绝——部分更新不能无中生有造残缺行。
+</div>
+
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:300,y:10,w:160,h:36,text:"Upsert 请求进入"},
+  {id:"op",kind:"dec",x:290,y:70,w:180,h:58,text:"带非 REPLACE FieldOp？"},
+  {id:"promote",kind:"box",x:540,y:76,w:190,h:44,text:"隐式提升 partial=true",sub:"nonReplaceSeen"},
+  {id:"partial",kind:"dec",x:290,y:152,w:180,h:58,text:"partial_update？"},
+  {id:"pk",kind:"dec",x:290,y:234,w:180,h:58,text:"主键已存在？"},
+  {id:"merge",kind:"box",x:40,y:234,w:180,h:54,text:"读旧行 + 列合并",sub:"拼完整新行"},
+  {id:"full",kind:"box",x:540,y:234,w:190,h:54,text:"全量写：跳过合并",sub:"insertFieldData=请求字段"},
+  {id:"missing",kind:"dec",x:40,y:312,w:180,h:58,text:"字段给齐了？"},
+  {id:"reject",kind:"box",x:40,y:392,w:180,h:36,text:"拒绝残缺插入"},
+  {id:"plain",kind:"box",x:270,y:392,w:200,h:36,text:"纯插入：deletePKs 空"},
+  {id:"finish",kind:"term",x:540,y:392,w:190,h:36,text:"删旧 + 插新（同 ts）"}
+];
+var EDGES=[
+  {from:"start",to:"op",label:"",kind:"normal"},
+  {from:"op",to:"promote",label:"是",kind:"yes"},
+  {from:"promote",to:"partial",label:"",kind:"normal",curve:30},
+  {from:"op",to:"partial",label:"否",kind:"no"},
+  {from:"partial",to:"pk",label:"是",kind:"yes"},
+  {from:"partial",to:"full",label:"否",kind:"no",curve:40},
+  {from:"pk",to:"merge",label:"是",kind:"yes"},
+  {from:"pk",to:"missing",label:"否",kind:"no",curve:-30},
+  {from:"missing",to:"reject",label:"否",kind:"no"},
+  {from:"missing",to:"plain",label:"是",kind:"yes"},
+  {from:"merge",to:"finish",label:"",kind:"normal",curve:-40},
+  {from:"full",to:"finish",label:"",kind:"normal"}
+];
+var STEPS=[
+  {node:"start",title:"请求进入",body:"PreExecute 先校验集合存在、schema 版本、重复主键与 FieldOp 合法性，再决定走哪条路径。",sym:"UpsertTask.PreExecute(ctx)"},
+  {node:"op",title:"是否带非 REPLACE FieldOp",body:"APPEND/REMOVE/PATH_REPLACE 都算部分更新；即便用户没设 partial_update，请求也会被隐式提升。",sym:"resolveFieldPartialUpdateOps(req, schema)"},
+  {node:"partial",title:"是否 partial_update",body:"全量分支直接把请求字段当 insertFieldData，只按主键结果生成删除标记；partial 分支必须读旧行才能拼整行。",sym:"it.req.GetPartialUpdate()"},
+  {node:"pk",title:"主键在查询范围里吗",body:"retrieveByPKs 按主键读回旧行；存在的主键进 deletePKs 与 updateIdx，不存在的主键进 insertIdx。",sym:"idsChecker.Contains(upsertIDs, upsertIdx)"},
+  {node:"merge",title:"读旧行并按列合并",body:"缺字段的列从旧行原样追加，改动的列按 plan 写新值——这就是拼整行的过程。",sym:"PrepareResultFieldData + AppendFieldDataByColumn"},
+  {node:"missing",title:"缺失主键的字段够不够",body:"不存在的主键若字段不全，partial update 拒绝；给齐了就当纯插入写，deletePKs 为空。",sym:"LackOfFieldsDataBySchema(..., false, true)"},
+  {node:"finish",title:"两条消息共用时间戳",body:"无论走哪条路径，最终都是 DeleteMsg（可能为空）+ InsertMsg，时间戳同为本次 BeginTs，交给 msgstream 落盘。",sym:"UpsertMsg{InsertMsg, DeleteMsg}"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};
+  if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var curNode=STEPS[cur].node,hotEdge={};
+  EDGES.forEach(function(e,i){if(e.from===curNode)hotEdge[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var g=edgeGeom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hotEdge[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;
+      g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));
+      g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9,"fill":"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

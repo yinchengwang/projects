@@ -31,7 +31,7 @@ refs:
 
 ## 一句话职责
 
-`baseEventHeader` 是每个 binlog 事件开头的 17 字节定长头，四个字段依次是 `Timestamp`（8 字节）、`TypeCode`（`EventTypeCode`，1 字节）、`EventLength`（4 字节）、`NextPosition`（4 字节）；写端用 `binary.Write` 按 `common.Endian`（小端）逐字段写出，`EventLength` 与 `NextPosition` 初值为 `-1`、到 `Finish` 才固化；读端 `readEventHeader` 按同序读回，`EventReader` 再按 `TypeCode` 把固定部分分派给对应的 `readXXXEventDataFixPart`，用 `EventLength` 反推 payload 长度。
+`baseEventHeader` 是每个 binlog 事件开头的 17 字节定长头，四个字段依次是 `Timestamp`（8 字节）、`TypeCode`（`EventTypeCode`，1 字节）、`EventLength`（4 字节）、`NextPosition`（4 字节）；写端用 `binary.Write` 按 `common.Endian`（小端）逐字段写出，`EventLength` 与 `NextPosition` 初值为 `-1`、到 `Finish` 才固化；读端 `readEventHeader` 按同序读回，`EventReader` 再按 `TypeCode` 把固定部分分派给 `readInsertEventDataFixPart` 等函数，用 `EventLength` 反推 payload 长度。
 
 ## 机制是什么
 

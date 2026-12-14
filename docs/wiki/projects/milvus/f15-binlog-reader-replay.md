@@ -45,7 +45,7 @@ refs:
 
 ### 三层游标：文件、事件、列
 
-一次回放涉及三层位置。最外层是 `BinlogReader.buffer`，指向"下一条事件头在哪"。中间层是 `EventReader`，它把当前事件的 payload 切成一个独立 buffer 交给 `PayloadReaderInterface`。最内层是 payload reader 内部的列游标，每次 `GetXXXFromPayload` 推进一段。三层的生命周期都不一样：`BinlogReader` 覆盖整个文件，`EventReader` 只活一条事件，`PayloadReader` 随事件创建和关闭。理解这三层，才能理解"列读是分段拼接而非整文件载入"。
+一次回放涉及三层位置。最外层是 `BinlogReader.buffer`，指向"下一条事件头在哪"。中间层是 `EventReader`，它把当前事件的 payload 切成一个独立 buffer 交给 `PayloadReaderInterface`。最内层是 payload reader 内部的列游标，每次取数推进一段。三层的生命周期都不一样：`BinlogReader` 覆盖整个文件，`EventReader` 只活一条事件，`PayloadReader` 随事件创建和关闭。理解这三层，才能理解"列读是分段拼接而非整文件载入"。
 
 ### 时间顺序即行顺序
 
@@ -53,11 +53,11 @@ refs:
 
 ### 它不解决什么
 
-不跨字段拼整行——`BinlogReader` 只读一个字段文件，拼行是 `RecordMaterializer` 的事。不做随机行访问——只能从头到尾顺序重放，要第 500 行就得把前 500 行也读出来。不缓存——`Close()` 之后 reader 不能再读，`isClose` 一旦为真，`NextEventReader` 直接报 "bin log reader is closed"。不重试坏数据——错误被归类为数据完整性错误后上抛，让调用方决定整批怎么处理。
+不跨字段拼整行——`BinlogReader` 只读一个字段文件，拼行是上层压缩器里的物化组件的事。不做随机行访问——只能从头到尾顺序重放，要第 500 行就得把前 500 行也读出来。不缓存——`Close()` 之后 reader 不能再读，`isClose` 一旦为真，`NextEventReader` 直接报 "bin log reader is closed"。不重试坏数据——错误被归类为数据完整性错误后上抛，让调用方决定整批怎么处理。
 
 ### 上下游是谁
 
-上游是对象存储上的 binlog 字节与描述事件；`Blob` 把字节、键、行数、内存大小打包交给 codec。下游是 `InsertData.Data`（`map[FieldID]FieldData`），它把每列收集起来供上层做段加载或删除应用。邻居有 `DeleteCodec`（读删除日志）、`IndexDataCodec`（读索引事件）、以及处理 V3 packed 格式的 `RecordReader`——它们共用同一套事件头，但 payload 解码路径不同。
+上游是对象存储上的 binlog 字节与描述事件；`Blob` 把字节、键、行数、内存大小打包交给 codec。下游是 `InsertData.Data`（`map[FieldID]FieldData`），它把每列收集起来供上层做段加载或删除应用。邻居有 `DeleteCodec`（读删除日志）、`IndexCodec`（读索引事件）、以及处理 V3 packed 格式的 `RecordReader`——它们共用同一套事件头，但 payload 解码路径不同。
 
 <figure class="wiki-viz" data-viz="milvus-binlog-reader-steps" data-kind="step-machine" data-title="BinlogReader 逐事件推进游标的六个步骤"></figure>
 
@@ -85,7 +85,7 @@ refs:
 
 ### payload reader 的类型分派
 
-`PayloadReaderInterface` 暴露一组 `GetXXXFromPayload`：布尔、字节、各宽度整数、浮点、字符串、数组、JSON、几何、各类向量。`GetDataFromPayload()` 是统一入口，返回 `(any, []bool, int, error)`——分别是值、validity 位图、维度、错误。`EventReader` 在 `readData` 之后并不知道 payload 是什么类型，类型信息来自描述事件的 `PayloadDataType`，由 `NewPayloadReader(datatype, payloadBuffer, nullable)` 在构造时选定具体 reader。
+`PayloadReaderInterface` 暴露一组按类型命名的方法（布尔、字节、各宽度整数、浮点、字符串、数组、JSON、几何、各类向量）。`GetDataFromPayload()` 是统一入口，返回 `(any, []bool, int, error)`——分别是值、validity 位图、维度、错误。`EventReader` 在 `readData` 之后并不知道 payload 是什么类型，类型信息来自描述事件的 `PayloadDataType`，由 `NewPayloadReader(datatype, payloadBuffer, nullable)` 在构造时选定具体 reader。
 
 ### 一条列如何分段填满
 
@@ -117,7 +117,7 @@ refs:
 
 ### 第五步：按类型码分派固定部分
 
-`readData()` 的 switch 覆盖八种合法码，每种调对应的 `readXXXEventDataFixPart`。这个分派与写端 `getEventFixPartSize` 的长度表一一对应——读端不需要查表也能按类型读对结构，因为每个 `readXXX` 函数自己知道自己读几个字段。未知码走 `default` 报 "unknown header type code"。
+`readData()` 的 switch 覆盖八种合法码，每种调对应的 `readInsertEventDataFixPart` 等函数。这个分派与写端 `getEventFixPartSize` 的长度表一一对应——读端不需要查表也能按类型读对结构，因为每个解析函数自己知道自己读几个字段。未知码走 `default` 报 "unknown header type code"。
 
 ### 第六步：解 payload 成列片段
 
