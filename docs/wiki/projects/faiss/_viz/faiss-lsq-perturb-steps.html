@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>局部搜索逐轮推进</title>
+<!-- viz: project=faiss feature=local-search-quantizer
+     source: faiss/impl/LocalSearchQuantizer.cpp#icm_encode_impl
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:58px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.done{background:var(--slot)}
+  .seg.active{background:var(--hot);color:#7a3a2c;font-weight:700;box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .codes{display:flex;gap:4px;margin-top:10px;align-items:center;flex-wrap:wrap}
+  .codes .lbl{font-size:10px;color:#5d716e;width:104px;font-family:Consolas,monospace}
+  .cbox{min-width:30px;height:30px;padding:0 4px;border:1px solid #c9dcd6;border-radius:4px;background:var(--free);display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#2c4a44}
+  .cbox.best{background:var(--data)}
+  .cbox.probe{background:var(--hot);color:#7a3a2c;font-weight:700}
+  .stat{display:flex;gap:22px;margin-top:8px;font-size:11px;color:#5d716e}
+  .stat b{color:var(--accent)}
+  .stat .no{color:var(--no)}
+  .controls{display:flex;gap:9px;margin-top:13px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>局部搜索的一轮：试探解与历史最优怎么交替</h2>
+<div class="sub">M=4、nperts=2。蓝色是历史最优 <code>best_codes</code>，橙色是被扰动的试探解。只有试探误差更小才接受。</div>
+<div class="track" id="track"></div>
+<div class="codes"><span class="lbl">best_codes</span><span id="row-best"></span></div>
+<div class="codes"><span class="lbl">codes（试探）</span><span id="row-probe"></span></div>
+<div class="stat">试探误差：<b id="probe-obj">—</b>　历史最优：<b id="best-obj">12.4</b>　判定：<b id="verdict">—</b></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>符号对应</b>：<code>perturb_codes</code> 改码字 → <code>icm_encode_step</code> 收敛 → <code>evaluate</code> 算误差 → <code>icm_objs[i] &lt; best_objs[i]</code> 才更新最优，否则 <code>memcpy(codes, best_codes, ...)</code> 回退。</div>
+<script>
+var BEST=[3,7,2,11];
+var STEPS=[
+  {title:"起点：随机初始化，记下历史最优",body:"码字随机初始化为 [3,7,2,11]。evaluate 算出误差 12.4，存进 best_objs，同时把码字拷进 best_codes。此时试探解与最优是同一份。",sym:"best_codes.assign(codes, codes + n * M); evaluate(codes, x, n, best_objs.data());",best:[3,7,2,11],probe:[3,7,2,11],pobj:"—",verdict:"初始化",accept:null},
+  {title:"第 1 步：扰动 2 个位置的码字",body:"perturb_codes 按 nperts=2 随机选 2 层、每层换一个新码字。试探解变成 [9,7,2,3]——注意只有橙色那两位变了，历史最优（蓝色）不动。",sym:"perturb_codes(codes, n, gen);",best:[3,7,2,11],probe:[9,7,2,3],pobj:"—",verdict:"扰动中",accept:null},
+  {title:"第 2 步：ICM 收敛，试探解重新组合",body:"icm_encode_step 在扰动后的基础上逐层轮转：固定其他层，为每层选使误差最小的码字。试探解收敛到 [8,6,2,4]——与扰动后的 [9,7,2,3] 又不同了。",sym:"icm_encode_step(codes, unaries, binaries, n, icm_iters);",best:[3,7,2,11],probe:[8,6,2,4],pobj:"—",verdict:"收敛中",accept:null},
+  {title:"第 3 步：evaluate 比较误差",body:"evaluate 算出试探解误差 10.1，比历史最优 12.4 小。于是 icm_objs[i] < best_objs[i] 成立——这一轮判定为「接受」。",sym:"if (icm_objs[i] < best_objs[i]) { ... n_betters += 1; }",best:[3,7,2,11],probe:[8,6,2,4],pobj:"10.1",verdict:"接受 ✓",accept:true},
+  {title:"第 4 步：接受后更新最优，回退到新基线",body:"best_codes 更新为 [8,6,2,4]，best_objs 降到 10.1。轮末 memcpy 把 codes 重置回 best_codes——下一轮从这个新基线再扰动。搜索保证不越改越差。",sym:"memcpy(best_codes.data() + i*M, codes + i*M, sizeof(int32_t)*M);",best:[8,6,2,4],probe:[8,6,2,4],pobj:"10.1",verdict:"已接受",accept:true}
+];
+var cur=0,timer=null;
+var track=document.getElementById('track'),explain=document.getElementById('explain'),dots=document.getElementById('dots');
+document.getElementById('total').textContent=String(STEPS.length);
+function row(vals,cls){return vals.map(function(v){return '<span class="cbox '+cls+'">'+v+'</span>';}).join('');}
+function render(){
+  var s=STEPS[cur];
+  var segs=['初始化','扰动码字','ICM 收敛','比较误差','接受回退'];
+  track.innerHTML=segs.map(function(l,i){return '<div class="seg '+(i<cur?'done':(i===cur?'active':''))+'"><span class="lbl">'+l+'</span><span class="num">step '+(i+1)+'</span></div>';}).join('');
+  document.getElementById('row-best').innerHTML=row(s.best,'best');
+  document.getElementById('row-probe').innerHTML=row(s.probe,'probe');
+  document.getElementById('probe-obj').textContent=s.pobj;
+  document.getElementById('best-obj').textContent=(cur>=3?'10.1':'12.4');
+  var v=document.getElementById('verdict');v.textContent=s.verdict;v.className=s.accept===false?'no':'';
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?'done':(i===cur?'cur':''))+'" data-go="'+i+'"></div>';}).join('');
+}
+document.getElementById('prev').addEventListener('click',function(){stop();if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){stop();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){stop();cur=0;render();});
+document.getElementById('auto').addEventListener('click',function(){if(timer){stop();return;}if(cur>=STEPS.length-1){cur=0;render();}this.textContent='暂停';timer=setInterval(function(){if(cur>=STEPS.length-1){stop();return;}cur++;render();},1600);});
+dots.addEventListener('click',function(e){var g=e.target.getAttribute('data-go');if(g===null)return;stop();cur=parseInt(g,10);render();});
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById('auto').textContent='自动播放';}
+render();
+window.__viz={steps:STEPS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

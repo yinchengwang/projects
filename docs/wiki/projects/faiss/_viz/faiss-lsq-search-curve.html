@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>局部搜索误差下降</title>
+<!-- viz: project=faiss feature=local-search-quantizer
+     source: faiss/impl/LocalSearchQuantizer.cpp#evaluate
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>局部搜索轮数增加，误差怎么降</h2>
+<div class="sub">示意曲线：横轴是 ILS 轮数，纵轴是训练目标值 <code>evaluate</code>。只降不升，逐渐趋平。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>历史最优误差（best_objs）</span>
+  <span class="l2"><i></i>单轮试探误差（icm_objs，波动）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么画这条</b>：<code>train_iters × train_ils_iters</code> 决定训练预算。实线单调下降、虚线在它上下试探——看实线趋平的位置，才能决定预算停在哪。</div>
+<script>
+var XS=[0,2,4,6,8,10,12,14,16];
+var BEST=[12.4,10.8,9.9,9.4,9.1,8.95,8.88,8.85,8.84];
+var PROBE=[12.4,11.9,10.2,9.7,9.5,9.2,9.0,8.9,8.86];
+var STEPS=[
+  {title:"① 前几轮下降最快：随机初值离最优远",body:"初始码字是随机的，误差 12.4 很高。头几轮扰动 + ICM 每轮都能找到更好的组合，实线陡降。这一段是搜索预算最值钱的部分。",sym:"train_iters=25; train_ils_iters=8;",mark:2},
+  {title:"② 试探误差会反弹，但历史最优不升",body:"虚线是每轮试探解算出的 icm_objs，它会上下波动——扰动把解踢出去，有时更差。但接受判据只认「更小」，所以实线 best_objs 单调不升。这就是回退机制的可见效果。",sym:"if (icm_objs[i] < best_objs[i]) { best_objs[i] = icm_objs[i]; }",mark:4},
+  {title:"③ 平台期：继续加轮数收益趋平",body:"第 10 轮以后实线几乎贴平（8.95 → 8.84）。再增加 ils_iters 只多花时间，误差几乎不再降。训练预算应停在曲线由陡转平的位置。",sym:"evaluate(codes, x, n, best_objs.data());",mark:7}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:52,r:22,t:22,b:46},W=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cy(v){return H-PAD.b-(v-8.5)/(12.6-8.5)*(H-PAD.t-PAD.b);}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));}
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"ILS 轮数"));
+  svg.appendChild(el("text",{x:8,y:PAD.t+8,"class":"axis-lab"},"12.5"));
+  svg.appendChild(el("text",{x:8,y:H-PAD.b,"class":"axis-lab"},"8.5"));
+  function path(vals,cls){var d=vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+cy(v);}).join(" ");svg.appendChild(el("path",{d:d,"class":cls}));}
+  path(PROBE,"line2");path(BEST,"line1");
+  var mi=s.mark,mx=cx(mi),my=cy(BEST[mi]);
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:mx+8,y:my-6,"class":"marker-lab"},"轮 "+XS[mi]+"  最优 "+BEST[mi].toFixed(2)));
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,best:BEST,probe:PROBE,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

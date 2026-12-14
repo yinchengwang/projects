@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Roaring 稀疏稠密空间</title>
+<!-- viz: project=weaviate feature=set-strategy-roaring-bitmap
+     source: adapters/repos/db/roaringset/serialization.go#SegmentNode
+     kind: space-scale
+     steps: 1 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --arr:#c3e3d6;--bm:#8fc9b6;--head:#e5d9f2;--free:#eef4f2;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+.toolbar label{color:var(--muted)}
+select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+.track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+.seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;text-align:center;padding:0 3px;transition:flex-basis .2s}
+.seg:last-child{border-right:0}
+.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+.seg.arr{background:var(--arr)}.seg.bm{background:var(--bm)}.seg.head{background:var(--head)}.seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+.axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+.stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.stat b{display:block;font-size:15px;color:#14705a}.stat span{font-size:10.5px;color:var(--muted)}
+.legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:5px}.sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+.sw.arr{background:var(--arr)}.sw.bm{background:var(--bm)}.sw.head{background:var(--head)}
+.note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>稀疏与稠密集合的字节占用 —— 同一张位图里容器按密度各选一种</h2>
+<div class="sub">切换「集合密度」看数组容器与位图容器如何切换。字节数是示意比例：每个容器覆盖同样多的高位 ID 空间。</div>
+<div class="toolbar">
+  <label for="density">集合密度</label>
+  <select id="density">
+    <option value="sparse">稀疏：每容器只少量 ID</option>
+    <option value="mixed">混合：一段稠密一段稀疏</option>
+    <option value="dense">稠密：每容器几乎全满</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+<div class="track" id="track"></div>
+<div class="axis"><span>0</span><span>容器覆盖的 ID 空间</span><span>max</span></div>
+<div class="stats" id="stats"></div>
+<div class="legend"><span><i class="sw arr"></i>数组容器（低位列表）</span><span><i class="sw bm"></i>位图容器（按位标记）</span><span><i class="sw head"></i>节点长度/键等开销</span></div>
+<div class="note"><b>账算在哪</b>：稀疏容器的占用随元素个数增长，稠密容器接近固定。同一张位图按高位切成多个容器，各自独立选类型，所以既不会为稀疏段付满位图的钱，也不会为稠密段付逐元素数组的钱。weaviate 的 <code>BitmapFactory</code> 另有一条线：用预填充位图克隆出全集，扩容只在 docID 越过水位时发生。</div>
+<script>
+var MODES={
+ sparse:{containers:[["arr","容器0 数组","4 ID×8B"],["arr","容器1 数组","3 ID×8B"],["arr","容器2 数组","5 ID×8B"]],ratio:"≈ 96B + 开销",note:"三个容器都稀疏，全部用数组，只付实际存在的 ID × 8 字节。"},
+ mixed:{containers:[["bm","容器0 位图","固定 ~8KB"],["arr","容器1 数组","3 ID×8B"],["bm","容器2 位图","固定 ~8KB"]],ratio:"≈ 16KB + 24B + 开销",note:"容器 0、2 稠密走位图，容器 1 稀疏走数组，两种表示在同一张位图里并存。"},
+ dense:{containers:[["bm","容器0 位图","固定 ~8KB"],["bm","容器1 位图","固定 ~8KB"],["bm","容器2 位图","固定 ~8KB"]],ratio:"≈ 24KB + 开销",note:"三个容器都稠密，全部用位图，占用接近固定、与具体有多少 ID 无关。"}
+};
+function render(){var m=MODES[document.getElementById("density").value];
+ document.getElementById("track").innerHTML='<div class="seg head" style="flex:1"><span class="lbl">长度+键</span><span class="num">开销</span></div>'+m.containers.map(function(c){return '<div class="seg '+c[0]+'" style="flex:3"><span class="lbl">'+c[1]+'</span><span class="num">'+c[2]+'</span></div>';}).join("");
+ document.getElementById("stats").innerHTML='<div class="stat"><b>'+m.ratio+'</b><span>该密度下大致字节占用</span></div><div class="stat" style="grid-column:span 2"><b>'+m.note+'</b><span>为什么这样省</span></div>';
+}
+document.getElementById("density").addEventListener("change",render);
+document.getElementById("reset").addEventListener("click",function(){document.getElementById("density").value="sparse";render();});
+render();
+window.__viz={modes:MODES,set:function(mode){if(MODES[mode]){document.getElementById("density").value=mode;render();}},get:function(){return document.getElementById("density").value;}};
+</script>
+</body>
+</html>

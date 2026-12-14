@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>接受与回退流程</title>
+<!-- viz: project=faiss feature=local-search-quantizer
+     source: faiss/impl/LocalSearchQuantizer.cpp#icm_encode_impl
+     kind: flow-chart
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>试探后比较：接受改进，还是回退保留</h2>
+<div class="sub">切换步骤看一次试改在判定处分叉。两条路最后都要回到历史最优作为下一轮的基线。</div>
+<svg id="flow" viewBox="0 0 720 400"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：只有 <code>icm_objs[i] &lt; best_objs[i]</code> 才更新 <code>best_codes</code> 与 <code>best_objs</code>；否则两份最优都不动。轮末 <code>memcpy(codes, best_codes, ...)</code> 让下一轮从历史最优继续——搜索不会越改越差。</div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var svg=document.getElementById("flow");
+var cur=0;
+var NODES={
+  start:{x:360,y:46,w:190,h:40,cls:"n-box",t1:"扰动码字并 ICM 收敛"},
+  eval:{x:360,y:120,w:190,h:40,cls:"n-box",t1:"evaluate 算试探误差"},
+  dec:{x:360,y:206,w:210,h:44,cls:"n-dec",t1:"icm_objs < best_objs ?"},
+  yes:{x:170,y:300,w:210,h:44,cls:"n-term",t1:"接受：更新 best_codes"},
+  no:{x:550,y:300,w:170,h:44,cls:"n-term",t1:"拒绝：两份不动"}
+};
+var STEPS=[
+  {title:"① 走完一轮试探，进入判定",body:"先 perturb_codes 随机改 nperts 个位置，再 icm_encode_step 收敛，最后 evaluate 算出试探解的误差 icm_objs。此时 best_codes / best_objs 还是上一轮的历史最优。",sym:"perturb_codes → icm_encode_step → evaluate",path:["start","eval","dec"],edge:""},
+  {title:"② 误差更小：接受，更新历史最优",body:"icm_objs[i] < best_objs[i] 成立，把试探码字拷进 best_codes、误差写进 best_objs，n_betters 加一。历史最优向前推进。",sym:"best_objs[i] = icm_objs[i]; memcpy(best_codes..., codes...);",path:["start","eval","dec","yes"],edge:"yes"},
+  {title:"③ 误差没降：拒绝，回退保留旧最优",body:"条件不成立，best_codes 与 best_objs 都不动。轮末 memcpy 把 codes 重置回 best_codes——试探解被丢弃，下一轮从旧基线再扰动。这就是「搜索不会越改越差」的保证。",sym:"memcpy(codes, best_codes, sizeof(int32_t) * n * M);",path:["start","eval","dec","no"],edge:"no"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function drawEdge(x1,y1,x2,y2,h,lab,labCls){
+  svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":"edge"+(h?" hot":"")}));
+  if(lab)svg.appendChild(el("text",{x:(x1+x2)/2+8,y:(y1+y2)/2-4,"class":"edge-lab "+labCls},lab));
+}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],active=s.path;
+  // 边
+  drawEdge(360,86,360,120,cur>=1,"","");
+  drawEdge(360,160,360,206,cur>=1,"","");
+  drawEdge(300,250,275,300,s.edge==="yes","是","yes");
+  drawEdge(450,250,600,300,s.edge==="no","否","no");
+  Object.keys(NODES).forEach(function(k){
+    var n=NODES[k],on=active.indexOf(k)>=0;
+    var g=el("g",{"class":n.cls+(on?" n-cur":"")+(active.indexOf(k)<0?" n-dim":"")});
+    g.appendChild(el("rect",{x:n.x-n.w/2,y:n.y-n.h/2,width:n.w,height:n.h}));
+    g.appendChild(el("text",{x:n.x,y:n.y+4,"text-anchor":"middle"},n.t1));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,nodes:NODES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

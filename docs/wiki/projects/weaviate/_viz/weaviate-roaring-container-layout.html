@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Roaring 容器与段节点布局</title>
+<!-- viz: project=weaviate feature=set-strategy-roaring-bitmap
+     source: adapters/repos/db/roaringset/serialization.go#SegmentNode
+     kind: struct-layout
+     steps: 1 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+.tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;color:#8a9a98;padding-left:3px;line-height:18px}
+.row{position:relative;min-height:56px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex;margin-bottom:8px}
+.cell{position:relative;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 7px;overflow:hidden;cursor:default}
+.cell:last-child{border-right:0}
+.cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell.field{background:var(--field)}.cell.field-alt{background:var(--field-alt)}.cell.pad{background:var(--pad)}
+.detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 13px;min-height:64px;font-size:12px;line-height:1.7}
+.detail .k{font-weight:700;color:#14705a}
+.legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:5px}.sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+.sw.field{background:var(--field)}.sw.pad{background:var(--pad)}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>Roaring 位图的容器分段与段节点字节布局</h2>
+<div class="sub">上排看位图逻辑上如何按高位切容器；下排看 <code>SegmentNode</code> 在段文件里怎样把增删位图与主键平铺。点格子看说明。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="rowLogic"></div>
+<div class="row" id="rowNode"></div>
+<div class="detail" id="detail"><span class="k">点一个格子看它装什么</span></div>
+<div class="legend"><span><i class="sw field"></i>字段/容器</span><span><i class="sw pad"></i>长度前缀等开销</span></div>
+<div class="note"><b>要点</b>：位图本身由依赖库 sroar 实现——高位决定落在哪个容器，稀疏容器存低位数组、稠密容器存位图；weaviate 不实现容器算法，只负责把它作为字节切片嵌入段节点并零解码读取。</div>
+<script>
+var LOGIC=[
+ {name:"高位 0",type:"容器 0：数组",note:"这一段 ID 很稀疏，容器只存出现的低位值，按升序排列，占用与元素个数成正比。"},
+ {name:"高位 1",type:"容器 1：位图",note:"这一段 ID 很稠密，容器改用位图按位标记，占用接近固定，与稀疏数组相比更省。"},
+ {name:"高位 2",type:"容器 2：数组",note:"又一段稀疏区。容器类型按各段自己的密度独立挑选，所以同一张位图里数组与位图可以并存。"}
+];
+var NODE=[
+ {name:"Len",type:"uint64 · 8B",note:"整个节点字节长度。游标读当前节点后，用「当前偏移 + Len」跳到下一个节点。"},
+ {name:"addLen",type:"uint64 · 8B",note:"additions 序列化位图的长度。为 0 时 Additions() 返回 nil，调用方要补一张空位图作累加基底。"},
+ {name:"additions",type:"sroar 位图字节",note:"这一层新增的 ID 位图。序列化字节直接存在节点里，Additions() 共享内存构造位图，无需解码步骤。"},
+ {name:"delLen",type:"uint64 · 8B",note:"deletions 位图长度。增删两侧互斥，同一元素在一层里不能既加又删。"},
+ {name:"deletions",type:"sroar 位图字节",note:"这一层删除的 ID 位图。读时先 AndNot 掉它，再 Or 上 additions。"},
+ {name:"keyLen",type:"uint32 · 4B",note:"主键字节数。主键在最后，前面全是变长的位图区。"},
+ {name:"primaryKey",type:"[]byte",note:"该层的键，比如 city=Shanghai 的编码。稀疏索引记的是节点偏移，不是键内容器。"}
+];
+function ruler(){var h="";for(var i=0;i<=8;i++)h+='<div class="tick" style="left:'+(i*12.5)+'%">'+i*8+'B</div>';document.getElementById("ruler").innerHTML=h;}
+function row(id,arr){document.getElementById(id).innerHTML=arr.map(function(f,i){return '<div class="cell '+(i%3===1?"field-alt":"field")+'" data-note="'+f.note.replace(/"/g,"&quot;")+'" style="flex:'+(f.name==="additions"||f.name==="deletions"||f.name==="primaryKey"?3:1)+'"><span class="name">'+f.name+'</span><span class="type">'+f.type+'</span></div>';}).join("");
+ document.querySelectorAll("#"+id+" .cell").forEach(function(c){c.addEventListener("click",function(){document.getElementById("detail").innerHTML='<span class="k">'+c.querySelector(".name").textContent+'</span> —— '+c.dataset.note;});});}
+ruler();row("rowLogic",LOGIC);row("rowNode",NODE);
+window.__viz={fields:LOGIC.concat(NODE),set:function(i){var all=document.querySelectorAll(".cell");if(all[i])all[i].click();},get:function(){return 0;}};
+</script>
+</body>
+</html>

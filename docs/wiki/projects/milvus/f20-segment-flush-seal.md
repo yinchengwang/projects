@@ -151,6 +151,22 @@ refs:
 
 `doOnce` 用 `NewFlushMessageBuilderV2` 构造消息，头部带集合、分区与段 ID，然后 `wal.Append`。成功后日志会记下策略名与额外信息、封存时的统计、消息 ID 和时间戳。下游 VChannel 的 growingruntime 回放时，`MessageTypeFlush` 分支调用 `markFlushed(msg.TimeTick())`；`markSegmentSealed` 则先 `markFlushed(0)` 再 `markSealed(sealedAt)`，并在截断水位已经追上该版本、`safeToReleaseForReplayLocked` 允许时释放段。`markSealed` 若发现同一段已有不同 `sealedAtDataVersion`，直接 panic，杜绝"封存位置被改写"。
 
+### 第十三步：flush source mode 的 sticky 选择
+
+`UpdateFlushSourceMode` 处理一个容易踩坑的细节：同一个段可能由 write buffer 路径或查询节点 growing 路径刷盘，两条路径统计刷盘字节的口径不同。它只接受 `FlushSourceWriteBuffer` 与 `FlushSourceGrowing` 两种模式；若当前模式不是 Unknown 且与新模式不一致，就直接返回，保持第一次选定的模式不变——这是 sticky 语义，避免一个段在两条路径之间来回切换导致统计口径漂移。切到 WriteBuffer 模式时，它会把 `stat.RuntimeFlushSize` 重置为 `Modified.BinarySize`，再用 `SaturatingAddUint64` / `SaturatingSubUint64` 同步全局 `totalFlushSize` 的差值。这样高水位判断看到的始终是单一口径的刷盘字节。
+
+### 第十四步：删除压力如何归到最早的 L1 段
+
+阻塞 L0 策略的前提是"本地删除已经堆到某个 growing 段前面，需要先把它封掉"。`RecordDelete` 只在 pchannel、vchannel、timetick 都非零且行列字节不全为零时才记；它遍历 `growingL1SegmentsByChannel[key]`，跳过 `CreateSegmentTimeTick == 0` 或创建时间晚于当前删除 timetick 的段，把删除行数与字节累加进 `segmentDeletePressures`。`selectSegmentsWithBlockingL0Policy` 再按 (pchannel, vchannel) 找创建时间最早的 L1 段——因为删除只有排在最前面的段才真正阻塞可见性——然后用 `reachBlockingL0Threshold` 判断行数或字节是否越过阈值，越过就给它打上 `PolicyBlockingL0`。两个配置若为负则整条策略关闭，返回 nil。
+
+### 第十五步：LWM 扫描用最大堆而不是排序
+
+`selectSegmentsUntilLessThanLWM` 先把每段按 `FlushSize()` 装进 `segmentWithBinarySize` 切片，再用 `typeutil.NewObjectArrayBasedMaximumHeap` 按 `binarySize` 建最大堆。循环里每次 `Pop()` 出体积最大的段，把它加进待封列表并从 `restSpace` 里扣掉它的字节，直到总量降到低水位以下或堆空。选最大的段先封，是为了用最少次封存释放最多字节——这跟"每个段都封一点"的均匀策略相反，是有意识的选择。堆而非全排序，是因为多数情况下只需要弹出少数几个段就越过阈值，不必为所有段付 O(n log n) 的排序代价。
+
+### 第十六步：路由时如何区分可恢复与不可恢复
+
+`getSealOperator` 把三种结果分开处理：段不在 `segmentIndex` 里返回 `ok=false`，调用方 `asyncMustSealSegment` 直接忽略——封存是异步的，段可能在这期间已经被注销；段存在但 stats 缺失、或通道执行器缺失，则直接 panic，因为这两个是内部不变量被破坏，不是能靠重试修复的状态。类似地，`segmentFlushWorker.do` 在重试循环里用 `status.AsStreamingError(err).IsUnrecoverable()` 判断错误：不可恢复就打日志后停止，可恢复才按指数退避重试。这种"能恢复的才重试、不能恢复的立刻暴露"的分层，贯穿了整条封存链路。
+
 <figure class="wiki-viz" data-viz="milvus-seal-write-diff" data-kind="state-diff" data-title="封存前后的段可写性差异：GROWING 可分配、FLUSHED 拒绝写入并由新段承接"></figure>
 
 ## 一次操作里数据怎么变

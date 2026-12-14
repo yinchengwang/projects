@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Roaring 增量层状态</title>
+<!-- viz: project=weaviate feature=set-strategy-roaring-bitmap
+     source: adapters/repos/db/roaringset/layers.go#BitmapLayer
+     kind: collection-state
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--del:#f3c7bd;--add:#d8ecdf;
+ --hot:#d0604f;--best:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+.panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+.panel .hd b{font-size:11.5px;color:#123f39}.panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+.slots{display:flex;gap:3px;flex-wrap:wrap}
+.slot{width:46px;height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+ display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e}
+.slot .id{font-size:11px;font-weight:700;color:#14513f}
+.slot.add{background:var(--add);color:#215c42}.slot.del{background:var(--del);color:#8a3a28}
+.slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+.meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>位图增量层此刻装着什么 —— 加入、删去只动对应那一格</h2>
+<div class="sub">三行分别是磁盘层、刷盘中 memtable、活跃 memtable。绿=该层新增，红=该层删除，白=集合外的 ID。</div>
+<div id="panels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var IDS=[1,2,3,4,5,6,7];
+var STEPS=[
+ {title:"① 磁盘层：最早曾加入 3 和 5",body:"第一层只有 Additions={3,5}，Deletions 为空。Flatten 以它的 additions 为累加器基底——最早的删除没有可删之物，直接忽略。",sym:"base = layer[0].Additions = {3,5}",layers:[[[3,5],[]],[[],[]],[[],[]]],hot:[]},
+ {title:"② 第二层删掉 3",body:"中间层 Deletions={3}，Additions 为空。折叠时先 AndNot 删掉 3，再 Or 空集；此刻集合从 {3,5} 变成 {5}。",sym:"merged = base.AndNot({3}).Or({}) = {5}",layers:[[[3,5],[]],[[],[3]],[[],[]]],hot:[1]},
+ {title:"③ 活跃层加入 7",body:"活跃 memtable 的 Additions={7}。注意它只动自己那一层那一格，不去改磁盘层。折叠后集合是 {5,7}——3 被删除后没有再加回来。",sym:"merged = {5}.AndNot({}).Or({7}) = {5,7}",layers:[[[3,5],[]],[[],[3]],[[7],[]]],hot:[2]},
+ {title:"④ 若第三层又加回 3",body:"把第三层改成 Additions={3,7}：先删后加，3 最终又存在。这就是逐层折叠相对「一次性 union 再 subtract」的不可替代之处——它保留了删了再加回来的时间顺序。",sym:"merged = {5}.AndNot({}).Or({3,7}) = {3,5,7}",layers:[[[3,5],[]],[[],[3]],[[3,7],[]]],hot:[2]}
+];
+var NAMES=["磁盘层（最早）","刷盘中 memtable","活跃 memtable"];
+function render(){var s=STEPS[cur];
+ document.getElementById("panels").innerHTML=s.layers.map(function(L,i){var adds=L[0],dels=L[1];
+  return '<div class="panel"><div class="hd"><b>'+NAMES[i]+'</b><span>'+(i===s.hot[0]?"本步改动":"")+'</span></div><div class="slots">'+
+  IDS.map(function(id){var cls=adds.indexOf(id)>=0?"add":dels.indexOf(id)>=0?"del":"";var mark=adds.indexOf(id)>=0?"+":dels.indexOf(id)>=0?"−":"";
+   return '<div class="slot '+cls+(s.hot.indexOf(i)>=0&&mark?" hot":"")+'"><span class="id">'+id+'</span><span>'+(mark||"—")+'</span></div>';}).join("")+
+  '</div><div class="meter">Additions={'+adds.join(",")+'}  Deletions={'+dels.join(",")+'}</div></div>';}).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+var cur=0;
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
