@@ -91,6 +91,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f20-segment-flush-seal.md`](f20-segment-flush-seal.md) —— 段封存：软目标跨界判定、seal worker 五路触发、Flush 消息与不可逆 sealed 标记
 
+- **v2 新增**：[`f21-packed-writer-batch.md`](f21-packed-writer-batch.md) —— 打包写入：列组拆分、Arrow RecordBatch 攒批、V3 do-then-commit 与 manifest 原子提交
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

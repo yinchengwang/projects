@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多义性训练推进</title>
+<!-- viz: project=faiss feature=polysemous-training
+     source: faiss/impl/PolysemousTraining.cpp#optimize
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;--no:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:58px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.done{background:var(--slot)}
+  .seg.active{background:var(--hot);color:#7a3a2c;font-weight:700;box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .perm{display:flex;gap:3px;margin-top:10px;align-items:center;flex-wrap:wrap}
+  .perm .lbl{font-size:10px;color:#5d716e;width:98px;font-family:Consolas,monospace}
+  .pcell{min-width:28px;height:28px;padding:0 3px;border:1px solid #c9dcd6;border-radius:4px;background:var(--free);display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#2c4a44}
+  .pcell.hot{background:var(--hot);color:#7a3a2c;font-weight:700}
+  .pcell.move{box-shadow:0 0 0 2px var(--accent)}
+  .stat{display:flex;gap:20px;margin-top:8px;font-size:11px;color:#5d716e}
+  .stat b{color:var(--accent)}
+  .stat .no{color:var(--no)}
+  .controls{display:flex;gap:9px;margin-top:13px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>多义性训练：只重排编号，不动码本向量</h2>
+<div class="sub">演示一段码本的 8 个中心编号。橙色是这一步交换的两个位置。目标：编号差异逼近真实距离差异。</div>
+<div class="track" id="track"></div>
+<div class="perm"><span class="lbl">中心编号 perm</span><span id="row-perm"></span></div>
+<div class="stat">当前代价：<b id="cost">0.92</b>　温度：<b id="temp">0.70</b>　判定：<b id="verdict">—</b></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>符号对应</b>：<code>optimize</code> 每轮交换两个编号 → <code>cost_update</code> 在 O(n) 内算增量代价 → <code>delta_cost &lt; 0 || rand_float() &lt; temperature</code> 判定接受 → 温度乘 <code>temperature_decay</code> 衰减。</div>
+<script>
+var STEPS=[
+  {title:"起点：常规 PQ 训练后，编号按 k-means 顺序",body:"pq.train 先得到码本中心，编号是 k-means 的顺序，与空间距离无关。perm 是恒等排列 [0..7]。初始代价 0.92 偏高。",sym:"pq.train(n - ntrain_perm, x);",perm:[0,1,2,3,4,5,6,7],hot:[],cost:"0.92",temp:"0.70",verdict:"起点"},
+  {title:"第 1 步：随机选两个位置交换",body:"模拟退火随机挑 iw=1、jw=5，交换它们的编号。代价增量由 cost_update 在 O(n) 内算出——只重算受影响行，不重算整张 n² 距离表。",sym:"iw = rand_int(n); jw = rand_int(n-1); cost_update(perm, iw, jw);",perm:[0,5,2,3,4,1,6,7],hot:[1,5],cost:"0.92",temp:"0.70",verdict:"试探"},
+  {title:"第 2 步：代价下降，接受交换",body:"delta_cost = -0.11 < 0，必接受。排列变成 [0,5,2,3,4,1,6,7]，代价降到 0.81。这次交换让编号更接近真实距离顺序。",sym:"delta_cost < 0 → std::swap(perm[iw], perm[jw]);",perm:[0,5,2,3,4,1,6,7],hot:[],cost:"0.81",temp:"0.70",verdict:"接受 ✓"},
+  {title:"第 3 步：代价上升，按温度概率接受",body:"下一轮交换让代价 +0.04。delta_cost ≥ 0，只有 rand_float() < temperature（当前 0.70）才接受——有 70% 概率接受这个坏交换，用来跳出局部最优。这次刚好接受。",sym:"delta_cost >= 0 && rand_float() < temperature",perm:[0,5,3,2,4,1,6,7],hot:[2,3],cost:"0.85",temp:"0.70",verdict:"退火接受（坏）"},
+  {title:"第 4 步：降温收敛，编号重排完成",body:"温度每轮乘 0.9^(1/500) 缓慢衰减，到后期几乎只接受变好的交换。最终 perm 定下来，按它重排中心编号并重算 SDC 表——量化误差不变，汉明距离成为距离代理。",sym:"temperature *= temperature_decay; pq.compute_sdc_table();",perm:[0,5,3,2,4,1,7,6],hot:[6,7],cost:"0.63",temp:"≈0.01",verdict:"收敛"}
+];
+var cur=0,timer=null;
+var track=document.getElementById('track'),explain=document.getElementById('explain'),dots=document.getElementById('dots');
+document.getElementById('total').textContent=String(STEPS.length);
+function row(vals,hot){return vals.map(function(v,i){return '<span class="pcell '+(hot.indexOf(i)>=0?'hot':'')+'">'+v+'</span>';}).join('');}
+function render(){
+  var s=STEPS[cur],segs=['常规 PQ 训练','随机交换','接受改进','退火接受坏解','降温收敛'];
+  track.innerHTML=segs.map(function(l,i){return '<div class="seg '+(i<cur?'done':(i===cur?'active':''))+'"><span class="lbl">'+l+'</span><span class="num">step '+(i+1)+'</span></div>';}).join('');
+  document.getElementById('row-perm').innerHTML=row(s.perm,s.hot);
+  document.getElementById('cost').textContent=s.cost;
+  document.getElementById('temp').textContent=s.temp;
+  var v=document.getElementById('verdict');v.textContent=s.verdict;
+  v.className=s.verdict.indexOf('接受')>=0?'':'no';
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?'done':(i===cur?'cur':''))+'" data-go="'+i+'"></div>';}).join('');
+}
+document.getElementById('prev').addEventListener('click',function(){stop();if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){stop();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){stop();cur=0;render();});
+document.getElementById('auto').addEventListener('click',function(){if(timer){stop();return;}if(cur>=STEPS.length-1){cur=0;render();}this.textContent='暂停';timer=setInterval(function(){if(cur>=STEPS.length-1){stop();return;}cur++;render();},1600);});
+dots.addEventListener('click',function(e){var g=e.target.getAttribute('data-go');if(g===null)return;stop();cur=parseInt(g,10);render();});
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById('auto').textContent='自动播放';}
+render();
+window.__viz={steps:STEPS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

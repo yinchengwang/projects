@@ -84,6 +84,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f21-document-type-repo.md`](f21-document-type-repo.md) —— 文档类型注册表的双表映射、按名查类型时序与不可变快照的持有关系
 
+- **v2 新增**：[`f22-derived-configuration.md`](f22-derived-configuration.md) —— 派生配置的汇总门面、按依赖装配与统一校验、经 producer 树分发的整包成败边界
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

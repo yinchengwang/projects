@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>追加与覆盖写入分叉</title>
+<!-- viz: project=lancedb feature=add-write-modes
+     source: rust/lancedb/src/table/add_data.rs#into_plan
+     kind: flow-chart
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--bad:#f0d5cc;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:8px;overflow:auto}
+  svg{display:block}
+  .n-rect{cursor:pointer}.n-rect:hover{filter:brightness(1.05)}
+  .n-label{font-size:10.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .n-sub{font-size:8.5px;pointer-events:none;fill:#5d716e}
+  .edge{stroke:var(--edge);stroke-width:1.4;fill:none}.edge.hot{stroke:#d0604f;stroke-width:2.4}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}.detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>追加与覆盖在写入前的分叉判定</h2>
+<div class="sub">点节点看判定细节。红色是覆盖路径。两条路在 into_plan 分叉，最终都到并行写入与版本号读回。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点看它的判定</span></div>
+<div class="note">
+  骨架说明：<b>覆盖不只是删旧行</b>。它跳过 <code>validate_schema</code> 与 <code>cast_to_table_schema</code>，
+  把 <code>lance_params.mode</code> 设为 <code>WriteMode::Overwrite</code>，输入 schema 取代表 schema——旧的行标识设置因此不再沿用。
+</div>
+<script>
+var W=820,H=400;
+var NODES=[
+  {id:"start",label:"add(batch)",sub:"builder 配置完成",x:20,y:170,w:120,h:48,detail:{title:"入口",meta:"AddDataBuilder::execute",lines:["校验 write_parallelism != 0","转交 NativeTable::add"]}},
+  {id:"guard",label:"写入守卫",sub:"ensure_mutable / view / 计算列",x:170,y:170,w:130,h:48,detail:{title:"前置守卫",meta:"NativeTable::add",lines:["签出状态、视图、计算列先校验","失败时存储不被触碰"]}},
+  {id:"decide",label:"overwrite?",sub:"into_plan 判定",x:330,y:170,w:110,h:48,detail:{title:"分叉点",meta:"into_plan",lines:["write_params.mode==Overwrite 或 mode==Overwrite","两者取或"]}},
+  {id:"append",label:"追加路径",sub:"validate_schema + cast",x:480,y:60,w:150,h:48,detail:{title:"追加",meta:"WriteMode::Append",lines:["校验输入列必须存在于表","缺失列补 null，类型不同后续 cast"]}},
+  {id:"overwrite",label:"覆盖路径",sub:"跳过校验与 cast",x:480,y:270,w:150,h:48,detail:{title:"覆盖",meta:"WriteMode::Overwrite",lines:["输入 schema 取代表 schema","旧行标识设置不再沿用"]}},
+  {id:"nan",label:"NaN 策略",sub:"Error 拒绝 / Keep 保留",x:660,y:170,w:140,h:48,detail:{title:"坏向量处置",meta:"reject_nan_vectors 或原样",lines:["Error 写前叠加拒绝算子","Keep 写入但不进索引"]}}
+];
+var EDGES=[
+  {from:"start",to:"guard",label:"",hot:false},
+  {from:"guard",to:"decide",label:"",hot:false},
+  {from:"decide",to:"append",label:"否",hot:false},
+  {from:"decide",to:"overwrite",label:"是",hot:true},
+  {from:"append",to:"nan",label:"合并",hot:false},
+  {from:"overwrite",to:"nan",label:"合并",hot:false}
+];
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function path(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=center(a,dx>=0?"r":"l");t=center(b,dx>=0?"l":"r");}
+  else{f=center(a,dy>=0?"b":"t");t=center(b,dy>=0?"t":"b");}
+  return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};}
+function render(){var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to),p=path(a,b);
+    svg.push('<path class="edge'+(e.hot?" hot":"")+'" data-edge="'+i+'" d="'+p.d+'"></path>');
+    if(e.label)svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+"</text>");});
+  NODES.forEach(function(n){var fill=n.id==="overwrite"?"#f0d5cc":"#cfe8de";
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="n-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="7" fill="'+fill+'" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="n-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+19)+'" text-anchor="middle">'+n.label+"</text>");
+    svg.push('<text class="n-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+34)+'" text-anchor="middle">'+n.sub+"</text></g>");});
+  svg.push("</svg>");document.getElementById("canvas").innerHTML=svg.join("");bind();}
+function bind(){document.querySelectorAll("[data-node]").forEach(function(g){g.addEventListener("click",function(){var n=nodeById(g.dataset.node);show(n);});});}
+function show(n){var out=[];out.push('<span class="k">'+n.detail.title+"</span>");out.push('<div class="meta">'+n.detail.meta+"</div>");
+  if(n.detail.lines)out.push("<ul>"+n.detail.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+"</ul>");
+  document.getElementById("detail").innerHTML=out.join("");}
+render();window.__viz={nodes:NODES,edges:EDGES,show:function(id){show(nodeById(id));}};
+</script>
+</body>
+</html>

@@ -146,6 +146,58 @@ LSQ 不保证全局最优——局部搜索只是在多个局部最优间跳，�
 
 `evaluate` 既用于训练中每轮打印目标值，也用于局部搜索里算 `best_objs` / `icm_objs`。它调 `decode_unpacked` 把码字解回向量，再算与原向量的平方距离，若 `objs != nullptr` 则逐条写入。局部搜索的接受判据完全依赖它——误差的定义在这里统一，训练与编码不会各算各的。
 
+### 第十步：一元项里其实还藏着范数项
+
+前面把一元项简化成 `-2x·c`，但源码里 `compute_unary_terms` 的完整式子多了半截。`sgemm_` 那一支用 `alpha = -2.0` 算出 `-2x·c`；紧接着它又算了一份 `norms(M*K)`——对每层每码字调 `fvec_norms_L2sqr` 得到 `||c||²`；然后用一个 OpenMP 循环把 `norms[m*K + k]` 加回 `u = unaries + m*n*K + i*K` 的每一位。重构误差展开式 `||x − Σc||² = x² − 2x·Σc + ||Σc||²`，而 `||Σc||² = Σ||c||² + Σ_{m<o} 2c_m·c_o`——前者就是补进一元项的范数，后者正是二元项 `compute_binary_terms` 里那个 `ip * 2`。两处合起来才是完整误差，缺任何一处，ICM 选出来的码字就不是真正的最小误差解。这个细节说明「看注释里的公式」不够，得看实际写进 `unaries` 的每一项。
+
+### 第十一步：stddev 为什么按维算且用 OpenMP
+
+`train` 开头算 `stddev` 时按维度并行：外层 `#pragma omp parallel for` 遍历 d，每维独立扫全部 n 条样本，先求均值再求平方差。之所以逐维而不是整体算一个标准差，是因为 `perturb_codebooks` 要按 `normal_distribution<float>(0, stddev[i])` 为每个维度构造分布——各维数据尺度不同，统一扰动会让大量纲维度被过度扰动、小量纲维度几乎不动。除以 M 再乘温度，则把总扰动幅度按层数均摊，避免 M 大时叠加超界。
+
+### 第十二步：evaluate 的 SIMD 分派与并行归约
+
+`evaluate` 用 `with_simd_level` 固定一次 SIMD 级别，内部 `#pragma omp parallel for reduction(+ : local_obj)` 并行扫向量。每条向量先清零 `decoded_i`，按层取 `codebooks + m*K*d + code[m]*d` 用 `fvec_add` 累加，再 `fvec_L2sqr<SL>` 算平方误差。归约变量是线程局部的 `local_obj`，循环结束累加成总误差，最后除以 n 得到平均目标值。注意 `objs[i] = err` 写的是**单条**误差（未除 n），而返回值是**平均**误差——局部搜索比较的是前者，训练 `verbose` 打印的是后者，两者量纲不同但都被叫作 obj，读日志时容易混淆。
+
+### 第十三步：IcmEncoder 的间接层与 chunk
+
+`icm_encode` 不直接调 `icm_encode_impl`，而是先取 `icm_encoder_factory`：为 `nullptr` 时 `new` 一个默认 `lsq::IcmEncoderFactory().get(this)`，否则用注入的工厂。这个间接层让调用方能替换整个 `encode` 实现（例如多线程分块或专用 SIMD），而不改量化器本体。`IcmEncoder::set_binary_term` 只做两件事：`binaries.resize(M*M*K*K)` 再 `lsq->compute_binary_terms(binaries.data())`；`encode` 则一行转调 `lsq->icm_encode_impl(codes, x, binaries.data(), gen, n, ils_iters, verbose)`。返回前 `icm_encode` 按 `chunk_size` 切块，逐个调用并把 `verbose` 只开在首块——否则每块都打印进度会刷屏。`unique_ptr` 在作用域结束时自动释放编码器，不需要手动 `delete`。
+
+### 第十四步：计时器的 RAII 语义
+
+`LSQTimerScope` 构造时记 `t0 = getmillisecs()`，`finish()` 里算 `delta = now − t0` 并 `timer->add(name, delta)`，析构时若 `finished == false` 会补一次 `finish()`。这个 RAII 设计保证早退路径也记账——即使中途抛异常，计时器也会在栈展开时累加。`train` 用最外层的 `scope(&lsq_timer, "train")` 包住全流程，内部各阶段各自开一个 scope；`verbose` 时最后遍历 `lsq_timer.t` 打印每项耗时。由于 `LSQTimer` 的注释明确写着「NOT thread-safe」，这些 scope 都在单线程主线程上用，OpenMP 并行循环里不会出现计时器写入。
+
+### 第十五步：扰动码字的分布与约束
+
+`perturb_codes` 用两个均匀分布：`uniform_int_distribution<size_t> m_distrib(0, M-1)` 选要改哪一层，`uniform_int_distribution<int32_t> k_distrib(0, K-1)` 选该层的新码字。对每条向量循环 `nperts` 次，每次独立采样并写 `codes[i*M + m] = k_distrib(gen)`。注意这里没有去重——同一个层可能被选中多次，最后一次覆盖前面；也没有「不能等于原值」的约束，扰动可能什么都没改。这与码本扰动不同：码本扰动是高斯连续偏移，码字扰动是离散重采样。两者配合——码本扰动让连续参数跳出，码字扰动让离散组合跳出。
+
+### 第十六步：单层选码的 SIMD 分派与预取
+
+`icm_encode_step` 用 `with_simd_level_256bit` 在循环外固定一次 256 位 SIMD 级别，避免在内层反复分派。循环内部用 `#pragma omp parallel for schedule(FAISS_OMP_DYNAMIC)` 并行扫向量，每条向量开一个 `std::vector<float> objs(K)`。累加二元项时有一个预取细节：对 `other_m + 1 < M` 的下一层，先算好 `binary_idx = (other_m+1)*M*K*K + m*K*K + code2*K` 并 `prefetch_L1(binaries + binary_idx)`——因为 other_m 是递增遍历的，提前把下一组拉进 L1 能掩盖内存延迟。最终用 `HeapWithBucketsCMaxFloat<16, 1, SL>::addn(K, objs.data(), 1, &best_obj, &best_code)` 取最小：这是一个桶式堆结构，用 16 个桶加速 top-1 选取，比逐元素比较或全排序都快。
+
+### 第十七步：二元项的对称性改写
+
+`compute_binary_terms` 对每对层 `(m1, m2)`、每对码字 `(code1, code2)`，取两层码本向量算 `fvec_inner_product`，把结果乘以 2 存进 `binaries[m1*M*K*K + m2*K*K + code1*K + code2]`。为什么是 `ip * 2`？因为误差展开式里交叉项是 `2·c_m·c_o`，而这个 2 被提前乘进了表里。表关于 `(m1,m2)` 与 `(code1,code2)` 对称——源码注释明确说「It is symmetric over (m <-> other_m) and (code <-> code2)」，所以在 `icm_encode_step` 里可以用 `binaries[other_m, m, code2, code]` 代替 `[m, other_m, code, code2]`，只要索引时对上即可。这个对称性让表只需算上三角，但实现里仍是全量填充——用空间换了索引逻辑的简单。
+
+### 第十八步：从码字到最终字节
+
+`compute_codes_add_centroids` 最后一步 `pack_codes(n, codes.data(), codes_out, -1, nullptr, centroids)` 把 `n×M` 的 int32 码字压成 `n×code_size` 的紧凑字节。按 `AdditiveQuantizer.h` 的签名，四个可选参数依次是 `ld_codes`（输入码字矩阵的行跨距，-1 表示按 n 连续）、`norms`（外部提供的范数，nullptr 表示按需自己算）、`centroids`（打包前要加到向量上的中心，IVF 残差场景用）。所以 `-1` 不是「覆盖位宽」，`nullptr` 也不是「不改码本」——分别是跨距与范数的缺省值。打包复用基类 `AdditiveQuantizer::pack_codes`，用 `BitstringWriter` 按各层 nbits 逐位写。解码则复用 `decode`：这些共享代码保证 LSQ 与 RQ 的码在网络传输、磁盘序列化上是同一套格式。
+
+### 第十九步：训练里的双精度门控
+
+`update_codebooks` 里 `update_codebooks_with_double` 这个布尔把实现劈成两半。true 分支用 `std::vector<double>` 存 `bb`、`bx`，`dmat_inverse` 求逆、`dfvec_add` 累加、`dgemm_` 相乘，最后逐个强转回 float 写进 `codebooks`；false 分支用 `std::vector<float>` 与 `fmat_inverse`/`fvec_add`/`sgemm_`。两段的计算结构完全一样，只是精度不同。默认 true 不是随便选的：`B'B` 是 `[M*K, M*K]` 的方阵，M*K 常在 2048 以上，求逆对数值误差敏感；单精度在病态矩阵上可能得到负对角或发散的解。双精度把矩阵求逆的误差压下来，代价是内存翻倍、BLAS 走 d 系列 kernel 慢一截。这个开关让调用方按问题规模选——小规模、条件数好就关掉换速度。
+
+### 第二十步：lambd 对角加载的数值意义
+
+正规方程 `C = (B'B + lambd·I)⁻¹ B'X` 里，`lambd = 1e-2` 加在 `bb[i*(M*K) + i]`（对角线上）。源码注释直言 "Add a regularization term to make B'B inversible"。为什么 `B'B` 可能奇异？码字矩阵 B 是稀疏指示矩阵，每行只有 M 个 1。当某个码字组合在训练集里没出现（对应列全零），`B'B` 的那一列/行就是 0，矩阵奇异。加对角加载保证正定可逆。`lambd` 越大，解越偏向零向量、越稳定但拟合能力越弱——这是典型的偏差/方差旋钮。它与双精度门控一起，构成这道反解步骤的数值防线。
+
+### 第二十一步：随机种子的双处使用
+
+`random_seed = 0x12345` 在训练与编码里各用一次：训练开头 `std::mt19937 gen(random_seed)` 驱动随机初始化、码本扰动、码字扰动；`compute_codes_add_centroids` 里又造一个新的 `std::mt19937 gen(random_seed)` 驱动编码的随机初始化与扰动。两者用同一个种子但彼此独立——这意味着重建同一个 LSQ 对象、用同样数据编码，会得到完全相同的码字，结果可复现。给 agent 写带随机性的算法时，这种「固定种子 + 独立发生器」是让实验可重现的关键；把种子写死在默认值也方便调试，但要暴露成字段让调用方能换。
+
+### 第二十二步：verbose 的四次 evaluate 开销
+
+把前面几步串起来看一次训练轮的全部动作：更新码本 → 算 `evaluate`（若 verbose）→ 扰动码本 → 算 `evaluate`（若 verbose）→ ICM 编码 → 算 `evaluate`（若 verbose）。也就是 `verbose=true` 时每轮额外做三次全量解码与距离计算。在 n=100 万、M=8、d=128 的规模上，一次 evaluate 要解一百万条向量再算平方距离——三次就是三倍额外开销。`verbose` 默认 false 是刻意的：诊断时打开看 obj 曲线，训练完必须关掉。这也是「可观测性有成本」的一个具体例子——日志不是免费的。
+
 <figure class="wiki-viz" data-viz="faiss-lsq-search-curve" data-kind="curve-plot" data-title="局部搜索轮数增加时训练误差下降并趋于平台"></figure>
 
 ## 一次操作里数据怎么变

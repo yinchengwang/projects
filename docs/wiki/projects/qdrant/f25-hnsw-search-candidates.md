@@ -134,6 +134,14 @@ HNSW 搜索先用 `search_entry` 从 `EntryPoints` 逐层单点贪心下降到�
 
 `check_process_stopped(is_stopped)` 在主循环与下降循环里都出现。它是一个原子布尔检查，让上层能取消长查询——用户取消请求或超时时，不必等整段搜索跑完。这个检查放在每轮循环顶部，代价是一个原子读，换来可响应的取消。加上访问标记池化、邻居缓冲复用、`FixedLengthPriorityQueue` 拒绝路径避开 `PeekMut`，这些细节共同构成 qdrant 搜索的热路径性能。
 
+### 打分过滤如何嵌进主循环
+
+`FilteredScorer` 是主循环的"距离裁判"。`search_on_level` 每轮把未访问的邻居 id 收进 `points_ids`，交给 `points_scorer.score_points(&mut points_ids, limit)`。后者先按 `ScorerFilters` 做两道筛：payload 条件与删除位图——不匹配的邻居被 `retain` 掉，再截断到 `limit` 个，最后用底层 `raw_scorer` 批量算分。这意味着"带过滤的搜索"在图游走层几乎无感：邻居照常从 `for_each_link` 取出，只是打分前先过一层过滤。被过滤掉的邻居不会进 `nearest`，也就不会进 `candidates` 继续扩散——这就是图和过滤耦合后需要 ACORN-1 补偿的原因：过滤会把图的路径切断，标准 HNSW 可能因此到不了匹配区域。
+
+### 定长队列的拒绝路径为何单独成函数
+
+`FixedLengthPriorityQueue::push` 把"未满直接填"的路径单独抽成 `#[inline(never)] fn fill`。注释说得很具体：拒绝路径是热路径，不能让 `fill` 的寄存器压力溢出到它。当队列已满，push 先用 `heap.peek().0 >= value` 判断新值是否不如堆顶——若不如，直接 `Some(value)` 返回，连 `PeekMut` guard 都不构造，避免 guard 的 `Drop` 触发无谓下筛。只有新值更好时才用 `peek_mut` 交换堆顶。这个微优化与 `retain` 方法一起，让 `FixedLengthPriorityQueue` 既能保持"只留最优 ef 个"的语义，又能在高 QPS 下保持稳定的低延迟。
+
 <figure class="wiki-viz" data-viz="qdrant-hnsw-search-candidate-fork" data-kind="flow-chart" data-title="候选已访问跳过与新点入候选的分叉判定流程"></figure>
 
 ## 一次操作里数据怎么变

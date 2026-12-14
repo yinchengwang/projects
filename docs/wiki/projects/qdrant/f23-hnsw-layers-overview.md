@@ -135,6 +135,22 @@ HNSW 的关键洞察是把一张稠密图拆成一叠稀疏图。`GraphLayers` �
 
 `SearchAlgorithm` 有两个变体。`Hnsw` 走标准 `search_on_level`；`Acorn` 走 `search_on_level_acorn`，后者实现 ACORN-1 算法，用 `hop1_visited_list` 与 `hop2_visited_list` 两张标记表支持"穿过被过滤掉的点继续走两跳"——当邻居被 payload 过滤剔除时，不是直接放弃，而是从它的邻居里继续找匹配点。这是带过滤查询的补偿机制。`GraphLayers::search` 只负责按枚举分派，不关心两者内部差异。这一页聚焦 `Hnsw` 骨架，`Acorn` 的两跳细节留给过滤相关的页。
 
+### 链接文件的加载与格式转换
+
+`GraphLayers::load` 是盘上图的加载入口。它先看 `compress` 标志：若为真，先用 `read_bin_via(&MmapFs, get_path(dir))` 读出 `GraphLayerData`，从中取 `m` 与 `m0` 构造 `HnswM`，调 `convert_to_compressed` 把链接文件原地转成压缩格式，再走 `load_universal`。转换之所以留在本地 mmap 路径上，是因为源码注解说当时还没有通用的 `UniversalWriteFs`——写操作只能用本地文件系统。若不需要转换，直接 `load_universal(&MmapFs, dir, residency)`。`get_links_path` 按 `GraphLinksFormat` 三选一返回 `links.bin`、`links_compressed.bin` 或 `links_comp_vec.bin` 的路径，所以同一目录下可能同时存在多个格式的链接文件，`files()` 只返回当前格式的那一份。这套"加载时可转换格式"的设计让索引能在不改结构代码的前提下切换空间/时间取舍。
+
+### Acorn 两跳的独特数据结构
+
+`search_on_level_acorn` 与标准束搜索最大的差别是它借了两张 visited 表。`hop1_visited_list` 标记两类节点：非删除且将被打分、加入 `search_context` 的邻居，以及被删除但被安排去探索其 2-hop 邻居的点。`hop2_visited_list` 记录已经作为 2-hop 探索过的节点——在它里面并不阻止该节点日后作为 1-hop 被正常处理。这个区分很关键：带 payload 过滤时，一个邻居可能因为不匹配而被"跳过"，但它的下一跳里也许有匹配点，Acorn 就顺着它继续找。`try_for_each_link` 遍历时，用 `rank < hop1_limit` 判断是不是"头部链接"，只有头部的非匹配点才被安排 2-hop 探索；超过 `hop1_limit` 的非匹配尾部链接则由 `hop1_tail_limit` 用均匀间隔共享预算，避免 payload-block 的尾巴占满打分额度。当 `m = 0`（纯 payload 图）时两个 limit 都设为 `usize::MAX`，退化为标准 `search_on_level` 的"全取"行为。
+
+### 打分器把图步与向量步接起来
+
+图搜索每走一步都要回答"这个邻居离查询多近"。`FilteredScorer` 就是这条桥梁：它持有 `raw_scorer`（可能来自量化向量，也可能来自原始向量存储）与 `ScorerFilters`（payload 过滤加删除检查）。`score_points(&mut points_ids, limit)` 先按过滤条件 `retain` 掉不匹配的邻居，再截断到 `limit` 个，最后用 `raw_scorer` 批量算出分数。`search_on_level` 主循环里交给它的是一批邻居点 id，拿回来的是 `ScoredPointOffset` 迭代器——图结构负责"去哪些点"，打分器负责"这些点有多近"，两者解耦。建图时用的是 `new_internal` 变体：它以"新点本身的向量"作查询、并传自己的 `not_deleted` 检查器，这与查询时的 `new` 变体语义不同。理解这层接口，才能明白为什么同一段 `search_on_level` 既能服务查询又能服务建图——只要换一个 scorer，一套图游走代码就复用了。
+
+### 束搜索与贪心下降的收敛对比
+
+两段搜索虽然共用图与打分器，收敛依据却完全不同。`search_entry_on_level` 靠"分数严格单调上升、图有限"保证终止——它不带 visited 表，因为只看单路径、不会分叉；一旦某轮没有更近邻居，`changed` 保持 false 就退出。`search_on_level` 则必须靠 `lower_bound` 与 visited 双重机制：它同时保留 ef 个点，允许"分数暂时不如当前但仍在队列"的点存在，若没有 visited，同一个环上的点会被反复塞进候选堆导致不终止。换句话说，束宽从 1 增到 ef 的同时，收敛责任就从"单调性"转移到了"下界 + 防重"。这也是为什么高层贪心可以省略 visited 表而零层不行——不是优化，是正确性所需。
+
 <figure class="wiki-viz" data-viz="qdrant-hnsw-layers-descend-trace" data-kind="trace-path" data-title="查询从顶层入口逐层贪心下降到零层再束搜索的完整轨迹"></figure>
 
 ## 一次操作里数据怎么变

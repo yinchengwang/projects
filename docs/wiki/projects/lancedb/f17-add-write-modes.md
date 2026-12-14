@@ -53,6 +53,8 @@ refs:
 
 Python 的 `Table.add` 暴露 `on_bad_vectors` 四档：`error`（拒绝）、`drop`（丢掉坏行）、`fill`（用 `fill_value` 填充）、`null`（把坏向量替换为 null），默认 `error`。`_handle_bad_vector_column` 先算 `has_nan` 与 `has_wrong_dim`，两者取或得到 `has_bad_vectors`，再按策略处理：`error` 抛 `ValueError`（维度不符与含 NaN/null 各给不同提示），`drop` 用 `data.filter` 过滤坏行，`null` 用 `pc.if_else` 置 null，`fill` 调 `_fill_bad_vector_values` 按维度切片并填充。`_fill_bad_vector_values` 对变长向量做截断或补 null，再统一填充 NaN 与 null 元素，最后重建成 `FixedSizeListArray`。这一层是 Python 客户端的预处理，与 Rust `NaNVectorBehavior` 的两档不是同一层——四档在写入前处理数据，两档决定写后是否进索引。
 
+<figure class="wiki-viz" data-viz="lancedb-add-write-matrix" data-kind="matrix-grid" data-title="NaN策略与写入结果的对应矩阵"></figure>
+
 ## 数据结构长什么样
 
 ### AddDataBuilder 的九个字段
@@ -73,7 +75,11 @@ Python 的 `Table.add` 暴露 `on_bad_vectors` 四档：`error`（拒绝）、`d
 
 ### 输入 schema 校验的四条规则
 
-`validate_schema` 转 `validate_fields`，规则有四条：输入字段可以按任意顺序（按名字匹配，不按位置）；输入里多出表里没有的列报错；输入缺表里的列可以接受（后续补 null）；类型不完全相同也接受（后续 cast 尝试转换）；可空性不同也接受（cast 时放宽）。此外 `_` 前缀的字段名重复会在 `validate_fields` 的 HashSet 检查里报错「field is specified more than once」。覆盖模式跳过这套校验——因为输入 schema 就是新表 schema。
+`validate_schema` 转 `validate_fields`，规则有四条：输入字段可以按任意顺序（按名字匹配，不按位置）；输入里多出表里没有的列报错；输入缺表里的列可以接受（后续补 null）；类型不完全相同也接受（后续 cast 尝试转换）；可空性不同也接受（cast 时放宽）。此外重复的字段名会在 `validate_fields` 的 HashSet 检查里报错「field is specified more than once」——每个 struct 内字段名必须唯一。覆盖模式跳过这套校验——因为输入 schema 就是新表 schema。
+
+### 写参数与进度跟踪如何共存
+
+`WriteOptions` 里的 `lance_write_params` 与 builder 自己的 `mode` 在 `into_plan` 里取或：只要任一处声明覆盖，就走覆盖路径。这给调用方两种入口——简单的 `.mode(AddDataMode::Overwrite)`，或更细粒度的 `.write_options(WriteOptions { lance_write_params: WriteParams { mode: WriteMode::Overwrite, .. } })`。`progress_callback` 被包进 `Arc<Mutex<_>>` 后交给 `WriteProgressTracker`，它知道输入总行数，每批写一次回调，完成时再补一次带 `done=true` 的回调；并行路数确定后 `set_total_tasks` 告诉它共有几个任务。`FinishOnDrop` 包在写任务外，保证即使中途出错，完成回调也会被触发——调用方不会等到永远不来的结束信号。
 
 <figure class="wiki-viz" data-viz="lancedb-add-write-flow" data-kind="flow-chart" data-title="追加与覆盖在写入前的分叉判定"></figure>
 

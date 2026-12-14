@@ -92,6 +92,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f22-local-search-quantizer.md`](f22-local-search-quantizer.md) —— 局部搜索量化：扰动试改码字、ICM 优化与接受回退
 
+- **v2 新增**：[`f23-polysemous-training.md`](f23-polysemous-training.md) —— 多义性训练码本重排、汉明阈值过滤与召回上限
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

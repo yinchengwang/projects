@@ -141,6 +141,18 @@ refs:
 
 `Item` 的三个字段里，`score: Cell<Option<ScoreType>>` 是惰性缓存——`cached_score` 第一次调用时才算、之后直接取。`order: Option<NonZeroU32>` 记这个项在已排序序列里的位置，用来判断"是否已经过启发式"。这两个字段配合，让 `connect_with_heuristic` 在候选很多时只算必要的距离：已处理项之间有序关系可用，不用重算；未处理项与新点的距离才算一次并缓存。这是把"多样性剪枝"从 O(m²) 距离计算压下来的关键工程细节。
 
+### 打分器在建图侧的两种形态
+
+剪枝需要算"候选与已选邻居的距离"，这个距离来自打分器。`FilteredScorer` 在建图时用 `new_internal`：以"新点自身的向量"为查询、用建图自己的 `not_deleted` 标记（而不是向量存储的删除位图），甚至对 PQ 这类"不能只靠编码打分"的量化方式，会退回取存储里的原向量来构造 scorer。查询时用的是 `new`，以用户查询向量为查询、按 payload 过滤与删除位图筛点。两者喂给同一套 `search_on_level` 与 `fill_from_sorted_with_heuristic`，只是 scorer 不同——这正是"建图复用查询逻辑"能成立的接口基础：图游走代码不关心打分器背后是用户查询还是插入点。
+
+### 合并路径：从子图到全图
+
+并行或远程建图会产生"在自己的 id 空间里编号"的子图。`merge_block` 用 `to_global` 把子图的局部 id 映射到段内全局 id，逐层把链接 push 进主构建器——因为每个点只有几十条链接，线性 `contains` 查重很便宜。`merge_from_other` 则合并一个同空间的构建器：先用 visited 去重逐点合并链接，再 `fetch_max` 更新 `max_level`，入口点用 `merge_from_other` 追加主列表（不合并备用，避免重复）。`into_graph_layers` 最后把 `links_layers` 转成边表、序列化到链接文件、以 mmap 重新加载成 `GraphLayers`。这条合并链保证"分块建、并行建、远程建"的最终结果与单点顺序插入在图结构上等价。
+
+### subgraph_connectivity 的连通性估算细节
+
+`subgraph_connectivity(rng, points, q)` 用随机删边 BFS 估算一个子图的连通性，是建图质量的观测工具而非构建步骤。它先用 `get_random_entry_point` 从目标点集里挑入口（挑不到就退到层数最高的点），然后从入口层逐层往下做 BFS：每遍历一条边就抛一次硬币，概率 `q`（默认 0.5）决定是否删掉这条边，只沿"没被删"的边扩展。数出可达点数除以总点数就是连通性估计。预算由 `SUBGRAPH_CONNECTIVITY_SEARCH_BUDGET = 64` 控制：若一轮 BFS 花掉的边数超过预算就不再重试；若这轮一条边都没遍历到（`spent_budget == budget_before_iteration`）也停止——图不可变、抛硬币只影响枚举到的边，重试也不会发现更多。这个"无进展即停"的收敛条件是后来补的，注释专门解释它避免无效重试。连通性估算让我们能验证多样性剪枝没有把图剪散：若剪枝过度，这个比例会明显下降。
+
 ### ready_list 的标记时机
 
 `ready_list` 在 `link_new_point` 的最后才置位：`debug_assert!(!ready_list[point])` 确认没有重复标记，然后 `set_aliased(point, true)`。这之前，别的线程在 `for_each_link` 里遍历到这个点时会被跳过。置位之后紧接着调用 `entry_points.lock().new_point(point_id, level, checker)`，让新点参与入口点竞争。这个顺序很重要：必须先让新点可见、再让它成为入口，否则一个点可能先被选为起点、但它的邻居还没连好，查询走进来就断了。
