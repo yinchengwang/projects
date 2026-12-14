@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>插入过程中邻接表被改写的那几步推进</title>
+<!-- viz: project=diskann feature=vamana
+     source: diskann/src/graph/index.rs#add_edge_and_prune
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+    --xout:#f6dcc2;--xin:#d6e4f0;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .legend{display:flex;gap:14px;margin-bottom:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.x{background:var(--xout)} .sw.a{background:var(--xin)} .sw.f{background:var(--free)}
+
+  .lane{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .lane .cap{width:96px;flex:none;font-size:10.5px;color:#5d716e;text-align:right}
+  .track{position:relative;flex:1;height:52px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.fill{background:var(--free)}.seg.out{background:var(--xout)}.seg.in{background:var(--xin)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#5a241b}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>插入改的是两处：新点的出边表 + 老点的入边表</h2>
+<div class="sub">每步只改一处。橙色标出这一步动了的区域，上排是新点 X 的出边，下排是老点 A 的邻接表。</div>
+
+<div class="legend">
+  <span><i class="sw x"></i>X 的出边表</span>
+  <span><i class="sw a"></i>老点 A 的邻接表</span>
+  <span><i class="sw f"></i>余量（slack）</span>
+  <span><i class="sw" style="background:var(--hot)"></i>本步改动</span>
+</div>
+
+<div class="lane"><div class="cap">X.out</div><div class="track" id="trackX"></div></div>
+<div class="lane"><div class="cap">A.adj</div><div class="track" id="trackA"></div></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  配置：pruned_degree=64、max_degree=83（slack 1.3）、max_backedges=64。
+  <b>前四步只动 X 的出边，后三步只动 A 的入边</b>——第 5 步里 A 从 70 涨到 71，未超过 83，于是走 append_vector 快路径；
+  若 A 已顶到 83，追加后变成 84 > 83，才会触发 robust_prune_list 重剪回 64。
+</div>
+
+<script>
+// 每一步：title / body / sym / xout（X 出边条数）/ aadj（A 邻接条数）/ hot 高亮哪条轨道
+var STEPS = [
+  {
+    title: "起点：两张空表",
+    body: "X 刚通过 set_element 拿到内部 ID，还没有任何出边；老点 A 已有 70 条邻接边。此时两张表互不相干。",
+    sym: "let internal_id = guard.id();",
+    xout: 0, aadj: 70, hot: null
+  },
+  {
+    title: "第 1 步：搜索访问点入池",
+    body: "以 X 为查询跑 search_internal，visited 记录一路走过的点。两张邻接表都没动——插入不是边搜边连。",
+    sym: "self.search_internal(None, &mut accessor, &mut scratch, &mut search_record)",
+    xout: 0, aadj: 70, hot: null
+  },
+  {
+    title: "第 2 步：候选池截断排序",
+    body: "SortedNeighbors::new 把访问点按距离部分选择、截断到 max_occlusion_size（750）。仍然没有任何邻接表被改写。",
+    sym: "SortedNeighbors::new(&mut search_record.visited, self.max_occlusion_size())",
+    xout: 0, aadj: 70, hot: null
+  },
+  {
+    title: "第 3 步：robust_prune 剪出 64 条",
+    body: "遮挡剪枝把候选压到 pruned_degree=64。渐近 alpha 从 1.0 起步，攒够 64 条就提前退出。结果暂存在 new_neighbors，还没写回 provider。",
+    sym: "self.robust_prune(&mut prune_accessor, internal_id, context, options)",
+    xout: 64, aadj: 70, hot: "X"
+  },
+  {
+    title: "第 4 步：set_neighbors 写 X 的出边",
+    body: "剪枝结果一次性写进 X 的邻接表。注意此刻只改了 X 这一侧，A 还不知道 X 的存在。",
+    sym: "prune_accessor.neighbors().set_neighbors(internal_id, &new_neighbors)",
+    xout: 64, aadj: 70, hot: "X"
+  },
+  {
+    title: "第 5 步：回填 A，追加反向边",
+    body: "A 在 X 的出边表里，于是把 X 作为入边加到 A：extend_from_slice 去重追加，A 从 70 涨到 71。这一步只动 A。",
+    sym: "let num_new_edges = adj_list.extend_from_slice(targets);",
+    xout: 64, aadj: 71, hot: "A"
+  },
+  {
+    title: "第 6 步：判定 len ≤ max_degree → 快路径",
+    body: "71 ≤ 83，说明还在 slack 余量内，走 append_vector 只追加不重剪。若 A 原本已顶到 83，追加后 84 > 83 才会进重剪分支。",
+    sym: "if adj_list.len() <= self.max_degree_with_slack() { append_vector(...) }",
+    xout: 64, aadj: 71, hot: "A"
+  }
+];
+
+var index = 0;
+var trackX = document.getElementById("trackX");
+var trackA = document.getElementById("trackA");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function renderTrack(el, count, hotKey, key, base) {
+  // base=90：固定刻度上限，条数用宽度表示，方便对比两张表
+  var pct = Math.min(100, (count / base) * 100);
+  var hotCls = hotKey === key ? " hot" : "";
+  el.innerHTML =
+    '<div class="seg fill" style="flex:1" title="剩余容量">' +
+      '<span class="lbl">余量</span><span class="num">' + (base - count) + ' 条</span></div>' +
+    '<div class="seg ' + (key === "X" ? "out" : "in") + hotCls +
+      '" style="flex:0 0 ' + pct.toFixed(2) + '%" title="' + key + ' 邻接表">' +
+      '<span class="lbl">' + (key === "X" ? "出边" : "邻接") + ' ×' + count + '</span>' +
+      '<span class="num">' + (key === "X" ? "pruned_degree=64" : "上限 83") + '</span></div>';
+}
+
+function render() {
+  var s = STEPS[index];
+  renderTrack(trackX, s.xout, s.hot, "X", 90);
+  renderTrack(trackA, s.aadj, s.hot, "A", 90);
+
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+
+render();
+window.__viz = {
+  steps: STEPS,
+  go: function (i) { index = i; render(); },
+  get: function () { return index; }
+};
+</script>
+</body>
+</html>

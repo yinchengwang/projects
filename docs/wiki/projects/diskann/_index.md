@@ -71,6 +71,8 @@ refs:
 
 **盘点范围**：1493 文件 / 880 个 `.rs` / 约 30.91 万行；主力 crate 为 `diskann-quantization`（144 文件/6.13 万行）、`diskann`（86/3.52 万）、`diskann-inmem`（63/2.84 万）、`diskann-disk`（85/1.88 万）、`diskann-label-filter`（50/1.27 万）。`rfcs/` 与 `vectorset/` 不建页。
 
+- **v2 新增**：[`f01-vamana.md`](f01-vamana.md) —— Vamana 插入建图：先搜索 l_build 个候选，再用遮挡规则剪到目标度数并补反向边
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。

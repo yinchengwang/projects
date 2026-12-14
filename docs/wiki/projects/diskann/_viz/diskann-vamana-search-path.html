@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次插入实际走过的图路径与跳过的邻域</title>
+<!-- viz: project=diskann feature=vamana
+     source: diskann/src/graph/index.rs#search_internal
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;
+       font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                 font-family:Consolas,monospace;background:#fff;
+                 border:1px solid var(--line);border-radius:5px;
+                 padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次插入搜索：真正走过的点与根本没看到的邻域</h2>
+<div class="sub">每一步是 search_internal 里一次真实的 hop。看 l_build 窗口如何把搜索收束在一小片区域，远处节点连候选池都进不了。</div>
+
+<table>
+  <thead>
+    <tr><th>跳</th><th>访问点</th><th class="num">d(X,点)</th><th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键观察</b>：插入搜索取 <code>beam_width=None</code>，即每跳只展开一个最近未访问点；
+  <code>VisitedSearchRecord</code> 把走过的点记下来，全锅端进 <code>SortedNeighbors</code> 候选池。
+  点 41、42 这样的远处节点<b>根本没有被 visited 记录</b>——不是被遮挡规则淘汰，而是压根没被这次搜索看到。
+  这就是第三张图要表达的东西：插入的视野被 l_build 窗口框住。
+</div>
+
+<script>
+// 一次以 X 为查询的插入搜索轨迹（距离是示意值，用于说明机制）
+var ROWS = [
+  { hop: 1, v: "S (入口)", d: 0.92, act: "start", tag: "best",
+    why: "从起始点开始，先算 X 到 S 的距离，放入 best 优先队列与 visited" },
+  { hop: 1, v: 3, d: 0.48, act: "expand", tag: "new",
+    why: "S 的邻居。第一次访问且距离更近，进 best 与 visited" },
+  { hop: 1, v: 9, d: 0.81, act: "push", tag: "push",
+    why: "S 的另一个邻居。更远，仍进候选队列，供后续窗口挑选" },
+  { hop: 2, v: 3, d: 0.48, act: "expand", tag: "best",
+    why: "取当前最近未访问点 3 展开；每跳只取一个，因为 beam_width = None → 1" },
+  { hop: 2, v: 7, d: 0.31, act: "visit", tag: "new",
+    why: "点 3 的邻居，距离 0.31，是目前最近，进 best 与 visited" },
+  { hop: 2, v: 12, d: 0.77, act: "visit", tag: "push",
+    why: "点 3 的另一个邻居，较远，仍入队列" },
+  { hop: 3, v: 7, d: 0.31, act: "expand", tag: "best",
+    why: "取 7 继续展开。窗口里已有若干候选，搜索尚未收敛" },
+  { hop: 3, v: 18, d: 0.26, act: "visit", tag: "new",
+    why: "点 7 的邻居，刷新最近距离，进 visited" },
+  { hop: 3, v: 25, d: 0.90, act: "skip", tag: "skip",
+    why: "已在 visited 中（另一条路径到过），pred.eval_mut 返回 false，整条跳过不计算距离" },
+  { hop: 4, v: 18, d: 0.26, act: "expand", tag: "best",
+    why: "取 18 展开；best 队列里最近的未访问点距离 0.26" },
+  { hop: 4, v: 41, d: 1.42, act: "unseen", tag: "skip",
+    why: "点 41 在图的另一头，不在本次展开的任何邻接表里 → 从未进入 visited，连候选都不是" },
+  { hop: 4, v: 42, d: 1.55, act: "unseen", tag: "skip",
+    why: "同理，点 42 也从未被看到。远处节点不是被剪枝淘汰，而是压根不在搜索视野里" },
+  { hop: 4, v: 22, d: 0.68, act: "visit", tag: "push",
+    why: "点 18 的近邻，入候选池；此时搜索接近收敛" }
+];
+
+// 每步高亮到第几条
+var CUT = [3, 6, 9, 11, 13];
+
+var STEPS = [
+  { title: "① 起点：入口点入队", body: "以新向量 X 为查询，起始点 S 的距离先算一次，进 best 优先队列，同时打上 visited 标记。起始点不会被过滤掉——它们也要产生出边。", sym: "scratch.best.insert(Neighbor::new(id, distance)); scratch.visited.insert(id)", cut: 3 },
+  { title: "② 展开入口点，邻居入池", body: "closest_notvisited 取出 S，expand_beam 把它的邻居 3 与 9 算距离：3 更近进 best，9 较远只入候选队列。两者都记进 visited。", sym: "accessor.expand_beam(scratch.beam_nodes.iter().copied(), ...)", cut: 6 },
+  { title: "③ 沿最近点逐跳前进", body: "每跳取一个最近未访问点展开（beam_width = None → 1）。点 3 带出 7 与 12，点 7 带出 18 与 25。注意点 25 已访问过，pred.eval_mut 返回 false，整条跳过不计算距离。", sym: "while scratch.best.has_notvisited_node() && !accessor.terminate_early()", cut: 9 },
+  { title: "④ 被跳过的邻域：根本没看到", body: "点 41、42 在图的另一头，不在本次展开的任何邻接表里，所以从未进入 visited。它们不是被遮挡规则淘汰，而是压根没被搜索看到——这就是 l_build 窗口框住的视野边界。", sym: "VisitedSearchRecord::record(closest_node, scratch.hops, scratch.cmps)", cut: 11 },
+  { title: "⑤ 搜索收束，候选交给剪枝", body: "best 队列里没有未访问点了，循环结束。所有 visited 点（含路径与跳数）交给 SortedNeighbors::new 截断排序，再进 robust_prune。远处的 41/42 与这次插入完全无关。", sym: "SortedNeighbors::new(&mut search_record.visited, self.max_occlusion_size())", cut: 13 }
+];
+
+var cur = 0;
+
+function render() {
+  var s = STEPS[cur];
+  var cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '">' +
+      "<td>" + r.hop + "</td>" +
+      "<td>" + r.v + "</td>" +
+      '<td class="num">' + r.d.toFixed(2) + "</td>" +
+      '<td><span class="tag ' + r.tag + '">' + r.act + "</span></td>" +
+      "<td>" + r.why + "</td></tr>";
+  }).join("");
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
