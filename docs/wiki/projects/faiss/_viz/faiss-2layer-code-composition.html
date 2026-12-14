@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两级码字到近似向量的合成关系</title>
+<!-- viz: project=faiss feature=two-layer-residual
+     source: faiss/Index2Layer.cpp#DistanceXPQ4
+     kind: graph-relate
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;min-height:80px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两级码字到近似向量的合成关系</h2>
+<div class="sub">点节点看它连到谁、边上写的是真实符号。切换步骤看重排解码如何依赖一级粗中心。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="note"><b>关键点</b>：二级码训的是残差 <code>x − c_key</code>，坐标系由一级粗中心定。<code>DistanceXPQ4::operator()</code> 里 <code>l1[m*4+j] + l2[*code*4+j]</code> 正是「一级子段中心 + 二级子码本中心」相加，脱离 <code>key</code> 就无法解码。</div>
+<script>
+var W=660,H=320;
+var NODES=[
+  {id:"x",label:"原始向量 x",sub:"fp32 d 维",x:22,y:30,w:130,h:44,detail:{title:"原始向量 x",meta:"add / sa_encode 输入",lines:["训练时先分桶再算残差","编码时 assign → compute_residual"]}},
+  {id:"q1",label:"一级粗量化器",sub:"q1 / Level1Quantizer",x:22,y:150,w:140,h:48,detail:{title:"Level1Quantizer q1",meta:"faiss/IndexIVF.h",lines:["quantizer 持有 nlist 个粗中心","train_q1 训一级、encode_listno 写前缀"]}},
+  {id:"key",label:"粗编号 key",sub:"code_size_1 字节",x:222,y:150,w:126,h:48,detail:{title:"粗编号 key",meta:"code 的前 code_size_1 字节",lines:["由 encode_listno 写入","decode_listno 读回；无它二级码无意义"]}},
+  {id:"res",label:"残差 r = x − c_key",sub:"compute_residual",x:22,y:250,w:150,h:46,detail:{title:"残差向量 r",meta:"residuals[i*d..]",lines:["x 减去所属粗中心","pq.train 的输入，不是 x 本身"]}},
+  {id:"pq",label:"二级残差 PQ",sub:"pq / ProductQuantizer",x:222,y:250,w:140,h:46,detail:{title:"ProductQuantizer pq",meta:"faiss/Index2Layer.h",lines:["把残差切 M 段逐段量化","code_size_2 = pq.code_size"]}},
+  {id:"code",label:"双段码",sub:"key + 残差码",x:410,y:190,w:118,h:46,detail:{title:"code_size = 1+2 段",meta:"codes.data() + i*code_size",lines:["前缀粗编号、后缀残差码","sa_encode 先写后缀再倒序回填前缀"]}},
+  {id:"xhat",label:"近似向量 x̂",sub:"c_key + r̂",x:540,y:190,w:110,h:46,detail:{title:"重建向量 x̂",meta:"sa_decode / operator()",lines:["reconstruct(list_no) 取粗中心","pq.decode 得残差，逐维相加"]}}
+];
+var EDGES=[
+  {from:"x",to:"q1",label:"assign",curve:0},
+  {from:"x",to:"res",label:"compute_residual",curve:0},
+  {from:"q1",to:"key",label:"encode_listno",curve:0},
+  {from:"res",to:"pq",label:"pq.train",curve:0},
+  {from:"key",to:"code",label:"前缀",curve:0},
+  {from:"pq",to:"code",label:"pq.compute_codes",curve:0},
+  {from:"code",to:"xhat",label:"sa_decode",curve:0}
+];
+var STEPS=[
+  {title:"① 训练：一级先行，二级训残差",body:"q1.train_q1 训出 nlist 个粗中心；assign 把 x 分到 key；compute_residual 得到 x − c_key；pq.train 只吃残差。二级码本离开 key 就没有坐标系。",hot:["x","q1","res","pq"],meta:"train(n, x) → q1 → residuals → pq.train"},
+  {title:"② 编码：粗编号与残差码拼成双段",body:"sa_encode 先 pq.compute_codes 把二级码写在 bytes 开头，再倒序 memmove 往后挪 code_size_1 字节、encode_listno 回填前缀，得到定长双段码。",hot:["key","pq","code"],meta:"sa_encode → codes.data() + i*code_size"},
+  {title:"③ 解码：粗中心加残差才能合成",body:"sa_decode 先 decode_listno 取 list_no、reconstruct 取回粗中心，再 pq.decode 得 r̂，最后逐维相加。DistanceXPQ4::operator() 用同样的加法直接算距离。",hot:["code","key","q1","xhat"],meta:"x̂ = reconstruct(list_no) + pq.decode(code+code_size_1)"}
+];
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function pt(n,side){if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="l")return{x:n.x,y:n.y+n.h/2};return{x:n.x+n.w/2,y:n.y+n.h/2};}
+function nodeById(id){return byId(id);}
+function center(n){return{x:n.x+n.w/2,y:n.y+n.h/2};}
+function showDetail(n){
+  var d=n.detail;
+  document.getElementById('detail').innerHTML='<div class="k">'+d.title+'</div><div class="meta">'+d.meta+'</div><ul>'+d.lines.map(function(l){return '<li>'+l+'</li>';}).join('')+'</ul>';
+}
+var cur=0;
+function render(){
+  var hot=STEPS[cur].hot;
+  var h='<svg viewBox="0 0 '+W+' '+H+'" width="'+W+'" height="'+H+'">';
+  EDGES.forEach(function(e){
+    var a=byId(e.from),b=byId(e.to),p=pt(a,"r"),q=pt(b,"l");
+    var isHot=hot.indexOf(e.from)>=0&&hot.indexOf(e.to)>=0;
+    h+='<path class="edge-line'+(isHot?' hot':'')+'" d="M'+p.x+','+p.y+' C'+(p.x+40)+','+p.y+' '+(q.x-40)+','+q.y+' '+q.x+','+q.y+'"/>';
+    h+='<text class="edge-label" x="'+((p.x+q.x)/2-14)+'" y="'+((p.y+q.y)/2-5)+'">'+e.label+'</text>';
+  });
+  NODES.forEach(function(n){
+    var isHot=hot.indexOf(n.id)>=0;
+    h+='<rect class="node-rect'+(isHot?' hot':'')+'" data-id="'+n.id+'" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="7" fill="'+(isHot?'#e8b3a6':'#cfe8de')+'" stroke="'+(isHot?'#d0604f':'#8aa8a2')+'"/>';
+    h+='<text class="node-label" x="'+(n.x+7)+'" y="'+(n.y+18)+'">'+n.label+'</text>';
+    h+='<text class="node-sub" x="'+(n.x+7)+'" y="'+(n.y+34)+'">'+n.sub+'</text>';
+  });
+  h+='</svg>';
+  document.getElementById('canvas').innerHTML=h;
+  document.querySelectorAll('.node-rect').forEach(function(r){r.addEventListener('click',function(){showDetail(byId(r.getAttribute('data-id')));});});
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+  showDetail(NODES[0]);
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+document.getElementById('total').textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

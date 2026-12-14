@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两级码字的双段布局</title>
+<!-- viz: project=faiss feature=two-layer-residual
+     source: faiss/Index2Layer.cpp#sa_encode
+     kind: array-segments
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --lo:#d8ecdf;--lo-line:#4f9d78;--hi:#f8dfd7;--hi-line:#d0604f;--gap:#eef2f1;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .rows{display:flex;flex-direction:column;gap:7px}
+  .row{display:flex;align-items:center;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 10px;gap:9px}
+  .row .idx{font:10.5px/1 Consolas,monospace;color:#5d716e;width:60px;flex:none}
+  .codes{display:flex;flex-wrap:nowrap;overflow:hidden}
+  .byte{width:30px;height:30px;flex:none;display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;position:relative;border-right:1px solid rgba(0,0,0,.08)}
+  .byte:last-child{border-right:0}
+  .byte.key{background:var(--hi);color:#8a3a28}
+  .byte.res{background:var(--lo);color:#215c42}
+  .byte.hot{box-shadow:inset 0 0 0 2px var(--accent)}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px}
+  .sw.key{background:var(--hi)}.sw.res{background:var(--lo)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两级码字在存储中的双段布局</h2>
+<div class="sub">每条码 = 粗编号一段 + 残差 PQ 一段。切换步骤看 code_size_1 改变时整段记录怎么重排。</div>
+<div class="rows" id="rows"></div>
+<div class="legend">
+  <span><i class="sw key"></i>code_size_1 字节粗编号（decode_listno）</span>
+  <span><i class="sw res"></i>code_size_2 字节残差码（pq.compute_codes）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>code_size = code_size_1 + code_size_2</code>，第 i 条起点是 <code>codes.data() + i*code_size</code>。<code>sa_encode</code> 先写后缀再倒序 memmove 回填前缀；改 nlist 会改 code_size_1，旧码必须重新生成。</div>
+<script>
+var STEPS=[
+  {keyLen:1,title:"① nlist=256：一级码 1 字节",body:"nlist<=256 时 code_size_1=1，每条 1+1=2 字节，前缀是粗编号、后缀是残差子编号。 codes 连续平铺，按编号 i 直接取。",sym:"code_size_1=1; code_size_2=1; code_size=2"},
+  {keyLen:1,title:"② 编码：先写后缀、倒序回填前缀",body:"pq.compute_codes 先把二级码写在 bytes[i*code_size_2]；再从 n-1 递减到 0，memmove 把二级码往后挪 code_size_1 字节，encode_listno 写前缀。正序挪会覆盖未处理条目。",sym:"memmove(code+code_size_1, bytes+i*code_size_2, code_size_2); encode_listno(list_nos[i], code);"},
+  {keyLen:2,title:"③ nlist=65536：一级码变 2 字节",body:"code_size_1 由 nlist 用最小字节数循环推出。nlist 涨到 65536 时一级码变 2 字节，每条码从 2 字节变 3 字节，步长变化要求全部旧码重排——这是改一级码长的代价。",sym:"for(nbyte=0;nbyte<7;nbyte++) if((1<<(8*nbyte))>=nlist){code_size_1=nbyte;break;}"}
+];
+var CODES=[{k:3,r:7},{k:11,r:2},{k:4,r:15},{k:8,r:0}];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var h='';
+  CODES.forEach(function(c,i){
+    h+='<div class="row"><span class="idx">codes['+i+']</span><div class="codes">';
+    for(var k=0;k<s.keyLen;k++){h+='<div class="byte key'+(cur===2?' hot':'')+'">'+((c.k>>(8*k))&255)+'</div>';}
+    for(var r=0;r<1;r++){h+='<div class="byte res'+(cur===1?' hot':'')+'">'+c.r+'</div>';}
+    h+='</div></div>';
+  });
+  document.getElementById('rows').innerHTML=h;
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+document.getElementById('total').textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,codes:CODES,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>
