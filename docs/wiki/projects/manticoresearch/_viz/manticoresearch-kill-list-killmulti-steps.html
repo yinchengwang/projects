@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>KillMulti 批量置位步骤</title>
+<!-- viz: project=manticoresearch feature=kill-list-deadrow-map
+     source: src/killlist.cpp#Set
+     source: src/sphinxrt.cpp#KillMulti
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#f6cdbe;--hotline:#d0604f;--ok:#c3e3d6;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;padding:0 3px;transition:background .18s;overflow:hidden}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.done{background:var(--ok)}.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>KillMulti：一次删除调用把一批 docid 变成位图置位</h2>
+<div class="sub">点「下一步」看文档号如何翻译、定位、原子置位，以及重复删除为什么不会把活行数减成负数。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>sphinxrt.cpp#KillMulti</code> / <code>Kill</code>、<code>killlist.cpp#Set</code>。</div>
+<script>
+var SEGS=[{lbl:"攒 docid",num:"m_dAccumKlist"},{lbl:"docid→rowID",num:"lookup 求交"},{lbl:"定位字与掩码",num:">>5 & &31"},{lbl:"原子置位",num:"fetch_and_or"},{lbl:"更新计数",num:"alive--"}];
+var STEPS=[
+ {title:"第一步：删除意图攒进累加器",body:"DeleteDocument 只把 docid 追加到 RtAccum_t::m_dAccumKlist，连段都不碰。一批一万条删除只需一次后续提交，而不是一万次散乱写。",sym:"m_dAccumKlist.Add(docid) → true",hot:0},
+ {title:"第二步：docid 翻译成 rowID",body:"位图按行号索引。磁盘表用 m_tDocidLookup 与 DocidListReader_c 做有序求交；RT 段用 m_tDocIDtoRowID 哈希查 rowID。查不到就忽略——删除不存在的文档是安全的空操作。",sym:"GetRowidByDocid(tDocID) → m_tDocIDtoRowID.Find",hot:1},
+ {title:"第三步：定位 DWORD 与位掩码",body:"DeadRowMap_c::Set 先排除 INVALID_ROWID，再算 pDword = pData + (rowID>>5) 选 32 位字、uMask = 1UL<<(rowID&31) 选字内位。行 37 落在第 1 个字的第 5 位。",sym:"rowID=37 → pData[1] bit 5",hot:2},
+ {title:"第四步：原子或置位",body:"用 __sync_fetch_and_or（有 HAVE_SYNC_FETCH）、_InterlockedOr（Windows）或 ScopedMutex_t 手动或把位立 1。返回的 uPrev 让 bSet=!(uPrev&uMask) 精确区分「第一次删」与「重复删」。",sym:"__sync_fetch_and_or(pDword, uMask) → bSet",hot:3},
+ {title:"第五步：仅首次更新计数",body:"若 bSet 为真，m_bHaveDead 置 true、m_iNumDeads 若已缓存则 +1；RT 段还会 m_tAliveRows.fetch_sub(1) 并触发 KillHook。重复删除返回 false，活行数不再减——这就是幂等保障。",sym:"if (bSet) { m_tAliveRows.fetch_sub(1); KillHook(doc); }",hot:4}
+];
+var cur=0,track=document.getElementById("track");
+function render(){while(track.firstChild)track.removeChild(track.firstChild);
+ SEGS.forEach(function(s,i){var d=document.createElement("div");d.className="seg"+(i===cur?" hot":(i<cur?" done":""));
+ d.innerHTML='<span class="lbl">'+s.lbl+'</span><span class="num">'+s.num+'</span>';track.appendChild(d);});
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

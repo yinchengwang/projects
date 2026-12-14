@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并 worker 时间线</title>
+<!-- viz: project=manticoresearch feature=rt-segment-merge-worker
+     source: src/sphinxrt.cpp#MergeSegmentsStep
+     source: src/sphinxrt.cpp#RunMergeSegmentsWorker
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--wait:#eef4f2;--lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}.grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}.task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}.task.t3{fill:var(--t3)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}.task.lock{fill:var(--lock);stroke:var(--hot)}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>MergeSegmentsStep 在串行 worker 上分步推进</h2>
+<div class="sub">按「下一步」看合并如何切成多步、让出协程，写入如何并行落进新段而不被长时间锁住。</div>
+<svg id="gg" viewBox="0 0 720 330"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>sphinxrt.cpp#MergeSegmentsStep</code> / <code>RunMergeSegmentsWorker</code>。横轴为时间，两条泳道分别为写入协程与串行 worker。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gg"),cur=0;
+var LANES=[{y:70,t:"写入协程 (Commit)"},{y:160,t:"串行 worker (Merge)"}];
+var STEPS=[
+ {title:"提交只发信号",body:"CommitReplayable 提交新段后只调 StartMergeSegments(NEWSEG) 唤醒 worker，立即返回。写入不等待合并。",sym:"StartMergeSegments(pNewSeg ? NEWSEG : KILLED)",hi:[0],tasks:[[30,70,120,"commit #25","t1"]]},
+ {title:"worker 醒来决策",body:"RunMergeSegmentsWorker 在 Wait 上被唤醒，ExchangeValue(NONE) 取走信号，MergeSegmentsStep 检查段数与内存水位。此刻决策是计算，不搬数据。",sym:"Wait(eVal!=NONE) → MergeSegmentsStep(eVal)",hi:[1],tasks:[[150,160,100,"CheckWeCanMerge","t2"]]},
+ {title:"标记源段并开始合并",body:"选出两个最小段，GetNextOpTicket 取票号，把两段 m_iLocked 设成票号（红色=退役中）。MergeTwoSegments 搬活行、按词归并。",sym:"pA->m_iLocked = pB->m_iLocked = iMergeOp",hi:[1],tasks:[[150,160,80,"决策","t2"],[230,160,180,"MergeTwoSegments","lock"]]},
+ {title:"写入并行落进新段",body:"合并期间新的 COMMIT 照常生成新段并发布（绿色），不碰被锁的两个源段。合并后的增量用 GatherUpdates 收集、UpdateAttributesOffline 补齐。",sym:"GatherUpdates::FromChunksOrSegments(dOld)",hi:[0,1],tasks:[[230,160,180,"MergeTwoSegments","lock"],[280,70,100,"commit #26","t1"],[410,160,90,"GatherUpdates","t3"]]},
+ {title:"发布并续步或回闲置",body:"RtWriter 一次性换段清单，新段与第 26 段入列、两个源段移除。MergeSegmentsStep 返回 true 则给自己发 NEWSEG 继续；NOMERGE 则回闲置。关停时信号写 EXIT。",sym:"tNewSet.InitRamSegs(empty) → Add(AdoptSegment(pMerged))",hi:[1],tasks:[[500,160,110,"RtWriter 发布","t3"],[610,160,60,"续步","wait"]]}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ svg.appendChild(el("rect",{x:16,y:10,width:688,height:300,rx:8,fill:"#f7faf9",stroke:"#e4ece9"}));
+ for(var x=120;x<700;x+=80)svg.appendChild(el("line",{x1:x,y1:40,x2:x,y2:290,"class":"grid"}));
+ for(var t=0;t<=7;t++)svg.appendChild(el("text",{x:120+t*80,y:30,"class":"axis-lab","text-anchor":"middle"},"t"+t));
+ LANES.forEach(function(l){svg.appendChild(el("text",{x:26,y:l.y+22,"class":"lane-lab"},l.t));
+  svg.appendChild(el("line",{x1:120,y1:l.y+28,x2:690,y2:l.y+28,"class":"grid"}));});
+ s.tasks.forEach(function(t){var hot=s.hi.indexOf(1)>=0||s.hi.indexOf(0)>=0;
+  svg.appendChild(el("rect",{x:t[0],y:t[1],width:t[2],height:26,rx:5,"class":"task "+t[3]+(hot?" hot":"")}));
+  svg.appendChild(el("text",{x:t[0]+t[2]/2,y:t[1]+17,"class":"task-lab","text-anchor":"middle"},t[4]));});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

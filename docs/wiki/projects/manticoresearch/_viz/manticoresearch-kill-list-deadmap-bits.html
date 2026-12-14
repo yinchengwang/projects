@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>死行位图布局</title>
+<!-- viz: project=manticoresearch feature=kill-list-deadrow-map
+     source: src/killlist.h#DeadRowMap_c
+     source: src/killlist.h#DocidListReader_c
+     kind: struct-layout
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--field:#cfe8de;--field-alt:#b8dcce;--dead:#f6cdbe;--alive:#eef4f2;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;color:#8a9a98;padding-left:3px;line-height:18px}
+  .row{position:relative;height:58px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;overflow:hidden;transition:background .15s}
+  .cell:last-child{border-right:0}.cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}.cell.field-alt{background:var(--field-alt)}.cell.dead{background:var(--dead)}
+  .bits{display:flex;gap:2px;margin-top:10px;flex-wrap:wrap}
+  .bit{width:26px;height:34px;border-radius:4px;background:var(--alive);border:1px solid #c9dcd6;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;color:#3c5250;transition:background .2s}
+  .bit.dead{background:var(--dead);border-color:var(--hot);color:#7a2416}
+  .bit .bi{font-family:Consolas,monospace;font-size:8px;color:#8a9a98}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>DeadRowMap_c 的位图与 DocidListReader_c 的游标</h2>
+<div class="sub">点「下一步」看文档号如何经 docid lookup 变成行号，再在位图上置位；位图按 32 行一个 DWORD 组织。</div>
+<div class="ruler"><span class="tick" style="left:0">0</span><span class="tick" style="left:25%">row 8</span><span class="tick" style="left:50%">row 16</span><span class="tick" style="left:75%">row 24</span><span class="tick" style="left:97%">row 31</span></div>
+<div class="row" id="metaRow"></div>
+<div style="margin-top:10px;font-size:11px;color:#5d716e">位图第一个 DWORD（32 行）—— 橙=已删，绿=存活</div>
+<div class="bits" id="bits"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>killlist.h#DeadRowMap_c</code>（<code>IsSet</code> 的 <code>pData[tRowID&gt;&gt;5] &amp; (1UL&lt;&lt;(tRowID&amp;31))</code>）、<code>DocidListReader_c</code>。</div>
+<script>
+var META=[{name:"m_bHaveDead",type:"bool · 快判据"},{name:"m_iNumDeads",type:"int64 · -1=未算"},{name:"m_uRows",type:"DWORD · 行数"},{name:"m_dData / m_tData",type:"DWORD[rows/32] · 位图"}];
+var STEPS=[
+ {title:"初始：一张全 0 的位图",body:"m_bHaveDead=false，m_iNumDeads=-1（惰性计数未初始化）。IsSet 第一行就返回 false，无删除的表不承担任何位图读取成本。32 个行位全绿。",sym:"IsSet: if (!m_bHaveDead || tRowID==INVALID_ROWID) return false;",dead:[]},
+ {title:"DocidListReader_c 读入待删 docid",body:"一对游标扫过有序 DocID_t 数组，ReadDocID 每次取一个。删除请求里的文档号先经 docid lookup 翻译成行号——位图按行号索引，不直接认文档号。",sym:"DocidListReader_c(dKlist) → ReadDocID(tDocID)",dead:[]},
+ {title:"Set 置位：原子或 + 计数",body:"先排除 INVALID_ROWID，定位 pDword=pData+(rowID>>5)、掩码=1UL<<(rowID&31)，用 __sync_fetch_and_or / _InterlockedOr 原子置位。bSet=!(uPrev&mask) 只第一次为真，才递增计数。假设删掉行 2、5、9。",sym:"__sync_fetch_and_or(pDword, uMask) → bSet=!(uPrev&uMask)",dead:[2,5,9]}
+];
+var cur=0,metaRow=document.getElementById("metaRow"),bits=document.getElementById("bits");
+META.forEach(function(m){var d=document.createElement("div");d.className="cell field";d.innerHTML='<span class="name">'+m.name+'</span><span class="type">'+m.type+'</span>';metaRow.appendChild(d);});
+function render(){while(bits.firstChild)bits.removeChild(bits.firstChild);var s=STEPS[cur];
+ for(var i=0;i<32;i++){var b=document.createElement("div");b.className="bit"+(s.dead.indexOf(i)>=0?" dead":"");b.innerHTML='<span>'+(s.dead.indexOf(i)>=0?"1":"0")+'</span><span class="bi">r'+i+'</span>';bits.appendChild(b);}
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

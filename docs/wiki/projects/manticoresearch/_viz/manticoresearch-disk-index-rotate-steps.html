@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DoIndex 到 rotate 的步骤</title>
+<!-- viz: project=manticoresearch feature=disk-index-rotate
+     source: src/indexer.cpp#DoIndex
+     source: src/indexer.cpp#RenameIndexFiles
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#f6cdbe;--hotline:#d0604f;--ok:#c3e3d6;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;padding:0 3px;transition:background .18s;overflow:hidden}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.done{background:var(--ok)}.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>DoIndex 从源数据到 .new 的五个步骤</h2>
+<div class="sub">点「下一步」看新索引如何先落到临时文件，再整族改名待换；查询全程读正式文件，不会读到半成品。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>indexer.cpp#DoIndex</code>（构建到 <code>.tmp</code>）、<code>indexer.cpp#RenameIndexFiles</code>（.tmp → .new）。</div>
+<script>
+var SEGS=[
+ {lbl:"配置装配",num:"settings/tokenizer/dict"},
+ {lbl:"Build 写 .tmp",num:"整族临时文件"},
+ {lbl:"改名 .new",num:"Rename 整族"},
+ {lbl:"searchd 探测",num:"CheckHeader"},
+ {lbl:"发布切换",num:"AddOrReplace"}
+];
+var STEPS=[
+ {title:"第一步：装配索引组件",body:"DoIndex 只处理 plain 表；Setup 把索引设置、分词器、字典依次装好，必要时挂上 ICU/Jieba 过滤器与词形文件。此时还没有写任何索引文件。",sym:"CSphIndexSettings::Setup → Tokenizer::Create → sphCreateDictionaryCRC",hot:0},
+ {title:"第二步：构建到 .tmp 文件",body:"g_bRotate 为真时索引路径是 <base>.tmp，pIndex->Lock() 独占这批文件后调用 Build，扫描源数据、排序词表、写出整族文件。正式文件全程未被碰过，查询不受影响。",sym:"pIndex->Build(dSources, g_iMemLimit, g_iWriteBuffer, ...)",hot:1},
+ {title:"第三步：成功后改名 .new",body:"Build 成功后，若 g_bRotate 且 g_bSendHUP，代码把 sIndexPath 改成 <base>.new 并调用 pIndex->Rename() 整族改名。indexer 到此结束，不通知 searchd、也不碰正式文件。",sym:"sIndexPath.SetSprintf(\"%s.new\", hIndex[\"path\"].cstr()) → pIndex->Rename(sIndexPath)",hot:2},
+ {title:"第四步：searchd 用文件头探测",body:"轮询里 CheckIndexRotate_c 构造时看正式名与 .new 两套文件头是否存在，得到 NONE/NEW/REENABLE/NEW_AND_OLD 四态之一。不需要任何状态文件，崩溃在任意一步都能靠看文件自愈。",sym:"Check() = CheckHeader(\"\") + 2*CheckHeader(\".new\")",hot:3},
+ {title:"第五步：原子发布换指针",body:"预读与校验全部完成后，ActionSequence_c 把老文件改 .old、新文件改正式名，RunDefers 全成功才 g_pLocalIndexes->AddOrReplace 换指针，旧对象 SetUnlink 延迟清理。发布点只有这一行。",sym:"g_pLocalIndexes->AddOrReplace(pNewServed, sIndex)",hot:4}
+];
+var cur=0,track=document.getElementById("track");
+function render(){while(track.firstChild)track.removeChild(track.firstChild);
+ SEGS.forEach(function(s,i){var d=document.createElement("div");d.className="seg"+(i===cur?" hot":(i<cur?" done":""));
+ d.innerHTML='<span class="lbl">'+s.lbl+'</span><span class="num">'+s.num+'</span>';track.appendChild(d);});
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

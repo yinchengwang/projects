@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并 worker 状态机</title>
+<!-- viz: project=manticoresearch feature=rt-segment-merge-worker
+     source: src/sphinxrt.cpp#StartMergeSegments
+     source: src/sphinxrt.cpp#StopMergeSegmentsWorker
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--edge:#9ab8b1;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:var(--edge);stroke-width:1.4;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .node rect{fill:#cfe8de;stroke:#8fbfa8;stroke-width:1.3}.node.sig rect{fill:#b8dcce}
+  .node.dec rect{fill:#f0e1b8;stroke:#c9b06a;stroke-width:1.3}.node.exit rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:1.6}
+  .node.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .node text{font-size:9.5px;fill:#14513f;font-family:Consolas,monospace;text-anchor:middle;pointer-events:none}
+  .lbl{font-size:9px;fill:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>m_eSegMergeQueued：可启动、可停止的四态信号机</h2>
+<div class="sub">按「下一步」看 NEWSEG/KILLED 如何唤醒 worker，EXIT 如何让它在循环顶部安全退出。</div>
+<svg id="sg" viewBox="0 0 720 340"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>sphinxrt.cpp#StartMergeSegments</code> / <code>StopMergeSegmentsWorker</code> / <code>RunMergeSegmentsWorker</code>。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("sg"),cur=0;
+var NODES=[
+ {id:"idle",x:60,y:40,w:130,h:40,t:"NONE (闲置)",cls:""},
+ {id:"newseg",x:270,y:40,w:150,h:40,t:"NEWSEG=2",cls:"sig"},
+ {id:"killed",x:490,y:40,w:150,h:40,t:"KILLED=1",cls:"sig"},
+ {id:"wait",x:270,y:130,w:150,h:40,t:"Wait != NONE",cls:"dec"},
+ {id:"step",x:270,y:220,w:150,h:40,t:"MergeSegmentsStep",cls:""},
+ {id:"exit",x:500,y:220,w:150,h:40,t:"EXIT=4 (退出)",cls:"exit"}
+];
+var EDGES=[
+ {a:"newseg",b:"wait"},{a:"killed",b:"wait"},{a:"idle",b:"wait"},
+ {a:"wait",b:"step"},{a:"step",b:"newseg"},{a:"wait",b:"exit"}
+];
+var STEPS=[
+ {title:"初值 NEWSEG 让 worker 先跑一轮",body:"m_eSegMergeQueued 初值就是 NEWSEG，所以表加载后 worker 第一次 Wait 立即通过，先做一轮合并/刷盘决策。之后无信号则停在 NONE 闲置。",sym:"Coro::Waitable_T<MergeSeg_e> m_eSegMergeQueued { MergeSeg_e::NEWSEG }",nodes:["idle","newseg"],edges:[]},
+ {title:"提交发信号，ModifyValue 合并",body:"StartMergeSegments 用 ModifyValue 写 NEWSEG 或 KILLED；若当前值已是 EXIT，关停优先、不覆盖。bNotify=true 时 NotifyOne 唤醒在 Wait 上的 worker。",sym:"m_eSegMergeQueued.ModifyValue([&](MergeSeg_e& e){ e = eMergeWhat; })",nodes:["newseg","killed","wait"],edges:[0,1,2]},
+ {title:"取走信号并推进一步",body:"worker 醒来 ExchangeValue(NONE) 一次取走并清空信号，连续多次 Start 不会重复排队。调 MergeSegmentsStep，若返回 true 就 StartMergeSegments(NEWSEG,false) 自续步（不重复唤醒）。",sym:"auto eVal = m_eSegMergeQueued.ExchangeValue(NONE)",nodes:["wait","step","newseg"],edges:[3,4]},
+ {title:"关停：EXIT 让循环顶部退出",body:"析构调 StopMergeSegmentsWorker 写 SetValueAndNotifyOne(EXIT)。worker 若正在合并会做完当前一步并发布，下一轮循环顶部看到 EXIT 就 return；析构再等所有协程结束、刷盘归零。",sym:"m_eSegMergeQueued.SetValueAndNotifyOne(MergeSeg_e::EXIT)",nodes:["wait","exit"],edges:[5]}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ var hN={},hE={};s.nodes.forEach(function(k){hN[k]=true;});s.edges.forEach(function(i){hE[i]=true;});
+ svg.appendChild(el("rect",{x:16,y:6,width:688,height:320,rx:10,fill:"#f7faf9",stroke:"#e4ece9"}));
+ EDGES.forEach(function(e,i){var a=nodeById(e.a),b=nodeById(e.b);
+  var mx=(a.x+a.w/2+b.x+b.w/2)/2,my=(a.y+a.h+b.y)/2;
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h,x2:b.x+b.w/2,y2:b.y,"class":"edge"+(hE[i]?" hot":"")}));});
+ NODES.forEach(function(n){var g=el("g",{"class":"node "+n.cls+(hN[n.id]?" hot":"")});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+24},n.t));svg.appendChild(g);});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

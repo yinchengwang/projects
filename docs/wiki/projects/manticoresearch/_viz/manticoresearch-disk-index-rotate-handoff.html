@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>indexer 与 searchd 的文件交接边界</title>
+<!-- viz: project=manticoresearch feature=disk-index-rotate
+     source: src/indexfiles.h#IndexFiles_c
+     source: src/index_rotator.cpp#RenameFiles_c
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--edge:#9ab8b1;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}.band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge{stroke:var(--edge);stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .node rect{fill:#c3e3d6;stroke:#8fbfa8;stroke-width:1.3}.node.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.4}
+  .node text{font-size:9.5px;fill:#14513f;font-family:Consolas,monospace;text-anchor:middle;pointer-events:none}
+  .lbl{font-size:9.5px;fill:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>indexer 与 searchd 只通过文件族后缀通信</h2>
+<div class="sub">按「下一步」看两个进程各自只碰自己那一层：indexer 写文件，searchd 探测并换指针，中间是文件系统协议。</div>
+<svg id="lg" viewBox="0 0 720 350"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>indexfiles.h#IndexFiles_c</code>（MakePath / HasAllFiles / TryRenameSuffix）、<code>index_rotator.cpp#RenameFiles_c</code>。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("lg"),cur=0;
+var NODES=[
+ {id:"idx",lv:2,x:150,y:52,w:170,h:36,t:"indexer 进程",sub:"DoIndex / DoMerge"},
+ {id:"srvd",lv:2,x:540,y:52,w:170,h:36,t:"searchd 进程",sub:"CheckRotate / 换指针"},
+ {id:"files",lv:1,x:150,y:168,w:170,h:36,t:"IndexFiles_c",sub:"文件族视图"},
+ {id:"check",lv:1,x:540,y:168,w:170,h:36,t:"CheckIndexRotate_c",sub:"文件头探测四态"},
+ {id:"f_t",lv:0,x:40,y:282,w:130,h:36,t:"<base>.tmp",sub:"构建中文件"},
+ {id:"f_n",lv:0,x:200,y:282,w:130,h:36,t:"<base>.new",sub:"待换文件"},
+ {id:"f_o",lv:0,x:540,y:282,w:130,h:36,t:"<base>.*",sub:"正式服务文件"}
+];
+var EDGES=[{a:"2:idx",b:"1:files"},{a:"1:files",b:"0:f_t"},{a:"1:files",b:"0:f_n"},{a:"2:srvd",b:"1:check"},{a:"1:check",b:"0:f_n"},{a:"1:check",b:"0:f_o"}];
+var STEPS=[
+ {title:"indexer 只写临时文件",body:"DoIndex 把路径设成 <base>.tmp，Build 写出整族文件。这些文件对 searchd 不可见——查询仍读正式文件，不会读到半成品。",sym:"sIndexPath.SetSprintf(\"%s.tmp\", ...)",hot:["2:idx","1:files","0:f_t"],edges:[0,1]},
+ {title:"文件系统是唯一协议",body:"Build 成功后整族改名为 .new。indexer 不通知 searchd、不共享内存，两边唯一的交接面是文件名后缀与文件头版本号——这就是构建进程能独立部署的原因。",sym:"pIndex->Rename(\"<base>.new\")",hot:["1:files","0:f_t","0:f_n"],edges:[1,2]},
+ {title:"searchd 纯读探测",body:"CheckIndexRotate_c 用 CheckHeader 查正式名与 .new 两套文件头，拼出 NONE/NEW/REENABLE/NEW_AND_OLD 四态。它不写文件，也不用任何状态文件记录进度。",sym:"CheckIndexRotate_c(...) → RotateFrom_e",hot:["2:srvd","1:check","0:f_n","0:f_o"],edges:[3,4,5]},
+ {title:"动作序列改名并换指针",body:"RenameFiles_c / RenameIdx_c 执行「老→.old、新→正式」，ActionSequence_c 保证失败时倒序回滚；全部成功后 AddOrReplace 换服务指针。磁盘改名由 searchd 做，但慢加载都在发布前完成。",sym:"RunDefers() → g_pLocalIndexes->AddOrReplace(...)",hot:["2:srvd","1:check","0:f_n","0:f_o"],edges:[3,4,5]}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function nodeById(k){var p=k.split(":");return NODES.filter(function(n){return n.id===p[1]&&n.lv==p[0];})[0];}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ [[2,12,105,"两个进程"],[1,136,92,"协议层：文件族 / 头探测"],[0,252,84,"磁盘上的文件后缀"]].forEach(function(b){
+  svg.appendChild(el("rect",{x:16,y:b[1],width:688,height:b[2],rx:8,"class":"band"}));
+  svg.appendChild(el("text",{x:24,y:b[1]+14,"class":"band-lab"},b[3]));});
+ var hN={},hE={};s.hot.forEach(function(k){hN[k]=true;});s.edges.forEach(function(i){hE[i]=true;});
+ EDGES.forEach(function(e,i){var a=nodeById(e.a),b=nodeById(e.b);if(!a||!b)return;
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h/2,x2:b.x+b.w/2,y2:b.y+b.h/2,"class":"edge"+(hE[i]?" hot":"")}));});
+ NODES.forEach(function(n){var k=n.lv+":"+n.id,cls="node"+(hN[k]?" hot":"");var g=el("g",{"class":cls});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+15},n.t));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+28,"font-size":"8"},n.sub));svg.appendChild(g);});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

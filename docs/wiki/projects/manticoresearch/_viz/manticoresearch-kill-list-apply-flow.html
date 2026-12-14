@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ApplyKillList 的应用流程</title>
+<!-- viz: project=manticoresearch feature=kill-list-deadrow-map
+     source: src/sphinxrt.cpp#ApplyKillList
+     source: src/sphinx.cpp#CheckThenKillMulti
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--edge:#9ab8b1;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:var(--edge);stroke-width:1.4;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .node rect{fill:#cfe8de;stroke:#8fbfa8;stroke-width:1.3}.node.disk rect{fill:#b8dcce}.node.ram rect{fill:#a8d5c3}
+  .node.dec rect{fill:#f0e1b8;stroke:#c9b06a;stroke-width:1.3}.node.hot rect{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .node text{font-size:9.5px;fill:#14513f;font-family:Consolas,monospace;text-anchor:middle;pointer-events:none}
+  .lbl{font-size:9px;fill:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>ApplyKillList：一次删除扇出到磁盘 chunk 与 RAM 段</h2>
+<div class="sub">按「下一步」看磁盘层两条分支（直接 KillMulti / 等待后重取）与 RAM 段的逐段置位。</div>
+<svg id="fg" viewBox="0 0 720 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>sphinxrt.cpp#ApplyKillList</code>、<code>sphinx.cpp#CheckThenKillMulti</code>。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("fg"),cur=0;
+var NODES=[
+ {id:"start",x:310,y:14,w:100,h:36,t:"dAccKlist",cls:""},
+ {id:"dec",x:285,y:82,w:150,h:40,t:"保存可用?",cls:"dec"},
+ {id:"direct",x:40,y:158,w:180,h:40,t:"chunk->KillMulti",cls:"disk"},
+ {id:"wait",x:250,y:158,w:210,h:40,t:"CheckThenKillMulti + watcher",cls:"disk"},
+ {id:"refresh",x:490,y:158,w:190,h:40,t:"重取 chunk 清单再删",cls:"disk"},
+ {id:"ram",x:285,y:242,w:150,h:40,t:"每段 KillMulti",cls:"ram"},
+ {id:"done",x:310,y:312,w:100,h:34,t:"return killed",cls:""}
+];
+var EDGES=[
+ {a:"start",b:"dec"},{a:"dec",b:"direct"},{a:"dec",b:"wait"},{a:"wait",b:"refresh"},
+ {a:"direct",b:"ram"},{a:"refresh",b:"ram"},{a:"ram",b:"done"}
+];
+var STEPS=[
+ {title:"入口：串行协程内、列表非空",body:"ApplyKillList 先断言 dAccKlist 非空并在 SerialChunkAccess 串行协程里，然后取 DiskChunks() 清单。提交路径在 binlog 落盘后才走到这里。",sym:"assert(Coro::CurrentScheduler()==m_tWorkers.SerialChunkAccess())",nodes:["start","dec"],edges:[0]},
+ {title:"分支一：保存可用，直接置位",body:"不在协程中或保存状态为 ENABLED 时，对每个磁盘 chunk 直接调 KillMulti：docid 经 lookup 求交后在 .spm 位图置位。这是常见快路径。",sym:"for (auto& pChunk : *pChunks) KillMulti(dAccKlist)",nodes:["dec","direct"],edges:[0,1]},
+ {title:"分支二：保存禁用，等解锁后重取",body:"刷盘禁用时磁盘 chunk 处于 mmap 敏感期，改走 CheckThenKillMulti：第一次真要置位才 WaitEnabledOrShutdown()。等完必须重取 chunk 清单再补删一轮，否则删除会漏在刚发布的 chunk 里。",sym:"WaitEnabledOrShutdown() → pChunks = DiskChunks() → KillMulti",nodes:["dec","wait","refresh"],edges:[0,2,3]},
+ {title:"RAM 段扇出并汇总",body:"磁盘层处理完，遍历 RAM 段清单对每个段调 KillMulti（段逐条 Kill、原子减 m_tAliveRows），两条磁盘分支都汇到这一步，最后返回累计 killed 数。",sym:"for (auto& pSeg : *pSegs) pSeg->KillMulti(dAccKlist)",nodes:["ram","done"],edges:[4,5,6]}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ var hN={},hE={};s.nodes.forEach(function(k){hN[k]=true;});s.edges.forEach(function(i){hE[i]=true;});
+ svg.appendChild(el("rect",{x:16,y:6,width:688,height:348,rx:10,fill:"#f7faf9",stroke:"#e4ece9"}));
+ EDGES.forEach(function(e,i){var a=nodeById(e.a),b=nodeById(e.b);
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h,x2:b.x+b.w/2,y2:b.y,"class":"edge"+(hE[i]?" hot":"")}));});
+ NODES.forEach(function(n){var g=el("g",{"class":"node "+n.cls+(hN[n.id]?" hot":"")});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+23},n.t));svg.appendChild(g);});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
