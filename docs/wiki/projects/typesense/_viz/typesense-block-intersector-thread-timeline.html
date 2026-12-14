@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>四 worker 时间轴</title>
+<!-- viz: project=typesense feature=block-intersector-parallel
+     source: include/posting.h#intersect
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.rows{display:flex;flex-direction:column;gap:5px;margin-bottom:12px}
+.row{display:flex;align-items:center;gap:8px}.lbl{width:74px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;flex-shrink:0}
+.track{flex:1;height:26px;background:#f0f4f2;border-radius:5px;position:relative;overflow:hidden}
+.bar{position:absolute;top:3px;bottom:3px;border-radius:4px;background:#7fc3a8;color:#123f39;font-size:9.5px;display:flex;align-items:center;justify-content:center;white-space:nowrap;transition:width .3s,opacity .2s;opacity:.35}
+.bar.on{opacity:1;box-shadow:inset 0 0 0 1px var(--hot)}
+.barrier{margin:8px 0 0 82px;font-size:10.5px;color:#a35b45;font-family:Consolas,monospace}
+.explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:72px}.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.7}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>四个 worker 的推进时间轴</h2>
+<div class="sub">每窗独立推进自己的迭代器，只在开头切窗与结尾聚合时需要同步。点下一步看并行如何填满时间轴。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="rows" id="rows"></div>
+<div class="barrier">▲ 屏障：主线程 cv.wait 直到 num_processed == num_non_empty</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">末窗可能更短（W3 覆盖 1 块），会提前完成；屏障保证 intersect 返回时所有局部结果都已写出。各线程无共享写冲突，func 按 index 区分窗口。</div>
+<script>
+var workers=["W0","W1","W2","W3"];
+var states=[
+{t:"步骤 1：切窗（主线程）",b:"split_lists 按最短列表的块算 window_size，为每条列表构造每组 iterator。这一阶段串行，发生在任何 worker 启动之前。",bars:[0,0,0,0]},
+{t:"步骤 2：四线程同时推进",b:"四个 enqueue 把任务投进线程池，worker 各跑 block_intersect：equal 就输出，不等就 advance_non_largest 把小的 skip_to 到最大。",bars:[70,68,72,45]},
+{t:"步骤 3：末窗先完成",b:"W3 只覆盖末窗一块，早早做完并 notify；其余线程继续。屏障尚未打开，主线程仍在等待。",bars:[88,85,90,100]},
+{t:"步骤 4：屏障打开",b:"num_processed 累计到 4，cv.wait 的谓词成立，intersect 返回。结果顺序按窗口分段，段内按 id 升序。",bars:[100,100,100,100]}
+];
+var i=0,rowsEl=document.getElementById("rows"),dots=document.getElementById("dots");
+function draw(){var s=states[i];rowsEl.innerHTML=workers.map(function(w,j){return '<div class="row"><div class="lbl">'+w+'</div><div class="track"><div class="bar'+(s.bars[j]>0?" on":"")+'" style="width:'+s.bars[j]+'%">'+w+(s.bars[j]>=100?" 完成":" 推进")+'</div></div></div>';}).join("");
+document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;document.getElementById("eb").textContent=s.b;document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});draw();window.__viz={steps:states.length,workers:4,ready:true};
+</script>
+</body>
+</html>

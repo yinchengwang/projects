@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>KvStoreDatabaseConfig 到 rocksdb::Options</title>
+<!-- viz: project=sonic feature=rocksdb-open-params
+     source: core/src/store/kv/pool.rs#From
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--cfg:#cfe1f2;--opt:#d8efe3;--skip:#f0ded4;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .cols{display:grid;grid-template-columns:1fr 60px 1fr;gap:8px;align-items:start}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px}
+  .panel h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;gap:6px;align-items:center;padding:5px 7px;border-radius:6px;border:1px solid var(--line);margin-bottom:5px;font-family:Consolas,monospace;font-size:11px;background:#fff;transition:background .15s}
+  .row.on{background:var(--opt);box-shadow:inset 0 0 0 1px var(--hot)}
+  .row.skip{background:var(--skip);opacity:.55}
+  .grp{font-family:inherit;font-size:10px;color:#fff;border-radius:4px;padding:1px 5px;white-space:nowrap}
+  .g-fixed{background:#3b6ea8}.g-cond{background:#3ba17f}.g-ign{background:#b07d5d}
+  .arrow{display:flex;align-items:center;justify-content:center;height:100%;font-size:24px;color:#8aa9a1}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>配置怎么变成 RocksDB Options</h2>
+<div class="sub">左列是 <code>KvStoreDatabaseConfig</code> 的字段分组，右列是 <code>impl From&lt;…&gt; for Options</code> 的产物。点「下一步」逐组翻译。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="cols">
+  <div class="panel"><h3>配置侧（serde / Option&lt;T&gt;）</h3><div id="cfg"></div></div>
+  <div class="arrow">→</div>
+  <div class="panel"><h3>rocksdb::Options（固定 / 条件 / 忽略）</h3><div id="opt"></div></div>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">固定项：create_if_missing(true)、use_fsync(false)、Level compaction、default_merge 合并算子、Env。条件项用 <code>if_some!</code> 展开。不参与翻译：flush_after、write_ahead_log。</div>
+<script>
+var rows=[
+ {c:"create_if_missing（隐含）",o:"create_if_missing(true)",g:"fixed"},
+ {c:"parallelism / max_open_files",o:"increase_parallelism / set_max_open_files",g:"cond"},
+ {c:"write_buffer_size（KB×1024）",o:"set_write_buffer_size",g:"cond"},
+ {c:"compress → Zstd/None",o:"set_compression_type（可被覆盖）",g:"cond"},
+ {c:"compression_type（none|zstd）",o:"set_compression_type（后写覆盖）",g:"cond"},
+ {c:"wal_ttl / size / bytes_per_sync",o:"set_wal_ttl_seconds 等",g:"cond"},
+ {c:"wal_recovery_mode（四值）",o:"set_wal_recovery_mode",g:"cond"},
+ {c:"level_zero_* / max_bytes_*",o:"LSM 各 setter",g:"cond"},
+ {c:"max_flushes / max_background_jobs",o:"Env 高/低优先级线程",g:"cond"},
+ {c:"flush_after",o:"（不进 Options；timing 校验）",g:"ign"},
+ {c:"write_ahead_log",o:"（不进 Options；WriteOptions 用）",g:"ign"}
+];
+var states=[
+ {t:"第 1 步：解构防漏",b:"From 实现第一行就把 KvStoreDatabaseConfig 整体解构，连不参与翻译的两个字段也列出，避免新增字段时忘记接线。",upto:1},
+ {t:"第 2 步：固定项",b:"五条静态设置无条件执行：create_if_missing、use_fsync(false)、Level 压缩风格、注册 default_merge 合并算子、set_env。",upto:1},
+ {t:"第 3 步：缓冲与并行",b:"if_some! 仅在 Option 有值时调用 setter。write_buffer_size 以 KB 为单位，翻译时乘 1024；默认值 16384 即 16 MB。",upto:3},
+ {t:"第 4 步：压缩与 WAL 元信息",b:"compress 布尔简写先设 Zstd/None，compression_type 枚举随后覆盖。解析函数只接受 none 与 zstd，其他压缩未编入 feature。",upto:7},
+ {t:"第 5 步：线程与忽略项",b:"max_flushes 参与 Env 高低优先级线程分配；flush_after 与 write_ahead_log 明确不进 Options——前者做时序校验，后者去 WriteOptions。",upto:11}
+];
+var i=0,cfg=document.getElementById("cfg"),opt=document.getElementById("opt"),dots=document.getElementById("dots");
+function draw(){
+ var s=states[i];
+ function side(id,isCfg){
+  var html="";
+  for(var j=0;j<rows.length;j++){
+   var r=rows[j];var cls="row";
+   if(isCfg){if(j<s.upto)cls+=" on";}
+   else{if(j>=s.upto)cls+="";else cls+= r.g==="ign"?" skip":" on";}
+   html+='<div class="'+cls+'"><span class="grp g-'+r.g+'">'+(r.g==="fixed"?"固定":r.g==="cond"?"条件":"忽略")+'</span>'+(isCfg?r.c:r.o)+'</div>';
+  }
+  document.getElementById(id).innerHTML=html;
+ }
+ side("cfg",true);side("opt",false);
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(el){el.addEventListener("click",function(){i=+el.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,rows:rows.length,ready:true};
+</script>
+</body>
+</html>

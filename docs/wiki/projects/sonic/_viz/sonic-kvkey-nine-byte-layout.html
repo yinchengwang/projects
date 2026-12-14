@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>KvStoreKey 九字节布局</title>
+<!-- viz: project=sonic feature=nine-byte-kv-key-routing
+     source: core/src/store/kv/keys.rs#make
+     kind: struct-layout
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--idx:#e7b6a8;--bkt:#cfe1f2;--rte:#d8efe3;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .bytes{display:flex;gap:2px;margin:6px 0 12px}
+  .byte{width:52px;height:52px;border:1px solid var(--line);border-radius:7px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:11px;transition:transform .15s,box-shadow .15s}
+  .byte .off{font-size:9px;color:var(--muted)}
+  .byte.idx{background:var(--idx)}.byte.bkt{background:var(--bkt)}.byte.rte{background:var(--rte)}
+  .byte.cur{transform:translateY(-6px);box-shadow:inset 0 0 0 2px var(--hot)}
+  .legend{display:flex;gap:14px;font-size:11.5px;margin-bottom:12px}
+  .lg{padding:3px 8px;border-radius:5px}.lg.i{background:var(--idx)}.lg.b{background:var(--bkt)}.lg.r{background:var(--rte)}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:6px}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>KvStoreKey：1+4+4 = 9 字节</h2>
+<div class="sub">示例：idx=1（TERM_TO_IIDS），bucket 哈希=0x41A6DC32，route（词哈希）=0x2E05E183。全部小端序。点下一步逐段讲解。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="legend"><span class="lg i">idx 1B</span><span class="lg b">bucket 4B</span><span class="lg r">route 4B</span></div>
+<div class="bytes" id="bytes"></div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div><div class="s" id="es"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">make 是唯一拼装入入口：先 bucket.into_compact().to_le_bytes()，再 route.to_le_bytes()，按 [idx, b0..b3, r0..r3] 拼成 [u8;9]。小端序让 route 递增时从低位字节开始变。</div>
+<script>
+var B=[0x32,0xDC,0xA6,0x41],R=[0x83,0xE1,0x05,0x2E];
+var all=[{v:1,c:"idx"},{v:B[0],c:"bkt"},{v:B[1],c:"bkt"},{v:B[2],c:"bkt"},{v:B[3],c:"bkt"},{v:R[0],c:"rte"},{v:R[1],c:"rte"},{v:R[2],c:"rte"},{v:R[3],c:"rte"}];
+var states=[
+ {cur:0,t:"第 1 步：idx 占 1 字节",b:"首字节是五种键类型常量之一（0..4）。这里是 1=TERM_TO_IIDS，表示「词哈希→IID 列表」。这 1 字节把五类键在键空间里彻底隔开。",s:"idx: u8 = TERM_TO_IIDS"},
+ {cur:1,t:"第 2 步：bucket 4 字节（1/4）",b:"bucket 是 StoreItemPart 经 xxHash32(seed 0) 压成的 u32，再 to_le_bytes()。最低字节排在最前。",s:"bucket.into_compact().to_le_bytes()"},
+ {cur:4,t:"第 3 步：bucket 完整 4 字节",b:"四个小端字节合起来是 0x41A6DC32。同一桶的所有键共享这 4 字节，加上 idx 构成前 5 字节前缀。",s:"[b0, b1, b2, b3]"},
+ {cur:5,t:"第 4 步：route 4 字节（1/4）",b:"route 的含义随 idx 变：这里是词的 xxHash32。它同样用 to_le_bytes()，四个字节排在 bucket 之后。",s:"route.to_le_bytes()"},
+ {cur:8,t:"第 5 步：完整 9 字节",b:"最终键 = [1, 32, DC, A6, 41, 83, E1, 05, 2E]。前 5 字节给 into_prefix 用于整桶删除，后 4 字节是 route。键长恒定，RocksDB 比较就是纯字节序。",s:"KvStoreKey([u8; 9])"}
+];
+var i=0,bytesEl=document.getElementById("bytes"),dots=document.getElementById("dots");
+function draw(){
+ var s=states[i];
+ bytesEl.innerHTML=all.map(function(x,j){var cls="byte "+x.c+(j<=s.cur?" cur":"");return '<div class="'+cls+'"><span>'+x.v.toString(16).toUpperCase().padStart(2,"0")+'</span><span class="off">['+j+']</span></div>';}).join("");
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;document.getElementById("es").textContent=s.s;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,bytes:9,ready:true};
+</script>
+</body>
+</html>

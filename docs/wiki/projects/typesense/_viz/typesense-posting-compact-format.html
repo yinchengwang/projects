@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>压缩与展开格式的字节对照</title>
+<!-- viz: project=typesense feature=posting-list-block-compression
+     source: include/posting.h#compact_posting_list_t
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hdr:#e7b6a8;--seg:#cfe1f2;--blk:#d8efe3;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .panels{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .p{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px}
+  .p h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .cells{display:flex;flex-wrap:wrap;gap:3px}
+  .c{min-width:30px;height:30px;padding:0 4px;border:1px solid var(--line);border-radius:5px;display:flex;align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:10.5px}
+  .c.hdr{background:var(--hdr)}.c.seg{background:var(--seg)}.c.blk{background:var(--blk)}
+  .c.hl{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700}
+  .legend{font-size:10.5px;color:var(--muted);margin-top:7px}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>compact_posting_list_t vs posting_list_t</h2>
+<div class="sub">同一个词的三条记录：id=3（位置1,4）、id=5（位置3）、id=9（位置2）。左=压缩字节，右=展开三数组。点下一步对照。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="panels">
+  <div class="p"><h3>压缩：id_offsets[]（头 4 字节 + 柔性数组）</h3><div class="cells" id="compact"></div><div class="legend">格式：num_offsets, 位置…, id | …　头：length=9, ids_length=3, capacity=9</div></div>
+  <div class="p"><h3>展开：block_t 三数组</h3><div class="cells" id="ids"></div><div class="cells" id="idx" style="margin-top:5px"></div><div class="cells" id="off" style="margin-top:5px"></div><div class="legend">ids=[3,5,9]　offset_index=[0,2,3]　offsets=[1,4,3,2]</div></div>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">压缩格式丢掉块元数据（id_block_map、next、min/max），只留位置与 id；展开格式用 offset_index 把 id 映射到位置区间。两者由指针最低位打标区分。</div>
+<script>
+var compact=[2,1,4,3, 1,3,5, 1,2,9];
+var idsA=[3,5,9],idxA=[0,2,3],offA=[1,4,3,2];
+var states=[
+ {t:"步骤 1：头部 4 字节",b:"length=9（用了 9 个 u32）、ids_length=3、capacity=9。1+1+2=4 字节，让柔性数组 id_offsets 得到 4 字节对齐。",hi:[]},
+ {t:"步骤 2：id=3 的段",b:"[2,1,4,3]：2 个位置，位置 1 与 4，然后 id=3。压缩格式把位置数写在最前，后面跟位置与 id。",hi:[0,1,2,3]},
+ {t:"步骤 3：id=5 与 id=9",b:"[1,3,5] 与 [1,2,9]：各 1 个位置。三段拼起来正好是 9 个 u32，等于 length=9。",hi:[4,5,6,7,8,9]},
+ {t:"步骤 4：展开成三数组",b:"to_full_posting_list 逐个读段：ids=[3,5,9]，offsets 按段顺序拼成 [1,4,3,2]，offset_index=[0,2,3] 记录每段起点。",hi:[]},
+ {t:"步骤 5：两种形态的分工",b:"压缩省内存、查询要先展开；展开支持块内插入与并行求交。阈值 64 决定何时升级：位置数+2×id数 超过它就转 posting_list_t。",hi:[]}
+];
+var i=0,dots=document.getElementById("dots");
+function draw(){
+ var s=states[i];
+ document.getElementById("compact").innerHTML=compact.map(function(v,j){return '<div class="c seg'+(s.hi.indexOf(j)>=0?" hl":"")+'">'+v+'</div>';}).join("");
+ function r(id,a,cls){document.getElementById(id).innerHTML=a.map(function(v){return '<div class="c '+cls+'">'+v+'</div>';}).join("");}
+ r("ids",idsA,"blk");r("idx",idxA,"blk");r("off",offA,"blk");
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,compactCells:compact.length,ready:true};
+</script>
+</body>
+</html>

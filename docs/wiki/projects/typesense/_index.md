@@ -95,6 +95,9 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 - **v2 新增**：[`f01-art-node-growth.md`](f01-art-node-growth.md) —— 自适应基数树四档节点升级：字段排布、copy_header 保留 max_score 与插入下降路径
 - **v2 新增**：[`f02-art-fuzzy-search-pruning.md`](f02-art-fuzzy-search-pruning.md) —— 编辑距离剪枝：三行 DP、fuzzy_search_state 三态与 max_score 候选收窄
 - **v2 新增**：[`f03-art-exact-range-search.md`](f03-art-exact-range-search.md) —— 数字有序编码 + 四路比较器三态遍历，与 num_tree 旁路范围过滤划清边界
+- **v2 新增**：[`f05-posting-list-block-compression.md`](f05-posting-list-block-compression.md) —— 倒排表分块与压缩：三数组布局、块满分裂、压缩 id_offsets 与两形态互转
+- **v2 新增**：[`f06-block-intersector-parallel.md`](f06-block-intersector-parallel.md) —— 并行求交：按最短列表块切窗、四 worker 独立推进、边界互斥与条件变量聚合
+- **v2 新增**：[`f07-or-iterator-union.md`](f07-or-iterator-union.md) —— 多词并集：curr_index 缓存最小 ID、同值全推去重与惰性推进
 
 ## 关键取舍
 

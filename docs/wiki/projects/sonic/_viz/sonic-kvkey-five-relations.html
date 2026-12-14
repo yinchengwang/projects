@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>五类键的双向映射图</title>
+<!-- viz: project=sonic feature=nine-byte-kv-key-routing
+     source: core/src/store/kv/keys.rs#TERM_TO_IIDS
+     kind: graph-relate
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .canvas{position:relative;height:340px;border:1px solid var(--line);border-radius:9px;background:var(--paper);overflow:hidden}
+  .node{position:absolute;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:11px;background:#fff;text-align:center;min-width:96px;transition:box-shadow .15s,background .15s;z-index:2}
+  .node.hot{background:#e6f3ee;box-shadow:inset 0 0 0 2px var(--hot);font-weight:700}
+  .node small{display:block;font-family:Consolas,monospace;font-size:9.5px;color:var(--muted);margin-top:2px}
+  svg{position:absolute;inset:0;width:100%;height:100%;z-index:1}
+  line{stroke:#b9ccc7;stroke-width:1.5;transition:stroke .15s,stroke-width .15s}
+  line.hot{stroke:var(--hot);stroke-width:2.5}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>五类键构成的映射图</h2>
+<div class="sub">Meta=元数据，Term=词哈希，OID=外部 id，IID=内部 id。点下一步看每种操作走过哪些边。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="canvas" id="canvas">
+  <svg viewBox="0 0 600 340" preserveAspectRatio="none" id="svg"></svg>
+  <div class="node" id="n-meta" style="left:30px;top:30px">元数据<small>idx=0</small></div>
+  <div class="node" id="n-term" style="left:240px;top:30px">词哈希<small>idx=1 / FST</small></div>
+  <div class="node" id="n-oid" style="left:450px;top:30px">OID<small>外部对象 id</small></div>
+  <div class="node" id="n-iid" style="left:240px;top:190px">IID<small>u32 内部 id</small></div>
+  <div class="node" id="n-terms" style="left:450px;top:190px">IID→词条<small>idx=4</small></div>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">PUSH 一次写全部五类键；QUERY 只读词倒排、元数据与 IID→OID；POP 从 OID 出发经 IID→词条→词倒排做反向删除。五种关系是互相咬合的整体。</div>
+<script>
+var edges=[[0,3,"OID→IID idx=2"],[3,0,"IID→OID idx=3"],[1,3,"词→IIDs idx=1"],[3,4,"IID→词条 idx=4"],[0,2,"元数据 idx=0"]];
+var pos=[[498,70],[288,70],[78,70],[288,230],[498,230]];
+var states=[
+ {nodes:[],lines:[],t:"总览：五个节点四类关系",b:"OID 与 IID 双向映射（idx=2/3），词哈希到 IID（idx=1），IID 到词条（idx=4），元数据挂在桶上（idx=0）。"},
+ {nodes:[0,3],lines:[0],t:"PUSH：正向映射",b:"先查 OID→IID 看对象是否已存在；不存在就递增 IIDIncr 并写双向映射。"},
+ {nodes:[1,3],lines:[2],t:"PUSH：写倒排",b:"对每个词写 词→IIDs（merge 前插），同时把词哈希收进 IID→词条。"},
+ {nodes:[1,3,0],lines:[2,4],t:"QUERY：从词到候选",b:"用词的 xxHash32 读倒排拿候选 IID，元数据提供对象数用于 IDF。"},
+ {nodes:[0,3,4,1],lines:[0,3,2],t:"POP：反向拆解",b:"OID→IID→词条→逐个词倒排摘除 IID，最后改元数据计数。IIDIncr 不回退。"}
+];
+var i=0,svg=document.getElementById("svg"),dots=document.getElementById("dots"),nodeIds=["n-oid","n-term","n-meta","n-iid","n-terms"];
+function draw(){
+ var s=states[i],html="";
+ edges.forEach(function(e,j){
+  var a=pos[e[0]],b=pos[e[1]],hot=s.lines.indexOf(j)>=0;
+  html+='<line x1="'+a[0]+'" y1="'+a[1]+'" x2="'+b[0]+'" y2="'+b[1]+'" class="'+(hot?"hot":"")+'"/>';
+ });
+ svg.innerHTML=html;
+ nodeIds.forEach(function(id,k){document.getElementById(id).className="node"+(s.nodes.indexOf(k)>=0?" hot":"");});
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,nodes:5,edges:edges.length,ready:true};
+</script>
+</body>
+</html>

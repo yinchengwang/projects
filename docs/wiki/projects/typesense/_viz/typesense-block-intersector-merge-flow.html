@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>intersect 的聚合流程</title>
+<!-- viz: project=typesense feature=block-intersector-parallel
+     source: include/posting.h#intersect
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55;--fast:#3b6ea8;--par:#3ba17f}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.flow{display:flex;flex-direction:column;align-items:center;gap:3px;width:100%}
+.box{width:min(600px,94%);border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:7px 11px;font-size:11.5px;opacity:.55;transition:opacity .15s,box-shadow .15s,background .15s}
+.box.cur{opacity:1;background:#e6f3ee;box-shadow:inset 0 0 0 2px var(--hot)}.box.done{opacity:1;background:#f2f7f5}
+.box .sym{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}
+.arrow{color:#9ab5ad;font-size:13px}
+.branch{display:flex;gap:10px;width:100%;justify-content:center;flex-wrap:wrap}
+.branch .box{width:min(280px,44%)}.branch .box.cur{box-shadow:inset 0 0 0 2px var(--fast)}
+.explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:72px}.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.7}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>block_intersector_t::intersect 的流程分叉</h2>
+<div class="sub">从已排序的 plists 出发，小列表走快速路径，大列表切窗并行，最后等所有窗口完成才返回。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="flow" id="flow"></div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">intersect 返回 bool 表示执行完成，不表示有交集；结果通过 func 回调写出，各窗口用 iter_state.index 区分来源。</div>
+<script>
+var nodes=[
+{t:"构造：统一形态 + 按 num_blocks 排序",s:"to_expanded_plists → sort by num_blocks"},
+{t:"判断 plists[0]->num_ids() < parallelize_min_ids ?",s:"最短列表的 id 数是并行与否的门槛"}
+];
+var states=[
+{t:"步骤 1：构造完成",b:"压缩形态展开成 posting_list_t，plists 按 num_blocks 升序。plists[0] 是最短列表。",at:0},
+{t:"步骤 2：门槛判断",b:"若最短列表 id 数小于 parallelize_min_ids（默认 1），不切窗；否则进入并行分支。",at:1},
+{t:"步骤 3a：快速路径",b:"给每条列表 new_iterator() 覆盖全表，调一次 block_intersect，直接返回。小列表切窗得不偿失。",at:2},
+{t:"步骤 3b：切窗",b:"split_lists 按最短列表的块切成 concurrency 个窗口，其他列表用 block_of(id) 找每窗的块区间。",at:3},
+{t:"步骤 4：派发 worker",b:"每个非空窗口复制 iter_state 并设 index=i，enqueue 到 ThreadPool，各自跑 block_intersect。",at:4},
+{t:"步骤 5：等待聚合",b:"num_processed 由 worker 加锁递增，主线程 cv.wait 直到等于 num_non_empty 才返回。空窗口不计入。",at:5}
+];
+function draw(){var s=states[i];
+var html='<div class="box" data-j="0"><div>构造：统一形态 + 排序</div><div class="sym">to_expanded_plists → sort</div></div><div class="arrow">▼</div>'+
+'<div class="box" data-j="1"><div>判断 num_ids < parallelize_min_ids ?</div><div class="sym">plists[0] 最短列表</div></div><div class="arrow">▼</div>'+
+'<div class="branch"><div class="box" data-j="2"><div>快速路径：单次 block_intersect</div><div class="sym">小列表 / 低于阈值</div></div><div class="box" data-j="3"><div>并行路径：split_lists 切窗</div><div class="sym">concurrency=4 窗口</div></div></div><div class="arrow">▼</div>'+
+'<div class="box" data-j="4"><div>非空窗口 enqueue 到 ThreadPool</div><div class="sym">iter_state_copy.index = i</div></div><div class="arrow">▼</div>'+
+'<div class="box" data-j="5"><div>cv.wait(num_processed == num_non_empty)</div><div class="sym">结果经 func 回调写出</div></div>';
+document.getElementById("flow").innerHTML=html;
+Array.prototype.forEach.call(document.querySelectorAll(".box"),function(x){var j=+x.dataset.j;x.className="box"+(j===s.at?" cur":(j<s.at||(s.at===5)?" done":""));});
+document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;document.getElementById("eb").textContent=s.b;document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+var dots=document.getElementById("dots");dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});draw();window.__viz={steps:states.length,ready:true};
+</script>
+</body>
+</html>

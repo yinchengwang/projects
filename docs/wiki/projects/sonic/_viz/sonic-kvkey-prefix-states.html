@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一前缀配不同 route 的三种状态</title>
+<!-- viz: project=sonic feature=nine-byte-kv-key-routing
+     source: core/src/store/kv/keys.rs#into_prefix
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--same:#cfe1f2;--diff:#e7b6a8;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  table{border-collapse:separate;border-spacing:4px;width:100%;font-family:Consolas,monospace;font-size:11px}
+  th,td{border:1px solid var(--line);border-radius:6px;padding:7px 5px;text-align:center;background:#fff}
+  th{font-family:"Segoe UI",sans-serif;font-size:10.5px;color:#123f39;background:var(--paper)}
+  td.same{background:var(--same)}td.diff{background:var(--diff)}
+  td.hl{box-shadow:inset 0 0 0 2px var(--hot)}
+  .wrap{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>同一个前缀，不同的 route</h2>
+<div class="sub">三行键的 bucket 都是 B，前 5 字节相同；蓝色格是共享前缀，橙色格是差异处。点下一步看三种状态。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="wrap"><table id="tbl"><thead><tr><th>键</th><th>[0]idx</th><th>[1..4]bucket</th><th>[5..8]route</th><th>含义</th></tr></thead><tbody></tbody></table></div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">idx=3 与 idx=4 的 route 可以完全相同（都是 42），但首字节 3 vs 4 让它们落在不同键空间——这就是「固定长度不会让五类键互相覆盖」的原因。</div>
+<script>
+var rows=[
+ {n:"META_TO_VALUE",b:"B",v:"0",r:"0 (IIDIncr)",d:"元数据计数"},
+ {n:"TERM_TO_IIDS",b:"B",v:"1",r:"H(hello)",d:"词的倒排"},
+ {n:"OID_TO_IID",b:"B",v:"2",r:"O(hash)",d:"外部→内部"},
+ {n:"IID_TO_OID",b:"B",v:"3",r:"42",d:"内部→外部"},
+ {n:"IID_TO_TERMS",b:"B",v:"4",r:"42",d:"内部→词条"}
+];
+var states=[
+ {t:"状态 1：前 5 字节相同",b:"五行键的 idx+bucket 各占 1+4=5 字节。bucket=B 相同，idx 不同——严格说前 5 字节里只有 idx 这一字节不同；同一 idx 下的不同键才共享完整 5 字节前缀。",row:-1},
+ {t:"状态 2：route 区分同前缀键",b:"以 idx=1 的两个词键为例：bucket=B、idx=1 完全相同，只有 route 从 H(hello) 变成 H(world)。后 4 字节的不同让它们是两个独立键。",row:1},
+ {t:"状态 3：idx 区分同 route 键",b:"idx=3 与 idx=4 的 route 都是 42，但首字节不同，所以 IID→OID 与 IID→词条不会覆盖。idx 提供第一层隔离，route 提供第二层。",row:4},
+ {t:"状态 4：区间删除利用前缀",b:"batch_erase_bucket 对每个 idx 造 start=[idx,B,0,0,0,0] 与 end=[idx,B,255,255,255,255]，delete_range 一次删掉该前缀下全部 route。",row:-2}
+];
+var i=0,tbody=document.querySelector("#tbl tbody"),dots=document.getElementById("dots");
+function draw(){
+ var s=states[i];
+ tbody.innerHTML=rows.map(function(r,j){
+  var h=j===s.row?" hl":"";
+  return '<tr><td class="'+(h?"cmd":"")+'" style="font-family:inherit'+(j===s.row?";font-weight:700":"")+'">'+r.n+'</td><td class="diff'+h+'">'+r.v+'</td><td class="same">'+r.b+'</td><td class="diff'+(s.row===4&&j>=3?" hl":"")+'">'+r.r+'</td><td style="font-family:inherit">'+r.d+'</td></tr>';
+ }).join("");
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,rows:rows.length,ready:true};
+</script>
+</body>
+</html>

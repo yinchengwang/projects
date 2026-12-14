@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Analysis 四段流水线</title>
+<!-- viz: project=bleve feature=analysis-pipeline
+     source: analysis/type.go#Analyze
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.flow{display:flex;flex-direction:column;align-items:center;gap:3px;width:100%}
+.box{width:min(640px,95%);border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:7px 11px;font-size:11.5px;opacity:.5;transition:opacity .15s,box-shadow .15s,background .15s}
+.box.cur{opacity:1;background:#e6f3ee;box-shadow:inset 0 0 0 2px var(--hot)}.box.done{opacity:1;background:#f2f7f5}
+.box .sym{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}
+.arrow{color:#9ab5ad;font-size:13px}
+.data{width:min(640px,95%);font-family:Consolas,monospace;font-size:10.5px;color:#123f39;background:#fff;border:1px dashed var(--line);border-radius:6px;padding:5px 10px;text-align:center}
+.explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:72px}.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.7}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>DefaultAnalyzer.Analyze 的四段顺序</h2>
+<div class="sub">同样的文本经过字符过滤、分词、词项过滤三段变形，位置信息在分词时写入 token，最后被 TokenFrequency 收集。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="flow" id="flow"></div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">Analyze 主体不到十行：三段严格串行、每段输出是下一段输入。字符过滤吃字节、分词造 token、词项过滤变 token 流——接口收窄让分析器可自由组合。</div>
+<script>
+var states=[
+{t:"步骤 1：原始输入",b:"字段值 The cats are running 以 []byte 进入 Analyze。standard 分析器没有 CharFilter，第一段跳过。",at:0,d:"bytes: \"The cats are running\""},
+{t:"步骤 2：CharFilters（可空）",b:"逐个 CharFilter.Filter(input) 改写整段字节。standard 没有此段；有 HTML 去标签之类的过滤器时在此跨词边界操作。",at:1,d:"input = cf.Filter(input)  ×0"},
+{t:"步骤 3：Tokenizer",b:"UnicodeTokenizer 用 segment 切成 4 个 token，各带 Start/End 字节偏移与 1-based Position。标点空白被跳过但占偏移。",at:2,d:"[The@0-3#1, cats@4-8#2, are@9-12#3, running@13-20#4]"},
+{t:"步骤 4：TokenFilters",b:"先 lowercase 把 Term 转小写，再英文停用词过滤移除 the、are。位置保留 2 与 4，中间有间隙。",at:3,d:"[cats@#2, running@#4]"},
+{t:"步骤 5：下游 TokenFrequency",b:"Analyze 返回 TokenStream；TokenFrequency 把 token 收进词频与 TokenLocation，位置供短语查询、偏移供高亮。",at:4,d:"map[term] → TokenFreq{Locations:[{Start,End,Position}]}"}
+];
+var i=0,flow=document.getElementById("flow"),dots=document.getElementById("dots");
+function draw(){var s=states[i];
+var html='<div class="box" data-j="0"><div>① 原始字节输入</div><div class="sym">Analyze([]byte)</div></div><div class="arrow">▼</div>'+
+'<div class="box" data-j="1"><div>② CharFilters[] — 改写整段字节</div><div class="sym">for cf: input = cf.Filter(input)</div></div><div class="arrow">▼</div>'+
+'<div class="box" data-j="2"><div>③ Tokenizer — 切 token、填偏移与位置</div><div class="sym">tokens = a.Tokenizer.Tokenize(input)</div></div><div class="arrow">▼</div>'+
+'<div class="box" data-j="3"><div>④ TokenFilters[] — 变换词项流</div><div class="sym">for tf: tokens = tf.Filter(tokens)</div></div><div class="arrow">▼</div>'+
+'<div class="box" data-j="4"><div>⑤ 返回 TokenStream → TokenFrequency</div><div class="sym">return tokens</div></div>'+
+'<div class="data">'+s.d+'</div>';
+flow.innerHTML=html;
+Array.prototype.forEach.call(flow.querySelectorAll(".box"),function(x){var j=+x.dataset.j;x.className="box"+(j===s.at?" cur":(j<s.at?" done":""));});
+document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;document.getElementById("eb").textContent=s.b;document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});draw();window.__viz={steps:states.length,stages:4,ready:true};
+</script>
+</body>
+</html>

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分析器名字未注册时的失败分支</title>
+<!-- viz: project=bleve feature=builtin-analyzers-language
+     source: registry/analyzer.go#AnalyzerBuild
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55;--err:#c96a52}
+*{box-sizing:border-box}body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.sw{display:flex;gap:7px;margin-bottom:11px}.s{padding:5px 11px;border:1px solid var(--line);border-radius:7px;font-size:11px;cursor:pointer;background:#fff}.s.active{border-color:var(--hot);box-shadow:inset 0 0 0 1px var(--hot);font-weight:700}.s.bad.active{border-color:var(--err);box-shadow:inset 0 0 0 1px var(--err)}
+.flow{display:flex;flex-direction:column;align-items:center;gap:3px;width:100%}
+.box{width:min(600px,95%);border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:6px 11px;font-size:11.5px;opacity:.5;transition:opacity .15s,box-shadow .15s,background .15s}
+.box.cur{opacity:1;background:#e6f3ee;box-shadow:inset 0 0 0 2px var(--hot)}.box.done{opacity:1;background:#f2f7f5}
+.box.err{background:#f6e4df;box-shadow:inset 0 0 0 2px var(--err);opacity:1}
+.box .sym{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}
+.arrow{color:#9ab5ad;font-size:12px}.branch{display:flex;gap:9px;width:100%;justify-content:center;flex-wrap:wrap}.branch .box{width:min(280px,45%)}
+.explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:72px}.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:12px;line-height:1.7}
+.dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>分析器构造：成功路径与失败分支</h2>
+<div class="sub">切换名字看两条路径。注册只登记构造函数，依赖缺失要到构造时才暴露——这就是拼写错在建索引阶段才报的原因。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="sw"><div class="s active" data-name="en">name = "en"（已注册）</div><div class="s bad" data-name="inglish">name = "inglish"（拼错）</div></div>
+<div class="flow" id="flow"></div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">错误沿构造链向上传播：constructor 里 Named 失败 → AnalyzerBuild 包装为 error → 建索引绑定字段时暴露。没有降级为默认分析器。</div>
+<script>
+var good=false,i=0;
+var states=[
+{t:"步骤 1：请求分析器",b:"字段映射要绑定到某个分析器名；AnalyzerNamed 先查缓存，未命中才构造。"},
+{t:"步骤 2：查注册表",b:"AnalyzerBuild 查 analyzers[name]。拼错名字在这里就返回 no analyzer with name or type ... registered。"},
+{t:"步骤 3a：构造成功",b:"constructor 从 cache 取 tokenizer 与 filter，按顺序拼成 DefaultAnalyzer，缓存后返回。"},
+{t:"步骤 3b：依赖缺失",b:"即使名字注册了，若 constructor 引用的 filter 未注册，cache.TokenFilterNamed 也会返回错误，构造失败。"},
+{t:"步骤 4：错误暴露时机",b:"这些错误在建索引绑定字段时才浮上来——注册期只登记构造函数，不验证依赖。注册重名则是在 init 期直接 panic。"}
+];
+function draw(){var s=states[i],html='<div class="box" data-j="0"><div>① AnalyzerNamed(name)</div><div class="sym">先查缓存，未命中才构造</div></div><div class="arrow">▼</div>'+
+'<div class="box '+(i>=1?(good?"done":"err"):"")+'" data-j="1"><div>② AnalyzerBuild 查 analyzers[name]</div><div class="sym">'+(good?"命中 → constructor":"未命中 → 返回 error")+'</div></div><div class="arrow">▼</div>'+
+'<div class="branch"><div class="box '+(good&&i>=2?"cur":"")+'" data-j="2"><div>③a 成功：拼装 filter</div><div class="sym">return DefaultAnalyzer</div></div><div class="box '+(!good&&i>=2?"err":"")+'" data-j="3"><div>③b 失败：报错上传</div><div class="sym">'+(good?"本路径不走":"no analyzer / missing filter")+'</div></div></div><div class="arrow">▼</div>'+
+'<div class="box '+(i>=4?"done":"")+'" data-j="4"><div>④ 建索引绑定字段时暴露</div><div class="sym">无静默降级</div></div>';
+flow.innerHTML=html;Array.prototype.forEach.call(flow.querySelectorAll(".box"),function(x){});
+document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;document.getElementById("eb").textContent=(!good&&i>=1?"拼错名字："+s.b:s.b);document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+var dots=document.getElementById("dots");dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+Array.prototype.forEach.call(document.querySelectorAll(".s"),function(x){x.addEventListener("click",function(){good=x.dataset.name==="en";Array.prototype.forEach.call(document.querySelectorAll(".s"),function(y){y.className="s"+(y===x?" active"+(y.classList.contains("bad")?" bad":""):(y.classList.contains("bad")?" bad":""));});i=1;draw();});});
+draw();window.__viz={steps:states.length,ready:true};
+</script>
+</body>
+</html>

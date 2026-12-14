@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>五个索引值的分段</title>
+<!-- viz: project=sonic feature=nine-byte-kv-key-routing
+     source: core/src/store/kv/keys.rs#META_TO_VALUE
+     kind: array-segments
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .seg{display:flex;gap:3px;margin-bottom:12px}
+  .s{flex:1;min-height:68px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px;font-size:10.5px;font-family:Consolas,monospace;opacity:.5;transition:opacity .15s,box-shadow .15s,background .15s}
+  .s.on{opacity:1;background:#eef7f3;box-shadow:inset 0 0 0 2px var(--hot)}
+  .s .v{font-size:17px;font-weight:700;color:var(--hot);display:block;margin-bottom:3px}
+  .warn{border:1px solid #e0b6a8;background:#fdf3ef;border-radius:8px;padding:9px 12px;font-size:11.5px;color:#9c553e;margin-bottom:12px}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>五个 idx 值：0..4 的不可变分段</h2>
+<div class="sub">每格是一个 idx 常量及其关系。点下一步逐个点亮，最后看那条「不要改值」的警告。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="seg" id="seg"></div>
+<div class="warn">⚠ WARN: Don't update values here, it would break the index! Only add new cases. —— 五个值写进了磁盘上的每个键，只能追加新值，不能重排 0..4。</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">StoreMetaKey 的 IIDIncr=0 / ObjectCount=1 也带同样的警告：它们是 META_TO_VALUE 键里的 route，改了元数据就读错。</div>
+<script>
+var segs=[
+ {v:"0",n:"META_TO_VALUE",d:"meta→value\nroute=meta枚举"},
+ {v:"1",n:"TERM_TO_IIDS",d:"词哈希→IID列表\nroute=词 xxHash32"},
+ {v:"2",n:"OID_TO_IID",d:"外部OID→内部IID\nroute=OID哈希"},
+ {v:"3",n:"IID_TO_OID",d:"内部IID→外部OID\nroute=IID"},
+ {v:"4",n:"IID_TO_TERMS",d:"IID→词条列表\nroute=IID"}
+];
+var states=[
+ {t:"idx=0：元数据",b:"META_TO_VALUE 的 route 是 StoreMetaKey 的 0（IIDIncr）或 1（ObjectCount）。一个桶的两个计数器共享前缀。"},
+ {t:"idx=1：倒排",b:"TERM_TO_IIDS 的 route 是词的 xxHash32；值是该词对应的 IID 列表。QUERY 从这里拿候选。"},
+ {t:"idx=2：正向映射",b:"OID_TO_IID 把用户给的 OID 压成 u32 作 route，值是内部 IID。PUSH/POP 用它判断是否已存在。"},
+ {t:"idx=3：反向映射",b:"IID_TO_OID 的 route 是 IID，值是原始 OID 字符串。QUERY 最后一步用它把 IID 翻译回 OID 返回。"},
+ {t:"idx=4：词条反向",b:"IID_TO_TERMS 的 route 也是 IID，值是词哈希列表。POP 用它找到该对象的所有词，再逐个从倒排里摘除。"},
+ {t:"五值锁定",b:"五个 idx 值一旦发布就写进磁盘，重排会让所有老键解释错乱。顶层注释的 WARN 是对所有后来者的硬性约束；加新类型只能追加 5、6…"}
+];
+var i=0,segEl=document.getElementById("seg"),dots=document.getElementById("dots");
+function draw(){
+ var s=states[i];
+ segEl.innerHTML=segs.map(function(g,j){return '<div class="s'+(j<=i?" on":"")+'"><span class="v">'+g.v+'</span>'+g.n+'<br>'+g.d.replace(/\n/g,"<br>")+'</div>';}).join("");
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,segments:segs.length,ready:true};
+</script>
+</body>
+</html>

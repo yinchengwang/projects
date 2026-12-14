@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>upsert 块内搬移的步进</title>
+<!-- viz: project=typesense feature=posting-list-block-compression
+     source: src/posting_list.cpp#insert_and_shift_offset_index
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--hot:#176b55;--new:#f0c98f;--shift:#d8efe3;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .lanes{display:flex;flex-direction:column;gap:7px}
+  .lane{display:flex;align-items:center;gap:8px}
+  .lbl{width:86px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;flex-shrink:0}
+  .cells{display:flex;gap:3px;flex-wrap:wrap}
+  .c{min-width:32px;height:30px;padding:0 4px;border:1px solid var(--line);border-radius:5px;display:flex;align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:10.5px;background:#fff}
+  .c.old{background:var(--paper)}.c.shifted{background:var(--shift)}.c.new{background:var(--new);font-weight:700;box-shadow:inset 0 0 0 2px var(--hot)}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:6px}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>upsert 中间插入：id 与 offset 同步搬移</h2>
+<div class="sub">ids=[3,9,12]，现在插入 id=7（2 个位置）。点下一步看 insert_and_shift_offset_index 怎么同时改两个数组。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="lanes">
+  <div class="lane"><div class="lbl">ids</div><div class="cells" id="ids"></div></div>
+  <div class="lane"><div class="lbl">offset_index</div><div class="cells" id="idx"></div></div>
+  <div class="lane"><div class="lbl">offsets</div><div class="cells" id="off"></div></div>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div><div class="s" id="es"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">关键不变量：offset_index 存的是位置数组中的起始下标。插入 num_offsets 个位置后，后面每个 id 的起点都要加 num_offsets，否则位置区间会错位。</div>
+<script>
+var states=[
+ {ids:[3,9,12],idx:[0,2,3],off:[1,4,3,2,5],hiI:[],hiX:[],hiO:[],t:"步骤 1：定位插入点",b:"id=7 落在 3 与 9 之间，indexOf 返回 2——新 id 将插在 ids[2] 的位置。",s:"uint32_t id_index = ids.indexOf(7);  // = 2"},
+ {ids:[3,9,12],idx:[0,2,3],off:[1,4,3,2,5],hiI:[2],hiX:[],hiO:[],t:"步骤 2：ids.append(7)",b:"先把 id 追加到块尾，得到 [3,9,12,7]。此刻 ids 暂时不再有序，但后续 split 会恢复有序。",s:"size_t inserted_index = ids.append(id);  // = 3"},
+ {ids:[3,9,12,7],idx:[0,2,3,0],off:[1,4,3,2,5],hiI:[3],hiX:[3],hiO:[],t:"步骤 3：取现有起点",b:"offset_index.at(inserted_index)=3 是原 id=12 的位置起点。新 id=7 要插在 offsets[3] 之前。",s:"uint32_t existing_offset_index = offset_index.at(3);  // = 3"},
+ {ids:[3,9,12,7],idx:[0,2,3,3,0],off:[1,4,3,2,5],hiI:[],hiX:[3],hiO:[],t:"步骤 4：memmove 腾位置",b:"insert_and_shift_offset_index 把 offset_index 从 index 起整体右移一格，让新 id 的起点有位置放。",s:"memmove(&curr_array[index+1], &curr_array[index], ...)"},
+ {ids:[3,9,12,7],idx:[0,2,3,3,5],off:[1,4,3,2,5],hiI:[],hiX:[4],hiO:[],t:"步骤 5：后续起点 +=2",b:"index 之后所有 offset_index 值加上 num_offsets=2。id=12 的起点从 3 变 5——因为新 id 插进了 2 个位置。这是防止错位的关键一步。",s:"for(i=index+1; i<new_length; i++) curr_array[i] += num_offsets;"},
+ {ids:[3,9,12,7],idx:[0,2,3,3,5],off:[1,4,6,7,3,2,5],hiI:[3],hiX:[3],hiO:[2,3],t:"步骤 6：offsets 插入位置",b:"在 offsets[3] 处插入新位置 [6,7]，得到 [1,4,6,7,3,2,5]。块满后 split_block 会把三数组按中点均分，ids 恢复有序。",s:"offsets.insert(existing_offset_index, positions.data(), 2);"}
+];
+var i=0,dots=document.getElementById("dots");
+function draw(){
+ var s=states[i];
+ function r(id,a,hi,cls){document.getElementById(id).innerHTML=a.map(function(v,j){return '<div class="c '+cls+(hi.indexOf(j)>=0?" new":"")+'">'+v+'</div>';}).join("");}
+ r("ids",s.ids,s.hiI,"old");r("idx",s.idx,s.hiX,"shifted");r("off",s.off,s.hiO,"shifted");
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;document.getElementById("es").textContent=s.s;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(x){x.addEventListener("click",function(){i=+x.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,arrays:3,ready:true};
+</script>
+</body>
+</html>

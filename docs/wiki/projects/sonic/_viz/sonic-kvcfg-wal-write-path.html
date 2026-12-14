@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>write_ahead_log 开与关的写入路径</title>
+<!-- viz: project=sonic feature=rocksdb-open-params
+     source: core/src/store/kv/mod.rs#do_write
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d7f80;--line:#d9e5e2;--bg:#fff;--paper:#f6faf8;--on:#3ba17f;--off:#c96a52;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .switch{display:flex;gap:8px;margin-bottom:12px}
+  .sw{padding:7px 13px;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:11.5px;background:#fff}
+  .sw.active{border-color:var(--hot);box-shadow:inset 0 0 0 1px var(--hot);font-weight:700}
+  .sw.wal-off.active{border-color:var(--off);box-shadow:inset 0 0 0 1px var(--off)}
+  .flow{display:flex;flex-direction:column;gap:5px;align-items:center}
+  .box{width:min(560px,92%);border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 12px;font-size:12px;transition:background .15s,box-shadow .15s}
+  .box.cur{background:#e6f3ee;box-shadow:inset 0 0 0 2px var(--on)}
+  .box.cur-branch{background:#f6e4df;box-shadow:inset 0 0 0 2px var(--off)}
+  .box.done{background:#f0f6f3}
+  .box .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted)}
+  .box.branch{width:min(300px,60%);text-align:center;cursor:pointer}
+  .branchrow{display:flex;gap:10px;justify-content:center;width:100%}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 14px;margin-top:12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .dots{display:flex;gap:4px;margin-top:10px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>write_ahead_log：写入路径在哪一步分叉</h2>
+<div class="sub">切换开关看同一批 PUSH 在 WAL 开 / 关时的差异。绿色为开启路径，红色为关闭路径。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#6d7f80;font-size:11.5px"></span></div>
+<div class="switch">
+  <div class="sw active" id="sw-on" data-wal="1">write_ahead_log = true</div>
+  <div class="sw wal-off" id="sw-off" data-wal="0">write_ahead_log = false</div>
+</div>
+<div class="flow">
+  <div class="box" data-step="0">Executor::push 组装 WriteBatch<div class="sym">add_term_to_iids / set_iid_to_terms …</div></div>
+  <div class="box" data-step="1">KvStoreActionReadWrite::write(batch) → KvStore::do_write<div class="sym">do_write</div></div>
+  <div class="box" data-step="2">新建 WriteOptions::default()<div class="sym">每次写入都新建，不缓存</div></div>
+  <div class="branchrow">
+    <div class="box branch" data-step="3" data-branch="1">disable_wal(false)（默认）→ 写 WAL</div>
+    <div class="box branch" data-step="3" data-branch="0">disable_wal(true) → 跳过 WAL</div>
+  </div>
+  <div class="box" data-step="4">database.write_opt(batch, &write_options)<div class="sym">数据进 memtable，查询立刻可见</div></div>
+  <div class="box" data-step="5">flush_after 到期 → flush_opt(wait=true) → SST 落盘<div class="sym">关 WAL 时，这段窗口里掉电即丢</div></div>
+</div>
+<div class="explain"><div class="t" id="et"></div><div class="b" id="eb"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note">关键：write_ahead_log 不参与 Options 翻译；它在每次 do_write 里逐批决定。备份路径必须先 flush，否则关 WAL 时 memtable 中的写不会出现在备份里。</div>
+<script>
+var wal=1,i=0;
+var steps=[
+ {t:"步骤 1：组装批次",b:"PUSH 把词到 IID、IID 到词、OID 映射、对象计数等合并操作堆进同一个 WriteBatch，此时还没决定持久性。",at:0},
+ {t:"步骤 2：进入 do_write",b:"读写视图的 write() 转发到 KvStore::do_write，这里能读到共享的 Arc<KvStoreConfig>。",at:1},
+ {t:"步骤 3：新建 WriteOptions",b:"每次写都从 WriteOptions::default() 开始，不复用上次的状态，所以配置改动理论上逐写可见——但没有热更新入口。",at:2},
+ {t:"步骤 4：按开关分叉",b:"write_ahead_log 为真时 disable_wal(false)，为假时 disable_wal(true)。这是全路径唯一由该布尔控制的地方。",at:3},
+ {t:"步骤 5：写入 memtable",b:"write_opt 返回后，同进程查询立刻能看到这批数据，无论 WAL 开关如何；差别只在崩溃后能否重放。",at:4},
+ {t:"步骤 6：等待 flush",b:"flush_after < inactive_after 的配置校验保证 store 被回收前有机会刷盘。关 WAL 时，flush 之前的崩溃窗口没有兜底。",at:5}
+];
+function draw(){
+ var s=steps[i];
+ Array.prototype.forEach.call(document.querySelectorAll('.box'),function(el){
+  var st=+el.dataset.step,br=el.dataset.branch;
+  el.className="box"+(st===s.at?(br!==undefined?(wal===+br?" cur-branch":" done"):" cur"):(st<s.at?" done":""));
+ });
+ document.getElementById("et").textContent="步骤 "+(i+1)+"/"+steps.length+" —— "+s.t;
+ document.getElementById("eb").textContent=s.b;
+ document.getElementById("stepno").textContent=(i+1)+" / "+steps.length;
+ document.getElementById("sw-on").className="sw"+(wal?" active":"");
+ document.getElementById("sw-off").className="sw wal-off"+(!wal?" active":"");
+ var dots=document.getElementById("dots");
+ dots.innerHTML=steps.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(el){el.addEventListener("click",function(){i=+el.dataset.j;draw();});});
+}
+document.getElementById("next").addEventListener("click",function(){if(i<steps.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+document.getElementById("sw-on").addEventListener("click",function(){wal=1;if(i<3)i=3;draw();});
+document.getElementById("sw-off").addEventListener("click",function(){wal=0;if(i<3)i=3;draw();});
+draw();window.__viz={steps:steps.length,wal:wal,ready:true};
+</script>
+</body>
+</html>
