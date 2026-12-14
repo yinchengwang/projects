@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文档到抽取器到 Grenad 临时文件的层次</title>
+<!-- viz: project=meilisearch feature=document-extract-writeback
+     source: crates/milli/src/update/new/indexer/extract.rs#extract_all
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1c2b33;--muted:#6d7f86;--line:#dae5e6;--bg:#fff;--paper:#f6faf9;
+        --l0:#cfe8e0;--l1:#d7ecdf;--l2:#e4f2ea;--l3:#eef7f3;
+        --accent:#12705a;--hot:#d9623b}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);transition:.15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.4}
+  .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .tag{font:9.5px/1 Consolas,monospace;color:#4f6b66;background:#fff;
+       border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .name{font-size:11.5px;font-weight:700;color:#0f4b3e}
+  .desc{font-size:9.5px;color:#718983}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a5c6bd;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#26463f;cursor:pointer;transition:.12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#12705a;border-color:#12705a;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8aa29c;display:block}
+  .bx.hot .sm{color:#c9e8dc}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8aa29c}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:80px}
+  .detail .title{font-weight:700;color:#0f4b3e;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8aa29c;line-height:1.6}
+  .note b{color:#4f6b66}
+  .stepbar{margin:8px 0 4px;display:flex;gap:6px;align-items:center}
+  .stepbar button{border:1px solid var(--accent);background:#fff;color:var(--accent);
+                  border-radius:4px;padding:3px 9px;font-size:11px;cursor:pointer}
+  .stepbar button.on{background:var(--accent);color:#fff}
+  .stepbar span{font-size:11px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>文档到抽取器到 Grenad 临时文件的层次</h2>
+<div class="sub">点击任一模块看它所在层与职责；用步进按钮看一次导入从分流到落盘走过的层。数据只向下流动，抽取层从不直接写 LMDB。</div>
+<div class="stepbar">
+  <button data-s="0" class="on">① 分流</button>
+  <button data-s="1">② 抽取</button>
+  <button data-s="2">③ 转置冻结</button>
+  <button data-s="3">④ 归并写回</button>
+  <span id="steplabel">当前：变更流进入各路抽取器</span>
+</div>
+<div class="layers" id="layers"></div>
+<div class="arrows"><span>↓ 增量数据流向下</span><span>↑ 上层只依赖下层接口</span></div>
+<div class="detail" id="detail"><div class="body">点上方任一模块。</div></div>
+<div class="note"><b>关键点：</b>每类数据有独立抽取器，所以新增一种索引能力（例如 GeoJSON）只需在 <b>L2</b> 加一个抽取器并在 <b>L1</b> 配一个 channel，不影响其他路；<b>抽取层不写库</b>是失败可整批回滚的前提。</div>
+<script>
+var STEPS=["变更流进入各路抽取器","抽取增量攒进缓存 / ThreadLocal","transpose_and_freeze_caches 转置","merge_cbo_bitmaps 合成后写库"];
+var LAYERS=[
+ {tag:"L3",name:"调度与进度",desc:"决定哪一路先跑、更新 IndexingStep",boxes:[
+   {id:"extract_all",label:"extract_all",sub:"总调度",title:"extract_all",meta:"L3 · 顺序驱动七路",
+    body:"按 Documents→Facet→Word→Proximity→Vector→Geo→GeoJson 顺序调用各 run_extraction，每段更新 IndexingStep 进度。",
+    sym:"crates/milli/src/update/new/indexer/extract.rs#extract_all"},
+   {id:"extract_fn",label:"extract()",sub:"并行分发",title:"extract",meta:"L3 · rayon 线程池",
+    body:"把 DocumentChange 流分给 current_num_threads 个线程，每线程一份 ThreadLocal 数据槽，抽取期无锁。",
+    sym:"crates/milli/src/update/new/indexer/document_changes.rs#extract"}]},
+ {tag:"L2",name:"抽取器层",desc:"每类数据一个独立抽取器",boxes:[
+   {id:"docs",label:"DocumentsExtractor",sub:"OBKV + 计数",title:"DocumentsExtractor",meta:"L2 · 文档本体",
+    body:"写 OBKV 字节，累计 field_distribution_delta 与 docids_delta，经 document_sender 发出。",
+    sym:"crates/milli/src/update/new/extract/documents.rs#DocumentsExtractor"},
+   {id:"facet",label:"FacetedDocids",sub:"字符串/数字",title:"FacetedDocidsExtractor",meta:"L2 · facet 值",
+    body:"字段值分流：as_f64 写 Number，as_str 写 String，其余静默跳过。",
+    sym:"crates/milli/src/update/new/extract/faceted/extract_facets.rs#FacetedDocidsExtractor"},
+   {id:"words",label:"WordDocids",sub:"五张缓存",title:"WordDocidsExtractors",meta:"L2 · 词项/位置/字段",
+    body:"一次分词同时写 word_docids、word_fid_docids、exact_word_docids、word_position_docids、fid_word_count_docids。",
+    sym:"crates/milli/src/update/new/extract/searchable/extract_word_docids.rs#WordDocidsExtractors"},
+   {id:"geo",label:"GeoExtractor",sub:"rtree 点集",title:"GeoExtractor",meta:"L2 · 地理",
+    body:"extract_finite_float_from_value 检验经纬度；非有限数报 GeoError，整批中止。",
+    sym:"crates/milli/src/update/new/extract/geo/mod.rs#GeoExtractor"},
+   {id:"vec",label:"EmbeddingExtractor",sub:"浮点数组",title:"EmbeddingExtractor",meta:"L2 · 向量",
+    body:"按 embedder 配置调嵌入器算向量，delta.apply_to 更新 embedding_status。",
+    sym:"crates/milli/src/update/new/extract/vectors/mod.rs#EmbeddingExtractor"}]},
+ {tag:"L1",name:"增量缓存与临时文件",desc:"BalancedCaches 两态 + ThreadLocal",boxes:[
+   {id:"cache",label:"BalancedCaches",sub:"Normal/Spilling",title:"BalancedCaches",meta:"L1 · 内存预算",
+    body:"Vec<HashMap> 按 key 哈希分桶；达到 max_memory 后 start_spilling 切 grenad sorter，内存占用有硬上限。",
+    sym:"crates/milli/src/update/new/extract/cache.rs#BalancedCaches"},
+   {id:"frozen",label:"FrozenCache",sub:"转置冻结",title:"FrozenCache",meta:"L1 · 可归并形态",
+    body:"transpose_and_freeze_caches 把每线程每桶转成每桶跨线程，merge_caches_sorted 按 key 合并溢出流与内存 HashMap。",
+    sym:"crates/milli/src/update/new/extract/cache.rs#transpose_and_freeze_caches"},
+   {id:"tmp",label:"grenad 临时文件",sub:"有序 reader",title:"SpillingCaches",meta:"L1 · 磁盘溢出",
+    body:"溢出后新条目写 grenad sorter；freeze 时 into_reader_cursors 转成 BufReader<File> 存进 FrozenCache.spilled。",
+    sym:"crates/milli/src/update/new/extract/cache.rs#SpillingCaches"}]},
+ {tag:"L0",name:"归并写回",desc:"合成三态并写 LMDB",boxes:[
+   {id:"merge",label:"merge_cbo_bitmaps",sub:"旧值 + del/add",title:"merge_cbo_bitmaps",meta:"L0 · 集合合成",
+    body:"读库里旧位图，与 del/add 增量合成，返回 Operation::{Write,Delete,Ignore} 三态。",
+    sym:"crates/milli/src/update/new/merger.rs#merge_cbo_bitmaps"},
+   {id:"channel",label:"ExtractorBbqueueSender",sub:"各类 channel",title:"ExtractorBbqueueSender",meta:"L0 · 统一出口",
+    body:"docids / documents / geo / embeddings 各类 channel 把归并结果送到写库端；finished_extraction 置位后收尾。",
+    sym:"crates/milli/src/update/new/channel.rs#ExtractorBbqueueSender"},
+   {id:"lmdb",label:"LMDB 库族",sub:"word_docids 等",title:"word_docids",meta:"L0 · 最终落点",
+    body:"word_docids、facet 库、geo_rtree、embedding_status 等，是批量导入的最终持久化位置。",
+    sym:"crates/milli/src/index.rs#word_docids"}]}
+];
+var HIGHLIGHT=[["extract_all"],["docs","facet","words","geo","vec"],["cache","frozen","tmp"],["merge","channel","lmdb"]];
+var boxes={};LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var cur=null,step=0;
+function render(){
+ var hi=HIGHLIGHT[step];
+ document.getElementById("layers").innerHTML=LAYERS.map(function(L){
+   var hot=L.boxes.some(function(b){return hi.indexOf(b.id)>=0;});
+   return '<div class="layer '+L.tag+(hot?' hot':'')+(hot?'':' dim')+'"><div class="hd">'+
+     '<span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span></div>'+
+     '<div class="boxes">'+L.boxes.map(function(b){
+       return '<span class="bx'+(hi.indexOf(b.id)>=0?' hot':'')+(b.id===cur?' hot':'')+'" data-id="'+b.id+'">'+
+         b.label+'<span class="sm">'+b.sub+'</span></span>';
+     }).join('')+'</div></div>';
+ }).join('');
+ document.getElementById("layers").querySelectorAll(".bx").forEach(function(el){
+   el.addEventListener("click",function(){cur=el.dataset.id;detail();render();});
+ });
+ document.getElementById("steplabel").textContent="当前："+STEPS[step];
+}
+function detail(){
+ var d=document.getElementById("detail");
+ if(!cur){d.innerHTML='<div class="body">点上方任一模块。</div>';return;}
+ var b=boxes[cur];
+ d.innerHTML='<div class="title">'+b.title+'</div><div class="sym">'+b.meta+'</div><div class="body">'+b.body+'</div><div class="sym">'+b.sym+'</div>';
+}
+document.querySelectorAll(".stepbar button").forEach(function(btn){
+ btn.addEventListener("click",function(){
+   step=+btn.dataset.s;
+   document.querySelectorAll(".stepbar button").forEach(function(b){b.classList.toggle("on",b===btn);});
+   render();
+ });
+});
+render();detail();
+window.__viz={layers:LAYERS,steps:STEPS,setStep:function(s){step=s;render();},getStep:function(){return step;},set:function(id){cur=id;detail();render();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>adi_tree_t::index 把一条查询拆成前缀链</title>
+<!-- viz: project=typesense feature=adi-tree-suggest-rank
+     source: src/adi_tree.cpp#add_node
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1d2b30;--muted:#6d8085;--line:#dbe5e6;--bg:#fff;--paper:#f6faf9;--accent:#176b62;--hot:#d2653a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;gap:6px;align-items:center;margin-bottom:10px}
+  .bar button{border:1px solid var(--accent);background:#fff;color:var(--accent);border-radius:4px;padding:3px 9px;font-size:11px;cursor:pointer}
+  .bar button.on{background:var(--accent);color:#fff}
+  .bar span{font-size:11px;color:var(--muted)}
+  .tree{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:12px;min-height:180px}
+  .row{display:flex;align-items:center;gap:8px;margin:5px 0}
+  .node{border:1px solid #a8c8c2;border-radius:5px;background:#fff;padding:4px 9px;font:11px/1.4 Consolas,monospace;color:#26463f;opacity:.4;transition:.15s;min-width:54px;text-align:center}
+  .node.on{opacity:1;border-color:var(--hot);box-shadow:0 0 0 1px var(--hot) inset;font-weight:700}
+  .node .sc{font-size:9px;color:var(--accent);display:block}
+  .node.end{border-style:dashed}
+  .conn{color:#8aa29c;font-size:13px}
+  .conn.on{color:var(--hot);font-weight:700}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:11.5px;line-height:1.7}
+  .detail .t{font-weight:700;color:#0f4b3e;font-size:12.5px;margin-bottom:4px}
+  .detail .s{font:10px/1 Consolas,monospace;color:var(--muted);display:inline-block;margin-top:6px;background:#fff;border:1px solid var(--line);border-radius:4px;padding:4px 7px}
+  .note{margin-top:10px;font-size:10.5px;color:#8aa29c;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>adi_tree_t::index 把一条查询拆成前缀链</h2>
+<div class="sub">按步进看 `foo` 与 `foobar` 如何共享 f→o→o 前缀、在各自结尾建 `\0` 叶子，以及每节点 scions 如何累加。点节点看它在源码里的角色。</div>
+<div class="bar" id="bar">
+  <button data-s="0" class="on">① 根</button><button data-s="1">② f→o→o</button><button data-s="2">③ foo 叶子</button><button data-s="3">④ foobar 叶子</button>
+  <span id="label">当前：插入 foo 前，只有根</span>
+</div>
+<div class="tree" id="tree"></div>
+<div class="detail" id="detail"><div>点上方任一节点。</div></div>
+<div class="note"><b>为什么短串在前：</b>`\0` 的字节值是 0，小于任何可见字符，所以在 `o` 节点的孩子数组里 `\0` 排在 `b` 前。`rank_aggregate` 走到 `foo` 时先给 `\0` 分支 `+1`，这就是 `foobar` 的 rank 比 `foo` 大 1 的原因。</div>
+<script>
+var LABELS=["当前：插入 foo 前，只有根","当前：add_node 沿 f→o→o 下降，逐节点 scions++","当前：foo 走完，建 \\0 叶子并 scions++","当前：foobar 复用前缀，在 o 下另建 b→a→r→\\0"];
+var NODES={
+ root:{t:"root",d:"num_children=1, scions=2",s:"src/adi_tree.cpp#adi_tree_t::adi_tree_t",b:"根节点在构造时分 scions=0；每插入一条 key，add_node 在根上 scions++。"},
+ f:{t:"'f'",d:"scions=2",s:"src/adi_tree.cpp#add_node",b:"前缀节点，chars[] 里存 'f'，孩子指向 'o' 子树。"},
+ o1:{t:"'o'",d:"scions=2",s:"src/adi_tree.cpp#add_node",b:"第二个前缀节点，foo 与 foobar 在此共享。"},
+ o2:{t:"'o'",d:"scions=2",s:"src/adi_tree.cpp#add_node",b:"第三个前缀节点，其孩子有 '\\0'（foo 结尾）与 'b'（foobar 继续）。"},
+ endfoo:{t:"'\\0'",d:"foo 叶子 scions=1",s:"src/adi_tree.cpp#add_node",b:"foo 的结尾标记。rank_aggregate 命中时 rank += 1，得到字典序名次。"},
+ b:{t:"'b'",d:"scions=1",s:"src/adi_tree.cpp#add_node",b:"foobar 的第四个前缀节点。"},
+ a:{t:"'a'",d:"scions=1",s:"src/adi_tree.cpp#add_node",b:"foobar 的第五个前缀节点。"},
+ r:{t:"'r'",d:"scions=1",s:"src/adi_tree.cpp#add_node",b:"foobar 的第六个前缀节点。"},
+ endbar:{t:"'\\0'",d:"foobar 叶子 scions=1",s:"src/adi_tree.cpp#add_node",b:"foobar 的结尾标记。它与 foo 的 \\0 叶子同挂在 o2 节点下。"}
+};
+var STEPS=[
+ ["root"],["root","f","o1","o2"],["root","f","o1","o2","endfoo"],["root","f","o1","o2","endfoo","b","a","r","endbar"]
+];
+var step=0,cur=null;
+function render(){
+ var hi=STEPS[step];
+ var rows=[
+  {items:["root"]},
+  {items:["f","o1","o2"]},
+  {items:["endfoo","b"]},
+  {items:["a","r","endbar"]}
+ ];
+ var html="";
+ rows.forEach(function(row,ri){
+   html+='<div class="row">';
+   if(ri>0) html+='<span class="conn'+(hi.length>=3?' on':'')+'">└→</span>';
+   row.items.forEach(function(id){
+     var n=NODES[id],on=hi.indexOf(id)>=0;
+     html+='<div class="node'+(on?' on':'')+(id.indexOf("end")===0?' end':'')+'" data-id="'+id+'">'+n.t+'<span class="sc">'+n.d+'</span></div>';
+   });
+   html+='</div>';
+ });
+ document.getElementById("tree").innerHTML=html;
+ document.getElementById("tree").querySelectorAll(".node").forEach(function(el){
+   el.addEventListener("click",function(){cur=el.dataset.id;detail();render();});
+ });
+ document.getElementById("label").textContent=LABELS[step];
+}
+function detail(){
+ var d=document.getElementById("detail");
+ if(!cur){d.innerHTML='<div>点上方任一节点。</div>';return;}
+ var n=NODES[cur];
+ d.innerHTML='<div class="t">'+n.t+'</div><div>'+n.b+'</div><div class="s">'+n.s+'</div>';
+}
+document.querySelectorAll("#bar button").forEach(function(btn){
+ btn.addEventListener("click",function(){step=+btn.dataset.s;
+   document.querySelectorAll("#bar button").forEach(function(b){b.classList.toggle("on",b===btn);});
+   render();});
+});
+render();detail();
+window.__viz={nodes:NODES,setStep:function(s){step=s;render();},getStep:function(){return step;}};
+</script>
+</body>
+</html>

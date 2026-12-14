@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文档字段类型不匹配时的丢弃分支</title>
+<!-- viz: project=meilisearch feature=document-extract-writeback
+     source: crates/milli/src/update/new/extract/faceted/extract_facets.rs#run_extraction
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1c2b33;--muted:#6d7f86;--line:#d9e3e5;--bg:#fff;--paper:#f6faf9;--accent:#12705a;--hot:#d9623b;--skip:#8e9aa0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .bar{display:flex;gap:6px;align-items:center;margin-bottom:10px}
+  .bar button{border:1px solid var(--accent);background:#fff;color:var(--accent);border-radius:4px;padding:3px 9px;font-size:11px;cursor:pointer}
+  .bar button.on{background:var(--accent);color:#fff}
+  .bar span{font-size:11px;color:var(--muted)}
+  .flow{display:flex;flex-wrap:wrap;gap:6px;align-items:stretch}
+  .node{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:7px 10px;min-width:130px;cursor:pointer;transition:.15s;opacity:.45}
+  .node.on{opacity:1;border-color:var(--hot);box-shadow:0 0 0 1px var(--hot) inset}
+  .node .t{font-size:11.5px;font-weight:700;color:#0f4b3e}
+  .node .d{font-size:9.5px;color:#718983}
+  .node.yes{border-left:4px solid var(--accent)}
+  .node.no{border-left:4px solid var(--skip)}
+  .node.err{border-left:4px solid var(--hot)}
+  .node.on .d{color:#26463f}
+  .arrow{align-self:center;color:var(--hot);font-weight:700;font-size:14px}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .detail .t{font-weight:700;font-size:12.5px;color:#0f4b3e;margin-bottom:4px}
+  .detail .b{font-size:11.5px;line-height:1.7}
+  .detail .s{font:10px/1 Consolas,monospace;color:var(--muted);display:inline-block;margin-top:6px;background:#fff;border:1px solid var(--line);border-radius:4px;padding:4px 7px}
+  .note{margin-top:10px;font-size:10.5px;color:#8aa29c;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>文档字段类型不匹配时的丢弃分支</h2>
+<div class="sub">同一个字段值按声明的索引类型走不同分支：facet 值先按 schema 再决定是否建键，非标量静默跳过；地理坐标必须有限，否则整批中止。点节点看细节，按步进按钮看一条值走过的分支。</div>
+<div class="bar" id="bar">
+  <button data-s="0" class="on">① 取值</button><button data-s="1">② schema</button><button data-s="2">③ facet</button>
+  <button data-s="3">④ geo</button><button data-s="4">⑤ 归并</button><span id="label">步骤 1/5</span>
+</div>
+<div class="flow" id="flow"></div>
+<div class="detail" id="detail"><div class="b">点上方任一节点。</div></div>
+<div class="note"><b>为什么先 schema 后抽取：</b>字段号与元数据来自 FieldsIdsMap，抽取器只处理可索引的类型；坏字段在抽取阶段就被挡住，不会污染倒排位图或 rtree。facet 的「跳过」与 geo 的「报错」是两种有意不同的策略。</div>
+<script>
+var NODES=[
+ {id:"value",t:"字段值",d:"JSON Value",b:"文档里的一个字段值，可能是字符串、数字、数组、对象或 null。",s:"serde_json::Value",k:"plain"},
+ {id:"schema",t:"按字段 schema 判定",d:"FacetKind / _geo",b:"先看字段声明的是 facet 还是地理字段：facet 值做类型分流，_geo 做有限数校验。",s:"id_with_metadata_or_insert",k:"plain"},
+ {id:"num",t:"as_f64 成功",d:"写 Number facet",b:"数字值写进 FacetKind::Number 键，进入 facet 缓存，归并后可供数值过滤。",s:"FacetKind::Number",k:"yes"},
+ {id:"str",t:"as_str 成功",d:"写 String facet",b:"字符串值写进 FacetKind::String 键，进入 facet 缓存，归并后可供 facet 计数。",s:"FacetKind::String",k:"yes"},
+ {id:"skip",t:"其余类型",d:"静默跳过",b:"数组、对象、null 等既非数字又非字符串：不写缓存、不报错，facet 索引里自然没有这个值。",s:"skip",k:"no"},
+ {id:"geoval",t:"经纬度校验",d:"is_finite",b:"_geo 字段的 lat/lng 必须是有限 f64；extract_finite_float_from_value 只接受 JSON 数字。",s:"extract_finite_float_from_value",k:"plain"},
+ {id:"geoerr",t:"非有限 / 非数字",d:"GeoError 中止",b:"返回 BadLatitude / BadLongitude / BadLatitudeAndLongitude，extract_all 直接失败，整批无写库。",s:"GeoError::BadLatitude",k:"err"},
+ {id:"geook",t:"有限坐标",d:"写 rtree",b:"合法点进入 GeoExtractorData，归并时 merge_and_send_rtree 增删 rtree 节点。",s:"merge_and_send_rtree",k:"yes"}
+];
+var PATHS=[["value","schema"],["schema","num"],["schema","skip"],["schema","geoval"],["geoval","geoerr"],["geoval","geook"]];
+var STEP_HIGHLIGHT=[["value"],["schema"],["num","str","skip"],["geoval","geoerr","geook"],["geook","num","str"]];
+var step=0,cur=null;
+function render(){
+ var hi=STEP_HIGHLIGHT[step];
+ var html="";
+ NODES.forEach(function(n,i){
+   if(i>0&&i%2===1) html+='<span class="arrow">→</span>';
+   html+='<div class="node '+n.k+(hi.indexOf(n.id)>=0?' on':'')+(cur===n.id?' on':'')+'" data-id="'+n.id+'">'+
+         '<div class="t">'+n.t+'</div><div class="d">'+n.d+'</div></div>';
+ });
+ document.getElementById("flow").innerHTML=html;
+ document.getElementById("flow").querySelectorAll(".node").forEach(function(el){
+   el.addEventListener("click",function(){cur=el.dataset.id;detail();render();});
+ });
+ document.getElementById("label").textContent="步骤 "+(step+1)+"/5";
+}
+function detail(){
+ var d=document.getElementById("detail");
+ if(!cur){d.innerHTML='<div class="b">点上方任一节点。</div>';return;}
+ var n=NODES.filter(function(x){return x.id===cur;})[0];
+ d.innerHTML='<div class="t">'+n.t+'</div><div class="b">'+n.b+'</div><div class="s">'+n.s+'</div>';
+}
+document.querySelectorAll("#bar button").forEach(function(btn){
+ btn.addEventListener("click",function(){step=+btn.dataset.s;
+   document.querySelectorAll("#bar button").forEach(function(b){b.classList.toggle("on",b===btn);});
+   render();});
+});
+render();detail();
+window.__viz={nodes:NODES,paths:PATHS,setStep:function(s){step=s;render();},getStep:function(){return step;}};
+</script>
+</body>
+</html>
