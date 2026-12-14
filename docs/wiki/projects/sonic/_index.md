@@ -60,6 +60,9 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 - **v2 新增**：[`f05-rocksdb-open-params.md`](f05-rocksdb-open-params.md) —— KV 配置三层叠加到 RocksDB Options，WAL 逐写开关与「只读」的真实含义
 - **v2 新增**：[`f06-config-runtime-params.md`](f06-config-runtime-params.md) —— 五个配置分组的三层装载与 compat 迁移，query_alternates_try 作为整次查询后备预算的扣减
 - **v2 新增**：[`f07-nine-byte-kv-key-routing.md`](f07-nine-byte-kv-key-routing.md) —— 9 字节键的 idx/bucket/route 三段布局、五个不可变路由值与整桶区间删除
+- **v2 新增**：[`f08-oid-iid-compact-map.md`](f08-oid-iid-compact-map.md) —— 长 OID 经 xxHash32 压成 u32、双向映射与自增 IID，磁盘占用与主键长度无关
+- **v2 新增**：[`f09-preprocessing-six-steps.md`](f09-preprocessing-six-steps.md) —— 语种探测到词干化的六步流水线、双文本加 span 表的惰性词元视图
+- **v2 新增**：[`f10-token-dedup-lazy-iter.md`](f10-token-dedup-lazy-iter.md) —— UniqueBy 按词哈希流式去重、TokensIter 惰性借出与两级 size_hint 预分配
 
 ## 关键取舍
 

@@ -69,7 +69,7 @@ FST 的价值在于**用公共前缀省空间**，它擅长把 key 映射到一�
 
 ### `TermInfoBlockMeta` 的定长头
 
-每个 256 词块在 `block_meta_bytes` 里有一条 `TermInfoBlockMeta`，字段依次是 `offset: u64`、`ref_term_info: TermInfo`、`doc_freq_nbits: u8`、`postings_offset_nbits: u8`、`positions_offset_nbits: u8`。它的 `SIZE_IN_BYTES = u64::SIZE_IN_BYTES + TermInfo::SIZE_IN_BYTES + 3`。`offset` 指向该块压缩数据在整个 `term_info_bytes` 里的起点；三个 `nbits` 是块内三个字段各自的位宽，由 `compute_num_bits` 在写入期按块内最大值算出。
+每个 256 词块在 `block_meta_bytes` 里有一条 `TermInfoBlockMeta`，字段依次是 `offset: u64`、`ref_term_info: TermInfo`、`doc_freq_nbits: u8`、`postings_offset_nbits: u8`、`positions_offset_nbits: u8`。它的 `SIZE_IN_BYTES = u64::SIZE_IN_BYTES + TermInfo::SIZE_IN_BYTES + 3`。`offset` 指向该块压缩数据在整个 `term_info_bytes` 里的起点；三个位宽字段（`doc_freq_nbits`、`postings_offset_nbits`、`positions_offset_nbits`）是块内三个字段各自的位宽，由 `compute_num_bits` 在写入期按块内最大值算出。
 
 取词时 `deserialize_term_info(data, inner_offset)` 用这三个位宽算地址：`posting_start_addr = num_bits * inner_offset`（其中 `num_bits` 是三位宽之和），`positions_start_addr = posting_start_addr + postings_offset_nbits`，`doc_freq_addr = positions_start_addr + positions_offset_nbits`。三个字段在每个槽里按「postings 增量、positions 增量、doc_freq」的顺序交错存放，`extract_bits` 用 `LittleEndian::read_u64` 读 8 字节再移位掩码取值。这种「按位宽算偏移」的布局让块内任意一项都能 O(1) 定位，不必从头解包。
 

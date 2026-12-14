@@ -37,7 +37,7 @@ BM25 打分有一条核心直觉：同一个词在一篇只有 50 个词的新�
 
 ### 为什么 BM25 需要字段长度
 
-BM25 的词频饱和公式里有一项 `tf / (tf + k1 * (1 - b + b * doc_len / avg_len))`，其中 `doc_len` 就是当前文档某字段的词数。它让长文档的同一个词频被打折扣。tantivy 把 `k1=1.2`、`b=0.75` 固定死（ARCHITECTURE.md 明说相关性分数不可配置），唯一运行时变化的长度项就来自 fieldnorm。所以 fieldnorm 是「长文档惩罚」的唯一数据来源——没有它，BM25 退化成纯词频计数。
+BM25 的词频饱和公式里有一项 `freq / (freq + k1 * (1 - b + b * dl / avgdl))`（这正是 `bm25.rs` 里 `explain` 写的字符串），其中 `dl` 是当前文档某字段的词数、`avgdl` 是平均字段长度。它让长文档的同一个词频被打折扣。tantivy 把 `K1=1.2`、`B=0.75` 固定死（ARCHITECTURE.md 明说相关性分数不可配置），唯一运行时变化的长度项就来自 fieldnorm——公式里的 `dl` 就是 `FieldNormReader::id_to_fieldnorm(fieldnorm_id)` 解码出的近似值。所以 fieldnorm 是「长文档惩罚」的唯一数据来源——没有它，BM25 退化成纯词频计数。
 
 字段长度在**建索引时**就确定了：分词器切出多少个 token，就是这个词数。`FieldNormsWriter::record(doc, field, fieldnorm)` 在索引文档时被调用，把整数长度压成字节存进 buffer。查询时不再重新数词，只读取这个字节。
 

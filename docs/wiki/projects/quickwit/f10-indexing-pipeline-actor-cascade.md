@@ -166,6 +166,28 @@ refs:
 
 每个 `IndexingPipeline` 是独立的父 actor，持有自己的八个子 actor 与 kill switch。同一节点上可以同时跑多条管道（不同 index/source），它们的子 actor 在时间上重叠——全局只有 `SPAWN_PIPELINE_SEMAPHORE`（容量 10）限制同时派生的数量，派生完成后许可立即释放，不限制运行中的管道数。每条管道的监管循环各自每秒跑一次，互不干扰。这就是节点资源被多个索引任务共享的方式：不是共享 actor，而是共享线程池与信号量，逻辑上完全隔离。
 
+<figure class="wiki-viz" data-viz="quickwit-pipeline-actor-cascade-timeline" data-kind="timeline-gantt" data-title="多个索引管道在同一节点上的并行时间轴"></figure>
+
+### 第十三步：邮箱容量背后的背压设计
+
+八段 actor 的邮箱容量并不统一。`SourceActor` 用 `QueueCapacity::Unbounded`——它拉取外部数据，不应因下游短暂慢下来就拒收；`Sequencer` 用 `QueueCapacity::Bounded(max_concurrent_split_uploads_index)`——它给 publisher 排队 split 更新，必须有上限，否则上传积压会无限占用内存。其他段的邮箱容量取各自默认值。带背压计数的 actor（publisher、sequencer、uploader、indexer、doc processor）在派生时都挂了 `set_backpressure_micros_counter`，标签用 `ACTOR_NAME` 区分。这些计数器记录消息在邮箱里等待的时长——当某段成为瓶颈时，它的背压指标会先于整体延迟上升，成为定位管道热点的最直接信号。父 actor 本身不读这些指标，它们由全局 metric 系统聚合，但派生阶段设置标签这件事发生在 `spawn_pipeline` 里——这是父 actor 为可观测性做的最后一件准备工作。
+
+### 第十四步：terminate 为什么只 join 五个句柄
+
+`terminate()` 里 `tokio::join!` 只等五个句柄退出：source、indexer、packager、uploader、publisher，而 doc processor、index serializer、sequencer 没有显式等待。原因不是遗漏，而是 kill switch 的树形传播：这八个子 actor 共享同一个子 kill switch，开关一杀，所有 actor 都会收到关闭信号；显式 join 的五个是「数据流主干」——它们关闭意味着不会再产生新消息。上游三段只做传递与转换，一旦主干停止，它们很快也会自然退出。`handles_opt.take()` 把全部句柄一次性丢弃，避免在等待期间再次被监管循环访问。这个「杀全靠 switch，等只等主干」的写法让关停既彻底又不阻塞——不需要逐个等八个 actor 的退出确认。
+
+### 第十五步：protect_future 与派生期的中断安全
+
+`spawn_pipeline` 里有两处用 `ctx.protect_future(...)` 包住异步操作：获取信号量许可 `SPAWN_PIPELINE_SEMAPHORE.acquire()`，以及加载 source `quickwit_supported_sources().load_source(source_runtime)`。前者可能因为信号量被占满而等待很久，后者可能因为网络或配置问题阻塞。`protect_future` 把等待置于 actor 的保护区——若父 actor 在等待期间被 kill switch 关闭，保护机制会让等待被中断而不是把 actor 卡死在不可取消的 future 上。这个细节保证了「关停一个正在派生的管道」不会留下悬挂任务。对比之下，`source_mailbox.send_message(assign_shards_message).await` 没有加保护——它是一次短消息投递，且邮箱刚创建、一定开着，不值得额外包一层。
+
+### 第十六步：从测试看恢复的不变量
+
+`indexing_pipeline.rs` 末尾的测试把恢复语义钉得很死。`test_indexing_pipeline_respawns_on_other_publish_errors` 验证除 token 撤销外的 publisher 错误都会触发重启；`test_assign_shards_to_dead_source_does_not_fail_pipeline` 验证向死 source 发分片不会让管道失败（对应第十一步的竞态）；多个 `pipeline_statistics` 断言确认 `num_spawn_attempts = 1 + retry_count`、`generation` 只在派生成功后加一。这些测试共同构成一组不变量：重启计数连续、代际单调递增、分片分配永不丢失、派生失败不等于管道死亡。它们也是理解这套级联的最好入口——若某天有人改动了监管逻辑，这些断言会先一步告诉你哪条不变量被打破。
+
+### 第十七步：与 DeleteTaskPipeline 的监管风格对比
+
+值得把本页的主角与 f07 讲过的 `DeleteTaskPipeline` 对照：后者用 `quickwit-actors` 的通用 `Supervisor` 包住 planner 与 executor，监管策略是标准的「失败就重启单个 actor」；前者自己实现 `SuperviseLoop`，聚合八个 actor 的健康、保留跨代统计、在失败时杀整代。两种风格并存于同一个仓，说明 quickwit 并没有把通用 supervisor 当银弹——当一条管道的各段紧耦合、需要整代一致性时，手写监管更合适；当两个 actor 职责独立、失败互不影响时，通用 supervisor 更省事。这个对比也解释了为什么 `Health` 三档与 `Supervisable` trait 既能被通用 supervisor 用，也能被 `IndexingPipeline` 自己用——它们是 actor 层提供的公共词汇，服务于两种不同的监管策略。
+
 ## 一次操作里数据怎么变
 
 以「首次启动一条管道，随后控制面给它分配 shard-1，之后 indexer 短暂失败」为例：

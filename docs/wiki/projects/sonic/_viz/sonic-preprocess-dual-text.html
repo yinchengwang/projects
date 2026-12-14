@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PreprocessorOutput 的双文本与 span：原文区间与归一化区间并存</title>
+<!-- viz: project=sonic feature=preprocessing-six-steps
+     source: core/src/lexer/token.rs#PreprocessorOutput
+     source: core/src/lexer/token.rs#TokenSpan
+     kind: struct-layout
+     steps: 1 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 4px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+.tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+.tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.tabs button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#3c5250;cursor:pointer}
+.tabs button.sel{background:#176b55;border-color:#176b55;color:#fff}
+.row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+.cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;overflow:hidden;cursor:default;transition:background .12s}
+.cell:last-child{border-right:0}
+.cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell.field{background:var(--field)}.cell.field-alt{background:var(--field-alt)}.cell.pad{background:var(--pad)}
+.cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:82px;font-size:12px;line-height:1.7}
+.detail .k{font-weight:700;color:#14705a}
+.detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:5px}
+.sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+.sw.field{background:var(--field)}.sw.pad{background:var(--pad)}
+.note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>PreprocessorOutput 的内部布局</h2>
+<div class="sub">点任一段看作用。原文是借来的、不拷贝；归一化文本是新建的；token 是遍历时现造的视图。</div>
+<div class="tabs" id="tabs"></div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"></div>
+<div class="legend"><span><i class="sw field"></i>字段</span><span><i class="sw pad"></i>派生视图（不占结构内存）</span></div>
+<div class="note"><b>为什么存两份：</b>span 同时记原文区间与归一化区间，高亮/短语用原文区间，索引用归一化文本；词干化只改后者。</div>
+<script>
+var TYPES=[
+ {name:"PreprocessorOutput",note:"三字段：原文借用、归一化 String、span 表。没有 Vec<Token>。",fields:[
+  {name:"text_original",size:16,type:"&'s str",cls:"field",note:"借调用方原文，零拷贝；Token::original 从这里切。"},
+  {name:"text_normalized",size:24,type:"String",cls:"field-alt",note:"新建字符串，预分配 text.len()+1；归一化、过滤、词干都在这里原地改。"},
+  {name:"spans",size:24,type:"Vec<TokenSpan>",cls:"field",note:"以 text.len()/8 的容量起步；每个 span 带四个区间与一个 index。"}]},
+ {name:"TokenSpan",note:"一条记录同时装原文与归一化位置、种类、原始序号与惰性哈希缓存。",fields:[
+  {name:"start_original",size:8,type:"usize",cls:"field",note:"原文字节起点；高亮用。"},
+  {name:"end_original",size:8,type:"usize",cls:"field-alt",note:"原文字节终点；词干化不会改它。"},
+  {name:"start_normalized",size:8,type:"usize",cls:"field",note:"归一化文本起点，pub；停用词 truncate 与词干替换都用它。"},
+  {name:"end_normalized",size:8,type:"usize",cls:"field-alt",note:"归一化文本终点，pub；词干化后更新。"},
+  {name:"kind",size:1,type:"TokenKind",cls:"field",note:"Normal / Special / Stopword；特殊 token 搜索时关模糊匹配。"},
+  {name:"index",size:8,type:"usize",cls:"field-alt",note:"切词时的 enumerate 序号；停用词被删也仍占位。"},
+  {name:"hash",size:8,type:"Rc<OnceCell<…>>",cls:"field",note:"StoreTermHash 惰性缓存，多次遍历共享。"}]},
+ {name:"Token（借用视图）",note:"不是 PreprocessorOutput 的字段——tokens() 遍历时按 span 现造，生命周期绑定输出。",fields:[
+  {name:"original",size:16,type:"&str",cls:"pad",note:"从 text_original 按原文区间切出。"},
+  {name:"normalized",size:16,type:"&str",cls:"pad",note:"从 text_normalized 按归一化区间切出。"},
+  {name:"kind / start / end / index",size:32,type:"副本",cls:"pad",note:"从 span 复制的种类与位置。"},
+  {name:"hash",size:8,type:"Rc<…>",cls:"pad",note:"共享同一个 OnceCell，hash() 第一次才算 xxHash。"}]}
+];
+var cur=0,tabs=document.getElementById("tabs"),row=document.getElementById("row"),detail=document.getElementById("detail");
+TYPES.forEach(function(t,i){var b=document.createElement("button");b.textContent=t.name;b.onclick=function(){cur=i;render();};tabs.appendChild(b);});
+function show(f,t){detail.innerHTML='<span class="k">'+f.name+'</span><div class="meta">'+t.name+' · '+f.type+' · 示例 '+f.size+' 字节</div><div>'+f.note+'</div>';}
+function render(){
+ tabs.querySelectorAll("button").forEach(function(b,i){b.className=i===cur?"sel":"";});
+ var t=TYPES[cur];row.innerHTML="";
+ var total=t.fields.reduce(function(a,f){return a+f.size;},0);
+ t.fields.forEach(function(f){var c=document.createElement("div");c.className="cell "+f.cls;c.style.width=(f.size/total*100)+"%";
+  c.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+"</span>";
+  c.onmouseenter=function(){show(f,t);};c.onclick=function(){show(f,t);};row.appendChild(c);});
+ var ruler=document.getElementById("ruler");ruler.innerHTML="";
+ for(var off=0;off<=total;off+=8){var d=document.createElement("div");d.className="tick";d.style.left=(off/total*100)+"%";d.textContent=off;ruler.appendChild(d);}
+ show(t.fields[0],t);
+}
+render();
+window.__viz={types:TYPES,set:function(i){cur=Math.max(0,Math.min(TYPES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

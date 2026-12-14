@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两层去重的结构对照：UniqueBy 的 HashSet&lt;StoreTermHash&gt; 与合并器的 HashSet&lt;&amp;[u8]&gt;</title>
+<!-- viz: project=sonic feature=token-dedup-lazy-iter
+     source: core/src/lexer/token.rs#UniqueBy
+     source: core/src/store/kv/util.rs#prepend_u32_list
+     kind: struct-layout
+     steps: 1 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --field:#cfe8de;--field-alt:#b8dcce;--field2:#d7e4f5;--field2b:#c2d5ee;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 4px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.tabs{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.tabs button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 12px;background:#fff;color:#3c5250;cursor:pointer}
+.tabs button.sel{background:#176b55;border-color:#176b55;color:#fff}
+.ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+.tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+.row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+.cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;overflow:hidden;cursor:default;transition:background .12s}
+.cell:last-child{border-right:0}
+.cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell.f{background:var(--field)}.cell.f2{background:var(--field-alt)}.cell.g{background:var(--field2)}.cell.g2{background:var(--field2b)}
+.cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+.detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:82px;font-size:12px;line-height:1.7}
+.detail .k{font-weight:700;color:#14705a}
+.detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+.legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:5px}
+.sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+.sw.f{background:var(--field)}.sw.g{background:var(--field2)}
+.note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>两层去重的字段对照</h2>
+<div class="sub">点任一段看作用。左组作用于「一篇文档写哪些词」，右组作用于「一个 posting 挂哪些 IID」。</div>
+<div class="tabs" id="tabs"></div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"></div>
+<div class="legend"><span><i class="sw f"></i>UniqueBy（写侧）</span><span><i class="sw g"></i>prepend_u32_list（存储侧）</span></div>
+<div class="note"><b>互补：</b>UniqueBy 按词哈希去重、省写放大；合并器按 4 字节 posting 块去重、保证最终无重复 IID。任一层被绕过，另一层仍守正确性。</div>
+<script>
+var TYPES=[
+ {name:"UniqueBy<I,F,T,H>",cls:"f",note:"写侧流式去重：边走边记已见键，放行首次出现的 token。",fields:[
+  {name:"inner",size:16,type:"TokensIter",cls:"f",note:"底层惰性迭代器，逐条借出 token。"},
+  {name:"seen",size:24,type:"HashSet<StoreTermHash, Noop…>",cls:"f2",note:"已见词哈希集合；键原样用 xxHash 的 u32，不再二次哈希。"},
+  {name:"map",size:8,type:"fn(&Token)->StoreTermHash",cls:"f",note:"Token::hash，惰性算并缓存词哈希。"}]},
+ {name:"prepend_u32_list",cls:"g",note:"存储侧合并器：RocksDB 合并 posting 时按 4 字节块去重。",fields:[
+  {name:"existing_val",size:16,type:"&[u8]",cls:"g",note:"已有 posting 字节；按 4 字节分块。"},
+  {name:"operands",size:16,type:"MergeOperands",cls:"g2",note:"待合并的 operand；实测曾长到 13761，必须 O(n) 去重。"},
+  {name:"seen",size:24,type:"HashSet<&[u8]>",cls:"g",note:"记录出现过的 4 字节块；先前插 operand，再过滤 existing。"},
+  {name:"res",size:24,type:"Vec<u8>",cls:"g2",note:"结果缓冲；预分配到 current+operands 总长，避免反复扩容。"}]}
+];
+var cur=0,tabs=document.getElementById("tabs"),row=document.getElementById("row"),detail=document.getElementById("detail");
+TYPES.forEach(function(t,i){var b=document.createElement("button");b.textContent=t.name;b.onclick=function(){cur=i;render();};tabs.appendChild(b);});
+function show(f,t){detail.innerHTML='<span class="k">'+f.name+'</span><div class="meta">'+t.name+' · '+f.type+'</div><div>'+f.note+'</div>';}
+function render(){
+ tabs.querySelectorAll("button").forEach(function(b,i){b.className=i===cur?"sel":"";});
+ var t=TYPES[cur];row.innerHTML="";
+ var total=t.fields.reduce(function(a,f){return a+f.size;},0);
+ t.fields.forEach(function(f){var c=document.createElement("div");c.className="cell "+f.cls;c.style.width=(f.size/total*100)+"%";
+  c.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+'</span>';
+  c.onmouseenter=function(){show(f,t);};c.onclick=function(){show(f,t);};row.appendChild(c);});
+ var ruler=document.getElementById("ruler");ruler.innerHTML="";
+ for(var off=0;off<=total;off+=8){var d=document.createElement("div");d.className="tick";d.style.left=(off/total*100)+"%";d.textContent=off;ruler.appendChild(d);}
+ show(t.fields[0],t);
+}
+render();
+window.__viz={types:TYPES,set:function(i){cur=Math.max(0,Math.min(TYPES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

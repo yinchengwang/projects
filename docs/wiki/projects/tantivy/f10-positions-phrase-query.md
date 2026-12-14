@@ -69,7 +69,7 @@ ARCHITECTURE.md 把倒排索引描述成两级结构：`Term → TermInfo` 与 `
 
 ### `PostingsWithOffset` 的位置偏移包装
 
-`PhraseScorer` 不直接读 term 的位置，而是把每个 term 的 postings 包进 `PostingsWithOffset { offset, postings }`。它的 `positions(output)` 调 `postings.positions_with_offset(self.offset, output)`——在累加还原绝对位置后，每个位置再统一加上 `offset`。这个 offset 来自构造时的 `max_offset - 该词的短语下标`：第一个词偏移最大、最后一个词偏移 0。这样一来，**原本相邻的位置经过偏移后恰好相等**——比如短语 "the art of war" 里，`the` 在位置 5、`art` 在 6、...，各自偏移后落到同一个值，位置交集就能直接验证短语。
+`PhraseScorer` 不直接读 term 的位置，而是把每个 term 的 postings 包进 `PostingsWithOffset { offset, postings }`。它的 `positions(output)` 调 `postings.positions_with_offset(self.offset, output)`——在累加还原绝对位置后，每个位置再统一加上 `offset`。这个 offset 来自构造时的 `max_offset - 该词的短语下标`：第一个词偏移最大、最后一个词偏移 0。这样一来，**原本相邻的位置经过偏移后恰好相等**——比如短语 "the art of war" 里，the 在位置 5、art 在 6、...，各自偏移后落到同一个值，位置交集就能直接验证短语。
 
 ### 位宽数组为什么单独放
 
@@ -123,15 +123,15 @@ ARCHITECTURE.md 把倒排索引描述成两级结构：`Term → TermInfo` 与 `
 
 | 步 | 动作 | 数据 |
 |---|---|---|
-| 1 | 读 `art` 位置 | [2] + 2 = [4] |
-| 2 | 读 `of` 位置 | [3] + 1 = [4] |
+| 1 | 读 art 位置 | [2] + 2 = [4] |
+| 2 | 读 of 位置 | [3] + 1 = [4] |
 | 3 | intersection([4],[4]) | [4]（相等，保留） |
-| 4 | 读 `war` 位置 | [4] + 0 = [4] |
+| 4 | 读 war 位置 | [4] + 0 = [4] |
 | 5 | intersection([4],[4]) | [4]，短语命中，count=1 |
 
-再看反例文档「war of art」：war=0、of=1、art=2。偏移后 `art`=[2]+2=[4]，`of`=[1]+1=[2]，intersection([4],[2]) 为空——第二步就判定不命中，直接跳下一个文档。这就是「war of art 不命中 art of war」的具体机制：偏移让相邻关系变成数值相等，顺序错了或隔了词就对不上。
+再看反例文档「war of art」：war=0、of=1、art=2。偏移后 art 的位置 [2]+2=[4]，of 的位置 [1]+1=[2]，intersection([4],[2]) 为空——第二步就判定不命中，直接跳下一个文档。这就是「war of art 不命中 art of war」的具体机制：偏移让相邻关系变成数值相等，顺序错了或隔了词就对不上。
 
-slop=1 时，文档「art quick of war」（art=0、of=2、war=3）：`art`+2=2，`of`+1=3，abs_diff=1 ≤ slop，记一次匹配并消耗 1 预算；`war`+0=3，与 3 相等，累计预算 1 ≤ 1，命中。而「art x of y war」隔了两个词，累计预算 2 > 1，不命中。
+slop=1 时，文档「art quick of war」（art=0、of=2、war=3）：art+2=2，of+1=3，abs_diff=1 ≤ slop，记一次匹配并消耗 1 预算；war+0=3，与 3 相等，累计预算 1 ≤ 1，命中。而「art x of y war」隔了两个词，累计预算 2 > 1，不命中。
 
 ### 一个容易忽略的细节
 
