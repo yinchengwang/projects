@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>translog 记录帧与 writer 状态字段</title>
+<!-- viz: project=opensearch feature=translog-writer-append
+     source: server/src/main/java/org/opensearch/index/translog/Translog.java#writeOperationNoSize
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .row{position:relative;height:58px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:10px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条 translog 帧：长度 + 类型 + 操作体 + 校验和</h2>
+<div class="sub">每一段对应源码里真实的写入动作。点任一字段看它怎么被写、怎么被读。</div>
+
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">点一个字段查看详情</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>计入 checksum</span>
+  <span><i class="swatch pad"></i>不计入 checksum（长度前缀）</span>
+</div>
+<div class="note">
+  <b>关键：</b><code>writeOperationNoSize</code> 开头 <code>resetDigest()</code>，校验和只覆盖类型字节 + 操作体；长度前缀不算。整帧长度 = 长度值 + 8。
+</div>
+
+<script>
+var FIELDS = [
+  { name:"帧长度", type:"operationSize (int)", size:4,
+    note:"先 skip(4 字节) 占位，操作体写完后 seek(start) 回填。读端 readSize 读出它再加 4 得到整帧长度——它本身不计入校验和。", sym:"out.writeInt(operationSize)" },
+  { name:"类型 id", type:"Operation.Type byte", size:1,
+    note:"1=CREATE(废弃)、2=INDEX、3=DELETE、4=NO_OP。读端 Operation.readOperation 读这一个字节分派到具体类。", sym:"Operation.writeOperation → writeByte(opType().id())" },
+  { name:"操作体", type:"Index / Delete / NoOp", size:0,
+    note:"序号、主项、版本、id、source 等字段，由各操作的 write() 序列化。长度由写出的字节数决定，是变长段。", sym:"((Index) operation).write(output)" },
+  { name:"校验和", type:"checksum (int)", size:4,
+    note:"writeOperationNoSize 取 getChecksum() 后 writeInt。读端 BufferedChecksumStreamInput 在读操作体时校验，损坏帧抛 TranslogCorruptedException。", sym:"out.writeInt((int) checksum)" }
+];
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+FIELDS.forEach(function(f, i){
+  var cell = document.createElement("div");
+  cell.className = "cell " + (i === 0 ? "pad" : (i % 2 ? "field-alt" : "field"));
+  var w = i === 2 ? 42 : (i === 0 ? 18 : (i === 3 ? 18 : 12));
+  cell.style.flex = "0 0 " + w + "%";
+  cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + '</span>';
+  cell.addEventListener("click", function(){
+    detail.innerHTML = '<span class="k">' + f.name + '</span> — ' + f.note +
+      '<div class="meta">' + f.sym + '</div>';
+  });
+  row.appendChild(cell);
+});
+detail.innerHTML = '<span class="k">帧长度</span> — ' + FIELDS[0].note +
+  '<div class="meta">' + FIELDS[0].sym + '</div>';
+window.__viz = { fields: FIELDS, select: function(i){
+  var f = FIELDS[i];
+  detail.innerHTML = '<span class="k">' + f.name + '</span> — ' + f.note + '<div class="meta">' + f.sym + '</div>';
+} };
+</script>
+</body>
+</html>
