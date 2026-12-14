@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>刷盘前后 active 与 flushing 的交接差异</title>
+<!-- viz: project=weaviate feature=memtable-buffer-flush
+     source: adapters/repos/db/lsmkv/memtable_flush.go#flush
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--slot:#edf4f1;--old:#f9e6e0;--oldln:#d46352;--new:#cdeadd;--newln:#126a52}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .side{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .side.before{border-top:3px solid var(--oldln)}.side.after{border-top:3px solid var(--newln)}
+  .side b{font-size:12px}.side.before b{color:#a13f32}.side.after b{color:#0c513e}
+  .item{border:1px solid var(--line);border-radius:5px;background:#fff;padding:5px 8px;margin-top:6px;font:10.5px Consolas,monospace;color:#3e5c57}
+  .item.hot{border-color:var(--oldln);background:var(--old)}.item.gain{border-color:var(--newln);background:var(--new)}
+  .row{display:flex;justify-content:space-between;gap:8px;margin-top:5px;font-size:11px}
+  .row .lbl{color:var(--mut)}.row .val{font-family:Consolas,monospace;color:#0f463d}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:92px;margin-top:9px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--mut);font-family:Consolas,monospace;margin-top:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>刷盘前后的状态差异：内存表从满变空，段数加一，WAL 删除</h2>
+<div class="sub">active 与 flushing 互换只是换指针；flush() 先 close WAL、写临时段、fsync、改名，成功后才删 WAL。</div>
+<div class="cols">
+  <div class="side before"><b>刷盘前：active 满了</b><div id="before"></div></div>
+  <div class="side after"><b>刷盘后：新 active 空，段 +1</b><div id="after"></div></div>
+</div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var STEPS=[
+ {before:[["active", "N 条，size 越过阈值"],["flushing", "空"],["disk 段数", "0"],["WAL", "N 条记录，未 close"]],
+  after:[["active", "尚未切换"],["flushing", "空"],["disk 段数", "0"],["WAL", "原样"]],
+  body:"刷盘前所有写入都在 active 的树里，账本 size 已越过 memtableThreshold；WAL 记着每条记录，flushing 与磁盘段都还是空的。",
+  sym:"memtableTooLarge := b.active.Size() >= b.memtableThreshold"},
+ {before:[["active", "N 条（即将切走）"],["flushing", "空"],["disk 段数", "0"],["WAL", "N 条记录"]],
+  after:[["active", "新建空表，开始接写"],["flushing", "持有原 N 条"],["disk 段数", "0"],["WAL", "仍在，等待写者归零"]],
+  body:"atomicallySwitchMemtable 把 active 与 flushing 互换、建新 active。此刻数据有两份视图：flushing 里的老表与 WAL。切换只是换指针，没有任何段 IO。",
+  sym:"b.flushing, b.active = b.active, newActive"},
+ {before:[["active", "新表接收新写"],["flushing", "waitForZeroWriters 等待中"],["disk 段数", "0"],["WAL", "close + fsync"]],
+  after:[["active", "持续接收写"],["flushing", "写 .db.tmp → fsync → 改名"],["disk 段数", "即将 +1"],["WAL", "仍保留（段未落定）"]],
+  body:"写者计数归零后才写段：临时文件 + 索引 + 校验和 + fsync + 改名。WAL 此刻仍保留——只有段完整落盘后删它才安全。",
+  sym:"flushFlushingLocked → m.flush() → writeSegmentTo()"},
+ {before:[["active", "新表继续增长"],["flushing", "已刷空"],["disk 段数", "1（新段）"],["WAL", "close 完成"]],
+  after:[["active", "新表继续接收写"],["flushing", "清空"],["disk 段数", "+1 并加入段组"],["WAL", "delete（数据已在段里）"]],
+  body:"段加入 disk 段组后 WAL 才被删除——删早了会在段与 WAL 之间留下两边都没有的窗口。随后 NextTarget 按本次刷盘周期调整阈值。",
+  sym:"writeSegmentTo 成功后 m.commitlog.delete()"}
+];
+var cur=0;
+function pairRows(el,rows,cls){el.innerHTML=rows.map(function(r,i){
+  return '<div class="item '+(i===cur&&(cls==='hot'||cls==='gain')?cls:'')+'"><span>'+r[0]+'</span> <span style="float:right">'+r[1]+'</span></div>';
+}).join('');}
+function render(){var s=STEPS[cur];pairRows(document.getElementById('before'),s.before,'hot');pairRows(document.getElementById('after'),s.after,'gain');
+ document.getElementById('explain').innerHTML='<div class="title">'+(cur+1)+'. 状态交接</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

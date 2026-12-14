@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入先记 WAL 再进内存表的时序</title>
+<!-- viz: project=weaviate feature=wal-commitlog-recovery
+     source: adapters/repos/db/lsmkv/commitlogger.go#writeEntry
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--hot:#d46352;--best:#126a52;--slot:#edf4f1}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .actors{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:9px}
+  .actor{border:1px solid var(--line);border-radius:6px;background:var(--slot);padding:6px;text-align:center;font:11px Consolas,monospace;color:#0f463d}
+  .seq{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px}
+  .ev{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;align-items:center;margin:5px 0;min-height:30px}
+  .ev .msg{grid-column:1/-1;border:1px solid var(--line);border-radius:5px;background:#fff;padding:4px 9px;font:10.5px Consolas,monospace;color:#4a6661}
+  .ev .msg.on{border-color:var(--hot);background:#f9e6e0;color:#a13f32;font-weight:700}
+  .ev .msg.done{border-color:#a9c9bd;background:#e2efe9;color:#2f5c50}
+  .ev .dots{display:flex;justify-content:center;gap:4px}.dot{width:8px;height:8px;border-radius:50%;background:#b9ccc6}
+  .dot.on{background:var(--hot);transform:scale(1.5)}.dot.done{background:var(--best)}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:92px;margin-top:9px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--mut);font-family:Consolas,monospace;margin-top:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>一次写入穿过 WAL 的时序：保证点落在哪一步</h2>
+<div class="sub">日志缓冲先写、内存树后改；writeWAL 冲刷缓冲后返回成功——崩溃不丢已确认写。</div>
+<div class="actors"><div class="actor">调用方</div><div class="actor">Memtable.put</div><div class="actor">commitlog（bufio）</div><div class="actor">.wal 文件 / 内存树</div></div>
+<div class="seq" id="seq"></div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<script>
+var ACT=[0,1,2,3];
+var STEPS=[
+ {a:0,msg:"Bucket.Put 调 getActiveMemtableForWrite 拿到 active，writerCount +1",
+  body:"写请求先拿 active memtable 并登记写者。此刻还没碰 WAL，也没改内存树。",sym:"getActiveMemtableForWrite → incWriterCount()"},
+ {a:1,msg:"m.Lock() 后 commitlog.put(node)：类型+版本+长度+载荷+CRC32 进 bufio 缓冲",
+  body:"先写日志是硬约束。writeEntry 把 6 字节头与载荷喂给 checksumWriter，尾部追加 CRC32；此刻记录还在 bufio 缓冲，未落文件。若崩溃，内存也没改，用户没收到成功。",sym:"writeEntry(CommitTypeReplace, nodeBytes)"},
+ {a:2,msg:"m.key.insert(...) 插入红黑树，size/netCount/dirtyAt 更新",
+  body:"日志写进缓冲后才改内存——顺序反过来就会在崩溃窗口里丢已确认写。内存树与账本在同一把 m.Lock 下更新，保证一致。",sym:"m.commitlog.put(node) → m.key.insert(...)"},
+ {a:3,msg:"writeWAL()：flushBuffers 把缓冲冲到 .wal 文件，返回成功",
+  body:"这是「返回即持久」的保证点：响应成功时 WAL 已落盘。但注释明说「不使批量原子」——一批记录共享一次 flush，崩溃中途只恢复前缀。",sym:"m.commitlog.flushBuffers()  // 不使批量原子"},
+ {a:2,msg:"Memtable.flush()：段 fsync 成功后 commitlog.delete() 才删日志",
+  body:"退出路径对称：段落盘前保留 WAL，落定后才删。任一时点数据至少存在于日志或段其中一层，崩溃不出现两边都没有的窗口。",sym:"writeSegmentTo 成功后 m.commitlog.delete()"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById('seq').innerHTML=STEPS.map(function(e,i){
+   var cls=i<cur?'done':(i===cur?'on':'');
+   var dots=ACT.map(function(a){return '<span class="dot '+(a===e.a?(i===cur?'on':'done'):'')+'"></span>';}).join('');
+   return '<div class="ev"><div class="dots">'+dots+'</div><div class="msg '+cls+'">'+(i+1)+'. '+e.msg+'</div></div>';
+ }).join('');
+ document.getElementById('explain').innerHTML='<div class="title">'+(cur+1)+'. 时序步</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

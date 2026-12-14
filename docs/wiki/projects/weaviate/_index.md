@@ -65,6 +65,12 @@ refs:
 - **v2 新增**：[`f09-aggregation-grouped.md`](f09-aggregation-grouped.md) —— 分组两步走与 top-N 选组、度量类型分派、传分布状态跨分片重算均值
 - **v2 新增**：[`f10-sort-multi-key.md`](f10-sort-multi-key.md) —— 多键逐层字典序比较、倒排快路与对象桶回退、升降序方向取反
 
+- **v2 新增**：[`f14-memtable-buffer-flush.md`](f14-memtable-buffer-flush.md) —— Memtable 字节账本、三阈值触发与切表刷盘
+
+- **v2 新增**：[`f15-wal-commitlog-recovery.md`](f15-wal-commitlog-recovery.md) —— WAL 预写顺序、链式 CRC32 与崩溃后按序重放恢复
+
+- **v2 新增**：[`f16-segment-immutable-checksum.md`](f16-segment-immutable-checksum.md) —— 不可变段布局、稀疏索引跳读与加载期 CRC32 校验
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

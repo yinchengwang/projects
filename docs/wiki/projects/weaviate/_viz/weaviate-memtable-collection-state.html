@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Memtable 字节账本与键值集合状态</title>
+<!-- viz: project=weaviate feature=memtable-buffer-flush
+     source: adapters/repos/db/lsmkv/memtable.go#netCountAdditions
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--slot:#edf4f1;--slotline:#bfd5cd;--used:#c6e6d8;--hot:#d46352;--best:#126a52}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .grid{display:grid;grid-template-columns:1.5fr 1fr;gap:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#0f463d}.panel .hd span{font-size:10px;color:#859795;font-family:Consolas,monospace}
+  .rows{display:flex;flex-direction:column;gap:4px}
+  .row{border:1px solid var(--slotline);border-radius:5px;background:var(--slot);padding:4px 8px;font:10.5px Consolas,monospace;color:#4a6661;display:flex;justify-content:space-between}
+  .row.hot{border-color:var(--hot);background:#f9e6e0}.row.used{background:var(--used)}
+  .row .k{color:#0d4d3d;font-weight:700}
+  .meter{margin-top:5px;font:10.5px Consolas,monospace;color:#4a6661}
+  .bar{height:9px;border-radius:5px;background:var(--slot);margin-top:5px;overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--best)}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:100px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--mut);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>active memtable 此刻攒了什么：键值集合、size 字节账本与净增计数</h2>
+<div class="sub">put 先写 commitlog 再插树，账本按净增字节更新；Size() 直接返回 size，刷盘阈值拿它去比。</div>
+<div class="grid">
+<div>
+  <div class="panel"><div class="hd"><b>active.key（binarySearchTree）</b><span>已攒的键 → 值</span></div><div class="rows" id="rows"></div></div>
+  <div class="panel"><div class="hd"><b>账本字段</b><span>Size() / netCount()</span></div>
+    <div class="meter" id="meter"></div><div class="bar"><i id="bar"></i></div>
+    <div class="meter" id="meter2"></div><div class="meter" id="meter3"></div>
+  </div>
+</div>
+<div class="explain" id="explain"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="panel" style="margin-top:9px"><div class="hd"><b>阈值线</b><span>memtableThreshold（字节）— 账本越过它就触发切表刷盘</span></div><div class="bar" style="height:12px"><i id="thr" style="background:#d46352"></i></div><div class="meter" id="thrlbl"></div></div>
+<script>
+var STEPS=[
+ {title:"① 空表：桶创建后 active 还没有写入",rows:[],size:0,net:0,dirty:"0",
+  body:"newMemtable 造出空树与 lazy commitlog，.wal 文件还没创建。dirtyAt 为零值，DirtyDuration() 返回 0，超时阈值不会触发。",
+  sym:"Size() -> m.size（RLock 下一次字段读取）",hot:-1},
+ {title:"② put(k1,v1)：先 WAL 后插树，账本 +len(k)+len(v)",rows:[{k:"k1",v:"v1"}],size:22,net:1,dirty:"刚打上",
+  body:"commitlog.put(node) 先把 segmentReplaceNode 写进 WAL，key.insert 返回 netAdditions，size 加上它；wasLive=false 使 netCountAdditions 加一，updateDirtyAt 给 dirtyAt 打时间戳。",
+  sym:"m.size += uint64(netAdditions); if !wasLive { m.netCountAdditions++ }",hot:0},
+ {title:"③ put(k2,v2)：第二条新键，账本继续涨",rows:[{k:"k1",v:"v1"},{k:"k2",v:"v2"}],size:44,net:2,dirty:"持续增长",
+  body:"同样的顺序再走一遍：WAL 记录数到 2，树里两行。size 是净增字节之和，不是条目数；写者计数在 getActiveMemtableForWrite 里加一、写完减一。",
+  sym:"m.commitlog.put(node) → m.key.insert(...) → m.updateDirtyAt()",hot:1},
+ {title:"④ put(k1,v3)：覆盖旧键，size 只记差值，净计数不变",rows:[{k:"k1",v:"v3"},{k:"k2",v:"v2"}],size:45,net:2,dirty:"持续增长",
+  body:"insert 返回 wasLive=true，netCountAdditions 不增加；size 只加新值减旧值的差。这就是「字节账本记净增」的语义——覆盖不会让账本把整条记录重算一遍。",
+  sym:"if !wasLive { m.netCountAdditions++ }  // 覆盖时跳过",hot:0}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("rows").innerHTML=s.rows.length?s.rows.map(function(r,i){
+   return '<div class="row '+(i===s.hot?'hot':'used')+'"><span class="k">'+r.k+'</span><span>→ '+r.v+'</span></div>';
+ }).join(''):'<div class="row">（空）</div>';
+ document.getElementById("meter").textContent="Size() = m.size = "+s.size+" 字节";
+ document.getElementById("meter2").textContent="netCount() = "+s.net+"（净存活键）";
+ document.getElementById("meter3").textContent="DirtyDuration() = "+s.dirty+" · writerCount = 0";
+ var pct=Math.min(100,Math.round(s.size/64));
+ document.getElementById("bar").style.width=pct+"%";
+ document.getElementById("thr").style.width=pct+"%";
+ document.getElementById("thrlbl").textContent="当前 size / 示意阈值 "+s.size+" / 64（越过阈值即 FlushAndSwitch）";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

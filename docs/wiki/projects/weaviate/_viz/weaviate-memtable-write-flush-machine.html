@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入进入内存表并触发刷盘的推进过程</title>
+<!-- viz: project=weaviate feature=memtable-buffer-flush
+     source: adapters/repos/db/lsmkv/bucket.go#flushAndSwitchIfThresholdsMet
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--hot:#d46352;--best:#126a52;--slot:#edf4f1}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-bottom:9px}
+  .node{border:1px solid var(--line);border-radius:6px;background:var(--slot);padding:5px 9px;font:10.5px Consolas,monospace;color:#4a6661}
+  .node.on{border-color:var(--best);background:#cdeadd;color:#0b4033;font-weight:700}
+  .node.done{border-color:#a9c9bd;background:#e2efe9;color:#2f5c50}
+  .arrow{color:#9ab1ac;font-size:12px}
+  .cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .card b{font-size:11px;color:#0f463d}.card .v{font:11px Consolas,monospace;color:#3e5c57;margin-top:4px;line-height:1.8}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:96px;margin-top:9px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--mut);font-family:Consolas,monospace;margin-top:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>一次写入穿过 memtable 到触发刷盘：六个推进步骤</h2>
+<div class="sub">写先入 active（先 WAL 后内存）；周期回调读三个阈值判定，任一超限就切表→等写者归零→刷成段。</div>
+<div class="flow" id="flow"></div>
+<div class="cols">
+  <div class="card"><b>active memtable</b><div class="v" id="active"></div></div>
+  <div class="card"><b>flushing / 段组</b><div class="v" id="flush"></div></div>
+  <div class="card"><b>WAL / 阈值判定</b><div class="v" id="wal"></div></div>
+</div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<script>
+var NODES=["getActiveMemtableForWrite","commitlog.put","key.insert + 记账","flushAndSwitchIfThresholdsMet","atomicallySwitchMemtable","waitForZeroWriters + flush"];
+var STEPS=[
+ {active:"active 接住写入\nwriterCount +1",flush:"flushing 空\n段数 0",wal:"WAL 未建文件（lazy）\n三个阈值未越线",
+  body:"Put 先拿 active：readOnlyErr 拒绝只读桶，flushLock.RLock 下 incWriterCount，然后立刻释放 flushLock。写者计数让刷盘能等待而不用全程持锁。",
+  sym:"getActiveMemtableForWrite → incWriterCount()"},
+ {active:"构造 segmentReplaceNode\nm.Lock() 后先写 WAL",flush:"flushing 仍空\n段数 0",wal:"commitlog.put(node)\nWAL 记录 +1",
+  body:"节点先序列化进 commitlog 再插树——顺序不可换。lazyCommitLogger 在这一刻才真正创建 .wal 文件；若顺序反过来，崩溃会丢内存里改了但日志没写的部分。",
+  sym:"m.commitlog.put(node) → m.key.insert(...)"},
+ {active:"树插入完成\nsize/netCount/dirtyAt 更新",flush:"flushing 仍空\n段数 0",wal:"writerCount 已归零\nwritesSinceLastSync=true",
+  body:"insert 返回 (netAdditions, previousKeys, wasLive)：size 加净增字节，覆盖时 netCount 不变，首次写打上 dirtyAt。写完 decWriterCount，阈值判定随时可读这份一致快照。",
+  sym:"m.size += uint64(netAdditions); m.updateDirtyAt()"},
+ {active:"周期回调读 active\nSize()/DirtyDuration()",flush:"尚未切表\n段数 0",wal:"commitLogSize / threshold\n三阈值取或",
+  body:"flushAndSwitchIfThresholdsMet 在 flushLock.RLock 下算三个布尔：memtableTooLarge、walTooLarge、dirtyTooLong。只读状态会暂缓刷盘；WAL 足够小则走复用短路，只更新 sync 标志。",
+  sym:"shouldSwitch = memtableTooLarge || walTooLarge || dirtyTooLong"},
+ {active:"切表：新建空 active\n新写继续进来",flush:"原 active → flushing\n段数 0",wal:"WAL 仍在（未删）\n等待写者归零",
+  body:"atomicallySwitchMemtable 把 active/flushing 互换并建新 active。若原表 Size()==0 就提前返回不刷。切表在 flushLock 写锁下完成，切换瞬间没有写者正拿旧 active。",
+  sym:"atomicallySwitchMemtable(b.createNewActiveMemtable)"},
+ {active:"新 active 持续接收写",flush:"waitForZeroWriters → flush()\n写 .db.tmp → 改名，段数 +1",wal:"commitlog.close → delete\n阈值完成一次反馈",
+  body:"老表写者归零后写临时段、索引、校验和、fsync、改名，最后才删 WAL；随后 memtableResizer.NextTarget 按 cycleLength 调整 memtableThreshold，形成反馈环。",
+  sym:"flushFlushingLocked → flush() → WriteChecksum()"}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("flow").innerHTML=NODES.map(function(n,i){
+   var cls=i<cur?'done':(i===cur?'on':'');
+   return '<span class="node '+cls+'">'+n+'</span>'+(i<NODES.length-1?'<span class="arrow">›</span>':'');
+ }).join('');
+ document.getElementById("active").innerHTML=s.active.replace(/\n/g,'<br>');
+ document.getElementById("flush").innerHTML=s.flush.replace(/\n/g,'<br>');
+ document.getElementById("wal").innerHTML=s.wal.replace(/\n/g,'<br>');
+ document.getElementById("explain").innerHTML='<div class="title">'+(cur+1)+'. '+NODES[cur]+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

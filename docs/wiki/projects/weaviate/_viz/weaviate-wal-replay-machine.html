@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>崩溃后按 WAL 逐条重放的推进过程</title>
+<!-- viz: project=weaviate feature=wal-commitlog-recovery
+     source: adapters/repos/db/lsmkv/bucket_recover_from_wal.go#recoverFromWAL
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--slot:#edf4f1;--hot:#d46352;--best:#126a52}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:9px}
+  .node{border:1px solid var(--line);border-radius:6px;background:var(--slot);padding:5px 8px;font:10px Consolas,monospace;color:#4a6661}
+  .node.on{border-color:var(--hot);background:#f9e6e0;color:#a13f32;font-weight:700}.node.done{border-color:#a9c9bd;background:#e2efe9;color:#2f5c50}
+  .arrow{color:#9ab1ac}
+  .cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .card b{font-size:11px;color:#0f463d}.card .v{font:11px Consolas,monospace;color:#3e5c57;margin-top:4px;line-height:1.8}
+  .recs{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
+  .rec{border:1px solid var(--slotline,#bfd5cd);border-radius:4px;padding:3px 6px;font:9.5px Consolas,monospace;background:#fff;color:#4a6661}
+  .rec.ok{border-color:#a9c9bd;background:#e2efe9;color:#2f5c50}.rec.cur{border-color:var(--hot);background:#f9e6e0;color:#a13f32}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:96px;margin-top:9px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--mut);font-family:Consolas,monospace;margin-top:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>崩溃后的重放推进：扫目录、排序、逐条校验、决定结局</h2>
+<div class="sub">WAL 文件名编码时间序，字典序即重放顺序；链式 CRC32 必须从头扫；忠实重放才接管 active。</div>
+<div class="flow" id="flow"></div>
+<div class="cols">
+  <div class="card"><b>日志文件</b><div class="v" id="log"></div><div class="recs" id="recs"></div></div>
+  <div class="card"><b>重放目标 memtable</b><div class="v" id="mt"></div></div>
+  <div class="card"><b>结局判定</b><div class="v" id="end"></div></div>
+</div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<script>
+var NODES=["mayRecoverFromCommitLogs","sort.Strings","recoverFromWAL","parser.Do 逐条校验","replayIsFaithful","adopt / writeOut"];
+var STEPS=[
+ {log:"扫目录：*.wal 若干\ntoo-short 的直接删",mt:"尚无",end:"还没开始重放",recs:[],
+  body:"mayRecoverFromCommitLogs 遍历桶目录，非 .wal 跳过；小于一个 CRC32 的空壳日志直接删除并打 warning。",
+  sym:"walTooShortForRecord(size) → os.Remove(path)"},
+ {log:"segment-001.wal\nsegment-002.wal（最新）",mt:"尚无",end:"字典序 = 时间序",recs:[],
+  body:"文件名是 segment-<unix-nano>.wal，定长所以字典序就是时间序。排序后最后一个才可能被接管成 active；有 edit-ops 时一律写成段。",
+  sym:"sort.Strings(walFileNames); walForActive = i == len-1 && !sidecarHasOps"},
+ {log:"打开 segment-001.wal\n从尾部 4 字节读校验种子",mt:"newMemtableAt(cl, path)",end:"cl.pause() 挡回写",recs:["头","载荷","CRC"],
+  body:"newCommitLogger 从文件尾读种子接续校验链；cl.pause() 让恢复期 put/append/add 直接返回，避免边读边写污染日志。",
+  sym:"newCommitLogger(path, strategy, walSize) + cl.pause()"},
+ {log:"seek(0) 从头扫记录",mt:"doReplace → replaceCache",end:"每条比对 CRC32",recs:["r1 ok","r2 ok","r3 校验中"],
+  body:"doRecord 读类型/版本/长度/载荷，再读尾部 CRC32 与 checksumReader.Hash() 比对。解析只进 cache，块满才落 memtable；记录不跨段。",
+  sym:"bytes.Equal(checksum[:], p.checksumReader.Hash())"},
+ {log:"r1,r2,r3 完整\n无残缺、无拒绝",mt:"cache 已写入 memtable",end:"replayIsFaithful = true",recs:["r1 ok","r2 ok","r3 ok"],
+  body:"三个条件同时成立才算忠实：没切块、没有恢复错误、没有 memtable 拒绝。任一不满足就走写成段的兜底路径。",
+  sym:"len(run.stagedPaths)==0 && errRecovery==nil && parser.memtableRejectErr==nil"},
+ {log:"保留日志，继续追加",mt:"交给桶当 active",end:"adoptAsActiveMemtable",recs:["r1 ok","r2 ok","r3 ok"],
+  body:"最后一个日志且忠实重放时直接接管 active——零额外写段，日志被新写续用。否则 writeOutReplay 写成段、覆盖 ops、关日志、删日志、挂载段。",
+  sym:"adoptAsActiveMemtable 或 writeOutReplay → cl.delete() → run.mount()"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById('flow').innerHTML=NODES.map(function(n,i){var cls=i<cur?'done':(i===cur?'on':'');return '<span class="node '+cls+'">'+n+'</span>'+(i<NODES.length-1?'<span class="arrow">›</span>':'');}).join('');
+ document.getElementById('log').innerHTML=s.log.replace(/\n/g,'<br>');document.getElementById('mt').innerHTML=s.mt.replace(/\n/g,'<br>');document.getElementById('end').innerHTML=s.end.replace(/\n/g,'<br>');
+ document.getElementById('recs').innerHTML=s.recs.map(function(r,i){var cls=r.indexOf('ok')>=0?'ok':(r==='r3 校验中'?'cur':'');return '<span class="rec '+cls+'">'+r+'</span>';}).join('');
+ document.getElementById('explain').innerHTML='<div class="title">'+(cur+1)+'. '+NODES[cur]+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

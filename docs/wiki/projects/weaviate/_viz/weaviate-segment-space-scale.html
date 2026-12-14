@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段内各部分的空间占用比例</title>
+<!-- viz: project=weaviate feature=segment-immutable-checksum
+     source: adapters/repos/db/lsmkv/segmentindex/header.go#IndexStart
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--hot:#d46352;--best:#126a52}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .stack{display:flex;height:54px;border:2px solid #9fb9b3;border-radius:6px;overflow:hidden;margin-bottom:8px}
+  .part{display:flex;align-items:center;justify-content:center;font:10px Consolas,monospace;color:#173033;transition:flex .3s}
+  .p-data{background:#cdeadd;flex:82}.p-idx{background:#f7e3bd;flex:14}.p-bloom{background:#c8dce6;flex:3}.p-chk{background:#f4cdc7;flex:1}
+  .part.on{outline:2px solid var(--hot);outline-offset:-2px;font-weight:700}
+  .bars{display:flex;flex-direction:column;gap:5px}
+  .row{display:grid;grid-template-columns:110px 1fr 90px;gap:8px;align-items:center;font:10.5px Consolas,monospace;color:#4a6661}
+  .track{background:var(--paper);border:1px solid var(--line);border-radius:4px;height:14px;overflow:hidden}
+  .track i{display:block;height:100%;background:var(--best)}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px;margin-top:9px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>段的空间账：数据占绝大头，索引薄薄一层，校验和只有 4 字节</h2>
+<div class="sub">示意比例（非实测）：数据量越大，索引与布隆的相对占比越小，越值得常驻内存。</div>
+<div class="stack" id="stack">
+  <div class="part p-data" data-i="0">数据区 ~82%</div><div class="part p-idx" data-i="1">索引 ~14%</div><div class="part p-bloom" data-i="2">布隆 ~3%</div><div class="part p-chk" data-i="3"></div>
+</div>
+<div class="bars" id="bars"></div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var PARTS=["数据区","稀疏索引区","布隆过滤器","CRC32 校验和"];
+var PCT=[82,14,3,1];
+var STEPS=[
+ {p:0,body:"数据区从 HeaderSize 到 IndexStart，按键有序连续排布。每个 Replace 节点含键、值、偏移与子指针——它是段的主体，读时定位后复制的都是这里的字节。",sym:"[16, IndexStart) 为数据区"},
+ {p:1,body:"稀疏索引只对部分键建树，体积远小于数据区。它小到可以常驻内存，让每次定位只需几跳 descend 就能缩到某个节点——这正是选稀疏而非全量索引的经济学。",sym:"DiskTree.descend → GetOffsets(key)"},
+ {p:2,body:"布隆过滤器是独立 .bloom 文件，误判率 0.1%，常驻内存。它在索引之前先否掉不存在的键，用极小空间换掉大量无效的索引下降。",sym:"bloom.NewWithEstimates(count, 0.001)"},
+ {p:3,body:"尾部只有 4 字节 CRC32，却守着整份段的可信度。newSegment 在加载时流式重算全文件哈希与它比对——这是成本最低、收益最高的一道防线。",sym:"ValidateChecksum → bytes.Equal(computed, stored)"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ var ps=document.querySelectorAll('#stack .part');for(var i=0;i<ps.length;i++){ps[i].className='part '+['p-data','p-idx','p-bloom','p-chk'][i]+(i===s.p?' on':'');}
+ document.getElementById('bars').innerHTML=PARTS.map(function(n,i){return '<div class="row"><span>'+n+'</span><div class="track"><i style="width:'+PCT[i]+'%"></i></div><span>'+PCT[i]+'%</span></div>';}).join('');
+ document.getElementById('explain').innerHTML='<div class="title">'+(cur+1)+'. '+PARTS[s.p]+'</div><div class="body">'+s.body+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

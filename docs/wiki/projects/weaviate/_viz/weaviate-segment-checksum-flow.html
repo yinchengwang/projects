@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>校验和不符时拒绝读段的分叉流程</title>
+<!-- viz: project=weaviate feature=segment-immutable-checksum
+     source: adapters/repos/db/lsmkv/segmentindex/segment_file.go#ValidateChecksum
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--hot:#d46352;--ok:#126a52;--slot:#edf4f1}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;flex-direction:column;gap:5px}
+  .step{display:grid;grid-template-columns:80px 1fr;gap:8px;align-items:center}
+  .tag{border:1px solid var(--line);border-radius:6px;background:var(--slot);padding:6px;text-align:center;font:10.5px Consolas,monospace;color:#4a6661}
+  .tag.on{border-color:var(--hot);background:#f9e6e0;color:#a13f32;font-weight:700}
+  .node{border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:7px 10px;font-size:11px;line-height:1.6}
+  .node.on{border-color:var(--hot);background:#fdf3f0}.node.good{border-color:#a9c9bd;background:#e9f4ee}
+  .node b{color:#0f463d}
+  .arrow{margin-left:40px;color:#9ab1ac;font-size:12px}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px;margin-top:9px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--mut);font-family:Consolas,monospace;margin-top:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>校验路径：从加载到读取，每一道失败的去向</h2>
+<div class="sub">宁可失败也不返回错数据——校验不符的段根本不进内存，索引损坏经 reportIndexErr 报错。</div>
+<div class="flow" id="flow"></div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var NODES=["newSegment 加载","ValidateChecksum 比对","结果分叉","读取期索引错误"];
+var STEPS=[
+ {body:"<b>读段前先校验</b>：newSegment 解析文件头后，只有 Version ≥ V1 且开启校验时才走 ValidateChecksum。老段（版本 0）跳过这一步。",out:"进入校验或直读老段",
+  ex:"版本门控让新段受保护、老段照常读——向后兼容与数据可信的平衡点。",sym:"if header.Version >= SegmentV1 && enableChecksumValidation"},
+ {body:"<b>流式重算整文件 CRC32</b>：从文件头读到数据区末尾，再把头也算进哈希，与尾部 4 字节比对。",out:"一致 → 继续；不符 → invalid checksum",
+  ex:"校验覆盖整个数据区与文件头，任何一位被改动都会被发现。伴生 .bloom/.metadata 文件也各有 4 字节头校验。",sym:"bytes.Equal(computedChecksum, checksumBytes[:])"},
+ {body:"<b>分叉</b>：不符时 ValidateChecksum 返回错误，newSegment 包装后直接 return——段对象不会被构造，桶不会拿到这份数据。",out:"拒绝加载：不返回可疑数据",
+  ex:"这道门放在加载期而非使用期：损坏段从一开始就不在可读集合里，读路径无需处处设防。",sym:"return nil, fmt.Errorf(\"validate segment %q: %w\", path, err)"},
+ {body:"<b>读取期</b>：若段已加载但索引返回 ErrCorruptIndex（如子指针成环触发 corruptIndexf），get 经 reportIndexErr 报错，只记一条日志；清理时跳过损坏段。",out:"报错/跳过，仍不返回错值",
+  ex:"加载期与读取期两道关都坚持同一原则：不确定就失败。corruptIndexReportOnce 保证一份损坏段只记一条日志，不刷屏。",sym:"reportIndexErr → corruptIndexReportOnce · lsmkv.ErrCorruptIndex"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById('flow').innerHTML=NODES.map(function(n,i){var on=i===cur?'on':(i<cur?'good':'');return '<div><div class="step"><div class="tag '+on+'">'+n+'</div><div class="node '+on+'">'+(i<cur?'✓ ':'')+s.body+'</div></div></div>';}).join('');
+ document.getElementById('explain').innerHTML='<div class="title">'+(cur+1)+'. '+NODES[cur]+'</div><div class="body">'+s.ex+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

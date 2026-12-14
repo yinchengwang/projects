@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WAL 损坏与忠实重放的分叉判定</title>
+<!-- viz: project=weaviate feature=wal-commitlog-recovery
+     source: adapters/repos/db/lsmkv/commitlogger_parser.go#ErrInvalidChecksum
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#173033;--mut:#6d8283;--line:#d7e5e1;--bg:#fff;--paper:#f6faf8;--hot:#d46352;--best:#126a52;--slot:#edf4f1}
+  *{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+  .tree{display:flex;flex-direction:column;gap:5px}
+  .branch{display:grid;grid-template-columns:90px 1fr;gap:8px;align-items:stretch}
+  .tag{border:1px solid var(--line);border-radius:6px;background:var(--slot);padding:6px;text-align:center;font:10.5px Consolas,monospace;color:#4a6661;display:flex;align-items:center;justify-content:center}
+  .tag.on{border-color:var(--hot);background:#f9e6e0;color:#a13f32;font-weight:700}
+  .bodybox{border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:7px 10px;font-size:11px;line-height:1.65;color:#3e5c57}
+  .bodybox b{color:#0f463d}
+  .out{margin-left:98px;border:1px dashed var(--best);border-radius:6px;background:#e7f3ec;padding:6px 10px;font:10.5px Consolas,monospace;color:#0c513e}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:86px;margin-top:9px}
+  .explain .title{font-weight:700;color:#0f463d;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#126a52;border-color:#126a52;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--mut)}.stepno b{color:#126a52;font-size:13px}
+</style>
+</head>
+<body>
+<h2>恢复期的三条分叉：空壳、残尾、忠实重放各走哪条路</h2>
+<div class="sub">半写记录被 CRC32 拦下、前面完整记录照常恢复；忠实重放才可能接管 active。</div>
+<div class="tree" id="tree"></div>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var STEPS=[
+ {tag:"入口",body:"<b>扫描桶目录</b>：只处理 .wal 文件，文件名排序后逐个交给 recoverFromWAL。",out:"按时间序重放，最后一个才可能当 active",
+  ex:"mayRecoverFromCommitLogs 只认 .wal 扩展名；文件名 segment-&lt;unix-nano&gt;.wal 定长，字典序即时间序。",sym:"sort.Strings(walFileNames)"},
+ {tag:"分支 A",body:"<b>size &lt; crc32.Size（4 字节）</b>：连一个校验和都放不下，是崩溃瞬间的空壳。",out:"os.Remove(path) 删除 → 不恢复",
+  ex:"walTooShortForRecord 判 size &lt; 4；size&gt;0 时打 warning「too short to hold a record」。这类文件不是数据，只是空壳。",sym:"walTooShortForRecord(size) → os.Remove"},
+ {tag:"分支 B",body:"<b>尾部半写记录</b>：doRecord 读校验和失败或 CRC32 比对不等 → ErrInvalidChecksum。",out:"logReplayProblems 记日志 → 前面完整记录写成段，残尾跳过",
+  ex:"校验失败不 fail open：errRecovery 让 replayIsFaithful 为 false，走 writeOutReplay 把前缀写成段、删原日志。恢复出的是批次前缀而非整批。",sym:"doRecord → ErrInvalidChecksum → logReplayProblems"},
+ {tag:"分支 C",body:"<b>忠实重放</b>：未切块、无恢复错误、无 memtable 拒绝，且是最后一个日志、无 edit-ops。",out:"adoptAsActiveMemtable → 日志保留并继续追加",
+  ex:"三个条件缺一不可；有 sidecar ops 时一律写成段并先 PendForAllOps 覆盖，避免已剥离字节在恢复里复活。",sym:"forActiveMemtable && replayIsFaithful → adoptAsActiveMemtable"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById('tree').innerHTML=STEPS.map(function(e,i){var on=i===cur?'on':'';return '<div><div class="branch"><div class="tag '+on+'">'+e.tag+'</div><div class="bodybox">'+e.body+'</div></div><div class="out">'+(i===cur?e.out:'（未选中）')+'</div></div>';}).join('');
+ document.getElementById('explain').innerHTML='<div class="title">'+(cur+1)+'. '+s.tag+' 判定</div><div class="body">'+s.ex+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
