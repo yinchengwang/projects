@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>write_quorum 此刻的状态</title>
+<!-- viz: project=chroma feature=write-quorum
+     source: rust/wal3/src/quorum_writer.rs#write_quorum
+     source: rust/wal3/src/interfaces/repl/fragment_manager.rs#process_quorum_results
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;--ok:#c3e3d6;--err:#f6cdbe;--none:#eef4f2;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .state{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .cell{border:1px solid #9cc7b7;border-radius:6px;padding:6px 10px;font:11px Consolas,monospace;
+        background:#fff;min-width:90px;text-align:center}
+  .cell.hot{border-color:var(--hot);color:var(--hot);font-weight:700}
+  .cell.ok{background:var(--ok)}.cell.err{background:var(--err)}.cell.none{background:var(--none);color:#869995}
+  .lbl{font-size:11px;color:#5d716e;font-family:"Microsoft YaHei",sans-serif}
+  .big{font:20px Consolas,monospace;color:var(--accent);font-weight:700}
+  .big.hot{color:var(--hot)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>write_quorum 此刻装着什么</h2>
+<div class="sub">点击"下一步"看三副本写入过程中 pending、results、ok_count 与最终 QuorumOutcome 的当前状态。绿色=成功，橙色=失败，灰色=取消。</div>
+<div class="state" id="state"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"① 初始化",b:"三个副本的上传 future 全部推进 FuturesUnordered；results 是等长的 [None, None, None]，ok_count=0。",
+  cells:[["A","none","None"],["B","none","None"],["C","none","None"]],ok:0,hot:-1,out:"—"},
+ {t:"② A 成功",b:"A 在 20ms 返回 Ok，写回 results[0]，因为 result.is_ok() 使 ok_count 变成 1。B、C 还在 pending。",
+  cells:[["A","ok","Some(Ok)"],["B","none","None"],["C","none","None"]],ok:1,hot:0,out:"—"},
+ {t:"③ C 失败",b:"C 报 503，写回 results[2]=Some(Err)，但错误不计入 ok_count（仍为 1）；调用方给 C 的错误计数加一。",
+  cells:[["A","ok","Some(Ok)"],["B","none","None"],["C","err","Some(Err)"]],ok:1,hot:2,out:"—"},
+ {t:"④ B 成功，达法定",b:"B 返回 Ok，ok_count=2 达到法定数量，Phase 1 结束。pending 已空，Phase 2 直接收尾，没有 future 被取消。",
+  cells:[["A","ok","Some(Ok)"],["B","ok","Some(Ok)"],["C","err","Some(Err)"]],ok:2,hot:1,out:"待校验"},
+ {t:"⑤ 一致性校验通过",b:"process_quorum_results 以 A 为 canonical，B 的 path/setsum/bytes 与它一致，success_count=2≥2，返回 Success。",
+  cells:[["A","ok","Some(Ok)"],["B","ok","Some(Ok)"],["C","err","Some(Err)"]],ok:2,hot:0,out:"Success"}
+];
+var state=document.getElementById("state"),explain=document.getElementById("explain");
+function render(index){
+  var s=STEPS[index];state.innerHTML="";
+  var r1=document.createElement("div");r1.className="row";
+  r1.innerHTML='<span class="lbl">results：</span>'+s.cells.map(function(c,i){
+    return '<span class="cell '+c[1]+(i===s.hot?' hot':'')+'">'+c[0]+' = '+c[2]+"</span>";
+  }).join("");state.appendChild(r1);
+  var r2=document.createElement("div");r2.className="row";
+  r2.innerHTML='<span class="lbl">ok_count：</span><span class="big'+(s.ok>=2?' hot':'')+'">'+s.ok+'</span>'+
+    '<span class="lbl">/ 法定数量 2</span>'+
+    '<span class="lbl" style="margin-left:20px">QuorumOutcome：</span>'+
+    '<span class="cell '+(s.out==="Success"?"ok":"")+(s.hot===0&&s.out!=="—"?" hot":"")+'">'+s.out+"</span>";
+  state.appendChild(r2);
+  explain.innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+}
+var index=0;
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render(index);}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render(index);}});
+document.getElementById("total").textContent=String(STEPS.length);
+render(index);
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render(index);}};
+</script>
+</body>
+</html>

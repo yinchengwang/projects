@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>write_quorum 逐步状态变化</title>
+<!-- viz: project=chroma feature=write-quorum
+     source: rust/wal3/src/quorum_writer.rs#write_quorum
+     source: rust/wal3/src/interfaces/repl/fragment_manager.rs#upload_parquet
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .track{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px}
+  .node{border:1px solid #bcd4cc;border-radius:6px;background:#fff;padding:6px 9px;min-width:96px;
+        font:10.5px/1.5 Consolas,monospace;color:#3c5550}
+  .node .k{font-weight:700;color:#123f39}
+  .node.done{border-color:#8fbfa8;background:#f0f8f5}
+  .node.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(208,96,79,.15)}
+  .node.hot .k{color:var(--hot)}
+  .arrow{color:#9aa9a7;align-self:center;font-size:12px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button.auto{background:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .field{font:10.5px Consolas,monospace;color:var(--hot);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>write_quorum 每推进一步改了哪个字段</h2>
+<div class="sub">点击"下一步"逐帧推进。橙色节点是当前步，绿色是已完成；下方标出这一步发生变化的字段。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="auto" class="auto">自动播放</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {k:"① mask",v:"3 副本可写",t:"compute_mask 选副本",b:"周期 decimation 后按均值+2σ 的统计规则筛出可用副本，三个都通过，indices=[0,1,2]。",f:"mask=[true,true,true]"},
+ {k:"② futures",v:"3 个上传",t:"构造上传 future",b:"为每个副本克隆 messages/cmek/options，构造 upload_parquet future 推进 FuturesUnordered，全部并发开始。",f:"pending.len()=3"},
+ {k:"③ A Ok",v:"ok_count=1",t:"A 首先返回成功",b:"A 在 20ms 返回 Ok，写回 results[0]，result.is_ok() 使 ok_count 从 0 变 1。",f:"ok_count: 0→1"},
+ {k:"④ C Err",v:"计数仍 1",t:"C 报错",b:"C 报 503，写回 results[2]=Some(Err)，错误不计入 ok_count；调用方给 C 的 counter 加一。",f:"results[2]=Err; C.counter+1"},
+ {k:"⑤ B Ok",v:"ok_count=2",t:"B 成功达到法定",b:"B 返回 Ok，ok_count 到 2 满足 min=2，Phase 1 结束；pending 已空，Phase 2 立即收尾。",f:"ok_count: 1→2; Phase 1→2"},
+ {k:"⑥ 校验",v:"canonical 成立",t:"一致性校验",b:"process_quorum_results 以 A 为 canonical，B 的 path/setsum/bytes 都一致，success_count=2。",f:"success_count=2; canonical=A"},
+ {k:"⑦ Success",v:"UploadResult",t:"返回成功结果",b:"达到法定且一致，返回 UploadResult，带上 path、setsum、num_bytes 与 successful_regions=[A,B]。",f:"Outcome=Success([A,B])"}
+];
+var track=document.getElementById("track"),explain=document.getElementById("explain");
+function render(index){
+  track.innerHTML="";STEPS.forEach(function(s,i){
+    if(i>0){var a=document.createElement("span");a.className="arrow";a.textContent="›";track.appendChild(a);}
+    var d=document.createElement("div");d.className="node"+(i===index?" hot":(i<index?" done":""));
+    d.innerHTML='<span class="k">'+s.k+"</span><br>"+s.v;track.appendChild(d);
+  });
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div>"+'<div class="field">'+s.f+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+}
+var index=0,timer=null;
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();if(index>0){index--;render(index);}});
+document.getElementById("next").addEventListener("click",function(){stop();if(index<STEPS.length-1){index++;render(index);}});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stop();return;}if(index>=STEPS.length-1){index=0;render(index);}
+  this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stop();return;}index++;render(index);},1500);
+});
+document.getElementById("total").textContent=String(STEPS.length);
+render(index);
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));stop();render(index);}};
+</script>
+</body>
+</html>
