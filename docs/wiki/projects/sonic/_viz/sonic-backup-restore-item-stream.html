@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>backup_item 逐词序列化</title>
+<!-- viz: project=sonic feature=kv-fst-backup-restore
+     source: core/src/store/fst/backup.rs#backup_item
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--data:#b8dcce;--hot:#f3b8ac;--hotline:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .controls{display:flex;align-items:center;gap:9px;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .track{height:76px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10px;border-right:1px solid #b8ccc6;padding:0 3px;transition:background .18s,opacity .18s}
+  .seg:last-child{border-right:0}
+  .seg.faded{opacity:.28}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px;margin-top:12px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:12px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>FST backup_item：一条词条怎么变成 .fst.bck 的一行</h2>
+<div class="sub">逐步推进：拿写锁 → 建 BufWriter → 打开图 → stream.next() → 写入词+换行 → finish。橙色标出当前步骤。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#728182;font-size:11.5px"></span></div>
+<div class="track" id="track"></div>
+<div class="explain"><div class="title" id="etitle"></div><div class="body" id="ebody"></div><div class="sym" id="esym"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>为什么流式：</b>整个过程不把整张词表读进内存——stream 逐词吐出、BufWriter 逐词写出，count_words 只记个数。大词表备份的空间占用是常数级。</div>
+<script>
+var states=[
+ {t:"拿写锁",b:"graph_access_lock.write() 挡住所有 acquire，备份期间不会有查询touch这张图。",s:"let _access = self.graph_access_lock.write().unwrap();",hi:0},
+ {t:"建目标文件",b:"先 remove_file 旧的 .fst.bck，再 File::create 新文件，包上 BufWriter。重复备份幂等。",s:"File::create(&fst_backup_path) + io::BufWriter",hi:1},
+ {t:"打开 FST",b:"self.open(store_id) 从磁盘加载不可变的 fst::Set；pending 里的增量词此时还不在图里。",s:"let origin_fst = self.open(store_id)?;",hi:2},
+ {t:"逐词遍历",b:"as_stream() 返回 fst::set::Stream；while let Some(word) = stream.next() 一个一个吐词，count_words 累加。",s:"let mut origin_fst_stream = origin_fst.stream();",hi:3},
+ {t:"写入词 + 换行",b:"每个词 write_all(word) 后再 write_all(b\"\\n\")。行分隔文本，无转义、无长度前缀。",s:"writer.write_all(word)?; writer.write_all(b\"\\n\")?;",hi:4},
+ {t:"收尾",b:"BufWriter 随作用域 drop 自动 flush；info 日志记录 count_words。恢复时 BufReader.lines() + SetBuilder 逐行插回。",s:"tracing::info!(\"... {count_words} words\")",hi:5}
+];
+var labels=["写锁","建文件","打开图","stream","写词+换行","收尾"];
+var i=0,track=document.getElementById("track"),dots=document.getElementById("dots");
+function draw(){
+ track.innerHTML=labels.map(function(l,j){return '<div class="seg '+(j===states[i].hi?"hot":(j>states[i].hi?"faded":""))+'"><span class="lbl">'+l+'</span><span class="num">step '+(j+1)+'</span></div>';}).join("");
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(el){el.addEventListener("click",function(){i=+el.dataset.j;draw();});});
+ var s=states[i];document.getElementById("etitle").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("ebody").textContent=s.b;document.getElementById("esym").textContent=s.s;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,ready:true};
+</script>
+</body>
+</html>

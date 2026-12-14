@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>LIST/COUNT 命令分流</title>
+<!-- viz: project=sonic feature=list-count-readonly
+     source: server/src/channel/command.rs#dispatch_list
+     source: server/src/channel/command.rs#dispatch_count
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--search:#bcd9f0;--ingest:#cfe8de;--hot:#f3b8ac;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px;overflow:auto}
+  svg{display:block;width:100%;height:auto}
+  .box{cursor:pointer}.box:hover{filter:brightness(1.05)}
+  .box text{font-size:10.5px;pointer-events:none}.box .sub2{font-size:8.5px;fill:#5d716e}
+  .edge{stroke:#8aa8a2;stroke-width:1.4;fill:none}.elabel{font-size:8.5px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px;font-size:12px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>LIST 与 COUNT 的分流：两种模式、三条 COUNT 数据路径</h2>
+<div class="sub">点节点看细节。蓝色属于 search 模式，绿色属于 ingest 模式；COUNT 按参数个数再分流。</div>
+<div class="controls"><button id="b1">LIST 路径</button><button id="b2" class="primary">COUNT 全路径</button><button id="reset">重置</button></div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><b style="color:#14705a">点一个节点</b> 查看它的职责与数据源。</div>
+<div class="note"><b>关键：</b>LIST 只碰 FST；COUNT 的三条子路径分别碰 KV 倒排、KV 元数据与 FST 文件系统。同名不同参的 COUNT 语义不同。</div>
+<script>
+var ns="http://www.w3.org/2000/svg",W=780,H=350;
+var nodes=[
+ {id:"list",x:15,y:20,w:130,h:48,fill:"#bcd9f0",title:"dispatch_list",sub:"search 模式",detail:"解析 LIMIT/OFFSET meta；list_limit < 1 或 > list_limit_maximum → PolicyReject。默认来自 search_config。"},
+ {id:"lex",x:170,y:20,w:130,h:48,fill:"#bcd9f0",title:"Executor::list",sub:"FST 读锁 + acquire",detail:"let _fst_read_guard = fst_pool.lock_read_access()；acquire(collection,bucket) 后调 list_words(limit,offset)。"},
+ {id:"lw",x:325,y:20,w:130,h:48,fill:"#bcd9f0",title:"list_words",sub:"fst::Set stream",detail:"as_stream().into_strs().skip(offset).take(limit)：字典序惰性分页；非法 UTF-8 会让整个 LIST 失败。"},
+ {id:"cnt",x:15,y:135,w:130,h:48,fill:"#cfe8de",title:"dispatch_count",sub:"ingest 模式",detail:"按参数个数分流：3 参→counto，2 参→legacy_countb（旧词数），1 参→countc。"},
+ {id:"co",x:170,y:105,w:130,h:48,fill:"#cfe8de",title:"counto",sub:"KV 两跳",detail:"OID_TO_IID 解析内部 IID，再 IID_TO_TERMS 取词条列表，返回 terms.len()。持 KV 读锁 + store 读锁。"},
+ {id:"cb",x:170,y:180,w:130,h:48,fill:"#cfe8de",title:"countb / legacy_countb",sub:"对象数 vs 词数",detail:"countb（COUNTB）读 KV META_TO_VALUE(ObjectCount)；legacy_countb（COUNT 两参）读 FST count_words()。"},
+ {id:"cc",x:170,y:255,w:130,h:48,fill:"#cfe8de",title:"countc",sub:"文件系统目录数",detail:"数 collection 目录下有多少桶有 .fst 文件；不打开 store、不读 KV。"},
+ {id:"meta",x:340,y:180,w:160,h:48,fill:"#f0d9a8",title:"get_object_count",sub:"9B 键 + 4B i32",detail:"idx=0,bucket=hash,route=1 的 KV get；count 为负或 > IIDIncr+1 时把修正值 put 回去并返回 fallback。"},
+ {id:"pool",x:540,y:180,w:200,h:48,fill:"#e8b3a6",title:"数据源分界",sub:"FST 图 / KV 倒排 / KV 元数据 / FS",detail:"LIST：FST 图。counto：KV 倒排。countb：KV 元数据。countc：FST 目录。四条路径没有共同入口。"}
+];
+var edges=[
+ {a:"list",b:"lex",label:"commit_pending"},{a:"lex",b:"lw",label:"list_words"},{a:"lw",b:"pool",label:"FST stream"},
+ {a:"cnt",b:"co",label:"3 参"},{a:"cnt",b:"cb",label:"2 参"},{a:"cnt",b:"cc",label:"1 参"},
+ {a:"co",b:"pool",label:"KV 两跳"},{a:"cb",b:"meta",label:"countb"},{a:"meta",b:"pool",label:"KV get"},{a:"cc",b:"pool",label:"目录数"}
+];
+var step=99;
+function c(id){return nodes.filter(function(n){return n.id===id;})[0];}
+function draw(){
+ var svg=document.createElementNS(ns,"svg");svg.setAttribute("viewBox","0 0 "+W+" "+H);
+ edges.forEach(function(e){var A=c(e.a),B=c(e.b);var x1=A.x+A.w,y1=A.y+A.h/2,x2=B.x,y2=B.y+B.h/2;var p=document.createElementNS(ns,"path");p.setAttribute("d","M"+x1+" "+y1+" C "+(x1+25)+" "+y1+" "+(x2-25)+" "+y2+" "+x2+" "+y2);p.setAttribute("class","edge");svg.appendChild(p);var t=document.createElementNS(ns,"text");t.setAttribute("x",(x1+x2)/2-15);t.setAttribute("y",(y1+y2)/2-4);t.setAttribute("class","elabel");t.textContent=e.label;svg.appendChild(t);});
+ nodes.forEach(function(n,idx){var g=document.createElementNS(ns,"g");g.setAttribute("class","box"+(idx>step&&step<99?"":""));var r=document.createElementNS(ns,"rect");r.setAttribute("x",n.x);r.setAttribute("y",n.y);r.setAttribute("width",n.w);r.setAttribute("height",n.h);r.setAttribute("rx",7);r.setAttribute("fill",n.fill);r.setAttribute("stroke","#8aa8a2");g.appendChild(r);var t=document.createElementNS(ns,"text");t.setAttribute("x",n.x+7);t.setAttribute("y",n.y+17);t.textContent=n.title;g.appendChild(t);var s=document.createElementNS(ns,"text");s.setAttribute("x",n.x+7);s.setAttribute("y",n.y+34);s.setAttribute("class","sub2");s.textContent=n.sub;g.appendChild(s);g.addEventListener("click",function(){document.getElementById("detail").innerHTML='<b style="color:#14705a">'+n.title+'</b><div>'+n.detail+'</div>';});svg.appendChild(g);});
+ var cvs=document.getElementById("canvas");cvs.innerHTML="";cvs.appendChild(svg);
+}
+document.getElementById("b1").addEventListener("click",function(){step=2;draw();});
+document.getElementById("b2").addEventListener("click",function(){step=99;draw();});
+document.getElementById("reset").addEventListener("click",function(){step=99;draw();});
+draw();window.__viz={nodes:nodes.length,edges:edges.length,ready:true};
+</script>
+</body>
+</html>

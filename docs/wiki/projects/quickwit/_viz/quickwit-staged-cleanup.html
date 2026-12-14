@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>staged split 清理分支</title>
+<!-- viz: project=quickwit feature=split-state-checkpoint-publish
+     source: quickwit/quickwit-metastore/src/metastore/file_backed/file_backed_index/mod.rs#mark_splits_for_deletion
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>发布失败的清理分支</h2>
+<div class="sub">未推进 checkpoint 的 staged split 会留在 metastore 里但永不进入搜索计划，最终经 MarkedForDeletion 被 GC 回收。</div>
+<svg id="flow" viewBox="0 0 720 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>不变量</b>：状态机单向、位点不回退。失败重试不会造成重复数据——重复发布被 FailedPrecondition 拒绝，位点只随成功发布前进一步。</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:285,y:14,w:150,h:38,text:"split 停在 Staged"},
+  {id:"lock",kind:"dec",x:275,y:82,w:170,h:58,text:"publish_lock 还活着？"},
+  {id:"retry",kind:"box",x:40,y:92,w:170,h:44,text:"流水线终止",sub:"terminate_pipeline"},
+  {id:"pub",kind:"box",x:285,y:170,w:170,h:44,text:"publish_splits",sub:"重试发布"},
+  {id:"ok",kind:"dec",x:285,y:246,w:170,h:58,text:"位点 delta 兼容？"},
+  {id:"marked",kind:"box",x:520,y:256,w:170,h:44,text:"标记 MarkedForDeletion",sub:"mark_splits_for_deletion"},
+  {id:"pubok",kind:"term",x:285,y:340,w:170,h:40,text:"Published + 位点推进"},
+  {id:"gc",kind:"term",x:520,y:350,w:170,h:40,text:"GC 删文件与记录"}
+];
+var EDGES=[
+  {from:"start",to:"lock",label:"",kind:"normal"},
+  {from:"lock",to:"retry",label:"否",kind:"no",curve:34},
+  {from:"lock",to:"pub",label:"是",kind:"yes"},
+  {from:"pub",to:"ok",label:"",kind:"normal"},
+  {from:"ok",to:"pubok",label:"兼容",kind:"yes"},
+  {from:"ok",to:"marked",label:"不兼容/被替换",kind:"no",curve:32},
+  {from:"marked",to:"gc",label:"宽限期后",kind:"normal"}
+];
+var STEPS=[
+  {node:"start",title:"失败后停在 Staged",body:"上传失败或首次发布崩溃后，split 留在 Staged。查询侧只取 Published，所以这批数据完全不可见。",sym:"split_state = SplitState::Staged; publish_timestamp = None"},
+  {node:"lock",title:"检查发布锁",body:"publisher 先 acquire publish_lock。锁已死说明流水线已被终止，放弃发布；否则继续重试。",sym:"publish_lock.acquire().await"},
+  {node:"pub",title:"重试发布",body:"publish_with_retry 在闭包里重建 PublishSplitsRequest，每次重试重读 publish_token，然后调用 metastore.publish_splits。",sym:"publish_with_retry(ctx, \"publish splits\", …)"},
+  {node:"ok",title:"位点兼容性检查",body:"check_compatibility 比较当前位点与 delta 起点。合法且首次发布才能成功；不兼容或已被替换则走清理分支。",sym:"SourceCheckpoint::check_compatibility(&delta)"},
+  {node:"marked",title:"待删与回收",body:"mark_splits_for_deletion 把 staged/published split 标成 MarkedForDeletion。文件仍在，GC 确认无在途引用后才删除。重复摄入不会发生——位点没被推进。",sym:"mark_splits_for_deletion(ids, states, …) → GC"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};
+  if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,
+         mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var curNode=STEPS[cur].node,hotEdge={};
+  EDGES.forEach(function(e,i){if(e.from===curNode)hotEdge[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var g=edgeGeom(a,b,e.curve||0),p=el("path",{d:g.d,"class":"edge"+(hotEdge[i]?" hot":"")});
+    if(e.kind==="normal"&&!hotEdge[i])p.setAttribute("stroke-dasharray","3 3");svg.appendChild(p);
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+
+      (e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;
+      g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));
+      g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,
+        fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

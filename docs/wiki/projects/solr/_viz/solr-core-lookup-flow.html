@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>getCore 查找流程</title>
+<!-- viz: project=solr feature=core-container-multi-core
+     source: solr/core/src/java/org/apache/solr/core/CoreContainer.java#getCore
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>getCore：按名查找的快路径与慢路径</h2>
+<div class="sub">已加载核心直接返回；未加载才检查失败记录与描述符，触发懒加载。</div>
+<svg id="flow" viewBox="0 0 720 440"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:290,y:12,w:140,h:38,text:"getCore(name)"},
+  {id:"fast",kind:"box",x:265,y:78,w:190,h:44,text:"getCoreFromAnyList",sub:"cores map 命中?"},
+  {id:"hit",kind:"term",x:520,y:78,w:170,h:44,text:"open() 并返回"},
+  {id:"fail",kind:"dec",x:265,y:152,w:190,h:52,text:"有 CoreLoadFailure ?"},
+  {id:"desc",kind:"dec",x:265,y:234,w:190,h:52,text:"desc 存在且独立模式 ?"},
+  {id:"pend",kind:"box",x:265,y:316,w:190,h:44,text:"waitAddPendingCoreOps",sub:"串行化加载"},
+  {id:"create",kind:"box",x:520,y:316,w:170,h:44,text:"createFromDescriptor",sub:"core.open()"}
+];
+var EDGES=[
+  {from:"start",to:"fast",label:"",kind:"normal"},
+  {from:"fast",to:"hit",label:"命中",kind:"yes"},
+  {from:"fast",to:"fail",label:"未命中",kind:"no"},
+  {from:"fail",to:"desc",label:"无",kind:"yes"},
+  {from:"desc",to:"pend",label:"是",kind:"yes"},
+  {from:"pend",to:"create",label:"",kind:"normal"}
+];
+var STEPS=[
+  {node:"fast",title:"快路径：查已加载核心",body:"getCoreFromAnyList 在 modifyLock 内查 cores map。命中且 incRefCount=true 时 open() 增加引用计数后直接返回，不碰磁盘或 ZooKeeper。",sym:"solrCores.getCoreFromAnyList(name, true, id)"},
+  {node:"hit",title:"已加载：借用后返回",body:"引用计数保证使用期间核心不会被卸载。调用方用完必须 close() 配对，这是借用语义。",sym:"core.open(); return core"},
+  {node:"fail",title:"未命中：先看失败记录",body:"若该核心之前初始化失败过，直接抛 SolrCoreInitializationException 给客户端，而不是每次请求都重试加载。",sym:"getCoreInitFailures().get(name)"},
+  {node:"desc",title:"检查描述符与模式",body:"desc==null 返回 null；云模式（zkController!=null）也返回 null——云模式核心由集群状态驱动加载，不走这条懒加载路径。",sym:"desc == null || zkSys.getZkController() != null"},
+  {node:"create",title:"串行化后真正加载",body:"waitAddPendingCoreOps 避免并发取核心建出两份；createFromDescriptor 从描述符装载核心并 open()。finally 里移除 pending 标记。",sym:"createFromDescriptor(desc, true, false)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+  return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var cn=STEPS[cur].node;EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;
+    var g=edgeGeom(a,b),hot=e.from===cn||e.to===cn;
+    var p=el("path",{d:g.d,"class":"edge"+(hot?" hot":"")});if(!hot&&e.kind==="normal")p.setAttribute("stroke-dasharray","3 3");svg.appendChild(p);
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+    if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

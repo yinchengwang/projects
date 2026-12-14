@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>首次 acquire 与命中缓存的句柄状态</title>
+<!-- viz: project=sonic feature=store-pool-shared-lock
+     source: core/src/store/generic.rs#proceed_acquire_open
+     source: core/src/store/generic.rs#proceed_acquire_cache
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cold:#f3c3b6;--hot:#cfe8de;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .wrap{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .panel{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px}
+  .panel h3{font-size:12.5px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;justify-content:space-between;border-bottom:1px dashed var(--line);padding:5px 0;font-size:11.5px}
+  .row:last-child{border-bottom:0}
+  .val{font-family:Consolas,monospace;font-weight:600}
+  .cold{color:#8f2f1e}.hot{color:#125e49}
+  .track{display:flex;gap:3px;margin-top:8px}
+  .step{height:5px;flex:1;border-radius:3px;background:#e2eae8;cursor:pointer}
+  .step.done{background:#b8dcce}.step.cur{background:#3ba17f}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:12px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>首次 acquire 与命中缓存：文件句柄与池状态怎么变</h2>
+<div class="sub">点「下一步」或进度条。左侧冷路径第一次真正打开文件，右侧热路径只 clone 一个 Arc。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#728182;font-size:11.5px"></span></div>
+<div class="wrap">
+  <div class="panel"><h3>冷路径：第一次 acquire</h3><div id="cold"></div></div>
+  <div class="panel"><h3>热路径：再次 acquire</h3><div id="hot"></div></div>
+</div>
+<div class="track" id="track"></div>
+<div class="detail" id="detail"></div>
+<div class="note"><b>判据：</b>只有冷路径调用 DB::open 并让磁盘出现 LOCK 文件；热路径的开销是一次 HashMap 读 + last_used 刷新 + Arc::clone。</div>
+<script>
+var states=[
+ {desc:"调用方拿访问锁读守卫，准备进入 acquire；两边都还没算 id。",cold:{id:"未计算",acquire:"未持有",map:"空",open:"未打开",lockfile:"无",last:"—"},hot:{id:"未计算",acquire:"未持有",map:"已有 store",open:"已打开",lockfile:"同一个",last:"刚被写过"}},
+ {desc:"KvStoreId::from_part 算出 id，store_acquire_lock 上锁。",cold:{id:"已算 id",acquire:"已持有",map:"查未命中",open:"未打开",lockfile:"无",last:"—"},hot:{id:"已算 id",acquire:"已持有",map:"查命中",open:"沿用",lockfile:"同一个",last:"上一时刻"}},
+ {desc:"冷路径进入 proceed_acquire_open：DB::open 成功，构造 KvStore 并插入映射。",cold:{id:"已算 id",acquire:"已持有",map:"已插入",open:"DB::open 完成",lockfile:"出现",last:"now"},hot:{id:"已算 id",acquire:"已持有",map:"命中",open:"未调用",lockfile:"同一个",last:"now（刷新）"}},
+ {desc:"acquire 返回 Arc 克隆，store_acquire_lock 释放；executor 用 store 完成查询。",cold:{id:"已算 id",acquire:"已释放",map:"已缓存",open:"使用中",lockfile:"存在",last:"now"},hot:{id:"已算 id",acquire:"已释放",map:"已缓存",open:"复用中",lockfile:"同一个",last:"now（刷新）"}},
+ {desc:"读守卫随函数返回 drop。janitor 扫描：热路径刷新过 last_used，因此该 store 不会被淘汰。",cold:{id:"—",acquire:"已释放",map:"保留",open:"引用归零后关闭",lockfile:"Arc 全释放时消失",last:"未刷新"},hot:{id:"—",acquire:"已释放",map:"保留",open:"仍打开",lockfile:"存在",last:"刚刷新"}}
+];
+var i=0,cold=document.getElementById("cold"),hot=document.getElementById("hot"),detail=document.getElementById("detail"),track=document.getElementById("track");
+var keys=[["id","池 id"],["acquire","acquire 锁"],["map","pool 映射"],["open","打开文件"],["lockfile","LOCK 文件"],["last","last_used"]];
+function render(st,el){el.innerHTML=keys.map(function(k){var v=st[k[0]];var cls=/未|空|无|—/.test(v)?"cold":"hot";return '<div class="row"><span>'+k[1]+'</span><span class="val '+cls+'">'+v+'</span></div>';}).join("");}
+function draw(){var s=states[i];render(s.cold,cold);render(s.hot,hot);detail.innerHTML='<b style="color:#14705a">步骤 '+(i+1)+'/'+states.length+'</b> —— '+s.desc;document.getElementById("stepno").textContent=(i+1)+" / "+states.length;track.innerHTML=states.map(function(_,j){return '<div class="step '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");Array.prototype.forEach.call(track.children,function(el){el.addEventListener("click",function(){i=+el.dataset.j;draw();});});}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,ready:true};
+</script>
+</body>
+</html>

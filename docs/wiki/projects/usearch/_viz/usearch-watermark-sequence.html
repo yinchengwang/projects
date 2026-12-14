@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>usearch 读者快照与水印推进时序</title>
+<!-- viz: project=usearch feature=visibility-watermark
+     source: include/usearch/dense/ram_index.hpp#size
+     kind: sequence-diagram
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}.num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>读者取快照 × 插入者推水印</h2>
+<div class="sub">读者先读水印再走图，插入者后写邻居再推水印——读到的是某个一致切面。</div>
+<svg id="seq" viewBox="0 0 720 360">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/></marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">读者拿到的旧水印值不会自动更新；<b>refresh()</b> 或下一次 <b>size()</b> 才看到新切面。</div>
+<script>
+var ACTORS=[{id:"reader",label:"读者"},{id:"wm",label:"水印字"},{id:"writer",label:"插入者"},{id:"keyed",label:"键表"}];
+var MSGS=[
+  {from:"reader",to:"wm",label:"size() acquire 加载",kind:"fwd",step:0},
+  {from:"wm",to:"reader",label:"返回 8（快照）",kind:"back",step:0},
+  {from:"reader",to:"reader",label:"游走 0–7，查键带 visible=8",kind:"self",step:0},
+  {from:"writer",to:"writer",label:"wire_ 写邻居与向量",kind:"self",step:1},
+  {from:"writer",to:"keyed",label:"publish 填键",kind:"fwd",step:1},
+  {from:"writer",to:"wm",label:"store(11, release)",kind:"fwd",step:2},
+  {from:"reader",to:"wm",label:"再次 size() → 11（新切面）",kind:"back",step:2}
+];
+var STEPS=[
+  {title:"① 读者取快照",body:"size() 一次 acquire 加载拿到水印 8。之后这次查询的所有游走与键查询都用这个 8，不受并发插入影响。",sym:"size() → 8"},
+  {title:"② 插入者先写后发",body:"插入者在接线阶段改邻居与向量、填键表，但水印仍是 8。读者此刻看到的仍是 0–7 的旧切面。",sym:"wire_(...) · keyed_.publish(range)"},
+  {title:"③ 一次 release 推水印",body:"轮次到来后一次 release store 把水印推到 11。读者再次加载才看到新切面；已持有旧值的调用方继续用旧切面。",sym:"store(11, memory_order_release)"}
+];
+var X0=85,DX=185,TOP=16,ACTOR_H=34,Y0=76,DY=40;
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function ax(i){return X0+i*DX;}
+function render(){
+  var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+  var H=Y0+MSGS.length*DY+44;svg.setAttribute("viewBox","0 0 720 "+H);
+  var rows=MSGS.map(function(m,i){return{m:m,y:Y0+i*DY,i:i};}).filter(function(r){return r.m.step===cur;});
+  rows.forEach(function(r){svg.appendChild(el("rect",{x:26,y:r.y-18,width:668,height:36,"class":"focus-band"}));});
+  ACTORS.forEach(function(a,i){svg.appendChild(el("line",{x1:ax(i),y1:TOP+ACTOR_H,x2:ax(i),y2:H-20,"class":"life"}));});
+  ACTORS.forEach(function(a,i){
+    var x=ax(i),w=124,inv=rows.some(function(r){return r.m.from===a.id||r.m.to===a.id;});
+    var g=el("g",{"class":"actor"+(rows.length&&!inv?" dim":"")});
+    g.appendChild(el("rect",{x:x-w/2,y:TOP,width:w,height:ACTOR_H}));
+    g.appendChild(el("text",{x:x,y:TOP+22,"text-anchor":"middle"},a.label));svg.appendChild(g);
+  });
+  MSGS.forEach(function(m,i){
+    var y=Y0+i*DY,ia=ACTORS.findIndex(function(a){return a.id===m.from;}),ib=ACTORS.findIndex(function(a){return a.id===m.to;}),hot=m.step===cur;
+    if(m.kind==="self"){
+      var x=ax(ia);svg.appendChild(el("path",{d:"M"+x+","+(y-10)+" h40 v20 h-40","class":"msg"+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:x+47,y:y+2,"class":"msg-lab"},m.label));
+    }else{
+      var xa=ax(ia),xb=ax(ib),back=m.kind==="back";
+      svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":"msg"+(back?" back":"")+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:(xa+xb)/2,y:y-6,"text-anchor":"middle","class":"msg-lab"+(back?" back":"")},m.label));
+    }
+    var dx=m.kind==="back"?ax(ib)+22:ax(ia)+22;
+    svg.appendChild(el("circle",{cx:dx,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:dx,y:y+3.5,"text-anchor":"middle","class":"num"},String(i+1)));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

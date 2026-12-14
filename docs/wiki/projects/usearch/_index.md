@@ -53,6 +53,8 @@ refs:
 - **v2 新增**：[`f02-best-first-walk.md`](f02-best-first-walk.md) —— best-first 图游走：results 升序缓冲与 frontier 距离堆双容器、按距离展开与提前停止判据
 - **v2 新增**：[`f03-landmark-seeding.md`](f03-landmark-seeding.md) —— 随机起点、landmark 提示优先与 frontier 饥饿重开（visited 不清零）
 - **v2 新增**：[`f04-neighbor-selector.md`](f04-neighbor-selector.md) —— keep_closest_t 最近优先与 keep_diverse_t 相对邻域剪枝、长边保留与补边
+- **v2 新增**：[`f05-batch-transaction.md`](f05-batch-transaction.md) —— insert 批量事务：一次发放整段 ID、逐条接线不发布、按序等轮后一次水印推整批可见
+- **v2 新增**：[`f06-visibility-watermark.md`](f06-visibility-watermark.md) —— 可见性水印：size 一次原子加载即切面，游走与键表共用同一边界
 
 ## 关键取舍
 

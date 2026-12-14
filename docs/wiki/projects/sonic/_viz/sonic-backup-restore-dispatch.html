@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>backup/restore 分派路径</title>
+<!-- viz: project=sonic feature=kv-fst-backup-restore
+     source: server/src/channel/command.rs#dispatch_trigger
+     source: core/src/store/kv/backup.rs#backup
+     source: core/src/store/fst/backup.rs#backup
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--kv:#cfe8de;--fst:#bcd9f0;--err:#f3c3b6;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;margin-bottom:10px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:10px;overflow:auto}
+  svg{display:block;width:100%;height:auto}
+  .box{cursor:pointer}.box:hover{filter:brightness(1.05)}
+  .box.dim{opacity:.25}
+  .box text{font-size:11px;pointer-events:none}
+  .box .sub2{font-size:9px;fill:#5d716e}
+  .edge{stroke:#8aa8a2;stroke-width:1.5;fill:none}
+  .edge.dim{opacity:.15}
+  .edge.hot{stroke:#d0604f;stroke-width:2.5}
+  .elabel{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px;font-size:12px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>TRIGGER backup/restore 的分派路径</h2>
+<div class="sub">切换 backup / restore 分支，逐步点亮路径。&& 短路意味着 KV 先跑，失败则 FST 不执行。</div>
+<div class="controls"><button id="modeB" class="primary">backup 分支</button><button id="modeR">restore 分支</button><button id="reset">重置</button></div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><b style="color:#14705a">当前：backup</b> —— 点节点或切换分支查看细节。</div>
+<div class="note"><b>关键点：</b>一条控制命令拆成两次独立调用；两个子目录常量写死为 kv / fst；任一侧失败都只回 InternalError，没有跨存储事务。</div>
+<script>
+var ns="http://www.w3.org/2000/svg",W=760,H=330;
+var nodes=[
+ {id:"cmd",x:20,y:140,w:120,h:46,fill:"#f0d9a8",title:"dispatch_trigger",sub:"解析动作+路径",detail:"CONTROL_TRIGGER_ACTIONS: consolidate / backup / restore；backup/restore 只接受 (Some(path), None)"},
+ {id:"kv",x:180,y:40,w:150,h:50,fill:"#cfe8de",title:"kv_pool.backup/restore",sub:"path/kv",detail:"BACKUP_KV_PATH = \"kv\"；先执行。dump_action 遍历 collection 目录"},
+ {id:"kvi",x:370,y:40,w:160,h:50,fill:"#cfe8de",title:"KV backup_item/restore_item",sub:"RocksDB engine",detail:"备份：复用池中 store 时 create_new_backup_flush；恢复：close → 删旧库 → restore_from_latest_backup"},
+ {id:"and",x:560,y:140,w:80,h:46,fill:"#f0d9a8",title:"&&",sub:"短路与",detail:"KV 先跑；KV 失败则 FST 根本不执行。两次调用都 Ok 才回 Ok(vec![Ok])"},
+ {id:"fst",x:180,y:225,w:150,h:50,fill:"#bcd9f0",title:"fst_pool.backup/restore",sub:"path/fst",detail:"BACKUP_FST_PATH = \"fst\"；KV 成功后才执行。dump_action 两层目录遍历 + strip_suffix(\".fst\")"},
+ {id:"fsti",x:370,y:225,w:160,h:50,fill:"#bcd9f0",title:"FST backup_item/restore_item",sub:"逐词文本流",detail:"备份：as_stream() 逐词写 .fst.bck；恢复：BufReader.lines() + SetBuilder::insert 重建 .fst"},
+ {id:"ok",x:660,y:140,w:80,h:46,fill:"#cfe8de",title:"响应",sub:"Ok / InternalError",detail:"两侧都 Ok 回 Ok；任一侧失败回 InternalError，不做回滚"}
+];
+var edges=[
+ {a:"cmd",b:"kv",label:"backup/restore"},{a:"cmd",b:"fst",label:"backup/restore（&& 之后）"},
+ {a:"kv",b:"kvi",label:"dump_action"},{a:"fst",b:"fsti",label:"dump_action"},
+ {a:"kvi",b:"and",label:"Result"},{a:"fsti",b:"and",label:"Result"},{a:"and",b:"ok",label:"&&"}
+];
+var mode="backup",step=0;
+function c(id){return nodes.filter(function(n){return n.id===id;})[0];}
+function draw(){
+ var svg=document.createElementNS(ns,"svg");svg.setAttribute("viewBox","0 0 "+W+" "+H);
+ edges.forEach(function(e){
+  var A=c(e.a),B=c(e.b);
+  var x1=A.x+A.w,y1=A.y+A.h/2,x2=B.x,y2=B.y+B.h/2;
+  var p=document.createElementNS(ns,"path");p.setAttribute("d","M"+x1+" "+y1+" C "+(x1+25)+" "+y1+" "+(x2-25)+" "+y2+" "+x2+" "+y2);p.setAttribute("class","edge");svg.appendChild(p);
+  var t=document.createElementNS(ns,"text");t.setAttribute("x",(x1+x2)/2-18);t.setAttribute("y",(y1+y2)/2-4);t.setAttribute("class","elabel");t.textContent=e.label;svg.appendChild(t);
+ });
+ nodes.forEach(function(n,idx){
+  var g=document.createElementNS(ns,"g");g.setAttribute("class","box"+(idx>step?" dim":""));
+  var r=document.createElementNS(ns,"rect");r.setAttribute("x",n.x);r.setAttribute("y",n.y);r.setAttribute("width",n.w);r.setAttribute("height",n.h);r.setAttribute("rx",7);r.setAttribute("fill",n.fill);r.setAttribute("stroke","#8aa8a2");g.appendChild(r);
+  var t=document.createElementNS(ns,"text");t.setAttribute("x",n.x+8);t.setAttribute("y",n.y+18);t.textContent=n.title;g.appendChild(t);
+  var s=document.createElementNS(ns,"text");s.setAttribute("x",n.x+8);s.setAttribute("y",n.y+35);s.setAttribute("class","sub2");s.textContent=n.sub;g.appendChild(s);
+  g.addEventListener("click",function(){document.getElementById("detail").innerHTML='<b style="color:#14705a">'+n.title+'</b><div>'+n.detail+'</div>';});
+  svg.appendChild(g);
+ });
+ var cvs=document.getElementById("canvas");cvs.innerHTML="";cvs.appendChild(svg);
+}
+document.getElementById("modeB").addEventListener("click",function(){mode="backup";step=6;draw();});
+document.getElementById("modeR").addEventListener("click",function(){mode="restore";step=6;draw();});
+document.getElementById("reset").addEventListener("click",function(){step=0;draw();});
+draw();window.__viz={nodes:nodes.length,edges:edges.length,ready:true};
+</script>
+</body>
+</html>

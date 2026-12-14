@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>对象计数的 9 字节元数据键</title>
+<!-- viz: project=sonic feature=list-count-readonly
+     source: core/src/store/kv/keys.rs#meta_to_value
+     source: core/src/store/kv/mod.rs#get_object_count
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--idx:#f0d9a8;--bucket:#cfe8de;--route:#bcd9f0;--val:#e8b3a6;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;margin-bottom:11px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .byte-row{display:flex;gap:2px;margin:8px 0}
+  .byte{width:52px;height:56px;border-radius:6px;display:flex;flex-direction:column;justify-content:center;align-items:center;font-family:Consolas,monospace;font-size:11px;cursor:pointer;border:1px solid var(--line)}
+  .byte .big{font-size:14px;font-weight:700}.byte .small{font-size:8.5px;color:#5d716e}
+  .byte.idx{background:var(--idx)}.byte.bucket{background:var(--bucket)}.byte.route{background:var(--route)}.byte.val{background:var(--val)}
+  .byte.hot{box-shadow:inset 0 0 0 2px #d0604f}
+  .group{display:flex;gap:2px;align-items:center;margin-top:4px;font-size:10px;color:#728182}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px;font-size:12px;line-height:1.7;margin-top:10px}
+  .detail b.k{color:#14705a}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>get_object_count：9 字节键 + 4 字节 i32 值</h2>
+<div class="sub">点字节格看含义。切换下面四个步骤，看一次 COUNTB 如何构造键、读值、判脏、可能写回。</div>
+<div class="controls"><button id="s0" class="primary">键布局</button><button id="s1">读 4 字节</button><button id="s2">判脏修复</button><button id="s3">返回值</button></div>
+<div class="byte-row" id="keyrow"></div>
+<div class="group" style="margin-left:4px"><span style="width:52px;text-align:center">idx 1B</span><span style="width:210px;text-align:center">bucket 4B（小端）</span><span style="width:210px;text-align:center">route 4B（小端）</span></div>
+<div class="byte-row" id="valrow" style="margin-top:18px"></div>
+<div class="group" style="margin-left:4px"><span style="width:210px;text-align:center">value：4 字节 i32（小端）</span></div>
+<div class="detail" id="detail"><b class="k">点字节格</b> 看它在 COUNT 路径里的作用。</div>
+<div class="note"><b>公式：</b>META_TO_VALUE(ObjectCount) → idx=0、bucket=hash(bucket)、route=1。健康读是 O(1)；count 为负或超过 IIDIncr+1 时把修正值 put 回去（v1.10.0 兼容修复）。</div>
+<script>
+var keyBytes=[
+ {v:"0",t:"idx=0",c:"idx",d:"META_TO_VALUE 常量值 0 —— 元数据路由。另四种 idx（1..4）分别是 TERM_TO_IIDS、OID_TO_IID、IID_TO_OID、IID_TO_TERMS。"},
+ {v:"b0",t:"hash[0]",c:"bucket",d:"bucket.into_compact() 的 u32 小端第 1 字节。StoreItemPart 借来的字符串在这里变成 4 字节哈希。"},
+ {v:"b1",t:"hash[1]",c:"bucket",d:"bucket 哈希第 2 字节。"},{v:"b2",t:"hash[2]",c:"bucket",d:"bucket 哈希第 3 字节。"},{v:"b3",t:"hash[3]",c:"bucket",d:"bucket 哈希第 4 字节。"},
+ {v:"1",t:"route=1",c:"route",d:"StoreMetaKey::ObjectCount.as_u32() = 1。另一个元数据 IIDIncr 的 route 是 0。"},
+ {v:"0",t:"r[1]",c:"route",d:"route u32 小端高位补零。"},{v:"0",t:"r[2]",c:"route",d:"route u32 小端高位补零。"},{v:"0",t:"r[3]",c:"route",d:"route u32 小端高位补零。"}
+];
+var valBytes=[{v:"3",t:"i32[0]",c:"val",d:"示例健康值 3：小端解出 i32=3。"},{v:"0",t:"i32[1]",c:"val",d:"高位字节。"},{v:"0",t:"i32[2]",c:"val",d:"高位字节。"},{v:"0",t:"i32[3]",c:"val",d:"高位字节。"}];
+var steps=[
+ {name:"键布局",hot:0,desc:"KvStoreKey::meta_to_value 用 idx=0、bucket 哈希、route=1 构造 9 字节键。WARN 注释要求这些数字永不改动——它们是持久化格式。"},
+ {name:"读 4 字节",hot:1,desc:"database.get(&store_key) 拿到 4 字节值，i32::from_le_bytes 解成有符号计数。上限被 i32 钳在 u32::MAX/2。"},
+ {name:"判脏修复",hot:2,desc:"先算 fallback：读 IIDIncr 再加一。若 count < 0 或 count as u32 > fallback，把 fallback 写回该键——v1.10.0 的无符号存储 bug 会在这里自愈。"},
+ {name:"返回值",hot:3,desc:"健康时直接返回 count；脏时返回 fallback；键不存在时也返回 fallback（兼容旧版本迁移）。一次只读 COUNT 可能触发一次 put。"}
+];
+var cur=0;
+function draw(){
+ document.getElementById("keyrow").innerHTML=keyBytes.map(function(b,j){return '<div class="byte '+b.c+'" data-d="'+b.d+'"><span class="big">'+b.v+'</span><span class="small">'+b.t+'</span></div>';}).join("");
+ document.getElementById("valrow").innerHTML=valBytes.map(function(b,j){return '<div class="byte '+b.c+'" data-d="'+b.d+'"><span class="big">'+b.v+'</span><span class="small">'+b.t+'</span></div>';}).join("");
+ document.querySelectorAll(".byte").forEach(function(el){el.addEventListener("click",function(){document.getElementById("detail").innerHTML='<b class="k">'+el.querySelector(".small").textContent+'</b><div>'+el.dataset.d+'</div>';});});
+ var s=steps[cur];document.getElementById("detail").innerHTML='<b class="k">步骤 '+(cur+1)+'：'+s.name+'</b><div>'+s.desc+'</div>';
+ Array.prototype.forEach.call(document.querySelectorAll("button"),function(b,i){b.className=i===cur?"primary":"";});
+}
+["s0","s1","s2","s3"].forEach(function(id,j){document.getElementById(id).addEventListener("click",function(){cur=j;draw();});});
+draw();window.__viz={keyBytes:keyBytes.length,valBytes:valBytes.length,steps:steps.length,ready:true};
+</script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DocId 映射表</title>
+<!-- viz: project=tantivy feature=merge-docid-remap
+     source: src/indexer/doc_id_mapping.rs#SegmentDocIdMapping
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--cell:#eef4f2;--cell-line:#c9dcd6;--live:#d8ecdf;--live-line:#4f9d78;--dead:#f6d8cf;--dead-line:#d0604f;--hot:#f3b8ac;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+table{border-collapse:collapse;width:100%;font-size:11px}
+th,td{border:1px solid var(--cell-line);padding:7px 6px;text-align:center}
+th{background:#e7efec;color:#123f39;font-weight:600}
+td.src{background:var(--paper);font-family:Consolas,monospace;font-size:10.5px}
+td.live{background:var(--live);border-color:var(--live-line)}
+td.dead{background:var(--dead);border-color:var(--dead-line)}
+td.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+.caption{margin-top:9px;font-size:11px;color:var(--muted)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>旧 (段号, DocId) → 新 DocId 映射表</h2>
+<div class="sub">seg_A 的 DocId=1 已删，不进映射；存活文档按顺序拿到 0..3 的连续新编号。</div>
+<div id="grid"></div>
+<div class="caption">绿色 = 映射成功；红色 = 已删、不映射。表下标即新 DocId。</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">判据：<code>new_doc_id_to_old_doc_addr</code> 按下标 = 新 DocId；<code>doc_ids_alive()</code> 只遍历存活文档。</div>
+<script>
+var STEPS=[
+{title:"待合并的两段",body:"seg_A 的 DocId 0,1,2 中 1 已删（alive 位图 101）；seg_B 的 0,1 都活着。两段编号各自从 0 开始。",sym:"MergeCandidate { seg_A, seg_B }",cuts:0},
+{title:"枚举存活文档",body:"get_doc_id_from_concatenated_data 按段序调用 doc_ids_alive：seg_A 的 1 被跳过，得到四个存活地址。",sym:"reader.doc_ids_alive()",cuts:1},
+{title:"分配新 DocId",body:"按遍历顺序把新 DocId 0,1,2,3 分配给 [(0,0),(0,2),(1,0),(1,1)]；被删的 (0,1) 没有新编号。",sym:"new_doc_id_to_old_doc_addr[index] = DocAddress",cuts:2},
+{title:"建反向表并交给插件",body:"DocIdMapping::new_permutation 校验一一对应并建 old→new 反表，倒排、列存、行存共用这张表重写数据。",sym:"DocIdMapping::new_permutation → plugin.merge",cuts:3}
+];
+var data=[
+{src:"seg_A / 0",newid:"0",dead:false},{src:"seg_A / 1",newid:"—",dead:true},{src:"seg_A / 2",newid:"1",dead:false},
+{src:"seg_B / 0",newid:"2",dead:false},{src:"seg_B / 1",newid:"3",dead:false}
+];
+var index=0,grid=document.getElementById("grid"),explain=document.getElementById("explain");
+function render(){var s=STEPS[index];var h='<table><tr><th>旧地址 (段号, DocId)</th><th>存活</th><th>新 DocId</th></tr>';
+data.forEach(function(r,i){var show=(s.cuts>=1||!r.dead);var val=(s.cuts>=2?r.newid:(s.cuts>=1?'待分配':'?'));var cls=r.dead?"dead":"live";var hot=(s.cuts===2&&!r.dead)?" hot":"";
+h+='<tr><td class="src">'+r.src+'</td><td class="'+(r.dead?'dead':'live')+'">'+(r.dead?'0（已删）':'1')+'</td><td class="'+(r.dead?'dead':cls)+hot+'">'+(show?val:'—')+'</td></tr>';});
+h+='</table>';grid.innerHTML=h;
+explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+document.getElementById("cur").textContent=String(index+1);document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+render();window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>

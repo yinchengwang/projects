@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>store 池的 acquire 路径</title>
+<!-- viz: project=sonic feature=store-pool-shared-lock
+     source: core/src/store/kv/pool.rs#acquire
+     source: core/src/store/generic.rs#proceed_acquire_cache
+     source: core/src/store/fst/pool.rs#from_parts
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:340px}
+  svg{display:block;width:100%;height:auto}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.05)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.6;fill:none;transition:stroke .15s}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.6}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>acquire 路径：id 到 store 的两层映射与两组锁</h2>
+<div class="sub">点节点看细节。绿色节点属于 KV 池，蓝色节点属于 FST 池；橙线是当前高亮的调用边。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="note"><b>读图顺序：</b>调用方 → pool.acquire → id → acquire 锁 → 映射 → store。注意访问锁（access_lock）不在 acquire 内部，而是由 executor 在入口处拿。零外链、纯内联 SVG。</div>
+<script>
+var W=760,H=330;
+var NODES=[
+  {id:"caller",label:"executor",sub:"先拿访问锁",x:20,y:135,w:120,h:48,color:"#f0d9a8",
+    detail:{title:"executor 层",meta:"search.rs / list.rs / count.rs",lines:["入口先 lock_read_access() 或 lock_write_access()","守卫用 _guard 绑到栈上，覆盖整个函数体","访问锁不在 acquire 内部"]}},
+  {id:"kvacq",label:"KvStorePool::acquire",sub:"create_if_missing",x:180,y:40,w:160,h:50,color:"#cfe8de",
+    detail:{title:"KV acquire",meta:"core/src/store/kv/pool.rs#acquire",lines:["参数：collection + create_if_missing + write_guard + override_options","先 store_acquire_lock.lock()","再查 pool 映射"]}},
+  {id:"fstacq",label:"FstStorePool::acquire",sub:"collection+bucket",x:180,y:220,w:160,h:50,color:"#bcd9f0",
+    detail:{title:"FST acquire",meta:"core/src/store/fst/pool.rs#acquire",lines:["FstStoreId::from_parts(collection,bucket)","命中后先 drop(graph_pool_read) 再重建","图不可变，增量在 pending 集合"]}},
+  {id:"id",label:"KvStoreId / FstStoreId",sub:"哈希成固定 id",x:380,y:40,w:150,h:50,color:"#e6e6f5",
+    detail:{title:"池 id",meta:"from_atom / from_parts",lines:["KV：每 collection 一个 id（9 字节键里 bucket 只是前缀）","FST：每 collection+bucket 一个 id","id 是 HashMap 的键"]}},
+  {id:"lock",label:"acquire Mutex",sub:"串行首次打开",x:380,y:135,w:150,h:50,color:"#f0d9a8",
+    detail:{title:"store_acquire_lock / graph_acquire_lock",meta:"Mutex<()>",lines:["检查—打开—插入整段串行","杜绝同一 id 双重打开与覆盖孤儿 Arc","热查询命中也要短暂争它"]}},
+  {id:"map",label:"pool RwLock<HashMap>",sub:"id → Arc<store>",x:380,y:220,w:150,h:50,color:"#b8dcce",
+    detail:{title:"池映射",meta:"pool / graph_pool",lines:["短临界区：查/插/删时拿读写守卫","缓存命中刷 last_used（proceed_acquire_cache）","janitor 按 last_used 淘汰"]}},
+  {id:"store",label:"打开的 store",sub:"RocksDB / FST Set",x:580,y:135,w:150,h:50,color:"#e8b3a6",
+    detail:{title:"store 实例",meta:"KvStore / FstStore",lines:["KV：DB::open + 自己的 lock: RwLock<()>","FST：fst::Set + pending.push/pop","返回 Arc 克隆给调用方"]}}
+];
+var EDGES=[
+  {a:"caller",b:"kvacq",label:"lock_read_access",hot:false},
+  {a:"caller",b:"fstacq",label:"lock_read_access",hot:false},
+  {a:"kvacq",b:"id",label:"from_part",hot:true},
+  {a:"fstacq",b:"id",label:"from_parts",hot:false},
+  {a:"id",b:"lock",label:"Mutex",hot:false},
+  {a:"lock",b:"map",label:"read/write guard",hot:true},
+  {a:"map",b:"store",label:"Arc clone",hot:false}
+];
+function c(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];}
+function draw(){
+  var ns="http://www.w3.org/2000/svg";
+  var svg=document.createElementNS(ns,"svg");svg.setAttribute("viewBox","0 0 "+W+" "+H);
+  EDGES.forEach(function(e){
+    var A=c(e.a),B=c(e.b);var x1=A.x+A.w,y1=A.y+A.h/2,x2=B.x,y2=B.y+B.h/2;
+    var p=document.createElementNS(ns,"path");p.setAttribute("d","M"+x1+" "+y1+" C "+(x1+30)+" "+y1+" "+(x2-30)+" "+y2+" "+x2+" "+y2);
+    p.setAttribute("class","edge-line"+(e.hot?" hot":""));p.setAttribute("data-edge",e.a+"-"+e.b);svg.appendChild(p);
+    var t=document.createElementNS(ns,"text");t.setAttribute("x",(x1+x2)/2-12);t.setAttribute("y",(y1+y2)/2-5);
+    t.setAttribute("class","edge-label");t.textContent=e.label;svg.appendChild(t);
+  });
+  NODES.forEach(function(n){
+    var g=document.createElementNS(ns,"g");
+    var r=document.createElementNS(ns,"rect");r.setAttribute("x",n.x);r.setAttribute("y",n.y);
+    r.setAttribute("width",n.w);r.setAttribute("height",n.h);r.setAttribute("rx",7);
+    r.setAttribute("fill",n.color);r.setAttribute("stroke","#8aa8a2");r.setAttribute("class","node-rect");
+    g.appendChild(r);
+    var l=document.createElementNS(ns,"text");l.setAttribute("x",n.x+8);l.setAttribute("y",n.y+19);l.setAttribute("class","node-label");l.textContent=n.label;g.appendChild(l);
+    var s=document.createElementNS(ns,"text");s.setAttribute("x",n.x+8);s.setAttribute("y",n.y+36);s.setAttribute("class","node-sub");s.textContent=n.sub;g.appendChild(s);
+    g.addEventListener("click",function(){show(n);EDGES.forEach(function(e){var p=svg.querySelector('[data-edge="'+e.a+'-'+e.b+'"]');if(p)p.setAttribute("class","edge-line"+((e.a===n.id||e.b===n.id)?" hot":""));});});
+    svg.appendChild(g);
+  });
+  document.getElementById("canvas").appendChild(svg);
+}
+function show(n){var d=document.getElementById("detail");d.innerHTML='<span class="k">'+n.detail.title+'</span><div class="meta">'+n.detail.meta+'</div><ul>'+n.detail.lines.map(function(x){return '<li>'+x+'</li>';}).join('')+'</ul>';}
+draw();window.__viz={nodes:NODES.length,edges:EDGES.length,ready:true};
+</script>
+</body>
+</html>

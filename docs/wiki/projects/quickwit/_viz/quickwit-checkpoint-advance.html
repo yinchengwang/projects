@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>checkpoint 推进步骤</title>
+<!-- viz: project=quickwit feature=checkpoint-position-record
+     source: quickwit/quickwit-metastore/src/checkpoint.rs#try_apply_delta
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .seg.done{background:var(--slot)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:var(--slot)}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>一次成功写盘后的位点推进</h2>
+<div class="sub">每步点亮一个环节。橙色是刚完成的动作。只有通过兼容性校验，终点才会写入。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>关键</b>：check_compatibility 先对全部分区做三分比较，全通过才 try_apply_delta 写终点。任一分区不兼容则全部不写。</div>
+<script>
+var SEGS=[
+  {lbl:"读回位点",num:"fetch_checkpoint"},
+  {lbl:"记录增量",num:"record_partition_delta"},
+  {lbl:"发布携带",num:"checkpoint_delta_opt"},
+  {lbl:"兼容校验",num:"check_compatibility"},
+  {lbl:"写入终点",num:"try_apply_delta"}
+];
+var STEPS=[
+  {title:"1 · 重启读回位点",body:"SourceRuntime::fetch_checkpoint 从 metastore 拉索引元数据，source_checkpoint(source_id) 取回该 source 的 SourceCheckpoint。分区 p 的位点是 10。",sym:"fetch_checkpoint() → SourceCheckpoint(p: 10)",hot:0},
+  {title:"2 · 读批次记录增量",body:"读消息 11–15 时 record_partition_delta(p, offset(10), offset(15)) 记下 (10,15] 区间。delta 与 5 条文档同批进 RawDocBatch。",sym:"record_partition_delta(p, from, to)",hot:1},
+  {title:"3 · 随 split 发布携带",body:"indexer 累积增量形成 IndexCheckpointDelta，publisher 序列化后放进 PublishSplitsRequest。位点始终与 split 绑定，从不单独提交。",sym:"index_checkpoint_delta_json_opt",hot:2},
+  {title:"4 · 兼容性三分比较",body:"metastore 比较当前位点 10 与 delta 起点 10：相等兼容。若 delta 起点早于当前位点则拒绝，整次发布失败。",sym:"check_compatibility(&delta)",hot:3},
+  {title:"5 · 写入终点并落盘",body:"校验通过后 try_apply_delta 把 to=15 写进 SourceCheckpoint.per_partition[p]，与 split 状态变更在同一次 mutate 落盘。重启后从 15 续读。",sym:"per_partition.insert(p, 15)",hot:4}
+];
+var cur=0,track=document.getElementById("track"),dots=document.getElementById("dots");
+function render(){
+  track.innerHTML=SEGS.map(function(s,i){
+    return '<div class="seg '+(i<cur?"done":i===cur?"hot":"")+'"><span class="lbl">'+s.lbl+'</span><span class="num">'+s.num+'</span></div>';}).join("");
+  dots.innerHTML=SEGS.map(function(_,i){return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'"></div>';}).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={segments:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

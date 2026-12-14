@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>split 三态跃迁</title>
+<!-- viz: project=quickwit feature=split-state-checkpoint-publish
+     source: quickwit/quickwit-metastore/src/split_metadata.rs#SplitState
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .rec{display:flex;flex-wrap:wrap;gap:5px;border:1px solid var(--cell-line);border-radius:5px;
+       overflow:hidden;background:#fff;padding:5px}
+  .fld{border:1px solid var(--cell-line);border-radius:4px;padding:4px 6px;font:10px/1.4 Consolas,monospace;
+       color:#3d5a55;background:#fff;white-space:nowrap}
+  .fld.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .fld.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .fld.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}
+  .fld.meta{background:#eaf1ff;border-color:#b7cbee;color:#2d4e8a}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.meta{background:#eaf1ff;border-color:#b7cbee}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Split 三态跃迁：改的是记录，不是文件</h2>
+<div class="sub">左右并排看 metastore 里那条 split 记录。蓝色是永不变的元数据，红色是被跃迁改写的字段。</div>
+
+<div class="pair">
+  <div class="panel"><h3>跃迁前</h3><div class="when" id="beforeWhen"></div><div class="rec" id="before"></div></div>
+  <div class="panel"><h3>跃迁后</h3><div class="when" id="afterWhen"></div><div class="rec" id="after"></div></div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span><span><i class="sw chg"></i>被改写的字段</span>
+  <span><i class="sw meta"></i>不可变元数据 SplitMetadata</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：每一步正文文件（.split）的字节完全没动。变的只有 split_state、update_timestamp、publish_timestamp 三个外壳字段。</div>
+
+<script>
+var META = [
+  {k:"split_id",v:"split-01",cls:"meta"},
+  {k:"num_docs",v:"200",cls:"meta"},
+  {k:"footer_offsets",v:"[8192,9216)",cls:"meta"}
+];
+var STEPS = [
+  { title:"stage：登记一条不可见记录",
+    before:[{k:"(记录不存在)",v:"—",cls:"del"},{k:"footer_offsets",v:"[8192,9216)",cls:"meta"}],
+    after:[{k:"split_state",v:"Staged",cls:"chg"},{k:"update_timestamp",v:"1700000000",cls:"chg"},
+           {k:"publish_timestamp",v:"None",cls:"chg"},{k:"split_id",v:"split-01",cls:"meta"}],
+    body:"uploader 先 stage 再上传。metastore 里出现一条 Staged 记录，publish_timestamp 为 None；查询只认 Published，所以文件此时对搜索完全隐形。",
+    stat:"写入状态 3 字段 · 正文文件尚未上传 · 查询可见=false" },
+  { title:"publish：原子地变成可见",
+    before:[{k:"split_state",v:"Staged",cls:""},{k:"update_timestamp",v:"1700000000",cls:""},
+            {k:"publish_timestamp",v:"None",cls:""},{k:"num_docs",v:"200",cls:"meta"}],
+    after:[{k:"split_state",v:"Published",cls:"chg"},{k:"update_timestamp",v:"1700000060",cls:"chg"},
+           {k:"publish_timestamp",v:"Some(1700000060)",cls:"add"},{k:"num_docs",v:"200",cls:"meta"}],
+    body:"publish_splits 在同一个 mutate 闭包里校验位点、标记可见。状态变 Published，publish_timestamp 第一次被填上。元数据字段一字未动。",
+    stat:"mark_splits_as_published_helper · 与 checkpoint.try_apply_delta 同一次 manifest 写入" },
+  { title:"mark：被替换后进入待删",
+    before:[{k:"split_state",v:"Published",cls:""},{k:"update_timestamp",v:"1700000060",cls:""},
+            {k:"publish_timestamp",v:"Some(1700000060)",cls:""},{k:"footer_offsets",v:"[8192,9216)",cls:"meta"}],
+    after:[{k:"split_state",v:"MarkedForDeletion",cls:"chg"},{k:"update_timestamp",v:"1700001200",cls:"chg"},
+           {k:"publish_timestamp",v:"Some(1700000060)",cls:""},{k:"footer_offsets",v:"[8192,9216)",cls:"meta"}],
+    body:"replaced_split_ids 触发 mark_splits_for_deletion，只接受 Published 状态。文件仍在对象存储里，宽限期内可被在途查询引用；GC 之后才物理删除。",
+    stat:"publish_timestamp 保留 · 文件未删 · 等待 GC 宽限期" }
+];
+var cur=0;
+function renderFlds(el,items){el.innerHTML=items.map(function(it){
+  return '<div class="fld '+it.cls+'">'+it.k+'='+it.v+'</div>';}).join("");}
+function render(){
+  var s=STEPS[cur];
+  renderFlds(document.getElementById("before"),s.before);
+  renderFlds(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

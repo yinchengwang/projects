@@ -56,6 +56,9 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 **盘点范围**：仓内 630 个文件、`src/` 295 个 `.rs` 约 11.5 万行（aggregation 3.32 万、query 2.03 万、indexer 1.05 万、schema 0.93 万、tokenizer 0.88 万）；workspace 另有 `columnar` 78 文件（列存）、`jitexpr` 58、`sstable` 21、`common` 14、`bitpacker` 9、`stacker` 10、`query-grammar` 5、`tokenizer-api` 1。
 
 - **v2 新增**：[`f01-schema-document-contract.md`](f01-schema-document-contract.md) —— Schema 强类型契约：字段编号、三路开关与写入期类型校验
+- **v2 新增**：[`f02-index-writer-memory-commit.md`](f02-index-writer-memory-commit.md) —— 内存段到 commit：commit 屏障、meta 原子切换与 reload 可见性
+- **v2 新增**：[`f03-term-delete-alive-bitset.md`](f03-term-delete-alive-bitset.md) —— 删除按 term 广播重放、alive 位图清位与 num_docs 计数
+- **v2 新增**：[`f04-merge-docid-remap.md`](f04-merge-docid-remap.md) —— 段合并：DocId 映射表、三路插件重写与段清单原子替换
 
 ## 关键取舍
 

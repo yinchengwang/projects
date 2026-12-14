@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同名核心创建防重</title>
+<!-- viz: project=solr feature=core-container-multi-core
+     source: solr/core/src/java/org/apache/solr/core/CoreContainer.java#inFlightCreations
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .seg.done{background:var(--slot)}.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>create 创建同名核心的防重步骤</h2>
+<div class="sub">inFlightCreations 关掉"并发创建同名核心"的窗口，描述符检查挡住"已存在"的情况。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>SOLR-14969</b>：两个线程同时创建同名核心时，仅靠描述符检查不够——两者都还没写描述符。inFlightCreations 的原子 add 是修复核心。</div>
+<script>
+var SEGS=[
+  {lbl:"原子占位",num:"inFlightCreations.add"},
+  {lbl:"描述符检查",num:"getCoreDescriptor"},
+  {lbl:"持久化描述符",num:"coresLocator.create"},
+  {lbl:"装载核心",num:"createFromDescriptor"},
+  {lbl:"释放标记",num:"remove"}
+];
+var STEPS=[
+  {title:"1 · 原子占位",body:"create 首先 inFlightCreations.add(coreName)。返回 false 说明同名核心正在创建，立即拒绝——这是 SOLR-14969 的竞态修复点。",sym:"inFlightCreations.add(coreName)"},
+  {title:"2 · 描述符检查",body:"getCoreDescriptor(coreName) 若非 null，说明核心已存在，不该再创建。这道检查与占位分别挡住'正在创建'和'已经存在'。",sym:"getCoreDescriptor(coreName) != null"},
+  {title:"3 · 持久化描述符",body:"coresLocator.create(this, cd) 先把核心描述符写到持久化位置。注释说'create it first and clean it up if there's an error'——失败时要回滚。",sym:"coresLocator.create(this, cd)"},
+  {title:"4 · 装载核心",body:"createFromDescriptor(cd, true, newCollection) 读配置集、构造 SolrCore、打开索引目录。云模式下 preRegister 把核心注册进集群状态。",sym:"createFromDescriptor(cd, true, newCollection)"},
+  {title:"5 · 释放标记",body:"finally 里 inFlightCreations.remove(coreName) 释放占位。若中途失败，代码还会清理已创建的描述符与目录。",sym:"inFlightCreations.remove(coreName)"}
+];
+var cur=0,track=document.getElementById("track"),dots=document.getElementById("dots");
+function render(){
+  track.innerHTML=SEGS.map(function(s,i){return '<div class="seg '+(i<cur?"done":i===cur?"hot":"")+'"><span class="lbl">'+s.lbl+'</span><span class="num">'+s.num+'</span></div>';}).join("");
+  dots.innerHTML=SEGS.map(function(_,i){return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'"></div>';}).join("");
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={segments:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

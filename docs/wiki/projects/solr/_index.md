@@ -56,6 +56,12 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 
 - **v2 新增**：[`f01-solr-core-lifecycle.md`](f01-solr-core-lifecycle.md) —— SolrCore 创建卸载：容器/core/reader 分层、引用计数与摘牌释放
 
+- **v2 新增**：[`f02-core-container-multi-core.md`](f02-core-container-multi-core.md) —— CoreContainer 多核注册表与按名懒加载
+
+- **v2 新增**：[`f03-index-schema-load-validate.md`](f03-index-schema-load-validate.md) —— IndexSchema 先类型后字段的加载与校验
+
+- **v2 新增**：[`f04-schema-field-type-binding.md`](f04-schema-field-type-binding.md) —— SchemaField 类型引用与 createField 行为
+
 ## 关键取舍
 
 **源码事实：** `ConfigSet` 类注释写 "Immutable" 但 `schema` 字段是 `volatile`；`IndexSchema.isMutable()` 直接 `return false;`；`DirectUpdateHandler2.doNormalUpdate` 的注释写 tlog 写在索引之后，理由是「if we log it, it's definitely been added to the index」；`SolrIndexConfig` 默认 `ramBufferSizeMB = 100`、`useCompoundFile = false`；`QueryResultKey` 的过滤器哈希是 `h += filt.hashCode()`，注释说这是为了让不同顺序得同一哈希；`ShardTerms.canBecomeLeader` 是 `values.getOrDefault(coreNodeName, 0L) == maxTerm`；`SolrConfig` 里 `maxWarmingSearchers` 默认 1、`useColdSearcher` 默认 false；`FacetParams.FACET_OVERREQUEST_RATIO` 默认 1.5、`FACET_OVERREQUEST_COUNT` 默认 10。

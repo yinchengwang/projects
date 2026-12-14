@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并重映射步骤</title>
+<!-- viz: project=tantivy feature=merge-docid-remap
+     source: src/indexer/merger.rs#get_doc_id_from_concatenated_data
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+.seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+.seg:last-child{border-right:0}
+.seg .lbl{font-weight:600;white-space:nowrap}
+.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+.seg.src{background:#dfe8f5}.seg.reader{background:#f3dfb8}.seg.map{background:var(--data)}
+.seg.plugin{background:var(--slot)}.seg.newseg{background:#e8dff3}.seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:100px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+.explain .body{font-size:12px;line-height:1.75}
+.explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+.dots{display:flex;gap:4px;margin-top:12px}
+.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+.note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>合并：旧段文档怎么搬进新段</h2>
+<div class="sub">每步只推进一层。橙色高亮这一步动了的区域。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+<button type="button" id="prev">← 上一步</button>
+<button type="button" class="primary" id="next">下一步 →</button>
+<button type="button" id="auto">自动播放</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / 6 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">新 DocId 从 0 连续分配；被删文档不进映射，因此不会写进新段。</div>
+<script>
+var STEPS=[
+{title:"起点：两个待合并的小段",body:"seg_A 有 DocId 0,1,2（1 已删），seg_B 有 DocId 0,1。两段的 DocId 都从 0 开始，直接拼接会撞号。",sym:"MergeCandidate → open_with_custom_alive_set",src:1,reader:0,map:0,plugin:0,newseg:0,hot:"src"},
+{title:"第 1 步：打开每段读者",body:"IndexMerger 为每段建 SegmentReader，collect_alive_bitsets 收集存活位图 [Some(101), None]，供后续跳过死文档。",sym:"IndexMerger::open_with_custom_alive_set",src:1,reader:1,map:0,plugin:0,newseg:0,hot:"reader"},
+{title:"第 2 步：按段序枚举存活 DocId",body:"get_doc_id_from_concatenated_data 遍历 doc_ids_alive，产出 [(0,0),(0,2),(1,0),(1,1)]——seg_A 的 1 因位是 0 被跳过。",sym:"reader.doc_ids_alive() → new_doc_id_to_old_doc_addr",src:1,reader:1,map:1,plugin:0,newseg:0,hot:"map"},
+{title:"第 3 步：建反向表并校验",body:"DocIdMapping::new_permutation 校验每个旧 DocId 恰好出现一次，建 old_doc_id_to_new；映射类型标 StackedWithDeletes，is_trivial=true。",sym:"DocIdMapping::new_permutation",src:1,reader:1,map:1,plugin:0,newseg:0,hot:"map"},
+{title:"第 4 步：插件按映射重写数据",body:"倒排、fast field、store、自定义插件按写序逐个 merge，共用同一张映射：倒排换新 DocId，列存 remap，行存重排。",sym:"plugin.merge(PluginMergeContext { doc_id_mapping, .. })",src:0,reader:0,map:1,plugin:1,newseg:0,hot:"plugin"},
+{title:"第 5 步：换 meta，老段 GC",body:"新段有 4 篇文档、DocId 0..3、无 .del 文件；save_metas 一次性替换段清单。老查询仍在老段上跑，老段无引用后才 GC 删除。",sym:"SegmentUpdater::save_metas → garbage_collect_files",src:0,reader:0,map:0,plugin:0,newseg:1,hot:"newseg"}
+];
+var keys=["src","reader","map","plugin","newseg"];
+var labels={src:"旧段文件",reader:"SegmentReader",map:"DocId 映射",plugin:"插件重写",newseg:"新段 + meta"};
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+function renderAt(){var s=STEPS[index];
+track.innerHTML=keys.map(function(k){var v=s[k],pct=Math.max(16,v*13),on=k===s.hot?" hot":"";return '<div class="seg '+(v?'':'free')+on+'" style="flex:0 0 '+pct+'%" title="'+labels[k]+'"><span class="lbl">'+labels[k]+'</span><span class="num">'+(v?'已就位':'—')+'</span></div>';}).join("");
+explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+document.getElementById("cur").textContent=String(index+1);
+document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?'done':(i===index?'cur':''))+'" data-go="'+i+'"></div>';}).join("");
+}
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+var timer=null;
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;renderAt();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;renderAt();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;renderAt();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;renderAt();},1500);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);renderAt();});
+renderAt();window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));renderAt();},get:function(){return index;}};
+</script>
+</body>
+</html>

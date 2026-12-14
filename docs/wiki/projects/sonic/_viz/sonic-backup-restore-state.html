@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>restore 前后 KV 与 FST 对照</title>
+<!-- viz: project=sonic feature=kv-fst-backup-restore
+     source: core/src/store/kv/backup.rs#restore_item
+     source: core/src/store/fst/backup.rs#restore_item
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--kv:#cfe8de;--fst:#bcd9f0;--bad:#f3c3b6;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .controls{display:flex;gap:8px;margin-bottom:11px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .wrap{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .panel{border:1px solid var(--line);border-radius:10px;background:var(--paper);padding:12px}
+  .panel h3{font-size:12.5px;margin:0 0 8px;color:#123f39}
+  .item{display:flex;justify-content:space-between;font-family:Consolas,monospace;font-size:11px;padding:4px 0;border-bottom:1px dashed var(--line)}
+  .item:last-child{border-bottom:0}
+  .tag{font-size:9px;border-radius:4px;padding:1px 5px}
+  .tag.kv{background:var(--kv)}.tag.fst{background:var(--fst)}.tag.bad{background:var(--bad)}
+  .status{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;font-size:12px;line-height:1.7;min-height:60px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>restore 前后：KV 键与 FST 图各自回到备份时点</h2>
+<div class="sub">逐步切换。第 4 步演示「只恢复 KV、不恢复 FST」的错位：词在图里却不在 posting 里。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#728182;font-size:11.5px"></span></div>
+<div class="wrap">
+  <div class="panel"><h3>KV（RocksDB）</h3><div id="kv"></div></div>
+  <div class="panel"><h3>FST（词图）</h3><div id="fst"></div></div>
+</div>
+<div class="status" id="status"></div>
+<div class="note"><b>没有跨存储事务：</b>两次 restore 靠 && 顺序执行；任一侧失败留下半恢复状态，源码没有检测工具。两侧都成功后，池映射里已无对应 id，下次查询走冷路径重新打开。</div>
+<script>
+var states=[
+ {d:"备份时点：foo→IID7、bar→IID8 都在 KV；FST 图里有 foo、bar。",kv:[["foo","IID7","kv"],["bar","IID8","kv"]],fst:[["foo","✓","fst"],["bar","✓","fst"]],s:"基线：两侧一致。"},
+ {d:"备份后又写入 baz 并 consolidate：KV 多了 baz→IID9，FST 磁盘图里多了 baz。",kv:[["foo","IID7","kv"],["bar","IID8","kv"],["baz","IID9","kv"]],fst:[["foo","✓","fst"],["bar","✓","fst"],["baz","✓","fst"]],s:"备份后新增 baz，两侧都落盘。"},
+ {d:"完整恢复：KV 先 close→删库→restore_from_latest_backup；FST 再 close→删图→SetBuilder 重建。",kv:[["foo","IID7","kv"],["bar","IID8","kv"]],fst:[["foo","✓","fst"],["bar","✓","fst"]],s:"两侧都回到备份时点：baz 消失，一致。"},
+ {d:"只恢复 KV 的错位场景：KV 回到基线，但 FST 图因此前 consolidate 仍含 baz。",kv:[["foo","IID7","kv"],["bar","IID8","kv"]],fst:[["foo","✓","fst"],["bar","✓","fst"],["baz","bad"]],s:"错位：前缀查 BAZ 命中 baz 词，但搜索 baz 在 KV 里没有 posting，拿不到任何 id。"},
+ {d:"重跑完整恢复后：FST 也回到备份时点，错位消失。",kv:[["foo","IID7","kv"],["bar","IID8","kv"]],fst:[["foo","✓","fst"],["bar","✓","fst"]],s:"修复：两次 restore 都执行，两侧重新对齐。"}
+];
+var i=0,kv=document.getElementById("kv"),fst=document.getElementById("fst"),status=document.getElementById("status");
+function render(el,rows){el.innerHTML=rows.map(function(r){return '<div class="item"><span>'+r[0]+'</span><span><span class="tag '+r[2]+'">'+r[1]+'</span></span></div>';}).join("");}
+function draw(){var s=states[i];render(kv,s.kv);render(fst,s.fst);status.innerHTML='<b style="color:#14705a">步骤 '+(i+1)+'/'+states.length+'</b> —— '+s.s;document.getElementById("stepno").textContent=(i+1)+" / "+states.length;}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,ready:true};
+</script>
+</body>
+</html>

@@ -54,6 +54,9 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 源码锚点：`sonic@本地 codeload tarball`（`.cache/repos/sonic`，无 `.git` 元数据，无从核对提交号）。
 
 - **v2 新增**：[`f01-collection-bucket-object.md`](f01-collection-bucket-object.md) —— collection/bucket/object 两层命名空间与借用式标识：9 字节键、KV/FST 双存储与租户隔离
+- **v2 新增**：[`f02-store-pool-shared-lock.md`](f02-store-pool-shared-lock.md) —— store 池按 id 缓存已打开 store，access 读写闸门让查询与清空/备份互斥
+- **v2 新增**：[`f03-kv-fst-backup-restore.md`](f03-kv-fst-backup-restore.md) —— TRIGGER 备份恢复把 KV backup engine 与 FST 文本流分别导出、分别回灌
+- **v2 新增**：[`f04-list-count-readonly.md`](f04-list-count-readonly.md) —— LIST 走 FST stream 分页，COUNT 三种形态分别读 KV 倒排、元数据与文件系统
 
 ## 关键取舍
 

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>索引段状态机</title>
+<!-- viz: project=tantivy feature=index-writer-memory-commit
+     source: src/indexer/index_writer.rs#add_indexing_worker
+     kind: step-machine
+     steps: 7 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+.seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+.seg:last-child{border-right:0}
+.seg .lbl{font-weight:600;white-space:nowrap}
+.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+.seg.channel{background:#dfe8f5}
+.seg.mem{background:var(--data)}
+.seg.disk{background:var(--slot)}
+.seg.meta{background:#f3dfb8}
+.seg.visible{background:#c8e6d6}
+.seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button.primary:hover{background:#125944}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:100px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+.explain .body{font-size:12px;line-height:1.75}
+.explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+.dots{display:flex;gap:4px;margin-top:12px}
+.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+.dot.done{background:#b8dcce}
+.dot.cur{background:var(--ok)}
+.note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>从 add 到 commit：文档在哪几层之间移动</h2>
+<div class="sub">每步只推进一层。橙色高亮这一步动了的区域。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+<button type="button" id="prev">← 上一步</button>
+<button type="button" class="primary" id="next">下一步 →</button>
+<button type="button" id="auto">自动播放</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">每步的 <code>sym</code> 都对应 <code>src/indexer/</code> 里的真实符号。文档先入 channel，再进 worker 内存段，最后才由 meta.json 发布给搜索器。</div>
+<script>
+var STEPS=[
+{title:"起点：磁盘只有 meta.json",body:"索引刚打开。meta.json 的段清单为空，两个 worker 在 channel 上等待。此刻任何 Searcher 都看不到文档。",sym:"IndexMeta { segments: [], opstamp: 0 }",channel:0,mem:0,disk:0,meta:1,visible:0,hot:"meta"},
+{title:"第 1 步：add_document 只发消息",body:"每次 add_document 从 Stamper 取一个 opstamp，把一个 AddOperation 塞进 channel。磁盘上一个字节都没动。",sym:"IndexWriter::add_document → Stamper::stamp",channel:3,mem:0,disk:0,meta:1,visible:0,hot:"channel"},
+{title:"第 2 步：worker 取走文档进内存段",body:"每个 indexing worker 从 channel 取一批文档，peek 后推进删除游标，再喂给自己的 SegmentWriter。倒排、列存、行存都在内存 arena 里追加。",sym:"IndexWriter::add_indexing_worker → SegmentWriter::for_segment",channel:0,mem:3,disk:0,meta:1,visible:0,hot:"mem"},
+{title:"第 3 步：内存预算触顶，finalize 落盘",body:"mem_usage 逼近每线程预算时，worker 调 finalize，把内存段序列化成不可变段文件。段文件完整落盘，但 meta.json 仍未指向它们。",sym:"SegmentWriter::finalize → schedule_add_segment",channel:0,mem:0,disk:3,meta:1,visible:0,hot:"disk"},
+{title:"第 4 步：prepare_commit 切队列并 join",body:"recreate_document_channel 切断文档队列，逐个 join worker；每个 worker 收尾后立刻补一个新 worker。这一刻还在写盘。",sym:"IndexWriter::prepare_commit",channel:0,mem:0,disk:3,meta:1,visible:0,hot:"disk"},
+{title:"第 5 步：save_metas 原子切换段清单",body:"SegmentUpdater 把已提交段按 max_doc 降序排好，写进 IndexMeta；save_metas 先 sync_directory 再 atomic_write。段文件先完整、meta 后切换，崩溃不会留下半提交。",sym:"SegmentUpdater::save_metas → Directory::atomic_write",channel:0,mem:0,disk:3,meta:3,visible:0,hot:"meta"},
+{title:"第 6 步：reload 后新文档才可见",body:"老 Searcher 仍指向空段列表。IndexReader::reload 按 ReloadPolicy 读到新 meta.json，生成的新 Searcher 才持有这些段，文档这时才被搜到。",sym:"IndexReader::reload → Searcher",channel:0,mem:0,disk:3,meta:3,visible:3,hot:"visible"}
+];
+var TOTAL=7;
+var track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+var s=STEPS[0];
+var keys=["channel","mem","disk","meta","visible"];
+var labels={channel:"channel 队列",mem:"worker 内存段",disk:"段文件",meta:"meta.json",visible:"Searcher 可见"};
+var segs=keys.map(function(k){return {key:k,label:labels[k],v:s[k]};});
+track.innerHTML=segs.map(function(seg){
+var pct=Math.max(14,seg.v*11);
+var on=seg.key===s.hot?" hot":"";
+return '<div class="seg '+(seg.v?'':'free')+on+'" style="flex:0 0 '+pct+'%" title="'+seg.label+'">'+
+'<span class="lbl">'+seg.label+'</span><span class="num">'+(seg.v?'有内容':'空')+'</span></div>';
+}).join("");
+explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+document.getElementById("cur").textContent="1";
+dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i===0?'cur':'')+'" data-go="'+i+'"></div>';}).join("");
+}
+var index=0;
+function renderAt(){
+var s=STEPS[index];
+var keys=["channel","mem","disk","meta","visible"];
+var labels={channel:"channel 队列",mem:"worker 内存段",disk:"段文件",meta:"meta.json",visible:"Searcher 可见"};
+track.innerHTML=keys.map(function(k){
+var v=s[k],pct=Math.max(14,v*11),on=k===s.hot?" hot":"";
+return '<div class="seg '+(v?'':'free')+on+'" style="flex:0 0 '+pct+'%" title="'+labels[k]+'">'+
+'<span class="lbl">'+labels[k]+'</span><span class="num">'+(v?'有内容':'空')+'</span></div>';
+}).join("");
+explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+document.getElementById("cur").textContent=String(index+1);
+document.getElementById("prev").disabled=index===0;
+document.getElementById("next").disabled=index>=STEPS.length-1;
+dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?'done':(i===index?'cur':''))+'" data-go="'+i+'"></div>';}).join("");
+}
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+var timer=null;
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;renderAt();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;renderAt();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;renderAt();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;renderAt();},1500);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);renderAt();});
+renderAt();
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));renderAt();},get:function(){return index;}};
+</script>
+</body>
+</html>

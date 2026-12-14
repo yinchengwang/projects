@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>list_words 字典序分页</title>
+<!-- viz: project=sonic feature=list-count-readonly
+     source: core/src/store/fst/mod.rs#list_words
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--slot:#cfe8de;--hot:#f3b8ac;--hotline:#d0604f;--skip:#e8b3a6;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .controls{display:flex;align-items:center;gap:9px;margin-bottom:12px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .words{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px}
+  .w{padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--slot);font-family:Consolas,monospace;font-size:11px;transition:background .15s,opacity .15s}
+  .w.skip{background:var(--skip);opacity:.55}.w.take{background:#8fc9b6;box-shadow:inset 0 0 0 2px #176b55}.w.pending{opacity:.35}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:#3ba17f}
+  .note{margin-top:12px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>list_words：游标怎么按字典序推进并吐出一页词</h2>
+<div class="sub">示例：桶里有 apple / banana / cherry / date / elderberry。执行 LIST ... LIMIT(2) OFFSET(1)。橙色是跳过的词，深绿是取到的词。</div>
+<div class="controls"><button id="prev">← 上一步</button><button id="next" class="primary">下一步 →</button><span id="stepno" style="margin-left:auto;color:#728182;font-size:11.5px"></span></div>
+<div class="words" id="words"></div>
+<div class="explain"><div class="title" id="etitle"></div><div class="body" id="ebody"></div><div class="sym" id="esym"></div></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>惰性分页：</b>skip(offset) 逐次调用 stream.next() 推进，take(limit) 取后续 N 个。深 OFFSET 的成本随偏移增长——FST stream 不是数组下标，不能 O(1) 跳转。</div>
+<script>
+var words=["apple","banana","cherry","date","elderberry"];
+var states=[
+ {t:"as_stream()",b:"fst::Set 返回按字典序排列的有序流。此时还没有消费任何词。",s:"let stream = self.as_stream();",skip:0,take:0},
+ {t:"into_strs()",b:"把 stream 适配成 Iterator<Item = Result<String,_>>。每个词会做 UTF-8 转换，坏词会让整个迭代返回 Err。",s:"stream.into_strs()",skip:0,take:0},
+ {t:"skip(1) 丢掉 apple",b:"stream.next() 被调一次，apple 被丢弃。这是逐次推进，不是指针跳转。",s:".skip(offset)",skip:1,take:0},
+ {t:"take(2) 第 1 个：banana",b:"再调一次 next()，banana 被取出，作为结果的第一个词。",s:".take(limit)",skip:1,take:1},
+ {t:"take(2) 第 2 个：cherry",b:"第三次 next() 取出 cherry，take(2) 已满，迭代器停止。后面的 date、elderberry 根本不会遍历。",s:".take(2)",skip:1,take:2},
+ {t:"collect 返回",b:"结果 Vec<String> = [banana, cherry]，命令层 join(\" \") 返回 \"banana cherry\"。KV 完全没被碰。",s:".collect() → Vec<String>",skip:1,take:2}
+];
+var i=0,wordsEl=document.getElementById("words"),dots=document.getElementById("dots");
+function draw(){
+ var s=states[i];
+ wordsEl.innerHTML=words.map(function(w,j){var cls="w";if(j<s.skip)cls+=" skip";else if(j<s.skip+s.take)cls+=" take";else cls+=" pending";return '<div class="'+cls+'">'+w+'</div>';}).join("");
+ dots.innerHTML=states.map(function(_,j){return '<div class="dot '+(j<i?"done":(j===i?"cur":""))+'" data-j="'+j+'"></div>';}).join("");
+ Array.prototype.forEach.call(dots.children,function(el){el.addEventListener("click",function(){i=+el.dataset.j;draw();});});
+ document.getElementById("etitle").textContent="步骤 "+(i+1)+"/"+states.length+" —— "+s.t;
+ document.getElementById("ebody").textContent=s.b;document.getElementById("esym").textContent=s.s;
+ document.getElementById("stepno").textContent=(i+1)+" / "+states.length;
+}
+document.getElementById("next").addEventListener("click",function(){if(i<states.length-1){i++;draw();}});
+document.getElementById("prev").addEventListener("click",function(){if(i>0){i--;draw();}});
+draw();window.__viz={steps:states.length,words:words.length,ready:true};
+</script>
+</body>
+</html>

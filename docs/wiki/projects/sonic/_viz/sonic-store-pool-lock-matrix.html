@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读写锁互斥矩阵</title>
+<!-- viz: project=sonic feature=store-pool-shared-lock
+     source: core/src/executor/count.rs#counto
+     source: core/src/executor/flushc.rs#flushc
+     source: core/src/store/generic.rs#proceed_janitor
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f7faf9;--ok:#3ba17f;--bad:#d0604f;--wait:#e8b3a6;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  table{border-collapse:separate;border-spacing:3px;width:100%;background:var(--paper);padding:6px;border:1px solid var(--line);border-radius:10px}
+  th,td{border:1px solid var(--line);border-radius:5px;padding:8px 6px;text-align:center;font-size:11px}
+  th{background:#e6efec;font-weight:600}
+  td.op{text-align:left;font-weight:600;background:#f0f5f3;white-space:nowrap}
+  td.cell{cursor:pointer;transition:transform .1s}
+  td.cell:hover{transform:scale(1.04)}
+  .ok{background:#cfe8de;color:#125e49}
+  .bad{background:#f3c3b6;color:#8f2f1e}
+  .wait{background:#f0d9a8;color:#7a5410}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px;font-size:12px;line-height:1.7}
+  .detail b.k{color:#14705a}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>读写锁互斥矩阵：谁持读锁、谁持写锁、会不会互相挡住</h2>
+<div class="sub">点任意格子看解释。读锁之间共享（绿），读与写互斥（橙），写与写互斥（红）。注意访问锁由 executor 主动拿，不在 acquire 内部。</div>
+<table id="grid"></table>
+<div class="detail" id="detail"><b class="k">点一个格子</b> —— 看这对操作能否并发。</div>
+<div class="note"><b>读图要点：</b>search/list/suggest/push/pop/counto 持读锁；flushc/FLUSHB 的 FST 侧/备份恢复/janitor 持写锁。KV 与 FST 是两把独立的 RwLock，所以「KV 读 + FST 写」（FLUSHB）是可行的组合。</div>
+<script>
+var ops=[
+  {k:"search / list / suggest",lock:"KV读 + FST读"},
+  {k:"counto",lock:"KV读"},
+  {k:"countc",lock:"无锁（数目录）"},
+  {k:"flushc（清空两库）",lock:"KV写 + FST写"},
+  {k:"flushb（桶刷新）",lock:"KV读 + FST写"},
+  {k:"backup / restore",lock:"对应库写"},
+  {k:"janitor / consolidate",lock:"对应库写"}
+];
+// 每对的操作锁集合，判定并发是否可行
+function cell(a,b){
+  function parse(s){return {kr:/KV读/.test(s),kw:/KV写/.test(s),fr:/FST读/.test(s),fw:/FST写/.test(s)};}
+  var A=parse(a.lock),B=parse(b.lock);
+  var conflict=(A.kw&&(B.kr||B.kw))||(B.kw&&(A.kr||A.kw))||(A.fw&&(B.fr||B.fw))||(B.fw&&(A.fr||A.fw));
+  if(a.k===b.k)return {t:"same",c:"ok",m:"同一操作与自身：可执行"};
+  if(!conflict)return {t:"ok",c:"ok",m:"可并发：两把锁不冲突"};
+  return {t:"block",c:"bad",m:"互斥：写锁会挡住读/写"};
+}
+var g=document.getElementById("grid");
+var h=document.createElement("tr");h.innerHTML="<th>操作 \\ 操作</th>"+ops.map(function(o){return "<th>"+o.k+"</th>";}).join("");g.appendChild(h);
+ops.forEach(function(a,i){
+  var tr=document.createElement("tr");var td=document.createElement("td");td.className="op";td.textContent=a.k+" ("+a.lock+")";tr.appendChild(td);
+  ops.forEach(function(b,j){
+    var r=cell(a,b);var c=document.createElement("td");c.className="cell "+r.c;c.textContent=r.t==="same"?"—":(r.t==="ok"?"✓":"✗");
+    c.addEventListener("click",function(){document.getElementById("detail").innerHTML='<b class="k">'+a.k+' × '+b.k+'</b><div>'+r.m+'</div><div style="color:#728182;font-size:10.5px">'+a.lock+' vs '+b.lock+'</div>';});
+    tr.appendChild(c);
+  });g.appendChild(tr);
+});
+window.__viz={rows:ops.length,cols:ops.length,ready:true};
+</script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>schema 加载步骤</title>
+<!-- viz: project=solr feature=index-schema-load-validate
+     source: solr/core/src/java/org/apache/solr/schema/IndexSchema.java#readSchema
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .seg.done{background:var(--slot)}.seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>schema 从配置文件到内存对象的加载步骤</h2>
+<div class="sub">先加载字段类型，再解析字段并校验类型引用，每一步点亮一个环节。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>顺序即校验</b>：字段解析时 fieldTypes 已就绪，所以 `type="tex"` 这种拼错的类型能在加载阶段立即被拒。</div>
+<script>
+var SEGS=[
+  {lbl:"解析根节点",num:"readSchema"},
+  {lbl:"加载类型",num:"FieldTypePluginLoader"},
+  {lbl:"解析字段",num:"loadFields"},
+  {lbl:"校验 uniqueKey",num:"getUniqueKeyField"},
+  {lbl:"字段查找就绪",num:"getFieldOrNull"}
+];
+var STEPS=[
+  {title:"1 · 解析配置根节点",body:"readSchema 拿到根节点，读出 name、version（默认 1.0f）与 metadata。此时内存里还没有任何字段或类型对象。",sym:"rootNode = is.get()"},
+  {title:"2 · 先加载全部字段类型",body:"FieldTypePluginLoader 把根层与 types 容器里的所有 fieldType 实例化，注册进 fieldTypes map。这一步必须在字段之前。",sym:"typeLoader.load(solrClassLoader, fTypes)"},
+  {title:"3 · 解析字段并校验引用",body:"loadFields 遍历每个 field，用 fieldTypes.get(type) 查类型——查不到就抛 Unknown field_type；重复字段抛 Duplicate field definition。",sym:"FieldType ft = fieldTypes.get(type)"},
+  {title:"4 · 校验 uniqueKey 等约束",body:"字段填进 fields map 后解析 uniqueKey、similarity、copyField。similarity 与字段类型的冲突也在此处抛出。",sym:"getUniqueKeyField() / readSimilarity(...)"},
+  {title:"5 · 内存对象就绪",body:"fields 与 fieldTypes 两张 map 建好，getFieldOrNull 走常数时间查找。动态字段另存为排序数组供通配匹配。",sym:"fields.get(fieldName)"}
+];
+var cur=0,track=document.getElementById("track"),dots=document.getElementById("dots");
+function render(){
+  track.innerHTML=SEGS.map(function(s,i){return '<div class="seg '+(i<cur?"done":i===cur?"hot":"")+'"><span class="lbl">'+s.lbl+'</span><span class="num">'+s.num+'</span></div>';}).join("");
+  dots.innerHTML=SEGS.map(function(_,i){return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'"></div>';}).join("");
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={segments:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
