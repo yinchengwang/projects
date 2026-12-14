@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>重放前后内存索引与检查点的状态差异</title>
+<!-- viz: project=opensearch feature=translog-reader-recovery
+     source: server/src/main/java/org/opensearch/index/translog/InternalTranslogManager.java#recoverFromTranslogInternal
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .cells{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{min-width:26px;height:32px;display:flex;align-items:center;justify-content:center;padding:0 5px;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line)}
+  .cell:last-child{border-right:0}
+  .cell.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .cell.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .cell.del{background:var(--del);color:#8f9f9b}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>重放前后：内存索引、检查点与闸门</h2>
+<div class="sub">左右逐格对应同一字段。切换三步看恢复成功后哪些状态补回、失败时闸门如何保持关闭。</div>
+
+<div class="pair">
+  <div class="panel"><h3>重放前</h3><div class="when" id="beforeWhen"></div><div class="cells" id="before"></div></div>
+  <div class="panel"><h3>重放后</h3><div class="when" id="afterWhen"></div><div class="cells" id="after"></div></div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw chg"></i>被改写</span>
+  <span><i class="sw add"></i>补回 / 放行</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键：</b>恢复不碰 translog 本身（reader 只读）。它改变的是内存索引与 pendingTranslogRecovery 闸门——恢复成功后才允许 flush 提交。</div>
+
+<script>
+var STEPS=[
+  { title:"① 重启：提交点停在旧位置",
+    before:[{v:"commit=gen7/seq100",cls:""},{v:"索引缺 101-105",cls:"chg"},{v:"pending=true",cls:""},{v:"flush 禁止",cls:""}],
+    after:[{v:"commit=gen7/seq100",cls:""},{v:"索引缺 101-105",cls:"chg"},{v:"pending=true",cls:""},{v:"flush 禁止",cls:""}],
+    body:"Lucene 从最后一次提交点恢复出 seq100 的状态，101-105 只存在于 translog。InternalTranslogManager 构造后把 pendingTranslogRecovery 置 true，ensureCanFlush() 会拒绝任何提交。",
+    stat:"窗口 = (100, 105] · pending=true" },
+  { title:"② 重放：三类操作补回内存索引",
+    before:[{v:"commit=gen7/seq100",cls:""},{v:"索引缺 101-105",cls:"chg"},{v:"pending=true",cls:""},{v:"flush 禁止",cls:""}],
+    after:[{v:"commit=gen7/seq100",cls:""},{v:"索引含 101-105",cls:"add"},{v:"pending=true",cls:""},{v:"flush 禁止",cls:""}],
+    body:"runTranslogRecovery 逐条分派：INDEX 重写文档、DELETE 重标删除、NO_OP 占序号。origin=LOCAL_TRANSLOG_RECOVERY 保证不二次写 translog。此时索引已补齐，但闸门仍关着。",
+    stat:"opsRecovered=4 · INDEX×2 / DELETE×1 / NO_OP×1" },
+  { title:"③ 收尾：闸门打开，允许 flush",
+    before:[{v:"commit=gen7/seq100",cls:""},{v:"索引含 101-105",cls:""},{v:"pending=true",cls:"chg"},{v:"flush 禁止",cls:"chg"}],
+    after:[{v:"commit 可前移",cls:"add"},{v:"索引含 101-105",cls:""},{v:"pending=false",cls:"add"},{v:"flush 允许",cls:"add"}],
+    body:"recoverFromTranslogInternal 在快照跑完后把 pendingTranslogRecovery 置 false，触发 onAfterTranslogRecovery()；即便 opsRecovered=0 也按老代引用决定是否 flush。若中途失败，onFailure 被调用且标志重新置 true。",
+    stat:"pending=false · onAfterTranslogRecovery() · opsRecovered=4" }
+];
+var cur=0;
+function renderCells(el,items){el.innerHTML=items.map(function(it){return '<div class="cell '+it.cls+'">'+it.v+'</div>';}).join("");}
+function render(){
+  var s=STEPS[cur];
+  renderCells(document.getElementById("before"),s.before);
+  renderCells(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

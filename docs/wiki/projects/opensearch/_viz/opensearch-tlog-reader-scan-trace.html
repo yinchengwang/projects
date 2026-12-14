@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>恢复时从 translog 头扫到尾的轨迹</title>
+<!-- viz: project=opensearch feature=translog-reader-recovery
+     source: server/src/main/java/org/opensearch/index/translog/TranslogSnapshot.java#next
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.read{background:var(--vis);color:#14513f}
+  .tag.replay{background:#d8ecdf;color:#215c42}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.dup{background:var(--cand);color:#7a5a2a}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次恢复：游标沿帧走到哪里、为什么跳过</h2>
+<div class="sub">每行是一帧的真实判定。切换五步看游标从头部推进到尾部，哪些帧被重放、哪些被裁剪线或去重挡掉。</div>
+
+<table>
+  <thead><tr><th>代 / 帧</th><th>seqNo</th><th class="num">position</th><th>类型</th><th>判定</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读法：</b>position 从 <code>getFirstOperationOffset()</code>（header 大小）起步，每帧推进一个 opSize。
+  裁剪线以上的帧、跨代重复的旧帧都不返回给重放器——但游标照样走过它们。
+</div>
+
+<script>
+var ROWS = [
+  { id:"gen3#1", seq:98, pos:"H", type:"INDEX", act:"skip", tag:"skip",
+    why:"gen3 的第一帧，seqNo 98 ≤ localCheckpoint(100)，不在恢复窗口 (100, 105] 内，被 SeqNoFilterSnapshot 过滤" },
+  { id:"gen3#2", seq:101, pos:"H+L1", type:"INDEX", act:"read+replay", tag:"read",
+    why:"窗口内第一条。readSize 读长度、checksummedStream 校验、readOperation 按类型字节 2 反序列化成 Index" },
+  { id:"gen3#3", seq:102, pos:"H+L1+L2", type:"DELETE", act:"read+replay", tag:"replay",
+    why:"类型字节 3 → Translog.Delete，applyTranslogOperation 的 switch 分派到 applyDeleteOperation" },
+  { id:"gen4#1", seq:101, pos:"H'", type:"INDEX", act:"dup-skip", tag:"dup",
+    why:"新代里同 seqNo 101 的较新操作。MultiSnapshot 的 seenSeqNo.getAndSet 发现已见过，overriddenOperations++ 跳过旧帧" },
+  { id:"gen4#2", seq:105, pos:"H'+L1'", type:"NO_OP", act:"read+replay", tag:"replay",
+    why:"类型字节 4 → Translog.NoOp，markSeqNoAsNoop 占位；这是窗口上界，读完 position 到达尾部" }
+];
+var CUT = [1,2,3,4,5];
+var STEPS = [
+  { title:"① 起点：头部之后的第一帧", body:"TranslogSnapshot 把 position 设为 getFirstOperationOffset()——即 TranslogHeader.sizeInBytes()，跳过 UUID 与 primary term 头。此时 readOperations=0，totalOperations 由 checkpoint.numOps 固定。", sym:"position = reader.getFirstOperationOffset()" },
+  { title:"② 逐帧读出并校验", body:"readSize 读 4 字节长度并加 4 校验范围；checksummedStream 建校验流；readOperation 读一个类型字节分派到 Index/Delete/NoOp。读完 position += opSize，正好落到下一帧的长度前缀。", sym:"readSize → checksummedStream → Translog.readOperation(in)" },
+  { title:"③ 按类型分派重放", body:"IndexShard.applyTranslogOperation 按 operation.opType() switch：INDEX 走 applyIndexOperation（canHaveDuplicates=true，关掉自动 ID 去重），DELETE 走 applyDeleteOperation，NO_OP 走 markSeqNoAsNoop。origin 为 LOCAL_TRANSLOG_RECOVERY，引擎不二次写 translog。", sym:"switch (operation.opType()) { INDEX / DELETE / NO_OP }" },
+  { title:"④ 跨代去重：同序号只留最新", body:"MultiSnapshot 用 SeqNoSet seenSeqNo 记录见过的序号。gen4 里 seqNo 101 的较新帧先被读到，gen3 的同号旧帧随后到达就被 overriddenOperations++ 跳过——重放序列里每个序号只保留一次写入。", sym:"seenSeqNo.getAndSet(op.seqNo()) == false" },
+  { title:"⑤ 到尾部：区间与完整性收口", body:"SeqNoFilterSnapshot 只返回 [from, to] 内的操作；requiredFullRange 时若实际条数不等于区间长度就抛 MissingHistoryOperationsException。本地恢复默认不要求完整，复制路径要求。跑完 pendingTranslogRecovery 置 false，允许 flush。", sym:"if (requiredFullRange && (to-from+1) != opsCount) throw ..." }
+];
+var cur=0, rows=document.getElementById("rows");
+function render(){
+  rows.innerHTML = ROWS.map(function(r,i){
+    var cls = i+1 < CUT[cur] ? "step-done" : (i+1 === CUT[cur] ? "step-now" : "");
+    return '<tr class="'+cls+'"><td>'+r.id+'</td><td class="num">'+r.seq+'</td><td class="num">'+r.pos+
+      '</td><td>'+r.type+'</td><td><span class="tag '+r.tag+'">'+r.act+'</span></td><td>'+r.why+'</td></tr>';
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
