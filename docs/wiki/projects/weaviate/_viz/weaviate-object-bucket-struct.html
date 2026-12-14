@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>objects 桶：键值与 42 字节载荷布局</title>
+<!-- viz: project=weaviate feature=object-storage
+     source: adapters/repos/db/shard_write_put.go#upsertObjectDataLSM
+     source: entities/storobj/storage_object.go#MarshalBinaryDisk
+     source: adapters/repos/db/helpers/helpers.go#ObjectsBucketLSMDocIDSecondaryIndex
+     kind: struct-layout -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--alt:#b8dcce;--val:#d8ecdf;--key:#f0d9a8}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .kv{display:flex;gap:10px;margin-bottom:12px}
+  .box{border:1px solid var(--line);border-radius:7px;padding:8px 11px;flex:1;background:var(--paper);cursor:pointer}
+  .box.hot{box-shadow:0 0 0 2px #176b55 inset;background:#eef7f3}
+  .box .t{font-weight:700;font-size:11.5px;color:#123f39}
+  .box .v{font:10.5px Consolas,monospace;color:#5d716e;margin-top:3px}
+  .box .d{font-size:10px;color:#7b8f8b;margin-top:3px}
+  .ruler{position:relative;height:18px;border-bottom:1px solid var(--line);margin:4px 0 2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9px;color:#8a9a98;padding-left:3px;line-height:16px}
+  .row{position:relative;height:46px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);display:flex;overflow:hidden}
+  .cell{height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;
+        padding:0 6px;overflow:hidden;cursor:pointer;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell.head{background:var(--head)} .cell.head.alt{background:var(--alt)} .cell.rest{background:var(--val)}
+  .cell.hot{background:#176b55;color:#fff}
+  .cell .name{font-weight:600;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .sz{font-size:9px;color:#5d716e;white-space:nowrap}
+  .cell.hot .sz{color:#c9e6db}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39}
+  .detail .sym{font:10px Consolas,monospace;color:#3ba17f;margin-top:4px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>objects 桶：一条记录 = UUID 主键 + 序列化值 + docID 二级键</h2>
+<div class="sub">上排点键值入口，下排点载荷字段。看清楚 docID 同时出现在两处：头里与二级键里。</div>
+
+<div class="kv" id="kv"></div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="title">点任一格子看来源</span></div>
+<div class="note"><b>为什么定长头重要</b>：docID 在偏移 1、8 字节，updateTime 在偏移 34，头长恒为 42。
+  所以 <code>DocIDFromBinary</code> 与 <code>PatchDocID</code> 可以只读/改这 8 字节，不必反序列化整段值——这是 raw-propagation 写路径的前提。</div>
+
+<script>
+var KV = [
+  { id:"pk", t:"主键 Primary Key", v:"uuid.MarshalBinary() → 16 bytes", d:"按 UUID 取对象一次 Get 命中，不经过 docID。", sym:"shard_read.go#ObjectByID" },
+  { id:"val", t:"值 Value", v:"MarshalBinaryDisk(skipClassName)", d:"42 字节头 + 类名/属性/向量等前缀长度段。", sym:"storage_object.go#MarshalBinaryDisk" },
+  { id:"sk", t:"二级键 SecondaryKey(0)", v:"binary.LittleEndian(docID) → 8 bytes", d:"从向量/倒排侧拿 docID 时用它反查主键。", sym:"shard_write_put.go#upsertObjectDataLSM" }
+];
+var FIELDS = [
+  { name:"version", size:1, off:0, note:"marshaller 版本，固定为 1。", sym:"storage_object.go#MarshallerVersion" },
+  { name:"docID", size:8, off:1, note:"内部整数编号；偏移 1、定长 8，PatchDocID 原地改写这里。", sym:"storage_object.go#PatchDocID" },
+  { name:"kind", size:1, off:9, note:"对象种类字节。", sym:"storage_object.go#marshallerV1HeaderLen" },
+  { name:"uuid", size:16, off:10, note:"16 字节对象身份，与桶主键同源。", sym:"storage_object.go#DocIDFromBinary" },
+  { name:"createTime", size:8, off:26, note:"创建时间 Unix 毫秒。", sym:"storage_object.go#marshallerV1HeaderLen" },
+  { name:"updateTime", size:8, off:34, note:"最后更新时间；偏移由 marshallerV1UpdateTimeOffset 定义。", sym:"storage_object.go#marshallerV1UpdateTimeOffset" }
+];
+var TOTAL = 42;
+var HEAD_END = 42;
+var REST = { name:"类名 + 属性 JSON + meta + 向量段…", size:null, off:42,
+  note:"头部之后每段都是 4 字节长度 + 内容：类名、schema、meta、vectorWeights、目标向量偏移表与段、多向量偏移表与段。",
+  sym:"storage_object.go#MarshalBinaryDisk" };
+var cur = null;
+function render(){
+  document.getElementById("kv").innerHTML = KV.map(function(k){
+    return '<div class="box'+(cur===k.id?' hot':'')+'" data-id="'+k.id+'"><div class="t">'+k.t+'</div><div class="v">'+k.v+'</div><div class="d">'+k.d+'</div></div>';
+  }).join("");
+  var ruler = document.getElementById("ruler");
+  ruler.innerHTML = [0,1,9,10,26,34,42].map(function(n){
+    return '<span class="tick" style="left:'+(n/TOTAL*100)+'%">'+n+'</span>';
+  }).join("");
+  document.getElementById("row").innerHTML = FIELDS.map(function(f,i){
+    return '<div class="cell '+((i%2)?'head alt':'head')+(cur===f.name?' hot':'')+'" data-id="'+f.name+'">'+
+      '<span class="name">'+f.name+'</span><span class="sz">'+f.size+'B @'+f.off+'</span></div>';
+  }).join("") + '<div class="cell rest'+(cur==='rest'?' hot':'')+'" data-id="rest">'+
+      '<span class="name">REST 前缀长度段</span><span class="sz">从偏移 42 起</span></div>';
+  var all = KV.concat(FIELDS).concat([REST]);
+  document.querySelectorAll("[data-id]").forEach(function(el){
+    el.addEventListener("click",function(){ cur = el.dataset.id; render(); show(); });
+  });
+}
+function show(){
+  var d = document.getElementById("detail");
+  if(!cur){ d.innerHTML='<span class="title">点任一格子看来源</span>'; return; }
+  var item = null;
+  KV.concat(FIELDS).concat([REST]).some(function(x){ if(x.id===cur||x.name===cur){ item=x; return true; } return false; });
+  d.innerHTML = '<div class="title">'+(item.t||item.name)+'</div><div>'+(item.d||item.note)+'</div><div class="sym">'+(item.sym||'')+'</div>';
+}
+render(); show();
+window.__viz = { fields: FIELDS, kv: KV, set:function(id){cur=id;render();show();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

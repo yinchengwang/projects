@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>UUID → docID → 分片桶的指向关系</title>
+<!-- viz: project=weaviate feature=object-storage
+     source: adapters/repos/db/shard_write_put.go#determineInsertStatus
+     source: adapters/repos/db/helpers/helpers.go#ObjectsBucketLSMDocIDSecondaryIndex
+     source: adapters/repos/db/shard_read.go#MultiObjectByID
+     kind: graph-relate -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#d9e5e1;--bg:#fff;--paper:#f7faf9;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .graph{display:flex;gap:12px;align-items:stretch}
+  .col{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--paper)}
+  .col h3{font-size:11.5px;margin:0 0 8px;color:#123f39}
+  .node{border:1px solid #a8c4be;border-radius:6px;background:#fff;padding:7px 9px;margin-bottom:7px;cursor:pointer;font-size:11px;transition:all .12s}
+  .node b{display:block;font-size:11.5px}
+  .node span{font-size:9.5px;color:#7b8f8b}
+  .node:hover{border-color:var(--hot)}
+  .node.sel{background:var(--hot);border-color:var(--hot);color:#fff}
+  .node.sel span{color:#c9e6db}
+  .edge{font-size:10px;color:#8a9a98;text-align:center;padding:3px 0;border:1px dashed var(--line);border-radius:5px;margin-bottom:7px;cursor:pointer;background:#fff}
+  .edge.sel{border-color:var(--hot);color:var(--hot);font-weight:700}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39;font-size:12px}
+  .detail .sym{font:10px Consolas,monospace;color:#3ba17f;margin-top:4px}
+  .note{font-size:10.5px;color:#8a9a98;margin-top:10px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>三套编号 / 三类存储：谁指向谁</h2>
+<div class="sub">点击节点或箭头，看它解决什么问题。<b>注意</b>：没有一张独立的 UUID→docID 映射表。</div>
+<div class="graph">
+  <div class="col">
+    <h3>外部身份</h3>
+    <div class="node" data-id="uuid"><b>UUID（16B）</b><span>models.Object.ID，跨分片稳定</span></div>
+    <div class="edge" data-id="pk">→ 作为主键直接 Get →</div>
+    <div class="node" data-id="bucket"><b>objects 桶记录</b><span>helpers.ObjectsBucketLSM = "objects"</span></div>
+  </div>
+  <div class="col">
+    <h3>内部身份</h3>
+    <div class="node" data-id="docid"><b>docID（uint64）</b><span>分片内单调，GetAndInc 分配</span></div>
+    <div class="edge" data-id="header">→ 写进值头偏移 1 →</div>
+    <div class="node" data-id="value"><b>序列化值（42B 头 + 段）</b><span>MarshalBinaryDisk</span></div>
+    <div class="edge" data-id="sk">→ 作为二级键 SecondaryKey(0) →</div>
+  </div>
+  <div class="col">
+    <h3>消费方</h3>
+    <div class="node" data-id="vec"><b>向量索引</b><span>图节点 / flat 条目用 docID</span></div>
+    <div class="node" data-id="inv"><b>倒排桶</b><span>postings 用 docID 位图</span></div>
+    <div class="node" data-id="scan"><b>docid.ScanObjectsLSM</b><span>二级视图把 docID 翻译回对象</span></div>
+  </div>
+</div>
+<div class="detail" id="detail"><div class="title">点任一节点</div></div>
+<div class="note">按 UUID 读对象（ObjectByID）是 <b>一次主键定位</b>，不查 docID；只有从向量/倒排侧拿 docID 回读时，才经二级键反查。</div>
+<script>
+var DATA = {
+  uuid:{t:"UUID —— 外部稳定身份",d:"调用方给或 checkIDOrAssignNew 生成；16 字节无序，跨分片/节点/备份不变。它是 objects 桶的主键。",s:"usecases/objects/add.go#checkIDOrAssignNew"},
+  pk:{t:"主键直接定位",d:"ObjectByID 把 UUID 转 16 字节后 bucket.Get(idBytes)，命中就 FromBinaryDisk。没有先查映射表这一步。",s:"adapters/repos/db/shard_read.go#ObjectByID"},
+  bucket:{t:"objects 桶记录",d:"主键 = UUID 16 字节；值 = 序列化对象；二级键 = docID 8 字节。三者由同一次 upsertObjectDataLSM 写入。",s:"adapters/repos/db/shard_write_put.go#upsertObjectDataLSM"},
+  docid:{t:"docID —— 内部紧凑序号",d:"indexcounter.Counter.GetAndInc() 分片内分配并持久化；有序短小，供位图与向量图使用。删除不回收，更新换号会新增。",s:"adapters/repos/db/indexcounter/counter.go#GetAndInc"},
+  header:{t:"docID 写进值头",d:"MarshalBinaryDisk 的 42 字节头里，docID 在偏移 1、占 8 字节；PatchDocID 可原地改写，支撑 raw-propagation。",s:"entities/storobj/storage_object.go#PatchDocID"},
+  value:{t:"序列化值",d:"version(1)+docID(8)+kind(1)+uuid(16)+createTime(8)+updateTime(8)=42B，后面接类名/属性/向量等前缀长度段。",s:"entities/storobj/storage_object.go#MarshalBinaryDisk"},
+  sk:{t:"docID 作为二级键",d:"upsertObjectDataLSM 用 lsmkv.WithSecondaryKey(ObjectsBucketLSMDocIDSecondaryIndex=0, docIDBytes) 把 8 字节小端 docID 挂到同一条记录。",s:"adapters/repos/db/helpers/helpers.go#ObjectsBucketLSMDocIDSecondaryIndex"},
+  vec:{t:"向量索引",d:"putOne 在对象桶之后更新向量索引；docIDChanged 时还要 deleteOldDocIDFromMissingVectors 清掉旧号。",s:"adapters/repos/db/shard_write_put.go#putOne"},
+  inv:{t:"倒排桶",d:"updateInvertedIndexLSM 把属性切成 Countable 写进倒排，postings 用 docID 表示命中对象。",s:"adapters/repos/db/shard_write_put.go#updateInvertedIndexLSM"},
+  scan:{t:"docid 扫描",d:"SecondaryViewLookup() 取一致视图，把 docID 指针翻译回对象；解析不到的跳过，所以调用数可能小于输入长度。",s:"adapters/repos/db/docid/scan.go#ScanObjectsLSM"}
+};
+var cur=null;
+function render(){
+  document.querySelectorAll("[data-id]").forEach(function(el){
+    el.classList.toggle("sel", el.dataset.id===cur);
+    el.addEventListener("click",function(){cur=el.dataset.id;render();show();});
+  });
+}
+function show(){
+  var d=document.getElementById("detail"), x=DATA[cur];
+  d.innerHTML = x ? '<div class="title">'+x.t+'</div><div>'+x.d+'</div><div class="sym">'+x.s+'</div>' : '<div class="title">点任一节点</div>';
+}
+render();show();
+window.__viz={data:DATA,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

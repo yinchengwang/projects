@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>引用正向边与反向过滤的双通道</title>
+<!-- viz: project=weaviate feature=reference-refcache
+     source: adapters/repos/db/inverted/objects.go#extendPropertiesWithReference
+     source: adapters/repos/db/inverted/searcher_ref_filter.go#chainedIDsToPropValuePair
+     source: adapters/repos/db/refcache/resolver.go#resolveRef
+     kind: graph-relate -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#d9e5e1;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--warm:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .panels{display:flex;gap:12px}
+  .panel{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--paper)}
+  .panel h3{font-size:11px;margin:0 0 8px;color:#123f39}
+  .panel.rev h3{color:#a04b39}
+  .node{border:1px solid #a8c4be;border-radius:6px;background:#fff;padding:6px 9px;margin-bottom:6px;cursor:pointer;font-size:10.5px}
+  .node b{display:block;font-size:11px}
+  .node span{font-size:9.5px;color:#7b8f8b}
+  .node.sel{background:var(--hot);border-color:var(--hot);color:#fff}
+  .node.sel span{color:#c9e6db}
+  .panel.rev .node.sel{background:var(--warm);border-color:var(--warm)}
+  .edge{font:9.5px Consolas,monospace;color:#5d716e;text-align:center;padding:3px;border:1px dashed var(--line);border-radius:5px;margin-bottom:6px;background:#fff;cursor:pointer}
+  .edge.sel{border-color:var(--hot);color:var(--hot);font-weight:700}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39}
+  .detail .sym{font:10px Consolas,monospace;color:#3ba17f;margin-top:4px}
+  .note{font-size:10.5px;color:#8a9a98;margin-top:10px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>引用是 beacon 字符串，不是反向边</h2>
+<div class="sub">左：正向展开走缓存批量取对象；右：反向过滤先搜目标、再拼 beacon 回查倒排桶。点节点看细节。</div>
+<div class="panels">
+  <div class="panel">
+    <h3>① 正向展开（读对象）</h3>
+    <div class="node" data-id="source"><b>Article A</b><span>hasCategory: [beacon→Category/ccc…]</span></div>
+    <div class="edge" data-id="beacon">crossref.Parse → {ID:ccc…, Class:Category}</div>
+    <div class="node" data-id="job"><b>cacherJob / multi.Identifier</b><span>同一 (ID,Class) 去重成一条任务</span></div>
+    <div class="edge" data-id="multiget">每层一次 MultiGet</div>
+    <div class="node" data-id="target"><b>Category C</b><span>存进 Cacher.store，Resolver 填回 LocalRef</span></div>
+  </div>
+  <div class="panel rev">
+    <h3>② 反向过滤（两跳查询）</h3>
+    <div class="node" data-id="filter"><b>过滤条件：被 C 引用的文章</b><span>手里只有目标分类 ID</span></div>
+    <div class="edge" data-id="nested">classSearcher.Search(Category, 属性过滤)</div>
+    <div class="node" data-id="ids"><b>[]classUUIDPair</b><span>命中目标的 (ClassName, ID)</span></div>
+    <div class="edge" data-id="buildbeacon">bb.ClassAndID + bb.LegacyIDOnly</div>
+    <div class="node" data-id="inv"><b>Article.hasCategory 倒排桶</b><span>存 beacon 字符串 + MetaCount 两条记录</span></div>
+  </div>
+</div>
+<div class="detail" id="detail"><div class="title">点任一节点</div></div>
+<div class="note">"反向引用"没有反向边结构：它是先搜目标类、再把目标 beacon 回查来源引用倒排桶的两跳查询。</div>
+<script>
+var D={
+ source:{t:"来源对象里的引用",d:"引用属性是 models.MultipleRef，每个 SingleRef 带 Beacon URI。写入时 ValidateExistence 确认目标存在，Analysis 把它切成 beacon 字符串与引用数两条倒排记录。",s:"inverted/objects.go#extendPropertiesWithReference"},
+ beacon:{t:"beacon 解析",d:"crossref.Parse 把 weaviate://localhost/Category/ccc… 拆成 Class 与 TargetID；Resolver.resolveRef 用目标类与 ID 拼 multi.Identifier 去缓存取。",s:"refcache/resolver.go#resolveRef"},
+ job:{t:"去重后的批量任务",d:"Cacher.addJob 把未解析引用放进 jobs，dedupJobList 按 (ID,ClassName) 去重；已完成任务也进 found 集合以处理循环引用。",s:"refcache/cacher.go#dedupJobList"},
+ multiget:{t:"每层一次 MultiGet",d:"fetchJobs 把 incompleteJobs 转成 []multi.Identifier 交给 repo.MultiGet。jobListToMultiGetQuery 只是抽 si——任务表直接就是批量查询参数。",s:"refcache/cacher.go#fetchJobs"},
+ target:{t:"目标对象与回填",d:"parseAndStore 存进 Cacher.store；Resolver.parseObjects 用 cacher.Get 取回，递归展开嵌套字段，组装成 search.LocalRef。",s:"refcache/resolver.go#parseObjects"},
+ filter:{t:"反向过滤起点",d:"用户按被引用对象的属性过滤来源对象，例如『被分类 C 引用的文章』。手里只有目标类与属性条件，没有正向边。",s:"inverted/searcher_ref_filter.go#Do"},
+ nested:{t:"第一跳：搜目标类",d:"fetchIDs 构造对目标类的 dto.GetParams，Limit 取 QUERY_NESTED_CROSS_REFERENCE_LIMIT，ReferenceQuery=true、IsRefOrigin=true 标记为子查询。",s:"inverted/searcher_ref_filter.go#fetchIDs"},
+ ids:{t:"命中目标 ID 列表",d:"classSearcher.Search 返回命中对象，fetchIDs 只留 (ClassName, ID) 对；超过 QUERY_MAXIMUM_RESULTS 时打 Warn，因为后续 OR 链会很长。",s:"inverted/searcher_ref_filter.go#resultsToPropValuePairs"},
+ buildbeacon:{t:"拼新旧两种 beacon",d:"idsToPropValuePairs 为每个 ID 造 ClassAndID(短类名) 与 LegacyIDOnly 两个值，用 OperatorOr 链起来，兼容不带类名前缀的老数据。",s:"inverted/searcher_ref_filter.go#idsToPropValuePairs"},
+ inv:{t:"第二跳：回查引用倒排桶",d:"beacon 字符串匹配 Article.hasCategory 桶里的记录；MetaCount 记录独立支持『引用数量=0』这类过滤。",s:"inverted/objects.go#extendPropertiesWithReference"}
+};
+var cur=null;
+function render(){
+  document.querySelectorAll("[data-id]").forEach(function(el){
+    el.classList.toggle("sel",el.dataset.id===cur);
+    el.addEventListener("click",function(){cur=el.dataset.id;render();show();});
+  });
+}
+function show(){var d=document.getElementById("detail"),x=D[cur];
+  d.innerHTML=x?'<div class="title">'+x.t+'</div><div>'+x.d+'</div><div class="sym">'+x.s+'</div>':'<div class="title">点任一节点</div>';}
+render();show();
+window.__viz={data:D,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入校验的三道门</title>
+<!-- viz: project=weaviate feature=object-validation
+     source: usecases/objects/add.go#validateObjectAndNormalizeNames
+     source: usecases/objects/validation/model_validation.go#Object
+     source: adapters/repos/db/shard_write_put.go#putObjectLSM
+     kind: flow-chart -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-bottom:10px}
+  button{font:11.5px "Segoe UI",sans-serif;padding:5px 11px;border:1px solid #a8c4be;border-radius:6px;background:#fff;color:#123f39;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .lanes{display:flex;gap:10px}
+  .lane{flex:1;border:1px solid var(--line);border-radius:8px;padding:9px;background:var(--paper)}
+  .lane h3{font-size:11px;margin:0 0 7px;color:#123f39}
+  .gate{border:1px solid #a8c4be;border-radius:6px;background:#fff;padding:6px 8px;margin-bottom:6px;cursor:pointer;font-size:10.5px;transition:all .12s}
+  .gate b{display:block;font-size:11px}
+  .gate span{font-size:9.5px;color:#7b8f8b}
+  .gate.sel{background:var(--hot);border-color:var(--hot);color:#fff}
+  .gate.sel span{color:#c9e6db}
+  .gate.reject{background:#fdeee9;border-left:3px solid var(--bad)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:86px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39}
+  .detail .sym{font:10px Consolas,monospace;color:#3ba17f;margin-top:4px}
+  .note{font-size:10.5px;color:#8a9a98;margin-top:9px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>三道校验门：入口 / Validator / 分片索引</h2>
+<div class="sub">点任一关卡看它拦什么、败了报什么。红色边框表示这是拒绝分支。</div>
+<div class="ctrl"><button id="next" class="primary">下一关 →</button><button id="reset">重来</button><span class="stepno" id="step"></span></div>
+<div class="lanes" id="lanes"></div>
+<div class="detail" id="detail"></div>
+<div class="note">所有入口与 Validator 层的拒绝都发生在 <code>DB.PutObject</code> 之前——objects 桶、倒排桶、向量索引三处都不写。只有分片层 <code>updateVectorIndex</code> 失败会留下半状态。</div>
+<script>
+var LANES=[
+ {key:"gate1",name:"① 入口（Manager）",gates:[
+  {id:"class",t:"类名非空 / 命名空间",d:"ErrorMissingClass / resolveNS / 鉴权",sym:"usecases/objects/add.go#AddObject",body:"object.Class 为空直接返回 invalid object: the given class is empty；鉴权在 schema 查表之前。"},
+  {id:"uuid",t:"validateUUID",d:"uuid.Parse(ID)",sym:"usecases/objects/add.go#validateUUID",body:"checkIDOrAssignNew 已把空 ID 生成、大写转小写；这里的 Parse 通常只挡格式错误的非空串。"},
+  {id:"classfound",t:"集合在 fetchedClasses 里",d:"class %q not found in schema",sym:"usecases/objects/add.go#validateObjectAndNormalizeNames",body:"查不到集合直接拒，避免用不存在的模式解析属性。"}
+ ]},
+ {key:"gate2",name:"② Validator（格式与引用）",gates:[
+  {id:"vector",t:"vector()",d:"目标名 / dropped / 形状",sym:"validation/vector_validation.go#vector",body:"先跑向量：默认命名向量搬运、legacy 搬运或报错、逐个查 VectorConfig、IsVectorIndexDropped、vectorShapes。"},
+  {id:"props",t:"properties()",d:"属性名归一 / 按 DataType 解析",sym:"validation/properties_validation.go#properties",body:"nil 值剔除、key 首字母小写、GetPropertyByName 查模式、extractAndValidateProperty 逐类型比对值形态。"},
+  {id:"ref",t:"引用存在性",d:"ValidateExistence → exists()",sym:"validation/model_validation.go#ValidateExistence",body:"结构关（数组/map/beacon 字符串）、格式关（crossref.Parse）、类名关（多目标类不能省略）、存在性关（vectorRepo.Exists）。"}
+ ]},
+ {key:"gate3",name:"③ 分片（索引）",gates:[
+  {id:"dropped",t:"rejectDroppedObjectVectors",d:"向量索引已删却还带向量 → 拒",sym:"shard_write_put.go#rejectDroppedObjectVectors",body:"putOne 第一道，早于任何桶变更。"},
+  {id:"vindex",t:"ValidateBeforeInsert × 三组",d:"索引存在性 + 维度",sym:"shard_write_put.go#putObjectLSM",body:"命名向量、多向量、legacy 向量逐个查 WithVectorIndex 与 ValidateBeforeInsert。missing index 失败是硬要求，否则重试会因 skipUpsert 不补做。"}
+ ]}
+];
+var ALL=LANES.reduce(function(a,l){return a.concat(l.gates);},[]);
+var cur=0;
+function render(){
+ document.getElementById("lanes").innerHTML=LANES.map(function(l){
+  return '<div class="lane"><h3>'+l.name+'</h3>'+l.gates.map(function(g){
+   var i=ALL.indexOf(g);
+   return '<div class="gate'+(i===cur?' sel':'')+(g.id==='ref'?' reject':'')+'" data-i="'+i+'"><b>'+g.t+'</b><span>'+g.d+'</span></div>';
+  }).join("")+'</div>';
+ }).join("");
+ document.getElementById("step").textContent="第 "+(cur+1)+" / "+ALL.length+" 关";
+ var g=ALL[cur],d=document.getElementById("detail");
+ d.innerHTML='<div class="title">'+g.t+'</div><div>'+g.body+'</div><div class="sym">'+g.sym+'</div>';
+ document.querySelectorAll(".gate").forEach(function(el){el.addEventListener("click",function(){cur=+el.dataset.i;render();});});
+}
+document.getElementById("next").onclick=function(){if(cur<ALL.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={gates:ALL,set:function(i){cur=Math.max(0,Math.min(ALL.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>引用目标不存在时的展开分叉</title>
+<!-- viz: project=weaviate feature=reference-refcache
+     source: adapters/repos/db/refcache/resolver.go#resolveRef
+     source: adapters/repos/db/refcache/cacher.go#removeEmptyResults
+     source: adapters/repos/db/inverted/searcher_ref_filter.go#emptyPropValuePair
+     source: usecases/objects/validation/model_validation.go#ValidateExistence
+     kind: flow-chart -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--warm:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-bottom:10px}
+  button{font:11.5px "Segoe UI",sans-serif;padding:5px 11px;border:1px solid #a8c4be;border-radius:6px;background:#fff;color:#123f39;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .flow{display:flex;flex-direction:column;gap:5px}
+  .step{border:1px solid var(--line);border-radius:7px;padding:7px 10px;background:var(--paper);cursor:pointer;display:flex;gap:10px;align-items:center;transition:all .12s}
+  .step .n{font:10px Consolas,monospace;color:#8a9a98;width:18px}
+  .step .t{font-size:11px;font-weight:700;color:#123f39}
+  .step .d{font-size:10px;color:#7b8f8b;margin-left:auto;text-align:right}
+  .step.cur{box-shadow:0 0 0 2px var(--hot) inset;background:#eef7f3}
+  .step.done{opacity:.55}
+  .step.branch-write{border-left:4px solid var(--warm)}
+  .step.branch-expand{border-left:4px solid var(--hot)}
+  .step.branch-filter{border-left:4px solid #8a6fb0}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39}
+  .detail .sym{font:10px Consolas,monospace;color:#3ba17f;margin-top:4px}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:10px;color:#5d716e}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+</style>
+</head>
+<body>
+<h2>同一个"目标不存在"，三个阶段的三种结果</h2>
+<div class="sub">点「下一步」沿三条路径走；左侧色条区分写入期 / 展开期 / 反向过滤期。</div>
+<div class="ctrl"><button id="next" class="primary">下一步 →</button><button id="reset">重来</button><span class="stepno" id="step"></span></div>
+<div class="flow" id="flow"></div>
+<div class="detail" id="detail"></div>
+<div class="legend"><span><i style="background:#c8705c"></i>写入期：拒绝</span><span><i style="background:#176b55"></i>展开期：静默跳过</span><span><i style="background:#8a6fb0"></i>反向过滤期：空条件</span></div>
+<script>
+var STEPS=[
+ {branch:"branch-write",t:"写入期：AddObjectReference 收到引用",d:"校验 beacon 格式与存在性",sym:"usecases/objects/references_add.go#AddObjectReference",body:"引用写入先 ValidateSingleRef 解析 beacon，再 ValidateExistence 调 vectorRepo.Exists 确认目标对象存在。"},
+ {branch:"branch-write",t:"目标不存在 → ValidateExistence 返回 false",d:"StatusBadRequest",sym:"validation/model_validation.go#ValidateExistence",body:"ErrorNotFoundInDatabase 文案：no object with id <id> found。引用根本写不进对象，完整性在落桶前保证。"},
+ {branch:"branch-expand",t:"展开期：查询时 Cacher.Build 收集 beacon",d:"fetchJobs → MultiGet",sym:"refcache/cacher.go#fetchJobs",body:"取回的目标槽位若为空 search.Result（ID==\"\"），说明目标已删或类名不匹配。"},
+ {branch:"branch-expand",t:"removeEmptyResults 剔掉空结果",d:"目标不进 store",sym:"refcache/cacher.go#removeEmptyResults",body:"这个函数按 obj.ID != \"\" 过滤，空结果根本不会被 storeResults 保存。"},
+ {branch:"branch-expand",t:"Resolver.resolveRef 的 cacher.Get miss",d:"return nil, nil",sym:"refcache/resolver.go#resolveRef",body:"源码注释列两种正当理由：目标可能已被删；或 ... on 对同一 ID 尝试多个类，必然有一些不匹配。"},
+ {branch:"branch-expand",t:"resolveRefs 跳过 nil，整查询成功",d:"该引用不出现在响应里",sym:"refcache/resolver.go#resolveRefs",body:"resolved == nil 就 continue。调用方无法区分『这条引用本来没有』与『目标被删了』——这是有意的容错。"},
+ {branch:"branch-filter",t:"反向过滤期：目标类子查询零命中",d:"fetchIDs 返回空切片",sym:"inverted/searcher_ref_filter.go#fetchIDs",body:"按目标属性过滤 ClassSearcher.Search，没有任何对象满足条件。"},
+ {branch:"branch-filter",t:"resultsToPropValuePairs 分派到空分支",d:"len(ids)==0",sym:"inverted/searcher_ref_filter.go#resultsToPropValuePairs",body:"按命中数分三路：0 个 → emptyPropValuePair；1 个 → 兼容分支；多个 → OR 链。"},
+ {branch:"branch-filter",t:"emptyPropValuePair：value=nil 的 Equal",d:"来源类零结果，不是错误",sym:"inverted/searcher_ref_filter.go#emptyPropValuePair",body:"value 为 nil 且 operator 为 Equal，引用倒排桶自然一条都不匹配；查询结果为空列表而非抛错。"}
+];
+var cur=0;
+function render(){
+ document.getElementById("flow").innerHTML=STEPS.map(function(s,i){
+  var cls=(i<cur?" done ":" ")+(i===cur?"cur ":"")+s.branch;
+  return '<div class="step '+cls+'" data-i="'+i+'"><span class="n">'+(i+1)+'</span><span class="t">'+s.t+'</span><span class="d">'+s.d+'</span></div>';
+ }).join("");
+ document.getElementById("step").textContent="步骤 "+(cur+1)+" / "+STEPS.length;
+ var s=STEPS[cur],d=document.getElementById("detail");
+ d.innerHTML='<div class="title">'+s.t+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.querySelectorAll(".step").forEach(function(el){el.addEventListener("click",function(){cur=+el.dataset.i;render();});});
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

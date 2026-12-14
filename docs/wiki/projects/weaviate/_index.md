@@ -46,6 +46,9 @@ refs:
 **盘点范围**：6239 文件、约 165.1 万行 Go；`adapters/repos/db/` 1511 文件/56.8 万行（`vector/` 472、`lsmkv/` 299）。测试与生成代码不建页。
 
 - **v2 新增**：[`f01-collection.md`](f01-collection.md) —— Class/Collection 的结构、命名向量与 legacy 两条路径，以及 validateCanAddClass 的硬互斥校验
+- **v2 新增**：[`f02-object-storage.md`](f02-object-storage.md) —— UUID 主键与内部 docID、42 字节载荷头，以及 putOne 的校验→落桶→建索引串行三步
+- **v2 新增**：[`f03-reference-refcache.md`](f03-reference-refcache.md) —— beacon 正反向链接、refcache 按层批量去重，以及目标缺失的静默跳过边界
+- **v2 新增**：[`f04-object-validation.md`](f04-object-validation.md) —— 三道校验门、DataType 与值形态对照，以及"必填"在源码里并不存在的自审修正
 
 ## 关键取舍
 

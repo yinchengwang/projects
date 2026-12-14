@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>refcache 的按层批量取回</title>
+<!-- viz: project=weaviate feature=reference-refcache
+     source: adapters/repos/db/refcache/cacher.go#Build
+     source: adapters/repos/db/refcache/cacher.go#fetchJobs
+     source: adapters/repos/db/refcache/cacher.go#parseAndStore
+     kind: cache-hierarchy -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:5px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:8px 10px;display:flex;align-items:center;gap:11px;background:var(--paper);transition:all .15s}
+  .lv.hot{box-shadow:0 0 0 2px var(--hot) inset;background:#eef7f3}
+  .lv.dim{opacity:.4}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:104px}
+  .lv .cnt{font:10px Consolas,monospace;color:#5d716e;min-width:118px}
+  .lv .bar{flex:1;height:15px;background:#fff;border-radius:4px;border:1px solid var(--line);overflow:hidden}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+  .lv.hot .fill{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:10px;color:#5d716e;min-width:188px}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-top:12px}
+  button{font:11.5px "Segoe UI",sans-serif;padding:5px 11px;border:1px solid #a8c4be;border-radius:6px;background:#fff;color:#123f39;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39}
+  .detail .sym{font:10px Consolas,monospace;color:#3ba17f;margin-top:4px}
+  .note{font-size:10.5px;color:#8a9a98;margin-top:9px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>RefCache 层级：每层一次 MultiGet，缓存只活到请求结束</h2>
+<div class="sub">条形长度表示本层累计发出的 MultiGet 次数。注意它随层数增长，不随对象数增长。</div>
+<div class="levels" id="levels"></div>
+<div class="ctrl">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">与常见多级缓存不同，这里的"层"是 <b>查询嵌套深度</b>，每一层完整走一遍 findJobs → dedup → MultiGet → parseAndStore，完成的任务靠 complete 标记不再重取。</div>
+<script>
+var LEVELS=[
+ {key:"root",nm:"第 0 层：根结果",cnt:"100 篇文章 / 300 条引用",ms:0,why:"findJobsFromResponse 扫出未解析 beacon"},
+ {key:"l1",nm:"第 1 层：MultiGet",cnt:"去重后 87 个目标",ms:1,why:"一次 MultiGet 取回全部 Category"},
+ {key:"l2",nm:"第 2 层：MultiGet",cnt:"去重后 12 个嵌套目标",ms:1,why:"若嵌套字段还要展开，再取一次"},
+ {key:"store",nm:"Cacher.store",cnt:"请求结束后即丢弃",ms:0,why:"同一个请求内重复引用复用，跨请求不复用"}
+];
+var STEPS=[
+ {title:"① 根层扫描：把引用变成任务",body:"findJobsFromResponse 遍历结果对象，只有 models.MultipleRef 且用户在 SelectProperties 里要展开的字段才会 addJob。SelectProperties 在根层是全局的。",hot:["root"],dim:[],sym:"cacher.go#findJobsFromResponse",calls:0},
+ {title:"② 去重：任务表直接当查询参数",body:"dedupJobList 按 (ID,ClassName) 去重，并把已完成任务也放进 found 集合处理循环引用。fetchJobs 把未完成任务抽成 []multi.Identifier，直接交给 MultiGet。",hot:["root","l1"],dim:[],sym:"cacher.go#dedupJobList / fetchJobs",calls:1},
+ {title:"③ 递归：每层再来一次",body:"parseAndStore 先把当前任务全部标 complete，再 Build(removeEmptyResults(res), nil, ...) 递归下一层。传 nil properties 是为了按 job 找回各自的选择集，而不是套用根层的。",hot:["l1","l2"],dim:["root"],sym:"cacher.go#parseAndStore",calls:2},
+ {title:"④ 退出与复用范围",body:"没有未完成任务时 fetchJobs 走到 logSkipFetchJobs 直接返回。store 只在这个请求内复用：Resolver 用 cacher.Get 填回 LocalRef，下次查询新建 Cacher，一切重来。",hot:["store"],dim:[],sym:"resolver.go#resolveRef",calls:2}
+];
+var cur=0;
+function render(){
+ document.getElementById("levels").innerHTML=LEVELS.map(function(l){
+   var hot=STEPS[cur].hot.indexOf(l.key)>=0, dim=STEPS[cur].dim.indexOf(l.key)>=0;
+   var pct=l.ms>0?Math.min(100,l.ms*70):(l.key==="store"?18:6);
+   return '<div class="lv'+(hot?' hot':'')+(dim?' dim':'')+'"><span class="nm">'+l.nm+'</span><span class="cnt">'+l.cnt+'</span>'+
+     '<span class="bar"><span class="fill" style="width:'+pct+'%"></span></span><span class="why">'+l.why+'</span></div>';
+ }).join("");
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ var s=STEPS[cur];
+ document.getElementById("detail").innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>校验通过与被拒时的桶状态差异</title>
+<!-- viz: project=weaviate feature=object-validation
+     source: adapters/repos/db/shard_write_put.go#putOne
+     source: adapters/repos/db/shard_write_put.go#putObjectLSM
+     source: usecases/objects/add.go#addObjectToConnectorAndSchema
+     kind: state-diff -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#176b55;--bad:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-bottom:10px}
+  button{font:11.5px "Segoe UI",sans-serif;padding:5px 11px;border:1px solid #a8c4be;border-radius:6px;background:#fff;color:#123f39;cursor:pointer}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .cols{display:flex;gap:10px}
+  .col{flex:1;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .col .hd{background:#eef4f2;padding:7px 10px;font-size:11px;font-weight:700;color:#123f39}
+  .col.rej .hd{background:#fdeee9;color:#a04b39}
+  .slot{padding:7px 10px;border-top:1px solid var(--line);font-size:10.5px;display:flex;justify-content:space-between;cursor:pointer;background:#fff}
+  .slot:hover{background:#f1f8f5}
+  .slot.sel{box-shadow:0 0 0 2px var(--ok) inset}
+  .slot .v{font:10px Consolas,monospace}
+  .slot .v.yes{color:var(--ok)} .slot .v.no{color:var(--bad)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:11.5px;line-height:1.7}
+  .detail .title{font-weight:700;color:#123f39}
+  .detail .sym{font:10px Consolas,monospace;color:#3ba17f;margin-top:4px}
+</style>
+</head>
+<body>
+<h2>校验结果决定三处桶是否同步写入</h2>
+<div class="sub">点任一格看状态值。注意"分片层向量失败"这一列——它既不是完全成功，也不是完全没写。</div>
+<div class="ctrl"><button id="next" class="primary">切换场景 →</button><span class="stepno" id="step"></span></div>
+<div class="cols" id="cols"></div>
+<div class="detail" id="detail"></div>
+<script>
+var SCENES=[
+ {id:"pass",name:"① 校验通过",slots:[
+  {k:"objects 桶记录",v:"1 条",yes:true,d:"UUID 主键 + 序列化对象 + docID 二级键由 upsertObjectDataLSM 一次 Put 写入。",sym:"shard_write_put.go#upsertObjectDataLSM"},
+  {k:"倒排桶",v:"N 条词项",yes:true,d:"updateInvertedIndexLSM 把属性切成 Countable 写进倒排与长度 tracker。",sym:"shard_write_put.go#updateInvertedIndexLSM"},
+  {k:"向量索引",v:"1 个节点",yes:true,d:"putOne 在对象桶之后更新向量索引，三组向量分别调用更新函数。",sym:"shard_write_put.go#putOne"},
+  {k:"WAL",v:"已刷盘",yes:true,d:"WriteWALs() 与属性长度 tracker Flush() 在最后执行。",sym:"shard_write_put.go#PutObject"}
+ ]},
+ {id:"reject",name:"② 入口/Validator 拒绝",slots:[
+  {k:"objects 桶记录",v:"0 条",yes:false,d:"拒绝发生在 DB.PutObject 之前，桶完全没碰。",sym:"add.go#addObjectToConnectorAndSchema"},
+  {k:"倒排桶",v:"0 条",yes:false,d:"属性解析失败时还没到分片，倒排没有写。",sym:"validation/properties_validation.go#properties"},
+  {k:"向量索引",v:"0 个节点",yes:false,d:"向量形状或引用目标错误在入口就挡住。",sym:"validation/vector_validation.go#vector"},
+  {k:"WAL",v:"无",yes:false,d:"没有任何写发生，不需要刷盘。",sym:"—"}
+ ]},
+ {id:"half",name:"③ 分片向量更新失败",slots:[
+  {k:"objects 桶记录",v:"1 条（已写）",yes:true,d:"putObjectLSM 已经把对象行与倒排写好，才轮到向量索引。",sym:"shard_write_put.go#putObjectLSM"},
+  {k:"倒排桶",v:"N 条（已写）",yes:true,d:"倒排在对象 upsert 之后、向量之前完成。",sym:"shard_write_put.go#updateInvertedIndexLSM"},
+  {k:"向量索引",v:"0 个节点（缺失）",yes:false,d:"updateVectorIndex 失败；重试时 skipUpsert=true 直接返回，不会补做。",sym:"shard_write_put.go#putOne"},
+  {k:"WAL",v:"可能未刷",yes:false,d:"WriteWALs 在最后，向量失败时不会执行。",sym:"shard_write_put.go#PutObject"}
+ ]}
+];
+var scene=0,cur=null;
+function render(){
+ var s=SCENES[scene];
+ document.getElementById("step").textContent="场景 "+(scene+1)+" / "+SCENES.length;
+ document.getElementById("cols").innerHTML='<div class="col"><div class="hd">状态项</div>'+
+  s.slots.map(function(x,i){return '<div class="slot'+(cur===i?' sel':'')+'" data-i="'+i+'"><span>'+x.k+'</span><span class="v '+(x.yes?'yes':'no')+'">'+x.v+'</span></div>';}).join("")+'</div>'+
+  '<div class="col '+s.id+'"><div class="hd">'+s.name+'</div>'+
+  s.slots.map(function(x,i){return '<div class="slot" data-n="'+i+'"><span>'+(x.yes?'✓ 已写入':'✗ 未写入')+'</span><span class="v">'+x.v+'</span></div>';}).join("")+'</div>';
+ document.querySelectorAll(".slot[data-i]").forEach(function(el){el.addEventListener("click",function(){cur=+el.dataset.i;show();});});
+ document.querySelectorAll(".slot[data-n]").forEach(function(el){el.addEventListener("click",function(){cur=+el.dataset.n;show();});});
+}
+function show(){var s=SCENES[scene],x=s.slots[cur],d=document.getElementById("detail");
+ d.innerHTML=x?'<div class="title">'+x.k+'</div><div>'+x.d+'</div><div class="sym">'+x.sym+'</div>':'<div class="title">点任一格</div>';}
+document.getElementById("next").onclick=function(){scene=(scene+1)%SCENES.length;cur=null;render();show();};
+render();show();
+window.__viz={scenes:SCENES,set:function(s){scene=s;cur=null;render();show();},get:function(){return scene;}};
+</script>
+</body>
+</html>
