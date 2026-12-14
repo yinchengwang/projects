@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>复合字段展开树</title>
+<!-- viz: project=vespa feature=compound-field-index
+     source: config-model/src/main/java/com/yahoo/schema/derived/IndexSchema.java#flattenField
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;--reject:#f2d3cd}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.reject rect{fill:var(--reject);stroke:var(--hit);stroke-width:2}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box text{font-size:11px;fill:#173d37}
+  .box .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .box .kind{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .leaf-rect{fill:var(--key);stroke:var(--key-line);stroke-width:1.2}
+  .leaf-rect.reject{fill:var(--reject);stroke:var(--hit);stroke-width:1.8;stroke-dasharray:4 3}
+  .leaf-text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .leaf-text.reject{fill:#8a3a28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>复合字段展开成叶子索引字段</h2>
+<div class="sub">数组维度只把类型包成 ARRAY、不改字段名；结构体维度拼出点号路径名。只有到叶子（原始类型）才算可索引，不支持的叶子在派生期被拒绝。</div>
+<svg id="tree" viewBox="0 0 900 400"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>注意</b>：<code>flattenField</code> 遇到数组剥成元素类型再包回 <code>array&lt;...&gt;</code>，遇到结构体用 <code>父名.子名</code> 拼路径；未知类型直接抛 <code>UnsupportedOperationException</code>。结构体子字段还要过 <code>ComplexIndexFieldUtils.supportedIndexedStructFields</code> 这一关。</div>
+<script>
+var NS = "http://www.w3.org/2000/svg";
+var BASE = [
+  {id:"tags", x:14,y:20,w:210,h:46,label:"tags : array<string>",kind:"ArrayDataType",leaves:["tags (ARRAY)"]},
+  {id:"person",x:14,y:110,w:210,h:46,label:"person : struct",kind:"StructuredDataType",leaves:["person.name (SINGLE)","person.city (SINGLE)"]},
+  {id:"rows", x:14,y:210,w:210,h:46,label:"rows : array<struct>",kind:"Array+Struct",leaves:["rows.f (ARRAY)","rows.n ✗ 被拒"]}
+];
+var STEPS = [
+  {cur:"tags",title:"① 数组字段：剥一层、包一层",body:"tags 是 ArrayDataType 包着 string。flattenField 先剥成同名 string 叶子，递归到原始类型后把类型包回 array<string>。结果是字段名不变、collectiontype 变成 ARRAY——数组维度不生产新名字。",sym:"flattenField(new Field(name, nestedType)) → array<leaf>"},
+  {cur:"person",title:"② 结构体字段：拼点号路径名",body:"person 是 StructuredDataType，遍历 getFields() 的每个子字段，展平后用『父名.子名』拼出 person.name 与 person.city。结构体维度才真正分裂出多个索引字段。",sym:"fieldName + \".\" + flatField.getName()"},
+  {cur:"rows",title:"③ 数组 × 结构体：两个维度组合",body:"rows 是 array<struct{f:string,n:int}>：先剥数组得到结构体，结构体再分成 f 与 n，最后把两条结果都包回 array，得到 rows.f (ARRAY) 与 rows.n (ARRAY)。",sym:"ArrayDataType → StructuredDataType → leaves"},
+  {cur:"rows",title:"④ 不支持的叶子在派生期被拒",body:"rows.n 是 int 子字段。ComplexIndexFieldUtils.unsupportedReason 要求结构体子字段 equals(DataType.STRING)，所以它被判为不支持，不进 IndexField 列表，也不会生成 for_each_field 脚本——不会建出半套索引。",sym:"unsupportedReason(...) → \"type ... is not string\"",reject:true},
+  {cur:"person",title:"⑤ 父名是否可查取决于走哪条路径",body:"普通复合字段展平多于一条时会建同名 FieldSet，父名可展开查询；结构体路径走 deriveStructFieldIndexes，不进那个 FieldSet 分支，要按子字段全路径查。",sym:"fieldSets.put(fieldName, fieldSet)"}
+];
+var svg=document.getElementById("tree"), cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  BASE.forEach(function(n){
+    var isCur=n.id===s.cur;
+    var g=el("g",{"class":"box"+(isCur?" cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5}));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+18},n.label));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+34,"class":"tag"},n.kind));
+    svg.appendChild(g);
+    var y0=n.y+n.h+16;
+    n.leaves.forEach(function(leaf,i){
+      var lx=250, ly=y0+i*30;
+      var bad=leaf.indexOf("✗")>=0 && s.reject;
+      svg.appendChild(el("path",{"class":"edge"+(isCur?" hot":""),d:"M"+(n.x+n.w/2)+","+(n.y+n.h)+" C"+(n.x+n.w/2)+","+(n.y+n.h+10)+" "+(lx-16)+","+(ly-10)+" "+(lx-16)+","+(ly-2)}));
+      var lg=el("g",{});
+      lg.appendChild(el("rect",{"class":"leaf-rect"+(bad?" reject":""),x:lx,y:ly-13,width:270,height:24,rx:4}));
+      lg.appendChild(el("text",{"class":"leaf-text"+(bad?" reject":""),x:lx+8,y:ly+3},leaf));
+      svg.appendChild(lg);
+    });
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:BASE,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

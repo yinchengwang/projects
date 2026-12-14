@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>码本大表分段布局</title>
+<!-- viz: project=faiss feature=residual-quantizer
+     source: faiss/impl/AdditiveQuantizer.cpp#set_derived_values
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;--idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}.cell.lv1{background:var(--lv1)}.cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .bar b{color:var(--accent)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三层码本如何挤在一张连续数组里</h2>
+<div class="sub">d=8，nbits=[8,4,4]。点「下一步」逐层把码本段填进 <code>codebooks</code> 大表，并看 <code>codebook_offsets</code> 与码长怎么变。</div>
+<div class="row">
+  <div class="lbl">codebook_offsets[] —— 每层在大表里的起始行（长 M+1，是边界）</div>
+  <div class="strip" id="offsets"></div>
+</div>
+<div class="row">
+  <div class="lbl">codebooks[] —— 288 行 × 8 维 float，连续存放</div>
+  <div class="strip" id="codebooks"></div>
+</div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>codebooks</code> 只有一份。第 m 层的中心占 <code>[offset[m], offset[m+1])</code> 行，解码时按 <code>nbits[m]</code> 反读码字编号就能定位到对应行。层数就是码长——各层 nbits 之和决定 <code>code_size</code>。</div>
+<script>
+var NBITS=[8,4,4];
+var KSIZE=NBITS.map(function(b){return 1<<b;}); // [256,16,16]
+var OFFSETS=[0,256,272,288];
+var TOTAL_BITS=NBITS.reduce(function(a,b){return a+b;},0); // 16
+var STEPS=[
+  {title:"构造：先算派生量，码本还是空的",body:"set_derived_values 按 nbits 逐层算 codebook_offsets：0 → 256 → 272 → 288。每层码本大小是 1<<nbits[m]，第 0 层 256 个中心、后两层各 16 个。此时 codebooks 还没分配。",sym:"codebook_offsets[m+1] = codebook_offsets[m] + (1 << nbits[m]);",fill:0},
+  {title:"填第 0 层：256 行，最大的一段",body:"训练第 0 层对原向量聚类得到 256 个中心，memcpy 写进 [0,256)。这一段占了整张表的绝大部分——第一层精度最高，因为它的残差就是原向量。",sym:"memcpy(codebooks.data() + codebook_offsets[0] * d, cur_codebooks.data(), ...);",fill:1},
+  {title:"填第 1、2 层：各 16 行，小尾段",body:"第 1、2 层对越来越小的残差聚类，各只需 16 个中心，占 [256,272) 与 [272,288)。后层码本小，是因为残差结构简单、需要的精度低。",sym:"new_beam_size = min(cur_beam_size * K, max_beam_size);",fill:3},
+  {title:"码长结算：各层 nbits 之和决定字节数",body:"tot_bits = 8+4+4 = 16 位，code_size = (16+7)/8 = 2 字节。每多一层就多 nbits[m] 位码长——精度与体积按这个公式直接兑换。若 search_type 要存范数，还要在码尾追加 norm_bits。",sym:"code_size = (tot_bits + 7) / 8;",fill:3}
+];
+var cur=0;
+var offsetsEl=document.getElementById('offsets'),booksEl=document.getElementById('codebooks'),explain=document.getElementById('explain');
+function render(){
+  var s=STEPS[cur];
+  offsetsEl.innerHTML=OFFSETS.map(function(v,i){
+    var hot=(s.fill>0&&i<=Math.min(s.fill,3))?' hot':'';
+    return '<div class="cell idx'+hot+'">'+v+'</div>';
+  }).join('');
+  // 用 32 格等比例代表 288 行，按各段行数分配格数
+  var segs=[{n:256,cls:'lv0',label:'第0层 256 行'},{n:16,cls:'lv1',label:'第1层 16 行'},{n:16,cls:'lv2',label:'第2层 16 行'}];
+  var total=288,cells=32,used=0,h='';
+  segs.forEach(function(sg,i){
+    var cnt=(i===segs.length-1)?(cells-used):Math.max(1,Math.round(sg.n/total*cells));
+    used+=cnt;
+    var on=(s.fill>=i+1);
+    for(var k=0;k<cnt;k++){
+      h+='<div class="cell '+sg.cls+(on&&k===0?' hot':'')+'">'+(on&&k===0?sg.label.split(' ')[0]:'')+'</div>';
+    }
+  });
+  booksEl.innerHTML=h;
+  document.getElementById('bar').innerHTML='各层行数：'+KSIZE.join(' / ')+'　总计 <b>'+OFFSETS[3]+' 行 × 8 维</b>　tot_bits=<b>'+TOTAL_BITS+'</b>　code_size=<b>'+Math.ceil(TOTAL_BITS/8)+' 字节</b>';
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,nbits:NBITS,offsets:OFFSETS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

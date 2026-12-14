@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>展开字段的倒排分段</title>
+<!-- viz: project=vespa feature=compound-field-index
+     source: config-model/src/main/java/com/yahoo/schema/derived/IndexSchema.java#getConfig
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1.25 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap;text-align:center}
+  .cell.lv0{background:var(--lv0)}
+  .cell.lv1{background:var(--lv1)}
+  .cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:10px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>展开字段在 indexschema.cfg 里的分段布局</h2>
+<div class="sub">每个叶子索引字段在配置里独立一段，查询只扫命中字段的那一段，其余段不读。</div>
+<div class="row">
+  <div class="lbl">indexfield[] —— 每个叶子一条结构定义</div>
+  <div class="strip" id="fields"></div>
+</div>
+<div class="row">
+  <div class="lbl">collectiontype —— 数组维度决定 ARRAY / SINGLE</div>
+  <div class="strip" id="ctypes"></div>
+</div>
+<div class="row">
+  <div class="lbl">posting 段 —— proton 按上面的字段清单各建一份字典与 posting</div>
+  <div class="strip" id="postings"></div>
+</div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>getConfig</code> 把 <code>fields</code> 逐条映射成 <code>createIndexFieldConfig</code>，仅当 collectiontype 非 SINGLE 才写 <code>collectiontype</code>。<code>positions(true)</code> 对所有文本索引字段硬写死，所以短语查询总能读位置。</div>
+<script>
+var FIELDS=["tags","person.name","person.city","rows.f"];
+var CTYPES=["ARRAY","SINGLE","SINGLE","ARRAY"];
+var POSTINGS=["tags 倒排段","person.name 段","person.city 段","rows.f 段"];
+var STEPS=[
+  {title:"① 普通数组字段：一段，collectiontype=ARRAY",body:"tags 展平后只有一条 IndexField，字段名不变、类型 array<string>。getCollectionType() 返回 ARRAY，cfg 里写 collectiontype=ARRAY。它独占一段 posting，查询 tags:\"foo\" 只扫这一段。",sym:"ifB.collectiontype(ARRAY)",hot:[0]},
+  {title:"② 结构体子字段：两个独立段",body:"person.name 与 person.city 各是一条 IndexField，字段名带点号路径。它们各自在 cfg 里占一条、在 proton 里各建一份字典与 posting。查询 person.name:\"Tom\" 只扫 name 段，city 段根本不读。",sym:"fields.add(new IndexField(name, TEXT, array<string>))",hot:[1,2]},
+  {title:"③ 数组×结构体：组合段的 collectiontype",body:"rows.f 是 array<struct> 展平后包回数组的叶子，collectiontype 仍是 ARRAY。注意 rows.n 因为类型不是 string 被拒，根本不在这份清单里——列表长度就是实际会建索引的段数。",sym:"DataType.getArray(flatField.getDataType())",hot:[3]},
+  {title:"④ 父名靠 FieldSet 展开，不占独立段",body:"展平多于一条时，fieldSets 把父名映射到所有叶子名，查询引擎先展开集合再逐段扫。父名本身没有自己的 posting 段——所以『查不到父字段名』往往是因为那字段走了结构体路径、没登记 FieldSet。",sym:"createFieldSetConfig(fieldSet)",hot:[0,1,2,3]}
+];
+var cur=0;
+function strip(el,items,cls,hot,cls2){
+  el.innerHTML=items.map(function(t,i){return '<div class="cell '+(cls2?cls2(i):cls)+(hot.indexOf(i)>=0?" hot":"")+'">'+t+"</div>";}).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  strip(document.getElementById("fields"),FIELDS,"lv0",s.hot);
+  strip(document.getElementById("ctypes"),CTYPES,"idx",s.hot,function(i){return "idx";});
+  strip(document.getElementById("postings"),POSTINGS,"lv1",s.hot);
+  document.getElementById("bar").innerHTML="<span>indexfield 共 "+FIELDS.length+" 条</span><span>·</span><span>positions(true)</span><span>·</span><span>phrases(false)</span>";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={fields:FIELDS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

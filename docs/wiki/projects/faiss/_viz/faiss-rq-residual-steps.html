@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>残差逐层拟合</title>
+<!-- viz: project=faiss feature=residual-quantizer
+     source: faiss/impl/ResidualQuantizer.cpp#train
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:60px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.done{background:var(--slot)}
+  .seg.active{background:var(--hot);color:#7a3a2c;font-weight:700;box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .vec{display:flex;gap:3px;margin-top:9px;align-items:center}
+  .vec .lbl{font-size:10px;color:#5d716e;width:90px;font-family:Consolas,monospace}
+  .vcell{width:38px;height:30px;border:1px solid #c9dcd6;border-radius:4px;background:var(--free);display:flex;align-items:center;justify-content:center;font:10.5px Consolas,monospace;color:#2c4a44;transition:background .18s}
+  .vcell.res{background:var(--data)}
+  .vcell.cent{background:var(--slot)}
+  .vcell.hot{background:var(--hot);color:#7a3a2c;font-weight:700}
+  .mag{font-size:10.5px;color:#5d716e;margin-top:6px}
+  .mag b{color:var(--accent)}
+  .controls{display:flex;gap:9px;margin-top:13px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条向量被逐层逼近：每层只处理上一层剩下的误差</h2>
+<div class="sub">橙色标出这一层动的区域。看「当前残差」那一行的绝对值越往后越小——这就是残差量化逐层聚焦误差尾巴的直觉。</div>
+<div class="track" id="track"></div>
+<div class="vec"><span class="lbl">x 原向量</span><span class="vcell">8</span><span class="vcell">5</span><span class="vcell">3</span><span class="vcell">9</span></div>
+<div class="vec" id="row-approx"><span class="lbl">累计近似</span></div>
+<div class="vec" id="row-res"><span class="lbl">当前残差</span></div>
+<div class="mag">当前残差绝对值和：<b id="mag">25</b>（越小表示越接近原向量）</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>符号对应</b>：训练时每层对 <code>residuals</code> 聚类得 <code>cur_codebooks</code>，再用 <code>beam_search_encode_step</code> 推进残差；解码时 <code>decode</code> 按层累加 <code>codebooks</code> 向量。</div>
+<script>
+var X=[8,5,3,9];
+// 每层贡献的码本向量（示意），逐层加和逼近 X
+var LAYERS=[
+  [6,4,2,7],   // 第0层：粗近似
+  [2,1,1,2],   // 第1层：拟合残差
+  [0,0,0,0]    // 第2层：残差已很小，贡献趋零
+];
+var STEPS=[
+  {title:"起点：拿原向量当初始残差",body:"训练一开始把整个训练集当作 residuals。此时累计近似是零向量，残差绝对值之和最大。第 0 层要对这个「原向量」聚类。",sym:"std::vector<float> residuals(x, x + n * d);",layer:-1},
+  {title:"第 0 层：粗拟合，降幅最大",body:"对当前残差（就是原向量）聚类得到 256 个中心，选最近的一个当作近似。一层就吃掉大部分误差——绝对值和从 25 降到 6。这是误差曲线最陡的一段。",sym:"K = 1 << nbits[m];  // 第 0 层 K=256",layer:0},
+  {title:"第 1 层：拟合上一层剩下的误差",body:"现在残差只有 (2,1,1,2)。第 1 层只针对这个小残差聚类（16 个中心），选一个近似它。绝对值和从 6 降到 2——降幅明显变小，因为能吃掉的误差余额少了。",sym:"new_beam_size = min(cur_beam_size * K, max_beam_size);",layer:1},
+  {title:"第 2 层：残差已很小，贡献趋零",body:"残差只剩 (0,0,0,0) 量级。第 2 层即便再聚类，能贡献的增量也很小。继续加层，误差下降趋平——这正是层数选择的边际判据所在。",sym:"beam_search_encode_step(...);  // 推进到下一层",layer:2},
+  {title:"解码：把各层贡献累加起来",body:"查询时按码字在每层取出对应码本向量，第一层 memcpy 到输出，后续层 fvec_add 累加。6+2+0、4+1+0、2+1+0、7+2+0 —— 三个子向量相加得到对原向量的重建。",sym:"decode(): fvec_add(d, c, xi, xi);",layer:-2}
+];
+var cur=0,timer=null;
+var track=document.getElementById('track'),explain=document.getElementById('explain'),dots=document.getElementById('dots');
+document.getElementById('total').textContent=String(STEPS.length);
+function approxAt(layer){
+  var a=[0,0,0,0];
+  for(var l=0;l<=layer&&l<LAYERS.length;l++){for(var j=0;j<4;j++)a[j]+=LAYERS[l][j];}
+  return a;
+}
+function resAt(layer){
+  var a=approxAt(layer);return X.map(function(v,j){return v-a[j];});
+}
+function cells(vals,cls,hot){return vals.map(function(v){return '<span class="vcell '+cls+(hot?' hot':'')+'">'+v+'</span>';}).join('');}
+function render(){
+  var s=STEPS[cur];
+  var segs=['初始残差','第 0 层','第 1 层','第 2 层','解码累加'];
+  track.innerHTML=segs.map(function(lbl,i){
+    var cls=i<cur?'done':(i===cur?'active':'');
+    return '<div class="seg '+cls+'"><span class="lbl">'+lbl+'</span><span class="num">step '+(i+1)+'</span></div>';
+  }).join('');
+  var layer=s.layer;
+  var approx=(layer===-1)?[0,0,0,0]:(layer===-2)?approxAt(2):approxAt(layer);
+  var res=(layer===-1)?X:(layer===-2)?resAt(2):resAt(layer);
+  document.getElementById('row-approx').innerHTML=cells(approx,'cent',layer>=-2&&layer!==-1);
+  document.getElementById('row-res').innerHTML=cells(res,'res',layer>=-1);
+  document.getElementById('mag').textContent=res.reduce(function(a,b){return a+Math.abs(b);},0);
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?'done':(i===cur?'cur':''))+'" data-go="'+i+'"></div>';}).join('');
+}
+document.getElementById('prev').addEventListener('click',function(){stop();if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){stop();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){stop();cur=0;render();});
+document.getElementById('auto').addEventListener('click',function(){
+  if(timer){stop();return;}
+  if(cur>=STEPS.length-1){cur=0;render();}
+  this.textContent='暂停';
+  timer=setInterval(function(){if(cur>=STEPS.length-1){stop();return;}cur++;render();},1600);
+});
+dots.addEventListener('click',function(e){var g=e.target.getAttribute('data-go');if(g===null)return;stop();cur=parseInt(g,10);render();});
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById('auto').textContent='自动播放';}
+render();
+window.__viz={steps:STEPS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

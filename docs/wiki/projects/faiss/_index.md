@@ -88,6 +88,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f20-additive-quantizer-framework.md`](f20-additive-quantizer-framework.md) —— AdditiveQuantizer 加性量化框架：多层码本叠加求和、逐层残差束搜索与 ICM 迭代编码
 
+- **v2 新增**：[`f21-residual-quantizer.md`](f21-residual-quantizer.md) —— 残差量化逐层拟合误差、束搜索编码与码长兑换
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
