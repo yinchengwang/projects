@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>零层候选集扩散轨迹</title>
+<!-- viz: project=qdrant feature=hnsw-search-candidates
+     source: lib/segment/src/index/hnsw_index/graph_layers.rs#search_on_level
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.pop{background:var(--cand);color:#7a5a2a}
+  .tag.push{background:var(--vis);color:#14513f}
+  .tag.reject{background:var(--skip);color:#8a9a98}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>零层候选集沿边扩散的搜索轨迹</h2>
+<div class="sub">每轮取最近未扩展点，向它的邻居扩一圈；已访问跳过，新点进候选集再排序。</div>
+
+<table>
+  <thead><tr><th>轮</th><th>弹候选</th><th>邻居</th><th class="num">相似度</th><th>动作</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>分数越大越近。</b>弹候选后先看 <code>score &lt; lower_bound()</code> 决定停不停；<code>visited.check</code> 命中的邻居直接跳过不打分。</div>
+
+<script>
+var ROWS = [
+  { r:1, pop:0, nb:"3, 5", s:0.42, act:"pop", tag:"pop", why:"候选池只有入口点 0，弹出它作为本轮扩展点" },
+  { r:1, pop:"→3", nb:"3", s:0.81, act:"set+push", tag:"push", why:"邻居 3 首次访问、更近，进 nearest 与 candidates，打 visited" },
+  { r:1, pop:"→5", nb:"5", s:0.35, act:"push", tag:"push", why:"邻居 5 首次访问但较远，仍进两者（nearest 未满），打 visited" },
+  { r:2, pop:3, nb:"7, 9", s:0.81, act:"pop", tag:"pop", why:"弹候选堆里分数最高的 3，检查 0.81 不小于下界，继续" },
+  { r:2, pop:"→7", nb:"7", s:0.90, act:"set+push", tag:"best", why:"邻居 7 更近，进 nearest；nearest 达到 4 个，堆顶变成最差的一个" },
+  { r:2, pop:"→9", nb:"9", s:0.88, act:"push", tag:"push", why:"邻居 9 也进；nearest 满员后挤掉最差的点，只留最优 4 个" },
+  { r:3, pop:9, nb:"12(已访问)", s:0.88, act:"skip", tag:"skip", why:"弹 9 扩邻居 12，visited.check 命中——另一条路径已到过，直接跳过不打分" },
+  { r:4, pop:7, nb:"11", s:0.90, act:"reject", tag:"reject", why:"弹 7 扩邻居 11，分数不够挤进满的 nearest，被 push 拒绝，不进候选堆" },
+  { r:5, pop:5, nb:"—", s:0.35, act:"break", tag:"skip", why:"堆顶候选 5 分数 0.35 < lower_bound，说明最优 ef 个已齐，提前终止" }
+];
+var CUT = [3, 6, 7, 8, 9];
+var STEPS = [
+  { title:"① 从入口点初始化", body:"SearchContext::with_entries 把入口点 0 标记 visited 并 process_candidate。nearest 与 candidates 各装一个点，ef=4、top=3。", sym:"SearchContext::with_entries(ef, level_entries, &mut visited_list)" },
+  { title:"② 第一轮：弹 0 扩邻居 3、5", body:"candidates.pop() 取 0，for_each_link 遍历邻居，visited.check 未命中就收进 points_ids；批量打分后 process_candidate，两个点都进 nearest 与 candidates 并打标记。", sym:"if !visited_list.check(link) { points_ids.push(link); }" },
+  { title:"③ 第二轮：弹 3 扩邻居 7、9", body:"弹分数最高的 3，扩邻居 7（0.90）与 9（0.88）。nearest 达到 4 个上限，FixedLengthPriorityQueue.push 挤掉最差的那个，只留最优 ef 个。", sym:"search_context.process_candidate(score_point);" },
+  { title:"④ 遇到已访问点就跳过", body:"弹 9 扩邻居 12，但 visited.check(12) 为真——它已从另一条路径访问过。直接跳过、不打分，这是防止在环里打转、避免重复计算的关键。", sym:"visited_list.check_and_update_visited(score_point.idx)" },
+  { title:"⑤ 提前终止：lower_bound 截断", body:"每轮顶部检查 candidate.score < lower_bound()。当堆顶候选 5 的分数低于 nearest 里最差结果时，ef 个更优结果已齐，break——搜索不是走完整张图，而是够好就停。", sym:"if candidate.score < search_context.lower_bound() { break; }" }
+];
+var cur = 0;
+function render() {
+  var cut = CUT[cur], s = STEPS[cur];
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="'+cls+'"><td>'+r.r+'</td><td>'+r.pop+'</td><td>'+r.nb+'</td>'+
+      '<td class="num">'+r.s.toFixed(2)+'</td><td><span class="tag '+r.tag+'">'+r.act+'</span></td><td>'+r.why+'</td></tr>';
+  }).join("");
+  document.getElementById("explain").innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click", function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click", function(){cur=0;render();});
+render();
+window.__viz = { rows:ROWS, steps:STEPS, set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

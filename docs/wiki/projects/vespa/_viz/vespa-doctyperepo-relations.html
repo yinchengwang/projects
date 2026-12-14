@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>注册表与类型对象的持有关系</title>
+<!-- viz: project=vespa feature=document-type-repo
+     source: document/src/vespa/document/repo/documenttyperepo.h#DocumentTypeRepo
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:300px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.4}
+  .node-rect.hot{stroke:var(--hot);stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>注册表单向持有类型对象</h2>
+<div class="sub">点节点看它拥有谁、依赖谁。类型对象不反向引用注册表——这正是能把注册表整体换掉的前提。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="note"><b>要点</b>：C++ repo 的 <code>_doc_types</code> 是 <code>unique_ptr&lt;DocumentTypeMap&gt;</code>，禁拷贝、构造后不可改；上层靠换 <code>shared_ptr&lt;const DocumentTypeRepo&gt;</code> 整体替换。类型对象内部只有 <code>DataTypeRepo</code> 的字段与注解空间，没有指回注册表的指针。</div>
+<script>
+var W=760,H=340;
+var NODES=[
+  {id:"repo",label:"DocumentTypeRepo",sub:"持有 unique_ptr<DocumentTypeMap>",x:40,y:40,w:200,h:52,
+    detail:{title:"DocumentTypeRepo",meta:"document/src/vespa/document/repo/documenttyperepo.h",lines:["_doc_types: unique_ptr<DocumentTypeMap>", "_default: const DocumentType*", "禁拷贝 / 禁赋值，构造后不可改"]}},
+  {id:"map",label:"DocumentTypeMap",sub:"map<int32_t, unique_ptr<DataTypeRepo>>",x:300,y:40,w:220,h:52,
+    detail:{title:"DocumentTypeMap",meta:"internal::DocumentTypeMap",lines:["继承 std::map<int32_t, unique_ptr<DataTypeRepo>>", "findRepo(id) 命中返回 DataTypeRepo*", "id 是主键，名字靠二次比对"]}},
+  {id:"dtr",label:"DataTypeRepo",sub:"doc_type + Repo + AnnotationTypeRepo",x:560,y:40,w:180,h:52,
+    detail:{title:"DataTypeRepo",meta:"documenttyperepo.cpp:212",lines:["doc_type: unique_ptr<DocumentType>", "repo: Repo（_id_map / _name_map）", "annotations: AnnotationTypeRepo"]}},
+  {id:"dtype",label:"DocumentType",sub:"字段、继承、fieldsets",x:300,y:210,w:220,h:52,
+    detail:{title:"DocumentType",meta:"document/src/vespa/document/datatype/documenttype.h",lines:["getName() / getId() 供注册表索引", "getField(name) 供喂入端校验", "无指回 DocumentTypeRepo 的指针"]}},
+  {id:"client",label:"shared_ptr<const Repo>",sub:"喂入 / 序列化 / 查询持有",x:40,y:210,w:200,h:52,
+    detail:{title:"不可变快照",meta:"std::shared_ptr<const DocumentTypeRepo>",lines:["并发读无需加锁", "配置变更换指针即可整体替换", "旧请求沿用旧快照"]}}
+];
+var EDGES=[
+  {from:"repo",to:"map",label:"_doc_types",curve:0},
+  {from:"map",to:"dtr",label:"1:N unique_ptr",curve:0},
+  {from:"dtr",to:"dtype",label:"doc_type.get()",curve:20},
+  {from:"client",to:"repo",label:"const 持有",curve:0}
+];
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgePath(a,b,curve){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=center(a,dx>=0?"r":"l");to=center(b,dx>=0?"l":"r");}
+  else{from=center(a,dy>=0?"b":"t");to=center(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var cx=(from.x+to.x)/2+curve,cy=(from.y+to.y)/2-Math.abs(curve)*0.4;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};
+}
+function render(){
+  var svg=['<svg viewBox="0 0 '+W+" "+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to),p=edgePath(a,b,e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+"</text>");});
+  NODES.forEach(function(n){svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+'" text-anchor="middle">'+n.label+"</text>");
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+36)+'" text-anchor="middle">'+n.sub+"</text></g>");});
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML=svg.join("");
+  document.querySelectorAll("[data-node]").forEach(function(g){g.addEventListener("click",function(){var id=g.dataset.node;
+    document.querySelectorAll(".edge-line").forEach(function(line){var e=EDGES[Number(line.dataset.edge)];line.classList.toggle("hot",e.from===id||e.to===id);});
+    document.querySelectorAll("[data-node]").forEach(function(x){x.querySelector(".node-rect").classList.toggle("hot",x.dataset.node===id);});
+    var n=nodeById(id),out=[];
+    out.push('<span class="k">'+n.detail.title+"</span>");
+    out.push('<div class="meta">'+n.detail.meta+"</div>");
+    out.push("<ul>"+n.detail.lines.map(function(l){return "<li>"+l+"</li>";}).join("")+"</ul>");
+    var into=EDGES.filter(function(e){return e.to===id;}).map(function(e){return nodeById(e.from).label+" ("+e.label+")";});
+    var outof=EDGES.filter(function(e){return e.from===id;}).map(function(e){return nodeById(e.to).label+" ("+e.label+")";});
+    if(into.length)out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被指向："+into.join("、")+"</div>");
+    if(outof.length)out.push("<div style='font-size:11px;color:#5d716e'>指向谁："+outof.join("、")+"</div>");
+    document.getElementById("detail").innerHTML=out.join("");
+  });});
+}
+render();
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){document.querySelector('[data-node="'+id+'"]').dispatchEvent(new Event("click"));}};
+</script>
+</body>
+</html>

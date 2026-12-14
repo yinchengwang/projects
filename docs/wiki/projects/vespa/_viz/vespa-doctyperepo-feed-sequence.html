@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按名查类型的往返时序</title>
+<!-- viz: project=vespa feature=document-type-repo
+     source: document/src/vespa/document/repo/documenttyperepo.cpp#getDocumentType
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--bad:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:#a8c4be;stroke-width:1.3;stroke-dasharray:4 4}
+  .head{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.3}
+  .head text{font-size:11px;fill:#173d37;font-weight:600;text-anchor:middle}
+  .msg{stroke:#7b9e96;stroke-width:1.4}
+  .msg.hot{stroke:var(--hot);stroke-width:2.2}
+  .msg.bad{stroke:var(--bad);stroke-width:2.2}
+  .lbl{font-size:9.5px;fill:#3c5250;font-family:Consolas,monospace}
+  .lbl.bad{fill:var(--bad)}
+  .controls{display:flex;gap:9px;margin-top:12px;align-items:center;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 13px;margin-top:11px;min-height:76px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted)}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>喂入端：按名查类型 → 逐字段赋值造文档</h2>
+<div class="sub">先取类型再校验字段；查不到名立刻返回空，整条喂入链在第一步就断，不会带残类型往下走。</div>
+<svg id="seq" viewBox="0 0 780 440"></svg>
+<div class="controls"><button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：<code>getDocumentType(name)</code> 先算 <code>DocumentType::createId(name)</code> 走 <code>findRepo(id)</code> 快路径，名字不符再线性扫 <code>_doc_types</code>；两路都落空才返回 <code>nullptr</code>。</div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var ACTORS=[{id:"feed",label:"喂入端",x:90},{id:"repo",label:"DocumentTypeRepo",x:330},{id:"dt",label:"DocumentType",x:580}];
+var MSGS=[
+  {from:"feed",to:"repo",label:"getDocumentType(\"mydoc\")",step:0,kind:"fwd"},
+  {from:"repo",to:"repo",label:"createId → findRepo → 校验 name",step:1,kind:"self"},
+  {from:"repo",to:"feed",label:"返回 const DocumentType*",step:2,kind:"back"},
+  {from:"feed",to:"dt",label:"getField(name) 逐字段校验",step:3,kind:"fwd"},
+  {from:"dt",to:"feed",label:"字段值按类型落槽 → Document",step:4,kind:"back"}
+];
+var STEPS=[
+  {upto:0,title:"① 喂入端先问类型名",body:"解析 JSON 前先持有 const DocumentTypeRepo&，调 getDocumentType(\"mydoc\")。这一步是造文档的前置条件——没有类型对象就不知道字段清单。",sym:"getDocumentType(std::string_view name)"},
+  {upto:1,title:"② 注册表里两路查找",body:"先 DocumentType::createId(name) 得 hash id，findRepo(id) 命中后还要校验 rp->doc()->getName()==name；不符则线性遍历 _doc_types 逐个比名字。快路径与回退路径都在这里。",sym:"findRepo(createId(name)) → else for (id,p) : _doc_types"},
+  {upto:2,title:"③ 拿到类型指针",body:"命中则返回 doc_type.get()；查不到返回 nullptr。调用方必须判空——这正是『注册表缺失会让整条喂入链断掉』的落点：第一步就拿不到类型，后面造文档无从谈起。",sym:"return rp ? rp->doc() : nullptr"},
+  {upto:3,title:"④ 按类型校验字段",body:"拿到 DocumentType 后逐字段调 getField(name) 确认声明存在，字段类型再通过 getDataType(*doc_type, id/name) 定位。类型对象同时提供了字段清单与类型定义。",sym:"getDataType(const DocumentType&, std::string_view)"},
+  {upto:4,title:"⑤ 落槽成文档",body:"字段值按各自类型构造 FieldValue 并挂到 Document 上，序列化时再按同一份类型定义读写。喂入、序列化与查询因此共用同一份注册快照。",sym:"Document(doc_type)"}
+];
+var svg=document.getElementById("seq"),cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function x(id){return ACTORS.filter(function(a){return a.id===id;})[0].x;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],top=56,gap=70;
+  ACTORS.forEach(function(a){
+    svg.appendChild(el("line",{"class":"life",x1:a.x,y1:top,x2:a.x,y2:top+gap*5+30}));
+    var g=el("g",{"class":"head"});
+    g.appendChild(el("rect",{x:a.x-70,y:16,width:140,height:32,rx:5}));
+    g.appendChild(el("text",{x:a.x,y:37},a.label));
+    svg.appendChild(g);
+  });
+  MSGS.forEach(function(m,i){
+    var y=top+i*gap+16,hot=i<=s.upto;
+    var back=m.kind==="back";
+    var x1=x(m.from),x2=x(m.to);
+    if(m.kind==="self"){
+      svg.appendChild(el("path",{"class":"msg"+(hot?" hot":""),d:"M"+x1+","+y+" q40,-18 0,-30"}));
+    } else {
+      svg.appendChild(el("line",{"class":"msg"+(hot?" hot":""),x1:x1,y1:y,x2:x2,y2:y}));
+      svg.appendChild(el("text",{"class":"lbl",x:(x1+x2)/2,y:y-5,"text-anchor":"middle"},m.label));
+    }
+    svg.appendChild(el("circle",{cx:x1,cy:y,r:3,fill:"#7b9e96"}));
+    svg.appendChild(el("circle",{cx:x2,cy:y,r:3,fill:back?"#c8705c":"#7b9e96"}));
+  });
+  document.getElementById("explain").innerHTML='<b>'+s.title+"</b><br>"+s.body+'<br><span class="sym">'+s.sym+"</span>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

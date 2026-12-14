@@ -73,6 +73,10 @@ refs:
 
 - **v2 新增**：[`f14-checkout-restore-time-travel.md`](f14-checkout-restore-time-travel.md) —— checkout 与 restore：签出只改本句柄只读视图，恢复才发布新版本改分支指针
 
+- **v2 新增**：[`f15-branch-cherry-pick.md`](f15-branch-cherry-pick.md) —— 分支与 cherry-pick：开分支只派生独立指针共享历史，diff/dry-run 预演后才把差异挑回主线
+
+- **v2 新增**：[`f16-tabledelta-row-diff-stream.md`](f16-tabledelta-row-diff-stream.md) —— TableDelta 差异流：两端版本钉住后按新增/更新/删除分流，Restore 与无稳定行标识时拒绝行级读者
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

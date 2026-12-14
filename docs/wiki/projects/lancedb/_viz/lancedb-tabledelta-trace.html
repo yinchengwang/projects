@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>差异流读取轨迹</title>
+<!-- viz: project=lancedb feature=tabledelta-row-diff-stream
+     source: rust/lancedb/src/table/delta.rs#resolve_endpoint
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;--skip:#eef1f0;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}tr.step-now td{font-weight:700}tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}.tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}.tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>从两个版本号到一段差异流的读取轨迹</h2>
+<div class="sub">每一行是这次 delta 构造与消费实际走过的一步。标签标出这一步是解析、读取、门禁还是流式产出。</div>
+<table><thead><tr><th>步</th><th>动作</th><th>输入</th><th>产出</th><th>标签</th><th>说明</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：两端版本在构造时就钉住，之后表继续写入不会改变这份 delta。历史只读一次，四路 reader 共享同一次 Restore/缺口检查，不重复扫区间。</div>
+<script>
+var ROWS=[
+  {hop:1,act:"resolve_endpoint(from)",inp:"version=1",out:"begin Dataset v1",tag:"new",why:"from_version=1 经 checkout_version 解析成起点数据集；版本 0 会在这里被拒。"},
+  {hop:1,act:"resolve_endpoint(to)",inp:"tag=\"v4\"",out:"end Dataset v4",tag:"new",why:"标签先解析成版本，再核对标签分支等于当前分支；跨分支标签在这里被拒。"},
+  {hop:2,act:"比较版本号",inp:"begin=1 / end=4",out:"区间 (1,4]",tag:"best",why:"begin>end 直接报 InvalidInput；相等区间则跳过历史读取，reader 返回空流。"},
+  {hop:3,act:"read_range_history",inp:"v2..v4 逐版",out:"transactions + row_change_error",tag:"push",why:"走 lineage-aware、绕缓存的路径读事务；发现 Restore 或缺口就记下拒绝原因，但不立即报错。"},
+  {hop:4,act:"get_inserted_rows()",inp:"ensure_row_changes_allowed",out:"RecordBatchStream",tag:"best",why:"先查 row_change_error，再查两端稳定行标识；两道门都过才转发到底层 DatasetDelta 产出流。"}
+];
+var CUT=[1,2,3,4,5];
+var STEPS=[
+  {title:"① 解析起点端点",body:"resolve_endpoint 把 from_version 解析成 begin Dataset。版本号 0 在此时被拒——持久化版本从 1 开始。解析不碰表包装器，签出状态保持不变。",sym:"resolve_endpoint(visible, from_version, \"from_version\")",cut:1},
+  {title:"② 解析终点端点（标签要查分支）",body:"to_version 是标签时，先 tags().get(&tag) 拿到版本，再 normalize_branch 比较标签分支与当前分支。省略 to_version 则用 visible.clone()——即使句柄签出在旧版本也用它作终点。",sym:"resolve_endpoint(visible, to_version, \"to_version\")",cut:2},
+  {title:"③ 比对版本号定区间",body:"begin_version 必须小于等于 end_version，否则报 InvalidInput。区间是左开右闭 (begin, end]，相等时构造仍合法但历史读取被跳过。",sym:"if begin_version > end_version { return Err(InvalidInput) }",cut:3},
+  {title:"④ 一次读完区间历史",body:"read_range_history 逐版本读事务，走 lineage-aware 绕缓存路径以避免 drop/recreate 后读到旧 incarnation 的事务。检测 Restore 与事务缺口，预计算 row_change_error 供所有 reader 共享。",sym:"read_range_history(&end, begin, end)",cut:4},
+  {title:"⑤ 门禁通过后流式产出",body:"inserted_rows 等 reader 先过两道门：row_change_error（Restore/缺口）与稳定行标识。通过后转发到底层 DatasetDelta 产出 RecordBatchStream；不物化全表，消费端只处理变化行。",sym:"self.delta.get_inserted_rows().await?",cut:5}
+];
+var cur=0;
+function render(){var s=STEPS[cur],cut=s.cut;
+  document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){var cls=i===cut-1?"step-now":"step-done";
+    return'<tr class="'+cls+'"><td>'+r.hop+"</td><td>"+r.act+"</td><td>"+r.inp+"</td><td>"+r.out+'</td><td><span class="tag '+r.tag+'">'+({new:"解析",push:"读取",best:"门禁/产出",skip:"跳过"}[r.tag])+"</span></td><td>"+r.why+"</td></tr>";}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>差异流分段行布局</title>
+<!-- viz: project=lancedb feature=tabledelta-row-diff-stream
+     source: rust/lancedb/src/table/delta.rs#TableDelta
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;--idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}.cell.lv1{background:var(--lv1)}.cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>差异流按变更类型分段的行布局</h2>
+<div class="sub">同一个区间 (v1, v4]，四路 reader 各取一段。上排是按行号排布的变更类型，下排是每路流带的派生列。</div>
+
+<div class="row"><div class="lbl">rowid[] —— v1 到 v4 之间发生变化的行（按 _rowid 排）</div><div class="strip" id="rowids"></div></div>
+<div class="row"><div class="lbl">change[] —— 每行属于哪类变更</div><div class="strip" id="changes"></div></div>
+<div class="row"><div class="lbl">派生列 —— 行流额外带 _rowid / _row_created_at_version / _row_last_updated_at_version</div><div class="strip" id="derived"></div></div>
+
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：新增、更新、删除各成一段，消费端只取自己关心的那一段。
+  <code>upserted_rows</code> 是新增与更新两段的并集；<code>deleted_row_ids</code> 只给行号一列，不重建整行。
+</div>
+<script>
+var ROWIDS=[101,102,103,104,105];
+var CHANGES=[{t:"unchanged",c:"empty"},{t:"updated",c:"lv1"},{t:"inserted",c:"lv0"},{t:"updated",c:"lv1"},{t:"deleted",c:"lv2"}];
+var DERIVED=["_rowid","_row_created","_row_last_updated","_rowid","_rowid"];
+var STEPS=[
+  {title:"先看整段：哪些行落在 (v1, v4]",body:"区间是左开右闭。行 101 没变化，不在任何一段里——它仍出现在表里但不属于差异。只有变化过的行才进入分段视图。",sym:"begin_version() / end_version()",hot:{rowids:[0],changes:[0],derived:[]}},
+  {title:"inserted 段：新增的行",body:"行 103 在 v2 被追加，属于 inserted_rows。它的 _row_created_at_version = 2，表示该行诞生于区间内。",sym:"delta.get_inserted_rows()",hot:{rowids:[2],changes:[2],derived:[2]}},
+  {title:"updated 段：更新但不包含新插入",body:"行 102、104 在区间内被更新，属于 updated_rows。它们的 _row_last_updated_at_version 大于创建版本。upserted_rows 会把这一段与上一段合并。",sym:"delta.get_updated_rows() / get_upserted_rows()",hot:{rowids:[1,3],changes:[1,3],derived:[1,3]}},
+  {title:"deleted 段：只给行号",body:"行 105 被删除，deleted_row_ids 只产出 _rowid=105 一列（UInt64）。被删行在终点版本已不存在，所以不重建它的其它列。",sym:"delta.get_deleted_row_ids()",hot:{rowids:[4],changes:[4],derived:[4]}}
+];
+function renderStrip(el,items,kind,hotSet){el.innerHTML=items.map(function(it,i){var cls="cell "+(it.c||kind);if(hotSet&&hotSet.indexOf(i)>=0)cls+=" hot";return'<div class="'+cls+'" title="行号 '+ROWIDS[i]+'">'+it.text+"</div>";}).join("");}
+var cur=0;
+function render(){var s=STEPS[cur],hot=s.hot||{};
+  renderStrip(document.getElementById("rowids"),ROWIDS.map(function(v){return{text:String(v),c:"idx"};}),"idx",hot.rowids);
+  renderStrip(document.getElementById("changes"),CHANGES.map(function(c){return{text:c.t,c:c.c};}),"lv0",hot.changes);
+  renderStrip(document.getElementById("derived"),DERIVED.map(function(d,i){return{text:d,c:i===4?"lv2":"lv0"};}),"lv0",hot.derived);
+  document.getElementById("bar").innerHTML='<span>区间 (v1, v4]</span><span>·</span><span>inserted 1 行</span><span>·</span><span>updated 2 行</span><span>·</span><span>deleted 1 行</span>';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rowids:ROWIDS,changes:CHANGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
