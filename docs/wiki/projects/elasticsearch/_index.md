@@ -52,6 +52,12 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 
 - **v2 新增**：[`f01-inverted-postings.md`](f01-inverted-postings.md) —— 倒排表词项到文档号的逐字段分派与 ES812 打包块布局
 
+- **v2 新增**：[`f02-segment-immutable.md`](f02-segment-immutable.md) —— 不可变段：写入只追加，更新靠软删与合并收敛
+
+- **v2 新增**：[`f03-segmentinfos-commit-point.md`](f03-segmentinfos-commit-point.md) —— SegmentInfos 与提交点：重启后可见段集合与安全提交点
+
+- **v2 新增**：[`f04-docvalues-columnar.md`](f04-docvalues-columnar.md) —— DocValues 列式字段：按文档号取值支撑排序与聚合
+
 ## 关键取舍
 
 **源码事实：** `ElasticsearchCodec` 的类注释写「of the eleven formats a codec supplies only postings, doc values and knn vectors are NamedSPI and recorded per field. The name selects the other eight」，并且只覆写这三个逐字段格式。`LegacyBM25Similarity.scorer` 是 `bm25Similarity.scorer(boost * (1 + bm25Similarity.getK1()), ...)`。`MergePolicyConfig.DEFAULT_MERGE_FACTOR = 32` 的注释写明与 Lucene 默认的 8 不同；`DEFAULT_MAX_TIME_BASED_MERGED_SEGMENT` 是 `ByteSizeValue.of(100, ByteSizeUnit.GB)`。`ElasticsearchConcurrentMergeScheduler.maybeStall` 恒 `return true` 并注释指向 `InternalEngine.IndexThrottle`。`Translog` 注释写 `.ckp`「is designed to fit in a single disk block such that a write of the file is atomic」。`CoordinationState.handlePublishRequest` 只 `setLastAcceptedState`，`handleCommit` 才 `markLastAcceptedStateAsCommitted`。`RecoveryState.Stage.CREATED` 的注释写「The recovery timer is not running at this stage」。`SearchService.DEFAULT_KEEPALIVE_SETTING` 默认 5 分钟、`MAX_OPEN_SCROLL_CONTEXT` 默认 500。

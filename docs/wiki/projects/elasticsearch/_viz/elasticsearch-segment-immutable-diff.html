@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段集合状态变化</title>
+<!-- viz: project=elasticsearch feature=segment-immutable
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#flushHoldingLock
+     source: server/src/main/java/org/elasticsearch/index/store/Store.java#readLastCommittedSegmentsInfo
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--add:#d8ecdf;--del:#e8e5e2;--chg:#f8dfd7;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250}
+  .strip{display:flex;gap:4px;flex-wrap:wrap;min-height:34px}
+  .seg{border:1px solid var(--line);border-radius:5px;padding:6px 8px;font:10.5px Consolas,monospace;background:var(--cell)}
+  .seg.add{background:var(--add);border-color:#4f9d78}.seg.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}.seg.chg{background:var(--chg);color:#8a3a28}
+  .legend{display:flex;gap:12px;font-size:10px;color:#5d716e;margin-top:9px;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line);display:inline-block;margin-right:4px}
+  .sw.add{background:var(--add)}.sw.del{background:var(--del)}.sw.chg{background:var(--chg)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-height:62px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}.explain .stat{font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;margin-top:4px}
+</style>
+</head>
+<body>
+<h2>写入 → refresh → 更新 → flush → 合并：段集合怎么变</h2>
+<div class="sub">左右对比每一步前后的段集合；灰色删除线表示旧段不再被引用，不是文件被就地改写。</div>
+<div class="pair">
+  <div class="panel"><h3>操作前</h3><div class="strip" id="before"></div></div>
+  <div class="panel"><h3>操作后</h3><div class="strip" id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw add"></i>新段</span><span><i class="sw chg"></i>删除标记变化</span><span><i class="sw del"></i>不再被引用</span></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+  {title:"写入三条文档",before:[],after:[{v:"mem buf",cls:"add"},{v:"translog +3",cls:"add"}],
+    body:"文档先进内存缓冲与 translog，磁盘上没有新段，搜索也看不到。",stat:"段集合：∅ → ∅（仅内存变化）"},
+  {title:"refresh 生成段 _0",before:[{v:"mem buf",cls:"del"}],after:[{v:"_0 (3 docs)",cls:"add"}],
+    body:"IndexWriter 把缓冲刷成不可变段 _0，新的 reader 能看到三条文档。提交点还没变，崩溃后要靠 translog 重放。",stat:"段集合：∅ → {_0}"},
+  {title:"更新一条：软删 + 追加",before:[{v:"_0 (3 docs)",cls:""},{v:"translog",cls:""}],after:[{v:"_0 / .liv 标 1 删",cls:"chg"},{v:"mem buf 新版本",cls:"add"}],
+    body:"旧段文件一个字节不改，只在 .liv 位图里标记一条删除；新文档追加到内存缓冲。",stat:"段集合不变；删除数 +1"},
+  {title:"flush 生成新提交点",before:[{v:"_0",cls:""},{v:"_1 (1 doc)",cls:"add"}],after:[{v:"segments_N+1 → {_0,_1}",cls:"add"},{v:"translog 滚代",cls:"chg"}],
+    body:"flushHoldingLock 滚动 translog 并提交 IndexWriter，refreshLastCommittedSegmentInfos 把新段集合同步到引擎内存。",stat:"lastCommittedSegmentInfos.getGeneration() +1"},
+  {title:"合并收敛成 _2",before:[{v:"_0",cls:"del"},{v:"_1",cls:"del"}],after:[{v:"_2 (2 live docs)",cls:"add"}],
+    body:"合并先写新段 _2，此时盘上 _0/_1/_2 并存，空间先涨；提交点原子切换后 _0/_1 文件变为孤儿，由 Store 清理删除。",stat:"段集合：{_0,_1} → {_2}"}
+];
+var cur=0;
+function renderStrip(el,items){el.innerHTML=items.length?items.map(function(it){return '<div class="seg '+it.cls+'">'+it.v+'</div>';}).join(""):'<div class="seg">(空)</div>';}
+function render(){var s=STEPS[cur];renderStrip(document.getElementById("before"),s.before);renderStrip(document.getElementById("after"),s.after);
+  document.getElementById("explain").innerHTML='<div><b>'+s.title+'</b></div><div>'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

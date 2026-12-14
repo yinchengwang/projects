@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>倒排与 DocValues 空间占比</title>
+<!-- viz: project=elasticsearch feature=docvalues-columnar
+     source: server/src/main/java/org/elasticsearch/index/store/LuceneFilesExtensions.java#DVD
+     kind: space-scale
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--idx:#c3e3d6;--dv:#a8d5c3;--meta:#fdf3e7;--free:#eef4f2;--col:#e5d9f2;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:11.5px}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .18s;overflow:hidden;text-align:center;padding:0 2px}
+  .seg:last-child{border-right:0}.seg.idx{background:var(--idx)}.seg.dv{background:var(--dv)}.seg.meta{background:var(--meta)}.seg.free{background:var(--free)}.seg.col{background:var(--col)}
+  .seg .num{font-size:9px;color:#5d716e}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:7px;margin-top:12px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:7px 9px}.stat b{display:block;font-size:14px;color:#14705a}.stat span{font-size:10px;color:var(--muted)}
+  .legend{display:flex;gap:11px;margin-top:11px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line);display:inline-block;margin-right:3px}.sw.idx{background:var(--idx)}.sw.dv{background:var(--dv)}.sw.meta{background:var(--meta)}.sw.col{background:var(--col)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-height:62px;font-size:11.5px;line-height:1.7}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>倒排索引与 DocValues 在段内的空间占比</h2>
+<div class="sub">比例是示意值：切换「字段类型」观察列随字段数增长，切换「格式」看默认列与 columnar 的差异。</div>
+<div class="toolbar">
+  <label>字段数</label><select id="fields"><option value="2">2 个字段</option><option value="6" selected>6 个字段</option><option value="12">12 个字段</option></select>
+  <label>格式</label><select id="fmt"><option value="default">默认 .dvd</option><option value="columnar">columnar .cn*</option></select>
+  <button id="reset">复位</button>
+</div>
+<div class="track" id="track"></div>
+<div class="stats" id="stats"></div>
+<div class="legend"><span><i class="sw idx"></i>倒排 .tim/.tip/.doc</span><span><i class="sw dv"></i>DocValues 数据</span><span><i class="sw col"></i>columnar 数据</span><span><i class="sw meta"></i>各类元数据</span></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">DocValues 是写入时的额外开销：字段越多、列越多，段里留给它的字节越大。换来的是排序与聚合按 doc id 直接取值，不再遍历倒排词项。</div>
+<script>
+var NOTES=[
+ "只有倒排时，排序要遍历词项字典并解 postings，把词项频率拼回每文档的值——查询慢但写入省。",
+ "开启 DocValues 后，段里多出按 doc id 排列的列。写入多花磁盘与 CPU，排序/聚合变成列上的随机读。",
+ "columnar 把每文档的值打包成 payload，省略 null，用 .cna/.cnn/.cnl 导航；空间更省，读取多一层解包。"
+];
+var state={fields:6,fmt:"default",step:0};
+function render(){
+ var post=58,meta=8,dv=state.fields*5,col=state.fields*3;
+ var total=post+meta+(state.fmt==="default"?dv:col)+22;
+ var segs=[{cls:"idx",v:"倒排",n:post+"%",w:post},{cls:"meta",v:"元数据",n:meta+"%",w:meta},
+   state.fmt==="default"?{cls:"dv",v:".dvd 列",n:dv+"%",w:dv}:{cls:"col",v:".cnd 列",n:col+"%",w:col},
+   {cls:"free",v:"其他",n:"22%",w:22}];
+ document.getElementById("track").innerHTML=segs.map(function(s){return '<div class="seg '+s.cls+'" style="flex:0 0 '+s.w+'%">'+s.v+'<span class="num">'+s.n+'</span></div>';}).join("");
+ document.getElementById("stats").innerHTML='<div class="stat"><b>'+state.fields+'</b><span>字段数</span></div>'+
+  '<div class="stat"><b>'+(state.fmt==="default"?dv:col)+'%</b><span>列数据占比</span></div>'+
+  '<div class="stat"><b>'+state.fmt+'</b><span>列格式</span></div>'+
+  '<div class="stat"><b>mmap</b><span>数据文件缓存</span></div>';
+ document.getElementById("explain").innerHTML='<div><b>'+NOTES[state.step]+'</b></div>';
+ document.getElementById("cur").textContent=state.step+1;
+ document.getElementById("prev").disabled=state.step===0;document.getElementById("next").disabled=state.step===2;
+}
+document.getElementById("fields").onchange=function(e){state.fields=parseInt(e.target.value,10);render();};
+document.getElementById("fmt").onchange=function(e){state.fmt=e.target.value;render();};
+document.getElementById("reset").onclick=function(){state={fields:6,fmt:"default",step:0};document.getElementById("fields").value="6";document.getElementById("fmt").value="default";render();};
+document.getElementById("prev").onclick=function(){if(state.step>0){state.step--;render();}};
+document.getElementById("next").onclick=function(){if(state.step<2){state.step++;render();}};
+document.getElementById("total").textContent=3;render();
+window.__viz={state:state,steps:NOTES,set:function(i){state.step=Math.max(0,Math.min(2,i));render();},get:function(){return state.step;}};
+</script>
+</body>
+</html>

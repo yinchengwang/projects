@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SegmentInfos 与提交点字段布局</title>
+<!-- viz: project=elasticsearch feature=segmentinfos-commit-point
+     source: server/src/main/java/org/elasticsearch/index/store/Store.java#MetadataSnapshot
+     source: server/src/main/java/org/elasticsearch/index/engine/Engine.java#ES_VERSION
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--a:#cfe8de;--b:#b8dcce;--c:#f0d9a8;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ruler{height:18px;border-bottom:1px solid var(--line);position:relative;margin-bottom:4px}
+  .tick{position:absolute;bottom:0;border-left:1px solid #cdd9d6;height:8px;font-size:9px;color:#8a9a98;padding-left:3px}
+  .row{height:48px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);display:flex;overflow:hidden}
+  .cell{height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;cursor:pointer;overflow:hidden;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell.a{background:var(--a)}.cell.b{background:var(--b)}.cell.c{background:var(--c)}
+  .cell.hot{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px;font-size:11.5px;line-height:1.7}
+  .detail b{color:#123f39}.detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>SegmentInfos 与 MetadataSnapshot 的字段布局</h2>
+<div class="sub">宽度表示语义权重而非真实字节宽度。点任一格看它在源码里的来源与读者。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><b>选一个字段</b></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="note">四行分别是一份提交点的四个视图：清单本身、贴在提交点的字典、展开后的目录快照、单个文件的身份卡。它们共同回答「重启后哪些数据可见」。</div>
+<script>
+var ROWS=[
+ {name:"SegmentInfos",type:"Lucene 提交点内存表示",items:[
+   {n:"generation",t:"long",w:24,d:"getGeneration() 返回提交代次。flushHoldingLock 在提交后用它作为回调 generation；断言新代严格大于旧代。"},
+   {n:"SegmentCommitInfo[]",t:"可迭代",w:38,d:"每个元素是一个段。MetadataSnapshot.loadFromIndexCommit 遍历 info.files() 收集所有段文件。"},
+   {n:"userData",t:"Map<String,String>",w:24,d:"ES 贴上的信封：es_version / history_uuid / translog_uuid / max_seq_no / local_checkpoint。"},
+   {n:"segmentsFileName",t:"String",w:14,d:"getSegmentsFileName() 得到 segments_N 文件名，提交点自身也要进校验集合。"}]},
+ {name:"userData",type:"贴在 Lucene 提交点上的键值",items:[
+   {n:"es_version",t:"Engine.ES_VERSION",w:20,d:"写入时的索引版本。Store.updateCommitData 每次写成当前 IndexVersion。"},
+   {n:"history_uuid",t:"Engine.HISTORY_UUID_KEY",w:20,d:"标识这段索引历史，InternalEngine 启动时读回，防止跨历史混用。"},
+   {n:"translog_uuid",t:"Translog.TRANSLOG_UUID_KEY",w:22,d:"绑定提交点与 translog 代次。findSafeCommitPoint 用它过滤不同历史的旧提交。"},
+   {n:"max_seq_no / lcp",t:"SequenceNumbers.*",w:24,d:"序号上界与本地检查点。安全提交点要求 max_seq_no <= globalCheckpoint。"},
+   {n:"min_retained",t:"Engine.MIN_RETAINED_SEQNO",w:14,d:"保留下界，缺省时用 max_seq_no + 1 兜底。"}]},
+ {name:"MetadataSnapshot",type:"Store 里的 record",items:[
+   {n:"fileMetadataMap",t:"Map<String,StoreFileMetadata>",w:42,d:"文件名到身份卡。只收录属于最后一次提交的文件，忽略 segments.gen。"},
+   {n:"commitUserData",t:"Map.copyOf(userData)",w:26,d:"提交字典的不可变副本，随快照一起传到恢复端。"},
+   {n:"numDocs",t:"long",w:16,d:"Lucene.getNumDocs(segmentInfos) 汇总的文档数。"},
+   {n:"segments_N",t:"登记进 map",w:16,d:"遍历完段文件后单独登记提交点文件，元数据标记为 true。"}]},
+ {name:"StoreFileMetadata",type:"单个文件的身份卡",items:[
+   {n:"name",t:"String",w:22,d:"文件名。recoveryDiff 按段分组比较，段相同就只比 per-commit 文件。"},
+   {n:"length",t:"long",w:16,d:"文件长度，和校验和一起做字节级比对。"},
+   {n:"checksum",t:"String",w:32,d:"checksumFromLuceneFile 从 Lucene 文件读出，损坏判定完全依赖它。"},
+   {n:"writtenBy",t:"BytesRef uuid",w:30,d:"toWriterUuid(info.getId()) 转出的写者 UUID，区分段固有信息与每次提交的变化。"}]}
+];
+var NOTES=[
+ "SegmentInfos 的四部分构成自描述基线：代次给全序、段清单给可见集合、字典给绑定关系、文件名给自校验。",
+ "userData 是 ES 借 Lucene 提交点携带的元数据。uuid 用身份代替内容推断，序号定义恢复边界。",
+ "MetadataSnapshot 把段清单展开成文件集合，unmodifiableMap 构造后即不可变，可被恢复与校验并发读。",
+ "StoreFileMetadata 是恢复比对的最小单位：文件名 + 长度 + 校验和 + 写者 UUID，四元组一致才算段一致。"
+];
+var cur=0;var row=document.getElementById("row");var detail=document.getElementById("detail");
+function showRow(){
+  var r=ROWS[cur];var hotIdx=window.__hot===undefined?-1:window.__hot;
+  row.innerHTML=r.items.map(function(it,i){return '<div class="cell '+["a","b","c"][i%3]+(i===hotIdx?" hot":"")+'" style="width:'+it.w+'%" data-i="'+i+'"><span class="name">'+it.n+'</span><span class="type">'+it.t+'</span></div>';}).join("");
+  Array.prototype.forEach.call(row.children,function(el){var f=r.items[parseInt(el.dataset.i,10)];function show(){detail.innerHTML='<b>'+f.n+'</b><div>'+f.d+'</div><div class="meta">'+r.name+' · '+f.t+'</div>';}el.onmouseenter=show;el.onclick=function(){window.__hot=parseInt(el.dataset.i,10);showRow();show();};});
+  detail.innerHTML='<b>'+r.name+'</b><div>'+r.type+'</div><div class="meta">点任一格查看细节</div>';
+}
+function render(){showRow();document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===ROWS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;window.__hot=-1;render();}};
+document.getElementById("next").onclick=function(){if(cur<ROWS.length-1){cur++;window.__hot=-1;render();}};
+document.getElementById("reset").onclick=function(){cur=0;window.__hot=-1;render();};
+document.getElementById("total").textContent=ROWS.length;render();
+window.__viz={rows:ROWS,steps:NOTES,set:function(i){cur=Math.max(0,Math.min(ROWS.length-1,i));window.__hot=-1;render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

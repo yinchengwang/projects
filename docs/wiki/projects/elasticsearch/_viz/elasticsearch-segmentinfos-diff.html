@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>提交前后可见段集合</title>
+<!-- viz: project=elasticsearch feature=segmentinfos-commit-point
+     source: server/src/main/java/org/elasticsearch/index/store/Store.java#cleanupAndVerify
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#refreshLastCommittedSegmentInfos
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cell:#eef4f2;--add:#d8ecdf;--del:#e8e5e2;--chg:#f8dfd7;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250}
+  .strip{display:flex;gap:5px;flex-wrap:wrap;min-height:36px}
+  .seg{border:1px solid var(--line);border-radius:5px;padding:6px 7px;font:10px Consolas,monospace;background:var(--cell)}
+  .seg.add{background:var(--add);border-color:#4f9d78}.seg.del{background:var(--del);color:#8f9f9b;text-decoration:line-through}.seg.chg{background:var(--chg);color:#8a3a28}
+  .legend{display:flex;gap:12px;font-size:10px;color:#5d716e;margin-top:9px;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line);display:inline-block;margin-right:4px}.sw.add{background:var(--add)}.sw.del{background:var(--del)}.sw.chg{background:var(--chg)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-height:62px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}.explain .stat{font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;margin-top:4px}
+</style>
+</head>
+<body>
+<h2>flush 前后：提交点、段集合与 translog 的差别</h2>
+<div class="sub">每一步左右对比。灰色删除线只是「不再被引用」，不是文件被就地改写。</div>
+<div class="pair">
+  <div class="panel"><h3>提交前</h3><div class="strip" id="before"></div></div>
+  <div class="panel"><h3>提交后</h3><div class="strip" id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw add"></i>新增/生效</span><span><i class="sw chg"></i>字典或代次变化</span><span><i class="sw del"></i>不再被引用</span></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"启动基线",before:[{v:"segments_3",cls:""},{v:"_0,_1",cls:""},{v:"tlog gen7",cls:""}],
+  after:[{v:"lastCommitted=gen3",cls:"add"},{v:"preCommitGen=3",cls:"add"}],
+  body:"readLastCommittedSegmentsInfo 读 segments_3；引擎内存镜像与 translog 代次 7 对齐。",stat:"generation=3 · translog_uuid=7"},
+ {title:"滚代并提交",before:[{v:"tlog gen7",cls:"del"},{v:"segments_3",cls:"del"}],
+  after:[{v:"tlog gen8",cls:"add"},{v:"segments_4",cls:"add"},{v:"_2",cls:"add"}],
+  body:"先 rollGeneration 再 commitIndexWriter；segments_4 引用 _0/_1/_2，字典写入 max_seq_no=130。",stat:"preCommitGen=4 · lcp=120 → 130"},
+ {title:"刷新引擎镜像",before:[{v:"lastCommitted=gen3",cls:"del"}],
+  after:[{v:"lastCommitted=gen4",cls:"add"},{v:"flush generation=4",cls:"chg"}],
+  body:"refreshLastCommittedSegmentInfos 重读磁盘提交点；afterFlush 拿到的 generation 是最新提交点代次。",stat:"没有实际提交时也返回当前代次"},
+ {title:"清理与安全点",before:[{v:"segments_3",cls:"del"},{v:"_0/_1 旧文件",cls:"del"}],
+  after:[{v:"safe=segments_4",cls:"add"},{v:"{_0,_1,_2}",cls:"add"}],
+  body:"findSafeCommitPoint 按 globalCheckpoint=130 选 segments_4；onCommit 删除更老且未被 acquire 的提交。",stat:"重启后：segments_4 + tlog gen8"}
+];
+var cur=0;
+function strip(el,items){el.innerHTML=items.map(function(x){return '<div class="seg '+x.cls+'">'+x.v+'</div>';}).join("");}
+function render(){var s=STEPS[cur];strip(document.getElementById("before"),s.before);strip(document.getElementById("after"),s.after);
+ document.getElementById("explain").innerHTML='<div><b>'+s.title+'</b></div><div>'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

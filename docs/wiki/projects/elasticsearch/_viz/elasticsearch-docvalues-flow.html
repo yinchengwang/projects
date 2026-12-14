@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>排序查询读取 DocValues 的路径</title>
+<!-- viz: project=elasticsearch feature=docvalues-columnar
+     source: server/src/main/java/org/elasticsearch/search/sort/FieldSortBuilder.java#build
+     source: server/src/main/java/org/elasticsearch/index/fielddata/IndexNumericFieldData.java#sortField
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--dec:#fdf3e7;--yes:#3ba17f;--no:#c8705c;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:#b8ccc6;stroke-width:1.4;rx:6}.n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:#d9b98a;stroke-width:1.4}.n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}.n-term text{font-size:10.5px;fill:#14513f}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 4px rgba(23,107,85,.35))}
+  .n-done rect{opacity:.55}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-height:66px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}.explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;margin-top:4px}
+</style>
+</head>
+<body>
+<h2>排序查询从 FieldSortBuilder 到 DocValues 列</h2>
+<div class="sub">每一步点亮当前节点；绿色终点是「按 doc id 读列」，不经过倒排表。</div>
+<svg viewBox="0 0 900 360" role="img" aria-label="排序查询读取 DocValues 的路径">
+  <g class="n-box" id="n0"><rect x="20" y="20" width="190" height="52"/><text x="32" y="40">FieldSortBuilder.build</text><text x="32" y="57" font-size="10">解析字段与排序方向</text></g>
+  <g class="n-box" id="n1"><rect x="20" y="100" width="190" height="52"/><text x="32" y="120">getForField(fieldType)</text><text x="32" y="137" font-size="10">拿到 IndexFieldData</text></g>
+  <g class="n-dec" id="n2"><rect x="20" y="180" width="190" height="58"/><text x="32" y="200">需要自定义比较器？</text><text x="32" y="218" font-size="10">nested / 多值 / 转型</text></g>
+  <g class="n-box" id="n3"><rect x="330" y="180" width="220" height="58"/><text x="342" y="200">XFieldComparatorSource</text><text x="342" y="218" font-size="10">通用 SortField + 自定义比较器</text></g>
+  <g class="n-box" id="n4"><rect x="330" y="265" width="220" height="58"/><text x="342" y="285">SortedNumericSortField</text><text x="342" y="303" font-size="10">原生列读取 + points 优化</text></g>
+  <g class="n-term" id="n5"><rect x="640" y="220" width="230" height="70"/><text x="652" y="244">DocValues 列</text><text x="652" y="264" font-size="10">advanceExact(docId) → 取值</text><text x="652" y="280" font-size="10">不读 .tim/.doc 倒排表</text></g>
+  <path d="M115 72 L115 100" stroke="#8fbfa8" stroke-width="1.4" fill="none"/>
+  <path d="M115 152 L115 180" stroke="#8fbfa8" stroke-width="1.4" fill="none"/>
+  <path d="M210 209 L330 209" stroke="#d9b98a" stroke-width="1.4" fill="none"/>
+  <path d="M115 238 L115 294 L330 294" stroke="#3ba17f" stroke-width="1.4" fill="none"/>
+  <path d="M550 209 L610 209 L640 245" stroke="#8fbfa8" stroke-width="1.4" fill="none"/>
+  <path d="M550 294 L640 265" stroke="#8fbfa8" stroke-width="1.4" fill="none"/>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {nodes:[0],t:"解析排序字段",b:"FieldSortBuilder.build 先处理 _doc/_shard_doc 特殊字段，再取 MappedFieldType。字段不存在时走 unmappedType 兜底。",s:"FieldSortBuilder.build(context)"},
+ {nodes:[1],t:"拿到字段数据",b:"context.getForField(fieldType, SEARCH) 返回 IndexFieldData。SUM/AVG/MEDIAN 模式在这里校验字段必须是数值类型。",s:"context.getForField(fieldType, FielddataOperation.SEARCH)"},
+ {nodes:[2],t:"判断比较器路径",b:"存在 nested、sortMode 不是 MIN/MAX、或目标类型与字段类型不一致时，requiresCustomComparator 为真，走通用 SortField。",s:"IndexNumericFieldData.sortField(...)"},
+ {nodes:[3,4],t:"两条生成路径",b:"需要灵活性走 XFieldComparatorSource + 通用 SortField；否则生成 SortedNumericSortField，按 MIN/MAX 选 SortedNumericSelector，并可开启 points 优化。",s:"buildSortField(...)"},
+ {nodes:[5],t:"按 doc id 读列",b:"收集器用 advanceExact(docId) 定位列迭代器再取值。字段有 points 或 DocValues skipper 时，setOptimizeSortWithPoints(true) 让不可能竞争的文档连列都不读。",s:"canUseOptimizedSort() → setOptimizeSortWithPoints"}
+];
+var cur=0;
+function render(){
+ for(var i=0;i<6;i++){var g=document.getElementById("n"+i);g.setAttribute("class","n-"+(i===2?"dec":(i===5?"term":"box"))+(STEPS[cur].nodes.indexOf(i)>=0?" n-cur":""));}
+ document.getElementById("explain").innerHTML='<div><b>'+STEPS[cur].t+'</b></div><div>'+STEPS[cur].b+'</div><div class="sym">'+STEPS[cur].s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

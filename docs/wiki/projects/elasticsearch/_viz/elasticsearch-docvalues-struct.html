@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DocValues 列布局与文件</title>
+<!-- viz: project=elasticsearch feature=docvalues-columnar
+     source: server/src/main/java/org/elasticsearch/index/store/LuceneFilesExtensions.java#DVD
+     source: server/src/main/java/org/elasticsearch/index/mapper/NumberFieldMapper.java#DocValuesDiskFormat
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--a:#cfe8de;--b:#b8dcce;--c:#f0d9a8;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ruler{height:18px;border-bottom:1px solid var(--line);position:relative;margin-bottom:4px}
+  .tick{position:absolute;bottom:0;border-left:1px solid #cdd9d6;height:8px;font-size:9px;color:#8a9a98;padding-left:3px}
+  .row{height:48px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);display:flex;overflow:hidden}
+  .cell{height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;cursor:pointer;overflow:hidden}
+  .cell:last-child{border-right:0}.cell.a{background:var(--a)}.cell.b{background:var(--b)}.cell.c{background:var(--c)}
+  .cell.hot{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px;font-size:11.5px;line-height:1.7}
+  .detail b{color:#123f39}.detail .meta{color:var(--muted);font-size:10.5px;margin-top:3px;font-family:Consolas,monospace}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>DocValues：按文档号排列的列布局</h2>
+<div class="sub">宽度表示语义权重，非真实字节宽度。点格子看它存什么、谁读它。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><b>选一个字段</b></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="note">默认 SORTED_NUMERIC 列不存文档号：第 i 个槽就是文档 i 的值。删除留下的空洞仍占列空间，靠 .liv 过滤；columnar 格式则用每文档一条 payload、省略 null 来换回空间。</div>
+<script>
+var ROWS=[
+ {name:"默认列：status（SORTED_SET 序号）",type:"doc 0 / 1 / 2 / 3（doc 1 已删除）",items:[
+   {n:"doc 0",t:"ok → 序 1",w:24,d:"doc 0 的值写成词项序号 1。词项表在元数据里，列里只存紧凑整数。"},
+   {n:"doc 1",t:"error → 序 2",w:24,d:"doc 1 已删除，值仍在列里但不会被聚合与排序读到。空洞是隐式数组的代价。"},
+   {n:"doc 2",t:"ok → 序 1",w:24,d:"doc 2 与 doc 0 共享序号 1。terms 聚合按序号计数得到 ok:2。"},
+   {n:"doc 3",t:"warn → 序 3",w:28,d:"doc 3 是新写入文档。列随段不可变，新值出现在新段，不在这一列里原地改。"}]},
+ {name:"默认列：latency（SORTED_NUMERIC long）",type:"同样的文档号顺序，值是 long",items:[
+   {n:"12",t:"doc 0",w:22,d:"SORTED_NUMERIC 把值编码为可排序 long。排序比较器按 doc id 直接取值。"},
+   {n:"45",t:"doc 1（删）",w:22,d:"已删除文档的值仍在列中。.liv 位图负责过滤，不靠列里的标志位。"},
+   {n:"7",t:"doc 2",w:22,d:"最小值 7。SortedNumericSortField 用 MIN selector 在多值时取它。"},
+   {n:"9",t:"doc 3",w:34,d:"若 doc 3 是新段里的更新值，旧段仍保留原值；合并时旧版本被丢弃。"}]},
+ {name:"磁盘文件：默认 vs columnar",type:"LuceneFilesExtensions 枚举里的两类扩展名",items:[
+   {n:".dvd",t:"默认数据 · mmap",w:20,d:"DocValues 数据。注释写性能敏感、页缓存热点，所以用 mmap。"},
+   {n:".dvm",t:"默认元数据",w:16,d:"字段与列的编码、偏移。打开段时读一次，不 mmap。"},
+   {n:".dvs",t:"默认跳过",w:14,d:"DocValues skip data，支持排序时跳过不可能竞争的文档。"},
+   {n:".cnd / .cnn",t:"columnar 数据/导航",w:24,d:"columNAR Data 与 Navigation，都标 mmap。payload 按写入顺序存值。"},
+   {n:".cna / .cnl",t:"寻址/长度",w:26,d:"Addressing 与 Lengths 支撑 payload 导航；null 不保留，所以没有 offsets 伴随文件。"}]},
+ {name:"读取链：字段 → 比较器",type:"NumericType 把字段类型映射到 SortField.Type",items:[
+   {n:"LONG",t:"long / date",w:24,d:"BOOLEAN/DATE/LONG → SortField.Type.LONG，用 long 比较器读列。"},
+   {n:"INT",t:"byte/short/int",w:20,d:"整数类型 → INT。列里仍是 long 语义，排序按 int 宽度比较。"},
+   {n:"FLOAT",t:"half_float/float",w:22,d:"浮点类型 → FLOAT。isFloatingPoint 标志区分整数与浮点路径。"},
+   {n:"DOUBLE",t:"double",w:20,d:"DOUBLE → SortField.Type.DOUBLE。类型矩阵在读取时无需重新推断。"},
+   {n:"CoreValuesSource",t:"聚合侧类型",w:14,d:"BOOLEAN/NUMERIC/DATE 给聚合 ValuesSource 识别值类型。"}]}
+];
+var NOTES=[
+ "默认列以文档号为隐式下标，第 i 槽就是文档 i 的值。取值是一次偏移计算加解压，不需要 doc id 索引。",
+ "SORTED_NUMERIC 存可排序 long。删除文档的值仍在列中，靠 .liv 过滤；多值由 SortMode 决定取舍。",
+ "默认格式写 .dvd/.dvm/.dvs，columnar 写六个 .cn* 文件。两者都随段不可变，可按访问模式独立 mmap。",
+ "NumericType 把字段类型映射到 SortField.Type 与 CoreValuesSourceType，让排序与聚合共享同一列与同一套类型语义。"
+];
+var cur=0;var row=document.getElementById("row"),detail=document.getElementById("detail");
+function showRow(){
+ var r=ROWS[cur],hot=window.__hot===undefined?-1:window.__hot;
+ row.innerHTML=r.items.map(function(it,i){return '<div class="cell '+["a","b","c"][i%3]+(i===hot?" hot":"")+'" style="width:'+it.w+'%" data-i="'+i+'"><span class="name">'+it.n+'</span><span class="type">'+it.t+'</span></div>';}).join("");
+ Array.prototype.forEach.call(row.children,function(el){var f=r.items[parseInt(el.dataset.i,10)];function show(){detail.innerHTML='<b>'+f.n+'</b><div>'+f.d+'</div><div class="meta">'+r.name+' · '+f.t+'</div>';}el.onmouseenter=show;el.onclick=function(){window.__hot=parseInt(el.dataset.i,10);showRow();show();};});
+ detail.innerHTML='<b>'+r.name+'</b><div>'+r.type+'</div><div class="meta">点任一格查看细节</div>';
+}
+function render(){showRow();document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===ROWS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;window.__hot=-1;render();}};
+document.getElementById("next").onclick=function(){if(cur<ROWS.length-1){cur++;window.__hot=-1;render();}};
+document.getElementById("reset").onclick=function(){cur=0;window.__hot=-1;render();};
+document.getElementById("total").textContent=ROWS.length;render();
+window.__viz={rows:ROWS,steps:NOTES,set:function(i){cur=Math.max(0,Math.min(ROWS.length-1,i));window.__hot=-1;render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

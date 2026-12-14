@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段内文件分段布局</title>
+<!-- viz: project=elasticsearch feature=segment-immutable
+     source: server/src/main/java/org/elasticsearch/index/store/LuceneFilesExtensions.java#LuceneFilesExtensions
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --meta:#c3e3d6;--data:#a8d5c3;--idx:#fdf3e7;--dead:#f0d9d5;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.meta{background:var(--meta)}.cell.data{background:var(--data)}.cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}.cell.dead{background:var(--dead);color:#8a3a28}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;z-index:2}
+  .legend{display:flex;gap:12px;font-size:10px;color:#5d716e;flex-wrap:wrap;margin-top:6px}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}.sw.meta{background:var(--meta)}.sw.data{background:var(--data)}.sw.idx{background:var(--idx)}.sw.dead{background:var(--dead)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-height:62px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}.explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:#5d716e;margin-top:4px}
+</style>
+</head>
+<body>
+<h2>一个段内文件的分段布局</h2>
+<div class="sub">每一步高亮一类文件；注意索引类文件与数据类文件交错，且所有文件写完即冻结。</div>
+<div class="row"><div class="lbl">段 _0 的文件（按职责分组，横向宽度仅为示意）</div><div class="strip" id="strip"></div></div>
+<div class="legend">
+  <span><i class="sw meta"></i>元数据 .si/.dvm/.fnm</span>
+  <span><i class="sw idx"></i>词项索引 .tim/.tip</span>
+  <span><i class="sw data"></i>数据 .doc/.dvd/.vec</span>
+  <span><i class="sw dead"></i>删除位图 .liv</span>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FILES=[
+  {v:"_0.si",cls:"meta",note:"段信息：文档数、删除数、引用哪些文件。发布后只读。"},
+  {v:"_0.fnm",cls:"meta",note:"字段信息：这个段里有哪些字段、各自的索引选项。"},
+  {v:"_0.tim",cls:"idx",note:"词项字典：mmap 热点，注释明确写性能敏感。"},
+  {v:"_0.tip",cls:"idx",note:"词项索引：mmap 打开以节省堆内存。"},
+  {v:"_0.doc",cls:"data",note:"文档号差值与词频；mmap 有利于批量解码 postings。"},
+  {v:"_0.pos",cls:"data",note:"位置信息；与 payload 分开，短语查询才读。"},
+  {v:"_0.dvd",cls:"data",note:"doc values 列数据；mmap 热点。"},
+  {v:"_0.dvm",cls:"meta",note:"doc values 元数据：哪一列对应哪段数据。"},
+  {v:"_0.vec",cls:"data",note:"向量数据；与 .vex/.vem 一起构成 knn 字段。"},
+  {v:"_0.liv",cls:"dead",note:"存活文档位图：删除时重写整份文件，不改已有字节。"}
+];
+var STEPS=[
+  {title:"元数据文件确定段的身份",hot:["_0.si","_0.fnm","_0.dvm"],body:"前缀相同的一组文件属于同一个段。.si 说明这个段有多大、删了多少；.dvm 说明 doc values 各列的位置。它们回答『这个段是什么』。",sym:"LuceneFilesExtensions.SI / FNM / DVM"},
+  {title:"词项索引与数据分开存放",hot:["_0.tim","_0.tip","_0.doc","_0.pos"],body:".tim/.tip 是词项查找入口，.doc 存文档号，.pos 存位置。只做词项查询时不必打开 .pos——这个切分让 I/O 与查询类型对齐。",sym:"LuceneFilesExtensions.TIM / TIP / DOC / POS"},
+  {title:"doc values 与向量各走各的文件",hot:["_0.dvd","_0.vec"],body:".dvd 是列式字段，mmap 常驻页缓存供排序与聚合随机读取；.vec/.vex/.vem 是向量字段的数据、索引与元数据。两者都写在段里，同样不可变。",sym:"LuceneFilesExtensions.DVD / VEC / VEX / VEM"},
+  {title:"删除只改 .liv，不动其他文件",hot:["_0.liv"],body:"删除文档时，倒排表与 doc values 文件一个字节都不变，只有 .liv 位图被重写成新的位集合。旧版本在合并时才被真正丢弃。",sym:"LuceneFilesExtensions.LIV"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("strip").innerHTML=FILES.map(function(f){
+    var on=s.hot.indexOf(f.v)>=0?" hot":"";
+    return '<div class="cell '+f.cls+on+'" title="'+f.v+'">'+f.v+'</div>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div><b>'+s.title+'</b></div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={files:FILES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
