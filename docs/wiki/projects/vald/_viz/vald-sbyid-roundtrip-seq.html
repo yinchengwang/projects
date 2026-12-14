@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SearchByID 在客户端、网关与 agent 之间的两次往返</title>
+<!-- viz: project=vald feature=search-by-id-fallback
+     source: pkg/gateway/lb/handler/grpc/search.go#searchByID
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;
+    --back:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:10px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两次往返：先 GetObject，再 Search（失败则补一次 SearchByID）</h2>
+<div class="sub">实线向右 = 请求；虚线向左 = 返回。回退发生在第一次往返没拿到查询向量时。</div>
+<svg id="seq" viewBox="0 0 720 400">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+    <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/>
+    </marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：第一跳拿查询向量，第二跳才做真正的检索。回退多出来的不是"另一次搜索"，而是"让 agent 自己找查询向量再搜"——多一跳换来的是取不到向量时仍能返回大致相关的结果。</div>
+
+<script>
+var ACTORS = [
+  { id: "client", label: "客户端" },
+  { id: "gw", label: "lb 网关" },
+  { id: "agent", label: "agent 集群" }
+];
+var MSGS = [
+  { from: "client", to: "gw",    label: "SearchByID(uuid, num)", kind: "fwd",  step: 0 },
+  { from: "gw",    to: "agent", label: "GetObject(uuid)", kind: "fwd",  step: 1 },
+  { from: "agent", to: "gw",    label: "Object_Vector / NotFound", kind: "back", step: 2 },
+  { from: "gw",    to: "agent", label: "Search(vector) 或 SearchByID(uuid)", kind: "fwd", step: 3 },
+  { from: "agent", to: "gw",    label: "局部 Top-fnum × N", kind: "back", step: 4 },
+  { from: "gw",    to: "client",label: "Search_Response (Top-k)", kind: "back", step: 5 }
+];
+var STEPS = [
+  { title: "客户端只给 ID", body: "SearchByID 入口收到 ID 请求，网关校验 uuid 非空，同时备好 buildIDReq 闭包。", sym: "SearchByID(ctx, req *payload.Search_IDRequest)" },
+  { title: "第一跳：取查询向量", body: "getObject 经 broadcastFirst 打覆盖子集，首个命中即取消；这一步的目标只是拿到一份查询向量。", sym: "vec, err := s.getObject(ctx, uuid)" },
+  { title: "取到或取不到", body: "取到向量走主路径；取不到且请求还活着才退化回退。取消或超时由 skipSearchByIDFallback 直接挡回。", sym: "skipSearchByIDFallback(ctx, err)" },
+  { title: "第二跳：真正的检索广播", body: "主路径发 Search(vector)，所有 agent 用同一份向量；回退发 SearchByID(uuid)，每个 agent 自己找向量再查。", sym: "doSearch(..., buildVecReq|buildIDReq, vecFn|idFn)" },
+  { title: "局部结果回流聚合", body: "每个 agent 回局部 Top-fnum，聚合器按 ID 去重、按距离排序；熔断或未命中的 agent 只算部分缺失。", sym: "aggr.Send(res) / finalizeAggregationResponse(...)" },
+  { title: "网关交还统一形状的结果", body: "两条路径都返回 payload.Search_Response，调用方看不出是否走过回退——这是接口统一带来的便利与信息缺口。", sym: "return res, nil" }
+];
+var X0 = 90, DX = 270, TOP = 16, ACTOR_H = 34, Y0 = 78, DY = 52;
+var svg = document.getElementById("seq");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function actorX(i) { return X0 + i * DX; }
+function render() {
+  var defs = svg.querySelector("defs");
+  while (svg.lastChild && svg.lastChild !== defs) svg.removeChild(svg.lastChild);
+  var H = Y0 + MSGS.length * DY + 44;
+  svg.setAttribute("viewBox", "0 0 720 " + H);
+  var rows = MSGS.map(function (m, i) { return { m: m, y: Y0 + i * DY, i: i }; }).filter(function (r) { return r.m.step === cur; });
+  rows.forEach(function (r) { svg.appendChild(el("rect", { x: 26, y: r.y - 22, width: 668, height: 40, "class": "focus-band" })); });
+  ACTORS.forEach(function (a, i) { var x = actorX(i); svg.appendChild(el("line", { x1: x, y1: TOP + ACTOR_H, x2: x, y2: H - 20, "class": "life" })); });
+  ACTORS.forEach(function (a, i) {
+    var x = actorX(i), w = 150;
+    var involved = rows.some(function (r) { return r.m.from === a.id || r.m.to === a.id; });
+    var g = el("g", { "class": "actor" + (rows.length && !involved ? " dim" : "") });
+    g.appendChild(el("rect", { x: x - w / 2, y: TOP, width: w, height: ACTOR_H }));
+    g.appendChild(el("text", { x: x, y: TOP + 22, "text-anchor": "middle" }, a.label));
+    svg.appendChild(g);
+  });
+  MSGS.forEach(function (m, i) {
+    var y = Y0 + i * DY, ia = ACTORS.findIndex(function (a) { return a.id === m.from; }), ib = ACTORS.findIndex(function (a) { return a.id === m.to; });
+    var hot = m.step === cur;
+    if (m.kind === "self") { var x = actorX(ia); svg.appendChild(el("path", { d: "M" + x + "," + (y - 12) + " h44 v22 h-44", "class": "msg" + (hot ? " hot" : "") })); svg.appendChild(el("text", { x: x + 52, y: y + 2, "class": "msg-lab" }, m.label)); }
+    else {
+      var xa = actorX(ia), xb = actorX(ib), back = m.kind === "back";
+      var cls = "msg" + (back ? " back" : "") + (hot ? " hot" : "");
+      svg.appendChild(el("line", { x1: xa, y1: y, x2: xb, y2: y, "class": cls }));
+      svg.appendChild(el("text", { x: (xa + xb) / 2, y: y - 6, "text-anchor": "middle", "class": "msg-lab" + (back ? " back" : "") }, m.label));
+    }
+    var dotX = m.kind === "back" ? actorX(ib) + 24 : actorX(ia) + 24;
+    var g2 = el("g", {});
+    g2.appendChild(el("circle", { cx: dotX, cy: y, r: 8, "class": "num-bg" + (hot ? " hot" : "") }));
+    g2.appendChild(el("text", { x: dotX, y: y + 3.5, "text-anchor": "middle", "class": "num" }, String(i + 1)));
+    svg.appendChild(g2);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div><div class=\"sym\">" + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1; document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0; document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { actors: ACTORS, msgs: MSGS, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

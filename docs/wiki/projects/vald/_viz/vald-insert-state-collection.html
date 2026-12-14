@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>insertState 里 locs 与 errByTarget 此刻装了什么</title>
+<!-- viz: project=vald feature=insert-partial-failure-summary
+     source: pkg/gateway/lb/handler/grpc/insert.go#insertState
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:100px;height:42px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"target";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>insertState：落点列表与失败映射此刻装了什么</h2>
+<div class="sub">每次回调都在 mu 里做「删失败 + 加落点」两步；后来成功会删掉早先失败。</div>
+
+<div class="panel">
+  <div class="hd"><b>locs（落点名字）</b><span>成功与已存在都进这里</span></div>
+  <div class="slots" id="locs"></div>
+  <div class="meter" id="locsMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>errByTarget（按目标的失败）</b><span>同一 target 只留最后结果</span></div>
+  <div class="slots" id="errs"></div>
+  <div class="meter" id="errsMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：<code>errByTarget</code> 是映射不是列表——客户端退避和 <code>DoMulti</code> 第二波会对同一 target 再调一次，后来成功必须删掉早先失败，否则历史失败会污染最终汇总。<code>errors.JoinMap</code> 只在收尾调用一次。</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 起点：两个集合都空",
+    locs: [], errs: [], hotLocs: [], hotErrs: [],
+    body: "insertState 刚建好：ce 带 uuid 与空的 Ips 切片，locs 空，errByTarget 还是 nil——绝大多数请求不会失败，省一次 map 分配。",
+    sym: "ins := &insertState{ce: ..., locs: make([]string, 0, s.replica)}"
+  },
+  {
+    title: "② a1 写入成功：加落点",
+    locs: [{ id: "a1", note: "success" }], errs: [], hotLocs: [0], hotErrs: [],
+    body: "a1 的 vc.Insert 返回 Object_Location。回调在 mu 里 delete(errByTarget, a1)（此时是空操作），把 loc.GetIps() 追加进 ce.Ips、loc.GetName() 追加进 locs，返回 nil。",
+    sym: "delete(ins.errByTarget, target); ins.locs = append(ins.locs, loc.GetName())"
+  },
+  {
+    title: "③ a2 报 ResourceExhausted：记失败",
+    locs: [{ id: "a1", note: "success" }], errs: [{ id: "a2", note: "ResourceExhausted" }], hotLocs: [], hotErrs: [0],
+    body: "a2 的错误经 status.ParseError 解析，码不是 AlreadyExists，写进 errByTarget[a2] 并把错误返回给 DoMulti——这样它不算一份成功副本。",
+    sym: "ins.errByTarget[target] = err; return err"
+  },
+  {
+    title: "④ a2 在第二波成功：删失败、加落点",
+    locs: [{ id: "a1", note: "success" }, { id: "a2", note: "success" }], errs: [], hotLocs: [1], hotErrs: [],
+    body: "DoMulti 的补打或客户端退避对 a2 再调一次，这次成功。回调先把 a2 从 errByTarget 删掉，再把它的名字追加进 locs——早先失败被后来成功覆盖。",
+    sym: "delete(ins.errByTarget, a2); ins.locs = append(ins.locs, loc.GetName())"
+  },
+  {
+    title: "⑤ 收尾：按目标集定型",
+    locs: [{ id: "a1", note: "success" }, { id: "a2", note: "already exists" }], errs: [{ id: "a3", note: "Canceled" }], hotLocs: [1], hotErrs: [0],
+    body: "最终 locs 有两个落点（其中一个来自 AlreadyExists），errByTarget 里是 a3 的取消错误。JoinMap 汇总错误；有落点则返回成功，warnPartialWrite 记一条部分写与一个失败码指标。",
+    sym: "errs := errors.JoinMap(ins.errByTarget) // 有 locs → 成功 + 部分写指标"
+  }
+];
+var cur = 0;
+function renderSlots(el, items, cap, hotSet, meterEl, label) {
+  var html = "";
+  for (var i = 0; i < cap; i++) {
+    var it = items[i];
+    var cls = "slot";
+    if (!it) cls += " empty";
+    else { cls += " used"; if (i === 0) cls += " top"; if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot"; }
+    html += '<div class="' + cls + '">' +
+      (it ? '<span class="id">' + it.id + '</span><span>' + it.note + "</span>" : '<span>空</span>') + "</div>";
+  }
+  el.innerHTML = html;
+  meterEl.textContent = label + "：" + items.length + " / " + cap;
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("locs"), s.locs, 4, s.hotLocs,
+    document.getElementById("locsMeter"), "落点");
+  renderSlots(document.getElementById("errs"), s.errs, 4, s.hotErrs,
+    document.getElementById("errsMeter"), "失败");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div><div class=\"sym\">" + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

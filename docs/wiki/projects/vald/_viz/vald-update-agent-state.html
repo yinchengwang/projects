@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>更新前后同一 uuid 在 agent 侧的时间戳与 oid 变化</title>
+<!-- viz: project=vald feature=update-delete-then-insert
+     source: pkg/agent/internal/vqueue/queue.go#getVector
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .byte{min-width:70px;height:42px;display:flex;align-items:center;justify-content:center;font:10.5px/1.3 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);padding:0 8px;text-align:center}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:88px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一 uuid 的队列状态：oid 换了、时间戳抬升、旧值变成待删</h2>
+<div class="sub">左：更新前；右：更新后。注意插入时间戳必须严格大于删除时间戳，newer 才会判插入生效。</div>
+<div class="pair">
+  <div class="panel"><h3>更新前</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>更新后</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw chg"></i>被改写</span><span><i class="sw add"></i>新写入</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：<code>getVector</code> 在插入与删除队列都有记录时用 <code>newer(its, dts)</code>（即 <code>its &gt; dts</code>）判断存在性。删旧用 <code>1000</code>、插新用 <code>1001</code>，插入才生效；旧 oid 留在删除队列里等纠偏清理。</div>
+
+<script>
+var STEPS=[
+  {
+    title:"① 更新前：v1 已生效",
+    before:[{v:"il: v1@1000",cls:""},{v:"dl: —",cls:""},{v:"oid: o1",cls:""}],
+    after:[{v:"il: v1@1000",cls:""},{v:"dl: —",cls:""},{v:"oid: o1",cls:""}],
+    body:"uuid X 的 v1 已经提交进索引，插入队列里是 v1@1000，删除队列为空，bidi 映射的 oid 是 o1。",
+    stat:"状态：存在 · its=1000 · dts=0 · newer(1000,0)=true"
+  },
+  {
+    title:"② 删旧：删除时间戳 1000 入队",
+    before:[{v:"il: v1@1000",cls:""},{v:"dl: —",cls:""},{v:"oid: o1",cls:""}],
+    after:[{v:"il: v1@1000",cls:""},{v:"dl: 1000",cls:"add"},{v:"oid: o1",cls:""}],
+    body:"Remove 请求把时间戳 1000 写进删除队列。此刻 its 与 dts 相等，newer(1000,1000) 为假，v1 被判为不再生效。",
+    stat:"状态：待删 · its=1000 · dts=1000 · newer=false"
+  },
+  {
+    title:"③ 插新：v2@1001 入队",
+    before:[{v:"il: v1@1000",cls:""},{v:"dl: 1000",cls:""},{v:"oid: o1",cls:""}],
+    after:[{v:"il: v2@1001",cls:"chg"},{v:"dl: 1000",cls:""},{v:"oid: o2",cls:"chg"}],
+    body:"Insert 请求把 v2 以 1001 写进插入队列，bidi 映射给出新 oid=o2。时间戳抬升一纳秒，正好让插入压住删除。",
+    stat:"状态：存在 · its=1001 · dts=1000 · newer(1001,1000)=true"
+  },
+  {
+    title:"④ 建索引后：旧 oid 被清理",
+    before:[{v:"il: v2@1001",cls:""},{v:"dl: 1000",cls:""},{v:"oid: o2",cls:""}],
+    after:[{v:"il: 已消费",cls:""},{v:"dl: 已消费",cls:""},{v:"oid: o2",cls:""}],
+    body:"后台建索引消费两个队列，删除相移除 o1、插入相加入 o2。若某副本删旧失败，旧 oid 会残留到索引纠偏作业按时间戳清理。",
+    stat:"最终：v2 生效 · oid=o2 · 旧 o1 由 correction 收敛"
+  }
+];
+var cur=0;
+function renderBytes(c,items){c.innerHTML=items.map(function(it){return '<div class="byte '+it.cls+'" title="状态">'+it.v+'</div>';}).join("");}
+function render(){
+  var s=STEPS[cur];renderBytes(document.getElementById("before"),s.before);renderBytes(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="更新前 · step "+(cur+1);
+  document.getElementById("afterWhen").textContent="更新后 · step "+(cur+1);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

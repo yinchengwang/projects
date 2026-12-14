@@ -59,6 +59,12 @@ refs:
 - **v2 新增**：[`f09-domulti-rotate-offset.md`](f09-domulti-rotate-offset.md) —— DoMulti 多播与轮转偏移：num 夹到 [0,agents]、NextRotateOffset 轮转起点、首轮并发不够再顺序补打
 - **v2 新增**：[`f10-broadcast-first-hit-cancel.md`](f10-broadcast-first-hit-cancel.md) —— broadcastFirst 首个命中即取消：hasHit.Swap 抢写权并 cancel 其余、覆盖两波用 READ_PRIMARY 补间隙、结果无锁单写者
 
+- **v2 新增**：[`f11-search-by-id-fallback.md`](f11-search-by-id-fallback.md) —— SearchByID 回退：先 getObject 取向量走普通 Search，取不到且请求仍活着才退回 agent 侧 SearchByID
+
+- **v2 新增**：[`f12-update-delete-then-insert.md`](f12-update-delete-then-insert.md) —— Update 删后插入：同一时间戳删旧、加一插新压住删除队列、副本不足时 DoMulti 补插
+
+- **v2 新增**：[`f13-insert-partial-failure-summary.md`](f13-insert-partial-failure-summary.md) —— 写路径部分失败汇总：成功与已存在都进 locs、错误按目标记入 map，按落点数决定成功或部分写
+
 ## 关键取舍
 
 **Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。

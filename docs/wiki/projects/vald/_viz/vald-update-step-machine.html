@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>取旧值、删旧、加一插新、补副本四步推进</title>
+<!-- viz: project=vald feature=update-delete-then-insert
+     source: pkg/gateway/lb/handler/grpc/update.go#Update
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.slot.hot{background:#e8b3a6}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 Update：vqueue 里同一 uuid 的时间戳怎么变</h2>
+<div class="sub">每步只推进一处。橙色标出这一步动的区域；插入时间戳必须严格大于删除时间戳才生效。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  骨架说明：<code>STEPS</code> 是唯一数据源。四段分别代表 v1 插入记录、删除记录、v2 插入记录、副本补齐状态。
+  <b>关键</b>：<code>newer(its, dts)</code> 是严格大于，所以删旧用 <code>t</code>、插新用 <code>t+1</code>，相等时插入会被丢弃。
+</div>
+
+<script>
+// 每一步给出三个队列槽位与一个副本计数的状态；hot 标出这一步动过的区域
+var STEPS = [
+  {
+    title: "起点：旧向量 v1 已提交",
+    body: "uuid X 的旧向量 v1 已经在 agent 侧生效：插入队列里是 v1@1000，删除队列为空。网关收到 Update 请求，配置时间戳 t = 1000。",
+    sym: "Update_Request{Vector:{Id:X, Vector:v2}, Config:{Timestamp:1000}}",
+    ins: "v1@1000", del: "—", repl: "3/3 副本", hot: "ins"
+  },
+  {
+    title: "第 1 步：取旧值比对",
+    body: "SkipStrictExistCheck 未开时先 GetObject 取回 v1，用 conv.F32stos 转成字符串比对。v1 != v2 才继续；若完全相同，只抬时间戳或直接返回 AlreadyExists。",
+    sym: "conv.F32stos(ovec.GetVector()) == conv.F32stos(req.GetVector().GetVector())",
+    ins: "v1@1000", del: "—", repl: "3/3 副本", hot: "ins"
+  },
+  {
+    title: "第 2 步：删旧，时间戳 t",
+    body: "构造 Remove_Request{Timestamp:1000, SkipStrictExistCheck:true} 广播删旧。删除队列记下 1000；此刻插入 v1 与删除同时间戳，newer(1000,1000) 为假，v1 被判为不再生效。",
+    sym: "broadcastRemove(ctx, uuid, rreq, rreq)  // rreq.Config.Timestamp = 1000",
+    ins: "v1@1000", del: "1000", repl: "3/3 副本", hot: "del"
+  },
+  {
+    title: "第 3 步：加一插新，时间戳 t+1",
+    body: "now++ 变成 1001，构造 Insert_Request，向量与配置的时间戳都写 1001。newer(1001,1000) 为真，v2 压住删除生效。不能让客户端向量自带的旧时间戳到达 agent，否则插入会被队列丢弃。",
+    sym: "t++; insert(uuid, v2, t, false)  → 1001",
+    ins: "v2@1001", del: "1000", repl: "3/3 副本", hot: "ins"
+  },
+  {
+    title: "第 4 步：补副本到 replica 个 agent",
+    body: "若 updated+aeCount 小于副本数，topUpUpdateReplicas 用 DoMulti 补插到未访问的 agent，请求时间戳同为 1001；visited 映射跳过已更新的地址。最终三副本都持有 v2，旧 oid 留给纠偏作业清理。",
+    sym: "topUpUpdateReplicas(ctx, shortage, visited, ireq, ...)",
+    ins: "v2@1001", del: "1000", repl: "补至 3/3 副本", hot: "repl"
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  var segs = [
+    { cls: "slot", label: "插入队列 il", num: s.ins, key: "ins" },
+    { cls: "data", label: "删除队列 dl", num: s.del, key: "del" },
+    { cls: "head", label: "副本覆盖", num: s.repl, key: "repl" },
+    { cls: "free", label: "纠偏清理", num: "异步", key: "free" }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var on = s.hot === seg.key ? " hot" : "";
+    return '<div class="seg ' + seg.cls + on + '" style="flex:1" title="' + seg.label + '">' +
+      '<span class="lbl">' + seg.label + '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("auto").textContent = "自动播放"; }
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index -= 1; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length - 1) { stopAuto(); return; } index += 1; render(); }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>getObject 失败后回退 SearchByID 的流程分叉</title>
+<!-- viz: project=vald feature=search-by-id-fallback
+     source: pkg/gateway/lb/handler/grpc/search.go#searchByID
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>searchByID 的三条路：主路径、跳过、应急回退</h2>
+<div class="sub">回退只在「取向量失败且请求还活着」时触发；取消与超时会直接返回错误。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：<code>skipSearchByIDFallback</code> 只拦「请求已结束」这一类错误（取消 / 超时）；<code>NotFound</code> 这类"取不到但请求还活着"的错误恰恰要走回退。</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 285, y: 14,  w: 150, h: 38, text: "进入 searchByID" },
+  { id: "uuid",  kind: "box",  x: 290, y: 78,  w: 140, h: 42, text: "校验 uuid 非空", sub: "len(req.GetId())" },
+  { id: "get",   kind: "box",  x: 290, y: 146, w: 140, h: 42, text: "getObject 取向量", sub: "broadcastFirst" },
+  { id: "got",   kind: "dec",  x: 272, y: 214, w: 176, h: 60, text: "取到向量？" },
+  { id: "skip",  kind: "dec",  x: 272, y: 300, w: 176, h: 60, text: "请求已结束？" },
+  { id: "main",  kind: "box",  x: 30,  y: 218, w: 190, h: 44, text: "向量 Search 主路径", sub: "doSearch + vecFn" },
+  { id: "back",  kind: "box",  x: 500, y: 308, w: 190, h: 44, text: "agent 侧 SearchByID", sub: "doSearch + idFn" },
+  { id: "fail",  kind: "box",  x: 30,  y: 308, w: 190, h: 44, text: "直接返回错误", sub: "wrapObjectReadError" },
+  { id: "done",  kind: "term", x: 285, y: 404, w: 150, h: 38, text: "返回 Search_Response" }
+];
+var EDGES = [
+  { from: "start", to: "uuid", label: "", kind: "normal" },
+  { from: "uuid",  to: "get",  label: "", kind: "normal" },
+  { from: "get",   to: "got",  label: "", kind: "normal" },
+  { from: "got",   to: "main", label: "是", kind: "yes", curve: 30 },
+  { from: "got",   to: "skip", label: "否", kind: "no" },
+  { from: "skip",  to: "fail", label: "是", kind: "yes", curve: 30 },
+  { from: "skip",  to: "back", label: "否", kind: "no", curve: 30 },
+  { from: "main",  to: "done", label: "", kind: "normal", curve: 40 },
+  { from: "back",  to: "done", label: "", kind: "normal", curve: 40 },
+  { from: "fail",  to: "done", label: "", kind: "normal", curve: 40 }
+];
+var STEPS = [
+  { node: "start", title: "入口摊开参数", body: "SearchByID 把 uuid 与两个 RPC 函数（SearchByID / Search）交给 searchByID，按 ID 与按向量两条路径共用同一套扇出。", sym: "searchByID(ctx, idRPCName, vecRPCName, req, idFn, vecFn)" },
+  { node: "uuid", title: "先验 uuid 非空", body: "空 ID 直接返回 InvalidArgument，连 getObject 都不调。这与 searchVector 校验向量维度是对称的守卫。", sym: "if len(uuid) == 0 { ... codes.InvalidArgument }" },
+  { node: "got", title: "取到向量了吗", body: "getObject 经 broadcastFirst 首个命中即取消取回 Object_Vector。取到且维度够，就走主路径；取不到才考虑回退。", sym: "vec, err := s.getObject(ctx, uuid)" },
+  { node: "main", title: "主路径：向量 Search", body: "把取到的向量装进 Search_Request，doSearch 广播普通向量检索。所有 agent 用同一份查询向量，结果一致性最好。", sym: "doSearch(ctx, s, vecRPCName, cfg, buildVecReq, vecFn)" },
+  { node: "skip", title: "失败时先判跳过", body: "取向量失败或向量 Search 失败后，skipSearchByIDFallback 看 ctx.Err() 与 gRPC 码：取消或超时就返回错误，否则允许回退。", sym: "skipSearchByIDFallback(ctx, err)" },
+  { node: "back", title: "应急回退：agent 侧按 ID 查", body: "请求还活着才退化成 idFn 广播，每个 agent 用自己存的该 ID 向量当查询向量。源码注明质量与通常 SearchByID 不同。", sym: "doSearch(ctx, s, idRPCName, cfg, buildIDReq, idFn)" }
+];
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; }
+function nodeById(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
+function anchor(n, side) { if (side === "l") return { x: n.x, y: n.y + n.h / 2 }; if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 }; if (side === "t") return { x: n.x + n.w / 2, y: n.y }; return { x: n.x + n.w / 2, y: n.y + n.h }; }
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2), dy = (b.y + b.h / 2) - (a.y + a.h / 2), from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) { from = anchor(a, dx >= 0 ? "r" : "l"); to = anchor(b, dx >= 0 ? "l" : "r"); }
+  else { from = anchor(a, dy >= 0 ? "b" : "t"); to = anchor(b, dy >= 0 ? "t" : "b"); }
+  if (!curve) return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y, mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  var sign = dx >= 0 ? 1 : -1, cx = (from.x + to.x) / 2 + curve * sign, cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y, mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var hotEdge = {}, curNode = STEPS[cur].node;
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to); if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4, "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""), "text-anchor": "middle" }, e.label));
+  });
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") { var cx = n.x + n.w / 2, cy = n.y + n.h / 2; g.appendChild(el("rect", { x: n.x + 18, y: n.y, width: n.w - 36, height: n.h, rx: 8 })); g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text)); }
+    else { g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 })); var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4); g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text)); if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 16, "text-anchor": "middle", "font-size": 9.5, fill: "#5d716e", "font-family": "Consolas,monospace" }, n.sub)); }
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML = '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div><div class=\"sym\">" + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1; document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0; document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>
