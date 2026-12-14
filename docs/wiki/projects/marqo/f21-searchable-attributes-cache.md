@@ -71,7 +71,7 @@ refs:
 | LEXICAL（词法） | 返回最佳结果（该字段照样被搜） | 结果变差（未缓存字段不搜） |
 | NEURAL（向量） | 返回空（交集为空，body 空） | 结果变差（字段集来自缓存，漏掉新字段） |
 
-这张矩阵的每一格都能在代码里找到对应行：词法"搜单个未缓存字段"对应 `fields_to_search = searchable_attributes`；词法"搜全部字段"对应 `fields_to_search = ...get_text_properties()`；向量"搜单个未缓存字段"对应交集为空返回空；向量"搜全部字段"对应 `get_vector_properties().keys()` 来自缓存。
+这张矩阵的每一格都能在代码里找到对应行：词法"搜单个未缓存字段"对应 `fields_to_search = searchable_attributes`；词法"搜全部字段"对应 `fields_to_search = ...get_text_properties()`；向量"搜单个未缓存字段"对应交集为空返回空；向量"搜全部字段"对应 `get_vector_properties().keys()` 来自缓存。矩阵对角之外没有对称关系——两条路径的差异来自数据模型，不是同一规则的两种写法。
 
 ### IndexInfo 的字段来源
 
