@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>建索引前后缓存差异</title>
+<!-- viz: project=marqo feature=create-vector-index
+     source: src/marqo/neural_search/neural_search.py#create_vector_index
+     kind: state-diff
+     steps: 2 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;--add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .rows{display:flex;flex-direction:column;gap:4px}
+  .r{border:1px solid var(--cell-line);border-radius:5px;background:#fff;padding:6px 8px;font-size:10.5px;display:flex;gap:8px;align-items:center}
+  .r .key{font-family:Consolas,monospace;font-size:10px;color:#3d5a55;width:120px;flex:none}
+  .r .val{color:#5d716e;flex:1}
+  .r.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line)}
+  .r.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line)}
+  .r.empty{color:#9aa8a5;font-style:italic;justify-content:center}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line);display:inline-block;vertical-align:middle;margin-right:3px}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>建索引前后：进程内 index_info_cache 的差异</h2>
+<div class="sub">两侧逐行对得上。PUT 成功后缓存立刻多出一条带 properties 副本的 IndexInfo。</div>
+
+<div class="pair">
+  <div class="panel"><h3>建索引前</h3><div class="when" id="beforeWhen"></div><div class="rows" id="before"></div></div>
+  <div class="panel"><h3>建索引后</h3><div class="when" id="afterWhen"></div><div class="rows" id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw"></i>未变</span><span><i class="sw add"></i>新增记录 / 字段</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">2</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS = [
+  {
+    title:"调用前：缓存为空",
+    before:[{empty:true,val:"index_info_cache 里没有 articles"}],
+    after:[{empty:true,val:"index_info_cache 里没有 articles"}],
+    body:"create_index 调用之前，进程内的模块级字典 index_info_cache 里没有 articles 这条记录。此时若调 get_index_info，缓存未命中，会走 backend 去集群拉 _mapping。",
+    stat:"缓存键数 0 · 集群索引数 0"
+  },
+  {
+    title:"PUT 成功后：缓存多一条 IndexInfo",
+    before:[{empty:true,val:"index_info_cache 里没有 articles"}],
+    after:[
+      {key:"index_name",val:"articles",cls:"add"},
+      {key:"model_name",val:"hf/all_datasets_v4_MiniLM-L6",cls:"add"},
+      {key:"properties",val:"{__chunks: nested} 的浅拷贝",cls:"add"},
+      {key:"neural_settings",val:"补全后的整份字典",cls:"add"}
+    ],
+    body:"写缓存发生在 PUT 返回之后、return response 之前。properties 取请求体骨架的浅拷贝，只有 __chunks；客户字段要等写入阶段才由 add_customer_field_properties 追加。因为缓存先有了值，紧接着的写入不会再去拉 _mapping。",
+    stat:"缓存键数 1 · properties 顶层键 1（__chunks）· 写入阶段 0 次 _mapping 往返"
+  }
+];
+var cur = 0;
+function renderRows(el, items){ el.innerHTML = items.map(function(it){
+  if(it.empty) return '<div class="r empty">'+it.val+'</div>';
+  return '<div class="r '+(it.cls||'')+'"><span class="key">'+it.key+'</span><span class="val">'+it.val+'</span></div>';
+}).join(""); }
+function render(){
+  var s=STEPS[cur];
+  renderRows(document.getElementById("before"),s.before);
+  renderRows(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -51,6 +51,9 @@ refs:
 - **v2 新增**：[`f02-config.md`](f02-config.md) —— Config 的 URL 归因与设备默认值：两个布尔的 URL 子串推断、cpu 默认设备与警告副作用
 - **v2 新增**：[`f03-http-send-request.md`](f03-http-send-request.md) —— HttpRequests 统一四动词与错误翻译：send_request 的 body 三路分支、内容类型策略与三类错误归一
 - **v2 新增**：[`f04-error-model.md`](f04-error-model.md) —— 错误分层：五种 MarqoError 的继承关系、MarqoApiError 响应体解析与按类型分派排障
+- **v2 新增**：[`f05-create-vector-index.md`](f05-create-vector-index.md) —— create_vector_index：knn 映射、_meta 自描述与建完即写缓存
+- **v2 新增**：[`f06-autofill-neural-settings.md`](f06-autofill-neural-settings.md) —— 半填设置的逐层补全：四层判空、CLIP 特例与浅拷贝的副作用
+- **v2 新增**：[`f07-index-info-fields.md`](f07-index-info-fields.md) —— IndexInfo 与字段切分：向量列下钻块层、文本字段排除保护名
 
 ## 关键取舍
 
