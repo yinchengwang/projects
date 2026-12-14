@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ART 四档节点字段排布</title>
+<!-- viz: project=typesense feature=art-node-growth
+     source: include/art.h#art_node4
+     source: include/art.h#art_node48
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--keys:#f0d9a8;--ptr:#bcd8ea;--head:#d8e8df}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .node{margin-bottom:13px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 10px}
+  .node h3{margin:0 0 6px;font-size:12px;color:#123f39}
+  .row{display:flex;height:44px;border:1px solid #c9dcd6;border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;flex-direction:column;justify-content:center;padding:0 6px;border-right:1px solid #cbdcd7;cursor:pointer;overflow:hidden}
+  .cell:last-child{border-right:0}
+  .cell .n{font-size:10.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .t{font-size:9px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.head{background:var(--head)}.cell.keys{background:var(--keys)}.cell.ptr{background:var(--ptr)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:6px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:56px;font-size:11.5px;line-height:1.65}
+  .detail .k{font-weight:700;color:#14705a}
+  .legend{display:flex;gap:13px;margin-top:8px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.keys{background:var(--keys)}.sw.ptr{background:var(--ptr)}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>art_node4 / 16 / 48 / 256 —— 四档节点的字段排布</h2>
+<div class="sub">四档共享同一头部 art_node；差异只在 keys 与 children 数组。点任一段看它的作用。</div>
+<div id="nodes"></div>
+<div class="detail" id="detail"><span class="k">点一个字段段</span></div>
+<div class="legend">
+  <span><i class="sw head"></i>公共头部 art_node（含 type/num_children/partial/max_score）</span>
+  <span><i class="sw keys"></i>keys 字节键 / 槽位表</span>
+  <span><i class="sw ptr"></i>children 指针数组</span>
+</div>
+<div class="note">宽度只表达相对关系，非真实字节比例。NODE48 的 keys[256] 存 pos+1（0 表示空），children 只有 48 个指针——这是「稀疏键 + 稠密指针」的折中。</div>
+<script>
+var NODES=[
+  {name:"art_node4",cells:[
+    {n:"art_node n",t:"头部 · 5 字段",cls:"head",d:"type=NODE4, num_children≤4, partial[8], max_score。type 决定 add_child/destroy 的 switch 分支。"},
+    {n:"keys[4]",t:"有序字节",cls:"keys",d:"4 个孩子字节键，按升序保存。插入时线性扫描找位置，memmove 挪开空位。"},
+    {n:"children[4]",t:"指针 ×4",cls:"ptr",d:"4 个孩子指针，与 keys 一一对应。满 4 时 add_child4 升 NODE16。"}
+  ]},
+  {name:"art_node16",cells:[
+    {n:"art_node n",t:"头部 · 5 字段",cls:"head",d:"type=NODE16。max_score 由 copy_header 从旧节点复制，换型时不丢排序分。"},
+    {n:"keys[16]",t:"有序字节",cls:"keys",d:"16 个字节键。插入用 SSE2 _mm_cmplt_epi8 一次比完 16 个，_mm_movemask_epi8 生成掩码，__builtin_ctz 定位。"},
+    {n:"children[16]",t:"指针 ×16",cls:"ptr",d:"16 个孩子指针。满 16 时 add_child16 升 NODE48。"}
+  ]},
+  {name:"art_node48",cells:[
+    {n:"art_node n",t:"头部 · 5 字段",cls:"head",d:"type=NODE48。这是 16 与 256 之间的中间档，避免直接吃 256 个指针。"},
+    {n:"keys[256]",t:"字节→槽位",cls:"keys",d:"256 字节索引表，keys[c]=pos+1，0 表示无此孩子。查找是一次间接寻址。"},
+    {n:"children[48]",t:"指针 ×48",cls:"ptr",d:"只有 48 个孩子指针。满 48 时 add_child48 遍历 256 个 key 升 NODE256。"}
+  ]},
+  {name:"art_node256",cells:[
+    {n:"art_node n",t:"头部 · 5 字段",cls:"head",d:"type=NODE256。到顶，add_child256 无升级分支。"},
+    {n:"（无 keys）",t:"直接索引",cls:"keys",d:"这一档不要 keys 表——字节值本身就是下标。查找与插入都是 O(1)。"},
+    {n:"children[256]",t:"指针 ×256",cls:"ptr",d:"256 个指针按字节直接索引。代价是固定占满，再无省内存余地。"}
+  ]}
+];
+var host=document.getElementById("nodes"),detail=document.getElementById("detail");
+NODES.forEach(function(node){
+  var box=document.createElement("div");box.className="node";
+  var h=document.createElement("h3");h.textContent=node.name;box.appendChild(h);
+  var row=document.createElement("div");row.className="row";
+  node.cells.forEach(function(c){
+    var el=document.createElement("div");el.className="cell "+c.cls;
+    el.innerHTML='<span class="n">'+c.n+'</span><span class="t">'+c.t+"</span>";
+    el.addEventListener("mouseenter",function(){detail.innerHTML='<span class="k">'+node.name+" · "+c.n+"</span><div>"+c.d+"</div>"});
+    el.addEventListener("click",function(){detail.innerHTML='<span class="k">'+node.name+" · "+c.n+"</span><div>"+c.d+"</div>"});
+    row.appendChild(el);
+  });
+  box.appendChild(row);host.appendChild(box);
+});
+var first=NODES[0].cells[0];
+detail.innerHTML='<span class="k">'+NODES[0].name+" · "+first.n+"</span><div>"+first.d+"</div>";
+window.__viz={nodes:NODES,show:function(i,j){var c=NODES[i].cells[j];detail.innerHTML='<span class="k">'+NODES[i].name+" · "+c.n+"</span><div>"+c.d+"</div>"}};
+</script>
+</body>
+</html>

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>processProperty 的分派路径</title>
+<!-- viz: project=bleve feature=mapping-field-types
+     source: mapping/document.go#processProperty
+     source: mapping/field.go#processString
+     kind: flow-chart
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--decision:#f0d9a8;--edge:#8aa8a2;--hot:#e8b3a6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:330px}
+  svg{display:block}
+  .node-rect{cursor:pointer}.node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:10.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:8.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.3;fill:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.5}
+  .edge-label{font-size:8.5px;fill:#7b8f8b;pointer-events:none}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail ul{margin:5px 0 0;padding-left:18px}.detail li{margin:2px 0}
+</style>
+</head>
+<body>
+<h2>processProperty：从属性到字段去向的分叉</h2>
+<div class="sub">点节点看这一支为什么走这里。黄色是判定节点，绿色是处理终点。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="note">三条「静默消失」路径：Enabled=false 直接 return；datetime 解析失败不建字段；无映射且 Dynamic=false 时属性不产生 field。</div>
+<script>
+var W=700,H=360;
+var NODES=[
+ {id:"prop",label:"属性进入 processProperty",sub:"path + Go 值",x:24,y:150,w:150,h:50,kind:"node",
+  d:["先 documentMappingForPathElements(path)","拿到精确匹配与最近匹配"]},
+ {id:"enabled",label:"精确映射 Enabled?",sub:"判定",x:212,y:150,w:130,h:50,kind:"decision",
+  d:["subDocMapping != nil 且 !Enabled","→ 直接 return，字段消失"]},
+ {id:"kind",label:"属性 Go 类型",sub:"String / Float / Bool / Struct",x:250,y:236,w:150,h:50,kind:"decision",
+  d:["整数统一转 float64","决定走哪个 process 家族"]},
+ {id:"type",label:"FieldMapping.Type",sub:"text / number / datetime / IP",x:250,y:38,w:150,h:50,kind:"decision",
+  d:["有精确映射时按 Type 分派","同一属性可挂多个 FieldMapping"]},
+ {id:"text",label:"processString",sub:"text → 分析器切词",x:470,y:14,w:200,h:46,kind:"node",
+  d:["NewTextFieldCustom + Options() 位集","IncludeInAll=false 记入 excludedFromAll"]},
+ {id:"num",label:"processFloat64",sub:"number → 数值字段",x:470,y:74,w:200,h:46,kind:"node",
+  d:["仅当 fm.Type == number 才建字段","字符串传进 number 映射 → 静默消失"]},
+ {id:"dt",label:"processTime",sub:"datetime → 解析后建字段",x:470,y:134,w:200,h:46,kind:"node",
+  d:["ParseDateTime 失败则不调 processTime","字符串塞进 datetime 字段静默消失"]},
+ {id:"dyn",label:"动态规则",sub:"closestDocMapping.Dynamic?",x:470,y:206,w:200,h:46,kind:"decision",
+  d:["字符串先试默认日期解析器","失败当 text，浮点当 number，布尔当 boolean"]},
+ {id:"drop",label:"丢弃",sub:"Dynamic=false / Enabled=false",x:470,y:292,w:200,h:46,kind:"node",
+  d:["属性不产生任何 field","不报错、不记日志"]}
+];
+var EDGES=[
+ {from:"prop",to:"enabled",label:"查映射"},
+ {from:"enabled",to:"type",label:"命中且 Enabled"},
+ {from:"enabled",to:"drop",label:"Enabled=false"},
+ {from:"kind",to:"type",label:"String 有映射"},
+ {from:"type",to:"text",label:"text"},
+ {from:"type",to:"num",label:"number"},
+ {from:"type",to:"dt",label:"datetime/IP"},
+ {from:"kind",to:"dyn",label:"无精确映射"},
+ {from:"dyn",to:"drop",label:"Dynamic=false"}
+];
+function nodeById(id){return NODES.filter(function(n){return n.id===id})[0]}
+function pt(n,s){if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="b")return{x:n.x+n.w/2,y:n.y+n.h};return{x:n.x+n.w/2,y:n.y}}
+function render(){
+  var svg=['<svg viewBox="0 0 '+W+" "+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+    var p1=pt(a,Math.abs(dx)>=Math.abs(dy)?(dx>=0?"r":"l"):(dy>=0?"b":"t"));var p2=pt(b,Math.abs(dx)>=Math.abs(dy)?(dx>=0?"l":"r"):(dy>=0?"t":"b"));
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="M'+p1.x+","+p1.y+" L"+p2.x+","+p2.y+'"></path>');
+    svg.push('<text class="edge-label" x="'+((p1.x+p2.x)/2)+'" y="'+((p1.y+p2.y)/2-4)+'" text-anchor="middle">'+e.label+"</text>")});
+  NODES.forEach(function(n){svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="7" fill="'+(n.kind==="decision"?"#f0d9a8":"#cfe8de")+'" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+'" text-anchor="middle">'+n.label+"</text>");
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+37)+'" text-anchor="middle">'+n.sub+"</text></g>")});
+  svg.push("</svg>");document.getElementById("canvas").innerHTML=svg.join("");
+  document.querySelectorAll("[data-node]").forEach(function(g){g.addEventListener("click",function(){show(nodeById(g.dataset.node))})});
+}
+function show(n){
+  document.querySelectorAll(".edge-line").forEach(function(l){var e=EDGES[Number(l.dataset.edge)];l.classList.toggle("hot",e.from===n.id||e.to===n.id)});
+  document.querySelectorAll("[data-node]").forEach(function(g){var rel=g.dataset.node===n.id||EDGES.some(function(e){return(e.from===n.id&&e.to===g.dataset.node)||(e.to===n.id&&e.from===g.dataset.node)});g.querySelector(".node-rect").classList.toggle("hot",g.dataset.node===n.id);g.style.opacity=rel?"1":"0.55"});
+  document.getElementById("detail").innerHTML='<span class="k">'+n.label+"</span>"+"<ul>"+n.d.map(function(l){return"<li>"+l+"</li>"}).join("")+"</ul>";
+}
+render();show(nodeById("prop"));
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){show(nodeById(id))}};
+</script>
+</body>
+</html>

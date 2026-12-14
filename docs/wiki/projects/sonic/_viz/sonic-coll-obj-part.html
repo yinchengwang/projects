@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>借用切片与 u32 包装</title>
+<!-- viz: project=sonic feature=collection-bucket-object
+     source: core/src/store/types.rs#StoreItemPart
+     source: core/src/store/types.rs#into_compact
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--hash:#f0d9a8;--hot:#e8b3a6;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+  .cell{height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 8px;cursor:pointer;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell.field{background:var(--field)}.cell.field-alt{background:var(--field-alt)}
+  .cell.hash{background:var(--hash)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.field{background:var(--field)}.sw.hash{background:var(--hash)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>StoreItemPart 与三种 u32 包装</h2>
+<div class="sub">点任一块看它占多少、从哪来。名字切片只借用；真正落盘的是 into_compact 压出的 u32。</div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一块</span></div>
+<div class="legend">
+  <span><i class="sw field"></i>借用字段（不分配）</span>
+  <span><i class="sw hash"></i>into_compact 压出的 u32</span>
+</div>
+<div class="note">宽度只表达逻辑关系，不按真实字节比例缩放；关键事实是 StoreItemPart 只有一个 &amp;str 字段，校验只在 length 1..=128 且 ASCII。</div>
+<script>
+var FIELDS=[
+  {name:"StoreItemPart<'a>",type:"&'a str（胖指针）",kind:"field",size:"2 word",
+   note:"唯一的字段就是借来的字符串切片。from_str 校验长度 1 到 128 且全 ASCII，不合法就分别报 InvalidCollection / InvalidBucket / InvalidObject。",
+   meta:"生命周期 'a 跟着切片走，不能离开借用作用域"},
+  {name:"StoreObjectOid<'a>",type:"透明包 StoreItemPart",kind:"field",size:"2 word",
+   note:"调用方给的业务 id。它仍是借用的切片，写键时才经 into_compact 变成 u32 的 route 段。",
+   meta:"repr 透明；从 StoreItemPart 直接 From 得到"},
+  {name:"StoreObjectIid",type:"u32",kind:"hash",size:"4 B",
+   note:"内部自增对象号。KvStore 的 iid_incr_per_bucket 按 bucket 缓存它的下一个值，避免每次写都读盘。",
+   meta:"repr(transparent)，route 段可直接填它"},
+  {name:"StoreTermHash",type:"u32",kind:"hash",size:"4 B",
+   note:"词项哈希，固定种子 0 的 XxHash32。注释提醒配 NoopU32HasherBuilder 用，别再哈希一遍。",
+   meta:"repr(transparent)，TERM_TO_IIDS 键的 route 段"},
+  {name:"into_compact",type:"&str → u32",kind:"hash",size:"运算",
+   note:"同一个 XxHash32 同时压 collection 名、bucket 名、object 名。于是库目录名、键中间的 bucket 段、末端的 OID route 用同一套哈希口径。",
+   meta:"32 位哈希，同桶下 OID 碰撞会让 OID_TO_IID 键相同"}
+];
+var row=document.getElementById("row"),detail=document.getElementById("detail");
+FIELDS.forEach(function(f){
+  var c=document.createElement("div");
+  c.className="cell "+f.kind;
+  c.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+" · "+f.size+"</span>";
+  function show(){detail.innerHTML='<span class="k">'+f.name+"</span>"+'<div class="meta">'+f.meta+"</div>"+"<div>"+f.note+"</div>"}
+  c.addEventListener("mouseenter",show);c.addEventListener("click",show);row.appendChild(c);
+});
+detail.innerHTML='<span class="k">'+FIELDS[0].name+"</span>"+'<div class="meta">'+FIELDS[0].meta+"</div>"+"<div>"+FIELDS[0].note+"</div>";
+window.__viz={fields:FIELDS,show:function(i){var f=FIELDS[i];detail.innerHTML='<span class="k">'+f.name+"</span>"+"<div>"+f.note+"</div>"}};
+</script>
+</body>
+</html>

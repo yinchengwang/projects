@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三级命名到两级存储</title>
+<!-- viz: project=sonic feature=collection-bucket-object
+     source: core/src/store/kv/keys.rs#KvStoreKey
+     source: core/src/store/fst/pool.rs#FstStoreId
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#cfe8de;--l1:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--hotline:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .node rect{fill:var(--l0);stroke:#9cc7b6;stroke-width:1.3;rx:7}
+  .node.l1 rect{fill:var(--l1)}
+  .node.hot rect{fill:#f6cdbe;stroke:var(--hotline);stroke-width:2.4}
+  .node text{font-size:10px;fill:#14513f;font-family:Consolas,monospace;text-anchor:middle}
+  .node .tsub{font-size:8.5px;fill:#5d716e}
+  .node.hot text{fill:#7a2b1c}
+  .edge{stroke:var(--edge);stroke-width:1.3;fill:none}
+  .edge.hot{stroke:var(--hotline);stroke-width:2.6}
+  .edge-lab{font-size:8.5px;fill:#5d716e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>三级命名 → 两级存储句柄</h2>
+<div class="sub">collection / bucket / object 是逻辑命名层；磁盘上只有「每 collection 一个 KV 库」与「每 collection+bucket 一个 FST 文件」两级句柄。</div>
+<svg id="cg" viewBox="0 0 720 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">橙色高亮 = 这一步真正被用到的层。object 永远没有自己的存储文件，它只是 9 字节键里的一段 route 哈希。</div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var svg=document.getElementById("cg");
+var NODES=[
+  {id:"coll",label:"collection",sub:"c:main",x:40,y:44,w:150,h:52,lv:0},
+  {id:"bucket",label:"bucket",sub:"tenant:42",x:275,y:44,w:150,h:52,lv:0},
+  {id:"object",label:"object",sub:"doc:1001",x:510,y:44,w:150,h:52,lv:0},
+  {id:"kv",label:"KvStore",sub:"一个 collection 一个 RocksDB",x:140,y:200,w:190,h:58,lv:1},
+  {id:"fst",label:"FstStore",sub:"一个 bucket 一个 .fst 文件",x:400,y:200,w:190,h:58,lv:1}
+];
+var EDGES=[
+  {a:"coll",b:"bucket",lab:"from_depth_2"},
+  {a:"bucket",b:"object",lab:"from_depth_3"},
+  {a:"coll",b:"kv",lab:"KvStoreId::from_part"},
+  {a:"bucket",b:"kv",lab:"keys.rs: bucket 4B"},
+  {a:"bucket",b:"fst",lab:"FstStoreId::from_parts"},
+  {a:"object",b:"kv",lab:"keys.rs: route 4B"}
+];
+var STEPS=[
+  {title:"命名层：三级依次收窄",body:"from_depth_1 只收 collection，from_depth_2 加 bucket，from_depth_3 再加 object。三级名字都借用调用方的 &str，不复制、不拥有。",
+   sym:"StoreItemBuilder::from_depth_3(collection, bucket, object)",hot:["coll","bucket","object"],edges:[0,1]},
+  {title:"KV 句柄按 collection 打开",body:"KvStorePool 用 KvStoreId::from_part(collection) 建 id，id 里只有一个 collection_hash。一个库被整个 collection 的所有 bucket 共享，不会为 bucket 再开一个 RocksDB。",
+   sym:"KvStorePool::acquire(create, collection, ...)",hot:["coll","kv"],edges:[2]},
+  {title:"bucket 进入 KV 键与 FST 文件",body:"同一个 bucket 哈希有两条去处：KV 侧编进 9 字节键的第 1–4 字节；FST 侧成为 FstStoreId 的第二段，决定文件名。两条查路靠它对齐。",
+   sym:"into_compact(bucket) → KvStoreKey / FstStoreId",hot:["bucket","kv","fst"],edges:[3,4]},
+  {title:"object 只活在 KV 的 route 段",body:"object 经 into_compact 变成 32 位哈希，填进 OID_TO_IID 键的末 4 字节。它没有自己的 FST 文件，原字符串只留在 IID_TO_OID 的值里。",
+   sym:"KvStoreKey::oid_to_iid(bucket, oid)",hot:["object","kv"],edges:[5]}
+];
+var cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e}
+function nodeById(id){return NODES.filter(function(n){return n.id===id})[0]}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],hotN={},hotE={};
+  (s.hot||[]).forEach(function(k){hotN[k]=true});(s.edges||[]).forEach(function(i){hotE[i]=true});
+  [[0,16,100],[1,182,108]].forEach(function(b){svg.appendChild(el("rect",{x:16,y:b[1],width:688,height:b[2],rx:8,"class":"band"}));
+    svg.appendChild(el("text",{x:24,y:b[1]+14,"class":"band-lab"},b[0]===0?"逻辑命名层":"存储句柄层"))});
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.a),b=nodeById(e.b);
+    var y1=a.y+a.h/2,y2=b.y+b.h/2,x1=a.x+a.w/2,x2=b.x+b.w/2;
+    svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":"edge"+(hotE[i]?" hot":"")}));
+    svg.appendChild(el("text",{x:(x1+x2)/2,y:(y1+y2)/2-6,"class":"edge-lab","text-anchor":"middle"},e.lab));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"node lv"+n.lv+(hotN[n.id]?" hot":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+22},n.label));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+40,"class":"tsub"},n.sub));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

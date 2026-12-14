@@ -92,6 +92,8 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 | [`e01-fuzzy-prefix-search.md`](e01-fuzzy-prefix-search.md) | 分词、前缀与模糊纠错检索 |
 | [`e02-match-scoring-ranking.md`](e02-match-scoring-ranking.md) | 匹配分位打包与排序聚合 |
 
+- **v2 新增**：[`f01-art-node-growth.md`](f01-art-node-growth.md) —— 自适应基数树四档节点升级：字段排布、copy_header 保留 max_score 与插入下降路径
+
 ## 关键取舍
 
 **源码事实：** 全仓没有 BM25 与 tf-idf（grep 零命中），相关性完全由 `Match::get_match_score` 的位打包整数表达，输出不可度量、只能比较。**源码事实：** 所有主结构在内存，`Index` 没有任何序列化入口，重启靠从 RocksDB 重放原始文档重建索引。**源码事实：** `Store` 默认 `disable_wal = true`，主库的持久化顺序由 braft 日志保证；RocksDB 自带的 `get_updates_since` 复制路径在头文件里存在但主流程不用。**源码事实：** 写入是三级异步的：`ReplicationState::write` 只提交日志、`on_apply` 只入队、`BatchedIndexer` 才真正建索引，客户端拿到 200 时文档还不可检索。**源码事实：** 索引的物理布局全部手工管理（`calloc`/`malloc`/`realloc` + `abort()`），包括 ART 节点、倒排块、压缩数组缓冲；没有 RAII 容器包装，也没有内存池。

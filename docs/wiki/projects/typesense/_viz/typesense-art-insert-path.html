@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 insert 的下降与分裂路径</title>
+<!-- viz: project=typesense feature=art-node-growth
+     source: src/art.cpp#recursive_insert
+     source: src/art.cpp#longest_common_prefix
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--node:#b8dcce;--leaf:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:76px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;padding:0 3px;overflow:hidden;transition:background .18s}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.node{background:var(--node)}.seg.leaf{background:var(--leaf)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>一次 insert：沿最长公共前缀下降、分裂、升级</h2>
+<div class="sub">橙色标出这一步真正改动的区域。每步只推进一步，与正文「一次操作里数据怎么变」对齐。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">骨架说明：ART 本身没有锁，换型的指针改写与 free 都在一次调用内完成，并发安全由更外层写入管线负责。</div>
+<script>
+var STEPS=[
+ {title:"起点：空树",body:"art_tree_init 只把 root 置 NULL、size 置 0。此时还没有任何 NODE 类型——第一片区域是空的。",
+  sym:"art_tree_init(t): t->root = NULL; t->size = 0",state:[["free","空根",1]],hot:0},
+ {title:"第一个词直接变成叶子",body:"recursive_insert 遇到 NULL 节点，make_leaf 造一个带 key 与倒排容器的叶子，用 SET_LEAF 标记挂到 root。根节点此刻就是叶子。",
+  sym:"make_leaf(key, key_len, &documents[0])",state:[["leaf","叶子 cat",1]],hot:0},
+ {title:"第二个词与叶子分裂",body:"插入 car：走到叶子，leaf_matches 发现 key 不同。longest_common_prefix 算出公共前缀 ca（长度 2），新建 NODE4，把两个叶子按 t / r 字节挂成孩子，partial 存 ca。单孩子链被压掉。",
+  sym:"longest_common_prefix(l, l2, depth) → NODE4",state:[["node","NODE4 ca",1],["leaf","t / r 两叶",2]],hot:0},
+ {title:"沿孩子下降，max_score 沿路更新",body:"新词进来时若落在已有节点，recursive_insert 先按 docs_max_score 更新 n->max_score，再用 check_prefix 比对压缩前缀：匹配就 depth += partial_len 跳整段，然后 find_child 找孩子继续下降。",
+  sym:"check_prefix(n, key, depth) → find_child(n, key[depth])",state:[["head","前缀 ca 匹配",1],["node","按字节找孩子",2],["free","继续下降",1]],hot:1},
+ {title:"孩子满 4：换型到 NODE16",body:"某 NODE4 收到第 5 个孩子。add_child4 分配 NODE16，memcpy 旧 4 个 keys 与 children，copy_header 复制 num_children/partial_len/max_score/partial，*ref 指新节点并 free 旧节点。",
+  sym:"add_child4 → alloc_node(NODE16) → copy_header",state:[["node","NODE4 已满",1],["head","copy_header 复制分",1],["node","NODE16 新节点",2]],hot:2},
+ {title:"在换型后的节点插入第 5 个孩子",body:"add_child16 用 SSE2 的 _mm_cmplt_epi8 比完 16 个键，_mm_movemask_epi8 生成掩码，__builtin_ctz 找插入位，memmove 腾位后写入新孩子，并 MAX 更新 max_score。插入总发生在换型后的节点上。",
+  sym:"add_child16: _mm_cmplt_epi8 / movemask / ctz",state:[["head","max_score 更新",1],["node","NODE16 · 5 孩子",2],["leaf","新叶子",1]],hot:1}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var s=STEPS[index];
+  track.innerHTML=s.state.map(function(x,i){return '<div class="seg '+x[0]+(i===s.hot?" hot":"")+'"><span class="lbl">'+x[1]+"</span>"+'<span class="num">×'+x[2]+"</span></div>"}).join("");
+  explain.innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>'}).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render()}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render()}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render()});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return}if(index>=STEPS.length-1){index=0;render()}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return}index++;render()},1600)});
+dots.addEventListener("click",function(e){var g=e.target.dataset.go;if(g===undefined)return;stopAuto();index=parseInt(g,10);render()});
+render();
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return index}};
+</script>
+</body>
+</html>
