@@ -53,6 +53,12 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f01-collection-schema.md`](f01-collection-schema.md) —— CollectionSchema 的字段数组、主键标记与动态字段开关，以及建集那一刻把约束一次定型的三层校验
 
+- **v2 新增**：[`f02-field-types.md`](f02-field-types.md) —— 标量、稠密与稀疏向量共存的 FieldData 分派、Go/C++ 类型镜像与列布局差异
+
+- **v2 新增**：[`f03-partition-key-routing.md`](f03-partition-key-routing.md) —— 分区键的建集校验、哈希路由表与写入分桶、查询按分区裁剪的完整链路
+
+- **v2 新增**：[`f04-dynamic-field.md`](f04-dynamic-field.md) —— 动态字段的 `$meta` 注入、未声明键收集校验与按名读取的翻译链
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

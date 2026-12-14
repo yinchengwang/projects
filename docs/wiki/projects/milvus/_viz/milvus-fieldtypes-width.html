@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稠密与稀疏的存储宽度差异</title>
+<!-- viz: project=milvus feature=field-types
+     source: internal/core/src/common/FieldData.h#FieldDataSparseVectorImpl
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff;min-height:38px}
+  .byte{width:26px;height:30px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px;width:52px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>稠密 vs 稀疏：一行数据占多宽</h2>
+<div class="sub">左右并排比较同一行在两种列里的字节布局。稠密按维度乘元素宽占满，稀疏只存非零项的下标与值。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>稠密列 FieldDataVectorImpl&lt;float,false&gt;</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>稀疏列 FieldDataSparseVectorImpl</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>固定宽度槽位</span>
+  <span><i class="sw add"></i>实际存的下标/值</span>
+  <span><i class="sw chg"></i>维度开销</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>省空间的代价</b>：稀疏列 <code>DataSize()</code> 是逐行 <code>data_byte_size()</code> 累加，没有统一的乘法公式；<code>vec_dim_</code> 取所有行最大维度。稠密列 <code>DataSize(offset)</code> 恒等于 <code>sizeof(Type)*dim</code>。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title:"① 同样 8 维非零、但声明 768 维",
+    before:[{v:"f0",off:0},{v:"f1",off:4},{v:"f2",off:8},{v:"f3",off:12},
+            {gap:"… 764 个浮点"},{v:"f767",off:3068,cls:"chg"}],
+    after:[{v:"i:12",off:0,cls:"add"},{v:"v:0.8",off:8,cls:"add"},
+           {v:"i:300",off:16,cls:"add"},{v:"v:1.2",off:24,cls:"add"},
+           {v:"…",off:32,cls:"add"}],
+    body:"稠密 FloatVector(768) 每行固定 768*4=3072 字节，哪怕只有 8 个非零也要占满。稀疏列只存 8 组「下标:值」，其余 760 维一个字节都不占。",
+    stat:"稠密 3072 B/行 · 稀疏 ≈8*(下标+值) B/行"
+  },
+  {
+    title:"② 维度信息存在哪里",
+    before:[{v:"dim=768",off:0,cls:"chg"},{gap:"… 作为构造参数固化"}],
+    after:[{v:"dim=1",off:0,cls:"chg"},{v:"vec_dim_=767",off:8,cls:"chg"},{gap:"… 取最大非零下标"}],
+    body:"稠密列的 dim 是构造参数，定了就不变。稀疏列的构造函数传 dim=1 只是占位，真实维度记在 vec_dim_ 里，每来一行用 std::max 更新成当前见过的最大维度。",
+    stat:"稠密 dim 固定 · 稀疏 vec_dim_ 随数据增长"
+  },
+  {
+    title:"③ 估算一行宽度时",
+    before:[{v:"dim*4",off:0},{v:"= 3072 B",off:8,cls:"chg"}],
+    after:[{v:"estimate",off:0,cls:"add"},{v:"≈150 非零",off:8,cls:"add"},{gap:"… SPLADE 参考值"}],
+    body:"EstimateSizePerRecord 对 FloatVector 直接算 dim*4；对 SparseFloatVector 只能走 GetSparseFloatVectorEstimateLength() 的可热更近似值，回退值参考 SPLADE 约 150 个非零项的场景。",
+    stat:"稠密精确乘法 · 稀疏近似常数"
+  }
+];
+var cur=0;
+function renderBytes(container,items){
+  container.innerHTML=items.map(function(it){
+    if(it.gap){return '<div class="byte gap" title="省略">'+it.gap+"</div>";}
+    var cls="byte"+(it.cls?" "+it.cls:"");
+    return '<div class="'+cls+'" title="偏移 '+it.off+'">'+
+      '<span class="off">'+it.off+"</span>"+it.v+"</div>";
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderBytes(document.getElementById("before"),s.before);
+  renderBytes(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · dense";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · sparse";
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div>"+
+    '<div class="body">'+s.body+"</div>"+
+    (s.stat?'<div class="stat">'+s.stat+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,
+  set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},
+  get:function(){return cur;}};
+</script>
+</body>
+</html>

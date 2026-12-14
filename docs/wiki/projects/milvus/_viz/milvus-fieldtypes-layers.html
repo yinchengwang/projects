@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Go 定义到 C++ 列布局的层级</title>
+<!-- viz: project=milvus feature=field-types
+     source: internal/core/src/common/Types.h#DataType
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:82px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Go 定义到 C++ 列布局的层级</h2>
+<div class="sub">点任一模块看它在本层干什么、它的符号落在哪个文件。数据流向下，翻译发生在每一层的边界上。</div>
+
+<div class="layers" id="layers"></div>
+<div class="arrows">
+  <span class="up">↑ 调用只向上</span>
+  <span class="down">↓ 字节与类型信息向下传递</span>
+</div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note">
+  <b>翻译点</b>：类型在 protobuf 枚举里定义、在 <code>FieldData</code> 的 oneof 里分派、在 C++ <code>DataType</code> 枚举里落地、最后在 <code>FieldData&lt;T&gt;</code> 特化里变成内存布局。任何一层漏改，都会把列解释成另一种类型。
+</div>
+
+<script>
+var LAYERS = [
+  { tag:"L3", name:"用户与 Schema", desc:"字段类型在此声明", boxes:[
+    { id:"schema", label:"FieldSchema", sub:"DataType 字段",
+      title:"FieldSchema.DataType", meta:"L3 · 建集时固化，写入只读",
+      body:"用户建集时声明类型。之后写入路径不再判定「该是什么类型」，而是直接拿这个类型去分派。类型体系是写入分派的输入，不是写入时才产生的结论。",
+      sym:"schemapb.FieldSchema" }
+  ]},
+  { tag:"L2", name:"Go 侧分派", desc:"按 oneof 与子类型拆包", boxes:[
+    { id:"append", label:"AppendFieldData", sub:"两级 switch",
+      title:"AppendFieldData", meta:"L2 · 每次只复制一行",
+      body:"先看 FieldData.Field 是 Scalars 还是 Vectors，再看内层 Data 的具体类型。按 FieldId 找目标列，找不到就新建并继承 Type/FieldName/FieldId/IsDynamic。",
+      sym:"pkg/util/typeutil/schema.go#AppendFieldData" },
+    { id:"estimate", label:"EstimateSizePerRecord", sub:"按类型估宽",
+      title:"EstimateSizePerRecord", meta:"L2 · 数据节点写缓冲阈值",
+      body:"定长标量加 1/2/4/8，FloatVector 加 dim*4，BinaryVector 加 dim/8，稀疏向量走可热更的近似值。变长类型不进定宽表。",
+      sym:"pkg/util/typeutil/schema.go#EstimateSizePerRecord" }
+  ]},
+  { tag:"L1", name:"C++ 类型镜像", desc:"枚举与判定函数", boxes:[
+    { id:"dtype", label:"DataType", sub:"三段区间枚举",
+      title:"DataType", meta:"L1 · proto 与 C++ 两份镜像",
+      body:"标量 0-26、内部 ROW=50、向量 100-106。注释写着 See also proto/schema.proto——两份数值必须逐一对齐，否则字节会被按错误宽度解读。",
+      sym:"internal/core/src/common/Types.h#DataType" },
+    { id:"pred", label:"五个向量谓词", sub:"细粒度判定",
+      title:"IsXxxVectorDataType", meta:"L1 · 分派入口",
+      body:"binary/dense-float/sparse-float/int/vector-array 各一个谓词，没有「数值>=100 就是向量」的偷懒判法。每类向量的特殊宽度与索引都有明确落点。",
+      sym:"internal/core/src/common/Types.h#IsSparseFloatVectorDataType" }
+  ]},
+  { tag:"L0", name:"segcore 内存列", desc:"模板特化决定布局", boxes:[
+    { id:"dense", label:"FieldDataVectorImpl", sub:"稠密定宽列",
+      title:"FieldDataVectorImpl<float,false>", meta:"L0 · RawValue = &data_[offset*dim]",
+      body:"连续缓冲，DataSize 是 sizeof(Type)*valid_count*dim。可空列用 LogicalToPhysicalMapping 把逻辑行号换成物理偏移，空行返回 -1。",
+      sym:"internal/core/src/common/FieldData.h#FieldDataVectorImpl" },
+    { id:"sparse", label:"FieldDataSparseVectorImpl", sub:"稀疏变长列",
+      title:"FieldDataSparseVectorImpl", meta:"L0 · 构造传 dim=1（占位）",
+      body:"继承稠密列抽象但重写 DataSize 与 FillFieldData：每行 data_byte_size() 累加，vec_dim_ 取所有行最大维度。上层仍拿 FieldDataPtr，不感知差异。",
+      sym:"internal/core/src/common/FieldData.h#FieldDataSparseVectorImpl" }
+  ]}
+];
+var boxes={};
+LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var curId=null;
+function render(){
+  var wrap=document.getElementById("layers");
+  wrap.innerHTML=LAYERS.map(function(L){
+    var hot=L.boxes.some(function(b){return b.id===curId;});
+    var dim=curId&&!hot;
+    return '<div class="layer '+L.tag+(hot?" hot":"")+(dim?" dim":"")+'">'+
+      '<div class="hd"><span class="tag">'+L.tag+"</span>"+
+      '<span class="name">'+L.name+"</span>"+
+      '<span class="desc">'+L.desc+"</span></div>"+
+      '<div class="boxes">'+L.boxes.map(function(b){
+        return '<span class="bx'+(b.id===curId?" hot":"")+'" data-id="'+b.id+'">'+
+          b.label+'<span class="sm">'+b.sub+"</span></span>";
+      }).join("")+"</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function(el){
+    el.addEventListener("click",function(){curId=el.dataset.id;render();showDetail();});
+  });
+}
+function showDetail(){
+  var d=document.getElementById("detail");
+  if(!curId){d.innerHTML='<div class="empty">点上方任一模块</div>';return;}
+  var b=boxes[curId];
+  d.innerHTML='<div class="title">'+b.title+"</div>"+
+    '<div class="sym">'+b.meta+"</div>"+
+    '<div class="body">'+b.body+"</div>"+
+    '<div class="sym">'+b.sym+"</div>";
+}
+render();showDetail();
+window.__viz={layers:LAYERS,
+  set:function(id){curId=id;render();showDetail();},
+  get:function(){return curId;}};
+</script>
+</body>
+</html>

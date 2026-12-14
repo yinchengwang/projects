@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次带动态字段插入的字段分发轨迹</title>
+<!-- viz: project=milvus feature=dynamic-field
+     source: internal/proxy/util.go#doCheckDynamicFieldData
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>动态字段插入的字段分发轨迹</h2>
+<div class="sub">每个字段先查 Schema 再决定归属；点「下一步」看未声明字段名为什么在开启动态时不报错。</div>
+
+<table>
+  <thead><tr><th>步</th><th>字段</th><th>Schema 命中？</th><th>动作</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么未知字段名不报错</b>：开启动态字段时，输出侧 <code>translateOutputFields</code> 把未声明名字解析成
+  <code>$meta["xxx"]</code>；写入侧则靠 <code>doCheckDynamicFieldData</code> 把未知键收进 <code>$meta</code>。两边都给未知名字一个落点。
+</div>
+
+<script>
+var STEPS=[
+  {field:"id",hit:"是 · 主键",tag:"new",act:"固定列",note:"在 schema 字段表里，按 Int64 主键列写入；动态键不许与之同名。",sym:"validateFieldDataColumns(fieldsData, schema)"},
+  {field:"vec",hit:"是 · 向量",tag:"new",act:"固定列",note:"在 schema 里声明为 FloatVector(768)，按定宽向量列写入。",sym:"fillFieldPropertiesOnly(fieldsData, schema)"},
+  {field:"amount",hit:"否 · 未声明",tag:"push",act:"归入 $meta",note:"显式动态列形态下进入 IsDynamic=true 的 JSON map，写入时列名被改为 $meta。",sym:"data.FieldName = common.MetaFieldName"},
+  {field:"currency",hit:"否 · 未声明",tag:"push",act:"校验键名",note:"verifyDynamicFieldData 逐行反序列化：必须是对象、不能含 $meta 键、不能撞静态字段名。",sym:"verifyDynamicFieldData(schema, insertMsg, false)"},
+  {field:"page",hit:"否 · 未声明",tag:"best",act:"$meta JSON",note:"三个未知键一并落进 $meta 的 JSON map；读取时 amount 会被翻译成 $meta[\"amount\"]。",sym:"translateOutputFields(..., schema)"}
+];
+var cur=0, tbody=document.getElementById("rows");
+function render(){
+  tbody.innerHTML=STEPS.map(function(s,i){
+    var cls=i===cur?"step-now":i<cur?"step-done":"";
+    return '<tr class="'+cls+'"><td>'+(i+1)+'</td><td>'+s.field+'</td><td>'+s.hit+
+      '</td><td><span class="tag '+s.tag+'">'+s.act+"</span></td><td>"+s.note+"</td></tr>";
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.field+" 的分发</div>"+
+    '<div class="body">'+s.note+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

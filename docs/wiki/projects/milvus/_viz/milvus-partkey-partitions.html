@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各分区段数与行数状态</title>
+<!-- viz: project=milvus feature=partition-key-routing
+     source: internal/datanode/importv2/hash.go#HashDataBySchema
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:98px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"hot";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>各分区的行数与段数状态</h2>
+<div class="sub">哈希只保证确定性，不保证均衡：热键让某些分区先攒满行、先触发封存。点「下一步」看倾斜如何累积。</div>
+
+<div class="panel">
+  <div class="hd"><b>分区桶行数</b><span>每槽 = 一个物理分区，数字 = 累计行数</span></div>
+  <div class="slots" id="parts"></div>
+  <div class="meter" id="partMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>段数 / 封存</b><span>行数到阈值即封存成段，热分区段更多</span></div>
+  <div class="slots" id="segs"></div>
+  <div class="meter" id="segMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>哈希 ≠ 均衡</b>：<code>hash(key) % N</code> 让每个键稳定落到同一分区，但热键的所有行都会堆到同一个桶。
+  分区裁剪省的是「扫哪几个分区」，不是「每个分区数据量相同」。
+</div>
+
+<script>
+var STEPS=[
+  { title:"① 初始：四个分区都是空的",
+    rows:[0,0,0,0], segs:[0,0,0,0], cap:4,
+    body:"建集时 NumPartitions=0 被补成默认值，RearrangePartitionsForPartitionKey 把分区名按末尾数字排成 _0.._3。路由表的 keys 顺序就此固定。",
+    sym:"RearrangePartitionsForPartitionKey(partitions)", hotIdx:-1 },
+  { title:"② 写入一万行：出现倾斜",
+    rows:[800,4200,3200,1800], segs:[1,2,2,1], cap:4,
+    body:"高热的 device_id 键稳定落到 _1，_1 攒了 4200 行，_0 只有 800 行。哈希没做均衡，它只保证同一个键每次都去同一个分区。",
+    sym:"HashKey2Partitions(partitionKeys, partitionNames)", hotIdx:1 },
+  { title:"③ 热分区先触发封存",
+    rows:[900,5100,3400,1900], segs:[1,3,2,1], cap:4,
+    body:"_1 的行数越过阈值，growing 段先封存成第三个段。其它分区还是两个段——倾斜写会让单分区更早封存，这是哈希路由的直接后果。",
+    sym:"growing → sealed（分区独立增长）", hotIdx:1 },
+  { title:"④ 查询裁剪只访问命中的分区",
+    rows:[900,5100,3400,1900], segs:[1,3,2,1], cap:4,
+    body:"表达式里 device_id=某热键时，ParseKeys 抽键值、同一哈希定位到 _1，只把 _1 的段下发。省掉的是 _0/_2/_3 的扫描，与它们有多少行无关。",
+    sym:"GetPartitionIDs(ctx, cache, db, coll, hashedPartitionNames)", hotIdx:1 }
+];
+var cur=0;
+function renderSlots(el,items,cap,hotIdx,meterEl,label,unit){
+  var html="";
+  for(var i=0;i<cap;i++){
+    var cls="slot used"+(i===hotIdx?" hot":"")+(i===hotIdx?" top":"");
+    html+='<div class="'+cls+'"><span class="id">_'+i+'</span><span>'+items[i]+" "+unit+"</span></div>";
+  }
+  el.innerHTML=html;
+  var max=Math.max.apply(null,items), idx=items.indexOf(max);
+  meterEl.textContent=label+"：最热分区 _"+idx+" · "+(max/Math.max(1,items.reduce(function(a,b){return a+b;},0))*100).toFixed(1)+"% 行数";
+}
+function render(){
+  var s=STEPS[cur];
+  renderSlots(document.getElementById("parts"),s.rows,s.cap,s.hotIdx,document.getElementById("partMeter"),"分区行数","行");
+  renderSlots(document.getElementById("segs"),s.segs,s.cap,s.hotIdx,document.getElementById("segMeter"),"段数","段");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
