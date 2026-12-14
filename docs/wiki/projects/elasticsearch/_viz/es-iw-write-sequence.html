@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES 与 Lucene 写入时序</title>
+<!-- viz: project=elasticsearch feature=indexwriter-lucene
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#writeLuceneDocuments
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#updateDocs
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#addDocs
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--es:#dce7f3;--lu:#dcefe6;--warn:#f1d7d2}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--es);font-weight:700}
+.cols{display:flex;gap:8px;margin-bottom:8px}.col{flex:1;border:1px solid var(--line);border-radius:6px;padding:6px 8px;text-align:center;font-weight:700;font-size:12px}.col.es{background:var(--es)}.col.lu{background:var(--lu)}
+.step{border-left:3px solid var(--line);padding:6px 10px;margin:4px 0;background:var(--paper);border-radius:0 6px 6px 0;cursor:pointer;font-size:12px}
+.step:hover{border-left-color:#6ea58c}.step.on{border-left-color:#6ea58c;background:#eef6f2}
+.step .who{font-size:10px;color:#fff;border-radius:3px;padding:1px 5px;margin-right:6px}.who.es{background:#5f83b0}.who.lu{background:#6ea58c}
+.step .arrow{color:var(--mut)}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:10px;font-size:12px;background:#fff;min-height:46px}
+</style>
+</head>
+<body>
+<h2>一次文档写入穿过两层的时序</h2>
+<div class="sub">切换新建 / 更新 / 失败三种场景，逐步看 ES 何时调用 Lucene，何时接住异常。</div>
+<div class="cols"><div class="col es">ES · InternalEngine</div><div class="col">Lucene · IndexWriter</div><div class="col">上层 · Engine / 分片</div></div>
+<button class="on" data-s="0">新建文档</button><button data-s="1">软更新</button><button data-s="2">tragic 失败</button>
+<div id="seq"></div><div class="detail" id="detail"></div>
+<script>
+var S=[
+ [
+  {w:'es',a:'writeLuceneDocuments → plan 判定文档不存在',d:'写入计划给出 addStale=false、useLuceneUpdate=false，进入纯追加分支。'},
+  {w:'es',a:'addDocs：indexWriter.addDocuments(docs)',d:'文档带版本号与 uid 字段交给 writer；numDocAppends 记指标。'},
+  {w:'lu',a:'IndexWriter 在内存缓冲中追加文档',d:'此时尚未生成段；缓冲由 setRAMBufferSizeMB 控制上限。'},
+  {w:'es',a:'返回 IndexResult（成功）',d:'版本号、primaryTerm、seqNo 一并填入结果，写入路径结束。'},
+  {w:'es',a:'refresh 时 DirectoryReader.open(indexWriter)',d:'从 writer 直接打开 reader，新文档变得可搜——这就是近实时可见性。'}
+ ],
+ [
+  {w:'es',a:'writeLuceneDocuments → plan 判定文档已存在',d:'进入 softUpdate 分支。'},
+  {w:'es',a:'updateDocs：new Term(IdFieldMapper.NAME, uid)',d:'用 uid 构造定位 Term，这是软更新的锚点。'},
+  {w:'es',a:'indexWriter.softUpdateDocuments(uidTerm, docs, softDeletesField)',d:'新版本写进当前段，旧版本打软删除标记而非硬删。'},
+  {w:'lu',a:'IndexWriter 保留旧文档并在合并时按保留查询筛选',d:'软删除文档可由 peer recovery 与 CCR 重放读取。'},
+  {w:'es',a:'返回 IndexResult（成功）',d:'numDocUpdates 记指标；写入完成。'}
+ ],
+ [
+  {w:'es',a:'writeLuceneDocuments：任一 writer 调用',d:'写入过程中 writer 因合并或其他原因进入 abort 态。'},
+  {w:'lu',a:'ElasticsearchIndexWriter.onTragicEvent 钩子触发',d:'先通知 ThreadPoolMergeScheduler.onTragicEvent，再 super.onTragicEvent。'},
+  {w:'es',a:'catch：getTragicException() != null',d:'三条文档级判据不成立，不能返回 IndexResult。'},
+  {w:'es',a:'原样重抛 → maybeFailEngine / failEngine',d:'eventListener.onFailedEngine 通知分片，引擎进入失败态。'},
+  {w:'es',a:'关闭或重建时 indexWriter.rollback()',d:'回滚到上次提交点，未提交数据由 translog 重放。'}
+ ]
+];
+var cur=0;
+function render(){var h='';S[cur].forEach(function(s,i){h+='<div class="step'+(i===0?' on':'')+'" data-i="'+i+'"><span class="who '+s.w+'">'+(s.w==='es'?'ES':'Lucene')+'</span><span class="arrow">'+s.a+'</span></div>'});document.getElementById('seq').innerHTML=h;document.getElementById('detail').textContent=S[cur][0].d}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){cur=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render()})});
+document.getElementById('seq').addEventListener('click',function(e){var s=e.target.closest('.step');if(!s)return;[].forEach.call(document.querySelectorAll('.step'),function(x){x.classList.toggle('on',x===s)});document.getElementById('detail').textContent=S[cur][+s.dataset.i].d});
+render();window.__viz={scenarios:3,steps:S.map(function(x){return x.length}),set:function(i){cur=i;render()}};
+</script>
+</body>
+</html>

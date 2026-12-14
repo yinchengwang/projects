@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ES writer 失败与回滚分支</title>
+<!-- viz: project=elasticsearch feature=indexwriter-lucene
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#writeLuceneDocuments
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#createReaderManager
+     source: server/src/main/java/org/elasticsearch/index/engine/Engine.java#failEngine
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--ok:#dcefe6;--warn:#f1d7d2;--mid:#f4e6c9}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+button{font:inherit;font-size:12px;padding:5px 10px;margin-right:5px;border:1px solid var(--line);background:var(--paper);border-radius:5px;cursor:pointer}button.on{background:var(--ok);font-weight:700}
+.flow{display:flex;flex-wrap:wrap;align-items:stretch;gap:5px}.node{border:1px solid var(--line);border-radius:6px;padding:7px 10px;background:var(--paper);min-width:120px;cursor:pointer;font-size:12px}
+.node:hover{border-color:#6ea58c}.node.on{background:var(--ok);border-color:#6ea58c}.node.w{background:var(--warn);border-color:#c98d80}.node.m{background:var(--mid);border-color:#c7a75f}
+.node .t{font-weight:700}.node .d{color:var(--mut);font-size:11px;margin-top:2px}
+.arrow{align-self:center;color:var(--mut);font-size:14px}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:12px;font-size:12px;background:#fff;min-height:52px}
+</style>
+</head>
+<body>
+<h2>writer 失败时的判定与回滚分支</h2>
+<div class="sub">切换三种失败场景，看异常被分到哪条分支、是否回滚、是否触发引擎失败。</div>
+<button class="on" data-s="0">单条文档失败</button><button data-s="1">tragic 事件</button><button data-s="2">reader 打开失败</button>
+<div class="flow" id="flow"></div><div class="detail" id="detail"></div>
+<script>
+var B=[
+ [
+  {c:'',t:'writer 调用抛异常',d:'add/softUpdate 过程中抛出非 AlreadyClosedException'},
+  {c:'',t:'三条判据',d:'非 AlreadyClosed · tragic 为空 · treatDocumentFailureAsTragicError=false'},
+  {c:'ok',t:'判为文档级失败',d:'返回 IndexResult(ex, MATCH_ANY, …)'},
+  {c:'',t:'批内每条都填结果',d:'IndexResult 带异常与 seqNo，写入路径继续'},
+  {c:'ok',t:'引擎不受影响',d:'不回滚、不 failEngine，后续写入照常'}
+ ],
+ [
+  {c:'',t:'writer 进入 abort 态',d:'onTragicEvent 先通知 ThreadPoolMergeScheduler 再 super'},
+  {c:'w',t:'getTragicException() != null',d:'文档级判据不成立'},
+  {c:'w',t:'原样重抛异常',d:'不构造 IndexResult'},
+  {c:'w',t:'maybeFailEngine / failEngine',d:'eventListener.onFailedEngine 通知分片'},
+  {c:'m',t:'关闭时 rollback()',d:'退回提交点，未提交数据由 translog 重放'}
+ ],
+ [
+  {c:'',t:'createReaderManager 启动',d:'DirectoryReader.open(indexWriter) 失败'},
+  {c:'w',t:'maybeFailEngine("start", e)',d:'标记引擎失败'},
+  {c:'m',t:'indexWriter.rollback()',d:'撤回到上次提交点'},
+  {c:'',t:'finally 关 reader 与 writer',d:'IOUtils.closeWhileHandlingException'},
+  {c:'w',t:'EngineCreationFailureException',d:'向外抛，分片无可用引擎'}
+ ]
+];
+var cur=0;
+function render(){var h='';B[cur].forEach(function(n,i){if(i)h+='<span class="arrow">→</span>';h+='<div class="node '+n.c+(i===0?' on':'')+'" data-i="'+i+'"><div class="t">'+n.t+'</div><div class="d">'+n.d+'</div></div>'});document.getElementById('flow').innerHTML=h;document.getElementById('detail').textContent=B[cur][0].d}
+[].forEach.call(document.querySelectorAll('button'),function(b){b.addEventListener('click',function(){cur=+b.dataset.s;[].forEach.call(document.querySelectorAll('button'),function(x){x.classList.toggle('on',x===b)});render()})});
+document.getElementById('flow').addEventListener('click',function(e){var n=e.target.closest('.node');if(!n)return;[].forEach.call(document.querySelectorAll('.node'),function(x){x.classList.toggle('on',x===n)});document.getElementById('detail').textContent=B[cur][+n.dataset.i].d});
+render();window.__viz={branches:3,set:function(i){cur=i;render()}};
+</script>
+</body>
+</html>

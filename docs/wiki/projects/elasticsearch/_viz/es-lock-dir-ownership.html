@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>锁与索引目录的归属关系</title>
+<!-- viz: project=elasticsearch feature=lock-and-file-handles
+     source: server/src/main/java/org/elasticsearch/env/NodeEnvironment.java#NODE_LOCK_FILENAME
+     source: server/src/main/java/org/elasticsearch/index/store/Store.java#StoreDirectory
+     source: server/src/main/java/org/elasticsearch/index/store/FsDirectoryFactory.java#INDEX_LOCK_FACTOR_SETTING
+     kind: graph-relate
+     steps: 5 -->
+<style>
+:root{--ink:#1e2b2c;--mut:#63767a;--line:#d7e3df;--paper:#f6faf8;--node:#dce7f3;--lock:#f1d7d2;--dir:#dcefe6;--mid:#f4e6c9}
+*{box-sizing:border-box}body{margin:0;padding:16px 18px;background:#fff;color:var(--ink);font:12.5px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:15px;margin:0 0 2px}.sub{color:var(--mut);font-size:11.5px;margin-bottom:10px}
+svg{width:100%;height:360px;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+.n{cursor:pointer}.n rect,.n circle{stroke:#9db9b1;stroke-width:1.4}.n:hover rect,.n:hover circle{stroke:#4e8d72;stroke-width:2.2}
+.n text{font-size:11px;fill:var(--ink);pointer-events:none}.edge{stroke:#b9c6c3;stroke-width:1.4;fill:none}
+.detail{border:1px solid var(--line);border-radius:6px;padding:9px 11px;margin-top:10px;background:#fff;font-size:12px;min-height:52px}
+</style>
+</head>
+<body>
+<h2>三层锁与目录句柄的归属</h2>
+<div class="sub">点节点，看每层锁守着什么、以及目录句柄链如何把文件句柄收在一处。</div>
+<svg viewBox="0 0 720 360" xmlns="http://www.w3.org/2000/svg">
+ <defs><marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6" fill="#b9c6c3"/></marker></defs>
+ <path class="edge" d="M140,70 L300,70" marker-end="url(#a)"/>
+ <path class="edge" d="M300,70 L480,70" marker-end="url(#a)"/>
+ <path class="edge" d="M480,70 L630,70" marker-end="url(#a)"/>
+ <path class="edge" d="M140,220 L300,220" marker-end="url(#a)"/>
+ <path class="edge" d="M300,220 L480,220" marker-end="url(#a)"/>
+ <g class="n" data-i="0"><rect x="20" y="45" width="120" height="50" rx="8" fill="#f1d7d2"/><text x="32" y="66">node.lock</text><text x="32" y="82" font-size="9">节点数据路径</text></g>
+ <g class="n" data-i="1"><rect x="300" y="45" width="180" height="50" rx="8" fill="#f1d7d2"/><text x="312" y="66">shardLock · Semaphore</text><text x="312" y="82" font-size="9">节点内分片独占</text></g>
+ <g class="n" data-i="2"><rect x="480" y="45" width="150" height="50" rx="8" fill="#f1d7d2"/><text x="492" y="66">write.lock</text><text x="492" y="82" font-size="9">跨进程目录写入</text></g>
+ <g class="n" data-i="3"><rect x="630" y="45" width="80" height="50" rx="8" fill="#f4e6c9"/><text x="642" y="66">IndexWriter</text><text x="642" y="82" font-size="9">持有者</text></g>
+ <g class="n" data-i="4"><rect x="20" y="195" width="120" height="50" rx="8" fill="#dcefe6"/><text x="32" y="216">FsDirectory</text><text x="32" y="232" font-size="9">Factory</text></g>
+ <g class="n" data-i="5"><rect x="300" y="195" width="180" height="50" rx="8" fill="#dcefe6"/><text x="312" y="216">NIO / MMap / Hybrid</text><text x="312" y="232" font-size="9">OS 文件句柄 + 锁工厂</text></g>
+ <g class="n" data-i="6"><rect x="480" y="195" width="150" height="50" rx="8" fill="#dcefe6"/><text x="492" y="216">Store 包装链</text><text x="492" y="232" font-size="9">字节/指标/字段/codec</text></g>
+ <g class="n" data-i="7"><rect x="630" y="195" width="80" height="50" rx="8" fill="#dcefe6"/><text x="642" y="216">StoreDirectory</text><text x="642" y="232" font-size="9">对外门面</text></g>
+ <text x="20" y="300" font-size="11" fill="#63767a">上排：三级锁从节点 → 分片 → 目录逐步收窄；下排：句柄从工厂 → 实现 → 包装 → 门面逐步加厚。</text>
+ <text x="20" y="322" font-size="11" fill="#63767a">锁工厂（native / simple）在工厂层注入具体 Directory，与 IO 实现正交。</text>
+</svg>
+<div class="detail" id="detail"></div>
+<script>
+var D=[
+ 'node.lock 由 NodeEnvironment.NODE_LOCK_FILENAME 定义，在 NodeLock 中用 luceneDir.obtainLock 获取，防止两个节点进程共用同一数据目录。它是粒度最粗、生命周期最长的一道锁。',
+ 'shardLock 是节点内的分片级锁：NodeEnvironment.shardLock 用 InternalShardLock 内部的 Semaphore(1) 实现独占，拿不到时 tryAcquire 超时抛 ShardLockObtainFailedException，异常带持有者与持有时长。',
+ 'write.lock 是 Lucene IndexWriter.WRITE_LOCK_NAME 约定的文件锁，跨进程保证同一目录只有一个 writer。FsDirectoryFactory.INDEX_LOCK_FACTOR_SETTING 决定用 native（崩溃自清理）还是 simple（NFS 兼容）实现。',
+ 'IndexWriter 在构造时通过 Directory 拿 write.lock；拿不到抛 LockObtainFailedException，InternalEngine.createWriter 捕获后打警告重抛，分片失去引擎。',
+ 'FsDirectoryFactory.newDirectory 创建索引目录并注入锁工厂，newFSDirectory 按 store 类型（hybrid/mmap/nio）选择具体 Directory。锁语义在这一层被装配进去。',
+ '具体 Directory（NIOFSDirectory / MMapDirectory / HybridDirectory）管理真正的 OS 文件句柄，同时持有上一步注入的锁工厂——锁语义与 IO 实现是两个正交维度。',
+ 'Store 构造器把 Directory 包成 ByteSizeCachingDirectory → StoreMetricsDirectory → FieldInfoCachingDirectory → ShardCodecStateDirectory，层层加功能但不改对外接口。',
+ 'StoreDirectory 是句柄链的最终门面，directory() 返回它。所有文件句柄从它出入，只有 Store 自己能 close——源码断言 "Nobody should close this directory except of the Store itself"。'
+];
+[].forEach.call(document.querySelectorAll('.n'),function(e){e.addEventListener('click',function(){document.getElementById('detail').textContent=D[+e.dataset.i]})});
+document.getElementById('detail').textContent=D[0];window.__viz={nodes:8};
+</script>
+</body>
+</html>
