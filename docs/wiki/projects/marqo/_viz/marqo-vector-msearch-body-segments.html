@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>msearch body 的 JSONL 两行一组排布</title>
+<!-- viz: project=marqo feature=vector-text-msearch
+     source: src/marqo/neural_search/neural_search.py#_vector_text_search
+     source: src/marqo/neural_search/utils.py#dicts_to_jsonl
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--q:#c3e3d6;--q-alt:#a8d5c3;--empty:#f0f4f2;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:40px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1.2 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap;flex:1;padding:2px}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.q{background:var(--q)}.cell.q-alt{background:var(--q-alt)}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>body 数组：每个向量字段占两行，JSONL 首尾相接</h2>
+<div class="sub">奇数行是 index 指令，偶数行是 nested knn 查询体。与 bulk 写入用的是同一种 JSONL 排布。</div>
+<div class="row"><div class="lbl">body[] —— 六个字典，两行一组</div><div class="strip" id="body"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>dicts_to_jsonl</code> 用 reduce 把每行独立 json.dumps 后用换行拼接，末尾补一个换行；传给 send_request 时是字符串，不会被二次序列化。body 长度恒为字段数的两倍。</div>
+<script>
+var CELLS=[
+ {t:"index\nproducts",cls:"idx"},{t:"knn\ntitle",cls:"q"},
+ {t:"index\nproducts",cls:"idx"},{t:"knn\ndescription",cls:"q-alt"},
+ {t:"index\nproducts",cls:"idx"},{t:"knn\ntag",cls:"q"}
+];
+var STEPS=[
+ {title:"① 一个字段先加 index 指令行",body:"循环里先追加 {\"index\": index_name}，只带一个键，告诉集群这条查询落在哪个索引。",sym:"body += [{\"index\": index_name}, search_query]",hot:[0]},
+ {title:"② 再追加 nested knn 查询体行",body:"同一字段的第二行是完整查询体：size、query.nested（path/inner_hits/knn/score_mode）。两行合成一组，组数等于字段数。",sym:"search_query = {\"size\": result_count, \"query\": {\"nested\": ...}}",hot:[1]},
+ {title:"③ 三个字段就是六行，首尾相接",body:"title、description、tag 各占两行。每行一个 JSON 对象，奇数行指令、偶数行查询体；所有查询体共用同一个 vectorised_text。",sym:"body += [{\"index\": index_name}, search_query]  # per field",hot:[2,3,4,5]},
+ {title:"④ dicts_to_jsonl 拼成字符串一次发出",body:"reduce 把每行单独 json.dumps 后用换行拼接，末尾补换行。GET 到 .../\_msearch，集群按行顺序返回多个响应。",sym:"dicts_to_jsonl(body) → '{\"index\":...}\\n{\"size\":...}\\n...'",hot:[0,1,2,3,4,5]}
+];
+var cur=0;
+function render(){
+ document.getElementById("body").innerHTML=CELLS.map(function(c,i){return '<div class="cell '+c.cls+(STEPS[cur].hot.indexOf(i)>=0?" hot":"")+'">'+c.t.replace(/\n/g,"<br>")+"</div>";}).join("");
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={cells:CELLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>块文档被存在性条件排除的轨迹</title>
+<!-- viz: project=marqo feature=lexical-search-bool
+     source: src/marqo/neural_search/neural_search.py#_lexical_search
+     source: src/marqo/neural_search/neural_search.py#_clean_doc
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pass:#c3e3d6;--drop:#f6d9cd;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.pass{background:var(--pass);color:#14513f}
+  .tag.drop{background:var(--drop);color:#8a3a28}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一条命中文档从"块"到"被排除"的轨迹</h2>
+<div class="sub">同一索引里父文档与块共存。点下一步逐条看 must_not exists __field_name 如何只留父文档。</div>
+
+<table>
+  <thead>
+    <tr><th>序</th><th>_id</th><th>是否带 __field_name</th><th>exists 判定</th><th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">父文档的 <b>_source</b> 顶层只有客户字段与 __chunks（切块数组），没有 __field_name；每个块都带 __field_name。于是一条 must_not exists 把两类文档分开。</div>
+
+<script>
+var ROWS = [
+  { id:"p-100", has:"无", exists:"false", act:"pass", tag:"pass",
+    why:"父文档 p-100：_source 顶层是 title/description 与 __chunks，没有 __field_name。exists 判假，不被排除。" },
+  { id:"c-100-1", has:"有 (title)", exists:"true", act:"drop", tag:"drop",
+    why:"块 c-100-1：写入时 add_documents 给它挂了 __field_name=title。exists 判真，被 must_not 排除。" },
+  { id:"c-100-2", has:"有 (description)", exists:"true", act:"drop", tag:"drop",
+    why:"块 c-100-2 同理，来自 description 字段的切块。虽然文本匹配上了，但存在性条件先把它剔掉。" },
+  { id:"p-101", has:"无", exists:"false", act:"pass", tag:"pass",
+    why:"父文档 p-101 进入结果：_clean_doc 删掉 __chunks 等内部字段后，作为一条干净命中返回。" }
+];
+var CUT = [1, 3, 4, 4];
+var STEPS = [
+  { title:"① 父文档先被留下", body:"集群返回的命中里，父文档 p-100 顶层没有 __field_name。exists 条件对它判假，must_not 不排除它，它进入候选结果。", sym:"{\"exists\": {\"field\": \"__field_name\"}} → false", cut:1 },
+  { title:"② 来自 title 的块被剔除", body:"块 c-100-1 是 add_documents 切 title 时生成的，字典里带着 __field_name=title。exists 判真，被 must_not 直接排除——即使它的文本也匹配了查询。", sym:"NeuralField.field_name = \"__field_name\"", cut:3 },
+  { title:"③ 来自 description 的块同样被剔除", body:"c-100-2 来自 description 字段，同样带标记。所有块因为写入端统一打标记，被同一条条件一次性排除。", sym:"for field in copied: chunks.append({... NeuralField.field_name: field})", cut:4 },
+  { title:"④ 结果里只剩干净的父文档", body:"留下的父文档经 _clean_doc 删掉 __chunks / __chunk_ids / __doc_chunk_relation，按需补 _id 与 _score，挂上空 _highlights。调用方看不到任何块结构。", sym:"_clean_doc(doc[\"_source\"].copy())", cut:4 }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur],cut=s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0,cut).map(function(r,i){
+    var cls = i===cut-1?"step-now":"step-done";
+    return "<tr class=\""+cls+"\"><td>"+(i+1)+"</td><td>"+r.id+"</td><td>"+r.has+"</td>"+
+      "<td class=\"num\">"+r.exists+"</td><td><span class=\"tag "+r.tag+"\">"+r.act+"</span></td><td>"+r.why+"</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

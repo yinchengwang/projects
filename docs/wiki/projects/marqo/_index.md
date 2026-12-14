@@ -61,6 +61,12 @@ refs:
 - **v2 新增**：[`f15-add-documents-mp.md`](f15-add-documents-mp.md) —— add_documents_mp 多进程写入：进程数按设备分叉、device 列表循环复用、Config 深拷贝与 Pool.map 投递
 - **v2 新增**：[`f16-search-entry-dispatch.md`](f16-search-entry-dispatch.md) —— search 入口分发：条数与字段校验、后台刷新线程、NEURAL/LEXICAL 两分支与 500/100 上限错配
 
+- **v2 新增**：[`f17-lexical-search-bool.md`](f17-lexical-search-bool.md) —— 词法检索：bool 查询的 should/must_not 结构与父文档排除
+
+- **v2 新增**：[`f18-vector-text-msearch.md`](f18-vector-text-msearch.md) —— 向量检索：查询切块首段向量化、每字段 nested knn 与 msearch JSONL 排布
+
+- **v2 新增**：[`f19-multi-field-merge-sort.md`](f19-multi-field-merge-sort.md) —— 多字段结果合并：按 _id 归并块、块内按分数降序、文档间按首块分数降序
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。

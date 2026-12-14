@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多份 responses 到有序文档的轨迹</title>
+<!-- viz: project=marqo feature=multi-field-merge-sort
+     source: src/marqo/neural_search/neural_search.py#_vector_text_search
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --pass:#c3e3d6;--drop:#f6d9cd;--sort:#fdf3e7;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}tr.step-now td{font-weight:700}tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.pass{background:var(--pass);color:#14513f}.tag.drop{background:var(--drop);color:#8a3a28}.tag.sort{background:var(--sort);color:#7a5a2a}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>一次查询：从多份 responses 到有序文档的轨迹</h2>
+<div class="sub">点下一步逐条看哪些命中被剔除、哪些被归并、最终顺序由什么决定。</div>
+<table><thead><tr><th>序</th><th>命中</th><th>来源字段</th><th>inner_hits</th><th>动作</th><th>说明</th></tr></thead>
+<tbody id="rows"></tbody></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {id:"d1-title",src:"title",ih:"3 块 (0.9/0.6)",act:"pass",tag:"pass",why:"title 响应里的 d1：第一次见到，建档，chunks=[b1,b2]。"},
+ {id:"d1-desc",src:"description",ih:"1 块 (0.75)",act:"merge",tag:"sort",why:"description 响应里的 d1：已在字典，doc 被覆盖，chunks 追加 b3 变成三块。"},
+ {id:"d2-desc",src:"description",ih:"1 块 (0.5)",act:"pass",tag:"pass",why:"d2 第一次见到：另建记录，chunks=[b4]。"},
+ {id:"d3-title",src:"title",ih:"0 块",act:"drop",tag:"drop",why:"d3 外层有命中但 inner_hits 为空：归并后 chunks 为空，被过滤循环 del 掉——这就是命中消失的原因。"},
+ {id:"completely_sorted",src:"两级排序",ih:"—",act:"order",tag:"sort",why:"d1 首块 0.9、d2 首块 0.5，降序后 [d1, d2]；格式化只取各自 chunks[0] 当 _highlights 与 _score。"}
+];
+var CUT=[1,3,4,5,5];
+var STEPS=[
+ {title:"① 抽命中，建空字典",body:"responses = [r['hits']['hits'] for r in response['responses']] 把多份响应压成列表的列表；gathered_docs 初始为空。",sym:"responses = [r['hits']['hits'] for r in response['responses']]",cut:1},
+ {title:"② d1 两份命中归并",body:"title 响应建档，description 响应覆盖 doc 并 extend 块列表。chunks 变成 [b1(0.9), b2(0.6), b3(0.75)]。",sym:"if doc['_id'] in gathered_docs: ...chunks.extend(doc_chunks)",cut:3},
+ {title:"③ d2 建档，d3 被剔除",body:"d2 第一次出现就建档；d3 有外层命中但 inner_hits 为空，归并后 chunks 为空，被过滤循环删掉。",sym:"if not gathered_docs[doc_id]['chunks']: del gathered_docs[doc_id]",cut:5},
+ {title:"④ 两级排序",body:"sort_chunks 让每篇文档的块按分数降序；sort_docs 按 chunks[0]['_score'] 给文档降序。d1(0.9) 在 d2(0.5) 前。",sym:"sort_docs(sort_chunks(gathered_docs))",cut:5},
+ {title:"⑤ 格式化输出",body:"format_ordered_docs_simple 取每篇 chunks[0] 的字段名/文本做 _highlights、分数做 _score，_clean_doc 清掉内部字段，最后 [:result_count] 截断。",sym:"cleaned['_highlights'] = {field_name: field_content}; cleaned['_score'] = chunks[0]['_score']",cut:5}
+];
+var cur=0;
+function render(){var s=STEPS[cur],cut=s.cut;
+ document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){var cls=i===cut-1?"step-now":"step-done";
+  return "<tr class=\""+cls+"\"><td>"+(i+1)+"</td><td>"+r.id+"</td><td>"+r.src+"</td><td>"+r.ih+"</td>"+
+   "<td><span class=\"tag "+r.tag+"\">"+r.act+"</span></td><td>"+r.why+"</td></tr>";}).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
