@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条冲突写入的拦截轨迹</title>
+<!-- viz: project=milvus feature=write-validation-entry
+     source: internal/proxy/dml/util_dml.go#CheckDuplicatePkExist
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--hot:#d0604f;--accent:#176b55;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .trace{width:100%;border-collapse:collapse;font-size:11px}
+  .trace th{background:var(--paper);text-align:left;border:1px solid var(--line);padding:5px 6px;color:#3c5250;font-size:10px}
+  .trace td{border:1px solid var(--line);padding:5px 6px;font-family:Consolas,monospace;font-size:10.5px;color:#3d5a55}
+  .trace td.why{font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:11px}
+  .trace tr.step-done{opacity:.55}
+  .trace tr.step-now{background:#f8dfd7}
+  .trace tr.step-now td{color:#8a3a28;font-weight:600}
+  .tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.pass{background:#d8ecdf;color:#215c42}
+  .tag.stop{background:#f8dfd7;color:#8a3a28}
+  .num{text-align:right}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条冲突写入的拦截轨迹</h2>
+<div class="sub">同一批 pk=[7,7]，向量长度 [768,770]。看它走到哪一步被拒，以及后面的检查是否有机会跑。</div>
+
+<table class="trace">
+  <thead><tr><th>步</th><th>检查点</th><th>当前输入</th><th>动作</th><th>为什么</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>主键冲突在第 3 步就终止整批</b>：后面的维度检查没机会跑——报错次序就是用户改错次序。
+  失败消息停在 proxy 内，msgstream 与对象存储完全不知情，不存在"写了一半的列文件"。
+</div>
+
+<script>
+var ROWS=[
+  {step:1,point:"集合与 schema",input:"schemaTimestamp 匹配",act:"pass",tag:"通过",why:"先确定按哪一版 schema 校验。"},
+  {step:2,point:"列集合",input:"pk / title / vec 三列齐全",act:"pass",tag:"通过",why:"字段名、列数、系统字段都合法。"},
+  {step:3,point:"CheckDuplicatePkExist",input:"pk=[7,7]",act:"stop",tag:"1100",why:"hasDuplicates 发现两个 7，整批在同一批内自相矛盾。"},
+  {step:4,point:"CheckAligned",input:"vec 长度 770 ≠ 768",act:"skipped",tag:"未运行",why:"整批已被拒，维度检查没有机会跑；用户先改主键冲突。"}
+];
+var CUT=[1,2,3,4];
+var STEPS=[
+  {title:"① 集合与 schema 放行",body:"集合存在且 schemaTimestamp 与当前版本一致，校验有了权威字段表。",sym:"GetCollectionInfo → GetWriteSchema"},
+  {title:"② 列集合放行",body:"三列都在 schema 里，列数吻合，没有重复字段或系统字段。",sym:"validateFieldDataColumns + checkFieldsDataBySchema"},
+  {title:"③ 主键冲突：在此截止",body:"CheckDuplicatePkExist 对 LongData 建 map，第二个 7 立刻命中，返回 true，调用处报 1100。",sym:"hasDuplicates(intIDs) → true"},
+  {title:"④ 维度检查未运行",body:"若主键不重复，CheckAligned 才会比较 770 与 schema 的 768 并报错。整批被拒后这条路径根本不会到。",sym:"errDimMismatch(fieldName, dataDim, schemaDim)"}
+];
+var cur=0;
+function render(){
+  var cut=CUT[cur],s=STEPS[cur];
+  document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){
+    var cls=i===cut-1?"step-now":"step-done";
+    var tagCls=r.act==="pass"?"pass":"stop";
+    return '<tr class="'+cls+'"><td class="num">'+r.step+"</td><td>"+r.point+"</td><td>"+r.input+
+      '</td><td><span class="tag '+tagCls+'">'+r.tag+"</span></td>"+'<td class="why">'+r.why+"</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

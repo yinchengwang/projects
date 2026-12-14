@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入校验的先后分支</title>
+<!-- viz: project=milvus feature=write-validation-entry
+     source: internal/proxy/dml/task_insert.go#PreExecute
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>写入校验的先后分支</h2>
+<div class="sub">每一步失败都把消息挡在 proxy 内。按顺序看：集合 → 列集合 → 主键 → 类型与值 → 行宽维度 → 体积。</div>
+<svg id="flow" viewBox="0 0 760 620"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>报错次序 = 用户改错次序</b>：先解决集合与列名，再处理类型与维度，最后拆批。
+  每道检查失败都以错误码返回（109 / 1100 / 1102），msgstream 完全不知情，磁盘不会留半段数据。
+</div>
+
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:285,y:8,w:180,h:34,text:"写入请求进入 proxy"},
+  {id:"coll",kind:"dec",x:270,y:66,w:210,h:52,text:"集合存在 & schema 版本一致？"},
+  {id:"cols",kind:"dec",x:270,y:142,w:210,h:52,text:"列名 / 列数 / 系统字段合法？"},
+  {id:"pk",kind:"dec",x:270,y:218,w:210,h:52,text:"主键齐全 & 同批无重复？"},
+  {id:"val",kind:"dec",x:270,y:294,w:210,h:52,text:"类型 / 长度 / NaN 合规？"},
+  {id:"dim",kind:"dec",x:270,y:370,w:210,h:52,text:"行数 × 向量维度对齐？"},
+  {id:"size",kind:"dec",x:270,y:446,w:210,h:52,text:"物化消息未超上限？"},
+  {id:"reject",kind:"box",x:555,y:260,w:170,h:52,text:"错误码返回",sub:"109 / 1100 / 1102"},
+  {id:"send",kind:"term",x:285,y:540,w:180,h:36,text:"放行至 msgstream"}
+];
+var EDGES=[
+  {from:"start",to:"coll",label:"",kind:"normal"},
+  {from:"coll",to:"cols",label:"是",kind:"yes"},
+  {from:"cols",to:"pk",label:"是",kind:"yes"},
+  {from:"pk",to:"val",label:"是",kind:"yes"},
+  {from:"val",to:"dim",label:"是",kind:"yes"},
+  {from:"dim",to:"size",label:"是",kind:"yes"},
+  {from:"size",to:"send",label:"是",kind:"yes"},
+  {from:"coll",to:"reject",label:"否",kind:"no",curve:40},
+  {from:"cols",to:"reject",label:"否",kind:"no",curve:32},
+  {from:"pk",to:"reject",label:"否",kind:"no",curve:24},
+  {from:"val",to:"reject",label:"否",kind:"no",curve:16},
+  {from:"dim",to:"reject",label:"否",kind:"no",curve:8}
+];
+var STEPS=[
+  {node:"start",title:"请求进入",body:"客户端拼好的列还没进消息流。入口校验按依赖顺序逐道放行，先确认写往哪个集合。",sym:"InsertTask.PreExecute(ctx)"},
+  {node:"coll",title:"集合与 schema 版本",body:"集合名合法、集合存在，请求带的 schemaTimestamp 必须与当前集合一致，否则报 109。",sym:"WrapErrCollectionSchemaMisMatch(collectionName)"},
+  {node:"cols",title:"列集合校验",body:"validateFieldDataColumns 查列数与列名，checkFieldsDataBySchema 查重复字段、系统字段与缺字段。",sym:"validateFieldDataColumns + checkFieldsDataBySchema"},
+  {node:"pk",title:"主键与同批冲突",body:"CheckDuplicatePkExist 扫本批主键，hasDuplicates 用 map 查重；重复主键整批拒绝。",sym:"CheckDuplicatePkExist → hasDuplicates"},
+  {node:"val",title:"类型与值检查",body:"ValidateUtil 按字段类型分派：向量查数组与 NaN、VarChar 查长度、JSON 查可读性。",sym:"ValidateUtil.Validate(..., WithNANCheck(), WithMaxLenCheck(), ...)"},
+  {node:"dim",title:"行数与维度对齐",body:"CheckAligned 比较实际向量维度与 schema 维度，并按数据字节数反推行数。",sym:"CheckAligned(data, helper, numRows)"},
+  {node:"size",title:"消息体积上限",body:"所有字段物化后量整条 protobuf 大小，超限报 1102，提示客户端拆批。",sym:"checkMaxInsertSize(ctx, \"insert\", insertMsg.Size())"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};
+  if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+c*sign,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var curNode=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-3,"class":"edge-lab"+(e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;
+      g.appendChild(el("rect",{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));
+      g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-3:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9,"fill":"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+
+    (s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

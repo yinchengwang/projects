@@ -87,6 +87,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f18-upsert-partial-update.md`](f18-upsert-partial-update.md) —— Upsert 的删旧插新双消息：按主键查回旧行、字段级 op 合并、CAS 并发保护与 segcore 时序版本切换
 
+- **v2 新增**：[`f19-write-validation-entry.md`](f19-write-validation-entry.md) —— 写入入口的分层门禁：集合与 schema 版本、列集合、主键冲突、类型维度与消息体积的依次拦截
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。
