@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>附加函数挂载位点逐步推进</title>
+<!-- viz: project=chroma feature=attached-function
+     source: rust/frontend-core/src/attached_function_ops.rs#create_attached_function_with_backfill
+     source: rust/types/src/task.rs#completion_offset
+     source: rust/worker/src/execution/orchestration/attached_function_orchestrator.rs#resolve_pulled_log_offset
+     source: rust/worker/src/execution/orchestration/function_execution.rs#has_reached_queue_frontier
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7d7d;--line:#dce8e4;--bg:#fff;--paper:#f5faf8;
+        --slot:#bfe3d6;--data:#8fc9b6;--hot:#f6c9b7;--hotline:#e07a5f;--acc:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;border-right:1px solid #b8ccc6;transition:flex-basis .22s,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}.seg .l{font-weight:600;white-space:nowrap}.seg .n{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.slot{background:var(--slot)}.seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--acc);border-color:var(--acc);color:#fff}button:disabled{opacity:.4;cursor:default}
+  .no{margin-left:auto;font-size:11.5px;color:var(--muted)}.no b{color:var(--acc);font-size:13px}
+  .ex{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .ex .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}.ex .b{font-size:12px;line-height:1.75}
+  .ex .y{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{height:3px;border-radius:2px;background:#e2eae8;flex:1;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--acc)}
+  .fields{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;font-size:10.5px}
+  .fld{border:1px solid var(--line);border-radius:6px;background:#fff;padding:5px 9px}
+  .fld b{color:#2c4a44;font-family:Consolas,monospace}.fld.hot{border-color:var(--hotline);background:#fff4ef}
+</style>
+</head>
+<body>
+<h2>挂载位点每推进一步改了哪个字段</h2>
+<div class="sub">橙色标出这一步动的字段。位点单调向前；未完成位点同时是 GC 删除地板。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="auto">自动播放</button><button id="reset">重来</button>
+  <span class="no">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span>
+</div>
+<div class="ex" id="ex"></div>
+<div class="fields" id="fields"></div>
+<div class="dots" id="dots"></div>
+<script>
+var TOTAL=100, TOTALOPS=1000;
+var STEPS=[
+ {t:"起点：挂载刚建好",b:"sysdb 写下 AttachedFunction：created=true，completion_offset=0，output_collection_id 还是 None。客户端请求里根本没有位点字段——它不是可配置参数。",y:"create_attached_function(...)",fields:{created:"true",off:"0",backfill:"0",floor:"0"},hot:["off"],seg:"free"},
+ {t:"第 1 步：推入 250 条回填",b:"新建分支生成 250 条 Operation::BackfillFn 记录推入输入集合日志。这一步只动日志尾部，不改 completion_offset——回填是触发压缩，不是「已处理」。",y:"push_logs(Operation::BackfillFn × 250)",fields:{created:"true",off:"0",backfill:"250",floor:"0"},hot:["backfill"],seg:"data"},
+ {t:"第 2 步：finish 标记 ready",b:"finish_create_attached_function 写入输出 schema，输出集合 ID 被补齐。挂载进入可被 worker 解析的状态，位点仍停在 0。",y:"finish_create_attached_function(id, schema_str)",fields:{created:"true",off:"0",backfill:"250",floor:"0"},hot:["created"],seg:"slot"},
+ {t:"第 3 步：解析位点与拉日志",b:"worker 的 Orchestrator 取挂载，resolve_pulled_log_offset 在回填场景选 collection_log_position、常规场景选 pulled_log_offset，决定这一次从哪开始读。",y:"resolve_pulled_log_offset(...)",fields:{created:"true",off:"0",backfill:"250",floor:"0"},hot:["off"],seg:"free"},
+ {t:"第 4 步：执行并推进位点",b:"物化日志、执行函数、把结果写进输出集合后，FunctionExecutionProgress.updated_completion_offset 上升。has_reached_queue_frontier 比较是否追上入队前沿，过滤过期工作项。",y:"has_reached_queue_frontier(completion_offset, queue_compaction_offset)",fields:{created:"true",off:"420",backfill:"250",floor:"0"},hot:["off"],seg:"data"},
+ {t:"第 5 步：完成位点抬升 GC 地板",b:"FinishAsyncWorkOperator 提交新位点；garbage_collector 取所有挂载的最小 completion_offset 作为版本删除地板。没被函数读完的版本不能从图里删。",y:"fetch_min_attached_function_completion_offset",fields:{created:"true",off:"420",backfill:"250",floor:"420"},hot:["floor"],seg:"slot"}
+];
+var FL=[["created","created"],["completion_offset","off"],["backfill(条)","backfill"],["GC 地板","floor"]];
+var index=0,track=document.getElementById("track"),ex=document.getElementById("ex"),dots=document.getElementById("dots"),fields=document.getElementById("fields");
+document.getElementById("tot").textContent=STEPS.length;
+function render(){
+ var s=STEPS[index],done=index/Math.max(1,STEPS.length-1)*TOTAL;
+ var segs=[{c:"slot",l:"已处理位点",n:s.fields.off},{c:"data",l:"回填/积压",n:s.fields.backfill},{c:"free",l:"未处理",n:Math.max(0,TOTAL-done)}];
+ track.innerHTML=segs.map(function(g){return '<div class="seg '+g.c+(s.seg===g.c?" hot":"")+'" style="flex:0 0 '+Math.max(8,g.n)+'%" title="'+g.l+' '+g.n+'"><span class="l">'+g.l+'</span><span class="n">'+g.n+'</span></div>'}).join("");
+ ex.innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="y">'+s.y+'</div>';
+ fields.innerHTML=FL.map(function(f){return '<span class="fld'+(s.hot.indexOf(f[1])>=0?" hot":"")+'">'+f[0]+': <b>'+s.fields[f[1]]+'</b></span>'}).join("");
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'"></div>'}).join("");
+ document.getElementById("cur").textContent=index+1;
+ document.getElementById("prev").disable=document.getElementById("prev").disabled=index===0;
+ document.getElementById("next").disabled=index>=STEPS.length-1;
+}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").addEventListener("click",function(){stop();if(index>0){index--;render()}});
+document.getElementById("next").addEventListener("click",function(){stop();if(index<STEPS.length-1){index++;render()}});
+document.getElementById("reset").addEventListener("click",function(){stop();index=0;render()});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stop();return}if(index>=STEPS.length-1){index=0;render()}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stop();return}index++;render()},1700)});
+dots.addEventListener("click",function(e){var g=e.target.dataset.go;if(g===undefined)return;stop();index=parseInt(g,10);render()});
+render();window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return index}};
+</script>
+</body>
+</html>

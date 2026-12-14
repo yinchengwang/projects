@@ -17,6 +17,8 @@ refs:
     symbols: [flusher]
   - path: lib/collection/src/wal_delta.rs
     symbols: [RecoverableWal]
+  - path: lib/collection/src/wal_ack_pin.rs
+    symbols: [WalAckPins, WalAckPinGuard]
 ---
 
 # 段落盘与 flush：SegmentHolder 攒批刷盘与 WAL 水位推进
@@ -33,7 +35,7 @@ refs:
 
 ## 一句话职责
 
-`SegmentHolder::flush_all_up_to` 读锁住所有段、按 copy-on-write 依赖拓扑排序、抓取各段的 `flusher` 后逐个执行；每个 `Segment::flusher` 再把 id 映射、向量存储、量化、payload 索引、id 版本按可恢复顺序落盘并更新 `persisted_version`；holder 取各段已持久化版本的最大值作为 WAL 可确认水位，未完成的 post-flush 动作会把这个水位往下压。
+`SegmentHolder::flush_all_up_to` 读锁住所有段、按 copy-on-write 依赖拓扑排序、抓取各段的 `flusher` 后逐个执行；每个 `Segment::flusher` 再把 id 映射、向量存储、量化、payload 索引、id 版本按可恢复顺序落盘并更新 `persisted_version`；holder 用 `get_max_persisted_version` 算出安全水位——全部段都干净时取各段已持久化版本的最大值，仍有段落后时取已落段里的最低版本——未完成的 post-flush 动作还会把这个水位往下压。
 
 ## 机制是什么
 
@@ -75,7 +77,7 @@ refs:
 
 ### WAL 水位与 post-flush 动作
 
-flush 返回的版本不是简单的各段最大 `version`，而是「已持久化水位」：holder 用 `get_max_persisted_version` 读各段的 `persisted_version` 取最大值，再和 post-flush 动作的 `pending_ack_cap` 取较小值。`register_post_flush_action` 允许在某个版本就绪后执行清理动作（例如删除段的旧文件），在动作完成前把 WAL 确认水位压在 `ack_pin`，避免重演需要的数据被提前丢弃。这说明「刷盘」和「可以安全丢 WAL」是两件事：前者是数据到了新家，后者是旧家的清理也完成了。
+flush 返回的版本不是简单的各段最大 `version`，而是「安全水位」：`get_max_persisted_version` 以 `max_persisted_segment_version_overwrite`（用来确认没落到任何段的 no-op 操作）为起点，逐段比较 `version` 与 `persistent_version`；一旦发现某段仍有未刷变更，就取所有落后段里最低的持久化版本，表示 WAL 只能确认到这里；只有全部段都干净时才返回各段持久化版本的最大值。这个结果再与 post-flush 动作的 `pending_ack_cap` 取较小值。`register_post_flush_action` 允许在某个版本就绪后执行清理动作（例如删除段的旧文件），在动作完成前把 WAL 确认水位压在 `ack_pin`，避免重演需要的数据被提前丢弃。这说明「刷盘」和「可以安全丢 WAL」是两件事：前者是数据到了新家，后者是旧家的清理也完成了。
 
 ## 数据结构长什么样
 
@@ -105,9 +107,15 @@ flush 返回的版本不是简单的各段最大 `version`，而是「已持久�
 
 ### 依赖图与 `ack_pin`
 
-`SegmentHolder` 持有一个 `flush_dependency`（按段 ID 记录 copy-on-write 边与版本）和一组 pending post-flush action，每个 action 带 `ready_at` 与 `ack_pin`。`pending_post_flush_ack_cap()` 返回所有未完成 action 里最小的 `ack_pin`：`flush_all_up_to` 通过 `cap_ack` 把最终水位压到这个值，与 `get_max_persisted_version` 取到的段水位取较小者。这套结构让「刷完」与「可确认 WAL」解耦——数据落盘了，但清理动作没完成，WAL 仍要留着。
+`SegmentHolder` 持有一个 `flush_dependency`（按段 ID 记录 copy-on-write 边与版本）和一组 pending post-flush action。每个 `DeferredAction` 带 `ready_at`、`ack_pin` 与一个可重试的 `FnMut` 闭包——返回 `PostFlushOutcome::Done` 就出队，`Retry` 或错误则留在队列里等下次 flush，ack pin 一直生效。`pending_post_flush_ack_cap()` 返回排队中与正在执行的 action 里最小的 `ack_pin`：`flush_all_up_to` 通过 `cap_ack` 把最终水位压到这个值，与 `get_max_persisted_version` 取到的段水位取较小者。这套结构让「刷完」与「可确认 WAL」解耦——数据落盘了，但清理动作没完成，WAL 仍要留着。
 
-`flush_dependency` 的边是在 copy-on-write 发生时注册的：源段指向目标段，边上带该操作号。flush 时 `sort_segment_ids_by_flush_dependency` 按它排拓扑序，flush 后 `retain(|_, _, version| *version > cleanup_up_to)` 回收已经安全的边。边只在「目标先落盘、源随后落盘」这个顺序被兑现之后才能删——这正是 `cleanup_up_to` 用本轮真正持久化水位来算的原因。
+`register_post_flush_action` 的典型用途是延迟销毁被换出的源段：点已在内存里 copy-on-write 搬到新段，但新副本还没落盘；此时立刻删源文件，重启就既没有源也没有目标。把销毁推到优化段版本 `ready_at` 之后，目标先持久化；在此期间重启会同时加载旧文件与替代段，靠加载期去重解决重叠。`run_ready_post_flush_actions` 按 `ready_at` 顺序执行就绪动作——一个动作释放的资源常是下一个动作要独占的（代理段持有的共享写段就属这种）；一旦某个动作返回 `Retry`，后续动作重新入队，避免后者抢走前者还没释放的资源。
+
+`flush_dependency` 的边是在 copy-on-write 发生时注册的：holder 的写入路径在把点从源段搬到目标段时调 `add_dependency(idx, appendable_idx, op_num)`，把「目标要在源之前 flush」这条边连同操作号挂进 `TopoSort`。flush 时 `sort_segment_ids_by_flush_dependency` 按它排拓扑序，flush 后 `retain(|_, _, version| *version > cleanup_up_to)` 回收已经安全的边。边只在「目标先落盘、源随后落盘」这个顺序被兑现之后才能删——这正是 `cleanup_up_to` 用本轮真正持久化水位来算的原因。
+
+### 组件 flusher 的内部形态
+
+段级 flusher 把「按序调用组件的 flusher」包成闭包，而组件自己的 flusher 也是同样的两段式。以 `chunked_vectors` 为例，它的 `flusher()` 先用 `status.flusher()` 与各 chunk 的 `flusher()` 收集成一簇闭包，返回的闭包执行时先逐个刷 chunk、最后刷状态文件。也就是说「先数据后状态」的不变式在每一层都重复一次：段级是组件数据 → id 版本，chunk 级是块数据 → 状态。这种递归结构让上层只需要保证调用顺序，下层自己负责本层的一致性。
 
 ## 怎么实现的
 
@@ -145,7 +153,7 @@ holder 先算 `lock_order = non_appendable_then_appendable_segments_ids().collec
 
 ### 第九步：清理依赖并算最终水位
 
-sync 路径执行完后，`flush_dependency.lock().retain(|_, _, version| *version > cleanup_up_to)`——只保留超过清理边界的依赖边。background 路径在线程里做同样的事。然后 holder 调 `get_max_persisted_version(segment_reads, lock_order)` 读各段已持久化版本取最大，再用 `run_ready_post_flush_actions(persisted_version)` 触发已就绪的清理动作，返回 `cap_ack(persisted_version, pending_ack_cap)`。这个最终值就是调用方拿去推进 WAL 的水位。
+sync 路径执行完后，`flush_dependency.lock().retain(|_, _, version| *version > cleanup_up_to)`——只保留超过清理边界的依赖边。background 路径在线程里做同样的事。然后 holder 调 `get_max_persisted_version(segment_reads, lock_order)` 算安全水位，再用 `run_ready_post_flush_actions(persisted_version)` 触发已就绪的清理动作，返回 `cap_ack(persisted_version, pending_ack_cap)`。这个最终值就是调用方拿去推进 WAL 的水位。
 
 ### 第十步：单段 flush 的特殊路径
 
@@ -177,6 +185,8 @@ sync 路径执行完后，`flush_dependency.lock().retain(|_, _, version| *versi
 ### 清理动作与 WAL 确认的解耦
 
 第 5 步里 WAL 水位能推进到 10，前提是「没有未完成的 post-flush action」。这些动作（例如 copy-on-write 段的旧文件删除）带 `ack_pin`：刷完数据但清理没完成时，水位被钳在最小的 `ack_pin`，WAL 必须继续保留。这不是保守，而是必需——重演可能还要用到旧文件里的版本。等清理动作完成、`ack_pin` 释放，水位才推进。
+
+还有一层独立的 pin 不在 `cap_ack` 里：`flush.rs` 的注释明确写「WAL acknowledge pins 不在这里应用」。flush 返回的是「 durable 到哪」，`flush_all` 的返回值由 flush worker 拿去推进 WAL，而 worker 侧还有 `WalAckPins`（`lib/collection/src/wal_ack_pin.rs`）按活跃任务加 pin——例如队列代理分片在请求排队期间持有的 pin。也就是说「盘上持久」→「flush 报告的持久水位」→「实际可确认 WAL」是三段，各有各的钳制点，把三者混成一个就会误判哪一段才是回收边界。
 
 ### 一次 flush 谁改了什么
 
@@ -215,7 +225,7 @@ post-flush 动作未完成时把 WAL 水位压在 `ack_pin`，而不是「刷完
 ## 边界与常见误解
 
 - **以为 flush 等于 `fsync` 每个文件。** 多数组件先把变更交给 mmap/页缓存，flush 让这些变更进入可持久化状态并回写版本；真正的盘片同步由底层存储与操作系统决定。
-- **以为 `flush_all` 返回的是各段 `version` 的最大值。** 它返回的是各段 `persisted_version` 的最大值，还要被 post-flush 动作的 `ack_pin` 压低——已刷盘与可确认 WAL 是两个水位。
+- **以为 `flush_all` 返回的是各段 `version` 的最大值。** 它返回的是安全水位：所有段都干净时取各段持久化版本最大值，有段落后时取落后段里的最低持久化版本，还要被 post-flush 动作的 `ack_pin` 压低——已刷盘与可确认 WAL 是两个水位。
 - **以为后台 flush 会排队等前一轮完成。** 已有后台线程在跑时本轮直接跳过并返回当前水位，不排队。
 - **以为 flush 可以安全地卡在更新操作中间。** 正因为不能，`flush_all_up_to` 才有 `up_to` 参数，把钳制后的版本写盘，让段保持脏、WAL 保持可重演。
 - **以为段内组件可以按任意顺序 flush。** 顺序是 id 映射 → 向量/量化/payload → id 版本，版本最后落表示前面都已就绪；顺序错了崩溃后无法靠 WAL 恢复。

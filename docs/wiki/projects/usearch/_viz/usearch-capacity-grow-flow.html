@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>容量增长三种走向</title>
+<!-- viz: project=usearch feature=capacity-growth
+     source: include/usearch/dense/ram_index.hpp#claim_capacity
+     source: include/usearch/dense/ram_index.hpp#create_next_chunk
+     kind: flow-chart
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#d8ecdf;--warn:#f8dfd7;--hot:#d98b3f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .ctrl{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.p{background:#176b55;border-color:#176b55;color:#fff}
+  .btn.on{background:#176b55;border-color:#176b55;color:#fff}
+  .flow{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .node{border:1px solid var(--line);border-radius:7px;padding:7px 13px;background:#fff;font-size:11.5px;text-align:center;min-width:210px;color:#3c5250}
+  .node.q{background:#eaf1ef;font-weight:700;color:#1b4f46}
+  .node.ok{background:var(--ok);color:#14513f}
+  .node.bad{background:var(--warn);color:#8a3a28}
+  .node.cur{outline:2px solid var(--hot);box-shadow:0 0 0 3px rgba(217,139,63,.16)}
+  .arrow{color:#9bb0ac;font-size:14px;line-height:1}
+  .branches{display:flex;gap:20px;justify-content:center;align-items:flex-start;flex-wrap:wrap}
+  .col{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .ex{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;font-size:11.5px;min-height:58px}
+  .ex .t{font-weight:700;color:#123f39;margin-bottom:3px}
+  .steps{display:flex;gap:5px;margin-top:9px;flex-wrap:wrap}
+  .steps span{font-size:10px;background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:3px 9px;color:#7a8c89}
+  .steps span.hi{background:#176b55;color:#fff;border-color:#176b55}
+</style>
+</head>
+<body>
+<h2>一次 claim 的三种走向</h2>
+<div class="sub">选中一条路径后点“执行”逐步高亮：有空位直接发放 / 满载先发布新块 / 扩容失败原样回滚。</div>
+<div class="ctrl">
+  <button type="button" class="btn on" data-k="0">有空位插入</button>
+  <button type="button" class="btn" data-k="1">满载插入</button>
+  <button type="button" class="btn" data-k="2">扩容失败</button>
+  <button type="button" id="run" class="p">执行</button>
+  <button type="button" id="reset">重来</button>
+</div>
+<div class="flow">
+  <div class="node q" id="n0">claim_capacity(count)：remaining_capacity_ 减 count</div>
+  <div class="arrow">↓</div>
+  <div class="node" id="n1">看减法前后的符号</div>
+  <div class="arrow">↓</div>
+  <div class="branches">
+    <div class="col"><div class="node ok" id="n2a">新值 ≥ 0：空间足够</div><div class="arrow">↓</div><div class="node ok" id="n3a">fetch_add 发放行号，完成</div></div>
+    <div class="col"><div class="node" id="n2b">old≥0 且 new&lt;0：当选增长者</div><div class="arrow">↓</div><div class="node ok" id="n3b">create_next_chunk 发布新块 + 归还容量</div></div>
+    <div class="col"><div class="node bad" id="n2c">新值仍 &lt; 0：回滚并等待</div><div class="arrow">↓</div><div class="node bad" id="n3c">cover 失败 → 加回计数器，原样返回</div></div>
+  </div>
+</div>
+<div class="steps" id="steps"></div>
+<div class="ex" id="ex"></div>
+<div class="note"><b>来源</b>：dense/ram_index.hpp 的 claim_capacity 与 create_next_chunk；capacity_claim_t 析构归还放弃的认领。失败路径与成功路径共用同一套计数器与前缀目录，不会留下半写入节点。</div>
+<script>
+var PATHS=[
+ {id:['n0','n1','n2a','n3a'],t:"有空位：直接发放",b:"新值非负说明 remaining_capacity_ 足够，fetch_add 推进 last_allocated_id_ 即完成；不触碰块目录。reserve 预留的行正是走这条路。"},
+ {id:['n0','n1','n2b','n3b'],t:"满载：先申请新块再归还",b:"跨越零的线程当选增长者，create_next_chunk 过 vet_growth_ 后按 nodes_before 整块 cover 向量/范数/邻居/键四列，release 发布指针，再把新增容量加回计数器。地址不变的旧节点无需搬运。"},
+ {id:['n0','n1','n2b','n3c'],t:"失败：原样返回不丢数据",b:"cover 分配失败时 create_next_chunk 返回已增行数与错误状态，调用方把 count 加回计数器；目录槽要么空、要么是完整发布的块，没有半写入状态。"}
+];
+var k=0,step=0;
+function render(){
+  var p=PATHS[k];
+  var ids=['n0','n1','n2a','n3a','n2b','n3b','n2c','n3c'];
+  ids.forEach(function(id){document.getElementById(id).classList.remove('cur');});
+  for(var i=0;i<=step && i<p.id.length;i++)document.getElementById(p.id[i]).classList.add('cur');
+  var labels=['减计数器','看符号','分支判定','落地'];
+  document.getElementById('steps').innerHTML=labels.map(function(l,i){return '<span class="'+(i<=step?'hi':'')+'">'+(i+1)+' '+l+'</span>';}).join('');
+  document.querySelectorAll('.btn').forEach(function(b,idx){b.classList.toggle('on',idx===k);});
+  var ex=document.getElementById('ex');
+  if(step>=p.id.length-1)ex.innerHTML='<div class="t">'+p.t+'</div>'+p.b;
+  else ex.innerHTML='<div class="t">执行中 · 第 '+(step+1)+' 步</div>沿高亮节点继续点“执行”。';
+}
+document.querySelectorAll('.btn').forEach(function(b){b.onclick=function(){k=parseInt(b.getAttribute('data-k'),10);step=0;render();};});
+document.getElementById('run').onclick=function(){if(step<PATHS[k].id.length-1){step++;render();}};
+document.getElementById('reset').onclick=function(){step=0;render();};
+render();
+window.__viz={paths:PATHS,set:function(kk,ss){k=Math.max(0,Math.min(2,kk));step=ss||0;render();},get:function(){return {k:k,step:step};}};
+</script>
+</body>
+</html>

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 attach_function 的真实轨迹</title>
+<!-- viz: project=chroma feature=attached-function
+     source: rust/frontend/src/server.rs#attach_function
+     source: rust/frontend/src/impls/service_based_frontend.rs#create_attached_function_with_backfill
+     source: rust/frontend-core/src/attached_function_ops.rs#create_attached_function_with_backfill
+     source: rust/worker/src/execution/orchestration/attached_function_orchestrator.rs#AttachedFunctionOrchestrator
+     kind: trace-path
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6b7d7d;--line:#dce8e4;--bg:#fff;--paper:#f5faf8;
+        --hit:#176b55;--skip:#c8d3d0;--hot:#e07a5f;--queue:#f2c14e}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .node rect{fill:#e7f1ed;stroke:#9dbdb1;stroke-width:1.2}
+  .node.hit rect{fill:var(--hit);stroke:var(--hit);stroke-width:2.4}
+  .node.skip rect{fill:#eef1f0;stroke:var(--skip);stroke-dasharray:3 2}
+  .node.cur rect{fill:#f6c9b7;stroke:var(--hot);stroke-width:2.6}
+  .node text{font-size:9.4px;fill:#12493a;font-family:Consolas,monospace;text-anchor:middle}
+  .node.hit text{fill:#fff}.node.skip text{fill:#9aa8a5}
+  .node .s{font-size:8px}
+  .edge{stroke:#a9c2ba;stroke-width:1.3;fill:none;marker-end:url(#ar)}
+  .edge.hit{stroke:var(--hit);stroke-width:2.2}.edge.skip{stroke:var(--skip);stroke-dasharray:4 3}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--hit);border-color:var(--hit);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .no{margin-left:auto;font-size:11.5px;color:var(--muted)}.no b{color:var(--hit);font-size:13px}
+  .ex{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .ex .t{font-weight:700;font-size:12.5px;color:#123f39;margin-bottom:4px}.ex .b{font-size:11.5px;line-height:1.7}
+  .ex .y{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .legend{margin-top:8px;font-size:10.5px;color:var(--muted)}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px -1px 10px}
+</style>
+</head>
+<body>
+<h2>一次 attach_function 调用越过哪些点、跳过哪些点</h2>
+<div class="sub">点亮实线路径；虚线框是本次调用不会进入的执行阶段。</div>
+<svg id="cg" viewBox="0 0 780 380">
+  <defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#a9c2ba"/></marker></defs>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button><span class="no">第 <b id="cur">1</b> / <span id="tot">7</span> 步</span>
+</div>
+<div class="ex" id="ex"></div>
+<div class="legend"><i style="background:#176b55"></i>已越过 <i style="background:#e07a5f"></i>当前 <i style="background:#eef1f0;border:1px dashed #c8d3d0"></i>本次跳过</div>
+<script>
+var NODES=[
+ {id:"req",x:30,y:36,w:150,h:42,l:"attach_function()",s:"HTTP handler"},
+ {id:"auth",x:210,y:36,w:150,h:42,l:"鉴权 + 范围校验",s:"collection scope"},
+ {id:"gate",x:390,y:36,w:160,h:42,l:"ensure_allowed",s:"函数门控"},
+ {id:"schema",x:580,y:36,w:160,h:42,l:"Hnsw schema",s:"现场构造"},
+ {id:"create",x:210,y:150,w:170,h:44,l:"create_attached_function",s:"sysdb 幂等建"},
+ {id:"backfill",x:420,y:150,w:170,h:44,l:"push_logs",s:"250 条 BackfillFn"},
+ {id:"finish",x:620,y:150,w:130,h:44,l:"finish_create",s:"标记 ready"},
+ {id:"orch",x:210,y:268,w:170,h:44,l:"Orchestrator",s:"下次压缩进入"},
+ {id:"out",x:420,y:268,w:170,h:44,l:"输出集合",s:"函数结果"},
+ {id:"gc",x:620,y:268,w:130,h:44,l:"GC 地板",s:"最小位点"}
+];
+var EDGE=[[0,1],[1,2],[2,3],[1,4],[4,5],[5,6],[4,7],[7,8],[7,9]];
+var STEPS=[
+ {t:"第 1 步：请求进入",b:"axum handler 收到 AttachFunctionRequest 并给计数器加一。DTO 只有 name/function_id/output_collection/params，没有位点字段。",y:"server.rs#attach_function",cur:"req",hit:[],skip:["orch","out","gc"],e:[]},
+ {t:"第 2 步：鉴权与归属",b:"authenticate_and_authorize 与 get_cached_collection_for_tenant 校验集合属于请求租户；跨租户挂载在这里被拒，不会落库。",y:"service_based_frontend.rs#get_cached_collection_for_tenant",cur:"auth",hit:["req"],skip:["orch","out","gc"],e:[0]},
+ {t:"第 3 步：门控与 schema",b:"ensure_function_attachment_allowed 拦下未开放的危险函数；随后现场构造 Schema::new_default(KnnIndex::Hnsw)。",y:"attached_function.rs#ensure_function_attachment_allowed",cur:"gate",hit:["req","auth"],skip:["orch","out","gc"],e:[1]},
+ {t:"第 4 步：幂等建挂载",b:"create_attached_function_with_backfill 调 sysdb；created=false 时整条添加路径结束，不回填、不 finish。",y:"attached_function_ops.rs#create_attached_function_with_backfill",cur:"create",hit:["req","auth","gate","schema"],skip:["orch","out","gc"],e:[2,3,4]},
+ {t:"第 5 步：回填日志 + finish",b:"只有新建分支推入 250 条 Operation::BackfillFn，并由 finish_create_attached_function 把 schema 写入挂载，状态转为 ready。",y:"Operation::BackfillFn + finish_create_attached_function",cur:"backfill",hit:["req","auth","gate","schema","create"],skip:["orch","out","gc"],e:[5]},
+ {t:"第 6 步：finish 收尾",b:"挂载可被 worker 解析。此刻 completion_offset 仍是 0——本次 HTTP 调用到此为止。",y:"finish_create_attached_function",cur:"finish",hit:["req","auth","gate","schema","create","backfill"],skip:["orch","out","gc"],e:[6]},
+ {t:"第 7 步：执行在另一次链路上",b:"Orchestrator 在后续压缩周期才进入：解析挂载、物化日志、执行函数、写输出集合并推进位点；这些不是 attach 调用同步完成的。",y:"attached_function_orchestrator.rs#AttachedFunctionOrchestrator",cur:"orch",hit:["req","auth","gate","schema","create","backfill","finish"],skip:[],e:[7,8,9]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function by(id){return NODES.filter(function(n){return n.id===id})[0]}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],hit={},skip={},he={};s.hit.forEach(function(k){hit[k]=1});s.skip.forEach(function(k){skip[k]=1});s.e.forEach(function(i){he[i]=1});
+ EDGE.forEach(function(p,i){var a=by(NODES[p[0]].id),b=by(NODES[p[1]].id);
+  var cls="edge"+(he[i]?" hit":"")+((skip[b.id]&&!he[i])?" skip":"");
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h/2,x2:b.x+b.w/2,y2:b.y+b.h/2,"class":cls}));});
+ NODES.forEach(function(n){var c="node"+(hit[n.id]?" hit":"")+(skip[n.id]?" skip":"")+(s.cur===n.id?" cur":"");
+  if(s.cur===n.id)c="node cur";
+  var g=el("g",{"class":c});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+18},n.l));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+33,"class":"s"},n.s));svg.appendChild(g);});
+ document.getElementById("ex").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="y">'+s.y+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("tot").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGE,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

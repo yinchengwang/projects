@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写广播固定目标集：取目标到汇总未达</title>
+<!-- viz: project=vald feature=bcwrite-fixed-targets
+     source: pkg/gateway/lb/service/gateway.go#BroadCast
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --snapshot:#cfe8de;--ran:#b8dcce;--ferr:#f3b8ac;--free:#eef4f2;
+    --hot:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.snapshot{background:var(--snapshot)}.seg.ran{background:var(--ran)}
+  .seg.ferr{background:var(--ferr)}.seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:118px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次写广播：目标集先固定，跑完再比对未达者</h2>
+<div class="sub">三 agent（a/b/c），b 在广播开始后被摘出发现列表。每步只推进一处。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>读法</b>：绿=入口快照 targets，浅绿=ran（回调真跑过），红=ferr（失败/未达）。
+  b 从头到尾没进 ran，收尾被补成 Unavailable——这就是"掉队 agent 被判失败"的全部。
+</div>
+
+<script>
+// 每步：snapshot/ran/ferr 三组地址 + hot 高亮哪一组
+var STEPS = [
+  { title:"① 入口拍下目标快照", body:"BroadCast 在 kind==WRITE 时先调 g.client.GetAddrs(fctx)，把 [a,b,c] 拍成一份固定切片。此后 discoverer 把 b 摘掉，这份切片也不变。",
+    sym:"targets = g.client.GetAddrs(fctx)", snapshot:["a","b","c"], ran:[], ferr:[], hotspot:"snapshot" },
+  { title:"② 借出 carrier 并扇出", body:"getBroadcastCarrier 从池里取状态载体，RangeConcurrent 按客户端当前快照派发回调。注意扇出用的是实时快照，不是第①步的 targets。",
+    sym:"client.RangeConcurrent(fctx, -1, c.cbFn)", snapshot:["a","b","c"], ran:[], ferr:[], hotspot:"snapshot" },
+  { title:"③ b 掉队：回调没派发", body:"b 的连接已被摘除，RangeConcurrent 没把回调派到 b。b 既不在 ran 也不在 ferr——这正是最容易被静默漏掉的一类失败。",
+    sym:"if ictx.Err() != nil { return nil }", snapshot:["a","b","c"], ran:[], ferr:[], hotspot:"ferr" },
+  { title:"④ a/c 的回调记账", body:"a、c 进 callback，先无条件记 ran[addr]=struct{}{}（不管成败），业务回调都返回 nil，所以 ferr 仍为空。ran 表示'跑过'，不是'成功'。",
+    sym:"if c.kind == WRITE { c.ran[addr] = struct{}{} }", snapshot:["a","b","c"], ran:["a","c"], ferr:[], hotspot:"ran" },
+  { title:"⑤ 收尾比对快照与 ran", body:"worker 全部 join 后，若 kind==WRITE 且 fctx.Err()==nil，遍历 targets。a、c 在 ran 里跳过；b 不在，于是补 ferr[b] = Unavailable。",
+    sym:"if _, ok := c.ran[addr]; !ok { c.ferr[addr] = status.Errorf(codes.Unavailable, ...) }", snapshot:["a","b","c"], ran:["a","c"], ferr:["b"], hotspot:"ferr" },
+  { title:"⑥ JoinMap 定型返回", body:"errors.JoinMap(c.ferr) 按地址排序合并，只有一条 Unavailable 直接返回。客户端知道这次写没删干净，可以重试；a/c 上已成功的删除不回滚。",
+    sym:"return errors.JoinMap(c.ferr)", snapshot:["a","b","c"], ran:["a","c"], ferr:["b"], hotspot:"ferr" }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  var segs = [
+    { cls:"snapshot", label:"入口快照", list:s.snapshot, key:"snapshot" },
+    { cls:"ran", label:"ran 跑过", list:s.ran, key:"ran" },
+    { cls:"ferr", label:"ferr 失败/未达", list:s.ferr, key:"ferr" }
+  ];
+  track.innerHTML = segs.map(function(seg){
+    var on = s.hotspot === seg.key ? " hot" : "";
+    var list = seg.list.length ? seg.list.join(" · ") : "—";
+    return '<div class="seg '+seg.cls+on+'" style="flex:1 1 0" title="'+seg.label+'">'+
+           '<span class="lbl">'+seg.label+'</span><span class="num">'+list+'</span></div>';
+  }).join("");
+  explain.innerHTML = '<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index===0;
+  document.getElementById("next").disabled = index===STEPS.length-1;
+  dots.innerHTML = STEPS.map(function(_,i){
+    return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+
+var timer=null;
+function stopAuto(){ if(timer){clearInterval(timer);timer=null;} document.getElementById("auto").textContent="自动播放"; }
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);
+});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>num 与 agents 组合下的实际扇出格</title>
+<!-- viz: project=vald feature=domulti-rotate-offset
+     source: pkg/gateway/lb/service/gateway.go#DoMulti
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--clip:#f8dfd7;--clipline:#d0604f;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  th.colh{height:32px;vertical-align:bottom}
+  td{border:1px solid var(--line);width:76px;height:30px;text-align:center;font:10px/1.25 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.clip{background:var(--clip);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.clip{background:var(--clip);border-color:var(--clipline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>limitInt = min(max(num,0), len(addrs)) 的扇出矩阵</h2>
+<div class="sub">行是调用方给的 num，列是 agent 数；格子显示实际并发扇出数，红格表示被夹取。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>按 num 扇出</span>
+  <span><i class="sw clip"></i>被夹取（num 越界）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>静默收敛</b>：num 超过 agent 数时不会报错，只会打全部 agent；num≤0 时一个都不打。配错副本数以写放大或空写的形式出现。</div>
+<script>
+var NUMS=[0,1,3,5,10], AGENTS=[1,3,5,10];
+var STEPS=[
+  {title:"① num=3、agents=5：正常三份",body:"limitInt=min(3,5)=3。agent 数大于目标数，NextRotateOffset 生效，起点每请求右移一格。",row:2,col:2},
+  {title:"② num=10、agents=3：静默夹取",body:"limitInt=min(10,3)=3，红格。此时 len(addrs)==limitInt，起点恒为 0，一次打满全部三台，不再轮转。",row:4,col:1},
+  {title:"③ num=0：一个都不打",body:"limitInt=0，DoMulti 立即返回 nil。调用方若没有任何成功地址，Insert 会报 Unavailable；网关层不报错。",row:0,col:2}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var head='<thead><tr><th>num \\ agents</th>'+AGENTS.map(function(a,j){return '<th class="colh'+(s.col===j?" col-hot":"")+'">'+a+' 台</th>';}).join("")+'</tr></thead>';
+  var body='<tbody>'+NUMS.map(function(n,i){
+    var cells=AGENTS.map(function(a,j){
+      var eff=Math.min(Math.max(n,0),a),clipped=(n>a||n<0);
+      return '<td class="'+(clipped?"clip":"ok")+((i===s.row&&j===s.col)?" cell-hot":"")+'" title="num='+n+', agents='+a+'">'+eff+'</td>';
+    }).join("");
+    return '<tr'+(s.row===i?' class="row-hot"':'')+'><th class="rowh">'+(n===0?"0":n)+'</th>'+cells+'</tr>';
+  }).join("")+'</tbody>';
+  document.getElementById("grid").innerHTML=head+body;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nums:NUMS,agents:AGENTS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

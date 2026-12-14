@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>lancedb OAuth 令牌缓存层级</title>
+<!-- viz: project=lancedb feature=oauth-refresh-token-cache
+     source: rust/lancedb/src/remote/token_cache.rs#CachedTokenRecord
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--mem:#e7f2ee;--disk:#f7faf9;--hot:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.levels{display:flex;flex-direction:column;gap:5px}
+.lv{border:1px solid var(--line);border-radius:7px;padding:8px 10px;display:flex;align-items:center;gap:12px;transition:all .15s}
+.lv.mem{background:var(--mem)}
+.lv.disk{background:var(--disk)}
+.lv.hot{border-color:var(--hot);box-shadow:0 0 0 1px var(--hot)}
+.lv.dim{opacity:.4}
+.lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:104px}
+.lv .tag{font-size:9.5px;color:#5d716e;min-width:70px;font-family:Consolas,monospace}
+.lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;border:1px solid var(--line);position:relative}
+.lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+.lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+.lv .why{font-size:10px;color:#5d716e;min-width:210px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>只有刷新令牌落盘，访问令牌始终在内存</h2>
+<div class="sub">点「下一步」看令牌在哪一层。时钟漂移不会污染缓存，因为本地时钟不参与任何磁盘上的有效性判断。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>条形长度 = 相对驻留时间（示意）</b>。磁盘记录里没有 <code>access_token</code> 字段，也没有本地过期判定字段；有效性由提供方在刷新时判定。</div>
+<script>
+var LEVELS=[
+  {key:"mem",nm:"进程内存 TokenState",tag:"易失",ms:30,why:"访问令牌 + 内存中的刷新令牌副本"},
+  {key:"lock",nm:"每键顾问锁 .lock",tag:"OS 托管",ms:10,why:"跨进程串行化轮换，进程崩溃自动释放"},
+  {key:"disk",nm:"私有目录 {hash}.token.json",tag:"0700 / 0600",ms:90,why:"只存刷新令牌与规范化元数据"}
+];
+var STEPS=[
+  {title:"① 访问令牌只在内存",body:"TokenState 用 refresh_buffer 判断本地过期，快路径命中直接返回。访问令牌从未写进任何文件——磁盘上没有它的字段。",hot:["mem"],dim:["disk"],sym:"state.is_expired(self.refresh_buffer)"},
+  {title:"② 启用缓存才落盘",body:"默认 token_cache=None，什么都不写。显式配置 TokenCacheOptions 后，record_from_response 只从响应里取 refresh_token，没有就不写。",hot:["disk"],dim:[],sym:"record_from_response(&response) -> Option<...>"},
+  {title:"③ 私有目录与原子写",body:"目录 0700、记录 0600、拒绝符号链接与异属主；write_record 用随机临时文件 + sync_all + rename 原子替换，崩溃不会留半截文件。",hot:["disk"],dim:["mem"],sym:"std::fs::rename(&temp_path, path)"},
+  {title:"④ 跨进程续期持锁",body:"refresh_or_acquire 在每键文件锁内重读记录再续期；交互式 fetch_token 在锁外跑，慢的人类交互不会堵住别的进程。",hot:["lock","disk"],dim:[],sym:"refresh_or_acquire(source)"}
+];
+var cur=0;
+function render(){document.getElementById("levels").innerHTML=LEVELS.map(function(l){
+  var hot=STEPS[cur].hot.indexOf(l.key)>=0,dim=STEPS[cur].dim.indexOf(l.key)>=0;
+  var cls="lv "+l.key+(hot?" hot":"")+(dim?" dim":"");
+  var w=Math.min(100,l.ms);
+  return '<div class="'+cls+'"><div class="nm">'+l.nm+'</div><div class="tag">'+l.tag+'</div>'+
+    '<div class="bar"><div class="fill'+(hot?' hot':'')+'" style="width:'+w+'%"></div></div>'+
+    '<div class="why">'+l.why+'</div></div>';}).join("");
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={levels:LEVELS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

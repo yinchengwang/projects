@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分块尺寸阶梯</title>
+<!-- viz: project=usearch feature=capacity-growth
+     source: include/usearch/utilities/ram_buffers.hpp#chunk_schedule
+     source: include/usearch/dense/ram_index.hpp#create_next_chunk
+     kind: space-scale
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--grow:#176b55;--hot:#d98b3f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .ctrl{display:flex;gap:8px;align-items:center;margin-bottom:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.p{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a}
+  .ladder{display:flex;flex-direction:column-reverse;gap:3px;height:300px;justify-content:flex-start;padding:4px;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+  .bar{position:relative;height:0;opacity:0;background:linear-gradient(90deg,#b8dcce,#8fc9b6);border:1px solid #7fbb9f;border-radius:3px;transition:height .2s,opacity .2s;display:flex;align-items:center;min-width:1px}
+  .bar.show{opacity:1}
+  .bar.cur{outline:2px solid var(--hot);outline-offset:1px}
+  .bar.mature{background:linear-gradient(90deg,#cfe8de,#a9d4c3)}
+  .bar .cap{position:absolute;left:6px;font-size:9.5px;color:#2c4a44;white-space:nowrap}
+  .bar .id{position:absolute;right:6px;font-size:9px;color:#5d716e}
+  .figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:12px}
+  .fig{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .fig b{display:block;font-size:15px;color:#14705a}
+  .fig span{font-size:10.5px;color:var(--muted)}
+  .ex{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;font-size:11.5px;min-height:56px}
+  .ex .t{font-weight:700;color:#123f39;margin-bottom:3px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>1024 行起步的倍增分块阶梯</h2>
+<div class="sub">每块尺寸按 2 的幂翻倍，到第 13 块 8,388,608 行后保持成熟尺寸。点“下一步”逐块发布。</div>
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="p">下一步</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">0</b> / <span id="total">14</span> 块</span>
+</div>
+<div class="ladder" id="ladder"></div>
+<div class="figs" id="figs"></div>
+<div class="ex" id="ex"></div>
+<div class="note"><b>来源</b>：utilities/ram_buffers.hpp 的 chunk_schedule（first=10, slab=23）；dense/ram_index.hpp 的 create_next_chunk 按 nodes_before(chunks_count+1) 整块 cover。块一旦发布，目录指针不再改写。</div>
+<script>
+var BASE=10, SLAB=23, CHUNKS=14;
+var rows=[]; for(var i=0;i<CHUNKS;i++) rows.push(Math.pow(2,BASE+i));
+var winner=Math.max.apply(null,rows);
+var STEP=[
+ {t:"块 0：首块 1,024 行",b:"构造期零分配；第一次 create_next_chunk 才 cover 出第 0 块，2^10=1024 行。"},
+ {t:"块 1：翻倍到 2,048 行",b:"倍增阶段每块是前一块两倍，前缀和闭式，locate 用一次 bit_width 定位。"},
+ {t:"块 2：4,096 行",b:"节点地址 = 块号 + 块内偏移，一旦写入永不移动；扩容只加一个目录指针。"},
+ {t:"块 3：8,192 行",b:"插入撞上容量上限时，增长者只补亏损行数，多出的进入剩余容量。"},
+ {t:"块 4~9：指数增长",b:"到第 9 块已能寻址超百万节点，分配次数却只有 10 次——常数级。"},
+ {t:"块 10~13：逼近成熟块",b:"第 13 块达到 2^23=8,388,608 行，倍增阶段在此收尾。"}
+];
+var cur=0,timer=null;
+function ladder(){
+  var html='';
+  for(var i=0;i<CHUNKS;i++){
+    var w=Math.max(2,rows[i]/winner*96);
+    var cls='bar'+(i<cur?' show':'')+(i===cur-1?' cur':'')+(i>=13?' mature':'');
+    html+='<div class="'+cls+'" style="width:'+w.toFixed(2)+'%">'+
+          (i<cur?'<span class="cap">块 '+i+' · '+rows[i].toLocaleString()+' 行</span>':'')+
+          '<span class="id">'+(i<cur?'2^'+(BASE+i):'')+'</span></div>';
+  }
+  document.getElementById('ladder').innerHTML=html;
+  var before=0; for(var k=0;k<cur;k++) before+=rows[k];
+  document.getElementById('figs').innerHTML=
+    '<div class="fig"><b>'+(cur?rows[cur-1].toLocaleString():'0')+'</b><span>当前块尺寸（行）</span></div>'+
+    '<div class="fig"><b>'+cur+'</b><span>已发布块数</span></div>'+
+    '<div class="fig"><b>'+before.toLocaleString()+'</b><span>累计可寻址节点</span></div>'+
+    '<div class="fig"><b>'+(cur>=14?'成熟':'倍增')+'</b><span>所处阶段</span></div>';
+  var s=STEP[Math.min(cur-1,STEP.length-1)];
+  var ex=document.getElementById('ex');
+  if(cur===0){ex.innerHTML='<div class="t">尚未增长</div>构造期不分配任何块；点下一步看第一块如何出现。';}
+  else{ex.innerHTML='<div class="t">'+s.t+'</div>'+s.b;}
+  document.getElementById('cur').textContent=cur;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===CHUNKS;
+}
+document.getElementById('next').onclick=function(){if(cur<CHUNKS){cur++;ladder();}};
+document.getElementById('prev').onclick=function(){if(cur>0){cur--;ladder();}};
+document.getElementById('reset').onclick=function(){cur=0;if(timer){clearInterval(timer);timer=null;}ladder();};
+document.getElementById('auto').onclick=function(){
+  if(timer){clearInterval(timer);timer=null;return;}
+  timer=setInterval(function(){if(cur>=CHUNKS){clearInterval(timer);timer=null;return;}cur++;ladder();},650);
+};
+document.getElementById('total').textContent=CHUNKS;
+ladder();
+window.__viz={rows:rows,set:function(i){cur=Math.max(0,Math.min(CHUNKS,i));ladder();},get:function(){return cur;}};
+</script>
+</body>
+</html>

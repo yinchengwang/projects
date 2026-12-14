@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>命中前后 hasHit 与 hitVal 的状态变化</title>
+<!-- viz: project=vald feature=broadcast-first-hit-cancel
+     source: pkg/gateway/lb/handler/grpc/object.go#broadcastFirst
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .byte{min-width:44px;height:38px;display:flex;align-items:center;justify-content:center;font:11px/1.3 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative;padding:0 8px}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>hasHit / hitVal 的原子抢占：谁写、何时写、写几次</h2>
+<div class="sub">左：广播发起前；右：目标回调执行后。只有抢到 Swap 的那一个回调会改状态。</div>
+<div class="pair">
+  <div class="panel"><h3>命中前</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>命中后</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw chg"></i>值被改写</span><span><i class="sw add"></i>首次写入</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：多个回调并发，但 <code>hasHit.Swap(true)</code> 只有一个赢家写 <code>hitVal</code>，因此不需要锁保护结果。后续命中者看到 Swap 返回 true 就跳过。</div>
+<script>
+var STEPS=[
+  {
+    title:"① 起点：两个初始状态",
+    before:[{v:"hasHit=false",cls:""},{v:"hitVal=nil",cls:""}],
+    after:[{v:"hasHit=false",cls:""},{v:"hitVal=nil",cls:""}],
+    body:"broadcastFirst 进入时创建 hasHit atomic.Bool 与 hitVal T。广播还没开始，两个状态都是初始值。",
+    stat:"状态生命周期：随本次 broadcastFirst 调用创建，不跨请求共享"
+  },
+  {
+    title:"② 第一个命中者抢占写权",
+    before:[{v:"hasHit=false",cls:""},{v:"hitVal=nil",cls:""}],
+    after:[{v:"hasHit=true",cls:"chg"},{v:"hitVal=oid(X)",cls:"add"}],
+    body:"a7 回调里 hit(r) 为真，hasHit.Swap(true) 返回旧值 false，抢到写权；写 hitVal 并 cancel(errBroadcastFirstDone)。",
+    stat:"Swap 返回 false → 唯一写者 · 写 hitVal 1 次 · cancel 1 次"
+  },
+  {
+    title:"③ 后续命中者被丢弃",
+    before:[{v:"hasHit=true",cls:""},{v:"hitVal=oid(X)",cls:""}],
+    after:[{v:"hasHit=true",cls:""},{v:"hitVal=oid(X)",cls:""}],
+    body:"a9 随后也命中，但 hasHit.Swap(true) 返回旧值 true，!true 为假，跳过写值分支。结果不被覆盖，也不需要锁。",
+    stat:"Swap 返回 true → 跳过 · hitVal 保持首个值 · 主 goroutine 靠 hasHit.Load() 的 happens-before 安全读值"
+  }
+];
+var cur=0;
+function renderBytes(c,items){c.innerHTML=items.map(function(it){return '<div class="byte '+it.cls+'" title="状态">'+it.v+'</div>';}).join("");}
+function render(){
+  var s=STEPS[cur];renderBytes(document.getElementById("before"),s.before);renderBytes(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

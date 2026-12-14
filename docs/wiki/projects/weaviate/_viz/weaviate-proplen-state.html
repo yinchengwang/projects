@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>长度统计器的均值与计数状态</title>
+<!-- viz: project=weaviate feature=prop-length-tracker
+     source: adapters/repos/db/inverted/new_prop_length_tracker.go#JsonShardMetaData
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--add:#d8ecdf;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:66px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:var(--add)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>长度统计器：总和、计数与桶分布的状态变化</h2>
+<div class="sub">每个对象的属性长度先累加进 SumData/CountData，再按刻度归到一个桶里；均值就是 Sum÷Count。</div>
+
+<div class="panel">
+  <div class="hd"><b>SumData["content"]</b><span>精确总和</span></div>
+  <div class="slots" id="sum"></div>
+  <div class="meter" id="sumMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>CountData["content"]</b><span>参与统计的对象数</span></div>
+  <div class="slots" id="cnt"></div>
+  <div class="meter" id="cntMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>BucketedData["content"]</b><span>64 个近似桶中非零的几格</span></div>
+  <div class="slots" id="bk"></div>
+  <div class="meter" id="bkMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么均值是除法而不是扫描</b>：SumData 与 CountData 在写入期逐对象累加，查询期
+  <code>PropertyMean</code> 只做一次除法。桶分布只服务迁移与诊断，不参与 BM25 打分。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 空 tracker：新分片还没有对象",
+    sum: 0, cnt: 0, mean: "0", buckets: [],
+    body: "文件不存在时 NewJsonShardMetaData 建一个空 ShardMetaData 并 Flush。三个 map 都是空的，PropertyMean 因缺键返回 0。",
+    sym: "SumData[prop] += int(value); CountData[prop] += 1",
+    hot: -1
+  },
+  {
+    title: "② 写入 doc1：长度 3 先累加再算均值",
+    sum: 3, cnt: 1, mean: "3", buckets: [{id:"b2",v:1}],
+    body: "SetPropertyLengths 调 TrackProperty(\"content\", 3)：总和 +3、计数 +1，value=3 落到桶 2。此刻均值 = 3/1 = 3，dirty 置真但文件未动。",
+    sym: "TrackProperty(propName, value float32)",
+    hot: 0
+  },
+  {
+    title: "③ 写入 doc2：长度 7 再次累加",
+    sum: 10, cnt: 2, mean: "5", buckets: [{id:"b2",v:1},{id:"b5",v:1}],
+    body: "第二条对象把总和推到 10、计数推到 2，7 落进另一个桶。PropertyMean 现在返回 5——这就是 BM25 长度归一的基准。Flush 会把整个结构写成 JSON 临时文件再改名。",
+    sym: "PropertyMean(propName) -> float32(sum)/float32(count)",
+    hot: 1
+  },
+  {
+    title: "④ 删除 doc1：反向扣减，均值回到 7",
+    sum: 7, cnt: 1, mean: "7", buckets: [{id:"b2",v:0},{id:"b5",v:1}],
+    body: "subtractPropLengths 调 UnTrackProperty(\"content\", 3)：总和 −3、计数 −1、桶 2 减一。少了这一步均值会被历史对象抬高，存活文档被系统性压分。",
+    sym: "UnTrackProperty: SumData -= value; CountData -= 1",
+    hot: 2
+  }
+];
+
+var cur = 0;
+function one(el, val, hot){
+  el.innerHTML = '<div class="slot ' + (hot?'used pick':'used') + '"><span class="id">' +
+    val + '</span><span>当前</span></div>';
+}
+function renderBuckets(el, items, hotIdx){
+  if (!items.length){ el.innerHTML = '<div class="slot"><span>空</span></div>'; return; }
+  el.innerHTML = items.map(function (b,i){
+    var cls = 'slot' + (i===hotIdx?' hot':' used');
+    return '<div class="' + cls + '"><span class="id">' + b.id + '</span><span>×' + b.v + '</span></div>';
+  }).join('');
+}
+function render(){
+  var s = STEPS[cur];
+  one(document.getElementById("sum"), String(s.sum), cur>0);
+  one(document.getElementById("cnt"), String(s.cnt), cur>0);
+  renderBuckets(document.getElementById("bk"), s.buckets, s.hot);
+  document.getElementById("sumMeter").textContent = "SumData = " + s.sum;
+  document.getElementById("cntMeter").textContent = "CountData = " + s.cnt + " · 均值 = " + s.mean;
+  document.getElementById("bkMeter").textContent = "非零桶 " + s.buckets.filter(function(b){return b.v>0;}).length + " 个（共 64 桶）";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

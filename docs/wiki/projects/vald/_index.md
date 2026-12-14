@@ -55,6 +55,9 @@ refs:
 - **v2 新增**：[`f06-slice-pool-aggregator.md`](f06-slice-pool-aggregator.md) —— 切片与池化切片聚合器：Send 只追加、Result 才 dedupSortByID 稳定排序截断，池化版本借还切片
 
 - **v2 新增**：[`f07-calculate-num-ratio.md`](f07-calculate-num-ratio.md) —— calculateNum 按 ratio 调转发 k：覆盖率下界 ceil(num×replica/agents)、ratio 插值减一、缺省与显式零分叉
+- **v2 新增**：[`f08-bcwrite-fixed-targets.md`](f08-bcwrite-fixed-targets.md) —— 写广播固定目标集：入口拍 targets、callback 记 ran、收尾给未达地址补 Unavailable，读写汇总分家
+- **v2 新增**：[`f09-domulti-rotate-offset.md`](f09-domulti-rotate-offset.md) —— DoMulti 多播与轮转偏移：num 夹到 [0,agents]、NextRotateOffset 轮转起点、首轮并发不够再顺序补打
+- **v2 新增**：[`f10-broadcast-first-hit-cancel.md`](f10-broadcast-first-hit-cancel.md) —— broadcastFirst 首个命中即取消：hasHit.Swap 抢写权并 cancel 其余、覆盖两波用 READ_PRIMARY 补间隙、结果无锁单写者
 
 ## 关键取舍
 

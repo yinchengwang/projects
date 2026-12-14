@@ -59,6 +59,8 @@ refs:
 - **v2 新增**：[`f06-catalog-multiple-databases.md`](f06-catalog-multiple-databases.md) —— Catalog 多库：连接只持 catalog 引用按需派生库句柄，exist_ok/ignore_missing/cascade 分三种失败模式
 - **v2 新增**：[`f07-remote-table-identifier.md`](f07-remote-table-identifier.md) —— 远端标识拼接：$ 连接命名空间路径与表名，缓存键用长度前缀避免分隔符碰撞
 
+- **v2 新增**：[`f08-oauth-refresh-token-cache.md`](f08-oauth-refresh-token-cache.md) —— OAuth 与刷新令牌缓存：只落刷新令牌到私有目录，跨进程锁串行化续期，交互登录不持锁
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。
