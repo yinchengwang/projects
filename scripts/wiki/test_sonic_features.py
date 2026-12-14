@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""sonic 特性清单的门禁。
+
+- 通用判据：页数、分组、图数、骨架、理由格式、深页占比、字数预算
+- 项目专属：FST/KV/OID-IID/lexer/Channel 等 sonic 核心机制必须在
+- 防串词：他库专有词不许出现
+- 防虚构：符号必须能在真实 Rust 源码里搜到
+"""
+import os
+import sys
+import unittest
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _HERE)
+import wiki_schema
+import sonic_features as F
+
+
+def _all():
+    return [(g, f, c, figs) for g, items in F.GROUPS for f, c, figs in items]
+
+
+class TestGranularity(unittest.TestCase):
+    def test_特性数在目标区间内(self):
+        n = len(_all())
+        self.assertGreaterEqual(n, 30, f"只有 {n} 条，颗粒太粗")
+        self.assertLessEqual(n, 45, f"{n} 条，可能按函数切了")
+
+    def test_每条特性一页(self):
+        self.assertEqual(F.totals()["pages"], len(_all()))
+
+    def test_分组数不少于六(self):
+        self.assertGreaterEqual(len(F.GROUPS), 6)
+
+    def test_组名以大写字母加空格开头(self):
+        import re
+        for g, _ in F.GROUPS:
+            with self.subTest(group=g):
+                self.assertRegex(g, r"^[A-Z] ")
+
+    def test_每个分组至少三页(self):
+        for g, items in F.GROUPS:
+            with self.subTest(group=g):
+                self.assertGreaterEqual(len(items), 3, f"{g} 只有 {len(items)} 页")
+
+    def test_深页是特性子集(self):
+        names = {f for _, f, _, _ in _all()}
+        self.assertTrue(set(F.DEEP) <= names, f"深页白名单有非特性项：{set(F.DEEP) - names}")
+
+    def test_深页占比在两到五成(self):
+        t = F.totals()
+        self.assertGreaterEqual(t["deep"] / t["pages"], 0.20)
+        self.assertLessEqual(t["deep"] / t["pages"], 0.50)
+
+    def test_深页不超过总页数(self):
+        t = F.totals()
+        self.assertLessEqual(t["deep"], t["pages"])
+        self.assertEqual(t["std"] + t["deep"], t["pages"])
+
+
+class TestFigurePlan(unittest.TestCase):
+    def test_没有一条零图(self):
+        zero = [f for _, f, _, figs in _all() if not figs]
+        self.assertEqual(zero, [], f"这些特性没配图：{zero}")
+
+    def test_每条特性二到四张图(self):
+        for _, f, _, figs in _all():
+            with self.subTest(feature=f):
+                self.assertGreaterEqual(len(figs), 2, f"{f} 只有 {len(figs)} 图")
+                self.assertLessEqual(len(figs), 4, f"{f} 有 {len(figs)} 图")
+
+    def test_骨架全部合法(self):
+        allowed = set(wiki_schema.VIZ_KINDS)
+        for g, f, c, figs in _all():
+            for kind, title, why in figs:
+                with self.subTest(feature=f, fig=title):
+                    self.assertIn(kind, allowed, f"{f}: {kind} 不在 VIZ_KINDS")
+                    self.assertIn(kind, wiki_schema.VIZ_KIND_NAMES, f"{kind} 缺中文名")
+
+    def test_同一特性不重复用同一骨架(self):
+        for g, f, c, figs in _all():
+            kinds = [k for k, _, _ in figs]
+            with self.subTest(feature=f):
+                self.assertEqual(len(kinds), len(set(kinds)), f"{f}: 同骨架用了两次")
+
+    def test_图标题与理由都不少于十四字(self):
+        for g, f, c, figs in _all():
+            for kind, title, why in figs:
+                with self.subTest(feature=f, fig=title):
+                    self.assertGreaterEqual(len(title), 14, f"{f}: 标题太短 —— {title}")
+                    self.assertGreaterEqual(len(why), 14, f"{f}: 理由太短 —— {why}")
+
+    def test_理由写的是卡点不是画面(self):
+        bad_openers = ("展示", "显示", "呈现", "描绘", "介绍")
+        for g, f, c, figs in _all():
+            for kind, title, why in figs:
+                with self.subTest(feature=f, fig=title):
+                    self.assertFalse(any(why.startswith(b) for b in bad_openers),
+                                     f"{f}: 理由以空话开头 —— {why}")
+                    self.assertIn("让读者看到", why, f"{f}: 没写清楚读者卡在哪 —— {why}")
+                    self.assertIn("从而理解", why, f"{f}: 没写清楚理解障碍 —— {why}")
+
+    def test_平均图数落在区间(self):
+        t = F.totals()
+        avg = t["figs"] / t["pages"]
+        self.assertGreater(avg, 2.0, f"平均 {avg:.1f} 图/页太少")
+        self.assertLess(avg, 6.0, f"平均 {avg:.1f} 图/页太多")
+
+    def test_骨架种类至少十种(self):
+        used = set(k for _, _, _, figs in _all() for k, _, _ in figs)
+        self.assertGreaterEqual(len(used), 10, f"只用了 {len(used)} 种骨架")
+
+    def test_字数逐节累加(self):
+        deep = sum(1 for _, f, _, _ in _all() if f in F.DEEP)
+        std = len(_all()) - deep
+        self.assertEqual(F.totals()["words"], deep * 6800 + std * 4500)
+
+    def test_规模预算与总图数(self):
+        t = F.totals()
+        self.assertEqual(t["figs"], sum(len(figs) for _, _, _, figs in _all()))
+        self.assertEqual(t["deep"], sum(1 for _, f, _, _ in _all() if f in F.DEEP))
+
+
+class TestSonicCoreCoverage(unittest.TestCase):
+    """sonic 独有的能力必须在，缺一个就是漏了整块能力。"""
+
+    CORE = [
+        "collection", "bucket", "StoreItemPart", "KvStoreKey", "META_TO_VALUE",
+        "TERM_TO_IIDS", "OID_TO_IID", "IID_TO_OID", "IID_TO_TERMS", "xxhash",
+        "NoopU32HasherBuilder", "OID", "IID", "StoreTermHash", "Preprocessor",
+        "Token", "TokenKind", "停用词", "detect_lang_fast", "detect_lang_slow",
+        "UnicodeNormalization", "字节偏移", "FstStore", "pending",
+        "lookup_begins_", "lookup_typos_", "LexerRegexRange", "suggest_words",
+        "consolidate", "term_to_iids", "iid_to_terms", "get_new_iid",
+        "FstStorePool", "KvStorePool", "读写锁", "push", "pop", "assume_new",
+        "WriteBatch", "flush", "erase", "janitor", "tasker", "四段召回",
+        "alternates_try", "BM25", "IDF", "document_frequency", "scoring_matrix",
+        "IndexMap", "overall_score", "QUERY", "SUGGEST", "Sonic Channel",
+        "ChannelMode", "event_id", "Command::split", "DynamicConfigStore",
+        "Transport",
+    ]
+
+    def test_核心机制都被覆盖(self):
+        text = " ".join(f + c + " ".join(t + w for _, t, w in figs)
+                        for _, f, c, figs in _all())
+        for kw in self.CORE:
+            with self.subTest(kw=kw):
+                self.assertIn(kw, text, f"缺 sonic 核心机制：{kw}")
+
+    def test_核心关键词去重(self):
+        self.assertEqual(len(self.CORE), len(set(self.CORE)))
+
+
+class TestNoBleed(unittest.TestCase):
+    """他库专有词不许出现在清单文本里。"""
+
+    FORBIDDEN = [
+        "RaBitQ", "Panorama", "Cagra", "IndexHNSW", "VisitedTable", "MinimaxHeap",
+        "prune_headroom", "count_below", "neighbor_range", "num_panorama_levels",
+        "Milvus", "Weaviate", "Qdrant", "pgvector", "LevelDB", "MVCC", "VACUUM",
+        "pd_lower", "pd_upper", "RocksDB 的 translog", "Faiss", "hnswlib",
+        "倒排 chunk 的 WAND", "BlockMax WAND",
+    ]
+
+    def test_没有他库专属词(self):
+        text = " ".join(f + c + " ".join(t + w for _, t, w in figs)
+                        for _, f, c, figs in _all())
+        hit = [w for w in self.FORBIDDEN if w in text]
+        self.assertEqual(hit, [], f"这些是别的项目/机制的词，抄错了：{hit}")
+
+
+class TestRealSymbols(unittest.TestCase):
+    """清单里引用的 sonic 符号必须真实存在于源码。"""
+
+    ROOT = r"D:\opensource-repos\search\sonic"
+
+    SYMBOLS = [
+        "FstStore", "FstStorePending", "FstStorePool", "FstStoreId",
+        "lookup_begins_", "lookup_typos_", "push_word", "pop_word",
+        "suggest_words", "should_consolidate", "FstStorePathMode",
+        "FstStoreActionConfig", "WORD_LIMIT_LENGTH", "KvStore", "KvStorePool",
+        "KvStoreId", "KvStoreKey", "META_TO_VALUE", "TERM_TO_IIDS",
+        "OID_TO_IID", "IID_TO_OID", "IID_TO_TERMS", "StoreMetaKey",
+        "StoreObjectIid", "StoreObjectOid", "StoreTermHash", "StoreItemPart",
+        "get_new_iid", "get_term_to_iids", "add_term_to_iids", "get_oid_to_iid",
+        "set_oid_to_iid", "get_iid_to_oid", "get_iid_to_terms", "set_iid_to_terms",
+        "add_iid_to_terms", "batch_flush_bucket", "batch_erase_bucket",
+        "write_ahead_log", "NoopU32HasherBuilder", "XxHash32", "Preprocessor",
+        "PreprocessorOutput", "Token", "TokenKind", "TokenLexer", "detect_lang_fast",
+        "detect_lang_slow", "UniqueBy", "LexerRegexRange", "UnicodeNormalization",
+        "Executor", "last_assumed_new_oid", "DynamicConfigStore", "prefix_score",
+        "typo_score", "overall_score", "document_frequency", "bm25_lite_idf",
+        "merge_suggestions", "update_score", "scoring_matrix", "ChannelHandle",
+        "ChannelMode", "ChannelCommandSearch", "ChannelCommandIngest",
+        "ChannelCommandControl", "dispatch_query", "dispatch_suggest",
+        "dispatch_push", "dispatch_pop", "commit_pending_operation",
+        "generate_event_id", "SonicChannel", "Command", "Transport",
+        "QuerySearchLimit", "QuerySearchOffset", "backup", "restore", "janitor",
+        "consolidate", "compact", "flush", "lock_read_access", "lock_write_access",
+    ]
+
+    def test_符号列表去重(self):
+        self.assertEqual(len(self.SYMBOLS), len(set(self.SYMBOLS)))
+
+    @unittest.skipUnless(os.path.isdir(ROOT), "sonic 源码不在本机")
+    def test_符号能在源码里找到(self):
+        from pathlib import Path
+
+        cache = {"text": None}
+
+        def corpus():
+            if cache["text"] is None:
+                parts = []
+                for p in Path(self.ROOT).rglob("*"):
+                    if p.suffix not in (".rs",):
+                        continue
+                    try:
+                        parts.append(p.read_text(encoding="utf-8", errors="ignore"))
+                    except OSError:
+                        pass
+                cache["text"] = "\n".join(parts)
+            return cache["text"]
+
+        body = corpus()
+        self.assertGreater(len(body), 100_000, "扫到的源码太少，路径可能不对")
+        for sym in self.SYMBOLS:
+            with self.subTest(sym=sym):
+                self.assertIn(sym, body, f"符号 {sym} 在 sonic 源码里找不到")
+
+
+if __name__ == "__main__":
+    unittest.main()
