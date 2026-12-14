@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Fragment 追加分叉流程</title>
+<!-- viz: project=chroma feature=fragment-seqno
+     source: rust/wal3/src/interfaces/s3/manifest_manager.rs#assign_timestamp
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次追加从占号到发布：编号两条路径在哪分叉、争用在哪重试</h2>
+<div class="sub">按「下一步」跟着高亮走完一次追加。橙色菱形是判定点，绿色终点是成功发布，红色终点是三次争用后放弃。</div>
+<svg id="svg" viewBox="0 0 760 400" xmlns="http://www.w3.org/2000/svg"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>顺序是构造期属性</b>：<code>assign_timestamp</code> 在同一个 staging 锁里同时推进位点与编号，所以返回时二者已经同序。
+  发布时的 <code>required_fragment_start</code> 比较是最后一道兜底：占号到发布之间若有人插入位点，就走重试。</div>
+<script>
+var NODES=[
+  {id:"s",x:24,y:170,w:120,h:40,label:"append_batch",cls:"n-box"},
+  {id:"a",x:178,y:170,w:132,h:44,label:"assign_timestamp\n占号+位点",cls:"n-box"},
+  {id:"v",x:348,y:170,w:120,h:46,label:"successor()?\n编号耗尽?",cls:"n-dec"},
+  {id:"u",x:348,y:30,w:132,h:44,label:"Uuid 变体\n时间序生成",cls:"n-box"},
+  {id:"p",x:510,y:170,w:120,h:44,label:"upload_parquet\n生成路径",cls:"n-box"},
+  {id:"c",x:510,y:300,w:130,h:46,label:"required_start\n位点一致?",cls:"n-dec"},
+  {id:"ok",x:654,y:170,w:92,h:42,label:"发布成功",cls:"n-term"},
+  {id:"retry",x:654,y:300,w:92,h:42,label:"关 epoch\n重试×3",cls:"n-term"}
+];
+var EDGES=[
+  {from:"s",to:"a",lab:""},{from:"a",to:"v",lab:""},
+  {from:"v",to:"u",lab:"Uuid",curve:-30},{from:"v",to:"p",lab:"SeqNo",curve:0},
+  {from:"p",to:"c",lab:""},{from:"c",to:"ok",lab:"一致"},{from:"c",to:"retry",lab:"冲突"}
+];
+var STEPS=[
+  {nodes:["s","a"],edges:[0],title:"① 进入追加：先占号，不先上传",
+   body:"append_batch_internal 上传前先拿到位点对。assign_timestamp 在同一个 staging 锁里读 next_log_position 作为起点、按 record_count 推进位点、取 next_seq_no_to_assign 并 successor() 推进编号。三者共用一个临界区，不会出现位点推进而编号没推进的中间态。",
+   sym:"let (seq_no, position) = assign_timestamp(record_count)"},
+  {nodes:["a","v"],edges:[1],title:"② 判定编号是否耗尽",
+   body:"successor() 在 u64::MAX 时返回 None，assign_timestamp 于是返回 None，调用方停写。编号耗尽是硬边界，不会回绕。若位点已到 u64::MAX，同样拒绝。",
+   sym:"let Some(next_seq_no) = seq_no.successor() else { return None; }"},
+  {nodes:["v","p","u"],edges:[2,3],title:"③ 两条编号路径分叉",
+   body:"SeqNo 路径把编号写进清单并在发布时校验位点；Uuid 变体用 Uuid::now_v7() 生成，按字节近似时间序、不支持 successor()。一条日志只能选一种变体，混装会被 scrub_fragment_identifier_uniformity 拒绝。",
+   sym:"FragmentIdentifier::SeqNo(seq_no) | FragmentIdentifier::Uuid(uuid)"},
+  {nodes:["p","c"],edges:[4],title:"④ 上传后比对 required_fragment_start",
+   body:"publish_fragment 检查 required_fragment_start 是否等于占号时的 log_position。批管理器按位点把待上传工作分组（count_compatible_required_fragment_starts），所以一次上传里的批次位点一致；若比对失败说明占号期间有人插入，返回 LogContentionRetry。",
+   sym:"if required_fragment_start != *log_position { return Err(LogContentionRetry); }"},
+  {nodes:["c","ok","retry"],edges:[5,6],title:"⑤ 成功发布或关 epoch 重试",
+   body:"位点一致时构造 Fragment、push_work 进后台应用队列，apply_fragment 把 setsum/acc_bytes 累加并 push 片段，日志变为可查。位点冲突时 handle_errors_and_contention 关掉当前 epoch、重新打开 writer 重来，最多三次；三次都争用报 LogContentionFailure。",
+   sym:"handle_errors_and_contention → shutdown_epoch → ensure_open (×3)"}
+];
+var cur=0;
+function esc(s){return s.replace(/\n/g,"<br/>");}
+function nodeCenter(n){return{x:n.x+n.w/2,y:n.y+n.h/2};}
+function render(){
+  var svg=['<svg id="svg" viewBox="0 0 760 400" width="100%" height="400" xmlns="http://www.w3.org/2000/svg">'];
+  var s=STEPS[cur];
+  EDGES.forEach(function(e,i){
+    var a=NODES.filter(function(n){return n.id===e.from;})[0],b=NODES.filter(function(n){return n.id===e.to;})[0];
+    var ca=nodeCenter(a),cb=nodeCenter(b),hot=s.edges.indexOf(i)>=0;
+    var x1=a.x+a.w,x2=b.x,y=ca.y;
+    var d=e.curve?"M"+x1+","+y+" Q"+((x1+x2)/2)+","+(y+e.curve)+" "+x2+","+cb.y:"M"+x1+","+y+" L"+x2+","+cb.y;
+    svg.push('<path class="edge'+(hot?" hot":"")+'" d="'+d+'"></path>');
+    if(e.lab){var lx=e.curve?(x1+x2)/2:(x1+x2)/2,ly=e.curve?y+e.curve-6:y-6;
+      svg.push('<text class="edge-lab'+(hot?" yes":"")+'" x="'+lx+'" y="'+ly+'" text-anchor="middle">'+e.lab+'</text>');}
+  });
+  NODES.forEach(function(n){
+    var hot=s.nodes.indexOf(n.id)>=0, dim=!hot;
+    svg.push('<g class="'+(hot?"n-cur":"")+(dim?" n-dim":"")+'">');
+    if(n.cls==="n-dec"){
+      svg.push('<polygon points="'+(n.x+n.w/2)+','+n.y+' '+(n.x+n.w)+','+(n.y+n.h/2)+' '+(n.x+n.w/2)+','+(n.y+n.h)+' '+n.x+','+(n.y+n.h/2)+'" fill="#fdf3e7" stroke="#d9b98a" stroke-width="1.4"></polygon>');
+      svg.push('<text x="'+(n.x+n.w/2)+'" y="'+(n.y+n.h/2)+'" text-anchor="middle" dominant-baseline="middle" font-size="10.5" fill="#6b4f28">'+esc(n.label)+'</text>');
+    }else{
+      svg.push('<rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="'+(n.cls==="n-term"?14:6)+'" fill="'+(n.cls==="n-term"?"#dcebe4":"#eef4f2")+'" stroke="'+(n.cls==="n-term"?"#8fbfa8":"#b8ccc6")+'" stroke-width="1.4"></rect>');
+      svg.push('<text x="'+(n.x+n.w/2)+'" y="'+(n.y+n.h/2)+'" text-anchor="middle" dominant-baseline="middle" font-size="11" fill="#173d37">'+esc(n.label)+'</text>');
+    }
+    svg.push('</g>');
+  });
+  svg.push('</svg>');
+  document.getElementById("svg").outerHTML=svg.join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

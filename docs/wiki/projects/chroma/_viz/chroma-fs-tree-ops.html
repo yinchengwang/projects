@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FragmentIdentifier 遍历路径</title>
+<!-- viz: project=chroma feature=fragment-seqno
+     source: rust/wal3/src/lib.rs#parse_fragment_path
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+        --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:10.5px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:9.5px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>沿 FragmentIdentifier 结构逐层推进：一次编号到底走过哪些节点</h2>
+<div class="sub">按「下一步」看编号从分配、落进路径、落入清单到被读回解析，逐层访问过的节点。红色是当前命中的分支。</div>
+<svg viewBox="0 0 720 340" width="100%" height="340" xmlns="http://www.w3.org/2000/svg">
+  <g id="edges"></g><g id="boxes"></g>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>两条轴别混</b>：<code>FragmentSeqNo</code> 是编号（从 1 每次加一），<code>LogPosition.offset</code> 是位点（按记录数跳跃）。下图沿结构走的是编号这条轴；路径里 <code>FragmentSeqNo=0007</code> 写的是编号而非位点。</div>
+<script>
+var NODES=[
+ {id:"root",x:300,y:16,w:120,h:36,label:"FragmentIdentifier",sub:"枚举 · untagged"},
+ {id:"seq",x:80,y:90,w:150,h:42,label:"SeqNo(FragmentSeqNo)",sub:"u64 · successor"},
+ {id:"uuid",x:490,y:90,w:150,h:42,label:"Uuid(FragmentUuid)",sub:"UUIDv7 · 时间序"},
+ {id:"bucket",x:30,y:170,w:170,h:42,label:"bucket() → /4096",sub:"向下取整分桶"},
+ {id:"path",x:30,y:250,w:190,h:44,label:"FragmentSeqNo=...parquet",sub:"路径文件名"},
+ {id:"manifest",x:280,y:250,w:160,h:44,label:"Manifest.fragments",sub:"can_apply_fragment"},
+ {id:"reverse",x:500,y:170,w:190,h:44,label:"parse_fragment_path",sub:"从文件名反解编号"}
+];
+var EDGES=[
+ {from:"root",to:"seq"},{from:"root",to:"uuid"},
+ {from:"seq",to:"bucket"},{from:"bucket",to:"path"},
+ {from:"seq",to:"manifest"},{from:"path",to:"reverse"},{from:"reverse",to:"seq"}
+];
+var STEPS=[
+ {nodes:["root","seq"],edges:[0],cur:"seq",
+  title:"① 分配：选中 SeqNo 这条分支",
+  body:"assign_timestamp 返回 (SeqNo(7), LogPosition(41))。编号 7 进入 FragmentIdentifier::SeqNo 变体。这个变体按内层 u64 排序，支持 successor() 与范围 GC；Uuid 分支（红色未选）这次不走。",
+  sym:"FragmentIdentifier::SeqNo(FragmentSeqNo::from_u64(7))"},
+ {nodes:["seq","bucket","path"],edges:[2,3],cur:"bucket",
+  title:"② 落进路径：bucket() 决定目录前缀",
+  body:"bucket() 把 7 向下取整到 (7/4096)*4096 = 0，生成 log/Bucket=0000000000000000/FragmentSeqNo=0000000000000007.parquet。编号写进文件名的是十六进制，目录前缀是桶号。",
+  sym:"format!(\"Bucket={:016x}/FragmentSeqNo={:016x}.parquet\", bucket, seq_no)"},
+ {nodes:["seq","manifest"],edges:[4],cur:"manifest",
+  title:"③ 落入清单：can_apply_fragment 校验接续",
+  body:"publish_fragment 构造 Fragment { seq_no: SeqNo(7), start: 41, limit: 1041, .. }，can_apply_fragment 检查 7 是否等于 next_fragment_seq_no()。只有通过，apply_fragment 才把它 push 进 Manifest.fragments。",
+  sym:"Some(fragment.seq_no) == self.next_fragment_seq_no()"},
+ {nodes:["path","reverse","seq"],edges:[5,6],cur:"reverse",
+  title:"④ 读回解析：从文件名反解出同一个编号",
+  body:"排障时不打开 manifest 也能判断片段先后：parse_fragment_path 取 basename、去掉 .parquet、看前缀是 FragmentSeqNo= 还是 Uuid=，十六进制解析出 SeqNo(7)。路径、清单、解析三处的编号必须一致，否则就是数据不一致。",
+  sym:"u64::from_str_radix(number, 16).map(FragmentSeqNo::from_u64)"}
+];
+var cur=0;
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function edgePath(a,b){
+  var ca={x:a.x+a.w/2,y:a.y+a.h/2},cb={x:b.x+b.w/2,y:b.y+b.h/2};
+  var dy=cb.y-ca.y;
+  if(Math.abs(dy)>20){var y1=a.y+a.h,y2=b.y;return"M"+ca.x+","+y1+" L"+cb.x+","+y2;}
+  var x1=a.x+a.w,x2=b.x;return"M"+x1+","+ca.y+" L"+x2+","+cb.y;
+}
+function render(){
+  var s=STEPS[cur],eg=[],bx=[];
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from),b=nodeById(e.to),hot=s.edges.indexOf(i)>=0;
+    eg.push('<path class="edge'+(hot?' hot':'')+'" d="'+edgePath(a,b)+'"></path>');
+  });
+  NODES.forEach(function(n){
+    var done=s.nodes.indexOf(n.id)>=0, isCur=n.id===s.cur;
+    var cls=isCur?'box cur':(done?'box':'box');
+    bx.push('<g class="'+cls+'"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"></rect>');
+    bx.push('<text x="'+(n.x+n.w/2)+'" y="'+(n.y+16)+'" text-anchor="middle">'+n.label+'</text>');
+    bx.push('<text class="tag" x="'+(n.x+n.w/2)+'" y="'+(n.y+30)+'" text-anchor="middle">'+n.sub+'</text></g>');
+  });
+  document.getElementById("edges").innerHTML=eg.join("");
+  document.getElementById("boxes").innerHTML=bx.join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

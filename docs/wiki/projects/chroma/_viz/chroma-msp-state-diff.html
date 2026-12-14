@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>操作前后 Manifest 字段差异</title>
+<!-- viz: project=chroma feature=manifest-snapshot-pointer
+     source: rust/wal3/src/manifest.rs#apply_fragment
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+        --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-direction:column;gap:3px}
+  .byte{display:flex;align-items:center;gap:6px;min-height:26px;border:1px solid var(--cell-line);border-radius:5px;
+        background:#fff;padding:3px 7px;font:10.5px/1.4 Consolas,monospace;color:#3d5a55}
+  .byte .key{color:#728182;min-width:96px}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>apply_fragment / apply_snapshot 前后的 Manifest 字段差异</h2>
+<div class="sub">左右逐字段对齐：同一行是同一个字段，颜色标出被改写的、新增的、被移除的。读者一眼看出写入热路径改得多小、折叠时改得多大。</div>
+<div class="pair">
+  <div class="panel">
+    <h3>操作前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>操作后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>未变</span><span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw add"></i>新增</span><span><i class="sw del"></i>被移除/切走</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>两边字段逐行对齐</b>：这里比的是 Manifest 的八个字段，不是 parquet 的字节。
+  <code>apply_fragment</code> 只改三处且都是追加语义；<code>apply_snapshot</code> 用 <code>split_off</code> 切走片段前缀、追加一枚快照指针，改动面明显更大。</div>
+<script>
+var STEPS = [
+  { title:"apply_fragment #1：只动三处，全是加法与追加",
+    before:[{k:"setsum",v:"默认",c:""},{k:"collected",v:"默认",c:""},{k:"acc_bytes",v:"0",c:""},{k:"writer",v:"w1",c:""},{k:"fragments",v:"[]",c:""},{k:"snapshots",v:"[]",c:""},{k:"initial_offset",v:"None",c:""},{k:"initial_seq_no",v:"None",c:""}],
+    after:[{k:"setsum",v:"默认 + S1",c:"chg"},{k:"collected",v:"默认",c:""},{k:"acc_bytes",v:"0 + bytes1",c:"chg"},{k:"writer",v:"w1",c:""},{k:"fragments",v:"[#1 [1,5)]",c:"add"},{k:"snapshots",v:"[]",c:""},{k:"initial_offset",v:"None",c:""},{k:"initial_seq_no",v:"None",c:""}],
+    body:"setsum 做校验和累加，acc_bytes 用 saturating_add 防溢出，push 一个新片段。没有排序、没有连续性检查——那些留给 scrub。",
+    stat:"改动 3/8 字段 · 无 I/O · 片段向量 +1" },
+  { title:"apply_snapshot：前缀片段被一枚指针取代",
+    before:[{k:"setsum",v:"S1 + S2",c:""},{k:"collected",v:"默认",c:""},{k:"acc_bytes",v:"bytes1+bytes2",c:""},{k:"writer",v:"w1",c:""},{k:"fragments",v:"[#1,#2]",c:""},{k:"snapshots",v:"[]",c:""},{k:"initial_offset",v:"1",c:""},{k:"initial_seq_no",v:"BEGIN",c:""}],
+    after:[{k:"setsum",v:"不变（对账）",c:""},{k:"collected",v:"默认",c:""},{k:"acc_bytes",v:"不变",c:""},{k:"writer",v:"w1",c:""},{k:"fragments",v:"[#2]（留锚点）",c:"chg"},{k:"snapshots",v:"[S3 [1,5)]",c:"add"},{k:"initial_offset",v:"1",c:""},{k:"initial_seq_no",v:"BEGIN",c:""}],
+    body:"generate_snapshot 故意保留最大 seq_no 的片段 #2；apply_snapshot 先 scrub、逐位比对快照片段与前缀，再 split_off 切走，最后 push 一枚 SnapshotPointer。setsum 不变是因为指针的 setsum 恰等于被换片段的和。",
+    stat:"改动 2/8 字段 · split_off 一次切走前缀 · scrub 前后各一次" },
+  { title:"round_to_boundary：只读，字段一个都不变",
+    before:[{k:"定位位点",v:"offset=3",c:""},{k:"snapshots",v:"[S3 [1,5)]",c:""},{k:"fragments",v:"[#2 [5,9)]",c:""},{k:"命中",v:"S3",c:""},{k:"返回值",v:"S3.start = 1",c:""}],
+    after:[{k:"定位位点",v:"offset=3",c:""},{k:"snapshots",v:"[S3 [1,5)]",c:""},{k:"fragments",v:"[#2 [5,9)]",c:""},{k:"命中",v:"S3",c:""},{k:"返回值",v:"S3.start = 1",c:""}],
+    body:"round_to_boundary 把位点向下取整到快照或片段的 start，避免读取起点切在区间中间。它不写清单，只返回一个对齐后的 LogPosition；不命中任何区间且位点不等于 next_write_timestamp 时返回 None。",
+    stat:"改动 0/8 字段 · 纯读 · 返回对齐位点 1" }
+];
+var cur=0;
+function renderBytes(container,items){container.innerHTML=items.map(function(it){
+  return '<div class="byte'+(it.c?" "+it.c:"")+'"><span class="key">'+it.k+'</span><span>'+it.v+'</span></div>';}).join("");}
+function render(){
+  var s=STEPS[cur];
+  renderBytes(document.getElementById("before"),s.before);
+  renderBytes(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+(s.stat?'<div class="stat">'+s.stat+'</div>':"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>scan_from_manifest 实际轨迹</title>
+<!-- viz: project=chroma feature=logreader-scan-from-manifest
+     source: rust/wal3/src/reader.rs#scan_from_manifest
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;--skip:#eef1f0;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.visit{background:var(--vis);color:#14513f}
+  .tag.check{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.stop{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>scan_from_manifest 一次实际轨迹：走过的点与因 None 而跳过的点</h2>
+<div class="sub">按「下一步」逐行推进。绿色是实际访问并处理的点，橙色是判定点，灰色是被跳过的路径。</div>
+<table>
+  <thead><tr><th>步骤</th><th>操作</th><th>状态</th><th>covered_until</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>两条路径</b>：轨迹 A 的 from 落在片段内，`scan_from_manifest` 全程内存完成；轨迹 B 的 from 落在已折叠区间，两道检查任一失败就返回 <code>None</code>，跳过的快照展开交给 <code>scan_with_cache</code>。按「切换轨迹」对比。</div>
+<button type="button" id="toggle" style="margin-top:8px;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer">切换轨迹 A / B</button>
+<script>
+var TRACKS={
+ A:[
+  {op:"构造区间 [from, from+max_records)",tag:"visit",state:"[41,91)",cov:"—",title:"① 半开区间 [41, 91)",body:"from=41，max_records=50，上界 41+50=91。先检查 saturating_add 是否等于 u64::MAX——不等于，继续。全程半开区间：位点 91 不属于本次范围。",sym:"log_position_range = (from, from + max_records)"},
+  {op:"检查 start <= from 的片段存在?",tag:"check",state:"存在 [1,60)",cov:"—",title:"② 第一道检查：起点早于 from",body:"片段 [1,60) 的 start=1 <= 41，通过。若没有任何片段起点早于 41，说明 41 落在已折叠区间，纯内存查不到，会直接返回 None。",sym:"if !fragments.iter().any(|f| f.start <= from) { return None; }"},
+  {op:"检查 limit >= upper 的片段存在?",tag:"check",state:"存在 [60,120)",cov:"—",title:"③ 第二道检查：终点晚于上界",body:"片段 [60,120) 的 limit=120 >= 91，通过。若没有片段延申到 91，说明这份 manifest 太旧，请求超出已提交日志，同样返回 None。",sym:"if !fragments.iter().any(|f| f.limit >= upper) { return None; }"},
+  {op:"筛重叠片段 + 排序 + 验证连续",tag:"visit",state:"[1,60)、[60,120)",cov:"120",title:"④ 逐段验证连续性",body:"ranges_overlap 筛出两段，按 start 排序。covered_until 从 41 出发：[1,60) 推进到 60，[60,120) 推进到 120。每段 start 都不大于当前 covered_until，无空洞；120 >= 91，覆盖完成。",sym:"if fragment.start > covered_until { return None; }"},
+  {op:"post_process_fragments 三维截断",tag:"stop",state:"返回 2 段 · short_read=false",cov:"120",title:"⑤ 截断并返回",body:"max_files=51 时 2 段不触顶；max_records=50 时末段 start=60，60-41=19 <= 50，不 pop；max_bytes=None 跳过。short_read 保持 false，调用方解析后按位点过滤出 41..90 的 50 条。",sym:"post_process_fragments(fragments, from, limits, &mut short_read)"}
+ ],
+ B:[
+  {op:"构造区间 [from, from+max_records)",tag:"visit",state:"[3,53)",cov:"—",title:"① 半开区间 [3, 53)",body:"from=3，max_records=50，上界 53。这次起点落在已被折叠进快照的旧区间。",sym:"log_position_range = (3, 53)"},
+  {op:"检查 start <= from 的片段存在?",tag:"check",state:"无 —— 返回 None",cov:"—",title:"② 第一道检查失败",body:"manifest 的 fragments 里最早片段的 start 也大于 3，没有起点早于 3 的片段。含义：位点 3 的数据已被折叠进快照，内存里只有 SnapshotPointer 没有实际片段。",sym:"return None  // 换路径信号"},
+  {op:"scan_with_cache 展开快照树",tag:"skip",state:"加载快照 S3",cov:"—",title:"③ 跳过的快照展开路径",body:"scan_from_manifest 到此为止，不碰 I/O。调用方转去 scan_with_cache：它筛出重叠的 snapshots，逐层 snapshot_load（先查 SnapshotCache），把快照里的 fragments 追加进结果集，直到没有待展开的快照。",sym:"while !snapshots.is_empty() { try_join_all(...); }"},
+  {op:"展开后 retain + 排序",tag:"visit",state:"得到实际片段",cov:"—",title:"④ 回到片段列表",body:"展开完成后 fragments.retain(|f| f.limit > from) 去掉终点不晚于 3 的片段，按 start 排序，得到真正覆盖位点 3 的片段。",sym:"fragments.retain(|f| f.limit > from); fragments.sort_by_key(...)"},
+  {op:"post_process_fragments 三维截断",tag:"stop",state:"返回片段 · short_read 视上限而定",cov:"—",title:"⑤ 同一段截断逻辑",body:"无论来自内存快路径还是快照展开，最后都汇入同一个 post_process_fragments。这条共用让截断语义只有一处实现。",sym:"post_process_fragments(..., &mut short_read)"}
+ ]
+};
+var which="A",cur=0;
+function render(){
+  var rows=TRACKS[which];
+  document.getElementById("rows").innerHTML=rows.map(function(r,i){
+    var cls=i<cur?"step-done":(i===cur?"step-now":"");
+    return '<tr class="'+cls+'"><td class="num">'+(i+1)+'</td><td>'+r.op+'</td><td><span class="tag '+r.tag+'">'+r.state+'</span></td><td class="num">'+r.cov+'</td></tr>';
+  }).join("");
+  var s=rows[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=rows.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===rows.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<TRACKS[which].length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("toggle").addEventListener("click",function(){which=which==="A"?"B":"A";cur=0;render();});
+render();
+window.__viz={tracks:TRACKS,set:function(i){cur=Math.max(0,Math.min(TRACKS[which].length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

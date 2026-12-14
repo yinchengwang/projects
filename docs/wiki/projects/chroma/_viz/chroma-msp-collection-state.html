@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Manifest 此刻的集合状态</title>
+<!-- viz: project=chroma feature=manifest-snapshot-pointer
+     source: rust/wal3/src/manifest.rs#apply_snapshot
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--snap:#f2dcc4;--snapline:#c89860;
+        --best:#176b55;--hot:#d0604f;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap;min-height:44px}
+  .slot{width:74px;height:44px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.snap{background:var(--snap);border-color:var(--snapline)}
+  .slot.snap .id{color:#8a5a20}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot .tag{position:absolute;bottom:1px;font-size:7px;color:#a0b0ad}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Manifest 此刻的集合状态：fragments 与 snapshots 两个向量里实际装着什么</h2>
+<div class="sub">走一遍「空清单 → 两次追加 → 折叠快照 → 继续追加」，看两个向量和位点区间怎么变。绿色是片段，橙色是快照指针。</div>
+<div class="panel">
+  <div class="hd"><b>snapshots</b><span>Vec&lt;SnapshotPointer&gt; · 已折叠的历史区间</span></div>
+  <div class="slots" id="snaps"></div>
+  <div class="meter" id="snapMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>fragments</b><span>Vec&lt;Fragment&gt; · 尚未折叠的最近片段</span></div>
+  <div class="slots" id="frags"></div>
+  <div class="meter" id="fragMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>注意第 3 步</b>：<code>generate_snapshot</code> 折叠片段时故意保留最大 seq_no 的那个作为编号锚点，
+  否则低流量日志会把所有片段折进快照，编号归零把 manifest manager 卡住。<code>apply_snapshot</code> 用 <code>split_off</code> 切走前缀，再挂上一个指针。</div>
+<script>
+var STEPS = [
+  { title:"① new_empty：清单刚初始化",
+    snaps:[], frags:[],
+    body:"new_empty(writer) 把 setsum/collected 置默认、acc_bytes 置零、两个向量清空、两个 Option 置 None。next_write_timestamp 这时回退到 initial_offset 或从 offset 1 开始。",
+    sym:"Manifest::new_empty(writer)", hotS:[], hotF:[] },
+  { title:"② apply_fragment 两次：两个片段首尾相接",
+    snaps:[], frags:[{id:"#1",r:"[1,5)"},{id:"#2",r:"[5,9)"}],
+    body:"每次 apply_fragment 只做三件事：setsum 加 fragment.setsum、acc_bytes 用 saturating_add 加字节数、push 片段。它不排序也不验连续性——scrub 才检查相邻片段的 limit 等于下一段的 start。",
+    sym:"self.setsum += fragment.setsum; self.acc_bytes = self.acc_bytes.saturating_add(fragment.num_bytes); self.fragments.push(fragment);", hotS:[], hotF:[0,1] },
+  { title:"③ apply_snapshot：前缀片段换成一枚指针",
+    snaps:[{id:"S3",r:"[1,5)"}], frags:[{id:"#2",r:"[5,9)"}],
+    body:"generate_snapshot 想折叠前两个片段，但必须保留最大 seq_no 的 #2 当锚点，于是只有达到阈值的部分进快照。快照落盘后 apply_snapshot 先 scrub、逐位比对前缀，再 split_off 切走，最后 push 一个 SnapshotPointer。",
+    sym:"self.fragments = self.fragments.split_off(snapshot.fragments.len()); self.snapshots.push(SnapshotPointer { .. });", hotS:[0], hotF:[0] },
+  { title:"④ apply_fragment #3：位点轴继续向右延伸",
+    snaps:[{id:"S3",r:"[1,5)"}], frags:[{id:"#2",r:"[5,9)"},{id:"#3",r:"[9,13)"}],
+    body:"继续写入 #3 覆盖 [9,13)。scrub 会校验最后一个快照的 limit(5) 等于第一个片段的 start(5)，位点轴没有空洞。读位点 3 时 contains_position 只看 fragments 会返回假，scan_from_manifest 返回 None 让读方展开快照；读位点 10 则直接命中 #3。",
+    sym:"contains_position → scan_from_manifest | scan_with_cache", hotS:[], hotF:[1] }
+];
+var cur = 0;
+function renderSlots(el, items, hot, cls, tag, emptyText){
+  var html="";
+  for(var i=0;i<Math.max(items.length,1);i++){
+    var it=items[i], c="slot"+(it?" "+cls:" empty");
+    if(it&&hot.indexOf(i)>=0)c+=" hot";
+    html+='<div class="'+c+'">'+(it?'<span class="id">'+it.id+'</span><span>'+it.r+'</span><span class="tag">'+tag+'</span>':'<span>'+emptyText+'</span>')+'</div>';
+  }
+  el.innerHTML=html;
+}
+function render(){
+  var s=STEPS[cur];
+  renderSlots(document.getElementById("snaps"),s.snaps,s.hotS,"snap","ptr","空");
+  renderSlots(document.getElementById("frags"),s.frags,s.hotF,"","frag","空");
+  document.getElementById("snapMeter").textContent="snapshots："+s.snaps.length+" 条 · 下限 start = "+(s.snaps.length?s.snaps[0].r:"—");
+  document.getElementById("fragMeter").textContent="fragments："+s.frags.length+" 条 · next_write = "+(s.frags.length?s.frags[s.frags.length-1].r:"—");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
