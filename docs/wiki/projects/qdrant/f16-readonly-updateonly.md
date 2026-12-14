@@ -81,6 +81,16 @@ id_tracker 的增量排出是不可重放的：一旦 `live_reload` 把它从 tr
 
 `ReadOnlySegment::open` 接收 fs、路径、uuid、`deferred_internal_id`、`load_profile`，内部 `build_cached_fs` 建缓存文件系统，再 `schedule_open_with_cached_fs` 异步打开各组件。`open_gated` 多一个 `DeleteGating` 参数：立即放行删除或按水位 held 住删除。这个开关服务于 follower 场景——leader 刷下去的写已经可见，但删除要等水位确认后才能放行，避免读到「新数据已到、旧数据刚被删掉」的中间态。
 
+### 两态字段的一一对照
+
+把 `Segment` 与 `ReadOnlySegment` 的字段并排看，会更清楚「镜像」二字的含义。可追加段持 `Arc<AtomicRefCell<IdTrackerEnum>>` 与 `Arc<AtomicRefCell<StructPayloadIndex>>`；只读段持 `Arc<AtomicRefCell<ReadOnlyIdTrackerEnum<S>>>` 与 `Arc<AtomicRefCell<ReadOnlyStructPayloadIndex<S>>>`。`vector_data` 一侧分别是 `VectorData`（`VectorIndexEnum` + `VectorStorageEnum` + `Option<QuantizedVectors>`）与 `ReadOnlyVectorData`（`VectorIndexReadEnum<S>` + `VectorStorageReadEnum<S>` + `Option<ReadOnlyQuantizedVectors<S>>`）。字段名一一对应，只是每个组件被换成 Read 形态的对应物。
+
+正因为字段名与职责镜像，`SegmentReadView` 才能用泛型同时服务两侧：它只看 `IdTrackerRead`、`PayloadIndexRead`、`PayloadStorageRead`、`VectorDataRead` 这些 trait 约束，不看具体类型。代价是读视图要写成泛型、约束多个 trait；收益是查询逻辑只有一份，不会因段类型不同产生结果分歧。
+
+### 刷新过程中的三个水位
+
+只读段刷新牵涉三个不同的「进度」，容易混。`max_committed_id` 来自 `probe_committed`，表示 leader 在磁盘上已提交的映射上限；`pending_reload` 里的删除与插入列表表示已消费但还没扇出完的增量；`waterline` 是 shard 层传入的持久化水位，决定删除门控能放到哪。三者分工不同：第一个用来探测「有没有变化」，第二个用来保证失败可重放，第三个用来决定删除可见性。把任何一个当成另外两个，都会在 follower 追赶时出现「数据到了但删早了」或「增量丢了却以为同步完」的错误。
+
 ## 怎么实现的
 
 ### 第一步：只读段从同一组文件打开
@@ -134,6 +144,10 @@ update-only 侧先跑 `LookupSegment` 读相位定位点，再按 `WriterIdTrack
 第 4 到第 5 步之间是关键窗口：组件已经看到新数据，但 `publish_staged` 还没调用，读者仍看到旧集合。这个「先扇出、后发布」的顺序保证读者永远不会到达一个组件还服务不了的行号。
 
 第 6 步的不同在于它换的不是增量而是整段。leader 把优化后的段写成一个新目录、更新清单；follower 的 reload 逐段比对清单，新段表现为「清单里有、holder 里没有」→ 加载并插入，旧段表现为「holder 里有、清单里没有」→ 移除。整个过程由 `live_reload_lock` 串行化，每次 swap 原子完成，读者要么看到旧段、要么看到新段，不会看到半装配状态。
+
+两个方向的变化在一次 reload 里可以同时发生：某个段只是文件尾部追加了新行（走增量扇出），另一个段被整个替换成优化后的新目录（走清单 swap）。`live_reload_impl` 把这两类变化放在同一把锁下处理，所以读者不会观察到「一个段更新了、另一个段还没更新」的撕裂状态——整批 reload 要么全部完成、要么保留当前状态下次继续。
+
+再往写相位看一次批次的生命周期：`LookupSegment` 先定位点，从 `WriterIdTrackerState` 得到该段是 `Appendable` 还是 `DeleteOnly`；前者开 `AppendableSegment` 分配新行号，后者开 `DeleteOnlySegment` 只打墓碑。批次结束两个写段都被丢弃，底层 append-only 组件不跨调用保留——这意味着下次更新又要重新走一遍读相位。用「每批次重新定位」换掉了「长期持有可变写句柄」的一致性负担。
 
 ## 关键取舍
 
