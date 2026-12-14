@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>k-means 每轮推进</title>
+<!-- viz: project=faiss feature=clustering-kmeans-train
+     source: faiss/Clustering.cpp#train_impl
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}.seg.data{background:var(--data)}.seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);color:#7a3a2c;font-weight:700}
+  .markers{display:flex;margin-top:6px}.markers div{flex:1;font-size:9px;color:#8a9a98;text-align:center;font-family:Consolas,monospace}
+  .stats{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:7px 11px;min-width:92px}
+  .card b{display:block;font-size:11.5px;color:#123f39}.card span{font-size:9.5px;color:#8a9a98}
+  .controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>Lloyd 迭代：分配 → 误差 → 均值 → 空簇 → 重装</h2>
+<div class="sub">d=2、k=2、n=6。点击「下一步」逐轮推进，看中心与统计怎么变。</div>
+<div class="track" id="track"></div>
+<div class="markers"><div>c0 = (x,y)</div><div>c1 = (x,y)</div><div>hassign[0] / [1]</div></div>
+<div class="stats" id="stats"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"初始化：随机抽两个中心",body:"init_method=RANDOM 从训练集里随机抽 k 个点当初始中心。c0、c1 被装进分配索引，供第一轮 search 使用。此刻还没有迭代统计。",sym:"centroids.resize(d * k); rand_perm(...)",c0:"(0,0)",c1:"(3,3)",ha:"— / —",obj:"—",nsplit:"—",hot:0},
+ {title:"第 0 轮：按最近中心分组",body:"index.search 把 6 个点各分给最近中心。点 0,1,2 归 c0，点 3,4,5 归 c1，hassign=[3,3]。dis 累加得 obj=18。",sym:"index.search(nx, x, 1, dis, assign); obj += dis[j]",c0:"(0,0)",c1:"(3,3)",ha:"3 / 3",obj:"18.0",nsplit:"0",hot:0},
+ {title:"第 0 轮：重算均值",body:"compute_centroids 用每组样本均值更新中心：c0→(1,1)，c1→(4,4)。新中心 post_process 后重新装进索引。",sym:"compute_centroids(...) → c[j] /= hassign[ci]",c0:"(1,1)",c1:"(4,4)",ha:"3 / 3",obj:"18.0",nsplit:"0",hot:1},
+ {title:"第 1 轮：分布开始倾斜",body:"新中心下点 2 更靠近 c1，分组变成 c0 拿 2 个、c1 拿 4 个，hassign=[2,4]，obj 降到 12.5。中心按均值再算一次。",sym:"imbalance_factor(nx, k, assign)",c0:"(0.5,0.5)",c1:"(3.75,3.75)",ha:"2 / 4",obj:"12.5",nsplit:"0",hot:2},
+ {title:"第 2 轮：c0 空了，split_clusters 重激活",body:"c0 一个点都没分到，hassign=[0,6]。compute_centroids 跳过它，split_clusters 从 c1 复制中心并加 ±EPS 扰动，把 c1 的计数平分。nsplit=1 —— 空簇被救活，不会变成永久空洞。",sym:"split_clusters(...) → nsplit++",c0:"≈c1 微扰",c1:"(3.75,3.75)",ha:"0→3 / 6→3",obj:"11.0",nsplit:"1",hot:3}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur], h='';
+ var segs=[['分配',s.hot===0],['误差',s.hot===0],['均值',s.hot===1],['空簇',s.hot===3],['重装',s.hot===1]];
+ segs.forEach(function(x,i){h+='<div class="seg '+(x[1]?'head hot':'slot')+'"><span class="lbl">'+x[0]+'</span><span class="num">step '+(i+1)+'</span></div>';});
+ document.getElementById('track').innerHTML=h;
+ document.getElementById('stats').innerHTML=
+  '<div class="card"><b>'+s.c0+'</b><span>中心 c0</span></div>'+
+  '<div class="card"><b>'+s.c1+'</b><span>中心 c1</span></div>'+
+  '<div class="card"><b>'+s.ha+'</b><span>hassign</span></div>'+
+  '<div class="card"><b>'+s.obj+'</b><span>obj</span></div>'+
+  '<div class="card"><b>'+s.nsplit+'</b><span>nsplit</span></div>';
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;
+ document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;
+ document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

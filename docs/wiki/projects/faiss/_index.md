@@ -62,6 +62,12 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f07-id-selector-mask.md`](f07-id-selector-mask.md) —— IDSelector 掩码在搜索期过滤候选：进堆前放行/拦截、选择器代价矩阵、删除时 DirectMap 两种模式的成本差异
 
+- **v2 新增**：[`f08-ivf-inverted-direct-map.md`](f08-ivf-inverted-direct-map.md) —— IndexIVF 倒排分段存储与 DirectMap 反向定位：按中心分桶只扫少数列表、id→(list_no,offset) 两级跳转、映射开关下的删除代价差异
+
+- **v2 新增**：[`f09-clustering-kmeans-train.md`](f09-clustering-kmeans-train.md) —— Clustering k-means 训练内核：以 Index 为分配器的 Lloyd 迭代、空簇 split_clusters 重激活、收敛早停与 nredo 取最优
+
+- **v2 新增**：[`f10-ivf-two-stage-train.md`](f10-ivf-two-stage-train.md) —— IVF 训两段：train_q1 先学粗中心，train_encoder 再学残差细码本，类型与维度前置拒绝分支
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

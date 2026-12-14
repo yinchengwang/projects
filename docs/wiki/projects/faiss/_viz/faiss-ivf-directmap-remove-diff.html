@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>直接映射开关下的删除代价</title>
+<!-- viz: project=faiss feature=ivf-inverted-direct-map
+     source: faiss/invlists/DirectMap.cpp#remove_ids
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--del:#d0604f;--keep:#c3e3d6;--moved:#fdf3e7;--hot:#d98b3f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:flex;gap:10px;flex-wrap:wrap}
+  .col{flex:1;min-width:320px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .col h3{font-size:12px;margin:0 0 4px;color:#123f39}
+  .col .meta{font-size:10.5px;color:var(--muted);margin-bottom:8px}
+  .bucket{display:flex;gap:4px;margin:6px 0;flex-wrap:wrap}
+  .slot{width:40px;height:38px;border:1px solid #c9dcd6;border-radius:4px;background:var(--keep);display:flex;align-items:center;justify-content:center;font:11px Consolas,monospace;color:#14513f}
+  .slot.del{background:#f8e3dd;border-color:var(--del);color:#8a3a28;text-decoration:line-through}
+  .slot.moved{background:var(--moved);border-color:var(--hot);color:#7a5a2a;font-weight:700}
+  .slot.empty{background:#fff;color:#c0ccc9;border-style:dashed}
+  .legend{display:flex;gap:12px;margin-top:8px;font-size:10px;color:#8a9a98;flex-wrap:wrap}.legend b{color:#5d716e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:64px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>remove_ids：全表扫 vs 定点删除</h2>
+<div class="sub">目标：删掉 id = 101。左为 NoMap 逐桶穷举，右为 Hashtable 按 id 直接定位。两者都用「末尾元素搬到空位 + 桶收缩」。</div>
+<div class="cols">
+  <div class="col">
+    <h3>type == NoMap（默认）</h3>
+    <div class="meta">代价 O(所有倒排条目) · 各桶 omp 并行扫描 · resize 串行</div>
+    <div class="bucket" id="nomap"></div>
+  </div>
+  <div class="col">
+    <h3>type == Hashtable（需 IDSelectorArray）</h3>
+    <div class="meta">代价 O(被删数) · 按 id 查表定位 · 同步更新哈希</div>
+    <div class="bucket" id="hash"></div>
+  </div>
+</div>
+<div class="legend"><b>图例</b>：绿=保留 · 红删除线=待删 · 黄=末尾元素搬来的位置 · 虚线=已收缩的尾部</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"初始：桶内有三条向量",body:"桶 1 依次存放 id 100、101、102，对应码 A/B/C。NoMap 没有任何反向表，Hashtable 里记录着 id→LO 的映射。目标是把 101 删掉。",sym:"sel = IDSelectorArray({101})",phase:0},
+ {title:"NoMap：逐条比对 id",body:"NoMap 走交换-压缩循环：用 ScopedIds 拿到桶内 id 数组，j 从 0 扫到桶尾。先看 100（保留，j++），再看 101（命中），此时把桶内最后一个元素 id=102 搬到位置 1，桶长从 3 减到 2，j 不增。",sym:"if (sel.is_member(idsi[j])) { update_entry(i,j,last); l--; }",phase:1},
+ {title:"NoMap：桶收缩，映射无从谈起",body:"循环结束后 NoMap 串行调用 resize 把桶长收缩到 2。注意 102 从位置 2 搬到了位置 1 —— 它的 offset 变了。NoMap 模式下没有映射要更新，所以无所谓；但如果此时开着 Array 映射，这个偏移变化不会被同步。",sym:"invlists->resize(i, list_size(i) - toremove[i]);",phase:2},
+ {title:"Hashtable：按 id 直达并按同样规则搬移",body:"Hashtable 模式直接 hashtable.find(101) 得到 LO，拆出 (list_no=1, offset=1)。它同样把末尾元素 102 搬到位置 1，但额外执行 hashtable[102] = lo_build(1,1)，让反向表跟上偏移变化。代价只与被删数有关。",sym:"hashtable[last_id] = lo_build(list_no, offset);",phase:3}
+];
+function slot(txt,cls){return '<div class="slot '+cls+'">'+txt+'</div>';}
+function render(){
+ var s=STEPS[cur], nm='', ht='';
+ var nmIds=['100','101','102'], htIds=['100','101','102'];
+ if(s.phase>=1){nmIds=['100','102',null];}
+ if(s.phase>=2){nmIds=['100','102'];}
+ if(s.phase>=3){htIds=['100','102'];}
+ nmIds.forEach(function(x,i){if(x===null){nm+=slot('·','empty');}else if(s.phase===1&&i===1){nm+=slot(x,'del');}else if(s.phase>=1&&i===1&&x==='102'){nm+=slot(x,'moved');}else{nm+=slot(x,'');}});
+ htIds.forEach(function(x,i){if(s.phase===3&&i===1){ht+=slot(x,'moved');}else if(s.phase===2&&i===1){ht+=slot(x,'del');}else{ht+=slot(x,'');}});
+ document.getElementById('nomap').innerHTML=nm;
+ document.getElementById('hash').innerHTML=ht;
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;
+ document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;
+ document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

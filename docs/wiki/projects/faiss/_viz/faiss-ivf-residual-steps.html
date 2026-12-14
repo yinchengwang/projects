@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条向量从聚类分配到残差编码</title>
+<!-- viz: project=faiss feature=ivf-two-stage-train
+     source: faiss/Index.cpp#compute_residual
+     kind: step-machine
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s,background .18s;overflow:hidden;padding:0 2px;text-align:center}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}.seg.data{background:var(--data)}.seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);color:#7a3a2c;font-weight:700}
+  .vec{display:flex;gap:2px;margin-top:8px;align-items:center}
+  .vec .lbl{font-size:10px;color:#5d716e;width:78px;font-family:Consolas,monospace}
+  .vcell{width:36px;height:32px;border:1px solid #c9dcd6;border-radius:4px;background:var(--free);display:flex;align-items:center;justify-content:center;font:10px Consolas,monospace;color:#2c4a44}
+  .vcell.res{background:var(--data)}.vcell.cent{background:var(--slot)}.vcell.hot{background:var(--hot);color:#7a3a2c;font-weight:700}
+  .controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>训练一条向量：找中心 → 减中心 → 编码残差</h2>
+<div class="sub">d=4，演示向量 x 在粗中心 c 所在桶里。解码时走反向：残差码 + c = 重建向量。</div>
+<div class="track" id="track"></div>
+<div class="vec"><span class="lbl">x 原向量</span><span class="vcell">5</span><span class="vcell">3</span><span class="vcell">8</span><span class="vcell">1</span></div>
+<div class="vec" id="row-c"><span class="lbl">c 粗中心</span></div>
+<div class="vec" id="row-r"><span class="lbl">r = x−c</span></div>
+<div class="vec" id="row-code"><span class="lbl">编码码字</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var X=[5,3,8,1], C=[2,1,3,2], R=[3,2,5,-1];
+var STEPS=[
+ {title:"第 1 步：粗量化器分配桶号",body:"quantizer->assign 给 x 算出最近中心号 key。这里 x 被分到中心 c=(2,1,3,2) 所在的桶。粗量化器此时已经训好，装了 nlist 个中心。",sym:"quantizer->assign(1, x, &key);",hot:0},
+ {title:"第 2 步：reconstruct 得中心，逐维相减",body:"compute_residual 先 reconstruct(key, c) 把中心取回，再 r[j] = x[j] - c[j]。粗量化器必须支持 reconstruct —— 这一步不是直接查中心表，而是走通用接口。",sym:"residual[j] = x[j] - residual[j];",hot:1},
+ {title:"第 3 步：细编码器编码残差",body:"pq.compute_codes(r, code, 1) 把残差 r 切成 M 段，每段在对应子码本里找最近子中心，输出定长码。码本学的是残差而不是 x —— 这就是 by_residual 的语义。",sym:"pq.compute_codes(residuals, codes, n);",hot:2},
+ {title:"第 4 步：解码时把中心加回去",body:"查询命中这个桶后，pq.decode 先把码解回残差 r，再 quantizer->reconstruct(key, c) 取回同一中心，逐维相加得到重建向量。编码与解码用同一对中心，闭环成立。",sym:"xi[j] += centroid[j];",hot:3}
+];
+var cur=0;
+function cells(vals,cls,hotIdx){return vals.map(function(v,i){return '<span class="vcell '+cls+(hotIdx===i?' hot':'')+'">'+v+'</span>';}).join('');}
+function render(){
+ var s=STEPS[cur],segs=[['分配',0],['减中心',1],['编码残差',2],['解码回加',3]],h='';
+ segs.forEach(function(x,i){h+='<div class="seg '+(i===s.hot?'head hot':'slot')+'"><span class="lbl">'+x[0]+'</span><span class="num">step '+(i+1)+'</span></div>';});
+ document.getElementById('track').innerHTML=h;
+ document.getElementById('row-c').innerHTML=cells(C,'cent',cur>=1?0:-1);
+ document.getElementById('row-r').innerHTML=cells(R,'res',cur===2?2:(cur===3?2:-1));
+ document.getElementById('row-code').innerHTML=(cur>=2)?cells(['c0','c1','c2','c3'],'res',cur===3?2:-1):'';
+ document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+ document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

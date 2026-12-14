@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ArrayInvertedLists 按列表分段布局</title>
+<!-- viz: project=faiss feature=ivf-inverted-direct-map
+     source: faiss/invlists/InvertedLists.cpp#add_entries
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--b0:#c3e3d6;--b1:#a8d5c3;--b2:#8cc7b0;--idx:#fdf3e7;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;min-height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff;align-items:stretch}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap;min-height:34px}
+  .cell.b0{background:var(--b0)}.cell.b1{background:var(--b1)}.cell.b2{background:var(--b2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:#f0f4f2;color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:8px;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>ArrayInvertedLists：三个桶各占一段连续内存</h2>
+<div class="sub">nlist=3，code_size=1。ids 数组与 codes 数组一一对应；点击「下一步」看三条向量依次落入桶 0 / 桶 1。</div>
+
+<div class="row">
+  <div class="lbl">ids[list_no] —— 每个桶的外部 id（下标就是桶内 offset）</div>
+  <div class="strip" id="ids"></div>
+</div>
+<div class="row">
+  <div class="lbl">codes[list_no] —— 同一桶的压缩码，与 ids 完全对齐</div>
+  <div class="strip" id="codes"></div>
+</div>
+<div class="row">
+  <div class="lbl">list_no 边界偏移 —— 桶 0/1/2 各自的起始</div>
+  <div class="strip" id="offsets"></div>
+</div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：offset 是<b>桶内</b>下标，不是全局下标。<code>add_entries</code> 取 <code>o = ids[list_no].size()</code> 作为起点，resize 后 memcpy，再返回 o —— 这个值正是 DirectMap 要登记的 LO 的低 32 位。</div>
+
+<script>
+var BUCKETS = [
+  { ids: [10, 13], codes: [0x3a, 0x7c] },
+  { ids: [11], codes: [0x9e] },
+  { ids: [12, 14], codes: [0x21, 0x55] }
+];
+var STEPS = [
+  { title: "构造：nlist=3 个空桶", body: "ArrayInvertedLists 持有两个长度为 nlist 的数组：codes 与 ids。此刻三个桶的 ids 与 codes 都是空的，没有任何条目。code_size=1 表示每条向量被压成 1 字节。", sym: "InvertedLists(nlist=3, code_size=1)", hot: [], added: [] },
+  { title: "add x0 → 桶 0，offset=0", body: "quantizer->assign 把 x0 分到桶 0。add_entries 取桶 0 当前长度 0 作为起始偏移 o，把 id=10 追加进 ids[0]、码 0x3a 追加进 codes[0]，返回 o=0。", sym: "o = ids[0].size() = 0; return o;", hot: [0, 0], added: [0, 0] },
+  { title: "add x1、x2 → 桶 1 与桶 2", body: "x1 落入桶 1 的 offset 0，x2 落入桶 2 的 offset 0。三个桶各自独立增长，彼此的偏移互不影响 —— 这就是「按列表分段」与「一个大数组里切偏移」的区别。", sym: "ids[1]=[11], ids[2]=[12]", hot: [1, 2], added: [1, 2] },
+  { title: "再 add → 桶 0、桶 2 各追加一条", body: "桶 0 追加 id=13 到 offset 1，桶 2 追加 id=14 到 offset 1。查询时若 nprobe 只探中桶 1，就只扫 ids[1]/codes[1] 的那一条记录，桶 0 与桶 2 完全不读。", sym: "scan only lists in top-nprobe", hot: [0, 2], added: [0, 2] }
+];
+var COUNTS = [[0,0],[1,0],[1,1],[2,2]];
+var cur = 0;
+function cell(txt, cls, hot){ return '<div class="cell ' + cls + (hot?' hot':'') + '">' + txt + '</div>'; }
+function render(){
+  var counts = COUNTS[cur], s = STEPS[cur], idsHtml = '', codesHtml = '', offHtml = '';
+  for (var b=0;b<3;b++){
+    var n = counts[b], hotB = s.hot.indexOf(b)>=0;
+    for (var j=0;j<n;j++){
+      idsHtml += cell(String(BUCKETS[b].ids[j]), 'b'+b, hotB && s.added.indexOf(b)>=0 && j===n-1);
+      codesHtml += cell('0x'+BUCKETS[b].codes[j].toString(16).toUpperCase(), 'b'+b, hotB && s.added.indexOf(b)>=0 && j===n-1);
+    }
+    if (n===0){ idsHtml += cell('—','empty',false); codesHtml += cell('—','empty',false); }
+    offHtml += cell('L'+b,'idx',hotB);
+  }
+  document.getElementById('ids').innerHTML = idsHtml;
+  document.getElementById('codes').innerHTML = codesHtml;
+  document.getElementById('offsets').innerHTML = offHtml;
+  document.getElementById('bar').innerHTML = '<span>nlist = 3</span><span>code_size = 1 byte</span><span>总条目 = ' + (counts[0]+counts[1]+counts[2]) + '</span>';
+  document.getElementById('explain').innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent = cur+1;
+  document.getElementById('total').textContent = STEPS.length;
+  document.getElementById('prev').disabled = cur===0;
+  document.getElementById('next').disabled = cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz = { buckets: BUCKETS, steps: STEPS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get: function(){return cur;} };
+</script>
+</body>
+</html>
