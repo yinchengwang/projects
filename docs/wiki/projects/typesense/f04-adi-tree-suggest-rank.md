@@ -92,6 +92,14 @@ refs:
 
 `Index` 为每个可字符串排序的字段建一棵 `adi_tree_t`，存在 `str_sort_index: spp::sparse_hash_map<std::string, adi_tree_t*>`。写文档时 `index_field_in_memory` 检查 `afield.is_str_sortable()`，取 `str_sort_index.at(name)`，把字段值 `tolowercase` 后 `str_tree->index(seq_id, raw_str)`。查询时 `compute_sort_scores` 在三个排序字段槽位里都有一段同构代码：若 `field_values[i] == &str_sentinel_value`，调 `str_sort_index.at(name)->rank(seq_id)`，得到的名次直接写进 `scores[i]`，随后按 `sort_order` 取负升序/降序。
 
+### 为什么 id 映射与树必须分开存
+
+有人会问：既然树里每个叶子都有 `scions` 计数，为什么不直接把 id 也存在节点里、省掉 `id_keys` 这张哈希表？答案是删除语义。树的节点按 key 的字节路径组织，同一个 key 可以被多个 id 索引（`scions` 就是干这个的），但节点并不记录「具体是哪几个 id」。`rank(id)` 需要先把 id 翻译成 key 才能在树上定位，`remove(id)` 同样需要先知道 key——这个翻译只能靠 `id_keys` 完成。如果 id 存在节点里，删除一个 id 就要遍历整棵树找它，那是 O(n) 而不是哈希表的 O(1)。分开存是用一份额外映射换删除的常数时间，代价是两份结构必须同步维护：先查 `id_keys` 拿 key，再动树，任何一边漏改都会造成 rank 查不到或路径残留。
+
+### 大小写归一化放在写入侧
+
+`tolowercase()` 在 `index_field_in_memory` 里执行，意味着树里只存小写 key，查询侧也必须用同样的规则生成查询 key 才能命中。好处是排序比较不需要在每次 `rank()` 时做大小写转换，把代价从查询热路径挪到写入路径；代价是任何大小写敏感的需求都无法用这棵树实现——它从设计上就是为「不区分大小写的字符串排序」服务的。
+
 <figure class="wiki-viz" data-viz="typesense-adi-tree-suggest-rank-lifecycle" data-kind="state-diff" data-title="插入一条高权重查询前后 suggest 列表顺序如何按 rank 变化"></figure>
 
 ## 怎么实现的
@@ -111,7 +119,11 @@ refs:
 
 `OrderInsertedStrings` 插入顺序是 `alpha, beta, foo, ant, foobar, buzz`，但断言的 rank 是字典序排好之后的位置：`alpha→1, ant→2, beta→3, buzz→4, foo→5, foobar→6`。这证明 rank 是字典序序号，与插入先后、与词的「热度」无关。`BasicOps` 更直接：先插 `f`（rank 1），再插 `e`（`e` 的 rank 变成 1，`f` 变成 2）——新插入的较小字符串把后面字符串的名次往后推了一位。
 
-### 第三步：前缀共享时短串先于长串
+### 第三步：rank 是怎样算出来的
+
+把 `rank_aggregate` 的累加拆开看会更清楚。根节点的 `chars[]` 按字节升序排列，遍历时每遇到一个字符小于目标 `c` 的孩子，就把那个子树的 `scions` 全加进 rank——因为这些 key 的第一个字符就比目标小，字典序必然排在前面。遇到 `chars[i] == c` 就递归进子树，继续在下一字节上做同样的事。遇到 `\0` 分支（当前 key 走完了）就 `rank += 1` 并返回 true，因为「更短且是当前前缀」的完整 key 排在前面。最后走到目标 key 的 `\0` 叶子时再 `+1`，得到最终的 1-based 名次。
+
+这个算法和「频次」没有任何关系：一个 key 出现 100 次与出现 1 次，只要它是同一个字符串，就占同一个叶子，`scions` 一样、rank 一样。树的计数是为了知道「前面有多少个不同的 key」，不是为了知道「这个词多热门」。
 
 `OverlappedString` 插入 `t`（id 1）与 `to`（id 2），断言 `rank(2) == 2`、`rank(1) == 1`。`t` 的结尾 `\0` 孩子在 `o` 孩子之前（因为 `\0` = 0 < `o` = 111），所以走 `to` 路径时在 `t` 节点先遇到 `\0` 分支 `rank += 1`，得到名次 2。短串排在长串前，这是字典序的天然结果。
 
@@ -125,15 +137,33 @@ refs:
 
 `OrderInsertedStrings` 的删除部分验证了收缩语义：删掉 `foo`（原 rank 5）后，`foobar` 的 rank 从 6 变成 5；再删 `foobar`，`buzz` 从 4 变成 4 不变；删 `alpha` 后，`ant` 从 2 变成 1、`beta` 从 3 变成 2、`buzz` 从 4 变成 3。每次删除都让后面字符串的字典序名次前移一位——因为共享前缀节点的 `scions` 被减了。
 
+### 删除的是根节点时会发生什么
+
+`InsertDuplicateAndDelete` 插入两个 id 指向同一个 key `map`，再依次删除。删第一个 id 时根节点 `scions` 从 2 减到 1，路径保留；删第二个 id 时根节点的唯一孩子 `scions == 1`，`remove_node` 递归删到下一层，最后检查 `root == node` 成立，执行 `delete root; root = nullptr`。之后两个 id 都因 `id_keys` 已清空而返回 `NOT_FOUND`，`get_root()` 返回 nullptr。下一次 `index` 时 `index()` 开头的 `if(root == nullptr)` 分支会重新建一个根——这就是那个分支存在的理由。
+
+### 查询排序里的次序与 tie-break
+
+`compute_sort_scores` 把 rank 写进 `scores[i]` 后还会按 `sort_order[i]` 取负号，`asc` 直接比较 rank，`desc` 取负后比较。如果排序字段有多个，数组 `scores[0..2]` 依次作为多级排序键。当两个文档的字符串值完全相同时，它们的 rank 相同，这时 `seq_id` 可以作为次级排序字段补上——这正是 `seq_id_sentinel_value` 分支的用途。这一段把 adi_tree 的「粗粒度字典序名次」接进了 Typesense 的「多级稳定排序」。
+
 ### 第六步：排序字段的写入与读取
 
 `Index::initialize` 遍历 schema 时，对 `fname_field.second.sort && type == field_types::STRING` 的字段建 `adi_tree_t` 并放进 `str_sort_index`。`index_field_in_memory` 在 `afield.is_str_sortable()` 分支里对每条 `iter_batch` 记录检查 `record.indexed.ok()` 与 `document.count(name) != 0`，取字符串转小写后 `str_tree->index(seq_id, raw_str)`。新字段动态加入时 `alter_index` 也走同样的 `new adi_tree_t` 建树逻辑。
 
 查询侧 `compute_sort_scores` 把 rank 当成整数排序键：字符串字段走 `rank(seq_id)`，数值字段走 `sort_index` map，地理字段走距离，文本匹配走 `max_field_match_score`，`seq_id` 走文档序号。五种来源统一成 `int64_t scores[3]`，再由 Topster 按分排序。adi_tree 的贡献就是把字符串映射成这个整数。
 
+### `get_node` 的 path 参数
+
+`get_node` 接受一个 `std::vector<adi_node_t*>& path`，沿递归把经过的节点依次压进去。但在 `remove` 里这个 path 只用来判断叶是否存在——`remove_node` 并不接收它，而是自己从根重新走一遍。也就是说删除一个 key 会遍历同一条路径两次：第一次收集节点、第二次执行收缩。对于短字符串字段这点开销可以忽略，但它说明 path 参数在当前实现里是冗余的——设计者大概原本打算自底向上收缩，最后改成了自顶向下递归。
+
 <figure class="wiki-viz" data-viz="typesense-adi-tree-suggest-rank-remove" data-kind="flow-chart" data-title="get_node 找不到分支与 remove_node 的两条收缩路径"></figure>
 
 ## 一次操作里数据怎么变
+
+### 一次 rank 查询的四步
+
+`rank(seq_id)` 表面只接收一个 id，实际走的是「id → key → 字节路径 → 名次」四步。第一步查 `id_keys` 把 id 翻译成 key，查不到立即返回 `NOT_FOUND`；第二步从 `root` 出发，按 key 的每个字符在 `chars[]` 里做线性查找找到对应孩子；第三步沿路累加左侧兄弟的 `scions`——每往下一个字符，就把当前节点里排在目标字符前面的所有孩子的子树计数加进 rank；第四步到叶子时 rank 就是该 key 的字典序名次。这四步的复杂度是 O( key 长度 × 节点最大孩子数 )，节点孩子上限 256，所以 practical 上就是字符串长度。
+
+### 六条记录的逐步推进
 
 拿测试 `OrderInsertedStrings` 的六条记录走一遍，只看四个量：`id_keys`、`root->scions`、各前缀节点的 `scions`、各 id 的 rank。
 
@@ -151,9 +181,19 @@ refs:
 
 第 3 步的 `rank(3) == 5` 是插入当时的快照：那时树里只有 `alpha, beta, foo`，字典序是 `alpha(1), beta(2), foo(3)`，所以实际 rank 是 3；表里写 5 是按最终六条字符串算的**终值**，用来对照第 8 步。为免混淆，真实过程是：插入完六条后，各 id 的 rank 为 `alpha=1, ant=2, beta=3, buzz=4, foo=5, foobar=6`。删除 `foo` 后，`foobar` 变 5、`buzz` 仍是 4、其他不变。
 
+这张表最值得盯的是最后两列：新增一个 id 时，`root->scions` 必定加一，但共享前缀节点的 `scions` 只在 key 落进该前缀时才加——第 4 步插入 `ant` 不影响 `f` 前缀，所以那一格保持 1。删除 similarly：`remove(3)` 让根与 `f` 前缀各减一，但 `foobar` 的路径完整保留，只是 rank 从 6 缩到 5。计数与名次是两套独立的账：前者按 key 共享前缀统计，后者按字典序全序编号，两者只在「某个 id 的 key 被删除」时同时变动。
+
+### 删除后的节点收缩
+
+表中第 7 步删除 `foo` 后 `f→o→o→\0` 这条路径并未立刻消失，因为 `foobar` 还共享 `f→o`。`remove_node` 递归到 `foo` 的叶子时发现 `scions` 归零，才把 `\0` 叶子摘掉；回溯到 `o` 节点发现还剩一个孩子（`b`），于是只减 `scions`、保留节点。若那时 `foobar` 也不存在，`o` 节点就会变成独苗，被整条链递归删除。这个「只在 scions 归零且无兄弟时才回收节点」的规则，保证了共享前缀不会因为一个 key 的删除而断裂。
+
 ### 两个 id 共享一个 key 时
 
 `index(100, "map"); index(101, "map")` 让 `id_keys` 有两条记录，但树上只有一条 `m→a→p→\0` 路径，`root->scions == 2`、叶子 `scions == 2`。此时 `rank(100)` 与 `rank(101)` 都返回 1——它们共享同一个 key 的字典序位置。删除 id 100 后 `scions` 减到 1，rank 仍是 1；删除 id 101 后路径消失、`root` 被 delete 置 null、两个 id 都返回 `NOT_FOUND`。测试 `InsertDuplicateAndDelete` 验证了最后一句。
+
+### 空 key 与重复 id 的两道短路
+
+`index()` 开头有两道容易被忽略的短路：先查 `id_keys`，若这个 id 已经索引过任何 key，直接返回——因此同一个 id 不可能在树里对应两条路径；再检查 `key.empty()`，空字符串也直接返回，不会在根下建一个 `\0` 叶子。这两道短路保证了树里不存在「无意义路径」与「一个 id 多个位置」，也让 `rank(id)` 的返回值始终有唯一解释。要改一个 id 的字符串值，调用方必须先 `remove(id)` 清掉旧映射，再重新 `index(id, new_key)`——没有原地更新的接口。
 
 ### 删除共享前缀不会误删
 
