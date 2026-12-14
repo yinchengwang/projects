@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按名删字段与清空全部的语义矩阵</title>
+<!-- viz: project=qdrant feature=payload-clear
+     source: lib/shard/src/update/payload.rs#delete_payload
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --keep:#c3e3d6;--gone:#f8e3dd;--head:#cfe8de;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#fff}
+  .grow{display:flex;border-bottom:1px solid var(--line)}
+  .grow:last-child{border-bottom:0}
+  .gcell{flex:1;padding:7px 8px;font-size:11px;display:flex;align-items:center;
+         justify-content:center;text-align:center;border-right:1px solid var(--line);
+         min-height:38px;line-height:1.4}
+  .gcell:last-child{border-right:0}
+  .gcell.head{background:var(--head);font-weight:700;color:#123f39;font-size:11px}
+  .gcell.rowhead{background:var(--paper);font-weight:700;color:#123f39;justify-content:flex-start}
+  .gcell.keep{background:var(--keep)}
+  .gcell.gone{background:var(--gone);color:#8a3a28}
+  .gcell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>按名删字段与清空全部字段的语义矩阵</h2>
+<div class="sub">切换步骤看两个操作对各字段、索引与点本身的影响。绿色=保留，红色=摘除。</div>
+
+<div class="grid" id="grid"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：DeletePayload 只摘指定键、ClearPayload 摘全部键，但两者都保留点与向量。差别在粒度，不在是否删点。</div>
+
+<script>
+var HEAD=["对象","price","color","discount","stock","索引","点/向量"];
+var ROWS=[
+  ["清除前",["有","有","有","有","全部","保留"]],
+  ["DeletePayload(keys=[discount])",["有","有","摘除","有","discount 摘条目","保留"]],
+  ["ClearPayload(points)",["空","空","空","空","全摘条目","保留"]],
+  ["对照：DeletePoint",["—","—","—","—","—","删除"]]
+];
+var STEPS=[
+  {focus:0,title:"起点：五字段齐全",body:"点 42 的 payload 有 price/color/discount/stock 四个字段，各挂字段索引，点与向量都在。",sym:"payload.0 = {price, color, discount, stock}"},
+  {focus:1,title:"DeletePayload 只摘指定的键",body:"提交 keys=[discount]，对每个 key 调 segment.delete_payload → value_remove，把 discount 从 map 摘掉。price/color/stock 原样保留；路径受影响的 discount 索引把该点条目摘除。",sym:"delete_payload(id, \"discount\") → Payload::remove"},
+  {focus:2,title:"ClearPayload 摘全部键",body:"clear_index_for_point 先把该点从所有字段索引 remove_point，再 payload.0.clear() 倒空 map。所有字段都没了，但点本身与向量保留——retrieve 仍能取到点。",sym:"clear_index_for_point(id) → payload.borrow_mut().clear(id)"},
+  {focus:3,title:"对照：删点走的是另一条路",body:"DeletePoint 才删点：id tracker 置删除位、版本戳抬高、物理向量留给优化器回收。清除 payload 从不碰这些结构——这是两种操作的根本边界。",sym:"delete_point(op_num, id) —— 不在本页路径上"}
+];
+function cls(v){
+  if(v==="有")return "keep";
+  if(v==="摘除"||v==="空"||v==="全摘条目"||v==="discount 摘条目"||v==="删除")return "gone";
+  return "";
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var html='<div class="grow">'+HEAD.map(function(h){return '<div class="gcell head">'+h+'</div>';}).join("")+'</div>';
+  ROWS.forEach(function(r,ri){
+    html+='<div class="grow"><div class="gcell rowhead">'+r[0]+'</div>';
+    r[1].forEach(function(v,ci){
+      var hot=(s.focus===ri&&cls(v)==="gone")?" hot":"";
+      html+='<div class="gcell '+cls(v)+hot+'">'+v+'</div>';
+    });
+    html+='</div>';
+  });
+  document.getElementById("grid").innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

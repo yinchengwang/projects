@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Payload 字段分段：局部更新前后</title>
+<!-- viz: project=qdrant feature=set-payload
+     source: lib/segment/src/types.rs#Payload
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --keep:#c3e3d6;--keep2:#a8d5c3;--index:#fdf3e7;--index-line:#d9b98a;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;padding:0 2px}
+  .cell.keep{background:var(--keep)}
+  .cell.keep2{background:var(--keep2)}
+  .cell.index{background:var(--index);color:#7a5a2a;font-weight:700}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:8px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Payload 对象按字段分段：只有提交的字段被换值</h2>
+<div class="sub">切换步骤看一次 SetPayload 前后，payload map 里各字段段与字段索引条目的实际变化。橙色标出这一步动了的段。</div>
+
+<div class="row">
+  <div class="lbl">payload.0 —— 一个点的一张 map（每格一个顶层字段）</div>
+  <div class="strip" id="fields"></div>
+</div>
+<div class="row">
+  <div class="lbl">field_indexes —— 各字段挂的索引条目（按点登记）</div>
+  <div class="strip" id="indexes"></div>
+</div>
+<div class="row">
+  <div class="lbl">vector_storage —— 行 7 的向量字节（本操作完全不碰）</div>
+  <div class="strip" id="vectors"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：无 key 的 SetPayload 走 <code>Payload::merge</code>，未提交的字段段原地保留；只有被触及的字段索引经历「摘点 → 按新值重加」。向量段从头到尾不参与。</div>
+
+<script>
+var FIELDS = ["name", "price", "color", "tags", "stock"];
+var STEPS = [
+  { title:"写入前：price 是 1200",
+    body:"点 42 落在内部行号 7，payload map 有五个字段段；price 与 color 各挂一个字段索引，price 索引里记着 42→1200。",
+    sym:"payload.0 = {name, price:1200, color, tags, stock}", hotF:[], hotI:[], price:"1200" },
+  { title:"merge_map 合并：只有 price 段被换值",
+    body:"提交 {\"price\":999}，merge_map 逐个顶层键合并：price 已存在，覆盖成 999；name/color/tags/stock 不在提交里，原样保留。这就是「局部更新」在 map 层的全部动作。",
+    sym:"Payload::merge(&value) → utils::merge_map", hotF:[1], hotI:[], price:"999" },
+  { title:"回读整行，判定哪些索引受影响",
+    body:"写入后回读整行得到合并后的全貌。遍历 field_indexes，对每个索调用 input_path(field) 再问 is_affected_by_value_set：price 索引命中（first_key=price），color 索引不命中。",
+    sym:"is_affected_by_value_set(&payload.0, key.as_ref())", hotF:[], hotI:[0], price:"999" },
+  { title:"price 索引摘点重加，color 索引与向量不动",
+    body:"受影响的 price 索引先 remove_point(42) 再 add_point(42, 999)；color 索引从头到尾没被读写；向量存储行 7 不参与本次操作。索引条目与 payload 在同一次写锁内对齐。",
+    sym:"update_index(index, 42, 999) → remove_point / add_point", hotF:[1], hotI:[0], price:"999" }
+];
+function row(el, items, hot){
+  el.innerHTML = items.map(function(it,i){
+    var cls = "cell " + it.cls + (hot.indexOf(i)>=0?" hot":"");
+    return '<div class="'+cls+'" title="'+it.text+'">'+it.text+'</div>';
+  }).join("");
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  row(document.getElementById("fields"), FIELDS.map(function(f){
+    return { text: f==="price"?("price:"+s.price):f, cls: f==="price"?"index":"keep" };
+  }), s.hotF);
+  row(document.getElementById("indexes"), [
+    {text:"price→"+s.price,cls:"index"},{text:"color→red",cls:"keep"},{text:"null",cls:"keep2"}
+  ], s.hotI);
+  row(document.getElementById("vectors"), [
+    {text:"row7: 768×f32",cls:"keep"},{text:"mmap 原样",cls:"keep2"},{text:"不重写",cls:"keep2"}
+  ], []);
+  document.getElementById("bar").innerHTML =
+    '<span>字段段 '+FIELDS.length+' 个</span><span>·</span>' +
+    '<span>price='+s.price+'</span><span>·</span><span>向量段：本操作不碰</span>';
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

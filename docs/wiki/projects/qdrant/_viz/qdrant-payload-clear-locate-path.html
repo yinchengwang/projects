@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>清除操作按点 id 定位轨迹</title>
+<!-- viz: project=qdrant feature=payload-clear
+     source: lib/segment/src/segment/entry.rs#clear_payload
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#c9dcd6;--done:#c3e3d6;--hot:#f8e3dd;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .path{display:flex;align-items:stretch;gap:0;overflow:hidden}
+  .step{flex:1;border:1px solid var(--node-line);padding:8px 6px;background:var(--node);
+        text-align:center;font-size:10px;line-height:1.4;position:relative;min-width:0}
+  .step:not(:last-child){border-right:0}
+  .step .n{font-weight:700;color:#123f39;font-size:10.5px;display:block}
+  .step .s{font-family:Consolas,monospace;font-size:9px;color:#6b807c;display:block;margin-top:3px;word-break:break-all}
+  .step.done{background:var(--done)}
+  .step.hot{background:var(--hot);box-shadow:inset 0 0 0 2px #d0604f}
+  .step .mark{position:absolute;top:-1px;right:2px;font-size:8px;color:#d0604f}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>清除操作按点 id 定位并改 payload 存储的轨迹</h2>
+<div class="sub">切换步骤看清除请求走过的每一站。红色是当前站，绿色是已经走过的站。</div>
+
+<div class="path" id="path"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：先经 id_tracker 把外部 id 定位成内部行号，再改索引与 payload 文件——向量文件从不进入这条轨迹，所以删除是点级的小操作。</div>
+
+<script>
+var NODES=[
+  {n:"请求到达",s:"PayloadOps::DeletePayload / ClearPayload"},
+  {n:"分片分派",s:"split_by_shard → 本地 shard"},
+  {n:"id_tracker 定位",s:"internal_id_with_behavior(42)"},
+  {n:"索引回收",s:"remove_point / update_index"},
+  {n:"payload 文件",s:"delete / clear + flusher"},
+  {n:"向量文件",s:"不进入本路径"}
+];
+var STEPS=[
+  {focus:0,title:"请求到达",body:"DeletePayload 带 keys 与点选择器，ClearPayload 只带点选择器。两者都在 PayloadOps 枚举里，由 update/mod.rs 分派。",sym:"PayloadOps::DeletePayload(DeletePayloadOp)"},
+  {focus:1,title:"按 id 或 filter 分派",body:"points 有值就按 split_iter_by_shard 分到各 shard；filter 形式 to_all 广播到本地处理。_by_filter 版本先 points_by_filter 求点集。",sym:"split_by_shard(ring) / points_by_filter(segments, filter)"},
+  {focus:2,title:"id_tracker 把外部 id 变成行号",body:"段内 entry point 用 internal_id_with_behavior(point_id, WithDeferred) 定位内部行号 7，找不到就报 PointIdError。deferred 点也能接收清除。",sym:"internal_id_with_behavior(42, DeferredBehavior::WithDeferred)"},
+  {focus:3,title:"先回收索引条目",body:"DeletePayload 只对路径 compatible 的索引重新取值（值空则 remove_point）；ClearPayload 对点所有索引 remove_point。都在 payload 存储改写之前完成。",sym:"clear_index_for_point(7) / update_index(index, 7, values)"},
+  {focus:4,title:"再改 payload 文件并盖版本",body:"最后才改 payload 存储（delete 或 clear），version_tracker.set_payload(Some(op_num)) 盖章。flush 时 flusher 把索引与 payload 一起落盘；向量文件始终不在路径上。",sym:"payload.borrow_mut().clear(7) + set_payload(Some(op_num))"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("path").innerHTML=NODES.map(function(n,i){
+    var cls=i<s.focus?"done":(i===s.focus?"hot":"");
+    var mark=i===s.focus?'<span class="mark">●</span>':'';
+    return '<div class="step '+cls+'">'+mark+'<span class="n">'+n.n+'</span><span class="s">'+n.s+'</span></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

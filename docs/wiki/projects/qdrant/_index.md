@@ -54,6 +54,9 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f02-named-vectors.md`](f02-named-vectors.md) —— 多路命名向量如何按名分槽同居一点，以及 upsert 整点替换对缺失名字的清空语义
 - **v2 新增**：[`f03-upsert.md`](f03-upsert.md) —— Upsert 先写 WAL 再进段、整点替换三份结构、版本戳如何保证回放幂等
 - **v2 新增**：[`f04-delete-version.md`](f04-delete-version.md) —— 删除如何只置删除位与版本戳、物理数据留给优化器、删后重写靠高版本生效
+- **v2 新增**：[`f05-set-payload.md`](f05-set-payload.md) —— SetPayload 如何按字段合并旧 payload、按路径筛选并重加字段索引、空操作推进版本
+- **v2 新增**：[`f06-payload-clear.md`](f06-payload-clear.md) —— DeletePayload 按名摘键与 ClearPayload 全清的粒度差别、索引回收顺序与 null 索引接管
+- **v2 新增**：[`f07-overwrite-payload.md`](f07-overwrite-payload.md) —— OverwritePayload 整份换 payload 不合并旧字段、全量刷新索引与向量不动的边界
 
 ## 关键取舍
 

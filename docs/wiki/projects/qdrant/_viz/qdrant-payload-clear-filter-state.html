@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>清除前后过滤命中集合</title>
+<!-- viz: project=qdrant feature=payload-clear
+     source: lib/segment/src/index/struct_payload_index/build.rs#field_builders
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --hit:#c3e3d6;--miss:#f8e3dd;--null:#fdf3e7;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .panels{display:flex;gap:9px}
+  .panel{flex:1;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel .hd{font-size:11.5px;font-weight:700;color:#123f39;margin-bottom:7px}
+  .slot{display:flex;align-items:center;gap:6px;padding:5px 7px;margin-bottom:4px;
+        border-radius:5px;font-size:10.5px;font-family:Consolas,monospace}
+  .slot.hit{background:var(--hit)}
+  .slot.miss{background:var(--miss);color:#8a3a28}
+  .slot.null{background:var(--null);color:#7a5a2a}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700}
+  .empty{color:#b0bfbb;font-size:10.5px;font-style:italic}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>清除 payload 前后的过滤命中集合</h2>
+<div class="sub">切换步骤看同一个点在三类条件里的归属变化。绿色=命中，红色=落空，黄色=null 索引接管。</div>
+
+<div class="panels">
+  <div class="panel"><div class="hd">条件 price &gt; 500</div><div id="price"></div></div>
+  <div class="panel"><div class="hd">条件 color == red</div><div id="color"></div></div>
+  <div class="panel"><div class="hd">条件 IsEmpty(price)</div><div id="isempty"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：清空后点从「有值集合」移到「空值集合」——不是从检索里消失。null 索引用 total_point_count 播种，专门覆盖 clear_payload 后的点。</div>
+
+<script>
+var STEPS=[
+  { title:"清除前", price:{t:"42 → 999（命中）",c:"hit"}, color:{t:"42 → red（命中）",c:"hit"}, empty:{t:"42 不在空集",c:"miss"},
+    body:"点 42 的 price=999、color=red，数值与关键词索引都登记了它，null 索引记它「有值」。",
+    sym:"price_index.add_point(42, 999) / null_index: 42 = 有值", focus:"price" },
+  { title:"DeletePayload 删 discount", price:{t:"42 → 999（命中）",c:"hit"}, color:{t:"42 → red（命中）",c:"hit"}, empty:{t:"42 不在空集",c:"miss"},
+    body:"删的是 discount，price/color 字段与索引都不受影响，三个条件的命中集合完全不变。这正是按名删除的粒度。",
+    sym:"is_affected_by_value_remove(\"discount\") → price 索引不命中", focus:"color" },
+  { title:"ClearPayload 清空 price 字段", price:{t:"42 已摘除（落空）",c:"miss"}, color:{t:"42 已摘除（落空）",c:"miss"}, empty:{t:"42 → 无值（命中）",c:"null"},
+    body:"clear_index_for_point 把 42 从所有字段索引 remove_point；null 索引把它翻成「无值」。price>500 与 color==red 落空，IsEmpty(price) 反而命中。",
+    sym:"clear_index_for_point(42) → all indexes.remove_point(42)", focus:"empty" },
+  { title:"点与向量仍在", price:{t:"——",c:"miss"}, color:{t:"——",c:"miss"}, empty:{t:"42 → 无值（命中）",c:"null"},
+    body:"清空只改 payload 与索引，点本身仍可 retrieve，向量仍可被相似度搜索命中——检索面的变化只体现在过滤条件上。",
+    sym:"retrieve(42) = Some(Point)  // payload 为空", focus:"empty" }
+];
+function renderSlot(s){return '<div class="slot '+s.c+(STEPS[cur].focus===arguments[1]?" hot":"")+'">'+s.t+'</div>';}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  ["price","color","empty"].forEach(function(k,idx){
+    document.getElementById(k).innerHTML='<div class="slot '+s[k].c+(s.focus===k?" hot":"")+'">'+s[k].t+'</div>';
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

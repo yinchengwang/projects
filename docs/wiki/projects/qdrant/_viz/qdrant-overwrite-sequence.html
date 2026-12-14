@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OverwritePayload 段内时序</title>
+<!-- viz: project=qdrant feature=overwrite-payload
+     source: lib/segment/src/segment/entry.rs#set_full_payload
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lane:#eef4f2;--lane-line:#c9dcd6;--msg:#c3e3d6;--vec:#fdf3e7;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .lanes{display:flex;gap:5px;margin-bottom:7px}
+  .lane{flex:1;border:1px solid var(--lane-line);border-radius:6px;background:var(--lane);
+        padding:5px;text-align:center;font-size:10.5px;font-weight:700;color:#123f39}
+  .lane.vec{background:var(--vec);color:#7a5a2a}
+  .msgs{display:flex;flex-direction:column;gap:3px}
+  .msg{display:flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:5px;
+       padding:5px 8px;font-size:10.5px;background:#fff;opacity:.55}
+  .msg .from{font-family:Consolas,monospace;font-size:9.5px;color:#6b807c;min-width:118px}
+  .msg .txt{flex:1}
+  .msg .tag{font-family:Consolas,monospace;font-size:9px;color:#8a9a98}
+  .msg.on{opacity:1;background:var(--msg);border-color:#9ccdbd}
+  .msg.on .tag{color:#8a3a28;font-weight:700}
+  .msg.vec{background:var(--vec);border-color:#d9b98a}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>OverwritePayload 下发到段内的时序</h2>
+<div class="sub">切换步骤看时序推进。黄色泳道是向量文件——整条路径上它从不收到任何写消息。</div>
+
+<div class="lanes">
+  <div class="lane">API / shard</div><div class="lane">段入口</div><div class="lane">payload 存储</div>
+  <div class="lane">字段索引</div><div class="lane vec">向量文件（不碰）</div>
+</div>
+<div class="msgs" id="msgs"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：payload 存储被整份顶替（<code>overwrite</code> 直接 put），向量文件完全不动。要连向量一起换必须走 UpsertPoints。</div>
+
+<script>
+var MSGS=[
+  {from:"API → shard",txt:"OverwritePayload(SetPayloadOp, key=None)，depth 校验在 WAL 前",tag:"do_overwrite_payload"},
+  {from:"shard → 段",txt:"按 32 点一批，set_full_payload(op_num, id, payload)",tag:"overwrite_payload"},
+  {from:"段入口",txt:"internal_id_with_behavior(42, WithDeferred) 定位行号 7",tag:"set_full_payload"},
+  {from:"段 → payload",txt:"overwrite(7, 新 payload)：直接 put_value，不读旧值、不 merge",tag:"PayloadStorage::overwrite"},
+  {from:"段 → 索引",txt:"遍历所有 field_indexes，get_value(input_path) → update_index",tag:"StructPayloadIndex::overwrite_payload"},
+  {from:"段入口",txt:"version_tracker.set_payload(Some(op_num))；向量文件无消息",tag:"flush 时统一落盘"}
+];
+var STEPS=[
+  {focus:0,title:"入口转换与前置校验",body:"gRPC / REST 把 SetPayloadPoints 转成 OverwritePayload 变体，强制 key=None；check_new_payload_depth 在写 WAL 之前拒绝嵌套过深的 payload。",sym:"do_overwrite_payload → PayloadOps::OverwritePayload"},
+  {focus:1,title:"按 32 点一批下发",body:"shard 层 overwrite_payload 切批，原地闭包调 set_full_payload，快照闭包直接 *old_payload = payload.clone()。批末核对未命中 id。",sym:"apply_points_with_conditional_move(...)"},
+  {focus:2,title:"段内定位行号",body:"set_full_payload 用 internal_id_with_behavior(WithDeferred) 找到内部行号 7，handle_point_mutate 再做版本检查。找不到就报 PointIdError，覆盖从不新建点。",sym:"internal_id_with_behavior(point_id, DeferredBehavior::WithDeferred)"},
+  {focus:3,title:"payload 存储整份顶替",body:"StructPayloadIndex::overwrite_payload 第一句是 payload.overwrite(point_id, payload)。PayloadStorageImpl::overwrite 直接 put_value——旧值不读、不合，新提交里没有的字段就此消失。",sym:"self.payload.borrow_mut().overwrite(point_id, payload)"},
+  {focus:4,title:"全量刷新字段索引",body:"遍历所有字段的所有索引，用新全文取值交 update_index：非空 add_point、空值 remove_point。tags 字段不在新 payload 里，它的索引条目在这一步被摘掉。",sym:"for index in field_indexes → update_index(index, point_id, values)"},
+  {focus:5,title:"盖章落盘，向量全程无消息",body:"entry.rs 写 payload 版本戳；flush 时字段索引与 payload 存储一起落盘。向量文件泳道从头到尾没有任何写消息——这是整份覆盖与整点 upsert 的边界。",sym:"version_tracker.set_payload(Some(op_num))"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("msgs").innerHTML=MSGS.map(function(m,i){
+    return '<div class="msg '+(i===s.focus?"on":"")+'"><span class="from">'+m.from+'</span>'+
+      '<span class="txt">'+m.txt+'</span><span class="tag">'+(i===s.focus?"●":"")+' '+m.tag+'</span></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

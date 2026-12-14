@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>整份覆盖按点 id 分片下发与缺点分叉</title>
+<!-- viz: project=qdrant feature=overwrite-payload
+     source: lib/segment/src/segment/entry.rs#set_full_payload
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#c9dcd6;--yes:#c3e3d6;--no:#f8e3dd;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .flow{display:flex;flex-direction:column;gap:4px;align-items:center}
+  .node{border:1px solid var(--node-line);border-radius:7px;background:var(--node);
+        padding:6px 11px;min-width:300px;text-align:center;font-size:11px}
+  .node b{display:block;color:#123f39;font-size:11.5px}
+  .node span{font-family:Consolas,monospace;font-size:9.5px;color:#6b807c}
+  .node.decide{border-radius:20px;background:var(--paper)}
+  .node.yes{background:var(--yes)}
+  .node.no{background:var(--no)}
+  .node.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .arrow{color:#9bb0ac;font-size:12px;line-height:1}
+  .arrow small{font-size:9px;color:#8a9a98}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>整份覆盖的分片下发与缺点分叉判定</h2>
+<div class="sub">切换步骤点亮一个判定节点。绿色=存在的点整份替换，红色=不存在的点跳过。</div>
+
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：不存在的点直接报错、整批零命中走 WAL 确认而不新建点；存在的点整份替换 payload 并刷新全部字段索引。</div>
+
+<script>
+var NODES=[
+  {id:"split",t:"按 id 分片 / filter 广播",s:"split_by_shard(ring) → points / to_all",kind:""},
+  {id:"batch",t:"32 个点一批",s:"points.chunks(PAYLOAD_OP_BATCH_SIZE)",kind:""},
+  {id:"locate",t:"定位内部行号？",s:"internal_id_with_behavior(id, WithDeferred)",kind:"decide"},
+  {id:"miss",t:"未找到 → PointIdError（不新建点）",s:"check_unprocessed_points / bump_max_segment_version_overwrite",kind:"no"},
+  {id:"replace",t:"找到 → 整份替换 payload",s:"set_full_payload → overwrite(index, payload)",kind:"yes"},
+  {id:"index",t:"全部字段索引按新全文 update_index",s:"for index in field_indexes → remove_point / add_point",kind:"yes"}
+];
+var ARROWS=[
+  ["split","batch",""],["batch","locate",""],["locate","miss","None"],
+  ["locate","replace","Some(行号)"],["replace","index",""]
+];
+var STEPS=[
+  {focus:"split",title:"分片下发",body:"OverwritePayload 变体经 split_by_shard：points 有值按 id 分到各 shard，filter 形式广播到所有 shard。",sym:"PayloadOps::OverwritePayload → split_by_shard"},
+  {focus:"batch",title:"按 32 个点一批",body:"shard 层按 PAYLOAD_OP_BATCH_SIZE=32 切批，原地闭包调 set_full_payload，快照闭包直接赋值新 payload。",sym:"points.chunks(PAYLOAD_OP_BATCH_SIZE)"},
+  {focus:"locate",title:"分叉点：点存在吗",body:"段入口用 internal_id_with_behavior(id, WithDeferred) 定位内部行号；deferred 点也算存在。覆盖从不因为找不到点就新建它。",sym:"internal_id_with_behavior(point_id, DeferredBehavior::WithDeferred)"},
+  {focus:"miss",title:"不存在的点：报错或确认空操作",body:"单批里有未命中的 id，check_unprocessed_points 报 PointIdError；整批全未命中则 bump_max_segment_version_overwrite 推版本让 WAL 确认，避免重启重放。",sym:"PointIdError / bump_max_segment_version_overwrite(op_num)"},
+  {focus:"replace",title:"存在的点：整份替换",body:"StructPayloadIndex::overwrite_payload 调 payload.overwrite 直接 put_value：新 payload 里没有的字段全部丢弃，向量文件完全不碰。",sym:"self.payload.borrow_mut().overwrite(point_id, payload)"}
+];
+function renderFlow(focus){
+  var html="";
+  NODES.forEach(function(n){
+    html+='<div class="node '+n.kind+(n.id===focus?" hot":"")+'" id="n-'+n.id+'"><b>'+n.t+'</b><span>'+n.s+'</span></div>';
+    ARROWS.filter(function(a){return a[0]===n.id;}).forEach(function(a){
+      html+='<div class="arrow" style="color:'+(a[1]===focus?"#d0604f":"#9bb0ac")+'">↓ <small>'+a[2]+'</small></div>';
+    });
+  });
+  document.getElementById("flow").innerHTML=html;
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  renderFlow(s.focus);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
