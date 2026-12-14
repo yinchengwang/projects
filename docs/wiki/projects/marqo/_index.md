@@ -69,6 +69,10 @@ refs:
 
 - **v2 新增**：[`f11-add-documents-main.md`](f11-add-documents-main.md) —— add_documents 主链路：404 兜底建索引、逐字段切块向量化、校验块向量数相等后 bulk 写入
 
+- **v2 新增**：[`f12-split-text-windowed.md`](f12-split-text-windowed.md) —— split_text 文本切块：四种分词方法、windowed 重叠窗口与有损重建
+
+- **v2 新增**：[`f13-chunk-image-grid-detection.md`](f13-chunk-image-grid-detection.md) —— chunk_image 图像切块：no-op/simple 网格/fastercnn 检测框三路分叉与坐标还原
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。

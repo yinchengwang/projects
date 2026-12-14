@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>patch 方法与整图块矩阵</title>
+<!-- viz: project=marqo feature=chunk-image-grid-detection
+     source: src/marqo/processing/image.py#patchify_image
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e2;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#b8ccc6;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .cell{fill:var(--cell);stroke:var(--cell-line);stroke-width:1.2}
+  .cell.hot{stroke:var(--hot);stroke-width:2.6;fill:#e0f0e9}
+  .cell.blank{fill:#fafcfb;stroke:#e8efec}
+  .h{font-size:11px;fill:#123f39;font-weight:600}
+  .v{font-size:10px;fill:#173d37;font-family:Consolas,monospace}
+  .mark{font-size:12px;font-weight:700;fill:#2f8f6e}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>三种 patch 方法与整图块、裁图来源的对应</h2>
+<div class="sub">两条切法都把 (0,0,宽,高) 放在块列表首位；no-op 不切，块内容就是原始输入。</div>
+<svg id="grid" viewBox="0 0 760 400"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("grid"),cur=0;
+var COLS=["整图框前置","裁图来源尺寸","块内容形态","需要模型"];
+var ROWS=[
+ {name:"no-op (None)",cells:[false,"原图（不裁）","原字符串/整图框",false]},
+ {name:"simple",cells:[true,"512×512 缩略图","10 张 patch + 浮点框",false]},
+ {name:"fastercnn",cells:[true,"240×240 缩略图","1+框数 patch + 原图坐标框",true]}
+];
+var X=180,Y=70,CW=140,CH=64;
+var STEPS=[
+ {row:-1,title:"看三种方法在同一张表里的位置",body:"列是四个关键属性：是否前置整图框、从哪个尺寸的图裁 patch、块内容是什么、要不要加载模型。no-op 只保留原输入，另两种走切图路径。",sym:"method ∈ {None/'simple'/['fastercnn','frcnn']}"},
+ {row:0,title:"no-op：不前置、不裁图",body:"字符串输入时 patches 与 bboxes_orig 都是原始字符串，PIL 输入时才是整图坐标框。没有缩图、没有裁图，自然也不需要模型。",sym:"return [image], [image]"},
+ {row:1,title:"simple：整图框 + 九宫格",body:"整图框 (0,0,512,512) 放在首位，加上 generate_boxes 生成的九个网格框，共十块。全部从 512×512 缩略图裁出，坐标再还原到原图尺寸。",sym:"self.bboxes = [(0,0,512,512)] + self.bboxes_simple"},
+ {row:2,title:"fastercnn：整图框 + 筛选后的检测框",body:"同样前置整图框，但后面的框来自模型输出经 filter_boxes 与 nms 筛选。裁图在 240 图上进行，写进块的是还原到原图尺寸的框。",sym:"self.bboxes = [(0,0,240,240)] + self.bboxes_pt.numpy().astype(int).tolist()"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function mark(v){return typeof v==="boolean"?(v?"✓":"×"):v;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ COLS.forEach(function(c,j){svg.appendChild(el("text",{x:X+j*CW+CW/2,y:Y-16,"class":"h","text-anchor":"middle"},c));});
+ ROWS.forEach(function(r,i){var y=Y+i*CH;
+  svg.appendChild(el("text",{x:16,y:y+26,"class":"h"},r.name));
+  COLS.forEach(function(c,j){var x=X+j*CW,v=r.cells[j],hot=STEPS[cur].row===i;
+   var cls="cell"+(hot?" hot":typeof v==="boolean"&&!v?" blank":"");
+   svg.appendChild(el("rect",{x:x,y:y,width:CW-6,height:CH-6,rx:5,"class":cls}));
+   var tc=typeof v==="boolean"?"mark":"v";
+   svg.appendChild(el("text",{x:x+(CW-6)/2,y:y+(CH-6)/2+4,"class":tc,"text-anchor":"middle"},mark(v)));
+  });});
+ svg.appendChild(el("text",{x:20,y:Y+3*CH+24,"class":"v","fill":"#5d716e"},"共同点：两条切法都把整图框放在列表首位，所以检索结果里总有整图命中"));
+ var t=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+t.title+'</div><div class="body">'+t.body+'</div>'+(t.sym?'<div class="sym">'+t.sym+'</div>':"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,cols:COLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

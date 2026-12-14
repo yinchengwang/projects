@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>窗口滑动与重叠</title>
+<!-- viz: project=marqo feature=split-text-windowed
+     source: src/marqo/processing/text.py#split_text
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e2;--bg:#fff;--paper:#f7faf9;
+        --tok:#eef4f2;--tok-line:#b8ccc6;--hot:#176b55;--overlap:#fdf3e7;--overlap-line:#d9b98a;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .tok{fill:var(--tok);stroke:var(--tok-line);stroke-width:1.3}
+  .tok.hot{stroke:var(--hot);stroke-width:2.4;fill:#e0f0e9}
+  .tok.overlap{stroke:var(--overlap-line);stroke-width:1.8;fill:var(--overlap)}
+  .txt{font-size:11px;fill:#173d37}
+  .txt.hot{font-weight:700;fill:#14513f}
+  .lab{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .arrow{fill:none;stroke:#a8c4be;stroke-width:1.4;marker-end:url(#arrow)}
+  .arrow.hot{stroke:var(--hot);stroke-width:2.2}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>token 序列上的滑动窗口</h2>
+<div class="sub">步长 = split_length − split_overlap。重叠大时相邻窗口共享 token；重叠逼近长度时步长退化，等于或超过长度就抛 ValueError。</div>
+<svg id="segments" viewBox="0 0 760 440"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg", svg=document.getElementById("segments"), cur=0;
+var TOKENS=["甲","乙","丙","丁","戊"];
+var X0=130, W=112, GAP=6, Y=70;
+var CASES=[
+ {n:2, ov:0, title:"长度 2、重叠 0：互不重叠", body:"步长等于 2，窗口依次覆盖第 1–2、3–4、5 个 token。最后一个窗口不足 2 个，windowed 用 None 补位，重建时过滤掉，得到一块单 token 文本。", sym:"step = 2 - 0 = 2"},
+ {n:2, ov:1, title:"长度 2、重叠 1：共享一句", body:"步长变成 1，窗口是 (甲,乙)、(乙,丙)、(丙,丁)、(丁,戊)。相邻两块共享一个 token，块数从 3 增到 4——重叠调大时块数与向量数同步变多。", sym:"step = 2 - 1 = 1"},
+ {n:3, ov:1, title:"长度 3、重叠 1：跨两个 token", body:"步长变成 2，窗口是 (甲,乙,丙)、(丙,丁,戊)。两个窗口共享第 3 个 token，尾部刚好凑满一个窗口，没有 None 补位。", sym:"step = 3 - 1 = 2"},
+ {n:3, ov:2, title:"长度 3、重叠 2：步长只剩 1", body:"窗口逐 token 前移：(甲,乙,丙)、(乙,丙,丁)、(丙,丁,戊)。相邻块共享两个 token，上下文保留得更多，但向量化次数也最多。", sym:"step = 3 - 2 = 1"},
+ {n:2, ov:2, title:"重叠等于长度：直接报错", body:"步长变成 0。more_itertools.windowed 要求 step >= 1，这里直接抛 ValueError，调用方（写入链路）整个失败，连一个块都不会产出。源码没有对 split_overlap 单独做范围校验。", sym:"step = 2 - 2 = 0  →  ValueError"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var defs=el("defs",{}),mark=el("marker",{id:"arrow",viewBox:"0 0 10 10",refX:"9",refY:"5",markerWidth:"6",markerHeight:"6",orient:"auto"});
+ mark.appendChild(el("path",{d:"M0,0 L10,5 L0,10 z",fill:"#a8c4be"}));defs.appendChild(mark);svg.appendChild(defs);
+ var c=CASES[cur], step=c.n-c.ov, bad=step<1;
+ svg.appendChild(el("text",{x:20,y:34,"class":"lab"},"token 序列："));
+ TOKENS.forEach(function(t,i){var x=X0+i*(W+GAP);
+  svg.appendChild(el("rect",{x:x,y:Y-22,width:W,height:36,rx:5,"class":"tok"}));
+  svg.appendChild(el("text",{x:x+W/2,y:Y+2,"class":"txt","text-anchor":"middle"},t));
+  svg.appendChild(el("text",{x:x+W/2,y:Y+28,"class":"lab","text-anchor":"middle"},"#"+i));});
+ if(bad){
+   svg.appendChild(el("text",{x:220,y:170,"class":"txt","font-size":13,"fill":"#c0563f"},"step = 0 → windowed 抛 ValueError（不产出任何块）"));
+ }else{
+   var starts=[];for(var s=0;s<TOKENS.length;s+=step)starts.push(s);
+   starts.forEach(function(s,wi){
+     var y=150+wi*70, ovSet={};
+     if(wi>0){for(var p=starts[wi-1];p<=starts[wi-1]+c.n-1&&p<TOKENS.length;p++)if(s<=p&&p<s+c.n)ovSet[p]=true;}
+     var x1=X0+s*(W+GAP), end=Math.min(s+c.n,TOKENS.length), x2=X0+(end-1)*(W+GAP)+W;
+     svg.appendChild(el("text",{x:20,y:y+20,"class":"lab"},"块"+(wi+1)));
+     svg.appendChild(el("rect",{x:x1,y:y,width:x2-x1,height:38,rx:6,"class":"tok hot"}));
+     for(var p=s;p<end;p++){
+       for(var q=0;q<c.n;q++){}
+       var tx=X0+p*(W+GAP)+W/2;
+       svg.appendChild(el("text",{x:tx,y:y+24,"class":"txt"+(ovSet[p]?" hot":""),"text-anchor":"middle"},TOKENS[p]));
+     }
+     if(Object.keys(ovSet).length)svg.appendChild(el("text",{x:x2+12,y:y+24,"class":"lab","fill":"#b8863b"},"含重叠"));
+   });
+   svg.appendChild(el("text",{x:20,y:410,"class":"lab"},"橙色 token = 与上一块共享的重叠部分"));
+ }
+ var t=CASES[cur];document.getElementById("explain").innerHTML='<div class="title">'+t.title+'</div><div class="body">'+t.body+'</div>'+(t.sym?'<div class="sym">'+t.sym+'</div>':"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=CASES.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===CASES.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<CASES.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={tokens:TOKENS,cases:CASES,set:function(i){cur=Math.max(0,Math.min(CASES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

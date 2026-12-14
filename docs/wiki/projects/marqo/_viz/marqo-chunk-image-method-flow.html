@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>chunk_image 的三条分叉</title>
+<!-- viz: project=marqo feature=chunk-image-grid-detection
+     source: src/marqo/processing/image.py#chunk_image
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e2;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --yes:#2f8f6e;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px rgba(23,107,85,.3))}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>method 决定走哪条切图路径</h2>
+<div class="sub">空方法不切、simple 走 3×3 网格、fastercnn/frcnn 走检测框；写错别名直接抛 ValueError，没有默认回落。</div>
+<svg id="flow" viewBox="0 0 760 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:300,y:10,w:160,h:38,text:"chunk_image(image, device, method)"},
+ {id:"noopDec",kind:"dec",x:280,y:72,w:200,h:56,text:"method 属于五种空写法？"},
+ {id:"noop",kind:"box",x:40,y:160,w:180,h:52,text:"no-op 直接返回",sub:"[image] + 原值/整图框"},
+ {id:"simpleDec",kind:"dec",x:280,y:160,w:200,h:56,text:"method == 'simple'？"},
+ {id:"simple",kind:"box",x:40,y:256,w:180,h:52,text:"PatchifySimple",sub:"512×512 / 3×3 网格"},
+ {id:"frcnnDec",kind:"dec",x:280,y:256,w:200,h:56,text:"fastercnn / frcnn？"},
+ {id:"frcnn",kind:"box",x:40,y:352,w:180,h:52,text:"PatchifyPytorch",sub:"240×240 / 检测模型"},
+ {id:"bad",kind:"box",x:530,y:352,w:190,h:52,text:"raise ValueError",sub:"其它 method 值"},
+ {id:"common",kind:"term",x:530,y:160,w:190,h:56,text:"infer → process → 返回 patches, bboxes_orig"}
+];
+var EDGES=[
+ {from:"start",to:"noopDec",label:""},
+ {from:"noopDec",to:"noop",label:"是",kind:"yes"},
+ {from:"noopDec",to:"simpleDec",label:"否",kind:"no"},
+ {from:"simpleDec",to:"simple",label:"是",kind:"yes"},
+ {from:"simpleDec",to:"frcnnDec",label:"否",kind:"no"},
+ {from:"frcnnDec",to:"frcnn",label:"是",kind:"yes"},
+ {from:"frcnnDec",to:"bad",label:"否",kind:"no"},
+ {from:"simple",to:"common",label:"",curve:40},
+ {from:"frcnn",to:"common",label:"",curve:40}
+];
+var STEPS=[
+ {node:"start",title:"入口拿到 method 字符串",body:"写入链路从索引 neural_settings 的 image_preprocessing.patch_method 取值，默认配置是 None，所以不做任何配置就不会多切。",sym:"chunk_image(field_content, device=config.indexing_device, method=image_method)"},
+ {node:"noopDec",title:"五种空写法都算不切",body:"None、'none'、''、'None'、' ' 五个值都进 no-op 分支。这个集合把字符串化的 None 与误填的空格也收拢进来。",sym:"if method in [None, 'none', '', \"None\", ' ']:"},
+ {node:"noop",title:"no-op 直接返回原输入",body:"字符串输入返回 ([image], [image])，第二个值是原始路径而非坐标框；PIL 图像输入才返回整图坐标 (0,0,宽,高)。",sym:"return [image], [(0, 0, image.size[0], image.size[1])]"},
+ {node:"simple",title:"simple：纯算术网格",body:"PatchifySimple 把图缩到 512×512，按 generate_boxes 生成 3×3 网格框，越界框被丢弃，最后前置整图框共十块。不需要 device。",sym:"PatchifySimple(size=(512,512), hn=3, wn=3)"},
+ {node:"frcnn",title:"fastercnn：检测模型",body:"PatchifyPytorch 以 ('faster_rcnn', device) 为键查 available_models，未命中就加载 ResNet50-FPN v2；图缩到 240×240 后跑前向，再过滤与抑制。",sym:"PatchifyPytorch(device=device, size=get_default_size())"},
+ {node:"common",title:"两条切法汇入同一协议",body:"无论哪条路径，chunk_image 都只调 infer、process 再取 patches 与 bboxes_orig。写错的 method 在前面就抛 ValueError，不会走到这里。",sym:"patch.infer(image); patch.process(); return patch.patches, patch.bboxes_orig"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+ if(!c){var mx=(f.x+t.x)/2,my=(f.y+t.y)/2;return{d:"M"+f.x+","+f.y+" Q"+mx+","+f.y+" "+mx+","+my+" T"+t.x+","+t.y,mid:{x:mx,y:my}};}
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var h={},cn=STEPS[cur].node;EDGES.forEach(function(e,i){if(e.from===cn)h[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  svg.appendChild(el("path",{d:g.d,"class":"edge"+(h[i]?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":""),"text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+  if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+12,y:n.y,width:n.w-24,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+   g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
