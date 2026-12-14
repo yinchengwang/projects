@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 GET /api/v2/heartbeat 的完整分支</title>
+<!-- viz: project=chroma feature=frontend-http
+     source: rust/frontend/src/server.rs#FrontendServer
+     source: rust/frontend-core/src/routes.rs#heartbeat
+     source: rust/frontend-core/src/middleware.rs#always_json_errors_middleware
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-ghost rect{fill:#fbf3f1;stroke:#d8a99f;stroke-width:1.3;stroke-dasharray:5 4}
+  .n-ghost text{font-size:10.5px;fill:#9a6255}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:84px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 GET /api/v2/heartbeat 的完整分支</h2>
+<div class="sub">
+  圆角=进/出，方框=动作，菱形=判定。<span style="color:#b0796c">红虚线框</span>是
+  <b>这张路由表上根本不存在的那一层</b>——它不是被跳过，是从来没被装上。
+</div>
+<svg id="flow" viewBox="0 0 760 600"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  关键：<b>先路由匹配，再进 layer 栈</b>——所以 trace 层能读到 <b>MatchedPath</b>。
+  而栈上五到六层，<b>没有一层是鉴权</b>；心跳 handler 的签名里也没有 <b>HeaderMap</b> 参数，
+  拿到请求头这件事从类型上就不成立。
+</div>
+
+<script>
+// x,y,w,h；kind: term|box|dec|ghost
+var NODES = [
+  { id: "sock",  kind: "term", x: 290, y: 6,   w: 180, h: 34, text: "TCP 连接 · GET" },
+  { id: "match", kind: "dec",  x: 272, y: 60,  w: 216, h: 52, text: "命中哪条路由？" },
+  { id: "v1",    kind: "box",  x: 566, y: 66,  w: 150, h: 40, text: "410 v1 弃用", sub: "v1_deprecation_notice" },
+  { id: "auth",  kind: "ghost", x: 22, y: 120, w: 206, h: 56, text: "auth / scorecard / quota", sub: "这三层不存在于此" },
+  { id: "trace", kind: "box",  x: 286, y: 128, w: 190, h: 40, text: "TraceLayer + SetTraceId", sub: "读 MatchedPath 建 span" },
+  { id: "jerr",  kind: "box",  x: 286, y: 188, w: 190, h: 40, text: "always_json_errors", sub: "只改响应，不改请求" },
+  { id: "jct",   kind: "box",  x: 286, y: 248, w: 190, h: 40, text: "default_json_content_type", sub: "补缺失的请求头" },
+  { id: "limit", kind: "dec",  x: 272, y: 308, w: 216, h: 52, text: "body 超过 40MB？" },
+  { id: "big",   kind: "box",  x: 566, y: 314, w: 150, h: 40, text: "413", sub: "DefaultBodyLimit 拦" },
+  { id: "hb",    kind: "box",  x: 286, y: 382, w: 190, h: 40, text: "heartbeat handler", sub: "计数 +1" },
+  { id: "now",   kind: "box",  x: 286, y: 442, w: 190, h: 40, text: "SystemTime::now()", sub: "as_nanos() → u128" },
+  { id: "clock", kind: "dec",  x: 272, y: 502, w: 216, h: 52, text: "时钟早于 1970？" },
+  { id: "ok",    kind: "term", x: 90,  y: 508, w: 158, h: 42, text: "200 + JSON", sub: "唯一正常出口" },
+  { id: "err",   kind: "term", x: 566, y: 508, w: 158, h: 42, text: "500 HeartbeatError" }
+];
+
+var EDGES = [
+  { from: "sock",  to: "match", label: "", kind: "normal" },
+  { from: "match", to: "v1",    label: "/api/v1/*", kind: "no", curve: 34 },
+  { from: "match", to: "trace", label: "/api/v2/heartbeat", kind: "yes" },
+  { from: "trace", to: "jerr",  label: "", kind: "normal" },
+  { from: "jerr",  to: "jct",   label: "", kind: "normal" },
+  { from: "jct",   to: "limit", label: "", kind: "normal" },
+  { from: "limit", to: "big",   label: "是", kind: "no", curve: 30 },
+  { from: "limit", to: "hb",    label: "否", kind: "yes" },
+  { from: "hb",    to: "now",   label: "", kind: "normal" },
+  { from: "now",   to: "clock", label: "", kind: "normal" },
+  { from: "clock", to: "ok",    label: "否", kind: "yes", curve: 26 },
+  { from: "clock", to: "err",   label: "是", kind: "no", curve: 26 }
+];
+
+var STEPS = [
+  { node: "sock",  title: "进 socket", body: "hyper 解析出 method 与 path。此刻还没有任何 Chroma 的代码被执行，连接层不知道什么 v1 v2。", sym: "GET /api/v2/heartbeat" },
+  { node: "match", title: "先做路由匹配：这才是第一个分叉点", body: "axum 先匹配路径，再把请求交给命中的那个 service。第一条注册的是 /api/v1/{*any}，通配吃掉剩余全部路径段；随后 merge 进来的 system_router 贡献 6 条，其中 /api/v2 与 /api/v2/heartbeat 指向同一个 heartbeat 函数。左上方那个红虚线框——auth / scorecard / quota——在这个位置本来最该出现，但它不在这张 Router 的 layer 栈里。", sym: "Router::new().route(\"/api/v1/{*any}\", ...).merge(system_router::<FrontendServer>())" },
+  { node: "trace", title: "追踪层建 span（匹配之后才跑）", body: "add_tracing_middleware 先叠 SetTraceIdLayer 再叠 TraceLayer。因为 layer 套在命中结果外面，span 名字里的 http.route 能从 request.extensions() 的 MatchedPath 取到真实路由；没命中时打 (unknown route)。", sym: "router.layer(SetTraceIdLayer::new()).layer(TraceLayer::new_for_http())" },
+  { node: "jerr",  title: "错误 JSON 化（攒着不生效）", body: "always_json_errors_middleware 在请求阶段什么都不改，它只在 next.run() 返回之后看状态码。它只认 content-type 恰好等于 text/plain; charset=utf-8 的 4xx/5xx，命中才包成 {error, message}。", sym: "if !matches!(ct, Some(ct) if ct == \"text/plain; charset=utf-8\") { return res; }" },
+  { node: "jct",   title: "补 content-type", body: "default_json_content_type_middleware 补的是【请求】头，不是响应头。它解决「客户端发 POST 没写 content-type，Json 提取器直接 415」。心跳是 GET，用不上，但照样经过。", sym: "req.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(\"application/json\"))" },
+  { node: "limit", title: "body 上限判定", body: "DefaultBodyLimit::max(max_payload_size_bytes)，默认 40 * 1024 * 1024。这是栈上唯一能主动「拒绝」的一层（除了默认关闭的熔断）。GET 没有 body，实际上永远不会命中。", sym: "DefaultBodyLimit::max(max_payload_size_bytes)" },
+  { node: "hb",    title: "handler 取时间戳", body: "handler 数一数就三行：计数器 +1、调 Frontend::heartbeat、包成 Json。再往下是 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()。注意这里没有 HeaderMap 参数——鉴权需要的东西从类型上就不存在。", sym: "server.system_metrics().heartbeat.add(1, &[]); Ok(Json(server.heartbeat().await?))" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function nodeById(id) {
+  for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i];
+  return null;
+}
+
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = anchor(a, dx >= 0 ? "r" : "l");
+    to = anchor(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = anchor(a, dy >= 0 ? "b" : "t");
+    to = anchor(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y,
+             mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  }
+  var sign = dx >= 0 ? 1 : -1;
+  var cx = (from.x + to.x) / 2 + curve * sign;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  var curNode = STEPS[cur].node;
+  var hotEdge = {};
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var cls = "edge" + (hotEdge[i] ? " hot" : "");
+    var path = el("path", { d: g.d, "class": cls });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      var labCls = "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : "");
+      svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4, "class": labCls,
+                                   "text-anchor": "middle" }, e.label));
+    }
+  });
+
+  NODES.forEach(function (n) {
+    var cls = "n-" + n.kind + (n.id === curNode ? " n-cur" : "");
+    var g = el("g", { "class": cls });
+    if (n.kind === "dec") {
+      g.appendChild(el("rect", { x: n.x + 22, y: n.y, width: n.w - 44, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: n.y + n.h / 2 + 4,
+                                 "text-anchor": "middle" }, n.text));
+    } else {
+      var rx = n.kind === "term" ? 15 : 6;
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: rx }));
+      var ty = n.y + (n.sub ? n.h / 2 - 5 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) {
+        g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 14, "text-anchor": "middle",
+                                   "font-size": 9, fill: "#5d716e",
+                                   "font-family": "Consolas,monospace" }, n.sub));
+      }
+    }
+    svg.appendChild(g);
+  });
+
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () {
+  if (cur > 0) { cur--; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  if (cur < STEPS.length - 1) { cur++; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  cur = 0; render();
+});
+
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

@@ -51,6 +51,8 @@ refs:
 
 **盘点范围**：仓内 1173 个代码文件、约 44.7 万行（`rust/` 927 文件；`rust/worker` 4.5 万行、`rust/wal3` 3.55 万行、`rust/types` 3.51 万行、`rust/index` 3.08 万行、`rust/segment` 2.4 万行；`chromadb/api` 1.6 万行）。
 
+- **v2 新增**：[`f01-frontend-http.md`](f01-frontend-http.md) —— v2 路由表、心跳响应体与「四层 layer 里没有一层是鉴权」的分层真相
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。
