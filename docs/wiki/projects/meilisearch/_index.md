@@ -45,6 +45,8 @@ refs:
 
 **盘点范围**：1755 文件 / 52.67 万行；`crates/meilisearch` 13.26 万行、`crates/milli` 10.29 万行、`crates/index-scheduler` 3.72 万行、`crates/dump` 4.29 万行、`crates/meilisearch-types` 1.05 万行、`crates/filter-parser` 0.32 万行；另有 `external-crates` 85 文件 1.21 万行与 `workloads` 28 文件 0.76 万行。源码锚点 `meilisearch@本地 codeload tarball`（无 git 元数据）。
 
+- **v2 新增**：[`f01-schema-field-id-allocation.md`](f01-schema-field-id-allocation.md) —— 字段 ID 分配：名字压缩成 u16、删除留空洞与并发分配
+
 ## 关键取舍
 
 **源码事实：** 倒排被拆成库族而非索引树 —— `crates/milli/src/index.rs` 的 `Index` 持有 27 个数据库并写死 `NUMBER_OF_DBS = 27 + Cellulite::nb_dbs()`，`CboRoaringBitmapCodec` 的 `THRESHOLD = 7` 让字节长度同时决定编码方式。排序不是算总分 —— `crates/milli/src/search/new/bucket_sort.rs` 的 `max_len_to_evaluate` 在默认路径上只等于 `length`，够一页就停。写路径全异步 —— `crates/index-scheduler/src/lib.rs` 的 `TASK_SCHEDULER_SIZE_THRESHOLD_PERCENT_INT = 40` 与三态 `TickOutcome` 界定了队列行为。增量更新是集合运算 —— `crates/milli/src/update/new/merger.rs` 的 `merge_cbo_bitmaps` 用 `(&current - (&del - &add)) | (add - del)` 一步算出新位图。

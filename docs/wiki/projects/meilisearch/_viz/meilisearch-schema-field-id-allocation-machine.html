@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>字段编号分配状态机</title>
+<!-- viz: project=meilisearch feature=schema-field-id-allocation
+     source: crates/milli/src/fields_ids_map.rs#insert
+     source: crates/milli/src/fields_ids_map.rs#remove
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--hot:#176b55;--del:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .canvas{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px;min-height:110px;display:flex;gap:10px;flex-wrap:wrap;align-items:flex-start}
+  .node{border:1px solid var(--box-line);border-radius:8px;background:var(--box);padding:8px 10px;min-width:108px;text-align:center}
+  .node .t{font-weight:700;font-size:12px}.node .s{font-size:10px;color:#5d716e;margin-top:3px}
+  .node.hot{border:2px solid var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.12)}
+  .node.del{border:2px solid var(--del);background:#fbe9e5}
+  .arrow{align-self:center;color:#8aa8a2;font-size:16px}
+  .state{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:9px 11px;font:11.5px/1.7 Consolas,monospace;color:#3c5250}
+  .state b{color:#14705a}
+  .ctrl{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>insert / remove 的状态推进：编号只增不减</h2>
+<div class="sub">按「下一步」依次插入 id、title、description，删掉 title，再插回来。观察 next_id 与两本账怎么变。</div>
+<div class="canvas" id="canvas"></div>
+<div class="state" id="state"></div>
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">数据源：<code>fields_ids_map.rs#insert</code> 用 <code>self.next_id?</code> 取号、<code>checked_add(1)</code> 推进；<code>remove</code> 只删两本账，不碰 next_id。步骤 5 的编号 1 是永久空洞。</div>
+<script>
+var STEPS=[
+ {node:0,title:"初始状态",body:"new() 造出两张空的 BTreeMap，next_id = Some(0)。名字集合与编号集合都为空。",names:"{}",ids:"{}",next:"Some(0)"},
+ {node:0,title:"插入 id",body:"id 不在 names_ids 里，取 next_id=0，随后 checked_add(1) 推进到 1。两本账各加一条：id→0 与 0→id。",names:"{ id→0 }",ids:"{ 0→id }",next:"Some(1)"},
+ {node:0,title:"插入 title",body:"新名字取当前 next_id=1，推进到 2。重复插入同一个名字会直接返回旧号，不推进 next_id。",names:"{ id→0, title→1 }",ids:"{ 0→id, 1→title }",next:"Some(2)"},
+ {node:0,title:"插入 description",body:"新名字取 2，推进到 3。三个字段编号按插入顺序单调增长，与字典序无关。",names:"{ id→0, title→1, description→2 }",ids:"{ 0→id, 1→title, 2→description }",next:"Some(3)"},
+ {node:1,title:"删除 title",body:"remove 先从 names_ids 移除 title 拿到旧编号 1，再从 ids_names 移除 1→title。next_id 仍是 3——编号 1 成为永久空洞，绝不会复用。",names:"{ id→0, description→2 }",ids:"{ 0→id, 2→description }",next:"Some(3)"},
+ {node:0,title:"重新插入 title",body:"title 不在账里，取 next_id=3，推进到 4。旧编号 1 依然空缺。iter() 按 (0,id)、(2,description)、(3,title) 顺序产出。",names:"{ id→0, description→2, title→3 }",ids:"{ 0→id, 2→description, 3→title }",next:"Some(4)"}
+];
+var NODES=[{t:"insert",s:"取号 + 推进"},{t:"remove",s:"只删两本账"}];
+var cur=0,canvas=document.getElementById("canvas");
+function render(){while(canvas.firstChild)canvas.removeChild(canvas.firstChild);
+ NODES.forEach(function(n,i){var d=document.createElement("div");d.className="node "+(i===STEPS[cur].node?(i===1?"del":"hot"):"");
+  d.innerHTML='<div class="t">'+n.t+'</div><div class="s">'+n.s+"</div>";canvas.appendChild(d);
+  if(i<NODES.length-1){var a=document.createElement("div");a.className="arrow";a.textContent="→";canvas.appendChild(a);}});
+ var s=STEPS[cur];document.getElementById("state").innerHTML="<b>names_ids</b> "+s.names+" &nbsp; <b>ids_names</b> "+s.ids+" &nbsp; <b>next_id</b> "+s.next;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

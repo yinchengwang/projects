@@ -55,6 +55,8 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 
 **盘点范围**：仓内 630 个文件、`src/` 295 个 `.rs` 约 11.5 万行（aggregation 3.32 万、query 2.03 万、indexer 1.05 万、schema 0.93 万、tokenizer 0.88 万）；workspace 另有 `columnar` 78 文件（列存）、`jitexpr` 58、`sstable` 21、`common` 14、`bitpacker` 9、`stacker` 10、`query-grammar` 5、`tokenizer-api` 1。
 
+- **v2 新增**：[`f01-schema-document-contract.md`](f01-schema-document-contract.md) —— Schema 强类型契约：字段编号、三路开关与写入期类型校验
+
 ## 关键取舍
 
 **源码事实：** ARCHITECTURE.md 的「by no means a port of Lucene」「Search should be O(1) in memory」「handle these updates in large batches」「The relevance score implemented in the tantivy is not configurable」；`src/indexer/log_merge_policy.rs` 的 `DEFAULT_DEL_DOCS_RATIO_BEFORE_MERGE = 1.0f32` 与「for backward compatibility」自述；`src/postings/compression/mod.rs` 的 `COMPRESSION_BLOCK_SIZE = BitPacker4x::BLOCK_LEN`；`src/fieldnorm/code.rs` 的 `FIELD_NORMS_TABLE` 末项 `2_013_265_944` 与「(This function is not injective)」；`src/indexer/index_writer.rs` 的 `PIPELINE_MAX_SIZE_IN_DOCS = 10_000` 与 `MEMORY_BUDGET_NUM_BYTES_MIN` 的 15 倍余量推导；`src/termdict/mod.rs` 的 `// TODO in the future this should become an enum of supported dictionaries`；`src/tokenizer/tokenizer_manager.rs` 的「The stemmer does not lowercase」。

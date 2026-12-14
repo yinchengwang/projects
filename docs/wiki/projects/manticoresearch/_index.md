@@ -59,6 +59,8 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 
 **盘点范围**：`.cache/repos/manticoresearch`（codeload tarball，无 `.git`）共 **4069 个文件**；其中 `.cpp/.h/.y/.l` 源码 **733 个文件、285200 行**，全部在 `src/` 之下。顶层单文件体量本身就是架构说明书：`searchd.cpp` 14795 行、`sphinx.cpp` 11643 行、`sphinxrt.cpp` 11211 行、`sphinxexpr.cpp` 9326 行、`searchnode.cpp` 5905 行、`sphinxpq.cpp` 3146 行。子目录分布：`src/std/`（142 文件 / 13260 行，自研容器与协程基座）、`src/replication/`（53 / 8446）、`src/daemon/`（24 / 8742）、`src/dict/`（28 / 5844）、`src/sphinxquery/`（22 / 5619）、`src/tokenizer/`（21 / 3906）、`src/auth/`（18 / 4472）、`src/indexing_sources/`（16 / 5487）。另有 `test/`（1972 文件 / 268859 行端到端用例）与 `manual/`（622 文件文档），都不是 C++ 实现，不入 refs。
 
+- **v2 新增**：[`f01-rt-ram-disk-dual-layer.md`](f01-rt-ram-disk-dual-layer.md) —— RT 双层结构：RAM 段与磁盘 chunk 的 COW 发布与刷盘
+
 ## 关键取舍
 
 **源码事实：** 十九项扩展名各自带最低版本号（`src/indexfiles.cpp` 的 `g_dIndexFilesExts`），`INDEX_FORMAT_VERSION = 74`（`src/sphinxint.h`），`MAX_SEGMENTS = 32` 与 `MAX_PROGRESSION_SEGMENT = 8`（`src/sphinxrt.cpp`），`DOCLIST_HINT_THRESH` 为 256、`HITLESS_DOC_FLAG` 为 `0x80000000`（`src/indexformat.h`），`CSphLowercaser` 的 `CHARS_COUNT = 0x30000`（`src/tokenizer/lowercaser.h`），`CSphIndexSettings::m_iSkiplistBlockSize {32}`（`src/indexsettings.h`），`PERCOLATE_BLOOM_WILD_COUNT = 32`（`src/sphinxrt.h`），`BINLOG_VERSION = 17`（`src/binlog.cpp`），`WRONG_SEQNO = -1`（`src/replication/wsrep_cxx.h`）。

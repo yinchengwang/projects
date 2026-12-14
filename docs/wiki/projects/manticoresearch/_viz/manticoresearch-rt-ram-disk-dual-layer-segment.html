@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RtSegment_t 段布局</title>
+<!-- viz: project=manticoresearch feature=rt-ram-disk-dual-layer
+     source: src/sphinxrt.h#RtSegment_t
+     source: src/sphinxrt.h#RtWord_t
+     source: src/sphinxrt.h#RtDoc_t
+     kind: struct-layout
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ro:#cfe8de;--rw:#b8dcce;--mut:#f7ecd2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+  .cell{height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;cursor:pointer;transition:filter .12s}
+  .cell:last-child{border-right:0}.cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.ro{background:var(--ro)}.cell.rw{background:var(--mut)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:80px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .ctrl{display:flex;gap:8px;margin-top:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6;display:inline-block;vertical-align:middle;margin-right:4px}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>RtSegment_t：五块只增缓冲区 + 两处带锁可变区</h2>
+<div class="sub">点任一段看职责。词/文档/命中三区生成后只读，行与 blob 两区带锁以支持就地属性更新。</div>
+<div class="row" id="row"></div>
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 段</span>
+</div>
+<div class="detail" id="detail"><span class="k">选一段</span></div>
+<div class="legend"><span><i class="sw" style="background:var(--ro)"></i>生成后只读</span><span><i class="sw" style="background:var(--mut)"></i>带 m_tLock 可变</span></div>
+<div class="note">数据取自 <code>sphinxrt.h#RtSegment_t</code>。<code>m_uRows</code> 是物理行数（删除不减），<code>m_tAliveRows</code> 是原子活行数；删除只改 <code>m_tDeadRowMap</code> 与活行计数。</div>
+<script>
+var FIELDS=[
+ {name:"m_dWords",type:"词典区 BYTE",w:18,cls:"ro",note:"词项编码字节。RtWordReader_c 解出 RtWord_t（词 ID/词指针联合体、词长、文档数、命中数、段内文档偏移、是否有 hitlist）。",meta:"CSphTightVector<BYTE>"},
+ {name:"m_dDocs",type:"文档区 BYTE",w:16,cls:"ro",note:"每个词项下的文档串。RtDocReader_c 解出 RtDoc_t（行号、字段掩码、命中数、命中串偏移或单命中内联值）。",meta:"CSphTightVector<BYTE>"},
+ {name:"m_dHits",type:"命中区 BYTE",w:14,cls:"ro",note:"命中位置串。RtHitReader_c 逐个吐出位置；三层解码器全程零拷贝，靠偏移互相关联。",meta:"CSphTightVector<BYTE>"},
+ {name:"m_dRows",type:"行式属性",w:17,cls:"rw",note:"带 GUARDED_BY(m_tLock)：属性区要支持 UPDATE 就地更新，是段内唯一可变的大块；其余三区生成后只读。",meta:"CSphTightVector<CSphRowitem>"},
+ {name:"m_dBlobs",type:"变长属性池",w:14,cls:"rw",note:"同样带锁，存字符串/blob 属性。与 m_dRows 一起构成段的属性存储。",meta:"CSphTightVector<BYTE>"},
+ {name:"checkpoints",type:"采样点/哈希/位图",w:21,cls:"ro",note:"m_dWordCheckpoints 词项采样、m_dInfixFilterCP 中缀过滤、两套 OpenHashTable（docid↔rowid、UUID→docid）、DeadRowMap_Ram_c、原子活行数。",meta:"元数据与索引结构"}
+];
+var TOTAL=FIELDS.reduce(function(s,f){return s+f.w;},0);
+var row=document.getElementById("row"),detail=document.getElementById("detail"),cur=0;
+function show(i){var f=FIELDS[i];detail.innerHTML='<span class="k">'+f.name+'</span><div class="meta">'+f.meta+" · "+f.type+'</div><div>'+f.note+"</div>";}
+function mark(){var cells=document.getElementById("row").children;for(var i=0;i<cells.length;i++)cells[i].style.filter=i===cur?"brightness(1.12)":"none";document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===FIELDS.length-1;}
+function render(){while(row.firstChild)row.removeChild(row.firstChild);
+ FIELDS.forEach(function(f,i){var c=document.createElement("div");c.className="cell "+f.cls;c.style.width=(f.w/TOTAL*100)+"%";
+  c.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+"</span>";
+  c.addEventListener("click",function(){cur=i;show(i);mark();document.getElementById("cur").textContent=cur+1;});row.appendChild(c);});
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=FIELDS.length;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;show(cur);mark();document.getElementById("cur").textContent=cur+1;}});
+document.getElementById("next").addEventListener("click",function(){if(cur<FIELDS.length-1){cur++;show(cur);mark();document.getElementById("cur").textContent=cur+1;}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;show(0);mark();document.getElementById("cur").textContent=1;});
+render();show(0);mark();
+window.__viz={fields:FIELDS,set:function(i){cur=Math.max(0,Math.min(FIELDS.length-1,i));show(cur);mark();document.getElementById("cur").textContent=cur+1;},get:function(){return cur;}};
+</script>
+</body>
+</html>
