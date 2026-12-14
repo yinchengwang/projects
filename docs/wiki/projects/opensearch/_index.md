@@ -61,6 +61,9 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 - **v2 新增**：[`f02-immutable-segment.md`](f02-immutable-segment.md) —— 段不可变：写入追加、refresh 换可见、合并重写与提交点回收
 - **v2 新增**：[`f03-segment-infos-commit-point.md`](f03-segment-infos-commit-point.md) —— segments_N 提交点、safe/last 提交与重启恢复基座
 - **v2 新增**：[`f04-docvalues-columnar.md`](f04-docvalues-columnar.md) —— DocValues 列式字段：写入预建列，排序聚合顺序读，倒排表只管定位
+- **v2 新增**：[`f05-stored-fields-row-store.md`](f05-stored-fields-row-store.md) —— Stored Fields 行存：visitor 把字段筛选下推进 Lucene，派生字段走单字段取回
+- **v2 新增**：[`f06-norms-field-length.md`](f06-norms-field-length.md) —— Norms 字段长度因子：text/keyword 默认值、单向合并约束与逐字段相似度
+- **v2 新增**：[`f07-compound-file-cfs.md`](f07-compound-file-cfs.md) —— 复合文件 CFS：小段打包、hybrid 目录按扩展名分派 mmap 与 NIO
 
 ## 关键取舍
 
