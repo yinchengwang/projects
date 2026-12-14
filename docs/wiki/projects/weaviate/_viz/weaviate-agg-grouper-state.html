@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>grouper 的分组键与 top-N 组状态</title>
+<!-- viz: project=weaviate feature=aggregation-grouped
+     source: adapters/repos/db/aggregator/grouper.go#grouper
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{min-width:58px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative;padding:2px 5px}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>grouper：分组键到 docID 集合与 top-N 组的实况</h2>
+<div class="sub">values 是双层 map：外层是分组值，内层是 docID 集合；topGroups 按 Count 降序保留前 limit 组。</div>
+
+<div class="panel">
+  <div class="hd"><b>values[value]</b><span>map[interface{}]map[uint64]struct{}</span></div>
+  <div class="slots" id="vals"></div>
+  <div class="meter" id="valMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>topGroups</b><span>按 Count 降序，limit=2</span></div>
+  <div class="slots" id="tops"></div>
+  <div class="meter" id="topMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>高亮红框</b>是本步刚加入的分组值；<b>绿框</b>是进入 top-N 的组。引用 beacon 会先转成 string，避免 map 键类型不一致拆组。</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 空 grouper：还没扫到对象",
+    vals: [], tops: [], focus: -1,
+    body: "newGrouper 建一个空的 values map 与空的 topGroups，limit 默认 100（这里示例设为 2）。",
+    sym: "values := map[interface{}]map[uint64]struct{}{}"
+  },
+  {
+    title: "② 扫到 doc1：author=alice",
+    vals: [{id:"alice", ids:"{1}"}], tops: [], focus: 0,
+    body: "addElementById 取出 alice，addItem 把 docID=1 放进 values[\"alice\"] 内层集合。此刻还没到 aggregateAndSelect，topGroups 仍为空。",
+    sym: "addItem(item, docID): idsMap[docID] = struct{}{}"
+  },
+  {
+    title: "③ 扫完 shard：三个分组值成形",
+    vals: [{id:"alice", ids:"{1,2}"},{id:"bob", ids:"{3}"},{id:"carol", ids:"{4,5}"}], tops: [], focus: 2,
+    body: "alice 有两个对象、bob 一个、carol 两个。内层用 map[uint64]struct{} 当 set，保证数组属性让同一对象贡献多个值时也不重复计数。",
+    sym: "values[value][docID] = struct{}{}"
+  },
+  {
+    title: "④ aggregateAndSelect：按 Count 插入 top-N",
+    vals: [{id:"alice", ids:"{1,2}"},{id:"bob", ids:"{3}"},{id:"carol", ids:"{4,5}"}],
+    tops: [{id:"alice",c:2},{id:"carol",c:2}], focus: -1,
+    body: "insertOrdered 按 Count 降序维护 topGroups：alice(2) 与 carol(2) 先占满 limit=2，bob(1) 因 Count 最小且列表已满被丢弃——它的 docID 列表不进入第二步。",
+    sym: "insertOrdered(group{res, docIDs})"
+  },
+  {
+    title: "⑤ 只给选中的组算度量",
+    vals: [{id:"alice", ids:"{1,2}"},{id:"carol", ids:"{4,5}"}],
+    tops: [{id:"alice",c:2},{id:"carol",c:2}], focus: 0,
+    body: "group 结构同时带着 docIDs，groupedAggregator.aggregateGroup 用 filteredAggregator.properties 只在这些 id 上算 wordCount 等属性，长尾组被砍掉后不再产生扫描代价。",
+    sym: "aggregateGroup(ctx, g.res, g.docIDs)"
+  }
+];
+var cur = 0;
+function renderSlots(el, items, focus, isTop){
+  if(!items.length){el.innerHTML='<div class="slot empty"><span>空</span></div>';return;}
+  el.innerHTML = items.map(function(it,i){
+    var cls='slot used'+(i===focus?' hot':'')+(isTop&&i===0?' top':'');
+    var sub=isTop?('Count '+it.c):it.ids;
+    return '<div class="'+cls+'"><span class="id">'+it.id+'</span><span>'+sub+'</span></div>';
+  }).join('');
+}
+function render(){
+  var s=STEPS[cur];
+  renderSlots(document.getElementById('vals'), s.vals, s.focus, false);
+  renderSlots(document.getElementById('tops'), s.tops, -1, true);
+  document.getElementById('valMeter').textContent='分组值 '+s.vals.length+' 个（每个值是 docID 集合）';
+  document.getElementById('topMeter').textContent='topGroups '+s.tops.length+' / 2（按 Count 降序）';
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('total').textContent=STEPS.length;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

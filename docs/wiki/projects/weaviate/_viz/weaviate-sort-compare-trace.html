@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多键字典序比较轨迹</title>
+<!-- viz: project=weaviate feature=sort-multi-key
+     source: adapters/repos/db/sorter/comparator.go#compare
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.decide{background:var(--vis);color:#14513f}
+  .tag.tie{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>多键比较轨迹：主键分胜负，平手才比次键</h2>
+<div class="sub">比较 doc1 与 doc2：每步只看一层的比较结果，首个非零结果立刻返回，后续层不再参与。</div>
+
+<table>
+  <thead><tr><th>层 level</th><th>排序键</th><th class="num">a 的值</th><th class="num">b 的值</th><th>结果</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>绿色</b>=这一层分出胜负并返回；<b>黄色</b>=平手、继续下一层；<b>灰色</b>=后面的层根本不会被访问。这正是字典序，不是把字段拼起来排序。</div>
+
+<script>
+var ROWS = [
+  { lv:0, key:"published (date desc)", a:"03-01", b:"03-01", r:0, tag:"tie", why:"两条日期相同，dateComparator.compareDates 返回 0，不能定序。" },
+  { lv:1, key:"title (text asc)", a:"Zebra", b:"Apple", r:1, tag:"decide", why:"标题首层分胜负：Zebra > Apple，stringComparator 返回 1，compare 立即返回。" },
+  { lv:2, key:"(不存在的第三键)", a:"—", b:"—", r:null, tag:"skip", why:"第二个键已经分出胜负，第三层根本不会被访问——compare 在首个非零处就返回。" },
+  { lv:0, key:"对照：doc3 vs doc1", a:"05-01", b:"03-01", r:-1, tag:"best", why:"换成 doc3 比较时，主键 date desc 直接分胜负（05-01 更新），次键完全不看。" }
+];
+var CUT = [1, 2, 3, 4];
+var STEPS = [
+  { title:"① 第 0 层：主键日期平手", body:"comparator.compare 从 level=0 开始。dateComparator 用 time.Time 比较，两条日期相等返回 0，于是循环进入下一层。", sym:"if res := comparator.compare(a.values[0], b.values[0]); res != 0 { return res }", cut:1 },
+  { title:"② 第 1 层：次键标题分胜负", body:"stringComparator.compareStrings 用 strings.ToLower 做大小写不敏感比较。Zebra > Apple，返回 1（asc 时 lessValue=-1，取反后为 1），compare 立刻把这个结果返回给上层。", sym:"stringComparator.compareStrings(a, b) -> lessValue / -lessValue", cut:2 },
+  { title:"③ 后续层被跳过", body:"因为第 1 层已经非零，compare 函数中途 return，第三层（如果存在）连值都不会被读。这就是字典序的成本特性：多数比较在浅层就结束。", sym:"for level, comparator := range c.comparators { ... }", cut:3 },
+  { title:"④ 对照：主键就能定序的情形", body:"换成 doc3 与 doc1 比较，date desc 的主键直接分胜负（05-01 比 03-01 新），返回 -1，title 层完全不参与。对象排序路径的 asc/desc 差异只在这一行 lessValue 的符号。", sym:"lessValue(order) // asc=-1, desc=1", cut:4 }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur], cut=s.cut;
+  document.getElementById("rows").innerHTML=ROWS.map(function(r,i){
+    var cls=i<cut?(i===cut-1?"step-now":"step-done"):"";
+    var resCls=r.tag, resTxt=r.r===null?"—":(r.r===0?"0（平手）":(r.r>0?"1（a 在后）":"-1（a 在前）"));
+    return '<tr class="'+cls+'"><td>'+r.lv+'</td><td>'+r.key+'</td><td class="num">'+r.a+'</td><td class="num">'+r.b+'</td><td><span class="tag '+resCls+'">'+resTxt+'</span></td><td>'+r.why+'</td></tr>';
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

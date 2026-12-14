@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片组内小计的合并树</title>
+<!-- viz: project=weaviate feature=aggregation-grouped
+     source: adapters/repos/db/aggregator/shard_combiner.go#combineGrouped
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.5;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.6}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.5}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.8;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.8;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>分片组内小计沿合并树归并到顶层</h2>
+<div class="sub">每片先出组内小计（含分布状态），ShardCombiner 按分组键合并，顶层再重算 mean/median。</div>
+<svg id="tree" viewBox="0 0 720 350"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>红框</b>是本步正在合并的输入；<b>绿框</b>是当前输出节点。均值必须对 count+sum 重算，而不是对子均值取平均。</div>
+
+<script>
+var NODES = [
+  { id:"A", x:30,  y:30, w:190, keys:["alice: n=2 s=30","bob: n=1 s=30"], tag:"shardA 小计" },
+  { id:"B", x:500, y:30, w:190, keys:["alice: n=1 s=40"], tag:"shardB 小计" },
+  { id:"M", x:265, y:160,w:190, keys:["alice: n=3 s=70","bob: n=1 s=30"], tag:"合并中" },
+  { id:"F", x:265, y:270,w:190, keys:["alice: mean≈23.3","bob: mean=30"], tag:"最终结果" }
+];
+var EDGES=[{from:"A",to:"M"},{from:"B",to:"M"},{from:"M",to:"F"}];
+var STEPS=[
+  { cur:"A", hit:"alice: n=2 s=30", title:"① shardA 先出组内小计", body:"shardA 的 grouper 选出 alice(2) 与 bob(1)，numericalAggregator 累加字数：alice count=2、sum=30、mean=15，并带一份分布状态。", sym:"aggregateShard(ctx, ...)" },
+  { cur:"B", hit:"alice: n=1 s=40", title:"② shardB 并行出小计", body:"各 shard 由 SpreadReplicas 摊到不同节点并行计算。shardB 的 alice 组 count=1、sum=40、mean=40——注意它的均值与 shardA 完全不同。", sym:"eg.Go(func() error { ... })" },
+  { cur:"M", hit:"alice: n=2 s=30", title:"③ 按分组键找到同键位置", body:"combineGrouped 用 getPosOfGroup 在已合并结果里找 alice，找到后调 mergeIntoCombinedGroupAtPos：Count 先加成 3。", sym:"getPosOfGroup(combined.Groups, value)" },
+  { cur:"M", hit:"alice: n=1 s=40", title:"④ absorb 分布再重算", body:"mergeNumericalProp 把 shardB 的分布 absorb 进 shardA 的状态，sum 加成 70、count 加成 3。这里传的是原始状态，不是 (15+40)/2。", sym:"mergeNumericalProp / absorb(other)" },
+  { cur:"F", hit:"alice: mean≈23.3", title:"⑤ finalize 清内部键并排序", body:"finalizeNumerical 重算 mean=70/3≈23.33，删掉 _numericalAggregator；combineGrouped 按 Count 降序，alice(3) 排在 bob(1) 前。", sym:"finalizeGroup / sort.Slice(by Count)" }
+];
+var svg=document.getElementById("tree");var NS="http://www.w3.org/2000/svg";var cur=0;
+var KEY_W=112,KEY_H=26,HEAD=18;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(list,id){for(var i=0;i<list.length;i++)if(list[i].id===id)return list[i];return null;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e){var a=nodeById(NODES,e.from),b=nodeById(NODES,e.to);
+    var x1=a.x+a.w/2,y1=a.y+HEAD+KEY_H+6,x2=b.x+b.w/2,y2=b.y;
+    var hot=(s.cur===e.from||s.cur===e.to);
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+x1+","+(y1+34)+" "+x2+","+(y2-34)+" "+x2+","+y2,"class":"edge"+(hot?" hot":"")}));});
+  NODES.forEach(function(n){var g=el("g",{"class":"box"+(n.id===s.cur?" cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:HEAD+n.keys.length*KEY_H,rx:5}));
+    g.appendChild(el("text",{x:n.x+6,y:n.y+12,"class":"tag"},n.tag));
+    n.keys.forEach(function(k,i){var cx=n.x+5,cy=n.y+HEAD+i*KEY_H;
+      var isHit=(s.hit===k&&n.id===s.cur);
+      var cg=el("g",{"class":"cell"+(isHit?" hot":"")});
+      cg.appendChild(el("rect",{x:cx,y:cy,width:n.w-10,height:KEY_H-2}));
+      cg.appendChild(el("text",{x:cx+6,y:cy+16},k));g.appendChild(cg);});
+    svg.appendChild(g);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
