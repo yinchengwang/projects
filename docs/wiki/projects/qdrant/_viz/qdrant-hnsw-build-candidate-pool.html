@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>建图时候选池状态</title>
+<!-- viz: project=qdrant feature=hnsw-incremental-build
+     source: lib/segment/src/index/hnsw_index/search_context.rs#SearchContext
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:52px;height:42px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"最差";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>建图时候选池此刻装了什么</h2>
+<div class="sub">插入新点时，每层借 search_on_level 的 SearchContext 维护候选；这里 ef_construct=4 演示。</div>
+
+<div class="panel">
+  <div class="hd"><b>nearest</b><span>FixedLengthPriorityQueue，容量 ef_construct=4，堆顶是最差候选</span></div>
+  <div class="slots" id="near"></div>
+  <div class="meter" id="nearMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>candidates</b><span>BinaryHeap，待扩展点；visited 标记防重</span></div>
+  <div class="slots" id="cand"></div>
+  <div class="meter" id="candMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>visited 标记</b>在建图侧由 <code>for_each_link</code> 的 <code>ready_list</code> 再加一道：未就绪的邻居不参与。候选只保留当前最优的一批，访问过的点靠标记防重，这正是插入的搜索边界。</div>
+
+<script>
+var STEPS = [
+  { title:"① 入口点作为唯一种子", body:"link_new_point_on_level 把 level_entry 包成单元素切片交给 search_on_level。with_entries 把入口点 0 标记为已访问并 process_candidate，nearest 与 candidates 各装一个点。", sym:"SearchContext::with_entries(ef_construct, &[level_entry], visited)", near:[{id:0,s:0.42}], nearCap:4, cand:[{id:0,s:0.42}], candCap:4, hot:[0] },
+  { title:"② 第一轮扩展：邻居 3 与 5", body:"弹候选 0，遍历它的邻居。3 相似度 0.81 更近，5 是 0.35。两者都进 nearest（还没满），也只有被真正加入的点才进 candidates 继续扩散。", sym:"process_candidate(score_point); visited.check_and_update_visited(score_point.idx)", near:[{id:0,s:0.42},{id:3,s:0.81},{id:5,s:0.35}], nearCap:4, cand:[{id:0,s:0.42},{id:3,s:0.81},{id:5,s:0.35}], candCap:4, hot:[1] },
+  { title:"③ 候选池满：最差的点在堆顶", body:"加入点 7（0.90）后 nearest 达到 4 个。堆顶是 5（0.35 最差）。lower_bound 返回 0.35——后续候选分数低于它就 break。新点若不能替换最差，就不进候选堆，避免无限堆积。", sym:"if candidate.score < search_context.lower_bound() { break; }", near:[{id:0,s:0.42},{id:3,s:0.81},{id:5,s:0.35},{id:7,s:0.90}], nearCap:4, cand:[{id:3,s:0.81},{id:5,s:0.35},{id:7,s:0.90}], candCap:4, hot:[2] },
+  { title:"④ 剪枝输入：nearest 全量交给启发式", body:"search_on_level 返回 nearest。link_new_point_on_level 把它交给 fill_from_sorted_with_heuristic：按分数排序后逐候选判 is_redundant，剔掉方向重复的点，选出不超过 level_m 个作为新点的邻居。", sym:"fill_from_sorted_with_heuristic(nearest.into_iter_sorted(), level_m, scorer)", near:[{id:0,s:0.42},{id:3,s:0.81},{id:5,s:0.35},{id:7,s:0.90}], nearCap:4, cand:[{id:3,s:0.81},{id:7,s:0.90}], candCap:4, hot:[3] }
+];
+var cur = 0;
+function renderSlots(el, items, cap, hotIdx, meterEl, label) {
+  var html = "";
+  for (var i = 0; i < cap; i++) {
+    var it = items[i], cls = "slot";
+    if (!it) cls += " empty";
+    else { cls += " used"; if (i === 0) cls += " top"; if (hotIdx === i) cls += " hot"; }
+    html += '<div class="' + cls + '">' + (it ? '<span class="id">'+it.id+'</span><span>'+it.s.toFixed(2)+"</span>" : "<span>空</span>") + "</div>";
+  }
+  el.innerHTML = html;
+  var used = items.filter(Boolean).length;
+  meterEl.textContent = label + "：" + used + " / " + cap + (used ? " · 堆顶（最差）= " + items[0].s.toFixed(2) : " · 空");
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("near"), s.near, s.nearCap, s.hot, document.getElementById("nearMeter"), "占用");
+  renderSlots(document.getElementById("cand"), s.cand, s.candCap, -1, document.getElementById("candMeter"), "占用");
+  document.getElementById("explain").innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click", function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click", function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click", function(){cur=0;render();});
+render();
+window.__viz = { steps:STEPS, set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get:function(){return cur;} };
+</script>
+</body>
+</html>

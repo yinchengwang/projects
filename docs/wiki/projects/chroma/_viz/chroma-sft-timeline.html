@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>上传与读取的时间重叠</title>
+<!-- viz: project=chroma feature=s3-fragment-transfer
+     source: rust/wal3/src/interfaces/s3/fragment_uploader.rs#upload_parquet
+     source: rust/wal3/src/interfaces/s3/mod.rs#snapshot_load
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#667a78;--line:#dbe7e4;--bg:#fff;--paper:#f6faf8;--a:#cfe8de;--b:#b8dcce;--c:#8fc9b6;--d:#e5d9f2;--hi:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.gantt{border:1px solid #a9c9c0;border-radius:8px;overflow:hidden;background:#fff}
+.row{display:flex;align-items:center;height:36px;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.name{width:142px;padding:0 9px;font-size:10.5px;flex-shrink:0;background:var(--paper);height:100%;display:flex;align-items:center}
+.track{flex:1;position:relative;height:100%;background:repeating-linear-gradient(90deg,#fff,#fff 10%,#f3f7f5 10%,#f3f7f5 10.3%)}
+.bar{position:absolute;top:7px;height:22px;border-radius:4px;font-size:9px;color:#173d36;display:flex;align-items:center;justify-content:center;transition:opacity .15s,box-shadow .15s;opacity:.45}
+.bar.on{opacity:1}.bar.hot{box-shadow:inset 0 0 0 2px var(--hi)}
+.ctl{display:flex;gap:8px;align-items:center;margin-top:11px}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;cursor:pointer}.ctl button.p{background:#176b55;border-color:#176b55;color:#fff}
+.step{margin-left:auto;color:var(--muted);font-size:11.5px}.step b{color:#14705a}
+.ex{margin-top:10px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7;background:#fbfdfc}.ex .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>一次上传中 PUT 与标脏的并行</h2>
+<div class="sub">横轴是时间。点下一步看哪些线同时推进、哪条线要等两者都结束才返回。</div>
+<div class="gantt" id="g"></div>
+<div class="ctl"><button type="button" id="prev">上一步</button><button type="button" id="next" class="p">下一步</button><span class="step">第 <b id="cur">1</b> / 4 步</span></div>
+<div class="ex" id="ex"></div>
+<script>
+var R=[
+{n:"构造 parquet",c:"a",s:0,w:15},
+{n:"PUT parquet",c:"b",s:15,w:38},
+{n:"mark_dirty",c:"c",s:15,w:22},
+{n:"等待 join",c:"d",s:15,w:38},
+{n:"清单读取",c:"a",s:60,w:15},
+{n:"快照缓存查询",c:"b",s:75,w:10},
+{n:"回源解析",c:"d",s:85,w:15}];
+var S=[
+{t:"① PUT 与标脏同时发起",b:"upload_parquet 把两个 future 交给 futures::future::join，PUT 字节与 mark_dirty 标脏在时间轴上完全重叠。",hi:[1,2],hot:[1,2]},
+{t:"② 错误有主次",b:"join 返回后先看 PUT 错误；上传失败就优先返回它。标脏的 LogContentionDurable 被吞掉，不当成失败。",hi:[2,3],hot:[2]},
+{t:"③ 等两者都结束才出 UploadResult",b:"第三行与第四行同样长：UploadResult 要等 join 完成才生成。字节落盘但标脏非预期失败时，整次上传仍报错，留下孤儿片段。",hi:[3],hot:[3]},
+{t:"④ 读路径的缓存与回源",b:"清单读取先查快照缓存，命中则跳过回源；未命中或缓存错误才沿时间轴继续往下走，缓存错误只记日志。",hi:[4,5,6],hot:[5]}];
+var cur=0;
+function render(){document.getElementById("g").innerHTML=R.map(function(g,i){return '<div class="row"><span class="name">'+g.n+'</span><div class="track"><div class="bar '+g.c+(S[cur].hi.indexOf(i)>=0?' on':'')+(S[cur].hot.indexOf(i)>=0?' hot':'')+'" style="left:'+g.s+'%;width:'+g.w+'%">'+g.n+'</div></div></div>';}).join("");
+document.getElementById("ex").innerHTML='<div class="t">'+S[cur].t+'</div>'+S[cur].b;document.getElementById("cur").textContent=cur+1;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===3;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<3){cur++;render();}};
+render();window.__viz={steps:4,go:function(i){cur=Math.max(0,Math.min(3,i));render();}};
+</script>
+</body>
+</html>

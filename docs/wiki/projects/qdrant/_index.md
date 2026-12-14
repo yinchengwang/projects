@@ -90,6 +90,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f23-hnsw-layers-overview.md`](f23-hnsw-layers-overview.md) —— GraphLayers 多层图：入口点选取、逐层贪心下降与零层束搜索的两段式骨架
 
+- **v2 新增**：[`f24-hnsw-incremental-build.md`](f24-hnsw-incremental-build.md) —— GraphLayersBuilder 逐点插入：抽层、复用查询找候选、按多样性剪枝并同步补反向边
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

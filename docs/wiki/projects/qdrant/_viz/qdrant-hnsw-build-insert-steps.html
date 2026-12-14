@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 单点插入建图推进</title>
+<!-- viz: project=qdrant feature=hnsw-incremental-build
+     source: lib/segment/src/index/hnsw_index/graph_layers_builder.rs#link_new_point
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+        align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+        transition:background .18s;overflow:hidden;padding:0 3px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.stage{background:var(--slot)}
+  .seg.result{background:var(--data)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>插入一个点 —— 建图三段式怎么推进</h2>
+<div class="sub">橙色标出这一步动的区域。每步只改一处：抽层、找候选、剪枝、连边、标记就绪。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">每步对应 <code>link_new_point</code> 的一段。<b>先标记 ready、再发布入口点</b>——顺序反了会让查询走进邻居还没连好的新点。</div>
+
+<script>
+var STEPS = [
+  { title:"① 抽层并建空链接表", body:"get_random_layer 用几何分布抽层数（这里 level=1），set_levels 为点 P 建 L0、L1 两层空链接表。此时 ready[P]=false，并行遍历到 P 会被跳过。", sym:"get_random_layer(rng) → set_levels(point_id, level)", hot:"level", cells:["抽层 level=1","空表 L0/L1","找入口","找候选","剪枝","双向连边","标记 ready"] },
+  { title:"② 从入口点找起点", body:"entry_points.get_entry_point 取一个通过过滤检查的入口点 0。它层级高于 P，先 search_entry 贪心下降到 P 的层，得到同层起点。若一个入口都没有，新点直接登记为入口。", sym:"get_entry_point(checker) → search_entry(0, top_level, level, ...)", hot:"entry", cells:["抽层 level=1","空表 L0/L1","找入口 0","找候选","剪枝","双向连边","标记 ready"] },
+  { title:"③ 用查询逻辑找候选", body:"link_new_point_on_level 调 search_on_level，宽度 ef_construct=16，把最近的一批点装进候选集。建图正是在每个新点上跑一次查询——候选集就是查询时的 SearchContext。", sym:"search_on_level(&[level_entry], curr_level, ef_construct, ...)", hot:"cand", cells:["抽层 level=1","空表 L0/L1","找入口 0","候选 {3,5,7}","剪枝","双向连边","标记 ready"] },
+  { title:"④ 按多样性剪枝", body:"fill_from_sorted_with_heuristic 按分数从近到远筛候选，is_redundant 剔掉方向重复的点：若已选邻居比基点更接近某候选，就不直连它。选出不超过 level_m 个分散的近邻。", sym:"fill_from_sorted_with_heuristic(iter, level_m, scorer)", hot:"prune", cells:["抽层 level=1","空表 L0/L1","找入口 0","候选 {3,5,7}","选 {3,7}","双向连边","标记 ready"] },
+  { title:"⑤ 同步补反向边", body:"link_with_heuristic 遍历被选邻居，对它们的链接表调 connect_with_heuristic 把 P 反向连回去。若邻居表满了，就把旧链接与新点合并后重跑启发式，按多样性淘汰一条。", sym:"connect_with_heuristic(P, other_point, level_m, scorer, items)", hot:"link", cells:["抽层 level=1","P:{3,7}","找入口 0","候选 {3,5,7}","选 {3,7}","邻居反连 P","标记 ready"] },
+  { title:"⑥ 先就绪，再发布入口", body:"debug_assert 确认未标记后把 ready[P] 置真，让新点对并行遍历可见；随后 entry_points.new_point 看 P 是否该成为新入口（层数低就进备用队列）。顺序保证查询不会走进半成品点。", sym:"ready_list.set_aliased(P, true) → entry_points.new_point(P, level, checker)", hot:"ready", cells:["抽层 level=1","P:{3,7}","找入口 0","候选 {3,5,7}","选 {3,7}","邻居反连 P","ready[P]=true"] }
+];
+var KEY = ["level","table","entry","cand","prune","link","ready"];
+var index = 0, track = document.getElementById("track"), explain = document.getElementById("explain"), dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+function render() {
+  var s = STEPS[index];
+  track.innerHTML = s.cells.map(function (c, i) {
+    var on = KEY[i] === s.hot ? " hot" : "";
+    return '<div class="seg '+(i<5?"stage":"result")+on+'"><span class="lbl">'+c+'</span></div>';
+  }).join("");
+  explain.innerHTML = '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index===0;
+  document.getElementById("next").disabled = index>=STEPS.length-1;
+  dots.innerHTML = STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer = null;
+document.getElementById("prev").addEventListener("click", function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click", function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click", function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click", function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1700);});
+dots.addEventListener("click", function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+render();
+window.__viz = { steps:STEPS, go:function(i){index=i;render();} };
+</script>
+</body>
+</html>
