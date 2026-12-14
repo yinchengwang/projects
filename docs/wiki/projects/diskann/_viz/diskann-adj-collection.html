@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一顶点在插入前后的边集合快照</title>
+<!-- viz: project=diskann feature=adjacency-dedup
+     source: diskann/src/graph/adjacencylist.rs#push
+     kind: collection-state -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--hot:#d0604f;--new:#d8ecdf;
+    --empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:52px;height:42px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.new{background:var(--new);box-shadow:inset 0 0 0 2px #4f9d78}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>老点 A 的边集合：先变大，再视情况裁剪</h2>
+<div class="sub">示意 max_degree=6。绿框=本次新增，红框=本步在判重的边。重复回填不增长集合。</div>
+
+<div class="panel">
+  <div class="hd"><b>A.adj</b><span>AdjacencyList&lt;u32&gt; · len / capacity 分离</span></div>
+  <div class="slots" id="slots"></div>
+  <div class="meter" id="meter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>集合先变大再裁剪</b>：extend_from_slice 判重追加，len 可能短暂超过 pruned_degree；
+  只有越过 max_degree 才触发 robust_prune_list 剪回目标度。<b>重复边在写入前就被挡住</b>，
+  所以中间态最多多一条，不会被反复回填撑爆。
+</div>
+
+<script>
+var CAP = 6;
+var STEPS = [
+  { ids:[12,18,24,31], hot:-1, fresh:-1,
+    title:"起点：A 有 4 条边",
+    body:"get_neighbors 从 provider 读出 A 的邻接表，with_capacity(6) 预分配。此刻 len=4，capacity=6。",
+    sym:"accessor.neighbors().get_neighbors(source, &mut adj_list)" },
+  { ids:[12,18,24,31,42], hot:-1, fresh:4,
+    title:"回填 42：判重为假，追加",
+    body:"extend_from_slice(&[42]) 里 contains(42) 为假，push 成功，返回 1。A 从 4 条涨到 5 条。",
+    sym:"let num_new_edges = adj_list.extend_from_slice(targets);" },
+  { ids:[12,18,24,31,42], hot:-1, fresh:4,
+    title:"5 ≤ 6：走 append_vector 快路径",
+    body:"没有超过 max_degree，用 last(1) 取新增段 [42]，只追加尾部，不整体写回、不剪枝。",
+    sym:"adj_list.last(num_new_edges) → append_vector(source, edges)" },
+  { ids:[12,18,24,31,42], hot:4, fresh:-1,
+    title:"重复回填 42：判重命中",
+    body:"contains(42) 为真，push 返回 false，extend_from_slice 返回 0。集合不增长——这是反向边反复回填不撑爆表的关键。",
+    sym:"if !self.contains(i) { self.edges.push(i); true }" },
+  { ids:[12,18,24,31,42], hot:-1, fresh:-1,
+    title:"num_new_edges==0 且无删除：直接返回",
+    body:"add_edge_and_prune 判定这次什么都没变，return Ok(())。连 provider 都不写，更不会触发二次剪枝。",
+    sym:"if num_new_edges == 0 && !did_remove { return Ok(()); }" },
+  { ids:[12,18,24,31,42,55], hot:-1, fresh:5,
+    title:"若 A 原本已满：追加到 7 > 6，触发重剪",
+    body:"真正新增的边若把表撑过上限，就走 robust_prune_list 剪回目标度。去重挡得住重复，挡不住真实新增——这是两条不同的路径。",
+    sym:"robust_prune_list(... Options { force_saturate: false })" }
+];
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var html = "";
+  for (var i = 0; i < CAP; i++) {
+    var v = s.ids[i];
+    var cls = "slot";
+    if (v === undefined) cls += " empty";
+    else {
+      cls += " used";
+      if (i === s.fresh) cls += " new";
+      if (i === s.hot) cls += " hot";
+    }
+    html += '<div class="' + cls + '">' +
+      (v !== undefined ? '<span class="id">' + v + "</span>" : '<span>空</span>') + "</div>";
+  }
+  document.getElementById("slots").innerHTML = html;
+  document.getElementById("meter").textContent =
+    "len=" + s.ids.length + " / capacity=" + CAP +
+    (s.ids.length > 0 ? " · 余量 " + (CAP - s.ids.length) : "");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  steps: STEPS, capacity: CAP,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

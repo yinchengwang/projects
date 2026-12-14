@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>候选与已选中邻居两两之间的遮挡判定矩阵</title>
+<!-- viz: project=diskann feature=robust-prune-occlusion
+     source: diskann/src/graph/config/mod.rs#update_occlude_factor
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:7px}
+  th.colh{font-size:10px}
+  td{border:1px solid var(--line);width:60px;height:26px;text-align:center;
+     font:10px/1.2 Consolas,monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>遮挡判定矩阵：候选 k（行）× 已选邻居 j（列）</h2>
+<div class="sub">格子填的是比率 d(p,k)/d(j,k)。超过 alpha 的那格把整行判出局——剪掉的是冗余方向，不是远点。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>比率 ≤ alpha：不遮挡，继续</span>
+  <span><i class="sw conflict"></i>比率 > alpha：遮挡，出局</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  判定式：<code>occlude_factor = max(occlude_factor, d(p,k)/d(j,k))</code>，
+  任一格超过 alpha 即早停。<b>只算候选 × 已选邻居</b>这一半矩阵：未入选的候选不参与遮挡判定；
+  对角线与下三角（邻居在候选之后）跳过。内积度量改用倍数式 <code>d(j,k) &lt; alpha*d(p,k)</code>。
+</div>
+
+<script>
+// 候选（行）到源点距离 d(p,k)
+var CAND = [0.10, 0.12, 0.13, 0.20, 0.25, 0.30];
+// 候选 k 与已选邻居 j 的距离 d(j,k)；null 表示 j 不是已选邻居（不参与判定）
+var DJK = [
+  [null, 0.05, 0.20, 0.09, 0.24, 0.22],
+  [null, null, 0.30, 0.18, 0.16, 0.28],
+  [null, null, null, 0.11, 0.14, 0.19],
+  [null, null, null, null, 0.10, 0.13],
+  [null, null, null, null, null, 0.08],
+  [null, null, null, null, null, null]
+];
+var ALPHA = 1.2;
+
+var STEPS = [
+  { title:"① 候选 0：无已选邻居，直接入选",
+    body:"found=0 时没有列可比，整行都是空的。occlude_factor 保持 0 ≤ alpha，候选 0 成为第一个邻居。",
+    row:0, col:0 },
+  { title:"② 候选 1 × 邻居 0：2.40 > 1.2，出局",
+    body:"d(p,1)=0.12，d(0,1)=0.05，比率 0.12/0.05=2.40。已选邻居 0 离候选 1 极近——找 1 走 p→0→1 更自然，直连边冗余。该格红，整行出局。",
+    row:1, col:0 },
+  { title:"③ 候选 2 × 邻居 0：0.65 ≤ 1.2，放行",
+    body:"d(p,2)=0.13，d(0,2)=0.20，比率 0.65。没有邻居遮得住它，它代表一个新方向，入选为第二个邻居。注意列只取已选邻居（0），未入选的邻居 1 不在矩阵里。",
+    row:2, col:0 },
+  { title:"④ 候选 5 × 邻居 4：3.75 > 1.2，早停",
+    body:"d(p,5)=0.30，d(4,5)=0.08，比率 3.75。与前几个已选邻居比完都没越阈，比到邻居 4 时因子突然抬过阈值，立即 break。这就是早停——不必扫完所有列。",
+    row:5, col:4 }
+];
+
+var cur = 0;
+function cellVal(i, j) {
+  var d = DJK[i][j];
+  return d == null ? null : CAND[i] / d;
+}
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + CAND.map(function (_, j) {
+    return '<th class="colh' + (s.col === j ? " col-hot" : "") + '">j=' + j + "</th>";
+  }).join("") + "</tr></thead>";
+  var body = "<tbody>" + CAND.map(function (_, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = CAND.map(function (_, j) {
+      if (DJK[i][j] == null || j >= i) return '<td title="不参与判定">·</td>';
+      var v = cellVal(i, j);
+      var c = v > ALPHA ? "conflict" : "ok";
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      return '<td class="' + c + hot + '" title="d(p,k)/d(j,k)">' + v.toFixed(2) + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">k=' + i + " d=" + CAND[i].toFixed(2) + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">occlude_factor = max(occlude_factor, d(p,k) / d(j,k)); // alpha=' + ALPHA.toFixed(1) + "</div>";
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  candidates: CAND, alpha: ALPHA, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

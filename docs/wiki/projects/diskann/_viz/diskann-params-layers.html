@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三个参数分别作用在建图哪个阶段的分层图</title>
+<!-- viz: project=diskann feature=alpha-maxdegree-lbuild
+     source: diskann/src/graph/config/mod.rs#Config
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:88px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三参数作用的阶段分层：调错参数会落在不同环节</h2>
+<div class="sub">点任一参数看它作用的阶段与源码落点。l_build 只在搜索阶段、alpha 只在剪枝阶段、max_degree 只在写入阶段。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="detail" id="detail"><div class="note">点上方任一参数</div></div>
+
+<div class="note">
+  <b>关键</b>：<code>l_build</code> 走 <code>search_scratch</code> → 搜索候选；<code>alpha</code> 走 <code>occlude_list</code> → 剪枝；
+  <code>max_degree</code> 走 <code>max_degree_with_slack</code> → 回填时决定追加还是重剪。
+  三者通过「候选池质量」与「图密度」间接联动，但从不互相覆盖。查询期的 <code>Knn::l_value</code> 不在这张图里。
+</div>
+
+<script>
+var LAYERS = [
+  { tag:"S3", name:"写入阶段", desc:"反向边回填，判断是否重剪", boxes:[
+    { id:"md", label:"max_degree", sub:"邻接表上限",
+      title:"max_degree —— 写入阶段",
+      body:"add_edge_and_prune 追加反向边后判断 len <= max_degree_with_slack()：成立只追加，超过才 robust_prune_list 重剪。它默认由 1.3×pruned_degree 推出，是性能旋钮而非质量旋钮。",
+      sym:"DiskANNIndex::max_degree_with_slack()" }
+  ]},
+  { tag:"S2", name:"剪枝阶段", desc:"遮挡判定，决定留下哪些边", boxes:[
+    { id:"alpha", label:"alpha", sub:"遮挡阈值",
+      title:"alpha —— 剪枝阶段",
+      body:"occlude_list 把 alpha 传进 robust_prune 的 current_alpha。越大遮挡越难成立、放行越多、图越密。它还在 occlude_list 末尾与 saturate_after_prune 联动（alpha>1.0 才补满）。",
+      sym:"let alpha = self.config.alpha();" }
+  ]},
+  { tag:"S1", name:"搜索阶段", desc:"沿图找候选，决定看多远", boxes:[
+    { id:"lb", label:"l_build", sub:"搜索窗口",
+      title:"l_build —— 搜索阶段",
+      body:"search_scratch(self.l_build(), ...) 配置搜索暂存区的 best 队列容量。窗口越大走得越远、候选池质量越高，但访问更多点、内存峰值更大。它不直接改变剪枝后的边数（那个由 pruned_degree 决定）。",
+      sym:"let mut scratch = self.search_scratch(self.l_build(), num_start_ids);" }
+  ]},
+  { tag:"S0", name:"锚点配置", desc:"构造期校验的基准值", boxes:[
+    { id:"pd", label:"pruned_degree", sub:"目标度数",
+      title:"pruned_degree —— 三参数的锚",
+      body:"max_degree 默认由它乘 1.3 得出，max_backedges 默认等于它，剪枝目标度也是它。try_from_builder 保证 max_degree >= pruned_degree、max_backedges <= pruned_degree。",
+      sym:"Config::try_from_builder(builder)" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () { curId = el.dataset.id; render(); showDetail(); });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="note">点上方任一参数</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    '<div class="sym">' + b.sym + "</div>";
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>追加一条边时判重命中与新增的分叉</title>
+<!-- viz: project=diskann feature=adjacency-dedup
+     source: diskann/src/graph/index.rs#add_edge_and_prune
+     kind: flow-chart -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--decision:#f7ecd2;--yes:#d8ecdf;--no:#f8dfd7;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .flow{display:flex;flex-direction:column;gap:5px;align-items:center}
+  .node{border:1px solid #c9dcd6;border-radius:7px;background:var(--node);
+        padding:6px 12px;font-size:11px;color:#2c4a44;min-width:280px;text-align:center;
+        cursor:pointer;transition:all .12s}
+  .node.decision{background:var(--decision);border-color:#e0c98a;border-radius:4px;
+                 transform:rotate(0deg)}
+  .node.yes{background:var(--yes)}
+  .node.no{background:var(--no)}
+  .node.hot{box-shadow:0 0 0 2px var(--hot) inset;font-weight:700}
+  .node .sm{font-size:9.5px;color:#8a9a98;font-family:Consolas,monospace;display:block}
+  .arrow{font-size:11px;color:#9aaba7;line-height:1}
+  .arrow b{color:#5d716e;font-weight:600}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>add_edge_and_prune：重复边跳过，新边才可能追加或重剪</h2>
+<div class="sub">点「下一步」逐段点亮判定路径。三条出口分别对应：无操作、快路径追加、超上限重剪。</div>
+
+<div class="flow" id="flow"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>三条出口</b>：判重全命中 → 直接 return；新增后 len ≤ max_degree → append_vector；
+  超过上限 → robust_prune_list 重剪回目标度。<code>AdjacencyList::push</code> 的判重是第一道闸，
+  它让"反向边反复回填"永远停在第一条出口。
+</div>
+
+<script>
+var NODES = [
+  { id:"read", label:"get_neighbors(source) 读出邻接表", sm:"with_capacity(max_degree_with_slack())", type:"" },
+  { id:"extend", label:"extend_from_slice(targets) 判重追加", sm:"num_new_edges = 真实新增数", type:"decision" },
+  { id:"dup", label:"出口 A：num_new_edges==0 且无删除 → return Ok(())", sm:"重复边直接跳过，不写 provider", type:"no" },
+  { id:"lenchk", label:"len ≤ max_degree_with_slack() ?", sm:"松弛上限，默认 1.3×pruned_degree", type:"decision" },
+  { id:"append", label:"出口 B：last(num_new_edges) → append_vector", sm:"只在尾部追加新增段", type:"yes" },
+  { id:"prune", label:"出口 C：robust_prune_list → set_neighbors", sm:"超过上限，重剪回目标度；force_saturate=false", type:"no" }
+];
+var ARROWS = [
+  { from:"read", to:"extend" },
+  { from:"extend", to:"dup", label:"新增=0" },
+  { from:"extend", to:"lenchk", label:"有新增" },
+  { from:"lenchk", to:"append", label:"≤ 上限" },
+  { from:"lenchk", to:"prune", label:"> 上限" }
+];
+
+// 每步点亮一条路径上的节点与箭头
+var STEPS = [
+  { nodes:["read"], arrows:[], title:"第 1 步：读出邻接表",
+    body:"add_edge_and_prune 先按度数上限预分配一张空表，再从 provider 读出 source 的现有邻接边。",
+    sym:"accessor.neighbors().get_neighbors(source, &mut adj_list)" },
+  { nodes:["read","extend"], arrows:[0], title:"第 2 步：判重追加，拿到新增数",
+    body:"extend_from_slice 逐项调 push：ContainsSimd 查重，重复不插。返回的 num_new_edges 是这次真正加进去的条数。",
+    sym:"let num_new_edges = adj_list.extend_from_slice(targets);" },
+  { nodes:["read","extend","dup"], arrows:[0,1], title:"第 3 步：出口 A —— 重复边直接跳过",
+    body:"新增为零且没有删除，说明这次写入什么都没变。直接返回，不写 provider、不触发重剪。反向边反复回填就停在这里。",
+    sym:"if num_new_edges == 0 && !did_remove { return Ok(()); }" },
+  { nodes:["read","extend","lenchk","append"], arrows:[0,2,3], title:"第 4 步：出口 B —— 走快路径追加",
+    body:"有新增且长度还在松弛上限内，用 last(num_new_edges) 取新增段调 append_vector，只写尾部。大部分插入都走这条。",
+    sym:"if adj_list.len() <= self.max_degree_with_slack() { append_vector(...) }" },
+  { nodes:["read","extend","lenchk","prune"], arrows:[0,2,4], title:"第 5 步：出口 C —— 超上限才重剪",
+    body:"新增把表撑过 max_degree，才调 robust_prune_list 重剪回目标度。force_saturate 传 false：反向边场景候选有限，保留最好的即可。",
+    sym:"robust_prune_list(... Options { force_saturate: false })" }
+];
+
+var cur = 0;
+var flow = document.getElementById("flow");
+function render() {
+  var s = STEPS[cur];
+  var html = "";
+  // 按预定义布局自上而下：read, extend, [dup / lenchk], [append / prune]
+  var layout = [["read"], ["extend"], ["dup","lenchk"], ["append","prune"]];
+  layout.forEach(function (row, ri) {
+    row.forEach(function (id) {
+      var n = NODES.filter(function (x) { return x.id === id; })[0];
+      var on = s.nodes.indexOf(id) >= 0;
+      html += '<div class="node ' + n.type + (on ? " hot" : "") +
+        '" data-id="' + id + '">' + n.label + '<span class="sm">' + n.sm + "</span></div>";
+    });
+    if (ri < layout.length - 1) html += '<div class="arrow">↓</div>';
+  });
+  flow.innerHTML = html;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  nodes: NODES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

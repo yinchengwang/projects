@@ -73,6 +73,12 @@ refs:
 
 - **v2 新增**：[`f01-vamana.md`](f01-vamana.md) —— Vamana 插入建图：先搜索 l_build 个候选，再用遮挡规则剪到目标度数并补反向边
 
+- **v2 新增**：[`f02-robust-prune-occlusion.md`](f02-robust-prune-occlusion.md) —— RobustPrune 遮挡剪枝主循环：alpha 控制下逐候选扫描已选邻居的贪心判定
+
+- **v2 新增**：[`f03-alpha-maxdegree-lbuild.md`](f03-alpha-maxdegree-lbuild.md) —— alpha 管剪枝、max_degree 管度数上限、l_build 管搜索窗口，三者分阶段作用并间接联动
+
+- **v2 新增**：[`f04-adjacency-dedup.md`](f04-adjacency-dedup.md) —— 邻接表用一层 Vec 包装把判重做进追加 API，反向边反复回填不会撑爆表
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。

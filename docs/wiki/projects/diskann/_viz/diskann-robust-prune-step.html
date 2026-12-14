@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>候选按距离升序扫描时遮挡因子的逐位更新</title>
+<!-- viz: project=diskann feature=robust-prune-occlusion
+     source: diskann/src/graph/internal/prune.rs#robust_prune
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--sel:#b8dcce;--skip:#f3b8ac;--free:#eef4f2;
+    --hot:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .legend{display:flex;gap:14px;margin-bottom:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.c{background:var(--free)} .sw.s{background:var(--sel)} .sw.x{background:var(--skip)}
+
+  .cells{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px}
+  .cell{width:74px;height:60px;border:1px solid #c9dcd6;border-radius:7px;background:var(--paper);
+        display:flex;flex-direction:column;justify-content:center;align-items:center;
+        font-size:10.5px;color:#2c4a44;transition:background .18s;position:relative}
+  .cell .id{font-weight:700;font-size:12px}
+  .cell .d{font-size:9.5px;color:#5d716e}
+  .cell .f{font-size:9px;color:#8a9a98;font-family:Consolas,monospace}
+  .cell.sel{background:var(--sel)}
+  .cell.skip{background:var(--skip);color:#6a2a20}
+  .cell.cur{border:2px solid var(--hot);box-shadow:0 0 0 2px #f7d8d0}
+  .cell.pending{opacity:.72}
+
+  .track{height:36px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;align-items:center;padding:0 9px;gap:9px;font-size:11px;color:#5d716e}
+  .track b{color:#14513f}
+  .track .bar{flex:1;height:8px;border-radius:4px;background:#e2eae8;overflow:hidden}
+  .track .bar i{display:block;height:100%;background:var(--ok)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>robust_prune：候选按距离升序逐个判定</h2>
+<div class="sub">绿=已入选邻居，红=被遮挡出局，白框=本步正在检查的候选。每个候选只与已选中邻居比对，遮挡因子取历史最大。</div>
+
+<div class="legend">
+  <span><i class="sw c"></i>待判定候选</span>
+  <span><i class="sw s"></i>已入选（states[n].neighbor）</span>
+  <span><i class="sw x"></i>被遮挡 / 封存（factor=MAX）</span>
+</div>
+
+<div class="cells" id="cells"></div>
+<div class="track">
+  <span>current_alpha <b id="alpha">1.0</b></span>
+  <span>found <b id="found">0</b> / degree 4</span>
+  <div class="bar"><i id="bar" style="width:0%"></i></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  判定式（TriangleInequality）：<code>occlude_factor = max(occlude_factor, d(p,k)/d(j,k))</code>，
+  超过 <b>current_alpha</b> 立即早停出局。<code>last_checked</code> 记每个候选已比到第几个邻居，
+  下一轮 alpha 放宽时只增量续扫。<b>f32::MAX 同时表示"出局"与"已入选封存"</b>——两种都为跳过。
+</div>
+
+<script>
+// 候选按到源点 p 的距离升序；djk 是该候选与某已选邻居的距离（示意真实计算）
+var CAND = [
+  {d:0.10, djk:null}, {d:0.12, djk:0.05}, {d:0.13, djk:0.20},
+  {d:0.20, djk:0.09}, {d:0.25, djk:0.24}, {d:0.30, djk:0.22}
+];
+// 每步：入选下标集合、出局下标集合、当前检查下标、当前 alpha、说明
+var STEPS = [
+  { sel:[], out:[], cur:-1, alpha:1.0,
+    title:"起点：空邻居列表，current_alpha=1.0",
+    body:"states 全为默认值，found=0。内层 while last_checked != found 在列表为空时直接跳过，第一个有效候选将无条件入选。",
+    sym:"let mut current_alpha = 1.0f32;" },
+  { sel:[0], out:[], cur:0, alpha:1.0,
+    title:"候选 0（d=0.10）：首个候选直接入选",
+    body:"没有已选邻居可比对，occlude_factor 保持 0 ≤ 1.0，候选 0 通过。states[0] 被设为 f32::MAX 封存，states[found=0].neighbor 写入下标 0，found=1。",
+    sym:"states[found].neighbor = i as u16; found += 1;" },
+  { sel:[0], out:[1], cur:1, alpha:1.0,
+    title:"候选 1（d=0.12）：比率 2.4 超过阈值，出局",
+    body:"与已选邻居 0 的距离 djk=0.05，比率 d(p,k)/d(j,k)=0.12/0.05=2.4 > 1.0。update_occlude_factor 把因子抬到 2.4，break 早停，候选 1 被 f32::MAX 封存。它虽近，却与候选 0 同方向——被代表，剪掉。",
+    sym:"occlude_factor = prune_kind.update_occlude_factor(...); if occlude_factor > current_alpha { break; }" },
+  { sel:[0,2], out:[1], cur:2, alpha:1.0,
+    title:"候选 2（d=0.13）：比率 0.65 放行，入选",
+    body:"与邻居 0 的距离 djk=0.20，比率 0.13/0.20=0.65 ≤ 1.0，不越阈。候选 1 未入选，states[1].neighbor 不指向它——内层循环只比对真正入选的邻居，跳过所有被剪掉的候选。",
+    sym:"while last_checked as usize != found { let result_position = states[last_checked].neighbor ... }" },
+  { sel:[0,2], out:[1,3], cur:3, alpha:1.0,
+    title:"候选 3（d=0.20）：早停出局",
+    body:"与邻居 0 距离 0.09，比率 0.20/0.09≈2.22 > 1.0，第一个比对就把因子抬过阈值，立即 break。早停让明显被遮挡的候选只需比一次。",
+    sym:"if result_position >= i { last_checked += 1; continue; }" },
+  { sel:[0,2,4], out:[1,3], cur:4, alpha:1.2,
+    title:"alpha 放宽到 1.2，候选 4 入选",
+    body:"found=2 < degree=4，外层把 current_alpha 乘 1.2 到顶。重新扫描时已封存的候选 0/1/2/3 直接跳过；候选 4 的所有比率都 ≤ 1.2，历史最大值仍不越阈，入选。",
+    sym:"current_alpha = (current_alpha * increment_factor).min(alpha);" },
+  { sel:[0,2,4], out:[1,3,5], cur:5, alpha:1.2,
+    title:"候选 5（d=0.30）：比率 1.35 出局",
+    body:"与已选邻居的某个比率达到 1.35 > 1.2，早停。found 停在 3，小于 degree=4——剪枝不保证补满。",
+    sym:"state.occlude_factor = f32::MAX; continue;" },
+  { sel:[0,2,4], out:[1,3,5], cur:-1, alpha:1.2,
+    title:"收尾：返回 found=3，上层换算图 ID",
+    body:"current_alpha == alpha，外层 break。states[0..3].neighbor 分别是入选候选在原池的下标；occlude_list 据此把下标换成图 ID 写入邻接表。未补满到 degree 是常态，是否补齐由饱和开关决定。",
+    sym:"return found;" }
+];
+
+var index = 0;
+var cells = document.getElementById("cells");
+var timer = null;
+
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  cells.innerHTML = CAND.map(function (c, i) {
+    var cls = "cell";
+    if (s.sel.indexOf(i) >= 0) cls += " sel";
+    if (s.out.indexOf(i) >= 0) cls += " skip";
+    if (i === s.cur) cls += " cur";
+    if (i > s.cur && s.cur >= 0) cls += " pending";
+    var fac = s.out.indexOf(i) >= 0 ? "MAX" : (s.sel.indexOf(i) >= 0 ? "MAX" : "—");
+    return '<div class="' + cls + '" title="候选 ' + i + ' d=' + c.d + '">' +
+      '<span class="id">' + i + '</span><span class="d">d=' + c.d.toFixed(2) + '</span>' +
+      '<span class="f">f=' + fac + '</span></div>';
+  }).join("");
+
+  document.getElementById("alpha").textContent = s.alpha.toFixed(1);
+  document.getElementById("found").textContent = String(s.sel.length);
+  document.getElementById("bar").style.width = (s.sel.length / 4 * 100) + "%";
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  document.getElementById("dots").innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1700);
+});
+document.getElementById("dots").addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = {
+  steps: STEPS,
+  go: function (i) { index = i; render(); },
+  get: function () { return index; }
+};
+</script>
+</body>
+</html>
