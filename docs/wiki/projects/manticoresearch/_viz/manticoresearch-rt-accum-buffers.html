@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RtAccum_t 持有的待提交缓冲集合</title>
+<!-- viz: project=manticoresearch feature=rt-accum-write-buffer
+     source: src/accumulator.h#RtAccum_t
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--doc:#b8dcce;--hit:#8fc9b6;--kill:#f3b8ac;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:46px;height:38px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;color:#2c4a44;
+        transition:background .18s,transform .18s}
+  .slot.doc{background:var(--doc)}.slot.hit{background:var(--hit)}
+  .slot.kill{background:var(--kill)}.slot.hot{outline:2px solid var(--hot);transform:translateY(-2px)}
+  .slot .v{font-weight:700;font-size:10.5px}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:82px;font-size:12px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:6px}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--best)}
+</style>
+</head>
+<body>
+<h2>RtAccum_t 持有的待提交缓冲集合</h2>
+<div class="sub">一次事务里新增文档、词命中与待删 ID 分别攒在不同缓冲；点「下一步」看它们如何各自增长。</div>
+
+<div class="panel"><div class="hd"><b>行缓冲 m_dAccumRows / m_uAccumDocs</b><span>每个槽 = 一行属性</span></div><div class="slots" id="rows"></div></div>
+<div class="panel"><div class="hd"><b>命中缓冲 m_dAccum / m_dPerDocHitsCount</b><span>每个槽 = 一批词命中</span></div><div class="slots" id="hits"></div></div>
+<div class="panel"><div class="hd"><b>删除流 m_dAccumKlist</b><span>每个槽 = 一个待删 DocID</span></div><div class="slots" id="kills"></div></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+var STEPS = [
+  { title:"空累加器", body:"刚 BindAccum 完成：行、命中、kill 三条缓冲都是空的，m_uAccumDocs=0，m_iAccumBytes=0。索引段数组此刻毫不知情。", sym:"BindAccum(pAccExt, GetDictFormat())", rows:0, hits:0, kills:0, hot:null },
+  { title:"第一条插入", body:"AddDocument 先把 DocID 记入 kill 列表（准备杀同名旧文档），再把一行属性追加到 m_dAccumRows，把 10 个词命中追加到 m_dAccum。", sym:"RtAccum_t::AddDocument", rows:1, hits:1, kills:1, hot:"rows" },
+  { title:"第二条插入（REPLACE）", body:"m_bReplace=true。又一行、又一批命中进缓冲，kill 列表里同 DocID 再出现一次——批内冲突留到提交期裁决。", sym:"m_dAccumKlist.Add(tDocID)", rows:2, hits:2, kills:2, hot:"kills" },
+  { title:"一条删除", body:"DeleteDocument 只往 m_dAccumKlist 追加一个 DocID，并 ResetPreparedForCommit()。删除与新增是两股独立的流。", sym:"RtIndex_c::DeleteDocument", rows:2, hits:2, kills:3, hot:"kills" },
+  { title:"等待提交", body:"三条缓冲已攒好：2 行、2 批命中、3 个待删 ID。接下来 PreCommitAcc 排序去重、CreateSegment 构段、CommitReplayable 统一裁决。", sym:"RtIndex_c::Commit", rows:2, hits:2, kills:3, hot:"hits" }
+];
+var idx=0;
+function drawSlots(el,n,cls,hot){
+  var html="";
+  for(var i=0;i<6;i++){
+    var on=i<n;
+    var h=(hot===cls&&i===n-1)?" hot":"";
+    html+='<div class="slot '+(on?cls:"")+h+'"><span class="v">'+(on?(i+1):"—")+"</span></div>";
+  }
+  el.innerHTML=html;
+}
+function render(){
+  var s=STEPS[idx];
+  drawSlots(document.getElementById("rows"),s.rows,"doc",s.hot);
+  drawSlots(document.getElementById("hits"),s.hits,"hit",s.hot);
+  drawSlots(document.getElementById("kills"),s.kills,"kill",s.hot);
+  document.getElementById("explain").innerHTML='<div class="t">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(idx+1);
+  document.getElementById("prev").disabled=idx===0;
+  document.getElementById("next").disabled=idx===STEPS.length-1;
+  var dots="";for(var i=0;i<STEPS.length;i++) dots+='<div class="dot '+(i<idx?"done":(i===idx?"cur":""))+'"></div>';
+  document.getElementById("dots").innerHTML=dots;
+}
+var timer=null;
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;render();}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;render();}};
+document.getElementById("reset").onclick=function(){stop();idx=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(idx>=STEPS.length-1){idx=0;render();}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return;}idx++;render();},1500);};
+document.getElementById("total").textContent=String(STEPS.length);
+render();
+window.__viz={steps:STEPS,go:function(i){idx=i;render();}};
+</script>
+</body>
+</html>

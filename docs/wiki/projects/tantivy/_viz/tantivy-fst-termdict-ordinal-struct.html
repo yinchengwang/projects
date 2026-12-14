@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TermInfo 里的 doc_freq 与 posting 偏移</title>
+<!-- viz: project=tantivy feature=fst-termdict-ordinal
+     source: src/postings/term_info.rs#TermInfo
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .struct{border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#fff}
+  .field{display:flex;align-items:center;border-bottom:1px solid var(--line);min-height:44px}
+  .field:last-child{border-bottom:none}
+  .fname{width:210px;padding:8px 11px;font:11px Consolas,monospace;color:#1c4b40;background:var(--paper);border-right:1px solid var(--line)}
+  .fval{flex:1;padding:8px 11px;font-size:11.5px;color:#415753}
+  .field.hot{background:#eff8f4;box-shadow:inset 3px 0 0 var(--cur)}
+  .pointer{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap}
+  .pbox{border:1.5px solid var(--line);border-radius:8px;padding:8px 11px;background:#fbfdfc;min-width:190px}
+  .pbox.hot{border-color:var(--hit);background:#f8e3dd}
+  .pbox .pk{font:10.5px Consolas,monospace;color:var(--muted)}
+  .pbox .pv{font-size:12px;font-weight:700;margin-top:3px;color:#123f39}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>TermInfo：一个词的三项元信息</h2>
+<div class="sub">频次与两个文件区间打包在一个结构里；点下一步看每个字段被谁消费。</div>
+<div class="struct" id="struct"></div>
+<div class="pointer" id="pointer"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FIELDS=[
+ {n:"doc_freq: u32",v:"含这个词的文档数 → 决定倒排跳表分块"},
+ {n:"postings_range: Range<usize>",v:".idx 文件的字节区间 → 切出倒排数据"},
+ {n:"positions_range: Range<usize>",v:".pos 文件的字节区间 → 切出位置数据"}
+];
+var PTR=[
+ {k:".idx file slice",v:"postings_range.slice()"},
+ {k:".pos file slice",v:"positions_range.slice()"}
+];
+var STEPS=[
+ {t:"TermInfo 的三个字段",b:"TermInfo 是段内局部结构：一个频次、两个字节区间。SIZE_IN_BYTES 是 28 字节，但块内只首项完整存，其余差分位打包。",s:"3*u32 + 2*u64 = 28 bytes",hot:[],ptr:[]},
+ {t:"doc_freq 给倒排游标",b:"BlockSegmentPostings::open 的第一个参数就是 doc_freq。它决定这个词有几个 128 文档满块、是否需要走 VInt 尾块路径。",s:"doc_freq = 42",hot:[0],ptr:[]},
+ {t:"postings_range 切 .idx 文件",b:"InvertedIndexReader 按这个区间 slice 倒排文件，得到这个 term 独占的字节。不需要再查字典，也不需要扫描整个 .idx。",s:"postings_file_slice.slice(range)",hot:[1],ptr:[0]},
+ {t:"positions_range 切 .pos 文件",b:"只有请求选项含 positions 时才切位置文件并建 PositionReader；否则位置数据完全不读。省下来的解压工作是实实在在的延迟收益。",s:"if option.has_positions() { .. }",hot:[2],ptr:[1]}
+];
+function draw(){
+ document.getElementById("struct").innerHTML=FIELDS.map(function(f,i){
+   return '<div class="field'+(STEPS[cur].hot.indexOf(i)>=0?' hot':'')+'"><div class="fname">'+f.n+'</div><div class="fval">'+f.v+'</div></div>';
+ }).join("");
+ document.getElementById("pointer").innerHTML=PTR.map(function(p,i){
+   return '<div class="pbox'+(STEPS[cur].ptr.indexOf(i)>=0?' hot':'')+'"><div class="pk">'+p.k+'</div><div class="pv">'+p.v+'</div></div>';
+ }).join("");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

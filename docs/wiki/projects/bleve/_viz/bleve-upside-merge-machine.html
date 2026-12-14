@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文档更新的行集对账状态机</title>
+<!-- viz: project=bleve feature=upsidedown-row-codec
+     source: index/upsidedown/upsidedown.go#mergeOldAndNew
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.add{background:var(--head)}.seg.update{background:var(--slot)}.seg.del{background:var(--data)}.seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>一次文档更新：行集对账的五步</h2>
+<div class="sub">每一步只推进一处状态。橙色标出这一步动了多少行。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">三组行互不重叠：同一 (term, doc) 键命中旧集合走 update，否则 add；旧集合剩下的进 delete。</div>
+
+<script>
+var STEPS=[
+ {title:"起点：读到旧 backindex",body:"UpdateWithAnalysis 先按 DocId 读 b 行，AllTermKeys/AllStoredKeys 把旧行键还原成集合。此刻还没有分类。",sym:"backIndexRowForDoc → AllTermKeys()",add:0,update:0,del:0,hot:null},
+ {title:"分析新文档成行",body:"indexField/storeField 把新文档的 token 频率与 stored 字段变成完整行列表，同时收集新的 BackIndexTermsEntry。",sym:"UpdateWithAnalysis → indexField / storeField",add:0,update:0,del:0,hot:"add"},
+ {title:"逐条对账：命中即 update",body:"新行键若在旧集合中，进 updateRows 并从旧集合删除该键；否则进 addRows。同一键只会出现一次，不会留下重复 DocId。",sym:"mergeOldAndNew → existingTermKeys[string(key)]",add:0,update:2,del:0,hot:"update"},
+ {title:"旧集合剩余转 delete",body:"旧集合里没被命中的键，是这次更新后不再存在的行。它们转成 deleteRows，词典计数相应 -1。",sym:"NewTermFrequencyRowK(existingTermKey)",add:0,update:2,del:1,hot:"del"},
+ {title:"一次批量提交",body:"batchRows 统计三组行的字节数，NewBatchEx 申请共用缓冲，Set/Delete/Merge 写进同一批，由后端一次提交。",sym:"batchRows → wb.Set / wb.Delete / wb.Merge",add:2,update:2,del:1,hot:"add"}
+];
+var cur=0;
+function render(){
+ var track=document.getElementById("track");track.innerHTML="";
+ var s=STEPS[cur],parts=[["add","新增 "+s.add],["update","改写 "+s.update],["del","删除 "+s.del],["free","剩余空间"]];
+ parts.forEach(function(p){var el=document.createElement("div");
+   el.className="seg "+p[0]+(p[0]===s.hot?" hot":"");
+   el.innerHTML='<span class="lbl">'+p[1]+"</span>";track.appendChild(el);});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ var dots=document.getElementById("dots");dots.innerHTML="";
+ STEPS.forEach(function(_,i){var d=document.createElement("div");d.className="dot"+(i<cur?" done":i===cur?" cur":"");dots.appendChild(d);});
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

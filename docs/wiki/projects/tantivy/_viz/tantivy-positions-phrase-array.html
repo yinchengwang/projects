@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>position 文件中每个 term 的位置序列</title>
+<!-- viz: project=tantivy feature=positions-phrase-query
+     source: src/positions/serializer.rs#write_positions_delta
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .row{margin-bottom:8px}.lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{flex:1;display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;background:#e8f3ee;position:relative}
+  .cell.hot{background:#f8e3dd;color:#8a3a28;box-shadow:inset 0 0 0 2px var(--hit);font-weight:700;z-index:2}
+  .cell.delta{background:#d8ecdf}.cell.bw{background:#fdf3e7;color:#7a5a2a;font-weight:700}
+  .cell.vint{background:#e8eef5;color:#3a5a7a}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>positions 文件：一个 term 的位置流</h2>
+<div class="sub">war 在一篇文档里出现在 token 12、45、99；存的是增量 12/33/54，满 128 位打包，尾巴 varint。</div>
+<div class="row"><div class="lbl">绝对位置（分词器产出）</div><div class="strip" id="abs"></div></div>
+<div class="row"><div class="lbl">位置增量 delta（写入 .pos）</div><div class="strip" id="deltas"></div></div>
+<div class="row"><div class="lbl">.pos 文件字节：块数 VInt | 位宽数组 | 满块位包 | 尾块 varint</div><div class="strip" id="bytes"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ABS=["12","45","99","…"];
+var DELTA=["12","33","54","…"];
+var BYTES=["VInt","bw","bw","bitpack×128","…","varint"];
+var STEPS=[
+ {t:"分词器产出绝对位置",b:"每个 term 记住它在文档里每次出现的 token 下标。war 出现在 12、45、99；这些绝对位置不直接落盘。",s:"token.position = 12, 45, 99",hot:[0,1,2],zero:[]},
+ {t:"转成增量缩小数值范围",b:"序列化时存 12、33、54（相对上一次出现）。增量比绝对位置小，位打包所需位数更少。",s:"delta = pos - prev_pos",hot:[0,1,2],zero:[]},
+ {t:"满 128 位打包，尾部 varint",b:"PositionSerializer 把增量攒进 128 槽的 block，满块 compress_block_unsorted 位打包；不足 128 的尾巴 compress_vint_unsorted。位置 0 合法，所以不减一编码。",s:"flush_block() / bit_widths.push",hot:[0,1,2,3],zero:[]},
+ {t:"读取时累加还原",b:"PositionReader 读块数位宽数组后跳块解压；SegmentPostings 把增量累加回绝对位置，再加短语偏移。",s:"cum += *output_mut",hot:[0,1,2,3],zero:[]}
+];
+var cur=0;
+function draw(){
+ function r(el,vals,hot,cls){
+  el.innerHTML=vals.map(function(v,i){return '<div class="cell '+(cls||'')+(hot.indexOf(i)>=0?' hot':'')+'">'+v+'</div>';}).join("");
+ }
+ r(document.getElementById("abs"),ABS,STEPS[cur].hot,"");
+ r(document.getElementById("deltas"),DELTA,STEPS[cur].hot,"delta");
+ r(document.getElementById("bytes"),BYTES,STEPS[cur].hot,"bw");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={abs:ABS,deltas:DELTA,bytes:BYTES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

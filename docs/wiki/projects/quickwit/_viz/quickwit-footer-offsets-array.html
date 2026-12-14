@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>split 文件正文与 footer 的字节分段</title>
+<!-- viz: project=quickwit feature=split-footer-offsets
+     source: quickwit/quickwit-storage/src/bundle_storage.rs#BundleFileRanges
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --body:#c3e3d6;--body2:#a8d5c3;--idx:#fdf3e7;--idx-line:#d9b98a;
+    --trailer:#cfe0f5;--trailer-line:#8fa9cf;--gap:#f0f4f2;
+    --hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .row{margin-bottom:10px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:40px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:9.5px/1.25 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap;text-align:center}
+  .cell.body{background:var(--body)}
+  .cell.body2{background:var(--body2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.trailer{background:var(--trailer);color:#2c4a72;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .off{font-size:8px;color:#5d716e;opacity:.75}
+
+  .legend{display:flex;gap:11px;margin-top:8px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.body{background:var(--body)} .sw.idx{background:var(--idx)}
+  .sw.trailer{background:var(--trailer)}
+
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>split 文件正文与 footer 的字节分段</h2>
+<div class="sub">点「下一步」看 footer 各段的归属。<code>footer_offsets</code> 覆盖 BundleFileRanges 到 trailer，正文段不在其中。</div>
+
+<div class="row">
+  <div class="lbl">split 文件布局（从 0 到 footer_offsets.end = 文件大小）</div>
+  <div class="strip" id="strip"></div>
+</div>
+
+<div class="legend">
+  <span><i class="sw body"></i>正文文件区</span>
+  <span><i class="sw idx"></i>footer 索引块</span>
+  <span><i class="sw trailer"></i>可选 trailer</span>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：footer 里的 <code>BundleFileRanges</code> 记录的正是「正文区每个文件在这个 split 里的 [start, end)」。
+  读者先读 footer 拿到这张表，之后每个 tantivy 文件访问都翻译成对正文区的范围读——不需要下载整个文件。
+</div>
+
+<script>
+// 模拟一个 split 的字节布局（比例示意，非真实字节数）
+var SEGS = [
+  { id: "files",  label: "正文文件区", sub: ".idx/.pos/.term…", w: 52, cls: "body", off: "0" },
+  { id: "bfr",    label: "BundleFileRanges", sub: "JSON 文件表", w: 14, cls: "idx", off: "199.0M" },
+  { id: "blen",   label: "Len", sub: "u32", w: 4, cls: "idx", off: "" },
+  { id: "hot",    label: "HotCache", sub: "热点字节", w: 14, cls: "idx", off: "" },
+  { id: "hlen",   label: "Len", sub: "u32", w: 4, cls: "idx", off: "" },
+  { id: "trail",  label: "Trailer", sub: "QWFT", w: 12, cls: "trailer", off: "200M" }
+];
+// footer_offsets 覆盖 bfr..trail（新格式含 trailer）
+var FOOTER_SEGS = ["bfr", "blen", "hot", "hlen", "trail"];
+var STEPS = [
+  { title: "① 正文区——所有文件依次拼接", hot: ["files"],
+    body: "split 内部是一个迷你文件系统：tantivy 的 .idx/.pos/.term 文件、字段清单、split_recovery_metadata 依次拼在文件前部。这段不进 footer_offsets——查询时按需读。",
+    sym: "[Files] → BundleFileRanges 描述每段的 [start, end)" },
+  { title: "② footer 索引块—— BundleFileRanges 与 hotcache", hot: ["bfr", "blen", "hot", "hlen"],
+    body: "footer 里打包了两样打开索引必需的东西：BundleFileRanges（正文每个文件的字节区间，JSON）与 hotcache（ tantivy 每次打开都要读的热点字节），各带一个 u32 小端长度。一次范围读就能全部取回。",
+    sym: "[BundleFileRanges, BundleMetadata Len, HotCache, HotCache Len]" },
+  { title: "③ footer_offsets——指向这段索引块", hot: ["bfr", "hot"],
+    body: "SplitMetadata.footer_offsets = [start, end) 覆盖 footer 索引块；end 同时等于整个 split 文件大小。查询规划把它塞进 SplitIdAndFooterOffsets 下发给叶节点，叶节点一次 get_slice 拉走整段。",
+    sym: "get_slice(split_footer_start..split_footer_end)" },
+  { title: "④ 可选 trailer——QWFT 魔数", hot: ["trail"],
+    body: "新格式在末尾追加 16 字节 trailer（footer 起点 u64 + 版本 u32 + 魔数 QWFT），让没有 metastore 的读者也能自发现。写者默认仍产旧格式，靠 QW_ENABLE_SPLIT_FOOTER_TRAILER 灰度开启。",
+    sym: "SPLIT_FOOTER_TRAILER_MAGIC = b\"QWFT\"" }
+];
+var cur = 0;
+function render(){
+  var strip = document.getElementById("strip");
+  strip.innerHTML = SEGS.map(function(s){
+    var isHot = STEPS[cur].hot.indexOf(s.id) >= 0;
+    var inFooter = FOOTER_SEGS.indexOf(s.id) >= 0;
+    return '<div class="cell '+s.cls+(isHot?' hot':'')+'" style="flex:'+s.w+'" title="'+s.label+'">'+
+      '<span>'+s.label+'</span><span class="off">'+(s.sub)+(s.off?' @'+s.off:'')+'</span></div>';
+  }).join("");
+  document.getElementById("bar").textContent =
+    "footer_offsets = [199.0M, 200M) · 覆盖 5 段 · 正文区约 199M 不读";
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={segments:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

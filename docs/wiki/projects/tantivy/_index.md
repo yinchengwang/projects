@@ -66,6 +66,12 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 
 - **v2 新增**：[`f07-postings-128-block-encoding.md`](f07-postings-128-block-encoding.md) —— 128 文档块：差分位打包、词频减一与跳表跳读
 
+- **v2 新增**：[`f08-fst-termdict-ordinal.md`](f08-fst-termdict-ordinal.md) —— FST 词项字典：两跳寻址、TermInfo 与版本闸门
+
+- **v2 新增**：[`f09-fieldnorm-byte-encoding.md`](f09-fieldnorm-byte-encoding.md) —— fieldnorm 单字节编码：256 项查找表、一次访存与 BM25 长度近似
+
+- **v2 新增**：[`f10-positions-phrase-query.md`](f10-positions-phrase-query.md) —— positions 与短语查询：位置增量编码、偏移对齐与 slop
+
 ## 关键取舍
 
 **源码事实：** ARCHITECTURE.md 的「by no means a port of Lucene」「Search should be O(1) in memory」「handle these updates in large batches」「The relevance score implemented in the tantivy is not configurable」；`src/indexer/log_merge_policy.rs` 的 `DEFAULT_DEL_DOCS_RATIO_BEFORE_MERGE = 1.0f32` 与「for backward compatibility」自述；`src/postings/compression/mod.rs` 的 `COMPRESSION_BLOCK_SIZE = BitPacker4x::BLOCK_LEN`；`src/fieldnorm/code.rs` 的 `FIELD_NORMS_TABLE` 末项 `2_013_265_944` 与「(This function is not injective)」；`src/indexer/index_writer.rs` 的 `PIPELINE_MAX_SIZE_IN_DOCS = 10_000` 与 `MEMORY_BUDGET_NUM_BYTES_MIN` 的 15 倍余量推导；`src/termdict/mod.rs` 的 `// TODO in the future this should become an enum of supported dictionaries`；`src/tokenizer/tokenizer_manager.rs` 的「The stemmer does not lowercase」。

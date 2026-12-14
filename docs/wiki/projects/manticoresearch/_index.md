@@ -70,6 +70,12 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 
 - **v2 新增**：[`f07-uuid-docid-primary-key.md`](f07-uuid-docid-primary-key.md) —— UUID 主键解析：定长键压缩、租约分配与 RAM/磁盘双查找
 
+- **v2 新增**：[`f08-rt-accum-write-buffer.md`](f08-rt-accum-write-buffer.md) —— RT 写入累加器：行/命中/kill 分缓冲收集、BindAccum 词典绑定与提交回滚分叉
+
+- **v2 新增**：[`f09-settings-fnv-reconfigure.md`](f09-settings-fnv-reconfigure.md) —— 索引设置 FNV 校验：九项哈希判变、CreateReconfigure 比对与在线词典升级
+
+- **v2 新增**：[`f10-disk-chunk-prealloc-load.md`](f10-disk-chunk-prealloc-load.md) —— 磁盘 chunk 预分配：启动加锁读 meta、逐段打开校验与 infix 重建，降低首查延迟
+
 ## 关键取舍
 
 **源码事实：** 十九项扩展名各自带最低版本号（`src/indexfiles.cpp` 的 `g_dIndexFilesExts`），`INDEX_FORMAT_VERSION = 74`（`src/sphinxint.h`），`MAX_SEGMENTS = 32` 与 `MAX_PROGRESSION_SEGMENT = 8`（`src/sphinxrt.cpp`），`DOCLIST_HINT_THRESH` 为 256、`HITLESS_DOC_FLAG` 为 `0x80000000`（`src/indexformat.h`），`CSphLowercaser` 的 `CHARS_COUNT = 0x30000`（`src/tokenizer/lowercaser.h`），`CSphIndexSettings::m_iSkiplistBlockSize {32}`（`src/indexsettings.h`），`PERCOLATE_BLOOM_WILD_COUNT = 32`（`src/sphinxrt.h`），`BINLOG_VERSION = 17`（`src/binlog.cpp`），`WRONG_SEQNO = -1`（`src/replication/wsrep_cxx.h`）。

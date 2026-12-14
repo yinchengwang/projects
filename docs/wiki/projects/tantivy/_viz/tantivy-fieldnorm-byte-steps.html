@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词数超过 40 时的压缩编码过程</title>
+<!-- viz: project=tantivy feature=fieldnorm-byte-encoding
+     source: src/fieldnorm/code.rs#fieldnorm_to_id
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;align-items:stretch;gap:5px;flex-wrap:wrap}
+  .node{border:1.5px solid var(--line);border-radius:9px;padding:8px 10px;background:var(--paper);min-width:104px}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 2px #d6efe4;background:#eff8f4}
+  .node .k{font:10px Consolas,monospace;color:var(--muted)}.node .v{font-size:12px;font-weight:700;color:#123f39;margin-top:3px}
+  .arr{display:flex;align-items:center;color:#8aa19b;font-size:14px}.arr.hot{color:var(--cur);font-weight:700}
+  .table{margin-top:11px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#fff}
+  .trow{display:flex;border-bottom:1px solid var(--line);font:10.5px Consolas,monospace}
+  .trow:last-child{border-bottom:none}
+  .trow .c{width:33.33%;padding:5px 9px;color:#5d716e;border-right:1px solid var(--line)}
+  .trow.head{background:#f0f5f3;color:#1c4b40;font-weight:700}
+  .trow.hot{background:#f8e3dd;color:#8a3a28;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>超过 40 的词数怎么塞进一个字节</h2>
+<div class="sub">以真实长度 5000 为例：先在 256 项表里二分定位，再向下取 id，最后写进字节数组。</div>
+<div class="flow" id="flow"></div>
+<div class="table" id="table"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FLOW=[
+ {k:"输入",v:"fieldnorm = 5000"},{k:"binary_search",v:"落在 4632 与 5144 之间"},
+ {k:"unwrap_or_else",v:"idx - 1 → id 105"},{k:"落盘",v:"buffer[doc] = 105"},{k:"解码",v:"表[105] = 4632"}
+];
+var ROWS=[
+ {a:"104",b:"4120",c:""},{a:"105",b:"4632",c:"≤ 5000 < 5144"},{a:"106",b:"5144",c:""}
+];
+var STEPS=[
+ {t:"输入真实词数 5000",b:"分词器数出 5000 个 token。一个字节最多 256 个值，装不下 5000，需要近似编码。写入期每个 (doc, field) 都会跑一次这个流程。",s:"fieldnorm: u32 = 5000",hot:[0],row:-1},
+ {t:"在查找表里二分",b:"FIELD_NORMS_TABLE 有 256 项且单调递增，binary_search 用 8 次比较定位。5000 落在表值 4632（id 105）与 5144（id 106）之间。",s:"FIELD_NORMS_TABLE.binary_search(&5000)",hot:[1],row:-1},
+ {t:"向下取，不用四舍五入",b:"binary_search 返回 Err(106) 表示插入点。unwrap_or_else(|idx| idx - 1) 取前一个 id 105，保证解码值不超过真实长度——宁可少罚，不可错罚。",s:"Err(idx) => idx - 1 = 105",hot:[2],row:1},
+ {t:"把一个字节写进 buffer",b:"fieldnorm_to_id 返回 u8 的 105，record 把它 push 进该字段的 Vec<u8>。每篇文档只占一字节，段内按 DocId 连续排布。",s:"fieldnorm_buffer.push(105u8)",hot:[3],row:1},
+ {t:"读取时查表还原",b:"id_to_fieldnorm(105) 查表得 4632。BM25 用它当文档长度：4632 与真实 5000 同量级，低估约 7%，排序方向不变。这就是有损压缩能被接受的边界。",s:"FIELD_NORMS_TABLE[105] = 4632",hot:[4],row:1}
+];
+var cur=0;
+function draw(){
+ document.getElementById("flow").innerHTML=FLOW.map(function(n,i){
+  var a='<div class="node'+(STEPS[cur].hot.indexOf(i)>=0?' hot':'')+'"><div class="k">'+n.k+'</div><div class="v">'+n.v+'</div></div>';
+  return a+(i<FLOW.length-1?'<div class="arr'+(STEPS[cur].hot.indexOf(i)>=0&&STEPS[cur].hot.indexOf(i+1)>=0?' hot':'')+'">→</div>':'');
+ }).join("");
+ var h='<div class="trow head"><div class="c">id</div><div class="c">FIELD_NORMS_TABLE[id]</div><div class="c">与 5000 的关系</div></div>';
+ h+=ROWS.map(function(r,i){return '<div class="trow'+(STEPS[cur].row===i?' hot':'')+'"><div class="c">'+r.a+'</div><div class="c">'+r.b+'</div><div class="c">'+r.c+'</div></div>';}).join("");
+ document.getElementById("table").innerHTML=h;
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

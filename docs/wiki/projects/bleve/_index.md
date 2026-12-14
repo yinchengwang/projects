@@ -100,6 +100,8 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 - **v2 新增**：[`f05-analysis-pipeline.md`](f05-analysis-pipeline.md) —— Analysis 四段流水线：CharFilter/Tokenizer/TokenFilter 串接，Token 偏移与位置供短语查询和高亮共用
 - **v2 新增**：[`f06-builtin-analyzers-language.md`](f06-builtin-analyzers-language.md) —— 内置分析器与语言包：注册表式过滤器组合、各语言能力矩阵与构造失败路径
 - **v2 新增**：[`f07-cjk-tokenization.md`](f07-cjk-tokenization.md) —— 中文与 CJK 分词：单字切分 + bigram 环形滑窗、偏移还原与 output_unigram 体积/召回取舍
+- **v2 新增**：[`f08-stop-stem-synonym.md`](f08-stop-stem-synonym.md) —— 停用词、词干与同义词：en 过滤链顺序、porter/plural 两条归约路径与查询期同义词扩展
+- **v2 新增**：[`f09-upsidedown-row-codec.md`](f09-upsidedown-row-codec.md) —— Upsidedown 行式倒排编码：七种行布局、(term,doc) 键空间、backindex 对账与字典 merge 计数
 
 ## 关键取舍
 

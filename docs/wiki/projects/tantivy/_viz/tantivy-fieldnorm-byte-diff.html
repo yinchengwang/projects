@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>编码前后同一个字段词数的取值差异</title>
+<!-- viz: project=tantivy feature=fieldnorm-byte-encoding
+     source: src/fieldnorm/code.rs#id_to_fieldnorm
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .wrap{display:flex;gap:12px;flex-wrap:wrap}
+  .panel{flex:1;min-width:260px;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:#fff}
+  .panel .hd{padding:8px 11px;font-size:11.5px;font-weight:700;background:var(--paper);border-bottom:1px solid var(--line);color:#1c4b40}
+  .panel.after .hd{background:#f0f8f4}
+  .item{display:flex;justify-content:space-between;padding:7px 11px;border-bottom:1px solid #eef4f1;font:11px Consolas,monospace;color:#4a625d}
+  .item:last-child{border-bottom:none}
+  .item .val{font-weight:700}.item.loss .val{color:var(--hit)}
+  .item.hit{background:#eff8f4}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>编码前后：真实词数 vs 解码近似值</h2>
+<div class="sub">左侧是写入时的真实长度，右侧是查询时查表还原的值。红色表示发生了有损近似。</div>
+<div class="wrap">
+  <div class="panel"><div class="hd">写入侧 · 真实字段词数</div><div id="before"></div></div>
+  <div class="panel after"><div class="hd">查询侧 · FIELD_NORMS_TABLE[id]</div><div id="after"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ITEMS=[
+ {real:"40",id:"40",dec:"40",loss:false,tip:"精确区末端"},
+ {real:"41",id:"40",dec:"40",loss:true,tip:"向下取，少 1"},
+ {real:"120",id:"60",dec:"120",loss:false,tip:"表内精确值"},
+ {real:"130",id:"61",dec:"128",loss:true,tip:"少 2"},
+ {real:"5000",id:"105",dec:"4632",loss:true,tip:"少 368（约 7%）"}
+];
+var STEPS=[
+ {t:"前 41 项原样存",b:"长度 0..40 在表里精确出现，编码与解码都无损。常见短文档完全不受精度损失影响。",s:"id = real (real <= 40)",hot:[0,2],zero:[]},
+ {t:"41 开始有损",b:"长度 41 不在表中（表[40]=40、表[41]=42），fieldnorm_to_id 取 id 40，解码回 40。解码值永远不超过真实长度。",s:"fieldnorm_to_id(41) = 40",hot:[1],zero:[]},
+ {t:"长文档的近似",b:"5000 落在 4632 与 5144 之间，编码为 id 105、解码回 4632。低估约 7%，量级不变，BM25 排序方向也不变。",s:"5000 → 105 → 4632",hot:[4],zero:[]},
+ {t:"单调性保证排序正确",b:"真实长度越大，编码 id 不会变小；解码值随 id 单调递增。BM25 只需要「越长罚得越重」这个方向，不要求精确值，所以有损压缩不影响相关性排序。",s:"x1 < x2 ⇒ id1 <= id2",hot:[0,1,2,3,4],zero:[]}
+];
+var cur=0;
+function draw(){
+ var h=STEPS[cur].hot;
+ document.getElementById("before").innerHTML=ITEMS.map(function(it,i){
+  return '<div class="item'+(h.indexOf(i)>=0?' hit':'')+'"><span>'+it.real+'<span style="color:#9aa8a5"> · '+it.tip+'</span></span><span class="val">'+it.id+'</span></div>';
+ }).join("");
+ document.getElementById("after").innerHTML=ITEMS.map(function(it,i){
+  return '<div class="item'+(it.loss?' loss':'')+(h.indexOf(i)>=0?' hit':'')+'"><span>id '+it.id+'</span><span class="val">'+it.dec+'</span></div>';
+ }).join("");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={items:ITEMS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

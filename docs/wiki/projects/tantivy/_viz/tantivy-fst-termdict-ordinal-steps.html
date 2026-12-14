@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Term 到 TermOrdinal 再到 TermInfo 的两跳</title>
+<!-- viz: project=tantivy feature=fst-termdict-ordinal
+     source: src/termdict/fst_termdict/termdict.rs#term_info_from_ord
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap}
+  .node{border:1.5px solid var(--line);border-radius:9px;padding:9px 11px;background:var(--paper);min-width:118px}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 2px #d6efe4;background:#eff8f4}
+  .node .k{font:10.5px Consolas,monospace;color:var(--muted)}
+  .node .v{font-size:12px;font-weight:700;color:#123f39;margin-top:3px}
+  .arr{display:flex;align-items:center;color:#8aa19b;font-size:14px}
+  .arr.hot{color:var(--cur);font-weight:700}
+  .reg{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:#fbfdfc;padding:9px 11px}
+  .reg .lbl{font-size:10.5px;color:#5d716e;margin-bottom:4px;font-family:Consolas,monospace}
+  .cells{display:flex;gap:3px;flex-wrap:wrap}
+  .c{border:1px solid var(--line);border-radius:5px;padding:4px 7px;font:10px Consolas,monospace;background:#fff;color:#617571}
+  .c.hot{border-color:var(--hit);background:#f8e3dd;color:#8a3a28;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>两跳：Term → TermOrdinal → TermInfo</h2>
+<div class="sub">高亮表示本步正在计算/读取的节点或字节；下表展示 TermInfoStore 块内 256 槽的压缩区。</div>
+<div class="flow" id="flow"></div>
+<div class="reg">
+  <div class="lbl">term_info_bytes[block_meta.offset..] —— 块内压缩区（每槽: postings 增量 | positions 增量 | doc_freq）</div>
+  <div class="cells" id="cells"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"查询词进入字典",b:"InvertedIndexReader 把 term 的序列化字节交给 TermDictionary::get。第一件事是走 FST 精确查找。",s:"self.term_ord(key)",hot:[0],cells:[]},
+ {t:"第一跳：FST 给出 ordinal",b:"沿词字节序列走状态机，走到 final 状态时读出输出值 2，这就是 blur 的 TermOrdinal。词不存在则返回 None。",s:"fst_index.get(key) → Some(2)",hot:[1],cells:[]},
+ {t:"第二跳入口：定位块",b:"get(2) 算 block_id = 2/256 = 0，inner_offset = 2%256 = 2。TermInfoStore 从 block_meta_bytes 的第 0 个块头开始解。",s:"block_id = 0; inner_offset = 2",hot:[2],cells:[]},
+ {t:"读块头与位宽",b:"块头解出 ref_term_info、offset 与三个位宽（postings 9 位、positions 10 位、doc_freq 3 位）。inner_offset 非 0，所以走位解包分支。",s:"TermInfoBlockMeta::deserialize",hot:[3],cells:[0,1,2,3]},
+ {t:"位解包第 2 项",b:"按 num_bits*inner_offset 算出位地址，extract_bits 读 8 字节移位掩码，取出 postings 增量 160、positions 增量 480、doc_freq 3。",s:"extract_bits(data, addr, nbits)",hot:[4],cells:[2]},
+ {t:"拼出 TermInfo 并切文件",b:"增量加块首 start 得到绝对区间 postings_range=260..?、positions_range=?，连同 doc_freq 组成 TermInfo；InvertedIndexReader 据此切 .idx 与 .pos 文件。",s:"read_postings_from_terminfo(info, opt)",hot:[5],cells:[2,3]}
+];
+var FLOW=[
+ {k:"Term",v:"blur 的字节"},{k:"FST",v:"term_ord = 2"},{k:"TermInfoStore",v:"get(2)"},
+ {k:"BlockMeta",v:"nbits = 9/10/3"},{k:"extract_bits",v:"增量 160 / 480"},{k:"TermInfo",v:"频次 + 两个区间"}
+];
+var CELLS=[{t:"80|240|1"},{t:"160|480|3"},{t:"320|720|2"},{t:"end|end|—"}];
+function draw(){
+ document.getElementById("flow").innerHTML=FLOW.map(function(n,i){
+   var a='<div class="node'+(STEPS[cur].hot.indexOf(i)>=0?' hot':'')+'"><div class="k">'+n.k+'</div><div class="v">'+n.v+'</div></div>';
+   return a+(i<FLOW.length-1?'<div class="arr'+(STEPS[cur].hot.indexOf(i)>=0&&STEPS[cur].hot.indexOf(i+1)>=0?' hot':'')+'">→</div>':'');
+ }).join("");
+ document.getElementById("cells").innerHTML=CELLS.map(function(c,i){
+   return '<div class="c'+(STEPS[cur].cells.indexOf(i)>=0?' hot':'')+'">'+c.t+'</div>';
+ }).join("");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

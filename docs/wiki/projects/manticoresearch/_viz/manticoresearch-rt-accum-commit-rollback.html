@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CommitReplayable 提交或回滚的分叉</title>
+<!-- viz: project=manticoresearch feature=rt-accum-write-buffer
+     source: src/sphinxrt.cpp#CommitReplayable
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .flow{display:flex;flex-direction:column;gap:6px;align-items:center}
+  .node{border:1px solid var(--box-line);background:var(--box);border-radius:7px;
+        padding:7px 13px;font-size:11.5px;min-width:250px;text-align:center;transition:all .18s}
+  .node.dec{background:var(--dec);border-color:var(--dec-line)}
+  .node.hot{outline:2px solid var(--hot);box-shadow:0 2px 8px #176b5533}
+  .node .sym{display:block;font-size:9.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:2px}
+  .branch{display:flex;gap:18px;align-items:flex-start;width:100%;justify-content:center}
+  .branch .arm{display:flex;flex-direction:column;gap:6px;align-items:center;flex:1}
+  .arm .tag{font-size:10.5px;font-weight:700}
+  .arm.ok .tag{color:var(--yes)}.arm.fail .tag{color:var(--no)}
+  .arm .node{border-color:var(--yes)}
+  .arm.fail .node{border-color:var(--no);background:#fceeea}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:80px;font-size:12px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>CommitReplayable 提交或回滚的分叉</h2>
+<div class="sub">走到 binlog 分叉：写日志成功就继续发布新段，失败就返回，累加器留给上层 RollBack。</div>
+
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS=[
+ {title:"进入串行段",body:"ScopedScheduler_c 拿 SerialChunkAccess；若有新段还要等 m_tUnLockedSegments 降到 MAX_SEGMENTS 以下。",sym:"ScopedScheduler_c tSerialFiber",hot:"serial"},
+ {title:"先记 binlog",body:"BinlogCommit 把新段与 kill 列表写成事务块。这是分叉点：失败直接 return false，不应用任何变更。",sym:"BinlogCommit(pNewSeg, dAccKlist, ...)",hot:"binlog"},
+ {title:"成功分支：先杀",body:"ApplyKillList(dAccKlist) 把待删 DocID 作用到现有 RAM 段与磁盘 chunk，得到 iTotalKilled。",sym:"ApplyKillList(dAccKlist)",hot:"kill"},
+ {title:"成功分支：后加",body:"RtWriter_c 取 copy 的段数组，AdoptSegment(pNewSeg) 加入 m_pNewRamSegs；源码注释承认这一步与 kill 之间不原子。",sym:"AdoptSegment(pNewSeg)",hot:"add"},
+ {title:"成功分支：收尾",body:"更新统计、StartMergeSegments 通知 worker、ConditionalDiskChunk 决定是否触发刷盘，然后返回 true。",sym:"StartMergeSegments(...)",hot:"done"},
+ {title:"失败分支：回滚",body:"若 BinlogCommit 返回 false，Commit 把错误交给上层；RollBack 只调 Cleanup 清空累加器缓冲，已发布的段不受影响。",sym:"RtIndex_c::RollBack → Cleanup()",hot:"rollback"}
+];
+var NODES=[
+ {key:"serial",label:"串行段 + 等段数",sym:"ScopedScheduler_c"},
+ {key:"binlog",label:"分叉：BinlogCommit",sym:"失败 → return false",dec:true},
+ {key:"kill",label:"应用 kill 列表",sym:"ApplyKillList",ok:true},
+ {key:"add",label:"发布新 RAM 段",sym:"AdoptSegment",ok:true},
+ {key:"done",label:"统计 / 合并 / 刷盘",sym:"StartMergeSegments",ok:true},
+ {key:"rollback",label:"失败：Cleanup 缓冲",sym:"RollBack",fail:true}
+];
+var idx=0;
+function render(){
+ var s=STEPS[idx];
+ var html="";
+ for(var i=0;i<NODES.length;i++){
+   var n=NODES[i],hot=(s.hot===n.key)?" hot":"";
+   var cls="node"+(n.dec?" dec":"")+hot;
+   html+='<div class="'+cls+'">'+n.label+'<span class="sym">'+n.sym+'</span></div>';
+ }
+ document.getElementById("flow").innerHTML=html;
+ document.getElementById("explain").innerHTML='<div class="t">'+s.title+'</div><div>'+s.body+'</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;
+ document.getElementById("next").disabled=idx===STEPS.length-1;
+}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;render();}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;render();}};
+document.getElementById("reset").onclick=function(){stop();idx=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(idx>=STEPS.length-1){idx=0;render();}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return;}idx++;render();},1500);};
+document.getElementById("total").textContent=String(STEPS.length);
+render();
+window.__viz={steps:STEPS,go:function(i){idx=i;render();}};
+</script>
+</body>
+</html>

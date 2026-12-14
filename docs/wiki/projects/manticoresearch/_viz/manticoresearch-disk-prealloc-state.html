@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预分配前后文件句柄状态的对照</title>
+<!-- viz: project=manticoresearch feature=disk-chunk-prealloc-load
+     source: src/sphinx.cpp#CSphIndex_VLN
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --old:#f2f5f4;--new:#e3f2ec;--changed:#f3b8ac;--same:#c3e3d6;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  table{width:100%;border-collapse:collapse;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left}
+  th{background:var(--paper);color:#123f39;font-size:11px}
+  td.old{background:var(--old)}td.new{background:var(--new)}
+  td.changed{background:var(--changed);font-weight:700}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px;font-size:12px;line-height:1.7}
+  .explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>预分配前后文件句柄状态的对照</h2>
+<div class="sub">逐步点亮：预分配把「首查才做」的文件打开、校验与建 reader 提前到启动期。</div>
+<table>
+<thead><tr><th>资源 / 状态</th><th>预分配前</th><th>预分配后</th></tr></thead>
+<tbody id="tbody"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {n:"锁文件 .lock",o:"未打开",v:"已 open + sphLockEx",at:1},
+ {n:"meta 版本 / infix",o:"未读，未知",v:"uVersion + bRebuildInfixes 已知",at:1},
+ {n:".sph 头与 .spd/.spp/.spe",o:"未校验可读性",v:"LoadHeader + sphIsReadable 全通过",at:2},
+ {n:"reader 与子系统映射",o:"未创建",v:"SpawnReaders + 十个 PreallocXxx",at:2},
+ {n:"m_bPassedAlloc / m_bPassedRead",o:"false / false",v:"true / false（预热分离）",at:3},
+ {n:"磁盘 chunk 集合",o:"只有 m_dChunkNames 编号表",v:"m_pNewDiskChunks 已装对象",at:3},
+ {n:"RAM 段与 infix",o:"未载入",v:"已载入，必要时 BuildSegmentInfixes",at:4},
+ {n:"首条查询",o:"承担全部打开+校验",v:"只做 Preread 映射预热",at:4}
+];
+var STEPS=[
+ {title:"起点：全未就绪",body:"daemon 刚启动，表对象还没有锁、没有 reader、没有载入任何段。表中各项都处于「预分配前」状态。",upto:0},
+ {title:"第 1 步：锁与 meta",body:"打开 .lock 加排他锁；读 meta 得到 uVersion 与 bRebuildInfixes，版本门与 infix 标志在启动期就确定。",upto:1},
+ {title:"第 2 步：头文件与 reader",body:"CSphIndex_VLN::Prealloc 读 .sph 头、确认 .spd/.spp/.spe 可读、SpawnReaders，再建十个子系统 reader。",upto:2},
+ {title:"第 3 步：状态位与集合",body:"m_bPassedAlloc 置 true（预热仍由 m_bPassedRead 单独管）；m_dChunkNames 编号表转成 m_pNewDiskChunks 对象集合。",upto:3},
+ {title:"第 4 步：RAM 段与首查",body:"LoadRamChunk 载入内存段并按需重建 infix。此后首条查询只做 Preread 映射预热，不再打开文件与校验版本。",upto:4}
+];
+var idx=0;
+function render(){var s=STEPS[idx],h="";for(var i=0;i<ROWS.length;i++){var r=ROWS[i],on=r.at<=s.upto,cls=on?"changed":"";
+ h+='<tr><td>'+r.n+'</td><td class="'+cls+'">'+r.o+'</td><td class="'+cls+'">'+r.v+'</td></tr>';}
+ document.getElementById("tbody").innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="t">'+s.title+'</div><div>'+s.body+'</div>';
+ document.getElementById("cur").textContent=String(idx+1);document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx===STEPS.length-1;}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;render();}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;render();}};
+document.getElementById("reset").onclick=function(){stop();idx=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(idx>=STEPS.length-1){idx=0;render();}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return;}idx++;render();},1600);};
+document.getElementById("total").textContent=String(STEPS.length);render();
+window.__viz={steps:STEPS,go:function(i){idx=i;render();}};
+</script>
+</body>
+</html>

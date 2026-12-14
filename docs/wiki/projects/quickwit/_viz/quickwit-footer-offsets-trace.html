@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次查询从 footer 到 posting 列表的读取路径</title>
+<!-- viz: project=quickwit feature=split-footer-offsets
+     source: quickwit/quickwit-search/src/leaf.rs#open_split_bundle
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.remote{background:var(--cand);color:#7a5a2a}
+  .tag.cache{background:var(--vis);color:#14513f}
+  .tag.local{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次查询从 footer 到 posting 列表的读取路径</h2>
+<div class="sub">点「下一步」看这一次查询实际走了哪些读取。字节数是示意，重点是「远程只拉 footer 与命中段」。</div>
+
+<table>
+  <thead>
+    <tr><th>步</th><th>访问什么</th><th class="num">远程字节</th><th>来源</th><th>动作与依据</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>这条轨迹的主角是「省」</b>：200 MB 的 split，远程只读约 1 MB footer 加几十 KB 命中正文。
+  第 0 步的偏移来自 metastore 元数据，不产生读取；第 2 步若命中 StorageCache，连 footer 都不走网络。
+</div>
+
+<script>
+var ROWS = [
+  { step: 0, what: "SplitMetadata.footer_offsets", bytes: 0, tag: "local", act: "规划期取偏移，塞进 SplitIdAndFooterOffsets", why: "metastore 元数据已带 [start,end)，叶节点不回查" },
+  { step: 1, what: "split 尾部 footer", bytes: "≈1 MB", tag: "remote", act: "get_slice(footer_start..footer_end)", why: "唯一一次大的远程读；失败时带 URI 与 split id 报错" },
+  { step: 2, what: "BundleFileRanges + hotcache", bytes: 0, tag: "cache", act: "本地反序列化，HotDirectory 打开索引", why: "storage_cache_opt 含 footer 字节，热 split 可直接命中" },
+  { step: 3, what: "term dictionary 索引段", bytes: 0, tag: "local", act: "hotcache 提供热点字节", why: "tantivy 打开索引所需的头部段已在内存" },
+  { step: 4, what: "命中的 posting 列表", bytes: "≈几十 KB", tag: "remote", act: "BundleStorage 翻译为正文区范围读", why: "按 BundleFileRanges 映射文件区间，只读命中数据" }
+];
+var CUT = [1, 2, 3, 4, 5];
+var STEPS = [
+  { title: "① 偏移随请求下发", body: "extract_split_and_footer_offsets 在规划阶段把 footer_offsets 拷进 SplitIdAndFooterOffsets。叶节点拿到请求就知道 footer 在哪，这一步零网络。", sym: "split_footer_start / split_footer_end" },
+  { title: "② 一次范围读拉回 footer", body: "open_split_bundle 发 get_slice，区间正是 footer_offsets。这是整条路径里唯一一次可能很大的远程读，约 1 MB。外层可包 TimeoutAndRetryStorage 做低延迟重试。", sym: "get_slice(split_footer_start..split_footer_end)" },
+  { title: "③ 本地解析出文件表与 hotcache", body: "BundleFileRanges::open_from_split_bytes 先去掉可选 trailer，再切出 hotcache 与文件表。两者都来自刚读的那 1 MB，不需要额外网络。", sym: "BundleStorage::open_from_split_bytes(...)" },
+  { title: "④ hotcache 让 tantivy 免读头部", body: "HotDirectory::open(caching_directory, hotcache_bytes) 把热点字节交给 tantivy 的目录缓存，打开索引不再触发读请求。", sym: "HotDirectory::open(dir, hotcache_bytes)" },
+  { title: "⑤ 执行时按需读正文", body: "访问 posting 列表时，tantivy 以为在读独立文件；BundleStorage 用文件表把路径映射到正文区区间，发一次小范围读。总网络量只看命中数据。", sym: "file_ranges.get(path) → get_slice(start+range.start .. start+range.end)" }
+];
+var cur = 0;
+function render(){
+  var cut = CUT[cur];
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function(r, i){
+    var cls = i === cut-1 ? "step-now" : "step-done";
+    return '<tr class="'+cls+'">'+
+      "<td>"+r.step+"</td><td>"+r.what+"</td>"+
+      '<td class="num">'+r.bytes+"</td>"+
+      '<td><span class="tag '+r.tag+'">'+(r.tag==="remote"?"远程":r.tag==="cache"?"缓存":r.tag==="local"?"本地":"")+"</span></td>"+
+      "<td>"+r.act+"<br><span style='color:#7b8f8b'>"+r.why+"</span></td></tr>";
+  }).join("");
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    (s.sym?'<div class="sym">'+s.sym+'</div>':"");
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

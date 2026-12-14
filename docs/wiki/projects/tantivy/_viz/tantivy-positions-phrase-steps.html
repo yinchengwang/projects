@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>短语 scorer 逐文档检查位置递增</title>
+<!-- viz: project=tantivy feature=positions-phrase-query
+     source: src/query/phrase_query/phrase_scorer.rs#compute_phrase_match
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;align-items:stretch;gap:5px;flex-wrap:wrap}
+  .node{border:1.5px solid var(--line);border-radius:9px;padding:8px 10px;background:var(--paper);min-width:96px}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 2px #d6efe4;background:#eff8f4}
+  .node .k{font:10px Consolas,monospace;color:var(--muted)}.node .v{font-size:12px;font-weight:700;color:#123f39;margin-top:3px}
+  .arr{display:flex;align-items:center;color:#8aa19b;font-size:14px}.arr.hot{color:var(--cur);font-weight:700}
+  .positions{display:flex;gap:14px;margin-top:12px;flex-wrap:wrap}
+  .col{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff;min-width:150px}
+  .col .h{font:10.5px Consolas,monospace;color:var(--muted);margin-bottom:5px}
+  .row{display:flex;gap:4px}
+  .c{border:1px solid var(--line);border-radius:4px;padding:3px 7px;font:10px Consolas,monospace;color:#415753;background:#eef4f1}
+  .c.hot{border-color:var(--hit);background:#f8e3dd;color:#8a3a28;font-weight:700}
+  .c.match{border-color:var(--cur);background:#d6efe4;color:#14513f;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>PhraseScorer：偏移后位置相等才算命中</h2>
+<div class="sub">文档「the quick art of war」，查询 "art of war"；三个词偏移 2/1/0 后都落到位置 4。</div>
+<div class="flow" id="flow"></div>
+<div class="positions" id="positions"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FLOW=[{k:"交集 DocSet",v:"含 art/of/war 的文档"},{k:"读 art 位置",v:"[2]+2"},{k:"读 of 位置",v:"[3]+1"},{k:"intersection",v:"[4]∩[4]"},{k:"读 war 位置",v:"[4]+0"},{k:"命中",v:"phrase_count=1"}];
+var COLS=[
+ {h:"art · offset=2",raw:[2],shifted:4},
+ {h:"of · offset=1",raw:[3],shifted:4},
+ {h:"war · offset=0",raw:[4],shifted:4}
+];
+var STEPS=[
+ {t:"文档交集先缩小候选",b:"Intersection docset 推进到同时含 art/of/war 的文档。只有这样的文档才值得读位置——这是两阶段过滤的第一阶段。",s:"intersection_docset.advance()",hot:[0],match:[]},
+ {t:"读第一个词的位置",b:"art 在位置 2，加偏移 2 后变成 4，存入 left_positions。偏移是 max_offset - 词序号，让相邻词向末词对齐。",s:"left_positions = [4]",hot:[1],match:[0]},
+ {t:"读第二个词并求交",b:"of 在位置 3，加偏移 1 后也是 4。intersection([4],[4]) 保留相等值，说明 art 与 of 相邻且顺序正确。",s:"intersection(left,right) = [4]",hot:[2,3],match:[0,1]},
+ {t:"读末词再求交",b:"war 在位置 4，加偏移 0 后仍是 4。与 [4] 求交得到 [4]，三个词的偏移后位置全部相等，短语命中。",s:"compute_phrase_match() → 有交集",hot:[4],match:[0,1,2]},
+ {t:"反例：war of art 不命中",b:"文档里 war=0、of=1、art=2。art+2=4、of+1=2，intersection([4],[2]) 为空——第二步就判失败，跳下一个文档。",s:"left_positions.is_empty() → return",hot:[2,3],match:[]},
+ {t:"命中后用短语次数打分",b:"打分开启时 compute_phrase_count 统计短语出现次数，score 用 fieldnorm_id(doc) 与 phrase_count 算 BM25；关闭打分时只判存在性。",s:"similarity_weight.score(id, count)",hot:[5],match:[0,1,2]}
+];
+var cur=0;
+function draw(){
+ document.getElementById("flow").innerHTML=FLOW.map(function(n,i){
+  var a='<div class="node'+(STEPS[cur].hot.indexOf(i)>=0?' hot':'')+'"><div class="k">'+n.k+'</div><div class="v">'+n.v+'</div></div>';
+  return a+(i<FLOW.length-1?'<div class="arr'+(STEPS[cur].hot.indexOf(i)>=0&&STEPS[cur].hot.indexOf(i+1)>=0?' hot':'')+'">→</div>':'');
+ }).join("");
+ document.getElementById("positions").innerHTML=COLS.map(function(c,i){
+  return '<div class="col"><div class="h">'+c.h+'</div><div class="row"><div class="c'+(STEPS[cur].match.indexOf(i)>=0?' match':'')+'">'+c.raw[0]+' → '+c.shifted+'</div></div></div>';
+ }).join("");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={cols:COLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

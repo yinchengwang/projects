@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Prealloc 遍历 chunk 文件的过程</title>
+<!-- viz: project=manticoresearch feature=disk-chunk-prealloc-load
+     source: src/sphinxrt.cpp#PreallocDiskChunks
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+        --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.chk{background:var(--head)}.seg.open{background:var(--slot)}.seg.cmp{background:var(--data)}.seg.idle{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px;font-size:12px;line-height:1.75}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>Prealloc 遍历 chunk 文件的过程</h2>
+<div class="sub">橙色格子标出当前步骤刚完成的动作。每个 chunk 都要走完整条链，任一步失败整表加载失败。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div><div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+ {title:"起点：串行段与空数组",body:"InitWorkers 后进入 SerialChunkAccess 串行段，RtWriter 拿写视图，InitDiskChunks(empty) 准备空的新 chunk 数组，准备遍历 m_dChunkNames。",sym:"tWriter.InitDiskChunks(RtWriter_c::empty)",hot:null,n:0},
+ {title:"第 1 步：定位 chunk 文件",body:"ARRAY_FOREACH 遍历 m_dChunkNames，每个编号经 GetFilename(iChunkIndex) 得到磁盘段基名（.sph/.spd/.spp/.spe 等）。",sym:"CSphString sChunk = GetFilename(iChunkIndex)",hot:"locate",n:1},
+ {title:"第 2 步：打开并预分配",body:"PreallocDiskChunk 用 sphCreateIndexPhrase 造索引对象、设 chunk 号与可变设置、SetBinlog(false)，再调 pDiskChunk->Prealloc 逐子系统打开校验。",sym:"PreallocDiskChunk(sChunk, iChunkIndex, ...)",hot:"open",n:2},
+ {title:"第 3 步：比对 schema",body:"m_tSchema.CompareTo(pIndex->GetMatchSchema(), ..., true, true) 确认磁盘段对外 schema 与表内部 schema 完全一致，不一致直接失败。",sym:"m_tSchema.CompareTo(...)",hot:"cmp",n:3},
+ {title:"第 4 步：加入集合并累加长度",body:"通过后 tWriter.m_pNewDiskChunks->Add(pChunk)，并把该段字段长度累加进 m_dFieldLensDisk[i]。遍历完 Reset(0) 清空 m_dChunkNames。",sym:"m_pNewDiskChunks->Add(pChunk)",hot:"done",n:4}
+];
+var SEGS=[
+ {key:"locate",cls:"chk",label:"定位文件",num:"GetFilename(iChunk)"},
+ {key:"open",cls:"open",label:"打开预分配",num:"PreallocDiskChunk"},
+ {key:"cmp",cls:"cmp",label:"比对 schema",num:"CompareTo"},
+ {key:"done",cls:"data",label:"加入集合",num:"Add + 字段长度"}
+];
+var idx=0;
+function render(){var s=STEPS[idx],h="";
+ for(var i=0;i<SEGS.length;i++){var g=SEGS[i],on=i<s.n,hot=s.hot===g.key?" hot":"",cls=on?g.cls:"idle";
+   h+='<div class="seg '+cls+hot+'"><span class="lbl">'+(on?g.label:"未处理")+'</span><span class="num">'+(on?g.num:"—")+'</span></div>';}
+ document.getElementById("track").innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx===STEPS.length-1;
+ var d="";for(var i=0;i<STEPS.length;i++)d+='<div class="dot '+(i<idx?"done":(i===idx?"cur":""))+'"></div>';
+ document.getElementById("dots").innerHTML=d;
+}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;render();}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;render();}};
+document.getElementById("reset").onclick=function(){stop();idx=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(idx>=STEPS.length-1){idx=0;render();}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return;}idx++;render();},1500);};
+document.getElementById("total").textContent=String(STEPS.length);render();
+window.__viz={steps:STEPS,go:function(i){idx=i;render();}};
+</script>
+</body>
+</html>

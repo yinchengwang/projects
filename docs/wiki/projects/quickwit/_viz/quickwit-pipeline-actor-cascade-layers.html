@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexingPipeline 启动的 actor 层级与消息方向</title>
+<!-- viz: project=quickwit feature=indexing-pipeline-actor-cascade
+     source: quickwit/quickwit-indexing/src/actors/indexing_pipeline.rs#IndexingPipeline
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+
+  .arrows{display:flex;justify-content:center;gap:26px;margin:6px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IndexingPipeline 启动的 actor 层级与消息方向</h2>
+<div class="sub">点任一 actor 看它的职责。文档数据沿 L0→L3 直传；父 actor 只在控制面上派生与监管，不转发文档。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 控制面：Spawn / SuperviseLoop / AssignShards</span>
+  <span class="down">↓ 数据流：文档 → split → metastore</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一 actor</div></div>
+
+<div class="note">
+  <b>关键点</b>：父 actor <code>IndexingPipeline</code> 持有八个子 actor 的句柄，但文档不经过它。
+  它只在启动时按逆依赖顺序派生子 actor，并在每秒一次的 <code>SuperviseLoop</code> 里聚合健康状态——
+  单个子 actor 失败只影响它自己所在的那一代，父 actor 会杀整代重建。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "控制与发布", desc: "把 split 提交进 metastore", boxes: [
+    { id: "publisher", label: "Publisher", sub: "MainPublisher",
+      title: "Publisher", meta: "L3 · 持 metastore、merge planner、source 邮箱",
+      body: "把新 split 发布到 metastore、推进 checkpoint，并通过 source 邮箱把结果通知回 source。它是数据流最下游，也是第一个被派生的 actor。",
+      sym: "Publisher::new(MainPublisher, ...)" },
+    { id: "sequencer", label: "Sequencer", sub: "bounded 队列",
+      title: "Sequencer", meta: "L3 · 持 publisher 邮箱",
+      body: "按位置顺序把 split 更新排序后交给 publisher；队列容量由 max_concurrent_split_uploads_index 限定。",
+      sym: "Sequencer::new(publisher_mailbox, QueueCapacity::Bounded(...))" }
+  ]},
+  { tag: "L2", name: "固化与上传", desc: "split 打包与落远端", boxes: [
+    { id: "uploader", label: "Uploader", sub: "IndexUploader",
+      title: "Uploader", meta: "L2 · 持 sequencer 邮箱",
+      body: "把打包后的 split 上传到对象存储，成功后再通过 sequencer 交给 publisher。",
+      sym: "Uploader::new(IndexUploader, ..., SplitsUpdateMailbox::Sequencer(...))" },
+    { id: "packager", label: "Packager", sub: "bundle 打包",
+      title: "Packager", meta: "L2 · 持 uploader 邮箱、tag fields",
+      body: "把索引目录打包成单个 .split bundle，tag fields 来自 doc mapper。",
+      sym: "Packager::new(\"Packager\", tag_fields, uploader_mailbox)" }
+  ]},
+  { tag: "L1", name: "索引与转换", desc: "文档写索引、结构转换", boxes: [
+    { id: "indexer", label: "Indexer", sub: "tantivy 写入",
+      title: "Indexer", meta: "L1 · 持 index serializer 邮箱",
+      body: "把文档写进本地 tantivy 索引，攒够内存后交给 serializer。带背压计数。",
+      sym: "Indexer::new(pipeline_id, doc_mapper, ..., index_serializer_mailbox)" },
+    { id: "indexser", label: "IndexSerializer", sub: "固化 split",
+      title: "IndexSerializer", meta: "L1 · 持 packager 邮箱，带 IO 限速",
+      body: "把索引内存状态固化成 split 目录，带 indexing IO throughput limiter。",
+      sym: "IndexSerializer::new(packager_mailbox, throughput_limiter)" },
+    { id: "docproc", label: "DocProcessor", sub: "JSON → 文档",
+      title: "DocProcessor", meta: "L1 · 持 indexer 邮箱，带 transform 配置",
+      body: "用 doc mapper 把 JSON 转成可索引结构，应用 transform 与聚类指纹，再分发给 indexer。",
+      sym: "DocProcessor::try_new(index_id, source_id, doc_mapper, indexer_mailbox, ...)" }
+  ]},
+  { tag: "L0", name: "数据接入", desc: "从外部 source 拉文档", boxes: [
+    { id: "source", label: "SourceActor", sub: "file / kafka / ingest v2…",
+      title: "SourceActor", meta: "L0 · 持 doc processor 邮箱，Unbounded 邮箱",
+      body: "按配置加载 source 并循环 emit_batches；邮箱用 Unbounded 容量，接收 AssignShards 决定哪些分片要拉取。",
+      sym: "SourceActor::new(source, doc_processor_mailbox)" },
+    { id: "parent", label: "IndexingPipeline", sub: "父 actor · 监管",
+      title: "IndexingPipeline（父）", meta: "控制面 · 不参与文档流",
+      body: "收到 Spawn 后派生八个子 actor；每秒 SuperviseLoop 聚合健康；失败时 terminate 整代并退避重派生；保存 shard_ids 供重建后重发。",
+      sym: "IndexingPipeline::supervisables() / healthcheck()" }
+  ]}
+];
+
+var current = null;
+function render(){
+  var host = document.getElementById("layers");
+  host.innerHTML = LAYERS.map(function(L, li){
+    return '<div class="layer '+L.tag.replace("L","L")+'" data-layer="'+li+'">'+
+      '<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span>'+
+      '<span class="desc">'+L.desc+'</span></div>'+
+      '<div class="boxes">'+L.boxes.map(function(b){
+        return '<div class="bx" data-id="'+b.id+'" data-layer="'+li+'">'+b.label+
+          '<span class="sm">'+b.sub+'</span></div>';
+      }).join("")+'</div></div>';
+  }).join("");
+  host.querySelectorAll(".bx").forEach(function(el){
+    el.addEventListener("click", function(){
+      var id = el.dataset.id;
+      var b = null;
+      LAYERS.forEach(function(L){ L.boxes.forEach(function(x){ if(x.id===id) b=x; }); });
+      if(!b) return;
+      document.querySelectorAll(".bx").forEach(function(x){ x.classList.toggle("hot", x.dataset.id===id); });
+      document.getElementById("detail").innerHTML =
+        '<div class="title">'+b.title+'</div><div class="body">'+b.body+'</div>'+
+        '<div class="sym">'+b.sym+'</div>';
+    });
+  });
+}
+render();
+window.__viz = { layers: LAYERS, show: function(id){
+  var el = document.querySelector('.bx[data-id="'+id+'"]');
+  if(el) el.click();
+}};
+</script>
+</body>
+</html>

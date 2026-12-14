@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>位置不连续时短语判定失败的分支</title>
+<!-- viz: project=tantivy feature=positions-phrase-query
+     source: src/query/phrase_query/phrase_scorer.rs#phrase_match
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;background:#fbfdfc;border:1px solid var(--line);border-radius:8px}
+  .box rect{fill:var(--paper);stroke:var(--line);stroke-width:1.4}
+  .box.hot rect{fill:#d6efe4;stroke:var(--cur);stroke-width:2.6}
+  .box.fail rect{fill:#f8e3dd;stroke:var(--hit);stroke-width:2.6}
+  .box text{font-size:11px;fill:#173d37;text-anchor:middle}
+  .box .sub{font-size:9px;fill:#7b8f8b}
+  .edge{stroke:#9fc2b6;stroke-width:1.5;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.6}.edge.fail{stroke:var(--hit);stroke-width:2.6}
+  .el{font-size:9.5px;fill:#5d716e;text-anchor:middle}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>短语判定：位置对不上就跳下一文档</h2>
+<div class="sub">以 "art of war" 为例；高亮绿色为当前通过的步骤，红色为失败分支。</div>
+<svg id="svg" viewBox="0 0 760 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var B=[
+ {id:"start",x:350,y:20,w:210,h:36,t:"交集命中一篇文档",s:"所有短语词都出现"},
+ {id:"p1",x:350,y:90,w:210,h:36,t:"读词1位置 → left",s:"art+2 = [4]"},
+ {id:"p2",x:350,y:160,w:210,h:36,t:"读词2位置 → right",s:"of+1 = [4]"},
+ {id:"inter",x:350,y:230,w:210,h:36,t:"intersection 求交",s:"left ∩ right"},
+ {id:"empty",x:80,y:230,w:190,h:36,t:"交集为空 → 失败",s:"跳到下一个文档"},
+ {id:"more",x:350,y:300,w:210,h:36,t:"继续读下一个词",s:"直到末词"},
+ {id:"hit",x:600,y:230,w:140,h:36,t:"短语命中",s:"phrase_count++"}
+];
+var E=[
+ {f:"start",t:"p1"},{f:"p1",t:"p2"},{f:"p2",t:"inter"},
+ {f:"inter",t:"empty",l:"空"},{f:"inter",t:"more",l:"非空·还有词"},{f:"more",t:"hit",l:"末词也匹配"}
+];
+var STEPS=[
+ {t:"进入位置验证",b:"Intersection docset 把游标推进到同时包含所有短语词的文档。若交集提前耗尽则结束，否则开始读位置。",s:"compute_phrase_match()",hot:["start","p1"],fail:[],edge:[0]},
+ {t:"读第一个词的位置",b:"把第 0 个词的位置（已加偏移）装进 left_positions。它是后续每步求交的累积结果。",s:"positions(&mut left_positions)",hot:["p1","p2"],fail:[],edge:[1]},
+ {t:"逐词求交",b:"对中间词读位置到 right_positions，用双指针求交并写回 left_positions。任一步交集为空就说明顺序/相邻不成立。",s:"intersection(&mut left, &right)",hot:["p2","inter"],fail:[],edge:[2]},
+ {t:"失败分支：交集为空",b:"位置对不上（如 war of art 的 art 与 of 偏移后是 4 与 2），left_positions 变空，compute_phrase_match 立即 return，advance 跳到下一个文档。",s:"if left_positions.is_empty() { return; }",hot:["inter","empty"],fail:["empty"],edge:[3]},
+ {t:"全部词匹配后命中",b:"交集一路非空直到末词，phrase_match 得到短语出现次数；若开启了打分，用 BM25 算分，否则分数为 1。",s:"compute_phrase_count() > 0",hot:["more","hit"],fail:[],edge:[4,5]}
+];
+var cur=0;
+function find(id){return B.filter(function(b){return b.id===id})[0]}
+function draw(){
+ var h="";
+ E.forEach(function(e,i){
+  var a=find(e.f),b=find(e.t),hot=STEPS[cur].edge.indexOf(i)>=0;
+  var cls="edge"+(hot?(e.t==="empty"?" fail":" hot"):"");
+  h+='<path class="'+cls+'" d="M'+a.x+' '+(a.y+a.h)+' L'+b.x+' '+b.y+'"/>';
+  if(e.l)h+='<text class="el" x="'+((a.x+b.x)/2+22)+'" y="'+((a.y+a.h+b.y)/2)+'">'+e.l+'</text>';
+ });
+ B.forEach(function(b){
+  var cls="box"+(STEPS[cur].hot.indexOf(b.id)>=0?' hot':'')+(STEPS[cur].fail.indexOf(b.id)>=0?' fail':'');
+  h+='<g class="'+cls+'"><rect x="'+b.x+'" y="'+b.y+'" width="'+b.w+'" height="'+b.h+'" rx="8"/><text x="'+(b.x+b.w/2)+'" y="'+(b.y+15)+'">'+b.t+'</text><text class="sub" x="'+(b.x+b.w/2)+'" y="'+(b.y+29)+'">'+b.s+'</text></g>';
+ });
+ document.getElementById("svg").innerHTML=h;
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={boxes:B,edges:E,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

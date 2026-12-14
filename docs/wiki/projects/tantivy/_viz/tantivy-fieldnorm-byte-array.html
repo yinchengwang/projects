@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>每个 DocId 对应一个 fieldnorm 字节的布局</title>
+<!-- viz: project=tantivy feature=fieldnorm-byte-encoding
+     source: src/fieldnorm/reader.rs#fieldnorm_id
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .row{margin-bottom:9px}.lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:40px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;font:9px/1.25 Consolas,monospace;color:#2c4a44;background:#e8f3ee;position:relative;overflow:hidden}
+  .cell .id{color:#1c4b40;font-weight:700}.cell .nm{color:#7b8f8b;font-size:8px}
+  .cell.hot{background:#f8e3dd;color:#8a3a28;box-shadow:inset 0 0 0 2px var(--hit);z-index:2}
+  .cell.zero{background:#eef2f0;color:#9aa8a5}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>fieldnorm 字节数组：按下标一次访存</h2>
+<div class="sub">每篇文档占一个字节；高亮为当前读取的 DocId。零值表示该文档该字段没有词。</div>
+<div class="row"><div class="lbl">doc_id → 字节下标（无需解压）</div><div class="strip" id="ids"></div></div>
+<div class="row"><div class="lbl">buffer[doc_id] = fieldnorm_id（u8）</div><div class="strip" id="bytes"></div></div>
+<div class="row"><div class="lbl">FIELD_NORMS_TABLE[id] → 近似长度（u32）</div><div class="strip" id="decoded"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：从 DocId 到近似长度只有两步 —— <code>data.as_slice()[doc_id]</code> 取字节，<code>FIELD_NORMS_TABLE[id]</code> 查表。没有块解压、没有偏移表。</div>
+<script>
+var IDS=[0,1,2,3,4,5,6,7,8,9,10,11];
+var BYTES=[0,12,40,41,60,105,152,200,255,3,60,0];
+var DEC=[0,12,40,42,120,4632,262168,16777240,2013265944,3,120,0];
+var STEPS=[
+ {t:"数组按下标排布",b:"段内 DocId 是紧凑的 0..max_doc，fieldnorm buffer 直接用它当下标。第 7 篇文档的字节就在 buffer[7]，不需要跳表或块偏移。",s:"fieldnorm_id = data.as_slice()[doc_id]",hot:[],zero:[]},
+ {t:"读取第 4 篇文档：id=60",b:"buffer[4] 是 60。评分器常用 fieldnorm_id(doc) 只取这个字节，交给 Bm25Weight 用 60 索引预计算的 256 项缓存。",s:"fieldnorm_id(4) = 60",hot:[4],zero:[]},
+ {t:"查表还原近似长度",b:"id_to_fieldnorm(60) 查 FIELD_NORMS_TABLE[60] 得 120。若真实长度是 120，这次是精确命中；若真实是 130，会向下取到 128。",s:"id_to_fieldnorm(60) = 120",hot:[4],zero:[]},
+ {t:"零字节：没有词的文档",b:"buffer[8] 与 buffer[11] 是 0，代表该文档这个字段一个词都没有。它们不会进入任何 posting 列表，0 只是为了让下标与 DocId 对齐。",s:"fill_up_to_max_doc → 0u8",hot:[],zero:[8,11]}
+];
+function draw(){
+ function render(el,vals,hot,zero){
+  el.innerHTML=vals.map(function(v,i){
+   var cls="cell"+(hot.indexOf(i)>=0?' hot':'')+((zero||[]).indexOf(i)>=0?' zero':'');
+   var label=el.id==="ids"?('doc '+v):String(v);
+   return '<div class="'+cls+'"><span class="id">'+label+'</span></div>';
+  }).join("");
+ }
+ render(document.getElementById("ids"),IDS,STEPS[cur].hot,[]);
+ render(document.getElementById("bytes"),BYTES,STEPS[cur].hot,STEPS[cur].zero);
+ render(document.getElementById("decoded"),DEC,STEPS[cur].hot,STEPS[cur].zero);
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+var cur=0;draw();
+window.__viz={ids:IDS,bytes:BYTES,decoded:DEC,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>
