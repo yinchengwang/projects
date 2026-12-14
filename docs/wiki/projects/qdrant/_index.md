@@ -76,6 +76,12 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f16-readonly-updateonly.md`](f16-readonly-updateonly.md) —— 只读段与更新段两种形态的文件布局、live_reload 失败回退与在线换段透明性
 
+- **v2 新增**：[`f17-proxy-segment.md`](f17-proxy-segment.md) —— ProxySegment 冻结段外挂代理：新写记入 pending changes、读时叠加删除与版本去重、优化完成原子换段
+
+- **v2 新增**：[`f18-segment-snapshot-entry.md`](f18-segment-snapshot-entry.md) —— SnapshotEntry 按组件挑文件与可见增量日志入 tar、SegmentManifest 逐文件版本支撑增量快照、代理冻结瞬间而活段继续写
+
+- **v2 新增**：[`f19-segment-load-validate.md`](f19-segment-load-validate.md) —— load_segment 按版本与段内配置逐份打开校验组件、任一步失败整体放弃不返回半装配段
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。
