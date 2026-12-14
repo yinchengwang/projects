@@ -46,6 +46,12 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f01-schema.md`](f01-schema.md) —— Schema 持有的五张表与 .sd 的三端约束，以及 rank-profile 跨 schema 注册的两套键口径
 
+- **v2 新增**：[`f02-sd-document-type.md`](f02-sd-document-type.md) —— SDDocumentType 的字段表、结构展开与声明期/运行期分界
+
+- **v2 新增**：[`f03-document-type.md`](f03-document-type.md) —— 运行期 DocumentType 的注册冻结、两条查字段路径与造文档时序
+
+- **v2 新增**：[`f04-sdfield.md`](f04-sdfield.md) —— SDField 的索引/属性开关集合、派生期校验分叉与三种声明组合
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。
