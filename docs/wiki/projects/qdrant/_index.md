@@ -64,6 +64,12 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f10-batch-point-ops.md`](f10-batch-point-ops.md) —— 批量点操作一条 WAL 记录的粒度、32 点分块 Apply 与按操作号回放记账
 
+- **v2 新增**：[`f11-id-tracker-mapping.md`](f11-id-tracker-mapping.md) —— 外部 ID 与内部行号的双向映射、版本槽与软删除墓碑的留槽回收机制
+
+- **v2 新增**：[`f12-segment-unit.md`](f12-segment-unit.md) —— Collection 拆成 UUID 段目录、段内向量与索引分文件组织，以及三件套按行号对齐的持有关系
+
+- **v2 新增**：[`f13-segment-entry-contract.md`](f13-segment-entry-contract.md) —— 四层段 trait 的能力分层、可追加段与只读段的互换，以及 holder 按能力分流的读写路径
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。
