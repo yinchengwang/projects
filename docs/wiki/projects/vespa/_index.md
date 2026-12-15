@@ -104,6 +104,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f31-target-hits.md`](f31-target-hits.md) —— targetHits 从注解到 resolveTargetHits、按内容份额摊与保底，驱动 perform_top_k 的探索深度与距离停止判据
 
+- **v2 新增**：[`f32-multi-node-hits.md`](f32-multi-node-hits.md) —— totalTargetHits 按 contentShare 两轮摊到各节点、minTargetHits 托住小分片，校验器拒互斥口径
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

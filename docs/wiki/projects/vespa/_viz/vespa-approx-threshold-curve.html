@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>近似阈值放宽时召回与耗时曲线</title>
+<!-- viz: project=vespa feature=approximate-slack
+     source: searchlib/src/vespa/searchlib/queryeval/nearest_neighbor_blueprint.cpp#set_global_filter
+     kind: curve-plot
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--grid:#eef3f1;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--hot)}.marker-lab{font-size:10px;fill:var(--hot);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>近似阈值放宽：召回跌、耗时省，拐点是业务线</h2>
+<div class="sub">横轴是 hnswApproximateThreshold（global_filter.lower_limit），左纵轴召回，右纵轴相对耗时。阈值越高越容易退回精确全扫，耗时涨、召回稳。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>召回率（实线）</span>
+  <span class="l2"><i></i>相对耗时（虚线）</span>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>set_global_filter</code> 里若 <code>global_filter_hit_ratio &lt; global_filter_lower_limit</code>，算法变 <code>EXACT_FALLBACK</code>，不设 pending，退回 <code>ExactNearestNeighborIterator</code> 全扫。阈值不是距离阈值，是过滤命中率下限。</div>
+<script>
+var XS=[0.01,0.05,0.10,0.20,0.40,0.70,1.00];
+var RECALL=[0.78,0.83,0.89,0.94,0.97,0.985,0.99];
+var COST=[1.0,1.2,1.8,3.5,7.0,11.0,12.0];
+var STEPS=[
+ {title:"阈值 0.01：几乎总是走图",body:"命中率很少低于 1%，几乎不触发回退，查询都走 HNSW 图，耗时最低。代价是过滤很严时图里候选少，召回降到约 0.78。",sym:"0.05 → 默认：多数查询走图",mark:0},
+ {title:"阈值 0.05：默认档位",body:"源码注释 default 0.05。命中率低于 5% 才回退精确。多数带过滤查询仍在图上，召回约 0.83，耗时约 1.2 倍，是多数场景的起点。",sym:"threshold=0.05",mark:1},
+ {title:"阈值 0.20：拐点附近",body:"命中率低于 20% 就回退精确，越来越多的中等过滤查询改走全扫。召回升到约 0.94，耗时涨到约 3.5 倍——这里是业务最常需要权衡的区间。",sym:"hit_ratio < 0.20 → EXACT_FALLBACK",mark:3},
+ {title:"阈值 0.70：大部分查询被回退",body:"只有命中率超 70% 才留在图上，绝大多数带过滤查询都走精确全扫。召回逼近 0.97，但耗时已达约 11 倍，图的加速红利基本消失。",sym:"hit_ratio < 0.70 → 全扫",mark:5},
+ {title:"阈值 1.00：等价于关闭图搜索",body:"命中率不可能超过 1，几乎所有带过滤查询都回退精确。召回最高但耗时也最高——等于把 HNSW 图用在只有无过滤查询的场景上，调参失去意义。",sym:"threshold=1.0 → 恒回退",mark:6}
+];
+var svg=document.getElementById("plot");
+function xy(i,v,max){return [70+i*(600/(XS.length-1)),250-v*(200/max)];}
+function poly(vals,cls,max){return '<polyline class="'+cls+'" points="'+vals.map(function(v,i){var p=xy(i,v,max);return p[0]+','+p[1];}).join(' ')+'"/>';}
+function renderPlot(mark){
+  var s='';
+  for(var g=0;g<=4;g++){var y=250-g*50;s+='<line class="grid" x1="70" y1="'+y+'" x2="670" y2="'+y+'"/>';
+    s+='<text class="axis-lab" x="30" y="'+(y+3)+'">'+(g*0.25).toFixed(2)+'</text>';
+    s+='<text class="axis-lab" x="628" y="'+(y+3)+'">'+(g*3)+'x</text>';}
+  s+='<line class="axis" x1="70" y1="250" x2="670" y2="250"/><line class="axis" x1="70" y1="50" x2="70" y2="250"/>';
+  XS.forEach(function(v,i){var p=xy(i,0,1);s+='<text class="axis-lab" x="'+(p[0]-11)+'" y="266">'+v+'</text>';});
+  s+=poly(RECALL,"line1",1)+poly(COST,"line2",12);
+  var p=xy(mark,RECALL[mark],1);
+  s+='<circle class="marker" cx="'+p[0]+'" cy="'+p[1]+'" r="5"/>';
+  s+='<text class="marker-lab" x="'+(p[0]+7)+'" y="'+(p[1]-8)+'">'+RECALL[mark].toFixed(2)+'</text>';
+  s+='<text class="axis-lab" x="300" y="292">近似阈值（global_filter.lower_limit）</text>';
+  svg.innerHTML=s;
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];renderPlot(s.mark);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={xs:XS,recall:RECALL,cost:COST,steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>

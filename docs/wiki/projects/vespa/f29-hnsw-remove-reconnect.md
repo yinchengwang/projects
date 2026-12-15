@@ -61,7 +61,7 @@ Vespa 的处理分两步：先把节点逐层拆干净，必要时把入口点�
 
 ### 邻接表的持有形态
 
-邻居链表仍是 `LinkArrayRef`——一段通过 `levels[level]` 里的 `EntryRef` 指向的邻接表。`get_link_array(nodeid, level)` 走 `get_level_array(nodeid)` 拿到层数组，再对指定 level 做 `load_acquire` 取引用。删除路径里的拆边靠 `remove_link_to` 完成：它读对端旧边、过滤掉被删编号、用 `set_link_array` 整段替换。`set_link_array` 的实现是「`links_store.add(new_links)` → 层里那格 `store_release(new_ref)` → `links_store.remove(old_ref)`」——写时复制，旧引用交给 generation 回收，读者不会看到半更新状态。
+邻居链表仍是 `LinkArrayRef`——一段通过 `levels[level]` 里的 `EntryRef` 指向的邻接表。`get_link_array(nodeid, level)` 走 `get_level_array(nodeid)` 拿到层数组，再对指定 level 做 `load_acquire` 取引用。删除路径里的拆边靠 `remove_link_to` 完成：它读对端旧边、过滤掉被删编号、用 `set_link_array` 整段替换。`set_link_array` 的实现是「`links_store.add(new_links)` 得到 `new_links_ref` → 层里那格 `store_release(new_links_ref)` → `links_store.remove(old_links_ref)`」——写时复制，旧引用交给 generation 回收，读者不会看到半更新状态。
 
 ### PairDist：按距离排序的候选对
 

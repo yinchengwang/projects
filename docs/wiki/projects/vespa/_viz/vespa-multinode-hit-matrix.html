@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两个目标参数与生效范围矩阵</title>
+<!-- viz: project=vespa feature=multi-node-hits
+     source: container-search/src/main/java/com/yahoo/search/searchers/ValidateNearestNeighborSearcher.java#validate
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --yes:#b8dcce;--no:#f3b8ac;--meta:#eef4f2;--ok:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:8px 6px;text-align:center;vertical-align:middle}
+  th{background:var(--meta);color:#5d716e;font-weight:600;font-size:10.5px}
+  td.lab{text-align:left;font-weight:600;color:#26453f;background:#f9fbfa}
+  td.y{background:var(--yes);color:#1c4a3a}
+  td.n{background:var(--no);color:#7a3428}
+  td.m{background:var(--meta);color:#5d716e}
+  td.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--ok);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:86px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>两个目标参数的生效范围矩阵</h2>
+<div class="sub">targetHits 管单节点，totalTargetHits 管全局，minTargetHits 只做下限。点步进看哪格被点亮。</div>
+<table>
+  <thead><tr><th>参数 / 维度</th><th>单节点目标</th><th>全局总数</th><th>每节点下限</th><th>与谁互斥</th></tr></thead>
+  <tbody id="grid"></tbody>
+</table>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note" style="margin-top:10px;font-size:10.5px;color:#8a9a98"><b>关键点</b>：<code>ValidateNearestNeighborSearcher.validate</code> 拒绝 <code>targetHits</code> 与 <code>totalTargetHits</code> 同时设，也拒绝都不设；<code>minTargetHits &gt; totalTargetHits</code> 同样被拒。两套口径不能混着调。</div>
+<script>
+var ROWS=[
+ {lab:"targetHits",cells:["y","n","n","totalTargetHits"],note:"显式设了就由 resolveTargetHits 第一分支直接返回，绕过份额分配与保底。写 10 表示每个节点各搜 10 个。"},
+ {lab:"totalTargetHits",cells:["n","y","n","targetHits"],note:"全局总数，先经 contentShareOf 按份额摊，再经 Math.max 托底。是与 targetHits 互斥的另一套口径。"},
+ {lab:"minTargetHits",cells:["n","n","y","—"],note:"只在 totalTargetHits 路径生效的下限；没设则默认 100。不能大于 totalTargetHits，也不能当独立目标用。"}
+];
+var STEPS=[
+ {title:"targetHits：单节点口径",body:"第一行点亮『单节点目标』格。它直接成为每个节点的 targetNumHits，与节点数无关——5 分片写 10 就是最多 50 个候选被归并。",row:0,sym:"resolveTargetHits: if targetHits != null return it"},
+ {title:"totalTargetHits：全局口径",body:"第二行点亮『全局总数』格。它是整次查询的期望总数，经份额摊到各节点；与 targetHits 互斥——校验器拒绝两者同时出现。",row:1,sym:"contentShareOf(totalTargetHits) → per-node k"},
+ {title:"minTargetHits：只在全局路径当下限",body:"第三行点亮『每节点下限』格。它不定义目标，只给全局分配兜底；显式写 targetHits 时完全不参与。保底反超总数也会被校验器拒绝。",row:2,sym:"Math.max(minTargetHits, share)"},
+ {title:"互斥关系：不能混着调",body:"矩阵最后一列是互斥对象。targetHits 与 totalTargetHits 必须二选一；minTargetHits 只与全局口径配套。混用会在下发前被 ValidateNearestNeighborSearcher 挡下。",row:-1,sym:"cannot have both targetHits and totalTargetHits set"}
+];
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("grid").innerHTML=ROWS.map(function(r,ri){
+    var cells=r.cells.map(function(c,ci){
+      var cls=c==="y"?"y":(c==="n"?"n":"m");
+      if(s.row===ri||s.row===-1&&ci===3)cls+=" hot";
+      return '<td class="'+cls+'">'+c+'</td>';
+    }).join("");
+    var hot=ri===s.row?" style='background:#fff6e8'":"";
+    return '<tr'+hot+'><td class="lab">'+r.lab+'</td>'+cells+'</tr>';
+  }).join("");
+  var s2=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s2.title+'</div><div class="body">'+(s2.row>=0?ROWS[s2.row].note:"二者是两套分配口径，混用会让系统不知道按哪个口径摊。")+'</div><div class="sym">'+s2.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>

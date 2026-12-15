@@ -95,7 +95,7 @@ refs:
 
 ### 第二步：下发前校验拦住三类错误
 
-`ValidateNearestNeighborSearcher.validate` 遍历查询树。它先查命中数参数：`targetHits` 与 `totalTargetHits` 不能同时设、也不能都不设，值必须 ≥1，`minTargetHits` 不能大于 `totalTargetHits`。再拼 `queryFeatureName` 从排序特征取张量：取不到就报「requires a tensor rank feature named ... but this is not present」；取到就查形状。然后查字段：`validAttributes.containsKey(indexName)` 不成立报「field is not an attribute」；字段类型不支持建图报「not supported」；支持但维度不匹配报「does not match」。任一条命中，`search` 就返回带错误的 `Result`，查询不再下发。这正是「不会拿空向量去搜」的第一道保证：容器在组装期就把特征缺失、类型不符、字段非属性等错误挡住。注意 `NNVisitor.visit` 里 `errorMessage` 只保留最后一个错误（每次命中都 `Optional.of(...)` 覆盖），所以一条查询树里有多个坏近邻项时，客户端只看到最后那条错误——排障时要意识到这一点，不要以为改掉看到的那一条就全好了。
+`ValidateNearestNeighborSearcher.validate` 遍历查询树。它先查命中数参数：`targetHits` 与 `totalTargetHits` 不能同时设、也不能都不设，值必须 ≥1，`minTargetHits` 不能大于 `totalTargetHits`。再拼 `queryFeatureName` 从排序特征取张量：取不到就报「requires a tensor rank feature named ... but this is not present」；取到就查形状。然后查字段：`validAttributes.containsKey(item.getIndexName())` 不成立报「field is not an attribute」；字段类型不支持建图报「not supported」；支持但维度不匹配报「does not match」。任一条命中，`search` 就返回带错误的 `Result`，查询不再下发。这正是「不会拿空向量去搜」的第一道保证：容器在组装期就把特征缺失、类型不符、字段非属性等错误挡住。注意 `NNVisitor.visit` 里 `errorMessage` 只保留最后一个错误（每次命中都 `Optional.of(...)` 覆盖），所以一条查询树里有多个坏近邻项时，客户端只看到最后那条错误——排障时要意识到这一点，不要以为改掉看到的那一条就全好了。
 
 <figure class="wiki-viz" data-viz="vespa-nnitem-type-reject-fork" data-kind="flow-chart" data-title="张量名无对应特征或类型不符时的下发前拒绝分叉"></figure>
 

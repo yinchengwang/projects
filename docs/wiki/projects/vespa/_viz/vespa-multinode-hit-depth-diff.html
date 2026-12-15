@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>保底对小分片探索深度的影响</title>
+<!-- viz: project=vespa feature=multi-node-hits
+     source: container-search/src/main/java/com/yahoo/prelude/query/NearestNeighborItem.java#resolveTargetHits
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --old:#f3b8ac;--old-line:#d0604f;--new:#b8dcce;--new-line:#2c6d58;--ok:#176b55;--gap:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .col{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px}
+  .col.old{border-color:var(--old-line)}.col.new{border-color:var(--new-line)}
+  .col h3{margin:0 0 8px;font-size:12px;color:#5d716e}
+  .col.old h3{color:var(--old-line)}.col.new h3{color:var(--new-line)}
+  .bar{position:relative;height:18px;border-radius:4px;background:var(--gap);margin-bottom:11px;overflow:hidden}
+  .fill{height:100%;border-radius:4px;display:flex;align-items:center;justify-content:flex-end;
+        padding-right:5px;font-size:9.5px;font-family:Consolas,monospace;transition:width .3s ease}
+  .col.old .fill{background:var(--old);color:#7a3428}
+  .col.new .fill{background:var(--new);color:#1c4a3a}
+  .rowlab{font-size:10.5px;color:#5d716e;margin-bottom:3px}
+  .val{font-family:Consolas,monospace;font-weight:700;font-size:12px}
+  .col.old .val{color:var(--old-line)}.col.new .val{color:var(--new-line)}
+  .note-speed{font-size:10.5px;color:#8a9a98;margin-top:4px}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--ok);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>只设总数 vs 加设保底：小分片的探索深度</h2>
+<div class="sub">四个节点份额 0.5/0.25/0.15/0.10，totalTargetHits=100。左列无保底，右列 minTargetHits=20。看小分片如何被兜住。</div>
+<div class="cols">
+  <div class="col old"><h3>只设 totalTargetHits=100</h3><div id="old"></div></div>
+  <div class="col new"><h3>加设 minTargetHits=20</h3><div id="new"></div></div>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note" style="margin-top:10px;font-size:10.5px;color:#8a9a98"><b>关键点</b>：小分片摊得太浅时，它对全局 Top-k 的贡献几乎为零——等于花了查询钱却没用到那份数据。保底把它托回「像样地搜」，代价是每节点都多搜一点，总 CPU 随分片数上涨。</div>
+<script>
+var NODES=[{nm:"节点 A",share:0.50},{nm:"节点 B",share:0.25},{nm:"节点 C",share:0.15},{nm:"节点 D",share:0.10}];
+var STEPS=[
+ {title:"对比 1：大节点不受影响",body:"A 摊到 50，远高于保底 20，两列完全一样。保底只在摊值低于它时才起作用——这正是它被称为『下限』而非『加量』的原因。",oldv:[50,25,15,10],newv:[50,25,20,20],sym:"A=50 → Math.max(20,50)=50"},
+ {title:"对比 2：小分片被托住",body:"C 从 15 被托到 20，D 从 10 被托到 20（图中标红的两条）。没有保底时 D 只搜 10 个目标，探索很浅；加保底后至少 20，召回贡献明显回升。",oldv:[50,25,15,10],newv:[50,25,20,20],sym:"D: max(20, ceil(100*0.1)) = 20"},
+ {title:"对比 3：总成本的变化",body:"无保底时四节点合计搜 50+25+15+10=100 个目标；加保底后合计 50+25+20+20=115。多花 15% 的探索成本，换来两个小分片召回不再塌掉——这是分片 uneven 部署里的典型折中。",oldv:[50,25,15,10],newv:[50,25,20,20],sym:"成本 100 → 115（+15%）"}
+];
+function col(id,vals,hi){
+  return NODES.map(function(n,i){
+    var w=Math.round(vals[i]/50*100);
+    return '<div class="rowlab">'+n.nm+' · '+(n.share*100)+'%</div>'+
+      '<div class="bar"><div class="fill" style="width:'+Math.max(w,7)+'%">'+vals[i]+'</div></div>'+
+      '<div class="val">'+vals[i]+' 个目标'+(hi&&i>=2?' ←小分片':'')+'</div>';
+  }).join("");
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("old").innerHTML=col("old",s.oldv,cur===1);
+  document.getElementById("new").innerHTML=col("new",s.newv,cur===1);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>

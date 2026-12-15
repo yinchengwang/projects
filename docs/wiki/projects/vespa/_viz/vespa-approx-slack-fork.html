@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>距离达动态门槛时的提前停分叉</title>
+<!-- viz: project=vespa feature=approximate-slack
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#search_layer_helper
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --flow:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#176b55;--gate:#cfe8de}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .flow{display:flex;flex-direction:column;gap:5px;align-items:center}
+  .box{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:6px 13px;
+       font-size:11px;min-width:240px;text-align:center;color:#26453f}
+  .box.start{background:var(--flow);font-weight:700}
+  .box.gate{background:var(--gate);font-family:Consolas,monospace}
+  .box.stop{background:var(--hot);border-color:var(--hot-line);color:#7a3428;font-weight:700}
+  .box.go{background:var(--flow)}
+  .arrow{color:#9db5ad;font-size:13px;line-height:1}
+  .branch{display:flex;gap:20px;align-items:flex-start;margin:4px 0}
+  .branch .side{display:flex;flex-direction:column;gap:5px;align-items:center}
+  .lab{font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .lab.yes{color:var(--hot-line)}.lab.no{color:var(--ok)}
+  .dim{opacity:.35}
+  .hotbox{box-shadow:0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}.stepno b{color:var(--ok);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:84px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>提前停的判据是距离，不是个数</h2>
+<div class="sub">步进看一次候选如何被判：凑够 k 只收紧 limit_dist，真正让循环停的是候选距离超过 (1+slack)×limit_dist。</div>
+<div class="flow" id="flow"></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note" style="margin-top:10px;font-size:10.5px;color:#8a9a98">k=3，slack=0.2，limit_dist 当前 0.30，门槛 = 0.36。候选距离 0.34 在门槛内继续扩，0.40 超过门槛则 break。</div>
+<script>
+var STEPS=[
+ {title:"第 1 步：堆顶候选出队",body:"candidates.top() 取出距离最近的候选 0.34。它先要过门槛判断——注意这不是判断『有没有凑够 3 个』，而是判断它的距离。",sym:"cand = candidates.top()",active:0},
+ {title:"第 2 步：算动态门槛",body:"limit_dist 是第 3 名的距离 0.30（堆已满），slack=0.2，门槛 = (1+0.2)*0.30 = 0.36。limit_dist 随堆收拢动态更新，不是固定配置。",sym:"gate = (1 + 0.2) * 0.30 = 0.36",active:1},
+ {title:"第 3 步：0.34 < 0.36，继续扩展",body:"候选 0.34 仍在门槛内，不 break。取它的邻接表，逐个算距离；只有邻居距离也小于 0.36 才进候选堆。slack 这段余量让它比 slack=0 多扩了一轮。",sym:"0.34 < 0.36 → pop & expand",active:2},
+ {title:"第 4 步：邻居 0.40 超过门槛",body:"扩展出的邻居距离 0.40，超过 0.36，被挡在候选堆之外——它不会进入 best_neighbors。若 slack=0（门槛 0.30），0.34 这个候选本身在上一步就会被挡，更早停。",sym:"0.40 > 0.36 → 丢弃",active:3},
+ {title:"第 5 步：堆顶 0.41 触发 break",body:"候选堆顶变成 0.41，超过 0.36，cand.distance > (1+slack)*limit_dist 成立，while 循环 break，返回 Top-3。停的原因是距离门槛，不是『已凑 3 个』——后者早在第 2 步就发生了。",sym:"if (cand.distance > gate) break;",active:4}
+];
+function render(){
+  var s=STEPS[cur],a=s.active;
+  var html='<div class="box start'+(a===0?" hotbox":"")+'">候选堆 top() = 0.34</div>'+
+    '<div class="arrow">↓</div>'+
+    '<div class="box gate'+(a===1?" hotbox":"")+'">门槛 = (1+slack)×limit_dist = 0.36</div>'+
+    '<div class="arrow">↓ 判断 cand.distance(0.34) vs 0.36</div>'+
+    '<div class="branch"><div class="side"><div class="lab yes">成立(>): 停</div>'+
+      '<div class="box stop'+(a===4?" hotbox":"")+'">break → 返回 Top-3</div></div>'+
+      '<div class="side'+(a>=2&&a<=3?"":" dim")+'"><div class="lab no">不成立(<): 继续</div>'+
+      '<div class="box go'+(a===2?" hotbox":"")+'">pop & 扩展邻接</div>'+
+      '<div class="arrow">↓</div><div class="box'+(a===3?" hotbox":"")+'">邻居 0.40 > 0.36 → 丢</div></div></div>';
+  document.getElementById("flow").innerHTML=html;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>
