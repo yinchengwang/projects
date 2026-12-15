@@ -88,6 +88,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f23-text-attribute-dual.md`](f23-text-attribute-dual.md) —— 同字段的文本通道与属性通道分工：倒排与列存各存一份、双开付两份存储
 
+- **v2 新增**：[`f24-field-language.md`](f24-field-language.md) —— 字段语言设置：set_language 写上下文、tokenize 按语言规则切词、未设语言回落英语
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

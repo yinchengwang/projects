@@ -142,6 +142,18 @@ ACORN 与普通搜索共享同一个 `SearchContext`：`nearest` 是定长最小
 
 `search_vectors_with_graph_filtered` 按选中的算法把耗时记到不同计数器：`SearchAlgorithm::Hnsw` 记 `large_cardinality`，`SearchAlgorithm::Acorn` 记 `acorn`。加上无过滤的 `unfiltered_hnsw`、过滤全扫的 `small_cardinality` / `filtered_plain`，运维能从遥测里看到每条路径各被用了多少次、各自多快——这也是判断"ACORN 是否真的帮上忙"的实测入口。
 
+### 图搜索的实际入口：按查询类型分派
+
+`search_vectors_with_graph` 本身不直接跑图，而是按 `QueryVector` 的变体分派。`Discover` 查询走 `discover_search_with_graph`；`Nearest`、`RecommendBestScore`、`RecommendSumScores`、`Context`、`FeedbackNaive` 这些走 `search_with_graph`。两种入口最终都调用 `GraphLayers::search`，只是构造打分器的方式不同。换句话说，过滤与 ACORN 的逻辑位于这个分派之下——不管哪种查询形态，只要进了图，都经过 `FilteredScorer` 与 `search_on_level*` 这一层。这保证了带过滤搜索的一致性：过滤语义不会因为查询类型不同而改变。
+
+### ACORN 在内联向量图上的降级
+
+`search_with_graph` 有两条子路径。它先尝试 `search_with_vectors`（图内联了量化向量、且量化搜索启用时），否则回退 `regular_search`。关键边界是：源码在 `search_with_vectors` 里明确写着 ACORN 尚未在图内联向量上实现（`SearchAlgorithm::Acorn` 直接返回 `Ok(None)` 触发回退），而且这个分支把算法强制设成 `SearchAlgorithm::Hnsw`。也就是说，即使 `filtered_graph_algorithm` 选中了 ACORN，只要段用的是带内联向量的图格式，实际仍按普通 HNSW 搜索；ACORN 只在 `regular_search` 这条路径真正生效。这条降级不改变过滤语义（两条路径都过 `FilteredScorer`），只意味着 2-hop 补偿在内联向量段上不可用。
+
+### 全扫侧使用的同一套 BatchFilteredSearcher
+
+`search_plain_unfiltered_batched` 用的是与图侧同一个 `BatchFilteredSearcher`：先 `construct_plain_batch_searcher` 建好批量打分器（同样按是否启用量化选打分器、同样算 `oversampled_top`），再 `peek_top_visible` 按位图字扫全文，最后 `postprocess_plain_batch` 走与图侧相同的 `postprocess_search_result` 精排。这说明全扫与图搜索共享的不只是过滤检查器，连打分与后处理都是同一套——差异只在"候选怎么收集"：全扫按位图或过滤点集，图搜索按图边扩散。
+
 <figure class="wiki-viz" data-viz="qdrant-filtered-hnsw-acorn-diff" data-kind="state-diff" data-title="普通 HNSW 与 ACORN 在同一稀疏过滤下的路径差异"></figure>
 
 ## 一次操作里数据怎么变

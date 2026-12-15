@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按语言规则切词的推进过程</title>
+<!-- viz: project=vespa feature=field-language
+     source: indexinglanguage/src/main/java/com/yahoo/vespa/indexinglanguage/expressions/TokenizeExpression.java#TokenizeExpression
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;min-height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;align-items:center;padding:6px;gap:4px;flex-wrap:wrap}
+  .tok{padding:8px 12px;border-radius:6px;background:var(--data);border:1px solid #7fb9a5;color:#173d37;font:12px/1.3 Consolas,monospace;transition:all .18s}
+  .tok.hot{background:var(--hot);border-color:var(--hotline);font-weight:700;box-shadow:0 0 0 2px var(--hotline) inset}
+  .tok.lang{background:#f0d9a8;border-color:#d9b98a}
+  .tok.dim{opacity:.35}
+  .arrow{color:#8a9a98;font-size:15px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:92px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>按语言规则把文本切成词元</h2>
+<div class="sub">先选语言规则，再逐段切分。橙色标出这一步动了哪里——规则不同，同一段文本切出的词元就不同。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>要点</b>：<code>set_language</code> 把语言写进 <code>ExecutionContext</code>；<code>tokenize</code> 用 <code>resolveLanguage</code> 取语言注入 <code>AnnotatorConfig</code>，再由 <code>LinguisticsAnnotator</code> 调对应语言的 <code>Tokenizer</code> 切词。</div>
+<script>
+var STEPS=[
+  {title:"① 当前值进上下文",body:"文本 \"Straßenbahn fährt\" 作为当前值进入 ExecutionContext。此时 assignedLanguage 与 detectedLanguage 都未设。",sym:"context.getCurrentValue() → StringFieldValue",cells:[{t:'"Straßenbahn fährt"',c:"hot"}],lang:""},
+  {title:"② set_language 写语言",body:"脚本里的 set_language \"de\" 把 \"de\" 解析成 Language.GERMAN，写进 assignedLanguage。当前文本不变，但后续语句都会用它。",sym:'SetLanguageExpression.doExecute → context.setLanguage(Language.fromLanguageTag(...))',cells:[{t:'"Straßenbahn fährt"',c:""}],lang:"GERMAN"},
+  {title:"③ tokenize 克隆并解析语言",body:"TokenizeExpression 克隆当前值、复制 AnnotatorConfig，用 resolveLanguage 取到 GERMAN 注入副本——显式语言优先，跳过自动探测。",sym:"contextualizedConfig.setLanguage(context.resolveLanguage(linguistics))",cells:[{t:'"Straßenbahn"',c:"hot"},{t:'"fahren"',c:"hot"}],lang:"GERMAN"},
+  {title:"④ 注解器切词",body:"LinguisticsAnnotator.annotate 取德语 Tokenizer，把输入切成 token 序列；maxTokenizeLength 截断超长输入，TermOccurrences 限制词元重复数。",sym:"tokenizer.tokenize(input, config.asLinguisticsParameters())",cells:[{t:"straße",c:"hot"},{t:"bahn",c:"hot"},{t:"fährt",c:"hot"}],lang:"GERMAN"},
+  {title:"⑤ 大小写折叠并落词元",body:"注解路径按 config.getLowercase()（默认 true）折叠 token，得到最终词元写进倒排。ß 是否进一步折成 ss 取决于该语言分词器——这一步的差异正是语言设错会静默漏结果的地方。",sym:"LinguisticsAnnotator.annotateSimple / annotateFull",cells:[{t:"straßenbahn",c:"hot"},{t:"fährt",c:"hot"}],lang:"GERMAN"}
+];
+var cur=0;
+function render(){
+  var tr=document.getElementById("track");tr.innerHTML="";
+  var s=STEPS[cur];
+  if(s.lang){var l=document.createElement("span");l.className="tok lang";l.textContent="lang="+s.lang;tr.appendChild(l);var a=document.createElement("span");a.className="arrow";a.textContent="→";tr.appendChild(a);}
+  s.cells.forEach(function(c,i){var d=document.createElement("span");d.className="tok"+(c.c?" "+c.c:"");d.textContent=c.t;tr.appendChild(d);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  var dots=document.getElementById("dots");dots.innerHTML="";STEPS.forEach(function(_,i){var d=document.createElement("div");d.className="dot"+(i<cur?" done":"")+(i===cur?" cur":"");d.onclick=function(){cur=i;render();};dots.appendChild(d);});
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={kind:"step-machine",steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
