@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询广度与召回 / 延迟</title>
+<!-- viz: project=usearch feature=expansion-factor
+     source: include/usearch/basic/ram_index.hpp#expand_frontier_
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--grid:#eef3f1;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.4;fill:none;stroke-dasharray:6 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .sweet{fill:rgba(23,107,85,.08);stroke:none}
+  .band-lab{font-size:9.5px;fill:var(--accent);font-weight:700}
+  .cursor{stroke:#7b8f8b;stroke-width:1;stroke-dasharray:3 3}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>查询广度：召回趋顶，延迟继续爬</h2>
+<div class="sub">横轴是 expansion_factor（对数刻度），左轴召回、右轴相对延迟。绿带是甜点区间：召回已近顶而延迟还在可接受范围。</div>
+<svg id="chart" viewBox="0 0 720 320"></svg>
+<div class="legend">
+  <span class="l1"><i></i>召回@10（示意）</span><span class="l2"><i></i>相对延迟（示意）</span>
+  <span>竖线：当前观察点</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步 · 宽度 <b id="ef">64</b></span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>说明</b>：曲线是为讲清机制而画的示意，不是实测数字；源码里确定的是
+  <code>filling_nodes = divide_round_up(expansion, connectivity)</code>、候选满才收紧半径这两条因果。
+  真正的实测对比见 <code>vram_insert_expansion</code> 注释里的三组 recall@10。
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var svg=document.getElementById("chart");
+var WIDTHS=[16,32,64,128,256,512,1024];
+var RECALL=[0.86,0.91,0.94,0.965,0.978,0.985,0.989];
+var LAT=[1.0,1.3,1.9,3.2,5.8,10.5,19.0];
+var STEPS=[
+  { i:0, title:"小宽度：候选早满、早停", body:"宽度 16 时 filling_nodes=1（连通度 32），候选很快装满 16 个，前沿最优一旦比候选最差更远就提前收工。延迟最低，但偏远一点的真近邻还没被发现就被剪掉，召回最低。", sym:"stopping_full = stopping.size() == expansion_factor" },
+  { i:2, title:"默认 64：连通度两倍", body:"零宽度回落到 connectivity * 2 = 64，filling_nodes=2。每轮展开两个节点、评分两整条邻居表，候选到 64 个才收紧半径。这是不加配置时的甜点下沿：召回已明显改善，延迟仍可接受。", sym:"resolved_config_({config.expansion_factor}, connectivity)" },
+  { i:4, title:"甜点：256 附近", body:"宽度 256 时 filling_nodes=8、visited 预留 256×32=8192。召回接近顶部，再往上加宽换来的提升已经很小，而延迟还在近似线性上升——宽度每翻倍，展开节点与距离数都跟着翻。", sym:"visited.reserve(walk.expansion_factor * connectivity)" },
+  { i:6, title:"1024：召回趋平、延迟陡升", body:"候选容量 1024、每轮展开 32 个节点，半径收得很晚。多出来的距离大多花在远处节点上，对 Top-10 几乎无贡献，但 computed_distances 与延迟继续涨。这就是『甜点之后不宜再加』的区间。", sym:"filling_nodes = divide_round_up(expansion_factor, connectivity)" }
+];
+var X0=54,X1=690,Y0=22,Y1=252,L=Math.log;
+function lx(w){return X0+(L(w)-L(16))/(L(1024)-L(16))*(X1-X0);}
+function lyR(r){return Y1-(r-0.84)/(1.0-0.84)*(Y1-Y0);}
+function lyL(t){return Y1-(Math.log(t)-Math.log(1))/(Math.log(20)-Math.log(1))*(Y1-Y0);}
+function el(tag,a,t){var e=document.createElementNS(NS,tag);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+function path(vals,yf){return vals.map(function(v,i){return (i?"L":"M")+lx(WIDTHS[i]).toFixed(1)+","+yf(v).toFixed(1);}).join(" ");}
+function render(){
+  while(svg.lastChild)svg.removeChild(svg.lastChild);
+  for(var g=0;g<=4;g++){var y=Y0+g*(Y1-Y0)/4;svg.appendChild(el("line",{x1:X0,y1:y,x2:X1,y2:y,"class":"grid"}));}
+  [16,32,64,128,256,512,1024].forEach(function(w){svg.appendChild(el("text",{x:lx(w),y:Y1+16,"text-anchor":"middle","class":"axis-lab"},String(w)));});
+  svg.appendChild(el("line",{x1:X0,y1:Y1,x2:X1,y2:Y1,"class":"axis"}));
+  svg.appendChild(el("line",{x1:X0,y1:Y0,x2:X0,y2:Y1,"class":"axis"}));
+  svg.appendChild(el("text",{x:X0,y:14,"class":"axis-lab"},"召回"));
+  svg.appendChild(el("text",{x:X1,y:14,"text-anchor":"end","class":"axis-lab"},"延迟"));
+  var a=lx(128),b=lx(512);
+  svg.appendChild(el("rect",{x:a,y:Y0,width:b-a,height:Y1-Y0,"class":"sweet"}));
+  svg.appendChild(el("text",{x:(a+b)/2,y:Y0+14,"text-anchor":"middle","class":"band-lab"},"甜点区"));
+  svg.appendChild(el("path",{d:path(RECALL,lyR),"class":"line1"}));
+  svg.appendChild(el("path",{d:path(LAT,lyL),"class":"line2"}));
+  var s=STEPS[cur],cx=lx(WIDTHS[s.i]);
+  svg.appendChild(el("line",{x1:cx,y1:Y0,x2:cx,y2:Y1,"class":"cursor"}));
+  svg.appendChild(el("circle",{cx:cx,cy:lyR(RECALL[s.i]),r:4,"class":"marker"}));
+  svg.appendChild(el("circle",{cx:cx,cy:lyL(LAT[s.i]),r:4,"class":"marker2"}));
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("ef").textContent=WIDTHS[s.i];
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={steps:STEPS,widths:WIDTHS,recall:RECALL,latency:LAT,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

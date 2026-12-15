@@ -85,6 +85,8 @@ refs:
 
 - **v2 新增**：[`f18-ram-cursor.md`](f18-ram-cursor.md) —— 外部游标：打开时二选一的存储顺序与广度优先、每节点一 bit 的 visited 位图、取页与 contended 失效
 
+- **v2 新增**：[`f19-expansion-factor.md`](f19-expansion-factor.md) —— expansion_factor 零值按连通度两倍推导、查询游走的候选与半径随宽度变化、插入宽度改图而查询宽度只改本次
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。

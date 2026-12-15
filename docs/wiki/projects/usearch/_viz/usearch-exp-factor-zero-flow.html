@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>零宽度的回落路径</title>
+<!-- viz: project=usearch feature=expansion-factor
+     source: include/usearch/utilities/types.hpp#default_expansion_factor
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:12}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .edge{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .edge-lab{font-size:9.5px;fill:#5d716e}
+  .cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 3px rgba(23,107,85,.25))}
+  .cur text{font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>宽度为零时，从连通度推导</h2>
+<div class="sub">同一个零值，插入、查询、GPU 插入三条路各有一次判定；绿框是这一步走的节点。</div>
+<svg id="flow" viewBox="0 0 720 400">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：零表示「按连通度推导」，而不是关闭游走。真正的关闭走 <code>traversal = scan_k</code>，
+  那条路连宽度上限检查都跳过（<code>rejects_expansion_factor</code>）。
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg", svg=document.getElementById("flow");
+var NODES=[
+  {id:"in",x:360,y:26,w:180,h:36,cls:"n-box",lines:["配置 expansion_factor"]},
+  {id:"dec",x:360,y:96,w:180,h:44,cls:"n-dec",lines:["值为零？","connectivity 已知"]},
+  {id:"gpu",x:60,y:190,w:190,h:44,cls:"n-dec",lines:["GPU 插入？","vram_insert_expansion"]},
+  {id:"gen",x:265,y:190,w:190,h:44,cls:"n-box",lines:["connectivity × 2","default_expansion_factor"]},
+  {id:"gpu128",x:60,y:280,w:190,h:44,cls:"n-term",lines:["128（实测值）"]},
+  {id:"res",x:265,y:280,w:190,h:44,cls:"n-term",lines:["连通度两倍，如 32 → 64"]},
+  {id:"nz",x:500,y:280,w:170,h:44,cls:"n-term",lines:["非零：原样使用"]}
+];
+var EDGES=[
+  {from:"in",to:"dec",lab:"入口"},
+  {from:"dec",to:"gpu",lab:"零 · 插入"},
+  {from:"dec",to:"nz",lab:"非零"},
+  {from:"gpu",to:"gpu128",lab:"是"},
+  {from:"gpu",to:"res",lab:"否 · 查询/RAM 插入"},
+  {from:"dec",to:"gen",lab:"零 · 通用"}
+];
+var STEPS=[
+  { cur:["in"], title:"配置带一个 32 位宽度", body:"insert/search/refine 三种配置都有 expansion_factor 字段，默认零。C 接口传来的是 size_t，先过 rejects_expansion_factor：非 scan 且超 32 位上限直接拒绝。", sym:"rejects_expansion_factor(expansion_factor, outcome, traversal)" },
+  { cur:["gen"], title:"通用回落：连通度两倍", body:"零由 resolved_config_ 与 non_zero_expansion_factor 补成 default_expansion_factor(connectivity) = connectivity * 2。注释说原因：候选表要同时装下某点的邻居与邻居的反向链接。", sym:"default_expansion_factor(connectivity) → connectivity * 2" },
+  { cur:["nz"], title:"非零：原样使用", body:"调用方显式给值时不做任何取整或改写（GPU 设备侧另有波宽取整，但主机配置原样传下去）。同一个索引的不同查询可以带不同宽度。", sym:"config.expansion_factor ? config.expansion_factor : …" },
+  { cur:["gpu","gpu128"], title:"GPU 插入例外：零映射 128", body:"vram_insert_expansion(0) 返回 128 而不是连通度两倍。注释附了 SIFT-10M u8 的三组对比：插入 64 比 128 在查询宽度 64/128/1024 下 recall@10 全线更低。", sym:"vram_insert_expansion(0) → 128" },
+  { cur:["dec","res"], title:"零不是一个可读的运行值", body:"解析后的宽度会回填进 report.expansion，让报告里显示实际数而非零。配置里的零只是『让实现按冻结几何算』的指令，不是游走真的不设宽度。", sym:"report.expansion = non_zero_expansion_factor(config)" }
+];
+function el(tag,a,t){var e=document.createElementNS(NS,tag);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+function nodeById(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){
+  while(svg.lastChild)svg.removeChild(svg.lastChild);
+  var defs=svg.querySelector?null:null;
+  // rebuild defs
+  var d=el("defs",{});var m=el("marker",{id:"arrow",viewBox:"0 0 8 8",refX:7,refY:4,markerWidth:7,markerHeight:7,orient:"auto"});
+  m.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#8aa8a2"}));d.appendChild(m);svg.appendChild(d);
+  EDGES.forEach(function(e){
+    var a=nodeById(e.from),b=nodeById(e.to);
+    var x1=a.x+a.w/2,y1=a.y+a.h,x2=b.x+b.w/2,y2=b.y;
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" L"+x2+","+y2,"class":"edge"}));
+    svg.appendChild(el("text",{x:(x1+x2)/2+4,y:(y1+y2)/2,"class":"edge-lab"},e.lab));
+  });
+  var s=STEPS[cur];
+  NODES.forEach(function(n){
+    var g=el("g",{"class":n.cls+(s.cur.indexOf(n.id)>=0?" cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));
+    n.lines.forEach(function(ln,i){g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+16+i*14,"text-anchor":"middle"},ln));});
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+render();
+window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
