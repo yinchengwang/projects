@@ -264,6 +264,18 @@ match index {
 
 调用方 `DistributedHNSWSegmentFromSegmentError` 把这三个 provider 错误原样包成变体，`code()` 再透传一层。所以一次图加载失败从 hnswlib 到前端，错误码链条是完整的，不会因为多层包装而丢失分类信息。
 
+### 第十五步：存储优先级与并行读取选项
+
+`fetch_hnsw_segment` 用 `GetOptions::new(StorageRequestPriority::P0).with_parallelism()` 构造读取选项，`flush_from_memory` 用 `PutOptions::default().with_priority(StorageRequestPriority::P0)` 构造写入选项。两边都把 HNSW 文件流量钉在 P0 最高优先级——查询路径等不起图文件，图文件读取延迟直接叠到用户查询延迟上。`with_parallelism()` 让 `fetch_batch` 对四个 key 并行发起 GET，而不是串行拉完 header 再拉 level0；四个 buffer 到齐后才进回调统一装配。
+
+这个设计把"四文件强耦合"的代价压到最低：格式上必须四个文件成套，传输上却不必排队。`build_hnsw_data_from_buffers` 之所以要求 `bufs.len() == 4`，正是因为回调只在四路都成功时被调用——少一个文件就返回 `CallbackError`，不会拼出半张图交给 hnswlib。
+
+### 第十六步：Debug 实现暴露了什么、隐藏了什么
+
+`HnswIndexRef` 与 `HnswIndexProvider` 都手写了 `Debug`。前者输出 `id` 与 `dimensionality` 两个字段后调 `finish_non_exhaustive()`，后者更极端，只输出结构体名就 `finish_non_exhaustive()`。这样做有两个原因：一是 `hnswlib::HnswIndex` 内部没有实现 `Debug`，直接 derive 编译不过；二是缓存里的图对象体积巨大、又藏在 `Arc<RwLock<...>>` 里，完整打印既昂贵又会在日志里泄露大量无意义数据。
+
+`finish_non_exhaustive()` 告诉读日志的人"还有字段没显示"，避免把两字段输出误认为完整状态。排查缓存命中问题时，日志里能看到的只有 id 与维度——这恰好是 `get` 做命中判定用的两个量，说明作者把调试信息收敛到了"足以判断缓存是否命中"的最小集合。要看到 `prefix_path` 或图内容，只能回到代码里读 `DistributedHnswInner`，不能指望日志。
+
 <figure class="wiki-viz" data-viz="chroma-hnp-tree-ops" data-kind="tree-ops" data-title="HnswIndexProvider 上 create/fork/open 沿缓存与文件逐层推进的遍历过程"></figure>
 
 <figure class="wiki-viz" data-viz="chroma-hnp-flow-chart" data-kind="flow-chart" data-title="从段文件是否为空出发的建图与加载分叉，以及并发命中缓存时的返回分支"></figure>
@@ -346,6 +358,14 @@ match index {
 **误解九：以为 `format_key` 总是带前缀。** legacy 集合的 `prefix_path` 为空时返回 `hnsw/{id}/{file}`，没有前缀目录。
 
 **误解十：以为双重检查锁保证只加载一次。** 没有互斥，两个线程可能都通过检查并各自加载；这是 best effort 去重。
+
+**误解十一：以为 `open` 与 `fork` 的缓存检查次数相同。** open 在 fetch 前会多查一次缓存，fork 因为用的是新 UUID 只需查两次。
+
+**误解十二：以为 create 的写锁只防同一 id 的并发创建。** 新 UUID 不会碰撞；锁配合分区并行度真正限制的是同时跑的 `init` 数量。
+
+**误解十三：以为 provider 的错误在多层包装后会丢码。** 三个错误类型的 `code()` 都透传下层分类，一路到前端仍可区分 InvalidArgument 与 DataLoss。
+
+**误解十四：以为 `Debug` 输出能看到缓存条目的完整内容。** `HnswIndexRef` 只打印 id 与维度，`HnswIndexProvider` 干脆只打印名字。
 
 ## 源码落点
 

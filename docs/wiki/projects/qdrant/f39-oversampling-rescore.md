@@ -157,6 +157,26 @@ HNSW 有一条 optimization：`search_with_vectors` 闭包先尝试"图里内联
 
 `hnsw_ef` 控制图搜索波束宽度，`oversampling` 控制候选放大。两者在 `search_with_graph` 里通过 `ef = max(ef, oversampled_top)` 相互作用：oversampling 抬高 ef 下限，但用户显式给的更大 ef 仍然生效。反过来，设了很大的 `hnsw_ef` 但 `oversampling=1` 且 `rescore=false`，图内会搜很多候选、但最终只按粗分截 top——搜得多不代表精排多。两个旋钮管的是不同阶段，不被此替代。
 
+### 第十七步：重打分不限候选数，删除检查留到最后
+
+`postprocess_search_result` 调精排打分器时，传给 `score_points` 的 `limit` 是 `0`。`FilteredScorer::score_points` 的约定是 `limit == 0` 表示不截断——它先用 `filters.check_batched(point_ids, Select::Matches, Rest::Discard)` 批量过滤，返回匹配数 `n`，只有 `limit != 0` 才取 `n.min(limit)` 并 `truncate`。传 0 意味着"粗筛捞回多少就精排多少"，重打分阶段不再二次裁剪候选数——裁剪统一留给最后的 `truncate(top)`。这个细节保证 oversampling 放大的候选全部参与精排，不会因为中间层的 limit 而打折。删除检查仍在这一步执行：即便粗筛时点还活着，若并发删除在粗筛与精排之间发生，`not_deleted_checker` 也会把它挡掉。
+
+### 第十八步：graph-with-vectors 依赖 scorer_bytes 可用性
+
+`search_with_vectors` 内联路径能否启用，除了"图含内联向量 + 量化启用"，还要过两道 `scorer_bytes()` 检查：`link_scorer_filtered.scorer_bytes()` 与 `base_scorer.scorer_bytes()` 都返回 `Some` 才行。任一为 `None`（打分器不支持按字节打分）就返回 `Ok(None)`，整条内联路径作废，回退到普通图搜索。这个设计说明两条路径不是简单的高低配，而是能力探测：内联路径要求"量化码与原始向量都能编码成字节序列供图内核直接比对"，只有满足条件时才省掉图外重打分。对不支持字节化的量化类型，系统自动回到"图内近似 + 图外精排"的普适路径。
+
+### 第十九步：取消检查贯穿粗筛与重打分
+
+oversampling 放大候选意味着更多计算，长查询更需要能被中途取消。Plain 路径把 `query_context.is_stopped()` 得到的 `is_stopped` 传给 `peek_top_iter`/`peek_top_visible`，扫描过程中定期检查；HNSW 路径把 `is_stopped` 放进 `GraphSearchArgs` 传给图游走。重打分阶段 `postprocess_search_result` 本身没有 `is_stopped` 参数——它假定粗筛已把候选缩到可控规模，精排这批候选是必要的收尾。这种分层让取消检查出现在最耗时的大规模扫描阶段，而不侵入精排的热循环。对 oversampling 很大的查询，取消能否及时响应主要看粗筛阶段的检查频率。
+
+### 第二十步：排序用 sort_unstable 而非稳定排序
+
+`postprocess_search_result` 用 `sort_unstable()` 而不是 `sort()`。分数相同的候选（量化粗分很容易并列，尤其二值量化）在排序后顺序不保证稳定。这对最终 TopK 意味着：同分候选谁进 TopK 是由实现决定的，用户不应依赖同分点的返回顺序。选不稳定排序是为了省掉稳定排序的额外开销——在 oversampling 放大后的上千候选上，这个开销不小。qdrant 用这个选择表明：分数相同时的顺序不构成 API 契约，召回的正确性以分数为准，不以并列项的排列为准。
+
+### 第二十一步：两级检索的取舍没有普适最优解
+
+把 oversampling 与 rescore 放在一起看，它们共同定义了"用多少额外计算换多少召回"。倍数从 1 增到 2 通常能补回大部分量化误差，继续增大到 4、8 则收益递减而成本持续上涨；rescore 从关到开能纠正排序，但 Cold 存储上每候选多一次读盘。最优值取决于向量维度、量化类型、原始向量驻留档、过滤选择性与延迟预算，没有一条公式能覆盖所有组合。这正是 qdrant 把两个旋钮都留在每次查询参数里的原因：延迟敏感的在线检索可设 `oversampling=1`、`rescore=false` 追求极速，召回敏感的离线评测可设大倍数并强制精排。理解"参数由场景决定"而不是"存在最佳默认值"，是用好量化重打分的最后一道认知关。
+
 ## 一次操作里数据怎么变
 
 一个已开量化的段，查询 `top=10`、`oversampling=2.0`、`rescore=true`：
