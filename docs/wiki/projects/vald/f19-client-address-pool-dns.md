@@ -67,6 +67,14 @@ GetClient 直接返回写客户端 `c.client`。GetReadClient 在 `readClient ==
 
 `discoverNodes` 拿到 `Info_Nodes` 后 `slices.SortFunc(nodes.Nodes, compareNodeMemory)` 按节点内存用量升序排；`discoverAddrs` 对每个节点的 Pod 列表也用 `comparePodMemory` 排。然后外层按 `i` 从零到 `maxPodLen`、内层遍历节点，取"每个节点的第 i 个 Pod"。这样内存用量相近的 Pod 在各节点上处于同一排名位置，跨节点轮转时不会每次都把最热节点排在前面。两个比较器都基于 nil-safe 的 `GetMemory().GetUsage()`——没有 metrics 的对象按零处理。
 
+### 起始地址怎么拼出来
+
+`WithServiceDNSARecord` 把 service 的 A 记录名存进 `c.dns`，`WithPort` 存 `port`。DNS 路径里 `net.JoinHostPort(ip.String(), uint16(c.port))` 把解析出的每个 IP 与端口拼成一个地址字符串；discoverer 路径里同样用 `JoinHostPort(node.GetPods().GetPods()[i].GetIp(), uint16(c.port))` 把 Pod IP 拼成地址。两条路产出的地址格式完全一致——都是 `host:port` 字符串，这正是它们能汇入同一个 `[]string` 池子的前提。池子里不存端口以外的任何元信息：没有 Pod 名、没有节点名、没有资源用量，那些只在构造阶段用来排序，排序完就丢弃。
+
+### 连接监控通道与错误循环
+
+`Start` 同时监听三个 `<-chan error`：`dech` 来自 discoverer 客户端，`aech` 来自 agent 客户端，`rrech` 来自只读客户端（可能为 nil）。channel 关闭时把它置 nil，select 里 nil channel 永远阻塞，相当于自动摘掉这条监听。任何通道送来错误都 `log.Error` 后写进 `ech`，对外暴露的连接异常就在这个 channel 上。这套结构意味着发现周期与连接异常共用同一个事件循环：连接抖动立刻可见，周期刷新照常进行，两者不会互相阻塞。退出时 `finalize` 关客户端并把非取消的 context 错误合并返回，保证goroutine 不会泄漏。
+
 <figure class="wiki-viz" data-viz="vald-pool-step-machine" data-kind="step-machine" data-title="discover 到 compare 再到 connect/disconnect 的推进"></figure>
 
 ## 怎么实现的
@@ -134,6 +142,10 @@ GetClient 直接返回写客户端 `c.client`。GetReadClient 在 `readClient ==
 6. **摘旧连**：`disconnectOldAddrs` 造 `cur = {b, c, d}`、`stale = {a}`，异步对 agent-a 调 `disconnect` 并触发 `onDisconnect`。随后 `RangeConcurrent` 扫连接池，b、c 在 `cur` 里、d 在 `cur` 里、a 在 `stale` 里，都不动；只有既不在新集也不在 stale 集的孤立连接才被 sweep。
 
 7. **最终结果**：三个连接里两个原样保留、一个新建、一个摘除。整池不重建，发布期间的广播不中断。若 discoverer 这一步返回错误，`discover` 会转 DNS：DNS 给出 service 后面的全部 IP，其中可能含尚未就绪的新 Pod 与正在退出的旧 Pod，网关按连接是否成功筛一遍，仍能维持可用地址集——精度差一些，但不会断服。
+
+8. **另一端的视角**：discoverer 服务那边，`GetPods` 已经把每个 Pod 按内存排好序、`responsePod` 已经剥掉递归嵌套；客户端这里的 `comparePodMemory` 再排一次，是为了跨节点合并时"每个节点的第 i 个 Pod"能对齐同一个热点排名。服务端排序保证组内有序，客户端排序决定跨节点合并后的次序，两者用同一个比较函数但解决不同问题。
+
+把这八步连起来，真正变化的只有三样东西：**地址视图**（`atomic.Pointer` 从旧切片整体切到新切片）、**连接集合**（按 cur/stale 差量增删）、**错误归属**（discoverer 失败被 DNS 兜住，DNS 也失败才上报）。值得记住的是发布顺序：`addrs.Store(&connected)` 一定在 `disconnectOldAddrs` 之前——先把新地址交给广播，再去摘旧连接。反过来做的话，摘旧连期间广播会拿到"新地址还没发布、旧连接已断"的空窗，这正是差量更新里最容易写错的一步。
 
 ## 关键取舍
 

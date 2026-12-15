@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>地址池发现推进</title>
+<!-- viz: project=vald feature=client-address-pool-dns
+     source: internal/client/v1/client/discoverer/discover.go#discover
+     source: internal/client/v1/client/discoverer/discover.go#disconnectOldAddrs
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#d6e4e0;--bg:#fbfdfc;--paper:#f4f8f6;
+    --old:#e8e5e2;--new:#d8ecdf;--keep:#c3e3d6;--hot:#f6c9bf;--hot-line:#c8705c;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .pools{display:flex;gap:12px;flex-wrap:wrap}
+  .pool{flex:1;min-width:250px;border:1px solid var(--line);border-radius:9px;background:#fff;padding:10px 12px}
+  .pool h3{font-size:11.5px;margin:0 0 8px;color:#123f39}
+  .addr{display:inline-block;border:1px solid var(--line);border-radius:5px;padding:4px 8px;margin:0 5px 5px 0;
+        font-family:Consolas,monospace;font-size:11px;background:var(--paper)}
+  .addr.keep{background:var(--keep);border-color:#8fbfa8}
+  .addr.new{background:var(--new);border-color:#3ba17f}
+  .addr.old{background:var(--old);text-decoration:line-through;color:#8a9a98}
+  .addr.hot{outline:2px solid var(--hot-line);outline-offset:1px;font-weight:600}
+  .state{font-size:11px;color:var(--muted);margin-top:8px}
+  .state b{color:var(--accent)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:80px;font-size:12px;line-height:1.75}
+  .explain b{color:#123f39}
+  .explain .sym{margin-top:6px;font-family:Consolas,monospace;font-size:10.5px;color:var(--muted)}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:var(--keep)}.dot.cur{background:var(--accent)}
+</style>
+</head>
+<body>
+<h2>一次周期刷新：discover → compare → connect/disconnect</h2>
+<div class="sub">橙色标出这一步动的地址。旧池 [a,b,c]，discoverer 新结果 [b,c,d]。</div>
+<div class="pools">
+  <div class="pool">
+    <h3>旧地址池 oldAddrs</h3>
+    <div id="oldPool"></div>
+    <div class="state">来源：<b id="oldSrc">上一周期发布</b></div>
+  </div>
+  <div class="pool">
+    <h3>新地址池 connected（发布后）</h3>
+    <div id="newPool"></div>
+    <div class="state">连接变化：<b id="change">—</b></div>
+  </div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span style="font-size:11.5px;color:var(--muted)">第 <b id="cur">1</b> / 5 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var ALL=['agent-a','agent-b','agent-c','agent-d'];
+var STEPS=[
+ {title:"周期触发，读出旧池",body:"dt.C 到点，discover 先 GetAddrs 拿到旧池 [a,b,c]。此刻广播仍用这份地址。",sym:"oldAddrs := c.GetAddrs(ctx)",hot:[],cls:{}},
+ {title:"discoverer 给出新拓扑",body:"updateDiscoveryInfo 查 Nodes、按内存排序、跨节点轮转取 IP。agent-a 已退出、agent-d 新建，得到 [b,c,d]。",sym:"connected, err = c.updateDiscoveryInfo(ctx)",hot:['agent-d'],cls:{'agent-d':'new'}},
+ {title:"discoverer 失败则回退 DNS",body:"若上面返回错误或空地址，dnsDiscovery 解 service DNS，连得上的 IP 进结果。本例 discoverer 成功，不走这一步的分支。",sym:"connected, err = c.dnsDiscovery(ctx)",hot:[],cls:{}},
+ {title:"发布新池，再算差异",body:"c.addrs.Store(&connected) 先发布，广播立刻切到新地址。disconnectOldAddrs 造 cur={b,c,d}、stale={a}。",sym:"c.addrs.Store(&connected); disconnectOldAddrs(...)",hot:['agent-a'],cls:{'agent-a':'old'}},
+ {title:"差量增删连接",body:"b、c 在 cur 里保持连接；d 在 discoverAddrs 阶段已 connect 好；a 在 stale 里被异步 disconnect。两个保留、一个新建、一个摘除，整池不重建。",sym:"eg.Go(disconnect(a)); RangeConcurrent sweep",hot:['agent-b','agent-c'],cls:{'agent-b':'keep','agent-c':'keep','agent-d':'new','agent-a':'old'}}
+];
+var i=0;
+function render(){
+ var s=STEPS[i];
+ var oldHtml='',newHtml='';
+ ALL.forEach(function(a){
+   var inOld=(a==='agent-a'||a==='agent-b'||a==='agent-c');
+   var cls=(s.cls[a]||'');
+   var hot=(s.hot.indexOf(a)>=0?' hot':'');
+   if(inOld) oldHtml+='<span class="addr '+cls+hot+'">'+a+'</span>';
+   if(i>=2 && (a==='agent-b'||a==='agent-c'||a==='agent-d')) newHtml+='<span class="addr '+(a==='agent-d'?'new':(i>=4?'keep':''))+hot+'">'+a+'</span>';
+ });
+ document.getElementById('oldPool').innerHTML=oldHtml;
+ document.getElementById('newPool').innerHTML=newHtml||'<span style="font-size:11px;color:var(--muted)">（尚未发布）</span>';
+ document.getElementById('change').textContent = i>=4 ? 'b/c 保留 · d 新建 · a 摘除' : '—';
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<b>'+s.title+'</b><br>'+s.body+'<div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);
+ document.getElementById('next').disabled=(i===STEPS.length-1);
+ document.getElementById('dots').innerHTML=STEPS.map(function(_,n){return '<div class="dot '+(n<i?'done':(n===i?'cur':''))+'"></div>';}).join('');
+}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+render();
+window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

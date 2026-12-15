@@ -81,6 +81,8 @@ refs:
 
 - **v2 新增**：[`f19-update-delete-predicate.md`](f19-update-delete-predicate.md) —— update/delete 谓词驱动行变更：命中行进新版本、未命中沿用，返回行数与版本而非整表
 
+- **v2 新增**：[`f20-unenforced-primary-key-metadata.md`](f20-unenforced-primary-key-metadata.md) —— 未强制主键：单列登记只写字段元数据，不校验唯一性，供 merge/RTE 去重/融合代理 id 消费
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

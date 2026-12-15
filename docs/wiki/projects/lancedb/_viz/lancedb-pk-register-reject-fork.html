@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>主键登记请求的拒绝分叉</title>
+<!-- viz: project=lancedb feature=unenforced-primary-key-metadata
+     source: rust/lancedb/src/table/primary_key.rs#validate
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-reject rect{fill:#f8e3dd;stroke:#d0604f;stroke-width:1.4;rx:6}
+  .n-reject text{font-size:10px;fill:#8a3a28}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>主键登记请求的拒绝分叉</h2>
+<div class="sub">同一份 validate 被 native 与 remote 共用：四道拒绝各报不同消息，成功后不可改。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>不可变由提交层兜底</b>：validate 里的「已设置则拒绝」只为早失败，真正的不可变由 Lance 提交层保证，覆盖并发写竞争。</div>
+
+<script>
+var NODES = [
+  { id:"start", kind:"term",   x:270, y:12,  w:180, h:38, text:"set_unenforced_primary_key" },
+  { id:"empty", kind:"dec",    x:270, y:70,  w:180, h:52, text:"列为空？" },
+  { id:"many",  kind:"dec",    x:270, y:140, w:180, h:52, text:"多于 1 列？" },
+  { id:"set",   kind:"dec",    x:270, y:210, w:180, h:52, text:"已有主键？" },
+  { id:"field", kind:"dec",    x:270, y:280, w:180, h:52, text:"列存在且类型支持？" },
+  { id:"ok",    kind:"term",   x:270, y:356, w:180, h:40, text:"install_edit → 提交" },
+  { id:"r1",    kind:"reject", x:520, y:76,  w:185, h:40, text:"a column is required" },
+  { id:"r2",    kind:"reject", x:520, y:146, w:185, h:40, text:"compound keys unsupported" },
+  { id:"r3",    kind:"reject", x:520, y:216, w:185, h:40, text:"already set; cannot change" },
+  { id:"r4",    kind:"reject", x:520, y:286, w:185, h:40, text:"not found / bad dtype" }
+];
+var EDGES = [
+  {from:"start",to:"empty",label:"",kind:"normal"},
+  {from:"empty",to:"many",label:"否",kind:"normal"},
+  {from:"empty",to:"r1",label:"是",kind:"no"},
+  {from:"many",to:"set",label:"否",kind:"normal"},
+  {from:"many",to:"r2",label:"是",kind:"no"},
+  {from:"set",to:"field",label:"否",kind:"normal"},
+  {from:"set",to:"r3",label:"是",kind:"no"},
+  {from:"field",to:"ok",label:"是",kind:"normal"},
+  {from:"field",to:"r4",label:"否",kind:"no"}
+];
+var STEPS = [
+  {node:"start",title:"入口：可迭代列收成 &[&str]",body:"表层把任意可迭代列转成 Vec<String> 再借成 &[&str]；所有语义校验都在 primary_key::validate 里。",sym:"set_unenforced_primary_key(columns: I)"},
+  {node:"empty",title:"第一道：必须给一列",body:"columns.is_empty() 报「a column is required」。空输入是最常见的 binding 错误。",sym:'"set_unenforced_primary_key: a column is required"'},
+  {node:"many",title:"第二道：不支持复合键",body:"columns.len() > 1 报「compound primary keys are not supported, got N columns」，哪怕输入是可迭代对象也一样。",sym:'"compound primary keys are not supported, got {} columns"'},
+  {node:"set",title:"第三道：已设置不可改",body:"schema.unenforced_primary_key() 非空时报「already set … changing it is not supported」。提交层才是不可变的真正来源。",sym:'"an unenforced primary key is already set on this table"'},
+  {node:"field",title:"第四道：列存在且类型支持",body:"schema.field(column) 不存在报「column not found」；类型不在七种白名单内报「not supported as a primary key」。",sym:"is_supported_pk_dtype(dtype)"},
+  {node:"ok",title:"通过：写元数据并提交",body:"install_edit() 删布尔标记、写位置 1；native 走 replace_field_metadata，remote 走 update_field_metadata 端点。登记后 merge/RTE/融合才可用。",sym:"install_edit() -> HashMap<String, Option<String>>"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var curNode=STEPS[cur].node,hot={};
+  EDGES.forEach(function(e,i){if(e.from===curNode||e.to===curNode)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to),g=geom(a,b);
+    var p=el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")});if(e.kind==="no")p.setAttribute("stroke-dasharray","3 3");
+    svg.appendChild(p);
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));
+    svg.appendChild(g);});
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':'');
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
