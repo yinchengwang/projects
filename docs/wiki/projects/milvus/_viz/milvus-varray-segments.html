@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子向量分段的段布局</title>
+<!-- viz: project=milvus feature=vector-array-query
+     source: internal/core/src/common/Chunk.h#VectorArrayChunk
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .rowlab{font-size:10.5px;fill:#728182}
+  .seg rect{stroke:#b8ccc6;stroke-width:1.2;rx:3}
+  .seg.cur rect{stroke:var(--hot);stroke-width:2.4}
+  .seg text{font-size:9px;fill:#173d37}
+  .off{font:9px Consolas,monospace;fill:#7b8f8b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>子向量分段的段布局</h2>
+<div class="sub">一行 VECTOR_ARRAY 的 offset_lens 记录物理偏移对，logical_lengths 记录含缺失的逻辑位置；两套前缀和独立维护。</div>
+<svg id="segs" viewBox="0 0 740 320"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var ROWS = [
+  { key:"行 0(满)", phys:[3, 0, 3], logic:[3, 0, 3], valid:"111" },
+  { key:"行 1(缺1)", phys:[3, 2, 5], logic:[3, 4, 9], valid:"101" },
+  { key:"行 2(空)",  phys:[5, 0, 5], logic:[9, 9, 9], valid:"—" }
+];
+var LABELS = ["offsets_lens(物理偏移,个数)", "logical_lengths(逻辑长度)", "负载紧凑向量段"];
+var STEPS = [
+  { row:0, col:0, title:"① 行 0：三个有效子向量", body:"offsets_lens 记 (byte_offset=0, physical_count=3)，logical_lengths 也记 3。物理与逻辑偏移都从 0 前进 3——满行两者完全一致。", sym:"offsets_ = [0,3]  logical_offsets_ = [0,3]" },
+  { row:1, col:0, title:"② 行 1：第 2 个位置无效", body:"物理只存 2 个有效向量，偏移从 3 前进到 5；逻辑却占 3 个槽位，从 3 前进到 6。元素位图 101 标记缺失位置——缺子向量不进紧凑负载。", sym:"physical_count=2  logical_length=3  element_valid_data=101" },
+  { row:2, col:0, title:"③ 行 2：空列表与行 null 的区别", body:"空列表物理计数 0、逻辑计数 0，偏移停在 5 不动；整行 null 则翻行位图、偏移同样不前进。两者物理表现一样，靠不同的位图区分。", sym:"offsets_[2]=offsets_[3]  ⇔  physical_count=0" },
+  { row:1, col:1, title:"④ 两套前缀和分开累加", body:"offsets_ 按 physical_count 累加得 [0,3,5,5]；logical_offsets_ 按 logical_length 累加得 [0,3,6,6]。View(idx) 用前者定位数据、用后者解释元素下标。", sym:"offsets_.push_back(offset + physical_count)" },
+  { row:1, col:2, title:"⑤ 查询视图读紧凑负载", body:"VectorArrayView 的 data_ 指负载起点、length_=3、physical_length_=2、element_valid_data_=101。内核按 embedding-list 分段比对时，只看这 2 个有效向量，缺失位置不参与。", sym:"size_ == physical_length_ * vector_bytes_per_element(elem_type, dim)" }
+];
+var svg=document.getElementById("segs"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  svg.innerHTML="";
+  LABELS.forEach(function(n,j){svg.appendChild(el("text",{x:16,y:36+j*92,"class":"rowlab"},n));});
+  ROWS.forEach(function(r,i){
+    var y=18+i*92;
+    svg.appendChild(el("text",{x:16,y:y+64,"class":"rowlab"},r.key));
+    var x=160;
+    r.phys.forEach(function(v,j){
+      var w=(v===0?4:v*22);
+      var cls="seg"+((i===STEPS[cur].row&&j===STEPS[cur].col)?" cur":"");
+      var c=(j===2?"#dcebe4":(j===1?"#d8ecdf":"#c3e3d6"));
+      var g=el("g",{"class":cls});
+      g.appendChild(el("rect",{x:x,y:y+18,width:w,height:26,fill:c}));
+      if(w>34)g.appendChild(el("text",{x:x+w/2,y:y+35,"text-anchor":"middle"},j===2?"vec×"+v:(j===1?String(v):"("+x/1+", "+v+")")));
+      svg.appendChild(g);
+      x+=w+8;
+    });
+    svg.appendChild(el("text",{x:16,y:y+18,"class":"off"},r.valid));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

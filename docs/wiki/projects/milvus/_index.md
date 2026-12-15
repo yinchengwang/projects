@@ -157,6 +157,12 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f53-fulltext-phrase-bool.md`](f53-fulltext-phrase-bool.md) —— 全文短语与布尔查询：Tantivy 切词置位、PhraseQuery 位置/slop 校验、位图按位组合与 sealed 段缓存
 
+- **v2 新增**：[`f54-vector-array-query.md`](f54-vector-array-query.md) —— VECTOR_ARRAY 向量数组：行内双偏移分段、embedding-list 模式锁定、逐子段比对与父行映射
+
+- **v2 新增**：[`f55-timestamp-range-prune.md`](f55-timestamp-range-prune.md) —— 时间戳索引：前缀最小值贪心切片、单调边界二分定位未决片、TTL 与可见性共享裁剪
+
+- **v2 新增**：[`f56-knowhere-engine.md`](f56-knowhere-engine.md) —— KnowhereEngine 门面：三种驻留构造、创建期组合校验与类型擦除、配置转换与结果解码
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

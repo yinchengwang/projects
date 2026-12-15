@@ -116,6 +116,12 @@ refs:
 - **v2 新增**：[`f42-near-text-search.md`](f42-near-text-search.md) —— 近文本查询：概念向量化、moveTo/moveAwayFrom 方向推移，以及复用 nearVector 的统一近邻链路
 - **v2 新增**：[`f43-where-filter-operators.md`](f43-where-filter-operators.md) —— 过滤器：操作符分类、嵌套 And/Or/Not 位图求值、deny 标记延迟反转与按索引选桶
 
+- **v2 新增**：[`f44-limit-offset-candidate-pool.md`](f44-limit-offset-candidate-pool.md) —— 分页窗口与候选池：boost 深取与 offset+limit 上界、末尾切窗
+
+- **v2 新增**：[`f45-nested-object-search.md`](f45-nested-object-search.md) —— 嵌套对象搜索：hash12 路径倒排、位置编码同元素 AND 与递归规划回填
+
+- **v2 新增**：[`f46-cross-reference-search.md`](f46-cross-reference-search.md) —— 跨引用搜索：目标类两跳子查询、beacon 回查来源倒排桶与零引用计数
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ApplyLogsOrchestrator 此刻的集合状态</title>
+<!-- viz: project=chroma feature=apply-logs-orchestrator
+     source: rust/worker/src/execution/orchestration/apply_logs_orchestrator.rs#num_uncompleted_tasks_by_segment
+     kind: collection-state
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe9e6;--bg:#fff;--paper:#f7faf9;--used:#cfe8de;--empty:#f8faf9;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .hd b{font-size:11.5px;color:#123f39}.hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
+  .slot{width:96px;height:46px;border:1px solid #c9dcd6;border-radius:5px;background:var(--empty);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#8a9a98}
+  .slot.used{background:var(--used);color:#14513f}.slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd;color:#a23f30}
+  .slot .n{font-size:13px;font-weight:700}
+  .meter{font-size:10px;color:#5d716e;font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+  button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11px}.stepno b{color:#14705a;font-size:13px}
+  .ex{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .ex .t{font-weight:700;color:#123f39;font-size:12px}.ex .b{font-size:11.5px;line-height:1.7;margin-top:3px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>此刻集合里装着什么 —— 按段 id 记的未完成任务表</h2>
+<div class="sub">num_uncompleted_tasks_by_segment：键是 SegmentUuid，值是还剩几个任务。表空是「所有段刷完」的唯一信号。</div>
+<div class="panel">
+  <div class="hd"><b>num_uncompleted_tasks_by_segment</b> <span>HashMap&lt;SegmentUuid, usize&gt;</span></div>
+  <div class="slots" id="seg"></div><div class="meter" id="meter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>flush_results</b> <span>Vec&lt;SegmentFlushInfo&gt;</span></div>
+  <div class="slots" id="flush"></div><div class="meter" id="fmeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="ex" id="ex"></div>
+<div class="note"><b>为什么三段的值归零还不算完</b>：commit 是在值归零时才派发的，只有 flush 回来才从表里删键。表中还有键（哪怕值为 0）就说明还没刷完。</div>
+<script>
+var STEPS=[
+ {t:"起点：表是空的",b:"刚 new 出来，还没派任务。目录里的版本文件指向旧段。",seg:[],flush:[]},
+ {t:"派完 apply：三段各记 1",b:"记录段、元数据段、向量段各派一个任务，计数表写入 {rec:1, meta:1, vec:1}。",seg:[["rec",1],["meta",1],["vec",1]],flush:[]},
+ {t:"元数据段 apply 回来",b:"合并 schema 后该段计数减到 0，派它的 commit。值为 0 但键还在。",seg:[["rec",1],["meta",0],["vec",1]],flush:[]},
+ {t:"三段都归零，commit 已派",b:"记录段与向量段也回来了，三段值都是 0；commit 全部在途。",seg:[["rec",0],["meta",0],["vec",0]],flush:[]},
+ {t:"记录段 flush 回来",b:"flush_info 压进 flush_results，记录段从表里移除；记录数已由 flusher.count() 更新。",seg:[["meta",0],["vec",0]],flush:[["rec"]]},
+ {t:"三段都刷完，表空",b:"flush_results 有 3 条清单，计数表空。finish_materialized_output 把 state 翻到 Register 送出响应。",seg:[],flush:[["rec"],["meta"],["vec"]]}
+];
+var i=0;
+function slots(el,items,hotFirst){
+ el.innerHTML=Array.from({length:3},function(_,k){
+  var v=items[k],hot=hotFirst&&v;
+  return '<div class="slot'+(v?' used':'')+(hot?' hot':'')+'">'+(v?'<span class="n">'+v[0]+'</span><span>'+(v[1]!==undefined?'剩 '+v[1]:'已刷')+'</span>':'<span>空</span>')+'</div>';
+ }).join("");
+}
+function render(){
+ var s=STEPS[i];slots(document.getElementById("seg"),s.seg,i>1&&i<5);
+ slots(document.getElementById("flush"),s.flush,false);
+ document.getElementById("meter").textContent="键数 "+s.seg.length+" · "+(s.seg.length===0?"表空 → 可收尾":"等待 flush 删键");
+ document.getElementById("fmeter").textContent="清单 "+s.flush.length+" / 3";
+ document.getElementById("ex").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div>';
+ document.getElementById("cur").textContent=i+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=i===0;document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(k){i=Math.max(0,Math.min(STEPS.length-1,k));render();}};
+</script>
+</body>
+</html>

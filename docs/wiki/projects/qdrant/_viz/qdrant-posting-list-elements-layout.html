@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PostingList 元素布局</title>
+<!-- viz: project=qdrant feature=posting-list
+     source: lib/sparse/src/index/posting_list.rs#PostingList
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --id:#c3e3d6;--w:#b8dcce;--mx:#fdf0d9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;border:1px solid var(--line);border-radius:5px;
+         overflow:hidden;background:#fff;min-height:38px}
+  .cell{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:10px/1.35 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden}
+  .cell .rid{font-weight:700}
+  .cell.id{background:var(--id)}
+  .cell.w{background:var(--w)}
+  .cell.mx{background:var(--mx);color:#8a5a1a}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);color:#8a3a28}
+  .cell.dim{opacity:.35}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>单个词项 PostingList 的元素布局</h2>
+<div class="sub">同一个词的所有点挤在一段 <code>Vec&lt;PostingElementEx&gt;</code> 里，按 record_id 升序；第三列 max_next_weight 是查询剪枝用的后缀上界。</div>
+
+<div class="row"><div class="lbl">record_id[] —— 段内点行号（升序）</div><div class="strip" id="ids"></div></div>
+<div class="row"><div class="lbl">weight[] —— 该点在此词项的权重</div><div class="strip" id="ws"></div></div>
+<div class="row"><div class="lbl">max_next_weight[] —— 严格在后面的最大权重</div><div class="strip" id="mx"></div></div>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var RAW=[{id:5,w:0.4},{id:1,w:1.0},{id:8,w:3.4},{id:3,w:3.0},{id:10,w:0.2}];
+var SORTED=RAW.slice().sort(function(a,b){return a.id-b.id;});
+var NEG=-Infinity;
+var MX=SORTED.map(function(){return NEG;});
+for(var i=SORTED.length-2;i>=0;i--){MX[i]=Math.max(MX[i+1],SORTED[i+1].w);}
+var STEPS=[
+  {title:"add 阶段：输入是无序的 (record_id, weight)",
+   body:"PostingBuilder::add 只把元素追加进 Vec，此时行号 5、1、8、3、10 是乱序的。debug 构建下要先排序再去重，重复行号直接 panic。",
+   sym:"PostingBuilder::add → Vec<PostingElementEx>", data:RAW, kind:"id", hot:[1]},
+  {title:"build 第一步：按 record_id 升序排序",
+   body:"sort_unstable_by_key(|e| e.record_id) 把元素排成 1、3、5、8、10。表内有序是后面所有操作的地基：多表归并按行号对齐，skip_to 能用二分跳转。",
+   sym:"elements.sort_unstable_by_key(|e| e.record_id)", data:SORTED, kind:"id", hot:[0,1,2,3,4]},
+  {title:"build 第二步：从表尾向左算 max_next_weight",
+   body:"表尾上界是负无穷；每个元素存的是它右边所有权重的最大值。注意不含自身——所以查询侧取 max(weight, max_next_weight) 才是余下元素的真正上界。",
+   sym:"max_next_weight[i] = max(max_next_weight[i+1], weight[i+1])", data:SORTED, kind:"mx", hot:[1,2,3]},
+  {title:"查询侧：skip_to(7) 二分跳到行号 8",
+   body:"迭代器在 [current..end] 切片上二分查找 id=7，落到第一个大于 7 的行号 8，返回 None 并把游标停在 8。行号 1、3、5 完全不逐条访问。",
+   sym:"elements[cur..].binary_search_by(|e| e.record_id.cmp(&id))", data:SORTED, kind:"id", hot:[3]}
+];
+var cur=0;
+function fmt(v){return v===-Infinity?"-∞":v.toFixed(1);}
+function renderStrip(el,data,kind,hot){
+  el.innerHTML=data.map(function(e,i){
+    var cls="cell "+(kind==="id"?"id":kind==="mx"?"mx":"w");
+    if(hot.indexOf(i)>=0)cls+=" hot";
+    var txt=kind==="id"?("r"+e.id):kind==="mx"?fmt(MX[i]):e.w.toFixed(1);
+    return '<div class="'+cls+'"><span class="rid">'+txt+'</span></div>';
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur], data=s.data, hot=s.hot||[];
+  renderStrip(document.getElementById("ids"),data,"id",s.kind==="id"?hot:[]);
+  renderStrip(document.getElementById("ws"),data,"w",s.kind==="w"?hot:[]);
+  renderStrip(document.getElementById("mx"),data,"mx",s.kind==="mx"?hot:[]);
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

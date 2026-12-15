@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SearchContext 批次累分推进</title>
+<!-- viz: project=qdrant feature=search-context
+     source: lib/sparse/src/index/search_context.rs#advance_batch
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --a:#c3e3d6;--b:#b8dcce;--acc:#fdf0d9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .batch{font:10.5px Consolas,monospace;color:#5d716e;margin:6px 0 3px}
+  .arr{display:flex;gap:1px;border:1px solid var(--line);border-radius:5px;
+       overflow:hidden;background:#fff}
+  .c{flex:1;min-height:36px;display:flex;flex-direction:column;align-items:center;
+     justify-content:center;font:9.5px Consolas,monospace;color:#2c4a44;background:#f7faf9}
+  .c .v{font-weight:700}
+  .c.addA{background:var(--a)}
+  .c.addB{background:var(--b)}
+  .c.both{background:var(--acc);color:#8a5a1a}
+  .c.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .legend{display:flex;gap:12px;font-size:10px;color:var(--muted);margin-top:5px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:3px;vertical-align:-1px}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:78px;margin-top:10px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>逐批次扫倒排，累分进同一数组</h2>
+<div class="sub">批次起点 5、终点 14（示意），词 A 权重 1.2、词 B 权重 0.8。同一行号被多词命中时，在数组同一下标累加。</div>
+
+<div class="batch" id="range"></div>
+<div class="arr" id="arr"></div>
+<div class="legend">
+  <span><i style="background:#c3e3d6"></i>词 A 累加</span>
+  <span><i style="background:#b8dcce"></i>词 B 累加</span>
+  <span><i style="background:#fdf0d9"></i>两词都命中（天然合并）</span>
+</div>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var LEN=10, START=5, END=14;
+var A={5:0.4,8:0.5,12:0.2};
+var B={5:0.25,9:0.6};
+var STEPS=[
+  {title:"开一批：scores.clear() + resize(batch_len, 0)",
+   body:"批次起点是所有表头最小行号 5，终点是 min(5+ADVANCE_BATCH_SIZE, max_record_id)，这里只示意到 14。分数缓冲复用已分配内存，清零到本批长度。",
+   sym:"scores.resize(batch_len, 0.0)", stage:0},
+  {title:"词 A 的表吐出落在批内的元素",
+   body:"for_each_till_id(14) 把词 A 表中 <=14 的元素逐个回调：行号 5 的 0.4×1.2=0.48、行号 8 的 0.5×1.2=0.6、行号 12 的 0.2×1.2=0.24。",
+   sym:"scores[local_id] += weight * posting.query_weight", stage:1},
+  {title:"词 B 的表也累加到同一块数组",
+   body:"词 B 的行号 5 权重 0.25×0.8=0.2，加到同一下标 0；行号 9 的 0.6×0.8=0.48 加到下标 4。行号 5 现在同时含 A 与 B 的贡献——同点多词天然合并。",
+   sym:"local_id = (id - batch_start_id) as usize", stage:2},
+  {title:"遍历数组：只把超过 TopK 门槛的收下",
+   body:"扫完后逐格看分数：行号 5 总分 0.68、行号 8 为 0.6、行号 9 为 0.48。只有 score > threshold 且过 filter_condition 的才 push 进 TopK，门槛随之抬高。",
+   sym:"if score > top_results.threshold() && filter_condition(real_id)", stage:3},
+  {title:"retain 掉耗尽的表，取新起点进下一批",
+   body:"若词 B 的表吐完就被 retain 移除，next_min_id 从剩余表重算下一批起点。若只剩一张表，则切到 process_last_posting_list 快路径，不再维护数组。",
+   sym:"postings_iterators.retain(|p| p.len_to_end() != 0)", stage:4}
+];
+var cur=0;
+function scoresAt(stage){
+  var s={}; for(var k in A)s[k]=0; for(var k in B)s[k]=0;
+  if(stage>=1){for(var k in A)s[k]=(s[k]||0)+A[k]*1.2;}
+  if(stage>=2){for(var k in B)s[k]=(s[k]||0)+B[k]*0.8;}
+  return s;
+}
+function render(){
+  var s=STEPS[cur], sc=scoresAt(s.stage);
+  document.getElementById("range").textContent="batch_start_id="+START+"  batch_last_id="+END+"  ADVANCE_BATCH_SIZE=10000（示意窗口 10）";
+  var out="";
+  for(var i=0;i<LEN;i++){
+    var id=START+i, v=sc[id]||0;
+    var hasA=(id in A && s.stage>=1), hasB=(id in B && s.stage>=2);
+    var cls="c"+(hasA&&hasB?" both":hasA?" addA":hasB?" addB":"");
+    if(s.stage>=3 && v>0)cls+=" hot";
+    out+='<div class="'+cls+'"><span>r'+id+'</span><span class="v">'+(v?v.toFixed(2):"—")+'</span></div>';
+  }
+  document.getElementById("arr").innerHTML=out;
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

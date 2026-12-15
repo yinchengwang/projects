@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询从引擎到内核再返回的往返</title>
+<!-- viz: project=milvus feature=knowhere-engine
+     source: internal/core/src/index/vector/KnowhereEngine.cpp#PrepareVectorSearchParams
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:#9bb0aa;stroke-width:1.4}
+  .life.cur{stroke:var(--hot);stroke-width:2}
+  .msg{stroke:#7b8f8b;stroke-width:1.4;fill:none}
+  .msg.cur{stroke:var(--hot);stroke-width:2.4}
+  .msgtext{font-size:10px;fill:#3c5250}
+  .head{font-size:11px;fill:#123f39;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>查询从引擎到内核再返回的往返</h2>
+<div class="sub">参数先转成内核配置，再调 native_index 搜索；配置错误在转换这一步就暴露。</div>
+<svg id="seq" viewBox="0 0 740 330"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ACTORS=["查询器","KnowhereEngine","native_index(内核)"];
+var MSG=[
+  {from:0,to:1,y:90,text:"GetEngine() + EffectiveSearchParams"},
+  {from:1,to:0,y:130,text:"engine.Metric() 覆盖请求度量"},
+  {from:1,to:2,y:170,text:"Search(dataset, knowhere::Json)"},
+  {from:2,to:1,y:210,text:"DataSetPtr（tensor + ids）"},
+  {from:1,to:0,y:250,text:"Decode*Result<T> → 字节 + 偏移"}
+];
+var STEPS=[
+  {i:0,title:"① 查询器取引擎句柄",body:"VectorIndexReader 通过 GetEngine() 拿 pin 住的引擎，调 EffectiveSearchParams 产出有效参数；度量强制用 engine.Metric()。",sym:"EffectiveSearchParams(engine, params)"},
+  {i:1,title:"② 参数转配置",body:"PrepareVectorSearchParams 把 search_params_、METRIC_TYPE、TOPK 与可选 trace 字段写进 knowhere::Json。配置错误在这一步暴露。",sym:"search_config[knowhere::meta::METRIC_TYPE] = params.metric_type_"},
+  {i:2,title:"③ 调内核搜索",body:"native_index 的 Search 用转好的配置执行；建图、量化、距离计算都在内核里，门面不实现距离。",sym:"native_index.Search(dataset, config)"},
+  {i:3,title:"④ 结果集回程",body:"内核返回 DataSetPtr，向量结果带 tensor，embedding-list 结果还带 EMB_LIST_OFFSET 分段偏移。",sym:"result->GetTensor() / Get(EMB_LIST_OFFSET)"},
+  {i:4,title:"⑤ 解码成 Milvus 侧数据",body:"DecodeVectorByIdsResult<T> / DecodeEmbListByIdsResult<T> 按编译期实例化的物理类型校验维度与偏移，拷出字节与分段表。",sym:"CheckedVectorRowBytes<T>(dim) + FastMemcpy"}
+];
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+var XS=[110,370,630];
+function render(){
+  svg.innerHTML="";
+  ACTORS.forEach(function(a,i){
+    svg.appendChild(el("text",{x:XS[i],y:30,"text-anchor":"middle","class":"head"},a));
+    svg.appendChild(el("line",{x1:XS[i],y1:42,x2:XS[i],y2:300,"class":"life"+(i===1||i===2?" cur":"")}));
+  });
+  MSG.forEach(function(m,i){
+    var curStep=i===STEPS[cur].i;
+    var x1=XS[m.from],x2=XS[m.to],dir=x2>x1?1:-1;
+    svg.appendChild(el("line",{x1:x1,y1:m.y,x2:x2-dir*5,y2:m.y,"class":"msg"+(curStep?" cur":"")}));
+    svg.appendChild(el("path",{d:"M "+(x2-dir*5)+" "+(m.y-4)+" L "+x2+" "+m.y+" L "+(x2-dir*5)+" "+(m.y+4)+" Z",fill:curStep?"#176b55":"#7b8f8b"}));
+    svg.appendChild(el("text",{x:(x1+x2)/2,y:m.y-6,"text-anchor":"middle","class":"msgtext"},m.text));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msg:MSG,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

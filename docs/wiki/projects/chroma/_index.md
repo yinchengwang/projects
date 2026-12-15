@@ -140,6 +140,8 @@ refs:
 - **v2 新增**：[`f53-get-orchestrator.md`](f53-get-orchestrator.md) —— GetOrchestrator 并行预取两段与拉日志，经分片过滤、Filter、Limit 后由 Projection 按三个布尔开关逐字段装配，日志命中走 hydrate、段命中走 reader，未请求字段留空而非丢记录
 - **v2 新增**：[`f54-prefetch-segment.md`](f54-prefetch-segment.md) —— PrefetchSegment 在 initial_tasks 阶段按段清单并发预热 blockfile，只支持四类 blockfile 段、按分片号收敛范围，用脱离主链的 span 把远程 I/O 挪出查询关键路径
 - **v2 新增**：[`f55-fetch-log-materialize.md`](f55-fetch-log-materialize.md) —— FetchLog 走 gRPC 或 parquet fragment 两路按位点拉回连续日志，MaterializeLogs 按分片把同一 id 的多次操作折叠成带 MaterializedLogOperation 状态的记录，原始日志由此变成可查询形态
+- **v2 新增**：[`f56-apply-logs-orchestrator.md`](f56-apply-logs-orchestrator.md) —— ApplyLogsOrchestrator 按段 scope 并发派 apply 任务、用段 uuid 计数表推进 apply→commit→flush，只写新段文件、旧段留作失败回滚
+- **v2 新增**：[`f57-tenant-database-collection.md`](f57-tenant-database-collection.md) —— 租户/库/集合三级映射到 tenants/databases/collections 三张表，外键级联加显式删库保证层级一致，Spanner 版冗余层级路径换一次读
 
 ## 关键取舍
 

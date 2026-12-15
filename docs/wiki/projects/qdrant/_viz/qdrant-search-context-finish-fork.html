@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>批次收尾的分叉判定</title>
+<!-- viz: project=qdrant feature=search-context
+     source: lib/sparse/src/index/search_context.rs#search
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#cfe8de;--dec:#fdf0d9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:400px;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .n rect{fill:var(--box);stroke:#9dbdb3;stroke-width:1.4}
+  .n.dec rect{fill:var(--dec);stroke:#d9b98a}
+  .n.hot rect{fill:#f2b8ab;stroke:var(--hot);stroke-width:2.5}
+  .n text{font-size:10.5px;fill:#1b3f39;text-anchor:middle;pointer-events:none}
+  .n .s{font-size:9px;fill:#5d716e}
+  .e{stroke:#8aa8a2;stroke-width:1.4;fill:none}
+  .e.hot{stroke:var(--hot);stroke-width:2.5}
+  .el{font-size:9px;fill:#7b8f8b;text-anchor:middle}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:74px;margin-top:10px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>批次扫完后：三条收尾路径的分叉</h2>
+<div class="sub">每批 advance_batch 之后依次判断：表全空 → 返回；只剩一张 → 单表快路径；多张且门槛抬高 → 剪枝后继续下一批。</div>
+
+<svg viewBox="0 0 720 400" id="canvas">
+  <g id="edges"></g><g id="nodes"></g>
+</svg>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NODES=[
+  {id:"s",x:280,y:8,w:160,h:34,t:"advance_batch 扫完",s:""},
+  {id:"ret",x:280,y:70,w:160,h:34,t:"retain 掉耗尽表",s:"len_to_end()!=0"},
+  {id:"empty",x:30,y:140,w:150,h:36,t:"表全空？",s:"postings_iterators",dec:1},
+  {id:"one",x:285,y:140,w:150,h:36,t:"只剩一张表？",s:"len()==1",dec:1},
+  {id:"prune",x:540,y:140,w:160,h:36,t:"门槛抬高？",s:"use_pruning",dec:1},
+  {id:"done",x:30,y:235,w:150,h:36,t:"返回 TopK",s:"into_vec()"},
+  {id:"fast",x:285,y:235,w:150,h:36,t:"process_last_",s:"posting_list"},
+  {id:"skip",x:540,y:235,w:160,h:36,t:"prune_longest_",s:"posting_list"},
+  {id:"next",x:285,y:330,w:150,h:34,t:"下一批",s:"next_min_id()"}
+];
+var EDGES=[
+  {a:"s",b:"ret",label:""},
+  {a:"ret",b:"empty",label:""},
+  {a:"empty",b:"done",label:"是"},
+  {a:"empty",b:"one",label:"否"},
+  {a:"one",b:"fast",label:"是"},
+  {a:"one",b:"prune",label:"否"},
+  {a:"prune",b:"skip",label:"是"},
+  {a:"fast",b:"next",label:"break"},
+  {a:"skip",b:"next",label:"继续"}
+];
+var STEPS=[
+  {title:"先扫，再收尾",
+   body:"每批先 advance_batch 把命中分累加进数组，然后统一做收尾判断。顺序固定，保证每条路径都看到一致的状态。",
+   nodes:["s","ret"],edges:[0,1]},
+  {title:"第一分叉：表全空就返回",
+   body:"retain 掉耗尽的表后，若 postings_iterators 为空，说明所有命中词的表都扫完了，直接把 TopK 取走返回。",
+   nodes:["empty","done"],edges:[2,3]},
+  {title:"第二分叉：只剩一张表走快路径",
+   body:"若只剩一张表，不会有多点合并需求，process_last_posting_list 逐条判门槛并 push，然后 break。否则看是否值得剪枝。",
+   nodes:["one","fast"],edges:[4,5]},
+  {title:"第三分叉：门槛抬高才剪枝",
+   body:"TopK 装满且门槛比上次剪枝时提高，才把最长表换到队首做 prune_longest_posting_list；跳过一段后重算 min_record_id，进入下一批。",
+   nodes:["prune","skip","next"],edges:[6,8]}
+];
+var cur=0;
+function renderSvg(s){
+  var hotN=s.nodes||[],hotE=s.edges||[];
+  document.getElementById("edges").innerHTML=EDGES.map(function(e,i){
+    var a=NODES.filter(function(n){return n.id===e.a;})[0];
+    var b=NODES.filter(function(n){return n.id===e.b;})[0];
+    var cls="e"+(hotE.indexOf(i)>=0?" hot":"");
+    var x1=a.x+a.w/2,y1=a.y+a.h,x2=b.x+b.w/2,y2=b.y;
+    var mx=(x1+x2)/2;
+    return '<path class="'+cls+'" d="M'+x1+' '+y1+' C'+mx+' '+y1+' '+mx+' '+y2+' '+x2+' '+y2+'"/>'+
+      (e.label?'<text class="el" x="'+mx+'" y="'+((y1+y2)/2)+'">'+e.label+'</text>':'');
+  }).join("");
+  document.getElementById("nodes").innerHTML=NODES.map(function(n){
+    var cls="n"+(n.dec?" dec":"")+(hotN.indexOf(n.id)>=0?" hot":"");
+    return '<g class="'+cls+'"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="5"/>'+
+      '<text x="'+(n.x+n.w/2)+'" y="'+(n.y+14)+'">'+n.t+'</text>'+
+      '<text class="s" x="'+(n.x+n.w/2)+'" y="'+(n.y+27)+'">'+n.s+'</text></g>';
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];renderSvg(s);
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+'SearchContext::search'+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

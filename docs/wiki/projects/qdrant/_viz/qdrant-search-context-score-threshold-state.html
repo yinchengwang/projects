@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>累分数组与 TopK 门槛状态</title>
+<!-- viz: project=qdrant feature=search-context
+     source: lib/common/common/src/top_k.rs#threshold
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--best:#c3e3d6;--over:#fdf0d9;--cut:#e3a99d;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:9px}
+  .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .hd b{font-size:11.5px;color:#123f39}
+  .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:56px;height:40px;border:1px solid #c9dcd6;border-radius:4px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:9px Consolas,monospace;color:#5d716e}
+  .slot .v{font-size:11px;font-weight:700;color:#2c4a44}
+  .slot.keep{background:var(--best)}
+  .slot.cand{background:var(--over);color:#8a5a1a}
+  .slot.cut{background:var(--cut);color:#8a3a28;opacity:.65}
+  .thr{font:11px Consolas,monospace;color:#8a5a1a;margin-top:5px}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>分数数组按行号下标累加，TopK 只留过门槛的</h2>
+<div class="sub">单元格左上是行号、下面是分数；绿色=留在 TopK，黄色=本批候选，红色=被门槛挡掉。</div>
+
+<div class="panel">
+  <div class="hd"><b>scores 缓冲（当前批次）</b><span>local_id = id - batch_start_id</span></div>
+  <div class="slots" id="scores"></div>
+  <div class="thr" id="thr"></div>
+</div>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var DATA=[{id:5,s:0.68},{id:8,s:0.60},{id:9,s:0.48},{id:12,s:0.24},{id:15,s:0.00},{id:18,s:0.90}];
+var STEPS=[
+  {title:"批次开始：数组按行号铺开，全为零",
+   body:"scores 长度等于批次跨度，clear 后 resize 成全 0。每个格子的下标是 local_id，对应真实行号 batch_start_id + local_id。",
+   sym:"scores.clear(); scores.resize(batch_len, 0.0)", thr:"-∞", stage:0},
+  {title:"多词累加：同一下标被多次 +=",
+   body:"行号 5 被词 A 加 0.48、词 B 加 0.2，得到 0.68；行号 8 只有词 A 命中得到 0.6。分数按行号下标累加，归并无形中完成。",
+   sym:"*scores.get_unchecked_mut(local_id) += element_score", thr:"-∞", stage:1},
+  {title:"门槛筛选：只有 score > threshold 才 push",
+   body:"TopK 未满时门槛是负无穷，所有正分都能进；一旦装满 K 个，门槛抬到第 K 名分数。0 分在非负门槛下直接被排除，0.24 与 0.48 视门槛决定去留。",
+   sym:"if score > self.top_results.threshold()", thr:"0.50", stage:2},
+  {title:"门槛更新后，低分点被淘汰",
+   body:"TopK 收到更高分后门槛升到 0.60，0.48 与 0.24 不再满足条件，即便下一批再出现也不会进队列。这就是「靠阈值筛而不是全排序」。",
+   sym:"threshold = worst.score  // 第 K 名的分数", thr:"0.60", stage:3}
+];
+function cls(d,stage){
+  if(stage===0)return "slot";
+  if(stage===1)return d.s>0?"slot cand":"slot";
+  if(stage===2)return d.s>0.5?"slot keep":"slot cut";
+  return d.s>0.6?"slot keep":"slot cut";
+}
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("scores").innerHTML=DATA.map(function(d){
+    return '<div class="'+cls(d,s.stage)+'"><span>r'+d.id+'</span><span class="v">'+(s.stage===0?"0.00":d.s.toFixed(2))+'</span></div>';
+  }).join("");
+  document.getElementById("thr").textContent="top_results.threshold() = "+s.thr;
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>正向引用与反向两跳关系图</title>
+<!-- viz: project=weaviate feature=cross-reference-search
+     source: adapters/repos/db/inverted/searcher_ref_filter.go#refFilterExtractor
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--hot:#176b55;--back:#d0604f;--bucket:#fdf3e7;--bucket-line:#d9b98a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#8aa8a2;stroke-width:1.5;fill:none;marker-end:url(#arrow)}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .edge.back.hot{stroke:var(--back);stroke-width:2.8}
+  .edge-lab{font-size:9.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .edge-lab.back{fill:var(--back)}
+  .node rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4;rx:7}
+  .node.hot rect{fill:#e2f0ea;stroke:var(--hot);stroke-width:2.6}
+  .node text{font-size:11px;fill:#173d37}
+  .node .sub{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .bk rect{fill:var(--bucket);stroke:var(--bucket-line);stroke-width:1.4;rx:6}
+  .bk text{font-size:9.5px;fill:#6b4f28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>正向引用边与反向两跳</h2>
+<div class="sub">正向边存 beacon 字符串；反向查询是"先搜目标、再回来源桶查"的两跳，不是一条存下来的反向边。</div>
+<svg id="graph" viewBox="0 0 720 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">源码里没有"目标 → 来源"的反向边；f03 已核。所谓反向索引是查询语义，不是存储结构。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("graph"),cur=0;
+var NODES=[
+  {id:"src",x:40,y:150,w:150,h:60,t:"Article (来源)",s:"hasCategory 属性",hot:false},
+  {id:"srcbk",x:40,y:284,w:190,h:46,t:"来源引用倒排桶",s:"beacon → docID",bk:true},
+  {id:"tgt",x:520,y:150,w:160,h:60,t:"Category (目标)",s:"name = AI",hot:false},
+  {id:"tgtbk",x:500,y:284,w:190,h:46,t:"目标属性倒排桶",s:"name=AI → UUID",bk:true},
+  {id:"ref",x:280,y:28,w:170,h:44,t:"refFilterExtractor",s:"两跳协调器"}
+];
+var EDGES=[
+  {a:"src",b:"tgt",label:"beacon (正向边)",back:false},
+  {a:"src",b:"srcbk",label:"写入 beacon",back:false,vertical:true},
+  {a:"tgt",b:"tgtbk",label:"写入 name",back:false,vertical:true},
+  {a:"tgtbk",b:"ref",label:"① 目标搜索拿 UUID",back:true},
+  {a:"ref",b:"srcbk",label:"② beacon 回查来源",back:true}
+];
+var STEPS=[
+  {title:"① 写入期：来源只存正向 beacon",body:"extendPropertiesWithReference 把每条引用写成 beacon 字符串，存进来源引用倒排桶；同时写一条 MetaCount。没有反向边要维护。",sym:"Analyzer.Ref(ref.Beacon)",hot:["src","srcbk"],upto:2},
+  {title:"② 目标侧：属性倒排先出命中 UUID",body:"第一跳构造针对 Category 的子查询，按 name=AI 从目标属性倒排桶直接命中分类 UUID——这是两跳里的第一跳。",sym:"fetchIDs → []classUUIDPair",hot:["tgt","tgtbk","ref"],upto:4},
+  {title:"③ 回查：拼 beacon 回来源桶",body:"BulkBuilder 为每个 UUID 拼出新格式与旧格式两种 beacon，生成来源属性上的 OR 条件树，在来源引用倒排桶里按 beacon 定位文章。",sym:"ClassAndID + LegacyIDOnly → propValuePair",hot:["ref","srcbk"],upto:5},
+  {title:"④ 结果：命中文章 docID 位图",body:"来源桶匹配出的 docID 汇成 AllowList，交给向量/倒排搜索。注意加速来自两侧各自的倒排桶，不是一条反向边。",sym:"resolveDocIDs → AllowList",hot:["srcbk","src"],upto:5}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function ctr(id){var n=NODES.filter(function(x){return x.id===id;})[0];return {x:n.x+n.w/2,y:n.y+n.h/2};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var defs=el("defs"),m1=el("marker",{id:"arrow",viewBox:"0 0 8 8",refX:"7",refY:"4",markerWidth:"7",markerHeight:"7",orient:"auto"});m1.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#8aa8a2"}));var m2=el("marker",{id:"arrow-back",viewBox:"0 0 8 8",refX:"7",refY:"4",markerWidth:"7",markerHeight:"7",orient:"auto"});m2.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#d0604f"}));defs.appendChild(m1);defs.appendChild(m2);svg.appendChild(defs);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e,i){
+    if(i+1>s.upto)return;
+    var a=ctr(e.a),b=ctr(e.b),hot=s.hot.indexOf(e.a)>=0&&s.hot.indexOf(e.b)>=0;
+    if(e.vertical){svg.appendChild(el("line",{x1:a.x,y1:a.y+30,x2:b.x,y2:b.y-23,"class":"edge"+(e.back?" back":"")+(hot?" hot":"")}));}
+    else{
+      var x1=e.back?b.x:a.x,x2=e.back?a.x:b.x;
+      svg.appendChild(el("line",{x1:x1,y1:a.y,x2:x2,y2:b.y,"class":"edge"+(e.back?" back":"")+(hot?" hot":"")}));
+    }
+    svg.appendChild(el("text",{x:(a.x+b.x)/2,y:(a.y+b.y)/2-6,"text-anchor":"middle","class":"edge-lab"+(e.back?" back":"")},e.label));
+  });
+  NODES.forEach(function(n){var g=el("g",{"class":(n.bk?"bk":"node")+(s.hot.indexOf(n.id)>=0?" hot":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2-2,"text-anchor":"middle"},n.t));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+14,"text-anchor":"middle","class":"sub"},n.s));svg.appendChild(g);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

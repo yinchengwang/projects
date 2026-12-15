@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RankFeatures 名字到值的映射</title>
+<!-- viz: project=vespa feature=rankfeatures-value-table
+     source: container-search/src/main/java/com/yahoo/search/query/ranking/RankFeatures.java#features
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#a8c4be;--dbl:#d8ecdf;--dblline:#4f9d78;--ten:#e7e4f6;--tenline:#6a5eb0;--str:#fff0c8;--strline:#c9a227;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .table{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+  .row{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:6px;background:#fff;
+    padding:7px 9px;margin-bottom:6px;min-height:38px}
+  .row.hot{border-color:var(--hot);box-shadow:inset 0 0 0 2px var(--hot)}
+  .row.gone{opacity:.3;text-decoration:line-through}
+  .key{font-family:Consolas,monospace;font-size:11px;color:#14513f;min-width:200px}
+  .arrow{color:var(--muted)}
+  .val{font-family:Consolas,monospace;font-size:10.5px;border-radius:5px;padding:3px 8px;border:1px solid}
+  .val.dbl{background:var(--dbl);border-color:var(--dblline);color:#14513f}
+  .val.ten{background:var(--ten);border-color:var(--tenline);color:#3b2f80}
+  .val.str{background:var(--str);border-color:var(--strline);color:#6b4f10}
+  .meta{margin-left:auto;font-size:9.5px;color:#8a9a98}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .legend{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>RankFeatures：LinkedHashMap 里的名字到值</h2>
+<div class="sub">点「下一步」看几次 put 与 prepare 后，表里名字与值的形态如何变化。</div>
+<div class="table" id="table"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="legend"><b>绿</b>=Double（数值）　<b>紫</b>=Tensor（张量）　<b>黄</b>=String（离散标签，仅相等比较）</div>
+<script>
+var STEPS=[
+ {title:"① 空表：new LinkedHashMap<>()",body:"RankFeatures 构造时 features = new LinkedHashMap<>()。有序 Map 让下发顺序稳定，asMap() 直接暴露这张可变表。",rows:[]},
+ {title:"② put 数值与字符串",body:"put(name,double) 直接写 Double；put(name,String) 写 String，只以哈希值用于相等比较。两者此刻都还住在 features 表里。",rows:[
+   {k:"query(boost)",v:"1.5",c:"dbl",t:"Double"},
+   {k:"myTag",v:"\"groupA\"",c:"str",t:"String"}]},
+ {title:"③ put 张量：按秩分流",body:"put(name,Tensor) 先 verifyType，再看 type().rank()：秩为 0 的单格张量经 asDouble() 收成 Double；秩大于 0 原样存 Tensor。同一个 put 两种落法。",rows:[
+   {k:"query(boost)",v:"1.5",c:"dbl",t:"Double"},
+   {k:"myTag",v:"\"groupA\"",c:"str",t:"String"},
+   {k:"query(userEmbedding)",v:"tensor<float>(d[768])",c:"ten",t:"Tensor(rank=1)"},
+   {k:"scalarAsTensor",v:"2.0 ← asDouble()",c:"dbl",t:"Double(rank=0 降值)"}]},
+ {title:"④ prepare 搬走前缀键",body:"prepare 把 query(...) 与 $ 开头的键搬进 RankProperties：去掉包裹变成属性名，值原地移走。剩下的 myTag、scalarAsTensor 留在 features，走 encode 下发。",rows:[
+   {k:"query(boost) → 属性 boost",v:"已搬走",c:"dbl",t:"rankProperties",gone:true},
+   {k:"query(userEmbedding) → 属性 userEmbedding",v:"已搬走",c:"ten",t:"rankProperties",gone:true},
+   {k:"myTag",v:"\"groupA\"",c:"str",t:"String（留表）"},
+   {k:"scalarAsTensor",v:"2.0",c:"dbl",t:"Double（留表）"}]}
+];
+var cur=0;
+function render(){
+  var t=document.getElementById("table");t.innerHTML="";
+  STEPS[cur].rows.forEach(function(r){
+    var d=document.createElement("div");d.className="row"+(r.gone?" gone":"");
+    d.innerHTML='<span class="key">'+r.k+'</span><span class="arrow">→</span><span class="val '+r.c+'">'+r.v+'</span><span class="meta">'+r.t+'</span>';
+    t.appendChild(d);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

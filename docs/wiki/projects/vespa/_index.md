@@ -132,6 +132,12 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f45-rankprofile-three-phases.md`](f45-rankprofile-three-phases.md) —— RankProfile 三段表达式与三段重排数的分段布局、候选逐段收窄的相位求值、match-phase 两道部署校验与降级
 
+- **v2 新增**：[`f46-rankfeatures-value-table.md`](f46-rankfeatures-value-table.md) —— RankFeatures 的 LinkedHashMap 值表、单格张量降值、query/美元前缀搬移与二进制编码
+
+- **v2 新增**：[`f47-query-canonicalizer-shape.md`](f47-query-canonicalizer-shape.md) —— QueryCanonicalizer 孩子优先的五步改写、同型拍平与不可约禁区、形状收敛与节点上限
+
+- **v2 新增**：[`f48-paging-hits-offset.md`](f48-paging-hits-offset.md) —— hits/offset 窗口字段与上限校验、protobuf 下发、HitGroup.trim 切页、深分页代价与短页空页
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

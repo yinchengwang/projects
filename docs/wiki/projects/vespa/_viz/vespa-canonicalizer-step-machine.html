@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询规范化逐步推进</title>
+<!-- viz: project=vespa feature=query-canonicalizer-shape
+     source: container-search/src/main/java/com/yahoo/prelude/query/QueryCanonicalizer.java#recursivelyCanonicalize
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --leaf:#d8ecdf;--leafline:#4f9d78;--comp:#e7e4f6;--compline:#6a5eb0;
+    --drop:#f8d7d2;--dropline:#d0604f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{stroke-width:1.4}
+  .node text{font-size:10px;fill:#173d37;font-family:Consolas,monospace}
+  .leaf rect{fill:var(--leaf);stroke:var(--leafline)}
+  .comp rect{fill:var(--comp);stroke:var(--compline)}
+  .comp.hot rect{stroke:var(--hot);stroke-width:2.6}
+  .drop rect{fill:var(--drop);stroke:var(--dropline)}
+  .drop text{fill:#8a2f22;text-decoration:line-through}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>规范化推进：孩子优先，逐类改写</h2>
+<div class="sub">点「下一步」看同一棵树被一步步整理成标准形；每步只动一类节点。</div>
+<svg id="tree" viewBox="0 0 720 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"① 递归：孩子优先",body:"recursivelyCanonicalize 先对每个孩子递归，兄弟全处理完才 canonicalizeThis 处理父。孩子被 remove/set 时改的是父的子列表，保证父看到的已是整理过的子树。",nodes:["AND","and(AND)","wireless","charging","NULL"],kinds:["comp","comp","leaf","leaf","leaf"],hot:1},
+ {title:"② 删 NullItem",body:"canonicalizeThis 第一步：孩子里的 NullItem 从父 iterator.remove() 删除。空节点不贡献命中，留着只是占节点数。",nodes:["AND","and(AND)","wireless","charging","NULL ✕"],kinds:["comp","comp","leaf","leaf","drop"],hot:1},
+ {title:"③ 清孤儿：空 composite 移除",body:"嵌套 And 删掉 NULL 后孩子数变 1；还没到抽单孩子这步。若孩子数降到 0，父 composite 会被 parentIterator.remove() 整个删掉。",nodes:["AND","and(AND)","wireless","charging"],kinds:["comp","comp","leaf","leaf"],hot:1},
+ {title:"④ collapseLevels：同型拍平",body:"根 AndItem 的孩子也是 AndItem，class 相同 → i.remove() 删孩子、moveChildren 把孙辈上提到根。WeakAnd 还要 targetHits 相同才拍平。",nodes:["AND（拍平）","wireless","charging"],kinds:["comp","leaf","leaf"],hot:0},
+ {title:"⑤ extractSingleChild：抽单孩子",body:"若某 composite 只剩一个孩子且 extractSingleChild() 非空，parentIterator.set(child) 把它换成孩子。NonReducibleCompositeItem 返回 empty，节点保留——这是禁区。",nodes:["AND（孩子数 2，不抽）","wireless","charging"],kinds:["comp","leaf","leaf"],hot:0},
+ {title:"⑥ 整体检查：形状收敛完成",body:"树非空；treeSize()=3 小于 maxQueryItems。返回 CanonicalizationResult.success()→null。写法不同但拍平后相同的查询得到同一棵树，缓存键一致。",nodes:["AND","wireless","charging"],kinds:["comp","leaf","leaf"],hot:-1}
+];
+var cur=0,NS="http://www.w3.org/2000/svg",svg=document.getElementById("tree");
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur];
+ s.nodes.forEach(function(n,i){
+   var col=s.nodes.length<=3?1:(i<2?0:1), row=s.nodes.length<=3?i:(i%2);
+   var x=col===0?70:400, y=18+row*86+(col===1&&s.nodes.length>3?0:0);
+   var g=el("g",{"class":"node "+(s.kinds[i]==="leaf"?"leaf":s.kinds[i]==="drop"?"drop":"comp")+(s.hot===i?" hot":"")});
+   g.appendChild(el("rect",{x:x,y:y,width:250,height:44,rx:8}));
+   g.appendChild(el("text",{x:x+12,y:y+27},n));svg.appendChild(g);
+ });
+ svg.appendChild(el("text",{x:16,y:288,"class":"node","style":"font-size:10px;fill:#8a9a98"},"绿=叶子 紫=复合 红删除线=已删 粗框=当前节点"));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

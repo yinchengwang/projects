@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>边解压边累分推进</title>
+<!-- viz: project=qdrant feature=compressed-posting-list
+     source: lib/sparse/src/index/compressed_posting_list.rs#for_each_till_id
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --bytes:#fdf0d9;--buf:#c3e3d6;--used:#b8dcce;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .row{margin-bottom:7px}
+  .lbl{font:10.5px Consolas,monospace;color:#5d716e;margin-bottom:3px}
+  .cells{display:flex;gap:2px;flex-wrap:wrap}
+  .c{width:34px;height:34px;border-radius:4px;border:1px solid #c9dcd6;
+     display:flex;align-items:center;justify-content:center;font:9px Consolas,monospace}
+  .c.b{background:var(--bytes);color:#8a5a1a}
+  .c.u{background:var(--used);color:#1b3f39}
+  .c.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .c.dim{opacity:.4}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:80px;margin-top:10px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>边解压边累分：一遍走完压缩倒排表</h2>
+<div class="sub">id_data 是压缩字节，chunk 是块描述。迭代器每次只把当前 128 个元素的一个块解进缓冲。</div>
+
+<div class="row">
+  <div class="lbl">id_data[] —— 位打包字节（示意）</div>
+  <div class="cells" id="bytes"></div>
+</div>
+<div class="row">
+  <div class="lbl">decompressed_chunk[] —— 当前块的行号缓冲</div>
+  <div class="cells" id="buf"></div>
+</div>
+<div class="row">
+  <div class="lbl">weights[] —— 量化权重，to_f32 还原后累入分数</div>
+  <div class="cells" id="ws"></div>
+</div>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var IDS=[10000,10003,10009,10012,10020,10022,10031,10035];
+var WS=[0.42,0.71,0.15,0.88,0.33,0.55,0.09,0.67];
+var STEPS=[
+  {title:"起始：迭代器停在 pos=0，unpacked=false",
+   body:"CompressedPostingListIterator 构造时不解码。pos=(0,None)、unpacked=false，id_data 里躺着的是位打包字节，还没有可见的行号。",
+   sym:"CompressedPostingListIterator::new(list)", up:0, used:0, hot:-1},
+  {title:"peek 触发 decompress_chunk",
+   body:"当前块没解过，peek 调 decompress_chunk：按 chunk.initial-1 与 bits 把 128 个行号还原进 decompressed_chunk，并记一笔 VectorIoRead，然后 unpacked=true。",
+   sym:"decompress_chunk(pos / CHUNK_SIZE, &mut buf)", up:1, used:0, hot:-1},
+  {title:"取权重：weights_range + into_f32_slice",
+   body:"块里的量化权重数组按 W 存着，weights_range 取一段，into_f32_slice 用 multiplier 批量还原成 f32。行号与权重一一对应，可以直接 zip 回调。",
+   sym:"W::into_f32_slice(multiplier, weights, buf)", up:1, used:3, hot:-1},
+  {title:"for_each_till_id：块内二分算 ≤ 终点的个数",
+   body:"count_le_sorted(id, &buf[start..]) 二分算出块内有多少元素落在本批，只对这些元素回调累分；跨过块尾才解下一块。整块只解压一次。",
+   sym:"let count = count_le_sorted(id, &buf[start..])", up:1, used:8, hot:5},
+  {title:"跨块：pos 到 128 的倍数，unpacked 重置",
+   body:"next_from 发现位置跨过 CHUNK_SIZE 就把 unpacked 置 false。下一次 peek 会再解一个新块——解码次数等于块数，而不是元素数。",
+   sym:"if pos.is_multiple_of(CHUNK_SIZE) { unpacked = false; }", up:0, used:0, hot:-1}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("bytes").innerHTML=Array.from({length:16},function(_,i){
+    return '<div class="c b'+(s.up&&i<8?' hot':'')+'">'+(s.up&&i<8?IDS[i]%128:'·')+'</div>';
+  }).join("");
+  document.getElementById("buf").innerHTML=IDS.map(function(id,i){
+    var cls="c "+(i<s.used?"u":"b")+(s.hot===i?" hot":"")+(i>=s.used&&s.up?"":" dim");
+    return '<div class="'+cls+'">'+id+'</div>';
+  }).join("");
+  document.getElementById("ws").innerHTML=WS.map(function(w,i){
+    var cls="c "+(i<s.used?"u":"b")+(s.hot===i?" hot":"");
+    return '<div class="'+cls+'">'+w.toFixed(2)+'</div>';
+  }).join("");
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

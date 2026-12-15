@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>时间窗宽度与扫描行数关系曲线</title>
+<!-- viz: project=milvus feature=timestamp-range-prune
+     source: internal/core/src/segcore/TimestampIndex.cpp#GenerateFakeSlices
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:#eef3f1;stroke-width:1}
+  .axis{stroke:#9bb0aa;stroke-width:1.2}
+  .lab{font:10px Consolas,monospace;fill:#728182}
+  .curve{fill:none;stroke:var(--hot);stroke-width:2.6}
+  .curve.tot{fill:none;stroke:#d0604f;stroke-width:2;stroke-dasharray:5 4}
+  .dot{fill:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>时间窗宽度与扫描行数关系曲线</h2>
+<div class="sub">窗宽每多跨一片，最多多扫一片（4096 行）；全时查走快路径，扫描量由数据量决定。</div>
+<svg id="plot" viewBox="0 0 740 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var X=[0,1,2,3,4,5,6,7,8],SCAN=[0,4096,4096,4096,4096,4096,4096,4096,4096],TOTAL=[0,4096,8192,12288,16384,20480,24576,28672,32768];
+var STEPS=[
+  {i:0,title:"① 一片未决，窗宽再窄也扫一片",body:"只要时间落在某片内部，就要逐行比较整片的 4096 行。窗宽从 0 到 1 片时扫描量跃升到 4096，之后保持这个量级直到跨到下一片。",sym:"kTimestampIndexSliceRows = 4096"},
+  {i:1,title:"② 窄窗远快于全时查的过滤代价",body:"绿线是过滤阶段的逐行比较量（≈4096），红色虚线是返回的数据行数。按小时查若只跨一两片，过滤代价固定在片级；全段行数再多也不放大过滤成本。",sym:"未决片外整片跳过"},
+  {i:2,title:"③ 全时查走快路径",body:"query ≥ max_timestamp 返回空未决区间，过滤代价归零——全时查不是索引失效，而是「整段可见不需要过滤」。此时总扫描量就是返回行数。",sym:"if (q >= max_timestamp_) return {size_, size_};"}
+];
+var svg=document.getElementById("plot"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function px(i){return 60+i*80;} function py(v){return 250-v/32768*210;}
+function path(vals){return vals.map(function(v,i){return (i?"L":"M")+px(i)+" "+py(v);}).join(" ");}
+function render(){
+  svg.innerHTML="";
+  for(var g=0;g<=4;g++){var y=250-g*52.5;svg.appendChild(el("line",{x1:60,y1:y,x2:700,y2:y,"class":"grid"}));svg.appendChild(el("text",{x:12,y:y+4,"class":"lab"},String(g*8192)));}
+  svg.appendChild(el("line",{x1:60,y1:250,x2:700,y2:250,"class":"axis"}));
+  svg.appendChild(el("line",{x1:60,y1:40,x2:60,y2:250,"class":"axis"}));
+  X.forEach(function(v,i){svg.appendChild(el("text",{x:px(i),y:268,"text-anchor":"middle","class":"lab"},String(v)));});
+  svg.appendChild(el("text",{x:230,y:292,"class":"lab"},"跨过的片数"));
+  svg.appendChild(el("path",{d:path(TOTAL),"class":"curve tot"}));
+  svg.appendChild(el("path",{d:path(SCAN),"class":"curve"}));
+  svg.appendChild(el("circle",{cx:px(STEPS[cur].i),cy:py(SCAN[STEPS[cur].i]),r:6,"class":"dot"}));
+  svg.appendChild(el("text",{x:420,y:58,"class":"lab"},"绿：过滤逐行量　红虚：返回行数"));
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={scan:SCAN,total:TOTAL,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

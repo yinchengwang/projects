@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ApplyLogsOrchestrator 的逐步状态变化</title>
+<!-- viz: project=chroma feature=apply-logs-orchestrator
+     source: rust/worker/src/execution/orchestration/apply_logs_orchestrator.rs#initial_tasks
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dfe9e6;--bg:#fff;--paper:#f7faf9;
+        --ok:#176b55;--hot:#d0604f;--slot:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:17px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .state{display:flex;gap:5px;margin-bottom:9px;flex-wrap:wrap}
+  .pill{border:1px solid var(--line);border-radius:20px;padding:4px 11px;font-size:11px;color:#5d716e;background:#fff}
+  .pill.on{background:#cfe8de;border-color:#8fbfa8;color:#123f39;font-weight:700}
+  .track{display:flex;gap:4px;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px}
+  .slot{flex:1 1 118px;min-width:104px;border:1px solid var(--line);border-radius:6px;padding:7px 8px;background:#fff;font-size:10px;color:#5d716e}
+  .slot b{display:block;font-size:11px;color:#123f39;margin-bottom:2px}
+  .slot.hot{border-color:var(--hot);background:#f8e4dd}.slot.hot b{color:#a23f30}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--ok);border-color:var(--ok);color:#fff}button:disabled{opacity:.4}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11px}.stepno b{color:var(--ok);font-size:13px}
+  .ex{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:88px}
+  .ex .t{font-weight:700;color:#123f39;font-size:12px;margin-bottom:3px}
+  .ex .b{font-size:11.5px;line-height:1.7}.ex .s{margin-top:5px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .dots{display:flex;gap:3px;margin-top:9px}.dot{flex:1;height:3px;background:#e1ebe8;border-radius:2px}.dot.on{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>逐步状态变化 —— 每步只改一个字段</h2>
+<div class="sub">看 ExecutionState 四态推进与字段接力：橙色标出这一步动了的区域。</div>
+<div class="state" id="state"></div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="ex" id="ex"></div><div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+ {t:"起点：接手第三相位",b:"new() 把 state 直接置为 MaterializeApplyCommitFlush——拉日志与物化在上游已完成。flush_results 空，计数表空，物化数据已备好。",s:"state = ExecutionState::MaterializeApplyCommitFlush",st:"MaterializeApplyCommitFlush",hot:["state"]},
+ {t:"第 1 步：take 出物化数据",b:"initial_tasks 用 take() 取出 materialized_log_data；只有这一次机会，取完就是 None，防止重复派发。若为 None 直接以 InvariantViolation 终止。",s:"self.materialized_log_data.take()",st:"MaterializeApplyCommitFlush",hot:["data"]},
+ {t:"第 2 步：决定要不要封段",b:"若有 shard_size 且非零、又不是 rebuild，就派 SealOperator 后返回；否则直接对每份输出累加字节增量、统计日志数。",s:"if shard_size != 0 && !is_rebuild() → SealOperator",st:"MaterializeApplyCommitFlush",hot:["tasks"]},
+ {t:"第 3 步：按 scope 派三类 apply 任务",b:"记录段、元数据段、向量段各派一个 ApplyLogToSegmentWriterOperator；计数表记下每段还有几个任务未完成。",s:"num_uncompleted_tasks_by_segment[segment_id] += 1",st:"MaterializeApplyCommitFlush",hot:["count"]},
+ {t:"第 4 步：apply 回来，合并 schema",b:"元数据段任务若带 schema_update，就把它合并进 CollectionCompactInfo.schema；该段计数减一，归零后派它的 commit 任务。",s:"existing.merge(&update) → segment schema",st:"MaterializeApplyCommitFlush",hot:["schema"]},
+ {t:"第 5 步：commit 回来，更新记录数",b:"记录段 flusher 的 count() 写回 total_records_post_compaction；随后派 FlushSegmentWriter 把 flusher 刷成新段文件。",s:"total_records_post_compaction = flusher.count()",st:"MaterializeApplyCommitFlush",hot:["records"]},
+ {t:"第 6 步：flush 回来，收齐清单",b:"flush_info 压进 flush_results，该段从计数表移除。表空说明所有段都刷完了。",s:"flush_results.push(flush_info); map.remove(&segment_id)",st:"MaterializeApplyCommitFlush",hot:["flush"]},
+ {t:"第 7 步：翻到 Register 收尾",b:"finish_materialized_output 把 state 翻到 Register，算好逻辑字节数，组装 ApplyLogsOrchestratorResponse 经 oneshot 送出。此刻新段尚未生效，要等上层注册。",s:"state = ExecutionState::Register",st:"Register",hot:["state"]}
+];
+var i=0,states=["Pending","Partition","MaterializeApplyCommitFlush","Register"];
+var fields=["state","data","tasks","count","schema","records","flush"];
+var label={state:"state",data:"materialized_log_data",tasks:"num_materialized_logs",count:"num_uncompleted_tasks_by_segment",schema:"schema",records:"total_records_post_compaction",flush:"flush_results"};
+function render(){
+ document.getElementById("state").innerHTML=states.map(function(s){return '<span class="pill'+(s===STEPS[i].st?' on':'')+'">'+s+'</span>';}).join("");
+ document.getElementById("track").innerHTML=fields.map(function(f){return '<div class="slot'+(STEPS[i].hot.indexOf(f)>=0?' hot':'')+'"><b>'+label[f]+'</b>'+(f==='state'?STEPS[i].st:'本步变化见下方说明')+'</div>';}).join("");
+ document.getElementById("ex").innerHTML='<div class="t">'+STEPS[i].t+'</div><div class="b">'+STEPS[i].b+'</div><div class="s">'+STEPS[i].s+'</div>';
+ document.getElementById("cur").textContent=i+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=i===0;document.getElementById("next").disabled=i===STEPS.length-1;
+ document.getElementById("dots").innerHTML=STEPS.map(function(_,k){return '<div class="dot'+(k===i?' on':'')+'"></div>';}).join("");
+}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){stop();if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){stop();i=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(i===STEPS.length-1){i=0;render();}this.textContent="暂停";timer=setInterval(function(){if(i>=STEPS.length-1){stop();return;}i++;render();},1500);};
+render();
+window.__viz={steps:STEPS,go:function(k){i=Math.max(0,Math.min(STEPS.length-1,k));render();}};
+</script>
+</body>
+</html>

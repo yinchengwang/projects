@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分段比对再汇总的推进</title>
+<!-- viz: project=milvus feature=vector-array-query
+     source: internal/core/src/index/vector/KnowhereEngine.cpp#DecodeEmbListByIdsResult
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .machine{display:flex;gap:6px;align-items:stretch;flex-wrap:wrap;margin-bottom:10px}
+  .box{border:1.5px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--paper);min-width:110px;flex:1}
+  .box.cur{border-color:var(--hot);box-shadow:0 0 0 2px rgba(23,107,85,.15)}
+  .box .t{font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .box .v{font-size:15px;font-weight:700;color:#123f39;margin-top:3px}
+  .arrow{align-self:center;color:#9ab0aa;font-size:16px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>分段比对再汇总的推进</h2>
+<div class="sub">查询子向量按 offsets 分段送进引擎，内核逐子段算距再汇总成行级分数；偏移表贯穿查询侧与数据侧。</div>
+<div class="machine" id="machine"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var BOXES=[{t:"查询 blob",v:"8 float"},{t:"Placeholder.offsets_",v:"[0,2]"},{t:"内核逐子段",v:"MAX_SIM"},{t:"汇总",v:"行级分"},{t:"结果偏移",v:"[0,…]"}];
+var STEPS=[
+  {i:0,title:"① 拍平查询子向量",body:"两个查询子向量 Q1、Q2 各 4 维，拍平成 8 个 float 写入 Placeholder.blob_。子向量条数记在 num_of_queries_。",sym:"num_of_queries_ = 子向量总数"},
+  {i:1,title:"② 记录分段起点",body:"offsets_ = [0,2] 表示这一行查询含 2 个子向量；offsets_.size()-1 = 1 个查询行。查询侧分段与行内 VectorArrayChunk 的偏移表形状一致。",sym:"offsets_.size() - 1 = 查询行数"},
+  {i:2,title:"③ 引擎自报模式",body:"IsEmbeddingList() 为真，度量是 MAX_SIM（get_el_metric_type 有值）。引擎在构造期就锁定这个模式，查询期只读不改。",sym:"embedding_list_ = IsEmbListEngine(elem_type, metric)"},
+  {i:3,title:"④ 内核逐子段算距",body:"每个查询子向量对候选行的有效子向量分别算相似度。元素可空行只参与有效向量，缺失位置由 element_valid_data_ 标记、不进比对。",sym:"physical_length_ 个有效向量参与"},
+  {i:4,title:"⑤ 汇总成行级分数",body:"MAX_SIM 系列度量把逐子段相似度汇总成一个行级分数。MAX_SIM/MAX_SIM_IP/MAX_SIM_COSINE 越大越近（PositivelyRelated=true），L2 变体越小越近。",sym:"PositivelyRelated(MAX_SIM) = true"},
+  {i:5,title:"⑥ 结果偏移解码回程",body:"结果集带 EMB_LIST_OFFSET，DecodeEmbListByIdsResult 校验它从 0 起、单调，再按行字节宽度拷出数据；元素命中经 ApplyElementIDMapping 拆成父行号与元素下标。",sym:"DecodeEmbListByIdsResult<T>(result)"}
+];
+var m=document.getElementById("machine"),cur=0;
+function render(){
+  m.innerHTML="";
+  BOXES.forEach(function(b,i){
+    if(i>0){var a=document.createElement("span");a.className="arrow";a.textContent="→";m.appendChild(a);}
+    var d=document.createElement("div");d.className="box"+(i===STEPS[cur].i?" cur":"");
+    d.innerHTML='<div class="t">'+b.t+'</div><div class="v">'+b.v+'</div>';m.appendChild(d);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={boxes:BOXES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

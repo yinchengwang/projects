@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨引用两跳轨迹</title>
+<!-- viz: project=weaviate feature=cross-reference-search
+     source: adapters/repos/db/inverted/searcher_ref_filter.go#Do
+     kind: trace-path
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--hot:#176b55;--hot-bg:#e2f0ea;--skip:#e8e5e2;--skip-line:#9aaba7}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .path{stroke:#b8ccc6;stroke-width:2;fill:none;stroke-dasharray:4 3}
+  .path.hot{stroke:var(--hot);stroke-width:3;stroke-dasharray:none}
+  .node rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4;rx:6}
+  .node.hot rect{fill:var(--hot-bg);stroke:var(--hot);stroke-width:2.6}
+  .node.skip rect{fill:var(--skip);stroke:var(--skip-line);stroke-dasharray:4 3}
+  .node text{font-size:10.5px;fill:#173d37}
+  .node .sub{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .step-badge{font-size:9px;fill:#fff;font-weight:700}
+  .badge-bg{fill:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>按目标属性过滤的两跳轨迹</h2>
+<div class="sub">先命中目标侧 UUID，再沿 beacon 回查来源引用桶；灰色节点是两跳路径不会经过的对象。</div>
+<svg id="trace" viewBox="0 0 720 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><code>validate()</code> 要求路径奇数段；ctx 必须透传以继承 admission grant，否则饱和节点上会永久等待。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("trace"),cur=0;
+var NODES=[
+  {id:"where",x:24,y:160,w:120,h:50,t:"where 条件",s:"hasCategory→name"},
+  {id:"validate",x:174,y:160,w:110,h:50,t:"validate",s:"奇数段"},
+  {id:"sub",x:314,y:90,w:130,h:50,t:"目标类子查询",s:"Category: name=AI"},
+  {id:"ids",x:314,y:230,w:130,h:50,t:"命中 UUID",s:"classUUIDPair"},
+  {id:"build",x:474,y:230,w:130,h:50,t:"拼 beacon",s:"BulkBuilder ×2"},
+  {id:"bucket",x:474,y:330,w:130,h:50,t:"来源引用桶",s:"beacon → docID"},
+  {id:"result",x:610,y:160,w:96,h:50,t:"AllowList",s:"文章 docID"},
+  {id:"scan",x:174,y:300,w:110,h:50,t:"逐对象全扫",s:"不走此路",skip:true}
+];
+var EDGES=[["where","validate"],["validate","sub"],["sub","ids"],["ids","build"],["build","bucket"],["bucket","result"]];
+var STEPS=[
+  {title:"① 路径校验",body:"extractPropValuePair 检测 onRefProp 且路径段数>1，转 refFilterExtractor；validate 要求路径奇数段。",sym:"validate(): len(On.Slice()) % 2 == 1",hot:["where","validate"],upto:2},
+  {title:"② 第一跳：目标类子查询",body:"paramsForNestedRequest 构造对 Category 的查询，ctx 原样透传继承准入授权；fetchIDs 把命中压成 classUUIDPair。",sym:"classSearcher.Search(ctx, params)",hot:["validate","sub","ids"],upto:4},
+  {title:"③ 第二跳：拼 beacon 回查",body:"BulkBuilder 为每个 ID 生成新旧两种 beacon，chainedIDsToPropValuePair 生成 OR 条件树，回来源类引用桶匹配。",sym:"ClassAndID + LegacyIDOnly → OperatorOr",hot:["ids","build","bucket"],upto:6},
+  {title:"④ 汇入结果",body:"来源桶匹配出的 docID 汇成 AllowList 交给向量/倒排搜索。灰色的逐对象全扫是这条路径刻意避开的慢路。",sym:"resolveDocIDs → AllowList",hot:["bucket","result"],upto:6}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function ctr(id){var n=NODES.filter(function(x){return x.id===id;})[0];return {x:n.x+n.w/2,y:n.y+n.h/2};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],upto=s.upto;
+  EDGES.forEach(function(e,i){
+    if(i+1>upto)return;
+    var a=ctr(e[0]),b=ctr(e[1]);
+    svg.appendChild(el("line",{x1:a.x+52,y1:a.y,x2:b.x-52,y2:b.y,"class":"path"+(s.hot.indexOf(e[1])>=0&&s.hot.indexOf(e[0])>=0?" hot":"")}));
+    svg.appendChild(el("circle",{cx:(a.x+b.x)/2,cy:(a.y+b.y)/2,r:2.5,fill:"#7b8f8b"}));
+  });
+  NODES.forEach(function(n){
+    var hot=s.hot.indexOf(n.id)>=0;
+    var g=el("g",{"class":"node"+(n.skip?" skip":"")+(hot?" hot":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+19,"text-anchor":"middle"},n.t));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+36,"text-anchor":"middle","class":"sub"},n.s));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词项到 PostingList 的映射</title>
+<!-- viz: project=qdrant feature=posting-list
+     source: lib/sparse/src/index/inverted_index/mod.rs#get_batch
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --node:#cfe8de;--term:#fdf0d9;--hot:#d0604f;--edge:#8aa8a2;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:330px;border:1px solid var(--line);border-radius:8px;background:var(--paper)}
+  .node rect{fill:var(--node);stroke:#9dbdb3;stroke-width:1.5}
+  .node.term rect{fill:var(--term);stroke:#d9b98a}
+  .node.hot rect{fill:#f2b8ab;stroke:var(--hot);stroke-width:2.5}
+  .node text{font-size:11px;fill:#1b3f39;text-anchor:middle;pointer-events:none}
+  .node .sub{font-size:9px;fill:#5d716e}
+  .edge{stroke:var(--edge);stroke-width:1.5;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.5}
+  .elabel{font-size:9px;fill:#7b8f8b;text-anchor:middle}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:72px;margin-top:10px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>查询词项 → PostingList 的指向关系</h2>
+<div class="sub"><code>InvertedIndexRam.postings</code> 按 DimOffset 连续编号，空词项也留空表槽；查询只取命中词的表。</div>
+
+<svg viewBox="0 0 700 330" id="canvas">
+  <g id="edges"></g>
+  <g id="nodes"></g>
+</svg>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NODES=[
+  {id:"q",x:70,y:60,w:118,h:38,t:"查询向量",s:"indices=[2,7,9]",term:1},
+  {id:"d2",x:70,y:150,w:118,h:38,t:"DimOffset 2",s:"词项「索引」",term:1},
+  {id:"d7",x:70,y:230,w:118,h:38,t:"DimOffset 7",s:"词项「数据库」",term:1},
+  {id:"p2",x:370,y:150,w:150,h:38,t:"postings[2]",s:"[1:0.3, 5:0.9]",term:0},
+  {id:"p7",x:370,y:230,w:150,h:38,t:"postings[7]",s:"[3:0.8, 5:0.4]",term:0},
+  {id:"p4",x:370,y:295,w:150,h:30,t:"postings[4]",s:"空表（不取）",term:0}
+];
+var EDGES=[
+  {a:"q",b:"d2",hot:0,label:"get_batch"},
+  {a:"q",b:"d7",hot:0,label:"get_batch"},
+  {a:"d2",b:"p2",hot:1,label:"数组下标直达"},
+  {a:"d7",b:"p7",hot:1,label:"数组下标直达"}
+];
+var STEPS=[
+  {title:"查询向量只带三个非零词项",
+   body:"查询的 indices 是 [2,7,9]，重映射成段内 DimOffset 后，只有这三个编号会进 get_batch。没有命中的词项一个都不取表。",
+   sym:"get_batch(ids, arena, callback)", nodes:["q"], edges:[0,1]},
+  {title:"InvertedIndex 按编号把词映射到表",
+   body:"InvertedIndexRam.postings 是 Vec<PostingList>，DimOffset 直接当数组下标。词项 2 对应 postings[2]，词项 7 对应 postings[7]；空维度也有槽。",
+   sym:"self.postings.get(id as usize)", nodes:["d2","d7"], edges:[2,3]},
+  {title:"只打开非空表建迭代器",
+   body:"SearchContext::new 对每张表 peek() 与 last_id()，两者都在才建 IndexedPostingListIterator。空表不入上下文，查询完全不碰它。",
+   sym:"if let (Some(first), Some(last_id)) = (it.peek(), it.last_id())", nodes:["p2","p7","p4"], edges:[2,3]},
+  {title:"表里的点按行号排，同一点在两表都出现",
+   body:"词项 2 的表含点 5，词项 7 的表也含点 5。两表都按 record_id 升序，批次扫到 5 时两条倒排会在同一分数数组里叠加——这就是倒排的本质：词到点的映射。",
+   sym:"IndexedPostingListIterator { query_index, query_weight }", nodes:["p2","p7"], edges:[2,3]}
+];
+var cur=0;
+function esc(s){return s;}
+function renderSvg(s){
+  var hotN=s.nodes||[], hotE=s.edges||[];
+  document.getElementById("edges").innerHTML=EDGES.map(function(e,i){
+    var a=NODES.filter(function(n){return n.id===e.a;})[0];
+    var b=NODES.filter(function(n){return n.id===e.b;})[0];
+    var x1=a.x+a.w, y1=a.y+a.h/2, x2=b.x, y2=b.y+b.h/2;
+    var mx=(x1+x2)/2;
+    var cls="edge"+(hotE.indexOf(i)>=0?" hot":"");
+    return '<path class="'+cls+'" d="M'+x1+' '+y1+' C'+mx+' '+y1+' '+mx+' '+y2+' '+x2+' '+y2+'"/>'+
+      '<text class="elabel" x="'+mx+'" y="'+((y1+y2)/2-4)+'">'+e.label+'</text>';
+  }).join("");
+  document.getElementById("nodes").innerHTML=NODES.map(function(n){
+    var cls="node"+(n.term?" term":"")+(hotN.indexOf(n.id)>=0?" hot":"");
+    return '<g class="'+cls+'"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"/>'+
+      '<text x="'+(n.x+n.w/2)+'" y="'+(n.y+15)+'">'+n.t+'</text>'+
+      '<text class="sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+29)+'">'+n.s+'</text></g>';
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderSvg(s);
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

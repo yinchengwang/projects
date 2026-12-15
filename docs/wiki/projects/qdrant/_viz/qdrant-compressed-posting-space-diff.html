@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>原始倒排与压缩倒排占用差异</title>
+<!-- viz: project=qdrant feature=compressed-posting-list
+     source: lib/sparse/src/index/compressed_posting_list.rs#CompressedPostingListStoreSize
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --raw:#f2d5cd;--packed:#c3e3d6;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:flex;gap:12px;margin-bottom:9px;flex-wrap:wrap}
+  .side{flex:1;min-width:280px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .hd{font-size:11.5px;font-weight:700;color:#123f39;margin-bottom:7px}
+  .bar{height:22px;border-radius:4px;display:flex;align-items:center;
+       font:9.5px Consolas,monospace;color:#2c4a44;padding-left:6px;white-space:nowrap;overflow:hidden}
+  .bar.rawbar{background:var(--raw)}
+  .bar.packbar{background:var(--packed)}
+  .meta{font-size:10px;color:#728182;margin-top:6px;line-height:1.6}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>原始倒排 vs 压缩倒排：同规模占用差异</h2>
+<div class="sub">同样 100 万个元素，行号密集时差分位打包收益大；行号稀疏时收益小，尾巴原样存。</div>
+
+<div class="pair">
+  <div class="side">
+    <div class="hd">原始 PostingList</div>
+    <div class="bar rawbar" id="rawbar"></div>
+    <div class="meta" id="rawmeta"></div>
+  </div>
+  <div class="side">
+    <div class="hd">CompressedPostingList</div>
+    <div class="bar packbar" id="packbar"></div>
+    <div class="meta" id="packmeta"></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var CASES=[
+  {title:"行号密集表（如连续上传的词项）",raw:12*1e6,packed:1.5e6,ratio:"约 8 倍",dense:1},
+  {title:"行号稀疏表（词项零星出现）",raw:12*1e6,packed:6.5e6,ratio:"约 1.8 倍",dense:0},
+  {title:"权重精度：f32 → QuantizedU8",raw:4*1e6,packed:1*1e6,ratio:"4 倍",dense:1},
+  {title:"满块压缩、尾巴原样",raw:12*1e6,packed:2.2e6,ratio:"约 5.5 倍",dense:1}
+];
+var STEPS=[
+  {title:"原始表：每元素固定 12 字节",
+   body:"PostingElementEx 是 record_id(u32) + weight(f32) + max_next_weight(f32)，100 万元素固定 12 MB——行号多密都省不下来。",
+   sym:"size_of::<PostingElementEx>() == 12",i:0},
+  {title:"密集行号：差分后每元素只要几个 bit",
+   body:"行号 10000、10003、10009… 差分很小，4 bit 位宽就能表示，128 元素压成 64 字节；权重量化成一字节。整体约 1.5 MB。",
+   sym:"num_bits_strictly_sorted(...) → 4 bits",i:0},
+  {title:"稀疏行号：差分变大，收益缩水",
+   body:"若行号跳跃几百几千，差分位宽接近 32 bit，行号几乎压不动；只有权重量化还能省。这就是为什么「哪类词表值得压」要看行号密度。",
+   sym:"CompressedPostingListStoreSize.total",i:1},
+  {title:"谁值得压：热门密集长表，冷门稀疏短表",
+   body:"热门词表行号密集、元素多，压缩收益最大；冷门短表元素少、尾巴占比高，压缩省下的绝对字节有限，却要多一层解码——收益与成本要一起看。",
+   sym:"id_data_bytes + chunks_count * size_of::<Chunk>() + remainders",i:3}
+];
+var cur=0;
+function fmtMB(b){return (b/1e6).toFixed(1)+' MB';}
+function render(){
+  var s=STEPS[cur], c=CASES[s.i];
+  document.getElementById("rawbar").style.width="100%";
+  document.getElementById("rawbar").textContent=fmtMB(c.raw)+"  (12 B × 1e6)";
+  document.getElementById("packbar").style.width=Math.max(12,c.packed/c.raw*100)+"%";
+  document.getElementById("packbar").textContent=fmtMB(c.packed);
+  document.getElementById("rawmeta").textContent="行号 u32 + 权重 f32 + 上界 f32";
+  document.getElementById("packmeta").textContent=c.title+" · 省 "+c.ratio;
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

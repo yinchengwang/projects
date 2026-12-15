@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Tenant、Database、Collection 操作前后对比</title>
+<!-- viz: project=chroma feature=tenant-database-collection
+     source: rust/sysdb/src/sqlite.rs#delete_database
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#d9e5e1;--bg:#fff;--paper:#f6faf8;--del:#f6cdbe;--add:#cfe8de;--same:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:9px}
+  .pair{display:flex;gap:9px;flex-wrap:wrap}
+  .pane{flex:1 1 300px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 11px}
+  .pane h3{margin:0 0 7px;font-size:11.5px;color:#123f39}
+  .row{font-family:Consolas,monospace;font-size:10.5px;padding:5px 7px;border-radius:5px;margin:3px 0;display:flex;gap:8px;align-items:baseline}
+  .row .k{color:#5d716e;min-width:112px}.row .v{color:#1b3f39}
+  .row.chg{background:var(--del)}.row.new{background:var(--add)}.row.same{background:var(--same);color:#7b8f8b}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}button:disabled{opacity:.4}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11px}.stepno b{color:#14705a;font-size:13px}
+  .ex{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px}
+  .ex .t{font-weight:700;color:#123f39;font-size:12px}.ex .b{font-size:11.5px;line-height:1.7;margin-top:3px}
+  .lg{margin-top:8px;font-size:10px;color:#8a9a98}.lg span{padding:2px 7px;border-radius:4px;margin-right:7px}
+</style>
+</head>
+<body>
+<h2>操作前后逐字节对比 —— 三级表怎么变</h2>
+<div class="sub">红=删除/被覆盖，绿=新增，灰=不变。看删库时集合与段如何连带消失。</div>
+<div class="pair">
+  <div class="pane"><h3>操作前</h3><div id="before"></div></div>
+  <div class="pane"><h3>操作后</h3><div id="after"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="ex" id="ex"></div>
+<div class="lg"><span style="background:var(--del)">删除/覆盖</span><span style="background:var(--add)">新增</span><span style="background:var(--same)">不变</span></div>
+<script>
+var STEPS=[
+ {t:"建租户前 → 后",b:"tenants 插入 default_tenant 之外的一行新 id；Spanner 版同时填 resource_name。",
+  bRows:[["tenants.id","default_tenant","same"]],
+  aRows:[["tenants.id","default_tenant","same"],["tenants.id","<new-uuid>","new"]]},
+ {t:"建库前 → 后",b:"databases 新增一行；tenant_id 指向新租户，UNIQUE(tenant_id,name) 保证租户内不重名。",
+  bRows:[["databases.id","0000...0000","same"],["databases.name","default_database","same"]],
+  aRows:[["databases.id","0000...0000","same"],["databases.name","default_database","same"],["databases.id","<db-uuid>","new"],["databases.tenant_id","<new-uuid>","new"]]},
+ {t:"建集合前 → 后",b:"collections 新增一行，database_id 指向新库；唯一约束是 (name, database_id)，同名集合可存在于不同库。",
+  bRows:[["collections","(空)","same"]],
+  aRows:[["collections.id","<coll-uuid>","new"],["collections.name","docs","new"],["collections.database_id","<db-uuid>","new"]]},
+ {t:"删库前 → 后",b:"delete_database 在同一事务里先显式删集合（连带段），再删库行；外键级联是最后安全网。",
+  bRows:[["databases.name","mydb","chg"],["collections.name","docs","chg"],["segments.collection","<coll-uuid>","chg"]],
+  aRows:[["databases.name","(已删)","del"],["collections.name","(已删)","del"],["segments.collection","(已删)","del"]]}
+];
+var i=0;
+function rows(el,rs){el.innerHTML=rs.map(function(r){return '<div class="row '+(r[2]==='del'?'chg':r[2])+'"><span class="k">'+r[0]+'</span><span class="v">'+r[1]+'</span></div>';}).join("");}
+function render(){
+ var s=STEPS[i];rows(document.getElementById("before"),s.bRows);rows(document.getElementById("after"),s.aRows);
+ document.getElementById("ex").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div>';
+ document.getElementById("cur").textContent=i+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=i===0;document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+render();
+window.__viz={steps:STEPS,set:function(k){i=Math.max(0,Math.min(STEPS.length-1,k));render();}};
+</script>
+</body>
+</html>

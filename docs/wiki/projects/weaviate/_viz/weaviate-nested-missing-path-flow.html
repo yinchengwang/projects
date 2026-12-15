@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>嵌套路径缺失分叉</title>
+<!-- viz: project=weaviate feature=nested-object-search
+     source: adapters/repos/db/inverted/searcher_nested.go#extractNestedProp
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-err rect{fill:#f8e3dd;stroke:#c8705c;stroke-width:1.4;rx:8}
+  .n-err text{font-size:10.5px;fill:#8a3a28;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>模式路径不存在 vs 对象内元素缺失</h2>
+<div class="sub">两条路要分开：前者在规划期报错，后者在求值期产出空位图、文档不匹配。</div>
+<svg id="flow" viewBox="0 0 720 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">源码把 <code>FindLeaf</code> 的"路径不存在"错误与 <code>_exists</code> 无命中的"元素不存在"分开处理——别把两者混成同一种空结果。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow"),cur=0;
+var NODES=[
+  {id:"in",x:280,y:20,w:160,h:40,t:"path + filter",cls:"n-box"},
+  {id:"parse",x:280,y:96,w:160,h:40,t:"ParseIndexedPath",cls:"n-box"},
+  {id:"find",x:280,y:172,w:160,h:44,t:"FindLeaf 找到叶?",cls:"n-dec"},
+  {id:"err",x:40,y:262,w:180,h:44,t:"模式路径不存在 → 报错",cls:"n-err"},
+  {id:"eval",x:500,y:262,w:180,h:44,t:"_exists 有该元素?",cls:"n-dec"},
+  {id:"empty",x:95,y:352,w:170,h:44,t:"空位图 → 文档不匹配",cls:"n-term"},
+  {id:"hit",x:455,y:352,w:170,h:44,t:"raw 位置位图 → 回填",cls:"n-term"}
+];
+var EDGES=[["in","parse"],["parse","find"],["find","err","否"],["find","eval","是"],["eval","empty","否"],["eval","hit","是"]];
+var STEPS=[
+  {title:"① 入口解析路径",body:"extractNestedProp 先把点分路径拆段、解析 arr[N] 下标；IsNull 与值过滤在这里分流。",sym:"ParseIndexedPath(path)",hot:["in","parse"],upto:1},
+  {title:"② 模式路径不存在 → 报错",body:"FindLeaf 沿 NestedProperties 找不到叶属性时返回错误 nested path ... ——这是模式定义层面的错误，不是空结果。",sym:"FindLeaf(segs, props) → err",hot:["find","err"],upto:3},
+  {title:"③ 路径存在但对象无此元素",body:"_exists 元数据位图里没有对应位置（vacuous 情形）：IsNull 走逐元素严格存在语义，结果是空位图，文档不匹配。",sym:"ExistsKey(relPath) → 空",hot:["eval","empty"],upto:5},
+  {title:"④ 有元素 → 读位置并回填",body:"值桶按 ValueKey(path,value) 命中 raw 位置，递归执行器求同元素命中后 MaskRootLeaf 回填 docID。",sym:"MaskRootLeaf(raw) → docID",hot:["eval","hit"],upto:6}
+];
+function el(tag,a,t){var e=document.createElementNS(NS,tag);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+function c(id){var n=NODES.filter(function(x){return x.id===id;})[0];return {x:n.x+n.w/2,y:n.y+n.h/2};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],upto=s.upto;
+  EDGES.forEach(function(e,i){
+    if(i+1>upto)return;
+    var a=c(e[0]),b=c(e[1]);var hot=s.hot.indexOf(e[1])>=0&&s.hot.indexOf(e[0])>=0;
+    svg.appendChild(el("line",{x1:a.x,y1:a.y+20,x2:b.x,y2:b.y-20,"class":"edge"+(hot?" hot":"")}));
+    if(e[2])svg.appendChild(el("text",{x:(a.x+b.x)/2+8,y:(a.y+b.y)/2,"class":"edge-lab "+(e[2]==="是"?"yes":"no")},e[2]));
+  });
+  NODES.forEach(function(n,i){
+    var g=el("g",{"class":n.cls+(s.hot.indexOf(n.id)>=0?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

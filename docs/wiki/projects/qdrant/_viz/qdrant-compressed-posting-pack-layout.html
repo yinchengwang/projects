@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>压缩倒排的打包布局</title>
+<!-- viz: project=qdrant feature=compressed-posting-list
+     source: lib/sparse/src/index/compressed_posting_list.rs#CompressedPostingChunk
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --raw:#f2d5cd;--packed:#c3e3d6;--weight:#b8dcce;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .box{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;margin-bottom:9px}
+  .hd{font-size:11px;font-weight:700;color:#123f39;margin-bottom:7px}
+  .cells{display:flex;gap:2px;flex-wrap:wrap}
+  .cell{border-radius:4px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:9.5px Consolas,monospace;min-width:42px;height:40px;border:1px solid #c9dcd6}
+  .cell.raw{background:var(--raw);color:#8a3a28}
+  .cell.idx{background:var(--packed);color:#1b3f39}
+  .cell.wt{background:var(--weight);color:#1b3f39}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .cell .sm{font-size:8px;color:#5d716e}
+  .desc{font-size:10.5px;color:#728182;margin-top:6px;line-height:1.6}
+  .explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px}
+  .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .body{font-size:11.5px;line-height:1.65}
+  .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+         padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>行号差分与权重量化的打包布局</h2>
+<div class="sub">同一个满块 128 个元素：行号从绝对 u32 压成几位差分，权重从 f32 量化成一字节。</div>
+
+<div class="box">
+  <div class="hd">原始 PostingElement：每元素 12 字节</div>
+  <div class="cells" id="raw"></div>
+  <div class="desc">record_id(u32) + weight(f32) + max_next_weight(f32)，普通表逐元素实存。</div>
+</div>
+<div class="box">
+  <div class="hd">压缩后：id_data 位包块 + CompressedPostingChunk 权重数组</div>
+  <div class="cells" id="packed"></div>
+  <div class="cells" id="weights" style="margin-top:4px"></div>
+  <div class="desc" id="meta"></div>
+</div>
+
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var IDS=[10000,10003,10009,10012,10020,10022,10031,10035];
+var WS =[0.42,0.71,0.15,0.88,0.33,0.55,0.09,0.67];
+var Q  =WS.map(function(w){return Math.round(w*255);});
+var STEPS=[
+  {title:"原始：行号存绝对值，每个 4 字节",
+   body:"普通 PostingList 的元素是 record_id + weight + max_next_weight。行号 10000、10003 这样的绝对值各占满 u32，而相邻差只有 3、6、3——大部分位都浪费了。",
+   sym:"PostingElementEx { record_id, weight, max_next_weight }",stage:0},
+  {title:"按块算位宽：以 initial-1 为基准差分",
+   body:"块首 initial=10000，基准 9999，差分是 1、4、10、13…。num_bits_strictly_sorted 算出这组递增序列只需 4 bit，压缩后 128 个元素只占 64 字节。",
+   sym:"bitpacker.num_bits_strictly_sorted(initial-1, &ids)",stage:1},
+  {title:"权重量化：min + diff256 映到 0–255",
+   body:"QuantizedU8 先扫权重得 min=0.09、max=0.88，diff256=(0.88-0.09)/255。每个权重 round((w-min)/diff256) 存成一字节；查询时 to_f32 还原近似值。",
+   sym:"QuantizedU8::from_f32(params, value)",stage:2},
+  {title:"块描述：initial + offset + [W; 128]",
+   body:"CompressedPostingChunk 只存块首行号、块字节在 id_data 里的起点、以及 128 个量化权重。块字节长度靠相邻 offset 之差算，最后一块用 id_data 长度减 offset。",
+   sym:"CompressedPostingChunk { initial, offset, weights }",stage:3}
+];
+var cur=0;
+function cell(t,s,cls){return '<div class="cell '+cls+(s?' hot':'')+'"><span>'+t+'</span><span class="sm">'+(s||'')+'</span></div>';}
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("raw").innerHTML=IDS.map(function(id,i){return cell(id,s.stage===0?'u32':'',"raw");}).join("");
+  document.getElementById("packed").innerHTML=(s.stage>=1?IDS.map(function(id,i){var d=i===0?id-9999:id-IDS[i-1];return cell(d,"4bit","idx");}).join(""):cell("未压缩","", "idx"));
+  document.getElementById("weights").innerHTML=(s.stage>=2?Q.map(function(v){return cell(v,"u8","wt");}).join(""):cell("未量化","", "wt"));
+  document.getElementById("meta").textContent=s.stage>=3?"initial=10000 · offset=0 · weights=[W; 128] · 块字节≈64B（原 512B）":"";
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={steps:STEPS,get:function(){return cur;},set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

@@ -153,6 +153,9 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 - **v2 新增**：[`f54-cardinality-estimation-strategy.md`](f54-cardinality-estimation-strategy.md) —— estimate_cardinality 的 min/exp/max 区间、向量校正与三段策略判定
 
 - **v2 新增**：[`f55-sparse-vector-representation.md`](f55-sparse-vector-representation.md) —— SparseVector 双列表示、唯一性校验、排序规范化与空间账
+- **v2 新增**：[`f56-posting-list.md`](f56-posting-list.md) —— PostingList 按词项装订倒排小表、record_id 有序与 max_next_weight 剪枝、InvertedIndex 词到点的映射
+- **v2 新增**：[`f57-search-context.md`](f57-search-context.md) —— SearchContext 按 ADVANCE_BATCH_SIZE 扫倒排、同一分数数组累加与 TopK 门槛筛选、单表单表与剪枝收尾
+- **v2 新增**：[`f58-compressed-posting-list.md`](f58-compressed-posting-list.md) —— CompressedPostingList 位打包差分编码与权重量化、分块按需解压边扫边累分
 
 ## 关键取舍
 

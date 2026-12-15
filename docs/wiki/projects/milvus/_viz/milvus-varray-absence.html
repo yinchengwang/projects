@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子向量缺失时总距的变化</title>
+<!-- viz: project=milvus feature=vector-array-query
+     source: internal/core/src/common/VectorArray.h#VectorArray
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55;--bad:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .rows{margin-bottom:10px}
+  .row{display:flex;gap:8px;align-items:center;margin-bottom:6px}
+  .row .key{width:96px;font-size:11px;color:#5d716e;font-family:Consolas,monospace}
+  .row .cells{display:flex;gap:3px}
+  .cell{width:34px;height:28px;border-radius:5px;display:flex;align-items:center;justify-content:center;font-size:9.5px;border:1px solid var(--line)}
+  .cell.valid{background:#d8ecdf;color:#173d37}
+  .cell.miss{background:#f8dfd7;color:#8a3a28;border-color:#e8bdb0}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700}
+  .score{margin-left:auto;font-size:11px;font-family:Consolas,monospace;color:#5d716e}
+  .score b{color:#123f39}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>子向量缺失时总距的变化</h2>
+<div class="sub">元素可空行只存有效向量，缺失位置靠位图标记；不同「空」状态在排序中地位不同。</div>
+<div class="rows" id="rows"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var DATA=[
+  {key:"R2 满行",cells:[1,1,1,1],phys:4,score:"S=0.92"},
+  {key:"R1 缺1",cells:[1,0,1,1],phys:3,score:"S=0.71"},
+  {key:"R3 空列表",cells:[],phys:0,score:"不命中"},
+  {key:"R4 全无效",cells:[0,0,0,0],phys:0,score:"保留父行"}
+];
+var STEPS=[
+  {row:1,title:"① 满行参与全部子段",body:"R2 四个子向量全部有效，physical_length_=4，四个子向量都参与逐段比对，汇总分数最高。",sym:"physical_length_ = length_"},
+  {row:2,title:"② 缺子向量不占负载",body:"R1 第 2 个位置无效，data_ 只紧凑存 3 个有效向量，位图 1011 标记缺失。参与比对的元素少，MAX_SIM 汇总分自然低于满行。",sym:"data_ 紧凑存有效向量；缺失只在 element_valid_data_ 里"},
+  {row:3,title:"③ 空列表不命中",body:"R3 的 physical_count=0、logical_count=0，负载为空。搜索时没有任何子向量参与比对，不会进入结果。",sym:"physical_count = 0 ⇒ 无候选"},
+  {row:4,title:"④ 全无效行保留父行位置",body:"R4 有逻辑长度但元素位图全 0，physical_length_=0。IsEmptyEmbListIndex 分支让它保留父行、结果偏移全 0，但没有有效向量可比对——这是「残缺向量排序靠后」在数据层的根因。",sym:"IsEmptyEmbListIndex() → offsets 全 0"}
+];
+var rows=document.getElementById("rows"),cur=0;
+function render(){
+  rows.innerHTML="";
+  DATA.forEach(function(r,i){
+    var d=document.createElement("div");d.className="row";
+    var k=document.createElement("span");k.className="key";k.textContent=r.key;d.appendChild(k);
+    var cs=document.createElement("span");cs.className="cells";
+    r.cells.forEach(function(v){var c=document.createElement("span");c.className="cell "+(v?"valid":"miss")+((i===STEPS[cur].row)?" hot":"");c.textContent=v?"vec":"缺";cs.appendChild(c);});
+    if(r.cells.length===0){var c=document.createElement("span");c.className="cell miss";c.textContent="∅";cs.appendChild(c);}
+    d.appendChild(cs);
+    var s=document.createElement("span");s.className="score";s.innerHTML="<b>"+r.score+"</b>";d.appendChild(s);
+    rows.appendChild(d);
+  });
+  var st=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+st.title+'</div><div class="body">'+st.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:DATA,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

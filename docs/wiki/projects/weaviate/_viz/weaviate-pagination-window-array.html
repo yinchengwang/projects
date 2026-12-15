@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分页窗口数组布局</title>
+<!-- viz: project=weaviate feature=limit-offset-candidate-pool
+     source: usecases/traverser/explorer.go#paginateResults
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--pool:#c3e3d6;--skip:#f0f4f2;--win:#f8dfd7;--tail:#e8e5e2;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:10px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.pool{background:var(--pool)}
+  .cell.skip{background:var(--skip);color:#a4b6b2}
+  .cell.win{background:var(--win);color:#8a3a28;font-weight:700;box-shadow:inset 0 0 0 2px #d0604f;z-index:2}
+  .cell.tail{background:var(--tail);color:#8f9f9b}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--accent);font-weight:700;z-index:3}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:12px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>结果数组的窗口切分</h2>
+<div class="sub">同一段候选数组，在不同 <code>offset</code>/<code>limit</code> 下切出的窗口不同；窗口外的数据引擎算了却不返回。</div>
+
+<div class="row">
+  <div class="lbl">candidates[] —— 分片深取回的候选（按分数排序）</div>
+  <div class="strip" id="cands"></div>
+</div>
+<div class="row">
+  <div class="lbl">window[] —— 用户实际拿到的那一段</div>
+  <div class="strip" id="win"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>offset+limit</code> 决定引擎至少要算出前多少个候选；窗口之外的候选是 boost / MMR / hybrid 重排的工作集，不是浪费。</div>
+
+<script>
+var C = ["r0","r1","r2","r3","r4","r5","r6","r7","r8","r9","r10","r11","r12","r13"];
+var STEPS = [
+  {title:"① 第一页：offset=0, limit=4",body:"从第 0 条起切 4 条，窗口就是数组前缀。深取 12 条时，后 8 条是给重排与下一页预留的候选，本页不返回。",sym:"paginateResults(res, 0, 4) → res[0:4]",off:0,len:4,hot:[]},
+  {title:"② 第二页：offset=4, limit=4",body:"offset 跳过前 4 条，窗口右移到 [4,8)。注意引擎仍要算出前 8 条——只取 4 条是拿不到第二页的。",sym:"end = offset + limit; res[offset:end]",off:4,len:4,hot:[3,4]},
+  {title:"③ offset 越界：offset=14",body:"offset >= len(res) 时 paginateResults 返回空切片，存储层 getOffsetLimit 返回 (0,0)。深翻页翻过尾不会用负下标去切片。",sym:"if offset >= len(res) → []search.Result{}",off:14,len:4,hot:[13]},
+  {title:"④ limit<=0：无上界",body:"limit 非正表示不设上限，窗口从 offset 一直延伸到数组末尾。这也说明 limit=0 并不是“返回 0 条”。",sym:"if limit <= 0 → res[offset:]",off:6,len:8,hot:[6,13]}
+];
+function strip(el,items){el.innerHTML=items.map(function(x){return '<div class="cell '+x.cls+'" title="'+x.t+'">'+x.t+'</div>';}).join("");}
+var cur=0;
+function render(){
+  var s=STEPS[cur], cands=[], win=[];
+  for(var i=0;i<C.length;i++){
+    var cls="cell pool";
+    if(i>=s.off && i<s.off+s.len) cls="cell win";
+    else if(i>=s.off+s.len) cls="cell tail";
+    if(s.hot.indexOf(i)>=0) cls+=" hot";
+    cands.push({t:C[i],cls:cls});
+    win.push(i>=s.off && i<s.off+s.len ? {t:C[i],cls:"cell win"} : {t:"·",cls:"cell skip"});
+  }
+  strip(document.getElementById("cands"),cands);
+  strip(document.getElementById("win"),win);
+  document.getElementById("bar").innerHTML="<span>candidates = 14</span><span>·</span><span>offset = "+s.off+"</span><span>·</span><span>limit = "+s.len+"</span><span>·</span><span>返回 = "+Math.min(s.len,Math.max(0,C.length-s.off))+" 条</span>";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

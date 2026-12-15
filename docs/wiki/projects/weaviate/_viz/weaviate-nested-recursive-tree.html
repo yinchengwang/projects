@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>嵌套递归规划树</title>
+<!-- viz: project=weaviate feature=nested-object-search
+     source: adapters/repos/db/inverted/searcher_nested_plan_recursive.go#buildPlan
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--cur:#176b55;--hit:#c8705c;--done:#9aa8a5}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.6}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:10.5px;fill:#173d37}
+  .box .sub{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>嵌套查询的递归规划树</h2>
+<div class="sub">外层先拆路径与同元素分组，内层递归求值，最后 MaskRootLeaf 回填外层对象。</div>
+<svg id="tree" viewBox="0 0 720 400"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">规划节点只由 <code>recPlanBuilder.buildPlan</code> 构造；<code>recOrNode</code>/<code>recNotNode</code> 目前仅单测验证，生产 planner 未产出。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("tree"),cur=0;
+var NODES=[
+  {id:"root",x:360,y:36,w:186,h:44,t:"WhereFilter: AND",s:"propValuePair root"},
+  {id:"grp",x:360,y:116,w:186,h:44,t:"isWithinRootSubtree",s:"AND 组 · prop=addresses"},
+  {id:"city",x:158,y:202,w:170,h:44,t:"leaf: city=Berlin",s:"isNested · relPath=city"},
+  {id:"post",x:544,y:202,w:170,h:44,t:"leaf: postcode=10115",s:"isNested · relPath=postcode"},
+  {id:"plan",x:360,y:286,w:186,h:44,t:"recGroupNode",s:"lca=addresses · here=[city,post]"},
+  {id:"mask",x:360,y:356,w:186,h:38,t:"MaskRootLeaf → docID",s:"回填外层对象"}
+];
+var EDGES=[["root","grp"],["grp","city"],["grp","post"],["grp","plan"],["plan","mask"]];
+var STEPS=[
+  {title:"① 外层：先拆点分路径与同根分组",body:"extractNestedProp 把 addresses.city 与 addresses.postcode 解析成两个 isNested 叶子；同一根属性下的条件被包进 isWithinRootSubtree 的 AND 组，准备按位置求同元素命中。",sym:"ParseIndexedPath(path) + FindLeaf(segs, props)",hot:["root","grp"]},
+  {title:"② 内层：递归规划器生成计划节点",body:"recPlanBuilder.buildPlan 把组节点编成 recGroupNode，lca 指向 addresses 这一层；naturalLCA 找最近公共祖先，groupNeedsIdxLoop 决定 arr[N] 循环边界。",sym:"buildPlan(children, scope) → recGroupNode",hot:["grp","plan"]},
+  {title:"③ 叶子读回位置位图并求同元素命中",body:"每个叶子用 ValueKey(path,value) 读回 (root|leaf|docID) 位置位图；执行器用 AndAllMaskLeaf / CrossLeafCopresenceAll 做同元素 AND，保证两个条件落在同一个地址元素里。",sym:"AndAllMaskLeaf(posCity, posPost) → rootDoc",hot:["city","post"]},
+  {title:"④ 回填：MaskRootLeaf 只剩 docID",body:"执行结果经 MaskRootLeaf 清零 root 与 leaf 位，得到纯 docID 位图；外层对象只关心哪些文档命中，不展开每个元素——这就是“先内层命中、再回填外层”的第二遍。",sym:"MaskRootLeaf(raw) → docBitmap → AllowList",hot:["mask","plan"]}
+];
+function el(tag,a,t){var e=document.createElementNS(NS,tag);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;return e;}
+function center(id){var n=NODES.filter(function(x){return x.id===id;})[0];return {x:n.x+n.w/2,y:n.y+n.h/2};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  EDGES.forEach(function(p){var a=center(p[0]),b=center(p[1]);svg.appendChild(el("line",{x1:a.x,y1:a.y+22,x2:b.x,y2:b.y-22,"class":"edge"+(s.hot.indexOf(p[1])>=0&&s.hot.indexOf(p[0])>=0?" hot":"")}));});
+  NODES.forEach(function(n){var g=el("g",{"class":"box"+(s.hot.indexOf(n.id)>=0?" cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+19,"text-anchor":"middle"},n.t));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+35,"text-anchor":"middle","class":"sub"},n.s));svg.appendChild(g);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
