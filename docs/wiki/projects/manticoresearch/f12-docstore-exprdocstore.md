@@ -95,12 +95,12 @@ docstore 文件由三部分组成：头部、块表、块数据区。头部依�
 
 ## 一次操作里数据怎么变
 
-以 `SELECT stored_body FROM t WHERE title='hello' LIMIT 10` 且 `stored_body` 是 stored 字段为例：
+以一条 `SELECT` 查询为例：表 `t` 有 stored 文本字段 body，查询条件是 title='hello'，返回 10 行：
 
-1. **建索引期**：`SetupDocstoreFields` 按 schema 建字段表，`AddDoc(RowID, Doc)` 把原文写进 `.spds`，块按 RowID 顺序追加。
+1. **建索引期**：`SetupDocstoreFields` 按 schema 建字段表，`AddDoc` 把原文写进 `.spds`，块按 RowID 顺序追加。
 2. **检索期**：`title='hello'` 走倒排，得到 10 条结果的 RowID；docstore 完全不参与。
-3. **装会话**：`SetupPostlimitExprs` 给 `stored_body` 对应的 `Expr_GetStored_T<true>` 发 `SPH_EXPR_SET_DOCSTORE_DOCID`，记下当前 docstore 与 session id。
-4. **排序后输出**：sorter 为每条结果求值 `StringEval` → `GetBlob` → `GetDoc`：`FindBlock` 二分定位块，小块路径查 LRU 缓存或解压，逐行扫到目标 RowID，只把 `stored_body` 字段填进结果。
+3. **装会话**：`SetupPostlimitExprs` 给 body 字段对应的 `Expr_GetStored_T<true>` 发 `SPH_EXPR_SET_DOCSTORE_DOCID`，记下当前 docstore 与 session id。
+4. **排序后输出**：sorter 为每条结果求值 `StringEval` → `GetBlob` → `GetDoc`：`FindBlock` 二分定位块，小块路径查 LRU 缓存或解压，逐行扫到目标 RowID，只把 body 字段填进结果。
 5. **返回**：10 行原文被填进结果集，未被请求的其他 stored 字段一概不取。
 
 把这五步按「谁持有键」再读一遍会更清楚：建索引期键是 RowID（文档在表内的物理行号），它随写入分配、随合并重排；查询期 WHERE 命中的是 docid，排序后 sorter 里每条 match 同时带着 docid 与 RowID；postlimit 表达式用 docid 回取（因为此时 RowID 尚未最终确定），最终阶段用 RowID 回取（此时行已经定稿）。docstore 文件本身只认 RowID，所以 `Expr_GetStored_T<true>` 的 `GetDocID` 拿到 docid 后，还要靠索引的 docid→RowID 映射才能落到块表——这一步属于索引层，不在 docstore 文件里。**「docid 是逻辑身份、RowID 是物理位置」这条区分，是理解两条取回路径为何并存的关键。** 一个边界情形也值得记：多表聚合的结果里，同名的 stored 字段可能来自不同 chunk，`CreateFieldRemap` 把文件字段序号映射到**该文件自己的**结果字段位置，而 `DocstoreSession_c` 的 session id 决定用哪个 reader 与缓存——两层合起来保证「A 表的 body 不会被 B 表的 body 串走」。
@@ -127,7 +127,7 @@ docstore 文件由三部分组成：头部、块表、块数据区。头部依�
 - **以为所有字段都会自动 stored，其实只有 `IsFieldStored` / `IsAttrStored` 为真的字段才进 docstore**：默认字段不存。
 - **以为随机取文档要扫全文件，其实 `FindBlock` 二分定位块、块表给出偏移**：取回时间与文档总数无关。
 - **以为每次取回都读盘，其实解压块进 `BlockCache_c`（LRU）**：同块多次取回命中缓存。
-- **以为 `stored_body` 这类字段在 WHERE 阶段就被取出，其实它在 sorter 求值时才取**：`UsesDocstore()` 为真就是把取回推迟到求值。
+- **以为 body 这类 stored 字段在 WHERE 阶段就被取出，其实它在 sorter 求值时才取**：`UsesDocstore()` 为真就是把取回推迟到求值。
 - **以为缺失字段会报错，其实 `GetFieldId` 返回 -1 后 `GetBlob` 直接返回空**：结果里那一列是空值。
 - **以为 KNN span 条目会单独创建 docstore，其实 `CollectDocstoreFields` 只在已有 stored 条目时才追加它**：没有原文可指时 span 没有意义。
 - **以为 `Docstore_i::GetDoc` 按 docid 定位，其实它按 RowID**：按 docid 的转换由 `Expr_GetStored_T<true>` 的 `GetDocID` 完成。

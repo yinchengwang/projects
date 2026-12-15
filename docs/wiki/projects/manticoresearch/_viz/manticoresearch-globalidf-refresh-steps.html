@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全局 IDF 刷新作业的逐步推进</title>
+<!-- viz: project=manticoresearch feature=global-idf-background-task
+     source: src/taskglobalidf.cpp#RotateGlobalIdf
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+        --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.chk{background:var(--head)}.seg.open{background:var(--slot)}.seg.cmp{background:var(--data)}.seg.idle{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px;font-size:12px;line-height:1.75}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>RotateGlobalIdf 刷新作业的五步推进</h2>
+<div class="sub">橙色格子标出当前完成的一步。作业串行执行；读文件在锁外完成，写锁内只做一次指针交换。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div><div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+ {title:"起点：投递后台作业",body:"RotateGlobalIdf 调 Threads::StartJob 投递一个 lambda，自身立即返回。触发方不等待刷新完成。",sym:"Threads::StartJob( [] { ... } )",hot:null,n:0},
+ {title:"第 1 步：拿串行锁",body:"static Threads::Coro::Mutex_c tSerializer 加 ScopedMutex_t，保证同一时刻只有一个刷新作业在读 IDF 文件。",sym:"Threads::Coro::ScopedMutex_t tLock { tSerializer }",hot:"lock",n:1},
+ {title:"第 2 步：收集所有表的 IDF 路径",body:"遍历 g_pLocalIndexes->GetHash()，把每张表非空的 m_sGlobalIDFPath 收进 dFiles；PublishSystemInfo 打点。",sym:"if ( pIndex && !pIndex->m_sGlobalIDFPath.IsEmpty() ) dFiles.Add(...)",hot:"collect",n:2},
+ {title:"第 3 步：清理旧路径并逐个预读",body:"UpdateGlobalIDFs 先 DeleteUnlistedIn 卸载不再列出的路径，再对每个路径 PrereadGlobalIDF：不存在就 Load，mtime 变了就 Reload。",sym:"sph::UpdateGlobalIDFs( dFiles )",hot:"update",n:3},
+ {title:"第 4 步：写锁下替换，查询无锁取用",body:"ReloadGlobalIDF 在锁外把新对象完整读好，写锁下一次性替换哈希表条目；查询线程拿 IDFerRefPtr_c，不受影响。",sym:"*ppGlobalIDF = std::exchange( pGlobalIDF, nullptr )",hot:"swap",n:4}
+];
+var SEGS=[
+ {key:"lock",cls:"chk",label:"拿串行锁",num:"tSerializer"},
+ {key:"collect",cls:"open",label:"收集路径",num:"GetHash()"},
+ {key:"update",cls:"cmp",label:"清理+预读",num:"UpdateGlobalIDFs"},
+ {key:"swap",cls:"data",label:"替换缓存",num:"WriteLock + exchange"}
+];
+var idx=0;
+function render(){var s=STEPS[idx],h="";
+ for(var i=0;i<SEGS.length;i++){var g=SEGS[i],on=i<s.n,hot=s.hot===g.key?" hot":"",cls=on?g.cls:"idle";
+  h+='<div class="seg '+cls+hot+'"><span class="lbl">'+(on?g.label:"未开始")+'</span><span class="num">'+(on?g.num:"—")+'</span></div>';}
+ document.getElementById("track").innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div>'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=String(idx+1);document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx===STEPS.length-1;
+ var d="";for(var i=0;i<STEPS.length;i++)d+='<div class="dot '+(i<idx?"done":(i===idx?"cur":""))+'"></div>';document.getElementById("dots").innerHTML=d;}
+var timer=null;function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;render();}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;render();}};
+document.getElementById("reset").onclick=function(){stop();idx=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(idx>=STEPS.length-1){idx=0;render();}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return;}idx++;render();},1500);};
+document.getElementById("total").textContent=String(STEPS.length);render();window.__viz={steps:STEPS,go:function(i){idx=i;render();}};
+</script>
+</body>
+</html>
