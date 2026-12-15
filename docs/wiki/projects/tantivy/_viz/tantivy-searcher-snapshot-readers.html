@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Searcher 持有多个 SegmentReader 的快照</title>
+<!-- viz: project=tantivy feature=searcher-snapshot
+     source: src/core/searcher.rs#Searcher
+     kind: graph-relate
+     steps: 5 -->
+<style>
+  :root{--ink:#1f2d33;--muted:#6d8288;--line:#dce8e6;--bg:#fff;--paper:#f5faf8;--cur:#19715c;--hit:#bf6c50;--gold:#a8813d}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;align-items:flex-start}
+  .box{border:1.5px solid var(--line);border-radius:9px;padding:9px 11px;background:var(--paper);transition:.2s}
+  .box .title{font-size:11.5px;font-weight:700;color:#244a44;margin-bottom:5px}
+  .box .title .k{font:9.5px Consolas,monospace;color:var(--muted);font-weight:400;margin-left:6px}
+  .box.hot{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe6;background:#eaf8f1}
+  .box.dim{opacity:.45}
+  .list{font:10.5px Consolas,monospace;color:var(--ink);display:flex;flex-direction:column;gap:3px}
+  .list span{background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 6px}
+  .list span.hit{border-color:var(--hit);background:#fae9e1}
+  .list span.hot{border-color:var(--cur);background:#eaf8f1}
+  .arrow{color:#9bb2ae;font-size:12px;align-self:center}
+  .arrow.hot{color:var(--cur);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#19715c;border-color:#19715c;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一份 Searcher 快照持有什么</h2>
+<div class="sub">绿色=当前解释的引用关系；Searcher 只持读端列表与代身份，不持任何写锁，因此读写可以并行。</div>
+<div class="canvas" id="canvas"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"Arc<SearcherInner> 只是一次浅克隆",b:"Searcher 结构体只有 inner 一个字段。IndexReader::searcher() 每次 load 当前 Arc、clone 一份再包成 Searcher，只递增引用计数，不打开文件或复制段数据。",s:"inner: Arc<SearcherInner>"},
+ {t:"快照持有段读端列表",b:"SearcherInner 里的 segment_readers 是打开段时构造的只读视图：倒排、位置、fast field、fieldnorm、alive bitset 全部固定。搜索热路径因此可以完全无锁。",s:"segment_readers: Vec<SegmentReader>"},
+ {t:"store 读端与段读端一一对应",b:"store_readers 单独持有，下标与 segment_readers 对齐，便于按段配置 LRU 块缓存并跨段汇总统计。doc(DocAddress) 用 segment_ord 同时定位两张表。",s:"store_readers[segment_ord].get(doc_id)"},
+ {t:"SearcherGeneration 冻结代身份",b:"generation 记录 generation_id 与 (SegmentId → DeleteOpstamp) 映射。SearcherInner::new 断言它与真实段读端集合一致；Warmer 靠它判断哪些派生产物需要刷新或回收。",s:"SearcherGeneration::from_segment_readers(..)"},
+ {t:"老快照不会被 GC 删除",b:"只要还有 Searcher 存活，它引用的段文件就保留；reload 只换 ArcSwap 指针，老 Arc 随查询结束才归零。删文件由 GC 在锁内算出存活集合后才执行。",s:"ArcSwap.store(new); GC: live_files from inventory"}
+];
+var canvas=document.getElementById("canvas");
+function box(id,title,k,items){var d=document.createElement("div");d.className="box";d.id="box-"+id;d.innerHTML='<div class="title">'+title+'<span class="k">'+k+'</span></div>';var l=document.createElement("div");l.className="list";items.forEach(function(it,i){var s=document.createElement("span");s.id="item-"+id+"-"+i;s.textContent=it;l.appendChild(s)});d.appendChild(l);return d}
+function arr(id){var a=document.createElement("span");a.className="arrow";a.id="arr-"+id;a.textContent="→";return a}
+canvas.appendChild(box("searcher","Searcher","Arc<SearcherInner>",["inner: Arc"]));
+canvas.appendChild(arr("a1"));
+canvas.appendChild(box("inner","SearcherInner","（快照内容）",["schema: Schema","index: Index","segment_readers: Vec","store_readers: Vec","generation: TrackedObject"]));
+canvas.appendChild(arr("a2"));
+canvas.appendChild(box("segs","段读端列表","Vec<SegmentReader>",["seg A · postings/fast/alive","seg B · postings/fast/alive"]));
+canvas.appendChild(box("stores","store 读端","Vec<StoreReader>",["store A · LRU blocks","store B · LRU blocks"]));
+canvas.appendChild(box("gen","SearcherGeneration","代身份",["generation_id: 0","{A→op1, B→op2}"]));
+var cur=0;
+function draw(){
+ var s=STEPS[cur];
+ document.querySelectorAll(".box").forEach(function(b){b.classList.remove("hot","dim")});
+ if(cur===0){document.getElementById("box-searcher").classList.add("hot")}
+ else if(cur===1){document.getElementById("box-inner").classList.add("hot");["stores","gen"].forEach(function(id){document.getElementById("box-"+id).classList.add("dim")})}
+ else if(cur===2){document.getElementById("box-inner").classList.add("hot");document.getElementById("box-stores").classList.add("hot")}
+ else if(cur===3){document.getElementById("box-gen").classList.add("hot");document.getElementById("box-segs").classList.add("hot")}
+ else {["segs","stores","gen"].forEach(function(id){document.getElementById("box-"+id).classList.add("hot")})}
+ ["a1","a2"].forEach(function(id){document.getElementById("arr-"+id).className="arrow"+(cur>=1?" hot":"")});
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

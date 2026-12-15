@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>validate 到 coerce 的强转调用链</title>
+<!-- viz: project=typesense feature=schema-coerce-dirty-values
+     source: src/index.cpp#validate_index_in_memory
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--back:#c8705c;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:10.5px;fill:#173d37;font-weight:600}
+  .actor.dim{opacity:.34}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg-lab{font-size:9.5px;fill:#456863}
+  .msg-lab.back{fill:var(--back)}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}
+  .num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(23,107,85,.055)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>脏值强转的调用时序：校验器如何逐字段调 coerce_*</h2>
+<div class="sub">每种目标类型走各自的 coerce 函数；强转原地改写 document，成功后的值才进分词与各类索引。</div>
+<svg id="seq" viewBox="0 0 820 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ACTORS=[{id:"api",x:70,label:"core_api"},{id:"coll",x:250,label:"Collection"},{id:"val",x:430,label:"validate_index"},{id:"coerce",x:610,label:"coerce_*"},{id:"doc",x:770,label:"document"}];
+var MSGS=[
+  {from:"api",to:"coll",y:96,label:"dirty_values 参数",sym:"parse_dirty_values_option(param)"},
+  {from:"coll",to:"val",y:148,label:"index_record + 策略",sym:"validate_and_preprocess → validate_index_in_memory"},
+  {from:"val",to:"coerce",y:200,label:"按 field.type 分派",sym:"coerce_string / coerce_int32_t / coerce_float …"},
+  {from:"coerce",to:"doc",y:252,label:"原地改写值",sym:"item = std::atof(...); document.erase(field)"},
+  {from:"doc",to:"val",y:304,label:"返回 200 或 400",sym:"Option<uint32_t>",back:true},
+  {from:"val",to:"coll",y:356,label:"通过才写索引",sym:"index_field_in_memory"}
+];
+var STEPS=[
+  {m:0,title:"① 解析策略参数",body:"core_api 取出 dirty_values 字符串，parse_dirty_values_option 用 magic_enum 转成四档枚举；空串时按是否开启推断选 REJECT 或 COERCE_OR_REJECT。",sym:"magic_enum::enum_cast<DIRTY_VALUES>(...)"},
+  {m:1,title:"② 带策略进入校验",body:"batch_memory_index 在分片线程调 validate_and_preprocess，对每条非 DELETE 记录调 validate_index_in_memory，传入 schema 与 dirty_values。",sym:"validate_index_in_memory(doc, seq_id, ..., dirty_values)"},
+  {m:2,title:"③ 按目标类型分派到 coerce_*",body:"遍历 search_schema，字符串走 coerce_string、INT32 走 coerce_int32_t、FLOAT 走 coerce_float……每种类型一个函数，数组字段再逐元素分派。",sym:"coerce_* 接收 field、document、iterator 与 array_ele_erased 引用"},
+  {m:3,title:"④ 原地改写文档",body:"coerce_* 接收 nlohmann::json& 引用：\"19.9\"→19.9、true→1、\"123\"→123；DROP 策略下 optional 字段被 document.erase 抹掉。",sym:"item = std::atof(item.get<std::string>().c_str())"},
+  {m:4,title:"⑤ 返回成功或错误",body:"每个 coerce 返回 Option<uint32_t>：200 表示字段合规，400 表示拒绝（非 optional 字段脏值或无法强转）。错误会让整条 index_record 索引失败。",sym:"index_rec.index_failure(validation_op.code(), ...)"},
+  {m:5,title:"⑥ 通过校验才写索引",body:"强转后的 doc 进入 index_field_in_memory：字符串进 ART、数字进 num_tree、地理点进 geo 索引——它们看到的都是改写后的值，而非原始提交值。",sym:"index->index_field_in_memory(f, iter_batch)"}
+];
+var svg=document.getElementById("seq"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function xOf(id){for(var i=0;i<ACTORS.length;i++)if(ACTORS[i].id===id)return ACTORS[i].x;return 0;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var defs=el("defs",{});
+  var m1=el("marker",{id:"arrow",viewBox:"0 0 10 10",refX:"9",refY:"5",markerWidth:"6",markerHeight:"6",orient:"auto-start-reverse"});
+  m1.appendChild(el("path",{d:"M0,0 L10,5 L0,10 z",fill:"#8aa8a2"}));defs.appendChild(m1);
+  var m2=el("marker",{id:"arrow-back",viewBox:"0 0 10 10",refX:"9",refY:"5",markerWidth:"6",markerHeight:"6",orient:"auto-start-reverse"});
+  m2.appendChild(el("path",{d:"M0,0 L10,5 L0,10 z",fill:"#c8705c"}));defs.appendChild(m2);svg.appendChild(defs);
+  var focus=MSGS[cur].y;
+  svg.appendChild(el("rect",{x:20,y:focus-22,width:790,height:44,"class":"focus-band"}));
+  ACTORS.forEach(function(a){svg.appendChild(el("line",{x1:a.x,y1:60,x2:a.x,y2:385,"class":"life"}));});
+  ACTORS.forEach(function(a){var g=el("g",{"class":"actor"});g.appendChild(el("rect",{x:a.x-52,y:26,width:104,height:28}));g.appendChild(el("text",{x:a.x,y:44,"text-anchor":"middle"},a.label));svg.appendChild(g);});
+  MSGS.forEach(function(m,i){var x1=xOf(m.from),x2=xOf(m.to),hot=i===cur;
+    var p=el("line",{x1:x1,y1:m.y,x2:x2,y2:m.y,"class":"msg"+(m.back?" back":"")+(hot?" hot":"")});svg.appendChild(p);
+    var mid=(x1+x2)/2;
+    var nb=el("circle",{cx:mid,cy:m.y,r:9,"class":"num-bg"+(hot?" hot":"")});svg.appendChild(nb);
+    svg.appendChild(el("text",{x:mid,y:m.y+3,"text-anchor":"middle","class":"num"},String(i+1)));
+    var lab=el("text",{x:mid,y:m.y-13,"text-anchor":"middle","class":"msg-lab"+(m.back?" back":"")},m.label);svg.appendChild(lab);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

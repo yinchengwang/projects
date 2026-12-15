@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>数值索引过程 step machine</title>
+<!-- viz: project=typesense feature=index-field-dispatch
+     source: include/index.h#iterate_and_index_numerical_field
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:8px;min-height:96px;display:flex;gap:6px;align-items:flex-start;flex-wrap:wrap}
+  .ent{border:1px solid #a8c4be;border-radius:6px;background:var(--slot);padding:6px 9px;font:10.5px/1.5 Consolas,monospace;color:#2c4a44}
+  .ent b{color:#14513f}
+  .ent.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#7a2f22}
+  .ent.hot b{color:#7a2f22}
+  .ctrlwrap{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls{display:flex;gap:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>iterate_and_index_numerical_field：数值索引逐条写入</h2>
+<div class="sub">每步扫描批次里的一条记录，把值的 int64 编码与 seq_id 作为一个条目插进 num_tree。</div>
+<div class="track" id="track"></div>
+<div class="ctrlwrap">
+ <div class="controls">
+   <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+   <button type="button" id="reset">重来</button>
+ </div>
+ <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+ {title:"起点：num_tree 为空",body:"数值树按字段建立，此刻还没有任何条目。遍历骨架准备扫描批次里的每条 index_record。",sym:"auto num_tree = numerical_index.at(afield.name)",entries:[],hot:-1},
+ {title:"第 1 条：整数按原值插入",body:"INT32 字段的记录取 get<int32_t>() 得到 100，直接 num_tree->insert(100, seq_id=3)。整数本身就是可比较的 int64。",sym:"num_tree->insert(value, seq_id)",entries:[["100","seq 3"]],hot:0},
+ {title:"第 2 条：浮点先编码成保序整数",body:"FLOAT 字段的记录取 get<float>() 得到 19.9，先用 float_to_in64_t 编成保序 int64 再插入，范围比较才能走同一套整数逻辑。",sym:"int64_t value = float_to_in64_t(fvalue)",entries:[["100","seq 3"],["19.9→int64","seq 5"]],hot:1},
+ {title:"第 3 条：数组字段每个元素都插一条",body:"数值数组字段对数组里每个元素分别插入，于是同一个 seq_id 在树里对应多个 value——这正是数组范围过滤的实现方式。",sym:"for(arr_i) num_tree->insert(arr[arr_i], seq_id)",entries:[["100","seq 3"],["19.9→int64","seq 5"],["7","seq 8"],["42","seq 8"]],hot:3},
+ {title:"收尾：跳过失败记录，树可查范围",body:"遍历骨架跳过 indexed 失败、缺字段或 index=false 的记录；写入抛异常时只把当前记录标记 400。树里的条目支持按值区间取 seq_id。",sym:"record.index_failure(400, e.what())",entries:[["100","seq 3"],["19.9→int64","seq 5"],["7","seq 8"],["42","seq 8"]],hot:-1}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){var s=STEPS[index];
+  track.innerHTML=s.entries.length?s.entries.map(function(e,i){return '<div class="ent'+(i===s.hot?" hot":"")+'"><b>'+e[0]+"</b> → "+e[1]+"</div>";}).join(""):'<div class="ent" style="background:var(--free)">（树为空）</div>';
+  explain.innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":i===index?"cur":"")+'"></div>';}).join("");}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>

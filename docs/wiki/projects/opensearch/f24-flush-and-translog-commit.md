@@ -16,14 +16,14 @@ refs:
   - path: server/src/main/java/org/opensearch/index/engine/FlushFailedEngineException.java
     symbols: [FlushFailedEngineException]
   - path: server/src/main/java/org/opensearch/index/shard/IndexShard.java
-    symbols: [IndexShard, flush, getFlushLock, maybeFlush]
+    symbols: [IndexShard, flush, flushStats, flushOnIdle]
 ---
 
 # Flush 与 translog 提交：把内存状态固化成提交点，再回收旧日志
 
 ## 先讲个场景
 
-一批写请求进来，数据已经进了内存 buffer，也记进了 translog，但磁盘上的 Lucene 提交点还停在半小时前。此时如果进程崩溃，恢复时要从旧的提交点开始，把半小时的 translog 一条条重放——日志越大，恢复越慢。flush 就是来解决这件事的：它让 Lucene 把当前内存里的段写成一个新的提交点，同时把"哪些 seqno 已经进了这个提交点"记进 commit userData，然后把 translog 轮转到新一代，删掉不再被引用的旧日志。做完之后，磁盘上的索引状态追上了内存，translog 只剩提交点之后的那点增量，重启恢复的代价被压到最小。这一页按源码走一遍 flush 从拿锁、判条件、轮转日志、写提交点到删旧文件的完整步骤，看清 flush 前后 translog 与段的关系，以及中途失败时怎么回滚。
+一批写请求进来，数据已经进了内存 buffer，也记进了 translog，但磁盘上的 Lucene 提交点还停在半小时前。此时如果进程崩溃，恢复时要从旧的提交点开始，把半小时的 translog 一条条重放——日志越大，恢复越慢，运维能明显感觉到重启后分片迟迟不能服务。flush 就是来解决这件事的：它让 Lucene 把当前内存里的段写成一个新的提交点，同时把"哪些 seqno 已经进了这个提交点"记进 commit userData，然后把 translog 轮转到新一代，删掉不再被引用的旧日志。做完之后，磁盘上的索引状态追上了内存，translog 只剩提交点之后的那点增量，重启恢复的代价被压到最小。这一页按源码走一遍 flush 从拿锁、判条件、轮转日志、写提交点到删旧文件的完整步骤，看清 flush 前后 translog 与段的关系，以及中途失败时怎么回滚——这些步骤的顺序不是随意排的，理解它才能判断哪些失败是"恢复慢一点"、哪些是"引擎直接废掉"。
 
 <figure class="wiki-viz" data-viz="os-flush-commit-steps" data-kind="step-machine" data-title="一次 flush 从提交到删日志的步骤"></figure>
 
@@ -58,6 +58,14 @@ commit userData 是 flush 与恢复之间的契约。`TRANSLOG_UUID_KEY` 把提�
 ### 失败时的状态
 
 `rollGeneration` 用 `try/catch` 包住"冻旧文件 + 开新文件"：任何异常都 `tragedy.setTragicException(e)` 并 `closeOnTragicEvent(e)`，把引擎置成悲剧状态。`trimUnreferencedReaders` 若删除过程中异常，也设为悲剧事件。`flush` 外层把普通异常包成 `FlushFailedEngineException` 并 `maybeFailEngine("flush", ex)`。三处失败处理各有分工：文件操作本身失败要关闭引擎，业务条件不满足（如挂起恢复）抛异常拒绝 flush，而具体异常类型让调用方知道是 flush 失败而非写入失败。
+
+### 提交检查点文件
+
+轮转时 `copyCheckpointTo(location.resolve(getCommitCheckpointFileName(current.getGeneration())))` 把活检查点拷成一代一份的"提交检查点"。它与活检查点 `translog.ckp` 的区别在于：活检查点随每次 sync 前进，而提交检查点冻结在轮转那一刻，专门供某个提交点引用。`recoverFromFiles` 恢复时读的就是这些冻结副本——它保证即使之后日志继续追加、检查点继续推进，属于旧提交点的恢复边界仍然固定不变。这是"提交点与日志边界对齐"在文件层面的落实。
+
+### 安全提交与删除边界
+
+`CombinedDeletionPolicy` 把 Lucene 提交与 translog 删除绑在同一个 local checkpoint 上。`onCommit` 在每次提交时记录新的提交点，`indexOfKeptCommits` 算出哪些旧提交仍需保留（safe commit 之前的不能删），`updateRetentionPolicy` 把"安全提交的 checkpoint"传给 `TranslogDeletionPolicy.setLocalCheckpointOfSafeCommit`。后者据此算出 `getMinGenerationForSeqNo`——小于这个(seqno 对应代)的 translog 才能删。这样"哪些段文件能删"与"哪些日志能删"由同一个水位线决定，不会出现"段已提交但日志先被删掉"的空洞。
 
 <figure class="wiki-viz" data-viz="os-flush-commit-state" data-kind="state-diff" data-title="flush 前后 translog 与段的关系"></figure>
 
@@ -107,6 +115,10 @@ flush 的 `finally` 释放 `flushLock`；锁外还有一步 `pruneDeletedTombsto
 
 此刻磁盘状态：提交点 `segments_9` + translog-13（含 1201 之后的操作）。崩溃恢复时从 `segments_9` 出发，读 `LOCAL_CHECKPOINT=1200`，只重放 translog-13 里 seqno > 1200 的少量操作——恢复时间与未提交增量成正比，而不是与全天写入量成正比。这就是 flush 的价值。
 
+再走一遍"不需要 flush"的对照。若这次调用时 `hasUncommittedChanges=false`（上次 flush 后没有新写入）、`force=false`、未达周期阈值、提交的 checkpoint 也不陈旧，四个条件全不成立。flush 拿完锁、收尾批次后判断一圈，什么也不做就释放 `flushLock` 返回。没有轮转、没有写提交点、没有删文件——所以对一个空闲索引频繁调 flush 几乎零成本，源码把它设计成"带条件的固化"而非"无条件重刷"。
+
+再走一遍"checkpoint 陈旧单独触发"的场景。假设内存里没有新文档，但最近一批写入的 local checkpoint 已从 900 推到 1100，而提交点 `segments_8` 的 userData 仍记着 900。此时 `getProcessedLocalCheckpoint() > 900` 成立，即使前三个条件都不满足，flush 也会执行——目的不是固化新数据（没有），而是把提交点里的 checkpoint 水位更新到 1100。这样下次恢复不必从 900 开始多放 200 条已经在索引里的操作。源码注释明确把这个条件单独列出，理由是"陈旧的 checkpoint 信息会拖慢未来恢复"。
+
 换一个失败场景：`writer.commit()` 抛 IOException。异常被包成 `FlushFailedEngineException`，`maybeFailEngine("flush", ex)` 可能让引擎失败。此时 translog-12 已经被冻成 reader、translog-13 已开——但提交点还是旧的 `segments_8`。恢复时会从 `segments_8` 出发，重放 translog-12 和 translog-13 里的所有操作——数据不丢，只是恢复变慢。这正是"先轮转再提交"的安全性：提交失败只会让恢复范围变大，不会让已确认的写丢失。
 
 ## 关键取舍
@@ -134,6 +146,10 @@ flush 的 `finally` 释放 `flushLock`；锁外还有一步 `pruneDeletedTombsto
 - **以为删除旧 translog 是"提交后无条件删"**：不是。删除由 `TranslogDeletionPolicy` 算出的 `getMinReferencedGen()` 决定，仍被提交点或保留策略引用的代不会被删。
 
 - **以为 flush 失败一定让引擎失败**：不一定。`maybeFailEngine("flush", ex)` 才决定是否失败；参数错、状态不允许这类异常不会走到这里，只有提交过程中的 IO 失败才会。
+
+- **以为提交检查点就是活检查点**：不是。轮转时 `copyCheckpointTo` 把活检查点冻结成一代一份的提交检查点，供特定提交点引用；活检查点随每次 sync 前进。恢复用的是冻结副本，保证边界稳定。
+
+- **以为 checkpoint 陈旧不会触发 flush**：会。即使没有未提交文档，只要当前 checkpoint 大于提交点里记的值，第四个条件就成立，flush 会专门把水位更新进去——这是为了加快未来恢复，不是为了固化新数据。
 
 ## 源码落点
 

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>字段分派的分层</title>
+<!-- viz: project=typesense feature=index-field-dispatch
+     source: src/index.cpp#index_field_in_memory
+     kind: arch-layers
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}.arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>index_field_in_memory 到各子索引的调用分层</h2>
+<div class="sub">点任一模块看职责边界：字段谓词决定目标索引，同一次写入可以落到多层。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows"><span class="up">↑ 调用向下层展开</span><span class="down">↓ 数据写入各层子索引</span></div>
+<div class="detail" id="detail"><div class="title">点击任一方块</div><div class="body">分层图展示一条文档如何按字段类型散落到不同数据结构。</div></div>
+<script>
+var LAYERS=[
+ {tag:"L0",name:"批次调度",desc:"按字段 enqueue 并行任务",boxes:[
+   {id:"batch",label:"batch_memory_index",sm:"found_fields → 每字段一任务",title:"批次调度",body:"主线程收集本批出现的所有字段名，为每个字段 enqueue 一个 index_field_in_memory 任务，等 cv_process 通知所有字段完成。",sym:"index->thread_pool->enqueue([&](){ index_field_in_memory(f, iter_batch); })"}]},
+ {tag:"L1",name:"字段分派",desc:"按 field 谓词选写入路径",boxes:[
+   {id:"id",label:"id 字段",sm:"seq_ids->upsert",title:"id 特例",body:"只把 seq_id 注册进有效集合，不建任何词项；update 复用已有 seq_id 直接跳过。",sym:"seq_ids->upsert(record.seq_id)"},
+   {id:"str",label:"string / facet",sm:"is_string() || non_string_facet",title:"字符串路径",body:"字符串字段与非地理点 facet 字段走 ART 路径，攒 token_to_doc_offsets 后批量 art_inserts。",sym:"non_string_facet_field = afield.facet && !afield.is_geopoint()"},
+   {id:"num",label:"数值 / geo",sm:"iterate_and_index_numerical_field",title:"数值路径",body:"非字符串字段按类型调公共遍历骨架，在 lambda 里写 num_tree / geo_index / geo_array_index。",sym:"iterate_and_index_numerical_field(iter_batch, afield, func)"}]},
+ {tag:"L2",name:"子索引容器",desc:"每字段按类型占用若干容器",boxes:[
+   {id:"art",label:"search_index",sm:"art_tree* 词项树",title:"ART 词项索引",body:"token -> art_document(seq_id, points, offsets)；facet 变体写 faceted_name()。",sym:"art_inserts(t, key, key_len, max_score, documents)"},
+   {id:"nt",label:"numerical_index",sm:"num_tree_t* 有序树",title:"数值索引",body:"int32/int64/float/bool/数值数组的值编码成 int64 与 seq_id 一起 insert。",sym:"num_tree->insert(value, seq_id)"},
+   {id:"geo",label:"geopoint_index",sm:"term -> vector<seq_id>",title:"地理索引",body:"S2RegionTermIndexer 把点展开成 term，数组点另外写 geo_array_index。",sym:"(*geo_index)[term].push_back(seq_id)"}]},
+ {tag:"L3",name:"叠加路径",desc:"同一字段再写排序/中缀",boxes:[
+   {id:"sort",label:"sort_index / str_sort_index",sm:"is_num_sortable / is_str_sortable",title:"排序叠加",body:"可排序数值字段再写 sort_index，字符串字段写 adi_tree；与 L2 路径叠加执行。",sym:"doc_to_score->emplace(seq_id, value)"},
+   {id:"infix",label:"facet_index_v3 / infix_index",sm:"facet hash / 中缀 token",title:"facet 与中缀",body:"facet hash 按 seq_id%4 分片写，infix token 按 hash%4 分片写。",sym:"facet_index_v3[name][seq_id % ARRAY_FACET_DIM]"}]}
+];
+var layers=document.getElementById("layers"),detail=document.getElementById("detail"),cur="";
+function render(sel){layers.innerHTML="";LAYERS.forEach(function(L,li){
+  var d=document.createElement("div");d.className="layer L"+li;
+  d.innerHTML='<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+"</span></div>";
+  var bx=document.createElement("div");bx.className="boxes";
+  L.boxes.forEach(function(b){var e=document.createElement("div");e.className="bx"+(sel===b.id?" hot":"");
+    e.innerHTML=b.label+'<span class="sm">'+b.sm+"</span>";
+    e.addEventListener("click",function(){sel=b.id;render(sel);});bx.appendChild(e);});
+  d.appendChild(bx);layers.appendChild(d);});
+  var b=null;LAYERS.forEach(function(L){L.boxes.forEach(function(x){if(x.id===sel)b=x;});});
+  detail.innerHTML=b?'<div class="title">'+b.title+"</div>"+'<div class="body">'+b.body+"</div>"+'<div class="sym">'+b.sym+"</div>":'<div class="title">点击任一方块</div>';
+}
+render();
+window.__viz={layers:LAYERS,select:function(id){render(id);},get:function(){return cur;}};
+</script>
+</body>
+</html>

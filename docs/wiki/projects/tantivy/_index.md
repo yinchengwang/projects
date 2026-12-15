@@ -80,6 +80,10 @@ Rust 全文检索库：把文档集建成「一组不可变段 + FST 词典 + �
 
 - **v2 新增**：[`f14-query-parser-ast.md`](f14-query-parser-ast.md) —— QueryParser 语法树：两级 AST 降级、AND/OR 优先级与错误早于 scorer
 
+- **v2 新增**：[`f15-more-like-this-terms.md`](f15-more-like-this-terms.md) —— MoreLikeThis：stored 字段抽词、tf·idf 小顶堆与布尔查询复用
+
+- **v2 新增**：[`f16-searcher-snapshot.md`](f16-searcher-snapshot.md) —— Searcher 快照：ArcSwap 换代、一次 Weight 跨段共享与 GC 引用跟踪
+
 ## 关键取舍
 
 **源码事实：** ARCHITECTURE.md 的「by no means a port of Lucene」「Search should be O(1) in memory」「handle these updates in large batches」「The relevance score implemented in the tantivy is not configurable」；`src/indexer/log_merge_policy.rs` 的 `DEFAULT_DEL_DOCS_RATIO_BEFORE_MERGE = 1.0f32` 与「for backward compatibility」自述；`src/postings/compression/mod.rs` 的 `COMPRESSION_BLOCK_SIZE = BitPacker4x::BLOCK_LEN`；`src/fieldnorm/code.rs` 的 `FIELD_NORMS_TABLE` 末项 `2_013_265_944` 与「(This function is not injective)」；`src/indexer/index_writer.rs` 的 `PIPELINE_MAX_SIZE_IN_DOCS = 10_000` 与 `MEMORY_BUDGET_NUM_BYTES_MIN` 的 15 倍余量推导；`src/termdict/mod.rs` 的 `// TODO in the future this should become an enum of supported dictionaries`；`src/tokenizer/tokenizer_manager.rs` 的「The stemmer does not lowercase」。

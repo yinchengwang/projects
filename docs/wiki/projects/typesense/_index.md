@@ -113,6 +113,10 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 
 - **v2 新增**：[`f13-score-results-proximity.md`](f13-score-results-proximity.md) —— score_results 的位置与邻近度：窗口扫描、分数位打包与 scores[3] 三路合成
 
+- **v2 新增**：[`f14-schema-coerce-dirty-values.md`](f14-schema-coerce-dirty-values.md) —— schema 推断与脏值强转：首值定类型的 auto 判定树、六类 coerce 强转链与四档 dirty_values 取舍
+
+- **v2 新增**：[`f15-index-field-dispatch.md`](f15-index-field-dispatch.md) —— 索引写入的字段分派：按字段类型散落到 ART/num_tree/geo/facet/sort，seq_id 串联各子索引
+
 ## 关键取舍
 
 **源码事实：** 全仓没有 BM25 与 tf-idf（grep 零命中），相关性完全由 `Match::get_match_score` 的位打包整数表达，输出不可度量、只能比较。**源码事实：** 所有主结构在内存，`Index` 没有任何序列化入口，重启靠从 RocksDB 重放原始文档重建索引。**源码事实：** `Store` 默认 `disable_wal = true`，主库的持久化顺序由 braft 日志保证；RocksDB 自带的 `get_updates_since` 复制路径在头文件里存在但主流程不用。**源码事实：** 写入是三级异步的：`ReplicationState::write` 只提交日志、`on_apply` 只入队、`BatchedIndexer` 才真正建索引，客户端拿到 200 时文档还不可检索。**源码事实：** 索引的物理布局全部手工管理（`calloc`/`malloc`/`realloc` + `abort()`），包括 ART 节点、倒排块、压缩数组缓冲；没有 RAII 容器包装，也没有内存池。

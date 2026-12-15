@@ -97,6 +97,10 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 
 - **v2 新增**：[`f23-refresh-policy.md`](f23-refresh-policy.md) —— RefreshPolicy：NONE/IMMEDIATE/WAIT_UNTIL 三种策略的分支、可见性与等待时序（深页）
 
+- **v2 新增**：[`f24-flush-and-translog-commit.md`](f24-flush-and-translog-commit.md) —— Flush 与 translog 提交：四条件触发、先轮转后提交、写提交点与回收旧日志
+
+- **v2 新增**：[`f25-flush-trigger-conditions.md`](f25-flush-trigger-conditions.md) —— Flush 触发条件：大小阈值、空闲、周期间隔与合并后标志四条自动路径
+
 ## 关键取舍
 
 **源码事实：** `MergePolicyProvider` 的 `INDEX_MERGE_ENABLED`；`OpenSearchConcurrentMergeScheduler.maybeStall` 直接 `return true` 并把限流责任交给 `InternalEngine`；`InternalEngine` 的注释「it is intentional that we never refresh both internal / external together」；`Publication.onPossibleCommitFailure` 的「non-failed nodes do not form a quorum」；`PersistedClusterStateService` 用裸 Lucene 索引存元数据（`TYPE_FIELD_NAME` / `DATA_FIELD_NAME` / `GLOBAL_TYPE_NAME` / `INDEX_TYPE_NAME`）；`ShardsBatchGatewayAllocator` 的 `DEFAULT_SHARD_BATCH_SIZE = 2000`；`TieredMergePolicyProvider.DEFAULT_FLOOR_SEGMENT` 是 16MB 并注明对齐 Lucene PR 14189。

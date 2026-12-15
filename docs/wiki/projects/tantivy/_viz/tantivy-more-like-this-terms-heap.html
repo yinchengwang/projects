@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>候选 term 按得分排序的小顶堆</title>
+<!-- viz: project=tantivy feature=more-like-this-terms
+     source: src/query/more_like_this/more_like_this.rs#create_score_term
+     kind: collection-state
+     steps: 6 -->
+<style>
+  :root{--ink:#1f2d33;--muted:#6d8288;--line:#dce8e6;--bg:#fff;--paper:#f5faf8;--cur:#19715c;--hit:#bf6c50;--gold:#b08b46}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .layout{display:flex;gap:14px;flex-wrap:wrap;justify-content:center}
+  .col{min-width:200px}
+  .col h3{font-size:11.5px;color:var(--muted);margin:0 0 6px;font-weight:600}
+  .cand{display:flex;flex-direction:column;gap:4px}
+  .item{border:1.5px solid var(--line);border-radius:6px;padding:5px 8px;background:var(--paper);font:11px Consolas,monospace;display:flex;justify-content:space-between;min-width:190px;transition:.2s}
+  .item .sc{color:var(--muted)}
+  .item.hot{border-color:var(--cur);background:#eaf8f1}
+  .item.hit{border-color:var(--hit);background:#fae9e1;color:#8a3a28}
+  .item.top{border-color:var(--gold);background:#fdf6e8}
+  .heap{display:flex;flex-direction:column;align-items:center;gap:5px}
+  .heap .slot{border:1.5px solid var(--line);border-radius:7px;padding:6px 10px;background:var(--paper);font:11px Consolas,monospace;min-width:160px;text-align:center;transition:.2s}
+  .heap .slot.active{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe6;background:#eaf8f1}
+  .heap .slot.least{border-color:var(--hit);background:#fae9e1}
+  .heap .slot .label{font:9.5px "Microsoft YaHei",sans-serif;color:var(--muted);display:block}
+  .heap .rowslots{display:flex;gap:5px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#19715c;border-color:#19715c;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>BinaryHeap&lt;Reverse&lt;ScoreTerm&gt;&gt;：只留最高分的 K 个</h2>
+<div class="sub">堆顶（红色）永远是当前最低分；新词的分数高于堆顶时才会替换它，于是长文档的众多低频词不会淹没高价值特征词。</div>
+<div class="layout">
+  <div class="col"><h3>候选 term（按进入顺序）</h3><div class="cand" id="cand"></div></div>
+  <div class="col"><h3>小顶堆内容（堆顶在上）</h3><div class="heap" id="heap"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var CANDS=[
+ {t:"the",s:1.2},{t:"man",s:3.1},{t:"sea",s:4.5},{t:"sailing",s:6.2},{t:"bike",s:2.3},{t:"rare_word",s:8.0}
+];
+var STEPS=[
+ {t:"候选逐个打分",b:"每个通过过滤的 term 先算 score = term_frequency × idf。这里用 6 个候选做演示，真实代码里它们的顺序来自 HashMap 的遍历顺序。",s:"score = term_frequency as f32 * idf",heap:[],cand:6},
+ {t:"前三个直接入堆",b:"max_query_terms 设为 3；堆未满时候选直接 push。Reverse 把 BinaryHeap 变成小顶堆，堆顶是 the(1.2)。",s:"score_terms.push(Reverse(ScoreTerm::new(...)))",heap:[0,1,2],top:0},
+ {t:"高分词替换堆顶",b:"sailing(6.2) 进入时堆已满，取堆顶 the(1.2) 比较：6.2 > 1.2，于是 peek_mut() 替换。低频词被淘汰，堆里留下 man/sea/sailing。",s:"if least_score < score { peek_mut().0 = ScoreTerm::new(...) }",heap:[1,2,3],top:1},
+ {t:"低于堆顶则丢弃",b:"bike(2.3) 进入时堆顶是 man(3.1)：2.3 < 3.1，不替换。候选被丢弃，堆保持原样——这是「只留 top-K」的关键判定。",s:"least 3.1 >= candidate 2.3 → skip",heap:[1,2,3],top:1,reject:4},
+ {t:"稀有词后来居上",b:"rare_word(8.0) 的 idf 很高，即使它最后才出现，也因分数高于堆顶而替换 man。top-K 与候选顺序无关，只看分数。",s:"least 3.1 < 8.0 → replace",heap:[2,3,5],top:2},
+ {t:"转成降序序列交给 create_query",b:"堆被消费成 Vec<ScoreTerm>，create_query 再按得分降序排序：rare_word / sailing / sea。最高分作 best_score，每条 term 的相对得分决定 BoostQuery 的 boost。",s:"score_terms.sort_by(|a,b| b.cmp(a))",heap:[5,3,2],final:1}
+];
+var cand=document.getElementById("cand"),heap=document.getElementById("heap");
+CANDS.forEach(function(c,i){var d=document.createElement("div");d.className="item";d.id="cand"+i;d.innerHTML='<span>'+c.t+'</span><span class="sc">score '+c.s.toFixed(1)+'</span>';cand.appendChild(d)});
+function heapRow(items,top,activeIdx,label){
+ var row=document.createElement("div");row.className="rowslots";
+ items.forEach(function(idx,j){
+  var d=document.createElement("div");
+  var cls="slot"+(top===idx&&idx!==undefined?" least":"")+(idx===activeIdx?" active":"");
+  d.className=cls;
+  var c=CANDS[idx];
+  d.innerHTML='<span class="label">'+(j===0?"堆顶":j===1?"左孩子":"右孩子")+'</span>'+c.t+' · '+c.s.toFixed(1);
+  row.appendChild(d);
+ });
+ return row;
+}
+var cur=0;
+function draw(){
+ var s=STEPS[cur];
+ CANDS.forEach(function(_,i){
+  var d=document.getElementById("cand"+i),cls="item";
+  if(s.cand&&i<s.cand)cls+=" hot";
+  if(s.reject===i)cls+=" hit";
+  d.className=cls;
+ });
+ heap.innerHTML="";
+ if(s.heap.length){
+  heap.appendChild(heapRow(s.heap.slice(0,2),s.top,s.final===1?5:undefined));
+  if(s.heap.length>2)heap.appendChild(heapRow([s.heap[2]],null,s.final===1?2:undefined));
+ }else{
+  var empty=document.createElement("div");empty.className="slot";empty.textContent="（空）";heap.appendChild(empty);
+ }
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={candidates:CANDS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

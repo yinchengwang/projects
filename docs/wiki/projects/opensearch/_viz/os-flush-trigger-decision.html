@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两个触发条件的判定细节</title>
+<!-- viz: project=opensearch feature=flush-trigger-conditions
+     source: server/src/main/java/org/opensearch/index/translog/InternalTranslogManager.java#shouldPeriodicallyFlush
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}.box.ok{fill:#e3f1ea;stroke:var(--acc);stroke-width:2}.box.dim{opacity:.4}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.s{font-size:8.5px;fill:#5d716e}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.tag{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>大小阈值的判定分支</h2>
+<div class="sub">超过 512MB 不直接 flush——还要二次确认"新提交指向更后代"，否则会无限循环。</div>
+<svg id="s" viewBox="0 0 720 400"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">绿色 = 触发 flush，红色 = 拒绝/不触发。<b>二次确认让"达到阈值就做"的机制做完必然翻转</b>，这是阈值型设计的关键。</div>
+<script>
+var NODES=[
+ {id:"start",t:"shouldPeriodicallyFlush()",s:"引擎层入口",x:250,y:14,w:220,h:40,g:0},
+ {id:"flags",t:"快捷条件",s:"大合并标志/远端段字节",x:250,y:78,w:220,h:40,g:1},
+ {id:"size",t:"sizeInBytesByMinGen 与阈值比",s:"从最小引用代累加",x:250,y:142,w:220,h:44,g:2},
+ {id:"confirm",t:"二次确认",s:"新代更靠后 或 ckpt==max",x:250,y:212,w:220,h:44,g:3},
+ {id:"no",t:"返回 false，不 flush",s:"低于阈值",x:20,y:212,w:190,h:44,g:2},
+ {id:"yes",t:"返回 true，触发 flush",s:"条件成立",x:510,y:212,w:190,h:44,g:3},
+ {id:"loop",t:"防止无限 flush",s:"flush 后条件必须翻转",x:250,y:300,w:220,h:44,g:4}
+];
+var EDGES=[
+ {a:"start",b:"flags",g:0,d:""},{a:"flags",b:"size",g:0,d:"快捷均未命中"},
+ {a:"size",b:"no",g:2,d:"低于阈值"},{a:"size",b:"confirm",g:2,d:"超过阈值"},
+ {a:"confirm",b:"yes",g:3,d:"成立"},{a:"confirm",b:"no",g:3,d:"不成立"},
+ {a:"yes",b:"loop",g:4,d:""}
+];
+var STEPS=[
+ {node:"flags",title:"先看快捷条件",body:"shouldPeriodicallyFlush() 开头检查 shouldPeriodicallyFlushAfterBigMerge（大合并后置位）与 shouldFlushOnUncommittedSegmentBytes（远端段字节）。任一为真直接返回 true，不必走大小计算。",sym:"if (shouldPeriodicallyFlushAfterBigMerge.get()) return true"},
+ {node:"size",title:"按最小引用代算大小",body:"从上次提交 checkpoint+1 找最小未引用 seqno，再找到对应最小引用代，sizeInBytesByMinGen 从这一代起累加文件字节数。比它更小的代都能删，不计入——统计的是真正无法靠提交释放的日志。",sym:"sizeInBytesByMinGen(minReferencedTranslogGeneration) < flushThreshold"},
+ {node:"no",title:"低于阈值不触发",body:"大小没超过阈值就返回 false。这是高吞吐索引的大部分状态——translog 在缓慢增长但还没到 512MB，不做任何提交。",sym:"return false"},
+ {node:"confirm",title:"超过阈值还要二次确认",body:"超过阈值不直接 flush，而要判断 minReferencedTranslogGeneration < translogGenerationOfNewCommit（新提交指向更后代，能腾出旧日志）或 processedCheckpoint == maxSeqNo（新提交必然指向新代）。",sym:"minRefGen < newCommitGen || processedCheckpoint == maxSeqNo"},
+ {node:"loop",title:"防止无限循环",body:"源码用大段注释解释：flush 后未提交大小不一定降到阈值以下；只有新提交指向更后代这个变化能保证条件翻转，否则会无限 flush。空 translog 55 字节、阈值下界设为 56 字节也是同一条原则。",sym:"阈值型机制必须能自我失效"}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+ if(Math.abs(dx)>=Math.abs(dy)){var x1=dx>=0?a.x+a.w:a.x,x2=dx>=0?b.x:b.x+b.w;return"M"+x1+","+(a.y+a.h/2)+" L"+x2+","+(b.y+b.h/2)}
+ return"M"+(a.x+a.w/2)+","+(dy>=0?a.y+a.h:a.y)+" L"+(b.x+b.w/2)+","+(dy>=0?b.y:b.y+b.h)}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ EDGES.forEach(function(e){var a=byId(e.a),b=byId(e.b);svg.appendChild(el("path",{d:geom(a,b),"class":"edge"}))});
+ NODES.forEach(function(n){var active=n.id===STEPS[cur].node,cls="box"+(n.id==="yes"||n.id==="loop"?" ok":"")+(active?" hot":"");
+  svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5,"class":cls}));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+17,"class":"lab","text-anchor":"middle"},n.t));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+33,"class":"lab s","text-anchor":"middle"},n.s))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="note" style="margin-top:6px;font-family:Consolas,monospace">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

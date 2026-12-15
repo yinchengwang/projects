@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>自动 flush 与写入的交错</title>
+<!-- viz: project=opensearch feature=flush-trigger-conditions
+     source: server/src/main/java/org/opensearch/index/shard/IndexShard.java#AsyncShardFlushTask
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.bar{fill:#9fc7b8;stroke:var(--acc);stroke-width:1}.bar.hot{fill:#f0b6a8;stroke:var(--hot)}.bar.blue{fill:#adc6ea;stroke:var(--blue)}
+.bar.dim{opacity:.35}.rowlab{font-size:10.5px;fill:#2c4a44}.tick{stroke:var(--line);stroke-width:1}
+.axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>自动 flush 与写入的时间线</h2>
+<div class="sub">四条触发路径在不同时刻介入：写入不解散，flush 插空进行，周期任务用 CAS 防止重叠。</div>
+<svg id="g" viewBox="0 0 720 340"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">绿色 = 写入，红色 = 大小阈值触发的 flush，蓝色 = 周期任务。<b>周期任务若发现已有 flush/roll 在跑（CAS 失败）就跳过这一轮</b>。</div>
+<script>
+var ROWS=[
+ {label:"写入",bars:[{s:0,e:3,c:"g"},{s:3.2,e:6,c:"g"},{s:6.2,e:8.4,c:"g"},{s:8.6,e:10,c:"g"}]},
+ {label:"大小阈值",bars:[{s:6,e:6.6,c:"hot"}]},
+ {label:"周期间隔",bars:[{s:3.1,e:3.5,c:"blue"},{s:8.5,e:8.9,c:"blue"}]},
+ {label:"空闲 flush",bars:[{s:9.6,e:10,c:"blue"}]}
+];
+var STEPS=[
+ {title:"持续写入",body:"写入几乎不间断，translog 线性增长。引擎每次写后检查 shouldPeriodicallyFlush；未到阈值就不打断写入。",sym:"写入路径：index → translog.add → maybeFlush"},
+ {title:"周期任务插入",body:"AsyncShardFlushTask 按 index.periodic_flush_interval 定时跑。runInternal 用 flushOrRollRunning.compareAndSet(false,true) 拿执行权，若已有 flush 在跑就跳过本轮。",sym:"if (flushOrRollRunning.compareAndSet(false, true)) { flush(...) }"},
+ {title:"大小阈值触发",body:"translog 超过 512MB 且二次确认通过后，写入路径触发一次 flush。这次 flush 轮转日志、写提交点、回收旧日志，日志大小回落到低位。",sym:"shouldPeriodicallyFlush() == true → flush()"},
+ {title:"空闲兜底",body:"写入停下来后，IndexingMemoryController 发现超过 inactiveTimeNS，调 flushOnIdle；active 从 true 翻 false 那一次才扔任务。若内层四条件不成立，flush 空转返回。",sym:"flushOnIdle(inactiveTimeNS) → FLUSH 线程池"}
+];
+var X0=110,Y0=30,W=570,RH=64,MAXT=10;
+var svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function X(t){return X0+t/MAXT*W}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ for(var t=0;t<=MAXT;t+=2){svg.appendChild(el("line",{x1:X(t),y1:Y0-6,x2:X(t),y2:Y0+ROWS.length*RH,"class":"tick"}));svg.appendChild(el("text",{x:X(t),y:Y0-12,"class":"axis-lab","text-anchor":"middle"},t+"s"))}
+ ROWS.forEach(function(r,ri){var y=Y0+ri*RH;svg.appendChild(el("text",{x:12,y:y+22,"class":"rowlab"},r.label));
+  r.bars.forEach(function(b){var dim=(cur===1&&b.c!=="blue")||(cur===2&&b.c!=="hot")||(cur===3&&ri!==3)||(cur===0&&ri!==0);
+   svg.appendChild(el("rect",{x:X(b.s),y:y+6,width:Math.max(6,X(b.e)-X(b.s)),height:30,rx:4,"class":"bar "+(b.c==="hot"?"hot":b.c==="blue"?"blue":"")+(dim?" dim":"")}))})});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

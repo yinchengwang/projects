@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次 search 从 Searcher 到各段 scorer 的调用</title>
+<!-- viz: project=tantivy feature=searcher-snapshot
+     source: src/core/searcher.rs#search_with_executor
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1f2d33;--muted:#6d8288;--line:#dce8e6;--bg:#fff;--paper:#f5faf8;--cur:#19715c;--hit:#bf6c50}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .lanes{display:flex;justify-content:space-around;border-bottom:1.5px solid var(--line);padding-bottom:7px;margin-bottom:4px}
+  .lane{font:11px Consolas,monospace;color:#244a44;text-align:center;min-width:100px}
+  .lane .role{font:9.5px "Microsoft YaHei",sans-serif;color:var(--muted);display:block}
+  .seq{position:relative;min-height:300px}
+  .msg{display:flex;align-items:center;gap:7px;margin:6px 0;font:10.5px Consolas,monospace;transition:.2s;opacity:.32}
+  .msg.active{opacity:1}.msg.active .label{color:var(--cur);font-weight:700}
+  .label{background:var(--paper);border:1px solid var(--line);border-radius:5px;padding:4px 7px;color:var(--ink)}
+  .msg.active .label{border-color:var(--cur);box-shadow:0 0 0 2px #d7efe6}
+  .line{flex:1;height:1.5px;background:var(--line);min-width:14px}
+  .msg.active .line{background:var(--cur);height:2px}
+  .ret{color:var(--hit)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#19715c;border-color:#19715c;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>search_with_executor 的调用时序</h2>
+<div class="sub">先造一次 Weight（跨段共享全局统计），再按段扇出 collect_segment，最后合并 fruits；任务完成顺序不影响结果顺序。</div>
+<div class="lanes">
+ <div class="lane">调用方<span class="role">Caller</span></div>
+ <div class="lane">Searcher<span class="role">快照</span></div>
+ <div class="lane">Query/Weight<span class="role">配方</span></div>
+ <div class="lane">Executor<span class="role">扇出</span></div>
+ <div class="lane">段收集器<span class="role">每段 scorer</span></div>
+</div>
+<div class="seq" id="seq"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var MSGS=[
+ {from:"Caller",to:"Searcher",label:"search(query, collector)"},
+ {from:"Searcher",to:"Query/Weight",label:"query.weight(enable_scoring)"},
+ {from:"Searcher",to:"Executor",label:"map(|(ord, seg)| collect_segment)"},
+ {from:"Executor",to:"段收集器",label:"seg A / seg B 并行 scorer"},
+ {from:"段收集器",to:"Executor",label:"(idx, fruit) 经 channel 回传"},
+ {from:"Searcher",to:"Caller",label:"merge_fruits(fruits)"}
+];
+var STEPS=[
+ {t:"转调带统计源的入口",b:"search 转调 search_with_statistics_provider(query, collector, self)；后者按 collector.requires_scoring() 决定 EnableScoring 是否携带统计源，再取 index.search_executor()。",s:"self.search_with_statistics_provider(query, collector, self)"},
+ {t:"先造 Weight，一次跨段共享",b:"query.weight(enable_scoring) 只调用一次。BM25 的 idf 通过 Searcher::doc_freq 遍历全部段累加后缓存进 Weight，段级 scorer 直接用它，不重复算全局统计。",s:"let weight = query.weight(enable_scoring)?"},
+ {t:"check_schema 提前拒绝不兼容收集器",b:"collector.check_schema(self.schema())? 在扇出前校验；失败即返回，不会在段级跑到一半才失败。随后把 (segment_ord, segment_reader) 枚举交给 Executor.map。",s:"collector.check_schema(self.schema())?"},
+ {t:"按段扇出，每段独立建 scorer",b:"单线程分支顺序 for 循环；线程池分支用 rayon scope.spawn 并行。每段在自己的 SegmentCollector 里建 scorer、推进命中，互不共享可变状态——段不可变让这变得安全。",s:"collector.collect_segment(weight.as_ref(), ord, seg)"},
+ {t:"结果按下标归位",b:"线程池分支用 crossbeam channel 以 (idx, fruit) 回传，主调方填进 result_placeholders[idx]；因此返回顺序与段顺序一致，不受线程完成先后影响。",s:"result_placeholders[pos] = Some(fruit)"},
+ {t:"merge_fruits 合成最终结果",b:"TopDocs 把每段 Top-K 归并成全局 Top-K，Count 只求和。段级结果与最终结果的分离，让并行前置工作与确定性收口同时成立。",s:"collector.merge_fruits(fruits)"}
+];
+var seq=document.getElementById("seq");
+MSGS.forEach(function(m,i){var d=document.createElement("div");d.className="msg";d.id="msg"+i;d.innerHTML='<span class="label">'+m.from+'</span><span class="line"></span><span>'+m.label+'</span><span class="line"></span><span class="label">'+m.to+'</span>';seq.appendChild(d)});
+var cur=0;
+function draw(){
+ MSGS.forEach(function(_,i){document.getElementById("msg"+i).className="msg"+(i<=cur?" active":"")});
+ document.getElementById("explain").innerHTML='<div class="t">'+STEPS[cur].t+'</div><div class="b">'+STEPS[cur].b+'</div><div class="s">'+STEPS[cur].s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={messages:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

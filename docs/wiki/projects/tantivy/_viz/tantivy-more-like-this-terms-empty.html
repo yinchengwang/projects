@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>样本文档无可用 term 时的空查询分支</title>
+<!-- viz: project=tantivy feature=more-like-this-terms
+     source: src/query/more_like_this/more_like_this.rs#retrieve_terms_from_doc_fields
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1f2d33;--muted:#6d8288;--line:#dce8e6;--bg:#fff;--paper:#f5faf8;--cur:#19715c;--hit:#b9563e;--gold:#a8813d}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .chart{display:flex;flex-direction:column;align-items:center;gap:5px}
+  .row{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}
+  .node{border:1.5px solid var(--line);border-radius:8px;padding:7px 10px;background:var(--paper);min-width:108px;text-align:center;font-size:11px;transition:.2s}
+  .node .k{font:9.5px Consolas,monospace;color:var(--muted);display:block}
+  .node.decide{border-radius:5px;border-color:var(--gold);background:#fdf6e8}
+  .node.err{border-color:var(--hit);background:#fae9e1;color:#8a3a28}
+  .node.ok{border-color:var(--cur);background:#eaf8f1}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe6;background:#edf8f3}
+  .node.hit{border-color:var(--hit);box-shadow:0 0 0 3px #f6e0d7;background:#fae9e1}
+  .arr{color:#9bb2ae;font-size:13px}.arr.hot{color:var(--cur);font-weight:700}.arr.hit{color:var(--hit);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#19715c;border-color:#19715c;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>三种「空」如何产生不同结果</h2>
+<div class="sub">红色=显式报错；橙色=静默退化成零命中；绿色=正常查询。配置错误与数据现实在错误可见性上截然不同。</div>
+<div class="chart" id="chart"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"in",k:"入口",v:"weight(searcher)",cls:""},
+ {id:"searcher",k:"判定1",v:"有 Searcher?",cls:"decide"},
+ {id:"nosearch",k:"报错",v:"requires a searcher",cls:"err"},
+ {id:"fields",k:"判定2",v:"字段值为空?",cls:"decide"},
+ {id:"nofields",k:"报错",v:"empty field values",cls:"err"},
+ {id:"terms",k:"判定3",v:"term 全被过滤?",cls:"decide"},
+ {id:"emptyq",k:"静默",v:"空 BooleanQuery",cls:"hit"},
+ {id:"query",k:"正常",v:"Should BooleanQuery",cls:"ok"}
+];
+var STEPS=[
+ {t:"没有 Searcher 直接拒绝",b:"weight 第一步取 enable_scoring.searcher()，取不到就返回 InvalidArgument(\"MoreLikeThisQuery requires a searcher.\")。抽词依赖 stored fields 与 doc_freq，禁用 scoring 时无法工作。",s:"searcher().ok_or_else(|| InvalidArgument(..))?",path:["in","searcher","nosearch"],branch:"hit"},
+ {t:"字段列表为空报配置错误",b:"retrieve_terms_from_doc_fields 检查 field_to_values.is_empty()，为真时返回 InvalidArgument(\"Cannot create more like this query on empty field values...\")——这通常意味着样本字段没有 STORED。",s:"if field_to_values.is_empty() { return Err(..) }",path:["in","searcher","fields","nofields"],branch:"hit"},
+ {t:"所有 term 被过滤则静默空查询",b:"字段非空但所有词都过不了 min_term_frequency / doc_freq 门槛时，create_score_term 返回空 Vec。create_query 造出没有子句的 BooleanQuery，minimum_number_should_match = 0，匹配零文档。",s:"BooleanQuery::from(vec![]) → 零命中",path:["in","searcher","fields","terms","emptyq"],branch:"warn"},
+ {t:"正常路径：留下候选 term",b:"至少一条 term 通过过滤后，create_query 把每条包成 BoostQuery 的 TermQuery，以 Occur::Should 组进 BooleanQuery；只有 Should 时 minimum_number_should_match 默认为 1。",s:"BooleanQuery::from(vec![(Should, BoostQuery(..))])",path:["in","searcher","fields","terms","query"],branch:"hot"},
+ {t:"执行阶段不再区分",b:"对 Searcher 而言，空布尔查询与正常布尔查询都是普通 Query；前者没有子句可贡献命中，TopDocs 收集到零条。调用方若想区分「没相似文档」与「配置错误」，必须在应用层检测空结果并回看阈值。",s:"searcher.search(&query, &TopDocs::with_limit(10))",path:["in","searcher","fields","terms","emptyq"],branch:"warn"}
+];
+var chart=document.getElementById("chart");
+function nodeEl(n){var d=document.createElement("div");d.className="node "+n.cls;d.id="node-"+n.id;d.innerHTML='<span class="k">'+n.k+'</span>'+n.v;return d}
+function arrEl(id){var a=document.createElement("span");a.className="arr";a.id="arr-"+id;a.textContent="↓";return a}
+chart.appendChild(nodeEl(NODES[0]));chart.appendChild(arrEl("in-searcher"));chart.appendChild(nodeEl(NODES[1]));
+var row1=document.createElement("div");row1.className="row";row1.appendChild(nodeEl(NODES[2]));chart.appendChild(row1);
+chart.appendChild(arrEl("searcher-fields"));chart.appendChild(nodeEl(NODES[3]));
+var row2=document.createElement("div");row2.className="row";row2.appendChild(nodeEl(NODES[4]));chart.appendChild(row2);
+chart.appendChild(arrEl("fields-terms"));chart.appendChild(nodeEl(NODES[5]));
+var row3=document.createElement("div");row3.className="row";row3.appendChild(nodeEl(NODES[6]));row3.appendChild(nodeEl(NODES[7]));chart.appendChild(row3);
+var cur=0;
+function draw(){
+ var s=STEPS[cur],p=s.path;
+ NODES.forEach(function(n){
+  var d=document.getElementById("node-"+n.id),on=p.indexOf(n.id)>=0;
+  var cls="node "+n.cls+(on?(s.branch==="hit"&&n.cls==="err"?" hit":s.branch==="warn"&&n.id==="emptyq"?" hit":s.branch==="hot"&&n.cls==="ok"?" hot":""):"");
+  d.className=cls;
+ });
+ [["in-searcher","in"],["searcher-fields","searcher"],["fields-terms","fields"]].forEach(function(e){
+  var a=document.getElementById("arr-"+e[0]),on=p.indexOf(e[1])>=0;
+  if(a)a.className="arr"+(on?(s.branch==="hit"?" hit":s.branch==="hot"?" hot":""):"");
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

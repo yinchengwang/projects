@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从样本文档抽高频 term 的过程</title>
+<!-- viz: project=tantivy feature=more-like-this-terms
+     source: src/query/more_like_this/more_like_this.rs#add_term_frequencies
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1f2d33;--muted:#6d8288;--line:#dce8e6;--bg:#fff;--paper:#f5faf8;--cur:#19715c;--hit:#bf6c50}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .machine{display:flex;gap:5px;flex-wrap:wrap;align-items:center;justify-content:center}
+  .stage{border:1.5px solid var(--line);border-radius:9px;padding:8px 9px;background:var(--paper);min-width:96px;text-align:center;transition:.2s;position:relative}
+  .stage .no{font:10px Consolas,monospace;color:var(--muted);display:block}
+  .stage .k{font-size:11.5px;font-weight:700;color:#244a44}
+  .stage .v{font:10px Consolas,monospace;color:var(--muted);display:block;margin-top:3px}
+  .stage.active{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe6;background:#eaf8f1}
+  .stage.done{border-color:#9ec9b7;background:#f0f8f3}
+  .stage .out{position:absolute;top:-9px;right:-8px;font:9px Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:1px 5px;color:var(--muted);display:none}
+  .stage.active .out{display:block;color:var(--cur);border-color:var(--cur)}
+  .arrow{color:#9bb2ae;font-size:13px}.arrow.active{color:var(--cur);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#19715c;border-color:#19715c;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>retrieve_terms_from_doc_fields 的六步抽词流水线</h2>
+<div class="sub">先用索引期 tokenizer 把样本切片、累加频率，再用 tf·idf 算分；最终只把最高分的若干 term 拼进查询。</div>
+<div class="machine" id="machine"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STAGES=[
+ {no:"01",k:"取字段值",v:"get_sorted_field_values"},
+ {no:"02",k:"跳过未索引字段",v:"is_indexed()?"},
+ {no:"03",k:"按类型分派",v:"tokenizer / facet / 数值"},
+ {no:"04",k:"累加频率",v:"HashMap<Term,usize>"},
+ {no:"05",k:"过滤打分",v:"tf × idf + 小顶堆"},
+ {no:"06",k:"构造查询",v:"BooleanQuery"}
+];
+var STEPS=[
+ {t:"从样本取字段值",b:"DocumentAddress 路径先 searcher.doc 读回 TantivyDocument，再 get_sorted_field_values 得到按 field_id 排序的原始值；DocumentFields 路径由调用方直接给字段值。",s:"searcher.doc::<TantivyDocument>(doc_address)?"},
+ {t:"未索引字段直接跳过",b:"add_term_frequencies 首先检查 field_entry.is_indexed()，为假的字段 return Ok(()) 静默跳过。这是配置层面的硬约束：没索引的字段不会贡献特征词。",s:"if !field_entry.is_indexed() { return Ok(()) }"},
+ {t:"按 FieldType 分派抽取",b:"文本字段取索引期同一个 tokenizer 开 token stream；facet 用 FacetTokenizer；U64/I64/F64/Date 按各自 Term::from_field_* 编码；其余类型被忽略。",s:"match field_entry.field_type() { Str/Facet/U64/… }"},
+ {t:"噪声词过滤并累加频率",b:"is_noise_word 按字节长度与停用词表过滤；通过的词变成 Term 并在 HashMap 里把出现次数加一。同一词在样本里出现多次会累加成一条 tf。",s:"*term_frequencies.entry(term).or_insert(0) += 1"},
+ {t:"逐候选过滤打分入堆",b:"create_score_term 检查 min_term_frequency、doc_freq 上下界与零频，再算 score = tf × idf；BinaryHeap<Reverse<ScoreTerm>> 是小顶堆，只保留最高分若干个。",s:"let score = term_frequency as f32 * idf"},
+ {t:"拼成 Should 布尔查询",b:"create_query 按得分降序排列，最高分作 best_score；每个 term 造 TermQuery(Basic) 再包 BoostQuery(score * factor / best_score)，以 Occur::Should 组进 BooleanQuery。",s:"BooleanQuery::from(queries)"}
+];
+var m=document.getElementById("machine");
+STAGES.forEach(function(s,i){
+ if(i>0){var a=document.createElement("span");a.className="arrow";a.id="arrow"+i;a.textContent="→";m.appendChild(a)}
+ var d=document.createElement("div");d.className="stage";d.id="stage"+i;
+ d.innerHTML='<span class="no">'+s.no+'</span><span class="k">'+s.k+'</span><span class="v">'+s.v+'</span><span class="out">出：'+s.v+'</span>';
+ m.appendChild(d);
+});
+var cur=0;
+function draw(){
+ var s=STEPS[cur];
+ STAGES.forEach(function(_,i){
+  var d=document.getElementById("stage"+i);
+  d.className="stage"+(i===cur?" active":(i<cur?" done":""));
+ });
+ [1,2,3,4,5].forEach(function(i){var a=document.getElementById("arrow"+i);if(a)a.className="arrow"+(i<=cur?" active":"")});
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={stages:STAGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

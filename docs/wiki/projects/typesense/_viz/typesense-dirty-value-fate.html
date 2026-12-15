@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>脏文档的两种下场</title>
+<!-- viz: project=typesense feature=schema-coerce-dirty-values
+     source: src/index.cpp#coerce_int32_t
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#6d8380;--line:#dce8e5;--bg:#fff;--paper:#f5faf8;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+        --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55;--hot:#c05c49}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .rows{font:11px/1.9 Consolas,monospace}
+  .row{display:flex;justify-content:space-between;border-bottom:1px dotted var(--line);padding:2px 4px}
+  .row .k{color:#14513f}
+  .row .v{color:#3d5a55}
+  .row .v.chg{background:var(--chg);color:#8a3a28;font-weight:700;border-radius:3px;padding:0 4px}
+  .row .v.del{background:var(--del);color:#8f9f9b;text-decoration:line-through;border-radius:3px;padding:0 4px}
+  .row .v.add{background:var(--add);color:#215c42;font-weight:700;border-radius:3px;padding:0 4px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+</style>
+</head>
+<body>
+<h2>同一条脏文档的下场：DROP 跳过索引 vs COERCE_OR_DROP 改写后入库</h2>
+<div class="sub">左侧是策略配置，右侧是字段处理后的文档形态；红=改写、灰=丢弃、绿=入库。</div>
+<div class="pair">
+  <div class="panel">
+    <h3 id="leftTitle">操作前</h3>
+    <div class="when" id="leftWhen"></div>
+    <div class="rows" id="left"></div>
+  </div>
+  <div class="panel">
+    <h3 id="rightTitle">操作后</h3>
+    <div class="when" id="rightWhen"></div>
+    <div class="rows" id="right"></div>
+  </div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>原值保留</span><span><i class="sw chg"></i>被强转改写</span>
+  <span><i class="sw del"></i>被擦除</span><span><i class="sw add"></i>新写入</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+  {leftTitle:"原始提交",leftWhen:"POST /collections/x/documents/import?dirty_values=...",
+   left:[["title","123 (number)"],["price",'"19.9" (string)'],["age",'"abc" (string)']],
+   rightTitle:"schema 声明",rightWhen:"title:string(必填) price:float(optional) age:int32(optional)",
+   right:[["title","field_types::STRING"],["price","field_types::FLOAT"],["age","field_types::INT32"]],
+   title:"① 一条三条脏值的文档",body:"title 是整数但该字段声明为字符串；price 是字符串但声明为 float；age 是不可解析的字符串但声明为 int32。三个字段各走一次强转分派。",
+   stat:"dirty_values ∈ {DROP, COERCE_OR_DROP}"},
+  {leftTitle:"DROP 前",leftWhen:"dirty_values = DROP",
+   left:[["title","123 (number)"],["price",'"19.9" (string)'],["age",'"abc" (string)']],
+   rightTitle:"DROP 后",rightWhen:"optional 字段被擦除，必填字段报错",
+   right:[["title","400 拒绝：非 optional"],["price","擦除（optional）"],["age","擦除（optional）"]],
+   title:"② DROP：脏值直接丢弃，绝不改写",body:"DROP 不做任何类型转换：optional 字段的脏值被 document.erase 抹掉，非 optional 的 title 直接返回 400——必填字段不允许被静默丢掉。整条文档因 title 报错而索引失败。",
+   stat:"document.erase(field_name) → 返回 200（optional）/ 400（必填）"},
+  {leftTitle:"COERCE 前",leftWhen:"dirty_values = COERCE_OR_DROP",
+   left:[["title","123 (number)"],["price",'"19.9" (string)'],["age",'"abc" (string)']],
+   rightTitle:"COERCE 后",rightWhen:"能转则改写，转不动再看 optional",
+   right:[["title","\"123\" (string) 改写"],["price","19.9 (float) 改写"],["age","擦除（转不动+optional）"]],
+   title:"③ COERCE_OR_DROP：先尝试强转",body:"coerce_string 把整数 123 变成 \"123\"；coerce_float 把 \"19.9\" 变成 19.9；coerce_int32_t 发现 \"abc\" 不可解析，因 age 是 optional 而擦除该键。三个字段各自决策。",
+   stat:"std::to_string / std::atof / document.erase"},
+  {leftTitle:"入库文档",leftWhen:"通过校验后的 record.doc",
+   left:[["title",'"123"'],["price","19.9"],["age","（缺席）"]],
+   rightTitle:"子索引视图",rightWhen:"index_field_in_memory 写入",
+   right:[["title","ART 词项 \"123\""],["price","num_tree + sort_index"],["age","无索引条目"]],
+   title:"④ 改写后的值才进各子索引",body:"字符串字段进 ART、float 进 num_tree 并按 is_num_sort_field 进 sort_index、被擦除的 age 在任何索引里都不留痕迹。磁盘上存的也是这份改写后的文档。",
+   stat:"强转发生在分词与索引之前，原值不可恢复"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+  document.getElementById("leftTitle").textContent=s.leftTitle;
+  document.getElementById("leftWhen").textContent=s.leftWhen;
+  document.getElementById("rightTitle").textContent=s.rightTitle;
+  document.getElementById("rightWhen").textContent=s.rightWhen;
+  function cls(v){if(/改写成|改写|入库|新/.test(v))return "chg";if(/擦除|缺席|拒绝|无索引/.test(v))return "del";return "";}
+  document.getElementById("left").innerHTML=s.left.map(function(r){return '<div class="row"><span class="k">'+r[0]+'</span><span class="v '+cls(r[1])+'">'+r[1]+"</span></div>";}).join("");
+  document.getElementById("right").innerHTML=s.right.map(function(r){return '<div class="row"><span class="k">'+r[0]+'</span><span class="v '+cls(r[1])+'">'+r[1]+"</span></div>";}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="stat">'+s.stat+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

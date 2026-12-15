@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>层数、段大小与写放大的关系</title>
+<!-- viz: project=elasticsearch feature=tiered-merge-policy-layering
+     source: server/src/main/java/org/elasticsearch/index/MergePolicyConfig.java#setMaxMergedSegment
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#d8e6e2;--bg:#fff;--paper:#f6faf8;--accent:#176b55;--c1:#176b55;--c2:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;max-width:760px;height:auto;margin:0 auto}
+  .grid{stroke:#eef3f1;stroke-width:1}.ax{stroke:#b4c4c0;stroke-width:1}
+  .lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .c1{fill:none;stroke:var(--c1);stroke-width:2.6}.c2{fill:none;stroke:var(--c2);stroke-width:2.6}
+  .dot{fill:#fff;stroke-width:2}.legend{font-size:11px;fill:#3c5250}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>单段上限与写放大：两端护栏夹住中间区间</h2>
+<div class="sub">横轴 = 合并后单段大小；绿 = 段数贡献（越大越少）；红 = 重写一整段的成本（越大越高）。地板 16MB 与上限 5GB 夹出可选区间。</div>
+<svg id="plot" viewBox="0 0 760 320"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var L=60,R=720,T=34,B=266,W=R-L,H=B-T;
+var SEG=[300,240,175,120,80,52,35];
+var COST=[20,35,60,100,165,250,340];
+var STEPS=[
+ {title:"地板以下：极小段挤在左端",body:"floor_segment=16MB 以下的小段在分层计算里按 16MB 对待，全部挤在曲线左端。如果不设地板，这些极小段会各自落在更低的层，层数被撑深、合并计划碎片化。",sym:"floor_segment = 16MB → 极小段抬升",mark:0},
+ {title:"中间区间：分层的自由组合区",body:"16MB 到 5GB 之间，分层算法按大小量级分组、每层允许 segments_per_tier=8 个段。段越大，索引中段数越少（查询快），但更新文档要重写更大段（写放大上升）——两条曲线在此区间交叉取舍。",sym:"segments_per_tier=8；max_merge_at_once=16",mark:3},
+ {title:"上限以上：大段不再继续并",body:"max_merged_segment=5GB 截住曲线右端：接近上限的大段不再参与合并。再并下去单段重写成本陡升，收益却递减。时间序列索引用 100GB 的更高上限，因为数据通常先 rollover。",sym:"max_merged_segment=5GB（时间序列 100GB）",mark:6}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function px(i){return L+i/(SEG.length-1)*W}
+function py1(v){return B-v/340*H}function py2(v){return B-v/360*H}
+function path(d,f){return d.map(function(v,i){return(i?"L":"M")+px(i).toFixed(1)+","+f(v).toFixed(1)}).join(" ")}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ for(var v=0;v<=340;v+=68){var y=py1(v);svg.appendChild(el("line",{x1:L,y1:y,x2:R,y2:y,"class":"grid"}));svg.appendChild(el("text",{x:L-8,y:y+3,"class":"lab","text-anchor":"end"},String(v)))}
+ svg.appendChild(el("text",{x:L-8,y:T-6,"class":"lab"},"段数贡献"));svg.appendChild(el("text",{x:R+8,y:T-6,"class":"lab","text-anchor":"end"},"重写成本"));
+ for(var v2=0;v2<=360;v2+=60){svg.appendChild(el("text",{x:R+8,y:py2(v2)+3,"class":"lab"},String(v2)))}
+ svg.appendChild(el("path",{d:path(SEG,py1),"class":"c1"}));svg.appendChild(el("path",{d:path(COST,py2),"class":"c2"}));
+ [SEG,COST].forEach(function(d,k){d.forEach(function(v,i){svg.appendChild(el("circle",{cx:px(i),cy:k?py2(v):py1(v),r:3,"class":"dot",stroke:k?"#d0604f":"#176b55"}))})});
+ var mk=STEPS[cur].mark;svg.appendChild(el("line",{x1:px(mk),y1:T,x2:px(mk),y2:B,"class":"ax","stroke-dasharray":"4 3","stroke":"#333"}));
+ svg.appendChild(el("text",{x:px(0)-10,y:B+16,"class":"lab","text-anchor":"middle"},"地板 16MB"));svg.appendChild(el("text",{x:px(mk),y:B+16,"class":"lab","text-anchor":"middle"},"当前焦点"));svg.appendChild(el("text",{x:px(6)+10,y:B+16,"class":"lab","text-anchor":"middle"},"上限 5GB"));
+ svg.appendChild(el("line",{x1:L+4,y1:T-18,x2:L+34,y2:T-18,"class":"c1"}));svg.appendChild(el("text",{x:L+40,y:T-14,"class":"legend"},"段数贡献（段少查询快）"));
+ svg.appendChild(el("line",{x1:L+250,y1:T-18,x2:L+280,y2:T-18,"class":"c2"}));svg.appendChild(el("text",{x:L+286,y:T-14,"class":"legend"},"重写整段成本（写放大）"));
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,segments:SEG,cost:COST,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -33,11 +33,13 @@ MergePolicy 的职责是：在后台合并时按大小与删除比例挑出一�
 
 ### 两层结构：配置层与实例层
 
-ES 并没有自己实现合并算法，而是把 Lucene 的三种 MergePolicy 包装进一层可配置的 `MergePolicyConfig`。`tieredMergePolicy` 是 `new TieredMergePolicy()` 的常驻实例，`timeBasedMergePolicy` 是 `new LogByteSizeMergePolicy()` 的常驻实例，二者在配置对象构造时就创建好，随后由一组 setter 把索引设置投射进去。真正的策略选择发生在 `getMergePolicy(boolean isTimeBasedIndex)`：`mergesEnabled==false` 时返回 `NoMergePolicy.INSTANCE`，否则交给 `mergePolicyType.getMergePolicy(...)`。这层间接让"配置"与"执行"分离——运维改的是设置，策略对象由配置层统一装配，引擎拿到的永远是一个已经调好参数的 `MergePolicy` 实例。
+ES 并没有自己实现合并算法，而是把 Lucene 的三种 MergePolicy 包装进一层可配置的 `MergePolicyConfig`。`tieredMergePolicy` 是 `new TieredMergePolicy()` 的常驻实例，`timeBasedMergePolicy` 是 `new LogByteSizeMergePolicy()` 的常驻实例，二者在配置对象构造时就创建好，随后由一组 setter 把索引设置投射进去。真正的策略选择发生在 `getMergePolicy(boolean isTimeBasedIndex)`：`mergesEnabled==false` 时返回 `NoMergePolicy.INSTANCE`，否则交给 `mergePolicyType.getMergePolicy(...)`。这层间接让"配置"与"执行"分离——运维改的是设置，策略对象由配置层统一装配，引擎拿到的永远是一个已经调好参数的 `MergePolicy` 实例。选择路径共有三路：总开关关闭、按时间序列自动分流、或由显式策略类型覆盖，下方流程图给出完整分支。
 
 ### 三种枚举策略
 
 `MergePolicyConfig.Type` 有三个值。`UNSET` 是默认：按 `isTimeBasedIndex` 分流——时间序列索引用 `timeBasedMergePolicy`，其余用 `tieredMergePolicy`。`TIERED` 无论是不是时间序列都用分层策略，`TIME_BASED` 反之。时间序列分流的理由写在 `UNSET` 的长注释里：`LogByteSizeMergePolicy` 只合并相邻段，在按时间戳顺序写入时能让各段的 `@timestamp` 范围互不重叠，于是时间范围查询要么整段命中要么整段不命中，都比部分命中高效；代价是相邻合并偶尔不如跨段合并省空间，但"相邻合并的好处超过坏处"。这段注释是理解 ES 为什么保留两套策略的钥匙——它不是历史包袱，而是为时间序列查询模式做的定向优化。
+
+<figure class="wiki-viz" data-viz="es-mergepolicy-branch" data-kind="flow-chart" data-title="合并策略选择伙伴的分支"></figure>
 
 ### 两套策略的参数互不通用
 
@@ -111,7 +113,7 @@ ES 并没有自己实现合并算法，而是把 Lucene 的三种 MergePolicy �
 
 ### 第五步：包装链的逐层叠加
 
-拿到基础策略后，引擎开始叠加装饰器。先 `iwc.setSoftDeletesField(Lucene.SOFT_DELETES_FIELD)` 统一软删除字段，确保即使引擎建在带软删除的旧索引上也能正确打开。然后 `new PruningMergePolicy(...)`，构造参数里带着 recovery source 字段名、保留查询 supplier、是否 TSDB、是否裁剪 seqno 等——它决定合并时哪些文档与字段可以被丢掉。`SoftDeletesRetentionMergePolicy` 作为 `PruningMergePolicy` 的一个参数传入，套在 `PrunePostingsMergePolicy` 外面，保证保留查询命中的软删除不会被裁。`SHUFFLE_FORCE_MERGE`（系统属性 `es.shuffle_forced_merge`，默认 true）为真时再套 `ShuffleForcedMergePolicy`，注释说虽然主要对时间序列有用，但其他索引没有开销，所以不加开关。最后 `iwc.setMergePolicy(wrapMergePolicy(mergePolicy))` 把整条链交给 IndexWriter。
+拿到基础策略后，引擎开始叠加装饰器。先看 `getMergePolicy(boolean)` 的分派结果——总开关、`UNSET` 的二维分流与显式覆盖三路已在前面讲清，下方流程图把这条分支单独画出。接着 `iwc.setSoftDeletesField(Lucene.SOFT_DELETES_FIELD)` 统一软删除字段，确保即使引擎建在带软删除的旧索引上也能正确打开。然后 `new PruningMergePolicy(...)`，构造参数里带着 recovery source 字段名、保留查询 supplier、是否 TSDB、是否裁剪 seqno 等——它决定合并时哪些文档与字段可以被丢掉。`SoftDeletesRetentionMergePolicy` 作为 `PruningMergePolicy` 的一个参数传入，套在 `PrunePostingsMergePolicy` 外面，保证保留查询命中的软删除不会被裁。`SHUFFLE_FORCE_MERGE`（系统属性 `es.shuffle_forced_merge`，默认 true）为真时再套 `ShuffleForcedMergePolicy`，注释说虽然主要对时间序列有用，但其他索引没有开销，所以不加开关。最后 `iwc.setMergePolicy(wrapMergePolicy(mergePolicy))` 把整条链交给 IndexWriter。
 
 ### 第六步：最外层的大小跟踪
 

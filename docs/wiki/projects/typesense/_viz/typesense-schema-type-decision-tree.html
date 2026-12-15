@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>field 类型判定树</title>
+<!-- viz: project=typesense feature=schema-coerce-dirty-values
+     source: src/collection.cpp#detect_new_fields
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>字段类型判定树：auto、string*、显式类型的先后分叉</h2>
+<div class="sub">detect_new_fields 先按正则找动态字段，再按 test_field_type 分派；is_auto 与 is_string 谓词决定值去哪类索引。</div>
+<svg id="flow" viewBox="0 0 760 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES = [
+  { id:"enter", kind:"term", x:290,y:12,w:180,h:38, text:"新字段候选" },
+  { id:"dyn",   kind:"dec",  x:270,y:74,w:220,h:58, text:"正则命中动态字段？" },
+  { id:"tft",   kind:"box",  x:270,y:158,w:220,h:48, text:"定 test_field_type", sub:"dynamic.type 或 fallback" },
+  { id:"kind",  kind:"dec",  x:265,y:232,w:230,h:58, text:"AUTO / string*？" },
+  { id:"getty", kind:"box",  x:20,y:320,w:200,h:50, text:"field::get_type", sub:"看 JSON 物理形态" },
+  { id:"str",   kind:"box",  x:250,y:320,w:210,h:50, text:"string* 收编", sub:"STRING / STRING_ARRAY" },
+  { id:"explicit",kind:"box",x:500,y:320,w:220,h:50, text:"用显式类型", sub:"INT32 / FLOAT / BOOL…" },
+  { id:"assign",kind:"term", x:280,y:404,w:200,h:38, text:"new_fields 追加" }
+];
+var EDGES = [
+  { from:"enter", to:"dyn", label:"", kind:"normal" },
+  { from:"dyn", to:"tft", label:"是/否均可", kind:"normal" },
+  { from:"tft", to:"kind", label:"", kind:"normal" },
+  { from:"kind", to:"getty", label:"AUTO", kind:"yes" },
+  { from:"kind", to:"str", label:"string*", kind:"no", curve:26 },
+  { from:"kind", to:"explicit", label:"显式", kind:"normal", curve:-26 },
+  { from:"getty", to:"assign", label:"推断类型", kind:"normal", curve:150 },
+  { from:"str", to:"assign", label:"", kind:"normal" },
+  { from:"explicit", to:"assign", label:"", kind:"normal", curve:-40 }
+];
+var STEPS = [
+  { node:"enter", title:"① 挑出 schema 里没有的键", body:"遍历 document，只有 schema.count(key)==0 且 key!=\"id\" 的才进推断；默认构造一个 optional 字符串字段兜底。", sym:"field new_field(fname, field_types::STRING, false, true)" },
+  { node:"dyn", title:"② 正则匹配动态字段", body:"regex_match 命中后，若精确命名且既非 is_auto 又非 is_string_star，置 skip_field 跳过——避免动态字段匹配到自己。", sym:"std::regex_match(kv.key(), std::regex(dynamic_field.first))" },
+  { node:"tft", title:"③ 汇聚成 test_field_type", body:"最终策略只有一行：来自动态字段用它的 type，否则用 fallback_field_type。六种场景被压缩进这个三元表达式。", sym:"test_field_type = found_dynamic_field ? new_field.type : fallback_field_type" },
+  { node:"kind", title:"④ 谓词分派：AUTO / string* / 显式", body:"is_auto 与 is_string_or_array 决定走哪条路：AUTO 现场推断，string* 一律收编成字符串，显式类型直接用。", sym:"test_field_type == field_types::AUTO || field_types::is_string_or_array(test_field_type)" },
+  { node:"getty", title:"⑤ AUTO 看物理形态", body:"get_single_type：string→STRING、number_float→FLOAT、number_integer→INT64、bool→BOOL；数组取首元素拼 []。注意整数定成 INT64 不是 INT32。", sym:"parseable = field::get_type(kv.value(), field_type)" },
+  { node:"str", title:"⑥ string* 收编成字符串", body:"不看原值像不像数字，只按是不是数组映射成 STRING_ARRAY 或 STRING；测试字段若为 is_num_sort_field 再自动开 sort。", sym:"new_field.type = kv.value().is_array() ? STRING_ARRAY : STRING" },
+  { node:"assign", title:"⑦ 写回 schema 触发重建", body:"推断失败的键按 dirty_values 处理：REJECT/COERCE_OR_REJECT 报 400，其余擦除。成功的新字段进 new_fields，由上层触发 alter 重建。", sym:"new_fields.emplace_back(new_field)" }
+];
+var svg=document.getElementById("flow"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sg=dx>=0?1:-1,cx=(from.x+to.x)/2+c*sg,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var hot={},curNode=STEPS[cur].node;
+  EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    var p=el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")});if(e.kind==="normal"&&!hot[i])p.setAttribute("stroke-dasharray","3 3");svg.appendChild(p);
+    if(e.label){var t=el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label);svg.appendChild(t);}});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

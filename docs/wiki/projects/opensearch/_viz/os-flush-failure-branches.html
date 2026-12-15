@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 失败时的回滚分支</title>
+<!-- viz: project=opensearch feature=flush-and-translog-commit
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#flush
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}.box.ok{fill:#e3f1ea;stroke:var(--acc);stroke-width:2}.box.dim{opacity:.4}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.s{font-size:8.5px;fill:#5d716e}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.tag{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>flush 的失败分支</h2>
+<div class="sub">参数、状态、IO 三类失败各有出口；提交失败时数据不丢，只是恢复范围变大。</div>
+<svg id="s" viewBox="0 0 720 370"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">红色 = 失败出口，绿色 = 正常路径。<b>关键在于先轮转再提交</b>：提交失败时旧提交点仍在，已从 translog 重放即可恢复。</div>
+<script>
+var NODES=[
+ {id:"start",t:"flush(force, waitIfOngoing)",s:"入口",x:255,y:16,w:210,h:40,g:0},
+ {id:"arg",t:"force && !waitIfOngoing",s:"参数校验",x:20,y:86,w:210,h:44,g:1},
+ {id:"state",t:"pendingTranslogRecovery?",s:"ensureCanFlush",x:255,y:86,w:210,h:44,g:2},
+ {id:"commit",t:"commitIndexWriter 提交",s:"writer.commit()",x:490,y:86,w:210,h:44,g:3},
+ {id:"ia",t:"IllegalArgumentException",s:"参数拒绝",x:20,y:170,w:210,h:44,g:1},
+ {id:"ise",t:"IllegalStateException",s:"状态拒绝，不包异常",x:255,y:170,w:210,h:44,g:2},
+ {id:"ffe",t:"FlushFailedEngineException",s:"maybeFailEngine(\"flush\")",x:490,y:170,w:210,h:44,g:3},
+ {id:"tragic",t:"setTragicException + 关引擎",s:"轮转/删文件的 IO 失败",x:255,y:252,w:210,h:44,g:3},
+ {id:"ok",t:"提交成功 → 删旧日志",s:"trimUnreferencedReaders",x:490,y:252,w:210,h:44,g:3}
+];
+var EDGES=[
+ {a:"start",b:"arg",g:0,d:""},{a:"arg",b:"state",g:0,d:"通过"},
+ {a:"state",b:"commit",g:0,d:"通过"},
+ {a:"arg",b:"ia",g:1,d:"force && !wait"},
+ {a:"state",b:"ise",g:2,d:"挂起恢复"},
+ {a:"commit",b:"ffe",g:3,d:"IOException"},
+ {a:"ffe",b:"tragic",g:3,d:"可能"},
+ {a:"commit",b:"ok",g:3,d:"成功"}
+];
+var STEPS=[
+ {node:"arg",title:"参数失败",body:"force=true 但 waitIfOngoing=false 直接抛 IllegalArgumentException。强制 flush 必须等待锁，这是对调用方的硬约束。",sym:"if (force && waitIfOngoing == false) throw ..."},
+ {node:"state",title:"状态失败",body:"ensureCanFlush() 发现 pendingTranslogRecovery=true，抛 IllegalStateException——防止'flush 成功但 translog 恢复失败'导致丢文档。此异常在提交块之前，不会被包成 FlushFailedEngineException。",sym:"ensureCanFlush() → flushes are disabled - pending translog recovery"},
+ {node:"ffe",title:"提交 IO 失败",body:"commit() 的异常被包成 FlushFailedEngineException；外层 catch 调 maybeFailEngine(\"flush\", ex) 决定是否让引擎失败。此时 translog 已轮转、提交点仍是旧的——恢复会多放一些日志，但不丢数据。",sym:"throw new FlushFailedEngineException(shardId, e)"},
+ {node:"tragic",title:"文件操作失败",body:"rollGeneration / trimUnreferencedReaders 里的 IO 异常会 setTragicException 并 closeOnTragicEvent——文件层面的失败比提交失败更严重，直接把引擎关掉。",sym:"tragedy.setTragicException(e); closeOnTragicEvent(e)"}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+ if(Math.abs(dx)>=Math.abs(dy)){var x1=dx>=0?a.x+a.w:a.x,x2=dx>=0?b.x:b.x+b.w;return"M"+x1+","+(a.y+a.h/2)+" L"+x2+","+(b.y+b.h/2)}
+ return"M"+(a.x+a.w/2)+","+(dy>=0?a.y+a.h:a.y)+" L"+(b.x+b.w/2)+","+(dy>=0?b.y:b.y+b.h)}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ EDGES.forEach(function(e){var a=byId(e.a),b=byId(e.b);svg.appendChild(el("path",{d:geom(a,b),"class":"edge"}))});
+ NODES.forEach(function(n){var active=n.id===STEPS[cur].node,cls="box"+(n.id==="ok"?" ok":"")+(active?" hot":"");
+  svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5,"class":cls}));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+17,"class":"lab","text-anchor":"middle"},n.t));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+33,"class":"lab s","text-anchor":"middle"},n.s))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="note" style="margin-top:6px;font-family:Consolas,monospace">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

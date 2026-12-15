@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>remove 逐步撤销</title>
+<!-- viz: project=typesense feature=delete-reindex-doc-movement
+     source: src/index.cpp#remove
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:8px;min-height:96px;display:flex;gap:6px;align-items:flex-start;flex-wrap:wrap}
+  .ent{border:1px solid #a8c4be;border-radius:6px;background:var(--slot);padding:6px 9px;font:10.5px/1.5 Consolas,monospace;color:#2c4a44}
+  .ent b{color:#14513f}
+  .ent.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#7a2f22}
+  .ent.hot b{color:#7a2f22}
+  .ent.gone{background:var(--free);color:#9aa8a5;text-decoration:line-through;opacity:.7}
+  .ctrlwrap{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls{display:flex;gap:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>Index::remove：一条文档从各索引逐步撤销</h2>
+<div class="sub">每步撤掉一处子索引里 seq_id=7 的痕迹；灰色划掉表示已清空，橙色是本步动的区域。</div>
+<div class="track" id="track"></div>
+<div class="ctrlwrap">
+ <div class="controls">
+   <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+   <button type="button" id="reset">重来</button>
+ </div>
+ <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+ {title:"起点：seq_id=7 散落六处",body:"文档写入后在 ART、num_tree、geo、facet、sort、seq_ids 六处都留有 seq_id=7 的条目。删除要把它们逐一摘除，漏一处就留下幽灵结果。",sym:"index->remove(seq_id, document, {}, false)",removed:0,hot:-1},
+ {title:"第 1 步：撤 ART 词项",body:"title 与 tags 重新分词得到 token，对每个 key 在 ART 叶子里 posting_t::erase 掉 seq_id=7；posting 空的叶子再 art_delete。",sym:"posting_t::erase(leaf->values, seq_id)",removed:1,hot:0},
+ {title:"第 2 步：撤 num_tree 数值",body:"price 用与写入相同的 float_to_in64_t 编码定位数值，num_tree->remove(encoded, 7)。编码必须一致，否则删不掉。",sym:"num_tree->remove(float_to_in64_t(value), seq_id)",removed:2,hot:1},
+ {title:"第 3 步：撤 geo 与 geo_array",body:"location 的每个 S2 term 向量里移除 7，向量空就删 term；geopoint[] 还从 geo_array_index 里 delete[] 打包数组并 erase 映射。",sym:"delete[] geo_array_it->second; field_geo_array_map->erase(seq_id)",removed:3,hot:2},
+ {title:"第 4 步：撤 facet 与 sort",body:"facet 按 seq_id%4 定位分片 erase；数值 sort_index 与字符串 str_sort_index 分别 erase/remove 掉 7。",sym:"sort_index[field]->erase(seq_id); str_sort_index[field]->remove(seq_id)",removed:4,hot:3},
+ {title:"收尾：擦 seq_ids 与 store",body:"非 update 路径下 seq_ids->erase(7) 让通配符不再命中；再删 store 的 doc_id↔seq_id 两条键。此刻文档在所有查询里彻底消失。",sym:"seq_ids->erase(7); store->remove(get_doc_id_key(id))",removed:5,hot:4}
+];
+var NAMES=["ART 词项","num_tree","geo/facet/sort","seq_ids","store"];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){var s=STEPS[index];
+  var items=NAMES.map(function(n,i){return '<div class="ent '+(i<s.removed?"gone":i===s.hot?"hot":"")+'"><b>'+n+"</b>"+(i<s.removed?" 已清":" seq_id=7")+"</div>";}).join("");
+  track.innerHTML=items;
+  explain.innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":i===index?"cur":"")+'"></div>';}).join("");}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+render();
+window.__viz={steps:STEPS,names:NAMES,set:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>

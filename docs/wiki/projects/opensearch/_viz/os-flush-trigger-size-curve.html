@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>日志大小随时间增长到阈值</title>
+<!-- viz: project=opensearch feature=flush-trigger-conditions
+     source: server/src/main/java/org/opensearch/index/IndexSettings.java#INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING
+     kind: curve-plot
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.grid{stroke:var(--grid);stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+.axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+.line1{stroke:var(--c1);stroke-width:2.4;fill:none}.thr{stroke:var(--c2);stroke-width:1.8;stroke-dasharray:6 4;fill:none}
+.marker{fill:var(--c1)}.marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+.legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+.legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+.legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>translog 大小与触发阈值</h2>
+<div class="sub">写入让日志线性增长，触达 512MB 阈值后一次 flush 把未提交量打回低位——锯齿形状。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+<span class="l1"><i></i>未提交 translog 大小（MB）</span>
+<span class="l2"><i></i>flush 阈值 512MB（可动态调）</span>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">锯齿的每一次下降 = 一次 flush。<b>阈值必须高于空 translog 的 55 字节</b>，否则 flush 后仍超阈值、陷入无限循环。</div>
+<script>
+var X0=55,Y0=20,W=620,H=225,THR=512,MAX=560;
+var POINTS=[];
+(function(){var t=0,v=40,flushed=false;
+ for(var i=0;i<=56;i++){POINTS.push({t:t,v:v});t+=1;v+=10;
+  if(v>=THR){flushed=true;POINTS.push({t:t,v:v});v=30;POINTS.push({t:t,v:v});}}
+})();
+var TMAX=POINTS[POINTS.length-1].t;
+var svg=document.getElementById("plot"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function X(t){return X0+t/TMAX*W}function Y(v){return Y0+H-v/MAX*H}
+var STEPS=[
+ {title:"增长阶段",body:"写入持续追加 translog，未提交量近似线性上升。引擎每次写后检查 shouldPeriodicallyFlush：低于 512MB 阈值就返回 false，不打断写入。",sym:"sizeInBytesByMinGen(minGen) < flushThreshold → false"},
+ {title:"触达阈值",body:"未提交量超过 512MB 后，还要二次确认新提交指向更后代或 checkpoint 追上 maxSeqNo，才返回 true 触发 flush。这个确认保证 flush 后条件必然翻转。",sym:"minRefGen < newCommitGen || processedCheckpoint == maxSeqNo"},
+ {title:"flush 后的锯齿",body:"flush 轮转日志、写提交点、回收旧日志，未提交量从 512MB 掉回约 30MB。若阈值设得低于空 translog 的 55 字节，掉不下去就会无限 flush——所以设置下界是 header+1 字节。",sym:"flushThreshold > DEFAULT_HEADER_SIZE_IN_BYTES"}
+];
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ for(var v=0;v<=MAX;v+=112){svg.appendChild(el("line",{x1:X0,y1:Y(v),x2:X0+W,y2:Y(v),"class":"grid"}));svg.appendChild(el("text",{x:X0-6,y:Y(v)+3,"class":"axis-lab","text-anchor":"end"},v))}
+ svg.appendChild(el("line",{x1:X0,y1:Y0,x2:X0,y2:Y0+H,"class":"axis"}));svg.appendChild(el("line",{x1:X0,y1:Y0+H,x2:X0+W,y2:Y0+H,"class":"axis"}));
+ var d=POINTS.map(function(p,i){return (i?"L":"M")+X(p.t)+","+Y(p.v)}).join(" ");
+ svg.appendChild(el("path",{d:d,"class":"line1"}));
+ svg.appendChild(el("line",{x1:X0,y1:Y(THR),x2:X0+W,y2:Y(THR),"class":"thr"}));
+ svg.appendChild(el("text",{x:X0+W-4,y:Y(THR)-5,"class":"marker-lab","text-anchor":"end"},"512MB 阈值"));
+ var hi=null;for(var i=0;i<POINTS.length;i++){if(POINTS[i].v>=THR){hi=POINTS[i];break}}
+ if(hi&&cur>=1){svg.appendChild(el("circle",{cx:X(hi.t),cy:Y(hi.v),r:5,"class":"marker"}));svg.appendChild(el("text",{x:X(hi.t)+8,y:Y(hi.v)-8,"class":"marker-lab"},"触阈值"))}
+ if(cur===2){var drops=[];for(var j=1;j<POINTS.length;j++)if(POINTS[j].v<POINTS[j-1].v)drops.push(POINTS[j]);
+  drops.forEach(function(p){svg.appendChild(el("circle",{cx:X(p.t),cy:Y(p.v),r:4,"class":"marker"}))})}
+ svg.appendChild(el("text",{x:X0+W,y:Y0+H+16,"class":"axis-lab","text-anchor":"end"},"时间 →"));
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={points:POINTS,threshold:THR,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

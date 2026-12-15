@@ -167,6 +167,16 @@ refs:
 
 若用默认 `min_doc_frequency=5`、`min_term_frequency=2`，对上述 5 篇文档的小索引，样本 doc 0 的 `sea` 只出现 1 次（样本内）、doc_freq=2（全索引），两道门槛都过不了；最终所有 term 被过滤，`create_query` 返回空 `BooleanQuery`，TopDocs 得到零结果。调用方若未检查「结果为空」是配置问题还是真的没相似文档，就会误判功能失效。这也是为什么源码测试一律手工调低门槛。
 
+这也解释了为什么 `min_term_frequency` 这是一个**样本文档内**的频率门槛，而不是全索引频率——它回答的是「这个词在样本里够不够代表性」，全索引的代表性则交给 `min_doc_frequency` 与 idf 处理。把两个维度分开，是这段代码设计上的清晰之处。
+
+### 两条 target 路径的字段形态差异
+
+`DocumentAddress` 路径拿到的 `TantivyDocument` 只含 `STORED` 字段，因此 `get_sorted_field_values()` 返回的是「按 field_id 排序、每个字段一组原始 Value」的有序列表；`title` 字段如果只是 `TEXT` 而未 `STORED`，在这个列表里根本不会出现——测试索引正是把 `title` 设成不 stored，所以抽词只发生在 `body` 上。`DocumentFields` 路径则由调用方直接给 `Vec<(Field, Vec<OwnedValue>)>`，可以来自多篇文档或完全外部的数据，字段集合不受 stored 标志约束。两条路径最终汇入同一个 `retrieve_terms_from_doc_fields`，因此下游的过滤、打分、查询构造完全一致。这也意味着「拿多篇文档的字段拼成一个虚拟样本」是官方支持的用法——`with_document_fields` 的注释明确说这些值可以来自多个文档。
+
+### 从空布尔查询到零命中的具体链路
+
+sample 里所有 term 被过滤后，`create_score_term` 返回空的 `Vec<ScoreTerm>`；`create_query` 里 `best_score` 用 `map_or(1f32, ...)` 取默认 1.0，循环一次也不执行，`BooleanQuery::from(vec![])` 造出一个没有任何子句的布尔查询。`BooleanQuery::new` 遍历空的子句列表，`minimum_number_should_match` 保持 0；执行期没有 Must/Should 子句可以贡献命中，TopDocs 收集到零条。这条链路完全静默，返回的 Query 对象是合法的、只是永远不匹配任何文档。与之对照，`field_to_values.is_empty()` 分支在上游就抛 `InvalidArgument`，两种「空」在错误可见性上截然不同。
+
 ## 关键取舍
 
 **从 stored fields 读样本，而不是从倒排读。** 走 `searcher.doc` 意味着样本字段必须 `STORED`，否则 `get_sorted_field_values()` 拿不到值；好处是抽词用的是字段的原始值，与索引期的 tokenizer 配置解耦（但仍复用同一个 tokenizer 名字）。代价是「相关文档推荐」这个看似只读的功能实际上依赖额外的行存。

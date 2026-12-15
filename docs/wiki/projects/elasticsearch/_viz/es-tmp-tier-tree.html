@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段按大小分层的结构</title>
+<!-- viz: project=elasticsearch feature=tiered-merge-policy-layering
+     source: server/src/main/java/org/elasticsearch/index/MergePolicyConfig.java#setFloorSegmentSetting
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--cur:#176b55;--hit:#c8705c;--new:#c9a227}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.new rect{stroke:var(--new);stroke-width:2.6;fill:#fff3cd}
+  .box text{font-size:10.5px;fill:#173d37;text-anchor:middle}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace;text-anchor:middle}
+  .lnote{font-size:9.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#176b55;font-size:13px}
+</style>
+</head>
+<body>
+<h2>段按大小分层：地板与上限框定层</h2>
+<div class="sub">橙色 = 本步聚焦的层；黄色 = 极小段被地板抬升。观察 floor_segment=16MB 如何把小段归到同一层，max_merged_segment=5GB 如何截住继续合并。</div>
+<svg id="tree" viewBox="0 0 720 330"></svg>
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("tree"),cur=0;
+var GROUPS=[
+ {id:"L0",x:40,y:30,w:640,h:58,title:"层 0 · 地板以下（按 16MB 计算）",segs:["s1 2MB","s2 4MB","s3 8MB","s4 11MB"]},
+ {id:"L1",x:40,y:104,w:640,h:58,title:"层 1 · 约 16–64MB",segs:["s5 20MB","s6 32MB","s7 48MB"]},
+ {id:"L2",x:40,y:178,w:640,h:58,title:"层 2 · 约 64–256MB",segs:["s8 90MB","s9 140MB"]},
+ {id:"L3",x:40,y:252,w:640,h:58,title:"层 3 · 接近 max_merged_segment = 5GB（不再并）",segs:["s10 2GB","s11 3GB"]}
+];
+var STEPS=[
+ {title:"地板把极小段抬到同一层",body:"s1–s4 实际只有 2–11MB，但 floor_segment=16MB 让它们在分层计算里按 16MB 对待，于是共同落在层 0。没有地板，它们会各自落在更低的层、把层数撑深。",sym:"setFloorSegmentMB(16) → 2/4/8/11MB 归为同一层",focus:"L0",lift:["s1 2MB","s2 4MB","s3 8MB"]},
+ {title:"每层段数决定何时触发",body:"层 1 有 s5–s7 三个段，segments_per_tier=8.0 是每层允许的段数上限。当某层累积到阈值，Lucene 的 findMerges 才会把该层列为合并候选——分层策略用这个旋钮控制触发密度。",sym:"setSegmentsPerTier(8.0)",focus:"L1"},
+ {title:"单次合并最多吃 16 段",body:"max_merge_at_once=16 限制单批合并挑多少段。本例层 0 只有 4 段，全部可纳入；若小段更多，策略只挑最优的一组，其余留到下一轮，以此压住单次写放大峰值。",sym:"setMaxMergeAtOnce(16)",focus:"L0"},
+ {title:"上限截住大段，避免无限并",body:"层 3 的 s10/s11 已接近 max_merged_segment=5GB，不再参与合并。上限控制写放大的天花板——段越大，重写一整段的成本越高。地板与上限一前一后，把分层算法框在中间。",sym:"setMaxMergedSegmentMB(5120)",focus:"L3"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ GROUPS.forEach(function(g){var cls="box"+(s.focus===g.id?" hit":"");svg.appendChild(el("rect",{x:g.x,y:g.y,width:g.w,height:g.h,rx:6,"class":cls}));
+  svg.appendChild(el("text",{x:g.x+g.w/2,y:g.y+15,"class":"tag"},g.title));
+  var n=g.segs.length,step=g.w/(n+1);g.segs.forEach(function(seg,i){var isLift=(s.lift||[]).indexOf(seg)>=0;
+   var grp=el("g",{"class":"box"+(isLift?" new":"")});var cx=g.x+step*(i+1)-38;
+   grp.appendChild(el("rect",{x:cx,y:g.y+24,width:76,height:26,rx:4}));grp.appendChild(el("text",{x:cx+38,y:g.y+41},seg));svg.appendChild(grp)})});
+ var ex=document.getElementById("explain");ex.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={groups:GROUPS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

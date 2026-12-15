@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>commit 前后新旧 Searcher 看到的段列表</title>
+<!-- viz: project=tantivy feature=searcher-snapshot
+     source: src/reader/mod.rs#reload
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{--ink:#1f2d33;--muted:#6d8288;--line:#dce8e6;--bg:#fff;--paper:#f5faf8;--cur:#19715c;--hit:#bf6c50;--gold:#a8813d}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.55 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .diff{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+  .side{border:1.5px solid var(--line);border-radius:9px;padding:10px 12px;background:var(--paper);min-width:185px;transition:.2s}
+  .side.hot{border-color:var(--cur);box-shadow:0 0 0 3px #d7efe6;background:#eaf8f1}
+  .side h3{margin:0 0 6px;font-size:12px;color:#244a44}
+  .side .gen{font:10px Consolas,monospace;color:var(--muted);margin-bottom:7px}
+  .seg{font:11px Consolas,monospace;border:1px solid var(--line);border-radius:5px;padding:5px 7px;background:#fff;margin-bottom:4px;transition:.2s}
+  .seg.new{border-color:var(--cur);background:#eaf8f1}
+  .seg.merged{border-color:var(--hit);background:#fae9e1;text-decoration:line-through;color:#9a6a5a}
+  .seg.stable{opacity:.55}
+  .pointer{border:1.5px dashed var(--gold);border-radius:7px;padding:7px 9px;background:#fdf6e8;font:10.5px Consolas,monospace;color:#7a5c28;text-align:center}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#19715c;border-color:#19715c;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>ArcSwap 换代：老查询不被新快照打断</h2>
+<div class="sub">绿色=当前被解释的快照；reload 只换 ArcSwap 指针，老 Searcher 继续服务在途查询，段文件留到最后一个引用消失。</div>
+<div class="diff" id="diff"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"t0：查询取到 gen0",b:"IndexReader.searcher() 从 ArcSwap 加载当前 Arc 并 clone。在途查询持有 gen0 = [A, B]，这一列表在查询结束前不会变。",s:"reader.searcher() → Searcher(gen0)"},
+ {t:"t1：commit 生成新段 C",b:"写入端提交新文档产生段 C，但默认 OnCommitWithDelay 是后台异步 reload，此时 ArcSwap 仍指向 gen0，在途查询继续扫 A、B。",s:"commit() → 新文件 C（尚未可见）"},
+ {t:"t2：reload 造 gen1 并原子换代",b:"create_searcher 在 META_LOCK 下重开段、分配 generation_id=1、预热，然后 ArcSwap.store(gen1)。gen0 的 Arc 未销毁——在途查询还持有它。",s:"self.searcher.store(gen1)"},
+ {t:"t3：新查询取到 gen1",b:"此后新查询取到 [A, B, C]，能看到刚提交的文档；老查询仍用 gen0 的 [A, B]。两个快照并存，这就是读写并行的一致性边界。",s:"gen1 = [A, B, C]"},
+ {t:"t4：合并后 gen2，老文件待 GC",b:"合并 A+B→D 并 commit，reload 得 gen2=[C, D]。gen0 查询结束后其 Arc 引用归零，TrackedObject 从 inventory 消失，GC 才在锁内确认 A、B 不再存活并删除文件。",s:"gen2 = [C, D]; GC deletes A,B"}
+];
+var diff=document.getElementById("diff");
+function side(id,title,gen,segs){var d=document.createElement("div");d.className="side";d.id="side-"+id;d.innerHTML='<h3>'+title+'</h3><div class="gen">'+gen+'</div>';segs.forEach(function(s,i){var e=document.createElement("div");e.className="seg";e.id="seg-"+id+"-"+i;e.textContent=s.text;d.appendChild(e)});return d}
+var pointer=document.createElement("div");pointer.className="pointer";pointer.id="pointer";pointer.textContent="ArcSwap → gen0";
+diff.appendChild(side("old","在途查询的 Searcher","gen0 = [A, B]",[{text:"seg A"},{text:"seg B"}]));
+diff.appendChild(pointer);
+diff.appendChild(side("new","IndexReader 当前快照","gen1 = [A, B, C]",[{text:"seg A"},{text:"seg B"},{text:"seg C"}]));
+var cur=0;
+function setSeg(sideId,cls){for(var i=0;i<3;i++){var e=document.getElementById("seg-"+sideId+"-"+i);if(e)e.className="seg "+cls}}
+function draw(){
+ ["old","new"].forEach(function(id){document.getElementById("side-"+id).classList.remove("hot")});
+ for(var i=0;i<3;i++){["old","new"].forEach(function(id){var e=document.getElementById("seg-"+id+"-"+i);if(e)e.className="seg"})}
+ document.getElementById("pointer").textContent="ArcSwap → "+(cur<=1?"gen0":"gen1");
+ if(cur===0){document.getElementById("side-old").classList.add("hot");setSeg("old","stable")}
+ else if(cur===1){document.getElementById("side-old").classList.add("hot");document.getElementById("seg-new-2").className="seg new"}
+ else if(cur===2){document.getElementById("side-new").classList.add("hot");document.getElementById("pointer").textContent="ArcSwap → gen1（gen0 Arc 仍在）"}
+ else if(cur===3){document.getElementById("side-new").classList.add("hot");document.getElementById("side-old").classList.add("hot");document.getElementById("seg-new-2").className="seg new"}
+ else {document.getElementById("side-new").classList.add("hot");document.getElementById("seg-old-0").className="seg merged";document.getElementById("seg-old-1").className="seg merged";document.getElementById("pointer").textContent="ArcSwap → gen2 = [C, D]"}
+ document.getElementById("explain").innerHTML='<div class="t">'+STEPS[cur].t+'</div><div class="b">'+STEPS[cur].b+'</div><div class="s">'+STEPS[cur].s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>
