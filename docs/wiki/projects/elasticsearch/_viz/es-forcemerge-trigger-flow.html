@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>强制合并的触发与执行</title>
+<!-- viz: project=elasticsearch feature=force-merge
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#forceMerge
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}.n-box text{font-size:11.5px;fill:#173d37}
+.n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}.n-dec text{font-size:11px;fill:#6b4f28}
+.n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}.n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+.n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}.n-cur text{font-weight:700}
+.n-dim{opacity:.32}.edge{fill:none;stroke:#a8c4be;stroke-width:1.3}.edge.hot{stroke:var(--hot);stroke-width:2.2}
+.edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}.edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一次 force merge 从请求到引擎的三路分流</h2>
+<div class="sub">校验、广播、加锁后按 maxNumSegments 与 onlyExpungeDeletes 分三条路。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"req",kind:"term",x:275,y:12,w:170,h:40,text:"ForceMergeRequest"},
+ {id:"valid",kind:"dec",x:265,y:76,w:190,h:54,text:"互斥与块校验通过？"},
+ {id:"reject",kind:"term",x:30,y:88,w:170,h:40,text:"抛异常/块拒绝"},
+ {id:"broadcast",kind:"box",x:260,y:154,w:200,h:44,text:"广播到所有分片",sub:"allShards + FORCE_MERGE 池"},
+ {id:"lock",kind:"box",x:275,y:222,w:170,h:44,text:"optimizeLock 加锁",sub:"store.incRef()"},
+ {id:"branch",kind:"dec",x:270,y:290,w:180,h:54,text:"参数落在哪一路？"},
+ {id:"expunge",kind:"box",x:20,y:376,w:190,h:44,text:"forceMergeDeletes",sub:"只清删除"},
+ {id:"maybe",kind:"box",x:265,y:376,w:190,h:44,text:"maybeMerge",sub:"≤0 不设目标"},
+ {id:"target",kind:"box",x:510,y:376,w:190,h:44,text:"forceMerge(n, true)",sub:"合并到目标段数"}
+];
+var EDGES=[
+ {from:"req",to:"valid",label:"",kind:"normal"},
+ {from:"valid",to:"reject",label:"否",kind:"no",curve:30},
+ {from:"valid",to:"broadcast",label:"是",kind:"yes"},
+ {from:"broadcast",to:"lock",label:"",kind:"normal"},
+ {from:"lock",to:"branch",label:"",kind:"normal"},
+ {from:"branch",to:"expunge",label:"expunge",kind:"yes",curve:20},
+ {from:"branch",to:"maybe",label:"≤0",kind:"normal"},
+ {from:"branch",to:"target",label:">0",kind:"yes",curve:-20}
+];
+var STEPS=[
+ {node:"req",title:"① 请求构造期生成 UUID",body:"ForceMergeRequest 带 maxNumSegments（默认 -1）、onlyExpungeDeletes、flush（默认 true）与一个 randomBase64UUID——身份随请求传到每个分片。",sym:"forceMergeUUID = UUIDs.randomBase64UUID()"},
+ {node:"valid",title:"② 两层互斥校验 + 块检查",body:"validate() 检查 onlyExpungeDeletes 与 maxNumSegments 互斥；传输动作再查 METADATA_WRITE 全局块与索引块。任一不通过就拒绝。",sym:"onlyExpungeDeletes && maxNumSegments != -1 → error"},
+ {node:"broadcast",title:"③ 广播到所有分片",body:"shards() 用 allShards 取主分片与全部副本，每分片在 FORCE_MERGE 线程池上各自执行——一次请求产生 N 次合并。",sym:"routingTable.allShards(concreteIndices)"},
+ {node:"lock",title:"④ 加 optimizeLock 并保住 store",body:"引擎不拿读锁、改加 optimizeLock，因为要等合并完成；store.incRef() 防止合并期间 store 被关闭，finally 里成对 decRef/unlock。",sym:"optimizeLock.lock(); store.incRef()"},
+ {node:"branch",title:"⑤ 按参数三路分流",body:"onlyExpungeDeletes 走 forceMergeDeletes(true)；maxNumSegments<=0 走 maybeMerge()；否则 forceMerge(n, true) 真正合并到目标。两个 true 都是阻塞等待。",sym:"indexWriter.forceMerge(maxNumSegments, true)"},
+ {node:"target",title:"⑥ 成功后写 UUID 与可选 flush",body:"成功后把 forceMergeUUID 写进引擎字段；flush=true 时 flush+refresh(\"force-merge\") 立即释放旧段。异常走 maybeFailEngine 或 failOnTragicEvent。",sym:"commitData.put(FORCE_MERGE_UUID_KEY, uuid)"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){return NODES.find(function(n){return n.id===id})}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r")}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b")}
+ if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var mx=(f.x+t.x)/2,my=(f.y+t.y)/2;return{d:"M"+f.x+","+f.y+" Q"+mx+","+(my-c)+" "+t.x+","+t.y,mid:{x:mx,y:my-c/2}}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ EDGES.forEach(function(e){var a=byId(e.from),b=byId(e.to),g=geom(a,b,e.curve);svg.appendChild(el("path",{d:g.d,"class":"edge"+(e.kind==="yes"?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x+4,y:g.mid.y-4,"class":"edge-lab "+e.kind},e.label))});
+ NODES.forEach(function(n){var cls="n-"+n.kind+(s.node===n.id?" n-cur":"");var g=el("g",{"class":cls});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+(n.sub?n.h/2-3:n.h/2+4),"text-anchor":"middle"},n.text));
+  if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+11,"text-anchor":"middle"},n.sub));svg.appendChild(g)});
+ var so=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+so.title+'</div><div class="body">'+so.body+'</div><div class="sym">'+so.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

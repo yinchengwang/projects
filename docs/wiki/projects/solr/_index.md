@@ -101,6 +101,8 @@ Solr 把 Lucene 的段式倒排索引包装成一台可配置、可分布、可�
 
 - **v2 新增**：[`f24-position-increment-phrase-match.md`](f24-position-increment-phrase-match.md) —— 位置增量与短语匹配：倒排位置如何验证词序，解释停用词留洞、同义词分叉与短语失配
 
+- **v2 新增**：[`f25-token-payload.md`](f25-token-payload.md) —— 词元载荷 payload：索引侧编码写入、评分阶段解码聚合，只改变分数不改变命中集合
+
 ## 关键取舍
 
 **源码事实：** `ConfigSet` 类注释写 "Immutable" 但 `schema` 字段是 `volatile`；`IndexSchema.isMutable()` 直接 `return false;`；`DirectUpdateHandler2.doNormalUpdate` 的注释写 tlog 写在索引之后，理由是「if we log it, it's definitely been added to the index」；`SolrIndexConfig` 默认 `ramBufferSizeMB = 100`、`useCompoundFile = false`；`QueryResultKey` 的过滤器哈希是 `h += filt.hashCode()`，注释说这是为了让不同顺序得同一哈希；`ShardTerms.canBecomeLeader` 是 `values.getOrDefault(coreNodeName, 0L) == maxTerm`；`SolrConfig` 里 `maxWarmingSearchers` 默认 1、`useColdSearcher` 默认 false；`FacetParams.FACET_OVERREQUEST_RATIO` 默认 1.5、`FACET_OVERREQUEST_COUNT` 默认 10。

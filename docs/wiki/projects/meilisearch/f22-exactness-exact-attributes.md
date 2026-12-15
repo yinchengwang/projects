@@ -147,7 +147,7 @@ Meilisearch 把这件事拆成两个互补的机制。第一个是 `Exactness` �
 
 **换成字段不在精确列表。** 若把 `brand` 从 `exact_attributes` 移除，两个字段都进 tolerant 组。`ExactAttribute` 规则仍会跑，但 `exact_term` 判定「只处理零 typo、非 ngram、确实存在的词或短语」—— tolerant 组里词仍可能为 0 typo（短词预算 0），所以精确分档依然存在。**精确规则本身不因字段未声明而停用**——配置影响的是派生的 typo 预算与 `restricted_fids` 分组，不是这条规则是否存在。真正的差别在：一旦用户把品牌词拼成别的拼法（多打一个字母），tolerant 字段会派生出正确拼写让文档命中；exact 字段不会，错拼直接不命中。这正是「品牌名不被拼错命中」的含义。
 
-**换成查询被 Words 删词。** 若用 `last` 策略删掉 `air`，查询只剩 `nike`，term id 从 0 起连续，`ExactAttribute` 仍按剩余查询判精确，`brand = "nike"` 的文档进第一桶；若删的是 `nike` 留下 `air`，`start_term_id` 不为 0，`start_iteration` 直接返回 `State::Empty`，三档都不分，顺序交给后续规则。
+**换成查询被 Words 删词。** 若用 `last` 策略删掉第二个词，查询只剩第一个词，term id 从 0 起连续，`ExactAttribute` 仍按剩余查询判精确，brand 恰好等于该词的文档进第一桶；若删的是第一个词留下第二个词，`start_term_id` 不为 0，`start_iteration` 直接返回 `State::Empty`，三档都不分，顺序交给后续规则。
 
 ## 关键取舍
 
