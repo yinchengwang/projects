@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>图算法内核与节点映射的分层</title>
+<!-- viz: project=vespa feature=hnsw-single-multi
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index_traits.h#HnswIndexTraits
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);transition:all .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}.arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>图算法内核、traits 分型与节点映射</h2>
+<div class="sub">上层遍历两型共用，下层映射按类型分实现。点任一模块看它的职责边界——get_docid 为什么走不同分支就在这里。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows"><span class="up">↑ 上层算法只在 traits 抽象上工作</span><span class="down">↓ 差异沉降到 traits 与映射实现</span></div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note"><b>要点</b>：<code>HnswIndexTraits&lt;type&gt;</code> 选定 NodeType / IdMapping / SearchBestNeighbors。上层 <code>get_docid</code> 用 <code>if constexpr (NodeType::identity_mapping)</code> 编译期分叉——SINGLE 恒等返回 nodeid，MULTI 从节点读 docid。</div>
+<script>
+var LAYERS=[
+  {tag:"L2",name:"共用图算法",desc:"HnswIndex<type> 模板主体",boxes:[
+    {id:"search",label:"遍历与搜索",sub:"find_nearest_in_layer / search_layer",title:"共用遍历",meta:"L2 · 两型同一份代码",sym:"search_layer / select_neighbors",body:"从入口贪心下降，第 0 层束搜索；邻居选择与连边两型完全共用，型号只在编译期出现。"},
+    {id:"write",label:"两阶段写入",sub:"prepare_add / complete_add",title:"共用写入",meta:"L2 · 图小时退回单阶段",sym:"internal_prepare_add / internal_complete_add",body:"按 subspaces 逐个向量准备连边，再分配 nodeid 落地；早期节点在写线程内连边保证连通。"}
+  ]},
+  {tag:"L1",name:"编译期分型",desc:"HnswIndexTraits<type>",boxes:[
+    {id:"traits",label:"traits 特化",sub:"NodeType / IdMapping / SearchBestNeighbors",title:"traits 配置表",meta:"L1 · 两型各选三个类型",sym:"HnswIndexTraits<SINGLE> / <MULTI>",body:"SINGLE 选 HnswSimpleNode + HnswIdentityMapping + HnswSingleBestNeighbors；MULTI 选 HnswNode + HnswNodeidMapping + HnswMultiBestNeighbors。"},
+    {id:"branch",label:"编译期分叉",sub:"if constexpr (identity_mapping)",title:"get_docid 分叉",meta:"L1 · 无运行期判断",sym:"if constexpr (NodeType::identity_mapping)",body:"SINGLE 直接返回 nodeid；MULTI 调节点 acquire_docid()。同一函数体生成两份目标码，热路径零分支。"}
+  ]},
+  {tag:"L0",name:"节点与映射实现",desc:"两型各写各的",boxes:[
+    {id:"simple",label:"SINGLE 映射",sub:"HnswSimpleNode + IdentityMapping",title:"恒等映射",meta:"L0 · 一文档一节点",sym:"HnswSimpleNode / HnswIdentityMapping",body:"节点只有一个 levels_ref；allocate_ids 强制 subspaces==1，nodeid=docid；free_ids 空操作，零额外内存。"},
+    {id:"multi",label:"MULTI 映射",sub:"HnswNode + NodeidMapping",title:"受管映射",meta:"L0 · 一文档多节点",sym:"HnswNode / HnswNodeidMapping",body:"节点存 docid 与 subspace；映射维护 docid→nodeid[]，释放的 nodeid 进 hold list 待代际回收后复用。"},
+    {id:"cand",label:"候选去重",sub:"MultiBestNeighbors._docids",title:"按文档去重",meta:"L0 · MULTI 专属",sym:"HnswMultiBestNeighbors",body:"一个文档多个节点进候选时，用 hash_map 记录 docid 计数，size() 返回不同文档数，避免 Top-k 被同文档占满。"}
+  ]}
+];
+var boxes={};LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var curId=null;
+function render(){
+  var wrap=document.getElementById("layers");
+  wrap.innerHTML=LAYERS.map(function(L){
+    var hot=L.boxes.some(function(b){return b.id===curId;});
+    var dim=curId&&!hot;
+    return '<div class="layer '+L.tag+(hot?" hot":"")+(dim?" dim":"")+'"><div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span></div><div class="boxes">'+L.boxes.map(function(b){
+      return '<span class="bx'+(b.id===curId?" hot":"")+'" data-id="'+b.id+'">'+b.label+'<span class="sm">'+b.sub+"</span></span>";}).join("")+"</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function(el){el.addEventListener("click",function(){curId=el.dataset.id;render();show();});});
+}
+function show(){
+  var d=document.getElementById("detail");
+  if(!curId){d.innerHTML='<div class="empty">点上方任一模块</div>';return;}
+  var b=boxes[curId];
+  d.innerHTML='<div class="title">'+b.title+"</div><div class=\"sym\">"+b.meta+"</div><div class=\"body\">"+b.body+"</div><div class=\"sym\">"+b.sym+"</div>";
+}
+render();show();
+window.__viz={layers:LAYERS,set:function(id){curId=id;render();show();},get:function(){return curId;}};
+</script>
+</body>
+</html>

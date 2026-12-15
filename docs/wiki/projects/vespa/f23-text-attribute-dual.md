@@ -75,7 +75,7 @@ refs:
 
 ### 第一步：解析索引脚本，挂到字段
 
-`.sd` 里 `indexing: index | attribute` 被解析成一条含两个输出表达式的 `ScriptExpression`，经 `setIndexingFromSchema` 落到 `SDField`。这一步同时触发 `setIndexingScript` 里的访客逻辑：`IndexExpression` 被记下、`AttributeExpression` 被记下并 `addAttribute` 出一个同名 `Attribute`。至此字段对象内部已有三处痕迹：`indexingScript`（脚本本体）、`attributes`（属性声明）、两个 `wasConfiguredToDoXxx` 布尔。
+`.sd` 里 `indexing: index | attribute` 被解析成一条含两个输出表达式的 `ScriptExpression`，经 `setIndexingFromSchema` 落到 `SDField`。这一步同时触发 `setIndexingScript` 里的访客逻辑：`IndexExpression` 被记下、`AttributeExpression` 被记下并 `addAttribute` 出一个同名 `Attribute`。至此字段对象内部已有三处痕迹：`indexingScript`（脚本本体）、`attributes`（属性声明）、两个 `wasConfiguredToDoAttributing` / `wasConfiguredToDoIndexing` 布尔。
 
 ### 第二步：派生期判定通道开关
 

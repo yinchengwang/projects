@@ -73,7 +73,7 @@ refs:
 
 ### 词元注解的落点
 
-`LinguisticsAnnotator` 给 `StringFieldValue` 挂注解：简单路径 `annotateSimple` 造 `SimpleIndexingAnnotations` 扁平数组，逐 token 调 `addAnnotationSimple`；完整路径 `annotateFull` 建 SpanTree，逐 token 调 `addAnnotationFull`。两条路径都读 token 的 `getOrig()`、偏移与词元，按 `config.getLowercase()` 决定是否 `toLowerCase`。所以「词元长什么样」在语言设置之外还受 lowercase、stemMode、maxTermOccurrences 三者共同约束。
+`LinguisticsAnnotator` 给 `StringFieldValue` 挂注解：简单路径 `annotateSimple` 造 `SimpleIndexingAnnotations` 扁平数组，逐 token 调 `addAnnotationSimple`；完整路径 `annotateFull` 建 SpanTree、逐 token 调 `addAnnotationSpan`。两条路径都读 token 的 `getOrig()`、偏移与词元，按 `config.getLowercase()` 决定是否 `toLowerCase`。所以「词元长什么样」在语言设置之外还受 lowercase、stemMode、maxTermOccurrences 三者共同约束。
 
 把这几份数据结构按「谁持有、谁写、谁读」排一遍更容易看清责任边界。`SDField` 的语言声明是部署期写入、由派生阶段读走，运行期不再回读；`ExecutionContext` 的两份语言状态是每条索引语句运行期写入、由 `resolveLanguage` / `getLanguage` 读走，并且在语句之间部分保留；`AnnotatorConfig` 是 `TokenizeExpression` 每次执行时临时拷贝、当场注入语言、交给注解器读走后即弃；`StringFieldValue` 上的注解则是切词产物，由索引输出表达式读走写进倒排。四者生命周期各不相同：声明是静态的、上下文是请求/文档级的、配置是单次 tokenize 级的、注解是单个字段值级的。把它们混成「语言配置」一件事想，就会误判「为什么明明设了语言，某条查询却没生效」——很可能是那份状态不在同一层、已经随 `clear()` 或表达式边界失效了。
 

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两种图型与属性形态的适用矩阵</title>
+<!-- viz: project=vespa feature=hnsw-single-multi
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index_type.h#HnswIndexType
+     kind: matrix-grid -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --fit:#d8ecdf;--fitline:#8fbfa8;--bad:#f8dfd7;--badline:#d0604f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:8px 9px;text-align:center}
+  th{background:var(--paper);color:#3c5250;font-weight:600}
+  th.rowh{text-align:left;width:230px}
+  td.fit{background:var(--fit);color:#14513f}
+  td.bad{background:var(--bad);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .sw{display:inline-block;width:11px;height:11px;border-radius:2px;border:1px solid var(--line);vertical-align:middle;margin-right:4px}
+  .sw.fit{background:var(--fit);border-color:var(--fitline)}
+  .sw.bad{background:var(--bad);border-color:var(--badline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>图型 × 属性形态：选错型要重建整张图</h2>
+<div class="sub">点行名看一次判定。型号是编译期模板参数，建好的图不能在线切换——所以这张表的每一格都是部署前必须定的决定。</div>
+<table id="grid">
+  <thead><tr><th class="rowh">属性形态</th><th>SINGLE<br>一文档一节点</th><th>MULTI<br>一文档多节点</th></tr></thead>
+  <tbody id="body"></tbody>
+</table>
+<div class="legend"><span><i class="sw fit"></i>适用</span><span><i class="sw bad"></i>错配（断言失败或表达不了）</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>启示</b>：SINGLE 的节点号就是文档号、零映射开销；MULTI 用 docid→nodeid[] 映射与候选去重换来多向量表达。选型看字段形态，不看数据量——错配在 allocate_ids 的 CHECK 处就暴露。</div>
+<script>
+var ROWS=[
+  {n:"稠密单向量（每文档 1 个向量）",v:[1,0],t:"稠密单向量 → SINGLE",b:"subspaces==1，HnswIdentityMapping.allocate_ids 的 CHECK 成立，nodeid=docid，节点只存 levels_ref。这是最省内存的形态；用 MULTI 也能跑但白付映射表开销。"},
+  {n:"多子空间张量（每文档多个向量）",v:[0,1],t:"多子空间张量 → MULTI",b:"subspaces>1，SINGLE 的 allocate_ids 会 CHECK(subspaces==1) 失败；MULTI 为每个子空间分配 nodeid，节点存 docid+subspace，候选队列按 docid 去重。"},
+  {n:"节点数与文档数的关系",v:[1,0],t:"SINGLE：节点数=文档数",b:"一文档一节点，get_docid(nodeid) 恒等返回；MULTI 的节点数按子空间数放大，节点数大于文档数是常态，内存估算要按子空间数乘。"},
+  {n:"改型是否在线生效",v:[0,0],t:"两型都不能在线切换",b:"型号是 HnswIndex<type> 的编译期模板参数，决定节点类、映射类与候选队列。已建好的图要换型只能删库重建——这是这张表里最贵的一格。"}
+];
+var STEPS=[0,1,2,3];
+var cur=0;
+function render(){
+  var tb=document.getElementById("body");tb.innerHTML="";
+  ROWS.forEach(function(r,i){
+    var tr=document.createElement("tr");if(i===cur)tr.className="row-hot";
+    var th=document.createElement("th");th.className="rowh";th.textContent=r.n;tr.appendChild(th);
+    r.v.forEach(function(v,j){var td=document.createElement("td");td.className=(v?"fit":"bad")+(i===cur&&j===(r.v[0]?0:1)?" cell-hot":"");td.textContent=v?"适用":"错配";tr.appendChild(td);});
+    tb.appendChild(tr);
+  });
+  var s=ROWS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+}
+document.getElementById("next").onclick=function(){cur=(cur+1)%ROWS.length;render();};
+document.getElementById("prev").onclick=function(){cur=(cur+ROWS.length-1)%ROWS.length;render();};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=ROWS.length;
+render();
+window.__viz={kind:"matrix-grid",rows:ROWS,set:function(i){cur=Math.max(0,Math.min(ROWS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
