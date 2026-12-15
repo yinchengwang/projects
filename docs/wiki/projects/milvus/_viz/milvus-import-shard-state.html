@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>导入分片状态</title>
+<!-- viz: project=milvus feature=import-bulk-ingest
+     source: internal/datanode/importv2/hash.go#HashedData
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .grid{display:flex;flex-wrap:wrap;gap:4px}
+  .cell{width:76px;height:52px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .cell .id{font-size:11px;font-weight:700;color:#14513f}
+  .cell.empty{background:var(--empty);color:#c0ccc9}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .cell.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>导入分片状态</h2>
+<div class="sub">HashedData[c][p] 四格随推进逐步从待写变为已登记。</div>
+
+<div class="panel">
+  <div class="hd"><b>HashedData 二维分片</b><span>vchannelIndex × partitionIndex</span></div>
+  <div class="grid" id="grid"></div>
+  <div class="meter" id="gridMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>SegmentPicker 记账</b><span>assigned[segmentID] · least-loaded</span></div>
+  <div class="grid" id="seg"></div>
+  <div class="meter" id="segMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>记账在选段那一刻</b>：<code>assigned[id] += max(size,1)</code>，
+  并发调用不会都看到同一个"最空"的段。assigned 只用于段间比较，不是段大小。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 四格为空，等待哈希",
+    cells: [["c0p0","空"],["c0p1","空"],["c1p0","空"],["c1p1","空"]],
+    segs: [["segA",0],["segB",0],["segC",0],["segD",0]],
+    body: "HashedData 按 vchannel 与 partition 预分配空桶。此时还没读这批数据，四格都为空。",
+    sym: "res := make(HashedData, len(selections))"
+  },
+  {
+    title: "② buildRowSelections 填入行下标",
+    cells: [["c0p0","310行"],["c0p1","220行"],["c1p0","280行"],["c1p1","190行"],],
+    segs: [["segA",0],["segB",0],["segC",0],["segD",0]],
+    body: "逐行按主键哈希到通道、分区键哈希到分区，把源行下标追加到对应桶，桶内保留源顺序。四格行数不均，但合计 1000。",
+    sym: "selections[c][p] = append(selections[c][p], i)"
+  },
+  {
+    title: "③ gatherHashRows 拷成独立 InsertData",
+    cells: [["c0p0","310行",1],["c0p1","220行",1],["c1p0","280行",1],["c1p1","190行",1]],
+    segs: [["segA",0],["segB",0],["segC",0],["segD",0]],
+    body: "每个非空桶用 WithCapacity(len(indices)) 建一个新 InsertData，再用 CopyFrom 把选中行拷进去。四格高亮表示已物化。",
+    sym: "data.CopyFrom(src, indices)"
+  },
+  {
+    title: "④ PickSegment 逐桶选 least-loaded",
+    cells: [["c0p0","310行",1],["c0p1","220行",1],["c1p0","280行",1],["c1p1","190行",1]],
+    segs: [["segA",310,1],["segB",220,1],["segC",280,1],["segD",190,1]],
+    body: "每桶在给定 (channel, partition) 下挑已分配最少的段，选中立刻记账。四个桶分别落到 segA/segB/segC/segD。",
+    sym: "p.assigned[picked] += max(size, 1)"
+  },
+  {
+    title: "⑤ Sync 完成，登记 ImportSegmentInfo",
+    cells: [["c0p0","段A",2],["c0p1","段B",2],["c1p0","段C",2],["c1p1","段D",2]],
+    segs: [["segA",310],["segB",220],["segC",280],["segD",190]],
+    body: "四个 syncTask 全部 AwaitAll 后，逐段 NewImportSegmentInfo，把 ImportedRows 与 Statistics.Publish() 回报 DataCoord。",
+    sym: "UpdateSegmentInfo(segmentInfo)"
+  }
+];
+var cur = 0;
+function renderCells(el, items, meterEl, label) {
+  var html = "";
+  items.forEach(function(it){
+    var cls = "cell";
+    if (it[2] === 1) cls += " hot";
+    else if (it[2] === 2) cls += " pick";
+    else if (it[1] === 0 || it[1] === "空") cls += " empty";
+    html += '<div class="' + cls + '"><span class="id">' + it[0] + '</span><span>' + it[1] + '</span></div>';
+  });
+  el.innerHTML = html;
+  meterEl.textContent = label + "：" + items.map(function(i){return i[0] + "=" + i[1];}).join(" · ");
+}
+function render() {
+  var s = STEPS[cur];
+  renderCells(document.getElementById("grid"), s.cells, document.getElementById("gridMeter"), "分片");
+  renderCells(document.getElementById("seg"), s.segs, document.getElementById("segMeter"), "段");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>' +
+    '<div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click", function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, set: function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}, get: function(){return cur;} };
+</script>
+</body>
+</html>

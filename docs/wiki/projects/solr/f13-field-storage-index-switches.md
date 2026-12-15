@@ -21,7 +21,7 @@ refs:
 
 ## 先讲个场景
 
-你给一篇文档定义了三个字段：`title` 要能被搜索又要能原样展示，`body_hash` 只是校验用、不需要查也不展示，`price` 要能排序和分面但原文可以从别处取。Solr 让你在 schema 里逐个字段写 `indexed`、`stored`、`docValues` 三个布尔开关，每个开关都对应一份独立的物理表示——建索引的倒排项、存原文的 stored 字段、按文档号排列的列式 DocValues。`indexed="false"` 省掉倒排项但字段不能再被查询，`stored="false"` 省掉原文但取回时只能靠 DocValues 或别的字段，`docValues="false"` 省掉列式存储但排序与分面要退回反反转。真正容易出错的不是"这三个开关分别是什么"，而是**它们会互相牵连**：把 `indexed` 关掉会连带关掉词向量和 uninvertible，把 `stored` 关掉会连带关掉 binary 与 large。而且默认值还随 schema 版本变化——1.7 之前 DocValues 默认不开启，之后则默认开启。这一页讲清这三份表示、开关如何被计算、以及不同组合下字段到底能做什么，并给出从配置到写入再到查询的完整链路。
+你给一篇文档定义了三个字段：`title` 要能被搜索又要能原样展示，正文哈希字段只是校验用、不需要查也不展示，`price` 要能排序和分面但原文可以从别处取。Solr 让你在 schema 里逐个字段写 `indexed`、`stored`、`docValues` 三个布尔开关，每个开关都对应一份独立的物理表示——建索引的倒排项、存原文的 stored 字段、按文档号排列的列式 DocValues。`indexed="false"` 省掉倒排项但字段不能再被查询，`stored="false"` 省掉原文但取回时只能靠 DocValues 或别的字段，`docValues="false"` 省掉列式存储但排序与分面要退回反反转。真正容易出错的不是"这三个开关分别是什么"，而是**它们会互相牵连**：把 `indexed` 关掉会连带关掉词向量和 uninvertible，把 `stored` 关掉会连带关掉 binary 与 large。而且默认值还随 schema 版本变化——1.7 之前 DocValues 默认不开启，之后则默认开启。这一页讲清这三份表示、开关如何被计算、以及不同组合下字段到底能做什么，并给出从配置到写入再到查询的完整链路。
 
 <figure class="wiki-viz" data-viz="solr-field-switches-matrix" data-kind="matrix-grid" data-title="stored、indexed、docValues 三种开关组合与可用操作矩阵"></figure>
 
