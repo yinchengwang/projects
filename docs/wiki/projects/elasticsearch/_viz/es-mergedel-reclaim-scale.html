@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除比例与回收空间的对比</title>
+<!-- viz: project=elasticsearch feature=merge-with-deletes
+     source: server/src/main/java/org/elasticsearch/index/MergePolicyConfig.java#setDeletesPctAllowed
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--live:#c3e3d6;--dead:#f6cdbe;--bar:#8cc7b0;--hot:#d0604f;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.ax{stroke:#b4c4c0;stroke-width:1}
+  .lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .bar-live{fill:var(--live);stroke:#6fb69a;stroke-width:1}
+  .bar-dead{fill:var(--dead);stroke:var(--hot);stroke-width:1}
+  .hotline{stroke:var(--hot);stroke-width:2;stroke-dasharray:4 3}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>删除比例越高，合并回收越早</h2>
+<div class="sub">绿 = 存活文档占的空间，红 = 软删除文档占的空间；红占比越高越可能触发合并。</div>
+<svg id="scale" viewBox="0 0 720 320"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("scale"),cur=0;
+var L=56,R=700,T=28,B=264,W=R-L,H=B-T;
+var CASES=[
+ {label:"10%",pct:10},{label:"20%",pct:20},{label:"40%",pct:40},{label:"60%",pct:60},{label:"80%",pct:80},{label:"100%",pct:100}
+];
+var STEPS=[
+ {title:"① 低删除比例：暂时不值得合并",body:"删除占比 10% 时，段里大部分是存活文档，重写整段收益小。deletesPctAllowed=20 的门槛让这类段暂不合并——空间继续占用。",sym:"deletes_pct_allowed = 20",mark:0},
+ {title:"② 达到门槛：合并候选",body:"删除占比到 20%，段更可能成为合并候选。合并把存活文档写进新段，被跳过的删除文档占的空间随之释放。",sym:"DEFAULT_DELETES_PCT_ALLOWED = 20.0",mark:1},
+ {title:"③ 高删除比例：回收收益大",body:"占比 60–80% 时，重写整段能回收大部分空间，合并优先级更高。保留查询仍会拦住还在保留区内的 tombstone。",sym:"保留查询按 seqno 兜底",mark:3},
+ {title:"④ 全删段：合并成功但产出 0 字节",body:"占比 100% 时新段被丢弃，SizeTrackingOneMerge.mergeFinished 记 0，段文件从磁盘消失——空间完全回收。",sym:"mergedSegmentSizeInBytes = OptionalLong.of(0L)",mark:5}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur],bw=76,gap=(W-CASES.length*bw)/(CASES.length+1);
+ for(var v=0;v<=100;v+=20){var y=B-v/100*H;svg.appendChild(el("line",{x1:L,y1:y,x2:R,y2:y,"class":"grid"}));
+  svg.appendChild(el("text",{x:L-8,y:y+3,"class":"lab","text-anchor":"end"},v+"%"))}
+ svg.appendChild(el("text",{x:L,y:T-8,"class":"lab"},"段内文档占比"));
+ CASES.forEach(function(c,i){var x=L+gap+i*(bw+gap),dh=H*c.pct/100,lh=H-dh;
+  svg.appendChild(el("rect",{x:x,y:B-dh,width:bw,height:dh,"class":"bar-dead"+(i===s.mark?" hot":"")}));
+  svg.appendChild(el("rect",{x:x,y:T,width:bw,height:lh,"class":"bar-live"}));
+  svg.appendChild(el("text",{x:x+bw/2,y:B+16,"class":"lab","text-anchor":"middle"},c.label));
+  if(i===s.mark){svg.appendChild(el("line",{x1:x+bw/2,y1:T,x2:x+bw/2,y2:B,"class":"ax hotline"}))}});
+ var y20=B-20/100*H;svg.appendChild(el("line",{x1:L,y1:y20,x2:R,y2:y20,"class":"hotline"}));
+ svg.appendChild(el("text",{x:R-4,y:y20-6,"class":"lab","text-anchor":"end"},"deletes_pct_allowed=20 门槛"));
+ var so=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+so.title+'</div><div class="body">'+so.body+'</div><div class="sym">'+so.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,cases:CASES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

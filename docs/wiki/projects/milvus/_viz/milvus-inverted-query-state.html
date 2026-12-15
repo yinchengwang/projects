@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>批量词项查询时命中位图的累积状态</title>
+<!-- viz: project=milvus feature=inverted-posting-list
+     source: internal/core/thirdparty/tantivy/tantivy-binding/src/index_reader.rs#batch_terms_query
+     kind: collection-state
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#176b55;--hit:#c8705c}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+table{border-collapse:collapse;width:100%;font-size:11.5px}
+th,td{border:1px solid #d8e3e0;padding:5px;text-align:center}
+th{background:#eef4f2;color:#2c4a44;font-weight:600}
+td.b{font-family:Consolas,monospace;font-size:13px;color:#8a9a98}
+td.on{background:#c3e3d6;color:#0f5342;font-weight:700}
+td.val{background:#fdf3d3;color:#8a6a1f}
+.legend{font-size:10.5px;color:#8a9a98;margin-top:6px}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>批量词项查询时命中位图的累积状态</h2>
+<div class="sub">五行 city 列，逐步看 terms_query 的命中如何并集进位图，以及取反后如何掩掉 null 行。</div>
+<div id="tbl"></div>
+<div class="legend">绿=命中置位，黄=null 行（有效性位图为 0），灰=未命中。</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>批量 In 是同列多值的并集，不是交集；命中 {0,2} 与 {4} 并成 [1,0,1,0,1]。取反必须先 flip 再掩有效性，否则 null 行会被误算成命中。</div>
+<script>
+var COLS=["","行0 sh","行1 bj","行2 sh","行3 null","行4 gz"];
+var STEPS=[
+ {bits:[0,0,0,0,0],valid:[1,1,1,0,1],title:"① 初始：结果位图全 0",body:"TargetBitmap(count_=5) 分配一张全 0 位图。有效性位图在打开索引时已物化：行 3 是 null，对应 0。",sym:"TargetBitmap result(storage.count_)"},
+ {bits:[1,0,1,0,0],valid:[1,1,1,0,1],title:"② terms_query('sh')：命中行 0、2",body:"词项数 2 < BATCH_THRESHOLD=10000，走逐个 TermQuery。sh 命中内部 doc {0,2}，DocIdCollector 换成行号后 batch_set。",sym:"single_term_query('sh') → batch_set([0,2])"},
+ {bits:[1,0,1,0,1],valid:[1,1,1,0,1],title:"③ terms_query('gz')：并集进同一位图",body:"第二次查询命中行 4，继续 PUT 到位图，得 [1,0,1,0,1]。这就是 IN 语义——词项间求并集，不是求交集。",sym:"single_term_query('gz') → batch_set([4])"},
+ {bits:[0,1,0,0,1],valid:[1,1,1,0,1],title:"④ NotIn('sh')：取反后掩掉 null",body:"命中 {0,2} flip 后是 [0,1,0,1,1]，行 3 的 null 被错误翻成 1；ApplyValidityMask 与有效性相与后回到 [0,1,0,0,1]。顺序反了就出错。",sym:"result.flip(); ApplyValidityMask(storage, result)"}
+];
+var box=document.getElementById("tbl"),cur=0;
+function render(){var s=STEPS[cur];var h="<table><tr>";COLS.forEach(function(c){h+="<th>"+c+"</th>";});h+="</tr><tr><td>结果位图</td>";
+ s.bits.forEach(function(b,i){h+='<td class="b '+(b?"on":"")+'">'+b+"</td>";});h+="</tr><tr><td>有效性</td>";
+ s.valid.forEach(function(v,i){h+='<td class="b '+(v?"":"val")+'">'+v+"</td>";});h+="</tr></table>";box.innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -116,6 +116,8 @@ Elasticsearch 把 Lucene 的段式倒排索引包装成一个可水平扩展的�
 
 - **v2 新增**：[`f34-merge-execution-process.md`](f34-merge-execution-process.md) —— Merge 的执行过程：包装裁剪、限速写入、提交采样与失败清理
 
+- **v2 新增**：[`f35-merge-with-deletes.md`](f35-merge-with-deletes.md) —— Merge 与删除文档：软删除标记、保留查询与合并时的物理回收
+
 ## 关键取舍
 
 **源码事实：** `ElasticsearchCodec` 的类注释写「of the eleven formats a codec supplies only postings, doc values and knn vectors are NamedSPI and recorded per field. The name selects the other eight」，并且只覆写这三个逐字段格式。`LegacyBM25Similarity.scorer` 是 `bm25Similarity.scorer(boost * (1 + bm25Similarity.getK1()), ...)`。`MergePolicyConfig.DEFAULT_MERGE_FACTOR = 32` 的注释写明与 Lucene 默认的 8 不同；`DEFAULT_MAX_TIME_BASED_MERGED_SEGMENT` 是 `ByteSizeValue.of(100, ByteSizeUnit.GB)`。`ElasticsearchConcurrentMergeScheduler.maybeStall` 恒 `return true` 并注释指向 `InternalEngine.IndexThrottle`。`Translog` 注释写 `.ckp`「is designed to fit in a single disk block such that a write of the file is atomic」。`CoordinationState.handlePublishRequest` 只 `setLastAcceptedState`，`handleCommit` 才 `markLastAcceptedStateAsCommitted`。`RecoveryState.Stage.CREATED` 的注释写「The recovery timer is not running at this stage」。`SearchService.DEFAULT_KEEPALIVE_SETTING` 默认 5 分钟、`MAX_OPEN_SCROLL_CONTEXT` 默认 500。

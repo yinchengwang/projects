@@ -127,7 +127,7 @@ listeners 有两个。第一个 `FieldDataWarmer.warmReader` 遍历字段类型�
 
 ## 关键取舍
 
-第一组取舍是**后台预热开销 vs 首查抖动**。warmer 用后台线程与内存提前构建结构，换来首查延迟稳定；代价是 refresh 后多一段后台负载与额外内存。默认只开 FieldDataWarmer（针对显式配了 eager 的字段），bitset 预热默认关闭——这个默认值选择说明 OpenSearch 倾向于"按需声明、别默认多干"。
+第一组取舍是**后台预热开销 vs 首查抖动**。warmer 用后台线程与内存提前构建结构，换来首查延迟稳定；代价是 refresh 后多一段后台负载与额外内存。FieldDataWarmer 固定注册，但只处理显式配了 `eager_global_ordinals` 的字段；bitset 预热则默认开启（`index.load_fixed_bitset_filters_eagerly` 默认 true）。这个组合说明 OpenSearch 的默认取向是"按需声明字段、bitset 默认补齐"。
 
 第二组取舍是**并行等待 vs 串行简单**。两类 listener 并行跑、统一等待，总耗时更短，代价是要维护 handle 列表与 latch。如果串行执行，实现更单纯但延迟翻倍——在 refresh 频繁、每次都要预热的集群里，这个翻倍会直接叠加到后台负载上。
 
@@ -139,7 +139,7 @@ listeners 有两个。第一个 `FieldDataWarmer.warmReader` 遍历字段类型�
 
 - **以为 warmer 等于 flush**：不是。warmer 只预热缓存结构，不写段、不写提交点、不清 translog；它挂在 refresh 之后，做的是纯读侧预热。
 
-- **以为 warmer 默认预热所有字段**：不是。FieldDataWarmer 只处理 `eager_global_ordinals: true` 的字段；bitset 预热默认关闭，要显式开 `index.load_random_access_filters_eagerly`。
+- **以为 warmer 默认预热所有字段**：不是。FieldDataWarmer 只处理 `eager_global_ordinals: true` 的字段（需用户在 mapping 里声明）；bitset 预热则由 `index.load_fixed_bitset_filters_eagerly` 控制，默认是开启的。
 
 - **以为 warmer 失败会让 refresh 失败**：不会。`RefreshWarmerListener.accept` 与各任务都 catch 异常只记 warn，预热是尽力而为，不影响可见性交接。
 
@@ -151,7 +151,7 @@ listeners 有两个。第一个 `FieldDataWarmer.warmReader` 遍历字段类型�
 
 - **以为统计里的 current 是在查询数**：不是。`ShardIndexWarmerService.current` 是当前正在跑的预热轮次计数，`total` / `totalTimeInMillis` 才是累计次数与耗时。
 
-- **以为 `eager_global_ordinals` 和 bitset 预热由同一个开关控制**：不是。前者走 mapping 字段参数 `eager_global_ordinals`，受 `index.warmer.enabled` 总开关约束；后者还要额外满足 `index.load_random_access_filters_eagerly` 设置才执行。
+- **以为 `eager_global_ordinals` 和 bitset 预热由同一个开关控制**：不是。前者走 mapping 字段参数 `eager_global_ordinals`，受 `index.warmer.enabled` 总开关约束；后者由 `index.load_fixed_bitset_filters_eagerly` 单独控制（默认 true，常量名沿用旧词 `INDEX_LOAD_RANDOM_ACCESS_FILTERS_EAGERLY_SETTING`）。
 
 - **以为 `awaitTermination` 卡住会影响 refresh 成功**：不会。它只让 `IndexWarmer.warm` 这一方法等待，refresh 换 reader 已在此之前完成；即便等待被中断，`warm` 也只是记录 warn 并 break，不回滚可见性。
 

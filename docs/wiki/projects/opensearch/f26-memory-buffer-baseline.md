@@ -129,7 +129,7 @@ refs:
 
 写入继续提速，多个分片的 buffer 同时涨。`totalBytesWriting` 因为异步 refresh 排队的缘故涨到 800MB，`totalHeapBytesUsed = 3.2GB`，`doThrottle = (0.8 + 3.2)GB > 4.5GB` 为假；再涨到 `totalBytesWriting = 1.5GB`、`totalHeapBytesUsed = 3.3GB`，`1.5 + 3.3 = 4.8GB > 4.5GB`，`doThrottle = true`。控制器在释放 buffer 的同时，对队首尚未限流的分片调 `activateThrottling`——引擎侧 `throttleRequestCount` 从 0 变 1，`throttle.activate()` 生效，写入被压到单线程。写入方感受到延迟，产生背压，buffer 增长放缓。几轮 refresh 后，`totalBytesWriting + totalHeapBytesUsed` 回到 4GB，`doThrottle` 变假，控制器对 `throttled` 集合里的每个分片 `deactivateThrottling`，写入恢复并发。
 
-最后看堆外分支。假设某分片用堆外结构存向量字段，`getNativeBytesUsed` 报 500MB，而其他分片合计 1.8GB，`totalNativeUsed = 2.3GB > nativeBuffer 2GB`，`nativeOverBudget = true`，堆内却没超。排序键切到 `shardNativeUsed`，那个用堆外最多的分片被选中 refresh，释放堆外内存。`nativeBuffer` 若在期间被内存池再平衡器通过 `setNativeBufferBytes` 调到 2.5GB，下一次检查就用新预算判定——不再超，循环提前退出。
+最后看堆外分支。假设某分片用堆外结构存向量字段，`getNativeBytesUsed` 报 500MB，而其他分片合计 1.8GB，`totalNativeUsed` 达 2.3GB，超过 `nativeBuffer` 的 2GB 预算，`nativeOverBudget` 为真而堆内没超。排序键切到 `shardNativeUsed`，那个用堆外最多的分片被选中 refresh，释放堆外内存。若在检查间隙，内存池再平衡器通过 `setNativeBufferBytes` 把 `nativeBuffer` 调到 2.5GB，下一次检查就用新预算判定——不再超，循环提前退出。
 
 <figure class="wiki-viz" data-viz="os-membuf-heap-scale" data-kind="space-scale" data-title="内存 buffer 占用与堆内存的关系"></figure>
 

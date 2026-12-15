@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并前后删除标记与文档数</title>
+<!-- viz: project=elasticsearch feature=merge-with-deletes
+     source: server/src/main/java/org/elasticsearch/index/engine/SizeTrackingOneMerge.java#segmentDropped
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--live:#c3e3d6;--live-line:#6fb69a;--dead:#f6cdbe;--dead-line:#d0604f;--new:#dcebe4;--new-line:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .doc rect{stroke-width:1.4;rx:4}
+  .doc.live rect{fill:var(--live);stroke:var(--live-line)}
+  .doc.dead rect{fill:var(--dead);stroke:var(--dead-line);stroke-dasharray:3 2}
+  .doc.new rect{fill:var(--new);stroke:var(--new-line);stroke-width:2}
+  .doc text{font-size:10px;fill:#173d37;font-family:Consolas,monospace}
+  .colhead{font-size:11px;fill:#5d716e;font-weight:600}
+  .cap{font-size:10px;fill:#8a9a98}
+  .arrow{fill:none;stroke:#a8c4be;stroke-width:1.5}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>删除标记与新段文档数如何变</h2>
+<div class="sub">绿 = 存活文档，红虚线 = 已软删除（仍占空间），深绿 = 合并后写进新段的文档。</div>
+<svg id="diff" viewBox="0 0 720 340"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var DOCS=[{id:"d1",live:true,seq:12},{id:"d2",live:false,seq:15},{id:"d3",live:true,seq:18},{id:"d4",live:false,seq:21},{id:"d5",live:true,seq:24}];
+var STEPS=[
+ {title:"① 删除前：五条文档都在段里",body:"段 s1 里五条文档，d2 与 d4 之后会被删除。此时所有文档占着物理空间，liveDocs 位图全为存活。",sym:"liveDocs = [1,1,1,1,1]",phase:0},
+ {title:"② 删除 d2/d4：打标不擦除",body:"deleteInLucene 写 tombstone，d2/d4 被软删除：liveDocs 位清零，查询不再命中，但原始字节还在段里。",sym:"doc.add(softDeletesField); softUpdateDocument(...)",phase:1},
+ {title:"③ 保留判定：d4 还在保留区",body:"minRetainedSeqNo=20：d2(seq12<20) 可丢；d4(seq21≥20) 命中保留查询，必须留在新段，支撑副本恢复。",sym:"rangeQueryForSeqNo(seqnoOpts, 20, MAX)",phase:2},
+ {title:"④ 合并后：d2 被跳过，d4 留下",body:"新段 s2 只写 d1、d3、d4、d5 四条；d2 占的空间回收，d4 因保留需要继续存在。",sym:"mergedSegmentSizeInBytes = 新段实际大小",phase:3}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("diff"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function docBox(x,y,doc,phase){var kept=doc.live||(phase>=3&&doc.seq>=20);var cls="doc "+(phase>=3?(kept?"new":"dead"):(phase>=1&&!doc.live?"dead":"live"));
+ var g=el("g",{"class":cls});g.appendChild(el("rect",{x:x,y:y,width:110,height:38,rx:4}));
+ g.appendChild(el("text",{x:x+8,y:y+16},doc.id+" seq="+doc.seq));
+ g.appendChild(el("text",{x:x+8,y:y+30,"class":"cap"},phase>=3?(kept?"写入新段":"已回收"):(phase>=1&&!doc.live?"软删除":"存活")));return g}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur],p=s.phase;
+ svg.appendChild(el("text",{x:30,y:28,"class":"colhead"},"合并前段 s1"));svg.appendChild(el("text",{x:410,y:28,"class":"colhead"},"合并后新段 s2"));
+ DOCS.forEach(function(d,i){svg.appendChild(docBox(30,46+i*58,d,p))});
+ var kept=DOCS.filter(function(d){return d.live||d.seq>=20});
+ kept.forEach(function(d,i){svg.appendChild(docBox(410,46+i*58,d,p))});
+ svg.appendChild(el("path",{d:"M300,150 L390,150","class":"arrow"}));
+ svg.appendChild(el("text",{x:30,y:322,"class":"cap"},"5 条文档 · 全部占空间"));
+ svg.appendChild(el("text",{x:410,y:322,"class":"cap"},"4 条写入 · d2 空间回收 · d4 因保留留下"));
+ var so=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+so.title+'</div><div class="body">'+so.body+'</div><div class="sym">'+so.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,docs:DOCS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

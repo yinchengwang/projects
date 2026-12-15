@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>倒排索引的持久化段布局</title>
+<!-- viz: project=milvus feature=inverted-posting-list
+     source: internal/core/src/index/scalar/inverted/InvertedIndexArtifact.cpp#SerializeImpl
+     kind: array-segments
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}
+.seg rect{fill:#eef4f2;stroke:#a8c4be;stroke-width:1.5}.seg.hot rect{fill:#dcefe6;stroke:var(--cur);stroke-width:2.6}
+.seg .l{font-size:11px;fill:#173d37;font-weight:600}.seg .s{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+.off{stroke:#c8705c;stroke-width:1.2;fill:none}
+.note{font-size:10.5px;color:#8a9a98;line-height:1.6;margin-top:9px}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+</style>
+</head>
+<body>
+<h2>倒排索引的持久化段布局</h2>
+<div class="sub">Artifact 把引擎目录里的文件与 null sidecar 写进同一个段；切换视图看每部分。</div>
+<svg id="g" viewBox="0 0 720 260"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>写入路径 <code>CreateInvertedIndexDirectory</code> 建自有临时目录，<code>finish()</code> 封口；序列化时 V3 写三个 meta 再写引擎文件，null 偏移单独成 entry。加载按同样的名字读回并校验。</div>
+<script>
+var SEGS=[
+ {id:"meta",x:20,w:150,l:"V3 meta 段",s:"FILE_NAMES / HAS_NULL / is_nested"},
+ {id:"engine",x:185,w:270,l:"Tantivy 引擎文件",s:"terms / postings / doc_id fast field"},
+ {id:"null",x:470,w:130,l:"INDEX_NULL_OFFSET",s:"null 行偏移数组"},
+ {id:"tail",x:615,w:85,l:"尾部",s:"长度/校验"}
+];
+var STEPS=[
+ {hot:["meta"],title:"① V3 meta：文件清单与标志",body:"SerializeImpl 把目录里的引擎文件名写成 FILE_NAMES JSON 数组，HAS_NULL 标记是否存在 null，is_nested 记录嵌套状态。老 FileSink 路径不写 meta，靠文件名推断。",sym:"sink.PutMeta(FILE_NAMES, json(file_names))"},
+ {hot:["engine"],title:"② 引擎文件：posting 与 doc_id 都在里面",body:"WriteEntriesFromLocalFiles 把 Tantivy 段文件逐个写入。词项→doc 列表的 posting 压缩、跳表、doc_id fast field 都在 Tantivy 内核里，Milvus 这一层只负责搬运字节。",sym:"storage::WriteEntriesFromLocalFiles(sink, files)"},
+ {hot:["null"],title:"③ sidecar：null 偏移单独成 entry",body:"null_offsets_ 写进 INDEX_NULL_OFFSET entry。打开时转成有效性位图：偏移必须严格递增、非嵌套时小于 count_；all_valid 时不分配位图。",sym:"sink.WriteEntry(INDEX_NULL_OFFSET, null_offsets_.data(), …)"}
+];
+var svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ SEGS.forEach(function(g){var cls="seg"+(s.hot.indexOf(g.id)>=0?" hot":"");
+  var o=el("g",{"class":cls});o.appendChild(el("rect",{x:g.x,y:80,width:g.w,height:70,rx:5}));
+  o.appendChild(el("text",{x:g.x+8,y:107,"class":"l"},g.l));o.appendChild(el("text",{x:g.x+8,y:130,"class":"s"},g.s));svg.appendChild(o);});
+ svg.appendChild(el("line",{x1:20,y1:170,x2:700,y2:170,stroke:"#b8ccc6","stroke-width":1.2}));
+ svg.appendChild(el("text",{x:20,y:190,"class":"s"},"← 段字节流方向 →"));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={segs:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

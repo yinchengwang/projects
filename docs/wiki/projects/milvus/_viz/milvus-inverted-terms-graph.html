@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词项到 Posting 列表的指向</title>
+<!-- viz: project=milvus feature=inverted-posting-list
+     source: internal/core/thirdparty/tantivy/tantivy-binding/src/index_reader.rs#search
+     kind: graph-relate
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#c8705c}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}.edge{stroke:#a8c4be;stroke-width:1.5;fill:none}.edge.hot{stroke:var(--cur);stroke-width:2.6}
+.node rect{fill:#eef4f2;stroke:#a8c4be;stroke-width:1.5}.node.hot rect{fill:#dcefe6;stroke:var(--cur);stroke-width:2.6}.node.hit rect{fill:#f8e3dd;stroke:var(--hit);stroke-width:2.6}
+.node .t{font-size:11px;fill:#173d37;font-weight:600}.node .s{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>词项到 Posting 列表的指向关系</h2>
+<div class="sub">从查询词项出发，看命中如何经 Tantivy 词项索引、Collector 翻译回 Milvus 行号位图。</div>
+<svg id="g" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>每行值写入时都带 doc_id；词项指向 Tantivy 内部 doc id 列表，<code>DocIdCollector</code> 用 doc_id fast field 把它换成 Milvus 行号再置位。词项少（&lt;10000）逐个 TermQuery，多则 TermSetQuery 一次搜。</div>
+<script>
+var N=[
+ {id:"q",x:20,y:120,w:120,h:54,t:"查询词项",s:"['sh','gz']"},
+ {id:"idx",x:200,y:120,w:130,h:54,t:"Tantivy 词项索引",s:"Keyword → doc ids"},
+ {id:"p1",x:390,y:40,w:130,h:48,t:"sh posting",s:"doc {0,2}"},
+ {id:"p2",x:390,y:120,w:130,h:48,t:"gz posting",s:"doc {4}"},
+ {id:"col",x:390,y:210,w:130,h:48,t:"DocIdCollector",s:"doc → 行号"},
+ {id:"bm",x:590,y:120,w:110,h:54,t:"结果位图",s:"[1,0,1,0,1]"}
+];
+var E=[{f:"q",t:"idx"},{f:"idx",t:"p1"},{f:"idx",t:"p2"},{f:"p1",t:"col"},{f:"p2",t:"col"},{f:"col",t:"bm"}];
+var STEPS=[
+ {hot:["q","idx"],title:"① 词项进入倒排索引",body:"terms_query 把每个词项构造成 TermQuery（少于阈值时逐个查）。Keyword 类型把字符串整体作为一个词项，不做分词。",sym:"batch_terms_query → single_term_query"},
+ {hot:["idx","p1","p2"],title:"② 每个词项指向一条 posting",body:"sh 的 posting 含内部 doc {0,2}，gz 含 {4}。加一行数据就是往对应词项尾部追加一个 doc——这正是倒排追加便宜的原因。",sym:"TermQuery::new(...) → search"},
+ {hot:["p1","p2","col"],title:"③ Collector 把 doc 换成行号",body:"命中经 DocIdCollector.collect_block，用 doc_id fast field 的 values_for_docs_flatten 把内部 doc id 批量换成 Milvus 行号，batch_set 一次置位。",sym:"column.values_for_docs_flatten(docs)"},
+ {hot:["col","bm"],title:"④ 位图交回上层",body:"两次查询的命中并集进位图 [1,0,1,0,1]。多列 AND 由上层把不同列的位图再相与，InvertedIndex 自己只做同列多值并集。",sym:"bitset_wrapper.batch_set(&docs)"}
+];
+var svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<N.length;i++)if(N[i].id===id)return N[i];return null;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ E.forEach(function(e){var a=byId(e.f),b=byId(e.t);var hot=s.hot.indexOf(e.f)>=0&&s.hot.indexOf(e.t)>=0;
+  svg.appendChild(el("path",{d:"M"+(a.x+a.w)+","+(a.y+a.h/2)+" C"+((a.x+a.w+20))+","+(a.y+a.h/2)+" "+(b.x-20)+","+(b.y+b.h/2)+" "+b.x+","+(b.y+b.h/2),"class":"edge"+(hot?" hot":"")}));});
+ N.forEach(function(n){var cls="node"+(s.hot.indexOf(n.id)>=0?" hot":"");var g=el("g",{"class":cls});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+  g.appendChild(el("text",{x:n.x+8,y:n.y+20,"class":"t"},n.t));
+  g.appendChild(el("text",{x:n.x+8,y:n.y+40,"class":"s"},n.s));svg.appendChild(g);});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:N,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
