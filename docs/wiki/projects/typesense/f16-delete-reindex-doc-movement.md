@@ -67,6 +67,14 @@ RocksDB 里存着两条映射：`get_doc_id_key(doc_id)` → seq_id 字符串，
 
 `scrub_reindex_doc(search_schema, update_doc, del_doc, old_doc)` 处理 update 场景下的「剪枝」：它遍历 `del_doc`（包含 old_doc 与 update_doc 都有的字段），对每个字段比较 update_doc 与 old_doc 的值——若 update 里该字段是 null，就从 update_doc 抹掉；若值相等，就把这个字段名同时加进 `unchanged_keys`，循环结束后从 `del_doc` 与 `update_doc` 里都删掉。这一步的意义是：值没变的字段不需要「先删后建」，把它从待删与待建列表里剪掉，可以减少不必要的索引操作。源码注释写得很清楚——`del_doc` 里虽有新旧都有的字段，但「只删那些真正不同的」。
 
+### ART 叶子与 posting 的撤销结构
+
+理解字符串字段的撤销，需要看清 ART 叶子的结构。每个叶子（key 是一个 token）挂一份 `posting_t`，里面是若干文档的条目，每条带 seq_id、points 与 token 偏移数组。删除时不是删整片叶子，而是先 `art_search` 定位到 key 对应的叶子，再用 `posting_t::erase(leaf->values, seq_id)` 摘掉这一篇文档的条目；只有当该 posting 里的文档数降为 0，才 `art_delete` 掉整个 key 并 `posting_t::destroy_list` 释放内存。这种「先摘条目、空了才删叶子」的两级结构，让多篇文档共享同一 token 时互不影响——删一篇不会破坏其他篇的命中。
+
+### del_fields 与全字段遍历的选择
+
+`Index::remove` 面对两种删除范围：整篇删除时 `del_fields` 为空，遍历 `document` 的所有键逐字段撤；schema 变更撤字段时 `del_fields` 非空，只遍历待删字段。后一种情况还有一道保护——每个待删字段都要 `document.contains(the_field.name)` 为真才撤，因为 optional 字段可能在某些文档里缺席，直接访问会得到空值。这个选择让同一个 `remove` 原语既能服务「删整篇文档」，也能服务「只从所有文档里撤某个字段」，是 alter 重建能复用删除逻辑的基础。
+
 <figure class="wiki-viz" data-viz="typesense-remove-if-found-mapping" data-kind="state-diff" data-title="remove_if_found 前后 seq_id↔doc_id 映射与有效集合的清理"></figure>
 
 ## 怎么实现的
@@ -115,15 +123,31 @@ schema 变更（alter）走 `Collection::batch_alter_data`：它用 `store->scan
 
 ## 一次操作里数据怎么变
 
-假设文档 `{"id": "42", "title": "wireless headphones", "price": 19.9, "location": [37.77, -122.42], "tags": ["sale","new"]}` 以 seq_id=7 入库，现在执行 `DELETE ...?id=42`。
+把视角从「撤销代码怎么分派」切到「一次删除请求实际改了哪些状态」，能更直观地看清索引与 store 的双清过程。下面用一条文档逐步展开。
 
-第一步，`Collection::remove("42")` 查 RocksDB 的 `get_doc_id_key("42")` 得到 seq_id=7，再用 `get_seq_id_key(7)` 取回完整 JSON 文档。取文档这一步不可省——后面 `remove_field` 需要知道每个字段的具体值才能定位索引条目。
+### 场景设定
 
-第二步，`remove_document` 拿锁调 `Index::remove(7, doc, {}, false)`。`remove_field` 逐字段撤销：`title` 重新分词得到 `wireless`、`headphones`，从 `search_index["title"]` 的 ART 叶子里各删掉 seq_id=7 的 posting 条目；`price` 用 `float_to_in64_t(19.9)` 编成同样的 int64，从 `numerical_index["price"]` 的 num_tree 里 `remove(encoded, 7)`；`location` 对每个 S2 term 从 `geo_index` 向量里移除 7；`tags` 既撤 ART 词项又撤 `facet_index_v3` 分面哈希。价格若声明了 sort，还从 `sort_index["price"]` 里 erase 7。
+文档 `{"id": "42", "title": "wireless headphones", "price": 19.9, "location": [37.77, -122.42], "tags": ["sale","new"]}` 以 seq_id=7 入库，现在执行 `DELETE ...?id=42`。此刻它的痕迹散落在 seq_ids、search_index（title 与 tags 的 ART 树）、numerical_index（price）、geopoint_index（location）、facet_index_v3（tags）、sort_index（price）六处，外加 store 的两条映射键。
 
-第三步，遍历完字段后，`!is_update` 成立，`seq_ids->erase(7)` 把 7 从有效集合里移除。这一步保证通配符搜索不再把这篇文档算进候选。
+### 第一步：按字符串 id 查回 seq_id 与文档
 
-第四步，回到 `remove_document`，`remove_from_store` 为真：`store->remove(get_doc_id_key("42"))` 删除字符串 id 到 seq_id 的映射，`store->remove(get_seq_id_key(7))` 删除文档本体。`num_documents -= 1`。此刻这篇文档在内存索引与磁盘 store 里都不复存在，任何查询路径都不会再命中它。若第四步漏做（比如 `remove_from_store=false` 的副本重建场景），重启后文档会从磁盘重放——这是在途删除的正常中间态，不是 bug。
+`Collection::remove("42")` 查 RocksDB 的 `get_doc_id_key("42")` 得到 seq_id=7，再用 `get_seq_id_key(7)` 取回完整 JSON 文档。取文档这一步不可省——后面 `remove_field` 需要知道每个字段的具体值才能定位索引条目：没有 `19.9` 这个值，就无法算出 num_tree 里该删哪个编码。
+
+### 第二步：逐字段撤除内存索引
+
+`remove_document` 拿锁调 `Index::remove(7, doc, {}, false)`。`remove_field` 逐字段撤销：`title` 重新分词得到 `wireless`、`headphones`，从 `search_index["title"]` 的 ART 叶子里各删掉 seq_id=7 的 posting 条目，posting 空的叶子连 key 一起删除；`price` 用 `float_to_in64_t(19.9)` 编成同样的 int64，从 `numerical_index["price"]` 的 num_tree 里 `remove(encoded, 7)`；`location` 对每个 S2 term 从 `geo_index` 向量里移除 7；`tags` 既撤 ART 词项又撤 `facet_index_v3` 分面哈希。价格若声明了 sort，还从 `sort_index["price"]` 里 erase 7。每一步都复刻写入时的编码，保证「写在哪就从哪删」。
+
+### 第三步：擦除有效集合中的 seq_id
+
+遍历完字段后，`!is_update` 成立，`seq_ids->erase(7)` 把 7 从有效集合里移除。这一步保证通配符搜索不再把这篇文档算进候选——即使某处索引条目意外残留，通配符扫描也取不到这个 seq_id。对 update 而言这一步会被跳过，因为 update 复用同一个 seq_id。
+
+### 第四步：清理 store 的双向映射
+
+回到 `remove_document`，`remove_from_store` 为真：`store->remove(get_doc_id_key("42"))` 删除字符串 id 到 seq_id 的映射，`store->remove(get_seq_id_key(7))` 删除文档本体。`num_documents -= 1`。此刻这篇文档在内存索引与磁盘 store 里都不复存在，任何查询路径都不会再命中它。
+
+### 若 store 未清：在途删除的正常中间态
+
+若第四步漏做（比如 `remove_from_store=false` 的副本重建场景），重启后文档会从磁盘重放——这是在途删除的正常中间态，不是 bug。副本上先撤内存索引、稍后再按 raft 日志清 store，最终一致。这也说明为什么「清 store」必须与「撤索引」成对出现：只做其一都会留下可被某类查询看到的不一致。
 
 ## 关键取舍
 
@@ -148,6 +172,10 @@ schema 变更（alter）走 `Collection::batch_alter_data`：它用 `store->scan
 5. **误解：「geopoint[] 字段删掉 term 倒排就干净了。」** 还有 `geo_array_index` 里以 seq_id 为键的打包坐标数组，必须 `delete[]` 并 erase 映射，否则内存泄漏且残留可被按值还原。
 
 6. **误解：「批量删不存在的文档会报错中止。」** `remove_if_found` 找不到就返回 false（正常），`stateful_remove_docs` 只在存储真出错时才中止，支持对同一 seq_id 重复删除。
+
+7. **误解：「schema alter 是原地改字段定义。」** 删除或改字段类型会触发 `batch_alter_data` 全量扫描磁盘、逐批先撤旧索引再按新 schema 重建，最后才 `refresh_schemas` 移除字段定义——是重操作，不是改一行元数据。
+
+8. **误解：「撤字符串 token 时整片 ART 叶子被删。」** 只有 posting 里该文档是最后一个条目时（`posting_t::num_ids == 0`）才 `art_delete` 删 key；多篇文档共享 token 时只摘掉对应条目，其他文档不受影响。
 
 ## 源码落点
 

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SuggestResultSet_t 的候选缓冲</title>
+<!-- viz: project=manticoresearch feature=fuzz-expand-suggest
+     source: src/sphinx.cpp#SuggestMatchWords
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--used:#b8dcce;--hot:#f6cdbe;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .panel{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;margin-bottom:12px}
+  .hd{display:flex;justify-content:space-between;align-items:baseline;font-size:11.5px;color:#5d716e;margin-bottom:8px}
+  .hd b{color:#173d37;font-size:12.5px}
+  .slots{display:flex;gap:6px;flex-wrap:wrap}
+  .slot{width:104px;height:50px;border:1px solid #c9dcd6;border-radius:6px;background:var(--slot);display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10px;color:#8a9a98}
+  .slot.used{background:var(--used);color:#173d37;border-color:#8fbfa8}
+  .slot.hot{background:var(--hot);border-color:var(--hot-line);color:#8a3a28;font-weight:700}
+  .slot .word{font-family:Consolas,monospace;font-size:10.5px}.slot .meta{font-size:9px;color:#5d716e}
+  .meter{margin-top:8px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:6px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>SuggestResultSet_t 的候选缓冲</h2>
+<div class="sub">k-buffer 有硬上界：超过 2×limit 就按距离/词频排序并截断，reject 超阈值则提前收敛。</div>
+<div class="panel">
+  <div class="hd"><b>m_dMatched（k-buffer）</b><span>SuggestWord_t 数组 · 上限 2×limit=6 · 按距离升序、词频降序</span></div>
+  <div class="slots" id="cand"></div><div class="meter" id="candMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>m_dBuf（词字节池）</b><span>连续字节 · 每项记 m_iNameOff 偏移 · 与候选数组一一对应</span></div>
+  <div class="meter" id="bufMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">示例 limit=3、输入近似词 <code>databse</code>。<b>红框</b>=本步新入或淘汰的候选；距离 d=编辑距离，docs=词频。</div>
+<script>
+var CAP=6;
+var STEPS=[
+ {title:"起点：trigram 命中检查点",body:"SuggestGetChekpoints 把输入切成 trigram，每个 trigram 取词表检查点后归并去重。m_dMatched 还是空的，m_dBuf 预留 8096 字节。",sym:"SuggestGetChekpoints ( pWordlist, iInfixCodepointBytes, dTrigrams, dCheckpoints, tRes )",items:[],hot:[],buf:0},
+ {title:"逐词算距离，候选入缓冲",body:"ReadNextWord 拿到 data / database / datab / dataset，先查 trigram 交集，再 sphLevenshtein 算距离；通过 m_iMaxEdits 的按 CmpSuggestOrder_fn 插入 k-buffer。",sym:"iDist = sphLevenshtein ( ... ) · tRes.m_dMatched.Add ( tElem )",items:[{w:"data",d:2,docs:900},{w:"database",d:1,docs:500},{w:"datab",d:1,docs:20}],hot:[0,1,2],buf:26},
+ {title:"缓冲满 2×limit，排序截断",body:"第 4–7 个候选进来后缓冲超过 6。按距离升序、同距按词频降序排序，截断到 limit=3，iLastBad 指向末位作为后续准入线。",sym:"m_dMatched.Sort ( CmpSuggestOrder_fn() ) · Resize ( iQLen )",items:[{w:"database",d:1,docs:500},{w:"datab",d:1,docs:20},{w:"data",d:2,docs:900}],hot:[0,1],buf:34},
+ {title:"reject 超阈值提前收敛",body:"若后续拒绝数 iQueueRejected > iQLen × iRejectThr，停止词典展开。最后一次排序后 Flattern(limit) 输出建议列表——它不构造 XQNode_t，也不进 ranker。",sym:"if ( iQueueRejected>iQLen*iRejectThr ) break; · tRes.Flattern ( tArgs.m_iLimit )",items:[{w:"database",d:1,docs:500},{w:"datab",d:1,docs:20},{w:"data",d:2,docs:900}],hot:[],buf:34}
+];
+var cur=0,cand=document.getElementById("cand"),candMeter=document.getElementById("candMeter"),bufMeter=document.getElementById("bufMeter"),explain=document.getElementById("explain");
+function render(){var s=STEPS[cur],hot={};s.hot.forEach(function(i){hot[i]=true;});
+  var html="";for(var i=0;i<CAP;i++){var it=s.items[i];var cls="slot"+(it?" used":"")+(hot[i]?" hot":"");
+    html+='<div class="'+cls+'">'+(it?'<span class="word">'+it.w+'</span><span class="meta">d='+it.d+' · '+it.docs+' docs</span>':'<span>空</span>')+'</div>';}
+  cand.innerHTML=html;
+  candMeter.textContent="已用 "+s.items.length+" / "+CAP+" 槽 · 排序键：distance ASC, docs DESC";
+  bufMeter.textContent="m_dBuf 写入 "+s.buf+" B · 每项 m_iNameOff 指向连续字节池 · Reserve(8096) 不随候选扩容";
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -88,6 +88,10 @@ refs:
 
 `DictTerm2Expanded_i` 是一个只有 `Convert(ISphWordlist::Args_t&)` 的虚接口，`VecExpandConv_t` 是它的 unique_ptr 向量别名。磁盘词表的 `DictEntryDiskPayload_t`（`src/indexformat.cpp`）与 RT 词表的 `DictEntryRtPayload_t`（`src/sphinxrt.cpp`）各自实现它，把词条连同 payload（doc/hit 信息、hitless 标志）转成 `Args_t` 里的扩展候选。**这层抽象让扩展逻辑不必关心词表来自磁盘还是 RT 段**——与压缩页里看到的「同一概念多处实现」不同，这里刻意用接口统一了两条路径。
 
+`DictEntryDiskPayload_t` 继承 `DictTerm2Expanded_i` 的同时还实现了 `Convert(ISphWordlist::Args_t&)`：它从 `CSphDictReader` 读出的词条里取 word、doc、hit，按 `m_bPayload` 与 `m_eHitless` 决定是否把命中位置信息也打包进 payload。RT 侧的 `DictEntryRtPayload_t` 面对的是内存段的 `RtWord_t` / 命中列表，转换时走的是另一套读取路径，但产出一模一样的 `SphExpanded_t` 条目。扩展查询在 `sphExpandXQNode` 里只持有 `ISphWordlist` 接口指针，因此可以同时在磁盘表、RT 表、甚至分布式的远端分片上复用同一段扩展逻辑——**接口边界画在「词表怎么读」与「候选怎么组织」之间，而不是画在每种索引类型上**。
+
+`SphExpanded_t` 本身很轻：一个 `m_iNameOff`（在 `m_sBuf` 里的字节偏移）、`m_iDocs` 与 `m_iHits`。词文本不放在结构体里，而是集中追加到 `Args_t::m_sBuf` 的连续字节池——`AddExpanded` 先 `Resize(iOff + iLen + 1)`、再 `memcpy`、最后补 `\0`。这样的布局有两个好处：`m_dExpanded` 的每个元素定长，二分与遍历都便宜；词的字节只存一份，`GetWordExpanded(i)` 用 `m_sBuf.Begin() + m_iNameOff` O(1) 取回。构造期预留的 `2048 * SPH_MAX_WORD_LEN * 3` 字节，是按「2048 个最长词、每词最多 3 字节一个码点」估的上界——它既决定了扩展规模，也决定了内存峰值。suggest 侧 `SuggestResultSet_t` 用的是同样的「偏移 + 连续字节池」思路（`m_iNameOff` 指向 `m_dBuf`），两处独立实现同一个直觉：**候选数量可以很大，但每个候选本身必须很轻**。
+
 ### 分叉点：扩展词走单独接口
 
 `sphExpandXQNode` 处理的是查询树里的普通词，产物是 OR 子树；`ExpandRegex` 处理的是正则词，产物经 `DictTerm2Expanded_i::Convert` 再进同一棵树的构造；`sphGetSuggest` 处理的是 suggest 请求，产物是 `SuggestResultSet_t`。**三条路径共用词表遍历接口，却通往三个不同终点**：主召回、正则召回、建议列表。把这条分叉画出来，就能理解「建议路径为什么不参与主排序」——它根本不构造 `XQNode_t`，只在协议层产出词。
@@ -140,6 +144,10 @@ refs:
 贯穿六步的不变量是：**扩展与 suggest 只共享词表访问接口，不共享查询树或打分状态**。变体也很清楚：无通配符的词不进扩展；`m_iMinPrefixLen` 不够的词被拒并给出警告；`keywords_32k` 字典直接拒绝 suggest；`bMergeWords` 开启时 suggest 用 CRC32 词形哈希合并同名词频；`m_bAllowExpansion=false` 时只修树不扩词。
 
 把「扩展线」与「建议线」并排看会更清楚：扩展线是「词节点 → 通配符判定 → 词表检查点遍历 → AddExpanded → OR 树 → 主召回打分」；建议线是「输入词 → trigram → 检查点归并 → 编辑距离/k-buffer → Flattern → 独立验证查询 → 协议行」。两条线唯一的交点是它们都读 `ISphWordlist` / `ISphWordlistSuggest` 暴露的词表，但一个改查询树、一个只产词表候选。**这个分界是「建议不参与排序」的全部机制依据。**
+
+再往细处走一遍两条线在内存里各自改了什么，会更踏实。扩展线从第 2 步的 `Args_t` 构造开始，`m_sBuf` 预留出上万字节、`m_dExpanded` 预留 2048 项，此时统计计数为零；第 3 步每读到一个匹配词，`AddExpanded` 就把词的原始字节追加到 `m_sBuf` 末尾、在 `m_dExpanded` 里追加一条只含偏移与 doc/hit 的轻量记录——**词文本在字节池里只有一份，候选数组里存的是「指针式的偏移」，这是它能在几万个扩展词下仍保持紧凑的原因**。第 4 步 `BuildExpandedTree` 并不搬动这些字节，它只是反复二分、用 `GetWordExpanded(mid)` 按偏移取词填进新造的 `XQNode_t`；原词节点被改造成 `SPH_QUERY_OR` 的父节点，扩展词成为它的子节点。到这一步，查询树从「一个带星号的词」变成「一棵平铺的 OR 子树」，下游 sorter 与 ranker 看到的已经是普通的多词 OR 查询，完全不知道星号曾经存在。
+
+建议线在第 5 步走的是另一套容器：`SetWord` 先把 `databse` 按查询分词器切成 trigram 序列存进 `m_dTrigrams`，`SuggestGetChekpoints` 把每个 trigram 的命中检查点做归并、按命中次数排序；`SuggestMatchWords` 每读一个词典词就现算编辑距离，通过的候选写成 `SuggestWord_t` 放进 `m_dMatched`、词字节拷进 `m_dBuf`。第 6 步的 `Flattern(limit)` 只做最后一次截断，把 k-buffer 收敛后的前几条变成协议行。**注意这两条线自始至终没有共享任何可变状态**：扩展线改的是 `XQNode_t` 树，建议线改的是 `SuggestResult_t` 缓冲；`SuggestSearch` 那次 limit=1 的验证查询甚至会在扩展树之外另造一套 `CSphQuery`。这正是「suggest 请求可以并发发出、不影响主查询结果」的结构性保证——不是靠加锁隔离，而是靠根本不共享状态。
 
 ## 关键取舍
 

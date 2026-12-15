@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>alter 重建分支</title>
+<!-- viz: project=typesense feature=delete-reindex-doc-movement
+     source: src/collection.cpp#batch_alter_data
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>alter 重建分支：旧文档撤字段、新 schema 重索引</h2>
+<div class="sub">先删后建保证「同一次变更里删 A 加 B」不互相干扰，查询在重建期间只读已完成的批次。</div>
+<svg id="flow" viewBox="0 0 760 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:280,y:12,w:200,h:38,text:"alter payload 校验"},
+ {id:"scan",kind:"box",x:280,y:72,w:200,h:46,text:"scan 磁盘全文档",sub:"seq_id_prefix 迭代"},
+ {id:"batch",kind:"box",x:280,y:140,w:200,h:46,text:"攒批 1000 篇",sub:"构造 CREATE 记录"},
+ {id:"del",kind:"box",x:40,y:214,w:190,h:50,text:"先撤旧字段",sub:"remove(del_fields,true)"},
+ {id:"reindex",kind:"box",x:265,y:214,w:230,h:50,text:"按新 schema 重建",sub:"batch_memory_index"},
+ {id:"more",kind:"dec",x:280,y:292,w:200,h:56,text:"还有下一批？"},
+ {id:"refresh",kind:"box",x:280,y:372,w:200,h:46,text:"refresh_schemas + persist",sub:"移除字段定义"},
+ {id:"end",kind:"term",x:300,y:434,w:160,h:34,text:"完成"}
+];
+var EDGES=[
+ {from:"start",to:"scan",label:"",kind:"normal"},
+ {from:"scan",to:"batch",label:"逐文档",kind:"normal"},
+ {from:"batch",to:"del",label:"del_fields 非空",kind:"yes"},
+ {from:"batch",to:"reindex",label:"无删除",kind:"no",curve:30},
+ {from:"del",to:"reindex",label:"先删后建",kind:"normal"},
+ {from:"reindex",to:"more",label:"",kind:"normal"},
+ {from:"more",to:"scan",label:"是",kind:"yes",curve:230},
+ {from:"more",to:"refresh",label:"否",kind:"no"},
+ {from:"refresh",to:"end",label:"",kind:"normal"}
+];
+var STEPS=[
+ {node:"start",title:"① 校验 alter payload",body:"validate_alter_payload 把变更分成新增、重建、删除三类字段并校验兼容性；不合法直接返回 400，不改任何索引。",sym:"Collection::alter → validate_alter_payload"},
+ {node:"scan",title:"② 扫描磁盘全文档",body:"batch_alter_data 用 store->scan(seq_id_prefix) 迭代该集合所有文档；从 key 末尾解析出 seq_id，parse 出完整 JSON。",sym:"Collection::get_seq_id_from_key(iter->key())"},
+ {node:"batch",title:"③ 攒批 1000 篇",body:"每 1000 篇（或末尾不足一批）构造一条 index_record，操作类型 CREATE、dirty_values REJECT，然后进入本批的写入流程。",sym:"index_record(num, seq_id, doc, CREATE, REJECT)"},
+ {node:"del",title:"④ 先撤待删字段的旧索引",body:"若 del_fields 非空，逐条 index->remove(seq_id, rec.doc, del_fields, true)——传 is_update=true 保留 seq_id，只撤待删字段的旧条目。",sym:"index->remove(seq_id, rec.doc, del_fields, true)"},
+ {node:"reindex",title:"⑤ 按新 schema 重建整批",body:"batch_memory_index 用新 schema 重新索引整批文档。源码注释强调 delete 必须放前面：一个变更集里可能同时删一个字段、加一个字段。",sym:"Index::batch_memory_index(index, iter_batch, ...)"},
+ {node:"refresh",title:"⑥ 收尾：移除定义并持久化",body:"全部批次处理完后 refresh_schemas({}, del_fields) 从 schema 与 fields 里移除已删字段，再 persist_collection_meta 持久化元数据。",sym:"index->refresh_schemas({}, del_fields)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sg=dx>=0?1:-1,cx=(from.x+to.x)/2+c*sg,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var hot={},curNode=STEPS[cur].node;
+  EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    var p=el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")});if(e.kind==="normal"&&!hot[i])p.setAttribute("stroke-dasharray","3 3");svg.appendChild(p);
+    if(e.label){var t=el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label);svg.appendChild(t);}});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+15,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

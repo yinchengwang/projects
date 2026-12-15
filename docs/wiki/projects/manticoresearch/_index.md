@@ -86,6 +86,8 @@ Manticore Search 是 Sphinx 搜索库的现代分支：一个把「倒排索引 
 
 - **v2 新增**：[`f15-tokenizer-morphology-chain.md`](f15-tokenizer-morphology-chain.md) —— 分词链：字段过滤→HTML 剥离→中文预处理→切词→词典词形归一的四级流水线
 
+- **v2 新增**：[`f16-fuzz-expand-suggest.md`](f16-fuzz-expand-suggest.md) —— 模糊扩展与建议：检查点前缀/中缀遍历、OR 树构造与 suggest 的有界 k-buffer 收敛
+
 ## 关键取舍
 
 **源码事实：** 十九项扩展名各自带最低版本号（`src/indexfiles.cpp` 的 `g_dIndexFilesExts`），`INDEX_FORMAT_VERSION = 74`（`src/sphinxint.h`），`MAX_SEGMENTS = 32` 与 `MAX_PROGRESSION_SEGMENT = 8`（`src/sphinxrt.cpp`），`DOCLIST_HINT_THRESH` 为 256、`HITLESS_DOC_FLAG` 为 `0x80000000`（`src/indexformat.h`），`CSphLowercaser` 的 `CHARS_COUNT = 0x30000`（`src/tokenizer/lowercaser.h`），`CSphIndexSettings::m_iSkiplistBlockSize {32}`（`src/indexsettings.h`），`PERCOLATE_BLOOM_WILD_COUNT = 32`（`src/sphinxrt.h`），`BINLOG_VERSION = 17`（`src/binlog.cpp`），`WRONG_SEQNO = -1`（`src/replication/wsrep_cxx.h`）。

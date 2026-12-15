@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ExpansionContext_t 逐轮积累候选词</title>
+<!-- viz: project=manticoresearch feature=fuzz-expand-suggest
+     source: src/sphinx.cpp#BuildExpandedTree
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}.seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}.explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>ExpansionContext_t 逐轮积累候选词</h2>
+<div class="sub">每轮新建 Args_t 收集候选，上下文只累积统计；最后 BuildExpandedTree 把候选编成平衡 OR 树。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div><div class="dots" id="dots"></div>
+<div class="note">示例查询 <code>dat*</code>。轨道四段：上下文统计 / 本轮候选 / 词字节池 / 尚未分配的预算。每步只推进一处。</div>
+<script>
+var BUDGET=2048;
+var STEPS=[
+ {title:"起点：带通配符的词节点",body:"sphExpandXQNode 看到 dat* 含可扩展通配符。ExpansionContext_t 带着 min_prefix_len、exact 形式标志与词表指针进入这一轮。",sym:"sphHasExpandableWildcards ( sFull ) → true",addCtx:1,addCand:0,addBuf:0,hot:"ctx"},
+ {title:"新建本轮 Args_t 缓冲",body:"sphExpandGetWords 造一个 Args_t：m_dExpanded 预留 2048 项、m_sBuf 预留 2048×MAX_WORD_LEN×3 字节，m_iTotalDocs / m_iTotalHits 从零开始。",sym:"ISphWordlist::Args_t ( bUseTermMerge, tCtx )",addCtx:0,addCand:0,addBuf:0,hot:"buf"},
+ {title:"词表遍历收进第一个词",body:"GetPrefixedWords 在检查点块里读到 data，AddExpanded 把词字节写进 m_sBuf、偏移与 doc/hit 记进 m_dExpanded；这是本轮第一个候选。",sym:"Args_t::AddExpanded ( \"data\", 4, docs, hits )",addCtx:0,addCand:1,addBuf:12,hot:"cand"},
+ {title:"继续积累直到遍历结束",body:"database、databases、date 依次入缓冲。每词只追加到连续字节池，m_dExpanded 记轻量偏移；上下文的 m_tExpansionStats 同步累加。预算上限从构造期就定好。",sym:"AddExpanded × 4 · m_dExpanded.GetLength() = 4",addCtx:0,addCand:3,addBuf:36,hot:"cand"},
+ {title:"BuildExpandedTree 编成 OR 树",body:"ExpandXQNode 先 AddStat 根词，再二分构造 SPH_QUERY_OR 子树：原词与四个扩展词平级。上下文在查询结束时由 AggregateStats 一次性并入结果。",sym:"BuildExpandedTree ( tRootWord, tArgs, pNode )",addCtx:1,addCand:0,addBuf:0,hot:"ctx"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function stateAt(upTo){var ctx=0,cand=0,buf=0;for(var i=0;i<=upTo;i++){ctx+=STEPS[i].addCtx||0;cand+=STEPS[i].addCand||0;buf+=STEPS[i].addBuf||0;}return{ctx:ctx,cand:cand,buf:buf};}
+function render(){var s=stateAt(index),hot=STEPS[index].hot;
+  var used=s.ctx*8+s.cand*20+s.buf,free=Math.max(0,BUDGET-used);
+  var segs=[
+    {cls:"head",label:"上下文统计",num:s.ctx+" 项",bytes:Math.max(s.ctx*8,8),key:"ctx"},
+    {cls:"slot",label:"本轮候选",num:s.cand+" 词",bytes:Math.max(s.cand*20,10),key:"cand"},
+    {cls:"data",label:"词字节池",num:s.buf+" B",bytes:Math.max(s.buf,10),key:"buf"},
+    {cls:"free",label:"剩余预算",num:free+" 项",bytes:free,key:"free"}
+  ];
+  track.innerHTML=segs.map(function(seg){var pct=(seg.bytes/BUDGET*100).toFixed(3);var on=hot===seg.key?" hot":"";
+    var show=seg.bytes>=BUDGET*0.06;var text=show?'<span class="lbl">'+seg.label+'</span><span class="num">'+seg.num+'</span>':"";
+    return '<div class="seg '+seg.cls+on+'" style="flex:0 0 '+pct+'%" title="'+seg.label+' '+seg.num+'">'+text+'</div>';}).join("");
+  var step=STEPS[index];explain.innerHTML='<div class="title">'+step.title+'</div><div class="body">'+step.body+'</div><div class="sym">'+step.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");}
+var timer=null;
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+render();window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

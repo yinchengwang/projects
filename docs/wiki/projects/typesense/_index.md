@@ -117,6 +117,8 @@ Typesense 的自我定位写在仓根的 `DESIGN.md` 里，七条动机几乎每
 
 - **v2 新增**：[`f15-index-field-dispatch.md`](f15-index-field-dispatch.md) —— 索引写入的字段分派：按字段类型散落到 ART/num_tree/geo/facet/sort，seq_id 串联各子索引
 
+- **v2 新增**：[`f16-delete-reindex-doc-movement.md`](f16-delete-reindex-doc-movement.md) —— 删除与重建的文档搬移：remove 逐索引撤销、seq_id 双向映射清理与 alter 全量重建
+
 ## 关键取舍
 
 **源码事实：** 全仓没有 BM25 与 tf-idf（grep 零命中），相关性完全由 `Match::get_match_score` 的位打包整数表达，输出不可度量、只能比较。**源码事实：** 所有主结构在内存，`Index` 没有任何序列化入口，重启靠从 RocksDB 重放原始文档重建索引。**源码事实：** `Store` 默认 `disable_wal = true`，主库的持久化顺序由 braft 日志保证；RocksDB 自带的 `get_updates_since` 复制路径在头文件里存在但主流程不用。**源码事实：** 写入是三级异步的：`ReplicationState::write` 只提交日志、`on_apply` 只入队、`BatchedIndexer` 才真正建索引，客户端拿到 200 时文档还不可检索。**源码事实：** 索引的物理布局全部手工管理（`calloc`/`malloc`/`realloc` + `abort()`），包括 ART 节点、倒排块、压缩数组缓冲；没有 RAII 容器包装，也没有内存池。
