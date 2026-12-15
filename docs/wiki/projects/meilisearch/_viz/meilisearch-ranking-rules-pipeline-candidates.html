@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>漏斗各层候选位图状态</title>
+<!-- viz: project=meilisearch feature=ranking-rules-pipeline-funnel
+     source: crates/milli/src/search/new/bucket_sort.rs#ranking_rule_universes
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:32px;height:34px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:8.5px;
+        font-family:Consolas,monospace;color:#5d716e}
+  .slot .id{font-size:10px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:#f8faf9;color:#c8d2cf}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>漏斗逐层收窄：此刻各层 universe 里还剩什么</h2>
+<div class="sub">每步推进一层规则；橙色是这一层正在处理的桶，绿色是已收进结果的文档。</div>
+<div class="panel">
+  <div class="hd"><b>words universe</b><span>命中任一词的全部文档（示意 12 格 = 5000 篇）</span></div>
+  <div class="slots" id="w"></div><div class="meter" id="wm"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>typo / proximity universe</b><span>上层桶下传后的候选</span></div>
+  <div class="slots" id="t"></div><div class="meter" id="tm"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>valid_docids</b><span>已收进结果，凑满 length 就停</span></div>
+  <div class="slots" id="r"></div><div class="meter" id="rm"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain"><div class="title" id="ttl"></div><div class="body" id="body"></div><div class="sym" id="sym"></div></div>
+<script>
+var N=12;
+function ids(n){ return Array.from({length:N},function(_,i){ return i<n?"d"+i:"·"; }); }
+var STEPS=[
+  {w:12,t:12,r:0,hotW:[],hotT:[],pick:[],
+   t:"① 初始：全部候选在 words 层",d:"ranking_rule_universes[0] 等于初始 universe：命中 pretty 或 house 的 5000 篇（示意 12 格）。结果集为空，还没有任何规则被展开。",s:"ranking_rule_universes[0].clone_from(universe)"},
+  {w:12,t:12,r:0,hotW:[0,1,2,3,4,5,6,7],hotT:[],pick:[],
+   t:"② words 切出高相关桶",d:"命中两个词的 800 篇（示意 8 格）成为第一桶；只命中一词的 4200 篇留在 words 的未分配 universe 里，暂时不动。",s:"universe[0] -= next_bucket.candidates"},
+  {w:12,t:8,r:0,hotW:[],hotT:[0,1,2,3],pick:[],
+   t:"③ 下传：800 篇进入 typo 层",d:"索引加一，用 800 篇初始化 typo 的 universe。零拼写的一份（示意 4 格）先下钻，有一处拼写错误的另一份留作回溯。",s:"universe[1] = next_bucket.candidates"},
+  {w:12,t:4,r:0,hotW:[],hotT:[0,1],pick:[],
+   t:"④ proximity 再收窄到距离最近",d:"零拼写桶按两词距离切分，距离最小的 2 格继续下钻到更深的规则层。越往漏斗底部，universe 越小，后续规则越省算力。",s:"next_bucket() -> candidates"},
+  {w:12,t:2,r:5,hotW:[],hotT:[],pick:[0,1,2,3,4],
+   t:"⑤ 凑够一页，当场退出",d:"一个底层桶越过 offset，maybe_add_to_results 收进 5 条（示意）。valid_docids 达到 length，主循环条件失效，words 层那 4200 篇和 typo 的剩余桶再也没被计算。",s:"while valid_docids.len() < max_len_to_evaluate"}
+];
+var cur=0;
+function draw(el,ids,pick,hot){
+  return ids.map(function(id,i){
+    var cls="slot"+(i<pick?" pick":(hot.indexOf(i)>=0?" hot":(id==="·"?" empty":" used")));
+    return '<div class="'+cls+'"><span class="id">'+id+'</span></div>';
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("w").innerHTML=draw("w",ids(s.w),0,s.hotW);
+  document.getElementById("t").innerHTML=draw("t",ids(s.t),0,s.hotT);
+  document.getElementById("r").innerHTML=draw("r",ids(12),s.r,[]);
+  document.getElementById("wm").textContent="universe 余量 ≈ "+s.w*417+" 篇";
+  document.getElementById("tm").textContent="当前层候选 ≈ "+s.t*100+" 篇";
+  document.getElementById("rm").textContent="已收集 "+s.r+" / length";
+  document.getElementById("ttl").textContent=s.t;
+  document.getElementById("body").textContent=s.d;
+  document.getElementById("sym").textContent=s.s;
+  document.getElementById("cur").textContent=cur+1;
+}
+document.getElementById("next").onclick=function(){ cur=(cur+1)%STEPS.length; render(); };
+document.getElementById("prev").onclick=function(){ cur=(cur+STEPS.length-1)%STEPS.length; render(); };
+document.getElementById("reset").onclick=function(){ cur=0; render(); };
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={kind:'collection-state',steps:STEPS.length,
+  step:function(n){ cur=n%STEPS.length; render(); },count:function(){ return STEPS.length; }};
+</script>
+</body>
+</html>

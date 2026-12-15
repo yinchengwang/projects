@@ -172,7 +172,25 @@ pub struct ShardTransfer {
 
 `finish_shard_transfer` 处理源副本时看 `transfer.sync`：sync 传输（迁移期双写）保留源片，只把本地源片 `un_proxify_local()` 解开代理；非 sync 且目标已 Active 时，删源副本——本地走 `invalidate_clean_local_shards` 加 `remove_local`，远端走 `remove_remote`。resharding 传输同样保留源片，因为整场重分片的清理在全部传输完成后统一做。最后 `register_finish_transfer` 把传输从 holder 登记里移除。
 
-### 第十二步：中止与回退
+### 第十三步：批次为什么不怕乱序到达
+
+`transfer_batches` 的注释里藏着一个反直觉的设计：批次覆盖的是**不相交的点 ID 区间**，所以远端收到批次的顺序其实不影响正确性。既然如此，为什么还要让 reader 按顺序读、让最后一批单独等？原因有两层。第一，每个批次持有 forward proxy 更新锁的共享 guard，从读取之前一直保留到远端接受为止；更新要等所有这些 guard 释放，这保证了远端不会在收到某个较早批次之前先收到针对同一批点的更新。第二，最后一批是"收尾栅栏"：它只在其他所有批次都被接受之后才发送，并且要求远端等它完全应用。由于它排在最后，等它应用完成就等于等前面所有批次都落地——这是一个用单个批次代替逐批等待的收敛技巧。reader 与 sender 用 `tokio::try_join!` 汇合，reader 通过 `mpsc::channel(TRANSFER_READ_AHEAD_BATCHES)` 提前读两批，sender 用 `buffer_unordered(TRANSFER_PARALLEL_SENDS)` 并行发两批，让本地存储与网络同时保持忙碌，而不是轮流等待其中一个。
+
+`TRANSFER_BATCH_SIZE = 100` 决定了每批的点数，`TRANSFER_READ_AHEAD_BATCHES = 2` 与 `TRANSFER_PARALLEL_SENDS = 2` 决定了流水线深度。这三个常量都很小，说明 qdrant 在流式迁移上偏向"小步快跑"：批次小则单批失败重传的代价低，流水线浅则乱序窗口可控、内存占用有界。
+
+### 第十四步：进度是怎么记账的
+
+`TransferTaskProgress` 是传输任务的进度账本。`transfer_batches` 里的 `record_progress` 闭包把每批的 `read_duration` 与 `send_duration` 分别累加进 `total_read` 与 `total_send`，再调 `set_batch_durations` 记进进度对象；同时用 `add(result.count)` 累加已传点数。这样进度报告能把时间拆成"本地读"与"远端发"两部分——排障时一眼能看出瓶颈在本地磁盘还是网络。`transfer_snapshot` 与 WAL delta 也各自更新这个对象，只是阶段不同（快照的恢复进度走目标侧的 `RecoveryProgress`）。把进度做成共享的 `Arc<Mutex<...>>`，让传输驱动与任务池看到同一份账，是这类长任务可观测性的基础。
+
+### 第十五步：WalDelta 的孤儿点覆盖为什么不带时钟
+
+`overwrite_points` 是 WalDelta 独有的收尾步骤，机制很微妙。它把一批点用本地版本覆盖到远端：本地有的点 upsert 过去，本地没有的点 delete 掉。关键在于这些批次**不带 clock tag，而且必须不带**——源码注释解释：远端在自己的 WAL 里保留着那些改动过这些点的"孤儿操作"（orphan operations），位置在这些无标记批次之前。后续从远端发起的 WAL delta 迁移碰到这些无标记记录时会失败，这个失败是**故意的**：它阻止把孤儿操作当作正常增量再传播到别的副本。也就是说，覆盖批次用"无时钟标记"这个信号，把一段历史明确划成"不可再复制"，避免脏数据跨副本扩散。`OVERWRITE_BATCH_SIZE = 100` 与记录流共用同样的批量粒度，每批持有 proxy 更新锁的共享 guard，保证远端在批次之后收到的更新不会被批次覆盖回去。
+
+### 第十六步：共识确认的重试纪律
+
+`ShardTransferConsensus` 的 `start_shard_transfer_confirm_and_retry`、`restart_shard_transfer_confirm_and_retry`、`commit_read_hashring_confirm_and_retry`、`commit_write_hashring_confirm_and_retry` 都是同一个模式：循环 `CONSENSUS_CONFIRM_RETRIES` 次，每次提议后等确认，成功就 break，失败就 sleep `CONSENSUS_CONFIRM_RETRY_DELAY` 再来。这些接口反复强调一个警告——"只提交提议，不保证共识真的跨集群应用"——所以调用方必须用 confirm-and-retry 变体来把"提议成功"变成"确认生效"。传输的启动、重启、中止、读写环提交全部走这套带确认的包装，重试次数与间隔是全局常量。这解释了为什么切主不是一个瞬间动作：`WaitingConsensus` 阶段等的就是这些确认在所有节点上落稳。
+
+### 中止与回退
 
 `abort_shard_transfer` 走 `abort_shard_transfer_scoped`：先停任务，再按状态处理目标副本。resharding 传输失败时故意不改目标状态——整场 resharding 会回滚，所有副本变更一起丢弃；sync 传输把目标设成 `Dead`；普通非 sync 传输直接 `remove_peer(transfer.to)` 摘掉目标。`register_abort_transfer` 清理 holder 登记。回退的要点是：源片始终保留到确认成功才删，所以中止不会丢数据。resharding 还有 `abort_shard_transfer_and_resharding_scoped`，先中止 resharding 再中止传输，顺序被明确写成"resharding 先、transfer 后"，避免互相干扰。
 

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>bucket_sort 深度优先下钻步骤</title>
+<!-- viz: project=meilisearch feature=ranking-rules-pipeline-funnel
+     source: crates/milli/src/search/new/bucket_sort.rs#bucket_sort
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;gap:5px;align-items:stretch;min-height:70px}
+  .seg{flex:1;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;
+        padding:6px 4px;transition:all .18s;overflow:hidden}
+  .seg .lbl{font-size:10.5px;font-weight:700;color:#2c4a44;text-align:center}
+  .seg .num{font-size:9.5px;color:#5d716e;text-align:center;margin-top:3px}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.done{background:var(--slot)}
+  .arrow{align-self:center;color:#9ab5ae;font-size:15px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>bucket_sort：一条候选如何沿规则下钻</h2>
+<div class="sub">橙色标出这一步动到的规则层；每步只推进一处状态。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain"><div class="title" id="ttl"></div><div class="body" id="body"></div><div class="sym" id="sym"></div></div>
+<div class="dots" id="dots"></div>
+<script>
+var RULES=["start","words","typo","proximity","collect","back"];
+var NAMES=["初始","words","typo","proximity","收集","回溯"];
+var STEPS=[
+  {t:"① 初始化 universe 与栈",d:"ranking_rule_universes[0] 被设为初始候选位图，cur_ranking_rule_index=0，ranking_rule_scores 为空。第一条规则调 start_iteration 准备切桶。",s:"ranking_rules[0].start_iteration()",hot:["start"]},
+  {t:"② words 吐出高相关桶",d:"words 按命中词数切桶，第一桶是同时命中两个词的 800 篇。它的 candidates 从当前 universe 减掉，score 压入分数栈。",s:"next_bucket() -> RankingRuleOutput",hot:["words"]},
+  {t:"③ 下钻到 typo",d:"桶还没收满结果，索引加一，用 800 篇与桶的 query 初始化下一层 universe，调 typo 的 start_iteration。只命中一词的 4200 篇此刻未被触碰。",s:"cur_ranking_rule_index += 1",hot:["typo"]},
+  {t:"④ proximity 继续收窄",d:"typo 切出零拼写桶，proximity 在它之上按两词距离切桶。每层只处理上层留下的文档，分数沿路径累积。",s:"ranking_rule_universes[i] -= bucket",hot:["proximity"]},
+  {t:"⑤ 凑够一页，收集",d:"一个桶越过 offset 且补满 10 条，maybe_add_to_results 把文档写进结果并复制累积分数。valid_docids.len() 达到 max_len_to_evaluate。",s:"maybe_add_to_results()",hot:["collect"]},
+  {t:"⑥ 循环退出或回溯",d:"主循环条件不再成立，直接返回；若某规则吐完桶则 back! 宏清空 universe、调 end_iteration、索引减一回到父规则。",s:"while valid_docids.len() < max_len_to_evaluate",hot:["back"]}
+];
+var cur=0;
+function render(){
+  var track=document.getElementById("track");
+  track.innerHTML=RULES.map(function(r,i){
+    var cls="seg"+(STEPS[cur].hot.indexOf(r)>=0?" hot":(i<cur?" done":""));
+    return '<div class="'+cls+'"><div class="lbl">'+NAMES[i]+'</div><div class="num">'+r+'</div></div>'+
+      (i<RULES.length-1?'<span class="arrow">›</span>':'');
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("ttl").textContent=s.t;
+  document.getElementById("body").textContent=s.d;
+  document.getElementById("sym").textContent=s.s;
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("dots").innerHTML=STEPS.map(function(_,i){
+    return '<div class="dot'+(i<cur?" done":(i===cur?" cur":""))+'" data-i="'+i+'"></div>';
+  }).join("");
+  document.querySelectorAll(".dot").forEach(function(el){
+    el.addEventListener("click",function(){ cur=+el.dataset.i; render(); });
+  });
+}
+document.getElementById("next").onclick=function(){ cur=(cur+1)%STEPS.length; render(); };
+document.getElementById("prev").onclick=function(){ cur=(cur+STEPS.length-1)%STEPS.length; render(); };
+document.getElementById("reset").onclick=function(){ cur=0; render(); };
+var timer=null;
+document.getElementById("auto").onclick=function(){
+  if(timer){ clearInterval(timer); timer=null; return; }
+  timer=setInterval(function(){ cur=(cur+1)%STEPS.length; render(); },1200);
+};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={kind:'step-machine',steps:STEPS.length,
+  step:function(n){ cur=n%STEPS.length; render(); },count:function(){ return STEPS.length; }};
+</script>
+</body>
+</html>
