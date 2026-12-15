@@ -111,7 +111,9 @@ pub struct HnswIndexConfig {
 6. `max_heap` 不满 `k` 就 push，否则只在 `top.measure > curr_distance` 时替换堆顶。
 7. `max_heap.into_sorted_vec()` 返回有序结果。
 
-这条路径没有图、没有 ef_search、没有 allowed/disallowed 双数组参数，是纯粹的距离计算加堆维护。
+这条路径没有图、没有 ef_search、没有 allowed/disallowed 双数组参数，是纯粹的距离计算加堆维护。它的复杂度是 O(存活元素数 × 维度)，与索引规模线性相关；正因为如此它只被限定在小图场景，大图仍走对数级近似的图游走。
+
+`max_heap` 的排序方向也值得留意：`RecordMeasure` 的 `Ord` 让距离大的排前面，所以 `peek()` 拿到的是当前 top-k 里最远的那个。新候选只有比它更近才替换堆顶，这样堆里始终保留距离最小的 k 条。`into_sorted_vec()` 最后把堆按升序展开，输出与图分支的 `query` 返回顺序一致，调用方才能无差别地把两批结果交给 `KnnMerge`。
 
 ### 日志侧的另一个暴力分支
 
@@ -157,6 +159,12 @@ if index_len + 1 > index_capacity {
 
 所以"小集合走暴力扫描"的完整画面是：日志部分永远暴力，图部分在删除退化时暴力，两者结果再归并。元素数本身从不单独决定走哪条路。
 
+### 第六步：缓存与加载路径不碰这个常量
+
+`HnswIndexProvider::fork` 与 `open` 从四文件恢复图时，`load_from_hnsw_data` 只接 `IndexConfig`（维度与距离函数）、`ef_search` 与 `id`，没有 `max_elements` 参数。图大小已经烘在 `data_level0.bin` 等文件里，加载路径不重新分配初始容量。也就是说 100 只在"建一张新图"时出现，一旦图落盘，它就不再参与任何决策。
+
+`new_persistent` 虽然也把 100 写进配置，但常规 flush 路径用的是 ephemeral 配置，持久路径只体现在 `DistributedHnswInner.prefix_path` 上。`parameter_defaults` 测试断言 `new_persistent` 造出的 `config.max_elements == DEFAULT_MAX_ELEMENTS`，还把 `max_neighbors` 部分覆盖成 10 验证其余字段仍是默认——这条测试侧面确认了 100 是构造期常量，不是运行期可调阈值。
+
 <figure class="wiki-viz" data-viz="chroma-dme-trace" data-kind="trace-path" data-title="一次写入与一次查询沿 100 这个数值走过的点与跳过的分支的实际轨迹"></figure>
 
 ## 一次操作里数据怎么变
@@ -175,6 +183,10 @@ if index_len + 1 > index_capacity {
 | 8 | `into_sorted_vec()` | 返回 top-k | `Vec<RecordMeasure>` |
 
 三点值得单独记。第一，第 1 步的 100 与第 6 步的 100 来源不同，一个是常量、一个是字面量；改前者不会改变第 6 步的行为。第二，如果不删除，`delete_percentage = 0`，哪怕只有 3 条向量也走正常图查询——所以"小集合不建图"不成立。第三，日志里的记录不经过这 8 步，它们由 `KnnLogOperator` 单独暴力扫，再与图结果归并。
+
+把这条轨迹摊开看，状态变化集中在三个变量上：`capacity` 只在写入侧翻倍，`len_with_deleted` 记录占过的槽位，`len` 记录当前存活数。查询侧的暴力判定读的是后两者，写入侧的扩容判定读的是前两者。两组判定各取所需，从不在同一行代码里相遇。这正是"100 不是统一开关"的最直接证据——如果它真是全局阈值，写入与查询两侧应该引用同一个常量、在同一处做判断，而不是各写各的。
+
+再想一层：如果第 5 步只有 19 条被删（比例 0.19），条件不成立，查询会走一张已经明显退化的图。这是经验阈值的固有边界——0.2 不是数学推导出来的最优值，只是"删除够多才值得线性扫"的粗略分界。反过来，如果集合有 500 条、删除了 200 条（比例 0.4），也不会回退，因为 `actual_len < 100` 不成立。设计者显然认为大图即使退化也比全表扫描快。这两侧的取舍都写在条件里，读代码时要把两个数字一起看，不能只看其中一个。
 
 ## 关键取舍
 
@@ -213,6 +225,10 @@ if index_len + 1 > index_capacity {
 **误解七：以为暴力回退也走 `ef_search` 候选池。** 暴力分支遍历全部存活 id，与 `ef_search` 无关。
 
 **误解八：以为日志与图的候选在 `Knn` 里直接拼接。** 它们先各成一批，再由 `KnnMergeOperator` 按距离归并截断到 k。
+
+**误解九：以为加载已有图时还会用 `max_elements` 分配。** `load_from_hnsw_data` 不接这个参数，图大小来自持久化文件，100 只在建新图时出现。
+
+**误解十：以为 Cosine 距离只在日志侧做归一化。** 图分支的 `KnnHnswOperator` 与暴力分支都会在 Cosine 时 `normalize` 查询向量，两侧语义一致。
 
 ## 源码落点
 

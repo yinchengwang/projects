@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次写入与查询的实际轨迹</title>
+<!-- viz: project=chroma feature=default-max-elements-direct
+     source: rust/segment/src/distributed_hnsw.rs#apply_materialized_log_chunk
+     source: rust/segment/src/local_hnsw.rs#query_embedding
+     source: rust/worker/src/execution/orchestration/knn.rs#try_start_knn_merge_operator
+     kind: trace-path
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#cfe8de;--hot:#d0604f;--skip:#f0d9a8}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.edge{stroke:#a9bfb9;stroke-width:1.5;fill:none}
+.edge.hot{stroke:var(--hot);stroke-width:2.8}
+.node rect{fill:var(--node);stroke:#7fb49e;stroke-width:1}
+.node.skip rect{fill:var(--skip);stroke:#c0a35c}
+.node.hot rect{fill:#f4c9bf;stroke:var(--hot);stroke-width:2}
+.node text{font-family:Consolas,monospace;font-size:10px;fill:#17463e}
+.node .t{font-weight:700;font-size:11px}
+.controls{display:flex;gap:8px;align-items:center;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+.explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px}
+.note{font-size:11px;color:#8a9a98;margin-top:8px}
+</style>
+</head>
+<body>
+<h2>30 条向量删 10 条后的查询轨迹</h2>
+<div class="sub">红框是走过的点，黄框是被跳过的分支；每一步同时标注写入侧与查询侧的状态</div>
+<svg id="g" viewBox="0 0 940 400"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">注意：写入侧的 capacity 100 与查询侧的 actual_len 100 来源不同，图中刻意分列两行。</div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+ {id:"create",x:20,y:40,w:150,h:52,t:"create",l:["max_elements=100"]},
+ {id:"add",x:200,y:40,w:150,h:52,t:"add x30",l:["容量够","不 resize"]},
+ {id:"resize",x:380,y:40,w:150,h:52,t:"resize?",l:["len+1>cap?"],cls:"skip"},
+ {id:"del",x:560,y:40,w:150,h:52,t:"delete x10",l:["len→20"]},
+ {id:"q",x:740,y:40,w:160,h:52,t:"query_embedding",l:["入口"]},
+ {id:"ratio",x:740,y:150,w:160,h:52,t:"删除比例",l:["10/30≈0.33"]},
+ {id:"small",x:740,y:255,w:160,h:52,t:"actual_len",l:["30 < 100"]},
+ {id:"brute",x:500,y:255,w:180,h:52,t:"暴力回退",l:["get_all_ids","BinaryHeap"]},
+ {id:"graph",x:500,y:150,w:180,h:52,t:"图查询",l:["query(k,...)","被跳过"],cls:"skip"},
+ {id:"merge",x:260,y:255,w:180,h:52,t:"KnnMerge",l:["日志 + 图结果"]}
+];
+var EDGES=[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[5,8],[7,9]];
+var STEPS=[
+ {t:"第 1 步 · 建图",b:"create 把 100 写进 max_elements，capacity 为 100；这一步没有“是否建图”的判断。",s:"new_ephemeral → max_elements=100",nodes:["create"],edges:[[0]]},
+ {t:"第 2 步 · 写入 30 条",b:"len_with_deleted 到 30，30+1 未超过 100，resize 分支被跳过；图正常建起。",s:"len_with_deleted + 1 > capacity ? 否",nodes:["create","add","resize"],edges:[[0],[1]]},
+ {t:"第 3 步 · 删除 10 条",b:"删除只改 len（30→20 存活），len_with_deleted 仍是 30；删除比例按两者之差算。",s:"len_with_deleted=30, len=20",nodes:["add","del"],edges:[[2]]},
+ {t:"第 4 步 · 查询入口",b:"query_embedding 先校验维度与 k，再取两个长度口径；k=0 或 actual_len=0 才直接返回空。",s:"query_embedding(allowed, embedding, k)",nodes:["del","q"],edges:[[3]]},
+ {t:"第 5 步 · 双条件判定",b:"10/30≈0.33 > 0.2 成立，actual_len=30 < 100 也成立；图查询分支被跳过。",s:"0.33 > 0.2 && 30 < 100",nodes:["q","ratio","small","graph"],edges:[[4],[5],[6],[7]]},
+ {t:"第 6 步 · 暴力结果参与归并",b:"暴力分支遍历存活 id 算距离、BinaryHeap 出 top-k；日志侧结果一并进 KnnMerge 截断到 k。",s:"into_sorted_vec → KnnMerge(k=fetch)",nodes:["brute","merge"],edges:[[8]]}
+];
+function node(id){return NODES.filter(function(n){return n.id===id})[0]}
+function draw(){
+ var svg=document.getElementById('g');svg.innerHTML='';
+ EDGES.forEach(function(e,i){var a=node(NODES[e[0]].id),b=node(NODES[e[1]].id);var l=document.createElementNS(NS,'line');l.setAttribute('x1',a.x+a.w);l.setAttribute('y1',a.y+a.h/2);l.setAttribute('x2',b.x);l.setAttribute('y2',b.y+b.h/2);l.setAttribute('class','edge');l.setAttribute('data-i',i);svg.appendChild(l)});
+ NODES.forEach(function(n){var g=document.createElementNS(NS,'g');g.setAttribute('class','node '+(n.cls||''));g.setAttribute('data-id',n.id);var r=document.createElementNS(NS,'rect');r.setAttribute('x',n.x);r.setAttribute('y',n.y);r.setAttribute('width',n.w);r.setAttribute('height',n.h);r.setAttribute('rx',6);g.appendChild(r);var t=document.createElementNS(NS,'text');t.setAttribute('x',n.x+7);t.setAttribute('y',n.y+17);t.setAttribute('class','t');t.textContent=n.t;g.appendChild(t);n.l.forEach(function(line,i){var tx=document.createElementNS(NS,'text');tx.setAttribute('x',n.x+7);tx.setAttribute('y',n.y+33+i*12);tx.textContent=line;g.appendChild(tx)});svg.appendChild(g)});
+}
+var cur=0;
+function paint(){
+ document.getElementById('cur').textContent=String(cur+1);var s=STEPS[cur];
+ document.getElementById('explain').innerHTML='<div class="t">'+s.t+'</div><div>'+s.b+'</div><div class="s">'+s.s+'</div>';
+ Array.prototype.forEach.call(document.querySelectorAll('.node'),function(g){g.classList.toggle('hot',s.nodes.indexOf(g.getAttribute('data-id'))>=0)});
+ Array.prototype.forEach.call(document.querySelectorAll('.edge'),function(l){l.classList.toggle('hot',s.edges.indexOf(parseInt(l.getAttribute('data-i')))>=0)});
+}
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;paint()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;paint()};
+document.getElementById('reset').onclick=function(){cur=0;paint()};
+draw();paint();
+window.__viz={project:"chroma",feature:"default-max-elements-direct",kind:"trace-path",steps:STEPS.length,step:function(n){cur=n%STEPS.length;paint();return cur},data:{nodes:NODES,edges:EDGES,steps:STEPS}};
+</script>
+</body>
+</html>

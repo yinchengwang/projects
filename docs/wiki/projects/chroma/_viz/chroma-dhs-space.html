@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片候选的规模与截断</title>
+<!-- viz: project=chroma feature=distributed-hnsw-shard-merge
+     source: rust/frontend/src/impls/service_based_frontend.rs#fan_out_knn
+     source: rust/types/src/execution/operator.rs#merge
+     source: rust/worker/src/execution/operators/knn_merge.rs#KnnMergeInput
+     kind: space-scale
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--shard:#cfe8de;--merge:#b8dcce;--cut:#f0d9a8;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.bar{fill:var(--shard);stroke:#7fb49e}
+.bar.merge{fill:var(--merge)}
+.bar.cut{fill:var(--cut);stroke:#c0a35c}
+.bar.hot{fill:#f4c9bf;stroke:var(--hot);stroke-width:2}
+.lab{font-size:10px;fill:#17463e;font-family:Consolas,monospace}
+.axis{stroke:#cdd9d6;stroke-width:1}
+.tick{font-size:9px;fill:#8a9a98}
+.controls{display:flex;gap:8px;align-items:center;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39}
+.explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>各分片候选在两级归并处的规模变化</h2>
+<div class="sub">3 分片、每片 fetch=10：日志与图各出一批，片内截断，前端再合并截断</div>
+<svg id="g" viewBox="0 0 920 440"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var ROWS=[
+ {label:"分片0 日志",n:10,cls:""},{label:"分片0 图",n:10,cls:""},
+ {label:"分片1 日志",n:10,cls:""},{label:"分片1 图",n:10,cls:""},
+ {label:"分片2 日志",n:10,cls:""},{label:"分片2 图",n:10,cls:""},
+ {label:"片内归并×3",n:30,cls:"merge"},
+ {label:"前端拼接",n:30,cls:"merge"},
+ {label:"排序+去重+截断",n:10,cls:"cut"}
+];
+var STEPS=[
+ {t:"第 1 步 · 每片两批候选",b:"每片的 KnnLogOperator 与 KnnHnswOperator 各出至多 fetch=10 条 RecordMeasure；两批升序。",s:"batch_distances.len() == 2",rows:[0,1,2,3,4,5]},
+ {t:"第 2 步 · 片内归并",b:"每片用 Merge{k:10} 把两批按距离归并去重，截断到 10 条；三片共 30 条。",s:"Merge{ k: fetch }.merge(...)",rows:[6]},
+ {t:"第 3 步 · 前端拼接",b:"try_join_all 收回三片结果，按 embedding 槽 extend 到 merged_results；30 条汇到一处。",s:"records.extend(...)",rows:[7]},
+ {t:"第 4 步 · 排序去重截断",b:"按 distance 升序排序，HashSet 按 offset_id 去重，truncate(10) 得到全局 top-k。",s:"sort_by -> truncate(fetch)",rows:[8]},
+ {t:"第 5 步 · 抹掉距离",b:"原本没要距离时 strip_distance=true，把最终 10 条的 distance 置 None；用户看不到排序依据。",s:"record.distance = None",rows:[8]}
+];
+function draw(){
+ var svg=document.getElementById('g');svg.innerHTML='';
+ var x0=150,x1=860,max=36,y0=30,dy=44;
+ svg.innerHTML+='<line class="axis" x1="'+x0+'" y1="18" x2="'+x0+'" y2="'+(y0+ROWS.length*dy)+'"/>';
+ for(var t=0;t<=30;t+=10){var x=x0+(x1-x0)*t/max;svg.innerHTML+='<line class="axis" x1="'+x+'" y1="18" x2="'+x+'" y2="'+(y0+ROWS.length*dy)+'"/><text class="tick" x="'+x+'" y="14">'+t+'</text>'}
+ var hot=STEPS[cur].rows;
+ ROWS.forEach(function(r,i){
+  var y=y0+i*dy,w=(x1-x0)*r.n/max;
+  var rect=document.createElementNS(NS,'rect');rect.setAttribute('x',x0);rect.setAttribute('y',y);rect.setAttribute('width',w);rect.setAttribute('height',26);rect.setAttribute('rx',4);rect.setAttribute('class','bar '+r.cls+(hot.indexOf(i)>=0?' hot':''));svg.appendChild(rect);
+  var lab=document.createElementNS(NS,'text');lab.setAttribute('x',8);lab.setAttribute('y',y+18);lab.setAttribute('class','lab');lab.textContent=r.label;svg.appendChild(lab);
+  var num=document.createElementNS(NS,'text');num.setAttribute('x',x0+w+5);num.setAttribute('y',y+18);num.setAttribute('class','lab');num.textContent=r.n;svg.appendChild(num);
+ });
+ var s=STEPS[cur];
+ document.getElementById('explain').innerHTML='<div class="t">'+s.t+'</div><div>'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById('cur').textContent=String(cur+1);
+}
+var cur=0;
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;draw()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;draw()};
+document.getElementById('reset').onclick=function(){cur=0;draw()};
+draw();
+window.__viz={project:"chroma",feature:"distributed-hnsw-shard-merge",kind:"space-scale",steps:STEPS.length,step:function(n){cur=n%STEPS.length;draw();return cur},data:ROWS};
+</script>
+</body>
+</html>
