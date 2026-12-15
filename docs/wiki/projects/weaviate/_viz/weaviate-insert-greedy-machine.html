@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 插入：贪心建图推进</title>
+<!-- viz: project=weaviate feature=hnsw-greedy-insert
+     source: adapters/repos/db/vector/hnsw/insert.go#addOne
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;--node:#cfe8de;--cand:#fdf3e7}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .stage{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;margin-bottom:12px}
+  .graph{display:flex;gap:20px;flex-wrap:wrap}
+  .half{flex:1;min-width:230px}
+  .half b{font-size:11.5px;color:#123f39;display:block;margin-bottom:6px}
+  svg{display:block;width:100%;height:auto;background:#fff;border:1px solid #eef3f1;border-radius:6px}
+  .nd{fill:var(--node);stroke:#8fbfa8;stroke-width:1.4}
+  .nd.hot{fill:var(--hot);stroke:var(--hot-line);stroke-width:2.4}
+  .nd.cand{fill:var(--cand);stroke:#d9b98a;stroke-width:2}
+  .nd.new{fill:#b8dcce;stroke:var(--accent);stroke-width:2.4}
+  .nd.maint{fill:#f0d9a8;stroke:#c9a86a;stroke-width:2}
+  .el{stroke:#a8c4be;stroke-width:1.5;fill:none}
+  .el.hot{stroke:var(--hot-line);stroke-width:2.6}
+  .tx{font-size:10px;fill:#5d716e}
+  .tx.b{font-size:10.5px;fill:#14513f;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>插入一条向量 —— 候选、剪枝与双向连边怎么推进</h2>
+<div class="sub">每步只改一处。橙色=本步访问，黄色=候选/维护，绿色实线=新建立的边。</div>
+<div class="stage">
+  <div class="graph">
+    <div class="half"><b>图结构（左：旧节点 / 右：新点 N）</b><svg id="graph" viewBox="0 0 260 170"></svg></div>
+    <div class="half"><b>本层候选与邻居表</b><svg id="slots" viewBox="0 0 260 170"></svg></div>
+  </div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+ {t:"起点：新点 N 待插入",b:"图里已有 A/B/C/D，入口是 A。N 已抽好层数，但还没有出现在图中。这一步只准备节点容器。",s:"generateLevel() / GrowLayersTo(level)",hot:[],cand:[],edges:[],state:"空候选"},
+ {t:"第 1 步：贪心找起点",b:"从全局入口 A 出发，按 ef=1 逐层下降；本层从 A 扩展到它的邻居，找出离 N 最近的节点作为搜索起点。橙色标出被访问的节点。",s:"findBestEntrypointForNode(...)",hot:["A","B"],cand:[],edges:[],state:"起点 A→B"},
+ {t:"第 2 步：搜出候选邻居",b:"以起点做 efConstruction 宽度的层内搜索，visited 位图标记已访问节点，结果堆留下最近的若干候选（黄色）。",s:"searchLayerByVectorWithDistancer(...)",hot:["A","B","C","D"],cand:["A","B","C","D"],edges:[],state:"候选 A B C D"},
+ {t:"第 3 步：启发式剪枝",b:"selectNeighborsHeuristic 逐个考察：B 与更近的 A 距离过近，被判定为被遮挡而剔除；保留分散方向的 A/C/D。上限不是硬截断。",s:"selectNeighborsHeuristic(results, max, denyList)",hot:[],cand:["A","C","D"],edges:[],state:"剪枝后 A C D"},
+ {t:"第 4 步：写本层邻居表",b:"N 的 connections.ReplaceLayer 写入 [A,C,D]，同时写 ReplaceLinksAtLevel 提交日志。N 标着 maintenance，查询暂时跳过它。",s:"writeLayer(level, neighbors)",hot:[],cand:["A","C","D"],edges:[["N","A"],["N","C"],["N","D"]],state:"N→A C D"},
+ {t:"第 5 步：邻居补反向边",b:"connectNeighborAtLevel 给每个选中邻居补回 N 的边；邻居满员时会重跑启发式并重选。至此双向可达，日志记 AddLinkAtLevel。",s:"connectNeighborAtLevel(neighborID, level)",hot:[],cand:["A","C","D"],edges:[["N","A"],["N","C"],["N","D"],["A","N"],["C","N"],["D","N"]],state:"双向边完成"}
+];
+var POS={A:[52,46],B:[52,118],C:[150,46],D:[150,118],N:[212,82]};
+var idx=0,g=document.getElementById("graph"),sl=document.getElementById("slots"),timer=null;
+document.getElementById("total").textContent=String(STEPS.length);
+function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+function render(){
+ var st=STEPS[idx],gS="",sS="";
+ var links={"A-B":1,"A-C":1,"B-D":1,"C-D":1};
+ Object.keys(links).forEach(function(k){
+   var p=k.split("-"),a=POS[p[0]],b=POS[p[1]];
+   gS+='<line class="el" x1="'+a[0]+'" y1="'+a[1]+'" x2="'+b[0]+'" y2="'+b[1]+'"/>';
+ });
+ st.edges.forEach(function(e){
+   var a=POS[e[0]],b=POS[e[1]];
+   gS+='<line class="el hot" x1="'+a[0]+'" y1="'+a[1]+'" x2="'+b[0]+'" y2="'+b[1]+'"/>';
+ });
+ Object.keys(POS).forEach(function(k){
+   if(k==="N"&&idx<4)return;
+   var p=POS[k],cls="nd";
+   if(st.hot.indexOf(k)>=0)cls+=" hot";
+   if(st.cand.indexOf(k)>=0&&idx===2)cls+=" cand";
+   if(k==="N")cls=idx<4?"nd maint":"nd new";
+   gS+='<circle class="'+cls+'" cx="'+p[0]+'" cy="'+p[1]+'" r="14"/>';
+   gS+='<text class="tx b" x="'+p[0]+'" y="'+(p[1]+4)+'" text-anchor="middle">'+k+'</text>';
+ });
+ g.innerHTML=gS;
+ sS+='<rect x="8" y="14" width="244" height="40" rx="6" fill="#f7faf9" stroke="#e0e9e7"/>';
+ sS+='<text class="tx" x="16" y="30">results（候选堆） · 当前状态</text>';
+ sS+='<text class="tx b" x="16" y="47">'+esc(st.state)+'</text>';
+ var names=["A","B","C","D"];
+ for(var i=0;i<4;i++){
+   var on=st.cand.indexOf(names[i])>=0;
+   sS+='<rect x="'+(12+i*58)+'" y="72" width="50" height="40" rx="5" fill="'+(on?"#c3e3d6":"#eef4f2")+'" stroke="'+(on?"#8fbfa8":"#e0e9e7")+'"/>';
+   sS+='<text class="tx b" x="'+(37+i*58)+'" y="97" text-anchor="middle">'+names[i]+'</text>';
+ }
+ sS+='<text class="tx" x="16" y="140">visited: '+(idx===2?"{A,B,C,D}":(idx>=1?"{A,B}":"{}"))+'</text>';
+ sS+='<text class="tx" x="16" y="156">denyList: {N}（新点排除自己）</text>';
+ sl.innerHTML=sS;
+ document.getElementById("explain").innerHTML='<div class="title">'+st.t+'</div><div class="body">'+st.b+'</div><div class="sym">'+st.s+'</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;
+ document.getElementById("next").disabled=idx>=STEPS.length-1;
+ document.getElementById("dots").innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<idx?"done":(i===idx?"cur":""))+'" data-go="'+i+'"></div>'}).join("");
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;render()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;render()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;render()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;render()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;render()},1700)};
+document.getElementById("dots").onclick=function(e){var v=e.target.getAttribute("data-go");if(v===null)return;stop();idx=parseInt(v,10);render()};
+render();
+window.__viz={steps:STEPS,go:function(i){idx=i;render()}};
+</script>
+</body>
+</html>

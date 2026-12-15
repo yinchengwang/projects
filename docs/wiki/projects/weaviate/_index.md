@@ -89,6 +89,8 @@ refs:
 
 - **v2 新增**：[`f25-hnsw-layered-entrypoint.md`](f25-hnsw-layered-entrypoint.md) —— HNSW：随机指数分层、全局入口点晋升与 ef=1 逐层贪心下降，零层才精搜
 
+- **v2 新增**：[`f26-hnsw-greedy-insert.md`](f26-hnsw-greedy-insert.md) —— HNSW 逐条插入的贪心找起点、多样性剪枝与双向连边
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

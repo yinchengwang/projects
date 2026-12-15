@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 插入搜索的候选与已访问状态</title>
+<!-- viz: project=weaviate feature=hnsw-greedy-insert
+     source: adapters/repos/db/vector/hnsw/neighbor_connections.go#processRecursively
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--used:#c3e3d6;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd b{font-size:11.5px;color:#123f39}.panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
+  .slot{width:54px;height:40px;border:1px solid #c9dcd6;border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}.slot.visited{background:#f0d9a8}.slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.cand{box-shadow:inset 0 0 0 2px var(--accent);background:#d8ecdf}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}.controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>一次插入搜索：候选集与已访问集各自怎么变</h2>
+<div class="sub">绿色边框=进入候选堆，黄色=visited 已标记，红框=本步动作点。visited 的边界决定搜索止于何处。</div>
+<div class="panel"><div class="hd"><b>候选堆 results（最大堆）</b><span>efConstruction</span></div><div class="slots" id="cands"></div></div>
+<div class="panel"><div class="hd"><b>已访问集 visited（位图，借自对象池）</b><span>CheckAndVisit</span></div><div class="slots" id="visited"></div></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ALL=["A","B","C","D","E","F"];
+var STEPS=[
+ {c:[],v:[],hot:"",b:"搜索开始：candidates 与 results 两堆从对象池借出，都还是空的。入口点即将被塞入作为唯一初始候选。"},
+ {c:["A"],v:["A"],hot:"A",b:"insertViableEntrypointsAsCandidatesAndResults 把入口 A 同时放进候选堆和结果堆，并标记 A 已访问。"},
+ {c:["A","B","C"],v:["A","B","C","D"],hot:"C",b:"从候选堆弹出 A，读它的层内邻居 B/C/D，逐个算距离；B、C 进入候选与结果堆，D 因 visited 已标记而跳过。展开 A 后它被标记已访问。"},
+ {c:["B","C","E"],v:["A","B","C","D","E"],hot:"E",b:"弹出更近的 C，展开它的邻居 E；E 入堆。队列按距离推进，更近的替换队尾：results.Top() 始终是当前最差结果。"},
+ {c:["E"],v:["A","B","C","D","E","F"],hot:"",b:"候选距离已大于 worstResultDistance 且结果堆装满 ef，循环停止。visited 集界定了一次插入搜索的边界：只覆盖从入口可达且未访问过的节点。"}
+];
+var idx=0,timer=null;
+function slots(el,list,hot,cls){
+ el.innerHTML=ALL.map(function(x){
+   var on=list.indexOf(x)>=0;
+   return '<div class="slot '+(on?cls:"")+(x===hot?" hot":"")+'"><span class="id">'+x+'</span><span>'+(on?"in":"—")+'</span></div>';
+ }).join("");
+}
+function draw(){
+ var st=STEPS[idx];
+ slots(document.getElementById("cands"),st.c,st.hot,"used cand");
+ slots(document.getElementById("visited"),st.v,st.hot,"visited");
+ document.getElementById("explain").innerHTML='<div class="title">候选与已访问集状态</div><div class="body">'+st.b+'</div><div class="sym">visited.CheckAndVisit(id) / results.Insert(id, dist)</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;draw()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;draw()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;draw()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;draw()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;draw()},1800)};
+draw();window.__viz={steps:STEPS,go:function(i){idx=i;draw()}};
+</script>
+</body>
+</html>

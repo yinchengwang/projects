@@ -100,6 +100,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f28-hnsw-filtered-search.md`](f28-hnsw-filtered-search.md) —— 带过滤 HNSW：FilteredScorer 前置过滤与 ACORN 二跳穿越
 
+- **v2 新增**：[`f29-graph-layers-healer.md`](f29-graph-layers-healer.md) —— 图链修复：GraphLayersHealer 按 old_to_new 扫坏边、穿已删子图补回边界邻居
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

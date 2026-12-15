@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 邻居剪枝分叉</title>
+<!-- viz: project=weaviate feature=hnsw-greedy-insert
+     source: adapters/repos/db/vector/hnsw/heuristic.go#selectNeighborsHeuristic
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--dec:#fdf3e7;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:#b8ccc6;stroke-width:1.4}
+  .n-dec rect{fill:var(--dec);stroke:#d9b98a;stroke-width:1.4}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-box text,.n-dec text,.n-term text{font-size:10.5px;fill:#173d37;text-anchor:middle}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 3px rgba(23,107,85,.3))}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.4}.edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .elab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}.elab.yes{fill:var(--yes)}.elab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>邻居超上限：一个候选要不要留下？</h2>
+<div class="sub">橙色框=本步判定节点。是/否分叉走不同路径，剪枝保留的是分散方向而非单纯最近。</div>
+<svg id="chart" viewBox="0 0 700 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"in",k:"n-box",x:350,y:26,label:"候选集 results（最大堆）"},
+ {id:"sort",k:"n-box",x:350,y:96,label:"倒入 closestFirst 最小堆，按距离近→远"},
+ {id:"cap",k:"n-dec",x:350,y:168,label:"returnList 已满 max？"},
+ {id:"deny",k:"n-dec",x:110,y:250,label:"候选在 denyList？"},
+ {id:"dist",k:"n-dec",x:350,y:250,label:"存在已选项 peerDist < 本候选 distToQuery？"},
+ {id:"drop",k:"n-term",x:110,y:340,label:"跳过：被遮挡 / 被拒"},
+ {id:"keep",k:"n-term",x:350,y:340,label:"good=true，收下该候选"},
+ {id:"more",k:"n-dec",x:560,y:250,label:"还有候选？"},
+ {id:"out",k:"n-term",x:350,y:420,label:"写回 input 供 writeLayer 连边"}
+];
+var EDGES=[
+ ["in","sort",""],["sort","cap",""],["cap","dist","否，继续"],["cap","out","是，收满"],
+ ["dist","drop","是：被更近邻居遮挡"],["dist","keep","否：方向独立"],
+ ["dist","deny","先查拒绝名单"],["deny","drop","是：跳过"],["deny","dist","否"],
+ ["keep","more",""],["drop","more",""],["more","cap","是"],["more","out","否"]
+];
+var STEPS=[
+ {focus:"in",b:"启发式的输入是搜索得到、按距离排序的候选堆 results。上限 max 由 maximumConnections(level) 减去已保留数得出。"},
+ {focus:"sort",b:"先把最大堆倒进最小堆 closestFirst，这样候选按离新点从近到远被考察，近的先占名额。"},
+ {focus:"cap",b:"若 returnList 已收满 max 个，循环结束；否则取下一个候选 curr。这就是上限生效的位置——但上限是「最多」，不是必须收满。"},
+ {focus:"dist",b:"对每个已选邻居 item 算 peerDist（bag.Distance 或 SingleDist）。若存在 peerDist < distToQuery，说明 curr 被更近的已选邻居遮挡，跳过它；否则 good=true 收下。"},
+ {focus:"out",b:"把保留的候选写回输入堆，交给 writeLayer / connectNeighborAtLevel 建立双向边。图中还标了 denyList 分支：新点自己始终在名单里，防止自环。"}
+];
+var idx=0,timer=null,c=document.getElementById("chart"),map={};
+NODES.forEach(function(n){map[n.id]=n});
+function draw(){
+ var f=STEPS[idx].focus,s="";
+ EDGES.forEach(function(e){
+  var a=map[e[0]],b=map[e[1]],on=(e[0]===f||e[1]===f);
+  s+='<line class="edge'+(on?" hot":"")+'" x1="'+a.x+'" y1="'+(a.y+18)+'" x2="'+b.x+'" y2="'+(b.y-18)+'"/>';
+  if(e[2])s+='<text class="elab'+(e[2].indexOf("是")===0?" yes":(e[2].indexOf("否")===0?" no":""))+'" x="'+((a.x+b.x)/2+4)+'" y="'+((a.y+b.y)/2)+'">'+e[2]+'</text>';
+ });
+ NODES.forEach(function(n){
+  var w=n.id==="dist"?250:200,h=36;
+  s+='<g class="'+n.k+(n.id===f?" n-cur":"")+'"><rect x="'+(n.x-w/2)+'" y="'+(n.y-18)+'" width="'+w+'" height="'+h+'" rx="7"/><text x="'+n.x+'" y="'+(n.y+3)+'">'+n.label+'</text></g>';
+ });
+ c.innerHTML=s;
+ document.getElementById("explain").innerHTML='<div class="title">'+STEPS[idx].b.slice(0,22)+'…</div><div class="body">'+STEPS[idx].b+'</div><div class="sym">selectNeighborsHeuristic(results, max, denyList)</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;draw()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;draw()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;draw()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;draw()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;draw()},1800)};
+draw();window.__viz={steps:STEPS,go:function(i){idx=i;draw()}};
+</script>
+</body>
+</html>

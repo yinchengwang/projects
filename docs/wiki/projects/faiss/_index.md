@@ -96,6 +96,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f24-two-layer-residual.md`](f24-two-layer-residual.md) —— Index2Layer 两级残差编码：粗中心加残差 PQ 的双段码与随机解码
 
+- **v2 新增**：[`f26-hnsw-layered-graph.md`](f26-hnsw-layered-graph.md) —— HNSW 分层图：随机层数、各层独立邻居副本、扁平数组布局与从顶层入口逐层贪心下降的第零层束搜索
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

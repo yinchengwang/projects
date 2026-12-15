@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 分层图：同一向量在各层的邻居副本</title>
+<!-- viz: project=faiss feature=hnsw-layered-graph
+     source: faiss/impl/HNSW.cpp#search_impl
+     source: faiss/impl/HNSW.cpp#greedy_update_nearest_impl
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#a8d5c3;--l2:#8cc7b0;--edge:#9ab8b1;
+    --hot:#d0604f;--hit:#176b55;--dim:#dfe8e5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .edge{stroke:var(--edge);stroke-width:1.2;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge.dim{stroke:var(--dim);stroke-width:1}
+  .node circle{fill:var(--l0);stroke:#8fbfa8;stroke-width:1.3}
+  .node.l1 circle{fill:var(--l1)}
+  .node.l2 circle{fill:var(--l2)}
+  .node.ghost circle{fill:#fff;stroke:#c8d4d1;stroke-dasharray:3 2;stroke-width:1}
+  .node.hot circle{fill:#f6cdbe;stroke:var(--hot);stroke-width:2.6}
+  .node.hit circle{fill:var(--hit);stroke:var(--hit);stroke-width:2.6}
+  .node.hit text{fill:#fff}
+  .node text{font-size:9px;fill:#14513f;font-family:Consolas,monospace;
+             text-anchor:middle;dominant-baseline:middle;pointer-events:none}
+  .lbl{font-size:9.5px;fill:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>HNSW 分层图：同一个点在每一层各有一份独立邻居</h2>
+<div class="sub">点 0 出现在 L2/L1/L0，点 1 在 L1/L0，点 2–6 只在 L0。实线圆是该层真实存在的副本，虚线圆表示这个点在该层没有副本。</div>
+
+<svg id="cg" viewBox="0 0 720 330"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>层内边不能跨层。</b>点 0 在 L2 的邻居与它在 L1 的邻居是两份独立的表；唯一的跨层动作是「沿同一个点下降」。层数由 <code>random_level()</code> 按几何分布抽出，越高的层点越稀疏。
+</div>
+
+<script>
+var NODES = [
+  { id: 0, lv: 2, x: 360, y: 48 },
+  { id: 0, lv: 1, x: 360, y: 152 },
+  { id: 1, lv: 1, x: 250, y: 152 },
+  { id: 2, lv: 1, x: 470, y: 152, ghost: true },
+  { id: 0, lv: 0, x: 360, y: 262 },
+  { id: 1, lv: 0, x: 250, y: 262 },
+  { id: 2, lv: 0, x: 470, y: 262 },
+  { id: 3, lv: 0, x: 150, y: 262 },
+  { id: 4, lv: 0, x: 580, y: 262 },
+  { id: 5, lv: 0, x: 665, y: 262 },
+  { id: 6, lv: 0, x: 65,  y: 262 }
+];
+var EDGES = [
+  { a: "2:0", b: "1:1" }, { a: "2:0", b: "1:0" },
+  { a: "1:0", b: "1:1" }, { a: "1:0", b: "1:2" },
+  { a: "0:3", b: "0:6" }, { a: "0:3", b: "0:1" },
+  { a: "0:1", b: "0:0" }, { a: "0:0", b: "0:2" },
+  { a: "0:2", b: "0:4" }, { a: "0:4", b: "0:5" }
+];
+var REAL = { "2:0": true, "1:0": true, "1:1": true, "1:2": false,
+             "0:0": true, "0:1": true, "0:2": true, "0:3": true,
+             "0:4": true, "0:5": true, "0:6": true };
+var STEPS = [
+  { title: "① 从最高层的 entry_point 出发",
+    body: "搜索从全图层数最高的点（这里是点 0，在 L2）开始。entry_point 在建图时确定，搜索期不变。此时只跟踪一个 nearest 变量，没有候选堆。",
+    sym: "nearest = hnsw.entry_point;  level = hnsw.max_level",
+    hot: ["2:0"], edges: [] },
+  { title: "② 在 L2 贪心：没有更近邻居就下降",
+    body: "上层只做单点贪心：看当前点在本层的邻居，遇到更近的就换，没有更近就停。L2 只剩点 0 一个副本、没有层内邻居，于是立刻准备下降。",
+    sym: "greedy_update_nearest_impl(hnsw, qdis, level, nearest, d_nearest)",
+    hot: ["2:0"], edges: [0, 1] },
+  { title: "③ 落到 L1：换入口但不留候选",
+    body: "从点 0 的 L1 副本继续。L1 里它连着 1 和 2 的副本；假定查询离点 1 更近，nearest 换成 1。注意这一步只改一个整数，候选堆与访问表都没建——上层只负责粗定位。",
+    sym: "for (level = max_level; level >= 1; level--) greedy_update_nearest_impl(...)",
+    hot: ["1:0", "1:1"], edges: [2] },
+  { title: "④ 到 L0 才换成 ef 个候选的束搜索",
+    body: "降到第 0 层才构造 MinimaxHeapT candidates(ef)，把所有点纳入搜索范围。ef = max(efSearch, k)，此时访问表 vt 才开始去重。高层省下的堆开销，全留给底层的精搜索。",
+    sym: "ef = max(efSearch, k); MinimaxHeapT candidates(ef)",
+    hot: ["0:0", "0:1", "0:3", "0:2"], edges: [5, 6, 7] }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("cg");
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function key(n) { return n.lv + ":" + n.id; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var hotSet = {}, hotEdges = {};
+  (s.hot || []).forEach(function (k) { hotSet[k] = true; });
+  (s.edges || []).forEach(function (i) { hotEdges[i] = true; });
+  [[2, 16, 96], [1, 120, 96], [0, 230, 84]].forEach(function (b) {
+    svg.appendChild(el("rect", { x: 20, y: b[1], width: 680, height: b[2], rx: 8, "class": "band" }));
+    svg.appendChild(el("text", { x: 28, y: b[1] + 14, "class": "band-lab" },
+      "level " + b[0] + (b[0] === 0 ? "（束搜索 ef）" : "（单点贪心）")));
+  });
+  EDGES.forEach(function (e, i) {
+    var na = NODES.filter(function (n) { return key(n) === e.a; })[0];
+    var nb = NODES.filter(function (n) { return key(n) === e.b; })[0];
+    if (!na || !nb) return;
+    var isGhost = !REAL[e.a] || !REAL[e.b];
+    var cls = "edge";
+    if (hotEdges[i]) cls += " hot";
+    else if (isGhost) cls += " dim";
+    svg.appendChild(el("line", { x1: na.x, y1: na.y, x2: nb.x, y2: nb.y, "class": cls }));
+  });
+  NODES.forEach(function (n) {
+    var k = key(n);
+    var real = REAL[k];
+    var cls = "node lv" + n.lv;
+    if (!real) cls += " ghost";
+    else if (hotSet[k]) cls += " hot";
+    var g = el("g", { "class": cls });
+    g.appendChild(el("circle", { cx: n.x, cy: n.y, r: 13 }));
+    g.appendChild(el("text", { x: n.x, y: n.y }, String(n.id)));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  nodes: NODES, edges: EDGES, real: REAL, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

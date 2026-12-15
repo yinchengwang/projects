@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>图链修复推进过程</title>
+<!-- viz: project=qdrant feature=graph-layers-healer
+     source: lib/segment/src/index/hnsw_index/graph_layers_healer.rs#heal_point_on_level
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.valid{background:var(--slot)}.seg.replacement{background:var(--data)}
+  .seg.dead{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.empty{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.focus{outline:2px solid var(--ok);outline-offset:-2px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>逐条扫描链接表修复坏边</h2>
+<div class="sub">每步只讲清一件事。红格是已删邻居，绿格是补进来的边界点，橙色边框标出这一步在动的槽位。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  骨架说明：<code>STEPS</code> 是唯一数据源。每步给出 <code>slots</code> 这一帧邻接表的内容与 <code>sym</code>
+  对应源码符号。步数与「一次操作里数据怎么变」的小节一一对应。绿色补链点都来自
+  <b>search_shortcuts_on_level</b> 找到的未删除边界点。
+</div>
+
+<script>
+var LEVEL_M = 5;
+var STEPS = [
+  {
+    title: "起点：旧点 317 的邻接表",
+    body: "旧图里邻接表存的是旧点号：[12, 45, 88, 空, 空]。45 已经被删（old_to_new[45] == None），其余邻居存活。槽位没满，留着给启发式补链。",
+    sym: "LinksContainer::fill_from(graph_layers.links.links(point_id, level).take(level_m))",
+    slots: [ {t:"12",k:"valid"}, {t:"45",k:"dead"}, {t:"88",k:"valid"}, {t:"空",k:"empty"}, {t:"空",k:"empty"} ],
+    focus: 1
+  },
+  {
+    title: "构造期：登记待修复",
+    body: "GraphLayersHealer::new 扫描每条链接，发现 old_to_new[45].is_none()，把 (317, 0) 压进 to_heal。坏边被「登记」在清单里，后面的并行任务只处理清单。",
+    sym: "container.iter().any(|neighbor| old_to_new[neighbor as usize].is_none())",
+    slots: [ {t:"12",k:"valid"}, {t:"45",k:"dead"}, {t:"88",k:"valid"}, {t:"空",k:"empty"}, {t:"空",k:"empty"} ],
+    focus: 1
+  },
+  {
+    title: "保留未删除的 valid_links",
+    body: "heal_point_on_level 先把邻接表里未删除的邻居 [12, 88] 收进 valid_links。45 被 point_deleted 过滤掉，不会进这个列表——摘除是隐式完成的。",
+    sym: "filter(|&&idx| !self.point_deleted(idx))",
+    slots: [ {t:"12",k:"valid"}, {t:"45",k:"dead"}, {t:"88",k:"valid"}, {t:"空",k:"empty"}, {t:"空",k:"empty"} ],
+    focus: 0
+  },
+  {
+    title: "DFS 穿过已删点找边界",
+    body: "search_shortcuts_on_level 从 45 出发（栈式 DFS），45 进 pending 不进结果；从它的邻居里找到未删点 62、91 压进 nearest。这两个点就是替补邻居。",
+    sym: "search_shortcuts_on_level(offset, level, scorer) → nearest",
+    slots: [ {t:"12",k:"valid"}, {t:"45",k:"dead"}, {t:"88",k:"valid"}, {t:"62",k:"replacement"}, {t:"91",k:"replacement"} ],
+    focus: 3
+  },
+  {
+    title: "启发式剪枝后补链",
+    body: "把候选按分数排序后交给 fill_from_sorted_with_heuristic，预算是 level_m - valid_links.len() = 2。它按方向与距离挑出 62、91，连同 valid_links 一起写回邻接表。",
+    sym: "container.fill_from_sorted_with_heuristic(shortcuts.into_iter_sorted(), level_m - valid_links.len(), scorer_fn)",
+    slots: [ {t:"12",k:"valid"}, {t:"62",k:"replacement"}, {t:"88",k:"valid"}, {t:"91",k:"replacement"}, {t:"空",k:"empty"} ],
+    focus: 3
+  },
+  {
+    title: "补反向边并翻译点号",
+    body: "对每个新邻居取写锁，用 connect_with_heuristic 补一条指回 317 的边；最后 save_into_builder 把旧号翻译成新号：12→1100、88→1320、62→1800、91→1930，删除点 45 彻底消失。",
+    sym: "save_into_builder → builder.add_new_point(new_offset, links_by_level)",
+    slots: [ {t:"1100",k:"valid"}, {t:"1800",k:"replacement"}, {t:"1320",k:"valid"}, {t:"1930",k:"replacement"}, {t:"空",k:"empty"} ],
+    focus: 1
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render(){
+  var step = STEPS[index];
+  track.innerHTML = step.slots.map(function(s,i){
+    var on = i === step.focus ? " focus" : "";
+    return '<div class="seg '+s.k+on+'" title="槽位 '+(i+1)+'：'+s.t+'">'+
+      '<span class="lbl">'+s.t+'</span><span class="num">'+(s.k==="dead"?"已删":s.k==="replacement"?"补链":s.k==="empty"?"空闲":"存活")+'</span></div>';
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">'+step.title+'</div>'+
+    '<div class="body">'+step.body+'</div>'+
+    '<div class="sym">'+step.sym+'</div>';
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length-1;
+  dots.innerHTML = STEPS.map(function(_,i){
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto(){
+  if(timer){ clearInterval(timer); timer=null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click",function(){
+  stopAuto(); if(index>0){ index--; render(); }
+});
+document.getElementById("next").addEventListener("click",function(){
+  stopAuto(); if(index<STEPS.length-1){ index++; render(); }
+});
+document.getElementById("reset").addEventListener("click",function(){
+  stopAuto(); index=0; render();
+});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){ stopAuto(); return; }
+  if(index>=STEPS.length-1){ index=0; render(); }
+  this.textContent="暂停";
+  timer=setInterval(function(){
+    if(index>=STEPS.length-1){ stopAuto(); return; }
+    index++; render();
+  },1600);
+});
+dots.addEventListener("click",function(e){
+  var go=e.target.dataset.go; if(go===undefined) return;
+  stopAuto(); index=parseInt(go,10); render();
+});
+render();
+window.__viz={steps:STEPS, go:function(i){ index=i; render(); }};
+</script>
+</body>
+</html>

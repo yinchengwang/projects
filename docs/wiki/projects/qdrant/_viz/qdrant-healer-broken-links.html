@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>悬空边关系图</title>
+<!-- viz: project=qdrant feature=graph-layers-healer
+     source: lib/segment/src/index/hnsw_index/graph_layers_healer.rs#GraphLayersHealer
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--dead:#f0c4ba;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:320px}
+  svg{display:block}
+  .node-rect{cursor:pointer}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none}
+  .edge-line.broken{stroke:var(--hot);stroke-width:2.4;stroke-dasharray:6 4}
+  .edge-line.fix{stroke:#3ba17f;stroke-width:2.2}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+  .legend{display:flex;gap:16px;margin-top:10px;font-size:11px;color:#5d716e}
+  .legend i{display:inline-block;width:18px;height:0;border-top:2px solid;margin-right:5px;vertical-align:middle}
+</style>
+</head>
+<body>
+<h2>旧图邻接表里的悬空边</h2>
+<div class="sub">点节点看它的邻居。红色虚线是指向已删点的坏边，绿色实线是修复后补上的边界点。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="legend">
+  <span><i style="border-color:#8aa8a2"></i>存活边</span>
+  <span><i style="border-color:#d0604f;border-top-style:dashed"></i>悬空边（邻居已删）</span>
+  <span><i style="border-color:#3ba17f"></i>修复补链</span>
+</div>
+<div class="note">
+  骨架说明：<code>NODES</code> 与 <code>EDGES</code> 是唯一数据源。红色虚线的 <code>to</code> 一定是
+  <code>old_to_new[neighbor] == None</code> 的点——这正是 <b>GraphLayersHealer::new</b> 把
+  <code>(point, level)</code> 放进 <code>to_heal</code> 的判据。
+</div>
+
+<script>
+var W = 640, H = 330;
+var NODES = [
+  { id: "a", label: "待修复点 317", sub: "old_to_new=2000", x: 40, y: 130, w: 150, h: 50,
+    detail: { title: "待修复点 317", meta: "(317, level 0) ∈ to_heal", lines: [
+      "邻接表存的是旧点号，指向已删邻居的边在新图里没有落点",
+      "level_m = 5，valid_links 保留其中未删除的邻居" ] } },
+  { id: "b", label: "邻居 12", sub: "存活", x: 260, y: 30, w: 120, h: 46,
+    detail: { title: "邻居 12", meta: "old_to_new[12] = 1100", lines: ["未删除，进入 valid_links", "翻译后写进新图"] } },
+  { id: "c", label: "已删点 45", sub: "old_to_new=None", x: 260, y: 130, w: 120, h: 46, dead: true,
+    detail: { title: "已删点 45", meta: "old_to_new[45] = None", lines: [
+      "point_deleted(45) == true", "不进结果、只进 pending 栈当桥", "DFS 穿过它去够到边界点" ] } },
+  { id: "d", label: "邻居 88", sub: "存活", x: 260, y: 230, w: 120, h: 46,
+    detail: { title: "邻居 88", meta: "old_to_new[88] = 1320", lines: ["未删除，进入 valid_links"] } },
+  { id: "e", label: "边界点 62", sub: "未删·替代", x: 470, y: 90, w: 140, h: 46,
+    detail: { title: "边界点 62", meta: "nearest.push(ScoredPointOffset{62, s})", lines: [
+      "从已删子图 45 出发找到的未删邻居", "被判为 deleted/non-deleted 边界，进入 nearest",
+      "经启发式剪枝后补进邻接表，并回填反向边" ] } },
+  { id: "f", label: "边界点 91", sub: "未删·替代", x: 470, y: 190, w: 140, h: 46,
+    detail: { title: "边界点 91", meta: "2-hop：45 → 77 → 91", lines: [
+      "更远一跳的边界点，同样未删除", "与 62 一起作为补链候选" ] } }
+];
+var EDGES = [
+  { from: "a", to: "b", label: "边", kind: "ok" },
+  { from: "a", to: "c", label: "悬空", kind: "broken" },
+  { from: "a", to: "d", label: "边", kind: "ok" },
+  { from: "a", to: "e", label: "补链", kind: "fix" },
+  { from: "a", to: "f", label: "补链", kind: "fix" },
+  { from: "c", to: "e", label: "通过桥", kind: "bridge" },
+  { from: "c", to: "f", label: "2-hop", kind: "bridge" }
+];
+function nodeById(id){ return NODES.filter(function(n){return n.id===id;})[0]; }
+function center(n, side){
+  if(side==="l") return {x:n.x,y:n.y+n.h/2};
+  if(side==="r") return {x:n.x+n.w,y:n.y+n.h/2};
+  if(side==="t") return {x:n.x+n.w/2,y:n.y};
+  return {x:n.x+n.w/2,y:n.y+n.h};
+}
+function edgePath(a,b){
+  var dx=(b.x+b.w/2)-(a.x+a.w/2), dy=(b.y+b.h/2)-(a.y+a.h/2), from, to;
+  if(Math.abs(dx)>=Math.abs(dy)){
+    from=center(a,dx>=0?"r":"l"); to=center(b,dx>=0?"l":"r");
+  }else{
+    from=center(a,dy>=0?"b":"t"); to=center(b,dy>=0?"t":"b");
+  }
+  return {d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,
+          mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+}
+function render(){
+  var svg=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from), b=nodeById(e.to); if(!a||!b) return;
+    var p=edgePath(a,b);
+    var cls="edge-line"+(e.kind==="broken"?" broken":"")+(e.kind==="fix"?" fix":"");
+    svg.push('<path class="'+cls+'" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+'</text>');
+  });
+  NODES.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="'+(n.dead?"#f0c4ba":"#cfe8de")+'" stroke="'+(n.dead?"#d0604f":"#a9cfc2")+'"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+'" text-anchor="middle">'+n.label+'</text>');
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+35)+'" text-anchor="middle">'+n.sub+'</text>');
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML=svg.join("");
+  bind();
+}
+function bind(){
+  document.querySelectorAll("[data-node]").forEach(function(g){
+    g.addEventListener("click",function(){ showNode(nodeById(g.dataset.node)); });
+  });
+}
+function showNode(n){
+  var out=[];
+  out.push('<span class="k">'+n.detail.title+'</span>');
+  out.push('<div class="meta">'+n.detail.meta+'</div>');
+  out.push("<ul>"+n.detail.lines.map(function(l){return "<li>"+l+"</li>";}).join("")+"</ul>");
+  document.getElementById("detail").innerHTML=out.join("");
+}
+render();
+window.__viz={nodes:NODES,edges:EDGES,show:function(id){showNode(nodeById(id));}};
+</script>
+</body>
+</html>

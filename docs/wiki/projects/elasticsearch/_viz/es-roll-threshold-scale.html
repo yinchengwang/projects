@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>轮转阈值与磁盘上文件数量的关系</title>
+<!-- viz: project=elasticsearch feature=translog-rollover
+     source: server/src/main/java/org/elasticsearch/index/IndexSettings.java#INDEX_TRANSLOG_GENERATION_THRESHOLD_SIZE_SETTING
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--special:#e5d9f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  button:hover,select:hover{border-color:#bfe4d7}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:flex-basis .18s ease;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.special{background:var(--special)}
+  .seg.grow{outline:2px solid #d98b3f;outline-offset:-2px;z-index:2}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.slot{background:var(--slot)}.sw.data{background:var(--data)}
+  .sw.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}
+  .sw.special{background:var(--special)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>轮转阈值与磁盘上文件数量的关系</h2>
+<div class="sub">在固定总写入量下调阈值：阈值越小，轮转越频繁，产生的代号越多；但只有未被安全提交回收的代会滞留在磁盘。</div>
+<div class="toolbar">
+  <label for="threshold">轮转阈值</label>
+  <select id="threshold">
+    <option value="16">16 MB（测试常用）</option>
+    <option value="64" selected>64 MB（默认）</option>
+    <option value="256">256 MB</option>
+  </select>
+  <label for="volume">累计写入</label>
+  <select id="volume">
+    <option value="64">64 MB</option>
+    <option value="256" selected>256 MB</option>
+    <option value="1024">1 GB</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+<div class="track" id="track"></div>
+<div class="axis"><span>代号 0</span><span id="mid"></span><span id="end"></span></div>
+<div class="stats" id="stats"></div>
+<div class="legend">
+  <span><i class="sw head"></i>当前代（可写）</span>
+  <span><i class="sw slot"></i>已封存未回收的旧代</span>
+  <span><i class="sw data"></i>已提交可删的旧代</span>
+  <span><i class="sw free"></i>剩余保留额度</span>
+</div>
+<div class="note">
+  骨架说明：<b>代号数量 = ceil(累计写入 / 阈值)</b>，由变量算出而非写死，改阈值与写入量即重算。橙色边框标出当前代；
+  已提交且无快照引用的旧代由 <code>trimUnreferencedReaders</code> 回收，只有提交滞后时才会滞留——这正是轮转与删除分工的结果。
+</div>
+<script>
+var state = { threshold: 64, volume: 256 };
+var track = document.getElementById("track"), stats = document.getElementById("stats");
+function render(changed) {
+  var th = state.threshold, vol = state.volume;
+  var gens = Math.max(1, Math.ceil(vol / th));            // 代号数量
+  var retained = Math.min(gens - 1, 2);                   // 演示：提交滞后时最多滞留 2 代
+  var reclaimable = Math.max(0, gens - 1 - retained);     // 已提交可删的旧代
+  document.getElementById("end").textContent = "代号 " + (gens - 1);
+  document.getElementById("mid").textContent = "";
+  var segs = [
+    { cls: "data", label: "可删", num: reclaimable + " 代", bytes: reclaimable, key: "data" },
+    { cls: "slot", label: "滞留", num: retained + " 代", bytes: retained, key: "slot" },
+    { cls: "head", label: "当前代", num: "1 代", bytes: 1, key: "head" }
+  ];
+  var total = genTotal = gens;
+  track.innerHTML = segs.map(function (s) {
+    var pct = (s.bytes / total * 100).toFixed(2);
+    var grow = changed === s.key ? " grow" : "";
+    var text = s.bytes >= 0.5 ? '<span class="lbl">' + s.label + '</span><span class="num">' + s.num + "</span>" : "";
+    return '<div class="seg ' + s.cls + grow + '" style="flex:0 0 ' + pct + '%" title="' + s.label + " " + s.num + '">' + text + "</div>";
+  }).join("");
+  stats.innerHTML =
+    '<div class="stat"><b>' + gens + '</b><span>轮转产生的总代号</span></div>' +
+    '<div class="stat"><b>' + th + ' MB</b><span>触发阈值</span></div>' +
+    '<div class="stat warn"><b>' + retained + '</b><span>滞留未回收的旧代</span></div>' +
+    '<div class="stat"><b>' + reclaimable + '</b><span>已提交可回收的旧代</span></div>' +
+    '<div class="stat"><b>' + vol + ' MB</b><span>累计写入量</span></div>';
+}
+document.getElementById("threshold").addEventListener("change", function (e) { state.threshold = parseInt(e.target.value, 10); render("head"); });
+document.getElementById("volume").addEventListener("change", function (e) { state.volume = parseInt(e.target.value, 10); render("slot"); });
+document.getElementById("reset").addEventListener("click", function () {
+  state.threshold = 64; state.volume = 256;
+  document.getElementById("threshold").value = "64"; document.getElementById("volume").value = "256";
+  render(null);
+});
+render(null);
+window.__viz = { state: state, formula: "ceil(volume/threshold)" };
+</script>
+</body>
+</html>

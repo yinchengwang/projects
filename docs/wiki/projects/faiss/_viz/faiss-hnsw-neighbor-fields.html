@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 图存储字段布局</title>
+<!-- viz: project=faiss feature=hnsw-layered-graph
+     source: faiss/impl/HNSW.h#cum_nneighbor_per_level
+     source: faiss/impl/HNSW.cpp#neighbor_range
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+    --hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.hot{background:#f6cdbe}
+  .cell.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 4px,#eaeceb 4px,#eaeceb 8px)}
+  .swatch.hot{background:#f6cdbe}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .map{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 13px;font-size:11.5px;line-height:1.8}
+  .map code{font-family:Consolas,monospace;color:#14705a}
+</style>
+</head>
+<body>
+<h2>HNSW 的图存储：levels / offsets / neighbors / entry_point</h2>
+<div class="sub">点任一字段看它存什么。下面的例子取 M=4：第 0 层每点 8 槽，第 1 层及以上每点 4 槽；点 0 在 L2、点 1 在 L1、点 2 只在 L0。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>HNSW.h 字段</span>
+  <span><i class="swatch hot"></i>本图高亮的字段</span>
+  <span><i class="swatch hole"></i>neighbors 中的空槽 -1</span>
+</div>
+
+<div class="map">
+  <b>例子映射：</b><code>levels = [3, 2, 1]</code>（层号加一） →
+  <code>cum_nneighbor_per_level = [0, 8, 12, 16]</code> →
+  <code>offsets = [0, 16, 28, 36]</code>，<code>neighbors</code> 共 36 槽。<br>
+  点 1 的第 0 层邻居：<code>neighbor_range(1, 0)</code> → <code>[16, 24)</code>。
+</div>
+<div class="note">
+  <b>要点：</b>一个点的各层邻居在 neighbors 里连续排列，靠 cum_nb_neighbors 加偏移切开；空槽是 -1，调用方遇到就 break。字段宽度按源码类型填写，不凭印象。
+</div>
+
+<script>
+var FIELDS = [
+  { name: "assign_probas", type: "vector<double>", size: 16, offset: 0, note: "每层抽样概率，random_level() 按它落层。M=4 时最多约 9 层。" },
+  { name: "cum_nneighbor_per_level", type: "vector<int>", size: 16, offset: 16, note: "累计邻居槽数 [0,8,12,16]。相邻两项相减得每层槽数：L0 是 8，L1/L2 各 4。", hot: true },
+  { name: "levels", type: "vector<int>", size: 12, offset: 32, note: "每点层数 + 1（基准层 = 1）。例子里 [3,2,1] 表示点 0 在 L2、点 1 在 L1、点 2 在 L0。" },
+  { name: "offsets", type: "vector<size_t>", size: 24, offset: 44, note: "每点在 neighbors 里的起点，长度 ntotal+1。例子里 [0,16,28,36]。", hot: true },
+  { name: "neighbors", type: "MaybeOwnedVector<int32_t>", size: 36, offset: 68, note: "扁平邻居表，源码注释说 this is where all storage goes。空槽是 -1。", hot: true },
+  { name: "entry_point", type: "int32_t", size: 4, offset: 104, note: "搜索入口点号，初值 -1；建图时设为层数最高的已连边点。", hot: true },
+  { name: "max_level", type: "int", size: 4, offset: 108, note: "全图最大层号，初值 -1。搜索下降循环的起点。" },
+  { name: "efConstruction / efSearch", type: "int / int", size: 8, offset: 112, note: "建图与查询两个预算旋钮。efSearch 可被 SearchParametersHNSW 每次覆盖。" }
+];
+var TOTAL = 120;
+var ruler = document.getElementById("ruler");
+var step = 16;
+for (var off = 0; off <= TOTAL; off += step) {
+  var tick = document.createElement("div");
+  tick.className = "tick";
+  tick.style.left = (off / TOTAL * 100) + "%";
+  tick.textContent = off;
+  ruler.appendChild(tick);
+}
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+function show(f) {
+  detail.innerHTML = '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · 示例宽度 " + f.size + "B</div>" +
+    "<div>" + f.note + "</div>";
+}
+FIELDS.forEach(function (f, index) {
+  var cell = document.createElement("div");
+  cell.className = "cell " + (f.hot ? "hot" : (index % 2 ? "field-alt" : "field"));
+  cell.style.width = (f.size / TOTAL * 100) + "%";
+  cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + "</span>";
+  cell.addEventListener("mouseenter", function () { show(f); });
+  cell.addEventListener("click", function () { show(f); });
+  row.appendChild(cell);
+});
+show(FIELDS[1]);
+window.__viz = { fields: FIELDS, total: TOTAL, example: { levels: [3,2,1], cum: [0,8,12,16], offsets: [0,16,28,36] } };
+</script>
+</body>
+</html>

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 逐层下降轨迹</title>
+<!-- viz: project=faiss feature=hnsw-layered-graph
+     source: faiss/impl/HNSW.cpp#search_impl
+     source: faiss/impl/HNSW.cpp#search_from_candidates_fixVT
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>HNSW 一次查询：从顶层入口逐层下降到第 0 层</h2>
+<div class="sub">上层只改一个 nearest 整数；到第 0 层才建候选堆。下表是逐步推进时「当前点」与「候选/访问状态」的真实变化。</div>
+
+<table>
+  <thead>
+    <tr><th>层</th><th>动作</th><th>当前 nearest</th><th class="num">d_nearest</th><th>候选堆 / 访问表</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键差异：</b>L2/L1 的贪心只维护一个点，没有候选堆，也不打访问标记；第 0 层才构造 <code>ef = max(efSearch, k)</code> 的 MinimaxHeapT，用 <code>count_below(d0) &gt;= efSearch</code> 或 <code>nstep &gt; efSearch</code> 提前停止。
+</div>
+
+<script>
+var ROWS = [
+  { lv: "L2", act: "set entry", v: "点 0", d: "0.82", heap: "无候选堆", tag: "best",
+    why: "entry_point 是层数最高的点 0，直接作为顶层起点。" },
+  { lv: "L2", act: "greedy", v: "点 0", d: "0.82", heap: "无候选堆", tag: "skip",
+    why: "L2 只有点 0 一个副本，没有层内邻居，nearest 不再变化 → 下降。" },
+  { lv: "L1", act: "greedy", v: "点 0 → 点 1", d: "0.82 → 0.41", heap: "无候选堆", tag: "new",
+    why: "点 0 的 L1 副本连着点 1；点 1 更近，nearest 换掉，只改一个整数。" },
+  { lv: "L0", act: "init heap", v: "点 1", d: "0.41", heap: "candidates.push(nearest)", tag: "push",
+    why: "降到第 0 层才构造 ef 个候选的堆，并把上层传下来的点 1 压进去。" },
+  { lv: "L0", act: "beam search", v: "逐点扩展", d: "—", heap: "vt.set / count_below", tag: "new",
+    why: "遍历邻居、用 vt.set 去重、按 add_result 入结果集；count_below 达到 ef 就提前停。" },
+  { lv: "L0", act: "done", v: "Top-K", d: "—", heap: "结果集交给 ResultHandler", tag: "best",
+    why: "搜索结束。HNSW 不压缩向量，精度损失只来自「图没走遍」。" }
+];
+var CUT = [1, 2, 3, 4, 6];
+var STEPS = [
+  { title: "① 顶层入口点", body: "entry_point 在建图时定为层数最高的点，搜索期恒定。greedy_update_nearest_impl 只跟踪 nearest / d_nearest 两个变量，上层没有任何候选结构。", sym: "nearest = hnsw.entry_point; for (level = max_level; level >= 1; level--)", cut: 1 },
+  { title: "② L2 走不动就下降", body: "当前点在本层没有更近邻居，nearest == prev_nearest，贪心函数返回。上位层稀疏，一步跨很远但点很少，走不动是常态。", sym: "if (nearest == prev_nearest) return stats;", cut: 2 },
+  { title: "③ L1 换了入口", body: "从点 0 的 L1 副本看邻居，点 1 更近就换过去。注意候选堆与访问表仍未创建——这一步的全部代价只是几次邻居距离计算。", sym: "if (C::cmp(d_nearest, dis)) { nearest = idx; d_nearest = dis; }", cut: 3 },
+  { title: "④ 到第 0 层才建堆", body: "ef 取 max(efSearch, k)，保证候选装得下 k 条结果。上层传下来的点作为堆里第一个候选，此后搜索才进入「同时维护多个候选」的模式。", sym: "int ef = std::max(cur_efSearch, k); MinimaxHeapT candidates(ef);", cut: 4 },
+  { title: "⑤ 束搜索与提前停止", body: "pop_min 取最近候选，vt.set 去重，邻居更近时进结果集。do_dis_check 为真时 count_below(d0) >= efSearch 就停；否则 nstep > efSearch 兜底。两种条件分别对应质量达标与预算用尽。", sym: "int n_dis_below = candidates.count_below(d0); if (n_dis_below >= efSearch) break;", cut: 6 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur], cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '">' +
+      "<td>" + r.lv + "</td><td>" + r.act + "</td><td>" + r.v + "</td>" +
+      '<td class="num">' + r.d + "</td><td>" + r.heap +
+      ' <span class="tag ' + r.tag + '">' + (i === cut - 1 ? "now" : "done") + "</span></td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
