@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>reader 缓存容量与重复文本读取的 open 成本权衡</title>
+<!-- viz: project=milvus feature=text-column-cache
+     source: internal/core/src/segcore/TextColumnCache.cpp#GetOrCreateReader
+     kind: curve-plot -->
+<style>
+  :root{--ink:#173a37;--muted:#718683;--line:#dbe8e4;--bg:#fff;--paper:#f6faf8;
+        --open:#d0604f;--mem:#3b8fbf;--good:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{font-size:11.5px;color:var(--muted);margin-bottom:11px}
+  .chart{position:relative;height:240px;border-left:1px solid #b9ccc6;border-bottom:1px solid #b9ccc6;margin:6px 8px 0 34px}
+  .gridline{position:absolute;left:0;right:0;border-top:1px dashed #e2ece8}
+  .ylab{position:absolute;right:calc(100% + 6px);font:9px Consolas,monospace;color:#8aa8a2;transform:translateY(-50%)}
+  .xlab{position:absolute;top:100%;font:9px Consolas,monospace;color:#8aa8a2;transform:translateX(-50%)}
+  .curve{position:absolute;bottom:0;height:2px;transform-origin:left bottom;border-radius:2px}
+  .line-open{background:var(--open)}.line-mem{background:var(--mem)}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin:14px 0 0 34px}
+  .sw{width:16px;height:3px;display:inline-block;vertical-align:3px;margin-right:4px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:56px;font-size:11.5px;margin-left:34px}
+  .detail b{color:var(--good)}
+  .ctl{margin:8px 0 0 34px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;color:#2c5b51;cursor:pointer;margin-right:5px}
+</style>
+</head>
+<body>
+<h2>reader 缓存容量与重复文本读取的 open 成本权衡</h2>
+<div class="sub">容量过小：路径被频繁 LRU 淘汰，open 数高；容量过大：reader 常驻但内存占用线性上升。工作集附近是甜点。</div>
+
+<div class="chart" id="chart"></div>
+<div class="legend">
+  <span><i class="sw line-open"></i>文件 open 次数（miss）</span>
+  <span><i class="sw line-mem"></i>reader 内存占用</span>
+</div>
+<div class="ctl"><button id="small">容量过小</button><button id="sweet">工作集附近</button><button id="large">容量过大</button></div>
+<div class="detail" id="detail"><b>点一个容量档位</b> —— 看 open 成本与内存占用的取舍。</div>
+
+<script>
+var chart=document.getElementById('chart');
+for(var v=0;v<=100;v+=25){
+  var g=document.createElement('div');g.className='gridline';g.style.bottom=v+'%';chart.appendChild(g);
+  var y=document.createElement('div');y.className='ylab';y.style.bottom=v+'%';y.textContent=v;chart.appendChild(y);
+}
+var X=[1,8,16,24,32,48,64,96,128];
+X.forEach(function(x){
+  var l=document.createElement('div');l.className='xlab';l.style.left=(x/128*100)+'%';l.textContent=x;chart.appendChild(l);
+});
+var VIEWS={
+ small:{open:[95,90,80,68,52,30,18,12,10],mem:[4,12,20,28,36,48,60,78,95],
+  note:"容量远小于工作集：路径频繁被淘汰，miss 高、open 多，重复查询不断重建 reader。内存省了，延迟与 I/O 变差。"},
+ sweet:{open:[92,60,38,22,12,6,3,2,2],mem:[4,12,20,28,36,48,60,78,95],
+  note:"容量接近工作集：绝大多数热路径常驻，miss 落在首次访问；内存占用仍可控。这是 max_file_readers 应选的区间。"},
+ large:{open:[92,58,34,18,9,4,2,1,1],mem:[4,12,20,30,42,60,80,115,150],
+  note:"容量远超工作集：open 几乎不再发生，但每个 reader 都有内部结构，内存线性上升——为极少的 miss 改善付出不成比例的常驻内存。"}
+};
+function drawLine(data,cls){
+  var prevX=0,prevY=data[0];
+  data.forEach(function(y,i){
+    var x=X[i],x1=x/128*100;
+    if(i>0){
+      var seg=document.createElement('div');
+      var dx=(x-prevX)/128*100,dy=y-prevY;
+      seg.className='curve '+cls;
+      seg.style.left=(prevX/128*100)+'%';
+      seg.style.width=dx+'%';
+      seg.style.bottom=Math.min(prevY,y)+'%';
+      seg.style.height=Math.max(2,Math.max(Math.abs(dy),1))+'%';
+      seg.style.transformOrigin='left center';
+      seg.style.transform='rotate('+(dy>=0?-1:1)*Math.atan2(Math.abs(dy),dx)*180/Math.PI+'deg)';
+      chart.appendChild(seg);
+    }
+    prevX=x;prevY=y;
+  });
+}
+function draw(kind){
+  Array.prototype.slice.call(chart.querySelectorAll('.curve')).forEach(function(e){e.remove()});
+  var v=VIEWS[kind];drawLine(v.open,'line-open');drawLine(v.mem,'line-mem');
+  document.getElementById('detail').innerHTML='<b>'+(kind==='small'?'容量过小':kind==='sweet'?'工作集附近':'容量过大')+'</b><br>'+v.note;
+}
+document.getElementById('small').addEventListener('click',function(){draw('small')});
+document.getElementById('sweet').addEventListener('click',function(){draw('sweet')});
+document.getElementById('large').addEventListener('click',function(){draw('large')});
+draw('sweet');
+window.__viz={views:VIEWS,x:X,draw:draw};
+</script>
+</body>
+</html>
