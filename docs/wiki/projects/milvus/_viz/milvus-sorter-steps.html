@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>批内排序推进</title>
+<!-- viz: project=milvus feature=data-sorter
+     source: internal/storage/data_sorter.go#DataSorter
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--key:#d8ecdf;--row:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .row{position:relative;height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;border-right:1px solid #b8ccc6;transition:background .18s;overflow:hidden}
+  .row:last-child{border-right:0}
+  .row .lbl{font-weight:600;white-space:nowrap;font-size:11px}
+  .row .num{font-size:10px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .row.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .row.sorted{background:var(--key)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>DataSorter 批内排序：比较主键、交换整行、顺序写出</h2>
+<div class="sub">三行 row_id 初始为 30 / 10 / 20；橙色是这一步动的那一行，绿色是已就位的行。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>源码落点：</b>每步的 <code>sym</code> 对应 <code>internal/storage/data_sorter.go</code> 的真实符号。
+  <code>Swap</code> 一次调用会遍历全部字段列，这里只显示 row_id 列；其他列按同一对下标同步交换，所以整行不会拆散。
+</div>
+
+<script>
+var STEPS = [
+  { ids: [30,10,20], hot: null, done: 0, title: "起点：一批列式数据",
+    body: "InsertData.Data 以 fieldID 为键。row_id 列是 []int64，向量列是扁平 []float32，字符串列是 []string。所有列的下标 i 代表同一逻辑行。",
+    sym: "DataSorter{InsertCodec, InsertData}" },
+  { ids: [30,10,20], hot: [0,1], done: 0, title: "第一次比较：30 < 10 吗",
+    body: "Less(0,1) 取 row_id 列，断言成 *Int64FieldData 后比较 ids[0] 与 ids[1]。返回 false，sort.Sort 决定交换。比较只是一趟整数运算。",
+    sym: "Less(i, j) → ids[i] < ids[j]" },
+  { ids: [10,30,20], hot: [0,1], done: 0, title: "Swap(0,1)：row_id 列先换",
+    body: "data[0] 与 data[1] 就地交换，Bool 列的 ValidData 也随之 swapValidData。这里只画出 row_id 列，实际 Swap 会遍历 typeutil.GetAllFieldSchemas 的全部字段。",
+    sym: "Swap(i, j) / swapValidData" },
+  { ids: [10,30,20], hot: [0,1], done: 0, title: "同一次 Swap：其他列同步换",
+    body: "字符串列交换 []string 元素；FloatVector 列按 rowWidth=dim 调 swapFixedRows 逐元素交换；nullable 向量走 Fenwick 树换算物理槽位。四列用同一对下标，行不拆散。",
+    sym: "swapFixedRows(data, i, j, dim)" },
+  { ids: [10,20,30], hot: [1,2], done: 1, title: "第二次比较与交换：30 > 20",
+    body: "Less(1,2) 返回 false，再次 Swap。row_id 列变成 [10,20,30]，第一个元素已经就位（绿色）。其余列在第 3、4 步的同一机制下同步更新。",
+    sym: "sort.Sort → Less(1,2) / Swap(1,2)" },
+  { ids: [10,20,30], hot: null, done: 3, title: "完成：整批按 row_id 非降",
+    body: "排序后第 i 行的各字段仍来自同一原始行。注意 Less 用严格小于，sort.Sort 不稳定：相等 row_id 的相对顺序不保证保持。仓内该排序器目前只在测试里被调用。",
+    sym: "sort.Sort(dataSorter) 返回" }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  var rows = s.ids.map(function (id, i) {
+    var hot = s.hot && s.hot.indexOf(i) >= 0;
+    var done = s.done > 0 && i < s.done;
+    return '<div class="row' + (hot ? ' hot' : '') + (done ? ' sorted' : '') + '">' +
+      '<span class="lbl">行 ' + i + '</span><span class="num">row_id=' + id + '</span></div>';
+  }).join("");
+  track.innerHTML = rows;
+  explain.innerHTML = '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div><div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("auto").textContent = "自动播放"; }
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length - 1) { stopAuto(); return; } index++; render(); }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.getAttribute("data-go"); if (go === null) return; stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

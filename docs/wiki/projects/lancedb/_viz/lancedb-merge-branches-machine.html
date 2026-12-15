@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>merge_insert 推进步骤</title>
+<!-- viz: project=lancedb feature=merge-insert-branches
+     source: rust/lancedb/src/table/merge.rs#execute_merge_insert
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --card:#cfe8de;--card-hot:#f3b8ac;--card-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;gap:5px;flex-wrap:wrap}
+  .card{flex:1 1 110px;min-height:64px;border:1px solid #b8ccc6;border-radius:8px;background:var(--card);
+    padding:8px 9px;transition:background .18s,box-shadow .18s;cursor:pointer;overflow:hidden}
+  .card .t{font-size:11px;font-weight:700;color:#2c4a44;white-space:nowrap}
+  .card .s{font-size:9.5px;color:#5d716e;margin-top:3px;line-height:1.4}
+  .card.hot{background:var(--card-hot);box-shadow:inset 0 0 0 2px var(--card-line)}
+  .card.done{background:#e4f1ea}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+    background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;
+    border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 merge_insert：从按键匹配到一次提交落库</h2>
+<div class="sub">点卡片或「下一步」逐步推进。橙色标出这一步动了的环节；三条分支最终合并成同一个版本。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>骨架说明</b>：<code>STEPS</code> 是唯一数据源，每步给出 title / body / sym。步数与正文「一次操作里数据怎么变」对应——配对在条件之前定，三分支合并为一次提交。</div>
+<script>
+var STEPS=[
+ {title:"① 建 builder",body:"Table::merge_insert 把 on 列转成 Vec<String> 建 MergeInsertBuilder，三分支全关、use_index=true。此后链式打开各分支与条件。",sym:"MergeInsertBuilder::new(table, on)"},
+ {title:"② 规范化条件",body:"execute 调 canonicalize_filters：SQL 字符串条件经 canonicalize_sql_predicate 把双引号标识符改写成反引号，表达式条件原样保留。分词错误在此成为 InvalidInput。",sym:"canonicalize_filters()"},
+ {title:"③ 前置守卫",body:"execute_merge_insert 算 matched_source_columns，调 ensure_not_written 拦下计算列直写；blob/JSON 表先做源字段校验与 schema 对齐。存储尚未被触碰。",sym:"computed_columns::ensure_not_written(...)"},
+ {title:"④ 路径分派",body:"lsm_dispatch_decision 判断标准路径还是 RTE 分片路径。RTE 只接受纯 upsert（无过滤的匹配更新＋插入、不删源侧）；带条件必须走标准路径。",sym:"lsm_dispatch_decision(table, &params)"},
+ {title:"⑤ 翻译三分支",body:"按 (开关, 条件) 四元组把三个分支映射成底层 WhenMatched / WhenNotMatched / WhenNotMatchedBySource 行为，并把 use_index 交给底层 builder。join 内核不在本仓。",sym:"LanceMergeInsertBuilder::try_new(dataset, on)"},
+ {title:"⑥ 一次提交落库",body:"底层执行返回 (new_dataset, stats)；读回 manifest 版本、推进句柄，返回带七字段的 MergeResult。三种动作共享这一个版本——要么全生效，要么全不生效。",sym:"MergeResult { version, num_inserted_rows, ... }"}
+];
+var index=0;
+function render(){
+  var track=document.getElementById("track");
+  track.innerHTML=STEPS.map(function(s,i){
+    var cls="card"+(i===index?" hot":(i<index?" done":""));
+    return '<div class="'+cls+'" data-go="'+i+'"><div class="t">'+s.title+'</div><div class="s">'+s.body.slice(0,42)+'…</div></div>';
+  }).join("");
+  var s=STEPS[index];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("total").textContent=String(STEPS.length);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  document.getElementById("dots").innerHTML=STEPS.map(function(_,i){
+    return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'"></div>';
+  }).join("");
+  track.querySelectorAll("[data-go]").forEach(function(el){el.addEventListener("click",function(){stop();index=parseInt(el.dataset.go,10);render();});});
+  document.querySelectorAll(".dot").forEach(function(el){el.addEventListener("click",function(){stop();index=parseInt(el.dataset.go,10);render();});});
+}
+var timer=null;
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stop();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stop();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stop();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stop();return;}if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stop();return;}index++;render();},1600);
+});
+render();
+window.__viz={steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>

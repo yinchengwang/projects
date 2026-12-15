@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Fenwick rank 下切</title>
+<!-- viz: project=milvus feature=data-sorter
+     source: internal/storage/data_sorter.go#nullableVectorRanks
+     kind: tree-ops
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--paper:#f7faf9;--node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;--cur:#176b55;--hit:#c8705c;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:#fff;color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.3;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.2}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box text{font-size:10.5px;fill:#173d37}
+  .card rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .card.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .card text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .card.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9.5px;fill:#6d807c;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:84px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>nullable 向量的 rank 下切：逻辑行号 → 紧凑物理槽位</h2>
+<div class="sub">有效性位图 [T,F,T,F,T] 建树；逐步看 rankBefore 沿 idx -= idx &amp; -idx 求和。</div>
+<svg id="tree" viewBox="0 0 720 260"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  上排是逻辑行与有效性（✓ 有效、∅ 空行），下排是 1-based 的 Fenwick 树格子。橙框是当前访问的格子。
+  <code>rankOfValid(i) = rankBefore(i+1) - 1</code> 给出该行在紧凑数组里的物理槽位。
+</div>
+
+<script>
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("tree");
+// valid=[T,F,T,F,T]：add(0)→tree[1,2,4]+1；add(2)→tree[3,4,6]+1；add(4)→tree[5,6]+1
+var TREE = [0,1,1,1,2,1,2]; // tree[0] 未用，tree[1..6] 如上
+var VALID = [true,false,true,false,true];
+var STEPS = [
+  { path: [1], q: 1, title: "建树完成：tree[1..6] 的前缀增量",
+    body: "对每个有效行 i 调 add(i,1)：i=0 命中 1,2,4；i=2 命中 3,4,6；i=4 命中 5,6。tree[4]=2 表示前 4 行里有两个有效行。树长度是 len(validData)+1=6。",
+    sym: "newNullableVectorRanks(validData) → add(i,1)" },
+  { path: [5,4], q: 5, title: "rankOfValid(4)：从 idx=5 下切",
+    body: "rankOfValid(4)=rankBefore(5)-1。rankBefore(5) 先取 tree[5]=1，再 5-=1 得 4，取 tree[4]=2，再 4-=4 得 0 结束。sum=3，减 1 得槽位 2——行 4 是第三个有效行。",
+    sym: "rankBefore(5) = tree[5]+tree[4] = 1+2 = 3" },
+  { path: [3,2], q: 3, title: "rankOfValid(2)：路径 3 → 2",
+    body: "rankBefore(3)=tree[3]+tree[2]=1+1=2，减 1 得槽位 1。行 2 是第二个有效行。下切两次就结束——对数时间，不用从头扫描位图。",
+    sym: "rankBefore(3) = tree[3]+tree[2] = 1+1 = 2" },
+  { path: [1], q: 1, title: "rankOfValid(0)：路径只剩 tree[1]",
+    body: "rankBefore(1)=tree[1]=1，减 1 得槽位 0。空行 1 和 3 没有 rankOfValid 的调用意义——它们在紧凑数组里不占槽位。",
+    sym: "rankBefore(1) = tree[1] = 1 → 槽位 0" }
+];
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[window.__cur || 0];
+  VALID.forEach(function (v, i) {
+    var x = 40 + i * 112;
+    var g = el("g", { "class": "box" });
+    g.appendChild(el("rect", { x: x, y: 16, width: 92, height: 32, rx: 4 }));
+    g.appendChild(el("text", { x: x + 46, y: 36, "text-anchor": "middle" }, "行" + i + (v ? " ✓" : " ∅")));
+    svg.appendChild(g);
+    if (v) svg.appendChild(el("path", { d: "M" + (x + 46) + ",48 L" + (x + 46) + ",78", "class": "edge" }));
+  });
+  for (var i = 1; i <= 6; i++) {
+    var x = 20 + (i - 1) * 112;
+    var y = 80;
+    var hot = s.path.indexOf(i) >= 0;
+    var g = el("g", { "class": "box" + (hot ? " cur" : "") });
+    g.appendChild(el("rect", { x: x, y: y, width: 92, height: 34, rx: 4 }));
+    g.appendChild(el("text", { x: x + 46, y: y + 22, "text-anchor": "middle" }, "tree[" + i + "]=" + TREE[i]));
+    svg.appendChild(g);
+  }
+  svg.appendChild(el("text", { x: 20, y: 148, "class": "tag" }, "下切路径：" + s.path.join(" → ")));
+  svg.appendChild(el("text", { x: 20, y: 172, "class": "tag" }, "查询 rankBefore(" + s.q + ")"));
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>' +
+    '<div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String((window.__cur || 0) + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = (window.__cur || 0) === 0;
+  document.getElementById("next").disabled = (window.__cur || 0) === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if ((window.__cur || 0) > 0) { window.__cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if ((window.__cur || 0) < STEPS.length - 1) { window.__cur = (window.__cur || 0) + 1; render(); } });
+document.getElementById("reset").addEventListener("click", function () { window.__cur = 0; render(); });
+
+window.__viz = { tree: TREE, steps: STEPS, set: function (i) { window.__cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); } };
+window.__cur = 0;
+render();
+</script>
+</body>
+</html>

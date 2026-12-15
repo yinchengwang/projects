@@ -93,6 +93,10 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f21-packed-writer-batch.md`](f21-packed-writer-batch.md) —— 打包写入：列组拆分、Arrow RecordBatch 攒批、V3 do-then-commit 与 manifest 原子提交
 
+- **v2 新增**：[`f23-data-sorter.md`](f23-data-sorter.md) —— 写入期排序：DataSorter 按 row_id 比较、全字段同步交换与 nullable 紧凑向量的 Fenwick 换算
+
+- **v2 新增**：[`f22-fielddata-column-encoding.md`](f22-fielddata-column-encoding.md) —— FieldData 列编码：类型决定 Arrow 布局、定长紧排、变长偏移与 nullable 向量紧凑字节
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。
