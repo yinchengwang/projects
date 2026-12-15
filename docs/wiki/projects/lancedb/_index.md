@@ -85,6 +85,8 @@ refs:
 
 - **v2 新增**：[`f21-rte-write-lsm-single-shard.md`](f21-rte-write-lsm-single-shard.md) —— RTE 写路径：upsert 经 LSM 单分片追加层、读合并基准表并按主键去重，不支持形态报错回退
 
+- **v2 新增**：[`f22-schema-evolution.md`](f22-schema-evolution.md) —— 加列/改列/删列：提交前拦下悬空绑定，各变更独立成版本，删列解绑先于投影两步提交
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

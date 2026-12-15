@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>单句与多句的种子矩阵</title>
+<!-- viz: project=marqo feature=random-hash-seed
+     source: src/marqo/s2_inference/random_utils.py#_get_sentences_hash
+     kind: matrix-grid -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  td{border:1px solid var(--line);padding:5px 7px;text-align:center;
+     font:10px/1.4 Consolas,"Microsoft YaHei",monospace;color:#8a9a98}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>单句与多句在种子算法上的对应矩阵</h2>
+<div class="sub">列为输入形态，行为考察维度；红格表示该维度由该分支决定。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>适用 / 不变</span>
+  <span><i class="sw conflict"></i>决定输出的关键差异</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>不是对称矩阵</b>：这里展示的是「输入形态 × 关注维度」的适用关系，不是两两冲突关系；红格只标出这一列分支真正改变的量。</div>
+<script>
+var COLS=["单句 str","多句 List[str]","空列表 []"];
+var ROWS=["种子来源","生成语句","输出形状","normalize 生效"];
+var VALS=[
+  ["自身 hash","各句 hash 均值","不计算（抛错）"],
+  ["rand(1,dim)","rand(N,dim)","不生成"],
+  ["(1,dim)","(N,dim)","无"],
+  ["否","否","无"]
+];
+var HOT=[
+  {row:0,col:0,title:"① 单句：种子就是自己",
+   body:"_get_sentence_hash 直接转发 sentence_to_hash。同一句 → 同一摘要 → 同一种子，这是可复现断言的来源。",hotRow:0},
+  {row:1,col:1,title:"② 多句：均值种子牵一发动全身",
+   body:"_get_sentences_hash 把各句哈希累加后整除句数，整批共用一个种子、一次生成 N 行。改任何一句，所有行都变。",hotRow:1},
+  {row:3,col:0,title:"③ normalize 两列都不生效",
+   body:"encode 签名接住 normalize 却从不读它；无论单句还是多句，向量保持 np.random.rand 的原始 0～1 量级。",hotRow:3}
+];
+var cur=0;
+function render(){
+  var s=HOT[cur];
+  var head='<thead><tr><th></th>'+COLS.map(function(m,j){
+    return '<th'+(s.col===j?' class="col-hot"':'')+'>'+m+'</th>';}).join("")+'</tr></thead>';
+  var body="<tbody>"+ROWS.map(function(r,i){
+    var cells=COLS.map(function(_,j){
+      var isHot=(i===s.row&&j===s.col);
+      var cls=isHot?"conflict cell-hot":(i===3?"conflict":"ok");
+      return '<td class="'+cls+'" title="'+r+' × '+COLS[j]+'">'+VALS[i][j]+'</td>';
+    }).join("");
+    return '<tr'+(s.hotRow===i?' class="row-hot"':'')+'><th class="rowh">'+r+"</th>"+cells+"</tr>";
+  }).join("")+"</tbody>";
+  document.getElementById("grid").innerHTML=head+body;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=HOT.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===HOT.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<HOT.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={cols:COLS,rows:ROWS,vals:VALS,steps:HOT,set:function(i){cur=Math.max(0,Math.min(HOT.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

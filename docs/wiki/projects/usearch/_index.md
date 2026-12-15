@@ -71,6 +71,8 @@ refs:
 
 - **v2 新增**：[`f17-sample-roots-regions-projection.md`](f17-sample-roots-regions-projection.md) —— SAMPLE 抽样：配额翻倍抽根、贪心路径与区域半径铺点，展示点拟合/随机投影/经典缩放三种坐标
 
+- **v2 新增**：[`f20-dtype-scalar-ladder.md`](f20-dtype-scalar-ladder.md) —— dtype_t 标量阶梯：从 f64 到 u1x8，dtype_bits 占位、packed_bytes 行宽与构造期 unsupported 拒绝分叉
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。

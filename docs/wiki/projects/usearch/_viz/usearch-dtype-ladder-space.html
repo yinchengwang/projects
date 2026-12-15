@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一百万维库的 f32 与 u1x8 内存比例</title>
+<!-- viz: project=usearch feature=dtype-scalar-ladder
+     source: include/usearch/dense/types.hpp#packed_bytes
+     kind: space-scale
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .bar-row{display:flex;align-items:center;margin:9px 0;gap:10px}
+  .bar-row .tag{width:66px;font-family:Consolas,monospace;font-size:11px;color:#3c5250}
+  .bar-track{flex:1;height:46px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex;align-items:center}
+  .bar-fill{height:100%;display:flex;align-items:center;justify-content:center;font-size:10.5px;color:#14513f;white-space:nowrap}
+  .bar-fill.f32{background:repeating-linear-gradient(45deg,#8fc9b6,#8fc9b6 7px,#b8dcce 7px,#b8dcce 14px)}
+  .bar-fill.u1{background:#176b55;color:#fff;min-width:5px}
+  .bar-row .num{width:96px;text-align:right;font-family:Consolas,monospace;font-size:11px;color:#2c4a44}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:15px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+  .stat b{display:block;font-size:16px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:58px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一百万行 × 128 维：f32 与 u1x8 的占用</h2>
+<div class="sub">条宽按真实字节数同比绘制。u1x8 把每行压到 16 字节，占用是 f32 的三十二分之一——不是压缩算法，而是每维只留一位。</div>
+<div class="toolbar">
+  <label for="rows">行数</label>
+  <select id="rows"><option value="1000000">一百万</option><option value="10000000">一千万</option><option value="100000">十万</option></select>
+  <label for="dim">维度</label>
+  <select id="dim"><option value="128">128</option><option value="256">256</option><option value="768">768</option></select>
+</div>
+<div class="bar-row"><span class="tag">f32</span><div class="bar-track"><div class="bar-fill f32" id="f32bar"></div></div><span class="num" id="f32num"></span></div>
+<div class="bar-row"><span class="tag">u1x8</span><div class="bar-track"><div class="bar-fill u1" id="u1bar"></div></div><span class="num" id="u1num"></span></div>
+<div class="stats" id="stats"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>算法</b>：行字节 = <code>packed_bytes(dtype, dims)</code> = <code>ceil(bits×dims/8)</code>。f32 每维 32 位、u1x8 每维 1 位；比例恒为 32，与行数、维度无关（前提是维度为 8 的倍数）。</div>
+<script>
+var cur=0;
+var STEPS=[
+ {title:"① f32：每维 32 位",body:"128 维 × 32 位 = 4096 位 = 512 字节每行。一百万行约 488 MiB。这是未量化的基线，取数直接读 32 位浮点，无需解包。"},
+ {title:"② u1x8：每维 1 位",body:"128 维 × 1 位 = 128 位 = 16 字节每行。一百万行约 15.3 MiB。每个字节装八个维度，距离核取数时先拆位再升宽。"},
+ {title:"③ 比例恒为 32",body:"f32 与 u1x8 的位宽比是 32:1，所以无论行数与维度怎么改（维度须为 8 的倍数），占用比都恰好是 32 倍。调大维度只是把两条一起拉长，不改变这个比例。"}
+];
+function mib(n){return (n/1048576).toFixed(1)+" MiB";}
+function render(){
+ var rows=parseInt(document.getElementById("rows").value,10);
+ var dim=parseInt(document.getElementById("dim").value,10);
+ var f32=Math.ceil(32*dim/8), u1=Math.ceil(1*dim/8);
+ var f32b=rows*f32, u1b=rows*u1;
+ document.getElementById("f32bar").style.width="100%";
+ document.getElementById("f32bar").textContent=f32+" B/行";
+ document.getElementById("u1bar").style.width=Math.max(3,u1/f32*100)+"%";
+ document.getElementById("u1bar").textContent=u1+" B";
+ document.getElementById("f32num").textContent=mib(f32b);
+ document.getElementById("u1num").textContent=mib(u1b);
+ document.getElementById("stats").innerHTML=
+  '<div class="stat"><b>'+f32+'</b><span>f32 每行字节</span></div>'+
+  '<div class="stat"><b>'+u1+'</b><span>u1x8 每行字节</span></div>'+
+  '<div class="stat"><b>'+(f32/u1).toFixed(0)+'×</b><span>占用比例</span></div>'+
+  '<div class="stat"><b>'+mib(f32b-u1b)+'</b><span>省下的内存</span></div>';
+ document.getElementById("explain").innerHTML='<div class="title">'+STEPS[cur].title+'</div><div class="body">'+STEPS[cur].body+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("rows").addEventListener("change",render);
+document.getElementById("dim").addEventListener("change",render);
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

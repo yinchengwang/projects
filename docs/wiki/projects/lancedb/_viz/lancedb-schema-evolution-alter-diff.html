@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>改列前后绑定与字段形状差异</title>
+<!-- viz: project=lancedb feature=schema-evolution
+     source: rust/lancedb/src/table/schema_evolution.rs#execute_alter_columns
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{width:100px;min-height:42px;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;padding:3px 6px;color:#3d5a55;border-right:1px solid var(--cell-line);border-bottom:1px solid var(--cell-line)}
+  .cell .k{font-size:9px;color:#8a9a98}
+  .cell .v{font:10px/1.3 Consolas,monospace;color:#2c4a44}
+  .cell.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line)}.cell.chg .v{color:#8a3a28;font-weight:700}
+  .cell.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line)}.cell.add .v{color:#215c42;font-weight:700}
+  .cell.del{background:var(--del)}.cell.del .v{color:#8f9f9b;text-decoration:line-through}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}.sw.add{background:var(--add);border-color:var(--add-line)}.sw.del{background:var(--del);border-color:var(--del-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>改列前后：绑定与字段形状的差异</h2>
+<div class="sub">左是改列前的 schema 与绑定，右是改列后。橙色是字段形状变化，灰色是被拒绝的改法（版本不动）。</div>
+<div class="pair">
+  <div class="panel"><h3>改列前</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>改列后 / 拒绝</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw"></i>未变</span><span><i class="sw chg"></i>字段变化</span><span><i class="sw del"></i>被拒绝</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键分拨</b>：rename 与 data_type 进 rebinding 清单会被绑定守卫检查；只改 nullable 不进，因为可空性不参与表达式解析。</div>
+<script>
+var STEPS=[
+  {title:"① 改名：绑定落空，拒绝",before:[{k:"field",v:"title"},{k:"binding",v:"reads title"}],after:[{k:"field",v:"moved",cls:"chg"},{k:"binding",v:"still reads title",cls:"del"}],body:"ensure_not_function_bound 把所有 alteration 的原路径与 rename 目标路径都纳入检查；绑定精确记录字段形状，改名会让表达式解析找不到原列。",stat:"结果：InvalidInput · 版本不变"},
+  {title:"② 改类型：绑定落空，拒绝",before:[{k:"field",v:"num: Int32"},{k:"rebinding",v:"num"}],after:[{k:"field",v:"num: Int64",cls:"chg"},{k:"ensure_not_retyped",v:"拒绝",cls:"del"}],body:"data_type  alteration 既进 rebinding 又进 retyped 清单；ensure_not_an_input 查是否被声明读取，ensure_not_retyped 检查类型改动本身。",stat:"结果：InvalidInput · 版本不变"},
+  {title:"③ 只改可空性：不动绑定，放行",before:[{k:"field",v:"value: not null"},{k:"rebinding",v:"空"}],after:[{k:"field",v:"value: nullable",cls:"chg"},{k:"rebinding",v:"仍为空",cls:"add"}],body:"可空性不参与表达式解析，set_nullable 不进 rebinding 清单；ensure_not_function_bound 虽然会把原路径纳入，但若列未被绑定占用则放行。",stat:"结果：新版本 · 字段可空"},
+  {title:"④ embedding 列：改名即拒",before:[{k:"embedding",v:"sourceColumn=text"},{k:"field",v:"text"}],after:[{k:"field",v:"renamed",cls:"chg"},{k:"embedding",v:"名字悬空",cls:"del"}],body:"ensure_not_embedding_column 只针对 rename 检查：embedding 按列名引用，改类型或可空性不影响，改名会让 source/vector 列名悬空。",stat:"结果：InvalidInput · 版本不变"}
+];
+var cur=0;
+function cells(c,items){c.innerHTML=items.map(function(x){var cl="cell"+(x.cls?" "+x.cls:"");return '<div class="'+cl+'"><span class="k">'+x.k+"</span><span class=\"v\">"+x.v+"</span></div>";}).join("");}
+function render(){var s=STEPS[cur];cells(document.getElementById("before"),s.before);cells(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · before";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · after";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"stat\">"+s.stat+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

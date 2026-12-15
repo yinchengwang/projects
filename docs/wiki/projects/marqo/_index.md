@@ -85,6 +85,8 @@ refs:
 
 - **v2 新增**：[`f25-sbert-onnx-export.md`](f25-sbert-onnx-export.md) —— SBERT_ONNX：构造期定 provider、load 三步导出建会话、动态轴与 enable_overwrite 静默跳过
 
+- **v2 新增**：[`f26-random-hash-seed.md`](f26-random-hash-seed.md) —— Random 哈希种子模型：SHA-256 对 10**8 取模播种、单句与多句均值种子、normalize 不生效与形状归一
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>加列：从表达式到提交</title>
+<!-- viz: project=lancedb feature=schema-evolution
+     source: rust/lancedb/src/table/schema_evolution.rs#commit_add_columns
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--free:#eef4f2;--hot:#f8dfd7;--hot-line:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:76px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e}
+  .seg.done{background:var(--head)}
+  .seg.now{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.pending{background:var(--free)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>加列：从表达式到提交的五步推进</h2>
+<div class="sub">每步只推进一个阶段。橙色标出正在进行的阶段——先算新列值、再追加到 schema 清单、最后提交成一个新版本，旧数据文件一字不动。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>声明是另一条入口</b>：计算列声明走 <code>execute_declare</code>，先提交全空列、再由 refresh 填值；不在这里的 transform 路径里求值。</div>
+<script>
+var STAGES=["builder 配置","入口守卫","transform 求值","追加 schema","提交换句柄"];
+var STEPS=[
+  {title:"① builder 配置与互斥校验",body:"AddColumnsBuilder 收下 transform、computed 或 function。execute() 校验三者不能混在一次调用，declaration_count>1 直接拒绝；read_columns 只允许配 BatchUDF。",sym:"AddColumnsBuilder::execute()",at:0},
+  {title:"② 入口守卫",body:"execute_add_columns 先 ensure_not_a_view 拦住视图非法变更，再用 new_column_names 取出顶层列名，ensure_not_function_bound 检查是否撞上已有函数绑定。",sym:"execute_add_columns -> ensure_not_function_bound",at:1},
+  {title:"③ transform 求值与声明检查",body:"按 SqlExpressions / AllNulls / BatchUDF / Stream / Reader 五种变体分别求值；每个变体都过 ensure_no_foreign_declarations，禁止在普通加列里夹带外部声明元数据。",sym:"NewColumnTransform::{SqlExpressions,AllNulls,...}",at:2},
+  {title:"④ 追加到 schema 清单",body:"commit_add_columns 克隆 dataset 后调 dataset.add_columns(transforms, read_columns, None)。Lance 在内核里把新列的 transform 记入 manifest，不重写旧分片。",sym:"dataset.add_columns(...)",at:3},
+  {title:"⑤ 提交并换句柄",body:"取 dataset.version().version，table.dataset.update(dataset) 把句柄换到新版本，返回 AddColumnsResult{version}。版本为 0 表示旧服务端未返回提交版本。",sym:"AddColumnsResult { version }",at:4}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var at=STEPS[index].at;
+  track.innerHTML=STAGES.map(function(s,i){var c=i<at?"done":i===at?"now":"pending";
+    return '<div class="seg '+c+'"><span class="lbl">'+s+"</span><span class=\"num\">阶段 "+(i+1)+"</span></div>";}).join("");
+  dots.innerHTML=STEPS.map(function(_,i){var c=i<index?"done":i===index?"cur":"";return '<div class="dot '+c+'" data-i="'+i+'"></div>';}).join("");
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=index+1;
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index===STEPS.length-1;
+  Array.prototype.forEach.call(dots.children,function(d){d.addEventListener("click",function(){index=Number(d.dataset.i);render();});});
+}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+render();
+window.__viz={stages:STAGES,steps:STEPS,set:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>
