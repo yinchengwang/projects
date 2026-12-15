@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>字段类型与索引结构适用性矩阵</title>
+<!-- viz: project=qdrant feature=payload-index-schema-types
+     source: lib/segment/src/index/field_index/index_selector.rs#new_index
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--yes:#176b55;--no:#b8543f;--maybe:#c99133}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:10.5px}
+  th,td{border:1px solid var(--line);padding:5px 6px;text-align:center;background:#fff}
+  th{background:var(--paper);font-weight:700;color:#335b54;font-size:9.5px}
+  td.rowh{text-align:left;font-weight:700;color:#16463d;background:var(--paper);white-space:nowrap}
+  .yes{color:var(--yes);font-weight:700} .no{color:var(--no)} .maybe{color:var(--maybe)}
+  .cell{cursor:pointer;transition:background .12s} .cell:hover{background:#edf6f2}
+  .cell.hot{background:#dcefe6;box-shadow:0 0 0 1px var(--yes) inset}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{display:inline-block;margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--yes);border-color:var(--yes);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)} .stepno b{color:var(--yes);font-size:13px}
+  .legend{margin-top:8px;font-size:10.5px;color:var(--muted)}
+  .legend b{color:var(--yes)} .legend i{color:var(--no)} .legend em{color:var(--maybe);font-style:normal}
+</style>
+</head>
+<body>
+<h2>字段类型与索引结构适用性矩阵</h2>
+<div class="sub">行是字段类型，列是索引结构。点单元格看为什么命中或错配；✓ 直接服务，✗ 不服务，△ 仅特定条件服务。</div>
+<div id="grid"></div>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="legend"><b>✓ 命中</b>　<i>✗ 不服务</i>　<em>△ 条件命中</em>　—— 错配时字段索引不加速，查询退回全扫或该条件逐点校验。</div>
+<script>
+var COLS=["IntIndex\n(数值范围)","IntMapIndex\n(整数等值)","KeywordIndex\n(关键字)","FloatIndex","DatetimeIndex","FullTextIndex","BoolIndex","GeoIndex","UuidMapIndex"];
+var ROWS=["Integer","Keyword","Float","Datetime","Text","Bool","Geo","Uuid"];
+var M={
+ Integer:["✓","✓","✗","✗","✗","✗","✗","✗","✗"],
+ Keyword:["✗","✗","✓","✗","✗","✗","✗","✗","✗"],
+ Float:["✗","✗","✗","✓","✗","✗","✗","✗","✗"],
+ Datetime:["✗","✗","✗","✗","✓","✗","✗","✗","✗"],
+ Text:["✗","✗","✗","✗","✗","✓","✗","✗","✗"],
+ Bool:["✗","✗","✗","✗","✗","✗","✓","✗","✗"],
+ Geo:["✗","✗","✗","✗","✗","✗","✗","✓","✗"],
+ Uuid:["✗","✗","✗","✗","✗","✗","✗","✗","✓"]
+};
+var WHY={
+ "Integer|IntIndex\n(数值范围)":"Range（gte/lte/gt/lt）命中 numeric_new 建的 IntIndex，里面有 Histogram 与有序键。",
+ "Integer|IntMapIndex\n(整数等值)":"Match::Value(整数) 命中 lookup 开关建的 IntMapIndex（MapIndex<i64>）。两个开关默认都真，两张索引并存。",
+ "Keyword|KeywordIndex\n(关键字)":"Keyword schema 走 map_new 建 MapIndex<str>，prefix 开关还能开前缀字典。数值的 Range 打不中它。",
+ "Float|FloatIndex":"Float schema 走 numeric_new 建 FloatIndex，整数等值开关不适用。",
+ "Datetime|DatetimeIndex":"Datetime 以时间戳整数走 numeric_new，但以独立变体暴露，避免当字符串比较。",
+ "Text|FullTextIndex":"Text schema 走 text_new 建 FullTextIndex（倒排 + BM25），精确取值回落到 payload。",
+ "Bool|BoolIndex":"Bool schema 走 bool_new，mutability 决定可变/只读实现。",
+ "Geo|GeoIndex":"Geo schema 走 geo_new 建地理网格索引，geo 条件按网格命中位图。",
+ "Uuid|UuidMapIndex":"Uuid schema 走 map_new 建 MapIndex<UuidIntType>，历史名 UuidIndex 也映射到它。"
+};
+var STEPS=[
+ {t:"① 找一行：你建的字段是什么类型", hi:null},
+ {t:"② 找 ✓：只有对应结构能直接服务", hi:"yes"},
+ {t:"③ 错配列 ✗：查询退回全扫或逐点校验", hi:"no"}
+];
+var cur=0;
+function render(){
+  var g=document.getElementById("grid"); g.innerHTML="";
+  var t=document.createElement("table");
+  var hr=document.createElement("tr"); hr.appendChild(document.createElement("th"));
+  COLS.forEach(function(c){var th=document.createElement("th");th.textContent=c.replace("\n"," ");hr.appendChild(th);});
+  t.appendChild(hr);
+  ROWS.forEach(function(r){
+    var tr=document.createElement("tr"); var rh=document.createElement("td"); rh.className="rowh"; rh.textContent=r; tr.appendChild(rh);
+    COLS.forEach(function(c){
+      var td=document.createElement("td"); var v=M[r][c];
+      td.className="cell "+(v==="✓"?"yes":v==="✗"?"no":"maybe");
+      if((STEPS[cur].hi==="yes"&&v==="✓")||(STEPS[cur].hi==="no"&&v==="✗")) td.className+=" hot";
+      td.addEventListener("click",function(){
+        var key=r+"|"+c; var body=WHY[key]||(v==="✗"?r+" 与 "+c.replace("\n"," ")+" 不匹配：new_index_with_type 会报 schema/storage 不一致，查询不走这条捷径。":"该组合由 IntegerIndexParams 的开关决定。");
+        document.getElementById("detail").innerHTML='<div class="title">'+r+' × '+c.replace("\n"," ")+'</div><div class="body">'+body+'</div><div class="sym">IndexSelector::new_index</div>';
+      });
+      tr.appendChild(td);
+    });
+    t.appendChild(tr);
+  });
+  g.appendChild(t);
+  document.getElementById("detail").innerHTML='<div class="title">'+STEPS[cur].t+'</div><div class="body">点任意单元格查看该组合在源码里的真实路径。</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,cols:COLS,matrix:M,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

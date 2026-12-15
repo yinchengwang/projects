@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询带条件时选索引或全扫的分叉</title>
+<!-- viz: project=qdrant feature=payload-index-schema-types
+     source: lib/segment/src/index/struct_payload_index/read_view/filtering.rs#query_field
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f6faf8;--yes:#176b55;--no:#b8543f;--accent:#2a6e9e}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .chart{display:flex;flex-direction:column;align-items:center;gap:0}
+  .node{border:1.5px solid var(--line);border-radius:8px;background:#fff;padding:7px 12px;font-size:11px;min-width:230px;text-align:center;cursor:pointer;transition:all .12s}
+  .node:hover{border-color:var(--accent)}
+  .node.hot{border-color:var(--accent);background:#e8f3fa;box-shadow:0 0 0 2px #cfe2f1 inset;font-weight:700}
+  .node.start{border-color:var(--accent);background:#eaf4fb}
+  .node.good{border-color:var(--yes);background:#e9f5ef}
+  .node.bad{border-color:var(--no);background:#fbeeea}
+  .node .sm{display:block;font-size:9px;color:var(--muted);font-family:Consolas,monospace;font-weight:400}
+  .arrow{color:#9bb0ab;font-size:12px;line-height:1;height:20px;display:flex;align-items:center}
+  .branch{display:flex;gap:28px;align-items:flex-start;justify-content:center;width:100%}
+  .side{display:flex;flex-direction:column;align-items:center;flex:1}
+  .lab{font-size:9.5px;color:var(--muted);margin:2px 0 4px;font-family:Consolas,monospace}
+  .lab.good{color:var(--yes)} .lab.bad{color:var(--no)}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{display:inline-block;margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)} .stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>查询带条件时选索引或全扫的分叉</h2>
+<div class="sub">点节点看它在源码里的真实角色。绿路径是索引命中，红路径是无索引兜底。</div>
+<div class="chart" id="chart"></div>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<script>
+var INFO={
+  req:"请求带 Filter 进来，先由 optimize_filter 为每个条件算 CardinalityEstimation：有字段索引时来自字段索引，没有时是未知估计 min=0/exp=total/2/max=total。",
+  field:"按 FieldCondition 的 key 在 StructPayloadIndex.field_indexes 里查该字段的索引数组；查不到说明字段未建索引。",
+  yes:"field_index.filter(field_condition) 返回点迭代器：数值 Range 走 IntIndex 的有序键 + Histogram，Match 走 MapIndex，文本走倒排。这条路径只读索引结构，不逐点读 payload。",
+  no:"字段没索引就返回 None：PlainPayloadIndex 从 id_tracker 拿全部可见点，逐点 filter_context.check；数据量越大成本越接近线性。",
+  rest:"主条件给出候选集，其余条件用 ConditionCheckerEnum 逐点或按 CHECK_BATCH_SIZE 批量校验；OptimizedFilter 按估计决定先淘汰哪一侧。",
+  score:"索引只产出候选点 id，最终的相关性分数由向量 scorer 计算——加字段索引不会改变向量的距离排序，只会缩小参与打分的点集。"
+};
+var STEPS=[
+ {t:"① 请求带 Filter 进来", hi:["req"]},
+ {t:"② 按字段路径查 field_indexes", hi:["field"]},
+ {t:"③a 命中：字段索引吐候选点", hi:["yes"]},
+ {t:"③b 未命中：PlainPayloadIndex 逐点校验", hi:["no"]},
+ {t:"④ 候选集交给 scorer 打分", hi:["rest","score"]}
+];
+function node(id,cls,title,sm){return '<div class="node '+cls+'" data-k="'+id+'">'+title+'<span class="sm">'+sm+'</span></div>';}
+function render(){
+  var h='<div class="node start" data-k="req">请求带 Filter 查询<span class="sm">optimize_filter + estimate</span></div>';
+  h+='<div class="arrow">↓</div>';
+  h+=node("field","","按字段 key 查 field_indexes","StructPayloadIndexReadView::query_field");
+  h+='<div class="arrow">↓</div>';
+  h+='<div class="branch"><div class="side"><div class="lab good">Some(索引) → 走候选位图</div>'+node("yes","good","IntIndex / MapIndex / FullTextIndex","filter(condition) → 点迭代器")+'</div>';
+  h+='<div class="side"><div class="lab bad">None → 全扫可见点</div>'+node("no","bad","PlainPayloadIndex::query_points","iter_internal_visible → check")+'</div></div>';
+  h+='<div class="arrow">↓</div>';
+  h+=node("rest","","其余条件逐点/批量校验","OptimizedFilter · CHECK_BATCH_SIZE");
+  h+='<div class="arrow">↓</div>';
+  h+=node("score","","候选点交给向量 scorer","索引只缩小集合，不改打分");
+  document.getElementById("chart").innerHTML=h;
+  document.querySelectorAll(".node").forEach(function(e){e.addEventListener("click",function(){
+    var k=e.getAttribute("data-k");
+    document.getElementById("detail").innerHTML='<div class="title">'+e.childNodes[0].textContent+'</div><div class="body">'+INFO[k]+'</div><div class="sym">见源码落点表</div>';
+  });});
+  var hi=STEPS[cur].hi;
+  document.querySelectorAll(".node").forEach(function(e){if(hi.indexOf(e.getAttribute("data-k"))>=0)e.className+=" hot";});
+  document.getElementById("detail").innerHTML='<div class="title">'+STEPS[cur].t+'</div><div class="body">点任意节点查看它在源码里的真实角色。</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

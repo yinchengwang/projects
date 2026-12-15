@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>字段类型分派到专用索引的架构分层</title>
+<!-- viz: project=qdrant feature=payload-index-schema-types
+     source: lib/segment/src/index/field_index/index_selector.rs#IndexSelector
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--bg:#fff;--paper:#f6faf8;
+    --l0:#d9ece4;--l1:#cfe6f0;--l2:#f0e2c8;--l3:#eadcf0;--accent:#176b55;--hot:#b8543f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:6px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 10px;transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)} .layer.L1{background:var(--l1)} .layer.L2{background:var(--l2)} .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:5px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#55706b;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#16463d}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a9c3bd;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2b4944;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:var(--hot);border-color:var(--hot);color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#f3ddd7}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{display:inline-block;margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .controls{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)} .stepno b{color:var(--accent);font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>字段类型分派到专用索引的架构分层</h2>
+<div class="sub">点任一层的模块看职责：声明（schema）→ 分派（selector）→ 结构（FieldIndex）→ 兜底（plain）。调用只向下。</div>
+<div class="layers" id="layers"></div>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="note">数值与文本不共用一张索引表：<b>NumericIndex</b> 存有序键与直方图，<b>FullTextIndex</b> 存倒排与词频，分派在 selector 一层完成。</div>
+<script>
+var LAYERS = [
+  {cls:"L0", tag:"schema", name:"声明层 · PayloadFieldSchema", boxes:[
+    {k:"int", t:"Integer", s:"lookup / range"},{k:"kw", t:"Keyword", s:"prefix / tenant"},
+    {k:"txt", t:"Text", s:"tokenizer / BM25"},{k:"geo", t:"Geo", s:"坐标"},
+    {k:"bool", t:"Bool", s:"true / false"},{k:"float", t:"Float / Datetime / Uuid", s:"数值类"}]},
+  {cls:"L1", tag:"selector", name:"分派层 · IndexSelector", boxes:[
+    {k:"sel1", t:"new_index", s:"按 schema 现场选"},{k:"sel2", t:"new_index_with_type", s:"按落盘类型回放"},
+    {k:"sel3", t:"index_builder", s:"建段批量构建"},{k:"sel4", t:"appendable / non-appendable", s:"gridstore / mmap"}]},
+  {cls:"L2", tag:"FieldIndex", name:"结构层 · 专用索引实例", boxes:[
+    {k:"n", t:"IntIndex", s:"NumericIndex"},{k:"m", t:"IntMapIndex", s:"MapIndex<i64>"},
+    {k:"k", t:"KeywordIndex", s:"MapIndex<str>"},{k:"t", t:"FullTextIndex", s:"倒排 + BM25"},
+    {k:"g", t:"GeoIndex", s:"地理网格"},{k:"b", t:"BoolIndex", s:"位图"}]},
+  {cls:"L3", tag:"fallback", name:"兜底层 · 无索引路径", boxes:[
+    {k:"p", t:"PlainPayloadIndex", s:"逐点 check(Filter)"},
+    {k:"v", t:"OptimizedFilter", s:"估计 + 批量校验"}]}
+];
+var INFO = {
+  int:"integer schema 有 lookup 与 range 两个开关（默认都真）：lookup 建 IntMapIndex 走等值，range 建 IntIndex 走范围，两张索引并存。",
+  kw:"keyword schema 落到 MapIndex<str>，prefix 开关控制前缀字典；查询侧用它直接吐匹配的点 offset。",
+  txt:"text schema 落到 FullTextIndex，走倒排表与 BM25；它不提供 value_retriever，精确取值回落 payload。",
+  geo:"geo schema 落到 GeoIndex（地理网格），支持按半径/矩形条件筛点；与数值、文本互不共用结构。",
+  bool:"bool schema 落到 BoolIndex，mutability 来自 IndexMutability；只读段与可写段实现不同但都包成 BoolIndex。",
+  float:"Float / Datetime / Uuid 都走数值或 map 路径：日期以时间戳整数存 NumericIndex，UUID 存 MapIndex<UuidIntType>。",
+  sel1:"new_index 按 schema 选结构：Keyword→map、Integer→map+numeric、Text→text、Bool→bool；缺文件且不创建时整字段返回 None。",
+  sel2:"new_index_with_type 按磁盘记录的 index_type 回放，并用 expand() 核对类型；对不上直接报 service_error，不猜。",
+  sel3:"index_builder 返回 FieldIndexBuilder 列表供后台优化器批量建索引，finalize() 后与 new_index 路径汇合到同一枚举。",
+  sel4:"Appendable 段选 Gridstore（mutable），NonAppendable 段选 Mmap（immutable），同一 schema 落到不同物理布局。",
+  n:"IntIndex 是 NumericIndex<IntPayloadType>，含 Histogram 与有序键，服务 Range 条件与基数估计。",
+  m:"IntMapIndex 是 MapIndex<i64>，服务整数等值 Match；与 IntIndex 一起让同一字段的两种查询都快。",
+  k:"KeywordIndex 是 MapIndex<str>，字典键控点 offset；json 字符串字段的等值/成员过滤命中它。",
+  t:"FullTextIndex 用倒排表、词频和文档长度，score_bm25 单独走 BM25 路径，是结构差异最大的一支。",
+  g:"GeoIndex 按地理哈希网格存点，geo 条件直接命中网格位图。",
+  b:"BoolIndex 用位图表达 true/false 两组点，new_index_with_type 传 mutability，new_index 用默认 mutability。",
+  p:"PlainPayloadIndex 不建任何字段索引，query_points 对 iter_internal_visible 的每个点调 filter_context.check，小段更新快、查询逐点扫。",
+  v:"OptimizedFilter 先按 CardinalityEstimation 排 must/should 求值顺序，再批量或逐点校验，承接索引候选项之外的条件。"
+};
+var STEPS = [
+  {t:"① 声明：字段 schema 是什么", hi:["int","kw","txt","geo","bool","float"], sym:"PayloadFieldSchema → expand() → PayloadSchemaParams"},
+  {t:"② 分派：selector 把类型翻译成结构", hi:["sel1","sel2","sel3","sel4"], sym:"IndexSelector::new_index / new_index_with_type"},
+  {t:"③ 结构：FieldIndex 枚举统一暴露", hi:["n","m","k","t","g","b"], sym:"enum FieldIndex → FieldIndexRead"},
+  {t:"④ 兜底：无索引字段逐点校验", hi:["p","v"], sym:"PlainPayloadIndex::query_points"}
+];
+var cur=0;
+function render(){
+  var L=document.getElementById("layers"); L.innerHTML="";
+  LAYERS.forEach(function(layer,li){
+    var d=document.createElement("div"); d.className="layer "+layer.cls;
+    if(li===cur) d.className+=" hot";
+    d.innerHTML='<div class="hd"><span class="tag">'+layer.tag+'</span><span class="name">'+layer.name+'</span></div>';
+    var bx=document.createElement("div"); bx.className="boxes";
+    layer.boxes.forEach(function(b){
+      var e=document.createElement("div"); e.className="bx";
+      if(STEPS[cur].hi.indexOf(b.k)>=0) e.className+=" hot";
+      e.innerHTML=b.t+'<span class="sm">'+b.s+'</span>';
+      e.addEventListener("click",function(){
+        document.getElementById("detail").innerHTML='<div class="title">'+b.t+'</div><div class="body">'+INFO[b.k]+'</div><div class="sym">'+b.s+'</div>';
+      });
+      bx.appendChild(e);
+    });
+    d.appendChild(bx); L.appendChild(d);
+  });
+  document.getElementById("detail").innerHTML='<div class="title">'+STEPS[cur].t+'</div><div class="body">点上方任一模块查看它在源码里的真实职责。</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={layers:LAYERS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
