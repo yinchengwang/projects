@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>响应词元字段布局</title>
+<!-- viz: project=solr feature=analysis-request-handler
+     source: solr/core/src/java/org/apache/solr/handler/AnalysisRequestHandlerBase.java#ATTRIBUTE_MAPPING
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:52px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.field-alt{background:var(--field-alt)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>分析响应里的一个词元有哪些字段</h2>
+<div class="sub">点任一字段看它从哪个属性反射而来。字段名来自 ATTRIBUTE_MAPPING 与 convertTokensToNamedLists，宽度只表达相对篇幅。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+<div class="legend">
+  <span><i class="swatch field"></i>固定输出字段</span>
+  <span><i class="swatch field-alt"></i>条件输出字段</span>
+</div>
+<div class="note">
+  每个阶段的输出是一个词元列表，列表里每个词元就是下面这组字段。<b>positionHistory</b> 每穿过一层过滤器就多一格。
+</div>
+<script>
+var FIELDS = [
+  { name: "text", type: "字段", size: 18, note: "经 fieldType.indexedToReadable 转换后的可读词形；testHandleAnalysisRequest 里 fox 的 text 就是 fox。" },
+  { name: "raw_bytes", type: "字段", size: 16, note: "TermToBytesRefAttribute 的 BytesRef.toString()；TermToBytesRefAttribute 在反射时被跳过，改由这里表达。" },
+  { name: "start / end", type: "字段", size: 16, note: "OffsetAttribute 的 startOffset/endOffset，映射成短名 start、end；字符过滤后的偏移按改写文本算。" },
+  { name: "type", type: "字段", size: 12, note: "TypeAttribute#type，如 <ALPHANUM> 或 word；由 ATTRIBUTE_MAPPING 映射成短名。" },
+  { name: "position", type: "字段", size: 14, note: "TokenTrackingAttribute#position，每读一个词元累加位置增量，跳过 PositionIncrementAttribute 的反射输出。" },
+  { name: "positionHistory", type: "字段", size: 20, note: "每阶段 freezeStage 后追加当前位置形成的数组，如 fox 的 {4,4,4,4}；转成 Integer[] 供响应写入器序列化。" },
+  { name: "raw_text", type: "条件", size: 16, note: "仅当 CharTermAttribute.toString() 与可读 text 不同时出现，例如词干化后 jumped→jump 的原始形态。" },
+  { name: "match", type: "条件", size: 14, note: "仅当 showMatch=true 且该词元 BytesRef 落入查询词元集合时为 true；集合用 deepCopyOf 深拷贝。" }
+];
+var TOTAL = 126;
+var row = document.getElementById("row");
+var detail = document.getElementById("detail");
+FIELDS.forEach(function (f, index) {
+  var cell = document.createElement("div");
+  cell.className = "cell " + (f.type === "条件" ? "field-alt" : "field");
+  cell.style.width = (f.size / TOTAL * 100) + "%";
+  cell.innerHTML = '<span class="name">' + f.name + '</span><span class="type">' + f.type + "</span>";
+  function show() {
+    detail.innerHTML = '<span class="k">' + f.name + "</span>" +
+      '<div class="meta">' + f.type + " · 约占 " + f.size + " 份</div><div>" + f.note + "</div>";
+  }
+  cell.addEventListener("mouseenter", show);
+  cell.addEventListener("click", show);
+  row.appendChild(cell);
+});
+var ruler = document.getElementById("ruler");
+for (var off = 0; off <= TOTAL; off += 18) {
+  var tick = document.createElement("div");
+  tick.className = "tick";
+  tick.style.left = (off / TOTAL * 100) + "%";
+  tick.textContent = off;
+  ruler.appendChild(tick);
+}
+showField(FIELDS[0]);
+function showField(f) {
+  detail.innerHTML = '<span class="k">' + f.name + "</span>" +
+    '<div class="meta">' + f.type + " · 约占 " + f.size + " 份</div><div>" + f.note + "</div>";
+}
+window.__viz = { fields: FIELDS, total: TOTAL };
+</script>
+</body>
+</html>

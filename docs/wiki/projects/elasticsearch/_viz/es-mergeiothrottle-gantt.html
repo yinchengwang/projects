@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>限流前后的合并时长对比</title>
+<!-- viz: project=elasticsearch feature=merge-io-throttle
+     source: server/src/main/java/org/elasticsearch/index/engine/ThreadPoolMergeScheduler.java#setIORateLimit
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--wait:#eef4f2;--lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.grid{stroke:var(--grid);stroke-width:1}
+.lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+.task{stroke:#8fbfa8;stroke-width:1}.task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}.task.t3{fill:var(--t3)}
+.task.wait{fill:var(--wait);stroke-dasharray:3 2}.task.lock{fill:var(--lock);stroke:#d0604f}.task.hot{stroke:var(--hot);stroke-width:2.4}
+.task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}.axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>限流前后的合并时长对比</h2>
+<div class="sub">同一个 1GB 合并：左轨不限速，右轨按 20MB/s 限速；下方是写入侧被节流的时段。</div>
+<svg id="gantt" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LANES=[
+ {name:"无限速合并",tasks:[{s:0,e:8,label:"写 1GB 全速",cls:"t1"}]},
+ {name:"限速 20MB",tasks:[{s:0,e:8,label:"20MB/s",cls:"t2"},{s:8,e:51,label:"继续写",cls:"t2"}]},
+ {name:"写入线程0",tasks:[{s:0,e:51,label:"正常索引",cls:"t3"}]},
+ {name:"写入节流",tasks:[{s:20,e:44,label:"acquireThrottle 等待",cls:"lock"}]}
+];
+var STEPS=[
+ {title:"① 不限速：8 个时间单位写完",body:"没有 RateLimitedIndexOutput 时，合并输出全速落盘，1GB 数据很快写完——但这段时间磁盘带宽被合并占满，查询延迟会在同一窗口内抬升。",sym:"in.createOutput(name, context) // 无包装",hot:{0:[0],1:[],2:[],3:[]}},
+ {title:"② 限速 20MB：合并拉长到约 51 单位",body:"START_IO_RATE=20MB 时 1GB 要走 51 个时间单位。合并变慢是刻意的代价：每个单位时间只吃固定磁盘预算，查询有足够带宽。任务多时速率升 20%，这段会缩短。",sym:"new RateLimitedIndexOutput(rateLimiter, out)",hot:{0:[],1:[0,1],2:[],3:[]}},
+ {title:"③ 积压太多才节流写入",body:"若活跃合并超过 max_merge_count 且速率已封顶，写入线程进入 acquireThrottle 等待（橙色段）。完成后 mergeTaskDone 让活跃数回落，锁切回 NOOP_LOCK。",sym:"activateThrottling() → throttle.acquireThrottle()",hot:{0:[],1:[],2:[],3:[0]}}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gantt"),cur=0;
+var PAD={l:100,r:20,t:26,b:34},W=720,H=300,TMAX=54;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function tx(t){return PAD.l+t/TMAX*(W-PAD.l-PAD.r)}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];var laneH=(H-PAD.t-PAD.b)/LANES.length;
+ for(var t=0;t<=TMAX;t+=6){svg.appendChild(el("line",{x1:tx(t),y1:PAD.t,x2:tx(t),y2:H-PAD.b,"class":"grid"}));
+  svg.appendChild(el("text",{x:tx(t),y:H-PAD.b+13,"class":"axis-lab","text-anchor":"middle"},String(t)))}
+ svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"相对时间（同一批 1GB 数据）"));
+ LANES.forEach(function(lane,li){var y=PAD.t+li*laneH;
+  svg.appendChild(el("text",{x:8,y:y+laneH/2+3,"class":"lane-lab"},lane.name));
+  svg.appendChild(el("line",{x1:PAD.l,y1:y+laneH-2,x2:W-PAD.r,y2:y+laneH-2,"class":"grid"}));
+  lane.tasks.forEach(function(task,ti){var hot=(s.hot[li]||[]).indexOf(ti)>=0;var x=tx(task.s),w=Math.max(2,tx(task.e)-tx(task.s));
+   svg.appendChild(el("rect",{x:x,y:y+4,width:w,height:laneH-10,rx:3,"class":"task "+task.cls+(hot?" hot":"")}));
+   if(w>26)svg.appendChild(el("text",{x:x+3,y:y+laneH/2+3,"class":"task-lab"},task.label))})});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

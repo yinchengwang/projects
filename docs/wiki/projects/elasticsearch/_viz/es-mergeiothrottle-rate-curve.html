@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并速率与查询延迟的关系</title>
+<!-- viz: project=elasticsearch feature=merge-io-throttle
+     source: server/src/main/java/org/elasticsearch/index/engine/ThreadPoolMergeExecutorService.java#newTargetIORateBytesPerSec
+     kind: curve-plot
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.grid{stroke:var(--grid);stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+.axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+.line1{stroke:var(--c1);stroke-width:2.2;fill:none}.line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+.line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+.marker{fill:var(--c1)}.marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+.legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}.legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+.legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}.legend .l3 i{background:var(--c3)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>合并速率与查询延迟的关系</h2>
+<div class="sub">示意曲线：横轴是单个合并任务的目标 IO 速率（5→10240MB），纵轴同时看合并完成速度与查询延迟。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+<span class="l1"><i></i>合并吞吐（MB/s）</span>
+<span class="l2"><i></i>查询延迟相对值</span>
+<span class="l3"><i></i>磁盘争抢告警线</span>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var XS=[5,20,60,180,540,1600,10240];
+var MERGE=[5,20,60,180,540,1600,10240];
+var LAT=[1.00,1.02,1.08,1.22,1.55,2.30,3.60];
+var STEPS=[
+ {title:"① 起点 5MB：几乎不打扰在线查询",body:"MIN_IO_RATE=5MB 是单次降速的地板。合并写得极慢，查询延迟几乎不变，但一个大合并可能跑很久——段数量收敛被拖慢。",sym:"MIN_IO_RATE = ByteSizeValue.ofMb(5L)",mark:0},
+ {title:"② 默认 20MB：START_IO_RATE 的平衡点",body:"START_IO_RATE=20MB 是目标速率初值。提交任务少时 newTargetIORateBytesPerSec 每次再降 10%，直到地板；任务多时升 20%，直到上限。",sym:"START_IO_RATE = ByteSizeValue.ofMb(20L)",mark:1},
+ {title:"③ 上限 10240MB：速率救不了积压",body:"MAX_IO_RATE=10240MB。当速率顶到这里且活跃合并仍超上限，usingMaxTargetIORateBytesPerSec() 为真，调度器才转而节流写入——虚线是查询延迟开始明显恶化的区域。",sym:"MAX_IO_RATE = ByteSizeValue.ofMb(10240L)",mark:6}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:56,r:22,t:22,b:46},W=700,H=300;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1))}
+function cyM(v){return H-PAD.b-Math.log(v/5)/Math.log(10240/5)*(H-PAD.t-PAD.b)}
+function cyL(v){return H-PAD.b-(v-1)/2.8*(H-PAD.t-PAD.b)}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}))}
+ XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)))});
+ svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"单合并目标 IO 速率（MB/s，对数刻度）"));
+ function path(vals,fn,cls){var d=vals.map(function(v,i){return(i?"L":"M")+cx(i)+","+fn(v)}).join(" ");svg.appendChild(el("path",{d:d,"class":cls}))}
+ path(MERGE,cyM,"line1");path(LAT,cyL,"line2");
+ var wy=cyL(2.0);svg.appendChild(el("path",{d:"M"+cx(0)+","+wy+" L"+cx(XS.length-1)+","+wy,"class":"line3"}));
+ var mi=s.mark,mx=cx(mi),my=cyL(LAT[mi]);
+ svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+ svg.appendChild(el("text",{x:mx+8,y:my-6,"class":"marker-lab"},"速率 "+XS[mi]+"MB  延迟 "+LAT[mi].toFixed(2)+"x"));
+ svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={xs:XS,merge:MERGE,latency:LAT,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
