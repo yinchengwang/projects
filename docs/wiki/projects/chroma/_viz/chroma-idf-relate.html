@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IDF 的指向关系</title>
+<!-- viz: project=chroma feature=idf-weighting
+     source: rust/worker/src/execution/operators/idf.rs#Idf
+     kind: graph-relate -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --own:#cfe8de;--dep:#f2dcc4;--flow:#d8ecdf;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--own);stroke:#8fbfa8;stroke-width:1.2;rx:6}
+  .node.dep rect{fill:var(--dep);stroke:#c89860}
+  .node.flow rect{fill:var(--flow);stroke:#8fbfa8}
+  .node.hot rect{fill:#f8e3dd;stroke:var(--hot);stroke-width:2}
+  .node text{font-size:10px;fill:#1b3f37;text-anchor:middle;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .node .sub{font-size:8px;fill:#6a827c}
+  .edge{stroke:#9fb5ae;stroke-width:1.4;fill:none;marker-end:url(#arrow)}
+  .edge.hot{stroke:var(--hot);stroke-width:2}
+  .edge-lab{font-size:8.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .legend{display:flex;gap:14px;margin-top:6px;font-size:10px;color:#5d716e}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:4px;vertical-align:middle}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>IDF 的指向关系：谁持有谁、值从哪流到哪</h2>
+<div class="sub">绿色是算子自己的配置与输出，橙色是外部依赖。箭头表示「读 / 产出」方向；点下一步逐级高亮一条边。</div>
+<div class="legend">
+  <span><i style="background:var(--own)"></i>算子内部</span>
+  <span><i style="background:var(--dep)"></i>外部依赖</span>
+  <span><i style="background:var(--flow)"></i>产出</span>
+</div>
+<svg id="g" viewBox="0 0 700 390"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>注意 mask</b>：<code>IdfInput.mask</code> 声明了却没被 <code>run</code> 使用——图上那条边是虚的，不参与打分。过滤发生在更前面的 KnnFilterOrchestrator。</div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"idf",x:270,y:20,w:160,h:44,t:"Idf",s:"query + key",c:""},
+  {id:"rec",x:20,y:130,w:160,h:44,t:"RecordSegmentReaderShard",s:"count() → n",c:"dep"},
+  {id:"meta",x:270,y:130,w:160,h:44,t:"MetadataSegmentReaderShard",s:"sparse_index_readers",c:"dep"},
+  {id:"logs",x:520,y:130,w:160,h:44,t:"FetchLogOutput",s:"Chunk<LogRecord>",c:"dep"},
+  {id:"nts",x:270,y:240,w:160,h:44,t:"nts: HashMap",s:"词 → 文档数",c:""},
+  {id:"scale",x:20,y:240,w:160,h:44,t:"scale(n, nt)",s:"ln(1 + …)",c:""},
+  {id:"out",x:520,y:240,w:160,h:44,t:"IdfOutput",s:"scaled_query",c:"flow"},
+  {id:"mask",x:520,y:320,w:160,h:36,t:"mask: SignedRoaringBitmap",s:"未使用",c:"dep"}
+];
+var EDGES=[
+  {from:"idf",to:"rec",lab:"from_segment",hot:"rec"},
+  {from:"idf",to:"meta",lab:"from_segment",hot:"meta"},
+  {from:"rec",to:"scale",lab:"n = count()",hot:"scale"},
+  {from:"meta",to:"nts",lab:"dimension_counts",hot:"nts"},
+  {from:"logs",to:"nts",lab:"± 增删改",hot:"nts"},
+  {from:"nts",to:"scale",lab:"nt",hot:"scale"},
+  {from:"scale",to:"out",lab:"weight × value",hot:"out"}
+];
+var STEPS=[
+  {title:"① 算子持有什么",body:"Idf 自己只有 query: SparseVector 与 key: String 两个配置字段。它不持有 reader、不持有计数，全部依赖从 IdfInput 现场构造。",sym:"pub struct Idf { pub query: SparseVector, pub key: String }",edge:-1,hot:"idf"},
+  {title:"② 并行建两个 reader",body:"记录段与元数据段 reader 放进 tokio::try_join! 并发构造。记录段顺手 count() 得到 n；元数据段按 key 找稀疏索引 reader。",sym:"tokio::try_join!(record_segment_reader_fut, metadata_segment_reader_fut)",edge:0,hot:"rec"},
+  {title:"③ 文档频率从稀疏索引来",body:"sparse_index_readers.get(&key).or(legacy_sparse_index_reader) 取到 reader，dimension_counts(&query.indices) 只查查询里出现的词，产出 nts 表。",sym:"reader.dimension_counts(&self.query.indices).await?",edge:3,hot:"nts"},
+  {title:"④ 日志修正 nts 与 n",body:"日志逐条 hydrate：删除/覆盖扣旧向量 indices，新增/更新加新向量 indices；AddNew 让 n 加一、DeleteExisting 让 n 减一。两套 saturating 防下溢。",sym:"*nt = nt.saturating_sub(1) / saturating_add(1)",edge:4,hot:"nts"},
+  {title:"⑤ 权重乘回查询",body:"scale(n, nt) 算出每个词的权重，乘进 query 的 value，带 token 走 from_triples、不带走 from_pairs，输出 scaled_query。掩码那条边始终未被使用。",sym:"(token.clone(), index, scale * value)",edge:6,hot:"out"}
+];
+var svg=document.getElementById("g"),cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function center(id){var n=NODES.filter(function(x){return x.id===id;})[0];return {x:n.x+n.w/2,y:n.y+n.h/2,n:n};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var defs=el("defs",{});var m=el("marker",{id:"arrow",viewBox:"0 0 10 10",refX:9,refY:5,markerWidth:6,markerHeight:6,orient:"auto-start-reverse"});m.appendChild(el("path",{d:"M 0 0 L 10 5 L 0 10 z",fill:"#9fb5ae"}));defs.appendChild(m);svg.appendChild(defs);
+  var s=STEPS[cur];
+  EDGES.forEach(function(e,i){
+    var a=center(e.from),b=center(e.to);
+    var x1=a.x,y1=a.y+a.n.h/2,x2=b.x,y2=b.y-b.n.h/2;
+    var cls="edge"+(i===s.edge?" hot":"");
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" L"+x2+","+y2,"class":cls}));
+    svg.appendChild(el("text",{x:(x1+x2)/2+4,y:(y1+y2)/2-3,"class":"edge-lab"},e.lab));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"class":"node "+n.c+(s.hot===n.id?" hot":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+18},n.t));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+33,"class":"sub"},n.s));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

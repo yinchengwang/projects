@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>并发追加下各列行数状态</title>
+<!-- viz: project=milvus feature=concurrent-vector-update
+     source: internal/core/src/common/GrowingOffsetMapping.h#Append
+     source: internal/core/src/segcore/Record.h#get_barrier
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--vis:#d8ecdf;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:46px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.vis{box-shadow:inset 0 0 0 2px var(--best);background:var(--vis)}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+                border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>并发追加下各列的当前行数状态</h2>
+<div class="sub">绿框=对查询可见（plan_bound 之内），红框=写者正在追加但尚未可见。点「下一步」看物理行数领先可见边界时各列如何自洽。</div>
+
+<div class="panel">
+  <div class="hd"><b>主键列 / 时间戳列</b><span>逻辑行号 0..7</span></div>
+  <div class="slots" id="pk"></div><div class="meter" id="pkMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>向量列 ConcurrentVector</b><span>chunk 内物理槽</span></div>
+  <div class="slots" id="vec"></div><div class="meter" id="vecMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>可见边界</b><span>get_barrier(timestamp) → plan_bound</span></div>
+  <div class="slots" id="vis"></div><div class="meter" id="visMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：各列物理行数同进同退（同一次 Insert 写所有列），但可见边界由 MVCC 时间戳定，可能滞后于物理行数。
+  滞后区间的行不是"写了一半的行"，而是"已追加但对当前查询不可见"——查询按 plan_bound 扫，根本不会碰它们。
+</div>
+<script>
+var ROWS=[0,1,2,3,4,5,6,7];
+var STEPS=[
+  { phys:2, bound:2, title:"① 初始：2 行，物理与可见齐平", body:"两列各 2 行，get_barrier 得 plan_bound=2。查询扫 0、1 两行，没有滞后区。", sym:"get_barrier(ts) = 2" },
+  { phys:4, bound:2, title:"② 写者追加到 4 行，查询边界仍 2", body:"一批 2 行已写进所有列（主键、时间戳、向量同步追加），但时间戳大于查询 ts。可见边界还是 2，新行不进结果。", sym:"Append(valid, count, logical, physical)" },
+  { phys:6, bound:4, title:"③ 边界推进到 4，写者又追加到 6", body:"查询用更晚的 ts 得 plan_bound=4，现在第 2、3 行可见；写者同时在追加第 4、5 行。边界总是追在物理行数之后。", sym:"plan_bound = min(active_count, get_barrier(ts))" },
+  { phys:6, bound:6, title:"④ 边界追平：全部 6 行可见", body:"等到写入完全提交，plan_bound 推进到 6。整段时间内没有任何一列出现'向量是新的、主键是旧的'撕裂——批次要么整批可见，要么整批不可见。", sym:"acquire_chunks() snapshot + MVCC bound" }
+];
+var cur=0;
+function slots(elId, meterId, phys, bound, label){
+  var el=document.getElementById(elId), meter=document.getElementById(meterId), html="";
+  ROWS.forEach(function(r){
+    var inPhys=r<phys, inBound=r<bound;
+    var cls="slot"+(inPhys?(inBound?" vis":" hot"):" empty");
+    html+='<div class="'+cls+'"><span class="id">'+r+'</span><span>'+(inPhys?(inBound?"可见":"待可见"):"—")+'</span></div>';
+  });
+  el.innerHTML=html;
+  meter.textContent=label+"："+phys+" 行物理 / "+bound+" 行可见 · 滞后 "+(phys-bound)+" 行";
+}
+function render(){
+  var s=STEPS[cur];
+  slots("pk","pkMeter",s.phys,s.bound,"主键/时间戳");
+  slots("vec","vecMeter",s.phys,s.bound,"向量列");
+  slots("vis","visMeter",s.bound,s.bound,"可见范围");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

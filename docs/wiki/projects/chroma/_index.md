@@ -135,6 +135,8 @@ refs:
 - **v2 新增**：[`f48-knn-three-way-merge.md`](f48-knn-three-way-merge.md) —— 段内 HNSW 与未合拢日志各搜一路 top-k，第二次 push 触发 KnnMerge，Reverse 适配后由 Merge 用 BinaryHeap 按距离归并、offset_id 去重、截断到 k，让刚写入未合拢的数据也能立刻被查到
 - **v2 新增**：[`f49-log-fetch-orchestrator.md`](f49-log-fetch-orchestrator.md) —— 以 collection.log_position 为起点按位点批量拉未合拢日志（gRPC 或 parquet fragment 两种取法），切分并发物化后用 pulled_log_offset 记进度，三态响应区分成功/位点修复/函数回填，查询时效性靠拉取进度而非段更新
 - **v2 新增**：[`f50-rank-group-by.md`](f50-rank-group-by.md) —— RankExpr 表达式树按 DFS 消费多路结果，RankDomain 的 support/default 决定缺席文档补位还是被过滤，RankedGroupBy 按元数据分组各取 MinK/MaxK 再摊平重排，每组条数可不一致
+- **v2 新增**：[`f51-idf-weighting.md`](f51-idf-weighting.md) —— Idf 算子在查询侧按 ln((n−n_t+0.5)/(n_t+0.5)+1) 加权，两个 reader 并行取 n 与 n_t、日志增删改修正计数，clamp 防稀疏索引高估，scaled_query 把常见词压下去
+- **v2 新增**：[`f52-count-records.md`](f52-count-records.md) —— CountOrchestrator 按 ReadLevel 三档决定是否拉日志，CountRecordsOperator 用段基数加三张 HashSet 的对账净值算 count，段未初始化回退纯日志，全程不碰向量与排序
 
 ## 关键取舍
 

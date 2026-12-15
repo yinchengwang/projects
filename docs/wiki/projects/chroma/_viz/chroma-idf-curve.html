@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IDF 随参数变化的取舍</title>
+<!-- viz: project=chroma feature=idf-weighting
+     source: rust/worker/src/execution/operators/idf.rs#scale
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:10px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IDF 权重随文档频率占比变化的取舍</h2>
+<div class="sub">横轴是某词的文档频率占比 n_t / n，纵轴两条曲线：绿线是 IDF 权重，红线是把权重乘进查询后的「常见词贡献」。集合文档数固定 n=10。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>IDF 权重 scale(n, n_t)</span>
+  <span class="l2"><i></i>常见词相对贡献（权重 ÷ 占比）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么常见词扎堆的文档不会排到最前</b>：n_t 越大，分子 n-n_t 越小、分母 n_t 越大，权重越低。权重同时还被日志修正跟随最新写入——删掉一篇含该词的文档，n_t 下降，权重立刻抬高。</div>
+<script>
+var N=10;
+var NT=[0,1,2,3,5,7,10];               // 源码测试的文档频率点
+function idf(nt){var t=Math.min(nt,N);return Math.log1p((N-t+0.5)/(t+0.5));}
+var IDF=NT.map(idf);
+var CONTRIB=NT.map(function(nt,i){return nt===0?IDF[i]:IDF[i]/nt;});
+var STEPS=[
+  { title:"① 词 2 只在 1 篇出现：权重 1.992，最稀有",
+    body:"n_t=1 时 scale = ln(1 + 9.5/1.5) ≈ 1.992。查询里这个词的 value 被放大近两倍。它只命中一篇文档，一旦命中就是很强的区分信号。",
+    sym:"idf.rs: ln((n - n_t + 0.5)/(n_t + 0.5) + 1)", mark:1 },
+  { title:"② 词 0 / 词 3 在 5 篇出现：权重 0.693，被压一半",
+    body:"n_t=5 时权重 ln(2) ≈ 0.693。相对稀有词几乎腰斩——用户给再多原始 value，乘上这个权重后贡献也被压下来。这正是「数据库」这类人人都有的词不再主导排序的原因。",
+    sym:"scale(10.0, 5.0) = 0.693", mark:4 },
+  { title:"③ n_t > n 的高估：夹住后不产生负权重",
+    body:"稀疏索引用块上界估计文档频率，可能给出 n_t=1500 这种远大于 n=10 的值。不夹住会让对数内部为负、权重变 NaN。源码用 nt.min(n) 把高估压到 n，权重降到最低但保持非负。",
+    sym:"let nt = nt.min(n);  // clamp 防高估", mark:6 },
+  { title:"④ 删除让权重回升：n 与 n_t 同时下降",
+    body:"删掉唯一含词 2 的文档后 n=8、n_t=0，权重从 1.992 跳到 ln(18) ≈ 2.890。日志修正让计数跟上最新写入，因此常见词被删后，剩余查询词的稀有度会立刻反映到权重上。",
+    sym:"n = n.saturating_sub(1);  nt.saturating_sub(1)", mark:0 }
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:52,r:22,t:22,b:46},W=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(NT.length-1));}
+function cyIdf(v){return H-PAD.b-(v/2.2)*(H-PAD.t-PAD.b);}
+function cyCon(v){var m=Math.max.apply(null,CONTRIB);return H-PAD.b-(v/m)*(H-PAD.t-PAD.b);}
+function path(vals,mapFn,cls){return vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+mapFn(v);}).join(" ");}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));}
+  NT.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"n_t / n（n=10）"));
+  svg.appendChild(el("text",{x:6,y:PAD.t+8,"class":"axis-lab"},"2.2"));
+  svg.appendChild(el("text",{x:8,y:H-PAD.b,"class":"axis-lab"},"0"));
+  svg.appendChild(el("path",{d:path(IDF,cyIdf,"line1"),"class":"line1"}));
+  svg.appendChild(el("path",{d:path(CONTRIB,cyCon,"line2"),"class":"line2"}));
+  var mi=s.mark,mx=cx(mi),my=cyIdf(IDF[mi]);
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:mx+8,y:my-6,"class":"marker-lab"},"n_t="+NT[mi]+"  w="+IDF[mi].toFixed(3)));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nt:NT,idf:IDF,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

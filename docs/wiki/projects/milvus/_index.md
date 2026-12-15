@@ -147,6 +147,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f48-deleted-record-bitmap-filter.md`](f48-deleted-record-bitmap-filter.md) —— 删除位图过滤：跳表记时序、deleted_mask_ 去重、原子快照快路径与被删行跳过
 
+- **v2 新增**：[`f49-concurrent-vector-update.md`](f49-concurrent-vector-update.md) —— 并发向量安全更新：单写只追加、ChunkSnapshot pin 代际、MVCC 边界定可见行
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CountRecords 的存储结构排布</title>
+<!-- viz: project=chroma feature=count-records
+     source: rust/worker/src/execution/operators/count_records.rs#CountRecordsInput
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --head:#cfe8de;--field:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .struct{border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);overflow:hidden}
+  .row{display:flex;align-items:center;border-bottom:1px solid #dfe9e6;min-height:38px}
+  .row:last-child{border-bottom:0}
+  .row .name{width:230px;padding:6px 10px;font:11px Consolas,monospace;color:#1b3f37;font-weight:700;border-right:1px solid #dfe9e6}
+  .row .type{flex:1;padding:6px 10px;font:10.5px Consolas,monospace;color:#5d716e}
+  .row.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .row.head{background:var(--head)}
+  .row .note{font-size:10px;color:#8a9a98;padding-left:8px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .note2{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note2 b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>CountRecords 的存储结构排布：字段顺序与类型宽度</h2>
+<div class="sub">从输入结构到三张对账集合，逐行看每个字段的类型宽度。橙色标出这一步在看的字段。</div>
+<div class="struct" id="struct"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note2"><b>只数元数据不碰向量</b>：五个输入字段里没有一处向量或距离类型。段基数是 `id_to_user_id` blockfile 的条目数，日志是 `Chunk&lt;LogRecord&gt;`，全程只有 id 字符串与整数。</div>
+<script>
+var ROWS=[
+  {name:"record_segment_definition",type:"Segment",note:"段定义（file_path 等），不是段数据"},
+  {name:"blockfile_provider",type:"BlockfileProvider",note:"打开段 blockfile 的句柄"},
+  {name:"log_records",type:"Chunk<LogRecord>",note:"过滤后的本分片日志"},
+  {name:"bloom_filter_manager",type:"Option<BloomFilterManager>",note:"存在性探测的布隆预检"},
+  {name:"shard_index",type:"u32",note:"读段的哪个分片"},
+  {name:"seen_id_set",type:"HashSet<String>",note:"纯日志路径：去重后存活 id"},
+  {name:"present_in_segment",type:"HashSet<String>",note:"日志提到且段里存在的 id"},
+  {name:"non_deleted_present",type:"HashSet<String>",note:"上表去掉已删的"},
+  {name:"non_deleted_absent",type:"HashSet<String>",note:"段外新增且未删的 id"},
+  {name:"res_count",type:"i32",note:"有符号中间量，容纳负值窗口"},
+  {name:"Output.count",type:"usize → u32",note:"标量结果，无排序"}
+];
+var STEPS=[
+  {title:"① CountRecordsInput 五个字段",body:"零字段算子 + 五个输入：段定义、provider、日志块、可选布隆、分片号。没有任何向量、k、距离或查询字段——这是 count 与 Search 最根本的结构差异。",sym:"CountRecordsInput::new(segment, provider, logs, bloom, shard_index)",hot:[0,1,2,3,4]},
+  {title:"② 纯日志路径：一张 HashSet",body:"段未初始化时不建 reader，只用 seen_id_set: HashSet<String> 从日志里数存活 id。Add/Upsert 插入、Delete 移除、Update/BackfillFn 不动。结果就是 set 的 len。",sym:"seen_id_set.insert(id) / .remove(id); count = seen_id_set.len()",hot:[5]},
+  {title:"③ 段已初始化：三张 HashSet 对账",body:"第一张装「日志提到且段里存在」；第二张从它克隆，按日志操作去掉已删的；第三张装「段外新增且未删」。三者都用 String（用户 id），不用 offset_id。",sym:"deleted_and_non_deleted_present_in_segment / non_deleted_present_in_segment / non_deleted_absent_in_segment",hot:[6,7,8]},
+  {title:"④ 有符号中间量与标量输出",body:"res_count: i32 从 0 开始，先扣段内被删净值（可能为负），再加段外新增，最后加 reader.count() 段基数，转 usize 输出。编排层再收窄成 u32。",sym:"res_count -= (a.len()-b.len()) as i32; += c.len(); += reader.count()",hot:[9,10]}
+];
+var cur=0;
+var st=document.getElementById("struct"),ex=document.getElementById("explain");
+function render(){
+  st.innerHTML=ROWS.map(function(r,i){
+    return '<div class="row '+(STEPS[cur].hot.indexOf(i)>=0?'hot':'')+'"><span class="name">'+r.name+'</span><span class="type">'+r.type+' <span class="note">— '+r.note+'</span></span></div>';
+  }).join("");
+  var s=STEPS[cur];
+  ex.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

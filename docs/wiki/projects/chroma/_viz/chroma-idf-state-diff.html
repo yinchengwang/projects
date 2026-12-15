@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IDF 操作前后对比</title>
+<!-- viz: project=chroma feature=idf-weighting
+     source: rust/worker/src/execution/operators/idf.rs#scale
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+        --add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .byte{min-width:52px;height:44px;display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:11px/1.3 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -3px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.same{background:var(--cell)}
+  .byte .off{position:absolute;top:1px;left:3px;font-size:7px;color:#a8b6b3}
+  .byte .tok{font-size:8px;color:#8a9a98}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.same{background:var(--cell)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>IDF 操作前后：查询向量的 value 被逐词改写</h2>
+<div class="sub">左右逐格对齐：同一词元的位置不变，只有 value 被权重写。红色表示该格数值被改写。</div>
+<div class="pair">
+  <div class="panel">
+    <h3>操作前（原始查询向量）</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>操作后（scaled_query）</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+<div class="legend">
+  <span><i class="sw same"></i>未变（index / token）</span>
+  <span><i class="sw chg"></i>value 被 IDF 改写</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>两侧逐格对得上</b>：index 与 token 原样透传，只有 value 一列被 <code>scale(n, n_t) × value</code> 改写。indices 与 values 始终等长，token 存在时还要先过长度校验。</div>
+<script>
+var STEPS=[
+  { title:"基础缩放：五个词，value 全为 1.0",
+    beforeWhen:"n=10 · query.value 全为 1.0",
+    afterWhen:"n=10 · scale 乘回每个 value",
+    before:[{i:0,t:"词0",v:"1.000"},{i:1,t:"词1",v:"1.000"},{i:2,t:"词2",v:"1.000"},{i:3,t:"词3",v:"1.000"},{i:4,t:"词4",v:"1.000"}],
+    after:[{i:0,t:"词0",v:"0.693",chg:1},{i:1,t:"词1",v:"1.146",chg:1},{i:2,t:"词2",v:"1.992",chg:1},{i:3,t:"词3",v:"0.693",chg:1},{i:4,t:"词4",v:"1.482",chg:1}],
+    body:"词 0/3 出现在 5 篇文档，权重 ln(2)≈0.693 被压低；词 2 只在 1 篇出现，权重≈1.992 被抬高近一倍。常见词贡献下降，稀有词凸显。",
+    stat:"5 个 value 全部改写 · index/token 不变 · 输出 from_triples 保留 token" },
+  { title:"删除后：n 与 n_t 同时下降，稀有词更稀有",
+    beforeWhen:"删除前 n=10 · n_t(词0)=5, n_t(词2)=1",
+    afterWhen:"删除 2 篇后 n=8 · n_t(词0)=3, n_t(词2)=0",
+    before:[{i:0,t:"词0",v:"0.693"},{i:2,t:"词2",v:"1.992"},{i:3,t:"词3",v:"0.693"}],
+    after:[{i:0,t:"词0",v:"0.944",chg:1},{i:2,t:"词2",v:"2.890",chg:1},{i:3,t:"词3",v:"0.693",chg:1}],
+    body:"日志里两条 Delete 让 n=10→8、词 0 的 n_t=5→3、词 2 的 n_t=1→0。词 2 唯一持有者被删后权重从 1.992 跳到 ln(18)≈2.890——计数跟随最新写入，权重才不会滞后。",
+    stat:"n −2 · n_t(词0) −2 · n_t(词2) −1 · 词2 权重 +0.898" },
+  { title:"高估防御：n_t 超过 n 时夹住，不产生负权重",
+    beforeWhen:"量化高估 n_t=1500，n=10（未夹住）",
+    afterWhen:"nt.min(n) 后 n_t=10，权重最低但非负",
+    before:[{i:0,t:"词0",v:"负值/NaN",chg:1}],
+    after:[{i:0,t:"词0",v:"≈0.049",chg:1}],
+    body:"MaxScore 用块上界估计文档频率，可能给出远大于 n 的 n_t。不夹住会让对数内部为负、权重变 NaN 污染排序。nt.min(n) 把高估压到 n，权重降到最低但保持非负。",
+    stat:"clamp 生效 · scale(10,1500) == scale(10,10) · 权重 ≥ 0" }
+];
+var cur=0;
+function renderBytes(container,items,isAfter){
+  container.innerHTML=items.map(function(it){
+    var cls="byte "+((isAfter&&it.chg)?"chg":"same");
+    return '<div class="'+cls+'"><span class="off">idx '+it.i+'</span><span class="tok">'+it.t+'</span><span>'+it.v+'</span></div>';
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderBytes(document.getElementById("before"),s.before,false);
+  renderBytes(document.getElementById("after"),s.after,true);
+  document.getElementById("beforeWhen").textContent=s.beforeWhen;
+  document.getElementById("afterWhen").textContent=s.afterWhen;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

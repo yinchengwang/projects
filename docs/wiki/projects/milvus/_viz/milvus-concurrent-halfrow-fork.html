@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>读到写一半行的判定与等待分支</title>
+<!-- viz: project=milvus feature=concurrent-vector-update
+     source: internal/core/src/segcore/Record.h#get_barrier
+     source: internal/core/src/query/SearchOnGrowing.cpp#PinGrowingIndex
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)} .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>读到写一半行的判定与等待分支</h2>
+<div class="sub">没有"检测到半行"的分支——正确性是靠先定边界、pin 快照、按 min 夹取来保证的。点「下一步」走一次查询的判定链。</div>
+<svg id="flow" viewBox="0 0 720 420"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  这张图刻意不画"检测到写一半就重试"——源码里没有这种分支。半行被排除在<b>可见边界之外</b>，
+  而不是被检测后等待。段未就绪时的重试由 Go 侧 <code>waitSegmentReadGateRetry</code> 处理，与列内一致性是两回事。
+</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:275,y:12,w:170,h:38,text:"查询进入 growing 段"},
+  {id:"bound",kind:"box",x:270,y:76,w:180,h:44,text:"算可见边界 plan_bound",sub:"get_barrier / active_count"},
+  {id:"snap",kind:"box",x:270,y:146,w:180,h:44,text:"acquire_chunks pin 快照",sub:"冻结代际 storage+count"},
+  {id:"index",kind:"dec",x:265,y:216,w:190,h:58,text:"索引覆盖 ≥ plan_bound？"},
+  {id:"clip",kind:"box",x:480,y:300,w:190,h:44,text:"min(plan_bound, CoveredRowEnd)",sub:"夹到可见范围"},
+  {id:"scan",kind:"box",x:480,y:372,w:190,h:44,text:"按快照扫可见行"},
+  {id:"empty",kind:"term",x:40,y:300,w:190,h:44,text:"FillEmptySearchResult"}
+];
+var EDGES=[
+  {from:"start",to:"bound",label:"",kind:"normal"},
+  {from:"bound",to:"snap",label:"",kind:"normal"},
+  {from:"snap",to:"index",label:"",kind:"normal"},
+  {from:"index",to:"clip",label:"是",kind:"yes",curve:36},
+  {from:"clip",to:"scan",label:"",kind:"normal"},
+  {from:"index",to:"empty",label:"否且无可见行",kind:"no",curve:36}
+];
+var STEPS=[
+  {node:"start",title:"① 查询到达段层",body:"段同时被写入。查询带着时间戳与 plan 下发的 active_count_ 进来。",sym:"SearchOnGrowing()"},
+  {node:"bound",title:"② 先定可见边界",body:"由 timestamps 二分出 plan_bound：第一个时间戳大于查询 ts 的行号。边界之外的行对查询不存在。",sym:"get_barrier(record, ts)"},
+  {node:"snap",title:"③ pin 住这一代存储",body:"acquire_chunks 把 {storage, count} 一起锁定。之后写者追加新 chunk、甚至 clear()，都不影响这张快照。",sym:"acquire_chunks() → ChunkSnapshot"},
+  {node:"index",title:"④ 判定增量索引覆盖",body:"PinGrowingIndex 拿到的索引可能已 cover 到比 plan_bound 更远的范围——那些行由别的 owner 喂进来，还不该被本查询看到。",sym:"index_pin.CoveredRowEnd() >= plan_bound"},
+  {node:"clip",title:"⑤ 夹取到可见范围",body:"实际扫描上界取 min(plan_bound, CoveredRowEnd)。能力（索引 cover）与可见性（MVCC 边界）在这里相交。",sym:"min(plan_bound, CoveredRowEnd)"},
+  {node:"scan",title:"⑥ 按快照扫，半行永不入结果",body:"逐 chunk 走快照版 get_span_base，只扫上界之内的行。写入进行到一半的行要么时间戳更大、要么还没发布到快照——没有第三种状态。",sym:"get_span_base(snap, chunk_id)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+  if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}
+  else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+  if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+  var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+  return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur],curNode=s.node,hot={};
+  EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":""),"stroke-dasharray":hot[i]?"none":"3 3"}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;
+      g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));
+      g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);
+      g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
