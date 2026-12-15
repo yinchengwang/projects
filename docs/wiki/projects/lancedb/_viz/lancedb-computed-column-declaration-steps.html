@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从声明到首次可查询的推进</title>
+<!-- viz: project=lancedb feature=computed-column-declaration
+     source: rust/lancedb/src/table/schema_evolution.rs#execute_declare
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--free:#eef4f2;--hot:#f8dfd7;--hot-line:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:80px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e}
+  .seg.done{background:var(--head)}
+  .seg.now{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.pending{background:var(--free)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>从声明一列到该列首次可查询的六步推进</h2>
+<div class="sub">橙色标出当前阶段。声明阶段只写规则、零行写入；真正填值发生在后面的 refresh——两步各自是一个版本。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>大表瞬时加列</b>：声明的代价与行数无关，只与规则文本长度有关；列在声明后全空，值要等刷新按分片填。</div>
+<script>
+var STAGES=["准入检查","表达式绑定","元数据组装","全空提交","列全空可读","刷新才填值"];
+var STEPS=[
+  {title:"① 准入检查",body:"execute_declare 先 require_experimental_functions，再 checkout_latest 针对最新已提交状态校验；检查 RTE 写规格与残留 MemWAL 分片——未收敛层的行对 refresh 不可见，命中就拒绝。",sym:"execute_declare -> checkout_latest()",at:0},
+  {title:"② 表达式绑定",body:"computed_columns::declare 调 plan_declarations；每列先查重名，再 bind 表达式得到类型、输入与可能的 blob 直接投影。non-deterministic 函数在这里被拒，声明列表按序建立依赖链。",sym:"bind(schema, name, expression, session)",at:1},
+  {title:"③ 元数据组装",body:"computed_column_metadata 写入 computed_column=true、kind、expression、inputs 与空 source_signature；声明列强制 nullable=true。blob 投影继承源字段语义，without_declarations 清掉继承来的声明键。",sym:"computed_column_metadata(expression, inputs)",at:2},
+  {title:"④ 全空提交",body:"字段清单被包成 NewColumnTransform::AllNulls，options.apply_to_schema 写入刷新选项，最后 commit_add_columns 把 transform 交给 Lance。lancedb 只做交接，一行值都不写。",sym:"commit_add_columns -> dataset.add_columns(AllNulls)",at:3},
+  {title:"⑤ 声明后列全空可读",body:"新版本里列已存在，schema 自带完整定义：名字、kind、表达式、输入、绑定引用。查询该列得到全 null——这是「还没刷新」而非数据缺失；读方只靠 schema 就能解释列的含义。",sym:"ComputedColumn { name, kind, inputs }",at:4},
+  {title:"⑥ 刷新才填值",body:"refresh 按分片求值表达式，只重算输入签名变过的分片，把值写进新版本。声明与刷新是两个阶段、两个版本——正是「规则入库而不写数据」的落点。",sym:"refresh column -> 分片填值",at:5}
+];
+var index=0;
+var track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function stateAt(upTo){var last=0;for(var i=0;i<=upTo;i++){last=STEPS[i].at;}return last;}
+function render(){
+  var cur=stateAt(index);
+  track.innerHTML=STAGES.map(function(s,i){var cls=i<cur?"done":(i===cur?"now":"pending");
+    return '<div class="seg '+cls+'"><span class="lbl">'+s+"</span><span class=\"num\">step "+(i+1)+"</span></div>";}).join("");
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

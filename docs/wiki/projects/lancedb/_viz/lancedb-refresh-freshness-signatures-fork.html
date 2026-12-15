@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>签名一致、变化与行级例外三条分叉</title>
+<!-- viz: project=lancedb feature=refresh-freshness-signatures
+     source: rust/lancedb/src/table/freshness.rs#staleness_from_state
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>陈旧判定：签名一致、变化与行级例外三条分叉</h2>
+<div class="sub">点「下一步」沿判定走。定义版本先闸门，再按签名把每个分片分到重算、补行或跳过——刷新代价与变更量相关，而不是表大小。</div>
+<svg id="flow" viewBox="0 0 720 490"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>签名是物理身份</b>：保值重写也会判变化，压缩靠 carried_forward 继承；行级脏在表达式列会升级为整片重算，因为列文件按片写。</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:250,y:12,w:220,h:38,text:"staleness_from_state"},
+  {id:"defn",kind:"dec",x:240,y:74,w:240,h:54,text:"定义版本一致？"},
+  {id:"all",kind:"term",x:510,y:74,w:180,h:54,text:"recompute_all 全量重算"},
+  {id:"sig",kind:"dec",x:240,y:152,w:240,h:54,text:"当前签名 vs 记录签名"},
+  {id:"dirty",kind:"box",x:10,y:232,w:190,h:54,text:"不同 → dirty",sub:"整片重算"},
+  {id:"pending",kind:"box",x:265,y:232,w:190,h:54,text:"pending_fill",sub:"值有效，只补新行"},
+  {id:"rowdirty",kind:"box",x:515,y:232,w:190,h:54,text:"row_dirty",sub:"部分行脏"},
+  {id:"probe",kind:"box",x:265,y:326,w:190,h:54,text:"count_fragment_gains",sub:"探测空值收益"},
+  {id:"skip",kind:"term",x:265,y:414,w:190,h:48,text:"gained=0 → 跳过"}
+];
+var EDGES=[
+  {from:"start",to:"defn",label:""},
+  {from:"defn",to:"all",label:"否",kind:"no"},
+  {from:"defn",to:"sig",label:"是",kind:"yes",curve:32},
+  {from:"sig",to:"dirty",label:"变了",kind:"no"},
+  {from:"sig",to:"pending",label:"pending 一致",kind:"yes"},
+  {from:"sig",to:"rowdirty",label:"一致但行脏",kind:"yes",curve:-32},
+  {from:"pending",to:"probe",label:""},
+  {from:"probe",to:"skip",label:"无收益"}
+];
+var STEPS=[
+  {node:"start",title:"基于一份 manifest 一次算计划",body:"刷新在遍历分片之前算好 InputFields、Bases 与 definition_version，调 staleness_against 一次性得到 StalenessPlan；并发写入不会让分类中途改判。",sym:"staleness_against(&dataset, column, &definition, &inputs)"},
+  {node:"defn",title:"定义版本闸门",body:"字段元数据里的 DEFINITION_VERSION_META_KEY 与当前表达式版本不一致时，直接 recompute_all=true——规则变了旧签名不再可信，全部行都要重算。",sym:"stored_version != definition_version -> recompute_all"},
+  {node:"sig",title:"逐分片比签名",body:"当前签名由 base 位置、文件路径、列索引与 overlay 拼成短哈希。没有旧签名但 pending 快照一致、旧/继承签名不同、签名一致但有行脏状态，分别走上、中、下三条路。",sym:"fragment_input_signature(&bases, fragment.metadata(), &inputs)"},
+  {node:"dirty",title:"签名变了 → 整片重算",body:"dirty 分片在刷新循环里 needs_recompute=true，fill_stream 重写整个列文件。压缩产生的分片由 carried_forward 继承父签名，避免一次压缩让所有计算列全量重算。",sym:"dirty.insert(id)"},
+  {node:"skip",title:"没收益就跳过",body:"签名一致且无行脏的分片走 count_fragment_gains：过滤 IS NULL 后实际求值一遍，gained=0 就 continue，不重写列文件。刷新代价因此只与真正变更的分片相关。",sym:"if gained == 0 { continue; }"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==='l')return{x:n.x,y:n.y+n.h/2};if(s==='r')return{x:n.x+n.w,y:n.y+n.h/2};if(s==='t')return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?'r':'l');t=anchor(b,dx>=0?'l':'r');}
+ else{f=anchor(a,dy>=0?'b':'t');t=anchor(b,dy>=0?'t':'b');}
+ if(!c)return{d:'M'+f.x+','+f.y+' L'+t.x+','+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=c>0?1:-1,cx=(f.x+t.x)/2+Math.abs(c)*sg,cy=(f.y+t.y)/2;
+ return{d:'M'+f.x+','+f.y+' Q'+cx+','+cy+' '+t.x+','+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var cn=STEPS[cur].node,he={};EDGES.forEach(function(e,i){if(e.from===cn)he[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  svg.appendChild(el('path',{d:g.d,'class':'edge'+(he[i]?' hot':'')}));
+  if(e.label)svg.appendChild(el('text',{x:g.mid.x,y:g.mid.y-4,'class':'edge-lab'+(e.kind==='yes'?' yes':e.kind==='no'?' no':''),'text-anchor':'middle'},e.label));});
+ NODES.forEach(function(n){var g=el('g',{'class':'n-'+n.kind+(n.id===cn?' n-cur':'')});
+  if(n.kind==='dec'){g.appendChild(el('rect',{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el('text',{x:n.x+n.w/2,y:n.y+n.h/2+4,'text-anchor':'middle'},n.text));}
+  else{g.appendChild(el('rect',{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==='term'?14:6}));
+   var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el('text',{x:n.x+n.w/2,y:ty,'text-anchor':'middle'},n.text));
+   if(n.sub)g.appendChild(el('text',{x:n.x+n.w/2,y:ty+15,'text-anchor':'middle','font-size':9,fill:'#5d716e','font-family':'Consolas,monospace'},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

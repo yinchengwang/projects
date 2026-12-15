@@ -93,6 +93,10 @@ refs:
 
 - **v2 新增**：[`f25-checkpoint-rte-converge.md`](f25-checkpoint-rte-converge.md) —— checkpoint_rte：冻结实时写层钉住代次水位，客户端派发压缩并轮询到目标文件排空
 
+- **v2 新增**：[`f26-computed-column-declaration.md`](f26-computed-column-declaration.md) —— 计算列声明：规则与输入写进字段元数据、全空列瞬时提交，值由后续 refresh 按分片填
+
+- **v2 新增**：[`f27-refresh-freshness-signatures.md`](f27-refresh-freshness-signatures.md) —— refresh 填充：签名粗筛分片、探测精算空值，脏行位图与证书记在旁路 sidecar，一次 DataReplacement 提交
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

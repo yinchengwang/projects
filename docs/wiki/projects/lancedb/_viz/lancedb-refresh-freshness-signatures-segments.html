@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>旁路对象里签名表与脏行位图的分段布局</title>
+<!-- viz: project=lancedb feature=refresh-freshness-signatures
+     source: rust/lancedb/src/table/freshness.rs#FreshnessState
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --sig:#cfe8de;--row:#f8dfd7;--fail:#e8dcf0;--meta:#eef4f2;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .tabs{display:flex;gap:8px;margin-bottom:11px;flex-wrap:wrap}
+  .tabs button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+  .tabs button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .sidecar{border:1px solid #b8ccc6;border-radius:8px;background:var(--paper);padding:11px 12px}
+  .sidecar .cap{font-size:10px;color:var(--muted);font-family:Consolas,monospace;margin-bottom:8px}
+  .seg{display:flex;align-items:stretch;border:1px solid var(--cell-line,#c9dcd6);border-radius:6px;overflow:hidden;margin-bottom:8px;background:#fff}
+  .seg .tag{width:120px;flex:none;padding:8px;font-size:10.5px;font-weight:600;color:#173d37;border-right:1px solid #c9dcd6;display:flex;align-items:center}
+  .seg .cells{flex:1;display:flex;flex-wrap:wrap;padding:6px;gap:5px}
+  .chip{border-radius:5px;padding:5px 8px;font:10px/1.35 Consolas,monospace;color:#3d5a55;border:1px solid #c9dcd6;white-space:nowrap}
+  .chip.sig{background:var(--sig)}.chip.row{background:var(--row)}.chip.fail{background:var(--fail)}.chip.meta{background:var(--meta)}
+  .chip.hot{box-shadow:0 0 0 2px var(--hot);z-index:2}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .legend{display:flex;gap:11px;margin-top:3px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:10px;height:10px;border-radius:2px;display:inline-block;vertical-align:-1px;margin-right:4px;border:1px solid #c9dcd6}
+</style>
+</head>
+<body>
+<h2>旁路 sidecar：签名表与脏行位图怎么分段</h2>
+<div class="sub">切换分段看结构。签名、脏行、失败证据按「分片 id → 值」分段存，逐行细节用位图压缩，整块编码后按 digest 命名放进对象存储。</div>
+<div class="tabs">
+  <button type="button" class="primary" data-k="sig">签名表</button>
+  <button type="button" data-k="row">脏行位图</button>
+  <button type="button" data-k="fail">失败证据</button>
+  <button type="button" data-k="meta">头部与身份</button>
+</div>
+<div class="sidecar"><div class="cap" id="cap"></div><div id="seg"></div></div>
+<div class="legend"><span><i class="sw" style="background:var(--sig)"></i>签名</span><span><i class="sw" style="background:var(--row)"></i>脏行</span><span><i class="sw" style="background:var(--fail)"></i>失败证据</span><span><i class="sw" style="background:var(--meta)"></i>元数据</span></div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么不进 manifest</b>：签名与逐行状态是按分片/按行的细节，塞进清单会污染版本历史；只把 digest 引用写进字段元数据，sidecar 本体走对象存储。</div>
+<script>
+var VIEWS={
+ sig:{cap:"SignatureMap = BTreeMap<u32, String>  // {fragment id -> 64位十六进制签名}",cls:"sig",
+  chips:["3 → a1b2…","4 → c3d4…","9 → e5f6…","12 → 0718…"],
+  title:"签名表：{分片 id → 物理身份哈希}",body:"每个分片记一份输入签名，来自 base 位置、文件路径、列索引与 overlay 覆盖位图的短哈希。签名是物理身份不是内容：保值重写也会变，压缩靠 carried_forward 继承。"},
+ row:{cap:"RowStateMap = BTreeMap<u32, DirtyRows>  // 缺分片默认为干净",cls:"row",
+  chips:["3: Rows{7,12}","4: AllExcept{2,9}","9: (空→normalize 清除)"],
+  title:"脏行位图：两种表示",body:"Rows(bitmap) 列出脏偏移，AllExcept(bitmap) 表示除干净偏移外全脏——后者避免为部分填充的分片物化整张位图。normalize 清掉显式空项，脏状态引用的分片必须有签名。"},
+ fail:{cap:"FailureEvidence  // known_rows ⊇ failed_rows",cls:"fail",
+  chips:["known: 3→{1,2,4}","failed: 3→{2}","known: 9→{5,6}","failed: 9→∅","v3 证据标记 ✓"],
+  title:"失败证据：覆盖约束",body:"known_rows 含成功与失败的观测，failed_rows 是其失败子集，validate 拒绝失败行未被已知行覆盖的更新。状态读据此区分 Absent / Uncertified / Certified 三个证据等级。"},
+ meta:{cap:"FreshnessState 头部",cls:"meta",
+  chips:["basis: s3://tbl/data","intent_id: uuid","definition_version: h8…","pending_fill: {...}","recorded_at_version: 42"],
+  title:"头部与身份",body:"basis 记这次计算所依据的身份串（≤u16 字节），intent_id 每次 begin 生成新 UUID 用来 fence 过期收尾；定义版本、pending 快照与记录版本一起支撑三分判定。"}
+};
+var cur="sig";
+function render(){var v=VIEWS[cur];document.getElementById("cap").textContent=v.cap;
+ document.getElementById("seg").innerHTML='<div class="seg"><div class="tag">'+cur+'</div><div class="cells">'+v.chips.map(function(c,i){return '<span class="chip '+v.cls+(i===0?' hot':'')+'">'+c+"</span>";}).join("")+"</div></div>";
+ document.getElementById("explain").innerHTML='<div class="title">'+v.title+"</div><div class=\"body\">"+v.body+"</div>";
+ var bs=document.querySelectorAll(".tabs button");for(var i=0;i<bs.length;i++){bs[i].className=bs[i].dataset.k===cur?"primary":"";}}
+document.querySelector(".tabs").addEventListener("click",function(e){if(e.target.dataset.k){cur=e.target.dataset.k;render();}});
+render();
+window.__viz={views:VIEWS,set:function(k){if(VIEWS[k]){cur=k;render();}},get:function(){return cur;}};
+</script>
+</body>
+</html>

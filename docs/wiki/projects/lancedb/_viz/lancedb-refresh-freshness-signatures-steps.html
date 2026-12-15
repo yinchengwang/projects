@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按依赖顺序逐列填充的推进</title>
+<!-- viz: project=lancedb feature=refresh-freshness-signatures
+     source: rust/lancedb/src/table/refresh.rs#execute_refresh_column_with_source
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--free:#eef4f2;--hot:#f8dfd7;--hot-line:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:80px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e}
+  .seg.done{background:var(--head)}
+  .seg.now{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.pending{background:var(--free)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>逐列填充：依赖顺序与每次提交</h2>
+<div class="sub">橙色标出当前阶段。先确认输入列填好，再一次性算陈旧计划，逐分片分类填值，一次 DataReplacement 提交，最后记证书——证书失败也不回滚值。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>一次刷新通常一个数据版本</b>：多分片在一次 DataReplacement 提交里落地；印章可能另写一个版本，失败则退回数据版本。</div>
+<script>
+var STAGES=["校验与拒绝","绑定表达式","确认输入已填","算陈旧计划","逐片填值并提交","记证书或降级"];
+var STEPS=[
+  {title:"① 入口校验与 RTE 拒绝",body:"execute_refresh_column 先 require_experimental_functions、ensure_mutable，再 ensure_no_rte_spec——写规格把可见行留在触不到的层里，残留 MemWAL 分片目录也算证据，命中就拒绝。",sym:"ensure_no_rte_spec(table)",at:0},
+  {title:"② 绑定表达式",body:"从字段元数据 EXPRESSION_META_KEY 读出规则文本，用数据集自己的 session 把表达式绑成 BoundExpression，带着类型、输入列路径与根列清单；注册函数与缓存都能复用。",sym:"declared_expression -> computed_columns::bind",at:1},
+  {title:"③ 先确认输入列已填",body:"ensure_inputs_filled 遍历根列：计算列输入若还有未填行就报 InvalidInput，非 SQL 种类直接 NotSupported，请调用方先刷新输入。防止输入的占位 null 被当真实值永久保留。",sym:"ensure_inputs_filled(dataset, schema, column, bound)",at:2},
+  {title:"④ 一次性算陈旧计划",body:"fields_for_paths、Bases::of、definition_version 之后，staleness_against 基于读值那份 manifest 一次算出 StalenessPlan；期间并发写入不改判，计划含 recompute_all/dirty/row_dirty/pending_fill/inherited。",sym:"staleness_against(&dataset, column, &definition, &inputs)",at:3},
+  {title:"⑤ 逐分片填值并提交",body:"每片：needs_recompute 为真就整片重算；否则 count_fragment_gains 探测空值收益，gained=0 就跳过。整片记签名，fill_stream 按物理顺序填值，所有 replacement 在一次 DataReplacement 提交里落地。",sym:"Dataset::commit(Operation::DataReplacement) -> version",at:4},
+  {title:"⑥ 记证书或降级",body:"record 把 computed 签名表交给 record_freshness 写进新 sidecar；失败只 log warn、返回 None，published_version 退回数据提交版本。已写入的值永不回滚，下次对缺证书分片保守重算。",sym:"record_freshness(...) // never fails the refresh",at:5}
+];
+var index=0;
+var track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function stateAt(upTo){var last=0;for(var i=0;i<=upTo;i++){last=STEPS[i].at;}return last;}
+function render(){
+  var cur=stateAt(index);
+  track.innerHTML=STAGES.map(function(s,i){var cls=i<cur?"done":(i===cur?"now":"pending");
+    return '<div class="seg '+cls+'"><span class="lbl">'+s+"</span><span class=\"num\">step "+(i+1)+"</span></div>";}).join("");
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>
