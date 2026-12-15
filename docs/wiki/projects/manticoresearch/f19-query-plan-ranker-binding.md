@@ -155,7 +155,11 @@ ranker 构造里的注释是关键：「1) parsed tree 2) transformed tree 3) ev
 
 ### 渲染层的文本与 DOT 双输出
 
-`RenderBsonPlan` 按 `bDot` 分派：`bDot=true` 走 `RenderDotBsonPlan`，输出 Graphviz 的 `digraph`（每节点 `[shape=record,style=filled label="..."]`，边用节点编号连接）；否则走 `RenderPlainBsonPlan`，输出缩进文本。两者的词节点分别由 `RenderKeywordNodeDot` 与 `RenderKeywordNode` 处理，都是先检查 `SZ_WORD` 是否存在、存在就把词当叶子渲染（`KEYWORD(...)` 或 record label），否则渲染 `SZ_TYPE` + `SZ_OPTIONS` + 访问限制再递归。还有 `RenderBsonPlanBrief` / `RenderPlainBsonPlan` 的 brief 变体（不带 zone、不换行）用于日志。**渲染层只读 BSON、不碰查询树或 ranker**——它是纯粹的输出适配，同一份 plan 可以喂给文本 explain、DOT 可视化、JSON 输出三个下游。
+`RenderBsonPlan` 按 `bDot` 分派：`bDot=true` 走 `RenderDotBsonPlan`，输出 Graphviz 的 `digraph`（每节点 `[shape=record,style=filled label="..."]`，边用节点编号连接）；否则走 `RenderPlainBsonPlan`，输出缩进文本。两者的词节点分别由 `RenderKeywordNodeDot` 与 `RenderKeywordNode` 处理，都是先检查 `SZ_WORD` 是否存在、存在就把词当叶子渲染（`KEYWORD(...)` 或 record label），否则渲染 `SZ_TYPE` + `SZ_OPTIONS` + 访问限制再递归。还有 `RenderBsonPlanBrief` / `RenderPlainBsonPlan` 的 brief 变体（不带 zone、不换行）用于日志。`RenderKeywordNode` 展开的字段相当丰富：`querypos`、`excluded`、`expanded`、`field_start`、`field_end`、`morphed`、`regex`，以及不等于 1.0 时才输出的 `boost`——**plan 能定位慢查询，正是靠这些逐词标志把「这个词是扩展来的、带 boost、限制在某字段」这类信息显式展开**。渲染层只读 BSON、不碰查询树或 ranker，它是纯粹的输出适配：同一份 plan 可以喂给文本 explain、DOT 可视化、JSON 输出三个下游，而三者的差异只在渲染层，不触及计划本身。
+
+### 三条树各有一套身份标识
+
+为了避免把三棵树混为一谈，可以看它们各自的「身份」是什么。逻辑树的节点靠 `m_iMagicHash` / `m_iFuzzyHash` 辨识结构相同性，公共子树标记与去重都基于此；求值树的节点靠指针身份与 `QueryNode_i` 的具体类型辨识，qword 靠自己的 `m_uWordID` 与 `m_iAtomPos` 对应到一个词；plan 的节点靠 BSON 对象里的 `SZ_TYPE` 字符串与 `SZ_CHILDREN` 层级辨识。三套标识互不通约：**逻辑树的哈希不会出现在求值树里，求值的 qword ID 也不会出现在 plan 里**。这正是「三段流水线彼此解耦」在数据结构层面的体现——每段只保留自己需要的身份信息，跨段靠位置与对应关系而非共享 ID。理解这一点，就不会在 explain 里去找 qword 的 wordID（找不到），也不会指望逻辑树的哈希能直接定位物理执行节点。
 
 ## 一次操作里数据怎么变
 
