@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BQ 粗筛与重打分推进</title>
+<!-- viz: project=qdrant feature=binary-quantization
+     source: lib/quantization/src/encoded_vectors_binary.rs#score_bytes
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#657a78;--line:#d8e6e2;--bg:#fff;--paper:#f6faf9;
+        --slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hotLine:#c4563f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .stage{display:flex;gap:4px;height:72px;border:1px solid #cbddd8;border-radius:8px;background:var(--paper);padding:5px;overflow:hidden}
+  .box{flex:1;min-width:0;border-radius:5px;border:1px solid #b6cec7;display:flex;flex-direction:column;align-items:center;
+       justify-content:center;font-size:10px;color:#2c4a44;overflow:hidden;padding:0 3px}
+  .box .lbl{font-weight:700;white-space:nowrap}.box .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .box.idle{background:var(--free)}.box.done{background:var(--data)}.box.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotLine)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:11px;color:#7a8b89;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>BQ 粗筛取候选，再用原始向量精排</h2>
+<div class="sub">先用便宜的位串异或 popcount 捞一批，再回原始向量把同符号不同幅值的候选排开。</div>
+
+<div class="stage" id="stage"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">阶段来自 <code>score_bytes</code> → <code>xor_metric</code> → 公共搜索路径的 <code>get_oversampled_top</code> / <code>postprocess_search_result</code>；BQ 只负责前半段的候选召回。</div>
+
+<script>
+var LABELS = ["查询编码", "异或", "popcount", "换分数", "过采样", "重打分"];
+var STEPS = [
+  { title: "第 1 步：查询编成位串或标量", body: "encode_query 按 query_encoding 分三态：SameAsStorage 编成与库内同形态的位串；Scalar4bits/8bits 编成按位转置的标量查询，保留更多幅值信息。", sym: "encode_query_vector(query, stats, encoding, query_encoding)", done: 0, hot: 0 },
+  { title: "第 2 步：逐字异或", body: "score_bytes 把码字节零拷贝转回 TBitsStoreType 切片，逐字与查询做 XOR。BitsStoreType::xor_popcnt 在 x86 上按长度选 SSE uint128/uint64/uint32 内核，一次处理多个字。", sym: "BitsStoreType::xor_popcnt(v1, v2)", done: 1, hot: 1 },
+  { title: "第 3 步：数不同位数", body: "异或结果的置位位数就是两条向量符号不同的维度数。它极便宜：u128 的 128 位在一个字里算完，CPU 的 popcnt 指令直接给答案。", sym: "impl_xor_popcnt_sse_uint128(...)", done: 2, hot: 2 },
+  { title: "第 4 步：换成配置语义的分数", body: "xor_metric 把 popcount 转成 Dot/Cosine 或 L1/L2 方向的近似分：zeros_count = dim - xor_product，按 distance_type 与 invert 决定返回 NXOR 还是 XOR 方向。", sym: "xor_metric(params, xor_product)", done: 3, hot: 3 },
+  { title: "第 5 步：过采样放大候选池", body: "get_oversampled_top 把 TopK 乘上 oversampling 倍数。BQ 误差较大，候选池必须够大，才能让真正的最优候选进入粗排前列。", sym: "get_oversampled_top(top, oversampling)", done: 4, hot: 4 },
+  { title: "第 6 步：原始向量重打分截断", body: "postprocess_search_result 建 FilteredScorer 并传 None 量化存储，强制回原始向量精排，sort_unstable 后 truncate(top)。同符号不同幅值的向量在这一步被真正排开。", sym: "postprocess_search_result(query, original_storage, None)", done: 5, hot: 5 }
+];
+var index = 0;
+var stage = document.getElementById("stage"), explain = document.getElementById("explain"), dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+function render() {
+  var s = STEPS[index];
+  stage.innerHTML = LABELS.map(function (l, i) {
+    var cls = i === s.hot ? "hot" : (i <= s.done ? "done" : "idle");
+    return '<div class="box ' + cls + '"><span class="lbl">' + l + '</span><span class="num">' + (i + 1) + '</span></div>';
+  }).join("");
+  explain.innerHTML = '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div><div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i < index ? "done" : (i === index ? "cur" : "")) + '" data-go="' + i + '"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("auto").textContent = "自动播放"; }
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length - 1) { stopAuto(); return; } index++; render(); }, 1700);
+});
+dots.addEventListener("click", function (e) { var go = e.target.getAttribute("data-go"); if (go !== null) { stopAuto(); index = parseInt(go, 10); render(); } });
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TQ 旋转加量化分层图</title>
+<!-- viz: project=qdrant feature=turboquant-rotation
+     source: lib/quantization/src/turboquant/quantization.rs#TurboQuantizer
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#657a78;--line:#d8e6e2;--bg:#fff;--paper:#f6faf9;
+        --l0:#cfe9df;--l1:#a9d8ca;--l2:#8fc9b6;--l3:#f3c9ac;--hot:#f3b8ac;--hotLine:#c4563f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .layers{display:flex;flex-direction:column;gap:8px}
+  .layer{border:1px solid var(--line);border-radius:9px;padding:10px 12px;cursor:pointer;transition:background .2s}
+  .layer .tag{font-size:10px;color:var(--muted);font-family:Consolas,monospace}
+  .layer .ttl{font-weight:700;font-size:12.5px;color:#123f39;margin:2px 0 4px}
+  .layer .desc{font-size:11.5px;color:#3c5250}
+  .layer.l0{background:var(--l0)}.layer.l1{background:var(--l1)}.layer.l2{background:var(--l2)}.layer.l3{background:var(--l3)}
+  .layer.hot{box-shadow:inset 0 0 0 2px var(--hotLine)}
+  .arrow{text-align:center;color:#9bb0ac;font-size:14px;line-height:8px}
+  .controls{display:flex;gap:8px;align-items:center;margin:12px 0;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .sym{font-family:Consolas,monospace;font-size:11px;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:12px}
+  .explain b{color:#123f39}
+  .note{margin-top:9px;font-size:11px;color:#6c807d;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>旋转加量化的两级分层：顺序不能换</h2>
+<div class="sub">点任一层，看它做什么、为什么必须在下一层之前完成。</div>
+
+<div class="layers" id="layers"></div>
+<div class="controls">
+  <button type="button" id="prev">←</button>
+  <button type="button" id="next" class="primary">下一层 →</button>
+  <span class="sym" id="sym">-</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">旋转层（上两级）负责把能量摊匀，量化层（下两级）才做不可逆的有损映射：<code>preprocess_into</code> 把旋转与重定标放在 <code>quantize_impl</code> 之前。</div>
+
+<script>
+var L = [
+  { cls:"l0", tag:"layer 0 · 输入", ttl:"补零到 padded_dim", desc:"f32 转 f64 写入缓冲，尾部补零；1.5 位时补到 1.5 倍维度，为额外精度留出空间。", sym:"preprocess_into: buf.split_at_mut(vec.len())", why:"补零是旋转的前提：WHT 要求 2 的幂长度，且 1.5 位靠 padding 承载摊出的能量。" },
+  { cls:"l1", tag:"layer 1 · 旋转", ttl:"三组置换 + Walsh–Hadamard", desc:"forward_maps 逐轮 gather，穿插归一化 WHT；把集中在少数维的能量撒到全部坐标。", sym:"HadamardRotation::apply → wht_and_gather_rounds", why:"旋转必须在量化前：先摊匀能量，误差才会均匀分布；先量化则尖峰维误差不可逆且还原公式失效。" },
+  { cls:"l2", tag:"layer 2 · 定标", ttl:"按 sqrt(padded_dim)/length 重定标", desc:"让每坐标方差约为 1，对齐 Lloyd–Max 的 N(0,1) 码本；零长度特判避免 NaN。", sym:"length_scale = padded_dim.sqrt() / length", why:"码本是通用常量，靠这一层适配任意幅值输入；TQ+ 的 shift/scale 也作用在这一层之后。" },
+  { cls:"l3", tag:"layer 3 · 量化", ttl:"逐坐标查码本/均匀格并打包", desc:"码本路径 partition_point 查边界，均匀格路径 scale_encode；Normal 直接量化，Plus 先施加 EC。", sym:"quantize_impl → finish_quantize → pack_vector", why:"这是唯一有损的一层；前面三层都发生在它之前，保证压缩发生在能量均匀的空间里。" }
+];
+var cur = 0;
+var layersEl = document.getElementById("layers");
+function renderList() {
+  layersEl.innerHTML = L.map(function (l, i) {
+    return '<div class="layer ' + l.cls + (i === cur ? " hot" : "") + '" data-i="' + i + '">' +
+      '<div class="tag">' + l.tag + '</div><div class="ttl">' + l.ttl + '</div><div class="desc">' + l.desc + '</div></div>' +
+      (i < L.length - 1 ? '<div class="arrow">▼</div>' : "");
+  }).join("");
+}
+function render() {
+  renderList();
+  var l = L[cur];
+  document.getElementById("sym").textContent = l.sym;
+  document.getElementById("explain").innerHTML = "<b>" + l.ttl + "</b>：" + l.why;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === L.length - 1;
+}
+function pick(i) { if (i >= 0 && i < L.length) { cur = i; render(); } }
+document.getElementById("prev").addEventListener("click", function () { pick(cur - 1); });
+document.getElementById("next").addEventListener("click", function () { pick(cur + 1); });
+layersEl.addEventListener("click", function (e) { var el = e.target.closest(".layer"); if (el) pick(parseInt(el.getAttribute("data-i"), 10)); });
+render();
+window.__viz = { layers: L, go: function (i) { pick(i); } };
+</script>
+</body>
+</html>

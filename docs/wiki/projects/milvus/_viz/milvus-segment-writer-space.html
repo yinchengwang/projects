@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>输出段体积与输入段总和的对比</title>
+<!-- viz: project=milvus feature=segment-writer
+     source: internal/datanode/compactor/segment_writer.go#GetWrittenUncompressed
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--special:#e5d9f2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  button:hover,select:hover{border-color:#bfe4d7}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .18s ease;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.special{background:var(--special)}
+  .seg.grow{outline:2px solid #d98b3f;outline-offset:-2px;z-index:2}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.slot{background:var(--slot)}.sw.data{background:var(--data)}
+  .sw.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}
+  .sw.special{background:var(--special)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>压缩的空间收益：输出段与输入段总和</h2>
+<div class="sub">调删除比例看输出段如何缩小。删除行在压缩的 predicate 阶段被丢掉，writer 只写有效行——这就是空间收益的来源。</div>
+
+<div class="toolbar">
+  <label for="deleted">删除行占比</label>
+  <select id="deleted">
+    <option value="0">0%（无删除）</option>
+    <option value="10">10%</option>
+    <option value="30">30%（默认）</option>
+    <option value="50">50%</option>
+    <option value="80">80%</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>0 MB</span><span id="mid"></span><span id="end"></span></div>
+
+<div class="stats" id="stats"></div>
+
+<div class="legend">
+  <span><i class="sw head"></i>输出段（有效行）</span>
+  <span><i class="sw slot"></i>被删除的行</span>
+  <span><i class="sw data"></i>输入段总和</span>
+  <span><i class="sw free"></i>节省空间</span>
+</div>
+
+<div class="note">
+  <b>口径说明：</b>体积用底层 writer 跟踪的<b>未压缩写入量</b>，与计划阶段的目标段大小对齐；对象存储上的实际字节数会因压缩率不同而变化，不能直接拿来比较。
+  段 ID 预算耗尽时输出段可能超过目标，此时"节省"数字会偏小。
+</div>
+
+<script>
+var INPUT_MB = 300;      // 三个输入段总和（示意）
+var TARGET_MB = 100;     // 目标段大小
+var state = { deleted: 30 };
+
+var track = document.getElementById("track");
+var stats = document.getElementById("stats");
+
+function render(changed) {
+  var d = state.deleted;
+  var validMB = INPUT_MB * (100 - d) / 100;
+  var deletedMB = INPUT_MB - validMB;
+  var savedMB = deletedMB;
+  var outputSegs = Math.ceil(validMB / TARGET_MB);
+
+  document.getElementById("mid").textContent = "输入 " + INPUT_MB + " MB";
+  document.getElementById("end").textContent = "目标段 " + TARGET_MB + " MB";
+
+  var segs = [
+    { cls: "head", label: "输出段", num: validMB.toFixed(0) + " MB", bytes: validMB, key: "head" },
+    { cls: "data", label: "输入段总和", num: INPUT_MB + " MB", bytes: INPUT_MB, key: "data" },
+    { cls: "slot", label: "删除行", num: deletedMB.toFixed(0) + " MB", bytes: deletedMB, key: "slot" },
+    { cls: "free", label: "节省", num: savedMB.toFixed(0) + " MB", bytes: savedMB, key: "free" }
+  ];
+
+  track.innerHTML = segs.map(function (s) {
+    var pct = (s.bytes / INPUT_MB * 100).toFixed(4);
+    var grow = changed === s.key ? " grow" : "";
+    var text = s.bytes >= INPUT_MB * 0.05
+      ? '<span class="lbl">' + s.label + '</span><span class="num">' + s.num + "</span>"
+      : "";
+    return '<div class="seg ' + s.cls + grow + '" style="flex:0 0 ' + pct + '%" title="' +
+      s.label + " " + s.num + '">' + text + "</div>";
+  }).join("");
+
+  stats.innerHTML =
+    '<div class="stat"><b>' + validMB.toFixed(0) + ' MB</b><span>输出段总大小</span></div>' +
+    '<div class="stat"><b>' + outputSegs + '</b><span>切出的段数</span></div>' +
+    '<div class="stat"><b>' + d + '%</b><span>删除行占比</span></div>' +
+    '<div class="stat' + (savedMB < INPUT_MB * 0.1 ? " warn" : "") + '"><b>' + savedMB.toFixed(0) + ' MB</b><span>节省空间</span></div>';
+}
+
+document.getElementById("deleted").addEventListener("change", function (e) {
+  state.deleted = parseInt(e.target.value, 10);
+  render("head");
+});
+document.getElementById("reset").addEventListener("click", function () {
+  state.deleted = 30;
+  document.getElementById("deleted").value = "30";
+  render(null);
+});
+
+render(null);
+window.__viz = { state: state, inputMB: INPUT_MB, targetMB: TARGET_MB };
+</script>
+</body>
+</html>

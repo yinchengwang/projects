@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TQ 编码推进</title>
+<!-- viz: project=qdrant feature=turboquant-rotation
+     source: lib/quantization/src/turboquant/quantization.rs#preprocess_into
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#657a78;--line:#d8e6e2;--bg:#fff;--paper:#f6faf9;
+        --slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hotLine:#c4563f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .stage{display:flex;gap:4px;height:72px;border:1px solid #cbddd8;border-radius:8px;background:var(--paper);padding:5px;overflow:hidden}
+  .box{flex:1;min-width:0;border-radius:5px;border:1px solid #b6cec7;display:flex;flex-direction:column;align-items:center;
+       justify-content:center;font-size:10px;color:#2c4a44;overflow:hidden;padding:0 3px}
+  .box .lbl{font-weight:700;white-space:nowrap}.box .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .box.idle{background:var(--free)}.box.done{background:var(--data)}.box.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotLine)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:11px;color:#7a8b89;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>TQ 编码推进：旋转摊匀尖峰，再逐维取码</h2>
+<div class="sub">每步只推进一处。橙色是当前动作，绿色是已完成阶段。</div>
+
+<div class="stage" id="stage"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">阶段来自 <code>preprocess_into</code> → <code>quantize_impl</code> → <code>finish_quantize</code> → <code>pack_vector</code>；TQ+ 在第 6 步前多一道分位数预扫。</div>
+
+<script>
+var LABELS = ["补零", "旋转", "定长", "重定标", "EC校正", "逐维量化", "打包"];
+var STEPS = [
+  { title: "第 1 步：f32 转 f64 并补零", body: "preprocess_into 把输入写入 buf 头部、尾部补零到 padded_dim。1.5 位补到 1.5 倍维度，多出来的 padding 稍后由旋转填入能量。", sym: "split_at_mut(vec.len()) + tail.fill(0.0)", done: 0, hot: 0 },
+  { title: "第 2 步：三组置换加 WHT 旋转", body: "rotation.apply 依次做归一化 WHT 与三组 forward map 的 gather，在 buf 与 scratch 间乒乓。测试验证：前几维放大 100 倍的畸形输入，旋转后各维标准差比降到原来的 0.2% 以下。", sym: "wht_and_gather_rounds(buf, forward_maps.iter())", done: 1, hot: 1 },
+  { title: "第 3 步：取旋转后长度", body: "compute_l2_length 算出 buf 的 L2 长度。Dot/L2/Cosine 对长度的处理不同：Cosine 返回 None（归一化后长度无意义），其余把原长度存进 extra 供打分还原。", sym: "compute_l2_length(buf)", done: 2, hot: 2 },
+  { title: "第 4 步：重定标到方差约 1", body: "length_scale = sqrt(padded_dim)/length，逐坐标乘上去，让每坐标方差约 1，对齐 Lloyd–Max 的 N(0,1) 码本。长度非正时跳过，避免 0·∞=NaN 污染打包与统计。", sym: "for v in buf { *v *= length_scale }", done: 3, hot: 3 },
+  { title: "第 5 步：TQ+ 施加误差校正", body: "Plus 模式先算 xm = -Σ X_i·shift_i 存进 extra，再逐坐标做 v=(v+shift)·scale，把偏斜坐标拉回码本区间。Normal 模式没有这一步，shift 隐式取 0、scale 取 1。", sym: "v = (v + shift[i]) * scale[i]", done: 4, hot: 4 },
+  { title: "第 6 步：逐坐标查码本取码", body: "码本宽度用 partition_point 在有序边界上二分找码下标；8/16 位均匀格用 GridSimd::scale_encode 按每向量 grid_scale 缩到 [-g,g] 再编码。", sym: "boundaries.partition_point(|b| scaled > b)", done: 5, hot: 5 },
+  { title: "第 7 步：按位宽打包落盘", body: "pack_vector 把码流压成紧凑字节：1/2/4 位按位打包，8/16 位按字节/短整型。每条记录长度由 get_quantized_vector_size(bits, mode) 决定，加载时 validate_storage_vector_size 校验。", sym: "pack_vector(scaled, extras) + push_vector_data", done: 6, hot: 6 }
+];
+var index = 0;
+var stage = document.getElementById("stage"), explain = document.getElementById("explain"), dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+function render() {
+  var s = STEPS[index];
+  stage.innerHTML = LABELS.map(function (l, i) {
+    var cls = i === s.hot ? "hot" : (i <= s.done ? "done" : "idle");
+    return '<div class="box ' + cls + '"><span class="lbl">' + l + '</span><span class="num">' + (i + 1) + '</span></div>';
+  }).join("");
+  explain.innerHTML = '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div><div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i < index ? "done" : (i === index ? "cur" : "")) + '" data-go="' + i + '"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("auto").textContent = "自动播放"; }
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length - 1) { stopAuto(); return; } index++; render(); }, 1700);
+});
+dots.addEventListener("click", function (e) { var go = e.target.getAttribute("data-go"); if (go !== null) { stopAuto(); index = parseInt(go, 10); render(); } });
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

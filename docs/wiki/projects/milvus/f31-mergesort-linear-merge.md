@@ -97,7 +97,7 @@ refs:
 
 ### 构造 writer 与每路 reader
 
-`mergeSortMultipleSegments` 用预分配段 ID 与 log ID 建 `NewLocalAllocator` 和 `CompactionAllocator`，再建 `NewMultiSegmentWriter` 并 `SetSegmentMaxRows`。它逐段构造 reader，套 `NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)` 补齐函数输出列，用 `wrapReaderWithTimestampOverwrite` 覆盖时间戳，并从 deltalog 经 `ComposeDeleteFromDeltalogs` 构造 `EntityFilter`。
+`mergeSortMultipleSegments` 用预分配段 ID 与 log ID 建 `NewLocalAllocator` 和 `NewCompactionAllocator`，再建 `NewMultiSegmentWriter` 并 `SetSegmentMaxRows`。它逐段构造 reader，套 `NewRecordMaterializer(writerSchema, writerSchema.GetFunctions(), existingFields)` 补齐函数输出列，用 `wrapReaderWithTimestampOverwrite` 覆盖时间戳，并从 deltalog 经 `ComposeDeleteFromDeltalogs` 构造 `EntityFilter`。
 
 ### 按主键类型生成 predicate
 

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BQ 不同码长体积对比</title>
+<!-- viz: project=qdrant feature=binary-quantization
+     source: lib/quantization/src/encoded_vectors_binary.rs#get_quantized_vector_size_from_params
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --orig:#cfe8de;--code:#8fc9b6;--free:#eef4f2;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .rows{display:flex;flex-direction:column;gap:9px}
+  .row{display:flex;align-items:center;gap:10px}
+  .row .name{width:118px;font-size:11px;color:#3c5250;flex-shrink:0;text-align:right}
+  .track{flex:1;height:30px;border:1px solid #c9dcd6;border-radius:7px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;align-items:center;justify-content:center;font-size:10px;color:#2c4a44;transition:flex-basis .2s;white-space:nowrap}
+  .seg.orig{background:var(--orig)}.seg.code{background:var(--code)}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .val{width:110px;font-size:11px;color:#5d716e;font-family:Consolas,monospace;flex-shrink:0}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:14px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>码长体积账：一位码只有标量的八分之一</h2>
+<div class="sub">同一批向量，换存储形态后每条长度怎么缩；切换维度看按 u128 字向上取整带来的额外开销。</div>
+
+<div class="toolbar">
+  <label for="dim">维度</label>
+  <select id="dim">
+    <option value="768">768（整除 128）</option>
+    <option value="100">100（需向上取整到 128 位）</option>
+    <option value="1536">1536（12 个 u128 字）</option>
+  </select>
+  <label for="enc">编码</label>
+  <select id="enc">
+    <option value="1">OneBit（1 位/维）</option>
+    <option value="1.5">OneAndHalfBits（1.5 位/维）</option>
+    <option value="2">TwoBits（2 位/维）</option>
+  </select>
+</div>
+
+<div class="rows" id="rows"></div>
+<div class="stats" id="stats"></div>
+<div class="note">字长按单向量 u128 = 16 字节算：<code>get_quantized_vector_size_from_params</code> 先把有效位数按编码算出，再用 <code>get_storage_size</code> 向上取整成字数。<b>只有维度能被字长整除时</b>，一位码才严格是 f32 的三十二分之一。</div>
+
+<script>
+var state = { dim: 768, enc: 1 };
+function wordBytes(bits) { return Math.ceil(Math.max(bits, 1) / 128) * 16; }
+function render() {
+  var dim = state.dim, enc = state.enc;
+  var orig = dim * 4;
+  var bits = enc === 1 ? dim : (enc === 2 ? dim * 2 : Math.ceil(dim * 3 / 2));
+  var code = wordBytes(bits);
+  var scalar8 = wordBytes(dim * 8 / 8 * 1); // 示例：8 位标量每维一字节，按字取整
+  scalar8 = Math.ceil(dim / 16) * 16;
+  var rows = [
+    { name: "f32 原始", orig: orig, code: orig, val: orig + " B" },
+    { name: "Scalar8bits 码", orig: orig, code: scalar8, val: scalar8 + " B" },
+    { name: "BQ " + (enc === 1 ? "1" : enc) + " 位码", orig: orig, code: code, val: code + " B", hot: true }
+  ];
+  var max = orig;
+  document.getElementById("rows").innerHTML = rows.map(function (r) {
+    var op = (r.code / r.orig * 100).toFixed(2);
+    return '<div class="row"><div class="name">' + r.name + '</div>' +
+      '<div class="track"><div class="seg code' + (r.hot ? " hot" : "") + '" style="flex:0 0 ' +
+      (r.code / max * 100).toFixed(4) + '%">' + r.val + '</div><div class="seg" style="flex:1"></div></div>' +
+      '<div class="val">' + op + '%</div></div>';
+  }).join("");
+  document.getElementById("stats").innerHTML =
+    '<div class="stat"><b>' + orig + ' B</b><span>f32 原向量 / 条</span></div>' +
+    '<div class="stat"><b>' + bits + ' bit</b><span>有效码位数（未取整）</span></div>' +
+    '<div class="stat"><b>' + code + ' B</b><span>BQ 码 / 条（按 u128 字取整）</span></div>' +
+    '<div class="stat"><b>' + (orig / code).toFixed(1) + '×</b><span>压缩倍数</span></div>';
+}
+document.getElementById("dim").addEventListener("change", function () { state.dim = parseInt(this.value, 10); render(); });
+document.getElementById("enc").addEventListener("change", function () { state.enc = parseFloat(this.value); render(); });
+render();
+window.__viz = { state: state, render: render };
+</script>
+</body>
+</html>

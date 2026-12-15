@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>压缩触发判定矩阵</title>
+<!-- viz: project=milvus feature=compaction-trigger
+     source: internal/datacoord/compaction/policy/helpers.go#HasTooManyDeletions
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  th.colh{white-space:nowrap;height:auto;padding:5px 6px}
+  td{border:1px solid var(--line);min-width:70px;height:26px;text-align:center;
+     font:10px/1.3 Consolas,monospace;color:#8a9a98;padding:3px 5px}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>压缩触发判定矩阵：哪类段先被排上队</h2>
+<div class="sub">行是段的状态/判据，列是触发动作。红格 = 命中该条件会进入该动作；绿格 = 不触发。三条删除判据是"或"关系。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw conflict"></i>命中（会触发）</span>
+  <span><i class="sw ok"></i>不触发 / 跳过</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>不是"段数阈值"：</b>清单里的"碎片过多"在源码里对应 deltalog 文件数、删除行占比与删除体积三条，加上按段大小/行数的 mix 规划——没有"段数 &gt; N 就压缩"这一条。
+</div>
+
+<script>
+var COLS = ["Single 压缩", "Sort 排序", "L0 压缩", "跳过"];
+var ROWS = ["删除比 ≥ 阈值", "deltalog 数超阈值", "删除体积超阈值", "未 Flushed / importing", "正在 compacting", "已排序 / L0 段", "active 集合 L0", "idle 集合 L0"];
+// 1 = 命中/触发
+var CELL = [
+  [1,0,0,0],
+  [1,0,0,0],
+  [1,0,0,0],
+  [0,0,0,1],
+  [0,0,0,1],
+  [0,0,0,1],
+  [0,0,1,0],
+  [0,0,1,0]
+];
+
+var STEPS = [
+  { title: "① 三条删除判据：任一条命中就排 Single", body: "HasTooManyDeletions 用 or 连接：deltalog 文件数、删除行占比(默认 0.2)、删除文件总体积。三格都是红色，说明它们并列而非叠加——同一段可同时命中多条，但只生成一个视图。", row: 0, col: 0 },
+  { title: "② 不可写段直接跳过", body: "canTriggerSortCompaction 与 single 的候选过滤都排除未 Flushed、importing、正在 compacting、已排序与 L0 段。这些红格集中在「跳过」列，表示新写数据不会被半途合并。", row: 3, col: 3 },
+  { title: "③ L0 分 active 与 idle 两路", body: "active 集合的 L0 走 ViewChange 立刻处理；安静足够久(ReadCount≥3 且超过 3×间隔)的集合走 IDLE 错峰处理。两者都产出 L0 压缩，只是派发类型不同。", row: 6, col: 2 }
+];
+
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + COLS.map(function (m, j) {
+    return '<th class="colh' + (s.col === j ? " col-hot" : "") + '">' + m + "</th>";
+  }).join("") + "</tr></thead>";
+
+  var body = "<tbody>" + ROWS.map(function (m, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var cells = COLS.map(function (_, j) {
+      var c = CELL[i][j] ? "conflict" : "ok";
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      return '<td class="' + c + hot + '">' + (CELL[i][j] ? "触发" : "—") + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + m + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+
+  document.getElementById("grid").innerHTML = head + body;
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+var cur = 0;
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, cols: COLS, cell: CELL, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

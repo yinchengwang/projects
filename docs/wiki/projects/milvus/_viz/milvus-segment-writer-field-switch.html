@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>切段瞬间 writer 字段的变化</title>
+<!-- viz: project=milvus feature=segment-writer
+     source: internal/datanode/compactor/segment_writer.go#rotateWriter
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+
+  .fields{display:flex;flex-direction:column;gap:4px}
+  .field{display:flex;align-items:center;gap:7px;border:1px solid var(--cell-line);border-radius:5px;
+         background:#fff;padding:5px 8px;font:10.5px/1.4 Consolas,monospace;color:#3d5a55}
+  .field.chg{background:var(--chg);border-color:var(--chg-line);color:#8a3a28;font-weight:700}
+  .field.add{background:var(--add);border-color:var(--add-line);color:#215c42;font-weight:700}
+  .field .k{color:var(--muted);min-width:118px;font-size:10px}
+  .field.chg .k{color:#8a3a28}.field.add .k{color:#215c42}
+
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>切段瞬间 writer 内部字段的变化</h2>
+<div class="sub">左侧是切段前，右侧是切段后。同一字段值被改写标红，新值标绿。逐字段对齐，读者一眼看出切段改了什么、没改什么。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>切段前</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="fields" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>切段后</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="fields" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw chg"></i>值被改写</span>
+  <span><i class="sw add"></i>新分配</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>顺序不可调换：</b>rotateWriter 先分配新 ID、再关旧段、最后开新段。先分配保证失败时不破坏当前可写段；先关旧保证两个段的日志 ID 不重叠。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 新建第一个段（writer = nil）",
+    before: [
+      { k: "writer", v: "nil", cls: "" },
+      { k: "currentSegmentID", v: "0", cls: "" },
+      { k: "currentRows", v: "0", cls: "" },
+      { k: "res", v: "[] (空)", cls: "" }
+    ],
+    after: [
+      { k: "writer", v: "新 BinlogValueWriter", cls: "add" },
+      { k: "currentSegmentID", v: "allocSegmentID()", cls: "add" },
+      { k: "currentRows", v: "0", cls: "" },
+      { k: "res", v: "[] (空)", cls: "" }
+    ],
+    body: "第一批 Record 进来时 writer 还是 nil，rotateWriterOrGrowCurrent 直接走 rotateWriter：分配段 ID、建底层 writer、把 currentRows 归零。此时还没有任何结果描述。",
+    stat: "writer: nil → 新建 · res 长度 0"
+  },
+  {
+    title: "② 写满后切段：关旧开新",
+    before: [
+      { k: "writer", v: "段 A 的 writer", cls: "" },
+      { k: "currentSegmentID", v: "A", cls: "" },
+      { k: "currentRows", v: "1000 (已满)", cls: "" },
+      { k: "res", v: "[] (空)", cls: "" }
+    ],
+    after: [
+      { k: "writer", v: "段 B 的 writer", cls: "chg" },
+      { k: "currentSegmentID", v: "B (新分配)", cls: "chg" },
+      { k: "currentRows", v: "0", cls: "chg" },
+      { k: "res", v: "[A 的描述]", cls: "add" }
+    ],
+    body: "currentRows 达到 segmentMaxRows 后，下一轮 Write 开头触发切段：closeWriter 把段 A 的描述追加进 res，然后分配 B、关 A、开 B、currentRows 归零。注意切段判断在写之前——写满不会当场切。",
+    stat: "currentRows 1000 → 0 · res 长度 0 → 1"
+  },
+  {
+    title: "③ 预算耗尽：不切段，继续写",
+    before: [
+      { k: "writer", v: "段 B 的 writer", cls: "" },
+      { k: "currentSegmentID", v: "B", cls: "" },
+      { k: "currentRows", v: "1000 (已满)", cls: "" },
+      { k: "segmentIDBudgetExhausted", v: "false", cls: "" }
+    ],
+    after: [
+      { k: "writer", v: "段 B 的 writer", cls: "" },
+      { k: "currentSegmentID", v: "B (不变)", cls: "" },
+      { k: "currentRows", v: "继续累加", cls: "chg" },
+      { k: "segmentIDBudgetExhausted", v: "true", cls: "add" }
+    ],
+    body: "预分配段 ID 用尽时，rotateWriterOrGrowCurrent 标记预算耗尽、记一条带 currentSize 与 expectedSegmentSize 的 Warn，然后返回 nil。后续行继续写进段 B——输出会超过目标大小，但任务不失败。",
+    stat: "段不再切分 · currentRows 持续增长 · 降级留痕"
+  }
+];
+
+function renderFields(container, items) {
+  container.innerHTML = items.map(function (it) {
+    var cls = "field" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '"><span class="k">' + it.k + '</span><span>' + it.v + "</span></div>";
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  renderFields(document.getElementById("before"), s.before);
+  renderFields(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+var cur = 0;
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

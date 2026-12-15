@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BQ 位打包布局</title>
+<!-- viz: project=qdrant feature=binary-quantization
+     source: lib/quantization/src/encoded_vectors_binary.rs#encode_one_bit_vector
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#657a78;--line:#d8e6e2;--bg:#fff;--paper:#f6faf9;
+        --bit1:#4f9f8a;--bit0:#dfe9e6;--hot:#f3b8ac;--hotLine:#c4563f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+  .panel{flex:1 1 260px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 12px}
+  .cap{font-weight:700;font-size:12px;color:#123f39;margin-bottom:8px}
+  .dims{display:flex;gap:2px;flex-wrap:wrap}
+  .dim{width:36px;height:34px;border-radius:4px;border:1px solid var(--line);display:flex;flex-direction:column;
+       align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:11px;cursor:pointer}
+  .dim.pos{background:var(--bit1);color:#fff}.dim.neg{background:var(--bit0)}
+  .dim.hot{outline:3px solid var(--accent);outline-offset:1px}
+  .dim .v{font-size:9px;opacity:.85}
+  .word{display:flex;gap:2px;margin-top:7px}
+  .b{width:30px;height:30px;border-radius:4px;border:1px solid var(--line);display:flex;align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:12px}
+  .b.one{background:var(--bit1);color:#fff}.b.zero{background:var(--bit0)}
+  .b.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotLine);color:#5a1b0d}
+  .controls{display:flex;gap:8px;align-items:center;margin:10px 0;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .sym{font-family:Consolas,monospace;font-size:11px;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:12px}
+  .explain b{color:#123f39}
+  .note{margin-top:9px;font-size:11px;color:#6c807d;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>符号位打包：每维一位挤进位字</h2>
+<div class="sub">点击左侧任一维，看它如何按 <code>i / word_bits</code> 落到字、按 <code>i % word_bits</code> 落到位。</div>
+
+<div class="row">
+  <div class="panel">
+    <div class="cap">原始 8 维（示例值域 [-1,1]）</div>
+    <div class="dims" id="dims"></div>
+    <div class="note">值为正记 1，否则 0 —— <code>if v &gt; 0.0</code>。</div>
+  </div>
+  <div class="panel">
+    <div class="cap">打包后的位字（此处每字 8 位，真实单向量用 u128=128 位）</div>
+    <div class="word" id="word"></div>
+    <div class="note">写位用 <code>|= one &lt;&lt; (i % bits_count)</code>，不破坏已写的位。</div>
+  </div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">←</button>
+  <button type="button" id="next" class="primary">下一维 →</button>
+  <span class="sym" id="sym">-</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">体积账：8 维 f32 是 32 字节，一位码 1 字节（1/32）；768 维按 u128 字取整是 96 字节对 3072 字节（仍 1/32）。维度不能整除字长时要向上取整。</div>
+
+<script>
+var VALS = [0.9, -0.3, 0.1, -0.8, 0.5, -0.2, 0.7, -0.6];
+var BITS = VALS.map(function (v) { return v > 0.0 ? 1 : 0; });
+var cur = 0;
+var dimsEl = document.getElementById("dims");
+var wordEl = document.getElementById("word");
+dimsEl.innerHTML = VALS.map(function (v, i) {
+  return '<div class="dim ' + (BITS[i] ? "pos" : "neg") + '" data-i="' + i + '"><span>' + BITS[i] + '</span><span class="v">' + v + '</span></div>';
+}).join("");
+wordEl.innerHTML = BITS.map(function (b, i) {
+  return '<div class="b ' + (b ? "one" : "zero") + '" data-i="' + i + '">' + b + '</div>';
+}).join("");
+function render() {
+  var ds = dimsEl.querySelectorAll(".dim"), bs = wordEl.querySelectorAll(".b");
+  for (var i = 0; i < ds.length; i++) {
+    ds[i].className = "dim " + (BITS[i] ? "pos" : "neg") + (i === cur ? " hot" : "");
+    bs[i].className = "b " + (BITS[i] ? "one" : "zero") + (i === cur ? " hot" : "");
+  }
+  document.getElementById("sym").textContent = "encoded[0] |= 1 << " + cur + "  // " + (BITS[cur] ? "置 1" : "保持 0");
+  document.getElementById("explain").innerHTML = "<b>第 " + cur + " 维</b> 值 " + VALS[cur] +
+    "，符号位 " + BITS[cur] + " → 落到第 <b>" + cur + "</b> 位。信元号 <code>i / bits_count = 0</code>，位号 <code>i % bits_count = " + cur + "</code>。";
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === VALS.length - 1;
+}
+function pick(i) { if (i >= 0 && i < VALS.length) { cur = i; render(); } }
+document.getElementById("prev").addEventListener("click", function () { pick(cur - 1); });
+document.getElementById("next").addEventListener("click", function () { pick(cur + 1); });
+dimsEl.addEventListener("click", function (e) { var i = e.target.closest(".dim"); if (i) pick(parseInt(i.getAttribute("data-i"), 10)); });
+wordEl.addEventListener("click", function (e) { var i = e.target.closest(".b"); if (i) pick(parseInt(i.getAttribute("data-i"), 10)); });
+render();
+window.__viz = { bits: BITS, go: function (i) { pick(i); } };
+</script>
+</body>
+</html>
