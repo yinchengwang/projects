@@ -49,6 +49,8 @@ refs:
 
 `canApplyWithoutReload(operations, schema)` 遍历整批操作，只允许 `ADD_FIELD`、`ADD_DYNAMIC_FIELD`、`ADD_COPY_FIELD` 三种；v2 单字段端点用的 `UPSERT_FIELD` 会先看目标字段在本轮起始 schema 里是否已经显式存在：不存在按 `ADD_FIELD` 算，存在按 `REPLACE_FIELD` 算（后者不在允许列表里，必须 reload）。判定用的是**本轮起始的 schema**，不是批次执行中的中间状态——代码注释明确说 reload 决策看的是请求前 core 持有的 schema 净效果。判定为 true 时走快路：持久化 + `setLatestSchema` + `openSearcherWithLatestSchema(core)`，后者通过 `core.getSearcher(true, false, waitSearcher)` 重开 searcher 让查询立刻看到新 schema，不重建整个 core。
 
+<figure class="wiki-viz" data-viz="solr-runtime-schema-reload-branch" data-kind="flow-chart" data-title="canApplyWithoutReload 把批次分为免 reload 快路与重建 core 慢路"></figure>
+
 ### 版本号 CAS 让并发变更可回滚
 
 `persistManagedSchemaToZooKeeper` 是乐观并发的后半段：它把 schema 序列化成字节，用 `zkClient.setData(managedSchemaPath, data, schemaZkVersion)` 带期望版本写入，成功后用返回的 `stat.getVersion()` 更新本地版本。若期间别的节点改过 znode，抛 `KeeperException.BadVersionException`，代码转成 `SchemaChangedInZkException(ErrorCode.CONFLICT, "...retry.")`。`doOperations` 捕获这个异常后 `continue` 重跑整个 while 循环——重新 `getFreshManagedSchema`、重放操作、再 CAS。超时用 `updateTimeOut`（秒）控制，`new TimeOut(updateTimeOut, TimeUnit.SECONDS, TimeSource.NANO_TIME)`；超时仍未成功就报 "Timed out"。因为每轮都是重读后重放，**同一批操作不会被应用两次**：上一轮 CAS 失败意味着 znode 没被改，新字段没有落盘。值得注意的是，重试单位是一整批 `SchemaChange` 而不是单个操作——批次里前面的 add-field 与后面的 add-copy-field 会一起重放，所以每个 `OpType.perform` 都必须是幂等的。单机模式没有 CAS：本地 `persistManagedSchema` 直接写文件并 `IOUtils.fsync`，单机也没有第二个写者需要仲裁。

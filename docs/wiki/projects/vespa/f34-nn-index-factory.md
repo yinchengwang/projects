@@ -91,7 +91,7 @@ refs:
 
 ### 第四站：内容节点把配置翻译成 C++ 参数
 
-`configconverter.cpp` 的 `toAttributeConfig` 先把 `cfg.distancemetric` 枚举翻成 `DistanceMetric dm`（默认 Euclidean），再在 `cfg.index.hnsw.enabled` 为真时 `retval.set_hnsw_index_params(HnswIndexParams(cfg.index.hnsw.maxlinkspernode, cfg.index.hnsw.neighborstoexploreatinsert, dm, cfg.index.hnsw.multithreadedindexing))`。注意 `distance_metric` 被复制进 `HnswIndexParams`（注释说「与 attribute config 一致，这里复制一份简化使用」），所以工厂能直接从 params 取度量而不必再查配置。
+`ConfigConverter::convert`（`configconverter.cpp`）先把 `cfg.distancemetric` 枚举翻成 `DistanceMetric dm`（默认 Euclidean），再在 `cfg.index.hnsw.enabled` 为真时 `retval.set_hnsw_index_params(HnswIndexParams(cfg.index.hnsw.maxlinkspernode, cfg.index.hnsw.neighborstoexploreatinsert, dm, cfg.index.hnsw.multithreadedindexing))`。注意 `distance_metric` 被复制进 `HnswIndexParams`（注释说「与 attribute config 一致，这里复制一份简化使用」），所以工厂能直接从 params 取度量而不必再查配置。
 
 ### 第五站：TensorAttribute 构造时调工厂
 

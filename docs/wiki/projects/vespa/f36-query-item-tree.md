@@ -93,7 +93,7 @@ refs:
 
 ### 第一站：容器侧构造树
 
-用户在查询里写 `and`/`or`/`and not`/`weakAnd`，`YqlParser`（或文本查询解析器）造出对应的 `Item` 对象：`AndItem`/`OrItem`/`NotItem`/`WeakAndItem`，叶子是 `WordItem`/`NumberTermItem` 等。`CompositeItem.addItem` 把孩子挂进 `subitems` 并设父指针，核心校验集中在 `adding`：非空、非自身、非 `RootItem`、非 `PureWeightedItem`，`ensureNotInSubtree` 防环。`QueryTree extends RootItem`，构造时 `super(root)` 把真正的语义根放进位置 0。此时树的形状已经确定，后面所有层只是遍历它。
+用户在查询里写 `and`/`or`/`and not`/`weakAnd`，`YqlParser`（或文本查询解析器）造出对应的 `Item` 对象：`AndItem`/`OrItem`/`NotItem`/`WeakAndItem`，叶子是 `WordItem`/`IntItem` 等。`CompositeItem.addItem` 把孩子挂进 `subitems` 并设父指针，核心校验集中在 `adding`：非空、非自身、非 `RootItem`、非 `PureWeightedItem`，`ensureNotInSubtree` 防环。`QueryTree extends RootItem`，构造时 `super(root)` 把真正的语义根放进位置 0。此时树的形状已经确定，后面所有层只是遍历它。
 
 ### 第二站：改写器动的是树形，不是词
 

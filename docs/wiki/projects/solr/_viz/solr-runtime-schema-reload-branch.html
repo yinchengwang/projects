@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>schema 变更的 reload 分叉</title>
+<!-- viz: project=solr feature=managed-schema-runtime-evolution
+     source: solr/core/src/java/org/apache/solr/schema/SchemaManager.java#canApplyWithoutReload
+     kind: flow-chart -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --data:#8fc9b6;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .node{border:1px solid #a8c4be;border-radius:6px;background:var(--paper);padding:6px 10px;font-size:11px;color:#2c4a44;margin:4px auto;max-width:600px;min-height:34px;display:flex;align-items:center;justify-content:center;transition:all .15s}
+  .node.dim{opacity:.38}
+  .node.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700}
+  .node.ok{background:var(--data)}
+  .node .sm{font-size:9.5px;color:#5d716e;display:block;font-family:Consolas,monospace}
+  .arrow{text-align:center;color:#8a9a98;font-size:11px;margin:-3px 0}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>canApplyWithoutReload 的分叉</h2>
+<div class="sub">点「下一步」看一批 schema 操作如何被分成免 reload 快路与重建 core 慢路。</div>
+<div id="chart">
+  <div class="node" data-id="in">一批 SchemaChange 操作<span class="sm">doOperations(operations)</span></div>
+  <div class="arrow">↓ 逐个判定</div>
+  <div class="node" data-id="check">canApplyWithoutReload(ops, 本轮起始 schema)<span class="sm">UPSERT_FIELD 先转成 ADD_FIELD 或 REPLACE_FIELD</span></div>
+  <div class="arrow">↓ 纯增量 / 含替换删除</div>
+  <div class="node" data-id="fast">全是 ADD_FIELD / ADD_DYNAMIC_FIELD / ADD_COPY_FIELD<span class="sm">additiveOnly = true → 快路</span></div>
+  <div class="node" data-id="slow">含 REPLACE_FIELD / DELETE_* 等其他类型<span class="sm">additiveOnly = false → 慢路</span></div>
+  <div class="arrow">↓</div>
+  <div class="node" data-id="persist">persistManagedSchema → setLatestSchema<span class="sm">快路：持久化 + 换指针</span></div>
+  <div class="node" data-id="reload">写配置层 znode → CoreContainer.reload<span class="sm">慢路：重建 core</span></div>
+  <div class="arrow">↓</div>
+  <div class="node" data-id="open">openSearcherWithLatestSchema / 等副本追版本<span class="sm">锁外执行，让查询看到新 schema</span></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>判定基于本轮起始 schema</b>：UPSERT_FIELD 看目标字段是否存在决定转 ADD 还是 REPLACE；网字段不算，纯增量才免 reload。</div>
+<script>
+var STEPS=[
+  {title:"逐个判定操作类型",body:"canApplyWithoutReload 遍历整批操作：UPSERT_FIELD 先看目标字段在本轮起始 schema 里是否显式存在，不存在转 ADD_FIELD，存在转 REPLACE_FIELD。",sym:"canApplyWithoutReload(operations, schema)",nodes:["in","check"]},
+  {title:"纯增量走快路",body:"全是 ADD_FIELD / ADD_DYNAMIC_FIELD / ADD_COPY_FIELD 时判定为 true：持久化 + setLatestSchema 换内存指针，不开 reload。",sym:"persistManagedSchema(false) + core.setLatestSchema(...)",nodes:["in","check","fast","persist"]},
+  {title:"含替换或删除走慢路",body:"任何非 add 类型都使判定为 false：序列化 schema 写配置层 znode，再 CoreContainer.reload 重建 core；最后都在锁外让查询看到新 schema。",sym:"ZkController.persistConfigResourceToZooKeeper → CoreContainer.reload",nodes:["in","check","slow","reload","open"]}
+];
+var cur=0;
+function render(){
+  var hot=STEPS[cur].nodes;
+  Array.prototype.forEach.call(document.querySelectorAll(".node"),function(el){
+    var id=el.getAttribute("data-id"),on=hot.indexOf(id)>=0;
+    el.className="node"+(on?" "+((cur===2&&(id==="slow"||id==="reload"))?"hot":id==="open"&&cur===2?"ok":"ok"):" dim");
+  });
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

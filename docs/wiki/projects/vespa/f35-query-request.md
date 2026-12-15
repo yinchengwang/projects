@@ -75,7 +75,7 @@ refs:
 
 ### 属性别名与 Native 属性
 
-`propertyAliases` 由 `addAliases(Query.getArgumentType(), ...)` 从各 argumentType 的字段描述收集，做成不可变 Map；`Query` 构造时 `super(new QueryPropertyAliases(propertyAliases))`。这意味着 `ranking`、`sorting`、`hits`、`offset` 等别名在 request map 里都能被识别。`getNativeProperties()` 返回 Query 下所有原生属性的不可修改列表。属性链里，`QueryProperties`、`RankProfileInputProperties`、`RequestContextProperties`、`DefaultProperties` 各管一段：前者关联 Query 与 profile 注册表，次者把 rank profile 输入转成属性，再次者暴露 request context，末者兜底常量。
+`propertyAliases` 由 `addAliases(Query.getArgumentType(), ...)` 从各 argumentType 的字段描述收集，做成不可变 Map；`Query` 构造时 `super(new QueryPropertyAliases(propertyAliases))`。这意味着 `ranking`、`sorting`、`hits`、`offset` 等别名在 request map 里都能被识别。`nativeProperties` 是 Query 下所有原生属性名的不可修改列表（`List.copyOf(namesUnder(...))`）。属性链里，`QueryProperties`、`RankProfileInputProperties`、`RequestContextProperties`、`DefaultProperties` 各管一段：前者关联 Query 与 profile 注册表，次者把 rank profile 输入转成属性，再次者暴露 request context，末者兜底常量。
 
 ### clone 的四段复制
 
@@ -87,7 +87,7 @@ refs:
 
 ### requestMap 与 httpRequest：不可变的输入快照
 
-`Query` 里 `private final HttpRequest httpRequest` 与 `private final Map<String, String> requestMap`，后者在构造时被 `Collections.unmodifiableMap` 包成只读视图。所有后续拆包都从这份快照读，责任链各层拿到的克隆共享同一份 requestMap 引用但不会改它。`startTime` 取自 `httpRequest.creationTime(TimeUnit.MILLISECONDS)`，是计算查询已耗时的基准——`getDurationTime()` 用当前时间减它，`getTimeoutRemaining()` 再用 `getTimeout() - getDurationTime()` 得到剩余预算。把输入固化成不可变快照，是「各层拿到同一份请求」的物理保证之一。
+`Query` 里 `private final HttpRequest httpRequest` 与 `private final Map<String, String> requestMap`，后者在构造时被 `Collections.unmodifiableMap` 包成只读视图。所有后续拆包都从这份快照读，责任链各层拿到的克隆共享同一份 requestMap 引用但不会改它。`startTime` 取自 `httpRequest.creationTime(TimeUnit.MILLISECONDS)`，是计算查询已耗时的基准——`getDurationTime()` 用当前时间减它，`getTimeLeft()` 再用 `getTimeout() - getDurationTime()` 得到剩余预算。把输入固化成不可变快照，是「各层拿到同一份请求」的物理保证之一。
 
 <figure class="wiki-viz" data-viz="vespa-query-unpack-sequence" data-kind="sequence-diagram" data-title="请求进容器后 init 逐层拆包的时序"></figure>
 
@@ -155,7 +155,7 @@ refs:
 
 ### 改写期：树形与排序各改各的
 
-规范化 Searcher 可能 `tree.setRoot(newRoot)` 整体换根；排序 Searcher 可能 `query.getRanking().setSorting(...)` 设字段顺序；这两件事互不干扰，因为一个改 `model.queryTree`，一个改 `ranking`。分页 `hits=20`/`offset=10` 一直躺在标量字段里，只有序列化时才被读。timeout=2000 决定截止时间，`getTimeoutRemaining()` 用 `getTimeout() - getDurationTime()` 实时算剩余。
+规范化 Searcher 可能 `tree.setRoot(newRoot)` 整体换根；排序 Searcher 可能 `query.getRanking().setSorting(...)` 设字段顺序；这两件事互不干扰，因为一个改 `model.queryTree`，一个改 `ranking`。分页 `hits=20`/`offset=10` 一直躺在标量字段里，只有序列化时才被读。timeout=2000 决定截止时间，`getTimeLeft()` 用 `getTimeout() - getDurationTime()` 实时算剩余。
 
 ### 分发期：序列化与克隆
 
@@ -163,7 +163,7 @@ refs:
 
 ### 收尾期：各层读到的同一份请求
 
-内容节点上的 Searcher 链与容器侧一样围绕 Query 工作：有的读 `getRanking().getProfile()` 选 rank profile，有的读 `getPresentation().getSummaryFields()` 决定返回哪些摘要字段，有的读 `getTimeoutRemaining()` 判断是否还有预算继续深挖。它们拿到的都是同一份请求的不同切面——不是同一对象引用（那样并行改写会互相污染），而是结构一致、父指针正确的克隆。当某个 Searcher 改写查询树时，它改的是自己那份克隆的 `model.queryTree`；这份改动随克隆下发，不会污染其他分支。等结果回来，`hits`/`offset` 再决定最终返回窗口——一次请求的生命周期到此闭合。
+内容节点上的 Searcher 链与容器侧一样围绕 Query 工作：有的读 `getRanking().getProfile()` 选 rank profile，有的读 `getPresentation().getSummaryFields()` 决定返回哪些摘要字段，有的读 `getTimeLeft()` 判断是否还有预算继续深挖。它们拿到的都是同一份请求的不同切面——不是同一对象引用（那样并行改写会互相污染），而是结构一致、父指针正确的克隆。当某个 Searcher 改写查询树时，它改的是自己那份克隆的 `model.queryTree`；这份改动随克隆下发，不会污染其他分支。等结果回来，`hits`/`offset` 再决定最终返回窗口——一次请求的生命周期到此闭合。
 
 ## 关键取舍
 
