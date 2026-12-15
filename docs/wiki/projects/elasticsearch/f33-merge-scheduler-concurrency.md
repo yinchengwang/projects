@@ -141,8 +141,6 @@ MergeScheduler 并发机制的职责是：用两级调度把全节点同时运�
 
 在途合并集合由 `MergeTracking` 维护：`mergeStarted` 把 `OnGoingMerge` 加入 `onGoingMerges`，`mergeFinished` 移除；`onGoingMerges()` 返回不可修改视图。`MergeMetrics` 的 `incrementQueuedMergeBytes`、`moveQueuedMergeBytesToRunning`、`decrementRunningMergeBytes` 分别维护排队/在跑字节数，`markMergeMetrics` 累加合并字节、新段大小、文档数与耗时，`onFailure` 与 `onAborted` 分别记失败与中止。`MergeEventListener` 的四个回调 `onMergeQueued`、`onMergeStarted`、`onMergeCompleted`、`onMergeAborted` 把生命周期事件往外抛。任务完成时 `MergeTask.run` 还会以 `MergeTrigger.MERGE_FINISHED` 再调一次 `merge()`，让合并产生的新段可以触发后续合并。
 
-<figure class="wiki-viz" data-viz="es-msched-rate-scale" data-kind="space-scale" data-title="并发数与磁盘带宽的关系"></figure>
-
 ## 一次操作里数据怎么变
 
 跟踪一个普通后台合并从被拉出到完成，观察每步只改一处状态。

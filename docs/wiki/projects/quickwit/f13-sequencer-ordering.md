@@ -49,7 +49,7 @@ Quickwit 的解法很轻：`Uploader` 在真正开始上传之前，先给 `Sequ
 
 若一批 split 的 `publish_lock` 在上载任务执行期间死了（说明这一代管道已被新管道取代），源码走 `split_update_sender.discard()`，它给 sender 送 `SequencerCommand::Discard`。Sequencer 收到后什么都不做——但这个 receiver 已经占了队列位置，后面已经预约的位置仍然排在它之后。这样设计的原因是：如果失败批次直接不预约，后面批次的发布顺序虽然也对，但取消信号无法与"已预约但还没轮到"的位置对齐；保留一个空位让队列语义自洽。
 
-`SplitsUpdateSender::discard()` 只在 Sequencer 变体下有意义；若发送失败（`send` 返回 Err，说明 Sequencer 已死），它 `bail!("failed to send cancel command to sequencer: it is probably dead")`。Publisher 直连路径（合并/删除管道）没有 sender，自然也不需要 Discard。
+`SplitsUpdateSender` 的 `discard` 方法只在 Sequencer 变体下有意义；若发送失败（`send` 返回 Err，说明 Sequencer 已死），它 `bail!("failed to send cancel command to sequencer: it is probably dead")`。Publisher 直连路径（合并/删除管道）没有 sender，自然也不需要 Discard。
 
 ### 队列容量必须兜住所有并发生产者
 
@@ -94,7 +94,7 @@ Quickwit 的解法很轻：`Uploader` 在真正开始上传之前，先给 `Sequ
 
 `Mailbox` 底层是 `channel_with_priority` 的双通道：高优先级放 `Command`（暂停、恢复、Nudge、定时消息），低优先级放普通消息。预约用的 receiver 走低优先级，但 `QueueCapacity::Bounded` 只约束低优先级通道——高优先级通道始终无界。这意味着即使所有预约位置都占满、Uploader 被背压卡住，监管命令与 kill switch 仍能立刻送达 Sequencer。对一条"队首可能长期阻塞"的 actor 来说，这是必要的安全阀：取消与杀管道的信号不能被业务消息的背压挡在门外。
 
-### 一个空状态的 Purposely 极简结构
+### 一个刻意极简的空状态结构
 
 Sequencer 没有计数器、没有 `workbench`、没有乐观并发控制。`ObservableState = ()` 与空 `observable_state()` 不是偷懒，而是声明"这段没有可观测的内部世界"——它的状态完全等于 actor 邮箱里待处理的 receiver 序列，而那是框架的东西。任何想给 Sequencer 加观测的尝试，本质上都是在重复框架已经维护的队列视图。
 
@@ -126,7 +126,7 @@ Sequencer 的 handler 第一行 `let command = ctx.protect_future(message).await
 
 ### 第六步：PublishLock 死亡时占位跳过
 
-上传任务循环里每次准备 split 前都检查 `batch.publish_lock.is_dead()`。若死了，`split_update_sender.discard()` 送一个 Discard，Sequencer 保留位置但跳过。这样即使一批被取消，后面已经预约的批次仍在它之后发布——队列的偏序关系不被破坏。注意取消只发生在任务内部检查点：已经上传完并写好 Proceed 的批次不会被追回，所以"锁死" Cut-off 的是尚未完成的批次，不是已经进入 Sequencer 队列的值。
+上传任务循环里每次准备 split 前都检查 `batch.publish_lock.is_dead()`。若死了，`split_update_sender.discard()` 送一个 Discard，Sequencer 保留位置但跳过。这样即使一批被取消，后面已经预约的批次仍在它之后发布——队列的偏序关系不被破坏。注意取消只发生在任务内部检查点：已经上传完并写好 Proceed 的批次不会被追回，所以"锁死"截断的是尚未完成的批次，不是已经进入 Sequencer 队列的值。
 
 ### 第七步：测试如何证明顺序
 
@@ -163,7 +163,7 @@ Sequencer 的 handler 第一行 `let command = ctx.protect_future(message).await
 
 ### 取舍一：用 oneshot 预约，而不是给消息编号排序
 
-给每条消息带一个 `seq_no` 再在 Sequencer 里维护一个按编号排序的 buffer 也能实现顺序，但要处理缺口、重复、超时清理，还要决定 buffer 多大。oneshot 方案把"顺序"编码进邮箱的物理次序，Sequencer 只需逐条 await，没有任何索引或比较逻辑。代价是：一旦队首的生产者永远不写值（任务 panic 或 sender 被 drop 前卡死），后续所有位置都会一直等——不过 `oneshot` 在 sender drop 时会断开，handler 的 `context("failed to receive command from uploader")?` 会让 actor 以失败退出，由上层监管重启整条管道，而不是无限挂住。
+给每条消息额外编一个序号、再在 Sequencer 里维护一个按编号排序的缓冲也能实现顺序，但要处理缺口、重复、超时清理，还要决定缓冲多大。oneshot 方案把"顺序"编码进邮箱的物理次序，Sequencer 只需逐条 await，没有任何索引或比较逻辑。代价是：一旦队首的生产者永远不写值（任务 panic 或 sender 被 drop 前卡死），后续所有位置都会一直等——不过 `oneshot` 在 sender drop 时会断开，handler 的 `context("failed to receive command from uploader")?` 会让 actor 以失败退出，由上层监管重启整条管道，而不是无限挂住。
 
 ### 取舍二：Discard 占位而不是直接消失
 

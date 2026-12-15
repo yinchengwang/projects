@@ -143,6 +143,8 @@ worker 的 `server.rs` 里 `fetch_log(&collection_and_segments, batch_size, log_
 
 缓存命中时这次查询几乎零目录开销：一次哈希查表加一次时间比较。缓存未命中且分区锁竞争不激烈时是一次 sysdb 查询；激烈时多一次锁等待，但省掉 N-1 次重复查询。真正贵的是快照过期频繁的集合——每次 TTL 到期后第一个请求都要重新查库，这也是 `cache_ttl_secs` 需要按部署形态调参的原因。
 
+从 `CollectionsWithSegmentsProviderConfig::default()` 能看出设计取向：`cache_ttl_secs` 默认 60 秒、`permitted_parallelism` 默认 100、`cache` 默认是 `CacheConfig::Nop`（空缓存实现），`cache_invalidation_retry_policy` 用默认退让配置。高并发 (100) 意味着同一个集合的 miss 被集中到一把分区锁上、不同集合互不干扰；60 秒 TTL 意味着目录变更的传播延迟上界就是一分钟。默认空缓存还提醒一件事：TTL 策略只有在真正配置了缓存实现时才生效——默认形态下每次查询都会问 sysdb，缓存那一套是按需开启的优化，不是默认行为。理解这几个默认值，就能估算"某个集合改了段之后，最多多久所有查询才会看到"——这对依赖实时写入的查询是可观测性上的硬事实，不是可以靠调参绕过的细节。
+
 ## 一次操作里数据怎么变
 
 以"一个三分片的集合收到一次 Top-10 查询"为例：

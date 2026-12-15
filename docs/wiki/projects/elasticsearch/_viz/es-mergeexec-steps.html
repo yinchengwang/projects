@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次合并从读旧段到写新段的步骤</title>
+<!-- viz: project=elasticsearch feature=merge-execution-process
+     source: server/src/main/java/org/elasticsearch/index/engine/ThreadPoolMergeScheduler.java#doMerge
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--cur:#c3e3d6;--done:#8cc7b0;--wait:#eef4f2;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--wait);stroke:#b8ccc6;stroke-width:1.4}
+  .node text{font-size:11px;fill:#173d37}
+  .node.cur rect{fill:var(--cur);stroke:var(--accent);stroke-width:2.2}
+  .node.done rect{fill:var(--done);stroke:#6fb69a;stroke-width:1.6}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.4}
+  .edge.hot{stroke:var(--accent);stroke-width:2.2}
+  .lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一次合并的状态机</h2>
+<div class="sub">从队列取出到提交后收尾：每步只改一处状态，绿色节点为当前步，深绿为已完成。</div>
+<svg id="machine" viewBox="0 0 720 330"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"s0",x:20,y:120,w:110,h:52,text:"从队列取出",sub:"schedule=RUN"},
+ {id:"s1",x:145,y:120,w:110,h:52,text:"登记开始",sub:"mergeStarted"},
+ {id:"s2",x:270,y:120,w:110,h:52,text:"包装 reader",sub:"wrapForMerge"},
+ {id:"s3",x:395,y:120,w:110,h:52,text:"限速写入",sub:"doMerge"},
+ {id:"s4",x:520,y:120,w:110,h:52,text:"提交采样",sub:"mergeFinished"},
+ {id:"s5",x:520,y:238,w:110,h:52,text:"收尾放行",sub:"mergeTaskDone"}
+];
+var EDGES=[["s0","s1"],["s1","s2"],["s2","s3"],["s3","s4"],["s4","s5"]];
+var STEPS=[
+ {node:"s0",title:"① 任务被放行",body:"执行器从 queuedMergeTasks.take() 取最小任务，schedule() 判 RUN 后把它放进 runningMergeTasks，字节从排队移到在跑。",sym:"MergeTask.schedule() → RUN"},
+ {node:"s1",title:"② 登记在途与开始时间",body:"beforeMerge 钩子后，CAS 写 mergeStartTimeNS，mergeTracking.mergeStarted 把 OnGoingMerge 加入在途集合并累加文档数与字节数。",sym:"mergeTracking.mergeStarted(onGoingMerge)"},
+ {node:"s2",title:"③ reader 裁剪视图",body:"策略链 wrapForMerge 依次包上软删除保留、_id postings 裁剪与 _recovery_source/_seq_no 裁剪——合并读到的是裁剪后的视图。",sym:"OneMergeWrappingMergePolicy.wrapForMerge(reader)"},
+ {node:"s3",title:"④ 限速写入新段",body:"doMerge 调 mergeSource.merge(oneMerge) 委托 Lucene；调度器的 wrapForMerge 用 RateLimitedIndexOutput 包住 createOutput/createTempOutput。",sym:"mergeSource.merge(oneMerge)"},
+ {node:"s4",title:"⑤ 提交时捕获大小",body:"Lucene 提交合并时调 mergeFinished，SizeTrackingOneMerge 在持 IndexWriter 锁的窗口读 mergeInfo.sizeInBytes()，存入 OptionalLong。",sym:"SizeTrackingOneMerge.mergeFinished(success, dropped)"},
+ {node:"s5",title:"⑥ 收尾、放行、递归",body:"mergeTaskDone 递增 done 计数、减在跑字节；mergeTaskFinishedRunning 放行一个积压任务；最后以 MERGE_FINISHED 再调 merge() 检查后续合并。",sym:"merge(MergeTrigger.MERGE_FINISHED)"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("machine"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){return NODES.find(function(n){return n.id===id})}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur],ci=NODES.findIndex(function(n){return n.id===s.node});
+ EDGES.forEach(function(e,i){var a=byId(e[0]),b=byId(e[1]);
+  var x1=a.x+a.w,y1=a.y+a.h/2,x2=b.x,y2=b.y+b.h/2;
+  svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+((x1+x2)/2)+","+y1+" "+((x1+x2)/2)+","+y2+" "+x2+","+y2,"class":"edge"+(i<ci?" hot":"")}))});
+ NODES.forEach(function(n,i){var cls="node"+(i===ci?" cur":(i<ci?" done":""));var g=el("g",{"class":cls});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2-4,"text-anchor":"middle"},n.text));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+12,"text-anchor":"middle","class":"lab"},n.sub));svg.appendChild(g)});
+ var so=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+so.title+'</div><div class="body">'+so.body+'</div><div class="sym">'+so.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

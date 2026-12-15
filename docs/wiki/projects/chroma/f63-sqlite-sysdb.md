@@ -91,7 +91,9 @@ sysdb 的迁移目录里有 11 个 SQL 文件（00001 到 00011）。第 1 个�
 
 ### 数据库解析与配置序列化
 
-查重通过后，代码用一条裸 SQL `SELECT id FROM databases WHERE name = $1 AND tenant_id = $2` 找数据库 id。找不到返回 `DatabaseNotFound`，找到后用 `DatabaseUuid::from_str` 解析成 newtype，解析失败报 `DatabaseIdParseError`。接着把 `configuration` 序列化成 JSON 字符串——没有配置就写 `"{}"`；把 `schema` 也序列化成字符串，序列化失败包装成 `SchemaError::InvalidSchema`。这两个 JSON 文本分别落到 `config_json_str` 与 `schema_str` 两列，正是 00007 与 00010 两次 ALTER 加上的列。
+查重通过后，代码用一条裸 SQL `SELECT id FROM databases WHERE name = $1 AND tenant_id = $2` 找数据库 id。找不到返回 `DatabaseNotFound`，找到后用 `DatabaseUuid::from_str` 解析成 newtype，解析失败报 `DatabaseIdParseError`。
+
+维度与配置的处理更微妙，在 `update_collection` 里能看到完整的并发纪律：更新 dimension 不是"先读后写"，而是一条 `UPDATE collections SET dimension = COALESCE(dimension, ?) WHERE id = ? RETURNING dimension`——这条语句先拿到 SQLite 的写事务，再返回赢家值。第一个写入者把 dimension 落定，后来者读回的 `actual` 若与自己的值不同就报 `DimensionMismatch`，注释明说这是为了跨 frontend 实例也一致。配置更新则走另一条分支：若集合已有 `schema`，就把更新应用到 schema、序列化进 `schema_str`；否则应用到 config、写 `config_json_str`——两条路互斥，由 `collection.schema` 是否存在决定。
 
 ### 插入集合与元数据
 
@@ -118,6 +120,12 @@ sysdb 的迁移目录里有 11 个 SQL 文件（00001 到 00011）。第 1 个�
 ### 并发与分享
 
 类注释强调 `SqliteSysDb` 可以被 clone 到多线程而无分叉状态。实现上靠两点：自身字段全是值类型与 `SqliteDb` 包装，没有可变内部状态；所有事务从 `db.get_conn()` 现场获取。写操作用 `begin_immediate` 提前占写锁，读操作走普通连接。这与分布式 SysDb 的乐观并发不同——本地形态把冲突交给 SQLite 的锁机制处理。
+
+删除集合走的是同一套事务纪律，但方向相反。`delete_collection` 开事务，调 `delete_collection_with_conn(tenant, database, collection_id, segment_ids)`，返回 `was_found`；若为 false 就报 `DeleteCollectionError::NotFound`，不提交任何变更；为 true 才 `tx.commit()`。把"查是否存在"与"删"装进同一事务，避免并发删除时一个线程判存在、另一个线程删完导致误报成功。
+
+值得留意的是 `delete_collection_with_conn` 的签名：参数写的是 `_segment_ids: Vec<SegmentUuid>`——下划线前缀说明它在这个实现里根本没被使用。真正的删除范围靠一串子查询按 `collection = $1` 现查：`DELETE FROM embedding_metadata WHERE id IN (SELECT id FROM embeddings WHERE segment_id IN (SELECT id FROM segments WHERE collection = $1))`，接着删 `embedding_fulltext_search`、`embeddings`、`segment_metadata`、`max_seq_id`，然后把向量段 id 快照进 `index_cleanup` 表（注释说明在删除事务里快照，不用调用方早先列的清单），最后删 `segments`、`collection_metadata` 与集合行。也就是说，调用方传进来的段 id 清单是被忽略的，删除边界完全由集合 id 的子查询决定——读签名时若以为清单是删除范围，会得出错误结论。这个设计把"删哪些段"的责任收在目录实现内部，避免调用方传入过期清单导致漏删。
+
+读集合列表还处理了一对多展开。`get_collections_with_conn` 的内层查询先按条件筛出集合并按 id 升序、带 limit/offset 分页（注释指出 SQLite 要求给 offset 时必须设 limit，所以缺省用 `u32::MAX`）；外层再用 `from_subquery` 把结果当表，左连接 `collection_metadata`，同时 inner join databases 取 tenant 名与 database 名。一个集合有多条元数据行，查询会返回多行，代码用 `rows_by_collection_id: HashMap<CollectionUuid, Vec<SqliteRow>>` 把同 id 的行聚到一起再还原成 Collection。这个"分页在内、元数据 join 在外"的顺序很关键：如果先 join 再分页，一个集合的多条元数据会占掉多个分页名额，结果里就凑不齐 limit 个集合。
 
 ## 一次操作里数据怎么变
 
@@ -160,6 +168,8 @@ sysdb 的迁移目录里有 11 个 SQL 文件（00001 到 00011）。第 1 个�
 - **误解：`begin_immediate` 是可有可无的优化。** 不。它在查重之前就占写锁，把"查不到再插"变成一个原子动作；去掉它，并发建同名集合会竞态。
 - **误解：`PRAGMA foreign_keys = ON` 在迁移事务里可靠生效。** 代码旁的 TODO 明确说这是从 Python 版抄来的、在事务里不生效。不要假定迁移期间外键被强制检查。
 - **误解：`CreateCollectionResponse` 里的零值是读取失败。** 不。`log_position`、`version`、`updated_at=UNIX_EPOCH` 表示新建集合还没有日志与版本，不是异常。
+- **误解：删集合时传进去的 segment_ids 决定删哪些段。** 不。本地实现里那个参数写成 `_segment_ids`，根本没用；真正的删除范围由一串按 `collection = $1` 的子查询在事务内现查，调用方传的清单是被忽略的。
+- **误解：更新维度时先读再写，靠上层Compare-and-swap。** 不。`update_collection` 用 `UPDATE ... SET dimension = COALESCE(dimension, ?) ... RETURNING dimension` 先把写事务拿到手再读回赢家值，发现不一致就报 `DimensionMismatch`——竞态交给 SQLite 的写锁而不是上层比较。
 
 ## 源码落点
 
