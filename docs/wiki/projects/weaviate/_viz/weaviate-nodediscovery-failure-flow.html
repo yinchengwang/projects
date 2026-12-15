@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>成员失败检测与摘除的分叉判定流程图</title>
+<!-- viz: project=weaviate feature=node-discovery-health
+     source: usecases/cluster/state.go#configureMemberlistSettings
+     source: usecases/cluster/delegate.go#NotifyLeave
+     source: adapters/handlers/rest/middlewares.go#nodeReady
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --node:#eef4f2;--node-line:#b8ccc6;--hot:#f3b8ac;--hot-line:#d0604f;
+        --ok:#d8ecdf;--ok-line:#4f9d78;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .n rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.3;rx:6}
+  .n text{font-size:10px;fill:#233f3a}
+  .n.hot rect{fill:var(--hot);stroke:var(--hot-line);stroke-width:2}
+  .n.hot text{fill:#7a2f20;font-weight:700}
+  .n.ok rect{fill:var(--ok);stroke:var(--ok-line)}
+  .edge{stroke:#9bb5ae;stroke-width:1.3;fill:none;marker-end:url(#ar)}
+  .edge.hot{stroke:var(--hot-line);stroke-width:2}
+  .elab{font-size:9px;fill:#6d827d}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>成员失败检测与摘除的分叉判定</h2>
+<div class="sub">从心跳到达情况到最终摘除，橙红节点是本步走到的分叉，绿色是"继续留在就绪集合"的终点。</div>
+<svg id="flow" viewBox="0 0 720 420">
+  <defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9bb5ae"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：偶发抖动在怀疑期内不会摘除；阈值由 <code>SuspicionMult</code> 与 <code>DeadNodeReclaimTime</code> 控制，测试档把回收压到 1 秒。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+  {id:"hb",x:300,y:20,w:120,h:36,t:"收到 gossip 心跳"},
+  {id:"suspect",x:300,y:92,w:120,h:36,t:"标为 suspect"},
+  {id:"alive",x:520,y:92,w:130,h:36,t:"仍在成员视图"},
+  {id:"dead",x:300,y:170,w:120,h:36,t:"超过怀疑时限→dead"},
+  {id:"reclaim",x:300,y:248,w:150,h:36,t:"超过 DeadNodeReclaimTime"},
+  {id:"leave",x:300,y:326,w:160,h:36,t:"NotifyLeave 摘除"},
+  {id:"ready",x:520,y:326,w:150,h:36,t:"nodeReady=false"},
+  {id:"route",x:520,y:248,w:150,h:36,t:"StorageCandidates 绕开"}
+];
+var EDGES=[
+  {a:"hb",b:"suspect",lab:"未收到"},
+  {a:"suspect",b:"alive",lab:"心跳恢复"},
+  {a:"suspect",b:"dead",lab:"超时"},
+  {a:"dead",b:"reclaim",lab:"等待回收"},
+  {a:"reclaim",b:"leave",lab:"触发事件"},
+  {a:"leave",b:"ready",lab:"健康抬升"},
+  {a:"leave",b:"route",lab:"视图移除"}
+];
+var STEPS=[
+  {title:"心跳到达：留在视图",body:"节点周期收到 gossip 的 alive 消息，memberlist 认为它存活，events.NotifyUpdate 记录元数据更新。",sym:"events.NotifyUpdate → e.record(node)",nodes:["hb","alive"],edges:[]},
+  {title:"心跳断开：标为 suspect",body:"超过心跳间隔仍未收到消息，memberlist 把它标为 suspect 但还不摘除。偶发抖动若能在这个窗口恢复，就不会误杀。",sym:"SuspicionMult（默认 memberlist 值 / 测试档 1）",nodes:["hb","suspect"],edges:["e0"]},
+  {title:"怀疑期超时：判 dead",body:"suspect 状态持续超过怀疑倍数推算的时限，节点被标为 dead。注意此时它可能还在成员视图里，直到回收时间到达。",sym:"SuspicionMult × HeartbeatTimeout",nodes:["suspect","dead"],edges:["e0","e2"]},
+  {title:"回收时间到达：摘除",body:"dead 节点超过 DeadNodeReclaimTime（默认 60 秒，测试档 1 秒）后被回收，events.NotifyLeave 同步把视图与磁盘缓存清掉。",sym:"events.NotifyLeave → view.remove + d.delete",nodes:["reclaim","leave"],edges:["e0","e2","e3","e4"]},
+  {title:"对外与路由结果",body:"ClusterHealthScore 抬升使 nodeReady 返回 false；活跃成员与 StorageCandidates 不再包含该节点，路由自然绕开。",sym:"nodeReady=false · StorageCandidates 跳过",nodes:["ready","route"],edges:["e0","e2","e3","e4","e5","e6"]}
+];
+var idx=0,svg=document.getElementById("flow");
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){return NODES.find(function(n){return n.id===id;});}
+function render(){
+  while(svg.lastChild&&svg.lastChild.tagName!=="defs")svg.removeChild(svg.lastChild);
+  var s=STEPS[idx];
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.a),b=nodeById(e.b);
+    var x1=a.x+a.w/2,y1=a.y+a.h,x2=b.x+b.w/2,y2=b.y;
+    var hot=s.edges.indexOf("e"+i)>=0;
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" L"+x2+","+y2,"class":"edge"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:(x1+x2)/2+4,y:(y1+y2)/2,"class":"elab"},e.lab));
+  });
+  NODES.forEach(function(n){
+    var hot=s.nodes.indexOf(n.id)>=0;
+    var ok=(n.id==="alive"||n.id==="route")&&hot;
+    var g=el("g",{"class":"n"+(hot?(ok?" ok":" hot"):"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.t));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=idx+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=idx===0;
+  document.getElementById("next").disabled=idx===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(idx>0){idx--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(idx<STEPS.length-1){idx++;render();}});
+document.getElementById("reset").addEventListener("click",function(){idx=0;render();});
+render();
+window.__viz={steps:STEPS,nodes:NODES,set:function(i){idx=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return idx;}};
+</script>
+</body>
+</html>

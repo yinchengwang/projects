@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>广播中与广播后各节点模式版本号的差异图</title>
+<!-- viz: project=weaviate feature=cluster-store-local-broadcast
+     source: cluster/store.go#lastAppliedIndex
+     source: cluster/store.go#WaitForAppliedIndex
+     source: cluster/store_apply.go#Apply
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+        --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .rows{border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .row{display:grid;grid-template-columns:64px 1fr 1fr;align-items:center;border-bottom:1px solid var(--cell-line);font-size:11px}
+  .row:last-child{border-bottom:0}
+  .row .h,.row .c{padding:5px 8px}
+  .row .h{background:#f4f8f7;color:#4d6560;font-weight:600}
+  .row .c{text-align:center;font-family:Consolas,monospace;color:#3d5a55}
+  .row .c.chg{background:var(--chg);color:#8a3a28;font-weight:700}
+  .row .c.add{background:var(--add);color:#215c42;font-weight:700}
+  .row .c.dim{color:#a7b4b1}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>广播中与广播后各节点模式版本号</h2>
+<div class="sub">版本号就是 Raft 日志索引；追平的定义是各节点本地 applied index 达到同一版本，读侧用 WaitForUpdate 主动等这一段。</div>
+
+<div class="pair">
+  <div class="panel"><h3>广播中（leader 已提交，follower 还在追）</h3><div class="when" id="beforeWhen"></div><div class="rows" id="before"></div></div>
+  <div class="panel"><h3>广播后（各节点追平同一版本）</h3><div class="when" id="afterWhen"></div><div class="rows" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>未变</span><span><i class="sw chg"></i>刚推进的版本</span><span><i class="sw add"></i>新生效的模式</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：leader 的提交点（<code>fut.Error()</code> 返回）早于 follower 的生效点；两帧之间就是读侧要等的不一致窗口。</div>
+
+<script>
+var NODE_COL=["node-1","node-2","node-3"];
+var STEPS=[
+  {
+    title:"写入前：全县一致在版本 118",
+    before:[{n:"node-1(leader)",v:"118",cls:""},{n:"node-2",v:"118",cls:""},{n:"node-3",v:"118",cls:""}],
+    after:[{n:"node-1(leader)",v:"118",cls:""},{n:"node-2",v:"118",cls:""},{n:"node-3",v:"118",cls:""}],
+    body:"三个节点本地 lastAppliedIndex 都在 118，模式版本一致。此时任何读看到的模式相同。",
+    stat:"版本线 {118,118,118} · 一致"
+  },
+  {
+    title:"广播中：leader 提交到 119，follower 还没到",
+    before:[{n:"node-1(leader)",v:"119",cls:"chg"},{n:"node-2",v:"118",cls:""},{n:"node-3",v:"118",cls:""}],
+    after:[{n:"node-1(leader)",v:"119",cls:"chg"},{n:"node-2",v:"118",cls:""},{n:"node-3",v:"118",cls:""}],
+    body:"leader 的 fut.Error() 返回 nil、拿到 Version=119；这只表示多数派提交，follower 的 FSM 可能还停在 118。此时读 node-2 会看到旧模式。",
+    stat:"版本线 {119,118,118} · 提交点≠生效点"
+  },
+  {
+    title:"广播后：各节点追平，模式一致生效",
+    before:[{n:"node-1(leader)",v:"119",cls:""},{n:"node-2",v:"118",cls:""},{n:"node-3",v:"118",cls:""}],
+    after:[{n:"node-1(leader)",v:"119",cls:""},{n:"node-2",v:"119",cls:"add"},{n:"node-3",v:"119",cls:"add"}],
+    body:"每个节点 Store.Apply 把 cmd.Version=l.Index 写进 metaClass，defer 推进 lastAppliedIndex 到 119。读侧用 WaitForUpdate(ctx,119) 等到本地追上，最终一致在元数据上体现为版本号相等。",
+    stat:"版本线 {119,119,119} · FSMHasCaughtUp 成立"
+  }
+];
+var cur=0;
+function renderRows(container,items){
+  container.innerHTML='<div class="row"><div class="h">节点</div><div class="h">lastAppliedIndex</div><div class="h">模式版本</div></div>'+
+    items.map(function(it){return '<div class="row"><div class="h">'+it.n+'</div><div class="c '+it.cls+'">'+it.v+'</div><div class="c '+it.cls+'">'+it.v+'</div></div>';}).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderRows(document.getElementById("before"),s.before);
+  renderRows(document.getElementById("after"),s.after);
+  document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · leader 视角";
+  document.getElementById("afterWhen").textContent="step "+(cur+1)+" · 全集群视角";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.stat?'<div class="stat">'+s.stat+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

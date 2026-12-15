@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>节点重启从快照追赶最新状态的推进过程图</title>
+<!-- viz: project=weaviate feature=cluster-store-local-broadcast
+     source: cluster/store.go#Open
+     source: cluster/store_apply.go#Apply
+     source: cluster/store_snapshot.go#Restore
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --head:#cfe8de;--snap:#b8dcce;--replay:#8fc9b6;--free:#eef4f2;
+        --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.snap{background:var(--snap)}
+  .seg.replay{background:var(--replay)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>节点重启从快照追赶最新状态</h2>
+<div class="sub">横条是本地日志索引轴（示意值 0–240）。橙色段标出这一步动了的区域；追平前不服务读。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>要点</b>：本地 DB 水位 <code>lastAppliedIndexToDB</code> 在 Open 时钉死；重放期间 <code>schemaOnly</code> 只刷 schema，追平那一刻才 <code>reloadDBFromSchema</code>。</div>
+
+<script>
+var TOTAL=240, SNAP=120, DBWATER=160, LATEST=240;
+// 每步：title/body/sym，snap=已装快照覆盖到的索引，applied=已重放到哪，dbLoaded=是否已重建本地库，hot=高亮段
+var STEPS=[
+  {title:"量本地水位",body:"Store.Open 读 lastIndex()：本机磁盘上日志与快照的最大索引，存作 lastAppliedIndexToDB（此处示意 160）。这根标尺决定哪些日志算'历史'。",sym:"li := st.lastIndex(); st.lastAppliedIndexToDB.Store(li)",snap:0,applied:0,dbLoaded:false,hot:"head"},
+  {title:"先开本地 DB",body:"openDatabase(ctx) 必须在 raft.NewRaft 之前——构造期可能回调 Restore，届时需要有可用的本地库落点。",sym:"st.openDatabase(ctx)",snap:0,applied:0,dbLoaded:false,hot:"head"},
+  {title:"安装本地快照",body:"raft 构造时回调 Store.Restore，把 schema、别名、RBAC、任务、复制操作、命名空间与 ClusterID 整体装回。快照索引 120，FSM 一次跳到这里。",sym:"Store.Restore(rc io.ReadCloser)",snap:120,applied:120,dbLoaded:false,hot:"snap"},
+  {title:"schemaOnly 重放增量",body:"Apply 判断 index<=lastAppliedIndexToDB 时 catchingUp 为真，schemaOnly 只刷内存 schema 不动 DB，避免旧日志把新 class 覆盖回去。",sym:"schemaOnly := catchingUp || forceSchemaOnly || MetadataOnlyVoters",snap:120,applied:160,dbLoaded:false,hot:"replay"},
+  {title:"追平，重建本地库",body:"applied 追到 DB 水位 160，FSMHasCaughtUp() 成立，defer 调 reloadDBFromSchema()：按最新 schema 重建本地结构并置 dbLoaded 为真。",sym:"if dbReloadRequired && l.Index >= lastAppliedIndexToDB → reloadDBFromSchema()",snap:120,applied:160,dbLoaded:true,hot:"replay"},
+  {title:"追最新增量并就绪",body:"继续应用快照与水位之后的新日志到 240；Ready() 要求 open && dbLoaded && Leader()!=\"\"。读侧按版本等待，确保看到刚提交的变更。",sym:"Ready() = open && dbLoaded && Leader()!=\"\"",snap:120,applied:240,dbLoaded:true,hot:"free"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var s=STEPS[index];
+  var segs=[
+    {key:"head",cls:"head",label:"本地标尺",num:"DB水位 "+DBWATER,bytes:DBWATER},
+    {key:"snap",cls:"snap",label:"快照",num:s.snap?("至 "+s.snap):"未装",bytes:s.snap},
+    {key:"replay",cls:"replay",label:"已重放",num:"至 "+s.applied,bytes:Math.max(0,s.applied-s.snap)},
+    {key:"free",cls:"free",label:s.dbLoaded?"本地库就绪":"待追平",num:"剩余 "+(TOTAL-s.applied),bytes:Math.max(0,TOTAL-s.applied)}
+  ];
+  track.innerHTML=segs.map(function(seg){
+    var pct=(seg.bytes/TOTAL*100).toFixed(3), on=hotMatch(seg.key,s.hot)?" hot":"";
+    var show=seg.bytes>=TOTAL*0.05;
+    return '<div class="seg '+seg.cls+on+'" style="flex:0 0 '+pct+'%" title="'+seg.label+' '+seg.num+'">'+
+      (show?'<span class="lbl">'+seg.label+'</span><span class="num">'+seg.num+'</span>':"")+"</div>";
+  }).join("");
+  explain.innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+function hotMatch(key,hot){
+  if(hot==="head")return key==="head";
+  if(hot==="snap")return key==="snap";
+  if(hot==="replay")return key==="replay";
+  return key==="free";
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();},get:function(){return index;}};
+</script>
+</body>
+</html>

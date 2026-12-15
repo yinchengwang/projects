@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>命名空间到集合再到分片的三级隔离分层图</title>
+<!-- viz: project=weaviate feature=namespaces-isolation-quota
+     source: usecases/schema/namespacing/resolver.go#QualifiedName
+     source: usecases/namespaces/require.go#RequireActive
+     source: usecases/namespaces/shard_decisions.go#ShardsShouldBeOpen
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --l1:#cfe8de;--l2:#b8dcce;--l3:#8fc9b6;--l4:#eef4f2;
+        --hot:#f3b8ac;--hot-line:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .stack{display:flex;flex-direction:column;gap:8px}
+  .layer{border:1px solid var(--line);border-radius:8px;padding:9px 12px;transition:background .18s}
+  .layer .lt{font-weight:700;font-size:12px;color:#123f39}
+  .layer .ld{font-size:10.5px;color:#5d716e;margin-top:2px}
+  .chips{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+  .chip{font-size:9.5px;border:1px solid var(--line);border-radius:5px;background:#fff;padding:3px 7px;color:#456863}
+  .layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}.layer.L4{background:var(--l4)}
+  .layer.hot{background:var(--hot);border-color:var(--hot-line)}
+  .layer.hot .lt,.layer.hot .ld{color:#7a2f20}
+  .arrow{text-align:center;color:var(--muted);font-size:11px;line-height:1}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>命名空间 → 集合 → 分片的三级隔离</h2>
+<div class="sub">橙色高亮本步重点那一层。隔离在"命名与准入"两层完成，分片层只是按已判定的状态开/关。</div>
+<div class="stack" id="stack"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：同名集合能在不同命名空间共存，是因为集合的完整身份是限定名 <code>&lt;ns&gt;:&lt;entity&gt;</code>；分片层看不到"域"这个概念，只看到状态判定结果。</div>
+
+<script>
+var LAYERS=[
+  {cls:"L1",t:"① 命名空间层（逻辑域）",d:"每个域有自己的状态与配额：active / suspended / resuming / deleting",chips:["acme: active","globex: active","suspended 域被挡"]},
+  {cls:"L2",t:"② 集合层（限定名）",d:"集合完整身份是 <ns>:<entity>，不同域的同名集合互不冲突",chips:["acme:Products","globex:Products","classCountByNamespace"]},
+  {cls:"L3",t:"③ 分片层（物理承载）",d:"分片与桶共用进程与磁盘，只按 ShardsShouldBeOpen 决定是否开着",chips:["sweep 卸载 suspended 片","resuming 才 reopen"]},
+  {cls:"L4",t:"④ 准入边界（贯穿各层）",d:"RequireActive / QualifyRefTarget / PreApplyFilter 在各操作边界拦下越权与超限",chips:["跨域引用拒绝","按域配额","状态门禁"]}
+];
+var STEPS=[
+  {title:"第一层：命名空间是逻辑域",body:"Controller 维护域表与四态状态机。一个域可以被整体暂停或恢复，而不会影响其他域——这是隔离的最上层粒度。",sym:"Controller.ChangeState · stateTransitions",hot:0},
+  {title:"第二层：集合用限定名区分",body:"QualifiedName 把域名与实体名拼成限定名，NamespaceFromQualified 反解。两个客户各自的 Products 是完全不同的集合。",sym:"QualifiedName(ns, name) = ns + ':' + name",hot:1},
+  {title:"第三层：分片共用物理资源",body:"分片与 LSMKV 桶并不按域分实例；ShardsShouldBeOpen 决定 suspended 域的片被 sweep 卸载。隔离在这里只是状态的结果，不是物理边界。",sym:"ShardsShouldBeOpen(state) → sweep 卸载",hot:2},
+  {title:"第四层：准入边界贯穿三层",body:"越权在解析与准入时就被挡下：RequireActive 查状态，QualifyRefTarget 禁止跨域引用，PreApplyFilter 按域计配额。请求到不了分片层就被拒绝。",sym:"RequireActive · QualifyRefTarget · PreApplyFilter",hot:3}
+];
+var cur=0,stack=document.getElementById("stack");
+function render(){
+  stack.innerHTML=LAYERS.map(function(l,i){
+    var hot=STEPS[cur].hot===i;
+    return (i>0?'<div class="arrow">▼</div>':"")+
+      '<div class="layer '+l.cls+(hot?" hot":"")+'"><div class="lt">'+l.t+'</div><div class="ld">'+l.d+'</div>'+
+      '<div class="chips">'+l.chips.map(function(c){return '<span class="chip">'+c+"</span>";}).join("")+"</div></div>";
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,layers:LAYERS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

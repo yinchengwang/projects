@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>逐对组合两边格子生成连接结果</title>
+<!-- viz: project=vespa feature=join
+     source: vespajlib/src/main/java/com/yahoo/tensor/functions/Join.java#joinTo
+     source: vespajlib/src/main/java/com/yahoo/tensor/functions/Join.java#joinAddresses
+     source: vespajlib/src/main/java/com/yahoo/tensor/functions/Join.java#joinSubspaces
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --a:#cfe0f2;--b:#f5dfc5;--out:#d8ecdf;--out2:#bfe0cf;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .lanes{display:grid;grid-template-columns:80px 1fr;gap:6px 8px;align-items:center}
+  .lanes .lab{font-size:10.5px;color:#5d716e;font-family:Consolas,monospace;text-align:right}
+  .strip{display:flex;gap:2px;height:38px;border:1px solid var(--line);border-radius:6px;
+         background:var(--paper);padding:3px;overflow:hidden}
+  .chip{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+        border-radius:4px;font:10px/1.3 Consolas,monospace;color:#2c4a44;transition:box-shadow .15s}
+  .chip.a{background:var(--a)}.chip.b{background:var(--b)}
+  .chip.out{background:var(--out)}.chip.out.filled{background:var(--out2);font-weight:700}
+  .chip.hot{box-shadow:inset 0 0 0 2px var(--hot-line);color:#7a3224}
+  .chip .addr{font-size:8px;color:#7b8f8b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>tensor(x[2]):[1,2] × tensor(y[3]):[10,20,30] —— 逐对组合</h2>
+<div class="sub">橙色标出这一步参与配对的两个源格与写入的结果格。结果 2×3=6 格，是两边格数之积不是之和。</div>
+
+<div class="lanes">
+  <div class="lab">a (x[2])</div><div class="strip" id="la"></div>
+  <div class="lab">b (y[3])</div><div class="strip" id="lb"></div>
+  <div class="lab">结果 (x,y)</div><div class="strip" id="lo"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  每对格子先由 <code>joinAddresses</code> 把 a 的标签搬到结果下标 0、b 的搬到下标 1，再用 combinator 合成值。
+  共同维度冲突时返回 null 跳过——这里 x 与 y 不同名，互不冲突，所以六对全部成立。
+</div>
+
+<script>
+var A = [1,2], B = [10,20,30];
+var PAIRS = [];
+for (var i=0;i<A.length;i++) for (var j=0;j<B.length;j++) PAIRS.push({a:i,b:j,out:i*B.length+j,val:A[i]*B[j]});
+var STEPS = [
+  { title:"起点：两个一维张量", body:"a 有 x[2] 两格，b 有 y[3] 三格。维度名不同，TypeResolver.join 的结果维度是并集 x[2],y[3]，joinedSize 给 x=2、y=3，结果共 6 格。", hot:null, upto:-1 },
+  { title:"第 1 对：(x=0,y=0) → 10", body:"joinAddresses 把 a 的标签 0 写到结果第 0 位、b 的标签 0 写到第 1 位，得地址 (0,0)。combinator 算 1×10=10，写进结果格 0。", hot:{a:0,b:0,out:0}, upto:0 },
+  { title:"第 2 对：(x=0,y=1) → 20", body:"a 还是第一格，b 推进到第二格。外层 a 子空间不变、内层 b 的 SubspaceIterator 继续走，写结果格 1。", hot:{a:0,b:1,out:1}, upto:1 },
+  { title:"第 3 对：(x=0,y=2) → 30", body:"b 的第三格。至此 a 的第一格与 b 的三格各配一次，result[0..2]=10,20,30。按标准顺序 y 先增，所以这三格相邻。", hot:{a:0,b:2,out:2}, upto:2 },
+  { title:"第 4 对：(x=1,y=0) → 20", body:"a 推进到第二格，b 回到第一格。joinTo 的外层 subspaceIterator 换到 x=1 子空间，内层 b 从头遍历。", hot:{a:1,b:0,out:3}, upto:3 },
+  { title:"收尾：六格全部物化", body:"剩下 (1,1)=40、(1,2)=60。builder.build() 返回 IndexedDoubleTensor，结果按标准顺序 y 先增排列为 10,20,30,20,40,60。若把 b 的维度名写成 x，结果会从 6 格骤降到 2 格。", hot:null, upto:5 }
+];
+
+var cur = 0;
+function renderStrip(el, vals, cls, hotIdx, filledFrom) {
+  el.innerHTML = vals.map(function (v, i) {
+    var filled = filledFrom !== undefined && i <= filledFrom;
+    var c = cls + (filled && cls === "out" ? " filled" : "") + (hotIdx === i ? " hot" : "");
+    var label = cls === "out" ? (filled ? v : "·") : v;
+    var addr = cls === "out" ? ' <span class="addr">(' + Math.floor(i/3) + ',' + (i%3) + ')</span>' : '';
+    return '<div class="chip ' + c + '" title="下标 ' + i + '">' + label + addr + '</div>';
+  }).join("");
+}
+
+function render() {
+  var s = STEPS[cur];
+  var outs = PAIRS.map(function (p){ return p.val; });
+  renderStrip(document.getElementById("la"), A, "a", s.hot ? s.hot.a : null, undefined);
+  renderStrip(document.getElementById("lb"), B, "b", s.hot ? s.hot.b : null, undefined);
+  renderStrip(document.getElementById("lo"), outs, "out", s.hot ? s.hot.out : null, s.upto);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    '<div class="sym">joinAddresses → combinator.applyAsDouble → builder.cell</div>';
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+  document.getElementById("dots").innerHTML = STEPS.map(function(_,i){
+    return '<div class="dot ' + (i<cur?'done':i===cur?'cur':'') + '" data-go="' + i + '"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto(){ if(timer){clearInterval(timer);timer=null;} document.getElementById("auto").textContent="自动播放"; }
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();cur=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;} if(cur>=STEPS.length-1){cur=0;render();}
+  this.textContent="暂停"; timer=setInterval(function(){if(cur>=STEPS.length-1){stopAuto();return;}cur++;render();},1600);
+});
+document.getElementById("dots").addEventListener("click",function(e){
+  var g=e.target.dataset.go; if(g===undefined)return; stopAuto(); cur=parseInt(g,10); render();
+});
+render();
+window.__viz = { pairs: PAIRS, steps: STEPS, go:function(i){cur=i;render();} };
+</script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>维度乘积决定格子数与存储占用</title>
+<!-- viz: project=vespa feature=indexed-tensor
+     source: vespajlib/src/main/java/com/yahoo/tensor/DimensionSizes.java#totalSize
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --used:#8fc9b6;--used2:#bfe0cf;--waste:#f2d9b0;--hot-line:#d98b3f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  select:hover,button:hover{border-color:#bfe4d7}
+  .track{position:relative;height:80px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);
+         display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .18s ease;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.used{background:var(--used2)}
+  .seg.waste{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 6px,#f3e2bd 6px,#f3e2bd 12px)}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.used{background:var(--used)}.sw.waste{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>格子数 = 各维长度之积 —— 稀疏数据填满都是浪费</h2>
+<div class="sub">条带代表分配的全部格子。绿色是真正写了非零值的格子，橙色斜纹是被维度乘积逼出来、却只存了零的格子。</div>
+
+<div class="toolbar">
+  <label for="dims">维度规模</label>
+  <select id="dims">
+    <option value="2,3">x[2] × y[3] = 6</option>
+    <option value="10,10">x[10] × y[10] = 100</option>
+    <option value="100,100">x[100] × y[100] = 10,000</option>
+    <option value="1000,768">x[1000] × y[768] = 768,000</option>
+  </select>
+  <label for="nonzero">非零格数</label>
+  <select id="nonzero">
+    <option value="2">2 格</option>
+    <option value="10">10 格</option>
+    <option value="100">100 格</option>
+  </select>
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="track" id="track"></div>
+<div class="axis"><span>下标 0</span><span id="mid"></span><span id="end"></span></div>
+
+<div class="stats" id="stats"></div>
+
+<div class="legend">
+  <span><i class="sw used"></i>非零格（真正有信息）</span>
+  <span><i class="sw waste"></i>零格（维度乘积逼出来）</span>
+</div>
+
+<div class="note">
+  <b>判据</b>：double 每格 8 字节、float 每格 4 字节；占用 = totalSize × 元素宽度。
+  <code>DimensionSizes.totalSize</code> 是所有维度长度相乘，不是相加。维度長一涨，格子数按乘积爆；
+  少量非零值塞进巨大稠密张量，读起来快但空间全浪费——该换 mapped 标签的稀疏张量。
+</div>
+
+<script>
+var BYTES = 4; // tensor<float>
+var state = { dims: [2,3], nonzero: 2 };
+var track = document.getElementById("track");
+var stats = document.getElementById("stats");
+
+function fmt(n) { return n.toLocaleString("zh-CN"); }
+
+function render() {
+  var total = state.dims[0] * state.dims[1];
+  var nz = Math.min(state.nonzero, total);
+  var waste = total - nz;
+  var nzPct = nz / total * 100;
+  var wastePct = waste / total * 100;
+
+  document.getElementById("end").textContent = "下标 " + fmt(total-1);
+  document.getElementById("mid").textContent = "";
+
+  track.innerHTML =
+    '<div class="seg used" style="flex:0 0 ' + nzPct.toFixed(4) + '%">' +
+      (nzPct >= 6 ? '<span class="lbl">非零</span><span class="num">' + fmt(nz) + ' 格</span>' : '') + '</div>' +
+    '<div class="seg waste" style="flex:0 0 ' + wastePct.toFixed(4) + '%">' +
+      (wastePct >= 6 ? '<span class="lbl">零格</span><span class="num">' + fmt(waste) + ' 格</span>' : '') + '</div>';
+
+  var bytes = total * BYTES;
+  var density = nz / total * 100;
+  stats.innerHTML =
+    '<div class="stat"><b>' + fmt(total) + '</b><span>格子数（维度乘积）</span></div>' +
+    '<div class="stat"><b>' + fmt(bytes / 1024 / 1024 >= 1 ? (bytes/1024/1024).toFixed(1)+' MB' : bytes >= 1024 ? (bytes/1024).toFixed(1)+' KB' : bytes+' B') + '</b><span>float 占用</span></div>' +
+    '<div class="stat warn"><b>' + density.toFixed(2) + '%</b><span>非零密度</span></div>' +
+    '<div class="stat warn"><b>' + fmt(waste) + '</b><span>浪费的零格</span></div>' +
+    '<div class="stat"><b>' + fmt(state.dims[0]) + '×' + fmt(state.dims[1]) + '</b><span>维度形状</span></div>';
+}
+
+document.getElementById("dims").addEventListener("change", function (e) {
+  var p = e.target.value.split(",").map(Number); state.dims = p; render();
+});
+document.getElementById("nonzero").addEventListener("change", function (e) {
+  state.nonzero = parseInt(e.target.value, 10); render();
+});
+document.getElementById("reset").addEventListener("click", function () {
+  state = { dims: [2,3], nonzero: 2 };
+  document.getElementById("dims").value = "2,3";
+  document.getElementById("nonzero").value = "2";
+  render();
+});
+
+render();
+window.__viz = { state: state, bytesPerCell: BYTES };
+</script>
+</body>
+</html>

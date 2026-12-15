@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按地址逐格读写稠密数组</title>
+<!-- viz: project=vespa feature=indexed-tensor
+     source: vespajlib/src/main/java/com/yahoo/tensor/IndexedTensor.java#toValueIndex
+     source: vespajlib/src/main/java/com/yahoo/tensor/IndexedDoubleTensor.java#cell
+     source: vespajlib/src/main/java/com/yahoo/tensor/IndexedTensor.java#get
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#d7ecdf;--cell2:#bfe0cf;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;
+    --ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;height:60px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       border-right:1px solid #b8ccc6;font:10px/1.4 Consolas,monospace;color:#2c4a44;
+       transition:background .18s}
+  .seg:last-child{border-right:0}
+  .seg .idx{color:#7b8f8b;font-size:9px}
+  .seg .val{font-size:12px;font-weight:600;margin-top:3px}
+  .seg.c0,.seg.c2,.seg.c4{background:var(--cell)}
+  .seg.c1,.seg.c3,.seg.c5{background:var(--cell2)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#7a3224}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>tensor&lt;float&gt;(x[2],y[3]) —— 写入与读取每步只动一格</h2>
+<div class="sub">橙色标出这一步动到的数组下标。每格先按地址算下标，再读写那一格，其余格子绝不重排。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>步长</b>：x=3、y=1，下标 = x×3 + y。<b>写入</b>走 <code>BoundDoubleBuilder.cell</code>，<b>读取</b>走
+  <code>get(TensorAddress)</code> → <code>toValueIndex</code> → <code>get(long)</code>，两边共用同一套步长表。
+</div>
+
+<script>
+var BASE = [1,2,3,4,5,6];
+var STEPS = [
+  { title:"起点：一块 6 格的连续数组", body:"Builder.of(type) 见 x[2]、y[3] 都定长，分配 double[6]。维度名与长度不进数组——它们在 TensorType 与 DimensionSizes 里。此时格子还是待写的初值。", sym:"BoundBuilder.dimensionSizesOf(type) → new double[6]", hot:null, vals:null },
+  { title:"第 1 步：写 (0,0) → 下标 0", body:"cell(1.0, 0, 0) 把坐标交给 toValueIndex：0×3 + 0×1 = 0。一次数组存 values[0]=1.0，不动其他格、不重排整列。", sym:"values[(int)toValueIndex(indexes, sizes)] = value", hot:0, vals:{0:1.0} },
+  { title:"第 2 步：写 (1,2) → 下标 5", body:"cell(6.0, 1, 2)：1×3 + 2×1 = 5，写 values[5]=6.0。中间下标 1..4 一格没碰，稀疏填入也不付搬移代价。", sym:"toValueIndex → 1×3+2×1 = 5", hot:5, vals:{5:6.0} },
+  { title:"第 3 步：build 后 builder 作废", body:"build() 造出 IndexedDoubleTensor，随后 builder 的 values 置 null。写入通道关闭，张量里的这块数组从此只读——不会再有人在背后改它。", sym:"values = null; return new IndexedDoubleTensor(type, sizes(), values)", hot:null, vals:null },
+  { title:"第 4 步：按地址读 (1,2)", body:"get(TensorAddress.of(1,2)) 先把标签折成下标：toValueIndex 逐位 numericLabel 累加步长，得 5；再调 get(5) 读数组，返回 6.0。负标签会返回 0.0，越界被捕获同样返回 0.0。", sym:"get(TensorAddress) → toValueIndex → get(long)", hot:5, vals:null },
+  { title:"第 5 步：宽容读缺失标签", body:"若地址里给的是字符串标签，numericLabel 返回负数，代码 `if (index < 0) return 0.0` 直接兜底。严格读是另一个入口 get(long...)，越界当场抛异常。", sym:"if (index < 0) return 0.0; // Non-numeric labels", hot:null, vals:null },
+  { title:"第 6 步：valueIterator 顺序扫一遍", body:"valueIterator 持 Indexes 按标准顺序推进：y 先增。0..5 依次读出 1..6。最右维度的值相邻，内积与逐元素相加都按这条连续路径走。", sym:"Indexes.next() → 最右维先增，进位到左邻", hot:2, vals:null }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function valuesAt(upTo) {
+  var vals = BASE.slice();
+  for (var i = 0; i <= upTo; i++) {
+    var v = STEPS[i].vals;
+    if (v) for (var k in v) vals[parseInt(k,10)] = v[k];
+  }
+  return vals;
+}
+
+function render() {
+  var s = STEPS[index];
+  var vals = valuesAt(index);
+  track.innerHTML = vals.map(function (v, i) {
+    return '<div class="seg c' + (i % 2) + (s.hot === i ? ' hot' : '') + '">' +
+           '<span class="idx">[' + i + ']</span><span class="val">' + v.toFixed(1) + '</span></div>';
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + '</div>' +
+    '<div class="body">' + s.body + '</div>' +
+    '<div class="sym">' + s.sym + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i < index ? 'done' : i === index ? 'cur' : '') +
+           '" data-go="' + i + '" title="第 ' + (i+1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("auto").textContent = "自动播放"; }
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length-1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length-1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length-1) { stopAuto(); return; } index++; render(); }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go; if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

@@ -136,6 +136,10 @@ refs:
 
 - **v2 新增**：[`f53-raft-meta-consensus.md`](f53-raft-meta-consensus.md) —— 集群元数据 Raft：ApplyRequest 提交链、FSM 确定性重放、版本屏障与 leader 宕机收敛
 
+- **v2 新增**：[`f54-cluster-store-local-broadcast.md`](f54-cluster-store-local-broadcast.md) —— 集群 Store：本地水位、schemaOnly 重放、追平重建 DB 与广播同步
+
+- **v2 新增**：[`f55-node-discovery-health.md`](f55-node-discovery-health.md) —— 节点发现与健康：memberlist gossip、磁盘 push/pull、就绪合取门与故障摘除
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

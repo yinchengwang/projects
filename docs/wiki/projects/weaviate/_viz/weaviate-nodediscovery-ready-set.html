@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>活跃成员集合与就绪存储候选此刻包含的节点状态图</title>
+<!-- viz: project=weaviate feature=node-discovery-health
+     source: usecases/cluster/state.go#AllNames
+     source: usecases/cluster/state.go#StorageCandidates
+     source: usecases/cluster/delegate.go#sortCandidates
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--hot:#f8dfd7;--hot-line:#d0604f;
+        --ok:#d8ecdf;--ok-line:#4f9d78;--free:#eef4f2;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .stage{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px}
+  .row{display:flex;gap:8px;margin:6px 0;flex-wrap:wrap}
+  .chip{border:1px solid var(--cell-line);border-radius:6px;background:#fff;padding:6px 9px;font-size:10.5px;min-width:96px}
+  .chip .t{font-weight:700;color:#2c4a44}
+  .chip .d{font-size:9px;color:#7d8f8b}
+  .chip.in{background:var(--ok);border-color:var(--ok-line)}
+  .chip.out{background:var(--hot);border-color:var(--hot-line);color:#8a3a28}
+  .chip.out .t,.chip.out .d{color:#8a3a28}
+  .chip.dim{opacity:.45}
+  .lbl{font-size:10.5px;color:#5d716e;font-weight:700;margin-top:8px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>活跃成员集合与就绪存储候选</h2>
+<div class="sub">绿色 = 在集合内，橙红 = 被摘除，灰色 = 非存储节点。路由与放置只在"就绪候选"这一行里挑。</div>
+
+<div class="stage">
+  <div class="lbl">memberlist 活跃成员（AllNames）</div><div class="row" id="members"></div>
+  <div class="lbl">存储候选（StorageCandidates，按可用空间粗排）</div><div class="row" id="candidates"></div>
+  <div class="lbl">就绪声明（nodeReady）</div><div class="row" id="ready"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：摘除节点同时影响三行——活跃成员、存储候选、就绪声明。不存在"已经摘除但还在候选里"的中间态。</div>
+
+<script>
+var NODES=[
+  {id:"node-1",free:"120G",nonStore:false},
+  {id:"node-2",free:"98G",nonStore:false},
+  {id:"node-3",free:"80G",nonStore:false},
+  {id:"node-4",free:"—",nonStore:false},
+  {id:"coord",free:"—",nonStore:true}
+];
+var STEPS=[
+  {title:"稳态：五节点集群",body:"memberlist 看到四个存储节点与一个非存储协调节点；StorageCandidates 排除协调节点后按可用空间粗排；健康分为 0，nodeReady 为真。",sym:"AllNames() · StorageCandidates() · nodeReady(state)",member:["node-1","node-2","node-3","node-4","coord"],cand:["node-1","node-2","node-3","node-4"],ready:true},
+  {title:"node-4 失联但仍在视图",body:"心跳停止后进入 suspect，但还没摘除：node-4 仍在活跃成员与候选列表。这是故障感知的延迟窗口，健康分可能仍为 0。",sym:"suspect 状态 · ClusterHealthScore 可能仍为 0",member:["node-1","node-2","node-3","node-4","coord"],cand:["node-1","node-2","node-3","node-4"],ready:true},
+  {title:"判 dead 并回收",body:"超过怀疑时限与回收时间后触发 NotifyLeave，view.remove 与 d.delete 把 node-4 从成员视图与磁盘缓存清掉；健康分抬升，nodeReady 转 false。",sym:"events.NotifyLeave → view.remove + d.delete",member:["node-1","node-2","node-3","coord"],cand:["node-1","node-2","node-3"],ready:false},
+  {title:"路由只在就绪集合里挑",body:"即便恢复了 nodeReady，新分片的放置也只从三个候选节点里选；已经摘除的 node-4 不再出现在任何一行，路由自然绕开它。",sym:"StorageCandidates → ns.PlacementNodes(candidates, rf)",member:["node-1","node-2","node-3","coord"],cand:["node-1","node-2","node-3"],ready:true}
+];
+var cur=0;
+function chip(n,state){
+  var cls=state==="in"?"chip in":state==="out"?"chip out":"chip dim";
+  var desc=n.nonStore?"非存储节点":("可用 "+n.free);
+  return '<div class="'+cls+'"><div class="t">'+n.id+'</div><div class="d">'+desc+"</div></div>";
+}
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("members").innerHTML=NODES.map(function(n){
+    return chip(n,s.member.indexOf(n.id)>=0?"in":"out");
+  }).join("");
+  document.getElementById("candidates").innerHTML=NODES.map(function(n){
+    if(n.nonStore)return chip(n,"dim");
+    return chip(n,s.cand.indexOf(n.id)>=0?"in":"out");
+  }).join("");
+  document.getElementById("ready").innerHTML='<div class="chip '+(s.ready?"in":"out")+'"><div class="t">'+
+    (s.ready?"nodeReady = true":"nodeReady = false")+'</div><div class="d">ClusterService.Ready && score==0 && 模块可用</div></div>';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,nodes:NODES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

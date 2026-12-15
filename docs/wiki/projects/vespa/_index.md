@@ -150,6 +150,10 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f54-tensor-address.md`](f54-tensor-address.md) —— TensorAddress 的稠密下标换算、部分地址圈子空间与地址粒度差异
 
+- **v2 新增**：[`f55-indexed-tensor.md`](f55-indexed-tensor.md) —— IndexedTensor 的行优先格子数组、地址折下标原地读写与稠密/稀疏取舍
+
+- **v2 新增**：[`f56-join.md`](f56-join.md) —— Join 的五路算法分派、共同维度标签对齐、独有维度展开与结果规模乘积
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

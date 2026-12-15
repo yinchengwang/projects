@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各命名空间授权状态与集合配额的对照矩阵格</title>
+<!-- viz: project=weaviate feature=namespaces-isolation-quota
+     source: usecases/namespaces/controller.go#stateTransitions
+     source: cluster/schema/manager.go#PreApplyFilter
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --cell:#eef4f2;--cell-line:#c9dcd6;--ok:#d8ecdf;--ok-line:#4f9d78;
+        --warn:#f8dfd7;--warn-line:#d0604f;--hot:#f3b8ac;--hot-line:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;width:100%;font-size:10.5px;background:#fff}
+  th,td{border:1px solid var(--cell-line);padding:7px 8px;text-align:center}
+  th{background:#f4f8f7;color:#4d6560;font-weight:700}
+  td.ns{text-align:left;font-weight:600;color:#2c4a44}
+  td.ok{background:var(--ok);color:#215c42;font-weight:700}
+  td.warn{background:var(--warn);color:#8a3a28;font-weight:700}
+  td.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#7a2f20;font-weight:700}
+  td.dim{color:#9aa8a5}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>各命名空间授权状态与集合配额</h2>
+<div class="sub">一行一个域，状态、授权与配额各占一列。橙色高亮本步说明的那一格——一域超限只拒本域，别的行不受影响。</div>
+<table id="grid"></table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点</b>：配额按 <code>NamespaceFromQualified(req.Class)</code> 取本域计数；<code>RequireActive</code> 决定授权放行。两者叠加，但彼此独立。</div>
+
+<script>
+var HEAD=["命名空间","状态","查询授权","集合数 / 上限","建集合结果"];
+var ROWS=[
+  {ns:"acme",state:"active",auth:"放行",used:"18 / 20",result:"允许"},
+  {ns:"globex",state:"active",auth:"放行",used:"5 / 20",result:"允许"},
+  {ns:"beta",state:"suspended",auth:"拒绝",used:"7 / 20",result:"状态拒绝"},
+  {ns:"legacy",state:"deleting",auth:"拒绝",used:"0 / 20",result:"终态"}
+];
+var STEPS=[
+  {title:"稳态：各域独立计数",body:"acme 已用 18/20，globex 只用 5/20。PreApplyFilter 按各自域名取 classCountByNamespace，互不相读。此时两域都还能建集合。",sym:"CollectionsCount(NamespaceFromQualified(cls))",hot:[0,4]},
+  {title:"acme 超限，globex 不受影响",body:"acme 建到第 20 个后再建就返回 LimitExceededError；globex 仍只有 5/20，继续建集合照常放行。这就是'一域限流不影响另一域'。",sym:"NewLimitExceededError(LimitCollections, 20)",hot:[0,4]},
+  {title:"暂停域在准入层就被挡",body:"beta 处于 suspended，RequireActive 返回 ErrNamespaceSuspended：不管它的配额还剩多少，请求都到不了计数逻辑，更到不了分片。",sym:"RequireActive → stateError(suspended)",hot:[2,4]}
+];
+var cur=0,grid=document.getElementById("grid");
+function cell(row,i,hot){
+  var v=[row.ns,row.state,row.auth,row.used,row.result][i];
+  var cls="";
+  if(i===1&&(row.state==="suspended"||row.state==="deleting"))cls="warn";
+  if(i===3&&row.used.startsWith("18"))cls="warn";
+  if(i===4&&row.result!=="允许")cls="warn";
+  if(hot)cls="hot";
+  return '<td class="'+(i===0?"ns ":cls)+'">'+v+"</td>";
+}
+function render(){
+  var hot=STEPS[cur].hot;
+  grid.innerHTML="<tr>"+HEAD.map(function(h){return "<th>"+h+"</th>";}).join("")+"</tr>"+
+    ROWS.map(function(row,ri){
+      return "<tr>"+[0,1,2,3,4].map(function(ci){return cell(row,ci,hot.indexOf(ci)>=0&&ri===0);}).join("")+"</tr>";
+    }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,rows:ROWS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
