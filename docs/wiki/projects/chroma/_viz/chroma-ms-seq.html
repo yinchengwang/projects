@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>MaxScore 跨组件时序</title>
+<!-- viz: project=chroma feature=maxscore-sparse-pruning
+     source: rust/index/src/sparse/maxscore.rs#query
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.life{stroke:#c8d4d1;stroke-width:1;stroke-dasharray:4 4}.head{fill:#eef6f3;stroke:#7fb9a6;stroke-width:1.2}
+.msg{stroke:#9ab8b1;stroke-width:1.4;fill:none}.msg.hot{stroke:var(--hot);stroke-width:2.4}
+.msg-lab{font-size:9.5px;fill:#3c5250;font-family:Consolas,monospace}
+.actor{font-size:10px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>一个窗口内 directory、游标、累加器、堆的往返</h2><div class="sub">红色箭头是第 cur 步高亮的调用；虚线是各组件的生命周期。</div>
+<svg id="cg" viewBox="0 0 720 400"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var A=[{id:"bf",x:70,t:"BlockfileReader"},{id:"dir",x:200,t:"Directory"},{id:"cur",x:330,t:"PostingCursor"},{id:"acc",x:460,t:"accum+bitmap"},{id:"heap",x:600,t:"TopKHeap"}];
+var M=[
+ {f:"bf",t:"dir",y:70,lab:"load directory"},
+ {f:"dir",t:"cur",y:110,lab:"max_offsets/weights"},
+ {f:"cur",t:"cur",y:150,lab:"window_upper_bound"},
+ {f:"cur",t:"acc",y:195,lab:"drain_essential"},
+ {f:"acc",t:"heap",y:245,lab:"push candidates"},
+ {f:"acc",t:"acc",y:295,lab:"zero touched slots"}
+];
+var S=[
+ {t:"Batch 1: 读目录",b:"BlockfileReader 加载 directory 块，解析出每维的 max_offsets / max_weights 与 dim_max_weight，交给查询用来建 term 元数据。",s:"load_blocks_for_prefixes(dir_prefixes)",hot:[0]},
+ {t:"建游标",b:"每个 term 依据块数决定 View 还是 Lazy 游标，带上目录里的上界数组；cursor.advance(0, mask) 定位首条。",s:"PostingCursor::open / open_lazy",hot:[1]},
+ {t:"每窗重算上界",b:"cursor 用 window_upper_bound(start,end) 在目录上二分定位重叠块，取块最大权重乘查询权重，回写给 query 做分区。",s:"window_score = qw * window_upper_bound(..)",hot:[2]},
+ {t:"Phase 1 灌累加器",b:"essential term 的 drain_essential 把窗口内 posting 写进 accum[doc-start] 并置位 bitmap；这是 cursor 到累加器的单向数据流。",s:"accum[i] += qw * value; bitmap |= 1<<i",hot:[3]},
+ {t:"Phase 2/3：候选入堆并清零",b:"从位图抽候选、按剩余预算裁剪后入堆，threshold 更新；最后按位图把累加器里碰过的槽位清零，进入下一窗。",s:"heap.push(score,doc) -> threshold; selective reset",hot:[4,5]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function ax(id){return A.filter(function(a){return a.id===id;})[0].x;}
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=S[cur],hot={};(s.hot||[]).forEach(function(i){hot[i]=true;});
+ A.forEach(function(a){svg.appendChild(el("line",{x1:a.x,y1:40,x2:a.x,y2:340,"class":"life"}));svg.appendChild(el("rect",{x:a.x-52,y:14,width:104,height:24,rx:5,"class":"head"}));svg.appendChild(el("text",{x:a.x,y:30,"class":"actor"},a.t));});
+ M.forEach(function(m,i){var x1=ax(m.f),x2=ax(m.t),cls="msg"+(hot[i]?" hot":"");if(m.f===m.t){svg.appendChild(el("path",{d:"M "+x1+" "+m.y+" h 24 v -12 h -24","class":cls}));}else{svg.appendChild(el("line",{x1:x1,y1:m.y,x2:x2,y2:m.y,"class":cls}));}svg.appendChild(el("text",{x:(x1+x2)/2-(m.f===m.t?12:0),y:m.y-5,"class":"msg-lab"},m.lab));});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=S.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===S.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});document.getElementById("next").addEventListener("click",function(){if(cur<S.length-1){cur++;render();}});document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={actors:A,msgs:M,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

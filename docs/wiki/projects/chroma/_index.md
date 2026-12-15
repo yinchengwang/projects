@@ -120,6 +120,12 @@ refs:
 
 - **v2 新增**：[`f40-single-vs-multi-bit-quantization.md`](f40-single-vs-multi-bit-quantization.md) —— 单比特存残差符号位（16B 头含 signed_sum、Hamming 位运算打分），四比特存八档网格码（12B 头、射线搜索、解包点积），两者共用 rabitq_distance_* 距离还原；位数是空间与召回最直接的旋钮
 
+- **v2 新增**：[`f41-spann-fast-writer.md`](f41-spann-fast-writer.md) —— FastSpannIndexWriter 把中心与 posting list 暂存在 DashMap，add 只改内存，commit 一次性顺序写 blockfile；RNG 剪枝将一条向量限写到最多 8 个中心
+
+- **v2 新增**：[`f42-sparse-index-writer.md`](f42-sparse-index-writer.md) —— SparseIndexWriter 把稀疏向量按维度攒进两层 delta，commit 写 offset-value 与 max 两个 blockfile；查询只为零非维度建游标并用块上界跳过不可能进前 k 的文档
+
+- **v2 新增**：[`f43-maxscore-sparse-pruning.md`](f43-maxscore-sparse-pruning.md) —— MaxScore 按 4096 文档窗口重算每维块上界，前缀和把词切为 essential/non-essential，用位图累计候选并按剩余预算 filter_competitive 剪掉进不了前 k 的文档
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

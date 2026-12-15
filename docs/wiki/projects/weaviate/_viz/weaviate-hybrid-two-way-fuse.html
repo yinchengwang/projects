@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两路检索融合关系图</title>
+<!-- viz: project=weaviate feature=hybrid-alpha-fusion
+     source: usecases/traverser/explorer_hybrid.go#Hybrid
+     source: usecases/traverser/hybrid/hybrid_fusion.go#FusionRelativeScore
+     kind: graph-relate
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--sparse:#f0d9a8;--dense:#bcdcf0;--fuse:#d8efe4;--hot:#146b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{width:100%;height:auto;display:block}.n rect{fill:#eef4f2;stroke:#a8c8bd;stroke-width:1.4}.n text{font-size:11px;fill:#17463b}
+.n.sparse rect{fill:var(--sparse);stroke:#c9a86c}.n.dense rect{fill:var(--dense);stroke:#8ab4cf}.n.fuse rect{fill:var(--fuse);stroke:#7fb79f}
+.n.cur rect{stroke:var(--hot);stroke-width:2.8;filter:drop-shadow(0 0 3px #9fd8c5)}
+.e{fill:none;stroke:#9ab8b0;stroke-width:1.4}.e.hot{stroke:var(--hot);stroke-width:2.6}.el{font:9.5px Consolas,monospace;fill:#5b716b}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.exp{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}.exp b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>BM25 与向量两路：union 后再融合</h2>
+<div class="sub">两路各自召回、各自打分，按 docID 汇入同一个融合池。点“下一步”看每一步的数据流。</div>
+<svg id="s" viewBox="0 0 720 350"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button></div>
+<div class="exp" id="ex"></div>
+<script>
+var ND=[
+ {id:"q",k:"",x:290,y:12,w:140,h:34,t:"hybrid 查询 + alpha"},
+ {id:"sp",k:"sparse",x:30,y:96,w:190,h:60,t:"sparseSearch (BM25)\n权重 1-alpha"},
+ {id:"dn",k:"dense",x:500,y:96,w:190,h:60,t:"denseSearch (近邻)\n权重 alpha"},
+ {id:"fs",k:"fuse",x:265,y:206,w:190,h:52,t:"performFusion 融合池"},
+ {id:"out",k:"fuse",x:265,y:300,w:190,h:38,t:"autocut/MMR → 结果页"}
+];
+var ED=[{f:"q",t:"sp",l:"Query → bm25"},{f:"q",t:"dn",l:"Query → 向量化"},{f:"sp",t:"fs",l:"keyword,bm25"},{f:"dn",t:"fs",l:"vector,hybridVector"},{f:"fs",t:"out",l:""}];
+var ST=[
+ {n:"q",h:"入口",b:"Explorer.Hybrid 收到 query 与 alpha，校验向量输入互斥，计算两路取数深度（offset+limit 或 MMR 深度）。",s:"resultsCount = alpha==0||1 ? 1 : 2"},
+ {n:"sp",h:"关键词路",b:"sparseSearch 把 Query 包成 KeywordRanking{Type:bm25}，走 SparseObjectSearch，SecondarySortValue 存 BM25 分数。alpha<1 时才跑。",s:"weights[last] = 1 - alpha"},
+ {n:"dn",h:"向量路",b:"denseSearch 把 query 经模块向量化（或用给定向量）后走近邻索引，SecondarySortValue 存 1-Dist。alpha>0 时才跑。",s:"weights[0] = alpha"},
+ {n:"fs",h:"融合",b:"performFusion 把两路按 docID 汇入同一个 map：FusionRelativeScore 各路归一后乘权重、同 ID 分数相加；FusionRanked 用 weight/(rank+60)。",s:"FusionRelativeScore(weights, results, names, true)"},
+ {n:"out",h:"结果收尾",b:"融合后 autocut 先裁到单调相关段，SelectionFn(MMR) 做多样性，postProc 按 offset/limit 裁出最终页；explainScore 全程记录每路贡献。",s:"HybridCombiner(...)"}
+];
+function el(t,a,x){var e=document.createElementNS("http://www.w3.org/2000/svg",t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<ND.length;i++)if(ND[i].id===id)return ND[i]}
+function edge(a,b){var p={x:a.x+a.w/2,y:a.y+a.h},q={x:b.x+b.w/2,y:b.y};return"M"+p.x+","+p.y+" L"+q.x+","+q.y}
+var sv=document.getElementById("s"),cur=0;
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);var hot=ST[cur].n;
+ ED.forEach(function(e){var a=nd(e.f),b=nd(e.t),h=(e.f===hot||e.t===hot);sv.appendChild(el("path",{d:edge(a,b),"class":"e"+(h?" hot":"")}));if(e.l){sv.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h+b.y)/2-5,"class":"el","text-anchor":"middle"},e.l))}});
+ ND.forEach(function(n){var lines=n.t.split("\n"),g=el("g",{"class":"n "+n.k+(n.id===hot?" cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));lines.forEach(function(l,i){g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3+(i-(lines.length-1)/2)*14,"text-anchor":"middle"},l))});sv.appendChild(g)});
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};document.getElementById("rs").onclick=function(){cur=0;draw()};draw();
+window.__viz={nodes:ND,edges:ED,steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>

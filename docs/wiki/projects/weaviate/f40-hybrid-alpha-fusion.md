@@ -8,9 +8,9 @@ refs:
   - path: usecases/traverser/explorer_hybrid.go
     symbols: [Hybrid, sparseSearch, denseSearch, nearTextSubSearch, searchForTargets]
   - path: usecases/traverser/hybrid/searcher.go
-    symbols: [Search, Params, sparseSearchFunc, denseSearchFunc, postProcFunc, processSparseSearch, processDenseSearch, performFusion, performAutocut]
+    symbols: [Search, Params, sparseSearchFunc, denseSearchFunc, postProcFunc, processSparseSearch, processDenseSearch, performFusion, performAutocut, toSearchResults]
   - path: usecases/traverser/hybrid/hybrid_fusion.go
-    symbols: [FusionRanked, FusionRelativeScore, toSearchResults]
+    symbols: [FusionRanked, FusionRelativeScore]
   - path: adapters/handlers/graphql/local/common_filters/hybrid.go
     symbols: [DefaultAlpha, HybridRankedFusion, HybridRelativeScoreFusion, HybridFusionDefault]
   - path: entities/searchparams/retrieval.go
@@ -80,6 +80,14 @@ refs:
 
 `WithDistance` 打开时，dense 路按距离升序扫结果，把 `Dist <= Distance` 的 ID 收进 `belowCutoffSet`，并在第一个超限处截断向量结果（`res = res[:maxFound+1]`）。融合前，sparse 路的结果被过滤成「只保留 ID 在 belowCutoffSet 里的那部分」——即 BM25 候选必须同时满足「离查询向量足够近」才留下。这是一处跨路的条件联动，让混合搜索支持「关键词相关且语义不超过阈值」的语义。
 
+### `search.Result` 的融合相关字段逐一
+
+`entities/search/result.go` 的 `Result` 有二十来个字段，融合真正依赖的只有五个。`ID`（`strfmt.UUID`）是跨路去重的键，`FusionRanked` 与 `FusionRelativeScore` 都用 `map[docID]*search.Result` 累加同 ID 的贡献；`DocID`（`*uint64`）是内部文档号，融合函数明确要求它非空，否则 `panic("doc id is nil")`；`Score`（`float32`）在融合前是各路原分，融合后被覆盖成合并分；`SecondarySortValue`（`float32`）是融合用的统一量纲——sparse 路存 BM25 分数、dense 路存 `1 - Dist`；`ExplainScore`（`string`）逐路追加贡献说明。其余字段（`Vector`、`Vectors`、`Certainty`、`Dims` 等）随对象一起搬运，融合本身不读它们。这个字段划分解释了为什么两路结果必须先转成 `search.Result` 才能进融合：sparse 路的对象带分数、dense 路的对象带距离，只有统一到同一结构、同一 `SecondarySortValue` 语义，融合公式才能一视同仁地处理两路。
+
+### 两路结果为何用 `[]*search.Result` 而不是值切片
+
+`results [][]*search.Result` 的外层按路索引、内层是指针切片。用指针的原因有两层：`processSparseSearch`/`processDenseSearch` 把对象转成结果后，融合函数要在同 ID 再次出现时读旧结果的 `Score` 再累加、写回 `ExplainScore`——指针让这些原地修改直接作用于同一个对象；其次，融合后 `toSearchResults` 才把 `[]*search.Result` 拷成值切片 `[]search.Result` 交给上层，避免在去重归并阶段反复复制结构体。这个「过程中用指针、出口转值」的安排把拷贝成本压到出口一次。
+
 <figure class="wiki-viz" data-viz="weaviate-hybrid-result-overlap" data-kind="state-diff" data-title="纯向量与混合结果集的重合与混合补回的直达文档"></figure>
 
 ## 怎么实现的
@@ -139,7 +147,12 @@ refs:
 | 原生分 | dense 的 `SecondarySortValue=1-Dist`、sparse 的 `=BM25 Score` | 两路都翻成「越大越好」 |
 | 归一 | 各路内 `(v-min)/(max-min)` × 权重 | 最高分各得 0.75 / 0.25 |
 | 融合 | 同 ID 分数相加，按分数降序 | 两路都命中的文档得到两份贡献 |
+| 解释 | `explainScore` 记每路原始分与归一分 | 最终排名可追溯到两路各自贡献 |
 | 后处理 | autocut → SelectionFn(MMR) → postProc 裁页 | 融合只做一次，分页在最后 |
+
+### 两路结果在融合池里怎么合并
+
+假设 BM25 路给 doc-A 打了 8.0 分（该路最高 10、最低 0），向量路给 doc-A 的 `Dist = 0.2`、归一后相似度 0.8（该路最高 0.9、最低 0.1）。在 `FusionRelativeScore` 里，BM25 路贡献 `0.25 × (8-0)/(10-0) = 0.20`，向量路贡献 `0.75 × (0.8-0.1)/(0.9-0.1) = 0.656`，doc-A 最终得分约 0.856，并把两行各自贡献写进 `explainScore`。若 doc-A 只被 BM25 命中，则只有 0.20 一份贡献——两路都命中`≈`拿到两份加权和，这正是「并集而非交集」在分数上的体现。
 
 ### 一个必须看清的数字
 

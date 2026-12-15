@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FastSpannIndexWriter 结构排布</title>
+<!-- viz: project=chroma feature=spann-fast-writer
+     source: rust/index/src/spann/fast_writer.rs#FastSpannIndexWriter
+     kind: struct-layout
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--blue:#3f6fb5}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .blk{fill:#eef6f3;stroke:#7fb9a6;stroke-width:1.3}.blk.hot{fill:#fde2d6;stroke:var(--hot);stroke-width:2.2}
+  .blk.blue{fill:#eaf1fb;stroke:#7f9cc4;stroke-width:1.3}
+  .fld{font-size:10.5px;fill:#123f39;font-family:Consolas,monospace}
+  .fld.small{font-size:9px;fill:#5d716e}
+  .cap{font-size:11px;fill:#2b5a50;font-family:Consolas,monospace}
+  .dim{opacity:.35}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>字段顺序与宽度：三条平行数组怎样落盘</h2>
+<div class="sub">点击逐步高亮字段：从外层 DashMap，到 HeadData，再到三条平行数组与拍平后的落盘格式。</div>
+<svg id="cg" viewBox="0 0 720 380"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEP=[
+ {t:"外层：FastSpannIndexWriter",b:"所有可变状态都挂在 Arc<DashMap> 上，允许并发 add 修改不同 head。next_head_id 用 AtomicU32 原子分配，不必对整个 writer 加锁。",s:"pub struct FastSpannIndexWriter { heads, versions, embeddings, .. }",hot:[]},
+ {t:"heads: DashMap<u32, HeadData>",b:"以 head_id 为键。insert_to_posting_list 拿到的是 get_mut 写锁，另一个线程改同一簇时会在这里排队；不同簇可并发。",s:"heads: Arc<DashMap<u32, HeadData, RandomState>>",hot:["heads"]},
+ {t:"HeadData：中心 + 簇 + 长度",b:"centroid 是 Arc<[f32]> 共享引用；length: u32 直接拿去和 split_threshold 比较，不必每次读 ids.len()。",s:"HeadData { centroid, posting_list, length: u32 }",hot:["head"]},
+ {t:"SpannPostingListOwned：三条平行数组",b:"ids / versions / embeddings 三条 Vec 下标一一对应。三者必须始终等长——代码只通过 insert_to_posting_list 与 scrub 两条入口修改。",s:"ids: Vec<u32> | versions: Vec<u32> | embeddings: Vec<Arc<[f32]>>",hot:["ids","versions","embeddings"]},
+ {t:"写版本表：tombstone 而非物理删除",b:"delete 只把 versions[id] 置 0；is_deleted(version==0) 与 is_outdated(版本落后) 在 scrub_posting_list 里统一淘汰旧条目。",s:"versions: DashMap<u32, u32>  // 0 means deleted",hot:["versions"]},
+ {t:"commit：拍平成落盘格式",b:"flat_map 把 Vec<Arc<[f32]>> 拍平成连续 f32 缓冲，组成 SpannPostingList 的三个切片：doc_offset_ids / doc_versions / doc_embeddings，再 set 进 blockfile。",s:"SpannPostingList { doc_offset_ids, doc_versions, doc_embeddings }",hot:["flat","pl"]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function box(x,y,w,h,cls){return el("rect",{x:x,y:y,width:w,height:h,rx:7,"class":cls});}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var S=STEP[cur],hot={};S.hot.forEach(function(k){hot[k]=true;});
+ function c(k){return hot[k]?"blk hot":"blk";}
+ svg.appendChild(el("text",{x:24,y:22,"class":"cap"},"FastSpannIndexWriter（内存暂存）"));
+ svg.appendChild(box(20,32,680,68,c("heads")));
+ svg.appendChild(el("text",{x:34,y:52,"class":"fld small"},"next_head_id: AtomicU32   |   embeddings: DashMap<u32, Arc<[f32]>>   |   versions: DashMap<u32, u32>"));
+ svg.appendChild(el("text",{x:34,y:78,"class":"fld small"},"heads: DashMap<u32, HeadData>   deleted_heads: DashMap<u32, ()>   stats: WriteStats(11 atomic counters)"));
+ svg.appendChild(box(90,120,540,66,c("head")));
+ svg.appendChild(el("text",{x:104,y:142,"class":"fld"},"HeadData { centroid: Arc<[f32]>   posting_list: SpannPostingListOwned   length: u32 }"));
+ svg.appendChild(el("text",{x:104,y:166,"class":"fld small"},"length 与 split_threshold(默认 50) 比较；centroid 是 Arc 共享，不复制向量"));
+ svg.appendChild(box(110,206,520,92,c("ids")));
+ svg.appendChild(el("text",{x:124,y:228,"class":"fld"},"SpannPostingListOwned —— 三条平行数组，下标一一对应"));
+ svg.appendChild(el("text",{x:124,y:252,"class":"fld small"},"ids: Vec<u32>        [42, 46, 51, ..]"));
+ svg.appendChild(el("text",{x:124,y:274,"class":"fld small"},"versions: Vec<u32>   [1, 1, 2, ..]        embeddings: Vec<Arc<[f32]>>"));
+ svg.appendChild(el("text",{x:380,y:330,"class":"cap"},"commit: flat_map 拍平"));
+ svg.appendChild(box(120,336,500,36,hot.flat?"blk hot blue":"blk blue"));
+ svg.appendChild(el("text",{x:132,y:359,"class":"fld small"},hot.pl?"SpannPostingList { doc_offset_ids, doc_versions, doc_embeddings: &[f32] } -> blockfile.set(head_id, pl)":"SpannPostingList { doc_offset_ids, doc_versions, doc_embeddings }"));
+ document.getElementById("explain").innerHTML='<div class="title">'+S.t+"</div>"+'<div class="body">'+S.b+"</div>"+(S.s?'<div class="sym">'+S.s+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEP.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEP.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEP.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEP,set:function(i){cur=Math.max(0,Math.min(STEP.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

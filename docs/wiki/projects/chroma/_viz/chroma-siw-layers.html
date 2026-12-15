@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SparseIndexWriter 架构层次与依赖方向</title>
+<!-- viz: project=chroma feature=sparse-index-writer
+     source: rust/segment/src/blockfile_metadata.rs#SparseIndexWriter
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+  .band-lab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+  .box{fill:#eef6f3;stroke:#7fb9a6;stroke-width:1.3;rx:7}
+  .box.hot{fill:#fde2d6;stroke:var(--hot);stroke-width:2.4}
+  .box.blue{fill:#eaf1fb;stroke:#7f9cc4;stroke-width:1.3}
+  .fld{font-size:10.5px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+  .edge{stroke:#9ab8b1;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge-lab{font-size:9.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>SparseIndexWriter 在两层之间的门面</h2>
+<div class="sub">segment 层枚举门面把 set/delete/commit 转发到 index 层的 WAND 或 MaxScore 分支，再落到两个 blockfile。</div>
+<svg id="cg" viewBox="0 0 720 400"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var B=[
+ {id:"shard",x:230,y:40,w:260,h:40,t:"MetadataSegmentWriterShard",band:0},
+ {id:"enum",x:230,y:120,w:260,h:40,t:"SparseIndexWriter (enum)",band:1},
+ {id:"wand",x:90,y:210,w:230,h:48,t:"Wand(SparseWriter)",band:2},
+ {id:"max",x:400,y:210,w:230,h:48,t:"MaxScore(MaxScoreWriter)",band:2},
+ {id:"ov",x:60,y:320,w:230,h:52,t:"offset-value blockfile\n(dim, offset) -> f32",band:3,blue:true},
+ {id:"mx",x:430,y:320,w:230,h:52,t:"max blockfile\n(DIM, block_end) -> f32",band:3,blue:true}
+];
+var E=[
+ {a:"shard",b:"enum",lab:"set / delete / commit"},
+ {a:"enum",b:"wand",lab:"fork: max+ov"},
+ {a:"enum",b:"max",lab:"fork: posting"},
+ {a:"wand",b:"ov",lab:""},
+ {a:"wand",b:"mx",lab:""}
+];
+var STEPS=[
+ {title:"入口在 segment 层",body:"MetadataSegmentWriterShard 持有 sparse_index_writers: HashMap<String, SparseIndexWriter>，每个启用稀疏索引的 metadata key 一份独立倒排。",sym:"sparse_index_writers.insert(key, writer)",hot:["shard"],edges:[0]},
+ {title:"枚举门面按算法分两路",body:"SparseIndexWriter 是 pub(crate) enum，set / delete / commit 只是 match 转发。schema 开 is_key_maxscore_enabled 走 MaxScore，否则默认 WAND。",sym:"match self { Self::Wand(w) => .. Self::MaxScore(w) => .. }",hot:["enum"],edges:[0,1,2]},
+ {title:"WAND 分支写增量",body:"SparseWriter 把 upsert / delete 攒进两层 DashMap 的 delta，commit 时才排序写两个 blockfile；此刻数据还在内存里。",sym:"delta.entry(dim).or_default().insert(offset, Some(v))",hot:["wand"],edges:[1,3,4]},
+ {title:"两个 blockfile 分工",body:"offset-value 存 (维度, offset) → 值；max 存 (DIM, 维度) → 全局最大值与 (维度, 块结束) → 块最大值。查询侧只读上界就能决定跳过哪些文档。",sym:"offset_value_writer.set(prefix, offset, v) / max_writer.set(prefix, end, max)",hot:["ov","mx"],edges:[3,4]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],hot={},he={};(s.hot||[]).forEach(function(k){hot[k]=true;});(s.edges||[]).forEach(function(i){he[i]=true;});
+ [[0,20,80],[1,100,80],[2,190,90],[3,300,80]].forEach(function(b){svg.appendChild(el("rect",{x:20,y:b[1],width:680,height:b[2],rx:8,"class":"band"}));svg.appendChild(el("text",{x:28,y:b[1]+14,"class":"band-lab"},["","segment 装配层","index 算法层","blockfile 存储层"][b[0]]));});
+ E.forEach(function(e,i){var a=B.filter(function(n){return n.id===e.a;})[0],b=B.filter(function(n){return n.id===e.b;})[0];var cls="edge"+(he[i]?" hot":"");svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h/2,x2:b.x+b.w/2,y2:b.y+b.h/2,"class":cls}));if(e.lab)svg.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h/2+b.y+b.h/2)/2-4,"class":"edge-lab"},e.lab));});
+ B.forEach(function(n){var cls="box"+(n.blue?" blue":"")+(hot[n.id]?" hot":"");svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7,"class":cls}));var lines=n.t.split("\n");lines.forEach(function(l,i){svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+(i-(lines.length-1)/2)*14+4,"class":"fld"},l));});});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:B,edges:E,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

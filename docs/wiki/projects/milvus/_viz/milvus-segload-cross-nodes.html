@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询节点按清单拉段的跨节点往返</title>
+<!-- viz: project=milvus feature=querynode-segment-load
+     source: internal/querynodev2/segments/segment_loader.go#Load
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#173a37;--muted:#718683;--line:#dbe8e4;--bg:#fff;--paper:#f6faf8;--hot:#176b55;--alt:#b06a1c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{font-size:11.5px;color:var(--muted);margin-bottom:12px}
+  svg{display:block;width:100%;height:auto;background:var(--paper);border:1px solid var(--line);border-radius:9px}
+  .life{stroke:#b9cbc5;stroke-width:1.5;stroke-dasharray:5 5}
+  .life-t{font-size:11px;fill:#365b53;font-weight:600}
+  .msg{stroke:#7fa89b;stroke-width:1.6;fill:none;marker-end:url(#ar)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.4}
+  .msg.back{stroke:var(--alt);stroke-dasharray:4 3}
+  .lbl{font-size:10px;fill:#4d6a63}
+  .lbl.hot{fill:var(--hot);font-weight:600}
+  .ctl{margin:12px 0;font-size:11.5px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;color:#2c5b51;cursor:pointer;margin-right:6px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;font-size:11.5px;min-height:48px}
+  .detail b{color:var(--hot)}
+</style>
+</head>
+<body>
+<h2>按清单拉段的跨节点往返</h2>
+<div class="sub">QueryCoord 下发清单 → QueryNode 校验/转发 → 过滤去重 → 资源预留 → 并行加载 → 等待终态 → 返回成功；已加载/加载中段不重复读文件。</div>
+
+<svg viewBox="0 0 960 440">
+<defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#7fa89b"/></marker></defs>
+<text class="life-t" x="40" y="22">QueryCoord</text>
+<text class="life-t" x="250" y="22">QueryNode.LoadSegments</text>
+<text class="life-t" x="540" y="22">segmentLoader</text>
+<text class="life-t" x="790" y="22">对象存储 / 段</text>
+<line class="life" x1="110" y1="30" x2="110" y2="420"/>
+<line class="life" x1="380" y1="30" x2="380" y2="420"/>
+<line class="life" x1="640" y1="30" x2="640" y2="420"/>
+<line class="life" x1="860" y1="30" x2="860" y2="420"/>
+
+<path class="msg hot" id="m1" d="M110,70 L380,70"/><text class="lbl hot" x="150" y="64">LoadSegments(清单 A,B,C, version=7)</text>
+<path class="msg" id="m2" d="M380,112 L640,112"/><text class="lbl" x="420" y="106">loader.Load(infos...)</text>
+<path class="msg" id="m3" d="M640,150 L640,196"/><text class="lbl" x="648" y="178">prepare：A 已加载 / B 加载中 → infos={C}</text>
+<path class="msg" id="m4" d="M640,232 L640,274"/><text class="lbl" x="648" y="256">requestResource → 并发度</text>
+<path class="msg hot" id="m5" d="M640,308 L860,308"/><text class="lbl hot" x="670" y="302">LoadSegment(C)：开 manifest / 读列 / 建索引</text>
+<path class="msg back" d="M860,338 L640,338"/><text class="lbl" x="680" y="332">NotifyLoadFinish(C)</text>
+<path class="msg" d="M640,370 L640,404"/><text class="lbl" x="648" y="392">waitSegmentLoadDone(A,B,C)：整批收敛</text>
+<path class="msg back" d="M380,404 L110,404"/><text class="lbl" x="150" y="398">merr.Success()</text>
+</svg>
+
+<div class="ctl"><button id="prev">上一步</button><button id="next">下一步</button><span id="step"></span></div>
+<div class="detail" id="detail"></div>
+
+<script>
+var steps=[
+ ['m1','QueryCoord 下发清单与 version；QueryNode 先校验健康、索引、补零 MemorySize，NeedTransfer 时按 channel 转发。'],
+ ['m2','loadScope=Full 才进入 loader.Load；Delta 只补删除、Reopen 只重开段。'],
+ ['m3','prepare 用 GetWithType 与 loadingSegments 过滤：A 已加载、B 加载中，只剩 C 真正加载。'],
+ ['m4','requestResource 按放大因子估算内存/磁盘，给出并发度；失败则整批不加载。'],
+ ['m5','LoadSegment(C) 段内 StartLoadData→DataLoading，CGO 读列建索引在 GetLoadPool 执行；失败则 ReleaseSegmentData 回滚。'],
+ ['m5','成功后 Put 进段管理器并 notifyLoadFinish；waitSegmentLoadDone 对原始清单等终态，最后 UpdateBy(version=7)。']
+];
+var cur=0;
+function show(){
+  ['m1','m2','m3','m4','m5'].forEach(function(id){document.getElementById(id).classList.remove('hot')});
+  document.getElementById(steps[cur][0]).classList.add('hot');
+  document.getElementById('detail').innerHTML='<b>步骤 '+(cur+1)+'/6</b> '+steps[cur][1];
+  document.getElementById('step').textContent='步骤 '+(cur+1)+'/6';
+}
+document.getElementById('next').addEventListener('click',function(){cur=(cur+1)%steps.length;show()});
+document.getElementById('prev').addEventListener('click',function(){cur=(cur+5)%steps.length;show()});
+show();
+window.__viz={state:{step:cur},steps:steps.length};
+</script>
+</body>
+</html>

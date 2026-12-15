@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>MaxScore 空间占用对比</title>
+<!-- viz: project=chroma feature=maxscore-sparse-pruning
+     source: rust/index/src/sparse/types.rs#TopKHeap
+     kind: space-scale
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.bar{fill:#8cc7b0;stroke:#5fa78d;stroke-width:1}.bar.hot{fill:#f0a58f;stroke:var(--hot);stroke-width:1.6}
+.grid{stroke:#e0e9e7;stroke-width:1}.lbl{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+.val{font-size:10px;fill:#123f39;font-family:Consolas,monospace}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>不同规模下各结构的常驻占用</h2><div class="sub">累加器与位图定长；目录随 posting 块数线性增长；候选数组随窗口内命中数变化。</div>
+<svg id="cg" viewBox="0 0 720 350"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {name:"accum[4096] f32",size:16384,fixed:true},
+ {name:"bitmap[64] u64",size:512,fixed:true},
+ {name:"TopKHeap k=100",size:800,fixed:false},
+ {name:"Directory (10k blocks)",size:80000,fixed:false},
+ {name:"cand_docs/scores",size:16000,fixed:false}
+];
+var S=[
+ {t:"定长结构：与文档规模无关",b:"accum 是 4096 个 f32（16KB），bitmap 是 64 个 u64（512B）。无论库里有 100 万还是 1 亿文档，这两个数组大小都不变——它们是按窗口而非按库分配的。",s:"WINDOW_WIDTH = 4096; BITMAP_WORDS = 4096/64 = 64",hot:[0,1]},
+ {t:"TopKHeap 随 k 增长",b:"堆里最多 k 条 Score（offset:u32 + score:f32，8 字节）。k 越大阈值越松、剪枝越弱，但结果越全——这是召回与成本的直接旋钮。",s:"TopKHeap::new(k)",hot:[2]},
+ {t:"Directory 随 posting 块数增长",b:"每 1024 个 posting 条目产生一组 (max_offset, max_weight)，8 字节；1 万块就是 80KB。目录是每维一份的常驻元数据，但相对 posting 本体（百万级条目）仍然很小。",s:"Directory { max_offsets, max_weights, dim_max_weight, posting_count }",hot:[3]},
+ {t:"候选数组随窗口命中数变化",b:"cand_docs 与 cand_scores 是窗口内被 essential term 碰到的文档，最坏可到窗口宽度 4096。稀疏场景下通常远小于此，位图弹位让收集成本正比于命中数。",s:"cand_docs: Vec<u32>; cand_scores: Vec<f32>",hot:[4]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=S[cur],hot={};(s.hot||[]).forEach(function(i){hot[i]=true;});
+ var max=100000,x0=190,scale=460/max,y0=40,rh=52;
+ for(var g=0;g<=4;g++){var x=x0+g*115;svg.appendChild(el("line",{x1:x,y1:y0,x2:x,y2:y0+ROWS.length*rh,"class":"grid"}));svg.appendChild(el("text",{x:x,y:y0+ROWS.length*rh+18,"class":"lbl"},(g*25)+"KB"));}
+ ROWS.forEach(function(r,i){var y=y0+i*rh+12;svg.appendChild(el("text",{x:10,y:y+16,"class":"lbl"},r.name));var w=Math.max(3,r.size*scale);svg.appendChild(el("rect",{x:x0,y:y,width:w,height:24,rx:3,"class":"bar"+(hot[i]?" hot":"")}));svg.appendChild(el("text",{x:x0+w+6,y:y+17,"class":"val"},r.size+" B"));});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=S.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===S.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});document.getElementById("next").addEventListener("click",function(){if(cur<S.length-1){cur++;render();}});document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

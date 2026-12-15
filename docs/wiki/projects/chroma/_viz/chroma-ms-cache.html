@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>MaxScore 缓存层级搬运</title>
+<!-- viz: project=chroma feature=maxscore-sparse-pruning
+     source: rust/index/src/sparse/maxscore.rs#query
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}.band{fill:#f7faf9;stroke:#e4ece9;stroke-width:1}
+.blab{font-size:10px;fill:#8a9a98;font-family:Consolas,monospace}
+.box{fill:#eef6f3;stroke:#7fb9a6;stroke-width:1.3}.box.hot{fill:#fde2d6;stroke:var(--hot);stroke-width:2.4}
+.txt{font-size:10.5px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+.arrow{stroke:#9ab8b1;stroke-width:1.6;fill:none}.arrow.hot{stroke:var(--hot);stroke-width:2.6}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>块数据从 blockfile 到游标的逐级搬运</h2><div class="sub">directory 常驻、posting 块按需加载；小维 View、大维 Lazy，无关块根本不取。</div>
+<svg id="cg" viewBox="0 0 720 380"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var B=[
+ {id:"bf",x:40,y:50,w:280,h:56,t:"Blockfile (posting blocks + directory)",band:0},
+ {id:"cache",x:40,y:145,w:280,h:56,t:"Blockfile cache (load_blocks_for_prefixes)",band:1},
+ {id:"dir",x:360,y:50,w:300,h:56,t:"Directory: max_offsets / max_weights",band:0},
+ {id:"view",x:400,y:145,w:260,h:56,t:"View cursor (block_count <= 2)",band:1},
+ {id:"lazy",x:400,y:225,w:260,h:56,t:"Lazy cursor (block_count > 2)",band:2},
+ {id:"acc",x:120,y:300,w:460,h:56,t:"accum[4096] + bitmap[64] (纯内存)",band:3}
+];
+var E=[
+ {a:"bf",b:"cache",lab:"Batch 1/3 批量取"},{a:"bf",b:"dir",lab:"directory"},
+ {a:"dir",b:"view",lab:"元数据"},{a:"dir",b:"lazy",lab:"window_upper_bound"},
+ {a:"cache",b:"view",lab:"get_raw_from_cache"},{a:"cache",b:"lazy",lab:"populate_from_cache"},
+ {a:"view",b:"acc",lab:"drain_essential"},{a:"lazy",b:"acc",lab:"drain_essential"}
+];
+var S=[
+ {t:"Batch 1: directory 先到位",b:"对每个查询维并行加载 directory 块，解析出 max_offsets / max_weights / dim_max_weight。directory 很小，常驻内存，上界计算从此不再碰存储。",s:"load_blocks_for_prefixes(dir_prefixes)",hot:["bf","dir"],edges:[1]},
+ {t:"Batch 2: 小维走 View",b:"block_count <= MAX_VIEW_BLOCKS(2) 的维度直接把原始块拉进缓存，PostingCursor::open 建 View 游标，权重按 f16 原字节逐条读。",s:"PostingCursor::open(raw_blocks, offsets, weights)",hot:["cache","view"],edges:[0,2,4]},
+ {t:"Batch 2: 大维走 Lazy",b:"块多的维度只建 open_lazy 游标，先不加载数据。每约 256 个窗口才 load_data_for_keys 一次，填进游标前还会跳过上界打不过阈值的块。",s:"PostingCursor::open_lazy(..) + populate_from_cache(..)",hot:["lazy","cache"],edges:[0,3,5]},
+ {t:"Phase 1: 灌进内存累加器",b:"两种游标最终都走 drain_essential，把窗口内 posting 写进 accum[4096] 与 bitmap[64]，后面的打分完全在内存里完成。",s:"drain_essential(window_start, window_end, qw, accum, bitmap, mask)",hot:["acc"],edges:[6,7]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=S[cur],hot={},he={};(s.hot||[]).forEach(function(k){hot[k]=true;});(s.edges||[]).forEach(function(i){he[i]=true;});
+ [[0,20,90],[1,125,90],[2,215,70],[3,290,72]].forEach(function(b){svg.appendChild(el("rect",{x:20,y:b[1],width:680,height:b[2],rx:8,"class":"band"}));svg.appendChild(el("text",{x:28,y:b[1]+14,"class":"blab"},["对象存储","缓存层","游标层","打分层"][b[0]]));});
+ E.forEach(function(e,i){var a=B.filter(function(n){return n.id===e.a;})[0],b=B.filter(function(n){return n.id===e.b;})[0];svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h/2,x2:b.x+b.w/2,y2:b.y+b.h/2,"class":"arrow"+(he[i]?" hot":"")}));if(e.lab)svg.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h/2+b.y+b.h/2)/2-4,"class":"blab"},e.lab));});
+ B.forEach(function(n){svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7,"class":"box"+(hot[n.id]?" hot":"")}));svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"class":"txt"},n.t));});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=S.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===S.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});document.getElementById("next").addEventListener("click",function(){if(cur<S.length-1){cur++;render();}});document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:B,edges:E,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

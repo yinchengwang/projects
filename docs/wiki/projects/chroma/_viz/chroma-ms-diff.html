@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>MaxScore 窗口处理前后状态差异</title>
+<!-- viz: project=chroma feature=maxscore-sparse-pruning
+     source: rust/index/src/sparse/maxscore.rs#filter_competitive
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.cell{fill:#eef6f3;stroke:#7fb9a6;stroke-width:1}.cell.hot{fill:#fde2d6;stroke:var(--hot);stroke-width:2}
+.cell.zero{fill:#f2f5f4;stroke:#c8d4d1;stroke-dasharray:3 2}
+.txt{font-size:10px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+.txt.mut{font-weight:bold;fill:#a03020}
+.colhead{font-size:10.5px;fill:#5d716e;font-family:Consolas,monospace;text-anchor:middle}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>窗口处理前后：哪些槽位变了，哪些没变</h2><div class="sub">红色为发生变化的位置；灰色虚线为清零后的空槽；绿色为未触碰。</div>
+<svg id="cg" viewBox="0 0 720 360"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var SLOTS=[0,1,2,3,4,5,6,7];
+var S=[
+ {t:"处理前：全零累加器",b:"窗口开始时 accum[0..4095] 全为 0，bitmap 全为 0。上一窗末尾的 selective reset 已经把碰过的槽位清零，不会串扰。",s:"accum = vec![0.0; 4096]; bitmap = [0u64; 64]",vals:[0,0,0,0,0,0,0,0],changed:[],zero:false},
+ {t:"Phase 1：essential 灌入",b:"文档 8194（槽 2）与 8197（槽 5）被 term cat 写入 0.36 / 0.53；term food 又给槽 2 加 0.36、给槽 8 加 0.31。位图对应位置置 1。",s:"accum[2] += qw*v; bitmap[0] |= 1<<2",vals:[0,0,0.72,0,0,0.53,0,0],changed:[2,5],zero:false},
+ {t:"Phase 2/3：候选入堆、阈值更新",b:"从位图弹出槽 2、5、8 作为候选，按剩余预算裁剪后推入 TopKHeap，threshold 从极小值变为当前堆内最小值。",s:"threshold = heap.push(score, doc)",vals:[0,0,0.72,0,0,0.53,0,0],changed:[2,5],zero:false},
+ {t:"窗口末尾：selective reset",b:"按位图弹位把槽 2、5、8 的 accum 归零、bitmap 字清零。只对碰过的槽操作，成本正比于候选数而不是 4096。",s:"for set bit: accum[idx]=0; bitmap[word]=0",vals:[0,0,0,0,0,0,0,0],changed:[],zero:true}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=S[cur],chg={};(s.changed||[]).forEach(function(i){chg[i]=true;});
+ svg.appendChild(el("text",{x:20,y:24,"class":"colhead"},"槽位"));svg.appendChild(el("text",{x:170,y:24,"class":"colhead"},"accum[slot]"));svg.appendChild(el("text",{x:420,y:24,"class":"colhead"},"bitmap bit"));svg.appendChild(el("text",{x:600,y:24,"class":"colhead"},"threshold"));
+ SLOTS.forEach(function(slot,i){var y=44+i*34;svg.appendChild(el("text",{x:70,y:y+18,"class":"txt"},String(slot)));var cls="cell";if(chg[slot])cls+=" hot";else if(s.zero)cls+=" zero";svg.appendChild(el("rect",{x:120,y:y,width:220,height:28,rx:4,"class":cls}));svg.appendChild(el("text",{x:230,y:y+18,"class":"txt"+(chg[slot]?" mut":"")},String(s.vals[i])));
+ var bit=chg[slot]?1:0;svg.appendChild(el("rect",{x:400,y:y,width:140,height:28,rx:4,"class":cls}));svg.appendChild(el("text",{x:470,y:y+18,"class":"txt"+(chg[slot]?" mut":"")},String(bit)));});
+ svg.appendChild(el("rect",{x:580,y:60,width:120,height:40,rx:5,"class":"cell"+(cur>=2?" hot":"")}));svg.appendChild(el("text",{x:640,y:85,"class":"txt"},cur===0?"-inf":(cur<2?"-inf":"2.2")));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=S.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===S.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});document.getElementById("next").addEventListener("click",function(){if(cur<S.length-1){cur++;render();}});document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={slots:SLOTS,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>offset-value 按 block_size 的连续分段</title>
+<!-- viz: project=chroma feature=sparse-index-writer
+     source: rust/index/src/sparse/writer.rs#commit
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .cell{fill:#eef6f3;stroke:#7fb9a6;stroke-width:1}.cell.hot{fill:#fde2d6;stroke:var(--hot);stroke-width:2}
+  .cell.dim{fill:#f2f5f4;stroke:#c8d4d1;stroke-dasharray:3 2}
+  .celltext{font-size:9.5px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+  .celltext.dim{fill:#a0afac}
+  .marker{stroke:var(--accent);stroke-width:2;fill:none}
+  .marker text{font-size:10px;fill:#14705a;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>同一维度按 block_size 切成连续段</h2>
+<div class="sub">writer 按条数 chunks(128) 切段，每段 fold 出 (max_offset, max_value)，上界写的是 max_offset + 1（排他）。</div>
+<svg id="cg" viewBox="0 0 720 330"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var OFFSETS=[2,7,11,19,23,31,40,55,60,72,80,90,101,109,113,120,128,140,155,161,170,185,190,205,212,230,244,251,263,270,281,295];
+var BS=8;
+var STEPS=[
+ {title:"按 offset 排序后的全部条目",body:"commit 把某维度的 offset-value 合并后按 offset 排序。offset 不一定连续——删除会留下空洞，所以段跨度可能远大于段内条数。",sym:"offset_value_vec.sort_unstable_by_key(|(offset, _)| *offset)",hot:[]},
+ {title:"chunks(block_size) 切成连续段",body:"这里演示 block_size=8（源码默认 128）。每段最多 8 条，四段分别覆盖 offset 2..40、55..101、109..161、170..295。",sym:"for block in offset_value_vec.chunks(block_size)",hot:[0,1,2,3]},
+ {title:"每段 fold 出局部最大值",body:"fold 同时取 max_offset 与 max_value。块上界写入 (max_offset + 1, max_value)——加一是为了让 reader 用 offset < block_end 判断归属。",sym:"block.iter().fold((u32::MIN, f32::MIN), |(o, v), (off, val)| (o.max(*off), v.max(*val)))",hot:[0,1]},
+ {title:"维度最大值是各段最大值之最",body:"dimension_max 在遍历每段时由 dimension_max = dimension_max.max(max_value) 累积，最终写入 (DIM, dim)。它必须 ≥ 任一 block_max，否则 WAND 枢轴上界失效。",sym:"dimension_max = dimension_max.max(max_value)",hot:[0,1,2,3]},
+ {title:"删除改变段的最大值",body:"若删掉某段里的最高值，commit 会重新 fold，该段的 max_value 下降，dimension_max 也可能下降。这正是必须读旧值重算而不能只追加新上界的原因。",sym:"offset_values.remove(&offset) -> re-fold chunks",hot:[1,2]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],hot={};(s.hot||[]).forEach(function(i){hot[i]=true;});
+ var x0=40,cw=20,y=70;
+ OFFSETS.forEach(function(off,i){
+   var seg=Math.floor(i/BS),cls="cell"+(hot[seg]?" hot":"");
+   svg.appendChild(el("rect",{x:x0+i*cw,y:y,width:cw-2,height:46,rx:3,"class":cls}));
+   svg.appendChild(el("text",{x:x0+i*cw+(cw-2)/2,y:y+28,"class":"celltext"},String(off)));
+ });
+ for(var seg=0;seg<Math.ceil(OFFSETS.length/BS);seg++){
+   var start=seg*BS,end=Math.min(start+BS,OFFSETS.length)-1;
+   var x=x0+start*cw,w=(end-start+1)*cw;
+   var mx=Math.max.apply(null,OFFSETS.slice(start,end+1));
+   svg.appendChild(el("line",{x1:x,y1:y+58,x2:x,y2:y+70,"class":"marker"}));
+   svg.appendChild(el("text",{x:x,y:y+82,"class":"marker"},"seg "+seg));
+   svg.appendChild(el("text",{x:x+w/2,y:y+100,"class":"celltext"},"block_end="+(mx+1)));
+ }
+ svg.appendChild(el("text",{x:40,y:50,"class":"celltext"},"offset-value 文件：prefix=encode(dim)  key=offset  value=f32"));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={offsets:OFFSETS,blockSize:BS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

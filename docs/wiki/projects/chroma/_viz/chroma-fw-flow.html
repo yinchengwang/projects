@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>add 的中心选择分叉</title>
+<!-- viz: project=chroma feature=spann-fast-writer
+     source: rust/index/src/spann/fast_writer.rs#add_to_postings_list
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:#eef6f3;stroke:#7fb9a6;stroke-width:1.4;rx:8}
+  .node.decision rect{fill:#fff4e8;stroke:#d9a066;stroke-width:1.4}
+  .node.hot rect{fill:#fde2d6;stroke:var(--hot);stroke-width:2.4}
+  .node text{font-size:11px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+  .edge{stroke:#9ab8b1;stroke-width:1.4;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.6}
+  .edge-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>add_to_postings_list 的三条出口</h2>
+<div class="sub">同一个 add：候选为空造新中心；候选非空追加；簇超阈值再分流到 scrub 与 split。</div>
+<svg id="cg" viewBox="0 0 720 360"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var N=[
+ {id:"add",x:80,y:50,w:110,h:38,t:"add(id, v)"},
+ {id:"rng",x:250,y:50,w:140,h:38,t:"rng_query(v)"},
+ {id:"empty",x:470,y:50,w:150,h:38,t:"ids.is_empty()?",decision:true},
+ {id:"new",x:470,y:150,w:170,h:38,t:"fetch_add(new head id)"},
+ {id:"append",x:250,y:240,w:150,h:38,t:"append(head, ..)"},
+ {id:"len",x:470,y:240,w:150,h:38,t:"length > split_threshold?",decision:true},
+ {id:"done",x:120,y:320,w:110,h:34,t:"返回 Ok(())"},
+ {id:"scrub",x:650,y:240,w:60,h:34,t:"scrub / split"}
+];
+var E=[
+ {a:"add",b:"rng",lab:""},{a:"rng",b:"empty",lab:""},
+ {a:"empty",b:"new",lab:"yes"},{a:"empty",b:"append",lab:"no"},
+ {a:"new",b:"done",lab:"heads.insert 后加 HNSW"},
+ {a:"append",b:"len",lab:""},{a:"len",b:"scrub",lab:"yes"},{a:"len",b:"done",lab:"no"}
+];
+var STEPS=[
+ {title:"入口：add 先归一化再选中心",body:"Cosine 空间下先 normalize，向量以 Arc<[f32]> 同时存进 embeddings 表与每个命中中心的 posting list。",sym:"add(id, embedding) -> add_versions_map -> rng_query",hot:["add","rng"],edges:[0,1]},
+ {title:"分叉判断：候选是否为空",body:"索引全空、数据全被删，或并发插入的头几条会让 rng_query 返回空 ids。注释明确说这种情况数量很少，允许先各建一个新中心，后续 GC 再合并。",sym:"if ids.is_empty() { .. } else { for id in ids .. }",hot:["empty"],edges:[1,2,3]},
+ {title:"出口一：自己造一个新中心",body:"fetch_add 原子分配 head_id，先 heads.insert 再写 HNSW——顺序反了会让别的线程搜到一个没有 HeadData 的中心。",sym:"heads.insert(next_id, HeadData { centroid, .. })",hot:["new"],edges:[2,4]},
+ {title:"出口二：追加到已有中心的 posting list",body:"insert_to_posting_list 拿到 heads.get_mut 写锁，三个平行数组各 push 一次，length 加一，返回新的簇长度。",sym:"insert_to_posting_list(head_id, id, version, embedding)",hot:["append"],edges:[3,5]},
+ {title:"出口三：超阈值触发 scrub 与 split",body:"length 超过 split_threshold 时先 scrub 清理 tombstone 与过时版本，仍超阈值才 split_posting_list 调 KMeans 局部重聚类。",sym:"if current_length > split_threshold { scrub_posting_list(..) }",hot:["len","scrub"],edges:[5,6]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("cg"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur],hot={},he={};(s.hot||[]).forEach(function(k){hot[k]=true;});(s.edges||[]).forEach(function(i){he[i]=true;});
+ E.forEach(function(e,i){var a=N.filter(function(n){return n.id===e.a;})[0],b=N.filter(function(n){return n.id===e.b;})[0];var cls="edge"+(he[i]?" hot":"");svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h/2,x2:b.x+b.w/2,y2:b.y+b.h/2,"class":cls}));if(e.lab)svg.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h/2+b.y+b.h/2)/2-4,"class":"edge-lab"},e.lab));});
+ N.forEach(function(n){var cls="node"+(n.decision?" decision":"")+(hot[n.id]?" hot":"");svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:8,"class":cls}));svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4},n.t));});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:N,edges:E,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

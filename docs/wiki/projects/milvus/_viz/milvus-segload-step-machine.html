@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>单段加载推进的步骤</title>
+<!-- viz: project=milvus feature=querynode-segment-load
+     source: internal/querynodev2/segments/segment_loader.go#loadSealedSegment
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{--ink:#173a37;--muted:#718683;--line:#dbe8e4;--bg:#fff;--paper:#f6faf8;
+        --slot:#dcebe4;--slot-l:#9cc8b6;--ok:#8fd1b6;--fail:#f0a58f;--cur:#f0c17f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{font-size:11.5px;color:var(--muted);margin-bottom:12px}
+  .machine{display:flex;gap:5px;flex-wrap:wrap}
+  .slot{flex:1;min-width:105px;border:1px solid var(--slot-l);border-radius:8px;background:var(--slot);padding:9px;text-align:center;font-size:10.5px;transition:transform .15s}
+  .slot b{display:block;font-size:11px;color:#14513f;margin-bottom:3px}
+  .slot.active{background:var(--cur);border-color:#c8852f;transform:translateY(-3px)}
+  .slot.ok{background:var(--ok)}.slot.fail{background:var(--fail)}
+  .ctl{margin:14px 0;font-size:11.5px}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;color:#2c5b51;cursor:pointer;margin-right:5px}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:12px;min-height:70px;font-size:11.5px}
+  .detail b{color:var(--hot)}
+  .state{margin-top:10px;font-size:11px;color:#5d716e}
+  .state b{color:#14513f}
+</style>
+</head>
+<body>
+<h2>单段加载推进的步骤</h2>
+<div class="sub">loadSealedSegment 把开状态、读列建索引、补索引元数据、修正 entry number 串成一次事务式加载；任一步失败都回滚已加载数据。</div>
+
+<div class="machine" id="machine"></div>
+<div class="ctl"><button id="prev">上一步</button><button id="next">下一步</button><button id="fail">模拟失败</button><button id="reset">复位</button></div>
+<div class="detail" id="detail"></div>
+<div class="state" id="state"></div>
+
+<script>
+var steps=[
+ ['StartLoadData','OnlyMeta → DataLoading；已在 DataLoaded 返回 nil（幂等），其他状态报错。'],
+ ['GetLoadPool.Submit','把 segment.Load(ctx) 提交到受控池并 Await，避免 CGO 读列占住 Go 协程。'],
+ ['segment.Load','读列进内存、按字段建索引；任一列失败即抛错。'],
+ ['fieldIndexes.Insert','逐条 IndexInfo 插入 fieldIndexes，标 IsLoaded=true。'],
+ ['patchEntryNumber','修正极少数历史 binlog entry number 为 0 的问题。'],
+ ['guard.Done(nil)','DataLoading → DataLoaded；段对查询侧可见（PinIf 谓词通过）。'],
+ ['notifyLoadFinish','通知等待者，段版本在整批 waitSegmentLoadDone 后推进。']
+];
+var cur=0,failed=false;
+function render(){
+  document.getElementById('machine').innerHTML=steps.map(function(s,i){
+    var cls=i===cur?'active':'';
+    if(failed&&i===2)cls='fail';
+    return '<div class="slot '+cls+'"><b>'+(i+1)+'. '+s[0]+'</b>'+s[0]+'</div>';
+  }).join('');
+  if(failed&&cur===2){
+    document.getElementById('detail').innerHTML='<b>加载失败</b> segment.Load 抛错 → ReleaseSegmentData() 回滚已读入的部分 → guard.Done(err) 把状态推回失败终态。段从头到尾未对查询暴露。';
+    document.getElementById('state').innerHTML='当前段状态：<b>OnlyMeta（回滚后）</b> —— 查询 PinIf(IsLoaded) 失败，直接跳过。';
+  }else{
+    document.getElementById('detail').innerHTML='<b>步骤 '+(cur+1)+'/7：'+steps[cur][0]+'</b><br>'+steps[cur][1];
+    document.getElementById('state').innerHTML='当前段状态：<b>'+(cur<5?'DataLoading':'DataLoaded')+'</b> —— '+(cur<5?'查询不可见':'查询可见')+'。';
+  }
+}
+document.getElementById('next').addEventListener('click',function(){failed=false;cur=(cur+1)%steps.length;render()});
+document.getElementById('prev').addEventListener('click',function(){failed=false;cur=(cur+6)%steps.length;render()});
+document.getElementById('fail').addEventListener('click',function(){failed=true;cur=2;render()});
+document.getElementById('reset').addEventListener('click',function(){failed=false;cur=0;render()});
+render();
+window.__viz={state:{step:cur,failed:failed},steps:steps.length};
+</script>
+</body>
+</html>
