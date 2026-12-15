@@ -156,6 +156,26 @@ pub struct Metadata {
 
 `create_pq_multi` 处理一点多条向量的场景：每条内层向量都按同一套码本编码，再配一份 `MultivectorOffset` 偏移表，产出 `PQRamMulti` / `PQMmapMulti` 等变体。与之相对，`encode_internal_vector` 明确返回 `None`：PQ 码是中心编号，用它构造查询会丢掉 LUT 精度，所以宁可让需要查询对象的地方失败，也不给一个"看起来能用"的近似查询。这条边界提醒我们：PQ 的非对称设计是有方向性的——查询永远从原始向量出发。
 
+### 第十五步：采样为何排序后一次扫描
+
+`find_centroids` 拿到 `rand::seq::index::sample` 的采样下标后先 `sort_unstable`，再把有序下标交给 `gather_sample`。这不是风格选择：随机 SampleIterator 产出的下标是乱序的，若按乱序下标逐个去 `data` 里取，等于对存储做随机访问，缓存命中极差。排序后一次顺序扫描就能在递增位置依次命中所有采样向量。源码注释给出了量级对比：老实现对每个子段都重走一遍采样索引，1536 维、X16 压缩时要扫 384 遍存储；`gather_sample` 把这件事压成 1 遍。对一个需要在线训练的后台优化器，这决定了 PQ 在千万级库上是否可行。
+
+### 第十六步：停止标志散布的三个检查点
+
+`stopped: &AtomicBool` 贯穿整条编码链，共三处检查。`find_centroids` 在采样前后各查一次——采样本身在大库上要扫一遍数据，训练前查一次让关闭请求能快速中止。`kmeans` 的每一轮迭代开头查一次，长训练可以被打断；`update_indexes` / `update_centroids` 的 rayon 循环里不查，保证一轮内线程步调一致。`encode_storage_rayon` 的每个 worker 在编码每条向量前查一次，配合令牌环让提前退出不会卡死后继。三处检查的粒度不同：训练阶段按轮、编码阶段按条，既保证可取消，又不让原子读取成为热路径瓶颈。任何一处漏查，后台优化器关停时都会等到当前大阶段跑完。
+
+### 第十七步：元数据三件套的一致性
+
+`Metadata` 的 `centroids`、`vector_division`、`vector_parameters` 必须作为整体落盘：打分用 `centroids_count` 跳 LUT、用 `vector_division.len()` 定码长、用 `vector_parameters.distance_type` 算查询距离，三者任缺其一码就无从解读。源码用 `atomic_save_json(meta_path, &metadata)` 一次原子写入，避免读到写了一半的元数据。`load` 再 `metadata.validate()` 与 `validate_storage_vector_size` 双重校验，把不一致挡在加载阶段。`files()` 与 `immutable_files()` 都把 `metadata_path` 放进清单，段快照、迁移、远程重建因此不会只搬码文件而漏掉码本——这正是 PQ 与标量量化共享的工程骨架。
+
+### 第十八步：三支存储后端与堆内存记账
+
+`QuantizedVectorStorage` 为 PQ 准备了 `PQRam`、`PQMmap`、`PQChunkedMmap` 三支。`PQRam` 把码读进连续内存，随机访问最快；`PQMmap` 交给操作系统按需调页，冷库省内存；`PQChunkedMmap` 把大码文件切成块分别映射，兼顾增量写入与冷热分层。`create_pq` 用 `is_ram(pq_config.memory_placement(), cold_vector_storage)` 选支：`Memory::Pinned` 强制内存，冷存储走 mmap，未设时跟随原始向量。`heap_size_bytes` 把三份开销加起来——码存储的堆占用、256 条中心的 `Vec<Vec<f32>>` 容量（`centroids.capacity() × size_of::<Vec<f32>>()` 加各内层 `capacity × size_of::<f32>()`）、以及 `vector_division` 的 `Range<usize>` 容量。对千万级库，中心表本身很小，这份记账让运维能分清"码占多少、码本占多少"。
+
+### 第十九步：GPU 建图如何复用同一份元数据
+
+GPU 路径的 `gpu_quantization.rs` 与 `gpu_vector_storage/mod.rs` 直接接收 `EncodedVectorsPQ` 与它的 `Metadata`。着色器按 `vector_division` 的区间切分查询与中心，把第一段中心长度当作步长——这正是 `Metadata::validate` 要求"每条中心长度等于 `dim`、每段等长"的原因：GPU 不像 CPU 内核那样逐段带范围信息，它只认一个固定 stride。换句话说，加载期的严格校验不仅服务 CPU 热路径，也是 GPU 侧零错误寻址的前提。同一份码本在 CPU 用 `score_point_sse` 查表、在 GPU 用着色器按 stride 取中心，两边共享元数据却走完全不同的执行单元——这是"元数据格式稳定"这条不变式的最大回报。
+
 <figure class="wiki-viz" data-viz="qdrant-pq-chunk-centroid-matrix" data-kind="matrix-grid" data-title="压缩比与码长、中心数、训练成本的取舍矩阵"></figure>
 
 ## 一次操作里数据怎么变

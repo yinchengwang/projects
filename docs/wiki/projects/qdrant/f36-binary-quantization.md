@@ -142,6 +142,30 @@ BQ 粗排的分数与精确距离只是近似同序，位压缩越狠误差越�
 
 `parameters()` 把 `encoding`、`query_encoding`、`vector_stats` 打成 `BinaryParameters`，`from_parameters(encoded_vectors, vector_parameters, parameters)` 在另一处用同一组参数装配编码器——远程建图只传码不传元数据的场景靠它。`files()` / `immutable_files()` 把元数据路径纳入清单，保证段快照不漏元数据。`heap_size_bytes` 把码存储堆占用与 `vector_stats.elements_stats` 的容量相加，让内存计量覆盖统计量。这些接口让 BQ 码既能在只读段里被 mmap 高速扫描，也能在可变段里被追加。
 
+### 第十三步：SSE4.2 与 AVX 的按长度分派
+
+`BitsStoreType::xor_popcnt` 的 u8 实现展示了按长度分派的细节：x86 上若检测到 SSE4.2，长度大于 16 时调 `impl_xor_popcnt_sse_uint128` 一次吞 16 字节，大于 8 时退到 uint64 内核，大于 4 时退到 uint32，最后才逐字节标量累加。u128 实现类似但基数更大。这种"按剩余长度选最宽指令"的分派让短尾段也不浪费：主循环用宽指令吃掉整块，尾部用窄内核扫完。注释里标注了 `debug_assert!(v1.len() == v2.len())`——`validate_storage_vector_size` 在加载期保证位串等长，热路径才敢直接按等长假设逐字遍历。
+
+### 第十四步：位转置为何省掉逐位提取
+
+非对称标量查询的最大开销本应是"从 BQ 位串里逐位取值，再与标量对应位异或"。`EncodedScalarVector` 用位转置把这个循环翻转过来：把查询标量按字分批后，把每批第 0 位聚到一个字、第 1 位聚到下一个字……打分时取一个 BQ 字，与转置后的标量字批量异或、移位累加，一次算出多个位的贡献。源码注释引用论文 arXiv:2405.12497 的 Figure 2 作为这个布局的来源。4 位查询传 `u8::BITS/2 = 4`、8 位传 8 作 `query_bits_count`，`xor_popcnt_scalar` 据此决定一个标量字覆盖多少位。`score_bytes` 对三种查询形态分别传 1、4、8，让同一 `calculate_metric` 服务对称与非对称两条路径。
+
+### 第十五步：统计量如何随配置传播
+
+`BinaryParameters` 把 `encoding`、`query_encoding`、`vector_stats` 打成可迁移的参数包。`parameters()` 从元数据里抽出这三项，`from_parameters` 在远程建图、TQ-as-datatype 重编码等"只传码不传元数据"的场景里用它装配编码器，并校验 `stats.elements_stats.len() == dim`。统计量随配置传播的意义在于：TwoBits 的档位边界是每维 mean/stddev 决定的，换一批数据用同一份码时，必须带着原统计量解读，否则 `z-score` 的参考系就错了。这也是为什么 `encoding` 与 `query_encoding` 在元数据里序列化时用了 `skip_serializing_if`——默认 OneBit 与 SameAsStorage 不需要落盘，但一旦非默认就必须与统计量一起持久化。
+
+### 第十六步：可变后端与只读后端的取舍
+
+`create_binary` 的三分支不仅是"存哪儿"的选择，更是"能不能写"的选择。`Mutable` 恒走 `BinaryChunkedMmap`，即便设置 `in_ram=true` 也用分块存储——因为分块结构支持在尾部追加新块，而整块 mmap 文件一旦定长就难以扩容。这也解释了为什么 `EncodedVectorsWrite::upsert_vector` 只对可变后端有意义：它按当前 encoding 重新打包一条码，交给 `storage_builder` 的对应 id 位置写回。只读段走 `BinaryRam`/`BinaryMmap`，布局更紧凑、可整段映射，代价是不再接受写入，更新要靠段优化器产出新段。BQ 是四种量化里唯一支持增量写的，代价就是可变分支多一层分块管理。
+
+### 第十七步：与标量、PQ 的恢复公式对比
+
+三种量化的"打分后还原"方式截然不同，值得并排看。标量量化在码里存一个 f32 `vector_offset`，打分后乘 `alpha` 再补交叉项；乘积量化把查询侧做成 LUT，码字节直接查表，没有还原公式；二值量化既不存 offset 也不建 LUT，而是把 popcount 经 `xor_metric` 一次线性映射成距离。BQ 的还原最便宜——没有额外乘法表，只有 `dim`、`xor_product` 与一次减法——这也是它适合超大库粗召回的根本原因：候选池 Opening 得越大，每条距离计算省下的乘加就越可观。代价是这棵"便宜"换来的距离信号最粗糙，几乎必须配 `oversampling` 才能真正补回排序质量。
+
+### 第十八步：从 `examples` 与测试看不变量
+
+`encoded_vectors_binary.rs` 的测试覆盖了各编码位宽的往返、查询形态与打分方向。其中一个典型断言是"同号向量点积为正、异号为负"——用 ±0.5 的四个组合钉住 `xor_metric` 的符号语义；若哪天有人把 `invert` 的判断方向写反，这类测试会立刻失败。另一个不变量是 `validate_storage_vector_size`：加载期确认码文件每条长度与 `get_quantized_vector_size_from_params` 一致，热路径才敢假设"位串与查询等长"而逐字异或。把这两类不变量放在加载期与测试里，而不是散在打分数百万次的循环内，是 BQ 能在保持极简内核的同时不牺牲正确性的关键。
+
 <figure class="wiki-viz" data-viz="qdrant-bq-code-size-scale" data-kind="space-scale" data-title="不同码长下的体积占比：一位码长只有标量的八分之一"></figure>
 
 ## 一次操作里数据怎么变

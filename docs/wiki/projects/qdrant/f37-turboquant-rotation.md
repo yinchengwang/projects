@@ -150,6 +150,22 @@ Plus 模式多一道预扫。`encode` 先构造一个无误差校正的 `pre_qua
 
 `encode` 主循环逐向量 `quantize`，按 `push_vector_data` 落盘；元数据用 `atomic_save_json` 写出。`load` 读回 `Metadata` 后用 `new_turbo_quantizer_from_metadata` 重建量化器——`new_error_correction_from_metadata` 校验 shift/scale 长度是否等于 `padded_dim`，不符就拒绝加载。`validate_storage_vector_size` 再校验码文件每条长度等于 `get_quantized_vector_size()`，让热路径信任尺寸不变式。`parameters()`/`from_parameters()` 支持远程建图只传码不传元数据：核心侧把码流给索引器，索引器用同一份 `TurboParameters`（含 shift/scale）装配量化器即可打分。`files()`/`immutable_files()` 把元数据路径纳入清单，保证快照不漏。
 
+### 第十五步：AngularCorrection 与 Euclid 的窄路径
+
+TQ+ 的 1/1.5 位在 Euclid 距离下有一条专门的补全路径。码里存的是 `X − M` 的符号而非原始值，两条码的符号一致度测的是中心化向量的夹角，但 Euclid 要的是带半径的距离。`AngularCorrection` 用每向量的 `l2_length`、旋转填充半径与 `mm_const = Σ shift²` 把符号分数还原成 Euclid 距离；`angular()` 只在 `bits ∈ {Bits1, Bits1_5}` 且 `distance == L2` 且存在误差校正时构造，其余组合返回 `None`。这个窄路径说明 TQ 的"一套内核服务所有度量"不是句空话：度量差异被收进 extra 与专用校正器，最内层的 1 位打分内核仍是同一个 `score_1bit_internal`。
+
+### 第十六步：旋转与量化顺序的实测证据
+
+`hadamard_reduces_distortion` 测试是"先旋转后量化"最有力的证据。它构造 100、101、300、384、512、1024、1025、1586 维的向量，前 5 维放大 100 倍、其余维缩到 0.01 倍，先用 `VectorStats::build` 统计每维标准差的最大/最小比（`ratio_before > 1000`），再跑 `HadamardRotation::apply`，统计旋转后的比值。断言是 `ratio_after <= ratio_before × 0.002`——旋转把跨维尺度差异压掉 99.8%。另一个测试 `static_rotation_matches_struct_and_roundtrips` 验证物化映射与测试 oracle 逐位一致且 `apply ∘ apply_inverse` 是恒等变换。两条测试一起钉死了"旋转摊匀"与"旋转可逆"这两个量化正确性的前提，不是靠文档描述而是靠断言守着。
+
+### 第十七步：Extra 字段如何承载还原信息
+
+量化码之外，每条 TQ 记录还带一组 extra：`l2_length`（原向量长度，Dot/L2 还原用）、`centroid_norm`（码本中心向量长度，TQ+ 用）、`xm`（`⟨X, M⟩`，对称慢路径用）与 `scaling_factor`/`scale`。这些数不塞进码流，而是单独存在记录尾部，`TqVectorExtras` 在打包时写、在解码时读。`score_precomputed` 把码域点积乘 `values_a.scale × values_b.scale` 还原回原尺度；L2 再套 `l2_sq_a + l2_sq_b − 2·scale_a·scale_b·raw`。extra 的存在让码本身可以极窄（1 位就是 1 位），把"还原所需的连续量"集中到少量 f32 里——这正是 TQ 能在低位宽下仍保持打分语义的原因。
+
+### 第十八步：SIMD 分派为何要两套查询内核
+
+`Query{N}bitSimd` 对每个位宽预制了 x64 与 arm 两套实现：x86 路径在运行时依次探测 AVX-512（VNNI / VPOPCNTDQ）、AVX2、SSE4.1+SSSE3，aarch64 用 NEON，无匹配指令集时退回各模块内的标量参考 `score_*_internal_scalar`。测试用同一份输入分别跑标量与 SIMD 版本、断言结果一致，把"快路径不能改变语义"钉成回归门禁。值得注意 TQ+ 的 2/4 位在 x86 分块内核下启用 `folded_factors`：码值先按 Q15 因子折叠再点积，`pmulhrsw`/`vqrdmulh` 的舍入乘加让缩放后的值保持在 i8 范围。没有这种折叠，EC 的逐坐标 `D'_i` 就会把中间值推出向量寄存器能表示的范围——SIMD 分派与 TQ+ 校正是耦合设计的，不是两层独立优化。
+
 <figure class="wiki-viz" data-viz="qdrant-tq-energy-spread-curve" data-kind="curve-plot" data-title="旋转维度与重构误差：能量越集中，旋转摊匀带来的误差下降越明显"></figure>
 
 ## 一次操作里数据怎么变
