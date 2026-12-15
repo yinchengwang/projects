@@ -90,6 +90,16 @@ pub struct RecordMeasure {
 
 `Merge::merge` 是泛型实现 `<M: Clone + Eq + Hash + Ord>`，所以既能吃 `RecordMeasure`，也能吃前端的 `KnnProjectionRecord`（后者按 distance 排序）。它不关心记录来自哪个分片，只看 id 与顺序。
 
+### 结果通道与批量槽位
+
+`KnnOrchestrator.result_channel: Option<Sender<Result<Vec<RecordMeasure>, KnnError>>>` 是片内归并结果回到 worker handler 的通道；`terminate_with_result(Ok(output.measures), ctx)` 把归并后的候选送出去，随后由 `ProjectionOrchestrator` 按 offset_id 取回文档与元数据。前端的 `KnnProjectionRecord` 则带着 `distance: Option<f32>` 与可选的 metadata/embedding，正是跨片排序要读的字段。
+
+一次请求可带多个 embedding（`KnnBatch::try_from(knn)` 把一个 plan 拆成多条 `Knn`），因此 `merged_results` 的长度按 `num_embeddings` 初始化。每个槽位独立拼接、独立排序、独立截断——同一个查询里的多个向量不会互相干扰，但共用同一份 `pulled_log_bytes` 统计。
+
+### 距离字段的两副面孔
+
+`RecordMeasure.measure` 与 `KnnProjectionRecord.distance` 是同一数值在不同阶段的载体：前者在 worker 侧参与 `Ord` 与 `Reverse`，后者在前端 `sort_by` 里参与 `partial_cmp`。它们都不参与相等判断——`RecordMeasure` 的 `Hash` 只看 offset_id，前端去重也按记录 id。这个分工贯穿两级归并：距离决定"谁在前"，id 决定"是不是同一条"。所以在阅读 `Merge::merge` 的 `seen.insert(m.clone())` 时，要意识到它丢掉的是"同一条记录的较差副本"，而保留哪一份由堆序（也就是距离序）决定。
+
 ### KnnMergeOperator 的 Reverse 技巧
 
 `KnnMergeInput.batch_measures: Vec<Vec<RecordMeasure>>` 是两批按距离升序排列的候选。`Merge::merge` 的文档要求输入按降序排列，于是算子先把每批包一层 `Reverse`：
@@ -148,6 +158,14 @@ worker 的 `orchestrate_knn` 解析出 `scan.shard_index` / `scan.num_shards`，
 
 `num_embeddings = results[0].results.len()` 假设所有分片返回相同数量的 embedding 槽；循环里 `if i < merged_results.len()` 做长度保护，某个分片少返回槽位时忽略多余部分。最终 `KnnBatchResult.results` 的长度等于第一个分片的槽位数，而不是 plan 里的 embedding 数——这是个隐含假设，正常路径下两者相等。
 
+### 第九步：单分片快路径为何跳过整套机制
+
+`num_shards <= 1` 时前端直接把原 plan 交给 executor，不注入距离、不克隆、不合并。这不是优化小聪明，而是因为整套两级归并解决的是"多个 id 空间的结果合并"问题——只有一片时，worker 返回的候选本来就来自单一 id 空间，片内 `Merge` 已经完成去重与截断，前端再做一次排序既无必要又可能因为 `distance=None` 把顺序打乱（这正是强制注入距离要防的事）。理解这条快路径，就能反推出扇出路径里每一步存在的理由。
+
+### 第十步：重规划闭包如何保持分片身份
+
+扇出的每一份请求都带自己的重规划闭包。`NotFound` 时闭包重新取 `CollectionAndSegments`，然后仍把 `replan.scan.shard_index = shard_index`、`replan.scan.num_shards = num_shards` 写回——它不会因为在重试而退化成单分片。这一点很关键：重试改变的是集合视图（可能刚发生过 compaction，段文件路径变了），不改变这次请求负责哪个分片。如果这里写错，重试后多个请求会全部落到分片 0，合并出来的 top-k 就不再覆盖全集合。
+
 <figure class="wiki-viz" data-viz="chroma-dhs-sequence" data-kind="sequence-diagram" data-title="一次查询在前端、分布式执行器、多 worker 与归并算子之间的往返时序"></figure>
 
 ## 一次操作里数据怎么变
@@ -169,6 +187,10 @@ worker 的 `orchestrate_knn` 解析出 `scan.shard_index` / `scan.num_shards`，
 三点值得单独记。第一，第 6 步每片已经截断到 10，所以第 8 步的输入上限是 30 条而不是全集合向量数——迁移成本与分片数线性相关，与集合大小无关。第二，第 2 步的距离注入是排序正确性的前提，第 9 步才抹掉，用户在最终结果里看不到但排序真的用了它。第三，第 7 步是全有或全无：3 个分片任一失败，整个查询返回错误。
 
 如果某个分片的 `hnsw_reader` 为空，`KnnOrchestrator::new` 把 `batch_distances` 初始化为 `vec![Vec::new()]`，只投递日志任务；日志产物到齐后仍会触发 merge，只是其中一批为空。这条分支保证"未建图的段也能返回日志里的候选"。
+
+再看一个反例：把上例的 `fetch` 从 10 改成 25，第 6 步每片只交出 25 条中的前 25（若日志与图各 25，片内截断到 25），前端汇总上限是 75 条，第 8 步仍截断到 25。整个链路搬运的记录数始终等于 `分片数 × fetch`，不会随集合总量增长——这正是"迁移成本可控"的量化含义。反过来，`fetch` 越大，每片候选池越深，跨片合并的召回越接近全局最优，但前端排序的代价线性上升。这个旋钮是召回与延迟之间最直接的杠杆，而且它就在 plan 的 `knn.fetch` 字段里，不需要重新部署就能按请求调整。
+
+还有一个细节藏在第一步：`num_shards()` 是从 record segment 读出来的，如果查询期间正好发生 compaction 让分片数从 3 变成 4，前端已经复制了 3 份 plan，不会中途补发第 4 份；重试闭包只在 `NotFound` 时重新取集合视图并沿用原分片身份。也就是说，一次查询所见的分片布局在扇出那一刻就冻结了，这与"plan 是一次查询的快照"这一整体设计一致。
 
 ## 关键取舍
 
@@ -215,6 +237,10 @@ worker 的 `orchestrate_knn` 解析出 `scan.shard_index` / `scan.num_shards`，
 **误解八：以为跨片合并会重新计算向量距离。** 它只按各片返回的距离数值排序，距离函数一致性靠所有片共用同一配置。
 
 **误解九：以为 `KnnOrchestrator` 总会建图候选。** `hnsw_reader` 为 `None` 时只投递日志任务，`batch_distances` 预填一个空批。
+
+**误解十：以为重试会退化为单分片查询。** 重规划闭包在取回新集合视图后仍写回原来的 shard_index/num_shards，只换视图不换分片身份。
+
+**误解十一：以为多 embedding 查询会共享一个截断窗口。** `merged_results` 按 embedding 数量开槽，每个槽位独立拼接、排序、截断。
 
 ## 源码落点
 

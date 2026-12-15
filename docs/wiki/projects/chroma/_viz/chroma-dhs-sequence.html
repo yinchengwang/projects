@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片查询跨组件时序</title>
+<!-- viz: project=chroma feature=distributed-hnsw-shard-merge
+     source: rust/frontend/src/impls/service_based_frontend.rs#fan_out_knn
+     source: rust/frontend/src/executor/distributed.rs#knn
+     source: rust/worker/src/execution/orchestration/knn.rs#try_start_knn_merge_operator
+     source: rust/worker/src/execution/operators/knn_merge.rs#run
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.lifeline{stroke:#b8ccc6;stroke-width:1;stroke-dasharray:4 4}
+.head{fill:#cfe8de;stroke:#7fb49e}
+.head text{font-size:10.5px;font-family:Consolas,monospace;fill:#17463e}
+.msg{stroke:#8a9a98;stroke-width:1.4;fill:none;marker-end:url(#ah2)}
+.msg.hot{stroke:var(--hot);stroke-width:2.6}
+.lab{font-size:9.5px;fill:#4b625f;font-family:Consolas,monospace}
+.lab.hot{fill:var(--hot);font-weight:700}
+.controls{display:flex;gap:8px;align-items:center;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39}
+.explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>一次查询在前端、执行器与三个分片间的往返</h2>
+<div class="sub">按「下一步」逐条点亮消息；返回值沿同一条路径回到前端做最终归并</div>
+<svg id="g" viewBox="0 0 960 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var ACTORS=[{x:70,n:"前端 fan_out"},{x:250,n:"分布式执行器"},{x:440,n:"Worker 分片0"},{x:620,n:"Worker 分片1"},{x:800,n:"Worker 分片2"}];
+var MSGS=[
+ {from:0,to:1,y:90,t:"knn(shard_plan 0/1/2)"},
+ {from:1,to:2,y:140,t:"knn proto(shard_index=0)"},
+ {from:1,to:3,y:185,t:"knn proto(shard_index=1)"},
+ {from:1,to:4,y:230,t:"knn proto(shard_index=2)"},
+ {from:2,to:1,y:285,t:"片内归并 → 10 条",back:true},
+ {from:1,to:0,y:360,t:"try_join_all → 30 条",back:true}
+];
+var STEPS=[
+ {t:"第 1 步 · 前端扇出",b:"fan_out_knn 复制三份 plan，分别设 shard_index=0/1/2，再并发调用 executor.knn。",s:"(0..num_shards).map(|i| executor.knn(...))",n:[0],m:[0]},
+ {t:"第 2 步 · 执行器分发",b:"每份 plan 由 DistributedExecutor::knn 解析目标 worker 并发送 proto；失败时按 replan 闭包重规划重试。",s:"resolve_clients -> choose_query_client_weighted",n:[1],m:[1]},
+ {t:"第 3 步 · 三片并行查询",b:"各 worker 的 orchestrate_knn 只看本片数据：过滤 → KnnLog + KnnHnsw → 片内归并。",s:"KnnFilterOrchestrator(..., shard_index)",n:[2,3,4],m:[1,2,3]},
+ {t:"第 4 步 · 片内结果回流",b:"每片的 KnnMergeOperator 用 Merge{k:10} 归并日志与图候选，返回 10 条 RecordMeasure。",s:"Merge{k}.merge(vec![log, graph])",n:[2,3,4],m:[4]},
+ {t:"第 5 步 · 前端汇总",b:"try_join_all 收回三片结果，按 embedding 槽 extend 到 merged_results；任一失败整体失败。",s:"futures::future::try_join_all(futs).await?",n:[0],m:[5]},
+ {t:"第 6 步 · 最终截断",b:"对每槽按距离排序、去重、truncate(10)，再按需把 distance 置 None 返回。",s:"sort_by -> truncate -> strip_distance",n:[0],m:[5]}
+];
+function draw(){
+ var svg=document.getElementById('g');svg.innerHTML='<defs><marker id="ah2" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#8a9a98"/></marker></defs>';
+ ACTORS.forEach(function(a){svg.innerHTML+='<line class="lifeline" x1="'+a.x+'" y1="55" x2="'+a.x+'" y2="420"/><rect class="head" x="'+(a.x-62)+'" y="18" width="124" height="30" rx="6"/><text x="'+(a.x-56)+'" y="37">'+a.n+'</text>'});
+ var hotN=STEPS[cur].n,hotM=STEPS[cur].m;
+ MSGS.forEach(function(m,i){var a=ACTORS[m.from].x,b=ACTORS[m.to].x;var dir=b>a?1:-1;var end=b-dir*8;var line=document.createElementNS(NS,'line');line.setAttribute('x1',a);line.setAttribute('y1',m.y);line.setAttribute('x2',end);line.setAttribute('y2',m.y);line.setAttribute('class','msg'+(hotM.indexOf(i)>=0?' hot':''));svg.appendChild(line);var tx=document.createElementNS(NS,'text');tx.setAttribute('x',Math.min(a,b)+6);tx.setAttribute('y',m.y-4);tx.setAttribute('class','lab'+(hotM.indexOf(i)>=0?' hot':''));tx.textContent=m.t;svg.appendChild(tx)});
+ ACTORS.forEach(function(a,i){if(hotN.indexOf(i)>=0){var r=document.createElementNS(NS,'rect');r.setAttribute('x',a.x-3);r.setAttribute('y',50);r.setAttribute('width',6);r.setAttribute('height',372);r.setAttribute('fill','#f4c9bf');r.setAttribute('opacity','0.45');svg.insertBefore(r,svg.firstChild.nextSibling)}});
+ var s=STEPS[cur];document.getElementById('explain').innerHTML='<div class="t">'+s.t+'</div><div>'+s.b+'</div><div class="s">'+s.s+'</div>';document.getElementById('cur').textContent=String(cur+1);
+}
+var cur=0;
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;draw()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;draw()};
+document.getElementById('reset').onclick=function(){cur=0;draw()};
+draw();
+window.__viz={project:"chroma",feature:"distributed-hnsw-shard-merge",kind:"sequence-diagram",steps:STEPS.length,step:function(n){cur=n%STEPS.length;draw();return cur},data:{actors:ACTORS,msgs:MSGS,steps:STEPS}};
+</script>
+</body>
+</html>

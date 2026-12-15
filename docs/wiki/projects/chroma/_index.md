@@ -112,6 +112,8 @@ refs:
 
 - **v2 新增**：[`f36-default-max-elements-direct.md`](f36-default-max-elements-direct.md) —— 澄清 DEFAULT_MAX_ELEMENTS=100 是初始容量而非不建图开关；小图暴力回退要「删除比例>0.2 且实际元素<100」双条件
 
+- **v2 新增**：[`f37-distributed-hnsw-shard-merge.md`](f37-distributed-hnsw-shard-merge.md) —— 前端按 num_shards 扇出，worker 片内归并日志/图候选，前端再按距离跨片排序去重截断到全局 top-k
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

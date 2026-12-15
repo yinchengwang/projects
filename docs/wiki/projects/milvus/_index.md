@@ -123,6 +123,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f36-garbage-file-cleanup.md`](f36-garbage-file-cleanup.md) —— 孤儿文件清理：按路径扫描减元数据登记的差集回收，时间容忍、快照保护与 checkpoint 多重设闸
 
+- **v2 新增**：[`f37-manifest-version-consistency.md`](f37-manifest-version-consistency.md) —— 段版本与清单一致性：版本编码进清单路径随视图下发，节点按版本绑定、准入校验与缓存复用
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

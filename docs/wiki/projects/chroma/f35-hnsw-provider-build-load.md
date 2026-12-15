@@ -227,6 +227,43 @@ fork 与 open 都有两次 `self.get`：拉文件之前一次、拉完之后一�
 
 `commit()` 直接 `Ok(())`，注释解释：用的是直接 HNSW，每次写都已改了内存索引，不需要额外 commit。`DistributedHNSWSegmentWriter::commit` 转发到 provider 的同名方法，因此写入路径里 commit 实际上什么都不做。真正的持久化发生在 `flush`，而 flush 之后 segment 的 `file_path` 才会被更新，后续查询才能通过 `open` 拿到这张图。
 
+### 第十二步：open 比 fork 多一次缓存检查
+
+把两个函数逐行对比会发现一处不对称：fork 只调两次 `get`——开头一次、fetch 之后一次；open 调三次——开头一次、进入 None 分支后立刻再查一次、fetch 之后再查一次。
+
+open 的第二次 `get` 位于"第一次未命中"与"S3 拉取"之间，没有任何中间操作：
+
+```
+let index = self.get(id, cache_key).await;
+match index {
+    Some(index) => Ok(index),
+    None => {
+        if let Some(index) = self.get(id, cache_key).await {
+            return Ok(index.clone());
+        }
+        let hnsw_data = self.fetch_hnsw_segment(id, prefix_path)...
+```
+
+这段代码看起来冗余，但结合"缓存键是集合、一个槽位可能被并发替换"的背景就能理解：第一次 `get` 与第二次 `get` 之间隔着一次异步边界，另一个任务可能刚好插入了目标 id 的图。重复检查让这种极短窗口内的并发加载被省掉。fork 没有这第二次检查，是因为它用的 `new_id` 是刚生成的 UUID，除了自己没人会用——其他任务不可能在那个窗口里插入同一个新 id。
+
+这个差异说明一份看似复制粘贴的代码里，哪些检查是必要的、哪些只是防守，要按 id 的共享程度分别判断。
+
+### 第十三步：create 的写锁粒度与 init 的线程安全
+
+`create` 里 `self.write_mutex.lock(&id).await` 拿的是 `IndexUuid` 分区锁。因为 id 是 `Uuid::new_v4()`  freshly 生成的，同一进程内几乎不可能有两个 create 竞争同一个锁槽——那这把锁防的是什么？
+
+注释给了答案：HNSW 初始化不是线程安全的，不能从多个线程同时调用。锁的意义不在"同一个 id 被并发 create"，而在"任何时刻只有有限个 init 在跑"——`AysncPartitionedMutex::with_parallelism(permitted_parallelism, ())` 把锁槽数量限制成配置里的并行度，超出并行度的 create 会在不同 id 上等待，从而给 `hnswlib::HnswIndex::init` 提供一个事实上的并发上限。这与 `fork`/`open` 把加载丢进 `spawn_blocking` 是同一类保护：建图与加载都是 CPU/内存密集且不完全线程安全的操作，provider 必须自己设闸。
+
+真正写入图的 `add`/`delete` 不受这把锁保护，它们靠 `HnswIndexRef.inner` 的 `RwLock`：写入路径用 `upgradable_read()` 判断容量，必要时 `with_upgraded` 扩容，再拿读锁 `add`；查询路径只用读锁。所以锁体系是分层的——create 的分区锁管建图，inner 的 RwLock 管单图读写，两者作用域完全不同。
+
+### 第十四步：错误码映射传递了什么信息
+
+三个错误类型都实现 `ChromaError::code()`，映射规则值得单独读一遍。`HnswIndexProviderOpenError::FileError` 与 `IndexLoadTaskError` 都是 `Internal`——前者是对象存储读取失败，后者是 blocking 任务本身失败（panic 或取消），二者都不是用户能修正的输入，所以统一给 Internal。`CleanupError` 也是 Internal。`IndexLoadError(e)` 则透传 `e.code()`——因为图反序列化错误里可能包含 `DataLoss`（header 维度不符）这类需要区别对待的码。
+
+`HnswIndexProviderCreateError::HnswConfigError(e)` 透传配置的 `InvalidArgument`，`IndexInitError(e)` 透传 init 内部错误。`From<OpenError> for ForkError` 把 `CleanupError` 折进 `IndexLoadError`，是因为 fork 语义里没有独立的清理阶段——它不写临时文件，也就不需要清理。错误类型的形状因此反过来印证了两条路径的差异：open 曾经有清理步骤，fork 没有。
+
+调用方 `DistributedHNSWSegmentFromSegmentError` 把这三个 provider 错误原样包成变体，`code()` 再透传一层。所以一次图加载失败从 hnswlib 到前端，错误码链条是完整的，不会因为多层包装而丢失分类信息。
+
 <figure class="wiki-viz" data-viz="chroma-hnp-tree-ops" data-kind="tree-ops" data-title="HnswIndexProvider 上 create/fork/open 沿缓存与文件逐层推进的遍历过程"></figure>
 
 <figure class="wiki-viz" data-viz="chroma-hnp-flow-chart" data-kind="flow-chart" data-title="从段文件是否为空出发的建图与加载分叉，以及并发命中缓存时的返回分支"></figure>

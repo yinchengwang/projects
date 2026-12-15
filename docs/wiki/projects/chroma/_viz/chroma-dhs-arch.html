@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分布式 HNSW 的架构层次</title>
+<!-- viz: project=chroma feature=distributed-hnsw-shard-merge
+     source: rust/frontend/src/impls/service_based_frontend.rs#fan_out_knn
+     source: rust/frontend/src/executor/distributed.rs#knn
+     source: rust/worker/src/server.rs#orchestrate_knn
+     source: rust/worker/src/execution/orchestration/knn.rs#KnnOrchestrator
+     kind: arch-layers
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--l1:#cfe8de;--l2:#b8dcce;--l3:#a8d5c3;--l4:#8cc7b0;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.layer rect{stroke:#7fb49e;stroke-width:1}
+.layer .lab{font-size:11px;font-weight:700;fill:#17463e;font-family:Consolas,monospace}
+.layer .sub{font-size:9.5px;fill:#4b625f}
+.layer.hot rect{stroke:var(--hot);stroke-width:2.5}
+.arrow{stroke:#8a9a98;stroke-width:1.6;fill:none;marker-end:url(#ah)}
+.arrow.hot{stroke:var(--hot);stroke-width:2.6}
+.controls{display:flex;gap:8px;align-items:center;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39}
+.explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>扇出与两级归并处在哪一层</h2>
+<div class="sub">依赖方向自上而下：前端决定分片与合并，worker 只处理本片候选，算子层做通用归并</div>
+<svg id="g" viewBox="0 0 920 460"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var LAYERS=[
+ {id:"fe",x:40,y:30,w:840,h:70,fill:"var(--l1)",t:"L1 前端 ServiceBasedFrontend",sub:"fan_out_knn：读 num_shards、注入距离、复制 plan、并发扇出、跨片排序截断"},
+ {id:"exec",x:90,y:130,w:740,h:66,fill:"var(--l2)",t:"L2 分布式执行器 DistributedExecutor",sub:"knn：plan→proto、resolve_clients、choose_query_client_weighted、retry + replan"},
+ {id:"worker",x:140,y:226,w:640,h:66,fill:"var(--l3)",t:"L3 Worker orchestrate_knn",sub:"解析 shard_index/num_shards；KnnFilterOrchestrator 定本片搜索域"},
+ {id:"ops",x:190,y:322,w:540,h:66,fill:"var(--l4)",t:"L4 算子与归并",sub:"KnnLog / KnnHnsw → KnnMergeOperator → Merge::merge(k)"}
+];
+var ARROWS=[[0,1],[1,2],[2,3]];
+var STEPS=[
+ {t:"第 1 步 · 前端层决定分片与合并",b:"fan_out_knn 从 record_segment.num_shards() 读分片数；它是唯一同时知道「有哪些片」和「怎么合并结果」的层。",s:"num_shards() -> fan_out -> try_join_all",layers:[0],arrows:[]},
+ {t:"第 2 步 · 执行器层只负责送达",b:"DistributedExecutor::knn 把 plan 转 proto、按 scan 解析目标 worker、加权选客户端，并套重试；它不改 shard_index。",s:"resolve_clients(&plan.scan)",layers:[1],arrows:[[0]]},
+ {t:"第 3 步 · worker 只看本片",b:"orchestrate_knn 解析 shard_index/num_shards 交给过滤编排器；HNSW、SPANN、量化 SPANN 按段类型分派。",s:"KnnFilterOrchestrator(..., shard_index, num_shards)",layers:[2],arrows:[[1]]},
+ {t:"第 4 步 · 算子层做通用归并",b:"日志与图两批候选由 KnnMergeOperator 用 Merge{k} 归并去重；同一 Merge 又被前端用于跨片合并。",s:"Merge{ k: fetch }.merge(vec![log, graph])",layers:[3],arrows:[[2]]}
+];
+function draw(){
+ var svg=document.getElementById('g');svg.innerHTML='<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#8a9a98"/></marker></defs>';
+ ARROWS.forEach(function(e,i){var a=LAYERS[e[0]],b=LAYERS[e[1]];var l=document.createElementNS(NS,'line');l.setAttribute('x1',a.x+a.w/2);l.setAttribute('y1',a.y+a.h);l.setAttribute('x2',b.x+b.w/2);l.setAttribute('y2',b.y);l.setAttribute('class','arrow'+(STEPS[cur].arrows.indexOf(i)>=0?' hot':''));svg.appendChild(l)});
+ LAYERS.forEach(function(n,i){var g=document.createElementNS(NS,'g');g.setAttribute('class','layer'+(STEPS[cur].layers.indexOf(i)>=0?' hot':''));var r=document.createElementNS(NS,'rect');r.setAttribute('x',n.x);r.setAttribute('y',n.y);r.setAttribute('width',n.w);r.setAttribute('height',n.h);r.setAttribute('rx',7);r.setAttribute('fill',n.fill);g.appendChild(r);var t=document.createElementNS(NS,'text');t.setAttribute('x',n.x+14);t.setAttribute('y',n.y+24);t.setAttribute('class','lab');t.textContent=n.t;g.appendChild(t);var s=document.createElementNS(NS,'text');s.setAttribute('x',n.x+14);s.setAttribute('y',n.y+47);s.setAttribute('class','sub');s.textContent=n.sub;g.appendChild(s);svg.appendChild(g)});
+ var st=STEPS[cur];document.getElementById('explain').innerHTML='<div class="t">'+st.t+'</div><div>'+st.b+'</div><div class="s">'+st.s+'</div>';document.getElementById('cur').textContent=String(cur+1);
+}
+var cur=0;
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;draw()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;draw()};
+document.getElementById('reset').onclick=function(){cur=0;draw()};
+draw();
+window.__viz={project:"chroma",feature:"distributed-hnsw-shard-merge",kind:"arch-layers",steps:STEPS.length,step:function(n){cur=n%STEPS.length;draw();return cur},data:LAYERS};
+</script>
+</body>
+</html>
