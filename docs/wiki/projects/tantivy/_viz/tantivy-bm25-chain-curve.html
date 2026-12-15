@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词频上升时 BM25 分数的饱和曲线</title>
+<!-- viz: project=tantivy feature=bm25-chain
+     source: src/query/bm25.rs#tf_factor
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--c1:#176b55;--c2:#c8705c;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}.line2{stroke:var(--c2);stroke-width:2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}.marker2{fill:var(--c2)}
+  .marker-lab{font-size:10px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}.legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>BM25 的 tf 饱和：分数永远追不上 weight</h2>
+<div class="sub">weight≈10.11（N=1000、n=10、avgdl=20）；实线是短文档 dl=10（norm=0.75），虚线是长文档 dl=100（norm=4.8）。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend"><span class="l1"><i></i>短文档 dl=10 的分数</span><span class="l2"><i></i>长文档 dl=100 的分数</span></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var TFS=[1,2,3,5,10,20,50,100];
+var W=10.11, NORM_SHORT=0.75, NORM_LONG=4.8;
+var SHORT=TFS.map(function(t){return W*t/(t+NORM_SHORT)});
+var LONG =TFS.map(function(t){return W*t/(t+NORM_LONG)});
+var STEPS=[
+ {title:"① tf=1：长短文档差距已拉开",body:"短文档得 10.11×1/1.75≈5.78，长文档只有 10.11×1/5.8≈1.74。tf 很小时长度归一占主导：同样的一个词，在长文里权重更低。",sym:"tf_factor = tf/(tf+norm)",mark:0},
+ {title:"② tf=3→5：增长最快的一段",body:"短文档从 8.09 涨到 9.41，斜率还比较陡。这一段是「多写几次词确实有用」的区间，也是 BM25 保留词频信号的地方。",sym:"norm = K1*(1-B+B*dl/avgdl)",mark:3},
+ {title:"③ tf=20→50：开始趋平",body:"短文档从 9.74 涨到 9.96，翻 2.5 倍词频只换来 0.22 分。重复堆词的边际收益已经被分母吃掉，分数逼近渐近线 weight=10.11。",sym:"lim(tf→∞) tf/(tf+norm) = 1",mark:5},
+ {title:"④ tf=100：堆到 100 次也越不过 10.11",body:"短文档 10.03、长文档 9.66。两条曲线各自趋向同一条渐近线 weight——因为 K1 与 B 固定，饱和上限只由 idf 决定。这就是「重复堆词不能无限提分」的量化依据。",sym:"score = weight * tf_factor < weight",mark:7}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:56,r:22,t:22,b:46},Wp=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((Wp-PAD.l-PAD.r)/(TFS.length-1));}
+function cy(v){return H-PAD.b-v/11*(H-PAD.t-PAD.b);}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur];
+ for(var g=0;g<=5;g++)svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t+g*(H-PAD.t-PAD.b)/5,x2:Wp-PAD.r,y2:PAD.t+g*(H-PAD.t-PAD.b)/5,"class":"grid"}));
+ TFS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+ svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:Wp-PAD.r,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+ svg.appendChild(el("text",{x:Wp/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"term_freq（词频）"));
+ svg.appendChild(el("text",{x:8,y:PAD.t+8,"class":"axis-lab"},"11"));
+ svg.appendChild(el("text",{x:8,y:H-PAD.b,"class":"axis-lab"},"0"));
+ function path(vals,cls){var d=vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+cy(v);}).join(" ");svg.appendChild(el("path",{d:d,"class":cls}));}
+ path(SHORT,"line1");path(LONG,"line2");
+ svg.appendChild(el("line",{x1:PAD.l,y1:cy(W),x2:Wp-PAD.r,y2:cy(W),stroke:"#b8ccc6","stroke-width":1,"stroke-dasharray":"2 3"}));
+ svg.appendChild(el("text",{x:Wp-PAD.r-4,y:cy(W)-5,"class":"axis-lab","text-anchor":"end"},"weight=10.11"));
+ var mi=s.mark,mx=cx(mi);
+ svg.appendChild(el("circle",{cx:mx,cy:cy(SHORT[mi]),r:5,"class":"marker"}));
+ svg.appendChild(el("circle",{cx:mx,cy:cy(LONG[mi]),r:5,"class":"marker2"}));
+ svg.appendChild(el("text",{x:mx+8,y:cy(SHORT[mi])-6,"class":"marker-lab"},"tf="+TFS[mi]+" 短 "+SHORT[mi].toFixed(2)));
+ svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+render();
+window.__viz={tfs:TFS,short:SHORT,long:LONG,weight:W,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

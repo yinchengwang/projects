@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从 term 命中到 BM25 分数落地的六个计算步骤</title>
+<!-- viz: project=tantivy feature=bm25-chain
+     source: src/query/bm25.rs#score
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .flow{display:flex;align-items:stretch;gap:5px;flex-wrap:wrap}
+  .node{border:1.5px solid var(--line);border-radius:9px;padding:8px 10px;background:var(--paper);min-width:92px}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 2px #d6efe4;background:#eff8f4}
+  .node .k{font:10px Consolas,monospace;color:var(--muted)}.node .v{font-size:11.5px;font-weight:700;color:#123f39;margin-top:3px}
+  .arr{display:flex;align-items:center;color:#8aa19b;font-size:14px}.arr.hot{color:var(--cur);font-weight:700}
+  .calc{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+  .card{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff;min-width:118px}
+  .card .h{font:10.5px Consolas,monospace;color:var(--muted);margin-bottom:4px}
+  .card .big{font:13px Consolas,monospace;font-weight:700;color:#14513f}
+  .card.hot{border-color:var(--hit);background:#f8e3dd}.card.hot .big{color:#8a3a28}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--cur);border-color:var(--cur);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>BM25 评分链路：从 term 到分数</h2>
+<div class="sub">索引 N=1000、字段 token 总数 20000（avgdl=20），查询词 rust 出现在 n=10 篇文档中；观察一篇 dl=10、tf=20 的命中文档如何得到分数。</div>
+<div class="flow" id="flow"></div>
+<div class="calc" id="calc"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var FLOW=[{k:"1 构造期",v:"取三项统计"},{k:"2 new",v:"折 weight 建表"},{k:"3 每段",v:"造 TermScorer"},{k:"4 命中",v:"取 id 与 tf"},{k:"5 查表",v:"算 tf_factor"},{k:"6 相乘",v:"得 BM25 分数"}];
+var CARDS=[
+ {h:"Bm25StatisticsProvider",v:"N=1000 n=10 avgdl=20"},
+ {h:"Bm25Weight.weight",v:"idf×2.2 ≈ 10.11"},
+ {h:"TermScorer",v:"postings + fieldnorm"},
+ {h:"当前文档",v:"fieldnorm_id → dl≈10, tf=20"},
+ {h:"cache[id] = norm",v:"1.2×(0.25+0.75×0.5)=0.75"},
+ {h:"score",v:"20/(20+0.75)×10.11 ≈ 9.74"}
+];
+var STEPS=[
+ {t:"构造期取三项统计",b:"for_terms 取 total_num_tokens、total_num_docs、doc_freq，断言所有词同字段后算出 average_fieldnorm = 20000/1000 = 20。这一步对整次查询只做一次。",s:"Bm25Weight::for_terms(...)",hot:[0],card:0},
+ {t:"new 把公式折成两半",b:"weight = idf × (1 + K1) ≈ 4.596 × 2.2 ≈ 10.11；同时为 0..255 每个 fieldnorm_id 算一次 cached_tf_component，包成 Arc<[Score;256]>。",s:"weight = idf*(1.0+K1)",hot:[0,1],card:1},
+ {t:"每段构造 scorer",b:"TermWeight::specialized_scorer 取倒排与 fieldnorm reader，把 boost_by 后的 Bm25Weight clone 进 TermScorer。段之间共享同一张 Arc 缓存表。",s:"TermScorer::new(postings, fieldnorm_reader, weight)",hot:[2],card:2},
+ {t:"命中文档取两个值",b:"fieldnorm_id() 从 FieldNormReader 取当前文档的近似长度字节；term_freq() 从 postings 读该文档词频。两者就是打分的全部输入。",s:"fieldnorm_id(), term_freq()",hot:[3],card:3},
+ {t:"查表得 tf 分母",b:"tf_factor 用 fieldnorm_id 查 256 项缓存得 norm=0.75，再算 tf/(tf+norm)=20/20.75≈0.964。词频翻倍时分母同步增长，分数因此饱和。",s:"tf_factor = tf/(tf + cache[id])",hot:[4],card:4},
+ {t:"乘上 weight 得分数",b:"score = weight × tf_factor ≈ 10.11 × 0.964 ≈ 9.74。热路径上没有分配、没有字符串，只有一次查表、一次除法、一次乘法。",s:"similarity_weight.score(id, tf)",hot:[5],card:5}
+];
+var cur=0;
+function draw(){
+ document.getElementById("flow").innerHTML=FLOW.map(function(n,i){
+  var a='<div class="node'+(STEPS[cur].hot.indexOf(i)>=0?' hot':'')+'"><div class="k">'+n.k+'</div><div class="v">'+n.v+'</div></div>';
+  return a+(i<FLOW.length-1?'<div class="arr'+(STEPS[cur].hot.indexOf(i)>=0&&STEPS[cur].hot.indexOf(i+1)>=0?' hot':'')+'">→</div>':'');
+ }).join("");
+ document.getElementById("calc").innerHTML=CARDS.map(function(c,i){
+  return '<div class="card'+(STEPS[cur].card===i?' hot':'')+'"><div class="h">'+c.h+'</div><div class="big">'+c.v+'</div></div>';
+ }).join("");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={flow:FLOW,cards:CARDS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

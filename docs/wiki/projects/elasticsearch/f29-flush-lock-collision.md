@@ -67,7 +67,7 @@ Flush 锁与本页机制的职责是：让并发 flush 要么等待要么显式�
 
 ### InternalEngine 的锁字段
 
-`InternalEngine` 有 `private final ReentrantLock flushLock = new ReentrantLock()`，与 `versionMap`、`localCheckpointTracker`、`lastCommittedSegmentInfos` 并列。`isFlushLockIsHeldByCurrentThread()` 只是 `flushLock.isHeldByCurrentThread()` 的包装，供 `acquireLastIndexCommit` 等路径断言当前线程确实在锁内——`getLastIndexCommit` 类操作必须看到刚提交的那一份，所以要在 `afterFlushWithLock` 回调里做。这些字段共同构成"提交可见性"的状态集合。
+`InternalEngine` 有 `private final ReentrantLock flushLock = new ReentrantLock()`，与 `versionMap`、`localCheckpointTracker`、`lastCommittedSegmentInfos` 并列。`isFlushLockIsHeldByCurrentThread()` 只是 `flushLock.isHeldByCurrentThread()` 的包装，供 `acquireLastIndexCommit` 等路径断言当前线程确实在锁内——`acquireLastIndexCommit` 在 `flushFirst=true` 时用 `FlushResultListener.wrap` 的锁内回调取 index commit，并断言拿到的代数与 flush 代数一致，所以必须在 `afterFlushWithLock` 回调里做。这些字段共同构成"提交可见性"的状态集合。
 
 ### FlushResult 的两个哨兵值
 

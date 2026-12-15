@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>引入器队列与快照水位</title>
+<!-- viz: project=bleve feature=scorch-introduce-epoch
+     source: index/scorch/introducer.go#introducerLoop
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:74px;min-height:44px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+    font-family:Consolas,monospace;color:#5d716e;position:relative;padding:2px}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:#f8faf9;color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.root{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .slot .tag{font-size:8px;color:#8a9a98}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>引入器队列：三路事件汇入，逐个产出新 epoch 的快照</h2>
+<div class="sub">橙色=当前被处理的事件；绿色=已发布的根快照。每一步都能看到根 epoch 单调推进。</div>
+
+<div class="panel">
+  <div class="hd"><b>s.introductions</b><span>新段引入队列 · introduceSegment</span></div>
+  <div class="slots" id="intro"></div>
+  <div class="meter" id="introMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>s.merges / s.persists</b><span>合并与持久化结果 · 同进同一个 select</span></div>
+  <div class="slots" id="async"></div>
+  <div class="meter" id="asyncMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>s.root</b><span>当前发布的根快照 · 每次换根 epoch 加一</span></div>
+  <div class="slots" id="root"></div>
+  <div class="meter" id="rootMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">单一 <b>introducerLoop</b> 把新段、合并、持久化三路异步结果串成一条直线：任意时刻只有一个换根在进行，因此 epoch 天然单调、无需写写互斥。</div>
+
+<script>
+var STEPS = [
+  { title:"① 起点：根是 epoch=1 的初始快照",
+    intro:[], async:[], root:[{id:"root",t:"epoch 1",tag:"段[1]"}],
+    hotI:-1, hotA:-1, hotR:0,
+    body:"Scorch 初始化 nextSnapshotEpoch=1，root 指向一个初始快照。此时三条输入通道都空着，读者从这个快照读。",
+    sym:"nextSnapshotEpoch: 1" },
+  { title:"② 两批写入各造好一个段，排队等引入",
+    intro:[{id:"S2",t:"seg#2",tag:"ids[d3]"},{id:"S3",t:"seg#3",tag:"ids[d5]"}], async:[], root:[{id:"root",t:"epoch 1",tag:"段[1]"}],
+    hotI:0, hotA:-1, hotR:0,
+    body:"写入线程在锁外把批构造成不可变段，投进 introductions 后阻塞在 applied 上。段在构造期对读者不可见——根还是 epoch 1。",
+    sym:"s.introductions <- introduction" },
+  { title:"③ 引入 S2：换根，epoch 推进到 2",
+    intro:[{id:"S3",t:"seg#3",tag:"ids[d5]"}], async:[], root:[{id:"root",t:"epoch 2",tag:"段[1,2]"}],
+    hotI:-1, hotA:-1, hotR:0,
+    body:"introduceSegment 并删除位图、追加 S2、原子换根，把新快照标成 epoch 2 并 close(applied)。写入线程醒来返回，新查询已能看到 d3。",
+    sym:"newSnapshot.epoch = s.nextSnapshotEpoch; s.root = newSnapshot" },
+  { title:"④ 合并结果也进队列：换根到 epoch 3",
+    intro:[{id:"S3",t:"seg#3",tag:"ids[d5]"}], async:[{id:"M",t:"merges",tag:"1+2→4"}], root:[{id:"root",t:"epoch 3",tag:"段[3,4]"}],
+    hotI:-1, hotA:0, hotR:0,
+    body:"后台合并器把段 1 与 2 合成段 4，结果投进 merges。同一个 introducerLoop 取出它，引入后把根换成 epoch 3——合并和写入不会同时改根。",
+    sym:"case nextMerge := <-s.merges: s.introduceMerge(nextMerge)" },
+  { title:"⑤ 持久化结果最后换根，epoch 到 4",
+    intro:[], async:[{id:"P",t:"persists",tag:"mmap"}], root:[{id:"root",t:"epoch 4",tag:"段[3,4] mmap"}],
+    hotI:-1, hotA:0, hotR:0,
+    body:"持久化器把内存段写盘后投回 persistIntroduction，引入器把内存段换成 mmap 文件段，epoch 再加一。一个批次的生命周期走了三次换根。",
+    sym:"case persist := <-s.persists: s.introducePersist(persist)" }
+];
+var cur=0;
+function slotHtml(items,hot,cls){
+  var html="";
+  if(!items.length) html='<div class="slot empty"><span>空</span></div>';
+  for(var i=0;i<items.length;i++){
+    var c="slot"+(i===hot?" hot":"")+(cls?" "+cls:"");
+    html+='<div class="'+c+'"><span class="id">'+items[i].id+'</span><span>'+items[i].t+'</span><span class="tag">'+items[i].tag+'</span></div>';
+  }
+  return html;
+}
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("intro").innerHTML=slotHtml(s.intro,s.hotI,"");
+  document.getElementById("async").innerHTML=slotHtml(s.async,s.hotA,"");
+  document.getElementById("root").innerHTML=slotHtml(s.root,-1,"root");
+  document.getElementById("introMeter").textContent="排队 "+s.intro.length+" 个新段 · 每段引入产出一次新快照";
+  document.getElementById("asyncMeter").textContent="后台结果 "+s.async.length+" 个 · 与写入共用一个串行点";
+  document.getElementById("rootMeter").textContent="epoch 单调推进 · 当前 "+s.root[0].t+" · 段 "+s.root[0].tag;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

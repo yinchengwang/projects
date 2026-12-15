@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>段引入与 epoch 推进步骤</title>
+<!-- viz: project=bleve feature=scorch-introduce-epoch
+     source: index/scorch/introducer.go#introduceSegment
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.build{background:var(--head)}
+  .seg.queue{background:var(--slot)}
+  .seg.merge{background:var(--data)}
+  .seg.swap{background:#d8ecdf}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>从 Batch 构造段到换根推进 epoch 的七步</h2>
+<div class="sub">橙色高亮这一步正在改动的区域。每一步只改一处，读者能看出「段先造完再引入」的因果。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>为什么查询读不到半写段</b>：整个构造过程只读老根，新段在换根前对读者完全不可见；换根那一步在写锁下只做一次指针赋值。</div>
+
+<script>
+var STEPS = [
+  { title:"① Batch 分析文档", body:"批里的文档先进分析队列，分析完的文档按完成顺序收进 analysisResults。这一步不碰根快照——读者看到的索引毫无变化。", sym:"s.analysisQueue.Queue(...) / <-resultChan", hot:"build" },
+  { title:"② segPlugin 构造不可变段", body:"NewUsing 把分析结果构造成一个新段。段在构造期间只是一块内存，没有任何快照引用它，查询不可能撞见半成品。", sym:"s.segPlugin.NewUsing(analysisResults, ...)", hot:"build" },
+  { title:"③ prepareSegment 打包载荷", body:"分配段号，把段、ids、internal、applied/persisted 通道封进 segmentIntroduction；在锁外对老段预计算 obsoletes 删除位图。", sym:"introduction.obsoletes[seg.id] = DocNumbers(ids)", hot:"queue" },
+  { title:"④ 投递到 introductions 通道", body:"写入线程把载荷投进通道，自己阻塞在 <-applied 上。引入器是唯一消费者，多个写入批在这里自然排成串行队列。", sym:"s.introductions <- introduction; err := <-introduction.applied", hot:"queue" },
+  { title:"⑤ introduceSegment 组装新快照", body:"引入器以老根为底，逐段并删除位图（roaring.Or），跳过已全删段，追加新段，复制 internal；只有 LiveSize()>0 的段才进新快照。", sym:"newSnapshot := &IndexSnapshot{...}; roaring.Or(...)", hot:"merge" },
+  { title:"⑥ 原子换根并推进 epoch", body:"在 rootLock 写锁下给新快照打上 nextSnapshotEpoch、自增、把 s.root 指向它。临界区只有几次赋值，不含任何数据访问。", sym:"newSnapshot.epoch = s.nextSnapshotEpoch; s.root = newSnapshot", hot:"swap" },
+  { title:"⑦ 唤醒写入者与读者继续", body:"close(applied) 让写入线程返回；老根 DecRef。读者此前抓到的老快照靠引用计数继续服务，新查询的 Reader() 抓到的已经是新 epoch。", sym:"close(next.applied); rootPrev.DecRef()", hot:"swap" }
+];
+var SEGS=[
+  {key:"build",label:"构造中",cls:"build"},
+  {key:"queue",label:"引入队列",cls:"queue"},
+  {key:"merge",label:"组装快照",cls:"merge"},
+  {key:"swap",label:"换根+epoch",cls:"swap"},
+  {key:"free",label:"读者可见",cls:"free"}
+];
+var index=0,track=document.getElementById("track"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var hot=STEPS[index].hot;
+  track.innerHTML=SEGS.map(function(s){
+    return '<div class="seg '+s.cls+(hot===s.key?" hot":"")+'" style="flex:1"><span class="lbl">'+s.label+'</span><span class="num">'+(hot===s.key?"← 当前":"")+'</span></div>';
+  }).join("");
+  var step=STEPS[index];
+  document.getElementById("explain").innerHTML='<div class="title">'+step.title+'</div><div class="body">'+step.body+'</div><div class="sym">'+step.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'"></div>';}).join("");
+}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+dots.addEventListener("click",function(e){if(e.target.dataset.go!==undefined){index=parseInt(e.target.dataset.go,10);render();}});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();},get:function(){return index;}};
+</script>
+</body>
+</html>
