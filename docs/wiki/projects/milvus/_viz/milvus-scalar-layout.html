@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Sorted 索引键值与行位的排布</title>
+<!-- viz: project=milvus feature=scalar-index-range-equal
+     source: internal/core/src/index/scalar/sort/IndexStructure.h#IndexStructure
+     kind: struct-layout
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hi:#176b55;--warn:#c8705c}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.struct{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;margin-bottom:10px}
+.struct .name{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:7px}
+table{border-collapse:collapse;width:100%;font-size:11.5px}
+th,td{border:1px solid #d8e3e0;padding:5px 7px;text-align:center}
+th{background:#eef4f2;color:#2c4a44;font-weight:600}
+td.slot{font-family:Consolas,monospace;color:#14513f}
+td.hot{background:#f8e3dd;color:#8a3a28;font-weight:700}
+td.off{background:#fdf3d3;color:#8a6a1f}
+.legend{font-size:10.5px;color:#8a9a98;margin:5px 0 0}
+.controls{display:flex;gap:9px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;margin-top:10px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>Sorted 索引：值、行位与位图三份结构</h2>
+<div class="sub">同一列五行 <code>[30,10,20,10,null]</code>，切换视图看三份结构如何对齐。</div>
+<div class="struct" id="structs"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>排序数组按值升序、<code>idx_</code> 记住原始行；<code>idx_to_offsets</code> 是反向表（行 → 位次，null 行 -1）；<code>valid_bitset</code> 标 null。等值/范围先在排序数组定位，再借 <code>idx_</code> 回到行号。</div>
+<script>
+var STEPS=[
+ {focus:"sorted",title:"① 排序数组：按值升序，idx_ 带原行号",body:"构建时跳过 null 行，把有效行装成 IndexStructure{值, 原行坐标} 后 std::sort。相同值相邻，这是 equal_range 一次圈出多行的前提。",sym:"data_ = [(10,1),(10,3),(20,2),(30,0)]"},
+ {focus:"offsets",title:"② 反向映射：行 → 排序位次",body:"MakeNumericOffsets 遍历排序数组，令 result[行] = 位次。行 0 的值排在位次 3，行 4 是 null 保持 -1。Lookup 按 offset 取值就靠它。",sym:"idx_to_offsets = [3,0,2,1,-1]"},
+ {focus:"valid",title:"③ 有效性位图：null 行不进索引",body:"valid_bitset 标哪些行有效。NotIn / NotEqual 从它 clone 再清除命中行，null 行天然不会被算进来；value_lookup 为真时反向表必须覆盖每一行，构造期有断言。",sym:"valid_bitset = [1,1,1,1,0]"}
+];
+var ROWS=[0,1,2,3,4],VAL_BY_ROW=[30,10,20,10,null];
+var SORTED=[{v:10,r:1},{v:10,r:3},{v:20,r:2},{v:30,r:0}];
+var OFFSETS=[3,0,2,1,-1],VALID=[1,1,1,1,0];
+var box=document.getElementById("structs"),cur=0;
+function render(){var s=STEPS[cur];var h="";
+ h+='<div class="name">排序数组 IndexStructure&lt;T&gt; — '+((s.focus==="sorted")?"★ 本步关注":"")+'</div><table><tr><th>位次</th>'+SORTED.map(function(_,i){return '<th>'+i+'</th>';}).join("")+'</tr><tr><td>值 a_</td>'+SORTED.map(function(x){return '<td class="slot'+(s.focus==="sorted"?" hot":"")+'">'+x.v+'</td>';}).join("")+'</tr><tr><td>行 idx_</td>'+SORTED.map(function(x){return '<td class="slot'+(s.focus==="sorted"?" hot":"")+'">'+x.r+'</td>';}).join("")+'</tr></table>';
+ h+='<div class="name" style="margin-top:10px">反向表 idx_to_offsets（行 → 位次） — '+((s.focus==="offsets")?"★ 本步关注":"")+'</div><table><tr><th>行</th>'+ROWS.map(function(r){return '<th>'+r+'</th>';}).join("")+'</tr><tr><td>位次</td>'+OFFSETS.map(function(o,i){return '<td class="slot'+(s.focus==="offsets"?(o<0?" off":" hot"):(o<0?" off":""))+'">'+(o<0?"-1":o)+'</td>';}).join("")+'</tr></table>';
+ h+='<div class="name" style="margin-top:10px">有效性位图 valid_bitset — '+((s.focus==="valid")?"★ 本步关注":"")+'</div><table><tr><th>行</th>'+ROWS.map(function(r){return '<th>'+r+'</th>';}).join("")+'</tr><tr><td>有效</td>'+VALID.map(function(v,i){return '<td class="slot'+(s.focus==="valid"?(v?" hot":" off"):(v?"":" off"))+'">'+v+'</td>';}).join("")+'</tr></table>';
+ box.innerHTML=h;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

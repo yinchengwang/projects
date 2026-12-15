@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>范围查询在索引上的遍历轨迹</title>
+<!-- viz: project=milvus feature=scalar-index-range-equal
+     source: internal/core/src/index/scalar/sort/SortedIndexReader.cpp#Range
+     kind: trace-path
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--ok:#176b55;--hit:#c8705c}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}.cell rect{fill:#eef4f2;stroke:#a8c4be;stroke-width:1.2}
+.cell text{font-size:11px;fill:#2c4a44;font-family:Consolas,monospace;text-anchor:middle}
+.cell.in rect{fill:#c3e3d6;stroke:#176b55;stroke-width:2}.cell.in text{fill:#0f5342;font-weight:700}
+.cell.cut rect{fill:#f8e3dd;stroke:#c8705c;stroke-width:2}.cell.cut text{fill:#8a3a28}
+.cur{stroke:#d0604f;stroke-width:2;fill:none}
+.tag{font-size:10px;fill:#7b8f8b;font-family:Consolas,monospace}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block;margin-top:6px}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>范围查询在索引数组上的遍历轨迹</h2>
+<div class="sub">数组值 [10,10,20,30,40,50,60,70]，查 [15,55]。看游标怎么从两端收拢、只读中间一段。</div>
+<svg id="plot" viewBox="0 0 720 250"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b><code>lower_bound(15)</code> 得下界位次 2，<code>upper_bound(55)</code> 得上界位次 6，只读 [2,6) 四格。若窗口超过总行数一半，源码改走补集路径：clone 有效性位图再删掉窗口外的行。</div>
+<script>
+var VALS=[10,10,20,30,40,50,60,70],ROW=[1,3,2,0,5,4,7,6];
+var STEPS=[
+ {lo:-1,hi:8,title:"① 整段先看 min/max",body:"ShouldSkip(15,55) 拿首值 10、末值 70，区间相交，不能整段跳过。若查 [100,200] 则 lower>max 直接返回空位图。",sym:"ShouldSkip(lo, hi, CompareOp::Equal)"},
+ {lo:2,hi:6,title:"② 下界游标：lower_bound(15) → 位次 2",body:"从数组中间折半，找到第一个 ≥15 的位置 2（值 20）。左半 [0,2) 全部小于下界，跳过。",sym:"first = std::lower_bound(begin, end, IndexStructure<T>(lo))"},
+ {lo:2,hi:6,title:"③ 上界游标：upper_bound(55) → 位次 6",body:"再找第一个 >55 的位置 6（值 60）。右半 [6,8) 全部大于上界，跳过。剩下 [2,6) 就是命中窗口。",sym:"last = std::upper_bound(begin, end, IndexStructure<T>(hi))"},
+ {lo:2,hi:6,done:true,title:"④ 读窗口：位次 2..5 → 行 {2,0,5,4}",body:"命中宽度 4 < 8/2，逐项按 idx_ 置位：位次 2→行2、3→行0、4→行5、5→行4。范围越窄，读的格数越少。",sym:"for (it=first; it!=last; ++it) SetNumericRow(result, it->idx_, true)"}
+];
+var svg=document.getElementById("plot"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ VALS.forEach(function(v,i){var x=20+i*87,y=60,cls="cell";
+  if(i>=s.lo&&i<s.hi)cls+=s.done?" in":""; else if(s.lo>=0)cls+=" cut";
+  var g=el("g",{"class":cls});g.appendChild(el("rect",{x:x,y:y,width:70,height:52,rx:4}));
+  g.appendChild(el("text",{x:x+35,y:y+21},String(v)));g.appendChild(el("text",{x:x+35,y:y+39},"r"+ROW[i]));svg.appendChild(g);});
+ svg.appendChild(el("text",{x:20,y:140,"class":"tag"},s.done?"命中窗口 [2,6) → 行 {2,0,5,4} —— 只读 4 格，其余跳过":"游标收窄中…"));
+ if(s.lo>=0){
+  svg.appendChild(el("line",{x1:20+s.lo*87-4,y1:52,x2:20+s.lo*87-4,y2:118,"class":"cur"}));
+  svg.appendChild(el("line",{x1:20+s.hi*87-4,y1:52,x2:20+s.hi*87-4,y2:118,"class":"cur"}));
+ }
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

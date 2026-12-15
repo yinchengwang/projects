@@ -171,6 +171,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f60-kmeans-clustering.md`](f60-kmeans-clustering.md) —— KmeansClustering 的采样预算与两条读取路径、内核 Train/Assign 委托、簇心与映射产物以及倾斜门禁
 
+- **v2 新增**：[`f61-scalar-index-range-equal.md`](f61-scalar-index-range-equal.md) —— Sorted 标量索引的排序数组与反向映射、二分定位与等值/范围窗口、命中过半改读补集与整段跳过
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。
