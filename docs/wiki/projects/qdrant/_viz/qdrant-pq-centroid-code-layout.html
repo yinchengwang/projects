@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PQ 码本与码字分块布局</title>
+<!-- viz: project=qdrant feature=product-quantization
+     source: lib/quantization/src/encoded_vectors_pq.rs#Metadata
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#657a78;--line:#d8e6e2;--bg:#fff;--paper:#f6faf9;
+        --c0:#cfe9df;--c1:#a9d8ca;--c2:#7fc3b1;--c3:#4f9f8a;--code:#f3b8ac;--codeLine:#c4563f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .row{display:flex;gap:12px;margin-bottom:12px;flex-wrap:wrap}
+  .panel{flex:1 1 320px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 12px}
+  .panel .cap{font-weight:700;font-size:12px;color:#123f39;margin-bottom:8px}
+  .seg{height:30px;display:flex;align-items:center;justify-content:center;font-size:10.5px;
+       border:1px solid #b6cec7;border-radius:4px;margin-bottom:3px;transition:background .2s}
+  .seg.hot{background:var(--code)!important;box-shadow:inset 0 0 0 2px var(--codeLine)}
+  .seg.c0{background:var(--c0)}.seg.c1{background:var(--c1)}.seg.c2{background:var(--c2)}.seg.c3{background:var(--c3)}
+  .code{display:flex;gap:3px;flex-wrap:wrap}
+  .byte{width:28px;height:30px;border-radius:4px;background:var(--code);border:1px solid var(--codeLine);
+        display:flex;align-items:center;justify-content:center;font-family:Consolas,monospace;font-size:11px;cursor:pointer}
+  .byte.sel{outline:3px solid #176b55;outline-offset:1px}
+  .note{margin-top:9px;font-size:11px;color:#6c807d;line-height:1.6}
+  .controls{display:flex;gap:8px;align-items:center;margin:10px 0;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .sym{font-family:Consolas,monospace;font-size:11px;color:var(--muted);background:#fff;border:1px solid var(--line);
+       border-radius:6px;padding:5px 8px;display:inline-block}
+  .explain{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px;min-height:62px;font-size:12px}
+  .explain b{color:#123f39}
+</style>
+</head>
+<body>
+<h2>码本按子段分块、码字是中心编号</h2>
+<div class="sub">点一个码字节，看它如何在对应子段的 256 中心里选中一个；每字节只存一个 0..255 的下标。</div>
+
+<div class="row">
+  <div class="panel">
+    <div class="cap">centroids：256 条中心向量（每条长度 = dim）</div>
+    <div id="centroids"></div>
+    <div class="note">外层固定 256 条 —— <code>CENTROIDS_COUNT</code>；第 c 条中心在第 i 段只用 <code>vector_division[i]</code> 的切片。</div>
+  </div>
+  <div class="panel">
+    <div class="cap">一条编码向量：每段一个 u8 下标</div>
+    <div class="code" id="code"></div>
+    <div class="note">码长 = 段数 = <code>vector_division.len()</code>，没有额外头部。</div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">←</button>
+  <button type="button" id="next" class="primary">下一段 →</button>
+  <span class="sym" id="sym">-</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var CHUNKS = [
+  { range: "0..4", idx: 37,  note: "第 0 段：子段切片 0..4，下标 37 指向第 37 条中心在这一段的切片。" },
+  { range: "4..8", idx: 91,  note: "第 1 段：码字节 91 指向第 91 条中心在 4..8 上的切片。" },
+  { range: "8..12", idx: 12, note: "第 2 段：码字节 12 指向第 12 条中心在 8..12 上的切片。" },
+  { range: "12..16", idx: 200, note: "第 3 段：码字节 200 指向第 200 条中心在 12..16 上的切片。" }
+];
+var current = 0;
+var centroidsEl = document.getElementById("centroids");
+var codeEl = document.getElementById("code");
+
+centroidsEl.innerHTML = [0,1,2,3].map(function (i) {
+  return '<div class="seg c' + i + '" id="cen' + i + '">中心切片 · 段 ' + i + ' · 256 个候选</div>';
+}).join("");
+codeEl.innerHTML = CHUNKS.map(function (c, i) {
+  return '<div class="byte" data-i="' + i + '" title="段 ' + i + ' 的下标 ' + c.idx + '">' + c.idx + '</div>';
+}).join("");
+
+function render() {
+  var c = CHUNKS[current];
+  for (var i = 0; i < 4; i++) {
+    var el = document.getElementById("cen" + i);
+    el.className = "seg c" + i + (i === current ? " hot" : "");
+  }
+  var bytes = codeEl.querySelectorAll(".byte");
+  for (var j = 0; j < bytes.length; j++) {
+    bytes[j].className = "byte" + (j === current ? " sel" : "");
+  }
+  document.getElementById("sym").textContent = "metadata.centroids[" + c.idx + "][" + c.range + "]";
+  document.getElementById("explain").innerHTML = "<b>" + c.range + "</b> · " + c.note +
+    " 热路径按 <b>centroids_count = 256</b> 步长跳到下一段的表首，任意 u8 下标都落在合法范围内。";
+  document.getElementById("prev").disabled = current === 0;
+  document.getElementById("next").disabled = current === CHUNKS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (current > 0) { current--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (current < CHUNKS.length - 1) { current++; render(); } });
+codeEl.addEventListener("click", function (e) {
+  var i = e.target.getAttribute("data-i");
+  if (i !== null) { current = parseInt(i, 10); render(); }
+});
+render();
+window.__viz = { steps: CHUNKS, go: function (i) { current = i; render(); } };
+</script>
+</body>
+</html>

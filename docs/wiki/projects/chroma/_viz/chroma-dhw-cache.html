@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 缓存与对象存储层级</title>
+<!-- viz: project=chroma feature=distributed-hnsw-writer
+     source: rust/index/src/hnsw_provider.rs#fetch_hnsw_segment
+     source: rust/index/src/hnsw_provider.rs#format_key
+     source: rust/index/src/hnsw_provider.rs#FILES
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+      --l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--disk:#f7faf9;--hot:#d0604f;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+     font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.levels{display:flex;flex-direction:column;gap:5px}
+.lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;
+    display:flex;align-items:center;gap:12px;transition:all .15s;min-height:48px}
+.lv.L1{background:var(--l1)}.lv.L2{background:var(--l2)}.lv.L3{background:var(--l3)}.lv.L4{background:var(--disk)}
+.lv.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(208,96,79,.15)}
+.lv .tag{font:700 10.5px Consolas,monospace;color:#fff;background:var(--accent);border-radius:4px;padding:2px 6px;min-width:28px;text-align:center}
+.lv .body{flex:1}
+.lv .body b{display:block;font-size:11.5px;color:#1b4a40}
+.lv .body span{font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                 padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .b{font-size:11.5px;line-height:1.7}
+.explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+            background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>HNSW 索引的四层下沉路径</h2>
+<div class="sub">写入器改的是进程内图；flush 把它序列化后 PUT 到对象存储；读器从最下层 GET 四个文件，在 spawn_blocking 里还原到自己的缓存</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LV=[
+ {tag:"L1",title:"进程内 HnswIndexRef（RwLock 包整图）",code:"Arc<RwLock<DistributedHnswInner>> → hnsw_index + prefix_path"},
+ {tag:"L2",title:"HnswIndexProvider 缓存（键=CollectionUuid）",code:"Cache<CollectionUuid, HnswIndexRef>; weight = len × 4B × dim / 1MB"},
+ {tag:"L3",title:"fetch_hnsw_segment 缓冲（四个 Arc<Vec<u8>>）",code:"[header.bin, data_level0.bin, length.bin, link_lists.bin]"},
+ {tag:"L4",title:"对象存储（不可变文件族，format_key 定位）",code:"{prefix}/hnsw/{IndexUuid}/{file}"}
+];
+var STEPS=[
+ {title:"① 命中缓存：读路径不碰对象存储",
+  body:"get(index_id, cache_key) 先按集合键取缓存，再校验 hnsw_index.id == index_id。命中就直接返回克隆的 HnswIndexRef（只加 Arc 引用计数），整条查询路径停留在 L1/L2。",
+  sym:"self.cache.get(cache_key).await",hot:[0,1]},
+ {title:"② 缓存未命中：fetch_batch 并行拉四个文件",
+  body:"fetch_hnsw_segment 用 FILES 拼出四个键，storage.fetch_batch 一次并发 GET，回调里 build_hnsw_data_from_buffers 按固定顺序组装 hnswlib HnswData。这是 L2→L3→L4 的下沉。",
+  sym:"storage.fetch_batch(key_refs, GetOptions::new(P0).with_parallelism(), ...)",hot:[2,3]},
+ {title:"③ spawn_blocking 还原图，挂到新 UUID 下",
+  body:"load_from_hnsw_data 是 CPU 密集操作，放在 tokio::task::spawn_blocking 里避免阻塞运行时。fork 用新 IndexUuid，open 用源 IndexUuid。还原后插入 L2 缓存，读侧从 L3/L4 回到 L1。",
+  sym:"tokio::task::spawn_blocking(move || HnswIndex::load_from_hnsw_data(...))",hot:[0,1,2]},
+ {title:"④ flush 反向写回：serialize → PUT 到 L4",
+  body:"flush_from_memory 把图 serialize_to_hnsw_data，取四个 buffer，逐个 PUT 到 format_key(prefix_path, index_id, file) 指定的路径。写入器的 commit 是空操作，这一步才是真正的落盘。",
+  sym:"PutOptions::default().with_priority(StorageRequestPriority::P0)",hot:[0,3]}
+];
+var cur=0,levels=document.getElementById("levels");
+function render(){
+ while(levels.firstChild)levels.removeChild(levels.firstChild);
+ var s=STEPS[cur];
+ LV.forEach(function(l,i){
+   var d=document.createElement("div");d.className="lv "+l.tag+(s.hot.indexOf(i)>=0?" hot":"");
+   d.innerHTML='<span class="tag">'+l.tag+'</span><div class="body"><b>'+l.title+'</b><span>'+l.code+"</span></div>";
+   levels.appendChild(d);
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.title+'</div><div class="b">'+s.body+'</div><div class="s">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={levels:LV,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

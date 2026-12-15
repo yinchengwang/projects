@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexHNSW 适配层与图内核的分层依赖</title>
+<!-- viz: project=faiss feature=indexhnsw-storage-adapter
+     source: faiss/IndexHNSW.h#IndexHNSW
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IndexHNSW 适配层与 HNSW 图内核的分层依赖</h2>
+<div class="sub">点任一模块看职责边界：调用只能沿箭头向上，图内核不认识向量存储。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 上层调用下层</span>
+  <span class="down">↓ 距离计算器由下层现借给上层</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>关键边界</b>：HNSW 内核只存 <code>int32_t</code> 节点号与邻接表，算距离全靠外部传入的
+  <code>DistanceComputer</code>。换成 PQ / SQ / RaBitQ 存储，图算法一行不改。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "调用方", desc: " Index 三步契约", boxes: [
+    { id: "user", label: "train / add / search", sub: "Index* 接口",
+      title: "调用方", meta: "L3 · 只看到 Index*",
+      body: "调用方拿到的是普通 Index 指针，train、add、search 三步契约对所有 HNSW 变体一致。它不知道向量存在哪。",
+      sym: "Index::search()" },
+    { id: "params", label: "SearchParametersHNSW", sub: "efSearch",
+      title: "查询参数", meta: "L3 · 所有权归调用方",
+      body: "efSearch 可以在每次 search 时覆盖索引默认值。参数对象不进索引存储。",
+      sym: "SearchParametersHNSW" }
+  ]},
+  { tag: "L2", name: "适配层", desc: " IndexHNSW", boxes: [
+    { id: "adapter", label: "IndexHNSW", sub: "hnsw + storage",
+      title: "IndexHNSW 适配层", meta: "L2 · 持有两个成员",
+      body: "按值持有 HNSW 图，按指针持有 Index* storage。train 转发存储，add 先存向量再建边，用 own_fields 决定析构是否 delete storage。",
+      sym: "IndexHNSW::add()" },
+    { id: "dc", label: "storage_distance_computer", sub: "现借计算器",
+      title: "距离计算器入口", meta: "L2 · 唯一借资源处",
+      body: "所有距离计算都从这里取：return storage->get_distance_computer()。不缓存进图，换存储零成本。",
+      sym: "get_distance_computer()" },
+    { id: "variants", label: "Flat / PQ / SQ / RaBitQ", sub: "换存储子类",
+      title: "存储变体", meta: "L2 · 只换 storage",
+      body: "IndexHNSWFlat 用 IndexFlatL2；IndexHNSWPQ 用 IndexPQ；IndexHNSWSQ 用标量量化；IndexHNSWRaBitQ 用 1 位码。图算法全不重写。",
+      sym: "IndexHNSWPQ" }
+  ]},
+  { tag: "L1", name: "图内核", desc: " HNSW", boxes: [
+    { id: "graph", label: "HNSW", sub: "levels/offsets/neighbors",
+      title: "HNSW 图内核", meta: "L1 · 只认 int32_t 节点号",
+      body: "三张扁平表存随机层数、邻居区间与邻接表。entry_point 与 max_level 定位入口。不存任何向量。",
+      sym: "HNSW::neighbor_range()" },
+    { id: "build", label: "确定性建图", sub: "两阶段 forward/reverse",
+      title: "建边", meta: "L1 · 阶段 A/B",
+      body: "hnsw_add_vertices_deterministic 按层分桶，阶段 A 对快照算正向边，阶段 B 分组归并反向边。两个 lambda 由适配层提供。",
+      sym: "compute_forward_links_deterministic()" },
+    { id: "search", label: "hnsw.search", sub: "束搜索",
+      title: "图搜索", meta: "L1 · 读邻接表",
+      body: "search / search_level_0 收 DistanceComputer 参数，沿邻居表逐跳逼近。按 search_method 选 PANORAMA / RaBitQ 专用路径。",
+      sym: "HNSW::search()" }
+  ]},
+  { tag: "L0", name: "存储", desc: " Index* storage", boxes: [
+    { id: "flat", label: "IndexFlatL2", sub: "fp32 原向量",
+      title: "扁平存储", meta: "L0 · 无需训练",
+      body: "code_size = 4*d，码就是原向量。is_trained 构造时即 true。",
+      sym: "IndexFlatL2" },
+    { id: "pq", label: "IndexPQ / IndexScalarQuantizer", sub: "压缩码",
+      title: "压缩存储", meta: "L0 · 需训练码本",
+      body: "PQ 需训码本并算 sdc 表；SQ 用量化边界。is_trained 由存储决定，适配层照抄。",
+      sym: "IndexPQ" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id; render(); showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    (b.sym ? '<div class="sym">' + b.sym + "</div>" : "");
+}
+
+render();
+showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>

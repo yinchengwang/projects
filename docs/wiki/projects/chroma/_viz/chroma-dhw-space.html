@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 段空间增长</title>
+<!-- viz: project=chroma feature=distributed-hnsw-writer
+     source: rust/index/src/hnsw_provider.rs#weight
+     source: rust/index/src/hnsw.rs#DEFAULT_MAX_ELEMENTS
+     kind: space-scale
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+      --cap:#c3e3d6;--used:#8cc7b0;--free:#eef4f2;--hot:#d0604f;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+     font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+.toolbar label{color:var(--muted)}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+       padding:5px 10px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;
+       background:var(--paper);display:flex;overflow:hidden;margin-bottom:6px}
+.seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+     font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;text-align:center;padding:0 3px;
+     transition:width .2s ease}
+.seg.used{background:var(--used)}.seg.cap{background:var(--cap)}.seg.free{background:var(--free);
+     color:#93a5a1;border-right-style:dashed}
+.lab{font-size:10.5px;color:var(--muted);margin-bottom:12px;line-height:1.7}
+.explain{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .b{font-size:11.5px;line-height:1.7}
+.explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+            background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<h2>HNSW 索引容量与空间占用</h2>
+<div class="sub">初始容量 DEFAULT_MAX_ELEMENTS=100，超过就 capacity*2 翻倍；缓存权重按 len × 4 字节 × 维度 折算成 MB</div>
+<div class="toolbar">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="track" id="track"></div>
+<div class="lab" id="lab"></div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"① 新段 create：空图，容量从 100 起步",
+  body:"create 分支用 HnswIndexConfig::new_ephemeral 建图，max_elements 被钉成 DEFAULT_MAX_ELEMENTS（100），random_seed=0，persist_path=None。此刻 len_with_deleted=0，容量 100 个槽位全部空闲。HnswIndexRef 的 weight 因为索引为空直接返回 1。",
+  sym:"DEFAULT_MAX_ELEMENTS: usize = 100",used:0,cap:100},
+ {title:"② 追加到 100 条：恰好填满，尚未扩容",
+  body:"apply_materialized_log_chunk 每次 add 前检查 index_len + 1 > index_capacity。当已用 99、再来第 100 条时条件为 100>100 假，不扩容。len_with_deleted 数的是含逻辑删除的槽位——删掉的 id 仍占位，这正是不能用 len() 判断的原因。",
+  sym:"if index_len + 1 > index_capacity { ... }",used:100,cap:100},
+ {title:"③ 第 101 条触发翻倍：capacity*2",
+  body:"第 101 条到来时 101>100 成立，拿 upgradable read 的写守卫执行 resize(index_capacity * 2)，容量从 100 变 200。注释写着 Bump allocation by 2x。翻倍要重新分配整块内存，这是小容量初始值的代价。",
+  sym:"index.hnsw_index.resize(index_capacity * 2)",used:101,cap:200},
+ {title:"④ 高维图的缓存权重：字节数决定淘汰",
+  body:"weight() 用 len()*size_of::<f32>()*dimensionality() 算字节，再除以 1024×1024 得 MB，最小取 1。假设 101 条 × 768 维 × 4 字节 ≈ 296 KB，仍是 1 MB；若涨到 100 万条则 ≈ 2.9 GB，权重 2928 MB。注释说明小容量是为了减少从 S3 拉取的字节数。",
+  sym:"bytes = len() * size_of::<f32>() * dimensionality()",used:101,cap:200}
+];
+var cur=0,track=document.getElementById("track");
+function render(){
+  var s=STEPS[cur];while(track.firstChild)track.removeChild(track.firstChild);
+  var u=Math.min(s.used,s.cap),free=s.cap-u;
+  var parts=[{cls:"used",n:u,txt:u+" 已用"},{cls:"cap",n:0,txt:""},{cls:"free",n:free,txt:free+" 空闲"}];
+  parts.forEach(function(p){
+    if(p.n<=0&&p.cls==="cap")return;
+    var d=document.createElement("div");d.className="seg "+p.cls;
+    d.style.width=(p.n/s.cap*100)+"%";d.textContent=p.txt;track.appendChild(d);
+  });
+  document.getElementById("lab").innerHTML="当前容量 <b>"+s.cap+"</b> 个槽位 · 已用 <b>"+s.used+"</b> · 空闲 <b>"+free+"</b>";
+  document.getElementById("explain").innerHTML='<div class="t">'+s.title+'</div><div class="b">'+s.body+'</div><div class="s">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

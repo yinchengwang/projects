@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>子段数增加时误差与查表长度的权衡曲线</title>
+<!-- viz: project=weaviate feature=product-quantization-pq
+     source: adapters/repos/db/vector/compressionhelpers/product_quantization.go#PQStats
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>段数 m 的取舍：误差、查表长度、码长一起变</h2>
+<div class="sub">固定 1536 维、256 中心，横轴是段数 m。段越多每段越短，近似误差越低，但表长与码长线性增长。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>量化误差（示意，越低越好）</span>
+  <span class="l2"><i></i>每次查询查表次数 = m</span>
+  <span class="l3"><i></i>压缩后每条字节数 = m</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>数值为示意</b>：真实误差取决于数据分布，须实测；本图只表达方向——段数↑误差↓、查表与码长线性↑。
+  段数必须整除维度，且中心数 ≤ 256（一字节码字的硬上限）。
+</div>
+
+<script>
+var XS = [48, 96, 192, 384, 768];
+var ERR = [0.42, 0.29, 0.20, 0.14, 0.10];
+var LOOK = XS.slice();
+var BYTES = XS.slice();
+var STEPS = [
+  { title:"① 48 段：每段 32 维，粗但便宜", body:"码长 48 字节，每次查询只查 48 次表；但每段子空间仍很长，256 个中心覆盖不过来，误差最大。压缩倍率 = 6144/48 = 128 倍。", sym:"m=48, ds=32, centroids=256", mark:0 },
+  { title:"② 192 段：误差与成本的中间带", body:"码长涨到 192 字节，查表次数同步涨到 192；误差从 0.42 降到 0.20。这一段通常是性价比最高的区间——斜率开始变缓。", sym:"m=192, ds=8, centroids=256", mark:2 },
+  { title:"③ 384 段：本仓注释里的例子", body:"1536/384 = 每段 4 维，PrecomputeTable 要算 384×256 = 98304 个距离，查出一张约 384 KB 的表；每条向量存 384 字节，压缩 16 倍。", sym:"m=384, ds=4, centroids=256", mark:3 },
+  { title:"④ 768 段：查表翻倍，误差降有限", body:"码长 768 字节、查表 768 次，误差只从 0.14 降到 0.10。过了 384 之后继续加段，收益递减而成本线性，这就是取舍点。", sym:"m=768, ds=2, centroids=256", mark:4 }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("plot");
+var cur = 0;
+var PAD = { l:56, r:22, t:22, b:46 };
+var W = 700, H = 300;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function cx(i) { return PAD.l + i * ((W - PAD.l - PAD.r) / (XS.length - 1)); }
+function cyErr(v) { return PAD.t + (0.5 - v) / 0.4 * (H - PAD.t - PAD.b); }
+function cyLin(v) { return H - PAD.b - v / 768 * (H - PAD.t - PAD.b); }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  for (var g = 0; g <= 5; g++) {
+    var y = PAD.t + g * (H - PAD.t - PAD.b) / 5;
+    svg.appendChild(el("line", { x1: PAD.l, y1: y, x2: W - PAD.r, y2: y, "class": "grid" }));
+  }
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("text", { x: cx(i), y: H - PAD.b + 15, "class": "axis-lab",
+                                 "text-anchor": "middle" }, String(x)));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab",
+                               "text-anchor": "middle" }, "段数 m（必须整除 1536）"));
+  svg.appendChild(el("text", { x: 6, y: PAD.t + 8, "class": "axis-lab" }, "误差 0.5"));
+  svg.appendChild(el("text", { x: 6, y: H - PAD.b, "class": "axis-lab" }, "0.1"));
+  function path(vals, mapFn, cls) {
+    var d = vals.map(function (v, i) { return (i ? "L" : "M") + cx(i) + "," + mapFn(v); }).join(" ");
+    svg.appendChild(el("path", { d: d, "class": cls }));
+  }
+  path(ERR, cyErr, "line1");
+  path(LOOK, cyLin, "line2");
+  path(BYTES, function (v) { return cyLin(v) + 4; }, "line3");
+  var mi = s.mark, mx = cx(mi);
+  svg.appendChild(el("circle", { cx: mx, cy: cyErr(ERR[mi]), r: 5, "class": "marker" }));
+  svg.appendChild(el("circle", { cx: mx, cy: cyLin(LOOK[mi]), r: 4, "class": "marker2" }));
+  svg.appendChild(el("text", { x: mx + 8, y: cyErr(ERR[mi]) - 6, "class": "marker-lab" },
+                    "m=" + XS[mi] + " 误差≈" + ERR[mi]));
+  svg.appendChild(el("line", { x1: mx, y1: PAD.t, x2: mx, y2: H - PAD.b,
+                               stroke: "#d0604f", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { xs: XS, err: ERR, look: LOOK, bytes: BYTES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

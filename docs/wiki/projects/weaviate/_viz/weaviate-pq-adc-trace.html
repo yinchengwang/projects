@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ADC 查询轨迹：预计算距离表再逐段查表累加</title>
+<!-- viz: project=weaviate feature=product-quantization-pq
+     source: adapters/repos/db/vector/compressionhelpers/product_quantization.go#LookUp
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.pre{background:var(--vis);color:#14513f}
+  .tag.look{background:var(--cand);color:#7a5a2a}
+  .tag.sum{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 ADC 查询实际走了哪些步</h2>
+<div class="sub">表只算一次；每条候选扫库时只做「取码 → 查表 → 累加」。与对称路径的区别在说明里逐步展开。</div>
+
+<table>
+  <thead>
+    <tr><th>步</th><th>动作</th><th class="num">段 / 码</th><th class="num">查表值</th><th>标记</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>数值为示意</b>：展示 m=24、ks=256 的缩小场景，方便逐步看；源码里 1536 维常用 m=384，同样是 8 路展开。
+  <code>DistanceLookUpTable.distances</code> 的索引是 <code>segment*centroids + code</code>。
+</div>
+
+<script>
+var ROWS = [
+  { step:1, act:"CenterAt 取表", seg:"—", val:"—", tag:"pre",
+    why:"查询向量 q 进 CenterAt，先从 DLUTPool 取一张表并 Reset，再交给 PrecomputeTable。" },
+  { step:1, act:"PrecomputeTable 填表", seg:"段0 × 256 中心", val:"—", tag:"pre",
+    why:"对每段每个中心算一次 Step(lut.center[i], centroid)，写进 distances[i*256+c]。24 段共 6144 次距离计算。" },
+  { step:2, act:"取码字", seg:"i=0, c=code[0]=37", val:"—", tag:"look",
+    why:"ExtractCode8(encoded,0) 取第 0 段码字。它是一字节的中心索引，不是量化后的坐标。" },
+  { step:2, act:"查表", seg:"distances[0*256+37]", val:"0.412", tag:"look",
+    why:"codeDist(0,37) 只是一次数组索引：distances[0*256+37]。这就是查询子段到 kms[0] 第 37 号中心的距离。" },
+  { step:3, act:"8 路展开取 8 码", seg:"i=0..7", val:"v0..v7", tag:"look",
+    why:"LookUp 的手工展开一次处理 8 段：连续取 c0..c7，连续查 v0..v7，再一次 sum += 八项。编译器省掉 7/8 的循环判断。" },
+  { step:4, act:"尾段补齐", seg:"i=8..23", val:"…", tag:"look",
+    why:"24 段恰好被 8 整除，本例尾循环为空。若 m 不是 8 的倍数，剩余段走普通逐段循环。" },
+  { step:5, act:"Wrap 收尾", seg:"sum=7.831", val:"7.831", tag:"sum",
+    why:"最后 pq.distance.Wrap(sum) 把累加值按度量Provider包装返回。查询没有在任何一步被 Encode 压缩。" }
+];
+var CUT = [2, 4, 5, 6, 7];
+var STEPS = [
+  { title:"① 先造表，且只造一次", body:"CenterAt 把查询向量切段并调 PrecomputeTable。表是「查询子段 × 每段 256 中心」的距离矩阵，之后扫全库都复用这一张。", sym:"lut := pq.CenterAt(q); lut.PrecomputeTable(pq, q)", cut:2 },
+  { title:"② 第一条候选：取码再查表", body:"编码后的候选只有 24 字节。第 0 段码字是 37，codeDist(0,37) 直接索引 distances[0*256+37]，得到查询第 0 子段到该中心的距离。", sym:"c0 := ExtractCode8(encoded, 0); v0 := lut.codeDist(0, c0)", cut:4 },
+  { title:"③ 8 路展开：热路径无分支", body:"LookUp 每轮取 8 个码字、查 8 个距离、一次累加。注释写明这是 M1 上的甜蜜点，且「肯定不会有害」；配合 codeDist 内联，扫库几乎只剩顺序内存读。", sym:"for ; i+7 < len(pq.kms); i += 8 { ... }", cut:5 },
+  { title:"④ 尾段处理", body:"m 不是 8 的倍数时，剩余段走普通循环逐段查表。24 段能被 8 整除，所以本例没有尾段——真实常用的 384 段同样整除。", sym:"for ; i < len(pq.kms); i++ { sum += lut.codeDist(i, c) }", cut:6 },
+  { title:"⑤ Wrap 返回，与对称路径区分", body:"累加完调 Wrap；这条路径叫 ADC（非对称）。若 distancer 的 lut 为 nil，Distance 改走 DistanceBetweenCompressedVectors 用 globalDistances，那是「中心对中心」的对称距离，不能与此混排。", sym:"return pq.distance.Wrap(sum)", cut:7 }
+];
+var cur = 0;
+function render() {
+  var cut = CUT[cur];
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '">' +
+      "<td>" + r.step + "</td><td>" + r.act + "</td>" +
+      '<td class="num">' + r.seg + "</td>" +
+      '<td class="num">' + r.val + "</td>" +
+      '<td><span class="tag ' + r.tag + '">' + (r.tag === "pre" ? "预计算" : (r.tag === "look" ? "查表" : "收尾")) + "</span></td>" +
+      "<td>" + r.why + "</td></tr>";
+  }).join("");
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

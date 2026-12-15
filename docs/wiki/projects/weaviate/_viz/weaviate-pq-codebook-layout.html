@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PQ 码本与分段码布局：每段一个码本、每码一字节</title>
+<!-- viz: project=weaviate feature=product-quantization-pq
+     source: adapters/repos/db/vector/compressionhelpers/product_quantization.go#ProductQuantizer
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:54px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:11px 13px;min-height:66px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.code{background:var(--field-alt)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .rowlab{font-size:10.5px;color:#3c5250;font-weight:600;margin:11px 0 3px}
+</style>
+</head>
+<body>
+<h2>一条向量压成 m 字节：码长为什么等于段数</h2>
+<div class="sub">点任一格看它对应源码里的哪块内存。示例取 1536 维、384 段、256 中心——把维度整除段数得每段 4 维。</div>
+
+<div class="rowlab">① 训练后的码本：kms[i] 一段一个，每个存 256 个中心</div>
+<div class="ruler" id="ruler1"></div>
+<div class="row" id="row1"></div>
+
+<div class="rowlab">② 一条向量编码后：codes := make([]byte, m)，一字节一段</div>
+<div class="ruler" id="ruler2"></div>
+<div class="row" id="row2"></div>
+
+<div class="detail" id="detail"><span class="k">选一个格子</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>码本中心（每段 256 个，float32 子向量）</span>
+  <span><i class="swatch code"></i>码字（一段一个，一字节中心索引）</span>
+</div>
+<div class="note">
+  源码事实：<code>ProductQuantizer.m</code> 是段数、<code>ks</code> 是中心数、<code>ds = dimensions / m</code>。
+  <code>Encode</code> 通过 <code>PutCode8(pq.kms[i].Encode(vec), codes, i)</code> 把每段一字节的码写到第 i 位，
+  因此码长严格等于段数；<code>Centroids &gt; 256</code> 在构造期被拒，因为一字节表示不下更多中心。
+</div>
+
+<script>
+var SEG = 384, K = 256, DS = 4;
+// 码本层：把 384 段抽象成 8 个可视格，每格代表 48 段
+var KM_CELLS = [
+  { name:"段 0", type:"kms[0] · 256×4 f32", note:"第 0 段的码本：256 个中心，每个是 4 维 float32 子向量。Fit 用 k-means 学出这些中心。" },
+  { name:"段 1", type:"kms[1] · 256×4 f32", note:"第 1 段独立学一套码本。段与段之间不共享中心——这是乘积量化的「乘积」之处。" },
+  { name:"…", type:"…", note:"中间省略 382 段。每一段都有自己的 kms[i]，长度都是 m=384。" },
+  { name:"段 383", type:"kms[383] · 256×4 f32", note:"最后一段。Decode 时把 384 段的中心坐标依次拼回，得到近似向量。" }
+];
+// 码字层：一字节一段
+var CODE_CELLS = [
+  { name:"code[0]", type:"1 byte → 中心号", note:"第 0 段的码字，取值 0–255，是 kms[0] 里最近中心的索引。ExtractCode8(code,0) 取它。" },
+  { name:"code[1]", type:"1 byte → 中心号", note:"第 1 段的码字。LookUp 用 codeDist(1, c) 查第 1 段距离表的第 c 列。" },
+  { name:"…", type:"…", note:"中间省略 382 字节。扫库时 8 路展开一次取 8 个码字。" },
+  { name:"code[383]", type:"1 byte → 中心号", note:"最后一段码字。整条压缩向量长度 = 384 字节，正好等于段数。" }
+];
+function makeRow(id, cells, rulerId, total) {
+  var row = document.getElementById(id), ruler = document.getElementById(rulerId);
+  cells.forEach(function (c, i) {
+    var el = document.createElement("div");
+    el.className = "cell " + (i % 2 ? "field-alt" : "field");
+    var w = i === 2 ? 34 : 22;
+    el.style.width = w + "%";
+    el.innerHTML = '<span class="name">' + c.name + '</span><span class="type">' + c.type + "</span>";
+    el.addEventListener("mouseenter", function () { show(c); });
+    el.addEventListener("click", function () { show(c); });
+    row.appendChild(el);
+  });
+  for (var off = 0; off <= total; off += total / 4) {
+    var t = document.createElement("div");
+    t.className = "tick";
+    t.style.left = (off / total * 100) + "%";
+    t.textContent = off;
+    ruler.appendChild(t);
+  }
+}
+function show(c) {
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + c.name + "</span>" +
+    '<div class="meta">' + c.type + "</div>" +
+    "<div>" + c.note + "</div>";
+}
+makeRow("row1", KM_CELLS, "ruler1", SEG);
+makeRow("row2", CODE_CELLS, "ruler2", SEG);
+show(KM_CELLS[0]);
+window.__viz = {
+  segments: SEG, centroids: K, dimsPerSegment: DS,
+  codeBytes: SEG, compressionRatio: (1536 * 4) / SEG,
+  codebookCells: KM_CELLS, codeCells: CODE_CELLS
+};
+</script>
+</body>
+</html>

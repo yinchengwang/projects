@@ -101,6 +101,8 @@ refs:
 
 - **v2 新增**：[`f31-dynamic-threshold-upgrade.md`](f31-dynamic-threshold-upgrade.md) —— Dynamic 动态索引：小分片 Flat 全扫、过阈值后台分批建 HNSW，靠 verdict 与 upgrading 标记保证崩溃安全切换
 
+- **v2 新增**：[`f32-product-quantization-pq.md`](f32-product-quantization-pq.md) —— 乘积量化 PQ：子空间码本、一字节码字与 ADC 非对称距离查表
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

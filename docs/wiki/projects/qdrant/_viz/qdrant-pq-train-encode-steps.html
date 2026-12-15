@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PQ 训练到编码的推进</title>
+<!-- viz: project=qdrant feature=product-quantization
+     source: lib/quantization/src/encoded_vectors_pq.rs#encode
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#657a78;--line:#d8e6e2;--bg:#fff;--paper:#f6faf9;
+        --slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hotLine:#c4563f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .stage{display:flex;gap:4px;align-items:stretch;height:70px;border:1px solid #cbddd8;border-radius:8px;background:var(--paper);padding:5px;overflow:hidden}
+  .box{flex:1;min-width:0;border-radius:5px;border:1px solid #b6cec7;display:flex;flex-direction:column;
+       align-items:center;justify-content:center;font-size:10px;color:#2c4a44;transition:background .2s;overflow:hidden;padding:0 3px}
+  .box .lbl{font-weight:700;white-space:nowrap}.box .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .box.idle{background:var(--free)}.box.done{background:var(--data)}.box.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotLine)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:11px;color:#7a8b89;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>PQ 训练到编码：先聚类得码本，再逐段写码</h2>
+<div class="sub">每步只推进一个阶段。橙色是这一步正在做的事，绿色是已经完成的阶段。</div>
+
+<div class="stage" id="stage"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">阶段顺序来自 <code>EncodedVectorsPQ::encode</code>：先切段与定标，再编码落盘；查询的 LUT 构造发生在搜索期，不在训练期。</div>
+
+<script>
+var LABELS = ["切段", "校准", "采样", "k-means", "拼中心", "写码", "落盘"];
+var STEPS = [
+  { title: "第 1 步：切出连续子段", body: "get_vector_division 按 chunk_size 用 step_by 把 0..dim 切成首尾相接的区间。1536 维在 X16 下切 384 段，每段 4 个浮点。这份 division 是后续所有阶段的唯一依据。", sym: "get_vector_division(dim, chunk_size)", done: 0, hot: 0 },
+  { title: "第 2 步：只取真实点作校准集", body: "calibration_vectors 用 keep 迭代器过滤掉删除占位向量，返回的校准集只含真实点。占位向量仍会在编码阶段被写成码，但不参与中心训练，避免垃圾值污染聚类。", sym: "calibration_vectors(data, keep)", done: 1, hot: 1 },
+  { title: "第 3 步：一次扫描取齐采样向量", body: "rand::seq::index::sample 取至多 10000 个互不重复的下标，排序后由 gather_sample 一次顺序扫描取齐。老实现对每个子段重扫一遍，1536 维 X16 时要扫 384 遍；新实现只扫 1 遍。", sym: "gather_sample(data, selected_vectors, dim)", done: 2, hot: 2 },
+  { title: "第 4 步：逐段跑 k-means", body: "对每个子段取采样切片，初始中心是前 256 条样本，最多迭代 100 轮：先找最近中心、再求均值，中心总位移小于 1e-5 就提前收敛。空簇随机挑一条样本填充。", sym: "kmeans(data_subset, 256, range.len(), 100, threads, 1e-5, stopped)", done: 3, hot: 3 },
+  { title: "第 5 步：把中心按子段拼回完整向量", body: "kmeans 返回扁平数组，find_centroids 按 chunks_exact(range.len()) 切出每段中心，追加到第 c 条全局中心的尾部。结果恰是 256 条、每条长度等于 dim 的中心向量。", sym: "result[centroid_index].extend_from_slice(centroid_data)", done: 4, hot: 4 },
+  { title: "第 6 步：逐段写码", body: "encode_vector 对每条向量逐段找最近中心：按平方欧氏距离取最小下标，push 成 u8。一段一个字节，码长等于段数。训练用欧氏，与后续查询 LUT 的配置度量不是一回事。", sym: "encode_vector(vector, division, centroids, &mut encoded)", done: 5, hot: 5 },
+  { title: "第 7 步：并行编码并顺序落盘", body: "encode_storage_rayon 用 rayon 多线程分摊向量，用 mpsc 环形令牌保证写入顺序；某线程退出会 drop sender，让后继 recv 失败而不是死锁。最后写元数据 JSON 并按码长落盘。", sym: "storage_builder.push_vector_data(&encoded_vector)", done: 6, hot: 6 }
+];
+var index = 0;
+var stage = document.getElementById("stage");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var step = STEPS[index];
+  stage.innerHTML = LABELS.map(function (label, i) {
+    var cls = i === step.hot ? "hot" : (i <= step.done ? "done" : "idle");
+    return '<div class="box ' + cls + '"><span class="lbl">' + label + '</span><span class="num">' + (i + 1) + '</span></div>';
+  }).join("");
+  explain.innerHTML = '<div class="title">' + step.title + '</div>' +
+    '<div class="body">' + step.body + '</div><div class="sym">' + step.sym + '</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i < index ? "done" : (i === index ? "cur" : "")) +
+      '" data-go="' + i + '"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("auto").textContent = "自动播放"; }
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index++; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.getAttribute("data-go");
+  if (go !== null) { stopAuto(); index = parseInt(go, 10); render(); }
+});
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>
