@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>facet 计数与展示分离</title>
+<!-- viz: project=typesense feature=facet-counting-bucketing
+     source: include/field.h#facet_count_t
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}.cell.field-alt{background:var(--field-alt)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}.swatch.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>facet_count_t（累加态）与 facet_value_t（展示态）</h2>
+<div class="sub">点字段看含义。计数结构只存三个 uint32，没有一个字节的字符串——展示值在最后一步才从 store 还原。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+<div class="legend">
+  <span><i class="swatch field"></i>计数结构（热路径，整数）</span>
+  <span><i class="swatch pad"></i>展示结构（冷路径，字符串）</span>
+</div>
+<div class="note">两行分别是 <code>facet_count_t</code>（12 字节）与 <code>facet_value_t</code>（含 std::string）。<b>关键：</b><code>doc_id</code> + <code>array_pos</code> 是「去哪篇文档第几个元素取值」的坐标，代表文档取第一个写入的即可。</div>
+<script>
+var STRUCTS=[
+ {name:"facet_count_t",meta:"include/field.h · 累加态",fields:[
+   {name:"count",type:"uint32_t",size:4,note:"这个哈希桶的命中数（或分组模式下分组 set 大小）。每次 do_facets 命中就 +=1。"},
+   {name:"doc_id",type:"uint32_t",size:4,note:"代表文档的 seq_id。取第一个把该哈希计入的文档，用于最后回 store 读原文。"},
+   {name:"array_pos",type:"uint32_t",size:4,note:"数组字段里的下标，与 facet_hash_values_t.hashes 下标一一对应。"}
+ ]},
+ {name:"facet_value_t",meta:"include/field.h · 展示态",fields:[
+   {name:"value",type:"string",size:0,note:"facet_value_to_string 用代表文档还原出的真实值，如 Apple。"},
+   {name:"highlighted",type:"string",size:0,note:"按 facet_query 词位置两遍扫描生成，如 &lt;em&gt;App&lt;/em&gt;le。"},
+   {name:"count",type:"uint32_t",size:4,note:"从 facet_count_t 拷过来的计数，凑成最终响应的一条。"}
+ ]}
+];
+var cur=0;
+function render(){
+ var s=STRUCTS[cur],row=document.getElementById("row"),ruler=document.getElementById("ruler");
+ row.innerHTML="";ruler.innerHTML="";var x=0;
+ s.fields.forEach(function(f){
+   var w=f.size>0?f.size*26:90;
+   var cell=document.createElement("div");cell.className="cell "+(cur===0?"field":"pad");
+   cell.innerHTML='<span class="name">'+f.name+'</span><span class="type">'+f.type+"</span>";
+   cell.title=f.note;cell.onclick=function(){show(f);};row.appendChild(cell);
+   var tick=document.createElement("div");tick.className="tick";tick.style.left=x+"px";tick.textContent=String(x);ruler.appendChild(tick);
+   x+=w;
+ });
+ document.getElementById("detail").innerHTML='<span class="k">'+s.name+'</span><div class="meta">'+s.meta+"</div>";
+}
+function show(f){document.getElementById("detail").innerHTML='<span class="k">'+f.name+" : "+f.type+"</span>"+'<div class="meta">点击其他字段继续</div><div style=\"margin-top:6px\">"+f.note+"</div>";}
+render();window.__viz={structs:STRUCTS,show:function(i){cur=Math.max(0,Math.min(STRUCTS.length-1,i));render();}};
+</script>
+</body>
+</html>

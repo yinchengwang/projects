@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>do_facets 按哈希定位桶</title>
+<!-- viz: project=typesense feature=facet-counting-bucketing
+     source: src/index.cpp#do_facets
+     kind: step-machine
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .track{position:relative;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:9px;min-height:92px;display:flex;gap:6px;align-items:flex-start;flex-wrap:wrap}
+  .ent{border:1px solid #a8c4be;border-radius:6px;background:var(--slot);padding:7px 10px;font:11px/1.55 Consolas,monospace;color:#2c4a44}
+  .ent b{color:#14513f}
+  .ent.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);color:#7a2f22}
+  .ent.hot b{color:#7a2f22}
+  .ent.empty{background:#f6f9f8;color:#9aa8a5}
+  .ctrlwrap{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls{display:flex;gap:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>do_facets：一条命中怎样让桶里的计数长大</h2>
+<div class="sub">查询 brand facet，命中 seq_id 依次为 3(Apple)、7(Sony)、11(Apple)。橙色是本步累加的桶，数字是 count。</div>
+<div class="track" id="track"></div>
+<div class="ctrlwrap">
+  <div class="controls">
+    <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+    <button type="button" id="reset">重来</button>
+  </div>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+ {title:"起点：桶还是空的",buckets:[],hot:-1,body:"do_facets 进入内层循环前，facet.result_map 是空的。每个命中文档会在 facet_index_v3 里按 seq_id%4 定位分片，取出自己的哈希数组。",sym:"field_facet_mapping[doc_seq_id % ARRAY_FACET_DIM]->find(doc_seq_id)"},
+ {title:"seq_id=3：哈希 h_apple 落桶",buckets:[{n:"h_apple",c:1,d:3}],hot:0,body:"取出 brand 的哈希数组 [h_apple]。没有 facet_query 时该哈希直接计入：result_map[h_apple] 的 count 从 0 变 1，doc_id=3、array_pos=0 被记下作为代表坐标。",sym:"facet_count_t& c = a_facet.result_map[fhash]; c.doc_id=doc_seq_id; c.array_pos=j; c.count+=1;"},
+ {title:"seq_id=7：哈希 h_sony 另起一桶",buckets:[{n:"h_apple",c:1,d:3},{n:"h_sony",c:1,d:7}],hot:1,body:"这篇文档的哈希是 h_sony，落到另一个桶，count=1，代表文档是 7。同一个字段的不同值各自成桶——这就是按值分桶。",sym:"a_facet.result_map[h_sony].count = 1"},
+ {title:"seq_id=11：又是 h_apple，count 变 2",buckets:[{n:"h_apple",c:2,d:3},{n:"h_sony",c:1,d:7}],hot:0,body:"第三篇文档哈希又是 h_apple，同一个桶的 count 从 1 加到 2。代表坐标保持第一次写入的 doc_id=3，不覆盖成 11——同值文档的品牌名取哪篇都一样。",sym:"count = acc_facet.result_map[facet_kv.first].count + facet_kv.second.count;"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){var s=STEPS[index];
+ var items=s.buckets.length?s.buckets.map(function(b,i){return '<div class="ent '+(i===s.hot?"hot":"")+'"><b>'+b.n+"</b> count="+b.c+" · doc="+b.d+"</div>";}).join(""):'<div class="ent empty">（尚无桶）</div>';
+ track.innerHTML=items;
+ explain.innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=String(index+1);
+ document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":i===index?"cur":"")+'"></div>';}).join("");}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>

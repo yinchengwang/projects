@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>facet_query 模糊查找</title>
+<!-- viz: project=typesense feature=facet-counting-bucketing
+     source: src/index.cpp#compute_facet_infos
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}.n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}.edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>facet_query 带 typo 时的二次模糊查找</h2>
+<div class="sub">点「下一步」沿判定走。品牌名打错也能聚合，靠的是分面字段专属 ART 上的带 typo 搜索。</div>
+<svg id="flow" viewBox="0 0 720 380"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点：</b>facet_query 不改变搜索结果集，只决定哪些 facet 桶被计入。<code>query_hashes</code> 之后进 do_facets 的 <code>fquery_hashes.find(fhash)</code> 判定。</div>
+<script>
+var NODES=[
+ {id:"start",t:"start",x:24,y:150,w:120,h:40,txt:"facet_query 非空？",cls:"n-dec"},
+ {id:"tok",t:"box",x:184,y:150,w:140,h:40,txt:"Tokenizer 切词 + 末词前缀",cls:"n-box"},
+ {id:"search",t:"box",x:364,y:150,w:160,h:40,txt:"faceted_name() ART 带 typo 搜索",cls:"n-box"},
+ {id:"hashes",t:"box",x:560,y:150,w:140,h:40,txt:"query_hashes 汇入计数",cls:"n-box"},
+ {id:"skip",t:"term",x:184,y:250,w:140,h:40,txt:"所有值都计入",cls:"n-term"}
+];
+var EDGES=[
+ {from:"start",to:"tok",label:"是（且字段匹配）",cls:"yes"},
+ {from:"start",to:"skip",label:"否",cls:"no"},
+ {from:"tok",to:"search",label:"token_t + is_prefix",cls:""},
+ {from:"search",to:"hashes",label:"searched_queries → 哈希",cls:""}
+];
+var STEPS=[
+ {cur:"start",body:"compute_facet_infos 先判断 a_facet.field_name 是否等于 facet_query.field_name 且 query 非空。不满足就没有 facet_query，所有分面值都计入。",sym:"if(a_facet.field_name == facet_query.field_name && !facet_query.query.empty())"},
+ {cur:"tok",body:"布尔 query 先把 true/false 归一成 1/0。Tokenizer 切词并把最后一个词标为前缀，每个词构造成 token_t，num_typos 由 facet_query_num_typos 给定。",sym:"qtokens.emplace_back(idx, token, is_prefix, token.size(), 0);"},
+ {cur:"search",body:"调用 search_field 在 facet_field.faceted_name() 这棵专用 ART 上搜索。错字靠 typo 容忍命中，返回 searched_queries 与跨查询的 field_result_ids。",sym:"search_field(..., facet_field.faceted_name(), ..., facet_query_num_typos, searched_queries, ...)"},
+ {cur:"hashes",body:"遍历 searched_queries，核对 field_result_ids 里的文档确实包含查询词，从该文档 facet 哈希数组按 array_pos 取出哈希，塞进 facet_info.hashes。do_facets 用 fquery_hashes.find(fhash) 决定计入并记 hash_tokens 供高亮。",sym:"facet_infos[findex].hashes.emplace(hash, searched_tokens);"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ EDGES.forEach(function(e){var a=byId(e.from),b=byId(e.to);var x1=a.x+a.w,y1=a.y+a.h/2,x2=b.x,y2=b.y+b.h/2;var hot=s.cur===e.from||s.cur===e.to;svg.appendChild(el("path",{d:"M"+x1+","+y1+" L"+x2+","+y2,"class":"edge"+(hot?" hot":"")}));svg.appendChild(el("text",{x:(x1+x2)/2,y:y1-5,"text-anchor":"middle","class":"edge-lab "+e.cls},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":n.cls+(n.id===s.cur?" n-cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.txt));svg.appendChild(g);});
+ document.getElementById("explain").innerHTML='<div class="title">第 '+(cur+1)+' 步：'+s.cur+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

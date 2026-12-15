@@ -139,6 +139,22 @@ FSM 按命令类型分派到 `SchemaManager.AddClass(cmd, nodeID, schemaOnly, en
 
 当 leader 宕机，剩余节点在 `ElectionTimeout`（乘了 `TimeoutsMultiplier`）后由 raft 库发起选举，新 leader 以新 term 上任。Weaviate 侧观察到的是：旧的 `fut.Error()` 返回 `raft.ErrNotLeader` / `raft.ErrLeadershipLost`，`Store.assertFuture` 把它映射成 `types.ErrNotLeader`；`Raft.Execute` 的重试闭包识别这两类错误继续 backoff 重试，`s.store.Leader()` 重新指向新 leader 后转发过去。RPC 层把非 leader 错误编码成 `NotLeaderRPCCode`（`codes.ResourceExhausted`），客户端据此跟随新 leader。旧 leader 若恢复，作为 follower 从新 leader 拉取自己缺失的日志（`WaitForAppliedIndex` 同样适用于它），追平后重新一致。容错的前提是多数派存活——少于多数节点时无法选出 leader，写请求会一直重试到超时。
 
+### 第 15 步：一致性读也要路由到 leader
+
+写收敛到 leader，读同样有 leader 路由的一层。`cluster/raft_query_endpoints.go` 里 `Query` 先 `s.store.Leader()` 找 leader，空则 `leaderErr()`，否则 `s.cl.Query(ctx, leader, req)` 把读请求发给 leader 执行——`SchemaFromLeader` / `ShardOwnerFromLeader` / `TenantsFromLeader` 这一族入口都为"强一致读"服务。这与本地 FSM 读形成对照：本地读（`LocalDistributedTasks` / `LocalTaskStatuses`）源码注释明说可能滞后于 leader，适合容忍陈旧的场景；需要"看到最新提交"的抉择则走 leader 路由。于是同一份元数据有两套读路径——快的本地读与准的 leader 读，调用方按一致性需求选。这也解释了 `VersionedSchemaReader` 为什么既能 `WaitForUpdate` 等本地追平，又能通过 leader 查询拿到权威值。
+
+### 第 16 步：启动时 FSM 恢复与就绪阈值
+
+`Store.Open` 构造 raft 节点时调 `raft.NewRaft(st.raftConfig(), st, st.logCache, st.logStore, st.snapshotStore, st.raftTransport)`，把 FSM（st 自身）、日志缓存、日志存储、快照存储与传输层交给库；若有旧状态（快照、日志、peers），库在构造期恢复。`cluster/service.go` 里把节点就绪定义为三个条件的合取：`IsLeader() && Ready() && FSMHasCaughtUp()`——`Ready()` 看本地 DB 是否已加载，`FSMHasCaughtUp()` 看"store 打开时持有的日志已回放完"。`onFSMCaughtUp` 循环等待元数据 FSM 追平，追平后才启动复制引擎（replication engine），源码日志明确写 "Metadata FSM reported caught up, starting replication engine"。这个阈值保证：只有元数据状态完整的节点才参与副本协调，避免一个还不知道最新分片映射的节点开始搬数据。至此，"Raft 元数据 → 本地 schema → 数据层"的启动顺序被严格串起来。
+
+### 第 17 步：快照安装与 wiped-joiner 的特殊处理
+
+日志增长到 `SnapshotThreshold` 或到达 `SnapshotInterval` 时产生快照，把 schema 等子系统状态打包。落后节点安装快照后 FSM 一次跳到快照索引，再重放增量。`Store.Apply` 里针对"清空后加入"（wiped joiner）有一组专门标志：`wipedJoinerCandidate` / `wipedJoinerReloaded` / `joinBarrier`，配合 `wipedJoinerApplyMu` 读锁与 `wipedJoinerBarrierReached`。这类节点加入时没有本地 DB（`lastAppliedIndexToDB == 0` 且无快照），`forceSchemaOnly` 让它重放期间只刷 schema、不物化空分片；等到应用索引追上 leader 在加入时给的提交屏障（`JoinPeerResponse.LeaderCommitIndex`），才 `finishWipedJoinerReload` 从最新 schema 重建本地 DB。这一整套机制说明：快照与日志重放不只是"加速追赶"，还要处理"一个没有任何本地数据的新节点如何安全地追上并重建"——这正是元数据共识与数据层解耦后必须补上的胶水。
+
+### 第 18 步：为什么这条链值得读完
+
+从 `Raft.Execute` 的一次提议，到 leader 的 `raft.Apply` 提交，再到每个节点 FSM 的确定性重放，最后到读侧的 `WaitForAppliedIndex` 屏障，整条链的共同目标是：让"模式与分片映射"这两份所有读写都依赖的元数据，在全集群范围内有同一个版本、同一份内容、同一个生效顺序。任何一个环节偷懒——比如 follower 不重放、版本号另起炉灶、FSM 里用本地随机数——都会让同一 UUID 在不同节点被算到不同分片、同一 Collection 在不同节点有不同字段，最终写进去的数据再也读不回来。理解这一点，就理解了为什么一个看似只是"同步配置"的功能要用 Raft 这么重的机制：它不是为了慢，而是为了让"配置一致"成为可以不假设、只验证的前提。
+
 <figure class="wiki-viz" data-viz="weaviate-raft-fsm-replay" data-kind="graph-relate" data-title="Raft 日志条目到各节点状态机的复制关系图"></figure>
 
 ## 一次操作里数据怎么变

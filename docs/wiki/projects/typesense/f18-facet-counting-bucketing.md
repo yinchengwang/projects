@@ -101,7 +101,45 @@ facet 的速度来自写入期就做好的准备。`facet_index_v3` 是以字段
 
 真正的内容计数发生在 `if(!use_facet_query || fquery_hashes.find(fhash) != fquery_hashes.end())` 这个条件里：没有 facet_query 时所有值都计入；有 facet_query 时只有模糊查找命中的值计入。满足条件后取 `facet_count_t& facet_count = a_facet.result_map[fhash]`，记下 `doc_id = doc_seq_id`、`array_pos = j`。接着按是否分组分叉：分组模式把 `distinct_id` 塞进 `hash_groups[fhash]`，普通模式 `facet_count.count += 1`。若用了 facet_query，还要记 `hash_tokens[fhash] = fquery_hashes.at(fhash)`，把模糊匹配到的词列表留给高亮阶段。
 
-### get_distinct_id 的组哈希
+### compute_facet_infos 的退化与统计标记
+
+`compute_facet_infos` 开头先看 `all_result_ids_len == 0`：一批命中都没有时直接返回，后面的模糊查找与分桶准备全部跳过——这是最外层的退化保护。否则对每个 facet 字段先填 `facet_infos[findex].use_facet_query = false` 作为默认，再从 `search_schema.at(a_facet.field_name)` 取出 `field` 填进 `facet_infos[findex].facet_field`。紧接着算 `should_compute_stats`：字段类型只要不是 STRING、BOOL、STRING_ARRAY、BOOL_ARRAY 四种，就置为 true。注意这个判定只看类型，不看字段是否真的有值——数值字段即使某些文档缺席，统计逻辑也会在 do_facets 里因找不到哈希数组而跳过，不会出错。
+
+### do_facets 的字段存在性检查
+
+进入 `do_facets` 的外层循环，每个 facet 字段第一步就是 `facet_index_v3.find(a_facet.field_name)`。字段没有建 facet 索引（比如 schema 里有但没声明 facet 的字段被误传进来）时 `continue` 跳过整个字段，内层的结果 ID 循环根本不会跑。这层检查让 do_facets 对「声明了 facet 但索引尚未建立」的中间态保持宽容——alter 重建期间可能出现这种短暂不一致。取到 `field_facet_mapping` 后，再从 `facet_infos[findex]` 解出 `use_facet_query`、`fquery_hashes`、`should_compute_stats` 三个查询期参数，它们在整个内层循环里保持不变，可以提到循环外只读。
+
+### facet_query 的布尔归一
+
+`compute_facet_infos` 处理 facet_query 时，若 `facet_field.is_bool()` 为真，会先把 query 字符串归一：值是 "true" 就改成 "1"，"false" 改成 "0"。这是因为布尔值在 facet 哈希里存的是 0/1 编码，而用户写的是 true/false 文本；不归一就匹配不上。归一后 `Tokenizer(facet_query.query, true, !facet_field.is_string(), ...)` 切词——第二个参数 true 表示做 normalize，第三个参数对非字符串字段为 true 表示保留数字原样。末词 `is_prefix = true`，这样搜 "app" 能匹配 "apple"。
+
+### field_result_ids 的前 1000 限制与 contains 核对
+
+从 `search_field` 拿到 `field_result_ids` 后，`compute_facet_infos` 只遍历前 1000 个——源码写的是 `std::min<size_t>(1000, field_result_ids_len)`。这是一个明确的上限：facet_query 的模糊查找只为聚合服务，没必要把全部命中都纳入值解析。对每个 seq_id，还要先确认它真的包含当前 searched_query 的所有 posting（`posting_t::contains` 逐个查），因为 `field_result_ids` 是跨所有模糊查询的并集，某篇文档可能只命中其中一条查询，而非全部词。只有全部 posting 都包含的文档，才继续取它的 facet 哈希。
+
+### 数组字段的 array_indices 与哈希对应
+
+若 facet 字段是数组，`compute_facet_infos` 用 `posting_t::get_matching_array_indices(posting_lists, seq_id, array_indices)` 取出这篇文档里真正匹配查询词的那些数组下标，再对每个下标 `array_index` 取 `doc_fvalues_it->second.hashes[array_index]`，塞进 `facet_infos[findex].hashes`。这个下标与 `do_facets` 里 `array_pos = j` 用的是同一套编号——写入期哈希数组的下标与原始 JSON 数组的下标一一对应。标量字段则直接取 `hashes[0]`。这条不变量是数组字段分面能还原正确值的基础：计数阶段记下 j，还原阶段用 j 去原文数组取值。
+
+### 归并阶段的代表元信息
+
+run_search 的归并把各线程的 facet_batch 折进累加器。分组模式下 `acc_facet.hash_groups[fhash]` 直接 insert 各线程的同名 set；普通模式下按哈希累加 count。除了 count，代码还无条件把 `doc_id` 与 `array_pos` 从每个线程拷进累加器（后写覆盖先写），并把 `hash_tokens[fhash]` 也拷过来。因为同一哈希在各线程代表的都是同一个值，取哪个线程的坐标都一样，拷贝不做合并判定。数值 `stats` 则分开处理：fvcount 与 fvsum 相加，fvmax 取各线程最大值，fvmin 取最小值——这四个量各自可交换可结合，所以多线程拆分不会改变结果。
+
+### 置顶补算的串行约束
+
+主扫描与归并完成后，代码又构造一组全新的 `facet_infos`，对 `included_ids_vec`（置顶文档 ID）单独 `compute_facet_infos` 与 `do_facets`。这次没有走线程池——置顶文档数量通常很小，串行补算比再切窗口更省事。补算直接累加进主 `facets`，于是置顶文档也进入分面计数。这里有个隐含顺序：必须先完成主扫描与归并，再补算置顶，否则归并会覆盖掉补算的结果。源码把补算放在 `all_result_ids_len += curated_topster->size` 之前，正是这个顺序约束的体现。
+
+### Collection 的响应拼装顺序
+
+`Collection` 拼 facet 响应时顺序固定：先 `result["facet_counts"] = json::array()`，再对每个 facet 建一个 object，写 `field_name`，把 `result_map` 倒进 vector，用 `nth_element` 按 `facet_count_compare` 取 top K，然后对每个桶回 store 读文档、`facet_value_to_string` 还原值、生成高亮。`max_facet_values` 决定 K——它限制的是每个 facet 字段返回多少个值，而不是限制扫描多少文档。这个顺序把「计算」与「渲染」彻底分开：Index 只管算出 result_map，Collection 只管把它翻译成用户看到的结构。
+
+### facet_count_compare 的排序方向
+
+`facet_count_compare` 决定 top K 怎么取。它按 `count` 降序排——count 大的排前面——这样 `nth_element` 后取前 max_facets 个就是命中最多的值。注意 `nth_element` 不保证前 K 个内部有序，只保证它们都大于等于后面的元素；如果响应需要严格按 count 排序，调用方还得再排一次。对 facet 展示而言这个细节通常无关紧要，因为用户主要看「哪些值最常见」。源码选择 nth_element 而非全排序，是因为 K 远小于桶总数时前者是线性时间、后者是 O(n log n)。
+
+### 高亮的两遍扫描与前缀处理
+
+`Collection` 用两个 `Tokenizer`：一个对原值做分词并记录 `tok_start`/`tok_end`（用于定位偏移），另一个 `word_tokenizer` 只对西里尔文做二次分词。建好 `token_offsets`（按偏移排序的 map）后，第一遍扫描找出需要高亮的 token 区间，第二遍按偏移拼字符串、在匹配区间前后插 `highlight_start_tag` 与结束标签。末词若等于 facet_query 的最后一个 token，用 `facet_query_last_token.size()` 做前缀高亮——这让用户搜 "app" 时 "Apple" 高亮 "App" 而不是整个词。两遍而非一遍，是因为要先知道所有匹配区间才能正确拼接而不重叠。
 
 分组模式下 `get_distinct_id(group_by_fields, doc_seq_id)` 以初值 1 开始，对每个 group_by 字段去 `facet_index_v3` 取该文档的哈希数组，把每个哈希用 `StringUtils::hash_combine` 折进 `distinct_id`。这样「由一组分组字段值确定的组」被压成一个 64 位数，同一组的所有文档得到同一个 distinct_id。把它塞进 set 再去重，就实现了「按组计数而非按文档计数」。源码注释写明这是「预过滤 group_by_fields 避免 find 检查」的优化版本——只遍历真正有 facet 索引的分组字段。
 
@@ -138,6 +176,18 @@ facet 的速度来自写入期就做好的准备。`facet_index_v3` 是以字段
 ### 起点：命中集合与写入期哈希
 
 `all_result_ids = [3, 7, 11]`。写入期这三篇文档在 `facet_index_v3` 里已经各存好哈希：`brand` 字段 seq_id 3 是「Apple」、7 是「Sony」、11 是「Apple」，对应哈希 h_apple、h_sony；`price` 字段各自存着浮点值的有序编码哈希。每个 seq_id 按 `%4` 散在四片之一。此刻还没有任何计数结果，`facet.result_map` 是空的。
+
+### 命中文档与哈希数组的一一对应
+
+要理解后面的累加，先看清写入期留下了什么。以 seq_id 3 为例，写入 `compute_token_offsets_facets` 时，它的 brand 值 "Apple" 被压成 h_apple 存进 `facet_hash_values_t`：length=1、hashes=[h_apple]；price 值 19.9 经 `float_to_in64_t` 编成整数后也存成一段哈希。这两段分别挂在 `facet_index_v3["brand"][3%4][3]` 与 `facet_index_v3["price"][3%4][3]`。查询期 `do_facets` 取的就是这几段——它不再碰原始 JSON，不知道 "Apple" 这三个字符是什么，只看到一个 64 位整数 h_apple。整个计数过程对文档内容是完全盲的，这正是它快的原因。
+
+### 若某文档缺少该 facet 字段
+
+假设 seq_id 11 是 optional 字段缺席的文档，`facet_index_v3["brand"][11%4]->find(11)` 会返回 end，`do_facets` 直接 `continue`。它既不会给任何品牌桶加一，也不会让统计出错。这解释了一个常见疑问：facet 计数的分母不是命中文档总数，而是「命中里拥有该 facet 字段的文档数」。当页面显示「Apple (2)」而结果有 3 条时，第三条可能根本没声明品牌字段。
+
+### 若命中集合为空
+
+`run_search` 里 `num_threads = min(concurrency, all_result_ids_len)`。命中为 0 时 num_threads 是 0，window_size 也是 0，线程循环一次都不会进；`compute_facet_infos` 也因 `all_result_ids_len == 0` 直接返回。最终 facets 的 result_map 全部为空，`Collection` 输出空的 facet_counts 数组。这条退化路径很安静——没有 facet 结果，也没有异常，正好是零命中搜索应有的表现。
 
 ### 第一步：线程处理 seq_id 3
 
