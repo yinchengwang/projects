@@ -18,18 +18,18 @@
        font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
   h2{font-size:14px;margin:0 0 3px}
   .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
-  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
          background:var(--paper);display:flex;overflow:hidden}
-  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
-       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
-       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg{position:relative;flex:1 1 25%;height:100%;display:flex;flex-direction:column;
+       justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;
+       border-right:1px solid #b8ccc6;transition:background .18s;overflow:hidden;padding:0 3px}
   .seg:last-child{border-right:0}
   .seg .lbl{font-weight:600;white-space:nowrap}
-  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg .num{font-size:10px;color:#5d716e;white-space:nowrap;margin-top:2px;font-family:Consolas,monospace}
   .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
-  .seg.data{background:var(--data)}
-  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.data{background:var(--data)}.seg.free{background:var(--free)}
   .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.on{opacity:1}.seg.off{opacity:.45}
   .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
   .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
                    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
@@ -48,15 +48,14 @@
                 display:inline-block}
   .dots{display:flex;gap:4px;margin-top:12px}
   .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
-  .dot.done{background:#b8dcce}
-  .dot.cur{background:var(--ok)}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
   .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
   .note b{color:#5d716e}
 </style>
 </head>
 <body>
 <h2>大索引加载：打开只建映射，首次触碰才调页</h2>
-<div class="sub">六步推进。橙色标出这一步真正动了的区域，堆副本短暂出现又立刻被视图替换释放。</div>
+<div class="sub">六步推进。橙色标出这一步真正动了的区域；每格是一类内存状态，格内文字是它的当前量。</div>
 
 <div class="track" id="track"></div>
 
@@ -72,31 +71,30 @@
 <div class="dots" id="dots"></div>
 
 <div class="note">
-  四段从左到右：<b>映射区</b>（虚拟地址）、<b>堆副本</b>（resize 出的临时分配）、
+  四格从左到右：<b>映射区</b>（虚拟地址，建立后一直在）、<b>堆副本</b>（resize 临时分配，视图替换后释放）、
   <b>页缓存驻留</b>（首次触碰调入的物理页）、<b>磁盘未调</b>。步数与正文「一次操作里数据怎么变」一一对应。
 </div>
 
 <script>
-var TOTAL = 100;
 var STEPS = [
   { title:"起点：调用 read_index 之前",
     body:"文件在盘上，进程什么都没有：没有映射区、没有堆缓冲、没有驻留页。此时 read_index 还没开始跑。",
-    sym:"read_index(fname, IO_FLAG_MMAP_IFC)", map:0, heap:0, page:0, disk:100, hot:null },
+    sym:"read_index(fname, IO_FLAG_MMAP_IFC)", map:"未建", heap:"0", page:"0%", disk:"100%", hot:null },
   { title:"第 1 步：入口建立映射，不读字节",
-    body:"read_index_up 检测到 IO_FLAG_MMAP_IFC，构造 MmappedFileMappingOwner 与 MappedFileIOReader。映射区虚拟地址段已存在，但一个文件页都没有被调进来——所以打开飞快。",
-    sym:"mmap(nullptr, filesize, PROT_READ, MAP_SHARED, fd, 0)", map:100, heap:0, page:0, disk:100, hot:"map" },
+    body:"read_index_up 检测到 IO_FLAG_MMAP_IFC，构造 MmappedFileMappingOwner 与 MappedFileIOReader。映射区虚拟地址段已存在，但一个文件页都没被调进来——所以打开飞快。",
+    sym:"mmap(nullptr, filesize, PROT_READ, MAP_SHARED, fd, 0)", map:"已建", heap:"0", page:"0%", disk:"100%", hot:"map" },
   { title:"第 2 步：读 codes 字段，短暂 resize 出堆",
     body:"read_vector_base 先按老逻辑 resize 出一份堆缓冲准备读入。这是真实分配：大索引此刻峰值内存会涨。注意磁盘一个字节都还没搬到堆里。",
-    sym:"target.resize(n)  // 分配堆副本", map:100, heap:35, page:0, disk:100, hot:"heap" },
+    sym:"target.resize(n)  // 分配堆副本", map:"已建", heap:"分配中", page:"0%", disk:"100%", hot:"heap" },
   { title:"第 3 步：create_view 替换视图，释放堆",
     body:"mf->mmap 拿到映射地址，create_view 建出指向映射区的视图，move 赋值把旧的 owned_data 换进临时对象并析构。堆副本归零，c_ptr 从此指向映射区。",
-    sym:"target = std::move(MaybeOwnedVector::create_view(...))", map:100, heap:0, page:0, disk:100, hot:"heap" },
+    sym:"target = std::move(MaybeOwnedVector::create_view(...))", map:"已建", heap:"已释放", page:"0%", disk:"100%", hot:"heap" },
   { title:"第 4 步：首次 search 触碰，触发缺页",
-    body:"搜索第一次读某个码的地址，CPU 发现虚拟页没有对应物理页，触发缺页：内核从磁盘把该文件页调进页缓存并填页表。这一步才发生真正的磁盘 IO。",
-    sym:"c_ptr[i]  // 首次触碰 → 缺页调入", map:100, heap:0, page:8, disk:92, hot:"page" },
+    body:"搜索第一次读某个码的地址，CPU 发现虚拟页没有对应物理页，触发缺页：内核把该文件页从磁盘调进页缓存并填页表。这一步才发生真正的磁盘 IO。",
+    sym:"c_ptr[i]  // 首次触碰 → 缺页调入", map:"已建", heap:"0", page:"8%", disk:"92%", hot:"page" },
   { title:"第 5 步：扫过更多链，驻留随访问增长",
     body:"查询扫过的链越多，调进的页越多，但只调实际触碰的页（MADV_RANDOM 抑制顺序预读）。驻留内存由访问模式决定，不会涨到整个索引大小。",
-    sym:"prefetch_lists(...)  // 可选：并发批量调页", map:100, heap:0, page:42, disk:58, hot:"page" }
+    sym:"prefetch_lists(...)  // 可选：并发批量调页", map:"已建", heap:"0", page:"42%", disk:"58%", hot:"page" }
 ];
 
 var index = 0;
@@ -105,32 +103,23 @@ var explain = document.getElementById("explain");
 var dots = document.getElementById("dots");
 document.getElementById("total").textContent = String(STEPS.length);
 
-function stateAt(upTo) {
-  var s = STEPS[upTo];
-  return { map:s.map, heap:s.heap, page:s.page, disk:s.disk };
-}
-
 function render() {
-  var s = stateAt(index);
-  var hot = STEPS[index].hot;
+  var s = STEPS[index];
   var segs = [
-    { cls:"head", label:"映射区", num:s.map + "%", bytes:s.map, key:"map" },
-    { cls:"slot", label:"堆副本", num:s.heap + "%", bytes:s.heap, key:"heap" },
-    { cls:"data", label:"页缓存驻留", num:s.page + "%", bytes:s.page, key:"page" },
-    { cls:"free", label:"磁盘未调", num:s.disk + "%", bytes:s.disk, key:"disk" }
+    { cls:"head", label:"映射区", num:s.map, key:"map", on:s.map === "已建" },
+    { cls:"slot", label:"堆副本", num:s.heap, key:"heap", on:s.heap !== "0" },
+    { cls:"data", label:"页缓存驻留", num:s.page, key:"page", on:s.page !== "0%" },
+    { cls:"free", label:"磁盘未调", num:s.disk, key:"disk", on:true }
   ];
   track.innerHTML = segs.map(function (seg) {
-    var pct = (seg.bytes / TOTAL * 100).toFixed(2);
-    var on = hot === seg.key ? " hot" : "";
-    return '<div class="seg ' + seg.cls + on + '" style="flex:0 0 ' + pct + '%" title="' +
-      seg.label + " " + seg.num + '">' +
+    var on = s.hot === seg.key ? " hot" : (seg.on ? " on" : " off");
+    return '<div class="seg ' + seg.cls + on + '" title="' + seg.label + " " + seg.num + '">' +
       '<span class="lbl">' + seg.label + '</span><span class="num">' + seg.num + "</span></div>";
   }).join("");
-  var step = STEPS[index];
   explain.innerHTML =
-    '<div class="title">' + step.title + "</div>" +
-    '<div class="body">' + step.body + "</div>" +
-    '<div class="sym">' + step.sym + "</div>";
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
   document.getElementById("cur").textContent = String(index + 1);
   document.getElementById("prev").disabled = index === 0;
   document.getElementById("next").disabled = index >= STEPS.length - 1;
