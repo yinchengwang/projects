@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TEXT 值的内联与外置切分</title>
+<!-- viz: project=milvus feature=lob-overflow
+     source: internal/compaction/lob_compaction.go#DefaultTextInlineThreshold
+     kind: space-scale
+     steps: 3 -->
+<style>
+  :root{--ink:#173a37;--muted:#718683;--line:#dbe8e4;--bg:#fff;--paper:#f6faf8;
+        --inline:#8fd1b6;--inline-d:#4fa982;--out:#f0c17f;--out-d:#c8852f;--ref:#bba9e2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .bar{display:flex;height:66px;border:1px solid #b9d4ca;border-radius:8px;overflow:hidden;background:var(--paper)}
+  .zone{display:flex;flex-direction:column;justify-content:center;align-items:center;
+        font-size:11px;transition:flex-basis .2s ease;overflow:hidden;text-align:center;padding:0 4px}
+  .zone b{font-size:12px}.zone span{font-size:10px;color:#4a615d}
+  .inline{background:linear-gradient(135deg,#d6f0e2,#8fd1b6);border-right:2px dashed #6ab292}
+  .external{background:linear-gradient(135deg,#fbe5c1,#f0c17f);border-right:2px dashed #d9a860}
+  .small{background:linear-gradient(135deg,#efe9fa,#bba9e2)}
+  .ctl{display:flex;gap:10px;align-items:center;margin:12px 0;flex-wrap:wrap}
+  label{font-size:11.5px;color:var(--muted)}
+  input[type=range]{width:260px;accent-color:#4fa982}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;color:#2c5b51;cursor:pointer}
+  button:hover{border-color:#8ec9b0}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:9px;margin-top:10px}
+  .card{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .card b{display:block;font-size:15px;color:#176b55}.card span{font-size:10.5px;color:var(--muted)}
+  .card.warn b{color:#b06a1c}.card.ref b{color:#6c4fb0}
+  .legend{margin-top:10px;font-size:10.5px;color:#5d716e;display:flex;gap:14px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+  .note{margin-top:9px;font-size:11px;color:#7b8e8a}
+</style>
+</head>
+<body>
+<h2>内联小值与外置大值的占用切分</h2>
+<div class="sub">拖动文本字节数：低于阈值时值直接内联在主列（带一个标记字节），超过阈值时主列只留一个很小的引用，正文进分区的 LOB 文件。</div>
+
+<div class="ctl">
+  <label for="size">文本字节数：<b id="sizeLabel">16 KiB</b></label>
+  <input type="range" id="size" min="1" max="512" value="16" step="1">
+  <label for="th">内联阈值：<b id="thLabel">64 KiB</b></label>
+  <input type="range" id="th" min="16" max="256" value="64" step="16">
+  <button type="button" id="reset">复位</button>
+</div>
+
+<div class="bar" id="bar"></div>
+<div class="cards" id="cards"></div>
+<div class="legend">
+  <span><i style="background:#8fd1b6"></i>内联值（marker + 正文）</span>
+  <span><i style="background:#f0c17f"></i>LOB 文件里的正文</span>
+  <span><i style="background:#bba9e2"></i>主列里的引用</span>
+</div>
+<div class="note">阈值默认 65536 字节（<code>DefaultTextInlineThreshold</code>），可由 <code>dataNode.text.inlineThreshold</code> 覆盖；此处按 KiB 缩放展示。</div>
+
+<script>
+var state={size:16,th:64};
+function fmt(n){return n>=1024?(n/1024).toFixed(0)+' MiB':n+' KiB'}
+function render(){
+  var s=state.size,t=state.th,external=s>t;
+  var inlinePct=external?24:Math.max(6,Math.min(94,s/t*88));
+  var outPct=external?76:0;
+  var bar=document.getElementById('bar');
+  bar.innerHTML=
+    '<div class="zone inline" style="flex:0 0 '+inlinePct+'%"><b>主列 cell</b><span>'+
+      (external?'marker + 引用（小）':'marker + 正文')+'</span></div>'+
+    (external?'<div class="zone external" style="flex:0 0 '+outPct+'%"><b>LOB 文件正文</b><span>'+fmt(s)+'</span></div>':
+      '<div class="zone small" style="flex:0 0 12%"><b>空闲</b><span>未外置</span></div>');
+  document.getElementById('sizeLabel').textContent=fmt(s);
+  document.getElementById('thLabel').textContent=fmt(t);
+  document.getElementById('cards').innerHTML=
+    '<div class="card"><b>'+(external?'外置':'内联')+'</b><span>编码形态</span></div>'+
+    '<div class="card '+(external?'warn':'')+'"><b>'+(external?'~20 B':'marker + '+fmt(s))+'</b><span>主列占用</span></div>'+
+    '<div class="card ref"><b>'+(external?fmt(s):'0 B')+'</b><span>LOB 文件占用</span></div>'+
+    '<div class="card"><b>'+(external?'1 次':'0 次')+'</b><span>读正文额外 I/O</span></div>';
+}
+document.getElementById('size').addEventListener('input',function(e){state.size=parseInt(e.target.value,10);render()});
+document.getElementById('th').addEventListener('input',function(e){state.th=parseInt(e.target.value,10);render()});
+document.getElementById('reset').addEventListener('click',function(){state={size:16,th:64};
+  document.getElementById('size').value=16;document.getElementById('th').value=64;render()});
+render();
+window.__viz={state:state,thresholdDefault:65536};
+</script>
+</body>
+</html>

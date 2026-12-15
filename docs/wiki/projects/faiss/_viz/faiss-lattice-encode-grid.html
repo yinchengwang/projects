@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexLattice 子块编码判定格</title>
+<!-- viz: project=faiss feature=index-lattice
+     source: faiss/IndexLattice.cpp#sa_encode
+     source: faiss/impl/lattice_Zn.cpp#ZnSphereSearch
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --scale:#d9ece3;--scale-l:#8fbfa8;--lat:#fbe6d6;--lat-l:#d09a6c;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:4px 6px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right}
+  td{border:1px solid var(--line);padding:3px 6px;text-align:center;font:10px/1.3 Consolas,monospace;color:#2c4a44}
+  td.scale{background:var(--scale);color:#14513f}
+  td.lat{background:var(--lat);color:#7a4a20}
+  td.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.scale{background:var(--scale);border-color:var(--scale-l)}.sw.lat{background:var(--lat);border-color:var(--lat-l)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IndexLattice 子块编码判定格</h2>
+<div class="sub">每个子块写两段：先按模长落区间写尺度位，再把方向吸附到球面格点写编号位。</div>
+
+<table id="grid"></table>
+<div class="legend">
+  <span><i class="sw scale"></i>尺度位 scale_nbit</span>
+  <span><i class="sw lat"></i>格点位 lattice_nbit</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>源码</b>：<code>sa_encode</code> 里 <code>nj=(sqrt(norm)-min)*sc/(max-min)</code> 写尺度，<code>zn_sphere_codec.encode(xi)</code> 写格点编号。尺度会裁剪到 [0, sc-1]。</div>
+
+<script>
+var COLLS = ["子块0","子块1","子块2","子块3"];
+var ROWS = ["尺度位(4b)","格点位(5b)"];
+var DATA = [
+  ["0000","01001"], ["1000","11010"], ["1111","00111"], ["0110","10100"]
+];
+var STEPS = [
+  {title:"① 切块：d 被均分成 nsq 段",body:"构造时校验 d % nsq == 0，dsq = d / nsq。每个子块独立编码，互不影响。",r:0,c:0},
+  {title:"② 尺度位：模长线性映射后裁剪",body:"nj = (sqrt(norm2)-mins[j])*sc/(maxs[j]-mins[j])。越界时 nj<0 归零、nj>=sc 归 sc-1，饱和量化。",r:0,c:1},
+  {title:"③ 格点位：方向吸附到球面格点",body:"zn_sphere_codec.encode 先对 |x| 降序 argsort，在 natom 个原子里取内积最大者，再恢复符号与排列，得到格点编号。",r:1,c:2},
+  {title:"④ 位串拼装：尺度在前、格点在后",body:"BitstringWriter 按子块顺序先写 scale_nbit 位、再写 lattice_nbit 位，得到 [尺度0|格点0|尺度1|格点1|...] 的连续码。",r:1,c:3}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var head='<thead><tr><th></th>'+COLLS.map(function(c,j){return '<th'+(s.c===j?' style="color:#176b55;font-weight:700"':'')+'>'+c+'</th>';}).join('')+'</tr></thead>';
+  var body='<tbody>'+ROWS.map(function(r,i){
+    var cells=COLLS.map(function(_,j){
+      var cls=(i===0?'scale':'lat')+((i===s.r&&j===s.c)?' hot':'');
+      return '<td class="'+cls+'">'+DATA[i][j]+'</td>';
+    }).join('');
+    return '<tr><th class="rowh"'+(s.r===i?' style="color:#176b55;font-weight:700"':'')+'>'+r+'</th>'+cells+'</tr>';
+  }).join('')+'</tbody>';
+  document.getElementById('grid').innerHTML=head+body;
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('total').textContent=STEPS.length;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

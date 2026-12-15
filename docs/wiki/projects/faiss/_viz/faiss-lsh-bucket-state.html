@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexLSH 签名分桶状态</title>
+<!-- viz: project=faiss feature=index-lsh
+     source: faiss/IndexLSH.cpp#search
+     source: faiss/utils/hamming.cpp#hammings_knn_hc
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --same:#d9ece3;--diff:#fbe6d6;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .buckets{display:flex;gap:8px;flex-wrap:wrap}
+  .bucket{flex:1;min-width:170px;border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:8px;transition:box-shadow .15s}
+  .bucket.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .bucket .sig{font:10.5px/1 Consolas,monospace;color:#3c5250;background:#fff;border:1px solid var(--line);border-radius:4px;padding:3px 6px;display:inline-block;margin-bottom:5px}
+  .bucket .members{display:flex;flex-direction:column;gap:3px}
+  .mem{border:1px solid #cbdcd7;border-radius:4px;background:#fff;padding:3px 7px;font:10px/1.4 Consolas,monospace;color:#2c4a44}
+  .mem.query{border-color:var(--accent);color:var(--accent);font-weight:700}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IndexLSH 签名分桶状态</h2>
+<div class="sub">同签名进同组、异签名分开；但查询仍扫全部码，分组只是帮助理解比较量。</div>
+
+<div class="buckets">
+  <div class="bucket" data-b="0"><span class="sig">10110010</span><div class="members">
+    <div class="mem">v01</div><div class="mem">v07</div><div class="mem">v19</div></div></div>
+  <div class="bucket" data-b="1"><span class="sig">10110011</span><div class="members">
+    <div class="mem">v03</div><div class="mem">v12</div></div></div>
+  <div class="bucket" data-b="2"><span class="sig">00111010</span><div class="members">
+    <div class="mem">v05</div><div class="mem">v22</div><div class="mem">v31</div><div class="mem">v44</div></div></div>
+  <div class="bucket" data-b="3"><span class="sig">11000001</span><div class="members">
+    <div class="mem">v09</div><div class="mem">v27</div></div></div>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="note"><b>关键</b>：faiss 的 LSH <b>不建散列表</b>。这里的「桶」只是按签名值分组的概念视图；<code>hammings_knn_hc</code> 实际对全部 <code>ntotal</code> 条码做 popcount 扫描，位运算让常数小，比较量并未减少。</div>
+
+<script>
+var STEPS=[
+  {title:"① 入库：每条向量编成签名",body:"add 走 IndexFlatCodes::add，sa_encode 把旋转+判符号后的位串写进 codes 数组。相同签名的向量在字节层面有相同值。",bucket:0},
+  {title:"② 概念分组：签名相同者聚到一起",body:"10110010 组有 v01/v07/v19。若真建散列表，查询只需比这一组——但 faiss 没有这么做。",bucket:0},
+  {title:"③ 查询签名：q 编成 10110011",body:"q 和 v03/v12 只差 0 位，和 v01 组差 1 位。汉明距越小，符号方向越接近，但不等于欧氏距离越小。",bucket:1},
+  {title:"④ 实际扫描：全库 popcount 取 Top-K",body:"hammings_knn_hc 对 9 条向量逐条算汉明距，用最大堆保留 k 个最小。所谓「分桶」只是签名相等关系，不改变线性扫描。",bucket:2}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  [].forEach.call(document.querySelectorAll('.bucket'),function(el){el.classList.toggle('hot',+el.dataset.b===s.bucket);});
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('total').textContent=STEPS.length;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

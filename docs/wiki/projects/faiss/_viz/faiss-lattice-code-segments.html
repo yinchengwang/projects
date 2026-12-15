@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexLattice 码位段布局</title>
+<!-- viz: project=faiss feature=index-lattice
+     source: faiss/IndexLattice.cpp#sa_encode
+     source: faiss/utils/hamming.h#BitstringWriter
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --scale:#d9ece3;--lat:#fbe6d6;--gap:#f0f4f2;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.scale{background:var(--scale);color:#14513f}.cell.lat{background:var(--lat);color:#7a4a20}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IndexLattice 码位段布局</h2>
+<div class="sub">一条码 = 每个子块「尺度位 + 格点位」顺序拼接，位段可跨字节边界。</div>
+
+<div class="row"><div class="lbl">bits 0..23（示例 d=8, nsq=2, scale=4b, lattice=5b, code_size=3 字节）</div><div class="strip" id="strip"></div></div>
+<div class="bar" id="bar"></div>
+
+<div class="explain" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="note"><b>解码对称</b>：<code>BitstringReader</code> 先读 <code>scale_nbit</code> 位还原模长，再读 <code>lattice_nbit</code> 位解出格点方向，最后逐维相乘。段内不查表，只有位运算。</div>
+
+<script>
+// 每格代表一位；S=尺度位，L=格点位，E=字节对齐补零
+var BITS = [
+  "S","S","S","S","L","L","L","L","L",
+  "S","S","S","S","L","L","L","L","L",
+  "E","E","E","E","E","E"
+];
+var STEPS = [
+  {title:"① 每子块先写尺度位",body:"BitstringWriter.write(nj, scale_nbit) 把 0..sc-1 的模长整数写进前 4 位，区间中点还原时有 +0.5。",hi:[0,1,2,3]},
+  {title:"② 再写格点编号位",body:"紧接着 write(codec.encode(xi), lattice_nbit) 写 5 位编号。编号由原子号、符号位、重复次数拼成。",hi:[4,5,6,7,8]},
+  {title:"③ 第二个子块重复同样布局",body:"xi += dsq 后进入下一块，位段继续往后拼，不重新对齐字节。两条子块共 18 位。",hi:[9,10,11,12,13,14,15,16,17]},
+  {title:"④ 尾部补零凑整字节",body:"code_size=(total_nbit+7)/8=3 字节=24 位。18 位有效位之后 6 位补零。解码按同样顺序读，不受补零影响。",hi:[18,19,20,21,22,23]}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById('strip').innerHTML=BITS.map(function(b,i){
+    var cls=b==='S'?'scale':(b==='L'?'lat':'empty');
+    if(s.hi.indexOf(i)>=0) cls+=' hot';
+    return '<div class="cell '+cls+'" title="bit '+i+'">'+b+'</div>';
+  }).join('');
+  document.getElementById('bar').innerHTML=
+    '<span>■ 尺度位(4b)×2</span><span>■ 格点位(5b)×2</span><span>■ 补零(6b)</span><span style="margin-left:auto">有效位 18 / 容量 24</span>';
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById('cur').textContent=cur+1;
+  document.getElementById('total').textContent=STEPS.length;
+  document.getElementById('prev').disabled=cur===0;
+  document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,bits:BITS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
