@@ -27,7 +27,7 @@ refs:
 
 ## 一句话职责
 
-`XQLimitSpec_t` 在每个查询节点上记录 zone 索引列表 `m_dZones` 与 `m_bZoneSpan`；`ExtRanker_c` 把 zone 转成一对起止词的命中流，按文档惰性缓存成 `ZoneHits_t` 的 `m_dStarts`/`m_dEnds`；`TermAcceptor_T<TERM_POS_ZONES>::IsAcceptableHit` 在词层调用 `ISphZoneCheck::IsInZone`，只让落在指定 zone 里的命中进入打分。
+`XQLimitSpec_t` 在每个查询节点上记录 zone 索引列表 `m_dZones` 与 `m_bZoneSpan`；`ExtRanker_c` 把 zone 转成一对起止词的命中流，按文档惰性缓存成 `ZoneHits_t` 的 `m_dStarts`/`m_dEnds`；`TermAcceptor_T<TERM_POS_ZONES>::IsAcceptableHit` 在词层调用 `ISphZoneCheck 的 IsInZone`，只让落在指定 zone 里的命中进入打分。
 
 ## 机制是什么
 
@@ -37,7 +37,7 @@ zone 的来源在索引侧。`CSphHTMLStripper::SetZones` 接收一个 zone 名�
 
 ### 查询侧的 zone 列表挂在节点限制上
 
-查询解析把 `ZONE:(h1)` 翻译成一个 zone 索引，存进 `XQQuery_t::m_dZones`（一个字符串向量），并写到对应 `XQNode_t` 的 `XQLimitSpec_t`。`XQLimitSpec_t` 只有五个字段：`m_bFieldSpec`、`m_dFieldMask`、`m_iFieldMaxPos`、`m_dZones`（zone 索引列表）和 `m_bZoneSpan`。`GetZoneIndex` 负责「找不到就追加」：线性扫 `m_dZones`，名字相同返回已有下标，否则 `Add` 后返回新下标——**zone 列表是全查询共用的，节点里只存下标**。复制节点时 `SetZoneSpec` 把列表与 span 标志一起带上；`XQLimitSpec_t::Hash` 把 zone 列表的字节也喂进 FNV，保证带不同 zone 限制的子树哈希不同，不会被误合并。
+查询解析把 `ZONE:(h1)` 翻译成一个 zone 索引，存进 `XQQuery_t 的 m_dZones`（一个字符串向量），并写到对应 `XQNode_t` 的 `XQLimitSpec_t`。`XQLimitSpec_t` 只有五个字段：`m_bFieldSpec`、`m_dFieldMask`、`m_iFieldMaxPos`、`m_dZones`（zone 索引列表）和 `m_bZoneSpan`。`GetZoneIndex` 负责「找不到就追加」：线性扫 `m_dZones`，名字相同返回已有下标，否则 `Add` 后返回新下标——**zone 列表是全查询共用的，节点里只存下标**。复制节点时 `SetZoneSpec` 把列表与 span 标志一起带上；`XQLimitSpec_t::Hash` 把 zone 列表的字节也喂进 FNV，保证带不同 zone 限制的子树哈希不同，不会被误合并。
 
 <figure class="wiki-viz" data-viz="manticoresearch-zone-hits-layout" data-kind="struct-layout" data-title="ZoneHits_t 与 SphZoneHit_e 的字段布局" data-steps="4"></figure>
 
@@ -79,13 +79,13 @@ ranker 为每个 zone 维护 `m_dZoneStart[iZone]`、`m_dZoneEnd[iZone]`（当�
 
 ### XQQuery_t 的 zone 字符串表与节点下标表是两层
 
-`XQQuery_t::m_dZones` 是 `StrVec_t`（字符串向量），存的是 zone 名；`XQLimitSpec_t::m_dZones` 是 `CSphVector<int>`，存的是下标。`GetZoneIndex` 是两层之间的桥：查名字返回下标，不存在就追加。这样设计的好处是查询树里每个节点只携带一组整数，复制、哈希与比较都很便宜——`XQLimitSpec_t::Hash` 直接把下标数组的字节喂进 FNV，不需要逐字符串比较；`XQNode_t::SetZoneSpec` 递归下发时也只复制整数向量。**zone 名的解析只在解析期发生一次，执行期只跟整数打交道。**
+`XQQuery_t 的 m_dZones` 是 `StrVec_t`（字符串向量），存的是 zone 名；`XQLimitSpec_t 的 m_dZones` 是 `CSphVector<int>`，存的是下标。`GetZoneIndex` 是两层之间的桥：查名字返回下标，不存在就追加。这样设计的好处是查询树里每个节点只携带一组整数，复制、哈希与比较都很便宜——`XQLimitSpec_t::Hash` 直接把下标数组的字节喂进 FNV，不需要逐字符串比较；`XQNode_t::SetZoneSpec` 递归下发时也只复制整数向量。**zone 名的解析只在解析期发生一次，执行期只跟整数打交道。**
 
 ## 怎么实现的
 
 ### 第一步：解析期记录 zone 索引
 
-`XQParser_t` 遇到 `ZONE:` / `ZONESPAN:` 前缀时，把 zone 名交给 `GetZoneIndex` 换成下标，写进 `XQQuery_t::m_dZones`，同时在词节点的 `XQLimitSpec_t` 上调 `SetZoneSpec(dZones, bZoneSpan)`。`SetZoneSpec`（`src/sphinxquery/sphinxquery.cpp`）只是把向量和布尔标志分别赋给 `m_dZones` 与 `m_bZoneSpan`。非词干的 `XQNode_t::SetZoneSpec` 还会递归推给所有子节点——**父节点上的 zone 限制会下发到整棵子树**，这正是 `ZONE:(h1) aaa bbb` 能同时约束两个词的原因。节点哈希 `XQLimitSpec_t::Hash` 把 zone 字节也并入 FNV，带不同 zone 限制的节点不会被当成同一子树去重。
+`XQParser_t` 遇到 `ZONE:` / `ZONESPAN:` 前缀时，把 zone 名交给 `GetZoneIndex` 换成下标，写进 `XQQuery_t 的 m_dZones`，同时在词节点的 `XQLimitSpec_t` 上调 `SetZoneSpec(dZones, bZoneSpan)`。`SetZoneSpec`（`src/sphinxquery/sphinxquery.cpp`）只是把向量和布尔标志分别赋给 `m_dZones` 与 `m_bZoneSpan`。非词干的 `XQNode_t::SetZoneSpec` 还会递归推给所有子节点——**父节点上的 zone 限制会下发到整棵子树**，这正是 `ZONE:(h1) aaa bbb` 能同时约束两个词的原因。节点哈希 `XQLimitSpec_t::Hash` 把 zone 字节也并入 FNV，带不同 zone 限制的节点不会被当成同一子树去重。
 
 ### 第二步：ranker 构造期造两条伪词查询
 
@@ -111,7 +111,7 @@ ranker 为每个 zone 维护 `m_dZoneStart[iZone]`、`m_dZoneEnd[iZone]`（当�
 
 <figure class="wiki-viz" data-viz="manticoresearch-zone-onoff-diff" data-kind="state-diff" data-title="同一查询在 zone 开关前后的结果变化"></figure>
 
-`CSphQuery::m_dFieldWeights`（`src/sphinx.h`）存每个字段的名字与权重，影响的是相关度打分，不是命中过滤。zone 的 `m_dZones` 与字段权重在数据结构上完全分离：前者在 `XQLimitSpec_t` 里、后者在查询请求里。**「标题命中排得更靠前」通常是「字段权重」或「`ZONE:(h1)` 让非标题命中被过滤掉」两种手段之一，而不是 zone 本身给分**。把这条分清，才能解释为什么只加 `ZONE:(h1)` 时结果集会变小而不是原地重排。
+`CSphQuery 的 m_dFieldWeights`（`src/sphinx.h`）存每个字段的名字与权重，影响的是相关度打分，不是命中过滤。zone 的 `m_dZones` 与字段权重在数据结构上完全分离：前者在 `XQLimitSpec_t` 里、后者在查询请求里。**「标题命中排得更靠前」通常是「字段权重」或「`ZONE:(h1)` 让非标题命中被过滤掉」两种手段之一，而不是 zone 本身给分**。把这条分清，才能解释为什么只加 `ZONE:(h1)` 时结果集会变小而不是原地重排。
 
 ## 一次操作里数据怎么变
 
@@ -142,7 +142,7 @@ ranker 为每个 zone 维护 `m_dZoneStart[iZone]`、`m_dZoneEnd[iZone]`（当�
 
 ## 边界与常见误解
 
-- **以为 zone 就是给标题加权，其实它是命中过滤**：权重在 `CSphQuery::m_dFieldWeights`，zone 只决定命中算不算数；单独加 `ZONE:(h1)` 通常让结果集变小，而不是原地重排。
+- **以为 zone 就是给标题加权，其实它是命中过滤**：权重在 `CSphQuery 的 m_dFieldWeights`，zone 只决定命中算不算数；单独加 `ZONE:(h1)` 通常让结果集变小，而不是原地重排。
 - **以为 `IsInZone` 遍历所有命中比对 zone 名，其实它把 zone 变成两条伪词查询再二分查 span**：zone 名在建索引时就写进了 `MAGIC_CODE_ZONE` 标记词。
 - **以为 zone 判定会拖慢打分，其实它插在打分之前**：未命中 zone 的命中被 `IsAcceptableHit` 丢弃，根本不进 sorter。
 - **以为 `ZONE` 与 `ZONESPAN` 是一回事，其实后者要求起止标记落在同一个 span**：靠 `iSpan1 == iSpan2` 判断。
@@ -156,7 +156,7 @@ ranker 为每个 zone 维护 `m_dZoneStart[iZone]`、`m_dZoneEnd[iZone]`（当�
 
 ## 源码落点
 
-结构与枚举在 `src/sphinxint.h`：`ZoneHits_t`、`SphZoneHit_e`、`ISphZoneCheck`、`ExtHit_t`、`ExtDoc_t`、`MAGIC_CODE_ZONE`。查询侧限制在 `src/sphinxquery/sphinxquery.h` 的 `XQLimitSpec_t`（`m_dZones` / `m_bZoneSpan`）、`src/sphinxquery/sphinxquery.cpp` 的 `SetZoneSpec` / `Hash`、以及 `src/sphinxquery/xqparser.cpp` 的 `GetZoneIndex`。ranker 与 span 缓存在 `src/sphinxsearch.cpp`：`ExtRanker_c`（同时实现 `ISphZoneCheck`）、`ZoneInfo_t`、`ZoneVVector_t`、`ZoneCacheFind`、`IsInZone`、`RankerSettings_t`。词层过滤在 `src/searchnode.cpp` 的 `TermAcceptor_T<TERM_POS_ZONES>::IsAcceptableHit`。索引侧 zone 边界在 `src/stripper/html_stripper.cpp` 的 `SetZones`。字段权重在 `src/sphinx.h` 的 `CSphQuery::m_dFieldWeights`。
+结构与枚举在 `src/sphinxint.h`：`ZoneHits_t`、`SphZoneHit_e`、`ISphZoneCheck`、`ExtHit_t`、`ExtDoc_t`、`MAGIC_CODE_ZONE`。查询侧限制在 `src/sphinxquery/sphinxquery.h` 的 `XQLimitSpec_t`（`m_dZones` / `m_bZoneSpan`）、`src/sphinxquery/sphinxquery.cpp` 的 `SetZoneSpec` / `Hash`、以及 `src/sphinxquery/xqparser.cpp` 的 `GetZoneIndex`。ranker 与 span 缓存在 `src/sphinxsearch.cpp`：`ExtRanker_c`（同时实现 `ISphZoneCheck`）、`ZoneInfo_t`、`ZoneVVector_t`、`ZoneCacheFind`、`IsInZone`、`RankerSettings_t`。词层过滤在 `src/searchnode.cpp` 的 `TermAcceptor_T<TERM_POS_ZONES>::IsAcceptableHit`。索引侧 zone 边界在 `src/stripper/html_stripper.cpp` 的 `SetZones`。字段权重在 `src/sphinx.h` 的 `CSphQuery 的 m_dFieldWeights`。
 
 ## 参考
 

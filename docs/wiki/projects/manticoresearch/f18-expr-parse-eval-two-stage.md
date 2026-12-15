@@ -111,7 +111,7 @@ refs:
 
 <figure class="wiki-viz" data-viz="manticoresearch-expr-eval-steps" data-kind="step-machine" data-title="ISphExpr::Eval 在每条命中上的调用" data-steps="5"></figure>
 
-运行期，每条命中 `CSphMatch` 传给求值树根节点的 `Eval`。`Expr_Udf_c::FillArgs` 是个好例子：遍历 `m_dArgs`，按 `tArgs.arg_types[i]` 分派——`SPH_UDF_TYPE_UINT32` 调 `m_dArgs[i]->IntEval(tMatch)`、`INT64` 调 `Int64Eval`、`FLOAT` 调 `Eval`、`STRING` 调 `StringEval`，把结果写进 `m_dArgvals` 与 `SPH_UDF_ARGS`，最后调真正的 UDF 函数。**整条链上没有 flex/bison、没有节点数组、没有类型检查**——只有 `ISphExpr` 虚调用与 `CSphMatch` 取值，这正是「求值开销随命中数线性增长」的原因。
+运行期，每条命中 `CSphMatch` 传给求值树根节点的 `Eval`。`Expr_Udf_c` 的 `FillArgs` 是个好例子：遍历 `m_dArgs`，按 `tArgs.arg_types[i]` 分派——`SPH_UDF_TYPE_UINT32` 调 `m_dArgs[i]->IntEval(tMatch)`、`INT64` 调 `Int64Eval`、`FLOAT` 调 `Eval`、`STRING` 调 `StringEval`，把结果写进 `m_dArgvals` 与 `SPH_UDF_ARGS`，最后调真正的 UDF 函数。**整条链上没有 flex/bison、没有节点数组、没有类型检查**——只有 `ISphExpr` 虚调用与 `CSphMatch` 取值，这正是「求值开销随命中数线性增长」的原因。
 
 ### 第八步：属性依赖的传递闭包
 
@@ -125,7 +125,7 @@ refs:
 2. **优化**：`ConstantFoldPass` 发现 `2*3` 这类纯常量子树直接算值；`price*100` 含属性，不折叠；`CanonizePass` / `VariousOptimizationsPass` / `MultiNEPass` 依序跑一遍。
 3. **建树**：`CreateTree` 造出 `Expr_Mul_c`（左=属性读取器、右=常量 100）；`m_pUsesWeight` 为 false；`m_pNeedDocIds` 视属性而定。
 4. **回填**：`tArgs.m_pAttrType` 拿到结果类型，`tArgs.m_pEvalStage` 拿到阶段，调用方把阶段写进结果列 `tExprCol.m_eStage`。
-5. **逐命中求值**：每条命中的 `CSphMatch` 传进来，`Expr_Arith_c::Eval` 取 `price` 列值乘 100；百万命中就调百万次，但解析只发生了一次。
+5. **逐命中求值**：每条命中的 `CSphMatch` 传进来，`Expr_Mul_c` 取 `price` 列值乘 100；百万命中就调百万次，但解析只发生了一次。
 6. **依赖分析**：若 `p` 又被 `ORDER BY p+1` 引用，`AttrDependencyMap_c` 会把 `p` 的依赖（含 `price`）收进闭包，保证排序列加载了底层列。
 
 贯穿六步的不变量是：**解析产物（`ExprNode_t` 数组、`ExprParser_t`）在 `sphExprParse` 返回后即销毁，求值只依赖不可变的 `ISphExpr` 树与元信息出参**。变体也很清楚：常量表达式被折叠成单节点；深表达式多包一层 `Expr_ProxyFat_c`；UDF 表达式在求值时按参数类型分派取值。
@@ -150,12 +150,12 @@ refs:
 
 - **以为每条命中都会重新解析表达式，其实解析只在 `sphExprParse` 发生一次，命中上只调 `Eval`**。
 - **以为常量折叠在求值时做，其实 `ConstantFoldPass` 在 `Create` 阶段跑，折叠后节点数组里只剩常量**。
-- **以为 `ESphEvalStage` 是运行时判断，其实它由解析器在解析期算出并经 `ExprParseArgs_t::m_pEvalStage` 回填**。
+- **以为 `ESphEvalStage` 是运行时判断，其实它由解析器在解析期算出并经 `ExprParseArgs_t` 的 `m_pEvalStage` 出参回填**。
 - **以为表达式树是一棵指针树，其实解析期是 `CSphVector<ExprNode_t>` 加整数下标，`CreateTree` 后才变成 `ISphExpr` 指针树**。
 - **以为 `ISphExpr` 只有 `Eval(float)`，其实还有 `IntEval` / `Int64Eval` / `StringEval` / `MvaEval` 多形态，按消费方选**。
 - **以为 `NOW()` 每条命中取当前时间，其实 `m_iConstNow = time(nullptr)` 在解析期固定**。
 - **以为深表达式会爆栈，其实超过 `TREE_SIZE_THRESH=20` 会估算栈并用 `Expr_ProxyFat_c` 包装**。
-- **以为 UDF 参数都按 float 取，其实 `Expr_Udf_c::FillArgs` 按声明的 `arg_types` 分别调 `IntEval` / `Int64Eval` / `Eval` / `StringEval`**。
+- **以为 UDF 参数都按 float 取，其实 `Expr_Udf_c` 的 `FillArgs` 按声明的 `arg_types` 分别调 `IntEval` / `Int64Eval` / `Eval` / `StringEval`**。
 - **以为属性依赖是求值期动态发现的，其实 `AttrDependencyMap_c` 在解析期用传递闭包建好反向哈希**。
 - **以为 `MultiNEPass` 只是语法糖，其实它把 `a!=b AND a!=c` 这类链做实质变换以减少求值分支**。
 - **以为常量节点在求值树里还带原始字面量结构，其实 `CreateTree` 把它们变成 `Expr_GetIntConst_c` / `Expr_GetConst_c` 等无孩子的叶子求值器**。
@@ -163,7 +163,7 @@ refs:
 
 ## 源码落点
 
-接口与数据结构在 `src/sphinxexpr.h`：`ISphExpr`（多形态 Eval）、`ESphEvalStage` 六级枚举、`ExprParseArgs_t`（两段交接契约）、`AttrDependencyMap_c`、`sphExprParse` 声明、`SPH_EXPR_GET_DEPENDENT_COLS` 命令。词法与语法在 `src/sphinxexpr.l` 的 `yylex` 与 `src/sphinxexpr.y` 的 `yyparse`。解析主流程在 `src/sphinxexpr.cpp`：`ExprParser_t::Parse` / `Create` / `Optimize` / `CanonizePass` / `ConstantFoldPass` / `VariousOptimizationsPass` / `MultiNEPass` / `CreateTree`，建树辅助 `CreateFuncExpr` / `PrepareFuncArgs` / `CreateUdfNode`，栈估算 `EvalStackForExpr` / `EvalMaxTreeHeight`，求值与依赖 `Expr_Udf_c::FillArgs` / `FetchAttrDependencies` / `AttrDependencyMap_c::IsIndependent` / `sphExprParse`。阶段决策在 `src/querycontext.cpp` 的 `GetEarliestStage` 与 `CSphQueryContext`。
+接口与数据结构在 `src/sphinxexpr.h`：`ISphExpr`（多形态 Eval）、`ESphEvalStage` 六级枚举、`ExprParseArgs_t`（两段交接契约）、`AttrDependencyMap_c`、`sphExprParse` 声明、`SPH_EXPR_GET_DEPENDENT_COLS` 命令。词法与语法在 `src/sphinxexpr.l` 的 `yylex` 与 `src/sphinxexpr.y` 的 `yyparse`。解析主流程在 `src/sphinxexpr.cpp`：`ExprParser_t::Parse` / `Create` / `Optimize` / `CanonizePass` / `ConstantFoldPass` / `VariousOptimizationsPass` / `MultiNEPass` / `CreateTree`，建树辅助 `CreateFuncExpr` / `PrepareFuncArgs` / `CreateUdfNode`，栈估算 `EvalStackForExpr` / `EvalMaxTreeHeight`，求值与依赖 `Expr_Udf_c` 的 `FillArgs` / `FetchAttrDependencies` / `AttrDependencyMap_c::IsIndependent` / `sphExprParse`。阶段决策在 `src/querycontext.cpp` 的 `GetEarliestStage` 与 `CSphQueryContext`。
 
 ## 参考
 
