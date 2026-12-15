@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>responsePod 剥离体积比例</title>
+<!-- viz: project=vald feature=response-pod-strip-nodes
+     source: pkg/discoverer/k8s/service/discover.go#stripResponsePodNodes
+     source: apis/grpc/v1/payload/payload.pb.go#Info_Node
+     kind: space-scale
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#d6e4e0;--bg:#fbfdfc;--paper:#f4f8f6;
+    --pod:#8fc9b6;--node:#f0b8a8;--node-line:#c8705c;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;height:56px;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#fff}
+  .seg{display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10.5px;transition:flex-basis .25s ease;border-right:1px solid #d9e6e2;overflow:hidden;padding:0 2px}
+  .seg:last-child{border-right:0}
+  .seg.pod{background:var(--pod)}
+  .seg.node{background:var(--node);color:#7a2f22;font-weight:600}
+  .seg .num{font-size:9.5px;color:#3c5a54}
+  .info{display:flex;gap:18px;margin-top:10px;font-size:11.5px;color:var(--muted);flex-wrap:wrap}
+  .info b{color:var(--accent)}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:80px;font-size:12px;line-height:1.75}
+  .explain b{color:#123f39}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:var(--pod)}.dot.cur{background:var(--accent)}
+</style>
+</head>
+<body>
+<h2>剥离前后：响应体里 node 部分占多大</h2>
+<div class="sub">每步只改一个参数。观察嵌套 node 在响应体积里的占比如何随集群规模从可忽略变成压倒性。</div>
+
+<div class="track" id="track"></div>
+<div class="info">
+  <span>每节点 Pod 数：<b id="pods">20</b></span>
+  <span>剥离前 node 占比：<b id="before">0%</b></span>
+  <span>剥离后 node 占比：<b id="after">0%</b></span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span style="font-size:11.5px;color:var(--muted)">第 <b id="cur">1</b> / 3 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+// 简化模型：每个 Pod 壳 ≈ 1 单位；嵌套节点摘要 ≈ 5 单位（含 leaf 与地址）。
+// 不剥离时每个 Pod 带一份节点摘要，node 部分 = pods*5；剥离后每个节点只留一份摘要。
+var STEPS = [
+  {pods:20,title:"小集群：20 Pod / 节点",body:"每个 Pod 带四标量 + 两 leaf 约 1 单位，嵌套节点摘要约 5 单位。此时 node 部分已占约九成——即使规模不大，剥离也不是洁癖。",sym:"responsePod(p).Node = responseNode(...)"},
+  {pods:200,title:"中集群：200 Pod / 节点",body:"Pod 壳线性增长，但每个 Pod 都复制一份节点摘要，node 部分同步线性增长，占比稳定在九成以上。网络与序列化成本主要花在重复的节点信息上。",sym:"stripResponsePodNodes 未调用时"},
+  {pods:2000,title:"剥离后：2000 Pod，只留一份节点",body:"stripResponsePodNodes 把 Pod.Node 置 nil，节点摘要每个节点只保留一份，node 占比骤降到不足千分之一。响应体积从随 Pod 数平方级放大退回线性。",sym:"stripResponsePodNodes(ps)"}
+];
+var i=0;
+function pct(pods, stripped){
+  var podUnits = pods * 1;
+  var nodeUnits = stripped ? 5 : pods * 5;
+  return nodeUnits / (podUnits + nodeUnits) * 100;
+}
+function render(){
+  var s=STEPS[i];
+  var stripped=(i===2);
+  var before=pct(s.pods,false), after=pct(s.pods,stripped);
+  document.getElementById('track').innerHTML=
+    '<div class="seg pod" style="flex:0 0 '+((s.pods/(s.pods+(stripped?5:s.pods*5)))*100).toFixed(3)+'%">'+
+      '<span>Pod 壳 ×'+s.pods+'</span><span class="num">'+(s.pods*1)+' 单位</span></div>'+
+    '<div class="seg node" style="flex:0 0 '+(((stripped?5:s.pods*5)/(s.pods+(stripped?5:s.pods*5)))*100).toFixed(3)+'%">'+
+      '<span>'+(stripped?'单份节点摘要':'嵌套 node ×'+s.pods)+'</span><span class="num">'+(stripped?5:s.pods*5)+' 单位</span></div>';
+  document.getElementById('pods').textContent=String(s.pods);
+  document.getElementById('before').textContent=before.toFixed(2)+'%';
+  document.getElementById('after').textContent=after.toFixed(2)+'%';
+  document.getElementById('cur').textContent=String(i+1);
+  document.getElementById('explain').innerHTML='<b>'+s.title+'</b><br>'+s.body+'<div class="sym" style="font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:6px">'+s.sym+'</div>';
+  document.getElementById('prev').disabled=(i===0);
+  document.getElementById('next').disabled=(i===STEPS.length-1);
+  document.getElementById('dots').innerHTML=STEPS.map(function(_,n){return '<div class="dot '+(n<i?'done':(n===i?'cur':''))+'"></div>';}).join('');
+}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+render();
+window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

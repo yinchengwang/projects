@@ -79,6 +79,10 @@ refs:
 
 - **v2 新增**：[`f22-model-properties-registry.md`](f22-model-properties-registry.md) —— MODEL_PROPERTIES 注册表：六组属性 update 合并、短名别名与两次查找分叉
 
+- **v2 新增**：[`f23-vectorise-cache-normalize.md`](f23-vectorise-cache-normalize.md) —— vectorise：模型缓存键 (model_name, device)、加载分叉与输出形状归一
+
+- **v2 新增**：[`f24-encoder-family.md`](f24-encoder-family.md) —— 编码器家族：Model 基类的四个继承者与链外 CLIP、SBERT_ONNX，三套 L2 归一化实现与 CLIP 内容分叉
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。

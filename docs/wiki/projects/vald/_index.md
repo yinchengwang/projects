@@ -71,6 +71,10 @@ refs:
 
 - **v2 新增**：[`f16-by-memory-usage-sort.md`](f16-by-memory-usage-sort.md) —— byMemoryUsage 按 metrics usage 升序：三 goroutine 并发排序三张快照、metrics 缺失与命名空间不匹配时零值丢弃、客户端按同键跨节点轮转
 
+- **v2 新增**：[`f17-response-pod-strip-nodes.md`](f17-response-pod-strip-nodes.md) —— responsePod 响应专用拷贝：leaf 共享、嵌套切断，stripResponsePodNodes 只在 node 作用域剥离
+
+- **v2 新增**：[`f18-discoverer-singleflight.md`](f18-discoverer-singleflight.md) —— discoverer gRPC singleflight：按请求键合并同键并发、shared 才 CloneVT、错误分三类返回
+
 ## 关键取舍
 
 **Vald 最重要的取舍是「agent 后端可插拔、网关不感知索引算法」。** NGT 与 Faiss 实现同一服务接口，**换后端只换二进制与配置**。

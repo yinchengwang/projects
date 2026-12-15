@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>归一化开关前后差异</title>
+<!-- viz: project=marqo feature=encoder-family
+     source: src/marqo/s2_inference/sbert_utils.py#SBERT
+     source: src/marqo/s2_inference/hf_utils.py#AutoModelForSentenceEmbedding
+     kind: state-diff -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff}
+  .byte{width:40px;height:30px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>归一化 true / false 的向量差异</h2>
+<div class="sub">同一条 raw 向量 (3, 4)：归一化后每行按 L2 缩放成单位范数，关闭时保持原尺度。</div>
+<div class="pair">
+  <div class="panel"><h3>normalize=False（raw）</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+  <div class="panel"><h3>normalize=True（L2 后）</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend">
+  <span><i class="sw"></i>未变</span><span><i class="sw chg"></i>值被改写</span><span><i class="sw add"></i>新增行为</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">三家实现写法不同、目的相同：<b>SBERT/FORWARD 用 nn.functional.normalize(p=2, dim=1)</b>，CLIP 用 outputs /= norm。内积检索要求建索引与查询的开关一致。</div>
+<script>
+var STEPS=[
+  {
+    title:"SBERT：归一化在 encode 出口",
+    before:[{v:"3.0",off:0,cls:""},{v:"4.0",off:1,cls:""},{gap:"raw"}],
+    after:[{v:"0.6",off:0,cls:"chg"},{v:"0.8",off:1,cls:"chg"},{gap:"L2"}],
+    body:"SBERT.encode 底层传 normalize_embeddings=False、convert_to_tensor=True，把归一化收回自己手里：if normalize: embeddings = nn.functional.normalize(embeddings, p=2, dim=1)。(3,4) 的 L2 范数是 5，缩放成 (0.6,0.8)。",
+    stat:"shape 不变 · 每行范数 5 → 1 · convert_to_tensor=True"
+  },
+  {
+    title:"HF：开关下推给 forward 决定",
+    before:[{v:"self.model",off:0,cls:""},{v:".normalize",off:1,cls:"del"},{v:"= False",off:2,cls:"del"}],
+    after:[{v:"self.model",off:0,cls:""},{v:".normalize",off:1,cls:"add"},{v:"= True",off:2,cls:"add"}],
+    body:"HF_MODEL.encode 把传进来的布尔量写进 self.model.normalize，AutoModelForSentenceEmbedding.forward 在 pooling 之后按它决定要不要执行 nn.functional.normalize。开关不在 encode 里直接缩放。",
+    stat:"forward: if self.normalize → normalize(embeddings, p=2, dim=1)"
+  },
+  {
+    title:"CLIP：先记 shape，除完再断言",
+    before:[{v:"(3,4)",off:0,cls:""},{v:"norm=5",off:1,cls:""}],
+    after:[{v:"(0.6,",off:0,cls:"chg"},{v:"0.8)",off:1,cls:"chg"},{v:"assert",off:2,cls:"add"}],
+    body:"CLIP.encode_text / encode_image 在归一化前记下 _shape_before，执行 outputs /= self.normalize(outputs)（norm 沿最后一维 keepdim），然后 assert 形状没变。这是三家里唯一显式断言形状不变的。",
+    stat:"outputs /= outputs.norm(dim=-1, keepdim=True) · shape 不变"
+  },
+  {
+    title:"TEST / Random：开关存在但不生效",
+    before:[{v:"normalize",off:0,cls:""},{v:"= True",off:1,cls:""}],
+    after:[{v:"未使用",off:0,cls:"del"},{v:"原尺度",off:1,cls:"del"}],
+    body:"TEST.encode 把 normalize 吞进 **kwargs 不读；Random.encode 签名里接了 normalize 却不做缩放。传 True 不会报错也不会改变向量——它们是测试用途，尺度与生产编码路径不可比。",
+    stat:"无 L2 缩放 · 向量保持 raw 输出"
+  }
+];
+var cur=0;
+function renderBytes(c,items){c.innerHTML=items.map(function(it){if(it.gap)return '<div class="byte" style="color:#8aa8a2;font-size:9px">'+it.gap+'</div>';var cls="byte"+(it.cls?" "+it.cls:"");return '<div class="'+cls+'"><span class="off">'+it.off+"</span>"+it.v+"</div>";}).join("");}
+function render(){var s=STEPS[cur];renderBytes(document.getElementById("before"),s.before);renderBytes(document.getElementById("after"),s.after);document.getElementById("beforeWhen").textContent="step "+(cur+1)+" · normalize=False";document.getElementById("afterWhen").textContent="step "+(cur+1)+" · normalize=True";document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

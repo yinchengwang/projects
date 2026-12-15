@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>缓存键命中与加载分叉</title>
+<!-- viz: project=marqo feature=vectorise-cache-normalize
+     source: src/marqo/s2_inference/s2_inference.py#vectorise
+     source: src/marqo/s2_inference/s2_inference.py#_load_model
+     kind: flow-chart -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>vectorise 的模型缓存键分叉</h2>
+<div class="sub">缓存键是 (model_name, device) 二元组：未命中走两次查表 + load，命中直接复用实例；换设备等于换一把钥匙。</div>
+<svg id="flow" viewBox="0 0 720 410"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。
+  判定节点的两条出边标了条件（命中/未命中），决定这一步是否重新加载模型。
+</div>
+
+<script>
+var NODES = [
+  { id: "start", kind: "term", x: 260, y: 14,  w: 200, h: 40, text: "vectorise(model, content)" },
+  { id: "key",   kind: "box",  x: 255, y: 82,  w: 210, h: 46, text: "算缓存键", sub: "_create_model_cache_key" },
+  { id: "hit",   kind: "dec",  x: 245, y: 158, w: 230, h: 60, text: "键在 available_models？" },
+  { id: "load",  kind: "box",  x: 30,  y: 252, w: 230, h: 56, text: "查 models 与 loaders", sub: "_load_model → model.load()" },
+  { id: "cache", kind: "box",  x: 30,  y: 336, w: 230, h: 44, text: "写入字典并打日志", sub: "available_models[key]=obj" },
+  { id: "reuse", kind: "box",  x: 470, y: 252, w: 210, h: 56, text: "复用已有实例", sub: "跳过加载、不打日志" },
+  { id: "enc",   kind: "term", x: 280, y: 340, w: 170, h: 40, text: "encode → 归一" }
+];
+
+var EDGES = [
+  { from: "start", to: "key",   label: "",        kind: "normal" },
+  { from: "key",   to: "hit",   label: "",        kind: "normal" },
+  { from: "hit",   to: "load",  label: "未命中",  kind: "no", curve: 30 },
+  { from: "hit",   to: "reuse", label: "命中",    kind: "yes", curve: -30 },
+  { from: "load",  to: "cache", label: "",        kind: "normal" },
+  { from: "cache", to: "enc",   label: "",        kind: "normal", curve: 25 },
+  { from: "reuse", to: "enc",   label: "",        kind: "normal", curve: -25 }
+];
+
+var STEPS = [
+  { node: "start", title: "入口：调用方只给模型名与内容", body: "写入侧传 content_chunks 与 indexing_device，查询侧传单句与 search_device。normalize_embeddings 是运行时参数，不进缓存键。", sym: "vectorise(model_name, content, device, normalize_embeddings, **kwargs)" },
+  { node: "key", title: "拼二元组缓存键", body: "_create_model_cache_key 只拼 (model_name, device)。键是元组不是字符串，模型名里的斜杠不会和设备名黏在一起；cpu 与 cuda:0 是两个不同的键。", sym: "model_cache_key = (model_name, device)" },
+  { node: "hit", title: "查 available_models 字典", body: "字典里存的是已经 load 完的编码器实例。判定只认这个二元组，归一化开关与 kwargs 都不参与——同一实例可被不同归一化设置反复调用。", sym: "if model_cache_key not in available_models" },
+  { node: "load", title: "未命中：两次查表 + 构造 + load", body: "get_model_properties 查 models 拿维度与 tokens；_get_model_loader 用 type 查 loaders 拿类；缺任一都抛 KeyError。构造时传 name/device/dimensions/max_seq_length，再调 model.load()。", sym: "available_models[key] = _load_model(model_name, device=device)" },
+  { node: "cache", title: "写缓存并打一条日志", body: "日志里带 normalization=...，但那只是诊断信息，不进键。字典无锁，两个线程同时未命中会各自完整加载一次，没有占位符去重。", sym: "logger.info(f'loaded {model_name} on device {device} ...')" },
+  { node: "reuse", title: "命中：直接复用，不再加载", body: "第二次同键调用跳过整条加载链，也不再打日志。这正是「第一次慢、后面快」的可观测证据；换设备则键不同，回到未命中分支重新加载一份。", sym: "available_models[model_cache_key].encode(content, normalize=..., **kwargs)" }
+];
+
+var svg = document.getElementById("flow");
+var NS = "http://www.w3.org/2000/svg";
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function nodeById(id) { for (var i = 0; i < NODES.length; i++) if (NODES[i].id === id) return NODES[i]; return null; }
+function anchor(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h / 2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h / 2 };
+  if (side === "t") return { x: n.x + n.w / 2, y: n.y };
+  return { x: n.x + n.w / 2, y: n.y + n.h };
+}
+function edgeGeom(a, b, curve) {
+  var dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  var dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) { from = anchor(a, dx >= 0 ? "r" : "l"); to = anchor(b, dx >= 0 ? "l" : "r"); }
+  else { from = anchor(a, dy >= 0 ? "b" : "t"); to = anchor(b, dy >= 0 ? "t" : "b"); }
+  if (!curve) return { d: "M" + from.x + "," + from.y + " L" + to.x + "," + to.y, mid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } };
+  var cx = (from.x + to.x) / 2 + curve;
+  var cy = (from.y + to.y) / 2;
+  return { d: "M" + from.x + "," + from.y + " Q" + cx + "," + cy + " " + to.x + "," + to.y,
+           mid: { x: (from.x + 2 * cx + to.x) / 4, y: (from.y + 2 * cy + to.y) / 4 } };
+}
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var hotEdge = {};
+  var curNode = STEPS[cur].node;
+  EDGES.forEach(function (e, i) { if (e.from === curNode) hotEdge[i] = true; });
+  EDGES.forEach(function (e, i) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    var g = edgeGeom(a, b, e.curve || 0);
+    var path = el("path", { d: g.d, "class": "edge" + (hotEdge[i] ? " hot" : "") });
+    if (e.kind === "normal" && !hotEdge[i]) path.setAttribute("stroke-dasharray", "3 3");
+    svg.appendChild(path);
+    if (e.label) {
+      svg.appendChild(el("text", { x: g.mid.x, y: g.mid.y - 4,
+        "class": "edge-lab" + (e.kind === "yes" ? " yes" : e.kind === "no" ? " no" : ""),
+        "text-anchor": "middle" }, e.label));
+    }
+  });
+  NODES.forEach(function (n) {
+    var g = el("g", { "class": "n-" + n.kind + (n.id === curNode ? " n-cur" : "") });
+    if (n.kind === "dec") {
+      var cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+      g.appendChild(el("rect", { x: n.x + 18, y: n.y, width: n.w - 36, height: n.h, rx: 8 }));
+      g.appendChild(el("text", { x: cx, y: cy + 4, "text-anchor": "middle" }, n.text));
+    } else {
+      g.appendChild(el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: n.kind === "term" ? 14 : 6 }));
+      var ty = n.y + (n.sub ? n.h / 2 - 4 : n.h / 2 + 4);
+      g.appendChild(el("text", { x: n.x + n.w / 2, y: ty, "text-anchor": "middle" }, n.text));
+      if (n.sub) g.appendChild(el("text", { x: n.x + n.w / 2, y: ty + 16, "text-anchor": "middle", "font-size": 9.5, fill: "#5d716e", "font-family": "Consolas,monospace" }, n.sub));
+    }
+    svg.appendChild(g);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { nodes: NODES, edges: EDGES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

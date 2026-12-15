@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>错误分类分叉</title>
+<!-- viz: project=vald feature=discoverer-singleflight
+     source: pkg/discoverer/k8s/handler/grpc/handler.go#wrapDiscoverError
+     source: internal/errors/discoverer.go#ErrInvalidDiscoveryCache
+     kind: flow-chart
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#d6e4e0;--bg:#fbfdfc;--paper:#f4f8f6;
+    --box:#eef4f2;--box-line:#8fbfa8;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--hot:#176b55;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .flow{display:flex;flex-direction:column;gap:6px;max-width:660px}
+  .node{border:1px solid var(--box-line);border-radius:7px;background:var(--box);
+        padding:7px 11px;font-size:11.5px}
+  .node.dec{background:var(--dec);border-color:var(--dec-line)}
+  .node.out{border-left-width:4px;font-family:Consolas,monospace}
+  .node.out.ok{border-left-color:var(--yes)}
+  .node.out.warn{border-left-color:#d9b98a}
+  .node.out.err{border-left-color:var(--no)}
+  .node.dim{opacity:.28}
+  .node.hot{outline:2px solid var(--hot);outline-offset:1px}
+  .arrow{text-align:center;color:var(--muted);font-size:11px;line-height:1}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:76px;font-size:12px;line-height:1.7}
+  .explain b{color:#123f39}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:6px}
+</style>
+</head>
+<body>
+<h2>请求错误与缓存未就绪的分叉</h2>
+<div class="sub">同一底层错误因 req 不同拼出不同比较目标；四类对象不存在走 NotFound，缓存未就绪走 Unavailable。</div>
+<div class="flow" id="flow">
+  <div class="node dec hot" id="n0">wrapDiscoverError(req, msg, err, details...)</div>
+  <div class="arrow">↓ errors.IsAny(err, 四个构造器用当前 req 构造)</div>
+  <div class="node out ok" id="n1">IsAny → codes.NotFound · WrapWithNotFound · 客户端不重试、不计熔断</div>
+  <div class="arrow">↓ errors.Is(err, ErrInvalidDiscoveryCache)</div>
+  <div class="node out warn" id="n2">命中 → codes.Unavailable · WrapWithUnavailable · 客户端重试并计熔断</div>
+  <div class="arrow">↓ 其余</div>
+  <div class="node out err" id="n3">default → codes.Internal · WrapWithInternal</div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span style="font-size:11.5px;color:var(--muted)">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {hot:"n0",title:"入口：先分类再包装",body:"wrapDiscoverError 先用当前 req 拼出四个构造器作为 IsAny 的比较目标，再决定 gRPC 状态，顺序不能颠倒。",sym:"case errors.IsAny(err, ErrNodeNotFound(req.GetNode()), ...)"},
+ {hot:"n1",title:"对象不存在 → NotFound",body:"node / namespace / pod / svc 查不到属于确定的否定答案。客户端不重试，也不计入熔断。",sym:"return codes.NotFound, status.WrapWithNotFound(...)"},
+ {hot:"n2",title:"缓存未就绪 → Unavailable",body:"快照尚未发布是可恢复的瞬时状态。客户端像处理 Internal 一样重试并计入熔断。",sym:"errors.Is(err, errors.ErrInvalidDiscoveryCache) → codes.Unavailable"},
+ {hot:"n3",title:"其余 → Internal",body:"无法归类的错误保持 Internal。三个分支都带 RequestInfo（RequestId 为 singleflight 键）、ResourceInfo 与 info.Get() 详情。",sym:"default: return codes.Internal, status.WrapWithInternal(...)"}
+];
+var i=0;
+function render(){
+ var s=STEPS[i];
+ ['n0','n1','n2','n3'].forEach(function(id){
+   var el=document.getElementById(id);
+   el.classList.toggle('hot',id===s.hot);
+   el.classList.toggle('dim',['n0','n1','n2','n3'].indexOf(id)>i);
+ });
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<b>'+s.title+'</b><br>'+s.body+'<div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);
+ document.getElementById('next').disabled=(i===STEPS.length-1);
+}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+render();
+window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>KmeansClustering 训练路径</title>
+<!-- viz: project=milvus feature=clustering-compaction-relayout
+     source: internal/core/src/clustering/KmeansClustering.cpp#Run
+     kind: tree-ops
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#eef4f2;--nodeb:#c9dcd6;--best:#176b55;--hot:#d0604f;--leaf:#d8ecdf}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .tree{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:12px}
+  .row{display:flex;justify-content:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+  .node{border:1px solid var(--nodeb);border-radius:7px;background:var(--node);padding:7px 10px;font-size:10.5px;font-family:Consolas,monospace;color:#2c4a44;text-align:center;min-width:90px;transition:background .2s,box-shadow .2s}
+  .node b{display:block;font-size:11px;color:#14513f;margin-bottom:2px}
+  .node.leaf{background:var(--leaf)}.node.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .edge{color:#9bbcb0;font-size:11px;text-align:center;height:14px;line-height:14px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>KmeansClustering 的训练路径（单层，不是聚类树）</h2>
+<div class="sub">一次 kmeans：采样 → 训练 → 取簇心 → 分配 → 倾斜门禁 → 上传；簇心是扁平集合，没有粗分/细分两级。</div>
+<div class="tree" id="tree">
+  <div class="row"><span class="node" id="n0"><b>Analyze</b>CGO 入口</span></div>
+  <div class="edge">↓</div>
+  <div class="row"><span class="node" id="n1"><b>SampleTrainData</b>采样到缓冲</span></div>
+  <div class="edge">↓</div>
+  <div class="row"><span class="node" id="n2"><b>Train</b>单层 kmeans</span><span class="node" id="n3"><b>GetCentroids</b>簇心集合</span></div>
+  <div class="edge">↓</div>
+  <div class="row"><span class="node" id="n4"><b>Assign</b>逐行簇 ID</span><span class="node" id="n5"><b>IsDataSkew</b>倾斜门禁</span></div>
+  <div class="edge">↓</div>
+  <div class="row"><span class="node leaf" id="n6"><b>Upload</b>centroids + mapping</span></div>
+</div>
+<div class="explain"><div class="title" id="ttl">第 0 步 · 待开始</div><div class="body" id="body">点击「下一步」沿训练路径推进。</div></div>
+<div class="controls"><button id="prev">上一步</button><button class="primary" id="next">下一步</button><button id="reset">重置</button><span class="stepno">步 <b id="no">0</b> / 6</span></div>
+<div class="note"><b>要点：</b>这条路径只有一层 kmeans。清单里"先粗分簇再细分子簇"是图规划措辞，源码不存在多级树；真正分层的是下游 `splitCentroids` 把簇轮转分配到 buffer。</div>
+<script>
+(function(){
+var steps=[
+ {t:"Analyze 入口",d:"CGO Analyze 反序列化 AnalyzeInfo，校验字段必须是 VECTOR_FLOAT，构造 FileManagerContext 后 new KmeansClustering 并 Run<float>。",active:[0]},
+ {t:"采样训练数据",d:"SampleTrainData 把各段向量填进 train_size_final 缓冲；V3 走 FetchSegmentViaManifest，V1 走 FetchDataFiles，随机或全量二选一。",active:[1]},
+ {t:"训练与取簇心",d:"cluster_node.Train 执行一次单层 kmeans；训完即释放 dataset；GetCentroids 取回扁平的簇心集合（不是树）。",active:[2,3]},
+ {t:"分配簇 ID",d:"训练已覆盖的段直接用 training id mapping；未覆盖的段重读数据、cluster_node.Assign 用簇心给每行分配 uint32 簇 ID。",active:[4]},
+ {t:"倾斜门禁",d:"IsDataSkew 检查最小簇/最大簇相对均值的比例与最大簇字节；越线抛 ClusterSkip，整次聚类跳过、不上传、不伤数据。",active:[5]},
+ {t:"上传结果",d:"CentroidsToPB 与 CentroidIdMappingToPB 序列化，StreamingAssignandUpload 上传 centroids 与各段 offset_mapping，is_runned_=true。",active:[6]}
+];
+var cur=0;
+function draw(){for(var i=0;i<=6;i++){var e=document.getElementById('n'+i);if(e)e.className='node'+(steps[cur].active.indexOf(i)>=0?' hot':(i===6?' leaf':''));}
+document.getElementById('ttl').textContent='第 '+cur+' 步 · '+steps[cur].t;document.getElementById('body').textContent=steps[cur].d;document.getElementById('no').textContent=cur;
+document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===steps.length-1;}
+document.getElementById('next').onclick=function(){if(cur<steps.length-1){cur++;draw();}};document.getElementById('prev').onclick=function(){if(cur>0){cur--;draw();}};document.getElementById('reset').onclick=function(){cur=0;draw();};
+window.__viz={kind:'tree-ops',steps:steps.length,current:cur,go:function(n){cur=Math.max(0,Math.min(steps.length-1,n));draw();}};draw();})();
+</script>
+</body>
+</html>

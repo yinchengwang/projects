@@ -57,7 +57,7 @@ DataCoord 用 `HasTooManyDeletions` 与段大小/数量策略判定碎片压力�
 
 ### 上下游是谁
 
-- **上游**：DataCoord 的触发策略——段大小视图变化（`TriggerTypeSegmentSizeViewChange`）、单段删除过多（`HasTooManyDeletions`）、强制合并等，经 inspector 生成 `MixCompactionPlan` 派给 DataNode。
+- **上游**：DataCoord 的触发策略——段大小视图变化（`TriggerTypeSegmentSizeViewChange`）、单段删除过多（`HasTooManyDeletions`）、强制合并等，经 inspector 生成 `CompactionPlan`（类型为 MixCompaction）派给 DataNode。
 - **下游**：`MultiSegmentWriter` 写出字段 binlog、stats log、BM25 log 与 manifest，结果封装成 `CompactionSegment` 回报 DataCoord 登记。
 - **邻居**：`compaction.ComposeDeleteFromDeltalogs` 收集每个输入段的删除表，`EntityFilter` 做行级过滤，`storage.MergeSort` 是排序归并路径的底层实现。
 

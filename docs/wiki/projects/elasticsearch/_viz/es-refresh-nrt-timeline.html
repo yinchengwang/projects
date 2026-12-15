@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入、refresh 与搜索可见性的时间轴</title>
+<!-- viz: project=elasticsearch feature=refresh-near-real-time
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#refresh
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--t4:#6fb69a;--wait:#eef4f2;
+    --lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+  .task.t3{fill:var(--t3)}.task.t4{fill:var(--t4)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.lock{fill:var(--lock);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>写入、refresh 与搜索可见性的时间轴</h2>
+<div class="sub">写入先进 translog 与内存缓冲；定时 refresh 打开新 reader 后，文档才进入搜索视角。</div>
+
+<svg id="gantt" viewBox="0 0 720 300"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  默认每秒一次 refresh。<b>斜纹块</b>=写入后等待可见的窗口，<b>绿块</b>=文档已进入搜索视角。
+  写入成功与搜索可见之间隔着一次 refresh，这段 wait 就是 NRT 延迟。
+</div>
+
+<script>
+// 四条时间轴：写入线程、定时 refresh、两个文档的可见性
+var LANES = [
+  { name: "写入线程", tasks: [
+      { s: 0.2, e: 0.5, label: "写 doc A", cls: "t1" },
+      { s: 1.4, e: 1.7, label: "写 doc B", cls: "t2" },
+      { s: 2.6, e: 2.9, label: "写 doc C", cls: "t1" } ] },
+  { name: "定时 refresh", tasks: [
+      { s: 1.0, e: 1.2, label: "R", cls: "t3" },
+      { s: 2.0, e: 2.2, label: "R", cls: "t3" },
+      { s: 3.0, e: 3.2, label: "R", cls: "t3" },
+      { s: 4.0, e: 4.2, label: "R", cls: "t3" } ] },
+  { name: "doc A 可见性", tasks: [
+      { s: 0.5, e: 1.2, label: "wait", cls: "wait" },
+      { s: 1.2, e: 5.0, label: "visible", cls: "t4" } ] },
+  { name: "doc B 可见性", tasks: [
+      { s: 1.7, e: 2.2, label: "wait", cls: "wait" },
+      { s: 2.2, e: 5.0, label: "visible", cls: "t4" } ] }
+];
+
+var STEPS = [
+  { title: "① 写入只进内存缓冲，搜索看不到",
+    body: "doc A 在 t=0.2 写进 translog 与 RAM buffer。此刻 realtime get 能看到它，但搜索用的外部 DirectoryReader 还没变——文档对搜索不可见。这就是近实时的起点。",
+    sym: "InternalEngine.indexIntoLucene(...) + translog.add(...)",
+    hot: { 0: [0], 2: [0], 3: [] } },
+  { title: "② 每秒一次的定时 refresh",
+    body: "索引级调度器每秒调 IndexShard.scheduledRefresh。它先看 refreshNeeded 与是否有监听器在等；需要刷新时走 engine.maybeRefresh(\"schedule\", ...)，非阻塞 tryLock 拿不到就跳过，避免堆积。",
+    sym: "IndexShard.scheduledRefresh(listener)",
+    hot: { 0: [], 1: [0, 1, 2, 3], 2: [], 3: [] } },
+  { title: "③ refresh 打开新 reader，水位推进",
+    body: "ReferenceManager.maybeRefresh 检测 IndexWriter 的新提交点，打开新的 DirectoryReader 并原子替换。afterRefresh 把 lastRefreshedLocation 推到本次采样的位置，doc A 由此进入搜索视角。",
+    sym: "referenceManager.maybeRefresh(); lastRefreshedCheckpointListener.updateRefreshedCheckpoint(...)",
+    hot: { 0: [], 1: [0], 2: [1], 3: [1] } },
+  { title: "④ 下一次搜索看到新文档",
+    body: "搜索通过 acquireSearcher(EXTERNAL) 拿到刷新后的 reader 快照，doc A 在 t=1.2 起可见、doc B 在 t=2.2 起可见。写入到可见的这段 wait 就是默认约一秒的 NRT 延迟。",
+    sym: "Engine.acquireSearcher(source, SearcherScope.EXTERNAL)",
+    hot: { 0: [], 1: [], 2: [1], 3: [1] } }
+];
+
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("gantt");
+var cur = 0;
+var PAD = { l: 82, r: 20, t: 26, b: 34 };
+var W = 720, H = 300;
+var TMAX = 5;
+
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function tx(t) { return PAD.l + t / TMAX * (W - PAD.l - PAD.r); }
+
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var laneH = (H - PAD.t - PAD.b) / LANES.length;
+
+  // 竖网格（每 2 个时间单位）
+  for (var t = 0; t <= TMAX; t += 2) {
+    svg.appendChild(el("line", { x1: tx(t), y1: PAD.t, x2: tx(t), y2: H - PAD.b,
+                                 "class": "grid" }));
+    svg.appendChild(el("text", { x: tx(t), y: H - PAD.b + 13, "class": "axis-lab",
+                                 "text-anchor": "middle" }, String(t)));
+  }
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab",
+                               "text-anchor": "middle" }, "相对时间（构建一批 1000 个点）"));
+
+  LANES.forEach(function (lane, li) {
+    var y = PAD.t + li * laneH;
+    svg.appendChild(el("text", { x: 8, y: y + laneH / 2 + 3, "class": "lane-lab" }, lane.name));
+    svg.appendChild(el("line", { x1: PAD.l, y1: y + laneH - 2, x2: W - PAD.r, y2: y + laneH - 2,
+                                 "class": "grid" }));
+
+    lane.tasks.forEach(function (task, ti) {
+      var hot = (s.hot[li] || []).indexOf(ti) >= 0;
+      var x = tx(task.s), w = Math.max(2, tx(task.e) - tx(task.s));
+      svg.appendChild(el("rect", {
+        x: x, y: y + 4, width: w, height: laneH - 10, rx: 3,
+        "class": "task " + task.cls + (hot ? " hot" : "")
+      }));
+      if (w > 26) {
+        svg.appendChild(el("text", { x: x + 3, y: y + laneH / 2 + 3,
+                                     "class": "task-lab" }, task.label));
+      }
+    });
+  });
+
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  lanes: LANES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

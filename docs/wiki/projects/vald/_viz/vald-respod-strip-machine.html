@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从快照指针到响应拷贝的推进</title>
+<!-- viz: project=vald feature=response-pod-strip-nodes
+     source: pkg/discoverer/k8s/service/discover.go#responsePod
+     source: pkg/discoverer/k8s/service/discover.go#stripResponsePodNodes
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#d6e4e0;--bg:#fbfdfc;--paper:#f4f8f6;
+    --snap:#e6f2ea;--snap-line:#8fbfa8;--resp:#d8ecdf;--resp-line:#3ba17f;
+    --hot:#f6c9bf;--hot-line:#c8705c;--leaf:#f0d9a8;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .stage{display:flex;gap:10px;align-items:stretch;flex-wrap:wrap}
+  .box{flex:1;min-width:210px;border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:#fff}
+  .box h3{font-size:11.5px;margin:0 0 8px;color:#123f39}
+  .node{border:1px solid var(--snap-line);border-radius:6px;background:var(--snap);padding:5px 8px;margin-bottom:5px;font-size:11px;font-family:Consolas,monospace}
+  .node.resp{border-color:var(--resp-line);background:var(--resp)}
+  .node.hot{border-color:var(--hot-line);background:var(--hot);font-weight:600}
+  .node.leafbox{background:var(--leaf);border-color:#d8bd82}
+  .node small{color:var(--muted);font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .tag{display:inline-block;font-size:9.5px;padding:1px 6px;border-radius:8px;background:#fff;border:1px solid var(--line);color:var(--muted);margin-left:6px}
+  .tag.hot{background:var(--hot);border-color:var(--hot-line);color:#7a2f22}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:82px;font-size:12px;line-height:1.75}
+  .explain b{color:#123f39}
+  .explain .sym{margin-top:6px;font-family:Consolas,monospace;font-size:10.5px;color:var(--muted)}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{height:3px;flex:1;border-radius:2px;background:#e2eae8}
+  .dot.done{background:var(--resp)}.dot.cur{background:var(--accent)}
+</style>
+</head>
+<body>
+<h2>一次 GetNodes：从快照指针到响应拷贝再到剥离</h2>
+<div class="sub">橙色标出这一步动的区域。左列是共享快照（只读），右列是响应专用对象（可写）。</div>
+
+<div class="stage">
+  <div class="box">
+    <h3>共享快照 <span class="tag">只读</span></h3>
+    <div class="node" id="s-pod">Pod <small>AppName/Name/Ip</small><span class="tag">四标量</span></div>
+    <div class="node leafbox">Cpu / Memory <small>leaf 共享</small></div>
+    <div class="node" id="s-node">Node → {Pods:[…]} <small>双向嵌套</small></div>
+  </div>
+  <div class="box">
+    <h3>响应专用对象 <span class="tag" id="r-tag">待构造</span></h3>
+    <div class="node resp" id="r-pod"><small>Pod 壳尚未造</small></div>
+    <div class="node leafbox" id="r-leaf"><small>leaf 沿用</small></div>
+    <div class="node resp" id="r-node"><small>节点壳尚未造</small></div>
+    <div class="node resp" id="r-pods"><small>Pods 未挂载</small></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span style="font-size:11.5px;color:var(--muted)">第 <b id="cur">1</b> / 5 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<script>
+var STEPS = [
+  {title:"起点：共享快照",body:"Pod 与 Node 双向嵌套，leaf 消息与全部并发请求共享。发布后这些对象只读，任何写都会污染别的请求。",sym:"atomic.Pointer.Load() → 共享 *Info_Pod 指针",hot:"s-node"},
+  {title:"responseNode 造节点壳",body:"先造一个五字段节点拷贝：三个标量 + 两个 leaf 指针，不带 Pods。递归链在这一步被切断。",sym:"responseNode(n)",hot:"r-node"},
+  {title:"responsePod 造 Pod 壳",body:"新 Pod 复制四个标量、沿用两个 leaf，Node 字段指向刚造好的节点拷贝。共享 Pod 一个字段未动。",sym:"responsePod(p)",hot:"r-pod"},
+  {title:"GetPods 收集并排序",body:"响应切片按 memory usage 升序排好；每个 Pod 都是新对象，排序只改响应切片里指针的顺序。",sym:"slices.SortFunc(pods.Pods, byMemoryUsage)",hot:"r-pods"},
+  {title:"stripResponsePodNodes 剥离",body:"把每个响应 Pod 的 Node 置 nil，再把 Pod 列表挂到响应节点的 Pods 上。得到单向的『节点→Pod』，无环、体积线性。",sym:"stripResponsePodNodes(ps); rn.Pods = ps",hot:"r-pod"}
+];
+var i=0;
+function render(){
+  var s=STEPS[i];
+  ['s-pod','s-node','r-pod','r-node','r-pods','r-leaf'].forEach(function(id){
+    document.getElementById(id).classList.toggle('hot', id===s.hot);
+  });
+  document.getElementById('r-tag').textContent = (i>=1?'构造中':(i>=4?'完成':'待构造'));
+  document.getElementById('cur').textContent=String(i+1);
+  document.getElementById('explain').innerHTML='<b>'+s.title+'</b><br>'+s.body+'<div class="sym">'+s.sym+'</div>';
+  document.getElementById('prev').disabled=(i===0);
+  document.getElementById('next').disabled=(i===STEPS.length-1);
+  document.getElementById('dots').innerHTML=STEPS.map(function(_,n){return '<div class="dot '+(n<i?'done':(n===i?'cur':''))+'"></div>';}).join('');
+}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+render();
+window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

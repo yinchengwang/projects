@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>输出容器与转换路径矩阵</title>
+<!-- viz: project=marqo feature=vectorise-cache-normalize
+     source: src/marqo/s2_inference/s2_inference.py#_convert_vectorized_output
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  td{border:1px solid var(--line);min-width:96px;text-align:center;
+     font:10px/1.4 Consolas,monospace;color:#5d716e;padding:5px 4px}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>输出容器 × 转换路径</h2>
+<div class="sub">行是编码器返回值容器，列是归一函数看到的判定。绿=走这条路，红=抛错。点“下一步”逐列高亮。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>命中此分支</span>
+  <span><i class="sw conflict"></i>抛异常</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>分类依据是 output 的类型</b>：先软检查是否为合法二维列表，再按张量 / 数组 / 列表分派。元组既不是张量也不是数组也不是列表，落到最外层 else 抛 TypeError。</div>
+<script>
+var ROWS = ["FloatTensor / Tensor", "ndarray", "list[Tensor]", "list[ndarray]", "list[其它]", "tuple / 其它", "[] 或 [[]]"];
+var COLS = ["软检查放行", "补首维", "逐元素转换 / tolist", "抛 TypeError", "抛 ValueError"];
+var VAL = [
+  ["·",  "unsqueeze", "detach→tolist", "·",         "·"],
+  ["·",  "newaxis",   "tolist",        "·",         "·"],
+  ["·",  "·",         "逐张量 tolist",  "·",         "·"],
+  ["·",  "·",         "逐数组 tolist",  "·",         "·"],
+  ["·",  "·",         "·",             "TypeError", "·"],
+  ["·",  "·",         "·",             "TypeError", "·"],
+  ["·",  "·",         "·",             "·",         "ValueError"]
+];
+var STEPS = [
+  { title: "① 软检查先放行合法二维列表", row: 0, col: 0,
+    body: "_check_output_type 只验证 output[0][0] 是 float/int，是合法二维列表就直接 return output。第一行是 FloatTensor，不是 list，所以这里不命中——它会走到补维与转换。" },
+  { title: "② 张量与数组在一维时补首维", row: 0, col: 1,
+    body: "张量 ndim==1 走 unsqueeze(0)，数组 ndim==1 走 output[np.newaxis, :]。这是单句查询也拿到二维结果的直接原因；list 分支不补维。" },
+  { title: "③ 三条转换路径落成二维列表", row: 0, col: 2,
+    body: "张量走 _float_tensor_to_list：detach().to(cpu).tolist()；数组走 _nd_array_to_list：tolist()；列表按首元素类型逐元素转换。三条路在出口汇合成同一种形状。" },
+  { title: "④ 元组与不支持的嵌套列表抛 TypeError", row: 5, col: 3,
+    body: "list 首元素既不是 FloatTensor 也不是 ndarray 时抛 unsupported nested list；返回值整体不是张量/数组/列表（如 tuple）时抛 unsupported output type。自定义模型返回元组就会落在这里。" },
+  { title: "⑤ 零长度抛 ValueError", row: 6, col: 4,
+    body: "空列表 [] 或 [[]] 在软检查阶段就被两处 len()==0 检查拦下，抛 ValueError('received empty input')，不会变成空结果返回给调用方。" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var head = '<thead><tr><th></th>' + COLS.map(function (c, j) {
+    return '<th' + (s.col === j ? ' class="col-hot"' : "") + '>' + c + "</th>";
+  }).join("") + "</tr></thead>";
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rc = s.row === i ? ' class="row-hot"' : "";
+    var cells = COLS.map(function (_, j) {
+      var v = VAL[i][j];
+      var cls = /TypeError|ValueError/.test(v) ? "conflict" : (v === "·" ? "" : "ok");
+      if (cls === "") cls = "ok";
+      var hot = (i === s.row && j === s.col) ? " cell-hot" : "";
+      return '<td class="' + cls + hot + '" title="' + r + " × " + COLS[j] + '">' + v + "</td>";
+    }).join("");
+    return "<tr" + rc + '><th class="rowh">' + r + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, cols: COLS, values: VAL, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

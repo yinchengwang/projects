@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>发现链路分层依赖</title>
+<!-- viz: project=vald feature=client-address-pool-dns
+     source: internal/client/v1/client/discoverer/discover.go#discover
+     source: internal/client/v1/client/discoverer/discover.go#dnsDiscovery
+     source: internal/client/v1/client/discoverer/discover.go#disconnectOldAddrs
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#d6e4e0;--bg:#fbfdfc;--paper:#f4f8f6;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f0d9a8;
+    --hot:#c8705c;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .layer{border:1px solid var(--line);border-radius:9px;padding:10px 13px;margin-bottom:8px;background:#fff}
+  .layer h3{font-size:11.5px;margin:0 0 7px;color:#123f39}
+  .nodes{display:flex;gap:8px;flex-wrap:wrap}
+  .nd{border:1px solid var(--line);border-radius:6px;background:var(--paper);padding:6px 9px;font-size:11px;font-family:Consolas,monospace}
+  .nd.l1{background:var(--l1)}.nd.l2{background:var(--l2)}.nd.l3{background:var(--l3)}
+  .nd small{display:block;font-family:"Segoe UI","Microsoft YaHei",sans-serif;color:var(--muted);font-size:10px}
+  .nd.hot{outline:2px solid var(--hot);outline-offset:1px}
+  .arrowdown{text-align:center;color:var(--accent);font-size:14px;line-height:1;height:18px}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 12px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:10px 12px;min-height:72px;font-size:12px;line-height:1.7}
+  .explain b{color:#123f39}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>发现链路分层：两条路径汇入同一地址池</h2>
+<div class="sub">点选节点高亮。discoverer 给出精确拓扑，DNS 给出兜底 IP；两者汇入原子地址池，广播逻辑只读池。</div>
+<div class="layer">
+  <h3>上层消费者</h3>
+  <div class="nodes"><div class="nd" id="c1">网关广播 BroadCast<small>GetAddrs 只读原子池</small></div></div>
+</div>
+<div class="arrowdown">↓</div>
+<div class="layer">
+  <h3>地址池层（atomic.Pointer[[]string]）</h3>
+  <div class="nodes"><div class="nd l1" id="c2">addrs.Store / Load<small>整体替换、无锁读</small></div><div class="nd l1" id="c3">GetAddrs<small>池为 nil 时现场 DNS</small></div></div>
+</div>
+<div class="arrowdown">↑ 两条路径注入</div>
+<div class="layer">
+  <h3>发现路径层</h3>
+  <div class="nodes">
+    <div class="nd l2" id="c4">discoverer: updateDiscoveryInfo<small>Nodes RPC → compareNodeMemory/PodMemory → 轮转取 IP</small></div>
+    <div class="nd l3" id="c5">DNS: dnsDiscovery<small>LookupIPAddr + JoinHostPort，连得上的才用</small></div>
+  </div>
+</div>
+<div class="arrowdown">↓ 失败回退</div>
+<div class="layer">
+  <h3>副作用层</h3>
+  <div class="nodes"><div class="nd" id="c6">connect / disconnect / disconnectOldAddrs<small>按集合差异增删，滚动发布不全量断连</small></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <span style="font-size:11.5px;color:var(--muted)">第 <b id="cur">1</b> / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {hot:"c4",title:"主路径：discoverer",body:"discoverNodes 查 Nodes RPC，按内存排序；discoverAddrs 跨节点轮转取第 i 个 Pod 的 IP，逐个 connect。地址带资源热点信息。",sym:"updateDiscoveryInfo → discoverNodes → discoverAddrs"},
+ {hot:"c5",title:"回退路径：DNS",body:"discoverer 出错或返回空地址时转 dnsDiscovery：LookupIPAddr 解出 service 后的 IP，拼端口，连得上的才进结果。精度低但几乎总能用。",sym:"addrs, err = c.dnsDiscovery(ctx)"},
+ {hot:"c2",title:"汇入地址池",body:"c.addrs.Store(&connected) 原子替换整份地址切片。广播前 GetAddrs 只读这个指针，不关心地址来自哪条路。",sym:"c.addrs.Store(&connected); GetAddrs()"},
+ {hot:"c6",title:"差量副作用",body:"disconnectOldAddrs 造 cur/stale 两个集合，只摘不在新集的旧地址；RangeConcurrent 再清孤立连接。两个连接原样保留，一个新建、一个摘除。",sym:"disconnectOldAddrs(ctx, oldAddrs, connected)"}
+];
+var i=0, ids=['c1','c2','c3','c4','c5','c6'];
+function render(){
+ var s=STEPS[i];
+ ids.forEach(function(id){document.getElementById(id).classList.toggle('hot',id===s.hot);});
+ document.getElementById('cur').textContent=String(i+1);
+ document.getElementById('explain').innerHTML='<b>'+s.title+'</b><br>'+s.body+'<div class="sym">'+s.sym+'</div>';
+ document.getElementById('prev').disabled=(i===0);
+ document.getElementById('next').disabled=(i===STEPS.length-1);
+}
+document.getElementById('prev').addEventListener('click',function(){if(i>0){i--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(i<STEPS.length-1){i++;render();}});
+render();
+window.__viz={steps:STEPS,go:function(n){i=n;render();}};
+</script>
+</body>
+</html>

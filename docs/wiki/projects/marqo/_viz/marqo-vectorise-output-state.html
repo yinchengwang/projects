@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>编码输出形状归一前后</title>
+<!-- viz: project=marqo feature=vectorise-cache-normalize
+     source: src/marqo/s2_inference/s2_inference.py#_convert_vectorized_output
+     source: src/marqo/s2_inference/s2_inference.py#_check_output_type
+     kind: state-diff -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .byte{width:34px;height:30px;display:flex;align-items:center;justify-content:center;
+        font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);
+        position:relative}
+  .byte:last-child{border-right:0}
+  .byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+  .byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+  .byte.del{background:var(--del);color:#8f9f9b}
+  .byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+  .byte.gap{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px);
+            color:#8aa8a2;font-size:9px}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.chg{background:var(--chg);border-color:var(--chg-line)}
+  .sw.add{background:var(--add);border-color:var(--add-line)}
+  .sw.del{background:var(--del);border-color:var(--del-line)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>编码输出 → 二维浮点列表</h2>
+<div class="sub">并排看每一步转换前后：一维张量补首维、数组直接 tolist、空输入在软检查处抛错。绿=新增维度，红=值被改写。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>转换前（encode 返回）</h3>
+    <div class="when" id="beforeWhen"></div>
+    <div class="bytes" id="before"></div>
+  </div>
+  <div class="panel">
+    <h3>转换后（vectorise 出口）</h3>
+    <div class="when" id="afterWhen"></div>
+    <div class="bytes" id="after"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw"></i>未变</span>
+  <span><i class="sw add"></i>新增首维</span>
+  <span><i class="sw chg"></i>张量→列表</span>
+  <span><i class="sw del"></i>抛错丢弃</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note"><b>两侧按位置对齐</b>：每个格子代表一个维度或一个元素。补首维只多一个外层列表，数值本身不变；空输入在第一步就被 _check_output_type 拦下，不会走到分派。</div>
+
+<script>
+var STEPS = [
+  {
+    title: "一维张量：unsqueeze(0) 补成 1×dim",
+    before: [ { v:"[", off:0, cls:"" }, { v:"0.1", off:1, cls:"" }, { v:"0.2", off:2, cls:"" }, { v:"0.3", off:3, cls:"" }, { v:"]", off:4, cls:"" } ],
+    after:  [ { v:"[", off:0, cls:"add" }, { v:"[", off:1, cls:"add" }, { v:"0.1", off:2, cls:"chg" }, { v:"0.2", off:3, cls:"chg" }, { v:"0.3", off:4, cls:"chg" }, { v:"]", off:5, cls:"add" }, { v:"]", off:6, cls:"add" } ],
+    body: "SBERT 对单句常返回一维 FloatTensor。ndim==1 时先 unsqueeze(0) 抬成 (1, dim)，再 detach().to('cpu').tolist()。这就是单句查询也拿到二维结果的直接原因。",
+    stat: "输入 ndim=1 (dim,) → 输出 shape (1, dim) → List[List[float]]"
+  },
+  {
+    title: "二维 numpy 数组：直接 tolist，不再补维",
+    before: [ { v:"[[", off:0, cls:"" }, { v:"0.4", off:1, cls:"" }, { v:"0.5", off:2, cls:"" }, { v:"]", off:3, cls:"" }, { v:"]", off:4, cls:"" } ],
+    after:  [ { v:"[[", off:0, cls:"" }, { v:"0.4", off:1, cls:"chg" }, { v:"0.5", off:2, cls:"chg" }, { v:"]", off:3, cls:"" }, { v:"]", off:4, cls:"" } ],
+    body: "Random 与 CLIP 返回 ndarray。二维时 ndim==1 不成立，跳过 np.newaxis 补维，直接 _nd_array_to_list → tolist()。数值从 numpy 标量变成 Python float。",
+    stat: "输入 ndim=2 (1, dim) → 输出 shape (1, dim) → List[List[float]]"
+  },
+  {
+    title: "已是合法二维列表：软检查原样放行",
+    before: [ { v:"[[", off:0, cls:"" }, { v:"1.0", off:1, cls:"" }, { v:"2.0", off:2, cls:"" }, { v:"]]", off:3, cls:"" } ],
+    after:  [ { v:"[[", off:0, cls:"" }, { v:"1.0", off:1, cls:"" }, { v:"2.0", off:2, cls:"" }, { v:"]]", off:3, cls:"" } ],
+    body: "_check_output_type 只验证 output[0][0] 是不是 float/int（注释称 soft check for speed）。合法二维列表第一道就 return，整轮转换被跳过，一点开销都不花。",
+    stat: "_check_output_type=True → return output（原对象）"
+  },
+  {
+    title: "空列表：零长度直接抛 ValueError",
+    before: [ { v:"[", off:0, cls:"" }, { v:"]", off:1, cls:"del" }, { gap:"…" } ],
+    after:  [ { v:"raise", off:0, cls:"del" }, { v:"ValueError", off:1, cls:"del" } ],
+    body: "_check_output_type 两处零长度检查：外层 len(output)==0 或内层 len(output[0])==0 都抛 ValueError('received empty input')。空输出不会变成空列表返回给调用方。",
+    stat: "[] 或 [[]] → ValueError，无返回值"
+  }
+];
+
+var cur = 0;
+function renderBytes(container, items) {
+  container.innerHTML = items.map(function (it) {
+    if (it.gap) return '<div class="byte gap" title="省略">' + it.gap + "</div>";
+    var cls = "byte" + (it.cls ? " " + it.cls : "");
+    return '<div class="' + cls + '" title="位置 ' + it.off + '">' + '<span class="off">' + it.off + "</span>" + it.v + "</div>";
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  renderBytes(document.getElementById("before"), s.before);
+  renderBytes(document.getElementById("after"), s.after);
+  document.getElementById("beforeWhen").textContent = "step " + (cur + 1) + " · before";
+  document.getElementById("afterWhen").textContent = "step " + (cur + 1) + " · after";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class="body">' + s.body + "</div>" +
+    (s.stat ? '<div class="stat">' + s.stat + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>
