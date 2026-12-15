@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>条件事务状态的连续分段布局</title>
+<!-- viz: project=chroma feature=conditional-transaction
+     source: rust/types/src/conditional_transaction.rs#ConditionalTransactionState
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;--idx:#fdf3e7;
+    --idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}
+  .cell.lv1{background:var(--lv1)}
+  .cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>事务状态的连续分段布局</h2>
+<div class="sub">读集、两张存在性集合、写载荷与写索引各占一段；先读后写的分界就在缓冲写这一段。</div>
+<div class="row"><div class="lbl">read_ids[] —— 点读取请求 id，过滤读只取返回 id</div><div class="strip" id="read"></div></div>
+<div class="row"><div class="lbl">known_present[] / known_absent[] —— 快照里的存在性判定</div><div class="strip" id="present"></div></div>
+<div class="row"><div class="lbl">buffered_writes[] —— 按调用顺序暂存的写载荷</div><div class="strip" id="writes"></div></div>
+<div class="row"><div class="lbl">buffered_write_ids[] —— 写 id 的成员索引（镜像，不是载荷）</div><div class="strip" id="wids"></div></div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：<code>buffered_write_ids</code> 只用来快速拦截读后写与重复写；真正发往提交的是按顺序保存的 <code>buffered_writes</code>。把两者混同就会丢掉调用顺序。</div>
+<script>
+var READ=["task-1","task-7","task-9"];
+var PRESENT=[{t:"task-1",c:"lv1"},{t:"task-7",c:"empty"},{t:"task-9",c:"lv2"}];
+var WRITES=["add(task-7)","add(task-1)","upsert(task-7)"];
+var WIDS=["task-7","task-1"];
+var STEPS=[
+  {title:"读集先于写集出现",body:"第一次点读把请求的 id 全记入 read_ids；过滤读只记返回的 id。此刻还没有任何写缓冲。",sym:"read_ids.insert(id)",hot:{read:[0,1,2],present:[0,1,2]}},
+  {title:"存在性集合决定能写什么",body:"无 where 的点读没返回 task-7，把它标成 known_absent；task-1 与 task-9 返回了，标成 known_present。Add 只接受 absent，Update/Delete 只接受 present。",sym:"validate_write_precondition(Operation::Add, id)",hot:{present:[1],writes:[]}},
+  {title:"写载荷按调用顺序压入",body:"每次写先过前置条件校验，再把完整请求压入 buffered_writes；同一请求内重复 id 与跨次重复 id 都会被拒绝。",sym:"buffered_writes.push(write)",hot:{writes:[0,1,2],wids:[0,1]}},
+  {title:"索引只回答成员问题",body:"buffered_write_ids 是 buffered_writes 里 id 的并集镜像：读后写检查与重复写检查只看它，但提交用的是按序保存的写载荷。",sym:"buffered_write_ids.contains(id)",hot:{read:[1],wids:[0,1]}}
+];
+function strip(id,items,kind,hot){var el=document.getElementById(id);el.innerHTML=items.map(function(it,i){var o=typeof it==="string"?{t:it,c:kind}:it;var cls="cell "+o.c+(hot&&hot.indexOf(i)>=0?" hot":"");return '<div class="'+cls+'" title="idx '+i+'">'+o.t+"</div>";}).join("");}
+var cur=0;
+function render(){var s=STEPS[cur],h=s.hot||{};
+  strip("read",READ,"lv0",h.read);
+  strip("present",PRESENT,"lv0",h.present);
+  strip("writes",WRITES,"idx",h.writes);
+  strip("wids",WIDS,"lv2",h.wids);
+  document.getElementById("bar").innerHTML="<span>read_ids "+READ.length+"</span><span>·</span><span>buffered_writes "+WRITES.length+"</span><span>·</span><span>buffered_write_ids "+WIDS.length+"</span>";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={read:READ,present:PRESENT,writes:WRITES,wids:WIDS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>类型串逐步解析</title>
+<!-- viz: project=vespa feature=tensor-type-parser
+     source: vespajlib/src/main/java/com/yahoo/tensor/TensorTypeParser.java#fromSpec
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --accent:#176b55;--hot:#d9a441;--hot-line:#b9831f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .track{display:flex;gap:6px;align-items:stretch;flex-wrap:wrap;margin-bottom:4px}
+  .seg{flex:1 1 110px;min-width:96px;border:1px solid var(--box-line);border-radius:7px;
+       background:var(--box);padding:8px 8px;min-height:66px;transition:all .15s}
+  .seg .lab{font-size:10px;color:var(--muted);font-family:Consolas,monospace}
+  .seg .val{font-size:11.5px;font-weight:600;color:#173d37;margin-top:4px;word-break:break-all}
+  .seg.hot{background:#fff6e2;border-color:var(--hot-line);box-shadow:inset 0 0 0 2px var(--hot)}
+  .seg.done{background:var(--paper)}
+  .arrow{align-self:center;color:var(--muted);font-size:14px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .dots{display:flex;gap:5px;margin-top:9px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#d8e2df}
+  .dot.on{background:#176b55}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>类型串 → 维度表：逐段归约</h2>
+<div class="sub">以 <code>tensor&lt;float&gt;(query{}, x[768])</code> 为例。橙色标出这一步正在啃的片段。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>要点</b>：每步只归约一处——先外壳、再值类型、再逐个维度、最后交给 Builder。
+  括号不能省，因为 <code>indexOf("(")</code> 与两个正则全都靠这些定界符切分。
+</div>
+
+<script>
+var PARTS = ["外壳 tensor(...)", "<float>", "query{}", "x[768]", "Builder.build()"];
+var STEPS = [
+  { title: "入口：trim 后检查外壳", body: "fromSpec 先把整串 trim，再要求以 tensor 开头、以 ) 结尾。这一步不碰内部，只做最便宜的形状拒绝。",
+    sym: "startsWith(START_STRING) && endsWith(END_STRING)", hot: 0, done: [] },
+  { title: "读值类型段", body: "specBody 以 < 开头，indexOf(\"(\") 找到左括号；parseValueTypeSpec 要求 <...> 包裹，Value.fromId(\"float\") 命中 FLOAT。",
+    sym: "parseValueTypeSpec / Value.fromId", hot: 1, done: [0] },
+  { title: "归约第一维 query{}", body: "按逗号切出 query{}，trim 后先试 indexedPattern 不匹配，再由 mappedPattern 捕捉名字 query，造 MappedDimension。",
+    sym: "tryParseMappedDimension → Dimension.mapped(\"query\")", hot: 2, done: [0, 1] },
+  { title: "归约第二维 x[768]", body: "下一切片 x[768] 被 indexedPattern 匹配出名字 x 与长度 768，Integer.valueOf 后造 IndexedBoundDimension。两维都进 dimensions 列表。",
+    sym: "tryParseIndexedDimension → Dimension.indexed(\"x\", 768)", hot: 3, done: [0, 1, 2] },
+  { title: "收尾：交给 Builder", body: "new TensorType.Builder(FLOAT, dimensions).build()：构造器排序、校验名字、派生 mappedSubtype 与 indexedSubtype， Parser 的职责到此为止。",
+    sym: "new TensorType.Builder(valueType, dimensions).build()", hot: 4, done: [0, 1, 2, 3] }
+];
+var track = document.getElementById("track");
+var dots = document.getElementById("dots");
+var cur = 0;
+
+function render() {
+  track.innerHTML = "";
+  PARTS.forEach(function (p, i) {
+    if (i > 0) {
+      var a = document.createElement("span");
+      a.className = "arrow";
+      a.textContent = "›";
+      track.appendChild(a);
+    }
+    var seg = document.createElement("div");
+    seg.className = "seg" + (STEPS[cur].hot === i ? " hot" : "") + (STEPS[cur].done.indexOf(i) >= 0 ? " done" : "");
+    seg.innerHTML = '<div class="lab">seg ' + i + '</div><div class="val">' + p + "</div>";
+    track.appendChild(seg);
+  });
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+  dots.innerHTML = "";
+  STEPS.forEach(function (_, i) {
+    var d = document.createElement("span");
+    d.className = "dot" + (i === cur ? " on" : "");
+    dots.appendChild(d);
+  });
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+var timer = null;
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { clearInterval(timer); timer = null; return; }
+  timer = setInterval(function () {
+    if (cur < STEPS.length - 1) { cur++; render(); }
+    else { clearInterval(timer); timer = null; }
+  }, 1100);
+});
+render();
+window.__viz = {
+  parts: PARTS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

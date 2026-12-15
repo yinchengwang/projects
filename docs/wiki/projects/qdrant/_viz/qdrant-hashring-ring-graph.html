@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>哈希环分片落位关系图</title>
+<!-- viz: project=qdrant feature=hashring-shard-placement
+     source: lib/collection/src/hash_ring.rs#HashRing
+     kind: graph-relate
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:360px}
+  svg{display:block}
+  .ring{stroke:#b8ccc6;stroke-width:2;fill:none}
+  .tick{stroke:#9dbcb3;stroke-width:1}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.6}
+  .point-dot{fill:#d0604f;cursor:pointer}
+  .point-dot.hot{r:7}
+  .point-lab{font-size:9.5px;fill:#a3483a;pointer-events:none}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>哈希环：分片虚拟位点与点 ID 落位</h2>
+<div class="sub">点一个分片节点或红色点，看它沿环顺时针找到的归属分片。fair 模式把每片铺成 100 个虚拟位点。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点击节点/点查看落位规则</span></div>
+
+<div class="note">
+  骨架说明：分片以 <code>(shard, idx)</code> 虚拟位点散在环上（此处每片示意 6 个，实际为 <code>HASH_RING_SHARD_SCALE=100</code>）。
+  点 ID 经 <code>StableHashed</code> 包装后落到环上，<code>HashRing::get</code> 沿哈希序找到归属；<b>只有位点之间的弧段归属会随增删节点改变</b>。
+</div>
+
+<script>
+var W = 700, H = 380, CX = 350, CY = 185, R = 140;
+var NODES = [
+  { id:"A", label:"分片 A", sub:"6 个虚拟位点", ang:[200,230,260,290,320,350],
+    detail:{ title:"分片 A（fair 环）", meta:"HashRing::fair(scale) → (A, idx)",
+      lines:["nodes 集合里存 A，判重与统计只看它","6 个 (A,idx) 虚拟位点散在环上，示意 100 个","点落到位点之间的弧段归属 A"] } },
+  { id:"B", label:"分片 B", sub:"6 个虚拟位点", ang:[20,50,80,110,140,170],
+    detail:{ title:"分片 B（fair 环）", meta:"for idx in 0..scale { ring.add((B, idx)) }",
+      lines:["与 A/C 一起均分环的弧长","位点越多，各片份额越均匀","落位只返回分片 ID，位点编号对外不可见"] } },
+  { id:"C", label:"分片 C", sub:"6 个虚拟位点", ang:[125,155,185,215,245,275],
+    detail:{ title:"分片 C（fair 环）", meta:"StableHashed((shard, idx))",
+      lines:["虚拟位点元组用稳定哈希散到环上","add 先插 nodes 成功再往 ring 加位点","remove 对称地删位点"] } }
+];
+// 点：角度与它沿着环顺时针遇到的下一个分片
+var POINTS = [
+  { id:"p1", ang:95, shard:"B", label:"id=101" },
+  { id:"p2", ang:242, shard:"C", label:"id=205" },
+  { id:"p3", ang:335, shard:"A", label:"id=317" },
+  { id:"p4", ang:65, shard:"B", label:"id=442" }
+];
+function polar(deg, r){ var a=(deg-90)*Math.PI/180; return {x:CX+r*Math.cos(a), y:CY+r*Math.sin(a)}; }
+function render(){
+  var s = ['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="360" xmlns="http://www.w3.org/2000/svg">'];
+  s.push('<circle class="ring" cx="'+CX+'" cy="'+CY+'" r="'+R+'"></circle>');
+  NODES.forEach(function(n){
+    n.ang.forEach(function(a){
+      var p = polar(a, R);
+      s.push('<line class="tick" x1="'+(p.x-4)+'" y1="'+p.y+'" x2="'+(p.x+4)+'" y2="'+p.y+'"></line>');
+      var q = polar(a, R+16);
+      s.push('<circle cx="'+q.x+'" cy="'+q.y+'" r="4" fill="#176b55"></circle>');
+    });
+  });
+  POINTS.forEach(function(p){
+    var o = polar(p.ang, R-22), t = polar(p.ang, R-2);
+    s.push('<line class="edge-line" data-point="'+p.id+'" x1="'+o.x+'" y1="'+o.y+'" x2="'+t.x+'" y2="'+t.y+'"></line>');
+    var lp = polar(p.ang, R-40);
+    s.push('<circle class="point-dot" data-point="'+p.id+'" cx="'+lp.x+'" cy="'+lp.y+'" r="5"></circle>');
+    s.push('<text class="point-lab" x="'+(lp.x-12)+'" y="'+(lp.y-8)+'">'+p.label+'</text>');
+  });
+  NODES.forEach(function(n){
+    var mid = n.ang[Math.floor(n.ang.length/2)];
+    var pos = polar(mid, R+38);
+    s.push('<g data-node="'+n.id+'">');
+    s.push('<rect class="node-rect" x="'+(pos.x-38)+'" y="'+(pos.y-14)+'" width="76" height="30" rx="7" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    s.push('<text class="node-label" x="'+pos.x+'" y="'+(pos.y-2)+'" text-anchor="middle">'+n.label+'</text>');
+    s.push('<text class="node-sub" x="'+pos.x+'" y="'+(pos.y+11)+'" text-anchor="middle">'+n.sub+'</text>');
+    s.push('</g>');
+  });
+  s.push('</svg>');
+  document.getElementById('canvas').innerHTML = s.join('');
+  bind();
+}
+function highlight(kind, id){
+  document.querySelectorAll('[data-node] rect').forEach(function(r){ r.classList.remove('hot'); });
+  document.querySelectorAll('.edge-line').forEach(function(l){ l.classList.remove('hot'); });
+  document.querySelectorAll('.point-dot').forEach(function(p){ p.classList.remove('hot'); });
+  if(kind==='node'){
+    var g = document.querySelector('[data-node="'+id+'"]'); if(g) g.querySelector('rect').classList.add('hot');
+  } else {
+    var dot = document.querySelector('.point-dot[data-point="'+id+'"]'); if(dot) dot.classList.add('hot');
+    var line = document.querySelector('.edge-line[data-point="'+id+'"]'); if(line) line.classList.add('hot');
+  }
+}
+function show(kind, id){
+  var out=[];
+  if(kind==='node'){
+    var n = NODES.filter(function(x){return x.id===id;})[0];
+    out.push('<span class="k">'+n.detail.title+'</span>');
+    out.push('<div class="meta">'+n.detail.meta+'</div>');
+    out.push('<ul>'+n.detail.lines.map(function(l){return '<li>'+l+'</li>';}).join('')+'</ul>');
+  } else {
+    var p = POINTS.filter(function(x){return x.id===id;})[0];
+    out.push('<span class="k">'+p.label+' → 分片 '+p.shard+'</span>');
+    out.push('<div class="meta">StableHashed::wrap_ref(id) → ring.get → '+p.shard+'</div>');
+    out.push('<ul><li>点哈希落在环上某处，沿顺时针遇到的下一个分片即归属</li><li>增删节点只改变相邻弧段的归属，其余点不动</li></ul>');
+  }
+  document.getElementById('detail').innerHTML = out.join('');
+}
+function bind(){
+  document.querySelectorAll('[data-node]').forEach(function(g){
+    g.addEventListener('click', function(){ var id=g.dataset.node; highlight('node',id); show('node',id); });
+  });
+  document.querySelectorAll('.point-dot').forEach(function(p){
+    p.addEventListener('click', function(){ var id=p.dataset.point; highlight('point',id); show('point',id); });
+  });
+}
+render();
+window.__viz={nodes:NODES, points:POINTS, show:function(kind,id){highlight(kind,id);show(kind,id);}};
+</script>
+</body>
+</html>

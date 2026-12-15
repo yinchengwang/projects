@@ -173,6 +173,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f66-sharding-key-routing.md`](f66-sharding-key-routing.md) —— 自定义分片键建键建环、带键写入先选环再落片、按键读取只选目标分片并支持回退
 
+- **v2 新增**：[`f67-hashring-shard-placement.md`](f67-hashring-shard-placement.md) —— 分片以一致性哈希环排布、点按ID哈希顺时针落片，增删节点只迁相邻弧段、重分片期新旧双环过渡
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

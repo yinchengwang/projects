@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Fork 在缓存层级间的搬运</title>
+<!-- viz: project=chroma feature=fork-lineage
+     source: go/pkg/sysdb/metastore/s3/impl.go#PutLineageFile
+     kind: cache-hierarchy
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;--disk:#f7faf9;
+    --hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:4px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;display:flex;align-items:center;gap:12px}
+  .lv.L1{background:var(--l1)}.lv.L2{background:var(--l2)}.lv.L3{background:var(--l3)}
+  .lv.mem{background:var(--mem)}.lv.disk{background:var(--disk)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:96px}
+  .lv .sz{font-size:9.5px;color:#5d716e;min-width:64px;font-family:Consolas,monospace}
+  .lv .lat{font-size:9.5px;color:#7b8f8b;min-width:74px;font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;border:1px solid var(--line)}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:9.5px;color:#5d716e;min-width:200px}
+  .lv.dim{opacity:.4}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>Fork 在缓存层级间的搬运</h2>
+<div class="sub">条形长度是相对访问代价；看 fork 涉及的三种数据分别停在哪一层。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">共享段文件从不下沉到新集合：它一直躺在对象存储，新集合只在目录里多一条指向它的路径。</div>
+<script>
+var LEVELS=[
+  {key:"L1",nm:"目录缓存",sz:"TTL + 分区锁",lat:"≈ 即时",ms:1,why:"集合快照，fork 后更新"},
+  {key:"L2",nm:"SysDb 事务",sz:"SQL/Spanner",lat:"≈ 毫秒",ms:20,why:"建集合、锁顺序、路径注册"},
+  {key:"L3",nm:"日志服务",sz:"位点区间",lat:"≈ 毫秒",ms:30,why:"fork_logs 复制 [200,300]"},
+  {key:"mem",nm:"lineage 文件",sz:"S3 对象",lat:"≈ 数十毫秒",ms:80,why:"每次变更写新 UUIDv7 对象"},
+  {key:"disk",nm:"共享段文件",sz:"不可变文件",lat:"共享引用",ms:120,why:"不被复制、不被下沉"}
+];
+var STEPS=[
+  {title:"① 目录缓存：新集合立即可见",body:"retryable_fork 建完后调用 set_collection_with_segments 更新目录缓存；下一个查询立刻拿到新集合的段清单，不必等对象存储搬运。",hot:["L1"],dim:["disk"],sym:"collections_with_segments_provider.set_collection_with_segments(...)"},
+  {title:"② 日志与目录：两份轻量元数据",body:"日志服务复制一个位点区间，目录在一个事务里建集合与段、追加 lineage 依赖边。两者都是 MB 级元数据操作，秒级完成。",hot:["L2","L3"],dim:["disk"],sym:"PutLineageFile(...) → UpdateCollectionLineageFilePath(...)"},
+  {title:"③ 重资产始终不下沉",body:"段文件路径直接沿用源集合的，不经过任何缓存层级搬运；这正是 fork 与「复制数据建新集合」的根本区别，也是删除必须查谱系的原因。",hot:["disk"],dim:["L1"],sym:"createSegment.FilePaths = segment.FilePaths  // 引用，不拷贝"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+  document.getElementById("levels").innerHTML=LEVELS.map(function(l){var cls="lv "+l.key;
+    if(s.dim&&s.dim.indexOf(l.key)>=0)cls+=" dim";
+    var w=Math.min(100,Math.log(l.ms+1)/Math.log(121)*100);
+    var fill="fill"+(s.hot.indexOf(l.key)>=0?" hot":"");
+    return '<div class="'+cls+'"><span class="nm">'+l.nm+"</span><span class=\"sz\">"+l.sz+"</span><span class=\"lat\">"+l.lat+"</span>"+
+      '<span class="bar"><span class="'+fill+'" style="width:'+w+'%"></span></span><span class="why">'+l.why+"</span></div>";}).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={levels:LEVELS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

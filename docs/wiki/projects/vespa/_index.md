@@ -144,6 +144,10 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f51-query-profile-freeze-variants.md`](f51-query-profile-freeze-variants.md) —— QueryProfile 三块内容、级联冻结与只读共享、变体特异性选择与编译期摊平
 
+- **v2 新增**：[`f52-tensor-type.md`](f52-tensor-type.md) —— TensorType 的维度表、三种标签、派生子类型与类型串解析三道闸
+
+- **v2 新增**：[`f53-tensor-type-parser.md`](f53-tensor-type-parser.md) —— TensorTypeParser 的类型串逐段解析、三类报错分叉与成功失败状态差异
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分片从初始化到就绪的状态推进过程</title>
+<!-- viz: project=weaviate feature=shard-state-machine
+     source: adapters/repos/db/shard_init.go#NewShard
+     source: adapters/repos/db/shard_init.go#NotifyReady
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+        --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px;flex:1;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.load{background:var(--head)}.seg.work{background:var(--slot)}
+  .seg.ready{background:var(--data)}.seg.idx{background:#d6e6b8}.seg.ro{background:#f0cfc9}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>一次分片加载：LOADING → READY 的状态推进</h2>
+<div class="sub">橙色标出这一步刚到达的状态栏。LOADING 期间分片存在但不可查。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>骨架说明：</b>STEPS 是唯一数据源。状态只能由 <code>UpdateStatus</code> 写入并同步到桶；LOADING 是构造期直接赋的初态。</div>
+<script>
+var STEPS = [
+  { title:"起点：NewShard 构造分片", body:"结构体字面量直接写 status = ShardStatus{Status: StatusLoading}，随后 registerCountedStatus 把指标桶计入 LOADING。此刻还没有打开 LSM 存储。", sym:"NewShard / ShardStatus{Status: StatusLoading}", hot:"load" },
+  { title:"第 1 步：加载 LSM 与迁移对账", body:"initLSMStore 打开桶、sweepChangelogDir 扫日志、reconcileMigrationRecords 对账迁移记录。这些步骤全部串行完成前，状态一直停在 LOADING。", sym:"initLSMStore / reconcileMigrationRecords", hot:"load" },
+  { title:"第 2 步：向量索引队列出现积压 → INDEXING", body:"GetStatus 在 READY/INDEXING 两态间重算：只要某个 VectorIndexQueue 的 Size()>0，就把对外状态算成 INDEXING。这一步只在内存重算，不动指标桶。", sym:"getStatusUnlocked / ForEachVectorQueue", hot:"idx" },
+  { title:"第 3 步：NotifyReady 置为 READY", body:"初始化走到末尾调 NotifyReady，它用 UpdateStatus(StatusReady, \"notify ready\") 改写状态并同步到桶。此刻分片才真正对外就绪。", sym:"NotifyReady → UpdateStatus(StatusReady, statusReasonNotifyReady)", hot:"ready" },
+  { title:"第 4 步：资源压力 → READONLY", body:"markShardReadOnly 把分片压成 READONLY，Reason 记为 resource pressure。写门 isReadOnly 从此拒绝一切对象变更。", sym:"markShardReadOnly / SetStatusReadonly", hot:"ro" },
+  { title:"第 5 步：压力解除 → 回到 READY", body:"markShardReady 用 UpdateStatusIf 只在『READONLY 且原因恰是 resource pressure』时放回 READY，Reason 改成 resource usage below threshold。人工置的只读不会被误解除。", sym:"markShardReady / UpdateStatusIf(heldByResourcePressure, ...)", hot:"ready" }
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+var SEGS=[{key:"load",lbl:"LOADING"},{key:"work",lbl:"加载资源"},{key:"idx",lbl:"INDEXING"},{key:"ready",lbl:"READY"},{key:"ro",lbl:"READONLY"}];
+function render(){
+  var hot=STEPS[index].hot;
+  track.innerHTML=SEGS.map(function(s){
+    var on=hot===s.key?" hot":"";
+    return '<div class="seg '+s.key+on+'" title="'+s.lbl+'"><span class="lbl">'+s.lbl+'</span><span class="num">'+(on?"← 这一步":"·")+'</span></div>';
+  }).join("");
+  var st=STEPS[index];
+  explain.innerHTML='<div class="title">'+st.title+'</div><div class="body">'+st.body+'</div><div class="sym">'+st.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var c=i<index?"dot done":(i===index?"dot cur":"dot");return '<div class="'+c+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer=null;
+document.getElementById("prev").onclick=function(){stopAuto();if(index>0){index--;render();}};
+document.getElementById("next").onclick=function(){stopAuto();if(index<STEPS.length-1){index++;render();}};
+document.getElementById("reset").onclick=function(){stopAuto();index=0;render();};
+document.getElementById("auto").onclick=function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1800);};
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

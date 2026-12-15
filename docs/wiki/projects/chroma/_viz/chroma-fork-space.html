@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Fork 的空间占用对比</title>
+<!-- viz: project=chroma feature=fork-lineage
+     source: go/pkg/sysdb/coordinator/table_catalog.go#ForkCollection
+     kind: space-scale
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--special:#e5d9f2;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;text-align:center;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}
+  .seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.special{background:var(--special)}
+  .seg.grow{outline:2px solid #d98b3f;outline-offset:-2px;z-index:2}
+  .axis{display:flex;justify-content:space-between;font-size:9.5px;color:#8a9a98;margin-top:5px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:14px}
+  .stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .stat b{display:block;font-size:15px;color:#14705a}
+  .stat span{font-size:10.5px;color:var(--muted)}
+  .stat.warn b{color:#a9762f}
+  .legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+  .sw.head{background:var(--head)}.sw.slot{background:var(--slot)}.sw.data{background:var(--data)}
+  .sw.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 4px,#e9f1ef 4px,#e9f1ef 8px)}
+  .sw.special{background:var(--special)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>Fork 的空间占用对比</h2>
+<div class="sub">切换分叉代数：段文件字节数被多个集合共享，只有日志区间与元数据按集合各自一份。</div>
+<div class="toolbar">
+  <label for="forks">分叉代数</label>
+  <select id="forks"><option value="1">0（仅源集合）</option><option value="2">1 次 fork</option><option value="3">2 次 fork</option><option value="5">4 次 fork</option></select>
+  <button type="button" id="reset">复位</button>
+</div>
+<div class="track" id="track"></div>
+<div class="axis"><span>共享段文件</span><span id="mid"></span><span>集合独占元数据</span></div>
+<div class="stats" id="stats"></div>
+<div class="legend">
+  <span><i class="sw head"></i>共享不可变段文件</span>
+  <span><i class="sw slot"></i>日志位点区间</span>
+  <span><i class="sw data"></i>版本文件 / lineage</span>
+  <span><i class="sw free"></i>假设复制方案的额外字节</span>
+</div>
+<div class="note">条带按"一次 fork 复制 10 GB 段文件、元数据仅 MB 级"的示意比例绘制。<b>橙色描边</b>标出随分叉次数增长的部分——真实实现里增长的是元数据，复制方案的段文件字节才是上方那条虚线。</div>
+<script>
+var SEG_BYTES=10240;        // 示意单位：10 GB，以 MB×10... 计
+var LOG_BYTES=120;
+var META_BYTES=24;
+var curForks=1;
+function render(){var n=curForks;
+  var shared=SEG_BYTES;                 // 所有 fork 共享同一批段文件
+  var logs=LOG_BYTES*n;                 // 每个集合一份日志区间
+  var meta=META_BYTES*n;                // 每个集合一份版本文件 + lineage 边
+  var copyCost=SEG_BYTES*(n-1);         // 假设复制方案要多付的字节
+  var total=shared+logs+meta+copyCost;
+  var parts=[
+    {cls:"head",lbl:"共享段文件",num:(shared/total*100).toFixed(1)+"%",v:shared},
+    {cls:"slot",lbl:"日志区间×"+n,num:(logs/total*100).toFixed(1)+"%",v:logs,grow:n>1},
+    {cls:"data",lbl:"版本/lineage×"+n,num:(meta/total*100).toFixed(1)+"%",v:meta,grow:n>1},
+    {cls:"free",lbl:"复制方案额外",num:copyCost?((copyCost/total*100).toFixed(1)+"%"):"—",v:copyCost}
+  ];
+  var track=document.getElementById("track");
+  track.innerHTML=parts.map(function(p){return '<div class="seg '+p.cls+(p.grow?" grow":"")+'" style="flex-basis:'+Math.max(2,p.v/total*100)+'%"><span class="lbl">'+p.lbl+"</span><span class=\"num\">"+p.num+"</span></div>";}).join("");
+  document.getElementById("mid").textContent="总计（示意）"+(total/1024).toFixed(1)+" GB";
+  document.getElementById("stats").innerHTML=
+    '<div class="stat"><b>'+n+"</b><span>集合数（含源）</span></div>"+
+    '<div class="stat"><b>'+(shared/1024).toFixed(1)+" GB</b><span>段文件实际字节（共享）</span></div>"+
+    '<div class="stat warn"><b>'+(copyCost/1024).toFixed(1)+" GB</b><span>fork 若为复制方案将多付</span></div>"+
+    '<div class="stat"><b>'+((n-1)*3)+"</b><span>lineage 依赖边条数</span></div>";
+}
+document.getElementById("forks").addEventListener("change",function(e){curForks=parseInt(e.target.value,10);render();});
+document.getElementById("reset").addEventListener("click",function(){curForks=1;document.getElementById("forks").value="1";render();});
+render();window.__viz={segs:["共享段文件","日志","版本/lineage","复制方案额外"],set:function(n){curForks=n;document.getElementById("forks").value=String(n);render();},get:function(){return curForks;}};
+</script>
+</body>
+</html>

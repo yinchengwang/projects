@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>维度标签与存储形态矩阵</title>
+<!-- viz: project=vespa feature=tensor-type
+     source: vespajlib/src/main/java/com/yahoo/tensor/TensorType.java#Dimension
+     kind: matrix-grid -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --dense:#d8ecdf;--denseline:#8fbfa8;--sparse:#f8dfd7;--sparseline:#d0604f;
+    --mixed:#e7e0f2;--mixedline:#9a86bb;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:11px}
+  th{background:var(--paper);border:1px solid var(--line);padding:6px 8px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px}
+  th.colh{font-size:10.5px}
+  td{border:1px solid var(--line);padding:5px 7px;text-align:center;
+     font-size:10.5px;color:#3c5250;min-width:96px}
+  td.dense{background:var(--dense)}
+  td.sparse{background:var(--sparse)}
+  td.mixed{background:var(--mixed)}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.dense{background:var(--dense);border-color:var(--denseline)}
+  .sw.sparse{background:var(--sparse);border-color:var(--sparseline)}
+  .sw.mixed{background:var(--mixed);border-color:var(--mixedline)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>维度标签组合 × 存储形态矩阵</h2>
+<div class="sub">每种标签组合落到哪种存储：全 indexed 是稠密格子，带 mapped 是稀疏键值。点「下一步」逐行看差异。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw dense"></i>稠密（按位置寻址）</span>
+  <span><i class="sw sparse"></i>稀疏（按标签键值）</span>
+  <span><i class="sw mixed"></i>混合（键值下挂定长向量）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>要点</b>：<code>tensor(x[3],y[4])</code> 是 3×4=12 个连续格子；
+  <code>tensor(name{},x[768])</code> 只有出现过的 name 才占一条 768 维向量。
+  同样"维度规模"下，标签稀疏与稠密可以差几个数量级——这正是选标签要看的数据分布。
+</div>
+
+<script>
+// 每种组合：类型串 / 标签构成 / 存储形态 / 子类型派生
+var ROWS = [
+  { spec: "tensor(x[3],y[4])", tags: "全 indexedBound", store: "稠密格子", cls: "dense",
+    detail: "hasMappedDimensions=false、indexedSubtype=this。格子按下标顺序排在一维数组里，12 格就是 12 个位置。" },
+  { spec: "tensor(x[],y[])", tags: "全 indexedUnbound", store: "稠密（长度运行时定）", cls: "dense",
+    detail: "仍是 indexed 族，走稠密；只是 size() 为空，长度由实际数据确定，indexedUnBoundCount 记下 2。" },
+  { spec: "tensor(name{})", tags: "全 mapped", store: "稀疏键值", cls: "sparse",
+    detail: "hasIndexedDimensions=false、mappedSubtype=this。只有出现过的标签才占一格，没出现的标签不占空间。" },
+  { spec: "tensor(name{},x[768])", tags: "mapped + indexedBound", store: "混合：键值下挂定长向量", cls: "mixed",
+    detail: "两个子类型都非 empty。每个出现过的 name 挂一条 768 维定长向量，稀疏在外层、稠密在内层。" }
+];
+var COLS = ["类型串", "标签构成", "主存储形态", "派生子类型"];
+
+var STEPS = [
+  { title: "① 全 indexed → 稠密格子",
+    body: "前两行都是 indexed 族：hasMappedDimensions 为 false，mappedSubtype 是 empty。格子按行优先排成一维数组，定位只做乘加。定长维度 size 写进类型，不定长维度留给数据决定。",
+    row: 0 },
+  { title: "② 带 mapped → 稀疏键值",
+    body: "第三行只有 mapped 维度：只有出现过的标签才存一格。若维度可能取上百万个标签而数据只出现几百个，稀疏与稠密差几个数量级——这就是 indexed 与 mapped 不能互换的原因。",
+    row: 2 },
+  { title: "③ 混合 → 键值下挂向量",
+    body: "第四行 mapperSubtype 与 indexedSubtype 都非 empty：构造器用两次 stream 过滤拆出两个子类型。外层按 name 稀疏寻址，内层 x[768] 是定长稠密向量——稠密张量的属性列正是这种形态。",
+    row: 3 }
+];
+
+var cur = 0;
+var grid = document.getElementById("grid");
+
+function render() {
+  var s = STEPS[cur];
+  var head = "<thead><tr><th></th>" + COLS.map(function (c, j) {
+    return '<th class="colh">' + c + "</th>";
+  }).join("") + "</tr></thead>";
+  var body = "<tbody>" + ROWS.map(function (r, i) {
+    var rowCls = s.row === i ? ' class="row-hot"' : "";
+    var vals = [r.spec, r.tags, r.store, r.cls === "dense" ? "indexedSubtype=this" :
+                r.cls === "sparse" ? "mappedSubtype=this" : "两者都非 empty"];
+    var cells = vals.map(function (v, j) {
+      var cls = (j === 2) ? " " + r.cls : "";
+      var hot = (i === s.row && j === 2) ? " cell-hot" : "";
+      return '<td class="' + cls.trim() + hot + '">' + v + "</td>";
+    }).join("");
+    return "<tr" + rowCls + '><th class="rowh">' + r.spec + "</th>" + cells + "</tr>";
+  }).join("") + "</tbody>";
+  grid.innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+
+render();
+window.__viz = {
+  rows: ROWS, cols: COLS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>
