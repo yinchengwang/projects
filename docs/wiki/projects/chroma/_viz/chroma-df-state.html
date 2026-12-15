@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>DistanceFunction 与 SIMD 内核的集合状态</title>
+<!-- viz: project=chroma feature=distance-function-simd-dispatch
+     source: rust/distance/src/types.rs#distance
+     kind: collection-state
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.panels{display:flex;gap:10px;flex-wrap:wrap}
+.panel{flex:1 1 200px;min-width:200px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+.panel .cap{font-weight:700;font-size:11.5px;color:#123f39;margin-bottom:6px;font-family:Consolas,monospace}
+.item{font:10.5px/1.6 Consolas,monospace;color:#3c5250;background:#fff;border:1px solid var(--line);border-radius:5px;padding:3px 7px;margin:3px 0}
+.item.on{background:#e4f2ec;border-color:#8fbfa8;color:#14513f}
+.item.hot{background:var(--hot);color:#fff;border-color:var(--hot)}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>三个距离变体与四个内核此刻各装了什么</h2><div class="sub">绿色 = 当前集合里装着的成员，橙色 = 本步被选中的分派目标。</div>
+<div class="panels" id="panels"></div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var GROUPS=[
+ {key:"variants",cap:"DistanceFunction 枚举（3 变体，无载荷）",items:["Euclidean → L2","Cosine → 1 - cos","InnerProduct → 1 - dot"]},
+ {key:"spaces",cap:"Space / 字符串 → 枚举的映射",items:["Space::L2 / \"l2\"","Space::Cosine / \"cosine\"","Space::Ip / \"ip\"","其他字符串 → InvalidDistanceFunction"]},
+ {key:"kernels",cap:"编译进二进制的内核（按 target_feature）",items:["distance_avx512 (f,dq,bw,vl,fma)","distance_avx (avx,fma)","distance_sse (sse,!avx)","distance_neon (aarch64,neon)","distance.rs 标量回退"]},
+ {key:"exports",cap:"lib.rs 再导出与前置工具",items:["pub use types::*（无条件）","normalize(&[f32]) → Vec<f32>","条件 pub use 按架构互斥"]}
+];
+var STEPS=[
+ {t:"① 枚举集合：三个无载荷变体",b:"DistanceFunction 只有三个变体，不缓存向量、不缓存范数、不缓存 CPU 特性。derive(Clone, Debug, PartialEq) 让它能跨线程传递；每次 distance 调用都重新走分派链。",s:"enum DistanceFunction { Euclidean, Cosine, InnerProduct }",on:["variants"],hot:["variants"]},
+ {t:"② 配置入口把字符串落进枚举",b:"TryFrom<&str> 只认 l2/cosine/ip 三个字符串，From<Space> 把公开空间映射成变体。写错一个字母得到 InvalidDistanceFunction，而不是静默用默认距离。",s:"impl TryFrom<&str> for DistanceFunction",on:["variants","spaces"],hot:["spaces"]},
+ {t:"③ 内核集合：编译期裁减后剩下的成员",b:"二进制里到底有哪些内核由 #[cfg] 决定：aarch64+neon 编 NEON，x86_64+五特性编 AVX-512，avx+fma 编 AVX，sse 且非 avx 才编 SSE；标量回退永远在。运行期再从中选最高可用的一个。",s:"#[cfg(all(target_arch=\"x86_64\", target_feature=\"avx\", ...))]",on:["variants","kernels"],hot:["kernels"]},
+ {t:"④ 再导出与 normalize 的前置位置",b:"lib.rs 无条件导出 types::*，让调用方只用 crate 根路径；四个内核按特性互斥导出。normalize 独立于 distance，在写入侧把向量变成单位长度，Cosine 与 InnerProduct 因此在内核里共用同一段累加代码。",s:"pub fn normalize(vector: &[f32]) -> Vec<f32>",on:["kernels","exports"],hot:["exports"]}
+];
+var cur=0,panels=document.getElementById("panels");
+function render(){var s=STEPS[cur];panels.innerHTML=GROUPS.map(function(g){
+ var cls=(s.on.indexOf(g.key)>=0?" on":"")+(s.hot.indexOf(g.key)>=0?" hot":"");
+ return "<div class=\"panel\"><div class=\"cap\">"+g.cap+"</div>"+g.items.map(function(x){return "<div class=\"item"+cls+"\">"+x+"</div>";}).join("")+"</div>";
+}).join("");
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={groups:GROUPS,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

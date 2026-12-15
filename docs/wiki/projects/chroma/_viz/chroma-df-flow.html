@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>DistanceFunction 的四级分叉流程</title>
+<!-- viz: project=chroma feature=distance-function-simd-dispatch
+     source: rust/distance/src/types.rs#distance
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--yes:#e4f2ec}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.node{fill:#f7faf9;stroke:#8fbfa8;stroke-width:1.3}.node.hot{fill:#fde2d6;stroke:var(--hot);stroke-width:2.4}
+.node.taken{fill:var(--yes);stroke:#3ba17f}.nodetext{font-size:10px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+.edge{stroke:#9ab8b1;stroke-width:1.4;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.4}.edge.dim{stroke:#d6e2de;stroke-width:1}
+.elab{font-size:8.5px;fill:#7a8f8b;font-family:Consolas,monospace}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>distance(a, b) 从架构判定到内核的四级分叉</h2><div class="sub">橙色 = 本步正在检查的判定节点，绿色 = 命中后走的路。每个节点都由「编译期 cfg + 运行期检测」两道闸组成。</div>
+<svg id="f" viewBox="0 0 720 340"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var N=[
+ {id:"entry",x:300,y:12,w:120,h:30,t:"distance(a,b)"},
+ {id:"neon",x:300,y:70,w:120,h:30,t:"aarch64+neon?"},
+ {id:"avx512",x:300,y:128,w:120,h:30,t:"avx512*5+fma?"},
+ {id:"avx",x:300,y:186,w:120,h:30,t:"avx+fma?"},
+ {id:"sse",x:300,y:244,w:120,h:30,t:"sse & !avx?"},
+ {id:"scalar",x:30,y:300,w:130,h:30,t:"标量循环回退"},
+ {id:"kneon",x:180,y:70,w:100,h:30,t:"distance_neon"},
+ {id:"k512",x:180,y:128,w:100,h:30,t:"distance_avx512"},
+ {id:"kavx",x:180,y:186,w:100,h:30,t:"distance_avx"},
+ {id:"ksse",x:180,y:244,w:100,h:30,t:"distance_sse"}
+];
+var E=[
+ {a:"entry",b:"neon",l:""},{a:"neon",b:"kneon",l:"是"},{a:"neon",b:"avx512",l:"否"},
+ {a:"avx512",b:"k512",l:"是"},{a:"avx512",b:"avx",l:"否"},
+ {a:"avx",b:"kavx",l:"是"},{a:"avx",b:"sse",l:"否"},
+ {a:"sse",b:"ksse",l:"是"},{a:"sse",b:"scalar",l:"否"}
+];
+var STEPS=[
+ {t:"① 三个距离变体共用一张分派图",b:"Euclidean/Cosine/InnerProduct 的 distance 方法内部是同一套判定顺序，只有最后调用的内核函数名不同（euclidean_distance / cosine_distance / inner_product）。图中展示的是这套共享的骨架。",s:"match self { Euclidean => {...}, Cosine => {...}, InnerProduct => {...} }",hot:["entry"],edges:[0]},
+ {t:"② 第一闸：aarch64 + neon",b:"#[cfg] 决定 NEON 段是否编进二进制；is_aarch64_feature_detected!(\"neon\") 决定当前 CPU 是否能跑。两者都真才 unsafe 调用 distance_neon 并 return——后面的段因此成为天然回退。",s:"#[cfg(all(target_arch=\"aarch64\", target_feature=\"neon\"))]",hot:["neon"],edges:[1,2]},
+ {t:"③ 第二闸：AVX-512 五项全检",b:"x86_64 上先检查 avx512f/dq/bw/vl/fma 五个 target_feature 是否全在编译目标里，运行期再逐项 is_x86_feature_detected!，五项全真才走 distance_avx512。少检一项就可能在缺 FMA 的 CPU 上 SIGILL。",s:"is_x86_feature_detected!(\"avx512f\") && ... && (\"fma\")",hot:["avx512"],edges:[3,4]},
+ {t:"④ 第三、四闸：AVX+FMA 与 SSE",b:"AVX 段要求 avx+fma 编译特性与运行期检测都通过；SSE 段挂在 #[cfg(all(target_feature=\"sse\", not(target_feature=\"avx\")))]，AVX 目标上不会编进来，避免与 AVX 模块同名函数冲突。",s:"#[cfg(all(target_feature=\"sse\", not(target_feature=\"avx\")))]",hot:["avx","sse"],edges:[5,6,7,8]},
+ {t:"⑤ 末路：内联标量循环",b:"所有内核段都不可用时落到 types.rs 里内联的标量循环（不是 distance.rs 的 *_scalar 函数）。注释坦承编译器没自动向量化这段，才写了显式 SIMD 内核；标量路径是正确性兜底，不是性能路径。",s:"let mut sum=0.0; for i in 0..a.len() { sum += ... }",hot:["scalar"],edges:[8]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("f"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function byId(id){return N.filter(function(n){return n.id===id;})[0];}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var st=STEPS[cur],hn={},he={};(st.hot||[]).forEach(function(k){hn[k]=true;});(st.edges||[]).forEach(function(i){he[i]=true;});
+ E.forEach(function(e,i){var a=byId(e.a),b=byId(e.b);var x1=a.x+a.w/2,y1=a.y+a.h,x2=b.x+b.w/2,y2=b.y;var cls="edge"+(he[i]?" hot":(i>0?" dim":""));svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":cls}));if(e.l)svg.appendChild(el("text",{x:(x1+x2)/2+3,y:(y1+y2)/2,"class":"elab"},e.l));});
+ N.forEach(function(n){svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":"node"+(hn[n.id]?" hot":"")}));svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"class":"nodetext"},n.t));});
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+st.t+"</div><div class=\"body\">"+st.b+"</div><div class=\"sym\">"+st.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={nodes:N,edges:E,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

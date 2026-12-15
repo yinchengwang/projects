@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>标量回退与 AVX 内核的计算路径对比</title>
+<!-- viz: project=chroma feature=distance-function-simd-dispatch
+     source: rust/distance/src/distance_avx.rs#cosine_distance
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--l:#e8f3ee;--r:#eef1fb;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+.cols{display:flex;gap:10px}.col{flex:1;border:1px solid var(--line);border-radius:8px;padding:9px 11px;min-height:200px}
+.col.left{background:var(--l)}.col.right{background:var(--r)}
+.col .cap{font-weight:700;font-size:12px;color:#123f39;margin-bottom:6px;font-family:Consolas,monospace}
+.row{font:10.5px/1.75 Consolas,monospace;color:#3c5250;padding:2px 5px;border-radius:4px;margin:2px 0;white-space:pre-wrap}
+.row.hot{background:var(--hot);color:#fff}
+.row.dim{color:#8a9a98}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>同一对向量：标量回退与 AVX 内核逐项差在哪</h2><div class="sub">64 维已归一化向量算 Cosine。橙色 = 这一步的差别点。结果数学相同，末位可能不同。</div>
+<div class="cols">
+ <div class="col left"><div class="cap">types.rs 标量回退</div><div id="l"></div></div>
+ <div class="col right"><div class="cap">distance_avx.rs 内核</div><div id="r"></div></div>
+</div>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var L=[
+ ["sum = 0.0",0],["for i in 0..a.len():",0],["  sum += a[i] * b[i]",0],["  // 64 次串行加法",0],
+ ["return 1.0 - sum",0]
+];
+var R=[
+ ["m = n - (n % 32) = 64",1],["sum256_1..4 = 0x00",1],["while i < m:",1],
+ ["  fmadd(loadu(p1+0/8/16/24),",1],["        loadu(p2+0/8/16/24), s)",1],
+ ["  p1 += 32; p2 += 32; i += 32",1],["hsum256(s1)+..+hsum256(s4)",1],
+ ["tail: i in 0..n-m  →  0 项",1],["return 1.0 - result",1]
+];
+var STEPS=[
+ {t:"① 入口不同：通用循环 vs 向量宽度截断",b:"标量直接遍历全部 64 个元素；AVX 先把 n 截到 32 的倍数（m=64），主循环按 32 个一组推进，尾部 n-m 个元素留给标量补。两者覆盖的元素完全一样。",s:"let m = n - (n % 32);  // AVX",hlL:[0,1],hlR:[0]},
+ {t:"② 加法链不同：1 路串行 vs 4 路并行",b:"标量只有 1 个累加器，64 次加法串成一条链；AVX 开 4 个 __m256 累加器，每轮用 fmadd 同时做 4×8 个乘加，加法树深度从 64 降到约 6。这是速度差的主要来源。",s:"_mm256_fmadd_ps(..., sum256_k)",hlL:[1,2],hlR:[1,2,3,4]},
+ {t:"③ 折叠方式不同：直接返回 vs 水平求和",b:"标量循环结束 sum 已是标量，直接 1.0-sum；AVX 要把 4 个 __m256 经 hsum256_ps_avx 水平折叠成 4 个标量再相加。水平求和用 extractf128/movehl/shuffle/cvtss 四步。",s:"hsum256_ps_avx(sum256_1) + ... ",hlL:[4],hlR:[6]},
+ {t:"④ 结果相同但末位可差：浮点不满足结合律",b:"64 维下四条路径都真正跑了向量化，加法顺序不同导致末位舍入不同。索引只关心相对排序，这点差异可接受；测试用 3 元素向量走尾部标量路径，才敢用 assert_eq! 直接比对。",s:"assert_eq!(df.distance(&a,&b), l2_sqr)  // 3 元素走尾部",hlL:[2,4],hlR:[7,8]}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById("l").innerHTML=L.map(function(r,i){return "<div class=\"row"+(s.hlL.indexOf(i)>=0?" hot":(r[1]?"":" dim"))+"\">"+r[0]+"</div>";}).join("");
+ document.getElementById("r").innerHTML=R.map(function(r,i){return "<div class=\"row"+(s.hlR.indexOf(i)>=0?" hot":(r[1]?"":" dim"))+"\">"+r[0]+"</div>";}).join("");
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.t+"</div><div class=\"body\">"+s.b+"</div><div class=\"sym\">"+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={left:L,right:R,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

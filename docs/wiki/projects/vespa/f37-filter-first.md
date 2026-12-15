@@ -148,7 +148,7 @@ YQL 解析器遇到 `hnsw.filterFirstExploration`、`hnsw.filterFirstThreshold`�
 
 ### 第十一步：高层导航仍不认过滤器
 
-`top_k_candidates` 在下降到第 0 层之前执行一个 `while (search_level > 0)` 循环，每一层调 `find_nearest_in_layer(stats, df, entry_point, search_level)`。注意这个函数的签名——它只接统计、距离函数、入口点与层号，没有 `filter` 参数。也就是说，高层导航完全不看过滤器，入口点可能被一路引向一片对本次查询不可见的区域附近，只有下到第 0 层才开始过滤判断。这是有意的设计：高层节点稀疏，多跳探索的收益抵不过成本，而且入口点切换涉及原子量 `_entry_nodeid_and_level`，不宜在查询期频繁改写。理解这一点，才能解释为什么 filter-first 只在第 0 层生效——它不是"整张图都按过滤探索"，而是"最后一层换算法"。副作用也很直接：如果高层把入口停在一片不可见簇的边缘，第 0 层的过滤优先探索要从更远的地方绕进来，召回与延迟都受影响，这部分损失与 `filterFirstExploration` 无关。
+`top_k_candidates` 在下降到第 0 层之前执行一个 `while (search_level > 0)` 循环，每一层调 `find_nearest_in_layer(stats, df, entry_point, search_level)`。注意这个函数的签名——它只接统计、距离函数、入口点与层号，没有 `filter` 参数。也就是说，高层导航完全不看过滤器，入口点可能被一路引向一片对本次查询不可见的区域附近，只有下到第 0 层才开始过滤判断。这是有意的设计：高层节点稀疏，多跳探索的收益抵不过成本，而且入口点切换涉及原子量 `entry_nodeid_and_level`，不宜在查询期频繁改写。理解这一点，才能解释为什么 filter-first 只在第 0 层生效——它不是"整张图都按过滤探索"，而是"最后一层换算法"。副作用也很直接：如果高层把入口停在一片不可见簇的边缘，第 0 层的过滤优先探索要从更远的地方绕进来，召回与延迟都受影响，这部分损失与 `filterFirstExploration` 无关。
 
 ### 第十二步：limit_dist 是可见候选的第 k 名距离
 
@@ -198,7 +198,7 @@ pre-filtering 分支里 `_global_filter_hits = _global_filter->count()` 是一�
 
 ### 三种命中数与它们的边界
 
-这次查询里出现了三个容易混淆的数字：`targetHits=10` 是用户要的最终条数，`_adjusted_target_hits` 是图搜索要搜的候选数（后过滤时可能远大于十），`max_neighbors_to_find` 是每轮探索能收进 `found` 的上限。三者的关系是：目标数决定 `best_neighbors` 的容量与 `limit_dist` 的最终高度；放大后的目标数决定 `top_k_candidates` 传给 `search_layer_filter_first` 的 `k`；每轮收集上限则只约束单次 `exploreNeighborhood` 的工作量，不直接限制总候选数——主循环可以跑多轮，每轮收一批。若把放大系数调得很大而 `maxLinks` 不变，探索轮数会增加、延迟上涨，但收集上限仍是每轮的瓶颈。反过来若把 `targetHits` 调到零，`best_neighbors` 的容量为零、`limit_dist` 行为退化，结果可能为空——源码没有对零做特殊兜底，这是参数校验缺位的一处边界。
+这次查询里出现了三个容易混淆的数字：`targetHits=10` 是用户要的最终条数，`_adjusted_target_hits` 是图搜索要搜的候选数（后过滤时可能远大于十），`max_neighbors_to_find` 是每轮探索能收进 `found` 的上限。三者的关系是：目标数决定 `best_neighbors` 的容量与 `limit_dist` 的最终高度；放大后的目标数决定 `top_k_candidates` 传给 `search_layer_filter_first` 的 `k`；每轮收集上限则只约束单次 `exploreNeighborhood` 的工作量，不直接限制总候选数——主循环可以跑多轮，每轮收一批。若把放大系数调得很大而每轮收集上限不变，探索轮数会增加、延迟上涨，但收集上限仍是每轮的瓶颈。反过来若把 `targetHits` 调到零，`best_neighbors` 的容量为零、`limit_dist` 行为退化，结果可能为空——源码没有对零做特殊兜底，这是参数校验缺位的一处边界。
 
 ## 关键取舍
 
@@ -206,7 +206,7 @@ pre-filtering 分支里 `_global_filter_hits = _global_filter->count()` 是一�
 
 **可见子集的连通性 vs 原图导航质量。** 只沿可见邻居扩展，省了算力，却改变了可达性——原来三跳可达的可见文档，可能因为中间两跳都是不可见节点而走不到。`exploration` 调大能补回一部分（多探一跳），但补不回被过滤器切断的所有路径。这是 filter-first 召回下降的结构性原因，不是 bug。
 
-**收集上限 vs 探索充分性。** `found` 被 `max_links_for_level(level)` 钳住，保证单轮工作量有界；但也意味着命中率极低时，每轮能交给主循环的可见候选很少，需要更多轮才能攒够目标数。第三跳条件用 `todo.size() < exploration * maxLinks²` 来识别稀疏，是对"工作量大概率还很小"的启发式判断，不是精确估计。
+**收集上限 vs 探索充分性。** `found` 被 `max_links_for_level(level)` 钳住，保证单轮工作量有界；但也意味着命中率极低时，每轮能交给主循环的可见候选很少，需要更多轮才能攒够目标数。第三跳条件用 `todo.size() < exploration * (max_links_for_level(level) * max_links_for_level(level))` 来识别稀疏，是对"工作量大概率还很小"的启发式判断，不是精确估计。
 
 **精确回退优先于 filter-first。** 近似阈值判定命中率过低时直接走精确扫描，连图都不进。这条硬规则意味着"调 filter-first 参数救不了极端强过滤的查询"——先要确认近似阈值没把查询踢出图搜索路径，才轮得到 filter-first 发挥作用。
 
