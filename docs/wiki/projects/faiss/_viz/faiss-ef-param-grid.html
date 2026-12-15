@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两个 ef 参数的作用对照格</title>
+<!-- viz: project=faiss feature=ef-search-width
+     source: faiss/impl/HNSW.h#SearchParametersHNSW
+     source: faiss/impl/HNSW.cpp#extract_search_params
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --build:#fdf3e7;--buildline:#d9b98a;--query:#dcefe6;--queryline:#8fbfa8;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:11px;width:100%}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;
+     font-weight:600;color:#3c5250;text-align:left}
+  th.rowh{padding-right:9px}
+  td{border:1px solid var(--line);padding:5px 7px;color:#3c5250;background:#fff}
+  td.build{background:var(--build)}
+  td.query{background:var(--query)}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:12px;height:12px;border-radius:2px;border:1px solid var(--line)}
+  .sw.build{background:var(--build);border-color:var(--buildline)}
+  .sw.query{background:var(--query);border-color:var(--queryline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两个 ef 参数各管一段：建图宽度 vs 查询宽度</h2>
+<div class="sub">行是参数，列是它们影响的维度。橙格属于建图期、绿格属于查询期——一眼看清改哪个参数补哪类误差。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw build"></i>建图期（固化，需重建）</span>
+  <span><i class="sw query"></i>查询期（每次可覆盖）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>诊断口诀：</b>efSearch 调到很大仍召回不足 → 图质量问题，调 efConstruction 重建；召回随 efSearch 很快饱和 → 找满足目标召回的最小 efSearch 即可。
+</div>
+
+<script>
+var COLS = ["生效阶段", "作用的循环", "默认值", "可否每次覆盖", "改变什么", "代价"];
+var PARAMS = ["efConstruction", "efSearch"];
+// 每格 [文本, 类别]
+var CELLS = [
+  [["建图期", "build"], ["search_neighbors_to_add_fixVT", "build"], ["40", "build"], ["否，固化进图", "build"], ["图质量（邻居挑得准不准）", "build"], ["建图时间全库放大", "build"]],
+  [["查询期", "query"], ["search_from_candidates_fixVT", "query"], ["16", "query"], ["是，SearchParametersHNSW", "query"], ["搜索努力量（走多少条路径）", "query"], ["单次查询延迟近似线性涨", "query"]]
+];
+var STEPS = [
+  { title: "① 看生效阶段这一列", body: "efConstruction 在建图期被读，效果固化进邻居表；efSearch 在查询期被读，每次调用都能通过 SearchParametersHNSW 覆盖。两者分属两段循环。", sym: "efConstruction: 建图;  efSearch: 查询", row: 0, col: 0 },
+  { title: "② 看「改变什么」这一列", body: "efConstruction 改变图的先验质量——同样的 M 个邻居挑得准不准；efSearch 改变给定图上的搜索彻底程度。质量的归因不同。", sym: "efConstruction → 图质量;  efSearch → 搜索努力量", row: 0, col: 4 },
+  { title: "③ 看代价：一个付一次，一个每次付", body: "efConstruction 的代价在建库时付一次；efSearch 的代价每次查询都付。写少读多的场景值得把 efConstruction 调大、把 efSearch 调到性价比点。", sym: "ef=max(efSearch,k); count_below(d0)>=efSearch → break", row: 1, col: 5 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var head = "<thead><tr><th></th>" + COLS.map(function (c) { return "<th>" + c + "</th>"; }).join("") + "</tr></thead>";
+  var body = "<tbody>" + PARAMS.map(function (p, i) {
+    var rh = '<tr' + (s.row === i ? ' class="row-hot"' : "") + '><th class="rowh">' + p + "</th>";
+    var tds = CELLS[i].map(function (cell, j) {
+      return '<td class="' + cell[1] + (s.row === i && j === s.col ? " cell-hot" : "") + '">' + cell[0] + "</td>";
+    }).join("");
+    return rh + tds + "</tr>";
+  }).join("") + "</tbody>";
+  document.getElementById("grid").innerHTML = head + body;
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { params: PARAMS, cols: COLS, cells: CELLS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

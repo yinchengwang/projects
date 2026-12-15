@@ -93,6 +93,12 @@ refs:
 
 - **v2 新增**：[`f25-metadata-segment-writer.md`](f25-metadata-segment-writer.md) —— 元数据按值类型分四棵倒排索引，set/delete 在内存位图累积，更新拆成删旧值与写新值，schema 决定哪些 key 建索引
 
+- **v2 新增**：[`f26-arrow-blockfile.md`](f26-arrow-blockfile.md) —— Arrow 列式 Blockfile：段底层的三列 RecordBatch、按列扫描与缓存下沉路径
+
+- **v2 新增**：[`f27-ordered-blockfile-writer.md`](f27-ordered-blockfile-writer.md) —— OrderedBlockfileWriter 有序块写入：靠块栈与单向游标维持块间键序
+
+- **v2 新增**：[`f28-blockfile-provider.md`](f28-blockfile-provider.md) —— BlockfileProvider 统一入口：枚举分派本地与 Arrow 两种读取器
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

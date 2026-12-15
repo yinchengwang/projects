@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Arrow 块的四级缓存下沉路径</title>
+<!-- viz: project=chroma feature=arrow-blockfile
+     source: rust/blockstore/src/arrow/blockfile.rs#get_block
+     kind: cache-hierarchy -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;--disk:#f7faf9;
+--hot:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.levels{display:flex;flex-direction:column;gap:4px}
+.lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;
+display:flex;align-items:center;gap:12px;transition:all .15s}
+.lv.L1{background:var(--l1)}.lv.L2{background:var(--l2)}.lv.L3{background:var(--l3)}
+.lv.mem{background:var(--mem)}.lv.disk{background:var(--disk)}
+.lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:104px}
+.lv .lat{font-size:9.5px;color:#7b8f8b;min-width:96px;font-family:Consolas,monospace}
+.lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;
+border:1px solid var(--line);position:relative}
+.lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6)}
+.lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+.lv .why{font-size:9.5px;color:#5d716e;min-width:210px}
+.lv.dim{opacity:.4}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+border-radius:5px;padding:4px 7px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 Arrow 块读取的四级下沉路径</h2>
+<div class="sub">从读者本地块表，到持久化缓存，再到对象存储；点「下一步」看每级命中或未命中时会发生什么。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>条形长度 = 相对延迟（对数刻度）</b>，不是容量。列扫描的价值在于：二分与前缀定位只碰 prefix/key 两列，value 列只在命中行解码；块一旦落到本地，后续查询零网络往返。</div>
+<script>
+var LEVELS=[
+ {key:"L1",nm:"读者本地块表",lat:"查表 ≈ 纳秒级",ms:5,why:"loaded_blocks：跨 await 稳定引用"},
+ {key:"L2",nm:"持久化内存缓存",lat:"≈ 微秒级",ms:60,why:"BlockManager.block_cache 内存层"},
+ {key:"L3",nm:"磁盘缓存",lat:"≈ 几十微秒",ms:800,why:"prefetch 只写这一层，不占内存"},
+ {key:"disk",nm:"对象存储 S3",lat:"≈ 毫秒级",ms:20000,why:"storage.fetch 拉 Arrow IPC 字节"}
+];
+var STEPS=[
+ {title:"① 本地块表命中：零拷贝、零网络",
+ body:"get_block 先查 loaded_blocks 读锁；命中就返回 Box<Block> 的引用。读者用 transmute 延长引用生命周期，配合七条不变量（只插不删、插后不改、不跨线程共享）让引用能跨 await 使用而不持锁。",
+ hot:["L1"],dim:["L2","L3","disk"],sym:"self.loaded_blocks.read().get(&block_id)"},
+ {title:"② 本地未命中，持久化缓存命中",
+ body:"本地表没有才调 BlockManager.get。它先查 block_cache（跨查询、跨 reader 复用的持久化缓存），命中则写回本地表并返回；这一跳不碰网络。",
+ hot:["L1","L2"],dim:["L3","disk"],sym:"block_cache.obtain(*id).await"},
+ {title:"③ 缓存全未命中：下沉到对象存储",
+ body:"block_manager.get_inner 由 format_key 拼出 {prefix_path}/block/{uuid}，storage.fetch 以 P0 优先级拉取字节；回调里 Block::from_bytes_owned 把 Arrow IPC 还原成 RecordBatch，再 block_cache.insert 同时写内存与磁盘。",
+ hot:["L2","L3","disk"],dim:[],sym:"storage.fetch(&key, GetOptions::new(priority), ...)  // P0"},
+ {title:"④ prefetch：提前只写磁盘层",
+ body:"prefetch 路径先 should_prefetch 做 8 小时 TTL 去重，再让 block_manager.prefetch 调 insert_to_disk——只写磁盘缓存，避免马上用不到的数据污染内存。量化 SPANN 分裂一次取 500+ 块时就走这条路。",
+ hot:["L3","disk"],dim:["L2"],sym:"block_cache.insert_to_disk(id, block.clone())"}
+];
+var cur=0;
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("levels").innerHTML=LEVELS.map(function(l){
+  var cls="lv "+l.key;
+  if(s.dim.indexOf(l.key)>=0)cls+=" dim";
+  var w=Math.min(100,Math.log(l.ms+1)/Math.log(20001)*100);
+  var fillCls="fill"+(s.hot.indexOf(l.key)>=0?" hot":"");
+  return '<div class="'+cls+'"><span class="nm">'+l.nm+"</span>"+
+   '<span class="lat">'+l.lat+"</span>"+
+   '<span class="bar"><span class="'+fillCls+'" style="width:'+w+'%"></span></span>'+
+   '<span class="why">'+l.why+"</span></div>";
+ }).join("");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+
+  '<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={levels:LEVELS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

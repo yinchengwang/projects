@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 插入推进过程</title>
+<!-- viz: project=faiss feature=hnsw-greedy-insert
+     source: faiss/impl/HNSW.cpp#compute_forward_links_impl
+     source: faiss/impl/HNSW.cpp#merge_reverse_links_impl
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#e8f2ed;--fill:#a8d5c3;--hot:#d0604f;--edge:#9ab8b1;--accent:#176b55;
+    --dim:#dfe8e5;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .stage{display:flex;gap:10px;flex-wrap:wrap}
+  .panel{flex:1;min-width:300px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .panel h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .slots{display:flex;gap:3px;flex-wrap:wrap;margin-bottom:6px}
+  .slot{width:26px;height:26px;border:1px solid #b8ccc6;border-radius:4px;background:var(--slot);
+        font:10px/24px Consolas,monospace;text-align:center;color:#14513f}
+  .slot.fill{background:var(--fill)}
+  .slot.hot{background:#f6cdbe;border-color:var(--hot);color:#8a3a2e;font-weight:700}
+  .slot.empty{color:#b9c6c2}
+  .slot-label{font-size:10.5px;color:var(--muted);margin:2px 0 8px}
+  .kvs{font:11px/1.7 Consolas,monospace;color:#3c5250}
+  .kvs b{color:#14705a}
+  .arrow{color:var(--hot);font-weight:700}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次插入：从贪心定位到双向连边的六步推进</h2>
+<div class="sub">新点 9 在 L1/L0，M=4（L0 八槽、L1 四槽）。左栏看新点自己的邻居槽，右栏看目标点与反向边缓冲的状态。</div>
+
+<div class="stage">
+  <div class="panel">
+    <h3>新点 9 的邻居槽</h3>
+    <div class="slot-label">L0（8 槽）· L1（4 槽）</div>
+    <div class="slots" id="selfSlots"></div>
+    <div class="kvs" id="selfKV"></div>
+  </div>
+  <div class="panel">
+    <h3>目标点 / 反向边缓冲</h3>
+    <div class="slot-label">目标点 2 的 L1 槽（4 槽）</div>
+    <div class="slots" id="targetSlots"></div>
+    <div class="kvs" id="targetKV"></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两阶段：</b>阶段 A（步 1–4）只写新点自己的槽并收集 <code>pt_reverse_edges</code>；阶段 B（步 5–6）按目标归并反向边。正反两侧各自剪枝，所以图只是<b>近似对称</b>。
+</div>
+
+<script>
+var STEPS = [
+  { title: "① 定层分桶，槽全空",
+    body: "prepare_level_tab 给点 9 定层并扩展 offsets；它的 L0/L1 槽初始全是 -1。此时 entry_point 还没动。",
+    sym: "offsets.push_back(offsets.back() + cum_nb_neighbors(pt_level + 1))",
+    self: [], target: [], rev: [], selfKV: "levels[9]-1 = 1", targetKV: "反边缓冲：空" },
+  { title: "② 从入口贪心下降",
+    body: "在高于新点的层，用 greedy_update_nearest_impl 从 entry_point 一路走到 L1 的近点；只改 nearest，不写任何槽。",
+    sym: "for (level = max_level; level > pt_level; level--) greedy_update_nearest_impl(...)",
+    self: [], target: [], rev: [], selfKV: "nearest: entry → 点 2", targetKV: "反边缓冲：空" },
+  { title: "③ 搜候选并去重",
+    body: "在 L1 以点 2 为入口跑束搜索，link_targets 装候选，vt.set 防止重复算；efConstruction 控制候选规模。候选里出现 3、5、7 等点。",
+    sym: "search_neighbors_to_add_dispatch<C>(..., link_targets, nearest, d_nearest, level, vt, false)",
+    self: [], target: [], rev: [], selfKV: "候选堆：[3, 5, 7, ...]", targetKV: "vt 已标记访问点" },
+  { title: "④ 多样性剪枝后写正向边",
+    body: "shrink_neighbor_list 按遮蔽判据剔除冗余候选，剩下的写进点 9 的槽。每写一条就记一条 pt_reverse_edges；剩余槽填 -1。",
+    sym: "shrink_neighbor_list_inner<C>(ptdis, link_targets, M); neighbors[i++] = other_id",
+    self: [3, 5, 7], target: [], rev: ["(2,L1)", "(3,L1)", "(5,L1)"], selfKV: "L1 槽：3 5 7 -1", targetKV: "pt_reverse_edges: 3 条" },
+  { title: "⑤ 阶段 B 按目标归并反边",
+    body: "反向边按 dest 分桶，点 2 收到来自 9 的入边，incoming = [9]。阶段 A 的写入顺序不影响结果。",
+    sym: "merge_reverse_links_deterministic(*dis, dest=2, level=1, incoming=[9], ...)",
+    self: [3, 5, 7], target: [9], rev: [], selfKV: "点 9 槽不变", targetKV: "incoming=[9] → 目标槽加入 9" },
+  { title: "⑥ 目标侧再剪枝，抬高入口",
+    body: "merge_reverse_links_impl 把 incoming 与目标现有邻居合并、去重、按距离+id 排序剪枝。若本批有更高层点，此时才抬高 entry_point。",
+    sym: "std::sort(arr, ..., [](a,b){ if (a.first != b.first) return C::cmp(b.first,a.first); return a.second < b.second; })",
+    self: [3, 5, 7], target: [9], rev: [], selfKV: "图已连通", targetKV: "entry_point 延迟抬高（若需要）" }
+];
+var cur = 0;
+function renderSlots(node, vals, hotLast) {
+  node.innerHTML = "";
+  for (var i = 0; i < 4; i++) {
+    var s = document.createElement("div");
+    var v = vals[i];
+    var cls = "slot " + (v == null ? "empty" : "fill") + (hotLast && i === vals.length - 1 ? " hot" : "");
+    s.className = cls;
+    s.textContent = v == null ? "-" : String(v);
+    node.appendChild(s);
+  }
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("selfSlots"), s.self, cur === 3);
+  renderSlots(document.getElementById("targetSlots"), s.target, cur >= 4);
+  document.getElementById("selfKV").innerHTML = "<b>状态：</b>" + s.selfKV;
+  document.getElementById("targetKV").innerHTML = "<b>状态：</b>" + s.targetKV +
+    (s.rev.length ? "<br><b>反边：</b>" + s.rev.join("  ") : "");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

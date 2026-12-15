@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 多样性剪枝判定流程</title>
+<!-- viz: project=faiss feature=hnsw-greedy-insert
+     source: faiss/impl/HNSW.cpp#shrink_neighbor_list
+     source: faiss/impl/HNSW.cpp#pruned_neighbor_size
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#176b55;--bad:#d0604f;--wait:#c99a3a;--node:#eef4f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .box{fill:var(--node);stroke:#b8ccc6;stroke-width:1.3}
+  .box.ok{fill:#d6ecdf;stroke:var(--ok);stroke-width:2}
+  .box.bad{fill:#f6cdbe;stroke:var(--bad);stroke-width:2}
+  .box.active{fill:#fdf3e7;stroke:var(--wait);stroke-width:2.4}
+  .flow{stroke:#9ab8b1;stroke-width:1.4;fill:none}
+  .flow.hot{stroke:var(--wait);stroke-width:2.4}
+  .lbl{font-size:10.5px;fill:#3c5250;font-family:"Segoe UI","Microsoft YaHei",sans-serif}
+  .lbl.small{font-size:9px;fill:#8a9a98}
+  .lbl.yes{fill:var(--ok);font-weight:700}
+  .lbl.no{fill:var(--bad);font-weight:700}
+  .mono{font-family:Consolas,monospace;font-size:9.5px;fill:#5d716e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>邻居超上限时：按「遮蔽」判定，不是按距离硬截</h2>
+<div class="sub">候选 v1 逐个过判定：若已保留的某个 v2 比查询点更靠近 v1，就判 v1 冗余；否则保留。剪枝目标是 max_size 减去 headroom 余量。</div>
+
+<svg id="fc" viewBox="0 0 720 360"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么不是截最近 M 个：</b>最近的点可能挤在同一侧，让图退化成链。遮蔽判据保留空间上更分散的邻居，才可保证任意方向都能进图。<code>keep_max_size_level0</code> 打开时，被判冗余的点会作为 outsiders 补填到上限。
+</div>
+
+<script>
+var BOXES = [
+  { id: "start", x: 300, y: 12, w: 120, h: 34, t: "候选 v1（近→远）" },
+  { id: "check", x: 270, y: 74, w: 180, h: 40, t: "已保留邻居里有 v2" },
+  { id: "shade", x: 270, y: 146, w: 180, h: 40, t: "v2 比 q 更靠近 v1？" },
+  { id: "drop", x: 60, y: 224, w: 150, h: 38, t: "判冗余 → 丢弃" },
+  { id: "keep", x: 380, y: 224, w: 150, h: 38, t: "保留 v1" },
+  { id: "full", x: 380, y: 296, w: 150, h: 34, t: "达到剪枝上限？停" }
+];
+var FLOWS = [
+  { from: "start", to: "check" },
+  { from: "check", to: "shade" },
+  { from: "shade", to: "drop", label: "是", lx: 200, ly: 195, cls: "no" },
+  { from: "shade", to: "keep", label: "否", lx: 495, ly: 195, cls: "yes" },
+  { from: "keep", to: "full" }
+];
+var STEPS = [
+  { title: "① 从最近的候选开始", body: "输入是按距离排序的候选堆，v1 从最近往远走。每处理一个 v1，都要和「已经保留下来的邻居」比较。", sym: "while (input.size() > 0) { v1 = input.top(); input.pop(); }", active: ["start", "check"], flows: [0], boxes: {} },
+  { title: "② 遍历已保留的 v2", body: "对每个已保留的 v2 算对称距离 dist(v1, v2)。注意算的是 v1 与 v2 之间的距离，不是 v1 到查询点的距离。", sym: "float dist_v1_v2 = qdis.symmetric_dis(v2.id, v1.id);", active: ["check", "shade"], flows: [1], boxes: {} },
+  { title: "③ 遮蔽判定：v2 比 q 更近就丢", body: "若 Comp::cmp(dist_v1_q, dist_v1_v2) 成立，说明 v2 挡在 q 与 v1 之间，v1 可被两跳替代，判冗余丢弃。", sym: "if (Comp::cmp(dist_v1_q, dist_v1_v2)) { good = false; break; }", active: ["shade", "drop"], flows: [2], boxes: { drop: "bad" } },
+  { title: "④ 没被遮蔽就保留", body: "所有已保留点都没遮蔽 v1，就把它加进 output。keep_max_size_level0 打开时，被丢的 v1 会进 outsiders 备用。", sym: "if (good) output.push_back(v1); else if (keep_max_size_level0) outsiders.push_back(v1);", active: ["shade", "keep"], flows: [3], boxes: { keep: "ok" } },
+  { title: "⑤ 达到上限就停，余量留给后续插入", body: "保留数达到 max_size = max_size - max_size * clamp(prune_headroom, 0, 0.5) 就返回。默认 headroom=0.2，也就是只填八成，空槽供后续插入使用。", sym: "if (output.size() >= max_size) return;", active: ["keep", "full"], flows: [4], boxes: { full: "ok" } }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("fc");
+var cur = 0;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function boxById(id) { return BOXES.filter(function (b) { return b.id === id; })[0]; }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  var act = {}, hotFlow = {}, done = {};
+  s.active.forEach(function (k) { act[k] = true; });
+  s.flows.forEach(function (i) { hotFlow[i] = true; });
+  Object.keys(s.boxes).forEach(function (k) { done[k] = s.boxes[k]; });
+  FLOWS.forEach(function (f, i) {
+    var a = boxById(f.from), b = boxById(f.to);
+    svg.appendChild(el("path", {
+      d: "M " + (a.x + a.w / 2) + " " + (a.y + a.h) + " L " + (b.x + b.w / 2) + " " + b.y,
+      "class": "flow" + (hotFlow[i] ? " hot" : "")
+    }));
+    if (f.label) svg.appendChild(el("text", { x: f.lx, y: f.ly, "class": "lbl small " + f.cls }, f.label));
+  });
+  BOXES.forEach(function (b) {
+    var cls = "box";
+    if (done[b.id]) cls += " " + done[b.id];
+    else if (act[b.id]) cls += " active";
+    svg.appendChild(el("rect", { x: b.x, y: b.y, width: b.w, height: b.h, rx: 7, "class": cls }));
+    svg.appendChild(el("text", { x: b.x + b.w / 2, y: b.y + b.h / 2 + 3, "class": "lbl", "text-anchor": "middle" }, b.t));
+  });
+  svg.appendChild(el("text", { x: 30, y: 352, "class": "mono" }, "Comp::cmp(d_v1_q, d_v1_v2)  ——  距离模式 CMax：越小越近；相似度模式 CMin 自动翻转方向"));
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { boxes: BOXES, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

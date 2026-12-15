@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有序写入里四条工作线的时间重叠</title>
+<!-- viz: project=chroma feature=ordered-blockfile-writer
+     source: rust/blockstore/src/arrow/ordered_blockfile_writer.rs#advance_current_delta_and_get_inner
+     kind: timeline-gantt -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--t4:#6fb69a;--wait:#eef4f2;
+--lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.grid{stroke:var(--grid);stroke-width:1}
+.lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+.task{stroke:#8fbfa8;stroke-width:1}
+.task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+.task.t3{fill:var(--t3)}.task.t4{fill:var(--t4)}
+.task.wait{fill:var(--wait);stroke-dasharray:3 2}
+.task.lock{fill:var(--lock);stroke:#d0604f}
+.task.hot{stroke:var(--hot);stroke-width:2.4}
+.task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+.axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+border-radius:5px;padding:4px 7px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次有序批量写入里四条工作线的重叠</h2>
+<div class="sub">writer 自身串行执行，但 block manager 的分裂提交、fork 拉取与 reader 的读取可与它重叠；点「下一步」看每段的依赖。</div>
+<svg id="gantt" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>橙色块</b>是抢 <code>Inner</code> 单锁的串行段——writer 的每次 set 都必须独占推进三段状态。reader 不拿这把锁，它靠「fork 先于 replace、add_block 先于 commit」的 write-ahead 顺序看到一致快照。</div>
+<script>
+var LANES=[
+ {name:"Inner Mutex",tasks:[
+  {s:0,e:3,label:"set k05",cls:"lock"},
+  {s:3,e:6,label:"set k12",cls:"lock"},
+  {s:8,e:11,label:"split",cls:"lock"},
+  {s:13,e:16,label:"commit",cls:"lock"}]},
+ {name:"delta.copy",tasks:[
+  {s:1,e:3,label:"copy_up_to k05",cls:"t1"},
+  {s:4,e:6,label:"copy_up_to k12",cls:"t1"},
+  {s:8,e:10,label:"copy_to_end",cls:"t2"}]},
+ {name:"block mgr",tasks:[
+  {s:3,e:4,label:"fork B1",cls:"t3"},
+  {s:6,e:8,label:"fork B2",cls:"t3"},
+  {s:10,e:13,label:"commit splits",cls:"t4"}]},
+ {name:"reader",tasks:[
+  {s:2,e:5,label:"get(B1')",cls:"wait"},
+  {s:7,e:9,label:"get(B2')",cls:"wait"}]}
+];
+var STEPS=[
+ {title:"① set 串行：三段状态必须整体原子推进",
+  body:"remaining_block_stack、current_block_delta、completed_blocks 由一把 tokio::Mutex 保护。每次 set 先 advance（可能换块），再 delta.add，必要时分裂——全程独占，避免两个写入同时 pop 同一个块。",
+  sym:"let mut inner = self.inner.lock().await",
+  hot:{0:[0,1,2,3],1:[],2:[],3:[]}},
+ {title:"② writer 推进期间，reader 可并行取块",
+  body:"fork 先把新 delta 放进 BlockManager 缓存，再 replace_block 让索引指向它。reader 在 2–5 与 7–9 两段取块时不会撞见「索引指向尚不存在的块」——write-ahead 顺序本身就是同步协议。",
+  sym:"fork(...) → sparse_index.replace_block(old,new)",
+  hot:{0:[],1:[],2:[0,1],3:[0,1]}},
+ {title:"③ 分裂提交与 fork 拉取可与后续 set 重叠",
+  body:"block manager 在 10–13 提交分裂出的块，而 writer 的锁在 11 已释放；copy_to_end 与 commit splits 是不同工作线。只有最后 commit 需要再拿锁封尾。",
+  sym:"complete_current_delta → add_block → block_manager.commit",
+  hot:{0:[3],1:[2],2:[2],3:[]}}
+];
+var X0=130,DX=17,Y0=42,LH=48,TOTAL=16;
+var svg=document.getElementById("gantt");
+var NS="http://www.w3.org/2000/svg";
+var cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var H=Y0+LANES.length*LH+30;
+ svg.setAttribute("viewBox","0 0 720 "+H);
+ for(var t=0;t<=TOTAL;t+=4){
+  var x=X0+t*DX;
+  svg.appendChild(el("line",{x1:x,y1:Y0-12,x2:x,y2:H-22,"class":"grid"}));
+  svg.appendChild(el("text",{x:x,y:Y0-18,"class":"axis-lab","text-anchor":"middle"},String(t)));
+ }
+ LANES.forEach(function(lane,li){
+  var y=Y0+li*LH;
+  svg.appendChild(el("text",{x:8,y:y+18,"class":"lane-lab"},lane.name));
+  lane.tasks.forEach(function(task,ti){
+   var hot=STEPS[cur].hot[li]&&STEPS[cur].hot[li].indexOf(ti)>=0;
+   var x=X0+task.s*DX,w=(task.e-task.s)*DX;
+   svg.appendChild(el("rect",{x:x,y:y+4,width:w,height:26,rx:4,
+    "class":"task "+task.cls+(hot?" hot":"")}));
+   svg.appendChild(el("text",{x:x+w/2,y:y+21,"class":"task-lab","text-anchor":"middle"},task.label));
+  });
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+
+  '<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

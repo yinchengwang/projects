@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Arrow 按前缀取数的跨组件时序</title>
+<!-- viz: project=chroma feature=arrow-blockfile
+     source: rust/blockstore/src/arrow/blockfile.rs#get_prefix
+     kind: sequence-diagram -->
+<style>
+:root{
+--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#176b55;--back:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+.actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+.actor text{font-size:11px;fill:#173d37;font-weight:600}
+.actor.dim{opacity:.34}
+.msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+.msg.back{stroke:var(--back);stroke-dasharray:5 3;marker-end:url(#arrow-back)}
+.msg.hot{stroke:var(--hot);stroke-width:2.4}
+.msg-lab{font-size:10px;fill:#456863}
+.msg-lab.back{fill:var(--back)}
+.num{font-size:9px;fill:#fff}
+.num-bg{fill:#7b8f8b}
+.num-bg.hot{fill:var(--hot)}
+.focus-band{fill:rgba(23,107,85,.055)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次按前缀取数的跨组件往返</h2>
+<div class="sub">从 Reader 发起 get_prefix，到 SparseIndex 定位块，再到 BlockManager 与对象存储；虚线是返回，点「下一步」逐段推进。</div>
+<svg id="seq" viewBox="0 0 760 420">
+<defs>
+ <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+  <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+ </marker>
+ <marker id="arrow-back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+  <path d="M0,0 L8,4 L0,8 z" fill="#d0604f"/>
+ </marker>
+</defs>
+</svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>实线向右 = 请求/调用，虚线向左 = 返回。</b>只有块缓存未命中时才走到最右侧的对象存储；前缀切片在 async 上下文里当场抽出，避免块引用过期。</div>
+<script>
+var ACTORS=[
+ {id:"caller",label:"查询算子"},
+ {id:"reader",label:"ArrowBlockfileReader"},
+ {id:"idx",label:"RootReader/SparseIndex"},
+ {id:"mgr",label:"BlockManager"},
+ {id:"s3",label:"对象存储"}
+];
+var MSGS=[
+ {from:"caller",to:"reader",label:"get_prefix(prefix)",kind:"fwd",step:0},
+ {from:"reader",to:"idx",label:"get_block_ids_range(prefix..=prefix,..)",kind:"fwd",step:1},
+ {from:"idx",to:"reader",label:"块 ID 列表",kind:"back",step:1},
+ {from:"reader",to:"mgr",label:"get_block(id, P0)",kind:"fwd",step:2},
+ {from:"mgr",to:"s3",label:"storage.fetch(block/{uuid})",kind:"fwd",step:2},
+ {from:"s3",to:"mgr",label:"Arrow IPC 字节",kind:"back",step:3},
+ {from:"mgr",to:"reader",label:"Block（写本地表+缓存）",kind:"back",step:3},
+ {from:"reader",to:"reader",label:"block.get_prefix：prefix/key 列二分，命中行解码 value",kind:"self",step:4},
+ {from:"reader",to:"caller",label:"flatten 后的 (key,value) 迭代器",kind:"back",step:4}
+];
+var STEPS=[
+ {title:"① 查询算子发起前缀扫描",body:"上层拿到 BlockfileReader 后按前缀取数；get_prefix 是「一次定位多个块」的入口，不逐条调 get。",sym:"reader.get_prefix(prefix).await"},
+ {title:"② 稀疏索引收窄块集",body:"get_block_ids_range(prefix..=prefix, ..) 在 forward 有序映射里找出覆盖该前缀的块 ID；空列表直接返回空迭代器。",sym:"sparse_index.get_block_ids_range(prefix..=prefix, ..)"},
+ {title:"③ 本地未命中才下沉取块",body:"对每个块并发 get_block：先查 loaded_blocks 读锁，未命中经 BlockManager.get 查持久化缓存，再未命中才 storage.fetch 从 S3 拉 Arrow IPC 字节，并发度受 max_concurrent_block_loads 限制。",sym:"futures::stream::iter(...).buffered(max_concurrent_block_loads)"},
+ {title:"④ 反序列化并写回两层缓存",body:"Block::from_bytes_owned 把字节还原成 RecordBatch；block_cache.insert 同时写内存与磁盘，get_block 再把 Box<Block> 插入读者本地表。后续查询零网络。",sym:"Block::from_bytes_owned(vec, id)"},
+ {title:"⑤ 块内按列扫描，只解码命中行",body:"get_prefix 在 prefix 列二分出该段起止，对 key 列 get_range 取整段，只有命中位置才 V::get 解码 value；各块结果 flatten 成一个迭代器返回。",sym:"block.get_prefix::<K,V>(prefix)"}
+];
+var X0=80,DX=150,TOP=16,ACTOR_H=34,Y0=76,DY=46;
+var svg=document.getElementById("seq");
+var NS="http://www.w3.org/2000/svg";
+var cur=0;
+function el(tag,attrs,text){
+ var e=document.createElementNS(NS,tag);
+ for(var k in attrs)e.setAttribute(k,attrs[k]);
+ if(text!=null)e.textContent=text;
+ return e;
+}
+function actorX(i){return X0+i*DX;}
+function render(){
+ var defs=svg.querySelector("defs");
+ while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+ var H=Y0+MSGS.length*DY+44;
+ svg.setAttribute("viewBox","0 0 760 "+H);
+ var rows=MSGS.map(function(m,i){return {m:m,y:Y0+i*DY,i:i};})
+               .filter(function(r){return r.m.step===cur;});
+ rows.forEach(function(r){svg.appendChild(el("rect",{x:26,y:r.y-22,width:708,height:40,"class":"focus-band"}));});
+ ACTORS.forEach(function(a,i){
+  var x=actorX(i);
+  svg.appendChild(el("line",{x1:x,y1:TOP+ACTOR_H,x2:x,y2:H-20,"class":"life"}));
+ });
+ ACTORS.forEach(function(a,i){
+  var x=actorX(i),w=118;
+  var involved=rows.some(function(r){return r.m.from===a.id||r.m.to===a.id;});
+  var g=el("g",{"class":"actor"+(rows.length&&!involved?" dim":"")});
+  g.appendChild(el("rect",{x:x-w/2,y:TOP,width:w,height:ACTOR_H}));
+  g.appendChild(el("text",{x:x,y:TOP+22,"text-anchor":"middle"},a.label));
+  svg.appendChild(g);
+ });
+ MSGS.forEach(function(m,i){
+  var y=Y0+i*DY;
+  var ia=ACTORS.findIndex(function(a){return a.id===m.from;});
+  var ib=ACTORS.findIndex(function(a){return a.id===m.to;});
+  var hot=m.step===cur;
+  if(m.kind==="self"){
+   var x=actorX(ia);
+   svg.appendChild(el("path",{d:"M"+x+","+(y-12)+" h44 v22 h-44","class":"msg"+(hot?" hot":"")}));
+   svg.appendChild(el("text",{x:x+52,y:y+2,"class":"msg-lab"},m.label));
+  }else{
+   var xa=actorX(ia),xb=actorX(ib);
+   var back=m.kind==="back";
+   var cls="msg"+(back?" back":"")+(hot?" hot":"");
+   svg.appendChild(el("line",{x1:xa,y1:y,x2:xb,y2:y,"class":cls}));
+   var mid=(xa+xb)/2;
+   svg.appendChild(el("text",{x:mid,y:y-6,"text-anchor":"middle","class":"msg-lab"+(back?" back":"")},m.label));
+  }
+  var dotX=m.kind==="back"?actorX(ib)+22:actorX(ia)+22;
+  var g2=el("g",{});
+  g2.appendChild(el("circle",{cx:dotX,cy:y,r:8,"class":"num-bg"+(hot?" hot":"")}));
+  g2.appendChild(el("text",{x:dotX,y:y+3.5,"text-anchor":"middle","class":"num"},String(i+1)));
+  svg.appendChild(g2);
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+
+  '<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

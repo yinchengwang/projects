@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有序写入的判定矩阵</title>
+<!-- viz: project=chroma feature=ordered-blockfile-writer
+     source: rust/blockstore/src/arrow/ordered_blockfile_writer.rs#advance_current_delta_and_get_inner
+     kind: matrix-grid -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;--hot:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.grid-wrap{overflow-x:auto}
+table{border-collapse:collapse;font-size:10px}
+th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+font-weight:600;color:#3c5250;white-space:nowrap}
+th.rowh{text-align:right;padding-right:8px}
+td{border:1px solid var(--line);height:28px;padding:3px 6px;text-align:center;
+font:9.5px/1.3 Consolas,monospace;color:#8a9a98}
+td.ok{background:var(--ok);color:#14513f}
+td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+th.col-hot{color:var(--hot)}
+.legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:4px}
+.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+.sw.ok{background:var(--ok);border-color:var(--okline)}
+.sw.conflict{background:var(--conflict);border-color:var(--confline)}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+background:var(--paper);padding:10px 12px;min-height:66px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>有序写入路径的判定矩阵</h2>
+<div class="sub">每一格是一次条件组合判定：行是写入情形，列是 writer 采取的动作。点「下一步」逐行看判定依据。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+<span><i class="sw ok"></i>命中（走这条捷径）</span>
+<span><i class="sw conflict"></i>换块/封存（状态发生推进）</span>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>end key 是开区间上界</b>：<code>(prefix,key) &lt; end_key</code> 留在当前块，<code>&gt;=</code> 才换块；end key 为 <code>None</code> 的开放块接收任意更大的键。栈按结束键升序，所以换块只靠 <code>pop_front</code>。</div>
+<script>
+var COLS=["留在当前块","弹出栈并 swap","complete+commit","panic / 断言"];
+var ROWS=[
+ ["当前 end=Some(k10)，写入 k05 < k10",[1,0,0,0],
+  "advance 第一条捷径：键小于结束键，直接返回锁守卫，什么也不做。",
+  "if prefix < end.prefix || (== && key < end.key) { return Ok(inner); }"],
+ ["当前 end=None（开放块），写入任意键",[1,0,0,0],
+  "第二条捷径：开放块没有上界，直接返回。新建 blockfile 的第一个块就是开放块。",
+  "None => return Ok(inner)  // open-ended delta"],
+ ["当前 end=Some(k10)，写入 k12 >= k10",[0,1,1,0],
+  "越界：从栈 pop_front 取出下一块并 swap；swap 内部先 complete_current_delta 封存旧 delta。",
+  "swap_current_delta(&mut inner, &block_id, end_key).await?"],
+ ["栈空仍需要换块 / debug 下键倒退",[0,0,0,1],
+  "栈空触发 \"Invariant violated: no blocks left in the stack\"；debug 构建下 last_added_key 倒退触发 panic。",
+  "panic!(\"Invariant violated: no blocks left in the stack.\")"]
+];
+var STEPS=[
+ {title:"① 未越界：两条捷径直接返回",body:ROWS[0][2]+" "+ROWS[1][2],sym:ROWS[0][3],row:[0,1]},
+ {title:"② 越界：弹出下一块并 swap",body:ROWS[2][2],sym:ROWS[2][3],row:[2]},
+ {title:"③ swap 内部先封存旧 delta",body:"swap_current_delta 的三步：complete_current_delta（copy_to_end + split + commit）→ fork 目标块 → replace_block。先 fork 后 replace，避免索引指向尚不可用的块。",sym:"complete_current_delta → fork → sparse_index.replace_block",row:[2]},
+ {title:"④ 两条守护：栈空 panic 与 debug 顺序断言",body:ROWS[3][2],sym:ROWS[3][3],row:[3]}
+];
+var cur=0;
+function render(){
+ var html="<tr><th>写入情形</th>"+COLS.map(function(c,i){return '<th class="'+(STEPS[cur].row.indexOf(i)>=0?'col-hot':'')+'">'+c+"</th>";}).join("")+"</tr>";
+ ROWS.forEach(function(r,i){
+  html+='<tr class="'+(STEPS[cur].row.indexOf(i)>=0?'row-hot':'')+'"><th class="rowh">'+(i+1)+". "+r[0]+"</th>";
+  r[1].forEach(function(v,j){
+   var hot=STEPS[cur].row.indexOf(i)>=0&&STEPS[cur].row.indexOf(j)>=0;
+   html+='<td class="'+(v?"ok":"")+(hot?" cell-hot":"")+'">'+(v?"●":"·")+"</td>";
+  });
+  html+="</tr>";
+ });
+ document.getElementById("grid").innerHTML=html;
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym" style="margin-top:6px;font-size:10px;color:#728182;font-family:Consolas,monospace;background:#fff;border:1px solid #e0e9e7;border-radius:5px;padding:4px 7px;display:inline-block">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

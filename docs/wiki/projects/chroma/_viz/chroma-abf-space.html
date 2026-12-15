@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>列扫描与逐行读取的字节占用对比</title>
+<!-- viz: project=chroma feature=arrow-blockfile
+     source: rust/blockstore/src/arrow/block/types.rs#get_range
+     kind: space-scale -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-size:11.5px}
+.toolbar label{color:var(--muted)}
+select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+button:hover,select:hover{border-color:#bfe4d7}
+.bars{display:flex;flex-direction:column;gap:12px}
+.bar-row{display:flex;align-items:center;gap:10px}
+.bar-row .lbl{width:118px;font-size:11px;font-weight:600;color:#2c4a44}
+.track{position:relative;flex:1;height:46px;border:1px solid #c9dcd6;border-radius:8px;
+background:var(--paper);display:flex;overflow:hidden}
+.seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+font-size:9.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;
+white-space:nowrap;text-align:center;transition:width .2s ease}
+.seg:last-child{border-right:0}
+.seg.prefix{background:#cfe8de}.seg.key{background:#8fc9b6}
+.seg.value{background:#f2c9a8}.seg.hit{background:#e79a72;font-weight:700}
+.seg.touch{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-top:14px}
+.stat{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.stat b{display:block;font-size:14px;color:#14705a}
+.stat.warn b{color:#a9762f}
+.stat span{font-size:10.5px;color:var(--muted)}
+.legend{display:flex;gap:13px;margin-top:13px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:5px}
+.sw{width:12px;height:12px;border-radius:3px;border:1px solid #c9dcd6}
+.sw.prefix{background:#cfe8de}.sw.key{background:#8fc9b6}.sw.value{background:#f2c9a8}
+.sw.hit{background:#e79a72}
+.note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.65}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>列扫描 vs 逐行读取：同样记录数，碰到的字节差多少</h2>
+<div class="sub">调记录数与命中比例。value 按 3 KB 向量估算；列扫描只顺序读 prefix/key 列，value 列只在命中行解码。</div>
+<div class="toolbar">
+ <label for="n">记录数 N</label>
+ <select id="n"><option value="100">100</option><option value="1000" selected>1000</option><option value="10000">10000</option></select>
+ <label for="hit">命中比例</label>
+ <select id="hit"><option value="0.01">1%</option><option value="0.05" selected>5%</option><option value="0.2">20%</option></select>
+ <button type="button" id="next">下一档规模</button>
+</div>
+<div class="bars" id="bars"></div>
+<div class="stats" id="stats"></div>
+<div class="legend">
+ <span><i class="sw prefix"></i>prefix 列 8 B/行</span>
+ <span><i class="sw key"></i>key 列 4 B/行</span>
+ <span><i class="sw value"></i>未命中的 value（不解码）</span>
+ <span><i class="sw hit"></i>命中行的 value（真正解码）</span>
+</div>
+<div class="note"><b>为什么省</b>：块内按 prefix/key 二分，value 列不参与比较；只有命中的 M 行才 <code>V::get</code> 解码。逐行读则每行都要把整行字节过一遍。</div>
+<script>
+var NSIZES=[100,1000,10000],NHIT=[0.01,0.05,0.2];
+var PREFIX=8,KEY=4,VALUE=3072;
+var ni=1,hi=1;
+function fmt(b){if(b>=1048576)return (b/1048576).toFixed(2)+" MB";if(b>=1024)return (b/1024).toFixed(1)+" KB";return b+" B";}
+function seg(cls,w,label){return '<div class="seg '+cls+'" style="width:'+w+'%">'+label+"</div>";}
+function render(){
+ var N=NSIZES[ni],hit=NHIT[hi],M=Math.max(1,Math.round(N*hit));
+ var rowBytes=N*(PREFIX+KEY+VALUE);
+ var colScan=N*(PREFIX+KEY)+M*VALUE;
+ var saved=(1-colScan/rowBytes)*100;
+ document.getElementById("bars").innerHTML=
+  '<div class="bar-row"><span class="lbl">逐行读取</span><div class="track">'+
+   seg("prefix",PREFIX/(PREFIX+KEY+VALUE)*100,"prefix")+
+   seg("key",KEY/(PREFIX+KEY+VALUE)*100,"key")+
+   seg("value",VALUE/(PREFIX+KEY+VALUE)*100,"value × "+N)+"</div></div>"+
+  '<div class="bar-row"><span class="lbl">列扫描</span><div class="track">'+
+   seg("prefix",PREFIX/(PREFIX+KEY+VALUE)*100,"prefix")+
+   seg("key",KEY/(PREFIX+KEY+VALUE)*100,"key")+
+   seg("hit",M*VALUE/rowBytes*100,"命中 value × "+M)+
+   seg("touch",(N-M)*VALUE/rowBytes*100,"跳过")+"</div></div>";
+ document.getElementById("stats").innerHTML=
+  '<div class="stat"><b>'+fmt(rowBytes)+"</b><span>逐行读取触及字节</span></div>"+
+  '<div class="stat"><b>'+fmt(colScan)+"</b><span>列扫描实际字节</span></div>"+
+  '<div class="stat warn"><b>'+saved.toFixed(1)+"%</b><span>省下的解码与访存</span></div>"+
+  '<div class="stat"><b>'+M+" / "+N+"</b><span>命中 M / 记录 N</span></div>";
+}
+document.getElementById("next").addEventListener("click",function(){ni=(ni+1)%NSIZES.length;hi=(hi+1)%NHIT.length;render();});
+render();
+window.__viz={set:function(i,j){ni=Math.max(0,Math.min(NSIZES.length-1,i));hi=Math.max(0,Math.min(NHIT.length-1,j));render();},get:function(){return [ni,hi];}};
+</script>
+</body>
+</html>

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OrderedBlockfileWriter 逐步状态变化</title>
+<!-- viz: project=chroma feature=ordered-blockfile-writer
+     source: rust/blockstore/src/arrow/ordered_blockfile_writer.rs#set
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.field{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--paper);min-height:88px}
+.field .nm{font-size:11px;font-weight:700;color:#123f39;font-family:Consolas,monospace}
+.field .items{margin-top:5px;font-size:10px;color:#5d716e;line-height:1.7}
+.field .items span{display:inline-block;background:#fff;border:1px solid var(--line);
+border-radius:4px;padding:1px 5px;margin:1px 2px 1px 0}
+.field.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+.field.hot .nm{color:#8a3a28}
+.controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+padding:12px 14px;min-height:96px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+.explain .body{font-size:12px;line-height:1.75}
+.explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+.dots{display:flex;gap:4px;margin-top:12px}
+.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+.dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+.note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>OrderedBlockfileWriter 的逐步状态变化</h2>
+<div class="sub">设已有块 B1 覆盖 [Start,k10)、B2 覆盖 [k10,None)。每步只改一个字段，橙色标出本步动的那一段。</div>
+<div class="grid" id="grid"></div>
+<div class="controls">
+<button type="button" id="prev">← 上一步</button>
+<button type="button" class="primary" id="next">下一步 →</button>
+<button type="button" id="auto">自动播放</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>end key 是排他上界</b>：待写键 ≥ end key 才换块。栈按结束键升序，写入也是升序，所以换块只靠 <code>pop_front</code>，不做二分查找。</div>
+<script>
+var STEPS=[
+ {title:"起点：栈已装好两段，当前 delta 为空",
+  body:"from_root 用 zip_longest 把 sparse index 的 delimiter 配对，得到按结束键升序的块栈；current_block_delta 为 None，第一次写入才会 fork。",
+  sym:"from_root(...)  // remaining_block_stack=[(B1,Some(k10)),(B2,None)]",
+  stack:["(B1, k10)","(B2, open)"],cur:"None",done:"[]",hot:"stack"},
+ {title:"set(k05)：弹出 B1，fork 成当前 delta",
+  body:"键 k05 < k10，落在 B1 范围内。pop_front 弹出 (B1,Some(k10))，swap_current_delta 先 fork(B1) 再 replace_block，current 变成 B1' 的 delta。",
+  sym:"swap_current_delta(&B1, Some(k10))  // fork → replace_block",
+  stack:["(B2, open)"],cur:"B1' delta (end k10)",done:"[]",hot:"cur"},
+ {title:"delta.add(k05)：游标复制旧行再追加新值",
+  body:"copy_up_to 把 B1 里 key < k05 的旧行复制进 builder，游标停在 k05 之后；add 随后追加新值。builder 内顺序天然升序。",
+  sym:"OrderedBlockDelta::add  // copy_up_to → V::add",
+  stack:["(B2, open)"],cur:"B1' delta (end k10)",done:"[]",hot:"cur"},
+ {title:"set(k12)：越界，封存 B1' 并换到 B2",
+  body:"k12 ≥ k10 触发换块。complete_current_delta 把 B1' 的 old_block 剩余行 copy_to_end 后 commit 进 completed_blocks；再 fork(B2)、replace_block。",
+  sym:"advance_current_delta_and_get_inner  // k12 >= k10 → swap",
+  stack:["(空)"],cur:"B2' delta (end open)",done:"[B1']",hot:"done"},
+ {title:"写入使 delta 超限：split_off_half 切半",
+  body:"builder 大小超过 max_block_size_bytes 时取当前 delta，split_off_half 按中点切开；后半段继承 old_block 与游标继续写，前半段用 min_key() 登记进稀疏索引并 commit。",
+  sym:"split_off_half() + sparse_index.add_block(min_key, id)",
+  stack:["(空)"],cur:"B2'' delta (end open)",done:"[B1', B2-half]",hot:"cur"},
+ {title:"commit：封尾、回填计数、交给 flusher",
+  body:"complete_current_delta 把最后一段 copy_to_end；每个非空块 set_count 回填条目数，空块 remove_block；count 求和后构造 ArrowBlockfileFlusher。",
+  sym:"commit() → set_count + apply_migrations_to_blockfile",
+  stack:["(空)"],cur:"None（take 后封存）",done:"[B1', B2-half, B2'']",hot:"done"}
+];
+var cur=0,timer=null;
+var FIELDS=[
+ {key:"stack",nm:"remaining_block_stack"},
+ {key:"cur",nm:"current_block_delta"},
+ {key:"done",nm:"completed_blocks"}
+];
+function render(){
+ document.getElementById("grid").innerHTML=FIELDS.map(function(f){
+  var items=STEPS[cur][f.key].map(function(x){return "<span>"+x+"</span>";}).join("");
+  return '<div class="field '+(STEPS[cur].hot===f.key?"hot":"")+'">'+
+   '<div class="nm">'+f.nm+"</div><div class=\"items\">"+items+"</div></div>";
+ }).join("");
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+
+  '<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+ document.getElementById("dots").innerHTML=STEPS.map(function(_,i){
+  return '<div class="dot '+(i<cur?"done":i===cur?"cur":"")+'" data-i="'+i+'"></div>';
+ }).join("");
+ Array.prototype.forEach.call(document.querySelectorAll(".dot"),function(d){
+  d.addEventListener("click",function(){cur=parseInt(d.dataset.i,10);render();});
+ });
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}}
+document.getElementById("prev").addEventListener("click",function(){stop();if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){stop();if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stop();cur=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+ if(timer){stop();return;}
+ timer=setInterval(function(){if(cur<STEPS.length-1){cur++;render();}else{stop();}},900);
+});
+render();
+window.__viz={steps:STEPS,set:function(i){stop();cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

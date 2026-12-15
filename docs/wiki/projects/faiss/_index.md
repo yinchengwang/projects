@@ -98,6 +98,10 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f26-hnsw-layered-graph.md`](f26-hnsw-layered-graph.md) —— HNSW 分层图：随机层数、各层独立邻居副本、扁平数组布局与从顶层入口逐层贪心下降的第零层束搜索
 
+- **v2 新增**：[`f27-hnsw-greedy-insert.md`](f27-hnsw-greedy-insert.md) —— HNSW 增量建图：贪心搜候选、按遮蔽判据多样性剪枝、正向边与反向边两阶段无锁归并
+
+- **v2 新增**：[`f28-ef-search-width.md`](f28-ef-search-width.md) —— efConstruction 与 efSearch 两道预算旋钮：建图候选宽度固化图质量、查询候选宽度可每次覆盖，召回换延迟的拐点诊断
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

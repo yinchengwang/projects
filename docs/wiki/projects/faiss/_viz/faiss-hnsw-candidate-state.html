@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 建图的候选堆与访问表状态</title>
+<!-- viz: project=faiss feature=hnsw-greedy-insert
+     source: faiss/impl/HNSW.cpp#search_neighbors_to_add_fixVT
+     source: faiss/impl/VisitedTable.h#VisitedTableVector
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:52px;height:42px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"worst";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot);letter-spacing:.5px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .visited{display:flex;gap:3px;flex-wrap:wrap}
+  .vcell{width:22px;height:22px;border:1px solid var(--slotline);border-radius:3px;
+         font:9px/20px Consolas,monospace;text-align:center;background:#f8faf9;color:#b9c6c2}
+  .vcell.set{background:var(--used);color:#14513f;font-weight:700}
+  .vcell.hot{background:#f8e3dd;border-color:var(--hot);color:#8a3a2e}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>建图搜索的局部状态：候选堆 + 访问表</h2>
+<div class="sub">一次插入在层内的搜索前沿：link_targets 只留 efConstruction 个候选（堆顶是最差），vt 防止同一节点被重复算距离。</div>
+
+<div class="panel">
+  <div class="hd"><b>link_targets</b><span>NodeDistCloserT 优先队列 · 容量 efConstruction=4</span></div>
+  <div class="slots" id="cand"></div>
+  <div class="meter" id="candMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>VisitedTableVector</b><span>版本化字节数组 · visited[no] == visno 表示已访问</span></div>
+  <div class="visited" id="visited"></div>
+  <div class="meter" id="visMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>搜索边界：</b>候选堆容量由 <code>efConstruction</code> 定，访问表由 <code>vt.set</code> 去重。两者一起决定「一次插入最多扩展多少前沿」——调大 efConstruction 搜得更全但建图更慢。
+</div>
+
+<script>
+var STEPS = [
+  { title: "① 入口点入堆、打访问标记",
+    body: "候选堆只有入口点 2（距离 0.62），访问表把 2 标记为已访问。此时结果队列 results 也只有它一个。",
+    sym: "results.emplace(d_entry_point, entry_point); vt.set(entry_point);",
+    cand: [{ id: 2, d: 0.62 }], vis: [2], hotCand: [0], hotVis: [2] },
+  { title: "② 扩展邻居 3 与 5",
+    body: "从堆顶取点 2，遍历它的 L1 邻居。点 3 距离 0.41、点 5 距离 0.78：都进候选堆，但只有比 results.top() 更近的 3 进结果队列。两者都被 vt.set 标记。",
+    sym: "if (results.size() < efConstruction || C::cmp(results.top().d, dis)) results.emplace(dis, nodeId);",
+    cand: [{ id: 5, d: 0.78 }, { id: 2, d: 0.62 }, { id: 3, d: 0.41 }], vis: [2, 3, 5], hotCand: [0, 1, 2], hotVis: [3, 5] },
+  { title: "③ 遇到已访问的点就跳过",
+    body: "点 3 的邻居里有 5，但 vt.set(5) 返回 false（已经访问过），整条跳过，距离都不算。这是建图搜索最重要的省算手段。",
+    sym: "if (!vt.set(nodeId)) continue;",
+    cand: [{ id: 5, d: 0.78 }, { id: 2, d: 0.62 }, { id: 3, d: 0.41 }], vis: [2, 3, 5], hotCand: [], hotVis: [5] },
+  { title: "④ 堆满后只留更近的候选",
+    body: "候选堆达到 efConstruction=4，堆顶是最差的 7（0.88）。新点若不如堆顶近就直接丢弃；更近则弹掉堆顶换进来。结果队列同理只保留 ef 个最近点。",
+    sym: "if (results.size() > efConstruction) results.pop();",
+    cand: [{ id: 7, d: 0.88 }, { id: 5, d: 0.78 }, { id: 2, d: 0.62 }, { id: 3, d: 0.41 }], vis: [2, 3, 5, 7], hotCand: [0], hotVis: [7] }
+];
+var ALL_NODES = [0,1,2,3,4,5,6,7,8,9];
+var cur = 0;
+function renderSlots(el, items, cap, hot, meterEl) {
+  var html = "";
+  for (var i = 0; i < cap; i++) {
+    var it = items[i];
+    var cls = "slot" + (it ? " used" : " empty") + (it && i === 0 ? " top" : "") + (hot.indexOf(i) >= 0 ? " hot" : "");
+    html += '<div class="' + cls + '">' + (it ? '<span class="id">' + it.id + '</span><span>' + it.d.toFixed(2) + "</span>" : "<span>空</span>") + "</div>";
+  }
+  el.innerHTML = html;
+  meterEl.textContent = "占用 " + items.length + " / " + cap + " · 堆顶（最差）= " + (items.length ? items[0].d.toFixed(2) : "—");
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("cand"), s.cand, 4, s.hotCand, document.getElementById("candMeter"));
+  document.getElementById("visited").innerHTML = ALL_NODES.map(function (n) {
+    var cls = "vcell" + (s.vis.indexOf(n) >= 0 ? " set" : "") + (s.hotVis.indexOf(n) >= 0 ? " hot" : "");
+    return '<div class="' + cls + '">' + n + "</div>";
+  }).join("");
+  document.getElementById("visMeter").textContent = "已访问 " + s.vis.length + " 个点 · 红框为本步新标记";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

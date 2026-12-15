@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BlockfileProvider 统一调用前后对比</title>
+<!-- viz: project=chroma feature=blockfile-provider
+     source: rust/blockstore/src/provider.rs#read
+     kind: state-diff -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+--cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+--add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:720px){.pair{grid-template-columns:1fr}}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+.panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+.panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+.bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;
+overflow:hidden;background:#fff}
+.byte{width:26px;height:30px;display:flex;align-items:center;justify-content:center;
+font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative}
+.byte:last-child{border-right:0}
+.byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28;font-weight:700}
+.byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42;font-weight:700}
+.byte.del{background:var(--del);color:#8f9f9b}
+.byte .off{position:absolute;top:-1px;left:1px;font-size:7px;color:#a8b6b3}
+.legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:4px}
+.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+.sw.chg{background:var(--chg);border-color:var(--chg-line)}
+.sw.add{background:var(--add);border-color:var(--add-line)}
+.sw.del{background:var(--del);border-color:var(--del-line)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+padding:11px 13px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>统一调用在两种部署下的逐字节差异</h2>
+<div class="sub">左侧是调用方写给 provider 的代码，右侧是 provider 内部实际执行的分支。点「下一步」切换 read / write / prefetch / close 四种操作。</div>
+<div class="pair">
+ <div class="panel"><h3>调用方看到的（统一）</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+ <div class="panel"><h3>provider 内部（分派后）</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend">
+ <span><i class="sw"></i>调用形状相同</span>
+ <span><i class="sw chg"></i>分支改写</span>
+ <span><i class="sw add"></i>仅 Arrow 有</span>
+ <span><i class="sw del"></i>Memory 不支持</span>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>统一的严格说是调用形状与返回类型</b>，不是能力集合：<code>prefetch</code> 在 Memory 变体上是 <code>unimplemented!()</code>；<code>storage()</code> 在 Memory 侧返回 <code>None</code>。</div>
+<script>
+var STEPS=[
+ {title:"read：同一签名，两种取 reader 的路",
+  body:"调用方只写 provider.read(options).await 并拿到 BlockfileReader 枚举。Memory 分支从 StorageManager 按 UUID 直接开 reader；Arrow 分支先经 root_manager 取 root（缓存未命中则读 S3），再构造 ArrowBlockfileReader。",
+  stat:"match self { HashMap(p) => p.read(id), Arrow(p) => p.read(options).await }",
+  before:[["B","l","o","c","k","f","i","l","e","R","e","a","d","e","r"],[]],
+  after:[["M","e","m","o","r","y","R","e","a","d","e","r"],["root→ArrowReader"]]},
+ {title:"write：ordering 决定四种 writer 路径",
+  body:"调用方只传 BlockfileWriterOptions。Arrow 分支按 fork_from 与 mutation_ordering 四选一（有序/无序 × fork/新建）；Memory 分支只支持 unordered 且不允许 fork，其他组合 unimplemented!()。",
+  stat:"ArrowOrdered / ArrowUnordered × from_root / new",
+  before:[["B","l","o","c","k","f","i","l","e","W","r","i","t","e","r"],[]],
+  after:[["M","e","m","o","r","y","W","r","i","t","e","r"],["4-way match"]]},
+ {title:"prefetch：能力不对称最明显的一处",
+  body:"签名两边一致，但 Memory 变体直接 unimplemented!()，Arrow 变体做 8 小时 TTL 去重后把块拉进磁盘缓存。调用方若不确定部署形态，不能无条件调用。",
+  stat:"HashMap => unimplemented!() / Arrow => should_prefetch + block_manager.prefetch",
+  before:[["p","r","e","f","e","t","c","h","(","&","i","d",",","p")],[]],
+  after:[["p","a","n","i","c","!","(",")","←","M","e","m"],["TTL→disk cache"]]},
+ {title:"close / clear：收尾动作完全不同",
+  body:"close 在 Memory 侧是空操作 Ok(())，在 Arrow 侧关闭 block 与 root 两个持久化缓存；clear 在 Memory 侧清 StorageManager，在 Arrow 侧清块缓存、root 缓存与 prefetched_roots。",
+  stat:"close: Ok(()) vs block_manager.close()+root_manager.close()",
+  before:[["c","l","e","a","r","(",")",";","c","l","o","s","e","(",")","."],[ ]],
+  after:[["StorageManager.clear"],["3 类缓存清空 + close"]]}
+];
+var cur=0;
+function draw(id,arr,panel){
+ var html="";
+ arr[0].forEach(function(c,i){html+='<div class="byte"><span class="off">'+i+"</span>"+c+"</div>";});
+ arr[1].forEach(function(c,i){html+='<div class="byte add">'+c+"</div>";});
+ document.getElementById(id).innerHTML=html;
+}
+function render(){
+ var s=STEPS[cur];
+ document.getElementById("beforeWhen").textContent="provider.read/write(...).await  // 所有部署一致";
+ document.getElementById("afterWhen").textContent=s.stat;
+ draw("before",s.before);draw("after",s.after);
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="stat">'+s.stat+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
