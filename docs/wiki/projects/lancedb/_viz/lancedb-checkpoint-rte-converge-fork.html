@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>压缩期的目标集合判定分叉</title>
+<!-- viz: project=lancedb feature=checkpoint-rte-converge
+     source: rust/lancedb/src/table/checkpoint.rs#drain_to_targets
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>压缩期的新写入：目标集合之外的判定分叉</h2>
+<div class="sub">点「下一步」沿判定走。目标水位在检查点开始时冻结，压缩期间的新 SSTable 不在目标内，既不阻止收敛也不计入进度。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>尽力而为</b>：checkpoint 收敛的是某一刻的新鲜层，不追平调用期间的新写；没有活跃分片在压缩时才派发新一轮，避免叠加。</div>
+<script>
+var NODES=[
+  {id:"start",kind:"term",x:250,y:12,w:220,h:38,text:"drain_to_targets 一轮"},
+  {id:"read",kind:"box",x:245,y:74,w:230,h:52,text:"get_rte_stats(false)",sub:"重读分片统计"},
+  {id:"out",kind:"dec",x:245,y:150,w:230,h:54,text:"目标分片 outstanding > 0？"},
+  {id:"done",kind:"term",x:510,y:150,w:180,h:54,text:"全部为 0 → Done"},
+  {id:"compact",kind:"dec",x:245,y:228,w:230,h:54,text:"目标分片全在 compacting？"},
+  {id:"dispatch",kind:"box",x:10,y:228,w:190,h:54,text:"compact_rte 派发",sub:"只派发不等待"},
+  {id:"newgen",kind:"box",x:245,y:306,w:230,h:52,text:"期间新写 → 新代次",sub:"不在 targets 内"},
+  {id:"poll",kind:"box",x:245,y:382,w:230,h:52,text:"sleep(POLL_INTERVAL=5s)",sub:"再读统计"}
+];
+var EDGES=[
+  {from:"start",to:"read",label:""},
+  {from:"read",to:"out",label:""},
+  {from:"out",to:"done",label:"否",kind:"yes"},
+  {from:"out",to:"compact",label:"是",kind:"no",curve:-30},
+  {from:"compact",to:"dispatch",label:"否",kind:"yes"},
+  {from:"compact",to:"poll",label:"是",kind:"no",curve:30},
+  {from:"dispatch",to:"poll",label:"",curve:38},
+  {from:"poll",to:"newgen",label:"新写"}
+];
+var STEPS=[
+  {node:"start",title:"水位已冻结",body:"进入排空循环前，checkpoint_rte 已 flush 并读取每个分片最新 SSTable 代次作为 targets；这个集合从此不再改变。",sym:"targets: HashMap<shard_id, generation>"},
+  {node:"read",title:"每轮重读统计",body:"get_rte_stats(false) 返回各分片当前 SSTable 列表，rows 字段默认不取——每次行数统计都要打开未缓存的数据集，而这里只需要代次号。",sym:"issue(|| table.get_rte_stats(false))"},
+  {node:"out",title:"只数目标以内的文件",body:"对每个在 targets 里的分片调用 outstanding_sstables(target)，数代次不高于水位、仍未合并的文件；targets 里没有的新分片直接跳过。",sym:"b.outstanding_sstables(*target)"},
+  {node:"compact",title:"避免在途压缩叠加",body:"compacting 是分片压缩闩锁，从派发一直持有到结束（含排队等池许可）。只有某个分片有未完成文件时才纳入 all_compacting 判断，空闲分片不算。",sym:"all_compacting &= b.compacting"},
+  {node:"newgen",title:"新写落在目标之外",body:"压缩期间写入的新 SSTable 代次高于水位，不进入 outstanding 计数；checkpoint 在目标排空时结束，新文件留给后台压缩或下一次 checkpoint——这就是它的尽力而为语义。",sym:"outstanding == 0 -> Done"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==='l')return{x:n.x,y:n.y+n.h/2};if(s==='r')return{x:n.x+n.w,y:n.y+n.h/2};if(s==='t')return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?'r':'l');t=anchor(b,dx>=0?'l':'r');}
+ else{f=anchor(a,dy>=0?'b':'t');t=anchor(b,dy>=0?'t':'b');}
+ if(!c)return{d:'M'+f.x+','+f.y+' L'+t.x+','+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=c>0?1:-1,cx=(f.x+t.x)/2+Math.abs(c)*sg,cy=(f.y+t.y)/2;
+ return{d:'M'+f.x+','+f.y+' Q'+cx+','+cy+' '+t.x+','+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var cn=STEPS[cur].node,he={};EDGES.forEach(function(e,i){if(e.from===cn)he[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+  svg.appendChild(el('path',{d:g.d,'class':'edge'+(he[i]?' hot':'')}));
+  if(e.label)svg.appendChild(el('text',{x:g.mid.x,y:g.mid.y-4,'class':'edge-lab'+(e.kind==='yes'?' yes':e.kind==='no'?' no':''),'text-anchor':'middle'},e.label));});
+ NODES.forEach(function(n){var g=el('g',{'class':'n-'+n.kind+(n.id===cn?' n-cur':'')});
+  if(n.kind==='dec'){g.appendChild(el('rect',{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el('text',{x:n.x+n.w/2,y:n.y+n.h/2+4,'text-anchor':'middle'},n.text));}
+  else{g.appendChild(el('rect',{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==='term'?14:6}));
+   var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el('text',{x:n.x+n.w/2,y:ty,'text-anchor':'middle'},n.text));
+   if(n.sub)g.appendChild(el('text',{x:n.x+n.w/2,y:ty+15,'text-anchor':'middle','font-size':9,fill:'#5d716e','font-family':'Consolas,monospace'},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById('cur').textContent=cur+1;document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

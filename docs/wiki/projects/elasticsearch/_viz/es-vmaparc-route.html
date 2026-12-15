@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>跨分片实时读分流</title>
+<!-- viz: project=elasticsearch feature=version-map-archive-realtime
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#realtimeGetUnderLock
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#getVersionForRead
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>实时读先查版本表，再按条件分流</h2>
+<div class="sub">判定节点标出条件。走哪条路决定了是直接从 translog 取，还是等一个已提交的代数。</div>
+<svg id="flow" viewBox="0 0 760 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:300,y:12,w:160,h:38,text:"进入 realtime get"},
+ {id:"idlock",kind:"box",x:290,y:76,w:180,h:44,text:"拿 uid 锁",sub:"acquireLock(uid)"},
+ {id:"unsafe",kind:"dec",x:275,y:146,w:210,h:58,text:"isUnsafeForGets？"},
+ {id:"gen",kind:"box",x:30,y:150,w:180,h:48,text:"safeGenerationForGets",sub:"返回提交代数或 -1"},
+ {id:"ver",kind:"box",x:290,y:230,w:180,h:44,text:"getUnderLock(uid)",sub:"current→old→墓碑→归档"},
+ {id:"del",kind:"dec",x:290,y:300,w:180,h:58,text:"版本是删除／冲突？"},
+ {id:"loc",kind:"dec",x:60,y:300,w:170,h:58,text:"带 operationLocation？"},
+ {id:"tl",kind:"term",x:520,y:236,w:180,h:44,text:"按位置读 translog"},
+ {id:"fb",kind:"term",x:520,y:316,w:180,h:44,text:"refresh + 内部搜索器"}
+];
+var EDGES=[
+ {from:"start",to:"idlock"},{from:"idlock",to:"unsafe"},
+ {from:"unsafe",to:"gen",label:"是",kind:"yes",curve:30},{from:"unsafe",to:"ver",label:"否",kind:"no"},
+ {from:"gen",to:"ver"},{from:"ver",to:"del"},
+ {from:"del",to:"loc",label:"否",kind:"no",curve:20},{from:"del",to:"fb",label:"是",kind:"yes",curve:20},
+ {from:"loc",to:"tl",label:"是",kind:"yes",curve:20},{from:"loc",to:"fb",label:"否",kind:"no",curve:20}
+];
+var STEPS=[
+ {node:"start",title:"realtime 标志决定入口",body:"只有 GET 显式要求 realtime 才走版本表路径；非 realtime 用外部搜索器读快照。",sym:"if (get.realtime()) …"},
+ {node:"idlock",title:"先按 id 拿锁",body:"同一 uid 的读写必须串行。锁只罩住查版本这一小段，不覆盖后面的 translog 读。",sym:"try (Releasable ignore = versionMap.acquireLock(get.uid()))"},
+ {node:"unsafe",title:"判断版本表是否不安全",body:"isUnsafeForGets 把 current、old 与 archive 三处 unsafe 取或，专门覆盖跨分片读。",sym:"versionMap.isUnsafeForGets()"},
+ {node:"gen",title:"不安全时先找提交代数",body:"safeGenerationForGets 返回 -1 就强制内部 refresh；否则把代数记入 lastUnsafeSegmentGenerationForGets，让搜索分片按代数等待。",sym:"safeGenerationForGets(lastCommittedSegmentInfos.getGeneration())"},
+ {node:"ver",title:"四层回退查版本",body:"getUnderLock 依次查 current、old、tombstones、archive。墓碑必须在归档之前，挡住已删文档的旧版本。",sym:"versionMap.getUnderLock(uid)"},
+ {node:"del",title:"删除与版本冲突快速拒绝",body:"isDelete 直接返回 NOT_EXISTS；versionType、getIfSeqNo/getIfPrimaryTerm 不符则抛 VersionConflictEngineException，都在读正文之前。",sym:"versionValue.isDelete() / isVersionConflictForReads(...)"},
+ {node:"loc",title:"有没有 translog 位置",body:"有位置就 readOperation 精确取；没有则设置 trackTranslogLocation，走 refreshIfNeeded 加内部搜索器兜底。跨分片空结果另带 segmentGeneration。",sym:"get.isReadFromTranslog() / opLoc != null"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r")}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b")}
+ if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var cn=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to),g=geom(a,b,e.curve||0),p=el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")});svg.appendChild(p);
+ if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label))});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+ if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text))}
+ else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+14,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub))}
+ svg.appendChild(g)});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

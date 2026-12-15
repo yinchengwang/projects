@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>checkpoint_rte：从冻结到排空的推进</title>
+<!-- viz: project=lancedb feature=checkpoint-rte-converge
+     source: rust/lancedb/src/table/checkpoint.rs#checkpoint_rte
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--free:#eef4f2;--hot:#f8dfd7;--hot-line:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:80px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+    font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;padding:0 3px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e}
+  .seg.done{background:var(--head)}
+  .seg.now{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.pending{background:var(--free)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:var(--slot)}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>checkpoint_rte：从冻结到排空的六步推进</h2>
+<div class="sub">每步只推进一个阶段。橙色标出正在进行的阶段——先冻结、再钉水位、再反复派发压缩并轮询，直到目标代次全部排空。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>完成凭证</b>：不是压缩响应里的计数，而是分片清单里的代次号——持久化状态，换一个客户端接着轮询也能从同一事实继续。</div>
+<script>
+var STAGES=["冻结 flush","读统计钉水位","派发一轮压缩","轮询再读统计","目标全部排空","丢 claim 重来"];
+var STEPS=[
+  {title:"① 冻结实时写层",body:"checkpoint_rte 外层最多重来 3 次。循环体第一步 flush_rte 把当前 memtable 刷成 SSTable——冻结之前的写全部变成文件，水位必须在 freeze 之后读才不漏。空 memtable 的 freeze 是空操作，重来不会造空文件。",sym:"issue(|| table.flush_rte())",at:0},
+  {title:"② 读取统计并钉住目标水位",body:"get_rte_stats(false) 只要代次不要行数。对每个 table shard 取 newest_sstable_generation，收进按 shard_id 索引的 targets；全部为空就直接返回成功。水位冻结在此时，之后的新写落在水位外。",sym:"newest_sstable_generation() -> targets",at:1},
+  {title:"③ 派发一轮压缩",body:"drain_to_targets 读统计后算出每个分片 outstanding_sstables(target)。若有未完成分片且并非全在 compacting，就调用 compact_rte 派发一轮；它只派发就返回，不持有 socket、不保存会话状态。",sym:"table.compact_rte()",at:2},
+  {title:"④ 睡 5 秒再轮询",body:"POLL_INTERVAL 固定 5 秒，大致对齐一轮压缩的粒度。睡眠后回到循环开头重新读 get_rte_stats——完成状态来自持久化代次号，进程中途退出也没有客户端状态要清理。",sym:"tokio::time::sleep(POLL_INTERVAL)",at:3},
+  {title:"⑤ 目标全部排空",body:"当所有分片 outstanding_sstables(target) 之和为 0，drain_to_targets 返回 Done，checkpoint_rte 成功。判据是「不晚于水位的 SSTable 没了」，不是「没有 SSTable 了」——水位之后的新文件不算未完成，这正是它能终止的原因。",sym:"outstanding == 0 -> CheckpointOutcome::Done",at:4},
+  {title:"⑥ 丢 claim 时从 flush 重来",body:"任意请求返回 421 表示节点失去 claim，Attempt/CheckpointOutcome 把 ReissueFromFlush 上抛；外层退避后从 flush_rte 重新冻结、重新钉水位。最多重来 3 次，仍失败就报明确错误，绝不原地重试 421。",sym:"is_lost_claim(e) -> ReissueFromFlush",at:5}
+];
+var index=0;
+var track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function stateAt(upTo){var last=0;for(var i=0;i<=upTo;i++){last=STEPS[i].at;}return last;}
+function render(){
+  var cur=stateAt(index);
+  var segs=[
+    {label:"冻结",key:"flush"},{label:"钉水位",key:"watermark"},{label:"派发压缩",key:"compact"},
+    {label:"轮询",key:"poll"},{label:"排空完成",key:"done"},{label:"丢 claim 重来",key:"reissue"}
+  ];
+  track.innerHTML=segs.map(function(s,i){
+    var cls=i<cur?"done":(i===cur?"now":"pending");
+    return '<div class="seg '+cls+'"><span class="lbl">'+s.label+"</span><span class=\"num\">step "+(i+1)+"</span></div>";
+  }).join("");
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){
+    var cls=i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("reset").textContent="重来";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

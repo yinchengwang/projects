@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>检查点损坏时的重建路径</title>
+<!-- viz: project=opensearch feature=translog-checkpoint
+     source: server/src/main/java/org/opensearch/index/translog/Translog.java#copyCheckpointTo
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}
+.box.ok{fill:#dceee5;stroke:var(--acc);stroke-width:2}.box.dim{opacity:.4}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.sm{font-size:9px}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.tag{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>检查点损坏或不一致时的分支</h2>
+<div class="sub">恢复入口只接受"校验通过 + 与冻结副本一致"的检查点，否则宁可拒绝加载分片。</div>
+<svg id="s" viewBox="0 0 720 340"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">红色节点 = 抛 TranslogCorruptedException、分片拒绝加载；绿色 = 正常继续。<b>冻结副本缺失时由 copyCheckpointTo 复制补齐</b>，不是当作损坏。</div>
+<script>
+var NODES=[
+ {id:"read",t:"Checkpoint.read(location)",sub:"读 translog.ckp",x:290,y:14,w:180,h:38,g:0},
+ {id:"checksum",t:"checksumEntireFile",sub:"先全文件校验和",x:290,y:72,w:180,h:38,g:0},
+ {id:"corrupt1",t:"抛 TranslogCorruptedException",sub:"校验失败 → 拒载",x:20,y:72,w:210,h:38,g:1},
+ {id:"header",t:"checkHeader + 按版本解析",sub:"v4 / v3 兼容",x:290,y:130,w:180,h:38,g:1},
+ {id:"exists",t:"提交检查点是否存在？",sub:"translog-gen.ckp",x:290,y:188,w:180,h:38,g:2},
+ {id:"copy",t:"copyCheckpointTo",sub:"临时文件 + fsync + 原子移动",x:20,y:188,w:210,h:38,g:2},
+ {id:"equals",t:"equals 比对活检查点",sub:"expected vs but got",x:290,y:246,w:180,h:38,g:3},
+ {id:"corrupt2",t:"抛 TranslogCorruptedException",sub:"内容不一致 → 拒载",x:510,y:246,w:190,h:38,g:3},
+ {id:"ok",t:"继续恢复 reader",sub:"加入 readers",x:290,y:304,w:180,h:26,g:3}
+];
+var EDGES=[
+ {a:"read",b:"checksum",g:0},{a:"checksum",b:"corrupt1",g:1,d:"校验失败"},
+ {a:"checksum",b:"header",g:1,d:"通过"},
+ {a:"header",b:"exists",g:2},
+ {a:"exists",b:"copy",g:2,d:"不存在"},
+ {a:"copy",b:"equals",g:2},
+ {a:"exists",b:"equals",g:3,d:"已存在"},
+ {a:"equals",b:"corrupt2",g:3,d:"不一致"},
+ {a:"equals",b:"ok",g:3,d:"一致"}
+];
+var STEPS=[
+ {title:"① 读活检查点",body:"LocalTranslog 构造时第一步 readCheckpoint(location) 读 translog.ckp，拿到当前 generation、offset、minTranslogGeneration 等全部恢复参数。",g:0},
+ {title:"② 校验和先行，损坏即拒载",body:"Checkpoint.read 先 checksumEntireFile 做全文件校验，再做 checkHeader。任何损坏/版本异常都包装成 TranslogCorruptedException，分片不会带着可疑检查点继续加载。",g:1},
+ {title:"③ 冻结副本缺失时补齐",body:"若 translog-${gen}.ckp 不存在，说明上次轮转没来得及复制副本，copyCheckpointTo 用"临时文件 → fsync → ATOMIC_MOVE → fsync 目录"的安全序列补齐，不视为损坏。",g:2},
+ {title:"④ 冻结副本存在则逐字段比对",body:"若副本已存在，读出来与活检查点做 equals。字段不全等就抛异常——同一个代的两份检查点不一致意味着一次写入只完成了一半，宁可拒载也不猜哪份是对的。",g:3}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0,map={};
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function center(n){return {x:n.x+n.w/2,y:n.y+n.h/2}}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var F=STEPS[cur].g;
+ EDGES.forEach(function(e){
+   var a=map[e.a],b=map[e.b],ca=center(a),cb=center(b);
+   svg.appendChild(el("line",{x1:ca.x,y1:ca.y,x2:cb.x,y2:cb.y,"class":"edge"+(e.g===F?" hot":"")}));
+   if(e.d){var mx=(ca.x+cb.x)/2,my=(ca.y+cb.y)/2;svg.appendChild(el("text",{x:mx+4,y:my-4,"class":"tag"},e.d))}
+ });
+ NODES.forEach(function(n){
+   var cls="box"+(n.g===F?" hot":(n.g<F?" ok":" dim"));
+   svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":cls}));
+   var t=el("text",{x:n.x+n.w/2,y:n.y+15,"text-anchor":"middle","class":"lab"},n.t);svg.appendChild(t);
+   svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+29,"text-anchor":"middle","class":"lab sm"},n.sub));
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+NODES.forEach(function(n){map[n.id]=n});
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

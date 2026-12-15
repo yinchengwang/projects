@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>检查点文件字段布局</title>
+<!-- viz: project=opensearch feature=translog-checkpoint
+     source: server/src/main/java/org/opensearch/index/translog/Checkpoint.java#maxEffectiveSeqNo
+     kind: struct-layout
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.fld{stroke:var(--line);stroke-width:1}.fld.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}
+.fld.done{fill:#dceee5;stroke:var(--acc)}.fld.dim{opacity:.45}
+.lab{font-size:10px;fill:#2c4a44;font-family:Consolas,monospace}
+.sz{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+.hdr{font-size:9px;fill:#fff}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>translog.ckp 字段布局</h2>
+<div class="sub">一个小于 512 字节、可单次原子写入的文件，把"已安全持久化到哪"压缩成八个字段。</div>
+<svg id="s" viewBox="0 0 720 330"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">写入顺序固定：header → offset → numOps → generation → minSeqNo → maxSeqNo → globalCheckpoint → minTranslogGeneration → trimmedAboveSeqNo → footer。<b>整文件 &lt; 512 字节</b>，落进单个磁盘块即为原子写。</div>
+<script>
+var FLDS=[
+ {k:"header",n:"CodecUtil header (ckp, v4)",z:"codec 头",g:0},
+ {k:"offset",n:"offset",z:"long · 已 fsync 字节偏移",g:1},
+ {k:"numOps",n:"numOps",z:"int · 本代操作数",g:1},
+ {k:"generation",n:"generation",z:"long · 日志代号",g:1},
+ {k:"minSeqNo",n:"minSeqNo",z:"long · 序号下界",g:2},
+ {k:"maxSeqNo",n:"maxSeqNo",z:"long · 序号上界",g:2},
+ {k:"globalCheckpoint",n:"globalCheckpoint",z:"long · 全局检查点镜像",g:2},
+ {k:"minTranslogGeneration",n:"minTranslogGeneration",z:"long · 恢复下界",g:3},
+ {k:"trimmedAboveSeqNo",n:"trimmedAboveSeqNo",z:"long · 裁剪上界",g:3},
+ {k:"footer",n:"CodecUtil footer",z:"校验和",g:0}
+];
+var STEPS=[
+ {title:"① 文件头尾由 CodecUtil 包住",body:"createCheckpointBytes 先 writeHeader 写 codec=ckp、版本 4（兼容 v3），末写 writeFooter 带校验和。read 时先 checksumEntireFile 再解析，损坏当场抛 TranslogCorruptedException。",g:0},
+ {title:"② 位置三件套：offset / numOps / generation",body:"offset 是已 fsync 的字节偏移，不是当前写到的位置；numOps 是本代操作数；generation 是当前 translog 文件代。三者回答"从哪个文件的哪个字节开始读"。",g:1},
+ {title:"③ 序号四件套：min/max/gcp/trimmed",body:"minSeqNo 与 maxSeqNo 是本代序号范围；globalCheckpoint 是上次 fsync 的全局进度镜像；trimmedAboveSeqNo 让 maxEffectiveSeqNo() 收缩，跳过高序号操作。",g:2},
+ {title:"④ 边界字段：minTranslogGeneration",body:"它标记当前被引用最小代，既是恢复下界，也是删除策略的约束来源。恢复从这里停，清理从这里卡，两边共用同一个字段不会各算各的。",g:3}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var F=STEPS[cur].g;
+ FLDS.forEach(function(f,i){
+   var y=18+i*30,h=26;
+   var cls="fld"+(f.g===F?" hot":(f.g<F?" done":" dim"));
+   svg.appendChild(el("rect",{x:20,y:y,width:680,height:h,rx:4,"class":cls}));
+   var fill=f.g===0?"#176b55":"#2c4a44";
+   var t=el("text",{x:32,y:y+17,"class":"lab"},f.n);if(f.g===0)t.setAttribute("fill","#fff");svg.appendChild(t);
+   var z=el("text",{x:690,y:y+17,"text-anchor":"end","class":"sz"},f.z);if(f.g===0)z.setAttribute("fill","#dceee5");svg.appendChild(z);
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={steps:STEPS,fields:FLDS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

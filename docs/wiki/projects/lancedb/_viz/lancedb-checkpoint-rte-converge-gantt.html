@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>客户端轮询与服务端压缩的时间轴</title>
+<!-- viz: project=lancedb feature=checkpoint-rte-converge
+     source: rust/lancedb/src/table/checkpoint.rs#drain_to_targets
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --client:#b8dcce;--client-line:#4f9d78;--server:#f8dfd7;--server-line:#d0604f;
+    --idle:#eef4f2;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .chart{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px}
+  .row{display:flex;align-items:center;min-height:34px;margin-bottom:4px}
+  .row .lbl{width:104px;flex:none;font-size:11px;color:#3c5250;font-weight:600}
+  .row .lane{flex:1;position:relative;height:26px;border-left:1px solid #c9dcd6;background:repeating-linear-gradient(90deg,#fff,#fff 59px,#eaf1ef 59px,#eaf1ef 60px)}
+  .bar{position:absolute;top:4px;height:18px;border-radius:4px;font-size:9px;color:#173d37;display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;transition:opacity .2s,transform .2s}
+  .bar.client{background:var(--client);border:1px solid var(--client-line)}
+  .bar.server{background:var(--server);border:1px solid var(--server-line);color:#8a3a28}
+  .bar.idle{background:var(--idle);border:1px dashed #b8ccc6;color:#5d716e}
+  .bar.dim{opacity:.25}
+  .bar.hot{box-shadow:0 0 0 2px var(--hot);z-index:2}
+  .axis{display:flex;margin-left:104px;font-size:9.5px;color:#8a9a98;justify-content:space-between;margin-top:2px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.7}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>客户端轮询与服务端压缩：没有长连接的时间轴</h2>
+<div class="sub">客户端只发一次流程请求，随后自己按 5 秒节奏轮询；服务端每轮压缩派发后即返回。绿色是客户端动作，橙色是服务端压缩。</div>
+<div class="chart" id="chart"></div>
+<div class="axis"><span>0s</span><span>5s</span><span>10s</span><span>15s</span><span>20s</span><span>25s</span></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么崩了不用清理</b>：客户端中途退出，服务端不会留下会话——完成状态只在分片清单的代次号里，换一个进程重读统计就能接着判断。</div>
+<script>
+var ROWS=[
+  {lbl:"客户端",bars:[{x:0,w:9,t:"flush",c:"client"},{x:9,w:8,t:"get_rte_stats",c:"client"},{x:17,w:6,t:"compact_rte",c:"client"},{x:23,w:8,t:"get_rte_stats",c:"client"},{x:31,w:6,t:"compact_rte",c:"client"},{x:37,w:8,t:"get_rte_stats → Done",c:"client"}]},
+  {lbl:"服务端",bars:[{x:17,w:14,t:"压缩 pass 1",c:"server"},{x:31,w:9,t:"压缩 pass 2",c:"server"}]},
+  {lbl:"完成凭证",bars:[{x:9,w:29,t:"分片清单代次号（持久化状态）",c:"idle"}]}
+];
+var STEPS=[
+  {focus:0,title:"① 冻结并读水位",body:"客户端先 flush_rte 把 memtable 变成 SSTable，再 get_rte_stats(false) 读各分片最新代次，钉住目标水位。这一步只是一次普通请求，没有服务端会话被创建。",sym:"flush_rte() -> get_rte_stats(false) -> targets"},
+  {focus:1,title:"② 派发一轮压缩就返回",body:"compact_rte 派发一轮压缩后立即返回，返回值里没有完成凭证——并发写入让压缩计数失效。服务端不持有 socket，也没有需要 reconcile 的客户端状态。",sym:"table.compact_rte() // dispatch only"},
+  {focus:2,title:"③ 睡 5 秒，重新读统计",body:"客户端睡 POLL_INTERVAL=5s，再读一次 get_rte_stats。服务端的压缩与客户端的轮询在时间轴上重叠：客户端不需要知道压缩何时结束，只需在下一轮读代次号。",sym:"sleep(POLL_INTERVAL) -> get_rte_stats(false)"},
+  {focus:3,title:"④ 未完成就再派发",body:"若 outstanding_sstables(target) 仍大于 0，且并非所有分片都在 compacting，就再派发一轮。压缩按最老优先排空，计数单调下降；每轮只推进有界前缀，所以不是一轮就全清。",sym:"outstanding>0 && !all_compacting -> compact_rte()"},
+  {focus:4,title:"⑤ 计数归零即完成",body:"所有分片的目标计数为 0 时返回 Done。整个过程中客户端从未持有服务端任务 ID；换一个进程用同一张表继续轮询，也能从持久化的代次状态得到同样的结论。",sym:"outstanding == 0 -> CheckpointOutcome::Done"}
+];
+var cur=0,chart=document.getElementById("chart");
+function render(){
+  chart.innerHTML=ROWS.map(function(r,ri){
+    var bars=r.bars.map(function(b,bi){
+      var dim=(ri===0&&cur>=2&&bi<2)||(ri===1&&cur<2);
+      var hot=(ri===0&&((cur===2&&bi===3)||(cur===3&&bi===4)||(cur===4&&bi===5)))||(ri===1&&cur>=2&&cur<4);
+      var cl="bar "+b.c+(dim?" dim":"")+(hot?" hot":"");
+      return '<div class="'+cl+'" style="left:'+b.x*2+'%;width:'+b.w*2+'%">'+b.t+"</div>";
+    }).join("");
+    return '<div class="row"><span class="lbl">'+r.lbl+'</span><div class="lane">'+bars+"</div></div>";
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=String(STEPS.length);
+render();
+window.__viz={steps:STEPS,rows:ROWS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -91,6 +91,8 @@ refs:
 
 - **v2 新增**：[`f24-clone-rename-drop.md`](f24-clone-rename-drop.md) —— 表级管理：浅克隆共享文件独立 manifest、改名按后端能力分发、删除先摘名再区分同步与异步清理
 
+- **v2 新增**：[`f25-checkpoint-rte-converge.md`](f25-checkpoint-rte-converge.md) —— checkpoint_rte：冻结实时写层钉住代次水位，客户端派发压缩并轮询到目标文件排空
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>检查点推进前后的恢复范围</title>
+<!-- viz: project=opensearch feature=translog-checkpoint
+     source: server/src/main/java/org/opensearch/index/translog/Translog.java#recoverFromFiles
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--old:#e8edf1}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.bar{fill:var(--old);stroke:var(--line)}.bar.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}
+.bar.safe{fill:#dceee5;stroke:var(--acc)}.tick{stroke:#7b8f8b;stroke-width:1}
+.cap{font-size:10px;fill:#456863;font-family:Consolas,monospace}
+.lab{font-size:11px;fill:#2c4a44;font-weight:600}
+.num{font-size:10px;fill:#fff;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>检查点推进前后的恢复范围</h2>
+<div class="sub">同一个 translog 文件，检查点 offset 停在不同位置时，重启后要重放的区间完全不同。</div>
+<svg id="s" viewBox="0 0 720 240"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">横条 = 一个 translog 代，刻度是字节偏移。<b>绿段</b>=检查点之前（已 fsync，恢复时跳过）；<b>红段</b>=检查点之后（需重放）。generation 决定从哪个文件起，minTranslogGeneration 决定到哪个文件止。</div>
+<script>
+var STEPS=[
+ {title:"① 推进前：offset=4096",body:"写入已把文件撑到 9000 字节，但 durability=ASYNC 尚未 fsync，translog.ckp 仍记着 4096。此刻崩溃，恢复从第 5 代的 4096 字节开始重放 4096~9000 这段。",off:4096,end:9000},
+ {title:"② fsync 成功 → 写检查点 → offset=9000",body:"syncUpTo 先 channel.force(false) 把数据落盘，再把新 offset=9000 的检查点写出去。顺序不能反：检查点永远不领先于数据。此刻数据与检查点对齐。",off:9000,end:9000},
+ {title:"③ 推进后重启：恢复范围塌缩为空",body:"新检查点让第 5 代全部落入绿段，恢复无需重放任何操作。若期间又写入到 9300 而未 fsync，则只剩 9000~9300 的红段需要重放——这就是检查点把恢复成本压到尾部的能力。",off:9000,end:9300}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var s=STEPS[cur],X=110,W=560,Y=62,H=44,scale=W/9600;
+ svg.appendChild(el("text",{x:20,y:Y+27,"class":"lab"},"translog-5.tlog"));
+ svg.appendChild(el("rect",{x:X,y:Y,width:W,height:H,rx:6,"class":"bar"}));
+ var safe=Math.min(s.off,9600)*scale,hot=Math.max(0,Math.min(s.end,9600)-s.off)*scale;
+ if(safe>0)svg.appendChild(el("rect",{x:X,y:Y,width:safe,height:H,rx:6,"class":"bar safe"}));
+ if(hot>0)svg.appendChild(el("rect",{x:X+safe,y:Y,width:hot,height:H,rx:6,"class":"bar hot"}));
+ [0,2400,4800,7200,9600].forEach(function(v){
+   var x=X+v*scale;
+   svg.appendChild(el("line",{x1:x,y1:Y+H,x2:x,y2:Y+H+7,"class":"tick"}));
+   svg.appendChild(el("text",{x:x,y:Y+H+20,"text-anchor":"middle","class":"cap"},String(v)));
+ });
+ var ox=X+s.off*scale;
+ svg.appendChild(el("line",{x1:ox,y1:Y-14,x2:ox,y2:Y+H,"class":"tick"}));
+ svg.appendChild(el("text",{x:ox,y:Y-20,"text-anchor":"middle","class":"cap"},"ckp.offset="+s.off));
+ svg.appendChild(el("text",{x:X+10,y:Y+27,"class":"num"},"已 fsync（跳过）"));
+ if(hot>50)svg.appendChild(el("text",{x:X+safe+hot/2,y:Y+27,"text-anchor":"middle","class":"num"},"待重放"));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
