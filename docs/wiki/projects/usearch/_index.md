@@ -87,6 +87,8 @@ refs:
 
 - **v2 新增**：[`f19-expansion-factor.md`](f19-expansion-factor.md) —— expansion_factor 零值按连通度两倍推导、查询游走的候选与半径随宽度变化、插入宽度改图而查询宽度只改本次
 
+- **v2 新增**：[`f26-fp8-four-formats.md`](f26-fp8-four-formats.md) —— FP8 家族：四种八位浮点的指数/尾数取舍与软件仿真路径
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。

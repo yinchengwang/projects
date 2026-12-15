@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>没有原生 FP8 指令时的软件仿真路径</title>
+<!-- viz: project=usearch feature=fp8-four-formats
+     source: include/usearch/dense/ram_metric.hpp#e4m3_skylake_quads_kit_t
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}.n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}.n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}.n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.6}.n-cur text{font-weight:700}
+  .n-dim{opacity:.3}.edge{fill:none;stroke:#a8c4be;stroke-width:1.3}.edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}.edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>FP8 距离核：缺指令就升宽，不放弃支持</h2>
+<div class="sub">同一步加载里把 FP8 字节解释成 f16 或 f32，点积 rides 在成熟算术上，范数可跨档回落。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+ {id:"import",kind:"box",x:270,y:10,w:180,h:42,text:"导入：f32 → FP8 字节",sub:"import_row"},
+ {id:"norm",kind:"box",x:270,y:72,w:180,h:42,text:"插入：预存 sum / sumsq",sub:"compute_norms"},
+ {id:"caps",kind:"dec",x:270,y:134,w:180,h:56,text:"本机有原生 FP8 档？"},
+ {id:"diamond",kind:"box",x:530,y:140,w:170,h:44,text:"升宽到 f16",sub:"diamond 档"},
+ {id:"serial",kind:"box",x:20,y:140,w:170,h:44,text:"逐字节解释",sub:"串行档"},
+ {id:"load",kind:"box",x:270,y:212,w:180,h:42,text:"load_step 按档取数",sub:"升宽或直读"},
+ {id:"dot",kind:"box",x:270,y:274,w:180,h:42,text:"1-to-4 点积累加",sub:"f16 / f32 累加器"},
+ {id:"final",kind:"box",x:270,y:336,w:180,h:42,text:"归约 + 距离定型",sub:"angular / euclidean"},
+ {id:"out",kind:"term",x:270,y:400,w:180,h:40,text:"f32 距离进队列"}
+];
+var EDGES=[
+ {from:"import",to:"norm",label:"",kind:"normal"},
+ {from:"norm",to:"caps",label:"",kind:"normal"},
+ {from:"caps",to:"diamond",label:"有",kind:"yes",curve:36},
+ {from:"caps",to:"serial",label:"无",kind:"no",curve:36},
+ {from:"diamond",to:"load",label:"",kind:"normal",curve:30},
+ {from:"serial",to:"load",label:"",kind:"normal",curve:30},
+ {from:"load",to:"dot",label:"",kind:"normal"},
+ {from:"dot",to:"final",label:"",kind:"normal"},
+ {from:"final",to:"out",label:"",kind:"normal"}
+];
+var STEPS=[
+ {node:"import",title:"先把源行窄化成 FP8",body:"源 f32 行经 import_row 转成 FP8 字节，角距场景先做单位 RMS 收窄。信息丢失只发生在这一次。",sym:"import_row(source, row, kernel, target, widened)"},
+ {node:"norm",title:"插入期预存范数",body:"compute_norms 算出 sum 与 sumsq 写进范数列。角距与欧氏距离都靠它推导。",sym:"kit::compute_norms"},
+ {node:"caps",title:"按能力掩码选档",body:"quads_ladder 从高到低逐档问：本构建编译了吗、掩码含能力位吗。全不命中就落到串行档。",sym:"highest_kit<caps, ...>"},
+ {node:"diamond",title:"有原生档：升宽到 f16",body:"diamond 档的 load_step 用原生 FP8 转换把字节升到 f16，点积 rides 在 f16 累加器上。",sym:"nk_load_e4m3x32_to_f16x32_diamond_"},
+ {node:"serial",title:"无指令：逐字节解释",body:"串行档用 nk_load_b128_serial_ 加载后按格式定义解码，用最朴素算术算点积——兼容性底线。",sym:"e4m3_serial_quads_kit_t"},
+ {node:"dot",title:"1-to-4 共享升宽",body:"查询加载一次、四个候选各加载一次；升宽随查询只做一次，被四个候选摊薄。",sym:"invoke_scores_<4, kit>"},
+ {node:"final",title:"归约并定型成距离",body:"四个 lane 的点积归约后，配合预存范数走 angular_from_dot / euclidean_from_dot，转成 f32。",sym:"reduce_accumulators → distances_of_"}
+];
+var svg=document.getElementById("flow"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}if(!c)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};var sg=dx>=0?1:-1,cx=(from.x+to.x)/2+c*sg,cy=(from.y+to.y)/2;return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var curNode=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===curNode||e.to===curNode)hot[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab "+(e.kind==="yes"?"yes":e.kind==="no"?"no":""),"text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var cls="n-"+n.kind+(n.id===curNode?" n-cur":"");var g=el("g",{"class":cls});
+  if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+'</div>':"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

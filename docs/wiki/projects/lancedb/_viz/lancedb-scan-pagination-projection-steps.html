@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>扫描分页推进</title>
+<!-- viz: project=lancedb feature=scan-pagination-projection
+     source: rust/lancedb/src/query.rs#QueryRequest
+     source: rust/lancedb/src/table/query.rs#configure_scanner
+     source: rust/lancedb/src/utils/mod.rs#MaxBatchLengthStream
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --req:#dce9f5;--project:#cfe8de;--filter:#f0e0c0;--page:#e7d8f0;--hot:#f3b8ac;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{display:flex;gap:6px;height:60px}
+  .cell{flex:1;border:1px solid #cbd9e4;border-radius:7px;background:var(--paper);
+    display:flex;flex-direction:column;justify-content:center;align-items:center;padding:4px;
+    font-size:11px;position:relative;overflow:hidden;transition:background .15s}
+  .cell .k{font-weight:600;text-align:center}
+  .cell .v{font-size:10px;color:#5d716e;text-align:center;word-break:break-all}
+  .cell.on{background:var(--hot);box-shadow:inset 0 0 0 2px #d0604f}
+  .cell.set{background:var(--ok);color:#fff}
+  .cell.set .v{color:#eafaf3}
+  .controls{display:flex;gap:8px;align-items:center;margin-top:14px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .no{margin-left:auto;color:var(--muted);font-size:11.5px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:88px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:12px;line-height:1.7}
+  .explain .s{margin-top:7px;font-family:Consolas,monospace;font-size:11px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>一次普通扫描分页：从空请求到 Arrow 批次</h2>
+<div class="sub">每步只改一个字段格；橙色是这一步动的格子，绿色是已定好的配置。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button id="prev">← 上一步</button><button class="primary" id="next">下一步 →</button>
+  <button id="auto">自动播放</button><span class="no">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+// 每步只改一个字段格，顺序：投影 → 过滤 → 分页 → 计划 → 取批。
+var STEPS = [
+  {t:"起点：空请求", b:"table.query() 造出默认 QueryRequest：limit 与 offset 都是 None，select 是 All。此时执行会读全表所有列，注释明确说这总是更慢。", s:"QueryRequest::default()", fields:{}, hot:null},
+  {t:"第 1 步：先定投影", b:"select(Select::columns(&[\"id\",\"text\"])) 把 All 换成 Columns，扫描器只打开两列文件。投影是整体置换，两次 select 后者覆盖前者。", s:"QueryBase::select -> scanner.project", fields:{select:"Columns[id,text]"}, hot:"select"},
+  {t:"第 2 步：再定过滤", b:"only_if(\"status='active'\") 往请求里放一个 SQL 过滤。多次调用会 AND 合成，与投影的覆盖语义不同，这一步把条件攒进 request.filter。", s:"QueryBase::only_if -> QueryRequest::add_filter", fields:{select:"Columns[id,text]",filter:"status='active'"}, hot:"filter"},
+  {t:"第 3 步：最后定分页", b:"offset(200).limit(50) 把两个 Option 填上。构建器只改这两格，不做校验；真正的解释推迟到 create_plan。顺序放在最后，是为了看清分页不影响投影与过滤。", s:"QueryBase::offset / limit", fields:{select:"Columns[id,text]",filter:"status='active'",offset:"200",limit:"50"}, hot:"page"},
+  {t:"第 4 步：计划期下推", b:"create_plan 把普通查询包成 VectorQueryRequest，configure_scanner 把 offset/limit 转成 scanner.limit(i64, i64)，把投影转成 scanner.project。分页在扫描层生效，不是取回后切片。", s:"configure_scanner -> scanner.limit + project", fields:{select:"Columns[id,text]",filter:"status='active'",offset:"200 → i64",limit:"50 → i64"}, hot:"page"},
+  {t:"第 5 步：取一批 Arrow", b:"execute_plan 产出批次流，MaxBatchLengthStream 按上限切片。调用方拿到只含 id、text 两列、最多 50 行的 RecordBatch；翻页只改 offset 再执行一次。", s:"MaxBatchLengthStream::new_boxed", fields:{select:"Columns[id,text]",filter:"status='active'",offset:"200",limit:"50"}, hot:"batch"}
+];
+var KEYS = [{k:"select",label:"select 投影"},{k:"filter",label:"filter 过滤"},{k:"offset",label:"offset"},{k:"limit",label:"limit"},{k:"batch",label:"批次流"}];
+var i=0, timer=null;
+function render(){
+  var s=STEPS[i], filled=s.fields||{};
+  document.getElementById("track").innerHTML = KEYS.map(function(x){
+    var val = x.k==="batch" ? (i>=4?"RecordBatch×N":"—") : (filled[x.k]||"None/All");
+    var cls = "cell" + (s.hot===x.k?" on":"") + ((filled[x.k]||(x.k==="batch"&&i>=4))?" set":"");
+    if(s.hot===x.k) cls="cell on";
+    return '<div class="'+cls+'"><span class="k">'+x.label+'</span><span class="v">'+val+'</span></div>';
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+  document.getElementById("cur").textContent = String(i+1);
+  document.getElementById("prev").disabled = i===0;
+  document.getElementById("next").disabled = i>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").onclick=function(){stop();if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){stop();if(i<STEPS.length-1){i++;render();}};
+document.getElementById("auto").onclick=function(){if(timer){stop();return;}if(i>=STEPS.length-1){i=0;render();}this.textContent="暂停";timer=setInterval(function(){if(i>=STEPS.length-1){stop();return;}i++;render();},1700);};
+document.getElementById("total").textContent=String(STEPS.length);
+render();
+</script>
+</body>
+</html>

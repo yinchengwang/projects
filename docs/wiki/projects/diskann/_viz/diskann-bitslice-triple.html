@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>位切片的三要素布局</title>
+<!-- viz: project=diskann feature=bitslice-bitpacking
+     source: diskann-quantization/src/bits/slice.rs#BitSliceBase
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --ptr:#c3e3d6;--len:#a8d5c3;--tag:#8cc7b0;--byte:#fdf3e7;--pad:#eef1f0;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .seg{display:flex;gap:1px;height:40px;border:1px solid var(--line);border-radius:5px;overflow:hidden}
+  .cell{display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:10px/1.3 Consolas,monospace;color:#2c4a44;overflow:hidden;white-space:nowrap;padding:0 3px}
+  .cell.ptr{background:var(--ptr)} .cell.len{background:var(--len)}
+  .cell.tag{background:var(--tag)} .cell.byte{background:var(--byte)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#e9ecea 5px,#e9ecea 10px)}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28}
+  .lbl{font-size:10.5px;color:#5d716e;margin:9px 0 3px;font-family:Consolas,monospace}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>BitSliceBase —— 三个字段，五个泛型参数</h2>
+<div class="sub">点“下一步”逐段看：位宽在哪、指针指向什么、末字节填充怎么来。</div>
+
+<div class="lbl">① 结构体本身的三个字段（借用视图共 16 字节）</div>
+<div class="seg" id="struct"></div>
+<div class="lbl">② 10 条 3 位无符号码在底层字节流里的排布（4 字节）</div>
+<div class="seg" id="bytes"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>要点：</b>“位宽不在字段里”——它是类型参数 <code>NBITS</code>。图里字节流为示意：每 8 位一个字节，末字节高 2 位是填充。</div>
+
+<script>
+var STEPS=[
+ {title:"三要素：指针 + 长度 + 类型标记",body:"BitSliceBase 只有 ptr、len 与两个 PhantomData 标记。Repr 与 Perm 是零大小标记，只参与类型检查，不占一个字节。位宽 NBITS 同样是编译期常量，不在字段里。",sym:"BitSliceBase<const NBITS, Repr, Ptr, Perm, Len>",hot:"ptr"},
+ {title:"指针指向字节缓冲，不是逐个码",body:"ptr 指向一段连续的 u8 缓冲。借用视图用 SlicePtr / MutSlicePtr，拥有视图用 Poly<[u8], A>。任何视图都不为每条码单独分配内存。",sym:"ptr: Ptr (SlicePtr / MutSlicePtr / Poly)",hot:"ptr"},
+ {title:"长度是逻辑码条数",body:"len 默认 Dynamic(usize)，运行时携带；也可换成 Static<N> 把长度也编译期固定，此时整个视图降到 8 字节。len.value() 返回 10，表示 10 条码，不是 4 字节。",sym:"Length::value() -> usize",hot:"len"},
+ {title:"位宽决定值域与字节数",body:"NBITS=3 时 Unsigned 的域是 [0,7]，bytes_for(10)=ceil(3*10/8)=4。位宽是类型参数而非字段，因此 pack_u8::<3> 的掩码能在编译期折叠成 0x07。",sym:"Unsigned::domain_const::<3>()",hot:"tag"},
+ {title:"末字节的填充位不属于任何码",body:"前 8 条码恰好占满前 3 字节；后 2 条码落在第 4 字节低 6 位，高 2 位是填充零。decode_into 按最小字节对齐组处理，填充位永远不进入逻辑值。",sym:"div_round_up(NBITS * count, 8)",hot:"pad"}
+];
+var BYTES=["a0 a1 a2 b0 b1 b2 c0 c1","c2 d0 d1 d2 e0 e1 e2 f0","f1 f2 g0 g1 g2 h0 h1 h2","i0 i1 i2 j0 j1 j2 · ·"];
+var cur=0;
+var structEl=document.getElementById("struct"),bytesEl=document.getElementById("bytes"),explain=document.getElementById("explain");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+ var s=STEPS[cur];
+ var parts=[{k:"ptr",cls:"ptr",t:"ptr",b:"SlicePtr"},{k:"len",cls:"len",t:"len",b:"Dynamic(10)"},{k:"tag",cls:"tag",t:"PhantomData × 2",b:"Repr, Perm"},{k:"tag",cls:"tag",t:"NBITS",b:"const 3"}];
+ structEl.innerHTML=parts.map(function(p){return '<div class="cell '+p.cls+(s.hot===p.k?' hot':'')+'"><span>'+p.t+'</span><span>'+p.b+'</span></div>';}).join('');
+ bytesEl.innerHTML=BYTES.map(function(line,i){return '<div class="cell '+(i===3?'pad':'byte')+(s.hot==='pad'&&i===3?' hot':'')+'"><span>byte '+i+'</span><span>'+line+'</span></div>';}).join('');
+ explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=String(cur+1);
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"array-segments",steps:STEPS.length,current:function(){return cur;}};
+</script>
+</body>
+</html>

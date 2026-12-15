@@ -97,6 +97,8 @@ refs:
 
 - **v2 新增**：[`f27-refresh-freshness-signatures.md`](f27-refresh-freshness-signatures.md) —— refresh 填充：签名粗筛分片、探测精算空值，脏行位图与证书记在旁路 sidecar，一次 DataReplacement 提交
 
+- **v2 新增**：[`f28-scan-pagination-projection.md`](f28-scan-pagination-projection.md) —— 普通扫描分页：limit/offset/select 三字段下推扫描器，结果按 Arrow 批次流返回
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

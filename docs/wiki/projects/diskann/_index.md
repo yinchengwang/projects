@@ -111,6 +111,8 @@ refs:
 
 - **v2 新增**：[`f20-binary-quantization.md`](f20-binary-quantization.md) —— 二值量化与位距离：一位符号码按字节打包，距离退化成异或后 popcount
 
+- **v2 新增**：[`f21-bitslice-bitpacking.md`](f21-bitslice-bitpacking.md) —— 位切片与 1 到 8 位打包：编译期位宽加可插拔排列，一套视图按位偏移读写任意位宽
+
 ## 关键取舍
 
 **源码事实：** `diskann/src/graph/config/defaults.rs` 写 `ALPHA = 1.2`、`GRAPH_SLACK_FACTOR = 1.3`、`MAX_OCCLUSION_SIZE = 750`；`graph/pipnn/mod.rs` 声明 build 不选起点、不量化、不序列化、不搜索；`diskann-disk/src/search/provider/disk_sector_graph.rs` 的扇区寻址为 `i / num_nodes_per_sector`；`diskann-inmem/src/epoch.rs` 警告长寿命读者会无限延迟回收；`diskann-garnet/docs/ffi-design.rs` 声明「not compiled」但必须随 lib.rs 同步。

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>从位偏移到字节偏移的推进</title>
+<!-- viz: project=diskann feature=bitslice-bitpacking
+     source: diskann-quantization/src/bits/slice.rs#Dense
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --head:#cfe8de;--data:#b8dcce;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:76px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;padding:0 2px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .seg.byte0{background:var(--head)} .seg.byte1{background:var(--data)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{height:3px;border-radius:2px;background:#e2eae8;cursor:pointer;flex:1}
+  .dot.done{background:#b8dcce} .dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>3 位码取第 5 条 —— 位偏移怎么变成两个字节</h2>
+<div class="sub">每步只算一个量。橙色标出这一步涉及的字节或位段。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">示例取 <code>NBITS=3</code>、<code>i=5</code>：<code>bitaddress=15</code>，起始字节 1、终止字节 2，必须一次读两字节。</div>
+
+<script>
+var STEPS=[
+ {title:"起点：逻辑下标 i=5",body:"调用 get(5) 或 set(5, v)。i 是第 5 条码的逻辑下标，与字节位置无关。位片里没有“第 5 个字节”这种概念，只有“第 5 个 3 位值”。",sym:"BitSliceBase::get(5)",hot:0},
+ {title:"第 1 步：乘位宽算位偏移",body:"bitaddress = NBITS * i = 3 * 5 = 15。这是整套换算的原点：逻辑下标先变成“从头数第几位”，不是“第几个字节”。",sym:"let bitaddress = NBITS * i",hot:0},
+ {title:"第 2 步：拆出起始字节与位内偏移",body:"bytestart = 15 / 8 = 1，bitstart = 15 - 8*1 = 7。也就是说这条码从第 1 字节的最高位（第 7 位）开始写。橙色是起始字节的第 7 位。",sym:"bytestart = bitaddress / 8",hot:0},
+ {title:"第 3 步：算终止字节，发现跨界",body:"bytestop = (15 + 3 - 1) / 8 = 17/8 = 2。bytestart(1) != bytestop(2)，这条 3 位码横跨第 1 字节最高位与第 2 字节低两位——非 2 的幂位宽慢就慢在这里。",sym:"bytestop = (bitaddress + NBITS - 1) / 8",hot:1},
+ {title:"第 4 步：读两个字节成 16 位窗口",body:"把指针 cast 成 *const u16，read_unaligned() 一次读第 1、2 字节，拼成一个 16 位窗口，跨界的两位就在这个窗口的低位段。无需字节对齐。",sym:"read_unaligned() as u16",hot:2},
+ {title:"第 5 步：pack_u16 掩码写回",body:"pack_u16::<3>(before, value, 7) 把 shifted_mask(0x07 << 7) 对应的位清掉再或入新值，write_unaligned 回写两个字节。解码用 unpack_u16 做镜像：((word >> 7) as u8) & 0x07。",sym:"pack_u16::<3> / unpack_u16::<3>",hot:2}
+];
+var cur=0;
+var track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+ var s=STEPS[cur];
+ var cells=[
+  {cls:"byte0",lbl:"byte 1",num:"bit7 ← 起点",key:0},
+  {cls:"byte1",lbl:"byte 2",num:"bit0-1 ← 续位",key:1},
+  {cls:"byte1",lbl:"u16 窗口",num:"read_unaligned",key:2},
+  {cls:"byte0",lbl:"写回",num:"write_unaligned",key:2}
+ ];
+ track.innerHTML=cells.map(function(c){
+   return '<div class="seg '+c.cls+(s.hot===c.key?' hot':'')+'"><span class="lbl">'+c.lbl+'</span><span class="num">'+c.num+'</span></div>';
+ }).join("");
+ explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=String(cur+1);
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<cur?'done':(i===cur?'cur':''))+'" data-go="'+i+'"></div>';}).join("");
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+dots.addEventListener("click",function(e){var g=e.target.getAttribute("data-go");if(g!==null){cur=parseInt(g,10);render();}});
+render();
+window.__viz={kind:"step-machine",steps:STEPS.length,current:function(){return cur;}};
+</script>
+</body>
+</html>
