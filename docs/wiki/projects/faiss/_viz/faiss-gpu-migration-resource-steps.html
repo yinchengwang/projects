@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GpuResources 初始化推进</title>
+<!-- viz: project=faiss feature=gpu-migration-resources
+     source: faiss/gpu/StandardGpuResources.cpp#initializeForDevice
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .track{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:12px}
+  .node{flex:1;min-width:88px;border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:7px 8px;min-height:66px;cursor:pointer}
+  .node .n{font-size:9px;color:#9aa8a5;font-family:Consolas,monospace}.node .t{font-size:10.5px;font-weight:700;color:#173d37;margin-top:2px}
+  .node .d{font-size:8.5px;color:#5d716e;margin-top:3px}.node.active{border-color:var(--hot);background:#fdf2ee}.node.done{border-color:#a9cfc2}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>initializeForDevice 的建池建流推进</h2>
+<div class="sub">点任一步看细节。首次用到某设备才走这条链；isInitialized 为真则直接返回。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"幂等检查",d:"已初始化直接返回",title:"第一步：先看设备是否已初始化",body:"if (isInitialized(device)) return；随后 FAISS_ASSERT(device < getNumDevices()) 并 DeviceScope scope(device) 切到目标设备。",sym:"initializeForDevice(device)"},
+ {t:"pinned 内存",d:"首设备 cudaHostAlloc 256 MiB",title:"第二步：首个设备分配 pinned 缓冲",body:"defaultStreams_.empty() 且 pinnedMemSize_>0 时用 cudaHostAlloc 分配（cuVS 分支走 pmr_.allocate_sync），失败抛带错误串的异常。",sym:"cudaHostAlloc(&pinnedMemAlloc_, 256MiB, ...)"},
+ {t:"设备属性",d:"CC≥3.0、warpSize=32",title:"第三步：校验设备能力",body:"getDeviceProperties(device) 缓存属性，断言 major>=3、warpSize 为 32（ROCm 允许 64）；不满足直接失败。",sym:"FAISS_ASSERT_FMT(prop.major >= 3, ...)"},
+ {t:"创建三条流",d:"默认流+异步拷贝流+2备用流",title:"第四步：建 CUDA 流",body:"defaultStream 与 asyncCopyStream 各一条，循环 kNumStreams(=2) 建备用流，全部用 cudaStreamNonBlocking。",sym:"cudaStreamCreateWithFlags(..., cudaStreamNonBlocking)"},
+ {t:"cuBLAS 句柄",d:"cublasCreate + 精度模式",title:"第五步：建 cuBLAS 句柄",body:"cublasCreate 后断言成功；CUDA 11+ 设 CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION，避免 f16 输入舍入导致精度损失。",sym:"cublasCreate(&blasHandle)"},
+ {t:"分配表",d:"allocs_[device] 置空表",title:"第六步：建该设备的分配账本",body:"FAISS_ASSERT(allocs_.count(device)==0) 后建空 unordered_map<void*, AllocRequest>；后续每笔显存分配都记在这里。",sym:"allocs_[device] = unordered_map<...>()"},
+ {t:"临时显存池",d:"StackDeviceMemory 按卡调整大小",title:"第七步：建临时显存栈池",body:"FAISS_ASSERT(tempMemory_.count(device)==0) 后 make_unique<StackDeviceMemory>(this, device, getDefaultTempMemForGPU(device, tempMemSize_))；小卡 512 MiB、大卡最多 1.5 GiB。",sym:"tempMemory_.emplace(device, std::move(mem))"}
+];
+var cur=0,track=document.getElementById("track");
+STEPS.forEach(function(s,i){var d=document.createElement("div");d.className="node";d.dataset.i=i;
+ d.innerHTML='<div class="n">step '+(i+1)+'</div><div class="t">'+s.t+'</div><div class="d">'+s.d+"</div>";
+ d.addEventListener("click",function(){cur=i;render()});track.appendChild(d)});
+function render(){Array.prototype.forEach.call(track.children,function(el,i){el.className="node"+(i===cur?" active":(i<cur?" done":""))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

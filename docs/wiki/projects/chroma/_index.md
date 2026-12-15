@@ -134,6 +134,7 @@ refs:
 - **v2 新增**：[`f47-filter-orchestrator.md`](f47-filter-orchestrator.md) —— where 条件先在日志域与已压缩段域各算一次得到 SignedRoaringBitmap 掩码，clone 给每条 Knn 分支；日志侧挡在最大堆外、段侧拆成 allowed/disallowed 约束游走，从而在搜索之前就排除不合格记录
 - **v2 新增**：[`f48-knn-three-way-merge.md`](f48-knn-three-way-merge.md) —— 段内 HNSW 与未合拢日志各搜一路 top-k，第二次 push 触发 KnnMerge，Reverse 适配后由 Merge 用 BinaryHeap 按距离归并、offset_id 去重、截断到 k，让刚写入未合拢的数据也能立刻被查到
 - **v2 新增**：[`f49-log-fetch-orchestrator.md`](f49-log-fetch-orchestrator.md) —— 以 collection.log_position 为起点按位点批量拉未合拢日志（gRPC 或 parquet fragment 两种取法），切分并发物化后用 pulled_log_offset 记进度，三态响应区分成功/位点修复/函数回填，查询时效性靠拉取进度而非段更新
+- **v2 新增**：[`f50-rank-group-by.md`](f50-rank-group-by.md) —— RankExpr 表达式树按 DFS 消费多路结果，RankDomain 的 support/default 决定缺席文档补位还是被过滤，RankedGroupBy 按元数据分组各取 MinK/MaxK 再摊平重排，每组条数可不一致
 
 ## 关键取舍
 

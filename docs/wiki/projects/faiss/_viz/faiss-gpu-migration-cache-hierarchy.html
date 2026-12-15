@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>主机到显存的搬运层级</title>
+<!-- viz: project=faiss feature=gpu-migration-resources
+     source: faiss/gpu/GpuIndex.cu#searchImpl_ex_
+     kind: cache-hierarchy -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--l1:#c3e3d6;--l2:#a8d5c3;--l3:#dfeae6;--mem:#f0f6f3;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .levels{display:flex;flex-direction:column;gap:4px}
+  .lv{border:1px solid var(--line);border-radius:7px;padding:7px 10px;display:flex;align-items:center;gap:12px;transition:all .15s}
+  .lv.L1{background:var(--l1)}.lv.L2{background:var(--l2)}.lv.L3{background:var(--l3)}.lv.mem{background:var(--mem)}
+  .lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:104px}
+  .lv .sz{font-size:9.5px;color:#5d716e;min-width:72px;font-family:Consolas,monospace}
+  .lv .bar{flex:1;height:16px;background:#fff;border-radius:4px;overflow:hidden;border:1px solid var(--line)}
+  .lv .fill{height:100%;background:linear-gradient(90deg,#b8dcce,#8fc9b6);transition:width .2s}
+  .lv .fill.hot{background:linear-gradient(90deg,#f6cdbe,#e8a894)}
+  .lv .why{font-size:9.5px;color:#5d716e;min-width:190px}
+  .lv.dim{opacity:.4}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>主机内存 → 显存的搬运层级</h2>
+<div class="sub">下一步看一次查询真正走了哪几层。每层宽度是示意成本，不是精确基准值。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LEVELS=[
+ {cls:"mem",nm:"主机内存",sz:"CPU RAM",why:"查询向量 X、结果缓冲 D/I 都在这",sym:"xq (host float*)"},
+ {cls:"L1",nm:"pinned 缓冲",sz:"256 MiB 默认",why:"cudaHostAlloc 锁定页，DMA 拷贝更快",sym:"getPinnedMemory()"},
+ {cls:"L2",nm:"PCIe 总线",sz:"跨设备链路",why:"每次查询至少两次：下去查询、上来结果",sym:"cudaMemcpyAsync"},
+ {cls:"L3",nm:"显存池",sz:"512 MiB–1.5 GiB",why:"StackDeviceMemory 栈式分配，临时内存复用",sym:"allocMemory(Temporary)"},
+ {cls:"L1",nm:"GPU 核",sz:"Device 空间",why:"GpuIndexFlat/IVF 在显存里算距离",sym:"searchImpl_ex_()"}
+];
+var STEPS=[
+ {hot:[0],title:"查询起点在主机内存",body:"调用方把 xq、D、I 三个主机指针交给 GpuIndex::search_ex；此刻 GPU 一字节都还没看到。",sym:"search(nq, xq, k, D, I)"},
+ {hot:[1,2],title:"查询向量跨总线下去",body:"查询向量先经 pinned 缓冲走异步拷贝（getAsyncCopyStream），小批直接 NonPaged、大批走 Paged 分页循环。",sym:"searchFromCpuPaged_ex_()"},
+ {hot:[3,4],title:"显存里搜索与临时分配",body:"GpuIndex 在显存池里分配临时缓冲、跑距离核；索引数据本身常驻 FlatData/IVFLists/Quantizer 分配。",sym:"searchNonPaged_ex_()"},
+ {hot:[2,0],title:"结果回传主机",body:"标签与距离经总线拷回 D/I；这一步与查询下去构成固定成本 T_transfer，小库时盖过 GPU 算力优势。",sym:"cudaMemcpyAsync(D, deviceD, ...)"}
+];
+var cur=0,levels=document.getElementById("levels");
+LEVELS.forEach(function(L,i){var d=document.createElement("div");d.className="lv "+L.cls;
+ d.innerHTML='<span class="nm">'+L.nm+'</span><span class="sz">'+L.sz+'</span><div class="bar"><div class="fill" style="width:'+(18+i*15)+'%"></div></div><span class="why">'+L.why+"</span>";levels.appendChild(d)});
+function render(){Array.prototype.forEach.call(levels.children,function(el,i){var on=STEPS[cur].hot.indexOf(i)>=0;
+ el.className="lv "+LEVELS[i].cls+(on?"":" dim");el.querySelector(".fill").className="fill"+(on?" hot":"")});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={levels:LEVELS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

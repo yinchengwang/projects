@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RankOrchestrator 的逐步状态变化</title>
+<!-- viz: project=chroma feature=rank-group-by
+     source: rust/worker/src/execution/orchestration/rank.rs#initial_tasks
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+        --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;padding:0 4px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .seg.active{background:var(--data)}
+  .seg.done{background:var(--slot)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.idle{background:var(--free);color:#9fb0ad}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:100px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>RankOrchestrator 的流水线：每一步改了哪个字段</h2>
+<div class="sub">六个阶段块代表编排器此刻停在哪。橙色是这一步刚推进到的阶段，绿色是已经走过的阶段，灰色是尚未到达的阶段。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>阶段编码在类型里</b>：四个 <code>Handler&lt;TaskResult&lt;...&gt;&gt;</code> 实现分别接 RankOutput、RankedGroupByOutput、LimitOutput 与 SelectOutput，编排器没有「当前阶段」字段。橙色块表示刚收到哪一类 TaskResult 并派发了下一个任务。</div>
+<script>
+var STAGES=["initial_tasks","Rank","RankedGroupBy","Limit","Select","终止"];
+var STEPS=[
+  { title:"起点：initial_tasks 只看 rank.expr",
+    body:"rank.expr 为 Some 时把表达式本身当算子 wrap，输入 RankInput{knn_results}；为 None 时直接 wrap Limit，输入里带上过滤留下的 log_offset_ids 与 compact_offset_ids。result_channel 此时还是 None 之外的初始态。",
+    sym:"self.rank.clone().expr → Some(expr) | None", active:0 },
+  { title:"第 1 步：RankOutput 到达，先看 group_by 是否激活",
+    body:"handle(TaskResult<RankOutput, RankError>) 判断 !group_by.keys.is_empty() && group_by.aggregate.is_some()。为真才派发 RankedGroupBy，records 取自 output.ranks；为假直接跳到第 3 步 slice_and_select。",
+    sym:"if !self.group_by.keys.is_empty() && self.group_by.aggregate.is_some()", active:1 },
+  { title:"第 2 步：RankedGroupByOutput 到达，不重算分数",
+    body:"分组算子把记录按元数据增广、按 keys 分块、每组 take(k)，摊平后 records.sort() 恢复全局分数序。编排器拿 output.records 直接交给 slice_and_select——这里没有任何二次排序或重新打分。",
+    sym:"self.slice_and_select(output.records, ctx).await", active:2 },
+  { title:"第 3 步：slice_and_select 应用外层窗口",
+    body:"offset = limit.offset as usize，limit = limit.limit.unwrap_or(u32::MAX) as usize，对记录做 skip(offset).take(limit)。这一步作用在分组摊平后的列表上，与每路 Knn 叶子内部的 limit 是两层不同的截断。",
+    sym:"records.into_iter().skip(offset).take(limit).collect()", active:3 },
+  { title:"第 4 步：Select 把 RecordMeasure 投影成 payload",
+    body:"select() wrap 一份 SelectInput：records、logs、blockfile_provider、record_segment、bloom_filter_manager、shard_index。投影阶段仍可能走布隆预检；分数表在这里才变成对外的记录内容。",
+    sym:"wrap(Box::new(self.select.clone()), SelectInput { .. })", active:4 },
+  { title:"终点：终止并带回 pulled_log_bytes",
+    body:"handle(TaskResult<SelectOutput, SelectError>) 把 logs 里每条 size_bytes() 求和成 pulled_log_bytes，装进 RankOrchestratorOutput{result, pulled_log_bytes}，用 terminate_with_result 送进 result channel。任何一段失败都由 ok_or_terminate 统一收口。",
+    sym:"self.terminate_with_result(Ok(result), ctx).await", active:5 }
+];
+var index=0, timer=null;
+var track=document.getElementById("track"), explain=document.getElementById("explain"), dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  track.innerHTML=STAGES.map(function(name,i){
+    var cls=i<index?"done":(i===index?"active hot":(i===index+1?"active":"idle"));
+    return '<div class="seg '+cls+'" title="'+name+'"><span class="lbl">'+name+'</span><span class="num">'+(i+1)+'</span></div>';
+  }).join("");
+  var s=STEPS[index];
+  explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){
+    var cls=i<index?"dot done":(i===index?"dot cur":"dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1500);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={stages:STAGES,steps:STEPS,go:function(i){index=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return index;}};
+</script>
+</body>
+</html>

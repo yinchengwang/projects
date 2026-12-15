@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>CPU 到 GPU 迁移分层</title>
+<!-- viz: project=faiss feature=gpu-migration-resources
+     source: faiss/gpu/GpuCloner.cpp#clone_Index
+     kind: arch-layers -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);transition:background .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}.bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}.bx.hot .sm{color:#c9e6db}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>迁移分层：从入口到显存里的搜索</h2>
+<div class="sub">点任意模块看职责。上两层是「怎么搬」，下两层是「搬完在哪搜、用什么资源搜」。</div>
+<div class="layers" id="layers"></div>
+<div class="detail" id="detail"><span style="color:#9aa8a5;font-size:11px">点一个模块看细节</span></div>
+<script>
+var LAYERS=[
+ {tag:"L0",name:"迁移入口层",boxes:[
+  {t:"index_cpu_to_gpu",s:"CPU → 单 GPU",d:"构造 ToGpuCloner 后 clone_Index；options 为空时用默认 GpuClonerOptions。",sym:"index_cpu_to_gpu(provider, device, index, options)"},
+  {t:"index_gpu_to_cpu",s:"GPU → CPU",d:"构造 ToCPUCloner 后 clone_Index，反向搬回主机索引。",sym:"index_gpu_to_cpu(gpu_index)"},
+  {t:"index_cpu_to_gpu_multiple",s:"CPU → 多 GPU",d:"ToGpuClonerMultiple 持多个子克隆器，把 IVF 列表切片分给多卡。",sym:"index_cpu_to_gpu_multiple(vres, devices, index, options)"}]},
+ {tag:"L1",name:"克隆分派层",boxes:[
+  {t:"ToGpuCloner::clone_Index",s:"dynamic_cast 链",d:"按源索引类型 new 对应 GPU 索引：Flat→GpuIndexFlat、IVFFlat→GpuIndexIVFFlat、IVFPQ→GpuIndexIVFPQ。",sym:"new GpuIndexIVFFlat(provider, d, nlist, metric, config)"},
+  {t:"ToCPUCloner::clone_Index",s:"反向 + 合并",d:"GpuIndexFlat→IndexFlat 后 copyTo；Shards/Replicas 合并成单组件（merge_index）。",sym:"ifl->copyTo(res)"},
+  {t:"copy_ivf_shard",s:"多卡切片",d:"把 IVF 第 i 片拷到目标 idx2；clone_Index_to_shards 负责整体拆分。",sym:"copy_ivf_shard(index_ivf, idx2, n, i)"}]},
+ {tag:"L2",name:"GPU 索引层",boxes:[
+  {t:"GpuIndex",s:"基类：五个标量",d:"copyFrom/copyTo 只搬 d、metric_type、metric_arg、ntotal、is_trained；构造时 resources_->initializeForDevice。",sym:"GpuIndex::copyFrom(const Index*)"},
+  {t:"GpuIndexFlat",s:"原始向量矩阵",d:"AllocType::FlatData；QT_fp16 SQ 分支走 reconstruct_n 分块重建后 add。",sym:"gif->add(n, buffer.data())"},
+  {t:"GpuIndexIVF* / PQ",s:"倒排表与码本",d:"IVFLists、Quantizer、QuantizerPrecomputedCodes 三类分配，由子类 copyFrom 逐类搬。",sym:"res->copyFrom(ifl)"}]},
+ {tag:"L3",name:"资源底座层",boxes:[
+  {t:"GpuResources",s:"抽象资源提供者",d:"管显存分配、默认/备用/异步流、cuBLAS 句柄；GpuResourcesProvider 用 getResources() 间接暴露。",sym:"allocMemory(const AllocRequest& req)"},
+  {t:"StandardGpuResourcesImpl",s:"默认实现",d:"initializeForDevice 建 pinned 缓冲、4 条流、BLAS 句柄与 StackDeviceMemory 显存池；析构断言分配清零。",sym:"initializeForDevice(device)"},
+  {t:"GpuMemoryReservation",s:"RAII 分配",d:"构造记下 res/device/stream/data/size，release 或析构时 deallocMemory。",sym:"allocMemoryHandle(req)"}]}
+];
+var layers=document.getElementById("layers");
+LAYERS.forEach(function(L,li){var d=document.createElement("div");d.className="layer L"+li;
+ d.innerHTML='<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+"</span></div>";
+ var b=document.createElement("div");b.className="boxes";
+ L.boxes.forEach(function(x,i){var e=document.createElement("div");e.className="bx";e.innerHTML=x.t+'<span class="sm">'+x.s+"</span>";
+  e.addEventListener("click",function(){document.querySelectorAll(".bx").forEach(function(y){y.classList.remove("hot")});e.classList.add("hot");
+   document.getElementById("detail").innerHTML='<div class="title">'+x.t+"</div><div class=\"body\">"+x.d+"</div>"+'<div class="sym">'+x.sym+"</div>"});b.appendChild(e)});
+ d.appendChild(b);layers.appendChild(d)});
+window.__viz={layers:LAYERS,show:function(t){var els=Array.prototype.slice.call(document.querySelectorAll(".bx"));var e=els.filter(function(x){return x.textContent.indexOf(t)>=0})[0];if(e)e.click()}};
+</script>
+</body>
+</html>

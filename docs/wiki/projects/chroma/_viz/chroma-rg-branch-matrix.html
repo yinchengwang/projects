@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Rank 的判定矩阵</title>
+<!-- viz: project=chroma feature=rank-group-by
+     source: rust/worker/src/execution/operators/rank.rs#merge
+     kind: matrix-grid -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --ok:#d8ecdf;--okline:#8fbfa8;--drop:#f8dfd7;--dropline:#d0604f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:9.5px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  td{border:1px solid var(--line);height:30px;text-align:center;font:9px/1.35 Consolas,monospace;color:#5d716e;min-width:110px}
+  td.ok{background:var(--ok);color:#14513f}
+  td.drop{background:var(--drop);color:#8a3a28}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.drop{background:var(--drop);border-color:var(--dropline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Rank 与 RankedGroupBy 的判定矩阵：每个条件组合落在哪条分支</h2>
+<div class="sub">这张表不是对称的锁冲突矩阵，而是「条件组合 → merge 分支 / 分组是否激活」的判定表。行是条件维度，列是组合，格子里写落点。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>文档参与并存活</span>
+  <span><i class="sw drop"></i>文档被过滤或分组被旁路</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么每组条数可以不一致</b>：分组激活后每组独立 <code>take(k)</code>，k 是上限不是定额；组里只有 1 条就只返回 1 条。分组旁路时直接 <code>slice_and_select</code>，不做任何截断到组的操作。</div>
+<script>
+var COLS=["左 Some / 右 Some","左 Some / 右 None","左 None / 右 Some","左 None / 右 None"];
+var ROWS=[
+  { key:"support 键集合", cells:[
+    {t:"并集 | 缺席用对方 default 补位", k:"ok"},
+    {t:"右 support 键 | 左用 left_default 补", k:"ok"},
+    {t:"左 support 键 | 右用 right_default 补", k:"ok"},
+    {t:"交集 | 双方都须有值", k:"drop"}], note:"四种 default 组合决定 support 的键从哪来。只有 (None,None) 走交集——这是融合变成内连接的唯一情形。" },
+  { key:"合并后 default", cells:[
+    {t:"Some(op(ld, rd))", k:"ok"},
+    {t:"None", k:"ok"},
+    {t:"None", k:"ok"},
+    {t:"None", k:"drop"}], note:"default 在 (Some,Some) 后仍是 Some，能继续参与下一次 merge；其余三种立即变 None，后续再合并会转成交集语义。" },
+  { key:"缺席文档命运", cells:[
+    {t:"保留，以 default 补位", k:"ok"},
+    {t:"仅右域键存活", k:"ok"},
+    {t:"仅左域键存活", k:"ok"},
+    {t:"被 filter_map 丢弃", k:"drop"}], note:"这就是「缺席得 0 分」与「缺席不参与」的分界：前者要显式写 default: Some(0.0)，None 不是 0。" }
+];
+var STEPS=[
+  { title:"① (Some, Some)：全连接式并集补位", row:0, col:0,
+    body:"两路都给了 default。support 取键的并集，缺失侧用那一路的 default 补；合并 default = op(ld,rd)。前面的混合检索场景用这个分支，四条文档全部存活。",
+    note:"缺席文档命运：保留，以对方 default 补位——这就是「缺席得 0 分」。",
+    sym:"(&left_base | &right_base).map(|id| op(left.get(id).unwrap_or(ld), right.get(id).unwrap_or(rd)))" },
+  { title:"② (Some, None)：右侧 support 限定存活集", row:0, col:1,
+    body:"右边 default 是 None，表示右边不替缺席者背书。support 只遍历 right.support 的键，左边缺席用 left_default 补；合并 default 变 None。注意这不是对称的——它保留的是右侧的键。",
+    note:"合并后 default 立刻变 None，后续再 merge 会转成交集语义。",
+    sym:"right.support.into_iter().map(|(id,rv)| (id, op(left.get(id).unwrap_or(ld), rv)))" },
+  { title:"③ (None, Some)：左侧 support 限定存活集", row:0, col:2,
+    body:"与前一步镜像：保留 left.support 的键，右边缺席用 right_default 补。两行放在一起看才能确认代码真的对称——源码第二种分支遍历 right、第三种遍历 left，容易看漏。",
+    note:"只有右侧键存活；左侧缺省文档用 right_default 补位后进入结果。",
+    sym:"left.support.into_iter().map(|(id,lv)| (id, op(lv, right.get(id).unwrap_or(rd))))" },
+  { title:"④ (None, None)：缺席文档被丢弃", row:2, col:3,
+    body:"双方都不替缺席者补位，support 取键的交集，filter_map 对任一侧缺值就跳过该 id。这就是 default=None 不等于「缺席得 0 分」的证据：test_rank_arithmetic_operations 里两条 None 叶子相加只剩 id 2。",
+    note:"交集之外全部丢弃；这一格是融合从「并集加权」变成「内连接」的唯一开关。",
+    sym:"(&left_base & &right_base).filter_map(|id| { let lv=left.support.get(&id)?; let rv=right.support.get(&id)?; Some((id, op(lv,rv))) })" }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var head='<thead><tr><th></th>'+COLS.map(function(c,j){return '<th class="'+(s.col===j?'col-hot':'')+'">'+c+'</th>';}).join('')+'</tr></thead>';
+  var body='<tbody>'+ROWS.map(function(r,i){
+    var cells=r.cells.map(function(c,j){
+      var hot=(s.row===i&&s.col===j)?' cell-hot':'';
+      return '<td class="'+c.k+hot+'">'+c.t+'</td>';
+    }).join('');
+    var cls=s.row===i?' class="row-hot"':'';
+    return '<tr'+cls+'><th class="rowh">'+r.key+'</th>'+cells+'</tr>';
+  }).join('')+'</tbody>';
+  document.getElementById("grid").innerHTML=head+body;
+  var note=s.note||ROWS[s.row].note;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="body" style="margin-top:5px;color:#5d716e">'+note+'</div><div class="sym" style="font-size:10px;color:var(--muted);font-family:Consolas,monospace">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,cols:COLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

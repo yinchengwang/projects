@@ -144,6 +144,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f49-auto-tune.md`](f49-auto-tune.md) —— 参数空间自动调优：组合编号、Recall 准则、Pareto 工作点与 bounds 剪枝
 
+- **v2 新增**：[`f50-gpu-migration-resources.md`](f50-gpu-migration-resources.md) —— GPU 迁移与资源管理：克隆搬运、显存池建流与跨设备固定成本
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
