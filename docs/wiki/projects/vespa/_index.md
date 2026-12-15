@@ -128,6 +128,8 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f43-prefix-range-filters.md`](f43-prefix-range-filters.md) —— 前缀字典区间定位、范围开闭四项一致、集合压成属性倒排，选错项即退化扫描
 
+- **v2 新增**：[`f44-ranking-profile-selection.md`](f44-ranking-profile-selection.md) —— Ranking 的 profile 名校验与查询期参数两条通道、请求优先回落、内容节点对候选分相算分
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

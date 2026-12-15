@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>排序写法与生效配置矩阵</title>
+<!-- viz: project=vespa feature=ranking-profile-selection
+     source: container-search/src/main/java/com/yahoo/prelude/cluster/ClusterSearcher.java#mergeWith
+     kind: matrix-grid -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--warn:#f8dfd7;--warnline:#d0604f;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}table{border-collapse:collapse;font-size:11px}
+  th{background:var(--paper);border:1px solid var(--line);padding:6px 8px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px}
+  td{border:1px solid var(--line);padding:6px 8px;text-align:center;font:10.5px/1.3 Consolas,"Microsoft YaHei",monospace;color:#5d716e;min-width:104px}
+  td.ok{background:var(--ok);color:#14513f}td.warn{background:var(--warn);color:#8a3a28}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}tr.row-hot th.rowh{color:var(--hot);font-weight:700}th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}.sw.warn{background:var(--warn);border-color:var(--warnline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>排序写法与生效配置的对应矩阵</h2>
+<div class="sub">每格是一次"改这里要不要重发应用包"的判定：绿色即改即生效，红色必须重新部署。</div>
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend"><span><i class="sw ok"></i>即时生效（查询期）</span><span><i class="sw warn"></i>需重发应用包（部署期）</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>口诀</b>：名字必须已注册（改名字不用重发，改配置里的表达式要重发）；参数在请求里传，即改即生效。</div>
+<script>
+var COLS=["生效位置","是否走 schema 校验","改了要重发应用吗","回落来源"];
+var ROWS=["ranking.profile 换名字","ranking.rerankCount","ranking.features.query(x)","schema first/second/global 表达式"];
+var CELL=[
+  ["内容节点 RankSetup","是 containsKey","不用（名字已注册）","缺省 default"],
+  ["内容节点次相位","否","不用","请求空 → schema 默认"],
+  ["容器内 RankProperties","否（查类型不查存在）","不用","prepare 搬 query(...) "],
+  ["编译进 rankprofiles.cfg","编译期校验","要","无（这是默认本身）"]
+];
+var CL=[[0,0,0,0],[0,0,0,0],[0,0,0,0],[1,1,1,1]];
+var STEPS=[
+  {row:0,col:2,title:"① 换 profile 名字不用重发",body:"只要新名字已随应用包分发到节点，请求改 ranking.profile 就能切配置——这是 A/B 的基础。名字不存在会在 VespaBackend.search 的 containsKey 处报错。",sym:"Ranking.getProfile() / setProfile()"},
+  {row:1,col:3,title:"② 请求参数回落 schema 默认",body:"rerankCount / keepRankCount / maxHits 在请求里两者都空时，ClusterSearcher 从 profile 的对应子对象取默认值。显式设 0 不算空，不会回落。",sym:"ClusterSearcher.mergeWith"},
+  {row:2,col:1,title:"③ query feature 查类型不查存在",body:"RankProfileInputProperties 用 schemaInfo.rankProfileInput(name, profile) 找声明类型来解析张量；找不到声明报输入类型错误，与 profile 存在性校验是两回事。",sym:"RankProfileInputProperties.rankProfileInput"},
+  {row:3,col:2,title:"④ 改表达式必须重发应用包",body:"first/second/global phase 表达式由 config-model 编译成 RawRankProfile 再导出 rankprofiles.cfg。查询期只按名字选程序，不重新编译表达式。",sym:"RankProfileList.deriveRankProfiles"}
+];
+var cur=0,grid=document.getElementById("grid");
+function render(){var s=STEPS[cur];
+  var head="<thead><tr><th></th>"+COLS.map(function(c,j){return'<th class="'+(s.col===j?"col-hot":"")+'">'+c+"</th>";}).join("")+"</tr></thead>";
+  var body="<tbody>"+ROWS.map(function(r,i){var cells=COLS.map(function(_,j){var cls=CL[i][j]===1?"warn":"ok",hot=(i===s.row&&j===s.col)?" cell-hot":"";return'<td class="'+cls+hot+'">'+CELL[i][j]+"</td>";}).join("");
+    return'<tr><th class="rowh'+(i===s.row?" row-hot":"")+'">'+r+"</th>"+cells+"</tr>";}).join("")+"</tbody>";
+  grid.innerHTML=head+body;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,cols:COLS,cells:CELL,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
