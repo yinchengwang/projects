@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤中间位图集合状态</title>
+<!-- viz: project=weaviate feature=where-filter-operators
+     source: adapters/repos/db/inverted/searcher.go#docIDs
+     source: adapters/repos/db/inverted/prop_value_pairs.go#mergeDocIDs
+     kind: collection-state
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--slot:#eef4f2;--slotline:#c9dcd6;--allow:#c3e3d6;--deny:#f3c9c2;--hot:#146b55;--empty:#f8faf9}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:9px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:7px}
+.hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}.hd b{font-size:11.5px;color:#123f39}.hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+.slots{display:flex;gap:3px;flex-wrap:wrap}
+.slot{width:38px;height:34px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);display:flex;align-items:center;justify-content:center;font-size:10px;font-family:Consolas,monospace;color:#5d716e;position:relative}
+.slot.a{background:var(--allow)}.slot.d{background:var(--deny)}.slot.empty{background:var(--empty);color:#c0ccc9}
+.slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+.meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+.ctl{display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+.ex{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}.ex b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>过滤求值的中间位图：allow / deny / 最终允许集</h2>
+<div class="sub">同一组 docID 在不同阶段颜色不同：绿=允许，红=拒绝（denylist）。点“下一步”。</div>
+<div class="panel"><div class="hd"><b>year &gt; 2020</b><span>docBitmap，isDenyList=false</span></div><div class="slots" id="a"></div><div class="meter" id="ma"></div></div>
+<div class="panel"><div class="hd"><b>category == "AI" 经 NOT</b><span>docBitmap，isDenyList=true</span></div><div class="slots" id="b"></div><div class="meter" id="mb"></div></div>
+<div class="panel"><div class="hd"><b>And 归并结果</b><span>A.AndNot(B) → 最终 AllowList</span></div><div class="slots" id="g"></div><div class="meter" id="mg"></div></div>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span></div>
+<div class="ex" id="ex"></div>
+<script>
+var UNIV=[1,2,3,4,5,6,7,8,9,10,11,12],A=[2,4,5,7,9,11],B=[3,4,8,11];
+var ST=[
+ {h:"全集",b:"docID 1..12 代表分片里的文档。注意 docBitmap 此刻并不持有全集——只有到最后一步需要反转 deny 时才向 bitmapFactory 借一枚。",s:"universe = bitmapFactory.GetBitmap()"},
+ {h:"左条件读出 allow",b:"year > 2020 命中 {2,4,5,7,9,11}，从 rangeable 桶读出后标成 allowlist（绿色），isDenyList=false。",s:"docBitmapInvertedRoaringSetRange"},
+ {h:"右条件读出并翻标记",b:"category == \"AI\" 命中 {3,4,8,11}。父节点是 NOT，于是只把 isDenyList 翻成 true（红色表示\"要排除\"），并不真的取反。",s:"resolveDocIDsNot → flip isDenyList"},
+ {h:"De Morgan 归并",b:"A AND !B 按 De Morgan 化简为 A.AndNot(B)：从绿色允许集里扣除红色拒绝集，得到 {2,5,7,9}。这一层不分配全集位图。",s:"mergeBitmapsAndOrWithDenyList"},
+ {h:"末尾才构造允许集",b:"归并结果 isDenyList=false，docIDs 直接把它包成 AllowList；若结果仍是 deny，才会借全集做 AndNotConc 一次性反转。",s:"NewAllowListCloseableFromBitmap"},
+ {h:"交给向量搜索",b:"AllowList {2,5,7,9} 成为向量搜索的白名单：只有这四条文档的向量参与近邻计算，其余八条在图游走时被跳过。",s:"allowList → SearchByVector"}
+];
+var cur=0;
+function slots(ids,cls,hot){return ids.map(function(i){return'<div class="slot '+cls+(hot?' hot':'')+'">'+i+"</div>"}).join("")}
+function render(){var mA="",mB="",mG="";
+ if(cur>=1)mA=slots(A,"a",cur===2);mB=cur>=2?slots(B,"d",cur===2):"";
+ if(cur>=3){var res=A.filter(function(x){return B.indexOf(x)<0});mG=slots(res,"a",cur>=4)}
+ document.getElementById("a").innerHTML=mA||UNIV.map(function(i){return'<div class="slot empty">'+i+"</div>"}).join("");
+ document.getElementById("b").innerHTML=mB||UNIV.map(function(i){return'<div class="slot empty">'+i+"</div>"}).join("");
+ document.getElementById("g").innerHTML=mG||UNIV.map(function(i){return'<div class="slot empty">'+i+"</div>"}).join("");
+ document.getElementById("ma").textContent=cur>=1?"6 条 allow":"尚未求值";
+ document.getElementById("mb").textContent=cur>=2?"4 条 deny（未取反）":"尚未求值";
+ document.getElementById("mg").textContent=cur>=3?"4 条 allow → AllowList":"尚未归并";
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;render()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;render()}};document.getElementById("rs").onclick=function(){cur=0;render()};render();
+window.__viz={steps:ST,universe:UNIV,allow:A,deny:B,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));render()},get:function(){return cur}};
+</script></body></html>

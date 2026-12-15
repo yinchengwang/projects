@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>嵌套过滤表达式求值树</title>
+<!-- viz: project=weaviate feature=where-filter-operators
+     source: adapters/repos/db/inverted/prop_value_pairs.go#resolveDocIDs
+     source: adapters/repos/db/inverted/prop_value_pairs.go#resolveDocIDsNot
+     kind: tree-ops
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--leaf:#bcdcf0;--logic:#f0d9a8;--deny:#f3c9c2;--hot:#146b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.leaf rect{fill:var(--leaf);stroke:#8ab4cf;stroke-width:1.4;rx:6}.leaf text{font-size:10.5px;fill:#173d37}
+.logic rect{fill:var(--logic);stroke:#c9a86c;stroke-width:1.4;rx:6}.logic text{font-size:10.5px;fill:#6b4f28}
+.deny rect{fill:var(--deny);stroke:#c8705c;stroke-width:1.4;rx:6}.deny text{font-size:10.5px;fill:#7a3a30}
+.cur rect{stroke:var(--hot);stroke-width:2.6;filter:drop-shadow(0 0 3px #9fd8c5)}.cur text{font-weight:700}
+.e{fill:none;stroke:#9ab8b0;stroke-width:1.3}.e.hot{stroke:var(--hot);stroke-width:2.3}
+.el{font:9.5px Consolas,monospace;fill:#5b716b}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+.ex{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}.ex b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>WhereFilter：And / Not / 叶子逐层求值成位图</h2>
+<div class="sub">示例：(year &gt; 2020) AND NOT (category == "AI")。点“下一步”看后序遍历与 deny 标记传播。</div>
+<svg id="s" viewBox="0 0 720 340"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span></div>
+<div class="ex" id="ex"></div>
+<script>
+var ND=[
+ {id:"and",k:"logic",x:285,y:8,w:150,h:40,t:"AND"},
+ {id:"year",k:"leaf",x:40,y:120,w:200,h:50,t:"year > 2020\nrangeable 桶 → 位图"},
+ {id:"not",k:"deny",x:480,y:120,w:190,h:50,t:"NOT\n翻 isDenyList"},
+ {id:"cat",k:"leaf",x:480,y:230,w:190,h:50,t:"category == \"AI\"\nfilterable 桶 → 位图"},
+ {id:"out",k:"leaf",x:40,y:230,w:200,h:50,t:"AndNotConc\n允许集 AllowList"}
+];
+var ED=[{f:"and",t:"year",l:"左子"},{f:"and",t:"not",l:"右子"},{f:"not",t:"cat",l:"唯一子"},{f:"year",t:"out",l:""},{f:"cat",t:"out",l:""}];
+var ST=[
+ {h:"构建求值树",b:"extractPropValuePair 把 Clause 树转成 propValuePair 树：And 节点挂两个子节点，Not 节点挂一个。每个叶子在构建期就标注索引能力。",s:"extractPropValuePair → propValuePair"},
+ {h:"先算左子树",b:"year > 2020 是值操作符（OnValue=true），fetchDocIDs 从 rangeable 桶读出命中 docID，得到一枚 allowlist 位图。",s:"fetchDocIDs → docBitmap"},
+ {h:"进入 Not 节点",b:"resolveDocIDsNot 要求恰好一个子节点，求值子位图后不取反，只把 isDenyList 翻转成 true——这是 De Morgan 化简的起点。",s:"dbm.isDenyList = !dbm.isDenyList"},
+ {h:"算 Not 的子节点",b:"category == \"AI\" 从 filterable 桶读出位图，因为父节点是 Not，这枚位图被标记为 denylist，代表\"要排除的文档\"。",s:"docBitmapInvertedRoaringSet"},
+ {h:"And 归并两个子结果",b:"resolveDocIDsAndOr 把左 allow 与右 deny 按 De Morgan 合并：A AND !B 变成 A.AndNot(B)，直接在位图上做差集。",s:"mergeDocIDs(OperatorAnd, dbms)"},
+ {h:"末尾统一反转",b:"docIDs 拿到最终位图，若 isDenyList 为真才借全集做 AndNotConc；本例已是 allowlist，直接包成 BitmapAllowList 交给向量搜索。",s:"NewAllowListCloseableFromBitmap"}
+];
+var sv=document.getElementById("s"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<ND.length;i++)if(ND[i].id===id)return ND[i]}
+function pt(a,b){return"M"+(a.x+a.w/2)+","+(a.y+a.h)+" L"+(b.x+b.w/2)+","+b.y}
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);var hot=["and","year","not","cat","and","out"][cur];
+ ED.forEach(function(e){var a=nd(e.f),b=nd(e.t),on=(e.f===hot||e.t===hot);sv.appendChild(el("path",{d:pt(a,b),"class":"e"+(on?" hot":"")}));if(e.l)sv.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h+b.y)/2-4,"text-anchor":"middle","class":"el"},e.l))});
+ ND.forEach(function(n){var lines=n.t.split("\n"),g=el("g",{"class":n.k+(n.id===hot?" cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));lines.forEach(function(l,i){g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3+(i-(lines.length-1)/2)*14,"text-anchor":"middle"},l))});sv.appendChild(g)});
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";document.getElementById("cur").textContent=cur+1;document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};document.getElementById("rs").onclick=function(){cur=0;draw()};draw();
+window.__viz={nodes:ND,edges:ED,steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>

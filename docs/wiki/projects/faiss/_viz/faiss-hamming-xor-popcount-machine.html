@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>异或后 popcount 计数的推进过程</title>
+<!-- viz: project=faiss feature=hamming-bitops
+     source: faiss/utils/hamming_distance/hamming_computer-generic.h#hamming_popcount_tail
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --a:#cfe8de;--b:#b8dcce;--xor:#f7e2c8;--pc:#d8ecdf;--free:#eef3f1;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:72px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}.seg .lbl{font-weight:600;white-space:nowrap}.seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.a{background:var(--a)}.seg.b{background:var(--b)}.seg.xor{background:var(--xor)}.seg.pc{background:var(--pc)}.seg.free{background:var(--free)}
+  .seg.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .bits{display:flex;gap:2px;justify-content:center;margin-top:8px}
+  .bits .bit{width:22px;height:22px;border-radius:4px;display:flex;align-items:center;justify-content:center;font:12px/1 Consolas,monospace;border:1px solid var(--line);background:#fff}
+  .bits .bit.diff{background:var(--hot);color:#fff;border-color:var(--hot);font-weight:700}
+  .bits .bit.same{background:var(--pc)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}.dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--accent)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+</style>
+</head>
+<body>
+<h2>异或后 popcount 计数的推进过程</h2>
+<div class="sub">以首字节 a=0x0F、b=0x33 为例。每步只推进一处，橙色标出这一帧动了的区域。</div>
+<div class="track" id="track"></div>
+<div class="bits" id="bits"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">逐位是教学示意；真实内核按 64 位字做 <code>popcount64(a64[i] ^ b64[i])</code>，尾字节用 memcpy 只读 REM 个有效字节，高位补零。<code>hamdis_tab_ham_bytes</code> 那张 256 项表当前无调用者。</div>
+<script>
+var A="00001111",B="00110011";
+var STEPS=[
+ {title:"起点：两条 8 位位串",body:"a=0x0F（00001111），b=0x33（00110011）。逐位比较需要 8 次分支；位运算只需一次异或加一次计数。",sym:"hamdis_t hamming(const uint64_t* a, const uint64_t* b)",hot:"a",xor:""},
+ {title:"第 1 步：取字并准备异或",body:"整字路径把位串指针转成 uint64_t*，一次取 8 字节。这里只用首字节展示位的变化。",sym:"popcount64(a64[i] ^ b64[i])",hot:"b",xor:""},
+ {title:"第 2 步：异或——不同位变 1",body:"0x0F ^ 0x33 = 0x3C（00111100）。相同位得 0，不同位得 1；于是'数不同位'变成'数 1'。",sym:"uint64_t x = a ^ b",hot:"xor",xor:"00111100"},
+ {title:"第 3 步：popcount 数 1",body:"0x3C 里有 4 个 1，首字节有 4 位不同。硬件 POPCNT 一条指令完成，没有循环分支。",sym:"popcount64(x)  // __builtin_popcountll",hot:"pc",xor:"00111100"},
+ {title:"第 4 步：累加其余整字",body:"若位串是 16 字节（128 位），循环 2 次；768 位则循环 12 次。查询字常驻寄存器，循环里只有异或、popcount、累加。",sym:"accu += popcount64(a64[i] ^ b64[i])",hot:"pc",xor:""},
+ {title:"第 5 步：尾字节单独收尾",body:"长度不是 8 的倍数时，hamming_popcount_tail 按 4/2/1 字节用 popcount32 扫余数；ragged 路径用 memcpy 只读有效字节。",sym:"if (remainder8) accu += popcount32(...);",hot:"free",xor:""}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+ var s=STEPS[index];
+ var segs=[{cls:"a",label:"a 位串",num:"0x0F",key:"a"},{cls:"b",label:"b 位串",num:"0x33",key:"b"},{cls:"xor",label:"a⊕b",num:s.xor||"——",key:"xor"},{cls:"pc",label:"popcount",num:s.xor?"4":"?",key:"pc"},{cls:"free",label:"整字循环",num:"12 次（768b）",key:"free"}];
+ track.innerHTML=segs.map(function(g){return '<div class="seg '+g.cls+(s.hot===g.key?" hot":"")+'" style="flex:1"><span class="lbl">'+g.label+'</span><span class="num">'+g.num+'</span></div>';}).join('');
+ var shown=s.xor||A;
+ document.getElementById("bits").innerHTML=shown.split("").map(function(c,i){var diff=shown===B?"":(c==="1"?"diff":"same");return '<div class="bit '+diff+'" title="bit '+i+'">'+c+'</div>';}).join('');
+ explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=String(index+1);
+ document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="'+(i<index?"dot done":i===index?"dot cur":"dot")+'" data-go="'+i+'"></div>';}).join('');
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

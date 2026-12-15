@@ -114,6 +114,7 @@ refs:
 - **v2 新增**：[`f40-hybrid-alpha-fusion.md`](f40-hybrid-alpha-fusion.md) —— 混合检索：BM25 与向量两路按 alpha 加权，RRF/相对分两种融合与距离截断
 - **v2 新增**：[`f41-near-vector-query.md`](f41-near-vector-query.md) —— 近向量查询：过滤先求候选位图、分片局部 Top-k 全局归并、暴力与图搜索的路径分叉
 - **v2 新增**：[`f42-near-text-search.md`](f42-near-text-search.md) —— 近文本查询：概念向量化、moveTo/moveAwayFrom 方向推移，以及复用 nearVector 的统一近邻链路
+- **v2 新增**：[`f43-where-filter-operators.md`](f43-where-filter-operators.md) —— 过滤器：操作符分类、嵌套 And/Or/Not 位图求值、deny 标记延迟反转与按索引选桶
 
 ## 关键取舍
 

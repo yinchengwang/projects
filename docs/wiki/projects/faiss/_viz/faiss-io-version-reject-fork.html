@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>版本不符与类型未知时的拒绝分叉</title>
+<!-- viz: project=faiss feature=index-io-serialization
+     source: faiss/impl/index_read.cpp#read_index_up
+     source: faiss/impl/index_read.cpp#IndexNestingGuard
+     source: faiss/impl/index_read.cpp#read_index_header
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4}.n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}.edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>版本不符与类型未知时的拒绝分叉</h2>
+<div class="sub">没有版本号字段：所谓"版本不符"落到 fourcc 不识别、维度越界、嵌套过深等几道显式拒绝上。</div>
+<svg id="flow" viewBox="0 0 720 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">边上的"是/否"对应每个判定条件的真假。三道出口都不静默降级：给出可读类型信息、在分配内存前拒掉、或在栈溢出前拒掉。</div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:280,y:12,w:160,h:38,text:"read_index_up"},
+ {id:"guard",kind:"box",x:255,y:80,w:210,h:46,text:"IndexNestingGuard",sub:"递归深度 < 50"},
+ {id:"gdec",kind:"dec",x:275,y:152,w:170,h:56,text:"深度超限？"},
+ {id:"readh",kind:"box",x:60,y:242,w:180,h:46,text:"READ1(h) 读 fourcc",sub:"小端拼成 uint32_t"},
+ {id:"hdec",kind:"dec",x:50,y:316,w:200,h:56,text:"标签被分派链识别？"},
+ {id:"hdr",kind:"box",x:300,y:242,w:170,h:46,text:"read_index_header",sub:"d 范围 / ntotal≥0"},
+ {id:"ok",kind:"term",x:300,y:316,w:170,h:42,text:"建对象并回填字段"},
+ {id:"err",kind:"term",x:520,y:400,w:180,h:44,text:"FAISS_THROW 显式拒绝"}
+];
+var EDGES=[
+ {from:"start",to:"guard",label:"",kind:"normal"},
+ {from:"guard",to:"gdec",label:"",kind:"normal"},
+ {from:"gdec",to:"err",label:"是",kind:"no",curve:60},
+ {from:"gdec",to:"readh",label:"否",kind:"yes",curve:-40},
+ {from:"readh",to:"hdec",label:"",kind:"normal"},
+ {from:"hdec",to:"ok",label:"是",kind:"yes",curve:30},
+ {from:"hdec",to:"err",label:"否",kind:"no",curve:-20},
+ {from:"hdr",to:"ok",label:"",kind:"normal"}
+];
+var STEPS=[
+ {node:"start",title:"① 入口：三种入口汇到核心",body:"文件路径、FILE*、IOReader* 都转调 read_index_up(IOReader*)。io_flags 只改变 reader 类型，不改变分派逻辑。",sym:"read_index_up(IOReader* f, int io_flags)"},
+ {node:"guard",title:"② 先压递归守卫",body:"IndexNestingGuard 构造时检查 thread_local 深度计数是否小于 50；超过就抛错，否则加一，析构时减一。",sym:"kMaxIndexNestingDepth = 50"},
+ {node:"gdec",title:"③ 出口一：嵌套过深",body:"恶意文件可用组合索引标签反复嵌套让栈无限递归。守卫在溢出前拒绝，报\"input may be corrupt or malicious\"。",sym:"index_read_nesting_depth < 50"},
+ {node:"readh",title:"④ 读 fourcc 标签",body:"READ1(h) 读一个 uint32_t。fourcc_inv_printable 能把整数还原成四字符，用于后续报错。",sym:"uint32_t h; READ1(h);"},
+ {node:"hdec",title:"⑤ 出口二：类型未知",body:"分派链没有命中任何标签时抛\"Index type 0x... not recognized\"，同时给十六进制与可读标签，不猜不跳过。",sym:"FAISS_THROW_FMT(\"Index type 0x%08x ...\")"},
+ {node:"ok",title:"⑥ 命中后校验再回填",body:"命中分支先 read_index_header 校验 d 范围与 ntotal 非负，再建空对象逐字段回填；损坏文件在分配大内存前被拒。",sym:"FAISS_CHECK_RANGE(idx.d, 0, (1<<20)+1)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+ if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+ if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+ var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+ return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var curNode=STEPS[cur].node,hotEdge={};EDGES.forEach(function(e,i){if(e.from===curNode)hotEdge[i]=true;});
+ EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+  var g=edgeGeom(a,b,e.curve||0),path=el("path",{d:g.d,"class":"edge"+(hotEdge[i]?" hot":"")});svg.appendChild(path);
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===curNode?" n-cur":"")});
+  if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+16,y:n.y,width:n.w-32,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+   var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+   if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+  svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

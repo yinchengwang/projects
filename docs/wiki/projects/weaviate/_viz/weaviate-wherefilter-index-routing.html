@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>操作符与索引桶的路由分叉</title>
+<!-- viz: project=weaviate feature=where-filter-operators
+     source: adapters/repos/db/inverted/prop_value_pairs.go#getBucketName
+     source: adapters/repos/db/inverted/searcher_doc_bitmap.go#docBitmap
+     kind: flow-chart
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dbe6e3;--paper:#f5faf8;--box:#eef4f2;--boxline:#a8c8bd;--dec:#fdf3e7;--decline:#d9b98a;--no:#c8705c;--hot:#146b55;--geo:#d8c9ec}
+*{box-sizing:border-box}body{margin:0;padding:16px;color:var(--ink);background:#fff;font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.nb rect{fill:var(--box);stroke:var(--boxline);stroke-width:1.4;rx:6}.nb text{font-size:10.5px;fill:#173d37}
+.nd rect{fill:var(--dec);stroke:var(--decline);stroke-width:1.4}.nd text{font-size:10px;fill:#6b4f28}
+.ng rect{fill:var(--geo);stroke:#9f83c4;stroke-width:1.4;rx:6}.ng text{font-size:10px;fill:#4a3470}
+.cur rect{stroke:var(--hot);stroke-width:2.5;filter:drop-shadow(0 0 3px #9fd8c5)}.cur text{font-weight:700}
+.e{fill:none;stroke:#9ab8b0;stroke-width:1.3}.e.hot{stroke:var(--hot);stroke-width:2.3}
+.el{font:9.5px Consolas,monospace;fill:#5b716b}.el.n{fill:var(--no)}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap}.ctl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:6px;padding:5px 10px;background:#fff;cursor:pointer;color:#3c5550}.ctl button.p{background:var(--hot);border-color:var(--hot);color:#fff}.ctl button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+.ex{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px;font-size:11.5px;line-height:1.7}.ex b{color:var(--hot)}.sym{font-family:Consolas,monospace;font-size:10px;color:#516a64;background:#fff;border:1px solid var(--line);padding:3px 6px;border-radius:4px;display:inline-block;margin-top:5px}
+</style></head><body>
+<h2>操作符按索引能力走不同的桶</h2>
+<div class="sub">同一个条件，属性建了哪种索引就走哪条路；都没建就直接报错。点“下一步”。</div>
+<svg id="s" viewBox="0 0 720 400"></svg>
+<div class="ctl"><button id="pv">上一步</button><button id="nx" class="p">下一步</button><button id="rs">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span></div>
+<div class="ex" id="ex"></div>
+<script>
+var ND=[
+ {id:"leaf",k:"nb",x:280,y:8,w:160,h:38,t:"值操作符叶子"},
+ {id:"cap",k:"nd",x:270,y:80,w:180,h:52,t:"属性有哪些索引？"},
+ {id:"range",k:"nb",x:20,y:172,w:190,h:50,t:"rangeable + 比较符\n→ Rangeable 桶"},
+ {id:"filter",k:"nb",x:265,y:172,w:190,h:50,t:"filterable\n→ 倒排桶"},
+ {id:"search",k:"nb",x:510,y:172,w:190,h:50,t:"仅 searchable\n→ Searchable 回退"},
+ {id:"geo",k:"ng",x:20,y:270,w:190,h:50,t:"WithinGeoRange\n→ docBitmapGeo"},
+ {id:"err",k:"nd",x:265,y:270,w:190,h:50,t:"桶为空/不存在\n→ 直接报错"},
+ {id:"read",k:"nb",x:510,y:270,w:190,h:50,t:"按 LSM 策略\n读 docID 位图"}
+];
+var ED=[
+ {f:"leaf",t:"cap",l:""},{f:"cap",t:"range",l:"比较符"},{f:"cap",t:"filter",l:"filterable"},{f:"cap",t:"search",l:"仅 searchable"},
+ {f:"cap",t:"geo",l:"geo"},{f:"cap",t:"err",l:"都没有",k:"n"},
+ {f:"range",t:"read",l:""},{f:"filter",t:"read",l:""},{f:"search",t:"read",l:""},{f:"geo",t:"read",l:"外部索引"}
+];
+var ST=[
+ {h:"叶子求值入口",b:"resolveDocIDs 发现 operator.OnValue() 为真，调 fetchDocIDs → readFromBucket。这里还没有选桶，只在处理特殊内部属性的前置校验。",s:"fetchDocIDs(ctx, s, limit)"},
+ {h:"先看索引能力",b:"getBucketName 按 hasFilterableIndex / hasRangeableIndex / hasSearchableIndex 与操作符种类决定读哪个桶。构建期已把这些标记填好。",s:"getBucketName()"},
+ {h:"比较符走 rangeable",b:"GreaterThan/GreaterThanEqual/LessThan/LessThanEqual 且属性有 rangeable 索引时，选 rangeable 桶——它把 docID→数值反转，按位分桶支持区间剪枝。",s:"BucketRangeableFromPropNameLSM"},
+ {h:"等值优先 filterable",b:"有 filterable 索引就走普通倒排桶；没有时 Equal/NotEqual 也能回退到 rangeable 桶。两条路都是位图快路，只是物理布局不同。",s:"BucketFromPropNameLSM"},
+ {h:"searchable 兜底",b:"若属性只有 indexSearchable（文本分词索引），等值可以读 searchable 桶——但 isFallbackToSearchable 打开时 filterable 标记会被关掉，走的就是这条回退。",s:"BucketSearchableFromPropNameLSM"},
+ {h:"geo 与无索引的极端",b:"WithinGeoRange 允许桶为 nil，交给 docBitmapGeo 外部二级索引；其它操作符若桶为空/不存在，直接报 bucket for prop X not found - is it indexed?，没有扫描兜底。",s:"fmt.Errorf(\"bucket for prop %s not found\")"}
+];
+var sv=document.getElementById("s"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nd(id){for(var i=0;i<ND.length;i++)if(ND[i].id===id)return ND[i]}
+function pt(a,b){return"M"+(a.x+a.w/2)+","+(a.y+a.h)+" L"+(b.x+b.w/2)+","+b.y}
+function draw(){while(sv.firstChild)sv.removeChild(sv.firstChild);var hot=["leaf","cap","range","filter","search","geo"][cur];
+ ED.forEach(function(e){var a=nd(e.f),b=nd(e.t),on=(e.f===hot||e.t===hot);sv.appendChild(el("path",{d:pt(a,b),"class":"e"+(on?" hot":"")}));if(e.l)sv.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h+b.y)/2-4,"text-anchor":"middle","class":"el"+(e.k==="n"?" n":"")},e.l))});
+ ND.forEach(function(n){var lines=n.t.split("\n"),g=el("g",{"class":n.k+(n.id===hot?" cur":"")});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.k==="nd"?2:6}));lines.forEach(function(l,i){g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3+(i-(lines.length-1)/2)*14,"text-anchor":"middle"},l))});sv.appendChild(g)});
+ var s=ST[cur];document.getElementById("ex").innerHTML="<b>"+s.h+"：</b>"+s.b+'<div class="sym">'+s.s+"</div>";document.getElementById("cur").textContent=cur+1;document.getElementById("pv").disabled=cur===0;document.getElementById("nx").disabled=cur===ST.length-1;}
+document.getElementById("pv").onclick=function(){if(cur>0){cur--;draw()}};document.getElementById("nx").onclick=function(){if(cur<ST.length-1){cur++;draw()}};document.getElementById("rs").onclick=function(){cur=0;draw()};draw();
+window.__viz={nodes:ND,edges:ED,steps:ST,set:function(i){cur=Math.max(0,Math.min(ST.length-1,i));draw()},get:function(){return cur}};
+</script></body></html>

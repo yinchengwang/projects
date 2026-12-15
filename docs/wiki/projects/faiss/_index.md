@@ -128,6 +128,12 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f41-index-binary-family.md`](f41-index-binary-family.md) —— 二值索引家族：位串按字节平铺、汉明距靠位运算，Flat/HNSW/IVF/Hash/适配器分工
 
+- **v2 新增**：[`f42-binary-hnsw-ivf.md`](f42-binary-hnsw-ivf.md) —— 二值图与倒排：HNSW 走 DistanceComputer、IVF 走 BinaryInvertedListScanner，骨架复用浮点版只换汉明距插槽，尾字节只比有效位
+
+- **v2 新增**：[`f43-hamming-bitops.md`](f43-hamming-bitops.md) —— 汉明距离与位运算加速：异或后 popcount 数 1、码长编译期分派、SIMD 档位回退链，堆与计数两条 Top-K 路径
+
+- **v2 新增**：[`f44-index-io-serialization.md`](f44-index-io-serialization.md) —— 索引 IO 序列化：fourcc 标签分派、父类/子类字段顺序、递归写读与五道反序列化防御
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

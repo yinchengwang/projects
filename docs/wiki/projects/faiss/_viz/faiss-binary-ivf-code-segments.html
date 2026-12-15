@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>二值倒排桶内字节码分段布局</title>
+<!-- viz: project=faiss feature=binary-hnsw-ivf
+     source: faiss/IndexBinaryIVF.cpp#add_core
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --id:#fdf3e7;--code:#c3e3d6;--code2:#a8d5c3;--gap:#eef3f1;--hot:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:10px}.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.id{background:var(--id);color:#7a5a2a;font-weight:700}
+  .cell.code{background:var(--code)}.cell.code2{background:var(--code2)}
+  .cell.gap{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:14px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>二值倒排桶内字节码分段布局</h2>
+<div class="sub">以 512 位签名（code_size=64）为例：每个桶是若干 (id, 字节码) 条目，桶间靠偏移切分。</div>
+<div class="row"><div class="lbl">桶 0（3 条）— invlists 的一段</div><div class="strip" id="list0"></div></div>
+<div class="row"><div class="lbl">桶 1（2 条）— 相邻段</div><div class="strip" id="list1"></div></div>
+<div class="row"><div class="lbl">DirectMap：每条 id → (list_no, offset)</div><div class="strip" id="dmap"></div></div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">字节码整块连续、不按位展开；索引层不解释每一位的语义。<code>add_core</code> 用 <code>invlists-&gt;add_entry(list_no, id, xi)</code> 整块写入，<code>direct_map.add_single_id</code> 记映射。</div>
+<script>
+// 每个条目 = 1 个 id 格 + 1 个字节码格（示意 64 字节压成一格显示）
+var L0=[{id:"id 7",code:"64B 位串"},{id:"id 12",code:"64B 位串"},{id:"id 31",code:"64B 位串"}];
+var L1=[{id:"id 5",code:"64B 位串"},{id:"id 18",code:"64B 位串"}];
+var DM=["7→(0,0)","12→(0,1)","31→(0,2)","5→(1,0)","18→(1,1)"];
+var STEPS=[
+ {title:"① 构造：按 list_no 分桶",body:"IndexBinaryIVF 用 ArrayInvertedLists(nlist, code_size) 建桶。nlist 个中心对应 nlist 个桶。",sym:"new ArrayInvertedLists(nlist, code_size)",hot:{list0:[],list1:[],dmap:[]}},
+ {title:"② assign：算出每条的桶号",body:"add_core 调 quantizer->assign 批量算出桶号。二值 quantizer 也是 IndexBinary，比较走汉明距。",sym:"quantizer->assign(n, x, scoped_idx.get())",hot:{list0:[0,1,2,3,4,5],list1:[],dmap:[]}},
+ {title:"③ add_entry：字节码整块入桶",body:"对每条向量，invlists->add_entry(list_no, id, xi) 把 code_size 个字节写进桶并返回 offset。位串原样落盘。",sym:"size_t offset = invlists->add_entry(list_no, id, xi)",hot:{list0:[0,1,2,3,4,5],list1:[],dmap:[]}},
+ {title:"④ DirectMap：登记反向映射",body:"direct_map.add_single_id(id, list_no, offset) 记下 id 到桶号与偏移的对应关系，供 reconstruct 使用。",sym:"direct_map.add_single_id(id, list_no, offset)",hot:{list0:[],list1:[],dmap:[0,1,2]}},
+ {title:"⑤ 查询：prefetch + 桶内扫描",body:"search 先找 nprobe 个最近中心，prefetch_lists 预取桶；scanner.set_list 后 scan_codes 逐条算汉明距。",sym:"invlists->prefetch_lists(...) / scanner->scan_codes(...)",hot:{list0:[0,1,2,3,4,5],list1:[0,1,2,3],dmap:[]}}
+];
+function renderStrip(el,items,hotSet){var h='';items.forEach(function(it,i){var cls=it.cls||"code";if(hotSet&&hotSet.indexOf(i)>=0)cls+=" hot";h+='<div class="cell '+cls+'" title="'+it.text+'">'+it.text+'</div>';});el.innerHTML=h;}
+function flat(list){var a=[];list.forEach(function(e){a.push({text:e.id,cls:"id"});a.push({text:e.code,cls:"code2"});});return a;}
+var cur=0;
+function render(){var s=STEPS[cur],hot=s.hot;
+ renderStrip(document.getElementById("list0"),flat(L0),hot.list0);
+ renderStrip(document.getElementById("list1"),flat(L1),hot.list1);
+ renderStrip(document.getElementById("dmap"),DM.map(function(t){return{text:t,cls:"id"};}),hot.dmap);
+ document.getElementById("bar").innerHTML='<span>code_size = 64 字节</span><span>·</span><span>桶 0 = 3 条，桶 1 = 2 条</span><span>·</span><span>每条 = 8B id + 64B 位串</span>';
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
