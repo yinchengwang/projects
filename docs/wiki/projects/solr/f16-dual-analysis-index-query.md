@@ -71,7 +71,15 @@ refs:
 
 ### 多词项分析器的输入契约
 
-`analyzeMultiTerm` 用 try-with-resources 打开 `analyzerIn.tokenStream(field, part)`，先 `source.reset()`，取 `TermToBytesRefAttribute`，再 `incrementToken()`。第一次返回 false 时返回 null；第一次 true 时 `BytesRef.deepCopyOf(termAtt.getBytesRef())` 复制词项字节；紧接着第二次 `incrementToken()` 若仍为 true 就抛 BAD_REQUEST。这个"必须恰好一个词元"的契约把多词项查询与普通的短语查询彻底分开——普通短语查询可以有很多词项，而范围端点、前缀、通配只能是一个。零词元返回 null 也意味着端点被停用词过滤掉时范围查询会退化，这是配置停用词过滤器时必须注意的边界。
+`analyzeMultiTerm` 用 try-with-resources 打开 `analyzerIn.tokenStream(field, part)`，先 `source.reset()`，取 `TermToBytesRefAttribute`，再 `incrementToken()`。第一次返回 false 时返回 null；第一次 true 时 `BytesRef.deepCopyOf(termAtt.getBytesRef())` 复制词项字节；紧接着第二次 `incrementToken()` 若仍为 true 就抛 BAD_REQUEST。这个"必须恰好一个词元"的契约把多词项查询与普通的短语查询彻底分开——普通短语查询可以有很多词项，而范围端点、前缀、通配只能是一个。零词元返回 null 也意味着端点被停用词过滤掉时范围查询会退化，这是配置停用词过滤器时必须注意的边界。`source.end()` 在返回前被调用，确保流被正常收尾。
+
+### 两份缓存的重建与字段类型关系
+
+`refreshAnalyzers()` 在 `IndexSchema` 构造末尾与每次 schema 换代时都被调用，两个缓存类 `SolrIndexAnalyzer` / `SolrQueryAnalyzer` 是 `IndexSchema` 的内部类，各自持有创建它的 schema 引用。`analyzerCache()` 里缓存的 Analyzer 直接来自 `f.getType().getIndexAnalyzer()`——也就是字段类型对象上的那份引用，而不是重新构造。**这意味着缓存与 FieldType 里的两份分析器引用是同一批对象**：`setLatestSchema` 换新 schema 后必须重建缓存，否则缓存里会留着旧 FieldType 的分析器。两个缓存类都覆写 `getAnalyzer(String fieldName)`，精确查表未命中时走动态字段回退——这保证了 `*_txt` 这类没有显式声明的字段也能从匹配到的动态字段类型拿到正确的分析器。
+
+### 显式标志如何决定 schema 回显
+
+`FieldType.getNamedPropertyValues` 在回显时先看 `isExplicitQueryAnalyzer()`：为真就把查询分析器挂在 `queryAnalyzer` 字段下，否则看 `isExplicitAnalyzer()` 决定索引分析器挂在 `analyzer` 还是 `indexAnalyzer` 字段下。`getAnalyzerProperties(analyzer)` 对 `TokenizerChain` 展开三段工厂配置，对普通 analyzer 只回显 className。这三个标志加两份分析器引用合起来解释了 `/schema` 接口输出的一个常见疑惑：**回显里只有一个 analyzer 字段不等于只有一份分析器**，它只说明用户只显式配了一份，另一份是同一个对象的回退引用。排查分析不一致时，第一步就该从这里确认两侧到底是不是同一份配置。
 
 ## 怎么实现的
 
@@ -121,6 +129,8 @@ refs:
 
 三个观察点：**第一，两侧分析发生在不同组件里**——写入经 Lucene `IndexWriter`，查询经 Solr 的 `QueryBuilder`，所以"两侧一致"必须靠配置保证而不是代码保证。**第二，两侧取分析器都按字段名查表**——索引侧查 `SolrIndexAnalyzer`，查询侧经 FieldType 拿到 queryAnalyzer，字段名错配会导致两侧取到不同类型的分析器。**第三，词项相等是匹配的唯一判据**——位置增量影响短语查询的形状，但词项文本不相同就一定不命中。把查询侧分析器换成大写不折叠版本后，`IPHONE` 产生的词项 `IPHONE` 与索引里的 `iphone` 不等，命中率立刻骤降，这正是"分析一致性是检索前提"的直接含义。
 
+换一个角度读这张表：它其实把"文本变成词项"这件事拆成了两个独立的时间点——写入时刻与查询时刻。写入时刻的分析结果被固化进倒排索引，此后不会自动改变；查询时刻的分析每次请求都重新跑。这种不对称解释了两条排障经验：**改查询分析器能立刻改变命中行为，但改索引分析器必须重建索引才生效**。也解释了为什么 `refreshAnalyzers()` 必须在 schema 换代时同时重建两张缓存——如果只重建索引缓存，查询侧仍会用旧 FieldType 的分析器，两侧的"当前规则"就会出现时间差。对调用方而言，最稳妥的做法是把索引配置与查询配置放进同一份 schema 定义、一起版本化，避免任何一侧单独漂移。
+
 <figure class="wiki-viz" data-viz="solr-dual-analysis-multiterm" data-kind="flow-chart" data-title="多词项分析器对词元数量的分支与拒绝"></figure>
 
 ## 关键取舍
@@ -143,6 +153,7 @@ refs:
 - **以为通配/范围查询也走 queryAnalyzer**：其实它们走第三份 `multiTermAnalyzer`，由 `getSpecializedRangeQuery` + `analyzeMultiTerm` 处理；queryAnalyzer 配得再对，通配比不命中时问题在多词项分析器。
 - **以为 `analyzeMultiTerm` 返回 null 是错误**：其实零词元（例如端点被停用词过滤）返回 null 是设计内的软退化，只有"多于一个词元"才抛 `SolrException(BAD_REQUEST, ...)`。
 - **以为动态字段的查询一定按显式字段的分析器走**：其实 `getAnalyzer(fieldName)` 精确匹配失败时退回 `getDynamicFieldType(fieldName)` 的分析器，动态字段类型配置不同会导致同类字段行为不一致。
+- **以为回显里只有一个 analyzer 字段就说明两侧只配了一份规则**：其实 `FieldType.queryAnalyzer` 默认直接引用 `indexAnalyzer`，只显式配一份时另一侧是同一对象的回退引用；两个显式标志才记录"用户是否真的分别配过"。
 
 ## 源码落点
 

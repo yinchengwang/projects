@@ -99,7 +99,7 @@ refs:
 
 ### 定时器发条：AsyncRefreshTask 与 maybeRefreshEngine
 
-`IndexService` 在构造时记录 `refreshInterval = getRefreshInterval()`；`rescheduleRefreshTasks()` 在设置变更时重建任务。`AsyncRefreshTask` 继承 `BaseAsyncTask`，周期由 `indexService.getRefreshInterval()` 与 `fixedRefreshIntervalSchedulingEnabled` 决定，线程池是 `REFRESH`，`runInternal()` 调 `maybeRefreshEngine(false)`。这个 false 参数表示"非强制"：`maybeRefreshEngine` 只在 `refreshInterval.millis() > 0` 时才遍历 shard。于是把 interval 设为 -1，任务仍在但每轮空转——这就是"禁用 refresh"的实现：不是注销任务，而是让 `maybeRefreshEngine` 的判据永远为假。设置成 -1 后，`updateSettings` 里会调用 `maybeRefreshEngine(true)` 强制刷一次再停，避免禁用瞬间的未刷内容永远不可见。
+`IndexService` 在构造时记录 `refreshInterval = getRefreshInterval()`；`rescheduleRefreshTasks()` 在设置变更时重建任务。`AsyncRefreshTask` 继承 `BaseAsyncTask`，周期由 `indexService.getRefreshInterval()` 与 `fixedRefreshIntervalSchedulingEnabled` 决定，线程池是 `REFRESH`，`runInternal()` 调 `maybeRefreshEngine(false)`。这个 false 参数表示"非强制"：`maybeRefreshEngine` 只在 `refreshInterval.millis() > 0` 时才遍历 shard。于是把 interval 设为 -1，任务仍在但每轮空转——这就是"禁用 refresh"的实现：不是注销任务，而是让 `maybeRefreshEngine` 的判据永远为假。设置成 -1 后，`onRefreshIntervalChange` 会在 REFRESH 线程池再强制跑一次 `maybeRefreshEngine(true)`，源码注释写明"无论从 -1 切走还是切到 -1，都要让文档立刻可见，并清空所有挂起的等待请求"。
 
 ### 分片级判定：scheduledRefresh 的四道门
 
@@ -148,6 +148,34 @@ refresh 生成 segment 但不写 commit 点——这个 segment 存在于内存�
 ### refresh_interval 为 -1 时的可见性
 
 把 `index.refresh_interval` 设为 -1 后，定时 refresh 停了，但搜索并非永远看不到新文档。`RefreshListeners` 提供兜底：WAIT_UNTIL 写请求会挂 listener，下次 `scheduledRefresh` 因 `listenerNeedsRefresh` 为真而强制刷；显式 `?refresh=true`（IMMEDIATE）直接调 `indexShard.refresh`；realtime GET 走 translog。段复制副本甚至不受这个设置影响——它靠主分片推送 segment。所以 -1 的正确理解是"关掉自动节拍，但保留事件驱动的可见性"，而不是"禁止可见"。这一层补充对理解 search idle 与 listener 的交互很关键。
+
+### refresh 失败与引擎健康
+
+`InternalEngine.refresh` 的 catch 分两类。`AlreadyClosedException` 走 `failOnTragicEvent(e)` 后重抛——它可能是引擎 tragic 的结果而非原因；其他异常走 `failEngine("refresh failed source[" + source + "]", e)`，若 failEngine 自己也失败，就把内层异常 `addSuppressed` 加上，最后抛 `RefreshFailedEngineException(shardId, e)`。断言 `refreshed == false || lastRefreshedCheckpoint() >= localCheckpointBeforeRefresh` 把"刷成功却没推进 checkpoint"判为错误。这说明 refresh 不是"失败就跳过"的无害操作：它是引擎健康的一部分，刷失败意味着 reader 状态不可信，分片必须失效。与"单条写失败可 retry"相比，这是系统级与请求级错误的分界。
+
+### 收尾动作：prune 与合并调度
+
+`refresh` 成功路径末尾还有两件看似无关的事。`maybePruneDeletes()` 清理积累的 tombstone 版本——注释指出删除请求里虽会检查 prune，但"一波删除之后可能长期没有更多删除"，所以借 refresh 这个周期入口兜底。`mergeScheduler.refreshConfig()` 把最新的合并配置推给调度器——合并阈值是动态设置，refresh 周期是让新配置生效的自然时机。两者都不改变可见性，却借用了 refresh 的节拍。这解释了为什么"关掉 refresh_interval"除了可见性还会影响删除版本回收的及时性——`scheduledRefresh` 在 idle 跳过分支里也专门调了 `maybePruneDeletes()` 来补偿。
+
+### context-aware 与阻塞分支
+
+`refresh(source, scope, block)` 里 `block || isContextAwareEnabled` 决定走 `maybeRefreshBlocking()` 还是非阻塞 `maybeRefresh()`。context-aware 索引的父子 `IndexWriter` 需要周期性同步，源码注释明确"when context aware is enabled, we are always doing a blocking refresh"——这类索引不能接受"这次没刷成"的模糊状态。同样 `isSearchIdleSupported()` 也把 context-aware 排除在 idle 跳过之外。两处一致：只要架构依赖 refresh 作为同步点，就必须强制且不能跳过。这是"可选优化"让位于"正确性依赖"的又一个例证。
+
+### store 引用计数与 reader 生命周期
+
+进 refresh 核心前 `store.tryIncRef()`，失败就直接 `refreshed=false` 返回；成功则在 finally 里 `decRef()`。注释说明它只需保证"refresh 期间 store 不被关闭"，所以不拿 readLock——`ReferenceManager` 自己能处理引擎在刷新中被关的情况。搜索侧的 `acquireSearcherSupplier` 用同样的"先 store 后 manager"顺序， reasons 相同：拿 reader 引用时 store 必须还活着。reader 本身是引用计数的：refresh 换的是 manager 的当前指针，旧搜索手里的 reader 由 refcount 保活到它 `release`。整套可见性切换因此不需要全局锁——这正是 NRT 能在高查询量下每秒换 reader 的基础。
+
+### search idle 的唤醒闭环
+
+`IndexShard` 持有 `lastSearcherAccess` 原子长整型，`acquireSearcher` 时 `markSearcherAccessed()` 用 `lazySet` 更新，`isSearchIdle()` 用它和 `indexSettings.getSearchIdleAfter()` 比较。idle 跳过分支调 `setRefreshPending(engine)`，配合 `refreshPendingLocationListener`——下次 searcher 访问注册 listener 后，下一轮 `scheduledRefresh` 因 `listenerNeedsRefresh` 为真强制刷。这条闭环让"低频搜索的索引"既省下空转 refresh，又不会让首条新搜索永远读到旧数据。注意 search idle 与 WAIT_UNTIL listener 的优先级：后者一旦出现，`listenerNeedsRefresh=true` 直接绕过所有 idle 短路——用户显式要求的可见性永远高于省 CPU 的优化。
+
+### 段复制 reader 的版本判定
+
+`NRTReplicationReaderManager.refreshIfNeeded` 的第一道门是 `unwrapStandardReader(referenceToRefresh).getSegmentInfos().version == currentInfos.version`——版本没变就 return null，不做任何 reader 重建。这比 internal manager 的"引用相等"判定更精确：它比较的是 SegmentInfos 的 Lucene version。真要换时，它收集旧 reader 的 `LeafReaderContext` 作为 subs，用 `currentInfos.files(false)` 与 `StandardDirectoryReader.open` 造一个新 reader，再包 `SoftDeletesDirectoryReaderWrapper`，回调 `onNewReader` 通知文件追踪。注释特意说明这里忽略 `Segment_n`——segment 文件要么已在旧提交点落盘、要么还没提交，不归这段逻辑管。这段细节说明"segment replication 的可见性"不是简单赋值指针，而是按 Lucene 版本重建 reader 并维护文件引用。
+
+### refreshNeeded 的三重来源
+
+`InternalEngine.refreshNeeded()` 返回三个 OR 条件中的任一个：`documentIndexWriter.hasNewIndexingOrUpdates()`（buffer 有新写或更新）、`lastRefreshedCheckpoint() < localCheckpointTracker.getProcessedCheckpoint()`（有已处理但还没刷进 segment 的 seqno）、`super.refreshNeeded()`（引擎基类层面的需要）。这三条分别覆盖"新文档写入""已有文档的更新/删除""经 translog 重放或其他路径带来的进度变化"——单看第一条会漏掉"没有新写但 checkpoint 前进了"的情形（例如 peer recovery 后），单看第二条会漏掉"有写入但 checkpoint 还没推进"的情形。`IndexShard.scheduledRefresh` 的第二道门正是靠这个复合判定决定要不要刷：只有三者全假，才说明"确实没有可见性变化可做"。这也解释了为什么 `maybeRefresh` 能快速返回——它把"有没有活可干"压缩成一次布尔判断，不必真的去碰 ReferenceManager。
 
 ## 一次操作里数据怎么变
 
