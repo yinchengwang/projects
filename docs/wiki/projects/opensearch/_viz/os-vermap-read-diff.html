@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有无版本表时读到的数据变化</title>
+<!-- viz: project=opensearch feature=version-map-realtime-read
+     source: server/src/main/java/org/opensearch/index/engine/LiveVersionMap.java#getUnderLock
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--chg:#f8dfd7;--chg-line:#d0604f;--add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}@media (max-width:720px){.pair{grid-template-columns:1fr}}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+.panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+.panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+.row{display:flex;justify-content:space-between;align-items:center;border-bottom:1px dashed var(--line);padding:5px 2px;font-size:11px}
+.row:last-child{border-bottom:0}
+.row .k{color:#3d5a55;font-family:Consolas,monospace}.row .v{color:#6d7f7c}
+.row.chg{background:var(--chg);box-shadow:inset 3px 0 0 var(--chg-line)}.row.add{background:var(--add);box-shadow:inset 3px 0 0 var(--add-line)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>有无版本表时读到的数据</h2>
+<div class="sub">同一条文档在"写入后、refresh 前"这个窗口：左列是无版本表（只看 reader），右列是有版本表（实时读）。</div>
+<div class="pair">
+ <div class="panel"><h3>没有版本表</h3><div class="when">scope = EXTERNAL · 只查已 refresh 的 reader</div><div id="no"></div></div>
+ <div class="panel"><h3>有版本表（实时读）</h3><div class="when">realtime=true · current → old → tombstones</div><div id="yes"></div></div>
+</div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"写入后、refresh 前",body:"文档进内存 buffer 与 translog，尚未 refresh。没有版本表时 reader 里没有它；有版本表时 current 里已有 id→IndexVersionValue，实时读能命中。",no:[["reader 里的 doc-1","不存在"],["translog 操作","已追加，但不查"]],yes:[["current[doc-1]","v=2 seq=100 → Location(5,1200)"],["reader 里的 doc-1","不存在"]],hot:[0,1]},
+ {title:"实时读命中",body:"有版本表：getUnderLock 三处查，current 命中带 location 的 IndexVersionValue；readOperation 从 translog 读出操作，TranslogLeafReader 包装后返回，fromTranslog=true。无版本表：只能等到 refresh。",no:[["getFromSearcher","查不到"],["可见时机","等下次 refresh"]],yes:[["getUnderLock","current 命中"],["GetResult","fromTranslog=true"]],hot:[0,1]},
+ {title:"删除后的窗口",body:"删除写把 DeleteVersionValue 放进 tombstones。有版本表时实时读查到墓碑直接返回 NOT_EXISTS；没有版本表时旧文档还在 reader 里，会被错误地读到（直到 refresh 更新 liveDocs）。",no:[["reader 里的 doc-1","仍在（旧版本）"],["读结果","错误地存在"]],yes:[["tombstones[doc-1]","DeleteVersionValue"],["读结果","NOT_EXISTS"]],hot:[0,1]},
+ {title:"refresh 窗口中的写",body:"beforeRefresh 之后写进新 current，之前写留在 old。有版本表时读按 current→old→tombstones 查，两段窗口都不丢；没有版本表时只能等 reader 换完才可见。",no:[["reader 切换中","不稳定"],["写可见性","等 reader 换完"]],yes:[["current","新写"],["old","refresh 前写"],["读结果","三处之一命中"]],hot:[0,1,2]}
+];
+function rows(id,data,hot){var el=document.getElementById(id),h=hot||[],out="";
+ for(var i=0;i<data.length;i++){out+='<div class="row'+(h.indexOf(i)>=0?" chg":"")+'"><span class="k">'+data[i][0]+'</span><span class="v">'+data[i][1]+'</span></div>'}
+ el.innerHTML=out}
+var cur=0;
+function render(){var s=STEPS[cur];rows("no",s.no,[]);rows("yes",s.yes,s.hot);
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

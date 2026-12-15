@@ -95,6 +95,8 @@ Quickwit 的定位是一句话能说清的：它不做倒排索引，它把 tant
 
 - **v2 新增**：[`f12-indexer-tantivy-write.md`](f12-indexer-tantivy-write.md) —— Indexer 写入：按分区 builder 缓冲、三种提交触发与 finalize 封口
 
+- **v2 新增**：[`f13-sequencer-ordering.md`](f13-sequencer-ordering.md) —— Sequencer 顺序保证：oneshot 预约队列、并发上传与按序发布
+
 ## 关键取舍
 
 **源码事实：** split 格式文档的「a split consists in a single file, with the extension `.split`」；`metastore.proto` 的「If a split has a file in the storage, it MUST be registered in the metastore」与「Before creating any file, we need to stage the split.」；`split_metadata.rs` 的「can deserialize older format automatically but can only serialize to the last version」与 `footer_offsets` 的「single call to `.get_slice(...)`」；`stable_log_merge_policy.rs` 的「optimized for splits produced by a rather stable stream of splits」与 `merge_candidate_size` 的「We don't perform merge with a single segment.」；`root.rs` 的 `root_search` 四步注释与 `max_splits_per_search` 的 `InvalidArgument`；`cost.rs` 的 `FIXED_SPLIT_COST = 5`、`Q_WC_LEADING = 125.0`；`leaf.rs` 的「Tantivy search does not make it possible to fetch data asynchronously during search」；`storage.rs` 的「Storage does not have the notion of directory separators」；`garbage_collection.rs` 的 `DELETE_SPLITS_BATCH_SIZE = 10_000`；`cluster.rs` 的「live nodes is useful for cases where ready nodes isn't specific enough」。

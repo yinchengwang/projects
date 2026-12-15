@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Sequencer 预约队列的三种槽位状态</title>
+<!-- viz: project=quickwit feature=sequencer-ordering
+     source: quickwit/quickwit-indexing/src/actors/sequencer.rs#Handler
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--wait:#fdf3e7;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:5px;flex-wrap:wrap}
+  .slot{width:120px;height:52px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.pending{background:var(--wait)}
+  .slot.proceed{background:var(--used)}
+  .slot.discard{background:#e8e5e2;color:#8f9f9b;text-decoration:line-through}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .slot.top::after{content:"队首";position:absolute;top:-1px;right:2px;font-size:7.5px;color:var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Sequencer 预约队列的三种槽位状态</h2>
+<div class="sub">点「下一步」看队列槽位从「待填」变成 Proceed / Discard / 断开的过程；容量恰好等于并发上传数。</div>
+
+<div class="panel">
+  <div class="hd"><b>Sequencer 邮箱（低优先级通道）</b><span>QueueCapacity::Bounded(max_concurrent_split_uploads_index)</span></div>
+  <div class="slots" id="queue"></div>
+  <div class="meter" id="meter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>待填</b>=sender 还没写值；<b>Proceed</b>=转发；<b>Discard</b>=占位跳过（publish_lock 死）；<b>断开</b>=actor 失败重启。
+  四种结局都对齐到同一个位置，后面的消息不会前移。
+</div>
+<script>
+var STEPS=[
+  {title:"① 四个位置被预约",items:[{p:"A1",s:"pending"},{p:"B1",s:"pending"},{p:"A2",s:"pending"},{p:"B2",s:"pending"}],head:0,
+   body:"四个批次在上传前各建一个 oneshot channel，receiver 依次入队。此刻全是「待填」——sender 握在上传任务手里。队列容量 4，恰好装满，不会额外背压上传。",
+   sym:"oneshot::channel::<SequencerCommand<SplitsUpdate>>()"},
+  {title:"② B1 先写好 Proceed",items:[{p:"A1",s:"pending"},{p:"B1",s:"proceed"},{p:"A2",s:"pending"},{p:"B2",s:"pending"}],head:0,
+   body:"B1 上传快，先写 Proceed(B1)。但它排在第二位，Sequencer 的队首仍是 A1 的 pending，所以 B1 只能留在队列里等，不能前移。",
+   sym:"split_uploaded_tx.send(SequencerCommand::Proceed(update))"},
+  {title:"③ 队首 A1 完成并放行",items:[{p:"A1",s:"proceed"},{p:"B1",s:"proceed"},{p:"A2",s:"pending"},{p:"B2",s:"pending"}],head:0,
+   body:"A1 写好 Proceed，队首解除阻塞。Sequencer 先转发 A1，再依次处理 B1、A2、B2。顺序由槽位固定，与写值先后无关。",
+   sym:"ctx.protect_future(message).await  →  ctx.send_message(&self.mailbox, msg)"},
+  {title:"④ publish_lock 死：占位跳过",items:[{p:"A1",s:"discard"},{p:"B1",s:"proceed"},{p:"A2",s:"pending"},{p:"B2",s:"pending"}],head:0,
+   body:"若 A1 的 publish_lock 在上传期间死了，任务写 Discard 而不是 Proceed。Sequencer 消费这个位置但不转发，B1 仍排在它之后——取消也保持偏序。",
+   sym:"split_update_sender.discard() → SequencerCommand::Discard"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("queue").innerHTML=s.items.map(function(it,i){
+    var cls="slot "+it.s+(i===s.head?" top hot":"");
+    var label={pending:"待填",proceed:"Proceed",discard:"Discard"}[it.s];
+    return '<div class="'+cls+'"><span class="id">'+it.p+'</span><span>'+label+"</span></div>";}).join("");
+  var p=s.items.filter(function(x){return x.s==="proceed";}).length;
+  var d=s.items.filter(function(x){return x.s==="discard";}).length;
+  document.getElementById("meter").textContent="队列 "+s.items.length+" / 4 槽位 · 已放行 "+p+" · 跳过 "+d;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

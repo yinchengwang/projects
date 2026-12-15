@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>实时读先查版本表的路径细节</title>
+<!-- viz: project=opensearch feature=version-map-realtime-read
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#get
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}
+.node{fill:#eef4f2;stroke:#c9dcd6;stroke-width:1.2}.node.acc{fill:#d8ecdf;stroke:#4f9d78}.node.hot{fill:#f8dfd7;stroke:var(--hot)}.node.blue{fill:#adc6ea;stroke:var(--blue)}
+.node.cur{fill:#fff2cc;stroke:#d6b656;stroke-width:2}
+.edge{stroke:#9fb3af;stroke-width:1.5;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.lab{font-size:10.5px;fill:#24423d}.small{font-size:9px;fill:#7b8f8b}.flag{font:9.5px Consolas,monospace;fill:#8a3a28}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>实时读先查版本表的路径</h2>
+<div class="sub">realtime=true 时先按 id 查版本表，命中则读 translog；未命中退回内部 reader。黄色节点是当前步高亮。</div>
+<svg id="g" viewBox="0 0 720 380"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"入口：realtime 判定",body:"InternalEngine.get 拿读锁、ensureOpen 后看 get.realtime()。为真走实时分支，为假直接用 EXTERNAL scope 走 getFromSearcher。",sym:"if (get.realtime()) { ... } else { scope = EXTERNAL }",node:0},
+ {title:"键锁内查版本表",body:"acquireLock(uid) 内调 getVersionFromMap：先查 current，再查 old，最后查 tombstones。若表是 unsafe 模式，先强制 refresh 升级到 safe 再查。",sym:"versionMap.acquireLock(uid) → getUnderLock(uid)",node:1},
+ {title:"命中删除：直接 NOT_EXISTS",body:"版本值是 DeleteVersionValue 时 isDelete() 为真，立即返回 GetResult.NOT_EXISTS——即使段里还有那条旧文档，墓碑保证它不会 resurrect。",sym:"if (versionValue.isDelete()) return GetResult.NOT_EXISTS",node:2},
+ {title:"命中索引：读 translog 或退回 reader",body:"有 location 时 readOperation 读操作、TranslogLeafReader 包装返回，fromTranslog=true；location 为 null 则 set trackTranslogLocation，最终 getFromSearcher 兜底。",sym:"translogManager.readOperation(versionValue.getLocation())",node:3},
+ {title:"版本冲突与 refresh 登记",body:"读之前先判 versionType 冲突与 ifSeqNo/ifPrimaryTerm 匹配；最后 refreshIfNeeded(\"realtime_get\", seqNo) 把本次读的 seqno 告知 refresh 决策。",sym:"refreshIfNeeded(\"realtime_get\", versionValue.seqNo)",node:4}
+];
+var svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+var NODES=[
+ {x:20,y:20,w:150,h:52,t:"get(Get)",s:"realtime 判定",c:"acc"},
+ {x:200,y:20,w:170,h:52,t:"versionMap",s:"acquireLock + getUnderLock",c:"acc"},
+ {x:20,y:110,w:150,h:52,t:"DeleteVersionValue",s:"return NOT_EXISTS",c:"hot"},
+ {x:200,y:110,w:170,h:52,t:"IndexVersionValue",s:"location 判定",c:"blue"},
+ {x:410,y:110,w:150,h:52,t:"getFromSearcher",s:"INTERNAL / EXTERNAL",c:""},
+ {x:200,y:200,w:170,h:52,t:"TranslogLeafReader",s:"fromTranslog=true",c:"blue"},
+ {x:410,y:20,w:180,h:52,t:"refreshIfNeeded",s:"realtime_get, seqNo",c:"acc"},
+ {x:20,y:290,w:540,h:46,t:"GetResult",s:"exists / version / searcher / fromTranslog",c:"acc"}
+];
+var EDGES=[[0,1],[1,2],[1,3],[3,4],[3,5],[0,6],[6,7],[2,7],[5,7],[4,7]];
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ EDGES.forEach(function(e){var a=NODES[e[0]],b=NODES[e[1]];
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h/2,x2:b.x+b.w/2,y2:b.y+b.h/2,"class":"edge"+((e[0]===s.node||e[1]===s.node)?" hot":"")}))});
+ NODES.forEach(function(n,i){var c=n.c+(i===s.node?" cur":"");svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":"node "+c}));
+  svg.appendChild(el("text",{x:n.x+8,y:n.y+21,"class":"lab"},n.t));svg.appendChild(el("text",{x:n.x+8,y:n.y+39,"class":"small"},n.s))});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

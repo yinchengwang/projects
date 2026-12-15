@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预热与查询的时间关系</title>
+<!-- viz: project=opensearch feature=segment-warmer
+     source: server/src/main/java/org/opensearch/index/IndexWarmer.java#warm
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.bar{fill:#9fc7b8;stroke:var(--acc);stroke-width:1}.bar.hot{fill:#f0b6a8;stroke:var(--hot)}.bar.blue{fill:#adc6ea;stroke:var(--blue)}.bar.dim{opacity:.3}
+.rowlab{font-size:10.5px;fill:#2c4a44}.tick{stroke:var(--line);stroke-width:1}.axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>预热与查询的时间关系</h2>
+<div class="sub">绿条 = refresh / 段上线；蓝条 = 后台预热；红条 = 查询。有预热时首查落在热缓存之后，无预热时首查要现场构建。</div>
+<svg id="g" viewBox="0 0 720 340"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">关键次序：<b>refresh 换 reader → warmer 预热 → 查询到来</b>。若查询早于预热完成，它仍会自己构建结构——warmer 是尽力而为，不强制排队。</div>
+<script>
+var ROWS=[
+ {label:"refresh",bars:[{s:0.5,e:1.2,c:"g"},{s:5.5,e:6.2,c:"g"}]},
+ {label:"后台预热",bars:[{s:1.3,e:3.0,c:"blue"},{s:6.3,e:8.0,c:"blue"}]},
+ {label:"查询(有预热)",bars:[{s:3.2,e:4.0,c:"g"},{s:4.2,e:4.8,c:"g"},{s:4.9,e:5.4,c:"g"}]},
+ {label:"查询(无预热)",bars:[{s:1.4,e:3.5,c:"hot"},{s:3.6,e:4.1,c:"g"}]}
+];
+var STEPS=[
+ {title:"refresh 触发",body:"新段刷出、reader 换好，可见性交接完成。紧接着 RefreshWarmerListener 触发 warmer 回调，onPreWarm 把 current 加一。",sym:"refresh → RefreshWarmerListener.accept",focus:0},
+ {title:"后台预热进行",body:"FieldDataWarmer 与 BitSetProducerWarmer 把任务派到 WARMER 线程池并行跑：构建全局序数、加载 nested bitset。此时段已可见，但预热还没结束。",sym:"listener.warmReader → WARMER 线程池",focus:1},
+ {title:"有预热：首查走热缓存",body:"预热在查询到来前完成，onPostWarm 记耗时、current 回零。首查直接用已建好的全局序数与 bitset，延迟与后续查询一样。",sym:"global ordinals 已构建 · bitset 已缓存",focus:2},
+ {title:"无预热：首查现场构建",body:"若 warmer 关闭或还没跑完，首查命中新段时要现场构建全局序数/加载 bitset，表现为一次冷启动抖动；后续查询才变快。",sym:"fielddata loadGlobal(reader) 发生在查询线程",focus:3}
+];
+var X0=120,Y0=35,W=550,RH=62,MAXT=9,svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function X(t){return X0+t/MAXT*W}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ for(var t=0;t<=MAXT;t++){svg.appendChild(el("line",{x1:X(t),y1:Y0-6,x2:X(t),y2:Y0+ROWS.length*RH,"class":"tick"}));svg.appendChild(el("text",{x:X(t),y:Y0-12,"class":"axis-lab","text-anchor":"middle"},t))}
+ ROWS.forEach(function(r,ri){var y=Y0+ri*RH;svg.appendChild(el("text",{x:10,y:y+22,"class":"rowlab"},r.label));
+  r.bars.forEach(function(b){var dim=(ri!==s.focus);svg.appendChild(el("rect",{x:X(b.s),y:y+6,width:Math.max(5,X(b.e)-X(b.s)),height:30,rx:4,"class":"bar "+(b.c==="hot"?"hot":b.c==="blue"?"blue":"")+(dim?" dim":"")}))})});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

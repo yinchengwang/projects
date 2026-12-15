@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>warmer 在 segment 上线前的执行位置</title>
+<!-- viz: project=opensearch feature=segment-warmer
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#RefreshWarmerListener
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+svg{display:block;width:100%;height:auto}
+.node{fill:#eef4f2;stroke:#c9dcd6;stroke-width:1.2}.node.acc{fill:#d8ecdf;stroke:#4f9d78}.node.hot{fill:#f8dfd7;stroke:var(--hot)}.node.blue{fill:#adc6ea;stroke:var(--blue)}
+.node.cur{fill:#fff2cc;stroke:#d6b656;stroke-width:2}
+.edge{stroke:#9fb3af;stroke-width:1.5;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.lab{font-size:10.5px;fill:#24423d}.small{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>warmer 在 segment 上线前的执行位置</h2>
+<div class="sub">refresh 换 reader 之后、查询涌入之前，warmer 回调链在后台预热惰性结构；黄色节点是当前步高亮。</div>
+<svg id="g" viewBox="0 0 720 370"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"refresh 打开新 reader",body:"一次 refresh 把内存 buffer 刷成新 segment，reader manager 打开新 reader R。此时新段已对内部 reader 可见，可见性交接完成。",sym:"refresh → SearcherManager 打开新 reader",node:0},
+ {title:"refresh 回调触发 warmer",body:"reader manager 的 RefreshWarmerListener.accept(R, previous) 被调到，它拿 EngineConfig 里的 warmer，调 warmer.warm(reader)。异常只记 warn，不影响 refresh。",sym:"RefreshWarmerListener.accept → warmer.warm(reader)",node:1},
+ {title:"engineWarmer 接到分片",body:"IndexService 构造的 engineWarmer lambda 按 shardId 找到分片，调 IndexWarmer.warm(R, shard, settings)。它先判 CLOSED 与 isWarmerEnabled，任一成立立即返回。",sym:"engineWarmer → IndexWarmer.warm(reader, shard, settings)",node:2},
+ {title:"两类 listener 并行预热",body:"FieldDataWarmer 预热 eager_global_ordinals 字段；BitSetProducerWarmer 在开关开启时预热 nested bitset。任务派到 WARMER 线程池，handle 收集后统一等待。",sym:"listener.warmReader(shard, reader) → TerminationHandle",node:3},
+ {title:"首查命中热缓存",body:"onPostWarm 记耗时后，warmer 结束。第一条查询命中新段时直接用已建好的全局序数与 bitset，不必现场构建，首查延迟与后续持平。",sym:"onPostWarm(took) → 首查走热缓存",node:4}
+];
+var svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+var NODES=[
+ {x:20,y:20,w:160,h:52,t:"refresh()",s:"刷段 + 换 reader",c:"acc"},
+ {x:210,y:20,w:180,h:52,t:"RefreshWarmerListener",s:"accept(reader, prev)",c:"acc"},
+ {x:420,y:20,w:180,h:52,t:"engineWarmer",s:"按 shardId 定位分片",c:"acc"},
+ {x:60,y:130,w:180,h:60,t:"FieldDataWarmer",s:"eager_global_ordinals",c:"blue"},
+ {x:280,y:130,w:185,h:60,t:"BitSetProducerWarmer",s:"nested bitset",c:"blue"},
+ {x:510,y:130,w:140,h:60,t:"onPostWarm",s:"记 current/total",c:""},
+ {x:60,y:240,w:180,h:60,t:"WARMER 线程池",s:"并行任务",c:"blue"},
+ {x:280,y:240,w:185,h:60,t:"awaitTermination",s:"统一等待 handle",c:""},
+ {x:510,y:240,w:140,h:60,t:"首查",s:"命中热缓存",c:"acc"}
+];
+var EDGES=[[0,1],[1,2],[2,3],[2,4],[3,5],[4,5],[3,6],[4,6],[6,7],[7,8],[5,8]];
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ EDGES.forEach(function(e){var a=NODES[e[0]],b=NODES[e[1]];
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h/2,x2:b.x+b.w/2,y2:b.y+b.h/2,"class":"edge"+((e[0]===s.node||e[1]===s.node)?" hot":"")}))});
+ NODES.forEach(function(n,i){var c=n.c+(i===s.node?" cur":"");svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":"node "+c}));
+  svg.appendChild(el("text",{x:n.x+7,y:n.y+21,"class":"lab"},n.t));svg.appendChild(el("text",{x:n.x+7,y:n.y+39,"class":"small"},n.s))});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
