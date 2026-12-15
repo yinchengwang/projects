@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两类度量返回集差异</title>
+<!-- viz: project=qdrant feature=distance-score
+     source: lib/collection/src/collection/search.rs#distance_order
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --keep:#d8ecdf;--keep-line:#4f9d78;--drop:#f8dfd7;--drop-line:#d0604f;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media (max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 11px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .panel .order{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:7px}
+  .row{display:flex;align-items:center;gap:7px;padding:4px 6px;margin-bottom:3px;
+       border:1px solid var(--line);border-radius:5px;background:#fff;font-size:10.5px}
+  .row .id{font-family:Consolas,monospace;font-weight:700;width:18px}
+  .row .sc{margin-left:auto;font-family:Consolas,monospace}
+  .row.keep{background:var(--keep);border-color:var(--keep-line)}
+  .row.drop{background:var(--drop);border-color:var(--drop-line);color:#8a3a28}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:9.5px;color:#5d716e}
+  .sw{width:11px;height:11px;border-radius:2px;display:inline-block;border:1px solid var(--line)}
+  .sw.k{background:var(--keep);border-color:var(--keep-line)}
+  .sw.d{background:var(--drop);border-color:var(--drop-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一查询在不同度量下的返回集</h2>
+<div class="sub">绿色保留、红色丢弃。点「下一步」看度量切换如何改变集合，而不只是顺序。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>相似度型（Cosine / Dot）</h3>
+    <div class="order">score_threshold &gt;= 0.0 · LargeBetter</div>
+    <div id="left"></div>
+  </div>
+  <div class="panel">
+    <h3>距离型（Euclid / Manhattan）</h3>
+    <div class="order">score_threshold &gt;= 0.0 · SmallBetter</div>
+    <div id="right"></div>
+  </div>
+</div>
+<div class="legend">
+  <span><i class="sw k"></i>保留（满足阈值与方向）</span>
+  <span><i class="sw d"></i>丢弃</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：选错度量不是「顺序差一点」，而是返回集合变化。相似度型按分数降序取 TopK，距离型按距离升序取 TopK；阈值语义还会进一步反转。
+</div>
+
+<script>
+var DOCS = [
+  { id:"A", cos:0.95, dot:4.2, euclid:0.2 },
+  { id:"B", cos:0.40, dot:1.1, euclid:0.9 },
+  { id:"C", cos:-0.30, dot:-0.8, euclid:1.6 },
+  { id:"D", cos:0.75, dot:2.6, euclid:0.5 }
+];
+var STEPS = [
+  { mode:"none", title:"① 同一批候选，四种分数", body:"四个候选点 A/B/C/D。相似度型分数（Cosine/Dot）与距离型分数（Euclid）数值和方向都不同。先看裸分数。",
+    sym:"postprocess_score(score) 按 Distance 分派" },
+  { mode:"sim", title:"② 相似度型：>= 0 且越大越近", body:"Cosine 下 A(0.95)、B(0.40)、D(0.75) 满足 >=0，C(-0.30) 被丢弃；排序是 A>D>B。Dot 方向相同但分数范围不同，阈值含义不一样。",
+    sym:"Order::LargeBetter → kmerge_by(|a,b| a>b)" },
+  { mode:"dist", title:"③ 距离型：>= 0 保留的是远点", body:"Euclid 对外分越小越近，但阈值判断仍是 score >= 0：四个距离都 >=0 全保留，近邻 A(0.2) 反而在排序里排第一、而不是被阈值『筛掉』。若设 >=0.7，近邻 A、D 被砍、远点 C(1.6) 保留——语义完全反转。",
+    sym:"Order::SmallBetter → kmerge_by(|a,b| a<b)" }
+];
+var cur = 0;
+function panel(el, key, mode) {
+  el.innerHTML = DOCS.map(function (d) {
+    var v = d[key];
+    var keep = true, cls = "";
+    if (mode === "sim") { keep = v >= 0; }
+    else if (mode === "dist") { keep = v >= 0.7; }
+    if (mode !== "none") cls = keep ? " keep" : " drop";
+    return '<div class="row' + cls + '"><span class="id">' + d.id + "</span><span>" + key + "</span>" +
+      '<span class="sc">' + (v >= 0 ? "+" : "") + v.toFixed(2) + "</span></div>";
+  }).join("");
+}
+function render() {
+  var s = STEPS[cur];
+  panel(document.getElementById("left"), "cos", s.mode === "sim" ? "sim" : "none");
+  panel(document.getElementById("right"), "euclid", s.mode === "dist" ? "dist" : "none");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { docs: DOCS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

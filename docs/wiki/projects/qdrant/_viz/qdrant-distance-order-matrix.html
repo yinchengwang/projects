@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Distance 排序方向与阈值矩阵</title>
+<!-- viz: project=qdrant feature=distance-score
+     source: lib/segment/src/types.rs#distance_order
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --large:#d8ecdf;--small:#f8dfd7;--hot:#f0d9a8;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  table{border-collapse:collapse;font-size:10.5px;width:100%}
+  th,td{border:1px solid var(--line);padding:6px 7px;text-align:center}
+  th{background:var(--paper);color:#3c5250;font-weight:600}
+  th.rowh{text-align:left;white-space:nowrap}
+  td.name{text-align:left;font-family:Consolas,monospace;font-weight:600}
+  td.large{background:var(--large);color:#14513f}
+  td.small{background:var(--small);color:#8a3a28}
+  tr.hot td{box-shadow:inset 0 0 0 2px var(--accent)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10.5px;color:#5d716e}
+  .sw{width:11px;height:11px;border-radius:2px;display:inline-block;border:1px solid var(--line)}
+  .sw.l{background:var(--large)}.sw.s{background:var(--small)}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>四种 Distance 的排序方向与阈值语义</h2>
+<div class="sub">两类相似度越大越近，两类距离越小越近。点「下一步」逐类看 <code>score_threshold</code> 怎么解释。</div>
+
+<table id="grid"></table>
+<div class="legend">
+  <span><i class="sw l"></i>LargeBetter：分数越大越近</span>
+  <span><i class="sw s"></i>SmallBetter：分数越小越近</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键</b>：<code>score_threshold >= x</code> 在相似度型度量里表示「至少多相似」；在距离型度量里保留的是距离大于等于 x 的远点，语义反转。
+  这不是小误差，而是整个返回集的方向错误。
+</div>
+
+<script>
+var ROWS = [
+  { name:"Cosine", order:"LargeBetter", range:"[-1, 1]", post:"恒等（归一化内积）", thr:"至少多相似" },
+  { name:"Dot", order:"LargeBetter", range:"(-∞, +∞) 内积量纲", post:"恒等", thr:"至少多相似（无量纲上界）" },
+  { name:"Euclid", order:"SmallBetter", range:"[0, +∞) 距离", post:"负平方和 → abs().sqrt()", thr:"保留更远的点（语义反转）" },
+  { name:"Manhattan", order:"SmallBetter", range:"[0, +∞) 距离", post:"负绝对差 → abs()", thr:"保留更远的点（语义反转）" }
+];
+var STEPS = [
+  { hot:-1, title:"① 四类度量分两派",
+    body:"Cosine 与 Dot 是相似度，分数越大越近（LargeBetter）；Euclid 与 Manhattan 是距离，分数越小越近（SmallBetter）。这个方向由 Distance::distance_order() 统一给出。",
+    sym:"Distance::distance_order() → Order::{LargeBetter, SmallBetter}" },
+  { hot:0, title:"② Cosine：归一化内积，范围 [-1,1]",
+    body:"写入前 preprocess 把向量压到单位球面，similarity 退化成内积。分数可为负（夹角大于 90°），没有 0 到 1 的保证；score_threshold>=0.5 保留较相似的向量。",
+    sym:"CosineMetric::similarity = DotProductMetric::similarity" },
+  { hot:1, title:"③ Dot：内积量纲，无上界",
+    body:"内积取决于向量模长，可以是几十上百。score_threshold=0.5 对 Dot 几乎不过滤——同一个阈值数值在不同度量下含义完全不同。",
+    sym:"dot_similarity(v1, v2) = Σ a·b" },
+  { hot:2, title:"④ Euclid / Manhattan：距离越小越近",
+    body:"内部 similarity 返回负平方和/负绝对差和，postprocess 取绝对值（开方）后是距离。score_threshold>=0.7 保留的是距离大于等于 0.7 的远点，近邻反被砍——方向反转。",
+    sym:"euclid_similarity = -Σ(a-b)² ; postprocess = abs().sqrt()" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("grid").innerHTML =
+    "<thead><tr><th>度量</th><th>方向 Order</th><th>对外分数范围</th><th>postprocess</th><th>score_threshold >= x 的含义</th></tr></thead>" +
+    "<tbody>" + ROWS.map(function (r, i) {
+      var cls = r.order === "LargeBetter" ? "large" : "small";
+      return '<tr' + (i === s.hot ? ' class="hot"' : "") + '><td class="name">' + r.name + "</td>" +
+        '<td class="' + cls + '">' + r.order + "</td><td>" + r.range + "</td><td>" + r.post + "</td><td>" + r.thr + "</td></tr>";
+    }).join("") + "</tbody>";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

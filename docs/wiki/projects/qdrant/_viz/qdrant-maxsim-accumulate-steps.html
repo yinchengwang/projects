@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>MaxSim 累加推进</title>
+<!-- viz: project=qdrant feature=maxsim-multivector
+     source: lib/segment/src/vector_storage/query_scorer/mod.rs#score_max_similarity
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hotline:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}.seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hotline)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>逐条查询向量找最佳文档向量并累加</h2>
+<div class="sub">橙色高亮这一步写入的量；「sum」段随每次行结束变宽。每步只推进一处。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>骨架</b>：<code>STEPS</code> 是唯一数据源，每步给出 <code>maxSim</code>（本行当前最大）、<code>sum</code>（累加和）、<code>hot</code>（动了的段）。
+  MaxSim 偏向局部匹配：每条查询向量独立取最大，彼此不比较。
+</div>
+
+<script>
+var STEPS = [
+  { title: "起点：sum = 0", body: "得分累加器 sum 置 0。查询有两条向量 q1、q2，文档点有 a1、a2、a3 三条内层向量。",
+    maxSim: null, sum: 0, hot: "free", sym: "let mut sum = 0.0;" },
+  { title: "q1：max_sim 从负无穷起", body: "进入 q1 这一行，先把 max_sim 置为 ScoreType::NEG_INFINITY。用负无穷而不是 0，是为了让全负相似度也能被正确取到。",
+    maxSim: -Infinity, sum: 0, hot: "slot", sym: "let mut max_sim = ScoreType::NEG_INFINITY;" },
+  { title: "q1：扫到 a2 = 0.9，刷新最大", body: "逐条算 similarity：a1=0.2 刷新到 0.2，a2=0.9 刷新到 0.9，a3=0.4 不刷新。q1 这一行的最大值锁定在 0.9。",
+    maxSim: 0.9, sum: 0, hot: "data", sym: "if sim > max_sim { max_sim = sim; }" },
+  { title: "q1 结束：sum += 0.9", body: "内层循环结束，执行 sum += max_sim，累加到 0.9。注意 q2 还没开始，它完全不知道 q1 选了哪条文档向量。",
+    maxSim: 0.9, sum: 0.9, hot: "head", sym: "sum += max_sim;" },
+  { title: "q2：独立取最大 = 0.7", body: "q2 重新从负无穷开始，扫 a1=0.7、a2=0.3、a3=0.6，取到 0.7。两条查询各自找最佳落点，这就是「局部匹配偏向」的来源。",
+    maxSim: 0.7, sum: 0.9, hot: "data", sym: "for dense_b in multi_dense_b.multi_vectors()" },
+  { title: "q2 结束：sum = 1.6", body: "再累加一次得到 1.6。分数偏向「每个查询词都至少有一句文档匹配」，代价是一个偶然命中的噪声词也能拿满分。",
+    maxSim: 0.7, sum: 1.6, hot: "head", sym: "sum += max_sim; // 最终返回" }
+];
+var index = 0, track = document.getElementById("track"), explain = document.getElementById("explain"), dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+function render() {
+  var s = STEPS[index];
+  var ms = s.maxSim === null ? "—" : (s.maxSim === -Infinity ? "-∞" : s.maxSim.toFixed(1));
+  var segs = [
+    { cls: "head", label: "sum", num: s.sum.toFixed(1), key: "head", flex: 12 + s.sum * 22 },
+    { cls: "slot", label: "max_sim", num: ms, key: "slot", flex: 32 },
+    { cls: "data", label: "当前行命中", num: s.maxSim === null || s.maxSim === -Infinity ? "—" : ("0." + String(Math.round(s.maxSim * 10))), key: "data", flex: 28 },
+    { cls: "free", label: "未处理", num: "q" + (index < 2 ? "1,2" : index < 4 ? "2" : "—"), key: "free", flex: 28 }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var on = s.hot === seg.key ? " hot" : "";
+    return '<div class="seg ' + seg.cls + on + '" style="flex:0 0 ' + seg.flex + '%" title="' + seg.label + " " + seg.num + '">' +
+      '<span class="lbl">' + seg.label + '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+  explain.innerHTML = '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i < index ? "done" : (i === index ? "cur" : "")) + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("auto").textContent = "自动播放"; }
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length - 1) { stopAuto(); return; } index++; render(); }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go; if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = Math.max(0, Math.min(STEPS.length - 1, i)); render(); } };
+</script>
+</body>
+</html>

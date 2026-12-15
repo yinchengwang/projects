@@ -106,6 +106,12 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f31-visited-pool.md`](f31-visited-pool.md) —— VisitedPool：批次戳访问表防图搜索重复扩展，池化复用免全表清零
 
+- **v2 新增**：[`f32-maxsim-multivector.md`](f32-maxsim-multivector.md) —— MaxSim 多向量搜索：逐查询向量取最大相似度再累加，变长平铺存储与量化同比较器
+
+- **v2 新增**：[`f33-distance-score.md`](f33-distance-score.md) —— Distance 四度量与归一化：preprocess 前移、原始分排序与排序方向贯穿跨分片归并
+
+- **v2 新增**：[`f34-scalar-quantization.md`](f34-scalar-quantization.md) —— 标量量化：逐维映成0-127字节码、分位截断抗离群、过采样加原始向量重打分补回误差
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

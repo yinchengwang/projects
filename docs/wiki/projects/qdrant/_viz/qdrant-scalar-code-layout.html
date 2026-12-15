@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>标量量化码布局</title>
+<!-- viz: project=qdrant feature=scalar-quantization
+     source: lib/quantization/src/encoded_vectors_u8.rs#MetadataInt8
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#fdf3e7;--headline:#d9b98a;--code:#c3e3d6;--pad:#f0f4f2;
+    --hot:#f3b8ac;--hotline:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:40px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.head{background:var(--head);color:#7a5a2a;font-weight:700;flex:2.6}
+  .cell.code{background:var(--code)}
+  .cell.pad{background:var(--pad);color:#a8b8b4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hotline);background:var(--hot);color:#8a3a28;font-weight:700;z-index:2}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>编码向量的字节布局：4 字节头 + 逐维一字节码</h2>
+<div class="sub">示例 6 维（补齐到 16 的倍数前有 6 个码位）。点「下一步」看头、码、补齐段各自的职责。</div>
+
+<div class="row">
+  <div class="lbl">encoded_vector[] —— 每条编码向量 = 4 字节 f32 头 + actual_dim 字节码</div>
+  <div class="strip" id="layout"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：头 4 字节是向量级偏移常数 <code>vector_offset</code>（<code>ADDITIONAL_CONSTANT_SIZE = size_of::&lt;f32&gt;()</code>），
+  尾部按 <code>ALIGNMENT=16</code> 补齐的占位码对距离贡献归零。
+</div>
+
+<script>
+var CELLS = [
+  { t:"vector_offset (f32)", cls:"head", flex:7 },
+  { t:"48", cls:"code", flex:3 }, { t:"79", cls:"code", flex:3 }, { t:"111", cls:"code", flex:3 },
+  { t:"16", cls:"code", flex:3 }, { t:"64", cls:"code", flex:3 }, { t:"96", cls:"code", flex:3 },
+  { t:"…补齐", cls:"pad", flex:5 }
+];
+var STEPS = [
+  { hot:[], title:"① 一条向量 = 头 + 码 + 补齐",
+    body:"get_quantized_vector_size 返回 actual_dim + ADDITIONAL_CONSTANT_SIZE。actual_dim 是把维度补齐到 16 的倍数后的值。每条编码向量前 4 字节是 f32 头，后面每维一个字节。",
+    sym:"get_quantized_vector_size = actual_dim + size_of::<f32>()" },
+  { hot:[0], title:"② 头 4 字节：偏移常数",
+    body:"parse_vec_data 用 read_unaligned 把头 4 字节读成 f32 vector_offset。它补回整数点积展开式里被丢掉的 alpha·offset 交叉项与 offset² 常数项——少一项还原分就有系统偏差。",
+    sym:"let offset = data.as_ptr().cast::<f32>().read_unaligned();" },
+  { hot:[1,2,3,4,5,6], title:"③ 每维一字节码",
+    body:"后面 actual_dim 个字节是每维的码（0 到 127）。打分内核 impl_score_dot 逐维取 u8 转 i32 后相乘累加。字节码让 SIMD 一次吞多段，是加速的真正来源。",
+    sym:"score += i32::from(*q_ptr.add(i)) * i32::from(*v_ptr.add(i));" },
+  { hot:[7], title:"④ 补齐段：占位码贡献归零",
+    body:"若 dim 不是 16 的倍数，尾部补占位码：Dot/Cosine 填 0 对应的码，L1/L2 填 offset 对应的码，让补齐维度对距离的贡献归零。读码时实际只读前 dim 个有效码。",
+    sym:"for _ in 0..(ALIGNMENT - dim % ALIGNMENT) { push(placeholder) }" }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("layout").innerHTML = CELLS.map(function (c, i) {
+    return '<div class="cell ' + c.cls + (s.hot.indexOf(i) >= 0 ? " hot" : "") + '" style="flex:' + c.flex + '">' + c.t + "</div>";
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { cells: CELLS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多向量变长存储布局</title>
+<!-- viz: project=qdrant feature=maxsim-multivector
+     source: lib/segment/src/vector_storage/multi_dense/appendable_mmap_multi_dense_vector_storage.rs#MultivectorMmapOffset
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --a:#c3e3d6;--b:#a8d5c3;--c:#8cc7b0;--idx:#fdf3e7;--gap:#f0f4f2;
+    --hot:#f3b8ac;--hotline:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.a{background:var(--a)}.cell.b{background:var(--b)}.cell.c{background:var(--c)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.gap{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hotline);background:var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>变长多向量的平铺存储 + 偏移表</h2>
+<div class="sub">一个点的多条向量按行平铺进 <code>vectors</code>，<code>offsets</code> 用三元组切段。点「下一步」看查询如何走两次查表。</div>
+
+<div class="row">
+  <div class="lbl">offsets[] —— 每点一条 {offset, count, capacity}</div>
+  <div class="strip" id="offsets"></div>
+</div>
+<div class="row">
+  <div class="lbl">vectors[] —— 所有点的内层向量挤在一个平铺数组里</div>
+  <div class="strip" id="vectors"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：读一个点 = 先查偏移表拿 <code>offset/count</code>，再去平铺数组 <code>get_many</code> 一段连续切片。
+  更新时条数超过 <code>capacity</code> 才搬家（旧位置留洞），否则只改 <code>count</code>。
+</div>
+
+<script>
+var OFFSETS = ["A:0/3/3", "B:3/2/2", "C:5/2/4"];
+var VEC = [
+  {t:"a1",cls:"a"},{t:"a2",cls:"a"},{t:"a3",cls:"a"},
+  {t:"b1",cls:"b"},{t:"b2",cls:"b"},
+  {t:"c1",cls:"c"},{t:"c2",cls:"c"},{t:"·",cls:"gap"},{t:"·",cls:"gap"}
+];
+var STEPS = [
+  { off:[], vec:[], title: "① 每个点一条偏移记录",
+    body: "A 点从第 0 行开始有 3 条，B 点从第 3 行开始有 2 条，C 点从第 5 行开始 2 条（capacity 4，预留了 2 个空位）。三元组是 {offset, count, capacity}。",
+    sym: "struct MultivectorMmapOffset { offset, count, capacity }" },
+  { off:[0], vec:[0,1,2], title: "② 读 A 点：查偏移 → 取连续段",
+    body: "先 offsets[A] 得 {offset:0, count:3}，再 vectors.get_many(0, 3) 拿到 a1、a2、a3 一段连续切片。两次定长查表，零遍历。",
+    sym: "get_multi_opt → offsets.get(key) → vectors.get_many(offset, count)" },
+  { off:[1], vec:[3,4], title: "③ 读 B 点：同样两步，段不同",
+    body: "B 点 offset=3、count=2，取到第 3、4 行。所有点共享一份平铺数组，偏移表就是「哪段归谁」的唯一依据。",
+    sym: "flattened_to_multi_vector(flattened, vectors.dim())" },
+  { off:[2], vec:[5,6,7,8], title: "④ 更新 C 点：超 capacity 才搬家",
+    body: "C 若从 2 条加到 4 条，正好用预留 capacity 4，只把 count 改成 4、原地写 c3、c4。若加到 5 条，则搬到数组末尾并扩大 capacity，旧位置留洞——这就是变长索取的空间代价。",
+    sym: "insert_multi_native: count > capacity ? append : in-place" }
+];
+function renderStrip(el, items, hotSet) {
+  el.innerHTML = items.map(function (it, i) {
+    var cls = (it.cls || "") + (hotSet && hotSet.indexOf(i) >= 0 ? " hot" : "");
+    return '<div class="cell ' + cls + '" title="idx ' + i + '">' + it.t + "</div>";
+  }).join("");
+}
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  renderStrip(document.getElementById("offsets"),
+    OFFSETS.map(function (t) { return { t: t, cls: "idx" }; }), s.off);
+  renderStrip(document.getElementById("vectors"), VEC, s.vec);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(cur + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { offsets: OFFSETS, vectors: VEC, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>
