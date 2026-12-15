@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除作业三条返回码分叉</title>
+<!-- viz: project=vald feature=deletion-index-job
+     source: pkg/index/job/deletion/service/deleter.go#doDeleteIndex
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--ok:#176b55;--skip:#b98a2e;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--paper);stroke:var(--line);stroke-width:1.4;rx:6}
+  .node text{font-size:10px;fill:#24403d}
+  .node.hot rect{stroke:var(--hot);stroke-width:2.4;fill:#fdf0ea}
+  .node.ok rect{stroke:var(--ok);stroke-width:2;fill:#e8f4ee}
+  .node.skip rect{stroke:var(--skip);stroke-width:2;fill:#fbf4e0}
+  .edge{stroke:#9bb2ad;stroke-width:1.4;fill:none;marker-end:url(#ar)}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}.edge.ok{stroke:var(--ok);stroke-width:2}.edge.skip{stroke:var(--skip);stroke-width:2}
+  .elab{font-size:9px;fill:#4d6b66}.elab.hot{fill:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>删除作业：两条跳过与一条真实失败</h2>
+<div class="sub">黄=跳过（算成功、只留 Warn），红=真实失败（进账本、影响退出码）。点“下一步”逐条看。</div>
+<svg id="flow" viewBox="0 0 720 420">
+  <defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9bb2ad"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"rpc",x:294,y:12,w:132,h:36,label:"Remove(Id=indexID)"},
+ {id:"q",x:300,y:76,w:120,h:36,label:"agent 返回？"},
+ {id:"ok",x:34,y:76,w:150,h:36,label:"成功：删掉对象"},
+ {id:"fp",x:34,y:150,w:150,h:38,label:"FailedPrecondition：跳过"},
+ {id:"nf",x:34,y:222,w:150,h:38,label:"NotFound：跳过"},
+ {id:"err",x:34,y:294,w:150,h:38,label:"其他错误：进账本"},
+ {id:"rec",x:482,y:150,w:170,h:38,label:"Record(target, nil)"},
+ {id:"rege",x:482,y:294,w:170,h:38,label:"Record(target, err)"},
+ {id:"sum",x:300,y:366,w:120,h:38,label:"outcomes.Err"}
+];
+var EDGES=[
+ {from:"rpc",to:"q",step:0,cls:"",lab:""},
+ {from:"q",to:"ok",step:1,cls:"ok",lab:"nil"},
+ {from:"ok",to:"rec",step:1,cls:"ok",lab:""},
+ {from:"q",to:"fp",step:2,cls:"skip",lab:"前置条件"},
+ {from:"fp",to:"rec",step:2,cls:"skip",lab:"Warn + return nil"},
+ {from:"q",to:"nf",step:3,cls:"skip",lab:"不存在"},
+ {from:"nf",to:"rec",step:3,cls:"skip",lab:"Warn + return nil"},
+ {from:"q",to:"err",step:4,cls:"hot",lab:"Internal/超时/…"},
+ {from:"err",to:"rege",step:4,cls:"hot",lab:""},
+ {from:"rec",to:"sum",step:4,cls:"",lab:"不算失败"},
+ {from:"rege",to:"sum",step:4,cls:"hot",lab:"影响退出码"}
+];
+var STEPS=[
+ {title:"发 Remove 请求",body:"Job 对每个目标地址构造 Remove_Request，Id 就是运维给的 targetIndexID。",sym:"rc.Remove(ctx, &payload.Remove_Request{Id: &payload.Object_ID{Id: idx.targetIndexID}})"},
+ {title:"成功：真正删掉",body:"agent 找到并删掉对象，回 nil，账本记成功——这是唯一真正发生删除的路径。",sym:"Record(target, nil)"},
+ {title:"FailedPrecondition：跳过",body:"agent 当前状态不许删（正在建索引/存盘）。回调打 skipped Warn 后 return nil，账本记成功；收敛靠后续操作。",sym:"if st.Code() == codes.FailedPrecondition { return nil }"},
+ {title:"NotFound：跳过",body:"agent 上本来就没有这个 ID——目标状态“ID 不在了”已达成。打 Warn 后 return nil，算成功。",sym:"if st.Code() == codes.NotFound { return nil }"},
+ {title:"其他错误：真实失败",body:"Internal、超时、连接找不到等走 status.ParseError 定型后 return err，进账本；收尾 outcomes.Err 汇总，退出码非零。",sym:"return outcomes.Err(err)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];}
+function render(){
+ var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+ EDGES.forEach(function(e){var a=nodeById(e.from),b=nodeById(e.to),act=e.step===cur;
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h,x2:b.x+b.w/2,y2:b.y,"class":"edge "+(act?e.cls:""),"opacity":act?1:.3}));
+  if(e.lab&&act)svg.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h+b.y)/2-3,"text-anchor":"middle","class":"elab "+(e.cls==="hot"?"hot":"")},e.lab));});
+ NODES.forEach(function(n){var cls="node",touching=EDGES.some(function(e){return e.step===cur&&(e.from===n.id||e.to===n.id);});
+  if(touching){if(n.id==="fp"||n.id==="nf")cls+=" skip";else if(n.id==="err"||n.id==="rege")cls+=" hot";else if(n.id==="ok"||n.id==="rec")cls+=" ok";}
+  var g=el("g",{"class":cls,"opacity":touching?1:.45});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3,"text-anchor":"middle"},n.label));svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

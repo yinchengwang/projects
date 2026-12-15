@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>agent 返回码与删除作业动作矩阵</title>
+<!-- viz: project=vald feature=deletion-index-job
+     source: pkg/index/job/deletion/service/deleter.go#doDeleteIndex
+     kind: matrix-grid
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--ok:#176b55;--skip:#b98a2e;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  table{border-collapse:collapse;width:100%;font-size:11.5px}
+  th,td{border:1px solid var(--line);padding:8px 9px;text-align:left;vertical-align:top}
+  th{background:var(--paper);color:#24403d;font-size:11px}
+  tr.dim td{opacity:.32}tr.hot td{background:#fdf0ea}tr.ok td{background:#e8f4ee}tr.skip td{background:#fbf4e0}
+  td.code{font-family:Consolas,monospace;font-size:10.5px;color:#2c5d54}
+  .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
+  .dot.hot{background:var(--hot)}.dot.ok{background:var(--ok)}.dot.skip{background:var(--skip)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>agent 返回码 → deletion job 动作</h2>
+<div class="sub">与创建作业的关键差异：NotFound 在删除里是跳过，在创建里是失败；两类跳过都不进 errs，退出码只反映真实失败。</div>
+<table>
+  <thead><tr><th>agent 侧结果</th><th>状态码</th><th>回调动作</th><th>账本影响</th><th>退出码</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ {cls:"ok",c:["删掉对象","nil","返回 nil","Record(target,nil)","无"],title:"成功",body:"唯一真正发生删除的路径：agent 找到 ID 并移除，账本记成功。",sym:"Record(target, nil)"},
+ {cls:"skip",c:["正在建索引/存盘","FailedPrecondition","打 skipped Warn 后 return nil","Record(target,nil)：算成功","无"],title:"跳过：前置条件",body:"agent 此刻不能删；跳过不算失败，收敛靠 agent 后续操作或再跑一次 Job。",sym:"if st.Code() == codes.FailedPrecondition { return nil }"},
+ {cls:"skip",c:["ID 本来就不在","NotFound","打 skipped Warn 后 return nil","Record(target,nil)：算成功","无"],title:"跳过：不存在",body:"目标状态“ID 不在了”已达成，所以 NotFound 是成功；注意创建作业里它是失败。",sym:"if st.Code() == codes.NotFound { return nil }"},
+ {cls:"hot",c:["RPC 超时 / 取消","DeadlineExceeded / Canceled","WrapWithCanceled，记 span 错误","Record(target,err)","非零"],title:"失败：超时与取消",body:"与另外两个 job 一样，DeadlineExceeded 源码里走 WrapWithCanceled，attrs 标 DeadlineExceeded。",sym:"status.WrapWithCanceled(...)"},
+ {cls:"hot",c:["回调没跑 / 内部错误","ConnNotFound / Internal","补 ErrGRPCClientConnNotFound / 定型","pending 补缺或 errs[target]","非零"],title:"缺口与真实失败",body:"连接找不到导致回调没跑时，账本在客户端说成功后补一条错误；内部错误直接进 errs。",sym:"return outcomes.Err(err)"}
+];
+var host=document.getElementById("rows"),cur=0;
+function render(){host.innerHTML="";ROWS.forEach(function(r,i){var tr=document.createElement("tr");tr.className=(i===cur?r.cls:"dim");
+ r.c.forEach(function(v,j){var td=document.createElement("td");if(j===1)td.className="code";td.innerHTML=(j===0?'<span class="dot '+r.cls+'"></span>':'')+v;tr.appendChild(td);});host.appendChild(tr);});
+ var s=ROWS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=ROWS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===ROWS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<ROWS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,set:function(i){cur=Math.max(0,Math.min(ROWS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

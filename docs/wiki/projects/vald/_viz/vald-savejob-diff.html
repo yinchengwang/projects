@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>保存前后 lastNocie 与磁盘文件差异</title>
+<!-- viz: project=vald feature=save-index-job
+     source: pkg/agent/core/ngt/service/ngt.go#saveIndex
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--old:#9bb2ad;--new:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .panes{display:flex;gap:12px;flex-wrap:wrap}
+  .pane{flex:1;min-width:300px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 12px}
+  .pane h3{font-size:11.5px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;justify-content:space-between;gap:10px;font-size:11px;border-bottom:1px dotted var(--line);padding:5px 0}
+  .row:last-child{border-bottom:none}
+  .k{color:#5d716e}.v{font-family:Consolas,monospace;font-size:10.5px}
+  .v.chg{color:var(--new);font-weight:700}.v.same{color:#8a9a98}.v.warn{color:var(--hot)}
+  .tag{display:inline-block;font-size:9px;border-radius:4px;padding:1px 5px;margin-left:5px;background:#e8f4ee;color:#176b55}
+  .tag.warn{background:#fdf0ea;color:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>保存前后：代数与磁盘文件的差异</h2>
+<div class="sub">左=保存前，右=保存后。绿=真变了，灰=没变（空转就整段跳过），红=失败回滚。点“下一步”看四种状态。</div>
+<div class="panes">
+  <div class="pane"><h3>保存前（agent A：nocie=7, lastNocie=6）</h3><div id="before"></div></div>
+  <div class="pane"><h3>保存后 / 当前步结果</h3><div id="after"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var BEFORE=[
+ ["nocie（当前代数）","7"],["lastNocie（上次已存）","6"],["kvsdb.gob","存在·旧代"],["kvs-timestamp.gob","存在·旧代"],
+ ["invalid-kvsdb.gob","空 / 不写"],["ngt index 文件","旧代图"],["metadata.json","IndexCount=旧值"],["目录","当前目录"]
+];
+var STEPS=[
+ {title:"保存前",body:"A 的 nocie 已经涨到 7，但 lastNocie 还停在 6：上一代之后又建了新图，还没落盘。",sym:"nocie=7 / lastNocie=6",after:[["nocie（当前代数）","7","same"],["lastNocie（上次已存）","6","same"],["kvsdb.gob","存在·旧代","same"],["kvs-timestamp.gob","存在·旧代","same"],["invalid-kvsdb.gob","空 / 不写","same"],["ngt index 文件","旧代图","same"],["metadata.json","IndexCount=旧值","same"],["目录","当前目录","same"]]},
+ {title:"代数不等 → 占位",body:"saveIndex 比较两者不等，Swap(7) 把 lastNocie 提前标成当前代，让并发保存去重；此时磁盘还没动。",sym:"prev := n.lastNocie.Swap(nocie)",after:[["nocie（当前代数）","7","same"],["lastNocie（上次已存）","7","chg"],["kvsdb.gob","存在·旧代","same"],["kvs-timestamp.gob","存在·旧代","same"],["invalid-kvsdb.gob","空 / 不写","same"],["ngt index 文件","旧代图","same"],["metadata.json","IndexCount=旧值","same"],["目录","当前目录","same"]]},
+ {title:"真写盘 → 三份文件 + 元数据",body:"等 indexing/saving/flushing 结束后并发写 kvsdb、时间戳、invalid-kvsdb 三份 gob，保存索引本体，写 metadata，copy-on-write 时再切目录。",sym:"eg.Wait() → metadata.Store(...) → moveAndSwitchSavedData(ctx)",after:[["nocie（当前代数）","7","same"],["lastNocie（上次已存）","7","chg"],["kvsdb.gob","重写·7代","chg"],["kvs-timestamp.gob","重写·7代","chg"],["invalid-kvsdb.gob","写入当前无效键","chg"],["ngt index 文件","7代图","chg"],["metadata.json","IndexCount=kvsLen","chg"],["目录","COW 切换后","chg"]]},
+ {title:"失败 → CompareAndSwap 回滚",body:"若任一步返回错误，defer 把 lastNocie 从 7 回滚到 6；下次 save job 再来时代数仍不等，会重写一遍——失败的保存不会被误记为已完成。",sym:"if err != nil { n.lastNocie.CompareAndSwap(nocie, prev) }",after:[["nocie（当前代数）","7","same"],["lastNocie（上次已存）","6","warn"],["kvsdb.gob","可能部分写入·未提交","warn"],["kvs-timestamp.gob","可能部分写入·未提交","warn"],["invalid-kvsdb.gob","—","warn"],["ngt index 文件","旧代 / 未完成","warn"],["metadata.json","未更新","warn"],["目录","未切换","warn"]]}
+];
+var beforeEl=document.getElementById("before"),afterEl=document.getElementById("after"),cur=0;
+function render(){
+ beforeEl.innerHTML="";BEFORE.forEach(function(r){var d=document.createElement("div");d.className="row";d.innerHTML='<span class="k">'+r[0]+'</span><span class="v same">'+r[1]+'</span>';beforeEl.appendChild(d);});
+ afterEl.innerHTML="";STEPS[cur].after.forEach(function(r){var d=document.createElement("div");d.className="row";
+  var tag=r[2]==="chg"?'<span class="tag">变化</span>':r[2]==="warn"?'<span class="tag warn">回滚</span>':'';
+  d.innerHTML='<span class="k">'+r[0]+'</span><span class="v '+r[2]+'">'+r[1]+tag+'</span>';afterEl.appendChild(d);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={before:BEFORE,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -82,6 +82,9 @@ refs:
 - **v2 新增**：[`f21-min-uncommitted-skip.md`](f21-min-uncommitted-skip.md) —— minUncommitted 低水位跳过：建索引前先 loadInfos 刷新快照，逐 agent 比阈值，跳过的 agent 不建也不入队
 
 - **v2 新增**：[`f22-should-save-list.md`](f22-should-save-list.md) —— shouldSaveList 待存队列：失败也入队、LoadAndDelete 出队、失败重排队，强制档全量覆盖
+- **v2 新增**：[`f23-creation-index-job.md`](f23-creation-index-job.md) —— creation 索引创建作业：Job 逐 agent 打 CreateIndex，FailedPrecondition 跳过，Outcomes 汇总未达与失败
+- **v2 新增**：[`f24-save-index-job.md`](f24-save-index-job.md) —— save 索引保存作业：Job 发空 payload 全量触发，agent 用 nocie/lastNocie 代数去重与失败回滚决定是否写盘
+- **v2 新增**：[`f25-deletion-index-job.md`](f25-deletion-index-job.md) —— deletion 索引删除作业：按 ID 全集群 Remove，FailedPrecondition 与 NotFound 算跳过，账本汇总真实失败
 
 ## 关键取舍
 

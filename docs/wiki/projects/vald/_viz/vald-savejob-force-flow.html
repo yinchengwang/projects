@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>save job 全量覆盖与 agent 代数去重</title>
+<!-- viz: project=vald feature=save-index-job
+     source: pkg/agent/core/ngt/service/ngt.go#saveIndex
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--ok:#176b55;--skip:#b98a2e;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--paper);stroke:var(--line);stroke-width:1.4;rx:6}
+  .node text{font-size:10px;fill:#24403d}
+  .node.hot rect{stroke:var(--hot);stroke-width:2.4;fill:#fdf0ea}
+  .node.ok rect{stroke:var(--ok);stroke-width:2;fill:#e8f4ee}
+  .node.skip rect{stroke:var(--skip);stroke-width:2;fill:#fbf4e0}
+  .edge{stroke:#9bb2ad;stroke-width:1.4;fill:none;marker-end:url(#ar)}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}.edge.ok{stroke:var(--ok);stroke-width:2}.edge.skip{stroke:var(--skip);stroke-width:2}
+  .elab{font-size:9px;fill:#4d6b66}.elab.hot{fill:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>“force”分叉的真相：管理层全量覆盖 vs agent 代数去重</h2>
+<div class="sub">RPC 没有 force 字段。黄=空转跳过（零 IO），绿=真写盘，红=失败回滚。点“下一步”逐条看。</div>
+<svg id="flow" viewBox="0 0 720 430">
+  <defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#9bb2ad"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"tick",x:288,y:10,w:144,h:36,label:"停机前拉起 save job"},
+ {id:"job",x:288,y:72,w:144,h:38,label:"对每个地址发 SaveIndex(Empty)"},
+ {id:"q0",x:300,y:138,w:120,h:36,label:"agent inMem？"},
+ {id:"skip0",x:34,y:138,w:150,h:38,label:"是：直接 return nil"},
+ {id:"q1",x:300,y:204,w:120,h:36,label:"lastNocie == nocie？"},
+ {id:"skip1",x:34,y:204,w:150,h:38,label:"是：空转，零文件 IO"},
+ {id:"q2",x:300,y:270,w:120,h:36,label:"只读副本 / flushing？"},
+ {id:"skip2",x:34,y:270,w:150,h:38,label:"拒绝写：返回错误"},
+ {id:"swap",x:470,y:270,w:170,h:38,label:"Swap 占位 + defer 回滚"},
+ {id:"write",x:470,y:336,w:170,h:38,label:"写三份文件 + 索引 + 元数据"},
+ {id:"done",x:288,y:394,w:144,h:32,label:"lastNocie 落在新代数"}
+];
+var EDGES=[
+ {from:"tick",to:"job",step:0,cls:"",lab:"全量覆盖"},
+ {from:"job",to:"q0",step:1,cls:"",lab:""},
+ {from:"q0",to:"skip0",step:1,cls:"skip",lab:"是"},
+ {from:"q0",to:"q1",step:2,cls:"",lab:"否"},
+ {from:"q1",to:"skip1",step:2,cls:"skip",lab:"相等"},
+ {from:"q1",to:"q2",step:3,cls:"",lab:"不等"},
+ {from:"q2",to:"skip2",step:3,cls:"hot",lab:"是"},
+ {from:"q2",to:"swap",step:4,cls:"",lab:"否"},
+ {from:"swap",to:"write",step:5,cls:"ok",lab:""},
+ {from:"write",to:"done",step:5,cls:"ok",lab:"成功"}
+];
+var STEPS=[
+ {title:"管理层全量覆盖",body:"停机前运维拉起 save job，对所有地址都发一条 SaveIndex；这是“全量”的全部含义，RPC 不带 force 参数。",sym:"ac.SaveIndex(ctx, &payload.Empty{}, copts...)"},
+ {title:"inMem 模式直接返回",body:"纯内存 agent 不落盘，SaveIndex 直接返回 nil；Job 仍记成功，但磁盘上什么都没变。",sym:"if n.inMem { return nil }"},
+ {title:"代数相同：空转",body:"lastNocie 与 nocie 相等说明上次保存后没有新代索引，saveIndex 一次原子比较后返回 nil——空转保存几乎免费。",sym:"if n.lastNocie.Load() == nocie { return err }"},
+ {title:"只读副本 / flushing 拒绝",body:"只读副本返回 ErrWriteOperationToReadReplica；flushing 期间返回 ErrFlushingIsInProgress，不拿不一致快照。",sym:"ErrWriteOperationToReadReplica / ErrFlushingIsInProgress"},
+ {title:"Swap 占位 + 失败回滚",body:"先把 lastNocie 换成当前代数，让并发保存去重；若最终 err 非空则 CompareAndSwap 回滚，否则以后会一直跳过导致这代永远存不上。",sym:"prev := n.lastNocie.Swap(nocie); defer ... CompareAndSwap(nocie, prev)"},
+ {title:"真写盘",body:"等 indexing/saving 结束后并发写 kvsdb、时间戳、invalid-kvsdb 三份 gob，保存索引本体与元数据，最后 copy-on-write 切换目录。",sym:"core.SaveIndexWithPath(path) + metadata.Store(...)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];}
+function render(){
+ var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+ EDGES.forEach(function(e){var a=nodeById(e.from),b=nodeById(e.to),act=e.step===cur;
+  svg.appendChild(el("line",{x1:a.x+a.w/2,y1:a.y+a.h,x2:b.x+b.w/2,y2:b.y,"class":"edge "+(act?e.cls:""),"opacity":act?1:.3}));
+  if(e.lab&&act)svg.appendChild(el("text",{x:(a.x+a.w/2+b.x+b.w/2)/2,y:(a.y+a.h+b.y)/2-3,"text-anchor":"middle","class":"elab "+(e.cls==="hot"?"hot":"")},e.lab));});
+ NODES.forEach(function(n){var cls="node",touching=EDGES.some(function(e){return e.step===cur&&(e.from===n.id||e.to===n.id);});
+  if(touching){if(n.id==="skip0"||n.id==="skip1")cls+=" skip";else if(n.id==="skip2")cls+=" hot";else if(n.id==="swap"||n.id==="write"||n.id==="done")cls+=" ok";}
+  var g=el("g",{"class":cls,"opacity":touching?1:.45});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3,"text-anchor":"middle"},n.label));svg.appendChild(g);});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
