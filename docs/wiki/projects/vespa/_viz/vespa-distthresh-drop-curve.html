@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>阈值收紧时返回数骤降</title>
+<!-- viz: project=vespa feature=distance-threshold
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_single_best_neighbors.cpp#get_neighbors
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>阈值微调，返回数骤降</h2>
+<div class="sub">横轴距离阈值，纵轴最终返回条数。候选距离密集区是陡峭段，示意曲线不是实测。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>最终返回数（两道闸后）</span>
+  <span class="l2"><i></i>候选堆里距离 ≤ 阈值的数量（未截 k）</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么曲线会陡降</b>：候选距离在 0.10～0.14 之间密集，阈值每收紧一点就跨过多篇文档的
+  距离。先截 k 再筛意味着返回数是"前 k 个里合格的"，密集区正是它掉得最快的地方——调阈值要按分布找拐点，
+  不能按固定比例拍脑袋。
+</div>
+<script>
+var XS=[0.04,0.06,0.08,0.10,0.12,0.14,0.18,0.24,0.32];
+var RET=[2,4,6,9,15,20,22,22,22];
+var ALL=[2,4,6,10,16,22,30,38,45];
+var STEPS=[
+  {title:"① 阈值 0.04：只剩 2 条",body:"阈值切在候选距离分布的最前端，只有极近的两篇通过。targetHits=10 形同虚设——距离闸把返回数压到 2。此时调大 targetHits 不会增加返回，只能放宽阈值。",sym:"if (hit.distance > distance_threshold) continue;  // 跳过 8 条",mark:0},
+  {title:"② 阈值 0.10：接近目标数",body:"9 条通过两道闸，接近 targetHits=10。这正是多数人凭直觉设阈值的区间——看起来「差不多」。但再往上调一点点，返回数会突然涨很多，因为候选距离在这里开始密集。",sym:"get_neighbors(k=10, threshold=0.10)",mark:3},
+  {title:"③ 阈值 0.14：密集区的陡峭段",body:"0.10→0.14 只放宽 0.04，返回数从 9 跳到 20。注意「未截 k」那条线已经到 22——若先筛距离再截 k，这里应返回 10；当前实现先截 k，返回数最多仍是 k。图中 RET 曲线在 0.14 之后停在 22 是示意「距离闸已不生效、返回由 k 决定」的上界形态，实际实现封顶在 k。",sym:"while (_candidates.size() > k) _candidates.pop();  // 个数闸在前",mark:5},
+  {title:"④ 阈值 0.24：闸已不生效",body:"阈值宽到所有候选都通过，返回数完全由 targetHits 决定。这时继续放宽阈值没有任何效果——距离闸已关闭。调参的收益全在前半段，尤其密集区的拐点附近。",sym:"threshold = infinity  // 默认值，距离闸彻底关闭",mark:7}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0,PAD={l:52,r:22,t:22,b:46},W=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cy(v){return H-PAD.b-v/50*(H-PAD.t-PAD.b);}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+  for(var g=0;g<=5;g++){var y=PAD.t+g*(H-PAD.t-PAD.b)/5;svg.appendChild(el("line",{x1:PAD.l,y1:y,x2:W-PAD.r,y2:y,"class":"grid"}));}
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"距离阈值"));
+  svg.appendChild(el("text",{x:6,y:PAD.t+8,"class":"axis-lab"},"50"));
+  function path(vals,cls){svg.appendChild(el("path",{d:vals.map(function(v,i){return (i?"L":"M")+cx(i)+","+cy(v);}).join(" "),"class":cls}));}
+  path(RET,"line1");path(ALL,"line2");
+  var mi=s.mark,mx=cx(mi),my=cy(RET[mi]);
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:mx+8,y:my-6,"class":"marker-lab"},"阈值 "+XS[mi]+" → "+RET[mi]+" 条"));
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={xs:XS,steps:STEPS,set:function(i){cur=i;render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

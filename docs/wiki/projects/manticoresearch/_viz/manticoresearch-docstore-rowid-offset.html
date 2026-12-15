@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>docstore 块表中 RowID 到文件偏移的映射</title>
+<!-- viz: project=manticoresearch feature=docstore-exprdocstore
+     source: src/docstore.cpp#FindBlock
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;--hit:#f8dfd7;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:54px;border:1px solid #c9dcd6;border-radius:6px;background:var(--paper);overflow:hidden;display:flex;margin-bottom:9px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;display:flex;flex-direction:column;justify-content:center;padding:0 6px;overflow:hidden;cursor:pointer;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}.cell.field-alt{background:var(--field-alt)}
+  .cell.hit{background:var(--hit);box-shadow:inset 0 -3px 0 #d0604f}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:62px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}.swatch.hit{background:var(--hit)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>docstore 块表：RowID → 文件偏移</h2>
+<div class="sub">点任一格看它的含义。块按 RowID 升序，相邻偏移差就是上一块大小；找 RowID=25 只需二分定位到第 3 块。</div>
+<div class="ruler" id="ruler"></div>
+<div class="row" id="head"></div>
+<div class="row" id="blocks"></div>
+<div class="detail" id="detail"><span class="k">选一个字段或块</span></div>
+<div class="legend">
+  <span><i class="swatch field"></i>文件头字段</span><span><i class="swatch hit"></i>二分命中的块</span>
+</div>
+<div class="note">块表用差分编码：`m_tRowID = UnzipRowid() + 前一块 RowID`，`m_tOffset = UnzipOffset() + 前一块偏移`。取文档 = 一次二分 + 一次块读取，与文档总数无关。</div>
+<script>
+var HEAD=[
+ {name:"version",type:"DWORD = 1",off:0,note:"STORAGE_VERSION = 1；大于它就报「file is v.X, binary is v.1」。"},
+ {name:"block_size",type:"DWORD = 16384",off:4,note:"DEFAULT_DOCSTORE_BLOCK，小块默认 16 KB。"},
+ {name:"compression",type:"BYTE",off:8,note:"Byte2Compression；0/1/2 对应不同压缩器。"},
+ {name:"fields",type:"字段表",off:9,note:"DocstoreFields_c::Load：每条含类型字节 + 名称，类型 DOCSTORE_TEXT / DOCSTORE_ATTR。"},
+ {name:"num_blocks",type:"DWORD",off:"…",note:"uNumBlocks = 0 表示空索引。"},
+ {name:"hdr_offset",type:"SphOffset_t",off:"…",note:"块表起始偏移；末块大小 = hdr_offset − 末块 offset。"}
+];
+var BLOCKS=[
+ {name:"blk0",type:"row 0-9 · off 1024",off:0,note:"BLOCK_TYPE_SMALL：多行打包，整体压缩。FindBlock 找 row≤目标 的最大起始行。"},
+ {name:"blk1",type:"row 10-19 · off 4096",off:1,note:"m_tOffset 用差分编码：本块偏移 = UnzipOffset() + 前块偏移。"},
+ {name:"blk2",type:"row 20-29 · off 8192",off:2,note:"目标 RowID=25 落在这块；sphBinarySearchFirst 命中后返回它。"},
+ {name:"blk3",type:"row 30-39 · off 12288",off:3,note:"BLOCK_TYPE_BIG：单个大字段，带 m_uHeaderSize。"}
+];
+var ruler=document.getElementById("ruler");
+[0,25,50,75,100].forEach(function(p){var t=document.createElement("div");t.className="tick";t.style.left=p+"%";t.textContent=(p*16)+"B";ruler.appendChild(t);});
+function renderRow(el,items,hitIdx){
+ el.innerHTML=items.map(function(it,i){
+  var cls="cell "+((i%2)?"field-alt":"field")+((hitIdx===i)?" hit":"");
+  return '<div class="'+cls+'" data-i="'+i+'"><span class="name">'+it.name+'</span><span class="type">'+it.type+'</span></div>';
+ }).join('');
+}
+renderRow(document.getElementById("head"),HEAD,-1);
+renderRow(document.getElementById("blocks"),BLOCKS,2);
+function bind(el,items){
+ el.querySelectorAll("[data-i]").forEach(function(c){
+  c.addEventListener("click",function(){var it=items[Number(c.dataset.i)];
+   document.getElementById("detail").innerHTML='<span class="k">'+it.name+'</span><div>'+it.note+'</div><div class="meta">'+it.type+' · off '+it.off+'</div>';});});
+}
+bind(document.getElementById("head"),HEAD);bind(document.getElementById("blocks"),BLOCKS);
+window.__viz={head:HEAD,blocks:BLOCKS};
+</script>
+</body>
+</html>

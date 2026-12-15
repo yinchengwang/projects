@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一候选的两种命运</title>
+<!-- viz: project=vespa feature=filter-first
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#search_layer_filter_first_helper
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 6px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.vis{background:var(--vis);color:#14513f}
+  .tag.calc{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一批邻居，两条探索路径下的不同命运</h2>
+<div class="sub">过滤器命中率 0.1：8 个邻居里只有 1 个可见。逐步看谁算了距离、谁被挡在门槛之外。</div>
+
+<table>
+  <thead><tr><th>#</th><th>邻居</th><th>可见?</th><th>常规路径</th><th>filter-first</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>命运差异的根源</b>：常规路径先算距离再 `filter_wrapper.check`，8 个邻居 8 次距离计算；
+  filter-first 先 `exploreNeighborhood` 收集，只有 1 个绿点进主循环算距离。
+  但当可见点 D 不在当前候选的直接邻居里时，filter-first 要靠两跳才够得着——这就是召回代价。
+</div>
+
+<script>
+var ROWS = [
+  { id: "A", vis: false, normal: "算距离→被过滤丢弃", filter: "展开入 todo→不进 found", tag: "skip" },
+  { id: "B", vis: false, normal: "算距离→被过滤丢弃", filter: "展开入 todo→不进 found", tag: "skip" },
+  { id: "C", vis: false, normal: "算距离→被过滤丢弃", filter: "展开入 todo→不进 found", tag: "skip" },
+  { id: "D", vis: true,  normal: "算距离→进结果堆", filter: "直接邻居→进 found→算距离→进结果堆", tag: "vis" },
+  { id: "E", vis: false, normal: "算距离→被过滤丢弃", filter: "展开入 todo→不进 found", tag: "skip" },
+  { id: "F", vis: true,  normal: "算距离→被过滤丢弃（超 limit_dist）", filter: "两跳才够到→第三跳补回→进 found", tag: "calc" },
+  { id: "G", vis: false, normal: "算距离→被过滤丢弃", filter: "展开入 todo→不进 found", tag: "skip" },
+  { id: "H", vis: false, normal: "算距离→被过滤丢弃", filter: "展开入 todo→不进 found", tag: "skip" }
+];
+var CUT = [2, 4, 6, 7, 8];
+var STEPS = [
+  { title: "① 前两个不可见邻居：两条路径的第一次分岔",
+    body: "常规路径直接对 A、B 算距离，然后 filter_wrapper.check 判否，两次计算全部白费。filter-first 的 exploreNeighborhoodByOneHop 把 A、B 无条件压进 todo，try_mark 打访问标记，过滤不通过就不进 found——主循环压根不知道它们存在，一次距离都不算。",
+    sym: "普通：calc_distance → filter_wrapper.check；filter-first：filter_wrapper.check → calc_distance", cut: 2 },
+  { title: "② 可见邻居 D：两条路径都收下",
+    body: "D 是当前候选的直接邻居且通过过滤。常规路径算距离后进 best_neighbors；filter-first 在 exploreNeighborhoodByOneHop 里把 D 放进 found，主循环随后对它算同样的距离、走同样的 limit_dist 收束。这里两条路径结果一致，只是 filter-first 把过滤提前了。",
+    sym: "if (filter_wrapper.check(neighbor_docid)) found.push_back(neighbor_nodeid);", cut: 4 },
+  { title: "③ 可见但更远的 F：常规路径被 limit_dist 挡下",
+    body: "F 通过过滤，但距离比当前第 k 名还差，常规路径里 candidates.emplace 的条件 (1+slack)*limit_dist 不满足，进不了堆。filter-first 里 F 不是直接邻居，它在第二跳才被发现；exploration 够大时第三跳再往外扩，F 才进入 found——但进 found 之后仍要过同一道 limit_dist 门槛，未必收得下。",
+    sym: "if (dist_to_input < (1.0 + exploration_slack) * limit_dist) candidates.emplace(...)", cut: 6 },
+  { title: "④ 第七个邻居：累积差异",
+    body: "到目前为止，常规路径算了 6 次距离（4 次白费、2 次有效）；filter-first 只对 found 里的候选算了距离。nodes_visited 两边都在涨——不可见节点仍被展开与标记，只是不算距离。这组统计正是 AnnStats 里 distances_computed 与 nodes_visited 的差别来源。",
+    sym: "stats.count_visited_node(); stats.count_computed_distance();", cut: 7 },
+  { title: "⑤ 全部八个：filter-first 省了什么、丢了什么",
+    body: "最终常规路径 8 次距离计算，收回 D、F 两个可见候选。filter-first 把不可见邻居全部挡在距离计算之外，并通过两到三跳把 F 找回来——若 exploration 太小，F 可能永远不进 found，这就是召回下降的具体形态。省的是算力，赌的是图的多跳连通性。",
+    sym: "while (best_neighbors.size() > neighbors_to_find) { best_neighbors.pop(); limit_dist = best_neighbors.top().distance; }", cut: 8 }
+];
+var cur = 0;
+function render() {
+  var cut = STEPS[cur].cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '"><td>' + (i + 1) + "</td><td>" + r.id + "</td><td>" +
+      (r.vis ? "是" : "否") + '</td><td><span class="tag ' + (r.vis ? "vis" : "skip") + '">' +
+      r.normal + '</span></td><td><span class="tag ' + r.tag + '">' + r.filter + "</span></td></tr>";
+  }).join("");
+  var s = STEPS[cur];
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, steps: STEPS, set: function (i) { cur = i; render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

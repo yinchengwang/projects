@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤命中率的两条策略权衡</title>
+<!-- viz: project=vespa feature=filter-first
+     source: searchlib/src/vespa/searchlib/queryeval/nearest_neighbor_blueprint.cpp#perform_top_k
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:#5d716e}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>过滤越严，两条路的差距越大</h2>
+<div class="sub">横轴是过滤器命中率（对数刻度），纵轴是相对值。曲线是机制示意，不是某次实测。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>filter-first 召回</span>
+  <span class="l2"><i></i>后过滤召回</span>
+  <span class="l3"><i></i>filter-first 相对扫描量（距离计算次数）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么两条召回线会交叉</b>：命中率极低时 filter-first 把距离计算只花在可见节点上，省下的预算让搜索探得更深，召回反而更稳；
+  命中率高时多跳遍历变成纯开销，且跳过不可见邻居会损失原图可达性，后过滤反超。切换点由
+  <code>filterFirstThreshold</code> 决定，扫描量的下降由 <code>exploration</code> 调节。
+</div>
+
+<script>
+var XS = [0.0001, 0.001, 0.01, 0.1, 0.5, 1.0];
+var FF_RECALL = [0.72, 0.81, 0.89, 0.94, 0.96, 0.97];
+var POST_RECALL = [0.68, 0.80, 0.92, 0.96, 0.975, 0.98];
+var FF_SCAN = [0.06, 0.12, 0.32, 0.68, 1.35, 1.9];
+var STEPS = [
+  { title: "① 命中率 0.01%：filter-first 优势最大",
+    body: "百万文档里只有一百篇可见。后过滤在整张图上爬，绝大多数距离计算最后被丢掉；filter-first 展开邻居却几乎不算距离，把预算集中在极少数可见节点上。召回也更高——省下的探索预算让它走得更深。此时 low_hit_ratio 必为真，前提近似阈值没把查询踢去精确回退。",
+    sym: "_low_hit_ratio = hit_ratio < filter_first_upper_limit", mark: 0 },
+  { title: "② 命中率 1%：两条召回线交叉",
+    body: "可见节点变多，多跳收集开始有开销，但后过滤仍要为大量不可见邻居算距离。两条召回线在这里交叉，扫描量差距迅速缩小。这是最需要按实测调参的区间——阈值设高一点或低一点，延迟与召回都会明显变化。",
+    sym: "exploreNeighborhoodByOneHop(...), maxLinks 收集上限生效", mark: 2 },
+  { title: "③ 命中率 10%：后过滤开始占优",
+    body: "十条邻居里就有一条可见，后过滤的距离计算不再浪费；filter-first 的两到三跳遍历变成净开销。同时只沿可见邻居扩展损失了原图可达性，召回反超。此时 filter_first_threshold 应当设得低于 0.1，让查询回到常规路径。",
+    sym: "search_layer(...) // 常规路径", mark: 3 },
+  { title: "④ 命中率接近 1：filter-first 是纯负担",
+    body: "几乎没有文档被过滤，先过滤路径仍要做多跳展开与 todo 记账，扫描量比后过滤高出近一倍，召回还略低。正确做法是让 low_hit_ratio 为假——把 filterFirstThreshold 设在这个命中率之下，或干脆不带过滤器查询。",
+    sym: "if (filter && filter->is_active() && low_hit_ratio) ... else search_layer(...)", mark: 5 }
+];
+var NS = "http://www.w3.org/2000/svg";
+var svg = document.getElementById("plot");
+var cur = 0;
+var PAD = { l: 56, r: 22, t: 22, b: 46 }, W = 700, H = 300;
+function el(tag, attrs, text) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function cx(i) { return PAD.l + i * ((W - PAD.l - PAD.r) / (XS.length - 1)); }
+function cyRecall(v) { return H - PAD.b - (v - 0.6) / 0.4 * (H - PAD.t - PAD.b); }
+function cyScan(v) { return H - PAD.b - Math.log(v / 0.05) / Math.log(2.0 / 0.05) * (H - PAD.t - PAD.b); }
+function render() {
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  var s = STEPS[cur];
+  for (var g = 0; g <= 5; g++) {
+    var y = PAD.t + g * (H - PAD.t - PAD.b) / 5;
+    svg.appendChild(el("line", { x1: PAD.l, y1: y, x2: W - PAD.r, y2: y, "class": "grid" }));
+  }
+  XS.forEach(function (x, i) {
+    svg.appendChild(el("text", { x: cx(i), y: H - PAD.b + 15, "class": "axis-lab",
+                                 "text-anchor": "middle" }, String(x)));
+  });
+  svg.appendChild(el("line", { x1: PAD.l, y1: H - PAD.b, x2: W - PAD.r, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("line", { x1: PAD.l, y1: PAD.t, x2: PAD.l, y2: H - PAD.b, "class": "axis" }));
+  svg.appendChild(el("text", { x: W / 2, y: H - 8, "class": "axis-lab",
+                               "text-anchor": "middle" }, "过滤器命中率（对数刻度）"));
+  svg.appendChild(el("text", { x: 6, y: PAD.t + 8, "class": "axis-lab" }, "1.0"));
+  svg.appendChild(el("text", { x: 6, y: H - PAD.b, "class": "axis-lab" }, "0.6"));
+  function path(vals, mapFn, cls) {
+    svg.appendChild(el("path", { d: vals.map(function (v, i) {
+      return (i ? "L" : "M") + cx(i) + "," + mapFn(v);
+    }).join(" "), "class": cls }));
+  }
+  path(FF_RECALL, cyRecall, "line1");
+  path(POST_RECALL, cyRecall, "line2");
+  path(FF_SCAN, cyScan, "line3");
+  var mi = s.mark, mx = cx(mi), my = cyRecall(FF_RECALL[mi]);
+  svg.appendChild(el("circle", { cx: mx, cy: my, r: 5, "class": "marker" }));
+  svg.appendChild(el("text", { x: mx + 8, y: my - 6, "class": "marker-lab" },
+                     "命中率 " + XS[mi]));
+  svg.appendChild(el("line", { x1: mx, y1: PAD.t, x2: mx, y2: H - PAD.b,
+                               stroke: "#d0604f", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { xs: XS, steps: STEPS, set: function (i) { cur = i; render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

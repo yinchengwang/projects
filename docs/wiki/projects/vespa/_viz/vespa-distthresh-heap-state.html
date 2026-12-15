@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>距离堆的动态阈值</title>
+<!-- viz: project=vespa feature=distance-threshold
+     source: searchlib/src/vespa/searchlib/queryeval/nearest_neighbor_distance_heap.h#used
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:56px;height:40px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;
+                   font-size:7.5px;color:var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .thresh{display:inline-block;margin-left:8px;padding:2px 8px;border-radius:4px;
+          background:#fdf3e7;color:#7a5a2a;font-family:Consolas,monospace;font-size:10.5px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>共享 k 紧堆：used() 如何调低距离上限</h2>
+<div class="sub">堆容量 k=4，原始阈值 0.15。看堆顶（最差距离）与原子阈值怎么随更近候选下降。</div>
+<div class="panel">
+  <div class="hd"><b>_priQ</b><span>容量 k=4 · 堆顶是最差（最大）距离</span><span class="thresh" id="thresh">distanceLimit = ∞</span></div>
+  <div class="slots" id="slots"></div>
+  <div class="meter" id="meter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>两份阈值</b>：原子量 <code>_distance_threshold</code> 在一阶段被 used() 单调调低，供其他迭代器剪枝；
+  <code>_hnsw_params.distance_threshold</code> 保持原始换算值不变，收尾 get_neighbors 用它筛候选。
+  相位切换时 set_matching_phase 把前者恢复成后者。
+</div>
+<script>
+var STEPS=[
+  {title:"① 构造：堆空、阈值无穷",body:"NearestNeighborDistanceHeap(k=4) 把 _distance_threshold 设成 double 最大值，_priQ 预留 4 个槽。构造蓝图时 set_distance_threshold(0.15) 把原子量写成原始换算值 0.15。",sym:"set_distance_threshold(0.15)",items:[],cap:4,thresh:"0.15",hot:-1},
+  {title:"② 前三篇入堆：尚未满额",body:"距离 0.40、0.28、0.33 三篇依次 used()：堆没满就 push，阈值不动。堆顶（最差）是 0.40。",sym:"if (_priQ.size() < _size) _priQ.push(distance);",items:[0.40,0.28,0.33],cap:4,thresh:"0.15",hot:2},
+  {title:"③ 第四篇：堆满，阈值降到堆顶",body:"0.45 入堆后堆满 4 个。if (_distance_threshold > _priQ.front()) 成立（0.15 不大于 0.45，所以本例不降——这正说明阈值是取两者更小：原始阈值 0.15 比堆顶 0.45 更严，保持 0.15）。",sym:"if (_distance_threshold.load() > _priQ.front()) store(_priQ.front());",items:[0.40,0.28,0.33,0.45],cap:4,thresh:"0.15",hot:3},
+  {title:"④ 更近的 0.12：替换堆顶并降阈值",body:"0.12 < front() 0.45，替换堆顶并 adjust()。新堆顶变成 0.40，阈值 0.15 > 0.40 不成立，保持 0.15。只有堆顶降到比 0.15 还小时阈值才跟着降。",sym:"else if (distance < _priQ.front()) { _priQ.front() = distance; _priQ.adjust(); }",items:[0.12,0.28,0.33,0.40],cap:4,thresh:"0.15",hot:0},
+  {title:"⑤ 0.05 与 0.02：阈值终于降到 0.28",body:"再压进 0.05、0.02，堆顶一路降到 0.28。此时 0.15 > 0.28 不成立——原始阈值仍然更严。若原始阈值是 0.5，则这里会把原子量降到 0.28，后来者用 distanceLimit() 就能剪掉 0.28 以外的文档。",sym:"distanceLimit() → _distance_threshold.load(memory_order_relaxed)",items:[0.02,0.05,0.12,0.28],cap:4,thresh:"0.15",hot:0}
+];
+var cur=0;
+function render(){var s=STEPS[cur],h="";
+  for(var i=0;i<s.cap;i++){var v=s.items[i],cls="slot"+(v===undefined?" empty":" used")+(i===0&&v!==undefined?" top":"")+(i===s.hot?" hot":"");
+    h+='<div class="'+cls+'">'+(v!==undefined?'<span class="id">'+v.toFixed(2)+"</span><span>距离</span>":"<span>空</span>")+"</div>";}
+  document.getElementById("slots").innerHTML=h;
+  document.getElementById("thresh").textContent="distanceLimit = "+s.thresh;
+  document.getElementById("meter").textContent="占用 "+s.items.length+" / "+s.cap+" · 堆顶（最差）="+(s.items.length?s.items[s.items.length-1].toFixed(2):"—");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=i;render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>k 截断与距离阈值两道闸</title>
+<!-- viz: project=vespa feature=distance-threshold
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_single_best_neighbors.cpp#get_neighbors
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}
+  .edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两道闸：先按 k 截，再按距离筛</h2>
+<div class="sub">候选堆 12 个，targetHits=10，阈值 0.08。逐步看返回数怎么从 12 变成 4。</div>
+<svg id="flow" viewBox="0 0 720 400"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  节点类型：<b>圆角</b>=进入/返回、<b>方框</b>=动作、<b>菱形</b>=判定。
+  注意两道闸的<b>先后</b>：先个数后距离，所以"第 k+1 名虽然距离合格"也会被截掉。
+</div>
+
+<script>
+var NODES = [
+  { id:"start", kind:"term", x:280, y:14, w:160, h:38, text:"top_k_by_docid 收尾" },
+  { id:"cand",  kind:"box",  x:285, y:80, w:150, h:42, text:"候选堆 12 个", sub:"SearchBestNeighbors" },
+  { id:"cut",   kind:"dec",  x:270, y:150, w:180, h:58, text:"堆大小 > k(10)？" },
+  { id:"pop",   kind:"box",  x:520, y:258, w:160, h:42, text:"弹出最差候选", sub:"while pop()" },
+  { id:"scan",  kind:"box",  x:280, y:236, w:160, h:42, text:"遍历 peek()", sub:"按距离升序" },
+  { id:"dist",  kind:"dec",  x:265, y:304, w:190, h:60, text:"distance > 阈值(0.08)？" },
+  { id:"keep",  kind:"term", x:30,  y:315, w:150, h:38, text:"收进结果 4 条" },
+  { id:"drop",  kind:"term", x:540, y:315, w:150, h:38, text:"跳过（6 条）" }
+];
+var EDGES = [
+  { from:"start", to:"cand", label:"", kind:"normal" },
+  { from:"cand",  to:"cut",  label:"", kind:"normal" },
+  { from:"cut",   to:"pop",  label:"是", kind:"yes", curve:36 },
+  { from:"pop",   to:"scan", label:"回到 k", kind:"normal", curve:36 },
+  { from:"cut",   to:"scan", label:"否", kind:"no" },
+  { from:"scan",  to:"dist", label:"逐条", kind:"normal" },
+  { from:"dist",  to:"keep", label:"否（过闸）", kind:"yes", curve:24 },
+  { from:"dist",  to:"drop", label:"是（超阈）", kind:"no", curve:24 }
+];
+var STEPS = [
+  { node:"start", title:"收尾：候选堆交给 get_neighbors", body:"图搜索已经爬完，候选堆里压着 12 个最近距离。阈值 0.08 是蓝图构造期换算后的原始值，不是一阶段被 used() 动态调低过的中间值。", sym:"candidates.get_neighbors(k, distance_threshold)" },
+  { node:"cand", title:"候选堆的形态", body:"SearchBestNeighbors 内部是一个 NearestPriQ；peek() 返回堆内元素的只读视图。此时最远的候选距离 0.40，最近的 0.02。", sym:"for (const HnswCandidate& hit : _candidates.peek())" },
+  { node:"cut", title:"第一道闸：个数截断", body:"while (_candidates.size() > k) _candidates.pop() 先把堆压到 10 个，弹掉 2 个最差的（0.40、0.35）。这两条即使距离合格也不会进入第二道闸——成本由此可控在 k 以内。", sym:"while (_candidates.size() > k) { _candidates.pop(); }" },
+  { node:"dist", title:"第二道闸：距离筛选", body:"对留下的 10 个逐个判断 hit.distance > distance_threshold。0.08 到 0.12 之间的 6 条被 continue 跳过；剩下 4 条 emplace_back 进结果向量。返回数由此少于 k。", sym:"if (hit.distance > distance_threshold) continue;" },
+  { node:"keep", title:"返回：4 条 + 按 docid 排序", body:"get_neighbors 返回 4 个 Neighbor（docid + distance）；top_k_by_docid 再按 docid 升序排一次。排序阶段会重新算分，阈值不再参与——它只决定谁有资格进候选池。", sym:"std::sort(result.begin(), result.end(), NeighborsByDocId());" }
+];
+var svg=document.getElementById("flow"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function edgeGeom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var hot={},cn=STEPS[cur].node;EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=nodeById(e.from),b=nodeById(e.to);if(!a||!b)return;
+    var g=edgeGeom(a,b,e.curve||0),p=el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")});
+    if(e.kind==="normal"&&!hot[i])p.setAttribute("stroke-dasharray","3 3");svg.appendChild(p);
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+    if(n.kind==="dec"){var cx=n.x+n.w/2,cy=n.y+n.h/2;g.appendChild(el("rect",{x:n.x+18,y:n.y,width:n.w-36,height:n.h,rx:8}));g.appendChild(el("text",{x:cx,y:cy+4,"text-anchor":"middle"},n.text));}
+    else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+      var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));
+      if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+16,"text-anchor":"middle","font-size":9.5,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub));}
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=i;render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
