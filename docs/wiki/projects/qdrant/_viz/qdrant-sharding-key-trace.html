@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>带键写入路由轨迹</title>
+<!-- viz: project=qdrant feature=sharding-key-routing
+     source: lib/collection/src/shards/shard_holder/routing.rs#split_by_shard
+     kind: trace-path -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --path:#3ba17f;--skip:#b8ccc6;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:#f7faf9;stroke:#8fbfa8;stroke-width:1.4;rx:6}
+  .node text{font-size:10.5px;fill:#173d37}
+  .node.skip rect{fill:#eef4f2;stroke:#b8ccc6;opacity:.5}
+  .node.skip text{fill:#9aa8a5}
+  .node.hot rect{fill:#176b55;stroke:#176b55}
+  .node.hot text{fill:#fff;font-weight:700}
+  .path{stroke:var(--path);stroke-width:2.2;fill:none;marker-end:url(#ar)}
+  .path.hot{stroke:var(--hot);stroke-width:2.8;stroke-dasharray:6 3}
+  .path.skip{stroke:var(--skip);stroke-width:1.2;stroke-dasharray:3 3}
+  .lab{font-size:9px;fill:#5d716e;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>带键点写入：直达键下分片的路径</h2>
+<div class="sub">实线是实际路由，虚线折线是没走的路径。点击步骤看"先读键再选环"如何省去全分片广播。</div>
+
+<svg id="g" viewBox="0 0 720 340"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span id="stepno" style="margin-left:auto;font-size:11.5px;color:#728182">第 1 / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">split_by_shard 先按 shard_key 取环，再对每个点算哈希落片——不经全分片广播，这是分片键省下的同步成本。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+var NODES=[
+  {id:"req",x:60,y:150,w:100,h:44,label:"带键写入",sub:"shard_key=A"},
+  {id:"split",x:210,y:150,w:100,h:44,label:"split_by_shard",sub:"读键取环"},
+  {id:"ring",x:360,y:150,w:100,h:44,label:"HashRing(A)",sub:"环上落位"},
+  {id:"s0",x:530,y:70,w:100,h:40,label:"分片 0",sub:"target"},
+  {id:"s1",x:530,y:150,w:100,h:40,label:"分片 1",sub:"other key"},
+  {id:"s2",x:530,y:230,w:100,h:40,label:"分片 2",sub:"other key"}
+];
+var EDGES=[
+  {from:"req",to:"split",step:0},
+  {from:"split",to:"ring",step:1},
+  {from:"ring",to:"s0",step:2,main:true},
+  {from:"ring",to:"s1",step:2,skip:true},
+  {from:"ring",to:"s2",step:2,skip:true},
+  {from:"s0",to:"ring",step:3,back:true}
+];
+var STEPS=[
+  {title:"① 写入请求带键",body:"用户写一批点，请求带 shard_key=A。此刻还不知道落到哪片——键只是路由输入。",active:0},
+  {title:"② 先读键、取对应环",body:"split_by_shard 用 shard_key 从 rings 里取出键 A 的哈希环；取不到就报 Shard key not found。广播根本没发生。",active:1},
+  {title:"③ 环上落位、直达目标片",body:"每个点算稳定哈希、在环上顺时针找到分片 0。只有目标片收到写入，分片 1、2（虚线）完全不参与。",active:2},
+  {title:"④ 写完后按分片聚合返回",body:"分片 0 内部走选主与副本同步，结果按分片聚合返回。写入扇出为一，不随集合分片数增长。",active:3}
+];
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function node(id){return NODES.find(function(n){return n.id===id;});}
+function render(){
+  while(svg.lastChild)svg.removeChild(svg.lastChild);
+  svg.appendChild(el("defs",{})).appendChild(el("marker",{id:"ar",viewBox:"0 0 8 8",refX:"7",refY:"4",markerWidth:"7",markerHeight:"7",orient:"auto"},""));
+  svg.lastChild.appendChild(el("path",{d:"M0,0 L8,4 L0,8 z",fill:"#3ba17f"}));
+  var s=STEPS[cur];
+  EDGES.forEach(function(e){
+    var a=node(e.from),b=node(e.to);
+    var hot=e.step===cur, x1=a.x+a.w, x2=b.x, y1=a.y+a.h/2, y2=b.y+b.h/2;
+    var cls="path"+(hot?(e.skip?" skip":(e.back?" hot":"")):(e.skip?" skip":""));
+    svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+(x1+45)+","+y1+" "+(x2-45)+","+y2+" "+x2+","+y2,"class":cls}));
+    if(hot&&e.main)svg.appendChild(el("text",{x:(x1+x2)/2,y:(y1+y2)/2-8,"class":"lab"},"hash → 0"));
+  });
+  NODES.forEach(function(n){
+    var skip=(cur>=2&&(n.id==="s1"||n.id==="s2"));
+    var hot=(cur===s.active)||(cur===2&&n.id==="s0")||(cur===3&&n.id==="s0");
+    var g=el("g",{"class":"node"+(skip?" skip":"")+(hot?" hot":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+18,"text-anchor":"middle"},n.label));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+32,"text-anchor":"middle","class":"lab"},n.sub));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("stepno").textContent="第 "+(cur+1)+" / "+STEPS.length+" 步";
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
