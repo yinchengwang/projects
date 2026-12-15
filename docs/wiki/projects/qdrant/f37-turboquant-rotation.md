@@ -56,7 +56,7 @@ refs:
 
 ### 上下游是谁
 
-- **上游**：`TurboQuantizationConfig` 提供 `bits`/`memory` 与废弃的 `always_ram`；`create_turbo` 把配置转成 `TQBits`、`TQMode`，并按 `TQRotation` 与 `input_already_rotated` 调用 `EncodedVectorsTQ::encode`。
+- **上游**：`TurboQuantQuantizationConfig` 提供 `bits`/`memory` 与废弃的 `always_ram`；`create_turbo` 把配置转成 `TQBits`、`TQMode`，并按 `TQRotation` 与 `input_already_rotated` 调用 `EncodedVectorsTQ::encode`。
 - **下游**：`QuantizedVectorStorage` 的 `TQRam`/`TQMmap`/`TQChunkedMmap` 三支存码；`EncodedQueryTQ` 供打分，`score_precomputed` 走非对称路径、`score_symmetric` 走对称路径。
 - **邻居**：L1 距离的非对称打分要反旋转并反量化向量（`AsymmetricQueryTQ` 保留原始查询的预旋转副本）；TQ-as-datatype 存储把向量以"已旋转"形态持久化，重编码时 `input_already_rotated=true` 跳过旋转。
 
