@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>取页行段与位图对齐</title>
+<!-- viz: project=usearch feature=ram-cursor
+     source: include/usearch/utilities/ram_walks.hpp#visit
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --page1:#cfe8de;--page2:#b8dcce;--free:#eef4f2;--bit0:#f4f8f7;--bit1:#8fc9b6;
+    --idx:#fdf3e7;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;
+         overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.p1{background:var(--page1)}.cell.p2{background:var(--page2)}
+  .cell.free{background:var(--free);color:#b8c8c4}
+  .cell.b0{background:var(--bit0);color:#9fb2ae}.cell.b1{background:var(--bit1)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b;flex-wrap:wrap}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一页 keys 是出队的一段；visited 只标已访问</h2>
+<div class="sub">上排是 pull 写出的键页（第一页 4 条、第二页 4 条），中排是偏移量边界，下排是 8 个节点的访问位。位图不存顺序，只回答「见过没」。</div>
+
+<div class="row">
+  <div class="lbl">keys[] —— 每次 pull 按出队顺序写一段</div>
+  <div class="strip" id="keys"></div>
+</div>
+<div class="row">
+  <div class="lbl">links_offsets[] —— 每条记录的邻居段终点，比 keys 多一项</div>
+  <div class="strip" id="offsets"></div>
+</div>
+<div class="row">
+  <div class="lbl">visited_ bits —— visited_bases_[0]+node/64，一位一节点</div>
+  <div class="strip" id="bits"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键点</b>：<code>visit</code> 先把 <code>{shard,node}</code> 推进 <code>frontier_</code>，成功后才置 bit；
+  位图里看不出谁先谁后，顺序只在队列里。<code>pull</code> 每写一条就 <code>expand</code> 一格，
+  所以「一页」天然是出队序列的一段。
+</div>
+
+<script>
+var NODES = [0,1,2,3,4,5,6,7];
+var STEPS = [
+  { title: "open：位图全清", body: "open_breadth_first 按分片水印把 visited_ 开好，所有 bit 为 0，frontier_ 为空。此时还没有任何节点进队。",
+    page: [], bits: [], offs: [0], hot: "bits", sym: "breadth_first_walk::open(visible_per_shard)" },
+  { title: "种子 visit：起点置位", body: "对每个种子键 find_each 找最低节点并 visit。节点 0 与节点 2 入队，对应 bit 置 1；队列顺序是 [0,2]。",
+    page: [], bits: [0,2], offs: [0], hot: "bits", sym: "visit(shard, node) → frontier_.push_back → word |= bit" },
+  { title: "第一次 pull：写出前 4 条", body: "从 frontier_ 出队 4 次：0、2、以及边发现的新节点 3、5。这 4 条按出队顺序写进 keys[0..4)，visited 位随之扩到 0/2/3/5。",
+    page: [0,2,3,5], bits: [0,2,3,5], offs: [0,1,3,4,6], hot: "keys", sym: "pull(...) → keys[written++] = key" },
+  { title: "偏移量是边界，不是计数", body: "links_offsets 记录每条记录邻居磁带的终点，共 5 项：第 i 条的邻居是 links_keys[offs[i] .. offs[i+1])。最后一项是整条磁带长度。",
+    page: [0,2,3,5], bits: [0,2,3,5], offs: [0,1,3,4,6], hot: "offsets", sym: "links_offsets->push_back_reserved(links_keys->size())" },
+  { title: "第二次 pull：接着出队", body: "下一次 pull 从 expanded_=4 继续，写出 1、4、6、7。位图只多出被 visit 的节点——若某邻居已在快照外或已访问，不会重复入队。",
+    page: [1,4,6,7], bits: [0,1,2,3,4,5,6,7], offs: [0,2,3,5,8], hot: "keys", sym: "breadth_first_walk::expand(next) → expanded_++" }
+];
+
+function renderStrip(el, items, clsOf, hot) {
+  el.innerHTML = items.map(function (it, i) {
+    return '<div class="cell ' + clsOf(it, i) + (hot && i >= hot[0] && i <= hot[1] ? " hot" : "") +
+      '" title="' + it.title + '">' + it.text + "</div>";
+  }).join("");
+}
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var keys = [], i;
+  for (i = 0; i < 8; i++) {
+    if (i < s.page.length) keys.push({ text: "k" + s.page[i], cls: i < 4 ? "p1" : "p2", title: "第 " + i + " 条键" });
+    else keys.push({ text: "·", cls: "free", title: "本页未写" });
+  }
+  renderStrip(document.getElementById("keys"), keys, function (it) { return it.cls; },
+    s.hot === "keys" ? [0, s.page.length - 1] : null);
+
+  var offs = [];
+  for (i = 0; i < 8; i++) {
+    offs.push(i < s.offs.length ? { text: String(s.offs[i]), cls: "idx", title: "offsets[" + i + "]" }
+                                 : { text: "·", cls: "free", title: "未用" });
+  }
+  renderStrip(document.getElementById("offsets"), offs, function (it) { return it.cls; },
+    s.hot === "offsets" ? [0, s.offs.length - 1] : null);
+
+  var bits = [];
+  for (i = 0; i < 8; i++) {
+    var on = s.bits.indexOf(i) >= 0;
+    bits.push({ text: on ? "1" : "0", cls: on ? "b1" : "b0", title: "节点 " + i + (on ? " 已访问" : " 未访问") });
+  }
+  renderStrip(document.getElementById("bits"), bits, function (it) { return it.cls; },
+    s.hot === "bits" ? [0, 7] : null);
+
+  document.getElementById("bar").innerHTML =
+    "<span>keys 页长 8（示例两页各 4）</span><span>·</span><span>offsets 长 9 = 条目数 + 1</span>" +
+    "<span>·</span><span>lanes_k = 64 位/字</span>";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

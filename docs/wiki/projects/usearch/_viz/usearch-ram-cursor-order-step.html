@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>游标顺序二选一</title>
+<!-- viz: project=usearch feature=ram-cursor
+     source: include/usearch/utilities/ram_walks.hpp#cursor_order_t
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --stored:#cfe8de;--bfs:#cfe0f0;--none:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;
+    --ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:74px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.stored{background:var(--stored)}
+  .seg.bfs{background:var(--bfs)}
+  .seg.none{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:104px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一把 cursor_walk，打开时二选一</h2>
+<div class="sub">横条是两种顺序共用的驱动器状态；橙色是这一步动了的部件。顺序由 open 时的 starts 决定，绝非取页中途切换。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>关键点</b>：两种顺序共用 <code>cursor_walk</code> 与分片游标，但访问位图只属于广度优先那一支。
+  所以不存在「切换时要不要重置已读状态」——存储顺序从未开过位图，想换顺序只能新开一个游标。
+</div>
+
+<script>
+// 每一步只改一处：driver 表示当前驱动支路，bits 表示 visited_ 是否已开。
+var STEPS = [
+  {
+    title: "open(starts 为空)：选存储顺序",
+    body: "open 读完纪元、建好每个分片的 ram_cursor 后就返回。cursor_walk 仍处于存储顺序模式：visited_bases_ 保持空，breadth_first() 判为 false。位图连一个字都没分配。",
+    sym: "ram_indexes_cursor::open(indexes, {})", driver: "stored", bits: "none", hot: "driver"
+  },
+  {
+    title: "next_stored_ 逐条推进，逐片刷新",
+    body: "存储顺序靠 next_stored_ 这个 {shard,node} 坐标递增给出记录。只有刚进入一个分片时才调 enter(shard) 刷新水印；之后 next 不看位图、不看队列。内存开销恒定。",
+    sym: "cursor_walk::next() → next_stored_", driver: "stored", bits: "none", hot: "bits"
+  },
+  {
+    title: "换成 open(starts=种子)：才是广度优先",
+    body: "顺序不是在取页途中改的。要换读法得新开一个游标，给 open 传非空种子；这一步 open_breadth_first 按各分片水印把位图开好，这是两种顺序唯一一次碰到位图的地方。",
+    sym: "open_breadth_first(count, visible_of)", driver: "bfs", bits: "bfs", hot: "driver"
+  },
+  {
+    title: "find_each + visit：起点置位入队",
+    body: "每个种子键在分片里 find_each 找最低节点，用 visit 登记。visit 先查 bit，未置才把 {shard,node} 推进 frontier_，推成功后再置 bit——先置位再扩容失败会永久丢节点。",
+    sym: "breadth_first_walk::visit(shard, node)", driver: "bfs", bits: "bfs", hot: "bits"
+  },
+  {
+    title: "next → expand：位图只标已访问",
+    body: "广度优先的 next 就是 expand：从 frontier_ 的 expanded_ 位置出队。visited_ 只回答『见过没』，顺序在 frontier_ 的入队次序里；从位图无法还原顺序。这一支全程不 refresh，读到静止切面。",
+    sym: "breadth_first_walk::expand(next)", driver: "bfs", bits: "bfs", hot: "driver"
+  },
+  {
+    title: "再开一个游标：全新位图，与旧游标无关",
+    body: "两个游标各有自己的 cursor_walk 与 visited_，互不影响。所谓『切换不重置已读状态』的真相是：根本不存在切换动作——新游标从空位图开始，旧游标的已读集合既不搬也不清。",
+    sym: "ram_indexes_cursor{allocator} (new)", driver: "bfs", bits: "bfs", hot: "bits"
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  var segs = [
+    { key: "driver", cls: s.driver, label: "驱动器：" + (s.driver === "stored" ? "next_stored_" : "frontier_/expand"), num: s.driver === "stored" ? "常数内存" : "队列出队" },
+    { key: "bits", cls: s.bits, label: "访问位图 visited_", num: s.bits === "bfs" ? "已开（每节点一 bit）" : "未分配" }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var on = s.hot === seg.key ? " hot" : "";
+    return '<div class="seg ' + seg.cls + on + '"><span class="lbl">' + seg.label +
+      '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    return '<div class="dot ' + (i < index ? "done" : i === index ? "cur" : "") +
+      '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index--; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index++; render();
+  }, 1700);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); }, get: function () { return index; } };
+</script>
+</body>
+</html>

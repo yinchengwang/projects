@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>双路召回覆盖差异</title>
+<!-- viz: project=qdrant feature=hybrid-dense-sparse-search
+     source: lib/collection/src/collection_manager/segments_searcher/search.rs#process_search_result_step1
+     kind: state-diff -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --only-dense:#c3e3d6;--only-sparse:#f6cdbe;--both:#8cc7b0;--none:#eef4f2;
+    --accent:#176b55;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+  .panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+  .cells{display:flex;flex-wrap:wrap;gap:4px}
+  .cell{width:52px;height:46px;border-radius:5px;border:1px solid var(--line);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font:9px/1.2 Consolas,monospace;color:#3d5a55;cursor:pointer;position:relative}
+  .cell.dense{background:var(--only-dense)}
+  .cell.sparse{background:var(--only-sparse);border-color:#d0604f;color:#8a3a28}
+  .cell.both{background:var(--both);font-weight:700;box-shadow:0 0 0 2px var(--accent) inset}
+  .cell.none{background:var(--none);color:#a8b6b3;opacity:.7}
+  .cell.hot{outline:2px solid var(--hot)}
+  .cell .sm{font-size:7.5px;color:#6a7f7b}
+  .legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>只稠密 / 只稀疏 / 双路：结果覆盖差异</h2>
+<div class="sub">同一批候选点在三种策略下的命中情况。绿=稠密独有，橙=稀疏独有，深绿=两路都中，灰=都漏。点击步骤看盲区如何被互补。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>单路检索</h3>
+    <div class="cells" id="single"></div>
+  </div>
+  <div class="panel">
+    <h3>双路融合</h3>
+    <div class="cells" id="hybrid"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw" style="background:#c3e3d6"></i>稠密独有</span>
+  <span><i class="sw" style="background:#f6cdbe"></i>稀疏独有</span>
+  <span><i class="sw" style="background:#8cc7b0"></i>两路都中</span>
+  <span><i class="sw" style="background:#eef4f2"></i>都漏</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">稠密路语义泛化但漏精确术语；稀疏路抓关键词但漏 paraphrase。RRF 把两路的名次合成一份，单路盲区被互补。</div>
+
+<script>
+var POINTS=[
+  {id:"P1",d:true,s:false,tag:"语义相近"},
+  {id:"P2",d:true,s:true, tag:"两路都中"},
+  {id:"P3",d:false,s:true,tag:"精确术语"},
+  {id:"P4",d:true,s:false,tag:"语义相近"},
+  {id:"P5",d:false,s:true,tag:"型号标识符"},
+  {id:"P6",d:false,s:false,tag:"都漏"},
+  {id:"P7",d:true,s:true, tag:"两路都中"},
+  {id:"P8",d:true,s:false,tag:"语义相近"}
+];
+var STEPS=[
+  {title:"① 只走稠密路",mode:"dense",body:"HNSW 图捞回语义相近的点（P1/P2/P4/P7/P8），但精确术语 P3 与型号 P5 因用词不同被漏掉。",stat:"recall: 5/8"},
+  {title:"② 只走稀疏路",mode:"sparse",body:"词项倒排抓到精确术语与标识符（P2/P3/P5/P7），但语义相近、没有原词命中的 P1/P4/P8 全部漏掉。",stat:"recall: 4/8"},
+  {title:"③ 双路融合",mode:"hybrid",body:"两路候选合并去重，任一路命中的点都能进结果；两路都中的 P2/P7 因名次累加排在前面。只剩 P6 一个真正的盲区。",stat:"recall: 7/8"}
+];
+var cur=0;
+function cellCls(p,mode){
+  if(mode==="dense") return p.d?(p.s?"both":"dense"):"none";
+  if(mode==="sparse") return p.s?(p.d?"both":"sparse"):"none";
+  return (p.d||p.s)?(p.d&&p.s?"both":(p.d?"dense":"sparse")):"none";
+}
+function render(){
+  var s=STEPS[cur];
+  ["single","hybrid"].forEach(function(id,si){
+    var mode=si===0?s.mode:"hybrid";
+    var w=document.getElementById(id);
+    w.innerHTML=POINTS.map(function(p){
+      var c=cellCls(p,mode);
+      return '<div class="cell '+c+'" title="'+p.id+' '+p.tag+'">'+p.id+'<span class="sm">'+p.tag+'</span></div>';
+    }).join("");
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={points:POINTS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

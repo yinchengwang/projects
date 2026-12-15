@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>双路召回时间轴</title>
+<!-- viz: project=qdrant feature=hybrid-dense-sparse-search
+     source: lib/collection/src/collection_manager/segments_searcher/search.rs#execute_searches
+     kind: timeline-gantt -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --dense:#9cc9b8;--sparse:#efc2a6;--wait:#eef4f2;--merge:#c3a7e0;
+    --hot:#d0604f;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke-width:1;rx:3}
+  .task.dense{fill:var(--dense);stroke:#5d9c83}
+  .task.sparse{fill:var(--sparse);stroke:#c8705c}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2;stroke:#b8ccc6}
+  .task.merge{fill:var(--merge);stroke:#8c6fb0}
+  .task.hot{stroke:var(--hot);stroke-width:2.6}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>两路召回到融合的时间轴</h2>
+<div class="sub">段间并行、段内分组顺序执行。点击步骤看延迟账：稠密组与稀疏组在同一段里相加，段与段之间重叠。</div>
+
+<svg id="gantt" viewBox="0 0 720 260"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">绿=稠密组，橙=稀疏组，斜纹=等待，紫=融合。注意稀疏组在段内紧跟稠密组之后，不是同时跑。</div>
+
+<script>
+var LANES=[
+  { name:"segment A", tasks:[
+    {s:0,e:8,label:"dense group",cls:"dense"},
+    {s:8,e:14,label:"sparse group",cls:"sparse"} ]},
+  { name:"segment B", tasks:[
+    {s:0,e:11,label:"dense group",cls:"dense"},
+    {s:11,e:14,label:"sparse group",cls:"sparse"} ]},
+  { name:"汇总", tasks:[
+    {s:0,e:14,label:"等待各段",cls:"wait"},
+    {s:14,e:18,label:"fusion",cls:"merge"} ]}
+];
+var STEPS=[
+  {title:"① 段间并行启动",body:"SegmentsSearcher 为每个段 spawn 一个 blocking 任务，段 A 与段 B 同时开始。两路请求都下推到每个段。",sym:"execute_searches(searches)"},
+  {title:"② 段内稠密组执行",body:"每段内 group_search_batches 把请求分成两组；稠密组（绿）先跑，在 HNSW 图上搜索。段 A 用 8 个单位、段 B 用 11 个单位。",sym:"group_search_batches()"},
+  {title:"③ 段内稀疏组紧随其后",body:"稠密组完成后才轮到稀疏组（橙），扫词项倒排累分。段内两路顺序执行、时长相加；段间则相互重叠。",sym:"search_in_segment()"},
+  {title:"④ 汇总与融合",body:"execute_searches 按完成顺序收集结果、回填下标；所有段返回后才进入 RRF/DBSF 融合（紫）。总时长由最慢段加融合决定。",sym:"fusion_rescore() → rrf_scoring()"}
+];
+var X0=120, X1=690, TMAX=18, TOP=36, LH=58, cur=0;
+var svg=document.getElementById("gantt"),NS="http://www.w3.org/2000/svg";
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function x(t){return X0+(t/TMAX)*(X1-X0);}
+function render(){
+  while(svg.lastChild)svg.removeChild(svg.lastChild);
+  var H=TOP+LANES.length*LH+34;
+  svg.setAttribute("viewBox","0 0 720 "+H);
+  for(var t=0;t<=TMAX;t+=3){
+    svg.appendChild(el("line",{x1:x(t),y1:TOP-6,x2:x(t),y2:TOP+LANES.length*LH,"class":"grid"}));
+    svg.appendChild(el("text",{x:x(t)-8,y:H-14,"class":"axis-lab"},"t"+t));
+  }
+  LANES.forEach(function(L,li){
+    var y=TOP+li*LH;
+    svg.appendChild(el("text",{x:8,y:y+22,"class":"lane-lab"},L.name));
+    L.tasks.forEach(function(k){
+      var xx=x(k.s),ww=x(k.e)-x(k.s),hot=(cur===1&&k.cls==="dense")||(cur===2&&k.cls==="sparse")||(cur===3&&k.cls==="merge");
+      svg.appendChild(el("rect",{x:xx,y:y+6,width:ww,height:30,"class":"task "+k.cls+(hot?" hot":"")}));
+      svg.appendChild(el("text",{x:xx+4,y:y+24,"class":"task-lab"},k.label));
+    });
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div>'+
+    '<div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>双路召回分层架构</title>
+<!-- viz: project=qdrant feature=hybrid-dense-sparse-search
+     source: lib/collection/src/collection_manager/segments_searcher/segment_search.rs#search_in_segment
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --dense:#2b7a6b;--sparse:#b3653f;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper)}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx.dense{border-left:3px solid var(--dense)}
+  .bx.sparse{border-left:3px solid var(--sparse)}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .legend{display:flex;gap:12px;margin-top:8px;font-size:10px;color:#5d716e}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}
+</style>
+</head>
+<body>
+<h2>稠密图与稀疏倒排：同段分层、互不干扰</h2>
+<div class="sub">点击任一模块看职责。绿边 = 稠密路，橙边 = 稀疏路；两路在同一段内被分组，各走各的索引。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="legend">
+  <span><i style="background:#2b7a6b"></i>稠密路（HNSW 图）</span>
+  <span><i style="background:#b3653f"></i>稀疏路（词项倒排）</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<script>
+var LAYERS = [
+  { tag:"L3", name:"查询与融合层", desc:"组合两路、不碰索引", boxes:[
+    { id:"req", label:"ShardQueryRequest", sub:"两路 prefetch", cls:"",
+      title:"两路 prefetch 并存", meta:"L3 · 稠密与稀疏各占一个向量名",
+      body:"请求带两个子查询，一个指向稠密命名向量、一个指向稀疏命名向量；root 是 RRF/DBSF 融合器。混合不是新索引，而是两路组合。",
+      sym:"prefetches: [dense, sparse], query: Fusion" },
+    { id:"fusion", label:"融合器", sub:"集合级收尾", cls:"",
+      title:"fusion_rescore / rrf_scoring", meta:"L3 · 必须等两路候选齐",
+      body:"倒数秩或分布归一化把两组候选合成一份去重结果。分数量纲不同，不能直接相加；融合必须看到完整候选集。",
+      sym:"rrf_scoring(sources, k, weights)" }
+  ]},
+  { tag:"L2", name:"批调度层", desc:"分段并行、段内分组", boxes:[
+    { id:"searcher", label:"SegmentsSearcher::search", sub:"段间并行", cls:"",
+      title:"分段并行搜索", meta:"L2 · 每段一个 blocking 任务",
+      body:"收集段后为每段 spawn 任务，FuturesUnordered 按完成顺序收集并用下标回填。段间并行，段内按组顺序。",
+      sym:"execute_searches(searches)" },
+    { id:"group", label:"group_search_batches", sub:"按参数分组", cls:"",
+      title:"把可共用的请求合并", meta:"L2 · 向量名不同必分两组",
+      body:"只有参数（含向量名、查询类型）完全相同的连续请求才能合成一组用一次 search_batch。稠密与稀疏向量名不同，天然分成两组。",
+      sym:"SearchBatchGroup { params, query_vectors }" },
+    { id:"agg", label:"BatchResultAggregator", sub:"分段汇总", cls:"",
+      title:"结果按 batch 槽归并", meta:"L2 · 两路各占一个槽",
+      body:"三维结果 [段×批×点] 按 batch id 归并；两路在段层不融合，各自作为一路候选上送。采样补搜也在这里判定。",
+      sym:"into_topk()" }
+  ]},
+  { tag:"L1", name:"段内索引层", desc:"两种完全不同的计算路径", boxes:[
+    { id:"hnsw", label:"HNSW 图", sub:"text-dense", cls:"dense",
+      title:"稠密路：图游走", meta:"L1 · 命名向量 → HNSW 索引",
+      body:"vector_data 按名定位稠密索引，在多层图上贪心下降与束搜索，hnsw_ef 控制探索宽度，返回语义相近候选。",
+      sym:"vector_data.vector_index().search" },
+    { id:"inverted", label:"SparseVectorIndex", sub:"text-sparse", cls:"sparse",
+      title:"稀疏路：词项倒排", meta:"L1 · 命名向量 → 倒排索引",
+      body:"SparseVectorIndexReadView::search 按词项扫倒排表累加权重，search_sparse 直接定位候选，不需要 HNSW 图。",
+      sym:"search_sparse(...)" }
+  ]},
+  { tag:"L0", name:"共享数据层", desc:"同段内的向量存储", boxes:[
+    { id:"segment", label:"Segment / vector_data", sub:"按名分槽", cls:"",
+      title:"同段共存、按名隔离", meta:"L0 · 两路索引同住一个段",
+      body:"稠密与稀疏向量数据都挂在 segment 的 vector_data 表里，按向量名索引。它们共享段容器，但索引结构互不干扰。",
+      sym:"SegmentConfig.vector_data" }
+  ]}
+];
+var boxes={}; LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var cur=null;
+function render(){
+  var w=document.getElementById("layers");
+  w.innerHTML=LAYERS.map(function(L){
+    var hot=L.boxes.some(function(b){return b.id===cur;});
+    return '<div class="layer '+L.tag+(hot?' hot':'')+((cur&&!hot)?' dim':'')+'">'+
+      '<div class="hd"><span class="tag">'+L.tag+'</span>'+
+      '<span class="name">'+L.name+'</span><span class="desc">'+L.desc+'</span></div>'+
+      '<div class="boxes">'+L.boxes.map(function(b){
+        return '<span class="bx '+b.cls+(b.id===cur?' hot':'')+'" data-id="'+b.id+'">'+
+          b.label+'<span class="sm">'+b.sub+'</span></span>';
+      }).join('')+'</div></div>';
+  }).join('');
+  w.querySelectorAll(".bx").forEach(function(el){
+    el.addEventListener("click",function(){cur=el.dataset.id;render();show();});
+  });
+}
+function show(){
+  var d=document.getElementById("detail");
+  if(!cur){d.innerHTML='<div class="empty">点上方任一模块</div>';return;}
+  var b=boxes[cur];
+  d.innerHTML='<div class="title">'+b.title+'</div><div class="sym">'+b.meta+'</div>'+
+    '<div class="body">'+b.body+'</div><div class="sym">'+b.sym+'</div>';
+}
+render();show();
+window.__viz={layers:LAYERS,set:function(id){cur=id;render();show();},get:function(){return cur;}};
+</script>
+</body>
+</html>

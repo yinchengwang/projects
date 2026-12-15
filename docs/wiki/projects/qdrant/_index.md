@@ -167,6 +167,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f63-prefetch-two-stage.md`](f63-prefetch-two-stage.md) —— Prefetch 子查询粗查与上层精查两段式查询计划
 
+- **v2 新增**：[`f64-hybrid-dense-sparse-search.md`](f64-hybrid-dense-sparse-search.md) —— 稠密图与稀疏倒排在段内分组各走各索引、分段并行汇总后由RRF或DBSF融合成一份结果
+
+- **v2 新增**：[`f65-shard-replica-model.md`](f65-shard-replica-model.md) —— 分片数与副本数正交：Collection按shard切分、每片以副本集持多份完整数据，写选主同步读选可读副本归并
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一片多副本关系图</title>
+<!-- viz: project=qdrant feature=shard-replica-model
+     source: lib/collection/src/shards/replica_set/replica_set_state.rs#ReplicaSetState
+     kind: graph-relate -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --edge:#b8ccc6;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .lnode rect{fill:#f7faf9;stroke:#8fbfa8;stroke-width:1.4;rx:6}
+  .lnode text{font-size:11px;fill:#173d37;font-weight:600}
+  .rnode circle{fill:#e6f2ea;stroke:#5d9c83;stroke-width:1.4}
+  .rnode.dead circle{fill:#f6cdbe;stroke:#c8705c}
+  .rnode.read circle{fill:#efe0f5;stroke:#9c6fb0}
+  .rnode text{font-size:9px;fill:#2c4a44}
+  .edge{stroke:var(--edge);stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--hot);stroke-width:2.6;stroke-dasharray:5 3}
+  .edge-lab{font-size:8.5px;fill:#7b8f8b}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一片多副本：每副本是完整拷贝、成员可换</h2>
+<div class="sub">中心是逻辑分片，四周是它的副本。点击步骤看副本状态变化——分片身份不变，成员可替换。</div>
+
+<svg id="g" viewBox="0 0 720 420"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span id="stepno" style="margin-left:auto;font-size:11.5px;color:#728182">第 1 / 4 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">分片是数据的切分单位，副本是同一分片的完整拷贝。成员增删（故障、迁移）不动分片 ID——这正是副本与分片的区别。</div>
+
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+var SHARD={x:360,y:210,w:150,h:56,label:"逻辑分片 #0",sub:"ShardId=0"};
+var REPLICAS=[
+  {id:"A",x:130,y:90,peer:"peer1",state:"Active",kind:"rnode"},
+  {id:"B",x:590,y:90,peer:"peer2",state:"Active",kind:"rnode"},
+  {id:"C",x:130,y:330,peer:"peer3",state:"Active",kind:"rnode"},
+  {id:"D",x:590,y:330,peer:"peer4",state:"ActiveRead",kind:"rnode read"}
+];
+var STEPS=[
+  {title:"① 三分片两副本的布局",body:"逻辑分片 #0 由 peer1 与 peer2 两个副本承载。两者各存一份分片 #0 的完整数据，分片身份只有一个。",focus:["A","B"]},
+  {title:"② 写打到主副本再同步",body:"按 WriteOrdering 选出主副本（如最高存活副本 peer2），写先落它，再转发给 peer1。两副本最终持有相同数据。",focus:["A","B"],link:true},
+  {title:"③ 读可走任一可读副本",body:"读默认偏好本地副本；本地不可用时扇出到远端。ActiveRead 的 peer4 可读但不能当写主——is_readable 为真、is_active 为假。",focus:["A","B","D"]},
+  {title:"④ 成员可换、分片不变",body:"peer2 故障时副本转 Dead，读路由不再选它；迁移补入新副本后状态回到 Active。ShardId=0 始终不变，换的只是承载它的 PeerId 集合。",focus:["A","C","D"],dead:["B"]}
+];
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e;}
+function render(){
+  while(svg.lastChild)svg.removeChild(svg.lastChild);
+  var s=STEPS[cur],focus=s.focus||[];
+  REPLICAS.forEach(function(r){
+    var dead=(s.dead||[]).indexOf(r.id)>=0;
+    var hot=focus.indexOf(r.id)>=0;
+    var sx=SHARD.x, sy=SHARD.y;
+    svg.appendChild(el("line",{x1:sx,y1:sy,x2:r.x,y2:r.y,
+      "class":"edge"+(hot?(s.link?" hot":""):"")}));
+    if(hot&&s.link){svg.appendChild(el("text",{x:(sx+r.x)/2,y:(sy+r.y)/2-6,"class":"edge-lab"},"copy"));
+  }});
+  REPLICAS.forEach(function(r){
+    var dead=(s.dead||[]).indexOf(r.id)>=0;
+    var cls="rnode"+(dead?" dead":"")+(r.state==="ActiveRead"?" read":"");
+    var g=el("g",{"class":cls});
+    g.appendChild(el("circle",{cx:r.x,cy:r.y,r:34}));
+    g.appendChild(el("text",{x:r.x,y:r.y-2,"text-anchor":"middle"},r.peer));
+    g.appendChild(el("text",{x:r.x,y:r.y+11,"text-anchor":"middle"},dead?"Dead":r.state));
+    svg.appendChild(g);
+  });
+  var lg=el("g",{"class":"lnode"});
+  lg.appendChild(el("rect",{x:SHARD.x-SHARD.w/2,y:SHARD.y-SHARD.h/2,width:SHARD.w,height:SHARD.h}));
+  lg.appendChild(el("text",{x:SHARD.x,y:SHARD.y-2,"text-anchor":"middle"},SHARD.label));
+  lg.appendChild(el("text",{x:SHARD.x,y:SHARD.y+14,"text-anchor":"middle","class":"edge-lab"},SHARD.sub));
+  svg.appendChild(lg);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("stepno").textContent="第 "+(cur+1)+" / "+STEPS.length+" 步";
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={replicas:REPLICAS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
