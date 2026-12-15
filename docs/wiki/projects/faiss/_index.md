@@ -120,6 +120,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f37-rowwise-minmax.md`](f37-rowwise-minmax.md) —— IndexRowwiseMinMax 逐行归一化：每行按自身 min/max 拉伸到 [0,1]，系数写在码头，解码乘加还原，异常隔离在本行
 
+- **v2 新增**：[`f38-meta-indexes.md`](f38-meta-indexes.md) —— MetaIndexes 复合容器：只做包装不算距离，ThreadedIndex 底座承载分片/副本，四类容器各改一个维度可任意嵌套
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
