@@ -43,7 +43,7 @@ warmer 不是一个独立调度器，而是一条挂在 refresh 上的回调。`
 
 `IndexWarmer.warm` 是预热总控。它先看分片是否 CLOSED、设置 `isWarmerEnabled()` 是否为 false，任一成立直接返回——这是 warner 的总开关。然后 `shard.warmerService().onPreWarm()` 记开始，遍历 `listeners` 逐个调 `warmReader(shard, reader)`，每个 listener 返回一个 `TerminationHandle`。它不逐个等，而是先把所有 handle 收集起来，再统一 `awaitTermination()`——让各预热任务并行推进，总耗时接近最慢的那个而非总和。全部完成后 `onPostWarm(took)` 记耗时，并可按 trace 级别记录 top warming 用时。中断时设置线程中断标志并 break，避免吞掉中断。
 
-listener 有两类。构造 `IndexWarmer` 时，第一类 `FieldDataWarmer` 被固定加进列表：它遍历 `mapperService.fieldTypes()`，挑出 `eagerGlobalOrdinals()` 为 true 的字段（典型是配了 `eager_global_ordinals: true` 的 keyword），对每个字段在 WARMER 线程池里 `indexFieldDataService.getForField(...).loadGlobal(reader)`，并在首片 leaf 上 `global.load(...)` 触发实际加载。第二类 listener 由外部注入，最典型的是 `IndicesBitsetFilterCache` 的 `BitSetProducerWarmer`：它检查 `INDEX_LOAD_RANDOM_ACCESS_FILTERS_EAGERLY_SETTING`（默认 false），开启后从 documentMapper 收集 nested 父类型过滤与非 nested 过滤，对 `reader.leaves()` 的每个 leaf × 每个 query 在 WARMER 线程池里 `getAndLoadIfNotPresent`，用 CountDownLatch 等全部完成。这就是"稀疏字段与索引结构预热"的实质——把 lazy 结构的构建从查询线程挪到后台线程。
+listener 有两类。构造 `IndexWarmer` 时，第一类 `FieldDataWarmer` 被固定加进列表：它遍历 `mapperService.fieldTypes()`，挑出 `eagerGlobalOrdinals()` 为 true 的字段（典型是配了 `eager_global_ordinals: true` 的 keyword），对每个字段在 WARMER 线程池里 `indexFieldDataService.getForField(...).loadGlobal(reader)`，并在首片 leaf 上 `global.load(...)` 触发实际加载。第二类 listener 由外部注入，最典型的是 `IndicesBitsetFilterCache` 的 `BitSetProducerWarmer`：它检查 `INDEX_LOAD_RANDOM_ACCESS_FILTERS_EAGERLY_SETTING`（常量名沿用旧词，但设置键实为 `index.load_fixed_bitset_filters_eagerly`，默认 **true**），开启后从 documentMapper 收集 nested 父类型过滤与非 nested 过滤，对 `reader.leaves()` 的每个 leaf × 每个 query 在 WARMER 线程池里 `getAndLoadIfNotPresent`，用 CountDownLatch 等全部完成。这就是"稀疏字段与索引结构预热"的实质——把 lazy 结构的构建从查询线程挪到后台线程。
 
 分片侧的 `ShardIndexWarmerService` 只做统计：一个 `CounterMetric current` 在 `onPreWarm` / `onPostWarm` 加减，一个 `MeanMetric warmerMetric` 累加耗时纳秒；`stats()` 组装成 `WarmerStats`（current / total / totalTimeInMillis）。节点侧 `NodeIndicesStats.getWarmer()` 把它汇总进节点统计。这组指标让运维能看出"预热是不是太频繁、耗时是不是过高"——如果 warmer 耗时占比异常，说明预热的配置过宽，反而在制造负载。
 
@@ -63,7 +63,7 @@ listener 有两类。构造 `IndexWarmer` 时，第一类 `FieldDataWarmer` 被�
 
 ### BitSetProducerWarmer 的 nested 过滤
 
-`IndicesBitsetFilterCache.BitSetProducerWarmer` 的开关是 `INDEX_LOAD_RANDOM_ACCESS_FILTERS_EAGERLY_SETTING`（`index.load_random_access_filters_eagerly`，默认 false）。开启后，它从 `documentMapper` 判断 `hasNestedObjects()`，对每个 nested 的 `ObjectMapper` 找其父对象映射，把父的 `nestedTypeFilter()` 加进 warmUp 集合；若有 nested，再加 `Queries.newNonNestedFilter()`。latch 大小是 `reader.leaves().size() * warmUp.size()`，每个组合一个任务。缓存命中回调 `onCache` / `onRemoval` 把内存记账路由到对应分片的 `shardBitsetFilterCache`。
+`IndicesBitsetFilterCache.BitSetProducerWarmer` 的开关是 `INDEX_LOAD_RANDOM_ACCESS_FILTERS_EAGERLY_SETTING`：常量名带 `RANDOM_ACCESS`，但注册的设置键是 `index.load_fixed_bitset_filters_eagerly`，默认值为 **true**（`Property.IndexScope`）。也就是说，fixed bitset 过滤默认就会预热，只有显式设为 false 才关闭。，它从 `documentMapper` 判断 `hasNestedObjects()`，对每个 nested 的 `ObjectMapper` 找其父对象映射，把父的 `nestedTypeFilter()` 加进 warmUp 集合；若有 nested，再加 `Queries.newNonNestedFilter()`。latch 大小是 `reader.leaves().size() * warmUp.size()`，每个组合一个任务。缓存命中回调 `onCache` / `onRemoval` 把内存记账路由到对应分片的 `shardBitsetFilterCache`。
 
 ### 统计结构
 
@@ -107,7 +107,7 @@ BitSetProducerWarmer 只对 nested 字段感兴趣：遍历 `objectMappers()`，
 
 ## 一次操作里数据怎么变
 
-跟踪一次 refresh 后的完整预热。索引 `products` 有一个 keyword 字段 `category` 配了 `eager_global_ordinals: true`，还有 nested 字段 `variants`，`index.load_random_access_filters_eagerly` 开启。
+跟踪一次 refresh 后的完整预热。索引 `products` 有一个 keyword 字段 `category` 配了 `eager_global_ordinals: true`，还有 nested 字段 `variants`；bitset 预热走默认开启的 `index.load_fixed_bitset_filters_eagerly`（无需额外打开）。
 
 批量写入完成后一次 refresh 打开新 reader R。reader manager 的 refresh 回调触发 `RefreshWarmerListener.accept(R, previous)`，它调 `engineWarmer(R)`，后者找到分片调 `IndexWarmer.warm(R, shard, settings)`。分片是 STARTED，`index.warmer.enabled` 为 true，继续。`shard.warmerService().onPreWarm()` 把 current 从 0 加到 1。
 
