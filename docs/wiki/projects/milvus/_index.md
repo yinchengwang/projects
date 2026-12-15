@@ -113,6 +113,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f31-mergesort-linear-merge.md`](f31-mergesort-linear-merge.md) —— 归并排序：每路一候选的小顶堆线性归并、入堆前过滤删除、乱序即报错
 
+- **v2 新增**：[`f32-record-materializer.md`](f32-record-materializer.md) —— 记录物化：构造期判定函数输出、批量重算缺失列、派生 Record 的借用与所有权
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

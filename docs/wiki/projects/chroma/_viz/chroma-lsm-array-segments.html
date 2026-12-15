@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>本地段的目录分段与锁槽</title>
+<!-- viz: project=chroma feature=local-segment-manager
+     source: rust/segment/src/local_segment_manager.rs#live_indexes
+     source: rust/segment/src/local_segment_manager.rs#delete_hnsw_index
+     kind: array-segments
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --s1:#cfe8de;--s2:#dce8f4;--hot:#e0a020;--del:#c8705c;--edge:#9ab8b1}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.lab{font-size:10.5px;color:var(--muted);margin:9px 0 4px;font-family:Consolas,monospace}
+.slots{display:flex;gap:2px}
+.slot{flex:1;height:52px;border:1px solid #c9dcd6;border-radius:4px;display:flex;
+ flex-direction:column;align-items:center;justify-content:center;cursor:pointer;
+ font-family:Consolas,monospace;font-size:9.5px;line-height:1.3}
+.slot .idx{font-size:10px;font-weight:700}
+.slot.s1{background:var(--s1)}.slot.s2{background:var(--s2)}
+.slot.hot{outline:3px solid var(--hot);z-index:2}
+.dirs{display:flex;gap:4px;flex-wrap:wrap}
+.dir{border:1px solid #c9dcd6;border-radius:5px;padding:6px 10px;background:var(--paper);
+ font-family:Consolas,monospace;font-size:10px;cursor:pointer}
+.dir.hot{border-color:var(--hot);background:#fdf3e7}
+.dir.del{border-color:var(--del);background:#f8e3dd;text-decoration:line-through;color:#8a4a3c}
+.controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+ padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+ padding:10px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+ background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>磁盘分段 + 运行期 16 分区锁槽</h2>
+<div class="sub">上排是 persist_root 下「一个 segment 一个目录」的磁盘分段；下排是 live_indexes 按 UUID 分到的 16 个锁槽。点格子看说明。</div>
+
+<div class="lab">磁盘：persist_root/{segment_id}/</div>
+<div class="dirs" id="dirs"></div>
+<div class="lab">运行期：live_indexes = AysncPartitionedMutex::with_parallelism(16, HashMap)</div>
+<div class="slots" id="slots"></div>
+
+<div class="controls">
+ <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+ <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">5</span> 步</span>
+</div>
+<div class="explain" id="ex"></div>
+<div class="note">本地模式没有「按偏移量切分的数组」——清单里那句描述不成立于源码。真实的两处分段是磁盘目录与 16 个锁分区。</div>
+<script>
+var DIRS=[
+ {n:"S1/",d:"段 S1 的 HNSW 目录。get_hnsw_reader 首次构造索引时打开，删除授权通过后 remove_dir_all 整目录删除。"},
+ {n:"S2/",d:"段 S2 的目录。各段目录互不共享文件——这是本地模式与对象存储稀疏索引共享块的根本区别。"},
+ {n:"S3/",d:"段 S3 的目录。Python 侧 _get_segment_disk_size 用同样规则取目录大小，用于 LRU 容量计算。"}
+];
+var SLOTS=[];
+for(var i=0;i<16;i++)SLOTS.push({i:i,d:"锁分区 #"+i+"：UUID 哈希落位。同一 UUID 总在同一分区，构造被串行化；不同 UUID 可并行。"});
+var S=[
+ {t:"两种分段",b:"磁盘上每个 segment 独占一个目录 persist_root/{segment_id}；运行期 live_indexes 把 IndexUuid 分到 16 个异步互斥锁槽。前者是持久化布局，后者是并发控制。",s:"with_parallelism(16, HashMap::new())",dir:-1,slot:-1},
+ {t:"段 S1 首次加载",b:"get_hnsw_reader 锁住 S1 对应的分区，segment_exists 确认段在 sysdb 里，构造索引后插入弱引用与索引池。",s:"live.insert(index_uuid, Arc::downgrade(&reader.index.inner))",dir:0,slot:3},
+ {t:"同一 UUID 并发命中",b:"第二个调用想取 S1，会先 pool.get 命中直接返回；若它在锁等待期间被别人填充，代码重复 pool.get 避免重新插入触发 close。",s:"if let Some(index) = self.hnsw_index_pool.get(&index_uuid)",dir:0,slot:3},
+ {t:"缓存淘汰",b:"Foyer 淘汰 S1 的索引条目，mpsc 监听者 close FD；live_indexes 里只留弱引用，等强引用归零后 retain 清掉。",s:"live.retain(|_, index| index.strong_count() != 0)",dir:0,slot:3},
+ {t:"删除 S1",b:"sysdb 记录消失且 index_cleanup 有授权行后，mark_deleted 关 FD、移除弱引用与缓存条目、remove_dir_all 删目录、删授权行。",s:"remove_dir_all(Path::new(root).join(segment_id.to_string()))",dir:0,slot:3,del:true}
+];
+var dirs=document.getElementById("dirs"),slots=document.getElementById("slots"),cur=0;
+DIRS.forEach(function(d,i){var e=document.createElement("div");e.className="dir";e.id="d"+i;e.textContent=d.n;e.onclick=function(){showD(d)};dirs.appendChild(e)});
+SLOTS.forEach(function(d,i){var e=document.createElement("div");e.className="slot "+(i%2?"s1":"s2");e.id="s"+i;e.innerHTML="<span class='idx'>"+i+"</span><span>分区</span>";e.onclick=function(){showS(d)};slots.appendChild(e)});
+function showD(d){document.getElementById("ex").innerHTML='<div class="title">'+d.n+'</div><div class="body">'+d.d+'</div>'}
+function showS(d){document.getElementById("ex").innerHTML='<div class="title">锁分区 #'+d.i+'</div><div class="body">'+d.d+'</div>'}
+function lit(){
+ DIRS.forEach(function(d,i){document.getElementById("d"+i).className="dir"+(S[cur].dir===i?(S[cur].del?" del":" hot"):"")});
+ SLOTS.forEach(function(d,i){document.getElementById("s"+i).className="slot "+(i%2?"s1":"s2")+(S[cur].slot===i?" hot":"")});
+ var s=S[cur],sym=s.s||"";
+ document.getElementById("ex").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div>'+(sym?'<div class="sym">'+sym+'</div>':'');
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===S.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;lit()}};
+document.getElementById("next").onclick=function(){if(cur<S.length-1){cur++;lit()}};
+document.getElementById("reset").onclick=function(){cur=0;lit()};
+document.getElementById("tot").textContent=S.length;
+lit();
+window.__viz={dirs:DIRS,slots:SLOTS,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));lit()},get:function(){return cur}};
+</script>
+</body>
+</html>

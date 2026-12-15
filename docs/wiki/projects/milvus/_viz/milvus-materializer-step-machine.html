@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>物化逐帧推进</title>
+<!-- viz: project=milvus feature=record-materializer
+     source: internal/datanode/compactor/record_materializer.go#materializedRecordReader
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 4px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.comp,.seg.computed{background:#d8ecdf}
+  .seg.current{background:var(--slot)}
+  .seg.base{background:var(--data)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>materializedRecordReader 每帧做了什么</h2>
+<div class="sub">每步只改一处：清理上一帧 → 读 base → 物化 → 挂派生列 → 交给下游。橙色标出这步动的部分。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  骨架说明：<code>STEPS</code> 是唯一数据源。<b>清理只针对派生列</b>——base Record 始终由底层 reader 拥有，
+  物化器不释放它。下游若要跨推进保留派生 Record，必须显式 <code>Retain/Release</code>。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "起点：current 为空",
+    body: "刚构造好 materializedRecordReader，current=nil。materializer 已建好 BM25 runner，pendingOutputs 里记着 text_sparse 的 FieldID。",
+    sym: "newMaterializedRecordReader(base, materializer)", hot: null,
+    segs: [["current", "空"], ["base", "未读"], ["computed", "空"], ["下游", "等待"]]
+  },
+  {
+    title: "第 1 步：清理上一帧（此帧为空，no-op）",
+    body: "Next 开头先检查 r.current；为 nil 时跳过 cleanupMaterializedRecord。若有上一帧，这里只释放它自己算出的派生列，不碰 base。",
+    sym: "if r.current != nil { cleanupMaterializedRecord(...) }", hot: "current",
+    segs: [["current", "清理"], ["base", "未读"], ["computed", "空"], ["下游", "等待"]]
+  },
+  {
+    title: "第 2 步：base.Next 借出一条记录",
+    body: "底层 reader 返回只含 pk 与 text 的 Record，物化器只借不拥有。version 已由 reader 填好默认值，text_sparse 仍缺席。",
+    sym: "rec, err := r.base.Next()", hot: "base",
+    segs: [["current", "空"], ["base", "pk,text,version"], ["computed", "空"], ["下游", "等待"]]
+  },
+  {
+    title: "第 3 步：Wrap 算出函数输出列",
+    body: "WrapWithSelection 从 rec 抽 text 列成 []string，BatchRun 算出 4 个稀疏向量，buildSparseFloatVectorArrowArray 转成 arrow 列放进 computed。",
+    sym: "m.materializer.Wrap(rec) → computed[sparseID]", hot: "computed",
+    segs: [["current", "空"], ["base", "pk,text,version"], ["computed", "text_sparse"], ["下游", "等待"]]
+  },
+  {
+    title: "第 4 步：派生 Record 交给下游并保留 current",
+    body: "materializedRecord{base, computed} 返回给 MergeSort；Column(fieldID) 先查 computed 再回落 base，所以 4 列齐全。wrapped 存进 current 供下帧清理。",
+    sym: "r.current = wrapped; return wrapped", hot: "下游",
+    segs: [["current", "wrapped"], ["base", "pk,text,version"], ["computed", "text_sparse"], ["下游", "4 列齐全"]]
+  },
+  {
+    title: "第 5 步：下一次 Next 先清掉上一帧",
+    body: "再调用 Next 时，先 cleanupDerived 释放上一帧的 computed 列并把 current 置 nil，然后才读下一帧。base  Record 的释放仍归底层 reader。",
+    sym: "cleanupOnce.Do(releaseArrowArrays(computed))", hot: "current",
+    segs: [["current", "清理"], ["base", "下一帧"], ["computed", "空"], ["下游", "等待"]]
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  track.innerHTML = s.segs.map(function (seg) {
+    var on = s.hot === seg[0] ? " hot" : "";
+    return '<div class="seg ' + seg[0] + on + '"><span class="lbl">' + seg[0] +
+      '</span><span class="num">' + seg[1] + "</span></div>";
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+var timer = null;
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index -= 1; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

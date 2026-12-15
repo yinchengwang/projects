@@ -76,7 +76,11 @@ Chroma 给单机模式准备的是 `LocalSegmentManager`。Rust 侧它持有三�
 | `sqlite` | `SqliteDb` | 查询 segments / index_cleanup 表 |
 | `persist_root` | `Option<String>` | 本地持久化根目录 |
 
-`CleanupTask` 的 `Drop` 实现调用 `self.0.abort()`——管理器被丢弃时主动 abort 清理任务，避免后台任务持有已释放状态。
+`CleanupTask` 的 `Drop` 实现调用 `self.0.abort()`——管理器被丢弃时主动 abort 清理任务，避免后台任务持有已释放状态。任务本体是一个 `tokio::time::interval(3600s)` 的无限循环，每次 tick 先 `validate_persisted_checkpoint` 再清授权队列；周期是硬编码的 3600 秒，不暴露在配置里。
+
+### Python 侧 `_instance` 的原子创建
+
+Python 侧 `_instance(segment)` 是惰性工厂：若 `segment["id"]` 不在 `_instances`，按 `SEGMENT_TYPE_IMPLS` 找到类路径、`get_class` 取出类、构造实例、`start()`、登记进 `_instances`。`get_segment` 调用它时外面套了 `with self._lock`，注释写明「实例必须原子创建，所以用锁保证只有一个线程构造」。这与 Rust 侧用 `live_indexes` 分区锁串行化构造是同一类问题的两种语言解法：避免两个并发调用各建一个索引实例、各自持有文件句柄。区别是 Python 用一把全局 `threading.Lock`，Rust 用 16 个分区的异步锁——后者的并发度更高。
 
 ### 配置与错误
 
@@ -101,6 +105,10 @@ Chroma 给单机模式准备的是 `LocalSegmentManager`。Rust 侧它持有三�
 
 四层缓存的粒度不同：scope 缓存按集合记 Segment 元数据，实例表按 segment id 记实现对象，文件句柄缓存按集合记打开文件的实体。`hint_use_collection` 会同时预热 `MetadataReader` 与 `VectorReader` 两类，并在持久化模式下 `open_persistent_index()` 后把它塞进文件句柄 LRU。
 
+### `LocalCompactionMetrics` 的两个计数器
+
+Rust 侧本地恢复路径专门定义了 `LocalCompactionMetrics`，持有两个 OTel 计数器：`local_log_replay_attempts`（含失败的日志重放尝试）与 `local_purge_checkpoint_inspections`（清日志前检查持久化 checkpoint 的次数）。它们通过 `LocalCompactionMetrics::new(meter)` 注册，在 `try_from_config` 里 `registry.get::<LocalCompactionMetrics>().unwrap_or_default()`——取不到时用全局 meter 造一个默认实例。这两个计数器把「恢复是不是反复重放」「清理是不是真的检查了 checkpoint」变成可观测数据：调用方在 `validate_persisted_checkpoint` 前后能看到检查次数，从而判断本地段是否满足「校验后清日志」的前提。源码注释把这两个字段称为「expensive local recovery work」的计数器——它们度量的正是这一节最贵的两步操作。
+
 ## 怎么实现的
 
 ### 读路径：三级查找
@@ -122,6 +130,8 @@ Chroma 给单机模式准备的是 `LocalSegmentManager`。Rust 侧它持有三�
 ### 与 LocalCompactionManager 的装配
 
 `LocalCompactionManager` 的 config 是空结构 `LocalCompactionManagerConfig {}`，`try_from_config` 从 registry 取 `Log`、`SqliteDb`、`LocalSegmentManager`、`SysDb`，metrics 取不到时用 `LocalCompactionMetrics::default()`。它持有 `hnsw_segment_manager: LocalSegmentManager`，在本地 compaction 循环中调用 reader/writer。这说明本地段管理器不自己触发 compaction——它是被 compaction manager 和 frontend 的本地执行器使用的服务。
+
+另一个使用者是 `rust/frontend/src/impls/service_based_frontend.rs` 的本地路径：建集合时用 `LocalSegmentManager::try_from_config(segment_manager_conf, registry)` 构造，再把它注册进 registry 供其他组件取用。`rust/python_bindings/src/bindings.rs` 同样构造 `LocalSegmentManagerConfig` 后注入。这三条装配路径（compaction manager、frontend、Python bindings）共享同一个类型，说明本地段管理器是嵌入式部署的统一入口，而不是某一条调用链的私有实现。
 
 ### Python 侧的创建与删除
 
@@ -155,6 +165,10 @@ Chroma 给单机模式准备的是 `LocalSegmentManager`。Rust 侧它持有三�
 ### 缓存淘汰时的文件关闭
 
 另一个场景：`hnsw_index_pool` 达到容量，Foyer 淘汰 `IndexUuid(S1)`。mpsc channel 收到事件，后台任务对淘汰的 index 调 `close()`，后者 `inner.write().await.index.close_fd()`。此时若有调用方仍持有从该 index 构造的 reader，它的 `Arc<RwLock<Inner>>` 还活着——FD 被关掉，但对象本身仍在。`live_indexes` 里保存的弱引用能让下一次 `get_hnsw_reader` 复用这个仍在内存的 index，并重新插入 pool；重复插入会触发 replace 事件，监听者会 close 被替换的那个，这正是代码注释里反复警告的竞态。
+
+### 未提交删除的保护
+
+把第 4 步拆成两种情形更清楚。情形一：删除事务还没提交，sysdb 里 `segments` 记录仍在、`index_cleanup` 里也没有授权行。此时即使有人手动调 `delete_hnsw_index`，两道闸门都会返回 Ok——目录原封不动。情形二：事务已提交但授权行因故丢失（例如有人直接删了表行），`segment_exists` 为 false 但授权检查也失败，同样返回 Ok，磁盘目录保留。只有「记录消失 + 授权行存在」这个组合才让删除继续。清理任务在启动时和每小时扫描授权表重试，所以一次 IO 失败（比如目录被占用）不会永久卡住——授权行还在，下一轮会再试。代价是磁盘上可能短暂存在「已删段」的目录，直到下一次清理成功。
 
 ## 关键取舍
 

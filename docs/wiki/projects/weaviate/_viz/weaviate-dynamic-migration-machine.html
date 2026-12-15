@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Flat 名单批量灌入 HNSW：建完才切流</title>
+<!-- viz: project=weaviate feature=dynamic-threshold-upgrade
+     source: adapters/repos/db/vector/dynamic/index.go#copyToVectorIndex
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --flat:#cfe8de;--batch:#fdf3e7;--hgraph:#b8dcce;--marker:#f3b8ac;
+    --free:#eef4f2;--hot:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.flat{background:var(--flat)}.seg.batch{background:var(--batch)}
+  .seg.hgraph{background:var(--hgraph)}.seg.marker{background:var(--marker)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line,#d0604f)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .stat{margin-top:10px;font-size:11px;color:#5d716e;font-family:Consolas,monospace;
+        background:#fff;border:1px solid var(--line);border-radius:6px;padding:6px 9px}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Flat 名单批量灌入 HNSW：建完才切流</h2>
+<div class="sub">橙色标出这一步动的那段。每批只 500 条，游标与 bucket pin 每批重新获取，查询全程走 Flat。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="stat" id="stat"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>切换为什么不能边查边建</b>：新 HNSW 的图要在排他锁内换指针才生效；建图期间它只是后台对象，查询始终落在老 Flat 上，直到 verdict 提交。
+</div>
+<script>
+// 进度条：标记 / Flat 名单 / 已灌入 HNSW / 新活动日志；hot 指本步动的那段
+var STEPS = [
+  { title: "起点：threshold 被越过", body: "分片向量数超过 threshold，ShouldUpgrade 返回真。当前 index 仍是 Flat，verdict=Flat、没有 upgrading 标记。", sym: "ShouldUpgrade() → (true, threshold)", copied:0, hot:-1, phase:"Flat 服务中" },
+  { title: "第 1 步：先持久化 upgrading 标记", body: "markUpgrading 在碰任何 bucket 之前把 in-progress 标记写进 fsync 过的元数据库。这是崩溃后判断「升级中断需恢复」的唯一凭据。", sym: "markUpgrading()", copied:0, hot:0, phase:"Flat 服务中" },
+  { title: "第 2 步：新建 HNSW（关压缩）", body: "持读锁 new 一个 HNSW，配置经 uncompressedDuringCopy 把 BQ/RQ 关掉——Flat 阶段还在读共享压缩桶，新图此时不能写它。", sym: "hnsw.New(uncompressedDuringCopy(uc))", copied:0, hot:2, phase:"Flat 服务中" },
+  { title: "第 3 步：第一批 500 条", body: "copyToVectorIndex 短游标从向量桶读 500 条，Seek/First 定位、读键解 ID、值还原向量，AddBatch 灌进新 HNSW 后立刻释放 bucket pin。", sym: "copyToVectorIndex → AddBatch(500)", copied:500, hot:1, phase:"Flat 服务中" },
+  { title: "第 4 步：继续分批直到扫完", body: "外层循环每批重新 AcquireBucketForRead，避免长 pin 拖住 shard teardown。已灌入条数累加，老 Flat 持续服务查询与写入。", sym: "for k != nil { Seek(k); AddBatch }", copied:9500, hot:1, phase:"Flat 服务中" },
+  { title: "第 5 步：切流前的顺序提交", body: "installUpgraded 拿排他锁，commitUpgrade 依次 PrepareForBackup 刷图日志、fsync 目录、删 Flat 压缩桶、写 verdictUpgraded。任何一步崩溃都能被标记判据恢复。", sym: "commitUpgrade(index)", copied:10000, hot:3, phase:"切流" },
+  { title: "第 6 步：换指针并异步压缩", body: "清标记、drop 老 Flat、dynamic.index=index、status.Upgraded()。随后 compressUpgraded 补做 BQ/RQ 压缩，失败则冷却一分钟。查询从此走 HNSW 图游走。", sym: "installUpgraded → compressUpgraded", copied:10000, hot:2, phase:"HNSW 服务中" }
+];
+var SEGS = [
+  { cls:"marker", label:"upgrading", num:"标记" },
+  { cls:"flat", label:"Flat 名单", num:"10000 条" },
+  { cls:"batch", label:"批次", num:"500/批" },
+  { cls:"hgraph", label:"新 HNSW", num:"图" },
+  { cls:"free", label:"活动日志", num:"新建" }
+];
+var index=0, track=document.getElementById("track"), explain=document.getElementById("explain"), dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+  var step=STEPS[index];
+  track.innerHTML=SEGS.map(function(seg,i){
+    var hot=step.hot===i?" hot":"";
+    var pct=[16,25,17,26,16][i];
+    return '<div class="seg '+seg.cls+hot+'" style="flex:0 0 '+pct+'%" title="'+seg.label+' · '+seg.num+'">'+
+      '<span class="lbl">'+seg.label+'</span><span class="num">'+seg.num+'</span></div>';
+  }).join("");
+  explain.innerHTML='<div class="title">'+step.title+"</div><div class=\"body\">"+step.body+"</div>"+'<div class="sym">'+step.sym+"</div>";
+  document.getElementById("stat").textContent="已灌入 "+step.copied+" 条 · 阶段 "+step.phase+" · 查询未被阻塞";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null;}document.getElementById("auto").textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1700);
+});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render();});
+render();
+window.__viz={steps:STEPS,segs:SEGS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

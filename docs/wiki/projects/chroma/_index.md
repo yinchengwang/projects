@@ -100,6 +100,7 @@ refs:
 - **v2 新增**：[`f28-blockfile-provider.md`](f28-blockfile-provider.md) —— BlockfileProvider 统一入口：枚举分派本地与 Arrow 两种读取器
 - **v2 新增**：[`f29-version-file-lineage.md`](f29-version-file-lineage.md) —— VersionFile 版本文件与谱系：每版自包含文件清单 + 独立 lineage 谱系，GC 靠引用计数算出无人引用的文件
 - **v2 新增**：[`f30-bloom-filter-manager.md`](f30-bloom-filter-manager.md) —— BloomFilterManager 布隆预检：缓存优先、阈值摊薄成本，contains=false 的 key 连 blockfile 都不读
+- **v2 新增**：[`f31-local-segment-manager.md`](f31-local-segment-manager.md) —— LocalSegmentManager 本地段管理：索引池+16分区弱引用、删除要 sysdb 双检查授权、单机不碰对象存储
 
 ## 关键取舍
 

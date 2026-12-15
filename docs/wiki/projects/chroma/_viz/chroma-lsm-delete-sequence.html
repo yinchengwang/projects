@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除本地 HNSW 段的时序</title>
+<!-- viz: project=chroma feature=local-segment-manager
+     source: rust/segment/src/local_segment_manager.rs#delete_hnsw_index
+     source: rust/sqlite/migrations/sysdb/00011-index-cleanup.sqlite.sql#index_cleanup
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --life:#176b55;--sys:#c8705c;--hot:#e0a020;--arrow:#9ab8b1}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+ font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.life{fill:#dceee6;stroke:#8fbfa8;stroke-width:1.4}
+.sys{fill:#f6e0d9;stroke:#c8705c;stroke-width:1.4}
+.head text{font-size:10.5px;font-weight:700;text-anchor:middle;fill:#173d37}
+.line{stroke:#c9dcd6;stroke-width:1;stroke-dasharray:3 3}
+.msg{stroke:var(--arrow);stroke-width:1.4;marker-end:url(#ar)}
+.msg.hot{stroke:var(--hot);stroke-width:2.6}
+.msg.sys{stroke:var(--sys)}
+.msg-lab{font-size:9px;fill:#4a5f5d;font-family:Consolas,monospace}
+.msg-lab.hot{fill:#9a6a00;font-weight:700}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+ padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+ background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+ font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+ border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>删除一个本地段：四道闸门与一次目录删除</h2>
+<div class="sub">sysdb、管理器、索引缓存、磁盘目录四方往返。点「下一步」逐条消息看谁在什么时候动手。</div>
+<svg id="g" viewBox="0 0 760 420"></svg>
+<div class="controls">
+ <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+ <button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="tot">6</span> 步</span>
+</div>
+<div class="explain" id="ex"></div>
+<div class="note">双检查：segment_exists=false 只是必要条件，index_cleanup 有授权行才是充分条件。目录缺席本身永远不能授权删除文件。</div>
+<script>
+var ACT=[
+ {f:"sysdb",t:"mgr",lab:"提交删除 + 插入 index_cleanup 授权行",sys:true},
+ {f:"mgr",t:"sysdb",lab:"SELECT EXISTS(SELECT 1 FROM segments WHERE id=?)"},
+ {f:"mgr",t:"sysdb",lab:"SELECT EXISTS(SELECT 1 FROM index_cleanup WHERE segment_id=?)"},
+ {f:"mgr",t:"idx",lab:"mark_deleted() → deleted=true, close_fd()"},
+ {f:"mgr",t:"idx",lab:"pool.remove + live_indexes.remove"},
+ {f:"mgr",t:"disk",lab:"remove_dir_all(persist_root/S1)"},
+ {f:"mgr",t:"sysdb",lab:"DELETE FROM index_cleanup WHERE segment_id=S1"}
+];
+var WHO={sysdb:{x:80,n:"sysdb SQLite"},mgr:{x:280,n:"LocalSegmentManager"},idx:{x:480,n:"LocalHnswIndex / pool"},disk:{x:670,n:"磁盘目录"}};
+var S=[
+ {i:0,t:"删除先授权",b:"sysdb 在同一个事务里删掉 segment 记录、插入 index_cleanup 授权行。建表 SQL 注释写死：目录缺席绝不能单独授权删文件。",s:"INSERT INTO index_cleanup (segment_id) VALUES (?)"},
+ {i:1,t:"第一道闸门：段还在吗",b:"delete_hnsw_index 先查 segments 表；只要记录还在就返回 Ok，不动文件。这一步防的是未提交的删除。",s:"if self.segment_exists(segment_id).await? { return Ok(()) }"},
+ {i:2,t:"第二道闸门：有授权吗",b:"再查 index_cleanup 表；没有授权行同样返回 Ok。两道都过才继续——这是「删除要显式授权」的核心。",s:"if !authorized { return Ok(()) }"},
+ {i:3,t:"标记删除并关 FD",b:"尝试升级弱引用得到 Inner，mark_deleted() 置 deleted=true 并 close_fd()。随后 drop(live) 释放分区锁，再等活跃 writer 完成持久化。",s:"LocalHnswIndex { inner }.mark_deleted().await"},
+ {i:4,t:"移除缓存与弱引用",b:"从 live_indexes 删掉弱引用、从 hnsw_index_pool 移除缓存条目。此时索引对象可能仍被别人持有，但新请求不会再拿到它。",s:"live_indexes.lock(&id).await.remove(&id); pool.remove(&id).await"},
+ {i:5,t:"删磁盘目录",b:"remove_dir_all(persist_root.join(segment_id.to_string()))。NotFound 视为成功；其他 IO 错误直接返回，不会删授权行——下次清理任务会重试。",s:"tokio::fs::remove_dir_all(...)"}
+];
+var g=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){
+ while(g.firstChild)g.removeChild(g.firstChild);
+ var defs=el("defs"),m=el("marker",{id:"ar",viewBox:"0 0 10 10",refX:9,refY:5,markerWidth:5,markerHeight:5,orient:"auto-start-reverse"});
+ m.appendChild(el("path",{d:"M0,0 L10,5 L0,10 z",fill:"#9ab8b1"}));defs.appendChild(m);g.appendChild(defs);
+ Object.keys(WHO).forEach(function(k){var w=WHO[k];
+  g.appendChild(el("rect",{x:w.x-6,y:8,width:120,height:38,rx:6,"class":k==="sysdb"||k==="disk"?"sys":"life"}));
+  g.appendChild(el("text",{x:w.x+54,y:30,"class":"head"},w.n));
+  g.appendChild(el("line",{x1:w.x+54,y1:46,x2:w.x+54,y2:410,"class":"line"}));
+ });
+ ACT.forEach(function(a,i){
+  var y=66+i*53,hot=i===S[cur].i;
+  var x1=WHO[a.f].x+54,x2=WHO[a.t].x+54;
+  g.appendChild(el("line",{x1:x1,y1:y,x2:x2,y2:y,"class":"msg"+(hot?" hot":"")+(a.sys?" sys":"")}));
+  g.appendChild(el("text",{x:(x1+x2)/2,y:y-5,"class":"msg-lab"+(hot?" hot":""),"text-anchor":"middle"},a.lab));
+ });
+ var s=S[cur];
+ document.getElementById("ex").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===S.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render()}};
+document.getElementById("next").onclick=function(){if(cur<S.length-1){cur++;render()}};
+document.getElementById("reset").onclick=function(){cur=0;render()};
+document.getElementById("tot").textContent=S.length;
+render();
+window.__viz={messages:ACT,steps:S,set:function(i){cur=Math.max(0,Math.min(S.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
