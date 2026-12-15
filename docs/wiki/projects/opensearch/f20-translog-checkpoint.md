@@ -125,7 +125,7 @@ refs:
 
 ### 检查点与截断的关系
 
-`trimmedAboveSeqNo` 由 `Translog.trimUnreferencedOperations` 一族操作推进（源码注释说它"effectively moves max visible seqNo"）。一旦设置，`TranslogSnapshot` 会跳过高于该序号的操作，`maxEffectiveSeqNo()` 也随之收缩。这意味着检查点不仅"往前写偏移"，还能"往回裁可见范围"——恢复时 high seqno 被裁掉的操作不会被重放，哪怕它们物理上还留在文件里。这是一个容易被忽略的细节：恢复边界不只由 offset 决定，还由这个裁剪字段决定。
+`trimmedAboveSeqNo` 由 `Translog.trimOperations` 推进（源码注释说它"effectively moves max visible seqNo"，见 `Translog` 里对 `Checkpoint#trimmedAboveSeqNo` 的引用）。一旦设置，`TranslogSnapshot` 会跳过高于该序号的操作，`maxEffectiveSeqNo()` 也随之收缩。这意味着检查点不仅"往前写偏移"，还能"往回裁可见范围"——恢复时 high seqno 被裁掉的操作不会被重放，哪怕它们物理上还留在文件里。这是一个容易被忽略的细节：恢复边界不只由 offset 决定，还由这个裁剪字段决定。
 
 ### 写入失败时的检查点状态
 

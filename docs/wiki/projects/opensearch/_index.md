@@ -91,6 +91,10 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 
 - **v2 新增**：[`f20-translog-checkpoint.md`](f20-translog-checkpoint.md) —— 检查点：用小于 512 字节的原子文件记录已 fsync 的偏移与序号边界，缩短恢复范围
 
+- **v2 新增**：[`f21-translog-rollover.md`](f21-translog-rollover.md) —— 轮转：大小阈值或任期变化触发换文件、冻结旧代，安全提交后再回收
+
+- **v2 新增**：[`f22-translog-corruption-handling.md`](f22-translog-corruption-handling.md) —— 损坏处理：检查点/文件头/checksum/任期层层校验，失败即拒载，远端缓存可丢弃重试
+
 ## 关键取舍
 
 **源码事实：** `MergePolicyProvider` 的 `INDEX_MERGE_ENABLED`；`OpenSearchConcurrentMergeScheduler.maybeStall` 直接 `return true` 并把限流责任交给 `InternalEngine`；`InternalEngine` 的注释「it is intentional that we never refresh both internal / external together」；`Publication.onPossibleCommitFailure` 的「non-failed nodes do not form a quorum」；`PersistedClusterStateService` 用裸 Lucene 索引存元数据（`TYPE_FIELD_NAME` / `DATA_FIELD_NAME` / `GLOBAL_TYPE_NAME` / `INDEX_TYPE_NAME`）；`ShardsBatchGatewayAllocator` 的 `DEFAULT_SHARD_BATCH_SIZE = 2000`；`TieredMergePolicyProvider.DEFAULT_FLOOR_SEGMENT` 是 16MB 并注明对齐 Lucene PR 14189。

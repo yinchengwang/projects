@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>校验器扫描记录轨迹</title>
+<!-- viz: project=opensearch feature=translog-corruption-handling
+     source: server/src/main/java/org/opensearch/index/translog/Translog.java#readOperation
+     kind: trace-path
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.frame{fill:var(--paper);stroke:var(--line)}.frame.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}
+.seg{stroke-width:1;fill:none}.seg.len{stroke:#8aa8a2}.seg.body{stroke:#8cc7b0}.seg.sum{stroke:#d0604f}
+.pt{fill:var(--acc)}.pt.hot{fill:var(--hot)}.pt.gray{fill:#b8c6c4}
+.lab{font-size:10px;fill:#2c4a44;font-family:Consolas,monospace}.cap{font-size:9.5px;fill:#5d716e}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>校验器扫描一条操作帧的轨迹</h2>
+<div class="sub">长度前缀不计入 checksum；mark 支持时先跳到帧尾验一遍，再 reset 回来解析并复验。</div>
+<svg id="s" viewBox="0 0 720 260"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">轨迹从左到右：读长度 → resetDigest → mark → 跳到 checksum → verify → reset → 反序列化 → 复验。<b>红点</b>=当前步；任一次 verify 失败都抛损坏异常。</div>
+<script>
+var PTS=[
+ {x:70,t:"读 opSize",g:0},{x:215,t:"resetDigest",g:1},{x:340,t:"mark",g:1},
+ {x:465,t:"verify #1",g:2},{x:575,t:"reset",g:2},{x:650,t:"解析+verify #2",g:3}
+];
+var STEPS=[
+ {title:"① 读长度前缀",body:"readOperation 先读 4 字节 opSize。小于 4 抛\"operation size must be at least 4\"；readSize 还检查 size ≤ sizeInBytes()-position，防止坏长度导致越界。长度不计入 checksum。",g:0},
+ {title:"② 重置摘要并打标记",body:"调用 resetDigest() 把长度前缀排除在校验之外。若流支持 mark，先 mark(opSize) 记下当前位置——这一步让\"先验再解析\"成为可能。",g:1},
+ {title:"③ 跳过操作体，先验 checksum",body:"skip(opSize-4) 直接跳到帧尾的 4 字节 checksum，verifyChecksum 比对 getChecksum() 与读出的值；不等就抛\"checksum verification failed - expected… got…\"。通过则 reset 回起点。",g:2},
+ {title:"④ 反序列化后再复验",body:"Translog.Operation.readOperation(in) 把字节变成对象，随后再 verifyChecksum 一次。两次校验让坏字节既不进对象构造、也不在解析途中被漏过；EOF 则转 TruncatedTranslogException。",g:3}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var F=STEPS[cur].g,X0=40,Y=90,W=660;
+ svg.appendChild(el("rect",{x:X0,y:Y,width:52,height:34,"class":"frame"}));
+ svg.appendChild(el("text",{x:X0+26,y:Y+21,"text-anchor":"middle","class":"lab"},"len"));
+ svg.appendChild(el("rect",{x:X0+52,y:Y,width:W-96,height:34,"class":"frame"}));
+ svg.appendChild(el("text",{x:X0+52+(W-96)/2,y:Y+21,"text-anchor":"middle","class":"lab"},"operation body"));
+ svg.appendChild(el("rect",{x:X0+W-44,y:Y,width:44,height:34,"class":"frame"}));
+ svg.appendChild(el("text",{x:X0+W-22,y:Y+21,"text-anchor":"middle","class":"lab"},"crc"));
+ PTS.forEach(function(p,i){
+   var hot=p.g===F,done=p.g<F;
+   svg.appendChild(el("circle",{cx:p.x,cy:Y+52,r:7,"class":"pt"+(hot?" hot":(done?"":" gray"))}));
+   svg.appendChild(el("text",{x:p.x,y:Y+78,"text-anchor":"middle","class":"cap"},p.t));
+   if(i<PTS.length-1)svg.appendChild(el("line",{x1:p.x+7,y1:Y+52,x2:PTS[i+1].x-7,y2:Y+52,"class":"seg len"}));
+ });
+ svg.appendChild(el("text",{x:X0,y:54,"class":"cap"},"长度前缀不计入 checksum（读侧 resetDigest）"));
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={steps:STEPS,points:PTS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

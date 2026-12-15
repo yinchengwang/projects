@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>translog 文件轮转时间轴</title>
+<!-- viz: project=opensearch feature=translog-rollover
+     source: server/src/main/java/org/opensearch/index/translog/Translog.java#rollGeneration
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.grid{stroke:#eef3f1;stroke-width:1}.lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+.task{stroke:#8fbfa8;stroke-width:1}.task.w{fill:#c3e3d6}.task.r{fill:#a8d5c3}.task.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}
+.lab{font-size:9px;fill:#2c4a44;font-family:Consolas,monospace}.axis{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>多代 translog 随时间轮转</h2>
+<div class="sub">同一时刻只有一个文件可写（绿），旧代冻结为只读（浅绿），安全提交覆盖后被回收。</div>
+<svg id="s" viewBox="0 0 720 260"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>红段</b>=当前正在轮转的瞬间（sync → 冻结 → 建新代）。文件代号单调递增，任期单调不倒退；删除发生在安全提交之后，不与轮转同一时刻。</div>
+<script>
+var LANES=[
+ {name:"gen 7",seg:[{s:0,e:12,cls:"r",lab:"只读"},{s:12,e:14,cls:"hot",lab:"回收"}]},
+ {name:"gen 8",seg:[{s:8,e:22,cls:"r",lab:"只读"},{s:22,e:24,cls:"hot",lab:"回收"}]},
+ {name:"gen 9",seg:[{s:20,e:34,cls:"r",lab:"只读"},{s:34,e:36,cls:"hot",lab:"回收"}]},
+ {name:"gen 10",seg:[{s:32,e:44,cls:"w",lab:"可写"}]}
+];
+var STEPS=[
+ {title:"① 任一代只有一个 writer",body:"gen 7 先可写，到 12 时刻轮转为只读；gen 8 从 8 时刻开始写，到 22 时刻冻结。各代写入区间会重叠，是因为 flush 之间的时间间隔不是固定节拍。",hi:0},
+ {title:"② 轮转瞬间：sync → 冻结 → 新建",body:"红色段表示 gen 8 在 22 时刻的轮转：锁外 sync() 把缓冲刷盘，closeIntoReader() 冻结旧代，复制 translog-8.ckp，createWriter(9) 建新代。整个过程毫秒级，但期间写线程短暂阻塞。",hi:1},
+ {title:"③ 安全提交后才回收",body:"gen 7 在 12 时刻冻结后并没有立刻删除，而是等到 14 时刻 Lucene 提交点覆盖它、删除策略允许才回收。gen 8、9 同理。红段的"回收"总在对应冻结之后。",hi:2}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var X=80,W=600,Y0=34,DY=52,H=30,scale=W/48;
+ for(var t=0;t<=48;t+=8){var x=X+t*scale;svg.appendChild(el("line",{x1:x,y1:20,x2:x,y2:240,"class":"grid"}));svg.appendChild(el("text",{x:x,y:14,"text-anchor":"middle","class":"axis"},"t"+t))}
+ LANES.forEach(function(lane,li){
+  var y=Y0+li*DY;
+  svg.appendChild(el("text",{x:12,y:y+19,"class":"lane-lab"},lane.name));
+  lane.seg.forEach(function(sg){
+   var x=X+sg.s*scale,w=(sg.e-sg.s)*scale;
+   var cls="task "+sg.cls+(li===STEPS[cur].hi&&sg.cls==="hot"?" hot":"");
+   svg.appendChild(el("rect",{x:x,y:y,width:w,height:H,rx:4,"class":cls}));
+   svg.appendChild(el("text",{x:x+w/2,y:y+19,"text-anchor":"middle","class":"lab"},sg.lab));
+  });
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={steps:STEPS,lanes:LANES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

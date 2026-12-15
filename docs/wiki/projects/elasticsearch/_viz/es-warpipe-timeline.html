@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>预热与查询的时间关系</title>
+<!-- viz: project=elasticsearch feature=index-warmer-pipeline
+     source: server/src/main/java/org/elasticsearch/index/IndexWarmer.java#warm
+     source: server/src/main/java/org/elasticsearch/index/cache/bitset/BitsetFilterCache.java#warmReader
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--wait:#eef4f2;--lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}.task.t3{fill:var(--t3)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.lock{fill:var(--lock);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>预热任务与首个查询的时间轴</h2>
+<div class="sub">斜纹块 = 集中等待；橙色 = 首查询撞上构建中的结构。切换步骤看三种时机。</div>
+<svg id="gantt" viewBox="0 0 720 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LANES=[
+ {name:"refresh",tasks:[{s:0,e:2,label:"产 reader",cls:"t1"}]},
+ {name:"warmer",tasks:[{s:1,e:2,label:"pre",cls:"t2"},{s:2,e:8,label:"global/bitset",cls:"t2"},{s:8,e:9,label:"post",cls:"t3"}]},
+ {name:"query",tasks:[{s:9,e:13,label:"首查询",cls:"t3"}]}
+];
+var STEPS=[
+ {title:"正常节奏：先热完再交付",body:"refresh 在 t2 产出新 reader，warmer 随即派任务；t8 全部完成、onPostWarm 记耗时，reader 标记 isWarmedUp；查询在 t9 到达时命中已加载的缓存。",sym:"onPreWarm → warmReader → awaitTermination → onPostWarm",hot:{0:[0],1:[0,1,2],2:[]}},
+ {title:"查询撞上等待窗口",body:"若查询在 awaitTermination 期间到达，它可能碰到仍在构建的全局序数或 bitset——预热没有减少总计算量，只是把它挪到后台。完全无抖动只在 warm 完成之后成立。",sym:"handle.awaitTermination()  // 此时查询可能已到达",hot:{0:[],1:[1],2:[0]}},
+ {title:"关掉开关后回到懒加载",body:"index.warmer.enabled=false 时 warm 在前置检查处返回，不派任务也不记统计；首个查询自己触发 loadGlobal 与 bitset 构建，延迟尖峰回到请求路径上。",sym:"if (settings.isWarmerEnabled() == false) return;",hot:{0:[],1:[],2:[0]}}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gantt"),cur=0,PAD={l:82,r:20,t:26,b:34},W=720,H=300,TMAX=14;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function tx(t){return PAD.l+t/TMAX*(W-PAD.l-PAD.r)}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur],laneH=(H-PAD.t-PAD.b)/LANES.length;
+ for(var t=0;t<=TMAX;t+=2){svg.appendChild(el("line",{x1:tx(t),y1:PAD.t,x2:tx(t),y2:H-PAD.b,"class":"grid"}));svg.appendChild(el("text",{x:tx(t),y:H-PAD.b+13,"class":"axis-lab","text-anchor":"middle"},String(t)))}
+ svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"相对时间（一次 refresh + 首个查询）"));
+ LANES.forEach(function(lane,li){var y=PAD.t+li*laneH;svg.appendChild(el("text",{x:8,y:y+laneH/2+3,"class":"lane-lab"},lane.name));svg.appendChild(el("line",{x1:PAD.l,y1:y+laneH-2,x2:W-PAD.r,y2:y+laneH-2,"class":"grid"}));
+  lane.tasks.forEach(function(task,ti){var hot=(s.hot[li]||[]).indexOf(ti)>=0,x=tx(task.s),w=Math.max(2,tx(task.e)-tx(task.s));svg.appendChild(el("rect",{x:x,y:y+4,width:w,height:laneH-10,rx:3,"class":"task "+task.cls+(hot?" hot":"")}));if(w>26)svg.appendChild(el("text",{x:x+3,y:y+laneH/2+3,"class":"task-lab"},task.label))})});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

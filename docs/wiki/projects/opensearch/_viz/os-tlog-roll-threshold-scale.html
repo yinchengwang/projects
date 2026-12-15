@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>轮转阈值与文件数量</title>
+<!-- viz: project=opensearch feature=translog-rollover
+     source: server/src/main/java/org/opensearch/index/IndexSettings.java#INDEX_TRANSLOG_GENERATION_THRESHOLD_SIZE_SETTING
+     kind: space-scale
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.cell{stroke:#fff;stroke-width:1}.cell.hot{fill:var(--hot)}.cell.mid{fill:#8cc7b0}.cell.low{fill:#c3e3d6}
+.lab{font-size:10px;fill:#456863}.axis{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>轮转阈值与同时存在的文件数</h2>
+<div class="sub">同样的写入量，阈值越小切得越碎：单文件小、文件数多；阈值越大反之。</div>
+<svg id="s" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">每格 = 一个 translog 文件，格宽 = 单文件大小，行数 = 同时存在的代。红格 = 当前可写代。<b>总写入量固定</b>，只调 generation_threshold_size 看结构变化。</div>
+<script>
+var CASES=[
+ {title:"① 小阈值：16MB",body:"阈值调小后，同样写入量被切成很多小文件。好处是清理粒度细、恢复时每段短；代价是目录里同时存在的文件多，文件头/检查点副本的元数据开销上升。",threshold:16,files:24,unit:16},
+ {title:"② 默认阈值：64MB",body:"默认 64MB 在文件数量与单文件恢复成本之间取折中。源码特别提醒阈值不能低于空文件约 55 字节，否则新建代立刻超限，flush 线程会死循环轮转。",threshold:64,files:6,unit:64},
+ {title:"③ 大阈值：256MB",body:"阈值调大后文件更少、单文件更大。恢复时要读更长的代，但目录条目少。注意轮转阈值与 flush 阈值是两个独立设置——把前者调到超过后者会让周期性 flush 更难推进。",threshold:256,files:2,unit:256}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var c=CASES[cur],X=120,Y=40,FW=Math.min(520/c.files,90),FH=30,GY=44;
+ svg.appendChild(el("text",{x:20,y:24,"class":"lab"},"阈值 " + c.threshold + "MB"));
+ for(var i=0;i<c.files;i++){
+   var row=Math.floor(i/6),col=i%6;
+   var x=X+col*(FW+4),y=Y+row*GY;
+   var hot=(i===c.files-1),cls="cell "+(hot?"hot":(c.files>12?"low":"mid"));
+   svg.appendChild(el("rect",{x:x,y:y,width:FW,height:FH,rx:3,"class":cls}));
+   svg.appendChild(el("text",{x:x+FW/2,y:y+19,"text-anchor":"middle","class":"axis"},hot?"W":"R"));
+ }
+ svg.appendChild(el("text",{x:20,y:Y+c.files/6*GY+16,"class":"lab"},"当前可写代 = W，其余 = 只读代"));
+ var s=c;
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=CASES.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===CASES.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<CASES.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={cases:CASES,set:function(i){cur=Math.max(0,Math.min(CASES.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>warmer 挂载与执行位置</title>
+<!-- viz: project=elasticsearch feature=index-warmer-pipeline
+     source: server/src/main/java/org/elasticsearch/index/IndexService.java#createShard
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#RefreshWarmerListener
+     source: server/src/main/java/org/elasticsearch/index/IndexWarmer.java#warm
+     kind: flow-chart
+     steps: 7 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>warmer 从构造到 reader 交付的挂载链</h2>
+<div class="sub">判定节点是三层开关的前两道。走到底才真正派预热任务。</div>
+<svg id="flow" viewBox="0 0 760 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"ctor",kind:"box",x:270,y:12,w:220,h:46,text:"构造 IndexWarmer",sub:"createListener + 字段判断"},
+ {id:"lambda",kind:"box",x:270,y:82,w:220,h:46,text:"createShard 挂 lambda",sub:"Engine.Warmer → getShardOrNull"},
+ {id:"refresh",kind:"box",x:270,y:152,w:220,h:46,text:"refresh 产出新 reader",sub:"RefreshWarmerListener.accept"},
+ {id:"shut",kind:"dec",x:265,y:226,w:230,h:56,text:"分片关闭 / warmer 关？"},
+ {id:"handles",kind:"box",x:40,y:230,w:170,h:48,text:"提前返回",sub:"统计不动"},
+ {id:"list",kind:"box",x:270,y:310,w:220,h:46,text:"逐 Listener 收 handle",sub:"FieldData / BitSet"},
+ {id:"wait",kind:"box",x:270,y:380,w:220,h:40,text:"集中 awaitTermination"},
+ {id:"done",kind:"term",x:555,y:310,w:160,h:46,text:"isWarmedUp 后交付"}
+];
+var EDGES=[
+ {from:"ctor",to:"lambda"},{from:"lambda",to:"refresh"},{from:"refresh",to:"shut"},
+ {from:"shut",to:"handles",label:"是",kind:"yes",curve:30},{from:"shut",to:"list",label:"否",kind:"no"},
+ {from:"list",to:"wait"},{from:"wait",to:"done",curve:25}
+];
+var STEPS=[
+ {node:"ctor",title:"构造期决定监听器列表",body:"shouldWarmGlobalOrdinals 为真时把 FieldDataWarmer 放首位，再追加 bitsetFilterCache.createListener(threadPool) 返回的 Listener。列表不可变。",sym:"new IndexWarmer(threadPool, indexFieldData, settings, listener…)"},
+ {node:"lambda",title:"建分片时挂到 engine",body:"Engine.Warmer lambda 先 getShardOrNull，非空才调 warmer.warm；分片还没建好时判空跳过。",sym:"(reader) -> { var shard = getShardOrNull(id); … }"},
+ {node:"refresh",title:"refresh 回调触发预热",body:"RefreshWarmerListener.accept 是 BiConsumer，warmer 非空就 warm(reader)；异常只在引擎未关闭时记 warn。",sym:"warmer.warm(reader)"},
+ {node:"shut",title:"两道前置检查",body:"分片 CLOSED 或 isWarmerEnabled 为 false 就直接返回。两道检查都在 onPreWarm 之前，关掉 warmer 不会让统计变化。",sym:"shard.state()==CLOSED || !settings.isWarmerEnabled()"},
+ {node:"handles",title:"按时返回不产生副作用",body:"提前返回时不派任务、不增 current、不改 total。运维看 warmer.current 与 total 同时为 0 就能确认开关状态。",sym:"return;"},
+ {node:"list",title:"派活并收 handle",body:"FieldDataWarmer 按字段派全局序数任务，BitSetProducerWarmer 按叶子×查询派 bitset 任务；两者都在 WARMER 池，返回 TerminationHandle。",sym:"terminationHandles.add(listener.warmReader(shard, reader))"},
+ {node:"wait",title:"集中等待完成点",body:"逐个 awaitTermination；被中断时设回标志、记 warn 并 break，但已派出的任务不会被取消。onPostWarm 在等待之后记耗时。",sym:"handle.awaitTermination()"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function geom(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r")}else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b")}
+ if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+c*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var cn=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to),g=geom(a,b,e.curve||0),p=el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")});svg.appendChild(p);
+ if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label))});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+ if(n.kind==="dec"){g.appendChild(el("rect",{x:n.x+14,y:n.y,width:n.w-28,height:n.h,rx:8}));g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text))}
+ else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));var ty=n.y+(n.sub?n.h/2-4:n.h/2+4);g.appendChild(el("text",{x:n.x+n.w/2,y:ty,"text-anchor":"middle"},n.text));if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:ty+14,"text-anchor":"middle","font-size":9,fill:"#5d716e","font-family":"Consolas,monospace"},n.sub))}
+ svg.appendChild(g)});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

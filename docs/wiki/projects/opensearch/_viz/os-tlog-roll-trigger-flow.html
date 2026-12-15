@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>轮转触发条件分支</title>
+<!-- viz: project=opensearch feature=translog-rollover
+     source: server/src/main/java/org/opensearch/index/translog/Translog.java#shouldRollGeneration
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}.box.ok{fill:#dceee5;stroke:var(--acc);stroke-width:2}.box.dim{opacity:.4}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.sm{font-size:9px}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.tag{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>轮转触发条件的判定</h2>
+<div class="sub">三条触发源汇入 rollGeneration()，其中一条短路会让空文件且任期未变时不轮转。</div>
+<svg id="s" viewBox="0 0 720 350"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">红色 = 真正执行轮转；绿色 = 短路跳过。<b>阈值是判定条件，flush / 任期变化才是调用入口</b>——单靠大小超限不会自动换文件。</div>
+<script>
+var NODES=[
+ {id:"size",t:"当前文件 > 生成阈值？",sub:"shouldRollGeneration() · 默认 64MB",x:30,y:18,w:210,h:40,g:0},
+ {id:"term",t:"主分片任期变化？",sub:"primaryTermSupplier vs header term",x:255,y:18,w:210,h:40,g:1},
+ {id:"flush",t:"flush 调用 rollGeneration",sub:"InternalEngine.flush",x:480,y:18,w:210,h:40,g:2},
+ {id:"short",t:"空文件且任期未变 → 返回",sub:"totalOperations()==0 && term 相等",x:255,y:100,w:220,h:40,g:2},
+ {id:"sync",t:"syncBeforeRollGeneration()",sub:"锁外 sync，减少阻塞",x:255,y:170,w:220,h:40,g:3},
+ {id:"roll",t:"closeIntoReader + 复制检查点 + createWriter(gen+1)",sub:"冻结旧代、建新代",x:180,y:240,w:340,h:44,g:3},
+ {id:"skip",t:"不轮转，继续写当前代",x:30,y:170,w:180,h:40,g:3}
+];
+var EDGES=[
+ {a:"size",b:"term",g:1,d:"超限 / flush 触发"},
+ {a:"term",b:"flush",g:2,d:"进入入口"},
+ {a:"term",b:"short",g:2,d:"空且同任期"},
+ {a:"short",b:"skip",g:2},
+ {a:"flush",b:"sync",g:3},
+ {a:"sync",b:"roll",g:3}
+];
+var STEPS=[
+ {title:"① 大小阈值判定",body:"shouldRollGeneration() 用严格大于比较 current.sizeInBytes() 与 index.translog.generation_threshold_size（默认 64MB）。恰好等于阈值不轮转，避免空文件反复触发。",g:0},
+ {title:"② 任期变化是另一条硬触发",body:"文件头里的 primary term 必须单调。主分片切到新任期后，即使当前文件是空的，也必须轮转，让新代文件头带上新 term——否则恢复时无法用 term 做 fencing。",g:1},
+ {title:"③ 短路：空文件且任期未变",body:"rollGeneration() 开头检查 totalOperations()==0 && primaryTermSupplier.getAsLong()==current.getPrimaryTerm()，满足就直接返回。避免无意义地制造空文件。",g:2},
+ {title:"④ 真正轮转：锁外同步后冻结",body:"syncBeforeRollGeneration() 在 writeLock 外先 sync() 减少阻塞；随后 closeIntoReader() 冻结旧代、复制冻结副本、createWriter(gen+1) 开启新代。任一步异常都设置 tragic 并关闭引擎。",g:3}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0,map={};
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function center(n){return {x:n.x+n.w/2,y:n.y+n.h/2}}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var F=STEPS[cur].g;
+ EDGES.forEach(function(e){
+  var a=map[e.a],b=map[e.b],ca=center(a),cb=center(b);
+  svg.appendChild(el("line",{x1:ca.x,y1:ca.y,x2:cb.x,y2:cb.y,"class":"edge"+(e.g===F?" hot":"")}));
+  if(e.d)svg.appendChild(el("text",{x:(ca.x+cb.x)/2+4,y:(ca.y+cb.y)/2-4,"class":"tag"},e.d));
+ });
+ NODES.forEach(function(n){
+  var cls="box"+(n.g===F?" hot":(n.g<F?" ok":" dim"));
+  svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":cls}));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+15,"text-anchor":"middle","class":"lab"},n.t));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+29,"text-anchor":"middle","class":"lab sm"},n.sub));
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+NODES.forEach(function(n){map[n.id]=n});
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={steps:STEPS,nodes:NODES,edges:EDGES,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

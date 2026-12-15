@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>损坏与完好分片的状态</title>
+<!-- viz: project=opensearch feature=translog-corruption-handling
+     source: server/src/main/java/org/opensearch/index/shard/IndexShard.java#discardCorruptLocalRemoteTranslog
+     kind: state-diff
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.card{fill:var(--paper);stroke:var(--line);stroke-width:1.2}.card.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}.card.ok{fill:#dceee5;stroke:var(--acc);stroke-width:2}.card.dim{opacity:.4}
+.t{font-size:11px;fill:#2c4a44;font-weight:600}.s{font-size:9.5px;fill:#5d716e}
+.arrow{stroke:#8aa8a2;stroke-width:1.4;fill:none}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>损坏与完好 translog 的分片状态</h2>
+<div class="sub">同一种损坏，本地分片只能拒载；远端存储分片可以丢弃坏缓存、从远端重新下载。</div>
+<svg id="s" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">红色 = 损坏或失败状态，绿色 = 完好或恢复成功。<b>守卫条件 isTranslogBackedByRemoteStore()</b> 决定能不能删本地目录——本地分片删了就是真丢数据。</div>
+<script>
+var STEPS=[
+ {title:"① 完好路径：层层通过 → 分片起来",body:"检查点、文件头、每帧 checksum、term 全部通过，recoverFromFiles 返回递增 reader 列表，createWriter(generation+1) 开新代，分片进入 POST_RECOVERY → STARTED。",g:0},
+ {title:"② 本地损坏：failShard，无副本可退",body:"普通分片的本地 translog 是唯一副本。构造失败后 failShard(\"corrupted preexisting index\")，分片不加载——显式报错好过静默少一条向量写。",g:1},
+ {title:"③ 远端存储：丢弃坏缓存再下载",body:"discardCorruptLocalRemoteTranslog 守卫 isTranslogBackedByRemoteStore + unwrap(TranslogCorruptedException)，条件满足就 IOUtils.rm 本地目录，下次恢复从远端完整下载——唯一能自动恢复的情形。",g:2}
+];
+var COLS=[
+ {x:20,title:"完好路径",cards:[
+   {t:"检查点/文件头/checksum 全通过",s:"逐层校验",g:0},
+   {t:"recoverFromFiles 返回 reader 列表",s:"代号递增",g:0},
+   {t:"POST_RECOVERY → STARTED",s:"分片可用",g:0}]},
+ {x:260,title:"本地分片损坏",cards:[
+   {t:"校验失败 → 损坏异常",s:"拒载",g:1},
+   {t:"failShard",s:"\"corrupted preexisting index\"",g:1},
+   {t:"未分配 / 人工介入",s:"max_retries 有限",g:1}]},
+ {x:500,title:"远端存储分片损坏",cards:[
+   {t:"校验失败 → 损坏异常",s:"拒载",g:2},
+   {t:"discardCorruptLocalRemoteTranslog",s:"守卫 + IOUtils.rm",g:2},
+   {t:"从远端重新下载 → 恢复",s:"自动恢复",g:2}]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){
+ while(svg.lastChild)svg.removeChild(svg.lastChild);
+ var F=STEPS[cur].g;
+ COLS.forEach(function(col){
+  svg.appendChild(el("text",{x:col.x+100,y:20,"text-anchor":"middle","class":"t"},col.title));
+  col.cards.forEach(function(c,i){
+   var y=40+i*80,cls="card "+(c.g===F?"hot":(c.g<F?"ok":"dim"));
+   svg.appendChild(el("rect",{x:col.x,y:y,width:200,height:58,rx:6,"class":cls}));
+   svg.appendChild(el("text",{x:col.x+100,y:y+24,"text-anchor":"middle","class":"t"},c.t));
+   svg.appendChild(el("text",{x:col.x+100,y:y+42,"text-anchor":"middle","class":"s"},c.s));
+   if(i<2)svg.appendChild(el("line",{x1:col.x+100,y1:y+58,x2:col.x+100,y2:y+76,"class":"arrow"}));
+  });
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={steps:STEPS,columns:COLS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

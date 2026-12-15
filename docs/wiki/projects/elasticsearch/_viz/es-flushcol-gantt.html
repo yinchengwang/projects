@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 锁持有时间轴</title>
+<!-- viz: project=elasticsearch feature=flush-lock-collision
+     source: server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#flushHoldingLock
+     kind: timeline-gantt
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--wait:#eef4f2;--lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}.task.t3{fill:var(--t3)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.lock{fill:var(--lock);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>写入、flush A 与碰撞请求 B 的时间轴</h2>
+<div class="sub">斜纹块 = 等待锁；橙色 = 抢锁。写入全程不碰 flushLock，这才是并发成立的前提。</div>
+<svg id="gantt" viewBox="0 0 720 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LANES=[
+ {name:"write",tasks:[{s:0,e:14,label:"写缓冲 + translog（不碰锁）",cls:"t1"}]},
+ {name:"flush A",tasks:[{s:1,e:2,label:"read lock",cls:"t2"},{s:2,e:11,label:"flushLock 持有",cls:"lock"},{s:11,e:12,label:"锁内回调",cls:"t3"},{s:12,e:14,label:"durability",cls:"t1"}]},
+ {name:"flush B",tasks:[{s:3,e:6,label:"wait / skip",cls:"wait"},{s:6,e:9,label:"处理",cls:"t2"}]}
+];
+var STEPS=[
+ {title:"写入与提交可以并行",body:"写入线程只写内存缓冲、translog 与本地检查点，全程不持 flushLock。因此 A 在 t2–t11 持锁提交时，写入仍在继续，这是近实时写入吞吐不被 flush 卡住的原因。",sym:"index() → 写内存缓冲 + translog（无 flushLock）",hot:{0:[0],1:[1],2:[]}},
+ {title:"A 的锁内段是排他的",body:"A 先拿 engine reset 读锁，再 tryLock 拿 flushLock；rollGeneration、commitIndexWriter、refresh、trim 全在锁内。t11 的 afterFlushWithLock 也在锁内，之后才释放锁。",sym:"engineReadLock.lock() → flushLock.tryLock() → commit → afterFlushWithLock",hot:{0:[],1:[1,2],2:[]}},
+ {title:"B 撞锁后两种走向",body:"waitIfOngoing=false 立即返回 SKIPPED，斜纹块到此为止；true 则阻塞到 A 释放锁再进入。B 拿到锁后若四条件都不成立，只返回 PROCESSED_AND_NOT_PERFORMED，不写盘。",sym:"if (!waitIfOngoing) onResponse(FLUSH_REQUEST_SKIPPED_DUE_TO_COLLISION)",hot:{0:[],1:[],2:[0,1]}}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("gantt"),cur=0,PAD={l:82,r:20,t:26,b:34},W=720,H=300,TMAX=15;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function tx(t){return PAD.l+t/TMAX*(W-PAD.l-PAD.r)}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur],laneH=(H-PAD.t-PAD.b)/LANES.length;
+ for(var t=0;t<=TMAX;t+=2){svg.appendChild(el("line",{x1:tx(t),y1:PAD.t,x2:tx(t),y2:H-PAD.b,"class":"grid"}));svg.appendChild(el("text",{x:tx(t),y:H-PAD.b+13,"class":"axis-lab","text-anchor":"middle"},String(t)))}
+ svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"相对时间（一次 flush 争用）"));
+ LANES.forEach(function(lane,li){var y=PAD.t+li*laneH;svg.appendChild(el("text",{x:8,y:y+laneH/2+3,"class":"lane-lab"},lane.name));svg.appendChild(el("line",{x1:PAD.l,y1:y+laneH-2,x2:W-PAD.r,y2:y+laneH-2,"class":"grid"}));
+  lane.tasks.forEach(function(task,ti){var hot=(s.hot[li]||[]).indexOf(ti)>=0,x=tx(task.s),w=Math.max(2,tx(task.e)-tx(task.s));svg.appendChild(el("rect",{x:x,y:y+4,width:w,height:laneH-10,rx:3,"class":"task "+task.cls+(hot?" hot":"")}));if(w>34)svg.appendChild(el("text",{x:x+3,y:y+laneH/2+3,"class":"task-lab"},task.label))})});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={lanes:LANES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
