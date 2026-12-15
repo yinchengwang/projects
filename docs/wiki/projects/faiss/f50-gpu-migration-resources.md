@@ -101,7 +101,11 @@ CPU 索引和 GPU 索引是两个不同的类族：`IndexIVFFlat` 与 `GpuIndexI
 
 `GpuIndex` 构造函数收的 `GpuIndexConfig` 里，`device` 决定落在哪张卡，`memorySpace` 选 `Device` 还是 `Unified`（后者要求设备支持 CUDA 8 全统一内存、CC 6.0+），`use_cuvs` 决定是否走 NVIDIA cuVS 路径。构造时 `config_.device < getNumDevices()`、`dims > 0`、`memorySpace` 合法三道校验缺一不可——设备号越界、维度为零、不支持的统一内存都会当场抛错。`minPagedSize_ = kMinPageSize` 给后续分页搬运定下最小页大小，`setMinPagingSize` 可覆盖。
 
-### `GpuIndex` 构造时就把资源钉住
+### 资源 getter 与换流同步
+
+每个 getter 都先 `initializeForDevice(device)`（懒初始化），再从对应表里取：`getBlasHandle` → `blasHandles_[device]`，`getDefaultStream` → 优先 `userDefaultStreams_`（用户覆盖）否则 `defaultStreams_[device]`，`getAlternateStreams` → `alternateStreams_[device]`，`getAsyncCopyStream` → `asyncCopyStreams_[device]`。`getPinnedMemory` 是例外，不做初始化，直接返回 `(pinnedMemAlloc_, pinnedMemAllocSize_)`。
+
+`setDefaultStream(device, stream)` 是一个容易被忽略的同步点：若设备已初始化且新流与旧流不同，它调 `streamWait({stream}, {prevStream})` 让**新流等旧流**——否则一系列新调用可能与旧流上的在途工作乱序。cuVS 分支还会用 `raft::resource::set_cuda_stream` 更新 raft 句柄的流。`revertDefaultStream` 做反向操作：删掉用户覆盖，让 `newStream` 等 `prevStream` 再恢复默认流。这套「换流必同步」的纪律，是 `AllocInfo::stream` 之外另一处保证跨流正确性的机制。
 
 `GpuIndex(resources, dims, metric, metricArg, config)` 的构造函数做三件校验：设备号小于 `getNumDevices()`、`dims > 0`、`memorySpace` 是 `Device` 或（设备支持时的）`Unified`；然后存下 `resources_`、`config_`、`minPagedSize_`，设 `metric_arg`，最后 `resources_->initializeForDevice(config_.device)`。也就是说，创建一个 GPU 索引就会触发该设备的资源初始化——资源生命周期因此天然覆盖索引生命周期。
 
@@ -165,7 +169,7 @@ CPU 索引和 GPU 索引是两个不同的类族：`IndexIVFFlat` 与 `GpuIndexI
 
 ### 第九步：为什么存在加速拐点
 
-把 CPU 全扫描与 GPU 搜索的总时间写成两条曲线：CPU 侧约是 `N × d × c_cpu`（随库大小 N 线性增长）；GPU 侧是 `T_transfer + N × d × c_gpu`，其中 `T_transfer` 是把索引搬进显存与每次查询搬运的固定成本，`c_gpu << c_cpu`。两条线在某个 `N*` 处相交：`N* = T_transfer / (d × (c_cpu - c_gpu))`。N 小于 `N*` 时搬运 dominating，GPU 更慢；大于 `N*` 后 GPU 的斜率优势积累，越来越快。
+把 CPU 全扫描与 GPU 搜索的总时间写成两条曲线：CPU 侧约是 `N × d × c_cpu`（随库大小 N 线性增长）；GPU 侧是 `T_transfer + N × d × c_gpu`，其中 `T_transfer` 是把索引搬进显存与每次查询搬运的固定成本，`c_gpu << c_cpu`。两条线在某个 `N*` 处相交：`N* = T_transfer / (d × (c_cpu - c_gpu))`。N 小于 `N*` 时搬运成本占主导，GPU 更慢；大于 `N*` 后 GPU 的斜率优势积累，越来越快。这个模型是解释性推导，不是源码里的公式——源码只提供 `T_transfer` 的构成（pinned 缓冲、流同步、分页拷贝）与 GPU 侧的并行算力。
 
 这个模型也解释了几个实践细节：预计算表（`QuantizerPrecomputedCodes`）能拿显存换查询时的距离查表速度，但本身可达数百 MiB，进一步推高 `T_transfer`；`allowCpuCoarseQuantizer` 让粗量化器留在 CPU、只把码表放 GPU，是在「少搬一点」与「多一次跨设备往返」之间取舍；`useFloat16` 把向量压缩一半，直接降低搬运字节数。
 
