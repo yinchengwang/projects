@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Schema 的一次实际轨迹</title>
+<!-- viz: project=chroma feature=schema-collection-configuration
+     source: rust/frontend-core/src/collection_ops.rs#plan_create_collection
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Schema 的一次实际轨迹</h2>
+<div class="sub">一次真实的建集合调用：用户只给了 configuration，沿调用链走过哪些点、哪些分支被跳过，最后 Schema 带着距离空间落进目录。</div>
+
+<table>
+  <thead>
+    <tr><th>步</th><th>访问点</th><th>分支</th><th>产物</th><th>动作</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么跳过冲突分支</b>：用户只传了一份非默认配置，<code>ConfigAndSchemaConflict</code> 这条路径不触发；
+  如果两份都非默认，调和会在第 3 步直接报错终止，不会带着两份矛盾配置往下走。
+</div>
+
+<script>
+var ROWS = [
+  { hop: 1, v: "server.rs", branch: "POST", out: "cfg=?", act: "enter", tag: "new",
+    why: "create_collection 收到请求：configuration=Some(spann)，schema=None" },
+  { hop: 2, v: "try_from_config", branch: "折算", out: "InternalCfg", act: "convert", tag: "new",
+    why: "外部 CollectionConfiguration 转成内部 InternalCollectionConfiguration，vector_index=Spann(...)" },
+  { hop: 3, v: "reconcile", branch: "schema=None", out: "Schema(spann)", act: "take", tag: "best",
+    why: "调和：schema 缺失 → 补系统默认；config 非默认 → Schema::try_from(config) 转成 schema" },
+  { hop: 4, v: "segment check", branch: "distributed", out: "支持 Spann", act: "pass", tag: "new",
+    why: "supported_segment_types(Distributed) 含 Spann 与 QuantizedSpann，校验通过" },
+  { hop: 5, v: "choose segment", branch: "spann present", out: "Spann 段", act: "choose", tag: "new",
+    why: "get_internal_spann_config().is_some() → 向量段选 Spann（量化开关开则 QuantizedSpann）" },
+  { hop: 6, v: "SysDb", branch: "create", out: "目录记录", act: "persist", tag: "best",
+    why: "create_collection 把 configuration 与 schema 一并写进目录；查询层后续从 schema 取回 space" }
+];
+
+var STEPS = [
+  { title: "① HTTP 入口接收", body: "前端 create_collection 收到 POST：用户带了一份 CollectionConfiguration（spann），没传 schema。第一步先做配额检查，然后进入配置折算。", sym: "payload.configuration", cut: 1 },
+  { title: "② 外部配置折算", body: "InternalCollectionConfiguration::try_from_config 把对外的 hnsw/spann/embedding_function 收成内部的 vector_index 枚举。用户同时给 hnsw 与 spann 会报 MultipleVectorIndexConfigurations。", sym: "try_from_config(c, default_knn_index, metadata)", cut: 2 },
+  { title: "③ 调和 schema 与 config", body: "plan_create_collection 在 enable_schema 为真时调 reconcile_schema_and_config：schema 缺失 → 补系统默认；config 非默认 → Schema::try_from(config)，距离空间 space 写进 defaults.float_list.vector_index.config。冲突分支（两份都非默认）本次跳过。", sym: "Schema::reconcile_schema_and_config()", cut: 3 },
+  { title: "④ 校验执行器支持", body: "supported_segment_types(Distributed) 含 Spann 与 QuantizedSpann，用户的 Spann 配置通过；本地执行器不支持 Spann 会在这里报 SpannNotImplemented。", sym: "supported_segment_types(kind)", cut: 4 },
+  { title: "⑤ 选向量段类型", body: "调和后的 schema 里 get_internal_spann_config().is_some() 为真，向量段选 Spann（量化开关开则 QuantizedSpann），另配元数据段与记录段。", sym: "schema.get_internal_spann_config()", cut: 5 },
+  { title: "⑥ 写进目录", body: "SysDb::create_collection 收到 configuration 与 schema，写进集合记录。查询层后续从同一份 schema 调 get_spann_config() 取回 space 与索引参数。", sym: "SysDb::create_collection()", cut: 6 }
+];
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var cut = s.cut;
+  document.getElementById("rows").innerHTML = ROWS.slice(0, cut).map(function (r, i) {
+    var cls = i === cut - 1 ? "step-now" : "step-done";
+    return '<tr class="' + cls + '">' +
+      "<td>" + r.hop + "</td><td>" + r.v + "</td><td>" + r.branch + "</td>" +
+      "<td>" + r.out + "</td>" +
+      '<td><span class="tag ' + r.tag + '">' + r.act + "</span></td>" +
+      "<td>" + r.why + "</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    (s.sym ? '<div class="sym">' + s.sym + "</div>" : "");
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { rows: ROWS, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

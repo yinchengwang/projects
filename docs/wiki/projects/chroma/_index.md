@@ -144,6 +144,8 @@ refs:
 - **v2 新增**：[`f57-tenant-database-collection.md`](f57-tenant-database-collection.md) —— 租户/库/集合三级映射到 tenants/databases/collections 三张表，外键级联加显式删库保证层级一致，Spanner 版冗余层级路径换一次读
 - **v2 新增**：[`f58-collection-segment-uuid.md`](f58-collection-segment-uuid.md) —— CollectionUuid/SegmentUuid 是跨目录、日志前缀、段对象、版本文件的稳定身份，引用一律按 uuid，改名与分叉不碰已有引用
 
+- **v2 新增**：[`f59-schema-collection-configuration.md`](f59-schema-collection-configuration.md) —— Schema 按值类型定义索引与字段类型、CollectionConfiguration 定义距离配置，建集合时一并写入目录
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Schema 的分段布局</title>
+<!-- viz: project=chroma feature=schema-collection-configuration
+     source: rust/types/src/collection_schema.rs#Schema
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--gap:#f0f4f2;
+    --idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);
+         border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;
+        font:9.5px/1 Consolas,monospace;color:#2c4a44;position:relative;
+        overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}
+  .cell.lv1{background:var(--lv1)}
+  .cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--gap);color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--accent)}
+  .bar{display:flex;gap:2px;align-items:center;margin-top:8px;font-size:10px;color:#7b8f8b}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>Schema 的分段布局</h2>
+<div class="sub">Schema 不是一坨扁平 JSON，而是「defaults 全局段 + keys 按字段覆盖段」的连续布局；点下一步看每段如何决定查询取哪份距离。</div>
+
+<div class="row">
+  <div class="lbl">defaults —— 全局默认索引段（ValueTypes 的六个槽）</div>
+  <div class="strip" id="defaults"></div>
+</div>
+<div class="row">
+  <div class="lbl">keys —— 按字段名覆盖段（#embedding / #document / 自定义字段）</div>
+  <div class="strip" id="keys"></div>
+</div>
+<div class="row">
+  <div class="lbl">vector_index.config —— 距离空间与索引参数段</div>
+  <div class="strip" id="vecidx"></div>
+</div>
+
+<div class="bar" id="bar"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>查找顺序</b>：<code>get_spann_config()</code> 先查 <code>keys[#embedding].float_list.vector_index</code>，
+  取不到才回退 <code>defaults.float_list.vector_index</code>。key 段优先、defaults 段兜底——这就是分段布局的意义。
+</div>
+
+<script>
+var DEFAULTS = [
+  { text: "string", cls: "lv0" }, { text: "float_list", cls: "lv1" },
+  { text: "sparse_vector", cls: "lv0" }, { text: "int", cls: "lv0" },
+  { text: "float", cls: "lv0" }, { text: "boolean", cls: "lv0" }
+];
+var KEYS = [
+  { text: "#embedding", cls: "lv1" }, { text: "#document", cls: "lv0" },
+  { text: "price", cls: "lv2" }, { text: "category", cls: "lv2" }, { text: "…", cls: "empty" }
+];
+var VECIDX = [
+  { text: "space", cls: "idx" }, { text: "spann", cls: "lv1" },
+  { text: "hnsw", cls: "lv0" }, { text: "ef", cls: "lv0" },
+  { text: "ef_construction", cls: "lv0" }, { text: "embedding_fn", cls: "lv2" }
+];
+
+var STEPS = [
+  { title: "① defaults 段：六种值类型各占一槽",
+    body: "ValueTypes 按 string / float_list / sparse_vector / int / float / boolean 分槽，每槽是 Option，没配就不序列化。向量距离参数藏在 float_list 槽的 vector_index 里。",
+    sym: "pub struct ValueTypes { string, float_list, … }",
+    hot: { defaults: [0, 1], keys: [], vecidx: [] } },
+  { title: "② keys 段：按字段名覆盖",
+    body: "keys 是 HashMap<String, ValueTypes>，#embedding 与 #document 是两个特殊键。自定义字段（如 price、category）有自己的值类型配置，没配置的字段落到 defaults。",
+    sym: "pub keys: HashMap<String, ValueTypes>",
+    hot: { defaults: [], keys: [0, 1, 2, 3], vecidx: [] } },
+  { title: "③ space 与索引参数在向量配置段",
+    body: "float_list.vector_index.config 里带 space、hnsw/spann 参数与 embedding_function。距离空间就存在这里——创建集合时写入，查询时从这里取回。",
+    sym: "VectorIndexConfig { space, hnsw, spann, … }",
+    hot: { defaults: [1], keys: [0], vecidx: [0, 1, 5] } },
+  { title: "④ 取回时：key 段优先、defaults 段兜底",
+    body: "get_spann_config 先走 keys[#embedding] 的 float_list.vector_index，取不到再走 defaults.float_list.vector_index。两段都配了 spann 时，#embedding 的配置胜出。",
+    sym: "keys.get(EMBEDDING_KEY).or_else(|| defaults.float_list)",
+    hot: { defaults: [1], keys: [0], vecidx: [0, 1] } }
+];
+
+function renderStrip(el, items, hotSet) {
+  el.innerHTML = items.map(function (it, i) {
+    var cls = "cell " + (it.cls || "lv0");
+    if (hotSet && hotSet.indexOf(i) >= 0) cls += " hot";
+    return '<div class="' + cls + '" title="idx ' + i + '">' + it.text + "</div>";
+  }).join("");
+}
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur], hot = s.hot || {};
+  renderStrip(document.getElementById("defaults"), DEFAULTS, hot.defaults);
+  renderStrip(document.getElementById("keys"), KEYS, hot.keys);
+  renderStrip(document.getElementById("vecidx"), VECIDX, hot.vecidx);
+  document.getElementById("bar").innerHTML =
+    "<span>defaults 6 槽</span><span>·</span><span>keys " + KEYS.length + " 项</span>" +
+    "<span>·</span><span>space 在 vecidx.config 第 0 槽</span>";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { defaults: DEFAULTS, keys: KEYS, vecidx: VECIDX, steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; } };
+</script>
+</body>
+</html>

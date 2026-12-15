@@ -179,8 +179,6 @@ Spanner 版还有 `get_collection_by_crn`（按 tenant resource name + database 
 
 三级层级里最容易踩的坑，是把「名字唯一」误当成「身份唯一」。集合名只在数据库内唯一，数据库名只在租户内唯一，只有 uuid 是全局唯一的。任何跨请求的引用——日志路径、段归属、版本文件——都用 uuid；名字只出现在用户入口处。理解这一点，前面那些「为什么改了名引用还有效」「为什么删库要按 uuid 查集合」的问题就都通了。
 
-<figure class="wiki-viz" data-viz="chroma-tnt-layout" data-kind="struct-layout" data-title="Tenant、Database、Collection 的存储结构排布"></figure>
-
 ## 源码落点
 
 | 路径 | 符号 | 作用 |

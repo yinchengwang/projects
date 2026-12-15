@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Schema 与 CollectionConfiguration 的架构层次</title>
+<!-- viz: project=chroma feature=schema-collection-configuration
+     source: rust/frontend-core/src/collection_ops.rs#plan_create_collection
+     kind: arch-layers
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Schema 与 CollectionConfiguration 的架构层次</h2>
+<div class="sub">建集合时两份配置从 HTTP 入口下沉到目录，调和后的 Schema 又被查询层回读；点任一模块看它在哪一层、依赖朝哪。</div>
+
+<div class="layers" id="layers"></div>
+
+<div class="arrows">
+  <span class="up">↑ 调用方向：上层依赖下层</span>
+  <span class="down">↓ 数据流：配置随请求下沉，Schema 被上读</span>
+</div>
+
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+
+<div class="note">
+  <b>关键层次关系</b>：<code>types</code> 只定义数据结构与调和逻辑，不碰 IO；<code>frontend-core</code> 做决策；
+  <code>sysdb</code> 负责持久化。查询层从目录取回同一个 Schema，距离空间 <code>space</code> 就藏在它的向量索引配置里。
+</div>
+
+<script>
+var LAYERS = [
+  { tag: "L3", name: "查询与执行层", desc: "worker / segment 建段时回读 Schema", boxes: [
+    { id: "dspann", label: "distributed_spann", sub: "查询段",
+      title: "distributed_spann", meta: "L3 · 通过集合对象拿到 Schema",
+      body: "建 SPANN 段时调 schema.get_spann_config()，从 keys[#embedding] 或 defaults 的向量索引配置里取出 spann 参数与 space——距离空间在这一步决定检索器怎么排序。",
+      sym: "Schema::get_spann_config()" },
+    { id: "reconcile", label: "reconcile_schema_for_read", sub: "读自愈",
+      title: "reconcile_schema_for_read", meta: "L3 · 定义于 types，服务于读路径",
+      body: "老集合只有 configuration_json 没有 schema 时，从 config 反推 schema；两者都有时以 schema 为准重算 config。保证查询方拿到一致的 (config, schema) 对。",
+      sym: "Collection::reconcile_schema_for_read()" }
+  ]},
+  { tag: "L2", name: "前端决策层", desc: "frontend / frontend-core 折算与调和", boxes: [
+    { id: "handler", label: "create_collection", sub: "HTTP 入口",
+      title: "create_collection", meta: "L2 · 依赖 types 的转换函数",
+      body: "frontend/src/server.rs 接收 POST，把 payload.configuration 经 try_from_config 折算成 InternalCollectionConfiguration，没给配置就用 default() 但按 default_knn_index 走一遍折算。",
+      sym: "InternalCollectionConfiguration::try_from_config()" },
+    { id: "planner", label: "plan_create_collection", sub: "建集合计划",
+      title: "plan_create_collection", meta: "L2 · 依赖 types 的 Schema 调和",
+      body: "校验执行器支持哪种向量索引，调和 schema 与 config，再按 schema 是否启用 spann/量化决定向量段类型；产出 CreateCollectionPlan 交给 SysDb。",
+      sym: "Schema::reconcile_schema_and_config()" },
+    { id: "plan", label: "CreateCollectionPlan", sub: "计划产物",
+      title: "CreateCollectionPlan", meta: "L2 · 只装数据，不做决策",
+      body: "四个字段：collection_id、segments、configuration、schema。这份计划把调和后的 schema 与配置一并交给目录层写入。",
+      sym: "CreateCollectionPlan" }
+  ]},
+  { tag: "L1", name: "目录持久化层", desc: "sysdb 把配置与 Schema 写进目录", boxes: [
+    { id: "sysdb", label: "SysDb::create_collection", sub: "写目录",
+      title: "SysDb::create_collection", meta: "L1 · 依赖 types 的 Collection/Schema",
+      body: "接收 configuration 与 schema，写进集合记录。Collection.config 用自定义 serde 对外存成 configuration_json，schema 单独序列化。",
+      sym: "SysDb::create_collection()" },
+    { id: "update", label: "update_collection", sub: "更新配置",
+      title: "SysDb::update_collection", meta: "L1 · 接收 InternalUpdateCollectionConfiguration",
+      body: "更新走另一条配置结构：spann 的 search_nprobe / ef_search 与 embedding function 可以改；Schema::apply_update_configuration 明确拒绝 HNSW 更新。",
+      sym: "SysDb::update_collection()" }
+  ]},
+  { tag: "L0", name: "类型与调和层", desc: "types crate：只定义结构，不碰 IO", boxes: [
+    { id: "schema", label: "Schema", sub: "按类型分槽",
+      title: "Schema", meta: "L0 · 纯数据结构 + 调和逻辑",
+      body: "defaults: ValueTypes + keys: HashMap<String, ValueTypes> + cmek。向量距离 space 存在 VectorIndexConfig 里；get_spann_config 先查 #embedding 键再回退 defaults。",
+      sym: "Schema" },
+    { id: "config", label: "CollectionConfiguration", sub: "扁平配置",
+      title: "CollectionConfiguration", meta: "L0 · 对外 hnsw/spann/ef",
+      body: "对外三字段 hnsw/spann/embedding_function；对内 InternalCollectionConfiguration 把前两者收成 vector_index 枚举。is_default() 逐字段比对默认值。",
+      sym: "InternalCollectionConfiguration" },
+    { id: "reconcile", label: "reconcile_schema_and_config", sub: "调和入口",
+      title: "reconcile_schema_and_config", meta: "L0 · 两份非默认直接报冲突",
+      body: "用户同时给非默认 schema 与非默认 config → ConfigAndSchemaConflict；否则补系统默认，再按 config 是否默认决定 schema 胜出还是 config 转 schema。",
+      sym: "Schema::reconcile_schema_and_config()" }
+  ]}
+];
+
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span>" +
+      '<span class="name">' + L.name + "</span>" +
+      '<span class="desc">' + L.desc + "</span></div>" +
+      '<div class="boxes">' + L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () {
+      curId = el.dataset.id; render(); showDetail();
+    });
+  });
+}
+
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div>" +
+    '<div class="sym">' + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div>" +
+    '<div class="sym">' + b.sym + "</div>";
+}
+
+render(); showDetail();
+window.__viz = {
+  layers: LAYERS,
+  set: function (id) { curId = id; render(); showDetail(); },
+  get: function () { return curId; }
+};
+</script>
+</body>
+</html>
