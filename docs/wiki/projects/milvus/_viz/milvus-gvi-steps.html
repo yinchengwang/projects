@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>增量段边追加边入索引</title>
+<!-- viz: project=milvus feature=growing-vector-index
+     source: internal/core/src/index/growing/KnowhereGrowingVectorIndex.cpp#Append
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --raw:#eef4f2;--idx:#8fc9b6;--tail:#f3b8ac;--hot:#d0604f;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:66px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.raw{background:var(--raw)}
+  .seg.idx{background:var(--idx)}
+  .seg.tail{background:var(--tail)}
+  .seg.hot{box-shadow:inset 0 0 0 3px var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>增量段边追加边入索引 —— 一行数据怎么走</h2>
+<div class="sub">条带表示一段 growing 行的stored 空间：绿=已进内核，红=未索引尾行，灰=原始数据兜底。橙色框标出这一步动的地方。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>读法：</b>阈值之前只有原始回退；达阈值时冷建，把已接收的存量补进内核；之后每批走增量 Add。快照冻结的是「已索引前缀」，尾行不属于这一代。</div>
+<script>
+var STEPS=[
+ {title:"起点：空段，没有内核",body:"构造期建出一个 KnowhereEngine 节点，但 built_=false、accepted_row_end_=0。阈值之前没有索引可pin，查询只能对原始数据暴力扫。",sym:"KnowhereGrowingVectorIndex::Append",seg:{idx:0,tail:0,raw:100},hot:"raw"},
+ {title:"第 1 步：追加一批，先记映射",body:"Append 校验行数、维度与可空性后，先把这批的可空信息写进 validity_ 脊椎，再推进 accepted_row_end_ 与 accepted_physical_count_。映射先于引擎改动：预留失败两头都不变。",sym:"validity_.Append(...)",seg:{idx:0,tail:0,raw:100},hot:"raw"},
+ {title:"第 2 步：没到阈值，继续裸奔",body:"物理数还小于 build_threshold_，不冷建、不发布索引快照。查询看到的覆盖边界仍是 0，继续走 BruteForceSearch。这是小表阶段的正常状态。",sym:"accepted_physical_count_ < build_threshold_",seg:{idx:0,tail:0,raw:100},hot:"raw"},
+ {title:"第 3 步：达标，冷建内核",body:"TryBuildAccepted 取前 build_threshold_ 个物理向量，用 WithSourceRows 读连续视图或拷贝行，挂上可空位图后调 native_index.Build。冷建失败就 reset 引擎、退回原始回退，源数据完整保留。",sym:"BuildFromSource(...)",seg:{idx:60,tail:0,raw:40},hot:"idx"},
+ {title:"第 4 步：把阈值后的存量补进去",body:"冷建成功后 built_=true，AddFromSource 把阈值之后已接收但还没进内核的存量追加进活节点。这一步失败会 PublishPoison，因为内核已存在，不能再假装回退到全扫。",sym:"AddFromSource(...)",seg:{idx:85,tail:0,raw:15},hot:"idx"},
+ {title:"第 5 步：发布，尾行留作下一次",body:"PublishAccepted 把 engine 连同 accepted_row_end_、accepted_physical_count_ 一起冻结成快照。之后新追加的行先进内核再发布；若此时查询进来而新行还没发布，可见范围超过覆盖边界，整段查询退回暴力扫。",sym:"PublishSnapshot(index, covered_row_end)",seg:{idx:85,tail:15,raw:0},hot:"tail"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+ var s=STEPS[index];
+ var segs=[{k:"idx",cls:"idx",label:"已进内核",num:s.seg.idx+"%"},{k:"tail",cls:"tail",label:"未索引尾行",num:s.seg.tail+"%"},{k:"raw",cls:"raw",label:"原始回退",num:s.seg.raw+"%"}];
+ track.innerHTML=segs.map(function(x){return '<div class="seg '+x.cls+(s.hot===x.k?" hot":"")+'" style="flex:0 0 '+x.num+'"><span class="lbl">'+x.label+'</span><span class="num">'+x.num+'</span></div>';}).join("");
+ explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=index+1;
+ document.getElementById("prev").disabled=index===0;
+ document.getElementById("next").disabled=index>=STEPS.length-1;
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'"></div>';}).join("");
+}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+dots.addEventListener("click",function(e){if(e.target.dataset.go!==undefined){index=parseInt(e.target.dataset.go,10);render();}});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>已索引前缀与未索引尾行的状态</title>
+<!-- viz: project=milvus feature=growing-vector-index
+     source: internal/core/src/query/SearchOnGrowing.cpp#SearchOnGrowing
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--tail:#f8d6cf;--hot:#d0604f;--best:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:46px;height:40px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;
+        font-size:8.5px;font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:10.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.tail{background:var(--tail);color:#8a3a28}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>已索引前缀 / 未索引尾行 —— 查询此刻看到什么</h2>
+<div class="sub">绿=快照覆盖已索引行，红=快照之外的新增尾行；可见水位与覆盖边界一比，决定走索引还是暴力。</div>
+<div class="panel">
+  <div class="hd"><b>growing 公开行</b><span id="meta"></span></div>
+  <div class="slots" id="slots"></div>
+  <div class="meter" id="meter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {title:"阈值之下：全是尾行，没有索引",idx:0,tail:8,plan:8,hot:-1,
+  body:"accepted_physical_count_ 还没到阈值，没有快照可 pin。plan_bound=8 时覆盖边界为 0，index_covers_query=false，整段走 BruteForceSearch。",
+  sym:"index_covers_query = index_pin && CoveredRowEnd() >= plan_bound"},
+ {title:"刚发布：整段可见范围被覆盖",idx:8,tail:0,plan:8,hot:-1,
+  body:"冷建加补追加完成，快照覆盖到行 8。plan_bound=8，CoveredRowEnd()=8，覆盖成立，SearchOnIndex 走内核，打上 used_interim_index_。",
+  sym:"SearchOnIndex(...) · used_interim_index_=true"},
+ {title:"写入跑到发布前面：尾行冒出来",idx:8,tail:3,plan:11,hot:8,
+  body:"新写进 3 行还没发布，accepted_row_end_ 已到 11，但快照仍只覆盖 8。plan_bound=11 > CoveredRowEnd()=8，覆盖不成立，整段退回暴力——这就是增量搜索总带一小段全扫的来源。",
+  sym:"plan_bound = min(active_count, CoveredRowEnd()) 未满足 → 回退"},
+ {title:"下一次发布：尾行并入前缀",idx:11,tail:0,plan:11,hot:10,
+  body:"Append 把新增行走 AddBatch 并入活内核，PublishAccepted 冻结覆盖到 11 的新快照。覆盖再次成立，查询回到索引路径。",
+  sym:"PublishAccepted() → PublishSnapshot(index, 11)"}
+];
+var cur=0;
+function render(){var s=STEPS[cur],html="";
+ for(var i=0;i<12;i++){var used=i<s.idx, tail=i>=s.idx && i<s.idx+s.tail;
+  var cls="slot"+(used?" used":"")+(tail?" tail":"")+(s.hot===i?" hot":"");
+  html+='<div class="'+cls+'"><span class="id">'+i+'</span>'+(used?"index":(tail?"raw":"—"))+'</div>';}
+ document.getElementById("slots").innerHTML=html;
+ document.getElementById("meta").textContent="idx="+s.idx+" · tail="+s.tail+" · plan="+s.plan;
+ document.getElementById("meter").textContent="CoveredRowEnd()="+s.idx+"  vs  plan_bound="+s.plan+"  →  "+(s.idx>=s.plan?"SearchOnIndex":"BruteForceSearch");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur>=STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

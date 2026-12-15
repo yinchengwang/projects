@@ -163,6 +163,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f56-knowhere-engine.md`](f56-knowhere-engine.md) —— KnowhereEngine 门面：三种驻留构造、创建期组合校验与类型擦除、配置转换与结果解码
 
+- **v2 新增**：[`f57-growing-vector-index.md`](f57-growing-vector-index.md) —— KnowhereGrowingVectorIndex 的写入推进、冷建与快照发布，以及查询按覆盖边界二选一
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。
