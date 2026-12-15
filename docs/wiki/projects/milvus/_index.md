@@ -139,6 +139,10 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f44-text-column-cache.md`](f44-text-column-cache.md) —— TextColumnCache：按路径缓存 LOB reader 加速文本列读取
 
+- **v2 新增**：[`f45-vector-search-dispatch.md`](f45-vector-search-dispatch.md) —— 按段能力选路：封存段三组就绪位图、增长段索引覆盖判定，以及局部 top-k 归并
+
+- **v2 新增**：[`f46-distance-metric-adapt.md`](f46-distance-metric-adapt.md) —— 度量到距离核的映射：三个 Pure 核、AVX2 钩子、大小写无关的度量判定与排序方向
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

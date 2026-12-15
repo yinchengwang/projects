@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>请求到各段执行器的扇出关系</title>
+<!-- viz: project=milvus feature=vector-search-dispatch
+     source: internal/querynodev2/segments/search.go#searchSegmentsAttempt
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:330px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次请求 → 每段执行器 → 结果汇聚</h2>
+<div class="sub">点任一节点看它连到谁。边上的标签只有三种：方法名、字段名或基数。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>读图要点</b>：主请求被复制成 N 份并发 RPC，<b>每段结果按下标写回</b>，所以并发不串位。
+  底部汇聚点是跨段归并，它只看到每段局部 top-k，不关心段内走了哪条路径。
+</div>
+
+<script>
+var NODES = [
+  { id:"req", x:270, y:16,  w:180, h:44, label:"SearchRequest", sub:"查询向量 + topk + 字段", detail:"调用方发出的同一份请求，被所有段共享。", kind:"entry" },
+  { id:"fan", x:270, y:96,  w:180, h:44, label:"errgroup 扇出", sub:"searchSegmentsAttempt", detail:"多段时用 errgroup 并发；单段走快路径跳过 goroutine。", kind:"fan" },
+  { id:"s1",  x:24,  y:190, w:150, h:52, label:"封存段 A", sub:"正式索引就绪", detail:"index_ready_bitset 命中，段内走 SearchOnSealedIndex。", kind:"seg" },
+  { id:"s2",  x:190, y:190, w:150, h:52, label:"封存段 B", sub:"临时 binlog 索引", detail:"binlog_index_bitset 命中，用 GetSearchConf 生成的配置搜临时 reader。", kind:"seg" },
+  { id:"s3",  x:356, y:190, w:150, h:52, label:"封存段 C", sub:"只有原始列", detail:"field_data_ready_bitset 命中，走 SearchOnSealedColumn 逐块暴力。", kind:"seg" },
+  { id:"s4",  x:522, y:190, w:150, h:52, label:"增长段 D", sub:"临时索引覆盖可见边界", detail:"CoveredRowEnd >= plan_bound，段内走 SearchOnIndex。", kind:"seg" },
+  { id:"s5",  x:688, y:190, w:150, h:52, label:"增长段 E", sub:"索引落后于写入", detail:"覆盖不足，退回 BruteForceSearch 扫 chunk。", kind:"seg" },
+  { id:"pool",x:270, y:288, w:180, h:48, label:"searchResults[]", sub:"每段一个局部 top-k", detail:"长度等于段数的指针切片，按下标写回，输出顺序与输入段一致。", kind:"pool" },
+  { id:"reduce",x:270,y:372,w:180,h:44, label:"SearchReduce", sub:"去重 + 排序 + 截 topk", detail:"按 PK（或 PK+element）去重，按距离排序，得到全局结果。", kind:"reduce" }
+];
+var EDGES = [
+  { from:"req",to:"fan",label:"调用" },
+  { from:"fan",to:"s1",label:"1:N" },{ from:"fan",to:"s2",label:"1:N" },{ from:"fan",to:"s3",label:"1:N" },{ from:"fan",to:"s4",label:"1:N" },{ from:"fan",to:"s5",label:"1:N" },
+  { from:"s1",to:"pool",label:"局部 top-k" },{ from:"s2",to:"pool",label:"局部 top-k" },{ from:"s3",to:"pool",label:"局部 top-k" },{ from:"s4",to:"pool",label:"局部 top-k" },{ from:"s5",to:"pool",label:"局部 top-k" },
+  { from:"pool",to:"reduce",label:"ReduceSearchResultData" }
+];
+var svg = document.getElementById("canvas");
+var NS = "http://www.w3.org/2000/svg";
+var W = 870, H = 430;
+svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="b")return{x:n.x+n.w/2,y:n.y+n.h};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h/2};}
+function draw(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  EDGES.forEach(function(e){
+    var a=byId(e.from), b=byId(e.to); if(!a||!b)return;
+    var p1=anchor(a,"b"), p2=anchor(b,"t");
+    var mx=(p1.x+p2.x)/2, my=(p1.y+p2.y)/2;
+    var d="M"+p1.x+","+p1.y+" C"+mx+","+p1.y+" "+mx+","+p2.y+" "+p2.x+","+p2.y;
+    svg.appendChild(el("path",{d:d,"class":"edge-line"}));
+    if(e.label)svg.appendChild(el("text",{x:mx,y:my-2,"class":"edge-label","text-anchor":"middle"},e.label));
+  });
+  NODES.forEach(function(n){
+    var g=el("g",{"data-id":n.id});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7,"class":"node-rect",fill:(n.kind==="seg"?"var(--node-alt)":"var(--node)"),stroke:"#8fbfa8","stroke-width":1.3}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2-3,"class":"node-label","text-anchor":"middle"},n.label));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+12,"class":"node-sub","text-anchor":"middle"},n.sub));
+    g.addEventListener("click",function(){select(n.id);});
+    svg.appendChild(g);
+  });
+}
+function neighbors(id){var out=[];EDGES.forEach(function(e){if(e.from===id)out.push(e.to+" ("+e.label+")");if(e.to===id)out.push(e.from+" ("+e.label+")");});return out;}
+function select(id){
+  var n=byId(id); if(!n)return;
+  [].forEach.call(svg.querySelectorAll(".node-rect"),function(r){r.classList.remove("hot");});
+  [].forEach.call(svg.querySelectorAll('g[data-id="'+id+'"] .node-rect'),function(r){r.classList.add("hot");});
+  document.getElementById("detail").innerHTML=
+    '<div class="k">'+n.label+"</div><div>"+n.detail+"</div>"+
+    '<div class="meta">'+n.sub+"</div><ul><li>相连："+neighbors(id).join("、")+"</li></ul>";
+}
+draw();window.__viz={nodes:NODES,edges:EDGES,select:select};
+</script>
+</body>
+</html>

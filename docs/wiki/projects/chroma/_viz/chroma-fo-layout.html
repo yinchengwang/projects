@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤结果字段布局</title>
+<!-- viz: project=chroma feature=filter-orchestrator
+     source: rust/worker/src/execution/operators/filter.rs#FilterOutput
+     source: rust/worker/src/execution/orchestration/knn_filter.rs#KnnFilterOutput
+     source: rust/worker/src/execution/orchestration/knn.rs#KnnOrchestrator
+     kind: struct-layout
+     steps: 1 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>过滤结果如何传给每条 Knn 分支</h2>
+<div class="sub">按源码里的字段顺序列出 FilterOutput 与 KnnFilterOutput。点亮任何一个字段看它流向哪条 Knn 输入——这正是「先过滤、后搜索」在类型层的接线图。</div>
+<div id="groups"></div>
+<div class="card" id="detail"><span class="title">选一个字段</span></div>
+<div class="note"><b>宽度说明</b>：这是 Rust 结构字段的顺序与逻辑宽度示意，不是精确字节偏移；<code>SignedRoaringBitmap</code> 是 Include/Exclude 两变体，<code>Option&lt;Box&lt;Reader&gt;&gt;</code> 可能为 None。</div>
+<script>
+var GROUPS=[
+  {title:"FilterOutput —— Filter 算出的两张掩码", fields:[
+    {n:"log_offset_ids",t:"SignedRoaringBitmap",to:"KnnLogInput.log_offset_ids",why:"where 在日志域的答案：Include 是白名单，Exclude 是黑名单。knn_log.rs 用它判断每条 materialized log 是否进入最大堆。"},
+    {n:"compact_offset_ids",t:"SignedRoaringBitmap",to:"KnnHnswInput.compact_offset_ids",why:"where 在已压缩段域的答案，且已经 Exclude 掉被日志改写的旧 offset。knn_hnsw.rs 把它拆成 allowed/disallowed 两个 Vec 交给 hnsw_reader.query。"}
+  ]},
+  {title:"KnnFilterOutput —— 共享给 N 条分支的六字段", fields:[
+    {n:"logs",t:"FetchLogOutput = Chunk<LogRecord>",to:"KnnLogInput.logs",why:"过滤后仍可见的日志片段，clone 给每条分支做日志域近邻搜索。"},
+    {n:"fetch_log_bytes",t:"u64",to:"响应 pulled_log_bytes",why:"日志字节数，聚合后回给调用方做计量；不参与搜索，纯记账。"},
+    {n:"filter_output",t:"FilterOutput",to:"两个 Knn Input",why:"包住上面两张位图，整包 clone 给每条分支，因此 where 只算一次。"},
+    {n:"dimension",t:"usize",to:"集合维度校验",why:"来自 collection.dimension，缺维度在 handler 里直接 NoCollectionDimension 终止。"},
+    {n:"distance_function",t:"DistanceFunction",to:"KnnLogInput / KnnHnswInput",why:"余弦/内积/L2 三变体；Cosine 时两路都会先 normalize 目标向量与候选向量。"},
+    {n:"hnsw_reader",t:"Option<Box<DistributedHNSWSegmentReader>>",to:"KnnHnswInput（仅 Some）",why:"None 表示段未初始化：不发起段搜索，KnnOrchestrator::new 预置一条空结果凑齐归并条件。"}
+  ]}
+];
+var html="";
+GROUPS.forEach(function(g,gi){
+  html+='<div style="margin-top:14px;font-weight:600;color:#3c5250;font-size:12px">'+g.title+"</div>";
+  html+='<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">';
+  g.fields.forEach(function(f,fi){
+    html+='<div class="cellfield" data-g="'+gi+'" data-f="'+fi+'" style="min-width:170px;flex:1"><div class="n">'+f.n+'</div><div class="t">'+f.t+"</div></div>";
+  });
+  html+="</div>";
+});
+document.getElementById("groups").innerHTML=html;
+function show(g,f){document.getElementById("detail").innerHTML='<div class="title">'+f.n+" → "+f.to+'</div><div class="body">'+f.why+'</div><div class="sym">'+f.n+": "+f.t+"</div>";}
+Array.prototype.forEach.call(document.querySelectorAll(".cellfield"),function(el){
+  el.addEventListener("click",function(){show(GROUPS[+el.dataset.g],GROUPS[+el.dataset.g].fields[+el.dataset.f]);});
+});
+show(GROUPS[0],GROUPS[0].fields[0]);
+window.__viz={groups:GROUPS,select:function(g,f){show(GROUPS[g],GROUPS[g].fields[f]);}};
+
+</script>
+</body>
+</html>

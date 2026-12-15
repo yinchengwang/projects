@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三路合并时序</title>
+<!-- viz: project=chroma feature=knn-three-way-merge
+     source: rust/worker/src/execution/orchestration/knn.rs#try_start_knn_merge_operator
+     source: rust/worker/src/execution/operators/knn_merge.rs#Merge
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三路候选的跨组件时序</h2>
+<div class="sub">一步一推：从 server 发任务，到 KnnLog / KnnHnsw 两路各自返回，再到第二次 push 触发 KnnMerge，最后结果穿 result_channel 回到外层。刚写入还没合拢的日志就是靠「日志这一路」被立刻查到。</div>
+<div id="timeline"></div>
+<div class="card" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="note"><b>看点</b>：归并只在 <code>batch_distances.len()==2</code> 时启动；无段 reader 时 <code>new</code> 预置一条空结果，让单路分支也能满足这个条件。</div>
+<script>
+var ACTORS=["server.rs","KnnOrchestrator","Dispatcher","KnnLogOperator","KnnHnswOperator","KnnMergeOperator"];
+var EVENTS=[
+ {step:0,t:"server 发起",from:0,to:1,label:"new(KnnFilterOutput, knn)",why:"server 为每条目标向量构造一个 KnnOrchestrator；fetch=k，merge=Merge{k:fetch}。"},
+ {step:1,t:"两路任务发出",from:1,to:2,label:"initial_tasks: Log + HNSW",why:"initial_tasks 同时发出 KnnLogOperator 和（有 reader 时）KnnHnswOperator，两个任务独立排队、并行执行。"},
+ {step:2,t:"日志路返回",from:3,to:1,label:"distances → push #1",why:"日志路物化 logs、按 log_offset_ids 过滤、用容量 fetch 的最大堆取最近记录；handler 把 distances push 进 batch_distances。"},
+ {step:3,t:"段路返回",from:4,to:1,label:"distances → push #2",why:"段路把 compact_offset_ids 拆成 allowed/disallowed，调用 hnsw_reader.query；handler 再 push 一次，len 达到 2。"},
+ {step:4,t:"触发归并",from:1,to:5,label:"merge(batch_measures)",why:"try_start_knn_merge_operator 看到 len==2，take 出两批结果发归并任务；knn_merge.rs 先 Reverse 包一层，再调 Merge::merge 按 k 截断去重。"},
+ {step:5,t:"结果回传",from:5,to:0,label:"result_channel ← measures",why:"归并结果经 result_channel 回到外层 server；外层 try_collect 收齐所有分支交 RankOrchestrator 做最终排序。"}
+];
+var cur=0;
+function render(){
+ var rows=[];
+ for(var i=0;i<EVENTS.length;i++){
+  var e=EVENTS[i];var y=18+i*36;var x1=20+e.from*118,x2=20+e.to*118;var xlo=Math.min(x1,x2),xhi=Math.max(x1,x2);
+  var cls=i<cur?"done":(i===cur?"now":"dim");
+  rows.push('<g class="'+cls+'"><line x1="'+x1+'" y1="'+y+'" x2="'+x2+'" y2="'+(y+22)+'" stroke="'+(i===cur?"#176b55":"#c0d0cc")+'" stroke-width="'+(i===cur?2.4:1.3)+'"/><circle cx="'+x2+'" cy="'+(y+22)+'" r="3.5" fill="'+(i===cur?"#176b55":"#9bb8af")+'"/><text x="'+(xlo+6)+'" y="'+(y+15)+'" font-size="10" fill="#3c5250">'+e.label+"</text></g>");
+ }
+ var svg='<svg viewBox="0 0 760 246" width="100%" height="246" style="background:#fbfdfc;border:1px solid #e0e9e7;border-radius:8px">';
+ ACTORS.forEach(function(a,i){svg+='<text x="'+(20+i*118+34)+'" y="12" font-size="10.5" font-weight="600" fill="#1b2f31">'+a+'</text><line x1="'+(20+i*118+34)+'" y1="16" x2="'+(20+i*118+34)+'" y2="246" stroke="#e0e9e7"/>';});
+ svg+=rows.join("")+"</svg>";
+ document.getElementById("timeline").innerHTML=svg;
+ var e=EVENTS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+(cur+1)+" "+e.t+'</div><div class="body">'+e.why+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=EVENTS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===EVENTS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<EVENTS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={events:EVENTS,set:function(i){cur=Math.max(0,Math.min(EVENTS.length-1,i));render();},get:function(){return cur;}};
+
+</script>
+</body>
+</html>

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>度量到距离核的映射格</title>
+<!-- viz: project=milvus feature=distance-metric-adapt
+     source: pkg/util/distance/calc_distance.go#CalcFFBatch
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--conflict:#f8dfd7;--confline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 7px;font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:9px}
+  td{border:1px solid var(--line);padding:5px 8px;text-align:center;font:10px/1.4 Consolas,monospace;color:#5d716e}
+  td.ok{background:var(--ok);color:#14513f}
+  td.conflict{background:var(--conflict);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:8px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.conflict{background:var(--conflict);border-color:var(--confline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>度量字符串 → 距离核 → 关键步骤</h2>
+<div class="sub">三种合法度量各选一个核；最后一行是白名单之外的输入，switch 会落到 default。</div>
+
+<div class="grid-wrap"><table id="grid"></table></div>
+<div class="legend">
+  <span><i class="sw ok"></i>合法核（白名单内）</span>
+  <span><i class="sw conflict"></i>拒绝或 default（白名单外）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>读表要点</b>：L2 核返回<b>平方</b>距离不开放；余弦在核内做除法归一化，本仓没有独立的 NormalizeVector 预处理函数。
+  切换度量要重建索引——索引的邻居或中心是按特定度量算出来的。
+</div>
+
+<script>
+var COLS = ["合法核", "核心运算", "归一化位置", "返回量纲"];
+var ROWS = [
+  ["L2（含 \"l2\"）", ["L2ImplPure", "Σ(a-b)²", "无", "平方距离，不开放"], "ok"],
+  ["IP（含 \"ip\"）", ["IPImplPure", "Σa·b", "无", "内积，越大越近"], "ok"],
+  ["COSINE", ["CosineImplPure", "Σab / √(Σa²·Σb²)", "核内除法", "余弦相似度，越大越近"], "ok"],
+  ["其他字符串", ["default", "distance = -1.0", "—", "ValidateMetricType 先拒绝"], "conflict"]
+];
+var STEPS = [
+  { title:"① 三种合法度量各占一行", body:"ValidateMetricType 用 strings.ToUpper 收敛大小写，只放行 L2/IP/COSINE。CalcFFBatch 的 switch 按这三个常量分别选 L2Impl/IPImpl/CosineImpl 函数变量。", row:0, col:0 },
+  { title:"② 余弦多出模长计算", body:"IP 只累加乘积，L2 累加平方差，余弦在同一循环里累加内积与两侧模方，再除 sqrt(normA*normB)。AVX2 钩子把余弦换成三次 asm.IP 加两次 sqrt。", row:2, col:1 },
+  { title:"③ 白名单外的字符串被拦下", body:"空串报 metric type is empty，未知度量报 invalid metric type。若绕过校验直接调 CalcFFBatch，default 分支把距离留在初值 -1.0——所以调用方必须用校验后的返回值。", row:3, col:3 }
+];
+var grid=document.getElementById("grid"), cur=0;
+function render(){
+  grid.innerHTML="";
+  var hr=document.createElement("tr");
+  hr.appendChild(document.createElement("th"));
+  COLS.forEach(function(c,i){var th=document.createElement("th");th.className="colh"+(STEPS[cur].col===i?" col-hot":"");th.textContent=c;hr.appendChild(th);});
+  grid.appendChild(hr);
+  ROWS.forEach(function(r,ri){
+    var tr=document.createElement("tr");
+    var th=document.createElement("th");th.className="rowh"+(STEPS[cur].row===ri?" row-hot":"");th.textContent=r[0];tr.appendChild(th);
+    r[1].forEach(function(cell,ci){
+      var td=document.createElement("td");td.className=(r[2]==="ok"?"ok":"conflict")+((STEPS[cur].row===ri&&STEPS[cur].col===ci)?" cell-hot":"");td.textContent=cell;tr.appendChild(td);
+    });
+    grid.appendChild(tr);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,cols:COLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

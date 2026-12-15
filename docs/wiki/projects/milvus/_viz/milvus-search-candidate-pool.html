@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各段局部候选集与全局归并</title>
+<!-- viz: project=milvus feature=vector-search-dispatch
+     source: internal/core/src/query/SubSearchResult.cpp#merge
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:56px;height:38px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:10px;font-weight:700;color:#14513f}
+  .slot .d{font-size:8.5px}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>各段局部候选集 → 全局 top-k</h2>
+<div class="sub">每段先截局部 top-k（k=3），归并器只在这些候选里排序，不对全量行排序。</div>
+
+<div class="panel">
+  <div class="hd"><b>段 A：正式索引</b><span>SubSearchResult，局部 top-k = 3</span></div>
+  <div class="slots" id="segA"></div>
+  <div class="meter" id="meterA"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>段 B：暴力扫描</b><span>逐块 merge，仍只留局部 top-k = 3</span></div>
+  <div class="slots" id="segB"></div>
+  <div class="meter" id="meterB"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>段 C：临时索引落后</b><span>覆盖不足 → 暴力回退，局部 top-k = 3</span></div>
+  <div class="slots" id="segC"></div>
+  <div class="meter" id="meterC"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>全局归并结果</b><span>SearchReduce，去重后截 k=3</span></div>
+  <div class="slots" id="global"></div>
+  <div class="meter" id="meterG"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么不需要全量排序</b>：每段用 <code>SubSearchResult.merge</code> 在本地把候选压到 top-k，
+归并层看到的只有 3 条/段。索引或暴力的差异被这个统一接口吸收，归并逻辑只有一份。</div>
+
+<script>
+var STEPS = [
+  {
+    title:"① 各段搜完，只留局部 top-k",
+    A:[{id:"a1",d:0.12},{id:"a4",d:0.31},{id:"a7",d:0.58}],
+    B:[{id:"b2",d:0.08},{id:"a1",d:0.22},{id:"b9",d:0.44}],
+    C:[{id:"c3",d:0.19},{id:"a7",d:0.27},{id:"c6",d:0.61}],
+    G:[],
+    body:"三段各回 3 条候选（id 是段内全局主键，d 是距离）。注意 a1 与 a7 在不同段重复出现——三副本场景下这是常态，交给归并层去重。",
+    sym:"final_qr.merge(sub_qr)  // 每段维持 topk 上限",
+    hot:{A:[0,1,2],B:[0,1,2],C:[0,1,2],G:[]}
+  },
+  {
+    title:"② 归并器先拿到候选池",
+    A:[{id:"a1",d:0.12},{id:"a4",d:0.31},{id:"a7",d:0.58}],
+    B:[{id:"b2",d:0.08},{id:"a1",d:0.22},{id:"b9",d:0.44}],
+    C:[{id:"c3",d:0.19},{id:"a7",d:0.27},{id:"c6",d:0.61}],
+    G:[{id:"*",d:null},{id:"*",d:null},{id:"*",d:null}],
+    body:"9 条候选汇入归并器。它不会接触任何未进入局部 top-k 的行——这正是局部截断的价值：跨网络与跨阶段只传少量候选。",
+    sym:"ReduceSearchResultData(ctx, searchResultData, info)",
+    hot:{A:[],B:[],C:[],G:[0,1,2]}
+  },
+  {
+    title:"③ 按主键去重",
+    A:[{id:"a1",d:0.12},{id:"a4",d:0.31},{id:"a7",d:0.58}],
+    B:[{id:"b2",d:0.08},{id:"a1",d:0.22},{id:"b9",d:0.44}],
+    C:[{id:"c3",d:0.19},{id:"a7",d:0.27},{id:"c6",d:0.61}],
+    G:[{id:"b2",d:0.08},{id:"a1",d:0.12},{id:"c3",d:0.19}],
+    body:"重复的 a1 保留更近的 0.12、丢掉 0.22；重复的 a7 保留 0.27、丢掉 0.58。去重键是 PK（group by 场景是 PK+element）。",
+    sym:"getSearchResultDedupKey / ComparePK",
+    hot:{A:[0,2],B:[1],C:[1],G:[0,1,2]}
+  },
+  {
+    title:"④ 按距离排序，截全局 top-k",
+    A:[{id:"a1",d:0.12},{id:"a4",d:0.31},{id:"a7",d:0.58}],
+    B:[{id:"b2",d:0.08},{id:"a1",d:0.22},{id:"b9",d:0.44}],
+    C:[{id:"c3",d:0.19},{id:"a7",d:0.27},{id:"c6",d:0.61}],
+    G:[{id:"b2",d:0.08},{id:"a1",d:0.12},{id:"c3",d:0.19}],
+    body:"最终结果三条，按距离升序。客户端看到的只是这份列表——它不知道三段分别走了索引、暴力与回退路径。",
+    sym:"SearchReduce → 全局 top-k",
+    hot:{A:[],B:[],C:[],G:[0,1,2]}
+  }
+];
+var panels={A:"segA",B:"segB",C:"segC",G:"global"}, meters={A:"meterA",B:"meterB",C:"meterC",G:"meterG"}, cur=0;
+function renderSlots(el0, arr, hot){
+  el0.innerHTML="";
+  arr.forEach(function(c,i){
+    var d=document.createElement("div");
+    d.className="slot"+(c.d==null?" empty":"")+(hot.indexOf(i)>=0?" hot":"")+(el0.id==="global"?" pick":"");
+    d.innerHTML='<span class="id">'+c.id+'</span><span class="d">'+(c.d==null?"—":c.d.toFixed(2))+"</span>";
+    el0.appendChild(d);
+  });
+}
+function render(){
+  var s=STEPS[cur];
+  ["A","B","C","G"].forEach(function(k){
+    renderSlots(document.getElementById(panels[k]),s[k],s.hot[k]||[]);
+    document.getElementById(meters[k]).textContent="候选 "+s[k].length+" 条 / 局部上限 3";
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

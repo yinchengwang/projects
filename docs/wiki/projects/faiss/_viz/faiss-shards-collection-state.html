@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>每片本地结果与归并堆</title>
+<!-- viz: project=faiss feature=index-shards
+     source: faiss/utils/Heap.h#merge_knn_results
+     kind: collection-state -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --s0:#8fc9b6;--s1:#a8d5c3;--s2:#b8dcce;--s3:#cfe8de;
+    --win:#f6cdbe;--hot:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:flex;gap:12px}
+  .col{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:260px}
+  .col.local{background:var(--paper)}
+  .col.merged{background:#fdf6f2}
+  .col h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .shard{margin:6px 0}
+  .shard .nm{font-size:10.5px;font-weight:700;color:#1c4c43;margin-bottom:3px}
+  .items{display:flex;gap:4px;flex-wrap:wrap}
+  .item{border:1px solid var(--line);border-radius:5px;padding:3px 6px;
+        font-size:10px;font-family:Consolas,monospace;background:#fff}
+  .item.win{background:var(--win);border-color:#d0604f;color:#8a3a2e;font-weight:700}
+  .item.s0{border-left:3px solid var(--s0)}.item.s1{border-left:3px solid var(--s1)}
+  .item.s2{border-left:3px solid var(--s2)}.item.s3{border-left:3px solid var(--s3)}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>每片本地 Top-k → 全局 Top-k（红框为最终入选）</h2>
+<div class="sub">点「下一步」依次看本地候选、ID 平移、归并结果。每片只回 2 个候选，8 个候选合成全局 4 个。</div>
+
+<div class="cols">
+  <div class="col local">
+    <h3>四片各自的本地 Top-2（含 ID 平移）</h3>
+    <div id="local"></div>
+  </div>
+  <div class="col merged">
+    <h3>全局归并堆（Top-4）</h3>
+    <div id="merged"></div>
+  </div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<script>
+var SHARDS = [
+  { nm:"片 0 (偏移 0)", cls:"s0", items:[["3",0.10],["7",0.20]] },
+  { nm:"片 1 (偏移 1000)", cls:"s1", items:[["1007",0.15],["1002",0.25]] },
+  { nm:"片 2 (偏移 2000)", cls:"s2", items:[["2001",0.05],["2005",0.30]] },
+  { nm:"片 3 (偏移 3000)", cls:"s3", items:[["3004",0.12],["3000",0.35]] }
+];
+var WINNERS = ["2001","3","3004","1007"];
+
+var STEPS = [
+  { title:"① 各片本地选 k 个",
+    body:"每个分片只搜自己的数据，本地按距离排序选出 Top-2。片内第 3 名及以后被截掉——它们不可能进全局前 4，因为片内更优的候选已经在集合里了。",
+    showMerge:false, shifted:false, win:false },
+  { title:"② 把本地 ID 平移成全局 ID",
+    body:"successive_ids=true 时 translate_labels 给每片加偏移：片 1 的 7→1007、片 2 的 1→2001、片 3 的 4→3004。跳过 -1 空位。没有这一步，四片都会返回重复的本地行号。",
+    showMerge:false, shifted:true, win:false },
+  { title:"③ 归并 8 个候选为全局 Top-4",
+    body:"merge_knn_results 按距离度量方向（L2 用 CMin）从 8 个候选里取 4 个：2001(0.05)、3(0.10)、3004(0.12)、1007(0.15)。全程不重扫任何分片的数据。",
+    showMerge:true, shifted:true, win:true }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("local").innerHTML = SHARDS.map(function (sh) {
+    return '<div class="shard"><div class="nm">' + sh.nm + "</div>" +
+      '<div class="items">' + sh.items.map(function (it) {
+        var label = s.shifted ? it[0] : String(parseInt(it[0], 10) % 1000);
+        var w = s.win && WINNERS.indexOf(label) >= 0 ? " win" : "";
+        return '<span class="item ' + sh.cls + w + '">' + label + " (" + it[1].toFixed(2) + ")</span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  document.getElementById("merged").innerHTML = s.showMerge
+    ? WINNERS.map(function (w, i) {
+        var d = {"2001":0.05,"3":0.10,"3004":0.12,"1007":0.15}[w];
+        return '<div class="item win">' + (i + 1) + ". " + w + " (" + d.toFixed(2) + ")</div>";
+      }).join("")
+    : '<div class="nm" style="font-size:11px;color:#8a9a98">归并前为空<br>8 个候选在左栏</div>';
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps:STEPS, set:function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get:function () { return cur; } };
+</script>
+</body>
+</html>

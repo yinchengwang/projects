@@ -131,6 +131,9 @@ refs:
 - **v2 新增**：[`f45-distance-function-simd-dispatch.md`](f45-distance-function-simd-dispatch.md) —— DistanceFunction 三变体把 L2/余弦/内积统一成一个入口，按编译期 cfg 加运行期检测分派到 AVX-512/AVX/SSE/NEON 内核；归一化前置让余弦与内积共用同一段累加，跨内核结果数学相同而末位可差
 
 - **v2 新增**：[`f46-knn-orchestrator-parallel-branches.md`](f46-knn-orchestrator-parallel-branches.md) —— 过滤先行产出共享的 KnnFilterOutput，每个目标向量 clone 一份起独立 KnnOrchestrator（日志+段两路搜索、第二次 push 才归并），外层 buffered(32) 并发执行，最终由 RankOrchestrator 融合
+- **v2 新增**：[`f47-filter-orchestrator.md`](f47-filter-orchestrator.md) —— where 条件先在日志域与已压缩段域各算一次得到 SignedRoaringBitmap 掩码，clone 给每条 Knn 分支；日志侧挡在最大堆外、段侧拆成 allowed/disallowed 约束游走，从而在搜索之前就排除不合格记录
+- **v2 新增**：[`f48-knn-three-way-merge.md`](f48-knn-three-way-merge.md) —— 段内 HNSW 与未合拢日志各搜一路 top-k，第二次 push 触发 KnnMerge，Reverse 适配后由 Merge 用 BinaryHeap 按距离归并、offset_id 去重、截断到 k，让刚写入未合拢的数据也能立刻被查到
+- **v2 新增**：[`f49-log-fetch-orchestrator.md`](f49-log-fetch-orchestrator.md) —— 以 collection.log_position 为起点按位点批量拉未合拢日志（gRPC 或 parquet fragment 两种取法），切分并发物化后用 pulled_log_offset 记进度，三态响应区分成功/位点修复/函数回填，查询时效性靠拉取进度而非段更新
 
 ## 关键取舍
 

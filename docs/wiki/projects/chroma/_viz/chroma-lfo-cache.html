@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>日志搬运缓存层级</title>
+<!-- viz: project=chroma feature=log-fetch-orchestrator
+     source: rust/worker/src/execution/operators/fetch_log.rs#FragmentFetcher
+     source: rust/worker/src/execution/operators/fragment_fetch.rs#fetch_records
+     source: rust/worker/src/execution/operators/fetch_log.rs#run_grpc_pull
+     kind: cache-hierarchy
+     steps: 1 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>日志从对象存储到内存的搬运路径</h2>
+<div class="sub">两条取法：gRPC 经 log service 的 scout/read；pointer 路径用 FragmentFetcher 从对象存储直读 parquet 并进专用缓存。点任一层看它持有什么、为什么存在。</div>
+<div id="cache"></div>
+<div class="card" id="detail"><span class="title">选一层</span></div>
+<div class="note"><b>隔离</b>：FragmentFetcher 按 ADR 拥有自己的 Cache 实例，与 block/sparse/HNSW 缓存强隔离——日志读取的抖动不会挤掉索引缓存。</div>
+<script>
+var TIERS=[
+ {n:"① 对象存储（S3）",s:"不可变 parquet fragment + manifest",d:"wal3 把日志写成 S3 上的不可变 fragment。这是日志的持久层，scout 返回 fragment 指针（开头位点等），再由 fetcher 直读。"},
+ {n:"② FragmentFetcher 专用缓存",s:"Cache<FragmentCacheKey, CachedFragmentBytes>",d:"按 ADR 拥有独立 Cache 实例，与 block/sparse/HNSW 缓存强隔离；热 fragment 命中就不必再走对象存储 GET。"},
+ {n:"③ scout_log_fragments / scout_logs",s:"log service 返回指针或位点范围",d:"pointer 路径用 ScoutLogFragments 拿 FragmentPointer 列表；gRPC 路径用 scout_logs 拿可拉取的上界位点。"},
+ {n:"④ 解码与过滤",s:"fetch_records：按 [start,limit) 过滤、按 log_offset 排序",d:"buffer_unordered(max_concurrency) 控制同时在飞的 fragment；空指针但范围非空时返回 HoleInLog 错误。"},
+ {n:"⑤ Chunk<LogRecord> 内存",s:"FetchLogOutput，交 orchestrator",d:"日志以有序 Chunk 进入后续 Partition/Materialize；这段内存是查询能看到的「最新数据」的载体。"}
+];
+var html="";
+TIERS.forEach(function(t,i){html+='<div class="layer" data-i="'+i+'" style="border:1px solid #c9dcd6;background:#f7faf9;border-radius:7px;padding:9px 12px;margin-bottom:7px;cursor:pointer"><div style="font-weight:600;font-size:12px">'+t.n+'</div><div style="font-size:10.5px;color:#5d716e">'+t.s+"</div></div>";});
+document.getElementById("cache").innerHTML=html;
+function show(t){document.getElementById("detail").innerHTML='<div class="title">'+t.n+'</div><div class="body">'+t.d+"</div>";}
+Array.prototype.forEach.call(document.querySelectorAll(".layer"),function(el){el.addEventListener("click",function(){show(TIERS[+el.dataset.i]);});});
+show(TIERS[0]);
+window.__viz={tiers:TIERS,select:function(i){show(TIERS[i]);}};
+
+</script>
+</body>
+</html>

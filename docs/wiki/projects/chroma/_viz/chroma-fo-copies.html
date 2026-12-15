@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>过滤结果各层副本</title>
+<!-- viz: project=chroma feature=filter-orchestrator
+     source: rust/worker/src/execution/orchestration/knn_filter.rs#KnnFilterOrchestrator
+     source: rust/worker/src/execution/orchestration/knn.rs#KnnOrchestrator
+     source: rust/worker/src/execution/operators/knn_hnsw.rs#KnnHnswInput
+     kind: layer-graph
+     steps: 1 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>同一份过滤结果在各层的副本</h2>
+<div class="sub">层级从上到下：server 只算一次过滤 → 每个目标向量一份 clone → 每份 clone 内再派生两路输入。点击节点看这一层到底持有什么状态、为什么需要一份。</div>
+<div id="graph"></div>
+<div class="card" id="detail"><span class="title">选一个节点</span></div>
+<div class="note"><b>关键</b>：clone 的是只读句柄与位图，真正的重活（日志解码、HNSW 游走）发生在每分支的任务里，因此「复制过滤结果」远便宜于「重算过滤」。</div>
+<script>
+var NODES=[
+  {id:"s",x:390,y:18,w:210,t:"server.rs：过滤编排一次",s:"KnnFilterOrchestrator → KnnFilterOutput",d:"一次 query 的所有向量共享一个 where；server.rs 先 run 一次 KnnFilterOrchestrator，拿到唯一一份 KnnFilterOutput。"},
+  {id:"f",x:390,y:92,w:210,t:"唯一过滤结果",s:"KnnFilterOutput（含两张位图）",d:"logs + filter_output + distance_function + hnsw_reader。这一份是权威结果，之后所有分支拿到的都是它的 clone。"},
+  {id:"b1",x:120,y:176,w:180,t:"向量 e1 的分支",s:"KnnOrchestrator #1",d:"clone 一份 KnnFilterOutput 与 provider 句柄。内部 batch_distances 初值由 hnsw_reader 是否为 None 决定。"},
+  {id:"b2",x:330,y:176,w:180,t:"向量 e2 的分支",s:"KnnOrchestrator #2",d:"与上一条完全同构、无共享可变状态；外层 buffered(32) 让这些分支并发推进。"},
+  {id:"bN",x:540,y:176,w:180,t:"向量 eN 的分支",s:"KnnOrchestrator #N",d:"N 是目标向量个数；超过 32 的分支要等前面完成才补位。过滤结果始终只算一次。"},
+  {id:"l",x:60,y:268,w:170,t:"日志一路",s:"KnnLogInput.log_offset_ids",d:"用日志域掩码过滤 materialized logs，在 BinaryHeap 里保留 fetch 个最近记录。"},
+  {id:"h",x:290,y:268,w:170,t:"段一路",s:"KnnHnswInput.compact_offset_ids",d:"把段域掩码拆成 allowed/disallowed，交给 hnsw_reader.query 约束游走范围；reader 为 None 时这一路不启动。"},
+  {id:"m",x:520,y:268,w:170,t:"归并",s:"batch_distances → Merge{k:fetch}",d:"两路结果 push 进 batch_distances，len==2 时发归并任务；输出升序 RecordMeasure 交回 result_channel。"}
+];
+var EDGES=[["s","f"],["f","b1"],["f","b2"],["f","bN"],["b1","l"],["b2","h"],["bN","m"]];
+var html='<svg viewBox="0 0 780 330" width="100%" height="330" style="background:#fbfdfc;border:1px solid #e0e9e7;border-radius:8px">';
+EDGES.forEach(function(e){var a=NODES.filter(function(n){return n.id===e[0];})[0],b=NODES.filter(function(n){return n.id===e[1];})[0];html+='<line x1="'+(a.x+a.w/2)+'" y1="'+(a.y+42)+'" x2="'+(b.x+b.w/2)+'" y2="'+b.y+'" stroke="#c0d0cc" stroke-width="1.5"/>';});
+NODES.forEach(function(n){html+='<g class="node" data-id="'+n.id+'" style="cursor:pointer"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="46" rx="7" fill="#e8f3ee" stroke="#9bc4b5"/><text x="'+(n.x+9)+'" y="'+(n.y+18)+'" font-size="11" font-weight="600" fill="#1b2f31">'+n.t+'</text><text x="'+(n.x+9)+'" y="'+(n.y+34)+'" font-size="9.5" fill="#5d716e">'+n.s+'</text></g>';});
+html+="</svg>";
+document.getElementById("graph").innerHTML=html;
+function show(n){document.getElementById("detail").innerHTML='<div class="title">'+n.t+'</div><div class="body">'+n.d+'</div><div class="sym">'+n.s+"</div>";}
+Array.prototype.forEach.call(document.querySelectorAll(".node"),function(el){el.addEventListener("click",function(){show(NODES.filter(function(n){return n.id===el.dataset.id;})[0]);});});
+show(NODES[0]);
+window.__viz={nodes:NODES,edges:EDGES,select:function(id){show(NODES.filter(function(n){return n.id===id;})[0]);}};
+
+</script>
+</body>
+</html>

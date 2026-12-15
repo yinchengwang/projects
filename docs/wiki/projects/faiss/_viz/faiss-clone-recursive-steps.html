@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>递归克隆复合索引的推进过程</title>
+<!-- viz: project=faiss feature=clone-index
+     source: faiss/clone_index.cpp#TRYCLONE
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 2px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}.seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>递归克隆 IndexIVFPQ：外壳与内层件逐个推进</h2>
+<div class="sub">六步推进，橙色段标出这一步刚重建好的部件；未重建的指针始终指向原对象。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  四段从左到右：<b>TRYCLONE 外壳</b>、<b>invlists</b>、<b>quantizer</b>、<b>所有权/别名修复</b>。
+  遇到未知类型时在第一步就抛异常，不会往下推进。
+</div>
+
+<script>
+var STEPS = [
+  { title:"起点：原索引 intact",
+    body:"orig 是一棵组合树：外壳 IndexIVFPQ，内层 quantizer 与 invlists 各指向原对象。clone 前什么都没分配。",
+    sym:"Index* orig = ...", shell:0, inv:0, quant:0, own:0, hot:null },
+  { title:"第 1 步：TRYCLONE 识别外壳类型",
+    body:"dynamic_cast 从最具体到最一般试探，命中 IndexIVFPQ 后 new IndexIVFPQ(*orig) 得到外壳。此时两个内层指针仍共享原对象——未知类型会在这里抛异常终止。",
+    sym:"TRYCLONE(IndexIVFPQ, index)", shell:1, inv:0, quant:0, own:0, hot:"shell" },
+  { title:"第 2 步：重建 invlists",
+    body:"clone_InvertedLists 认出 ArrayInvertedLists，拷贝构造出独立数组 IB；res->invlists = IB，置 own_invlists = true。倒排表从此不共享。",
+    sym:"res->invlists = clone_InvertedLists(ivf->invlists)", shell:1, inv:1, quant:0, own:0, hot:"inv" },
+  { title:"第 3 步：递归重建 quantizer",
+    body:"res->quantizer = clone_Index(ivf->quantizer) 递归拷出 IndexFlatL2 @B。递归遇到叶子索引停止，叶子只需一次拷贝构造。",
+    sym:"res->quantizer = clone_Index(ivf->quantizer)", shell:1, inv:1, quant:1, own:0, hot:"quant" },
+  { title:"第 4 步：重建所有权标志",
+    body:"res->own_fields = true、res->own_invlists = true。clone 分配的新对象必须归自己所有，否则析构时泄漏；若误共享却置 true 会 double free。",
+    sym:"res->own_fields = true; res->own_invlists = true", shell:1, inv:1, quant:1, own:1, hot:"own" },
+  { title:"第 5 步：修复加性量化器的 aq 别名",
+    body:"对加性量化索引，aq 是指向内部量化器的别名，拷贝构造后仍指向原对象。reset_AdditiveQuantizerIndex 用 dynamic_cast 认出类型，把 aq 重指到 clone 内的量化器。",
+    sym:"reset_AdditiveQuantizerIndex(res)", shell:1, inv:1, quant:1, own:1, hot:"own" }
+];
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  var segs = [
+    { cls:"head", label:"TRYCLONE 外壳", key:"shell", done:s.shell },
+    { cls:"slot", label:"invlists", key:"inv", done:s.inv },
+    { cls:"data", label:"quantizer", key:"quant", done:s.quant },
+    { cls:"free", label:"所有权/别名", key:"own", done:s.own }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var pct = (seg.done ? 100 : 60) / 4;
+    var on = s.hot === seg.key ? " hot" : "";
+    var mark = seg.done ? "✔" : "—";
+    return '<div class="seg ' + seg.cls + (seg.done ? "" : "") + on +
+      '" style="flex:0 0 ' + pct + '%" title="' + seg.label + '">' +
+      '<span class="lbl">' + seg.label + '</span><span class="num">' + mark + "</span></div>";
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () {
+  stopAuto(); if (index > 0) { index -= 1; render(); }
+});
+document.getElementById("next").addEventListener("click", function () {
+  stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); }
+});
+document.getElementById("reset").addEventListener("click", function () {
+  stopAuto(); index = 0; render();
+});
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+render();
+window.__viz = { steps:STEPS, go:function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

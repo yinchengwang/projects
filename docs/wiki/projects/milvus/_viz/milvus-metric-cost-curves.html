@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三种距离核的每对操作数随维度增长</title>
+<!-- viz: project=milvus feature=distance-metric-adapt
+     source: pkg/util/distance/calc_distance.go#CosineImplPure
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.2;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.2;fill:none;stroke-dasharray:5 3}
+  .line3{stroke:var(--c3);stroke-width:1.6;fill:none;stroke-dasharray:2 3}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .legend .l3 i{background:var(--c3)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>每计算一对向量，三个核各做多少次逐维乘加</h2>
+<div class="sub">纵轴是代码里的逐维乘加次数（操作数模型，非实测延迟）；横轴是维度 d。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>IP：d 次乘积</span>
+  <span class="l2"><i></i>L2：d 次差 + d 次平方</span>
+  <span class="l3"><i></i>COSINE：ab + aa + bb ≈ 3d</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么余弦在高维更慢</b>：它一个循环里累加 <code>sum</code>、<code>normA</code>、<code>normB</code> 三项，
+  外加一次 <code>sqrt</code>；AVX2 钩子更把它拆成 <code>asm.IP(a,b)</code>、<code>asm.IP(a,a)</code>、<code>asm.IP(b,b)</code> 三次核调用。
+  若向量在建集时已归一化，余弦可退化为一次内积——但本仓没有这么做。
+</div>
+
+<script>
+var XS = [8, 16, 32, 64, 128, 256, 512, 768];
+var IP  = XS.map(function(d){return d;});
+var L2V = XS.map(function(d){return 2*d;});
+var COS = XS.map(function(d){return 3*d;});
+var STEPS = [
+  { title:"① 低维时三条线差别不大", body:"d=16 时 IP 16 次、L2 约 32 次、余弦约 48 次逐维操作。余弦的绝对开销还很小，但它已经是 IP 的三倍——这个比例会一直保持。", sym:"IPImplPure: sum += a[i]*b[i]", mark:1 },
+  { title:"② 高维余弦的斜率最陡", body:"d=768 时 IP 768 次、L2 约 1536 次、余弦约 2304 次。余弦每来一个维度要同时更新三个累加器，斜率是 IP 的三倍；再加上循环外一次 sqrt。", sym:"CosineImplPure: sum += ab; normA += a²; normB += b²", mark:7 },
+  { title:"③ AVX2 下余弦仍是三次内积", body:"init 里 CosineImpl 被换成 asm.IP(a,b)/sqrt(asm.IP(a,a)*asm.IP(b,b))：三次 AVX2 内积核加两次开方。SIMD 降低了每次乘加的代价，但没有减少余弦相对内积的三倍操作数。", sym:"CosineImpl = func(a,b) { return asm.IP(a,b)/sqrt(...) }", mark:5 }
+];
+var NS="http://www.w3.org/2000/svg", svg=document.getElementById("plot"), cur=0;
+var PAD={l:56,r:22,t:22,b:46}, W=700, H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function sx(i){return PAD.l+i*(W-PAD.l-PAD.r)/(XS.length-1);}
+function sy(v){return H-PAD.b-v*(H-PAD.t-PAD.b)/2500;}
+function line(arr,cls){var pts=arr.map(function(v,i){return sx(i)+","+sy(v);}).join(" ");return el("polyline",{points:pts,"class":cls});}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  [0,500,1000,1500,2000,2500].forEach(function(v){
+    svg.appendChild(el("line",{x1:PAD.l,y1:sy(v),x2:W-PAD.r,y2:sy(v),"class":"grid"}));
+    svg.appendChild(el("text",{x:PAD.l-8,y:sy(v)+3,"class":"axis-lab","text-anchor":"end"},String(v)));
+  });
+  XS.forEach(function(d,i){svg.appendChild(el("text",{x:sx(i),y:H-PAD.b+16,"class":"axis-lab","text-anchor":"middle"},String(d)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-6,"class":"axis-lab","text-anchor":"middle"},"维度 d"));
+  svg.appendChild(line(IP,"line1"));svg.appendChild(line(L2V,"line2"));svg.appendChild(line(COS,"line3"));
+  var m=STEPS[cur].mark;
+  svg.appendChild(el("circle",{cx:sx(m),cy:sy(COS[m]),r:4,"class":"marker"}));
+  svg.appendChild(el("text",{x:sx(m)+7,y:sy(COS[m])-6,"class":"marker-lab"},XS[m]+"维"));
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={xs:XS,ip:IP,l2:L2V,cos:COS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

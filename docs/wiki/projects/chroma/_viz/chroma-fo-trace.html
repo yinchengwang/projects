@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FilterOrchestrator 轨迹</title>
+<!-- viz: project=chroma feature=filter-orchestrator
+     source: rust/worker/src/execution/orchestration/knn_filter.rs#KnnFilterOrchestrator
+     source: rust/worker/src/execution/operators/filter.rs#FilterOutput
+     source: rust/worker/src/execution/operators/knn_hnsw.rs#KnnHnswInput
+     kind: trace-path
+     steps: 6 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>FilterOrchestrator 的一次真实轨迹</h2>
+<div class="sub">把一次带 where 条件的查询从 FetchLog 到 FilterOutput 再到两路 Knn 的轨迹逐条推进。合格偏移位图一旦算出，就被 clone 给每条 Knn 分支；不合格的 offset 在搜索入口被拒，不会「搜完再丢」。</div>
+<table>
+  <thead><tr><th>段</th><th>真实调用点</th><th>产出</th><th>动作</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="card" id="explain"></div>
+<div class="note"><b>看点</b>：<code>FilterOutput</code> 的两张位图 <code>log_offset_ids</code> / <code>compact_offset_ids</code> 是同一个 where 条件在「日志域」与「已压缩段域」的两份答案；KnnHnswInput 只拿 compact 那张，KnnLogInput 只拿 log 那张。</div>
+<script>
+var ROWS = [
+  {seg:"预取", call:"PrefetchSegmentOperator::new_with_shard(vector/record/metadata)", out:"三段预热", tag:"done", why:"initial_tasks 先发三条 detached prefetch，向量段、记录段、元数据段同时 Warm，后续 reader 命中缓存"},
+  {seg:"取日志", call:"FetchLogOperator.run → run_grpc_pull / run_pointer_fetch", out:"Chunk<LogRecord>", tag:"done", why:"按 ReadLevel 分叉：IndexAndWal 全量拉；IndexOnly 传空日志直接算 Filter；BoundedWal 用 maximum_fetch_count 截断"},
+  {seg:"分片", call:"FilterLogsForShardOperator", out:"本 shard 的日志", tag:"done", why:"把全局日志按 shard_index / num_shards 切给本分片，避免跨 shard 重复过滤"},
+  {seg:"算掩码", call:"Filter::run → Where::eval(compact/log provider)", out:"FilterOutput{log_offset_ids, compact_offset_ids}", tag:"done", why:"where 条件在两个 provider 上各算一次；compact 侧还要 Exclude(updated_offset_ids) 排除被日志改写的旧记录"},
+  {seg:"建 reader", call:"DistributedHNSWSegmentReader::from_segment", out:"Option<Box<Reader>>", tag:"pending", why:"只有段类型是 HnswDistributed 且已初始化才有 reader；未初始化时返回 None，分支退化为只有日志一路"},
+  {seg:"送分支", call:"KnnFilterOutput.clone() → KnnOrchestrator × N", out:"每条分支一份只读结果", tag:"pending", why:"log_offset_ids 进 KnnLogInput，compact_offset_ids 进 KnnHnswInput，distance_function 与 hnsw_reader 一并传递；不合格 offset 根本不会成为候选"}
+];
+var CUT=[1,2,3,4,5,6];
+var STEPS=[
+  {title:"① 先预热三段", body:"过滤还没开始，三条 PrefetchSegmentOperator 已经把向量段、记录段、元数据段的 blockfile 文件读进缓存。它们是 detached span，不与 orchestrator 的 trace 父 Span 绑定，纯粹为后面三个 reader 的创建省 IO。", sym:"initial_tasks → PrefetchSegmentInput::new_with_shard", cut:1},
+  {title:"② 按 ReadLevel 决定日志范围", body:"ReadLevel 是查询一致性旋钮：IndexAndWal 发起完整 FetchLog，IndexOnly 直接喂空日志（最终一致性），IndexAndBoundedWal 复制一个 fetch_log 并把 maximum_fetch_count 设为 bounded_wal_limit。拉取范围决定「过滤能看到多新的写入」。", sym:"match self.read_level { IndexOnly | IndexAndWal | IndexAndBoundedWal }", cut:2},
+  {title:"③ 日志落到本分片", body:"FetchLog 的结果不是直接给 Filter，而是先经 FilterLogsForShardOperator 按 shard_index 切分。每个分片只处理属于自己的日志，N 个 worker 分片并行时不会重复算同一个 offset。", sym:"FilterLogsForShardOperator { shard_index, num_shards }", cut:3},
+  {title:"④ 一次 where 算出两张位图", body:"Filter::run 在元数据 compact 段与内存里的 MetadataLogReader 上分别执行 Where::eval，得到 compact_offset_ids 与 log_offset_ids。NotEqual 用 Exclude 表达，And/Or 用位图的 BitAnd/BitOr 折叠；compact 侧永远再 And 一个 Exclude(updated_offset_ids)，确保被日志改写的 old offset 不被旧段结果复活。", sym:"FilterOutput { log_offset_ids, compact_offset_ids }", cut:4},
+  {title:"⑤ 段 reader 可能为 None", body:"compiled filter 完成后才尝试建 DistributedHNSWSegmentReader。只有 SegmentType::HnswDistributed 且索引已初始化才拿到 Some；未初始化（Uninitialized）被吞成 None。这个 Option 是「索引滞后于日志」的类型级标记，决定后面有没有段搜索这一路。", sym:"DistributedHNSWSegmentReader::from_segment(...).await", cut:5},
+  {title:"⑥ clone 给每条 Knn 分支", body:"KnnFilterOutput 组装完成：logs、fetch_log_bytes、filter_output、dimension、distance_function、hnsw_reader。server.rs 为每个目标向量 clone 一份，log_offset_ids 与 compact_offset_ids 分别进 KnnLogInput / KnnHnswInput。过滤在搜索之前完成，因此两路搜索都只在合格子集里游走——不合格的 offset 从一开始就不进入候选池，而不是搜出来再丢弃。", sym:"KnnFilterOutput → KnnLogInput / KnnHnswInput", cut:6}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("rows").innerHTML=ROWS.slice(0,s.cut).map(function(r,i){
+    var cls=i===s.cut-1?"now":"dim";
+    return '<tr class="'+cls+'"><td>'+r.seg+"</td><td><code>"+r.call+"</code></td><td>"+r.out+'</td><td><span class="tag '+r.tag+'">'+(r.tag==="done"?"走":"待")+"</span></td><td>"+r.why+"</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>'+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+
+</script>
+</body>
+</html>

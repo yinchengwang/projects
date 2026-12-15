@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次内积的逐维乘加轨迹</title>
+<!-- viz: project=milvus feature=distance-metric-adapt
+     source: pkg/util/distance/asm/ip_amd64.s#IP
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.new{background:var(--vis);color:#14513f}
+  .tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次内积：从逐维标量乘加到 AVX2 四累加器</h2>
+<div class="sub">d=8 的向量在 AVX2 下不足 32 个元素，实际全走 tail 标量路径；这里并排展示两种实现的处理顺序。</div>
+
+<table>
+  <thead>
+    <tr><th>步</th><th>动作</th><th class="num">Pure Go 路径</th><th class="num">AVX2 路径</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读图要点</b>：本例 d=8，AVX2 主循环要求至少 32 个元素，因此全部落到 <code>tailloop</code> 的标量 <code>VFMADD231SS</code>。只有维度 ≥ 32 时四个 YMM 累加器 Y0–Y3 才真正并行起来。</div>
+
+<script>
+var STEPS = [
+  { title:"① 入口：函数变量指向 IP 实现", body:"CalcFFBatch 按 metric 选 IPImpl。非 AVX2 时它是 IPImplPure（Go 函数）；AVX2 机器在 init 里已被换成 asm.IP。调用点完全无感。", sym:"distance = IPImpl(left[l*dim:...], right[i*dim:...])", pure:"准备 a,b", avx:"TEXT ·IP(SB), NOSPLIT, $0-52" },
+  { title:"② 初始化累加器", body:"Pure 路径的 sum=0；AVX2 路径把 Y0/Y1/Y2/Y3 四个 YMM 寄存器清零（VXORPS），为四路独立累加做准备。", sym:"var sum float32  /  VXORPS Y0..Y3", pure:"sum = 0", avx:"Y0=Y1=Y2=Y3=0" },
+  { title:"③ 主循环判断块大小", body:"AVX2 的 blockloop 比较 DX（剩余元素数）与 32：够 32 就走四寄存器块循环，不足则跳到 tail。d=8 时 JL tail 立即成立。", sym:"CMPQ DX, $0x20; JL tail", pure:"for i := range a", avx:"8 < 32 → tail" },
+  { title:"④ 逐元素乘加", body:"Pure 路径执行 sum += a[i]*b[i] 共 8 次；AVX2 的 tailloop 用 VFMADD231SS 做标量融合乘加进 X4，同样 8 次。两者数学相同，浮点舍入路径不同。", sym:"VFMADD231SS (CX), X5, X4", pure:"8 次 a[i]*b[i]", avx:"8 次 VFMADD231SS" },
+  { title:"⑤ 归并回写", body:"Pure 路径直接返回 sum。AVX2 的 reduce 把 Y0–Y3 折进 X0、加尾部 X4、两次 VHADDPS 水平求和，MOVSS 写到 ret+48(FP)。d=8 时 Y 累加器全为 0，结果就是 X4。", sym:"VHADDPS X0,X0,X0; MOVSS X0, ret+48(FP)", pure:"return sum", avx:"sum = X4 + 0" }
+];
+var rows=document.getElementById("rows"), cur=0;
+function render(){
+  rows.innerHTML="";
+  STEPS.forEach(function(s,i){
+    var tr=document.createElement("tr");
+    tr.className=(i===cur?"step-now":i<cur?"step-done":"");
+    tr.innerHTML="<td>"+(i+1)+"</td><td>"+s.title.slice(0,16)+"</td><td class=\"num\">"+s.pure+"</td><td class=\"num\">"+s.avx+"</td><td>"+(i<cur?"已完成":i===cur?"→ 当前":"待走")+"</td>";
+    rows.appendChild(tr);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

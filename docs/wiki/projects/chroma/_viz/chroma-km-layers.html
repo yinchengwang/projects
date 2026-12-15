@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三路合并架构层次</title>
+<!-- viz: project=chroma feature=knn-three-way-merge
+     source: rust/worker/src/execution/orchestration/knn.rs#KnnOrchestrator
+     source: rust/worker/src/execution/operators/knn_merge.rs#KnnMergeInput
+     source: rust/worker/src/execution/orchestration/knn_filter.rs#KnnFilterOutput
+     kind: arch-layers
+     steps: 1 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三路合并在架构中的位置</h2>
+<div class="sub">从 server 入口到类型层 Merge，五层依赖方向朝下。点任一层看它在三路合并里承担什么、以及它不负责什么。</div>
+<div id="layers"></div>
+<div class="card" id="detail"><span class="title">选一层</span></div>
+<div class="note"><b>依赖方向</b>：server 编排 → orchestration 状态机 → operators 算子 → types 纯算法 → distance/segment 工具。下层不认识上层，因此 Merge 能脱离 Chroma 单独测试。</div>
+<script>
+var LAYERS=[
+ {n:"① Server 编排层",s:"server.rs：构造 KnnFilterOrchestrator 与 N 个分支，buffered(32) 并发",d:"决定给每个目标向量起一条分支、用哪个 segment type 选 orchestrator、最终把结果交给 RankOrchestrator。不做距离计算。"},
+ {n:"② Orchestration 状态机层",s:"knn_filter.rs / knn.rs：initial_tasks 发算子、handler push 结果、触发归并",d:"KnnOrchestrator 持有 batch_distances 与 Merge{k:fetch}，len==2 时发归并任务。负责状态推进，不实现归并算法。"},
+ {n:"③ Operators 算子层",s:"knn_log.rs / knn_hnsw.rs / knn_merge.rs：三路具体算子",d:"日志路用最大堆取 top-k，段路调用 hnsw_reader.query，归并路把两批 Reverse 后交给 Merge。每个算子只做一件事。"},
+ {n:"④ Types 纯算法层",s:"types/execution/operator.rs：Merge::merge、RecordMeasure",d:"k 路归并：BinaryHeap 取全局最小、HashSet 按 offset_id 去重、取满 k 即停。完全不依赖 Chroma 组件，可独立单测。"},
+ {n:"⑤ 工具与存储层",s:"distance（L2/余弦/内积）、segment（HNSW reader、blockfile）、blockstore",d:"提供距离函数与段读取能力。距离函数是可插拔的：Cosine 在两路入口都先归一化，其余直接算。"}
+];
+var html="";
+LAYERS.forEach(function(l,i){html+='<div class="layer" data-i="'+i+'" style="border:1px solid #c9dcd6;background:#f7faf9;border-radius:7px;padding:9px 12px;margin-bottom:7px;cursor:pointer"><div style="font-weight:600;font-size:12px">'+l.n+'</div><div style="font-size:10.5px;color:#5d716e">'+l.s+"</div></div>";});
+document.getElementById("layers").innerHTML=html;
+function show(l){document.getElementById("detail").innerHTML='<div class="title">'+l.n+'</div><div class="body">'+l.d+"</div>";}
+Array.prototype.forEach.call(document.querySelectorAll(".layer"),function(el){el.addEventListener("click",function(){show(LAYERS[+el.dataset.i]);});});
+show(LAYERS[0]);
+window.__viz={layers:LAYERS,select:function(i){show(LAYERS[i]);}};
+
+</script>
+</body>
+</html>

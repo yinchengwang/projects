@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>日志拉取时间轴</title>
+<!-- viz: project=chroma feature=log-fetch-orchestrator
+     source: rust/worker/src/execution/orchestration/log_fetch_orchestrator.rs#LogFetchOrchestrator
+     source: rust/worker/src/execution/orchestration/log_fetch_orchestrator.rs#initial_tasks
+     kind: timeline-gantt
+     steps: 6 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>LogFetchOrchestrator 的工作线时间轴</h2>
+<div class="sub">一步一推：从 GetCollectionAndSegments 定位位点，到 FetchLog 批量拉日志、Partition、MaterializeLog 并发处理，再到 Success/Repair/Backfill 三态结束。查询的时效性靠「拉到哪个位点」，不靠段更新。</div>
+<div id="gantt"></div>
+<div class="card" id="explain"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="note"><b>看点</b>：FetchLog 的 <code>batch_size</code> 与 <code>fetch_log_concurrency</code> 分别控制单批大小与在飞批数；<code>maximum_fetch_count</code> 封顶总量；三条工作线在 dispatcher 上重叠推进。</div>
+<script>
+var LANES=[
+ {n:"GetCollectionAndSegments",bars:[{s:0,e:1,t:"sysdb 取集合与三段",c:"#2f6f8f"}]},
+ {n:"FetchLogOperator",bars:[{s:1,e:3,t:"scout + 批量 pull",c:"#8a6d3b"}]},
+ {n:"Partition",bars:[{s:3,e:4,t:"按 max_partition_size 切",c:"#6b5ca1"}]},
+ {n:"MaterializeLog ×N",bars:[{s:4,e:5,t:"N 个物化任务并发",c:"#176b55"}]},
+ {n:"结果通道",bars:[{s:5,e:6,t:"Success / Repair / Backfill",c:"#d0604f"}]}
+];
+var EVENTS=[
+ {t:"① 定位集合与位点",why:"initial_tasks 发 GetCollectionAndSegments；拿到 collection.log_position 作为拉取起点锚点，同时拿到 record/metadata/vector 三个 segment。"},
+ {t:"② 构造 FetchLog",why:"start_log_offset_id = log_position+1（或 log_start_offset+1），maximum_fetch_count = max_compaction_size；batch_size 与 concurrency 决定分批与并行度。"},
+ {t:"③ 批量拉取",why:"两种取法：gRPC 路径 scout_logs 定上界、按 batch_size 切窗、Semaphore(concurrency) 并发 read；pointer 路径 ScoutLogFragments 后 FragmentFetcher 用 buffer_unordered 直读 parquet。"},
+ {t:"④ 更新位点并分片",why:"拉到的最后一条 rec.log_offset 写回 collection_info.pulled_log_offset；空结果则触发 RequireCompactionOffsetRepair。PartitionOperator 按 max_partition_size 切成多个 Chunk。"},
+ {t:"⑤ 并发物化",why:"每个 partition 起一个 MaterializeLogOperator，num_uncompleted_materialization_tasks 计数；全部完成后按 has_backfill 决定走 Success 还是 RequireFunctionBackfill。"},
+ {t:"⑥ 三态回传",why:"Success 带 materialized 与 collection_info；空拉取返回 Repair 让上游修位点；有 backfill 返回 RequireFunctionBackfill 让附加函数补算。查询侧靠 pulled_log_offset 判断看到多新的数据。"}
+];
+var cur=0;
+function render(){
+ var html='<div style="display:grid;grid-template-columns:170px 1fr;gap:4px 8px;font-size:10.5px">';
+ LANES.forEach(function(l){
+  html+='<div style="color:#3c5250;padding-top:6px">'+l.n+"</div>";
+  html+='<div style="position:relative;height:24px;border-left:1px solid #d9e3e0">';
+  l.bars.forEach(function(b){var left=b.s/6*100,width=(b.e-b.s)/6*100;html+='<div class="bar" style="left:'+left+'%;width:'+width+'%;background:'+b.c+';position:absolute;top:3px;height:18px;border-radius:3px;color:#fff;font-size:9px;text-align:center;line-height:18px">'+b.t+"</div>";});
+  html+="</div>";
+ });
+ html+="</div>";
+ document.getElementById("gantt").innerHTML=html;
+ var e=EVENTS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+e.t+'</div><div class="body">'+e.why+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=EVENTS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===EVENTS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<EVENTS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,events:EVENTS,set:function(i){cur=Math.max(0,Math.min(EVENTS.length-1,i));render();},get:function(){return cur;}};
+
+</script>
+</body>
+</html>

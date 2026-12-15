@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>拉取范围规模对比</title>
+<!-- viz: project=chroma feature=log-fetch-orchestrator
+     source: rust/worker/src/execution/orchestration/log_fetch_orchestrator.rs#FetchLogOperator
+     source: rust/worker/src/execution/orchestration/compact.rs#max_compaction_size
+     source: rust/worker/src/execution/orchestration/compact.rs#fetch_log_concurrency
+     kind: space-scale
+     steps: 1 -->
+<style>
+
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --accent:#176b55;--accent-soft:#c3e3d6;--cand:#fdf3e7;--cand-line:#d9b98a;
+        --hot:#d0604f;--skip:#eef1f0;--col1:#2f6f8f;--col2:#8a6d3b;--col3:#6b5ca1;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left;vertical-align:top}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.dim td{color:#9aa8a5}
+  tr.now td{font-weight:700;background:#fdf8f2}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.done{background:var(--accent-soft);color:#14513f}
+  .tag.pending{background:var(--cand);color:#7a5a2a}
+  .tag.skip{background:var(--skip);color:#8a9a98}
+  .tag.hot{background:#f7d9d2;color:#8a3b2a}
+  .card{border:1px solid var(--line);border-radius:7px;background:var(--paper);padding:10px 12px;margin-top:10px}
+  .card .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .card .body{font-size:11.5px;line-height:1.7}
+  .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+       background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .bar{height:18px;border-radius:3px;background:var(--accent);display:inline-block;vertical-align:middle}
+  .bar.alt{background:#d9b98a}
+  .bar.third{background:var(--col3)}
+  .cellfield{border:1px solid #b8ccc6;background:var(--accent-soft);border-radius:5px;padding:7px 9px;cursor:default}
+  .cellfield:hover{outline:2px solid #3ba17f}
+  .cellfield .n{font-weight:600;font-size:11px}
+  .cellfield .t{font-size:10px;color:#5d716e}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>拉取范围在不同规模下的字节与条目</h2>
+<div class="sub">同一个 max_compaction_size 上限，在三种日志增量规模下表现不同。点柱看公式里各参数怎么决定「一次拉多少、占多少带宽」。</div>
+<div id="scale"></div>
+<div class="card" id="detail"><span class="title">选一组</span></div>
+<div class="note"><b>说明</b>：条目数按源码参数推导的示意值（上限、批大小、并发），字节按每条日志平均 512B 估算；真实值依文档与向量维度而变。</div>
+<script>
+var ROWS=[
+ {label:"小增量 200 条",n:200,bytes:200*512,formula:"未达上限 1000，全拉；批大小 1 → 200 个 range，并发 10",why:"start=位点+1，scout 上界仅 200 条；maximum_fetch_count=1000 不生效。Semaphore(10) 让 10 个 read 在飞，其余排队。"},
+ {label:"中增量 800 条",n:800,bytes:800*512,formula:"未达上限；800 个 range，分 80 波并发",why:"日志增量接近上限，拉取窗口几乎占满；partition 再按 max_partition_size 切给物化任务。"},
+ {label:"大增量 5000 条",n:1000,bytes:1000*512,formula:"封顶 1000（maximum_fetch_count），只拉前 1000 条",why:"limit=min(scout上界, start+1000)，超出部分留给下一轮 compaction；查询时效性取决于拉到哪个位点，不是段更新。"}
+];
+var html='<table><thead><tr><th>规模</th><th>条目/字节</th><th>相对占比</th></tr></thead><tbody>';
+ROWS.forEach(function(r,i){var pct=r.bytes/(1000*512)*100;html+='<tr class="row" data-i="'+i+'" style="cursor:pointer"><td>'+r.label+'</td><td>'+r.n+" 条 / "+(r.bytes/1024).toFixed(0)+' KB</td><td><span class="bar" style="width:'+pct+'%"></span></td></tr>';});
+html+="</tbody></table>";
+document.getElementById("scale").innerHTML=html;
+function show(r){document.getElementById("detail").innerHTML='<div class="title">'+r.label+"</div><div class=\"body\">"+r.why+"</div><div class=\"sym\">"+r.formula+"</div>";}
+Array.prototype.forEach.call(document.querySelectorAll(".row"),function(el){el.addEventListener("click",function(){show(ROWS[+el.dataset.i]);});});
+show(ROWS[0]);
+window.__viz={rows:ROWS,select:function(i){show(ROWS[i]);}};
+
+</script>
+</body>
+</html>

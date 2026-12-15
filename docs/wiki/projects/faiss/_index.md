@@ -136,6 +136,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f45-mmap-zero-copy.md`](f45-mmap-zero-copy.md) —— mmap 零拷贝加载：MappedFileIOReader 准读、MaybeOwnedVector 视图替换、缺页按需调页与页缓存共享
 
+- **v2 新增**：[`f46-clone-index.md`](f46-clone-index.md) —— clone_index 深拷贝：TRYCLONE 动态类型分派、内层件递归重建、所有权标志与 aq 别名修复
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>原索引与克隆体的独立结构</title>
+<!-- viz: project=faiss feature=clone-index
+     source: faiss/clone_index.cpp#clone_Index
+     kind: graph-relate -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --own:#cfe8de;--clone:#dbe7f5;--data:#8fc9b6;--hot:#f3b8ac;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:flex;gap:14px}
+  .tree{flex:1;border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:270px}
+  .tree.orig{background:var(--own)}
+  .tree.copy{background:var(--clone)}
+  .tree h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .node{border:1px solid #b8ccc6;border-radius:6px;background:#fff;
+        padding:6px 9px;margin:5px 0;font-size:11px}
+  .node .nm{font-weight:700;color:#1c4c43}
+  .node .dt{font-size:10px;color:#6a7f7b;font-family:Consolas,monospace}
+  .node.child{margin-left:20px;border-left:3px solid var(--data)}
+  .node.hot{border-color:#d0604f;background:#fff5f2}
+  .legend{margin-top:10px;font-size:10.5px;color:var(--muted)}
+  .legend b{color:#1c4c43}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>原索引与克隆体：两棵互不共享的结构树</h2>
+<div class="sub">点「下一步」看克隆过程中哪一处指针被重建。橙框突出这一步动了的节点。</div>
+
+<div class="cols">
+  <div class="tree orig">
+    <h3>原索引 orig（IndexIVFPQ）</h3>
+    <div class="node"><span class="nm">quantizer</span> <span class="dt">IndexFlatL2 @A</span></div>
+    <div class="node"><span class="nm">invlists</span> <span class="dt">ArrayInvertedLists @IA</span></div>
+    <div class="node child"><span class="dt">ids[] / codes[] 数组</span></div>
+  </div>
+  <div class="tree copy" id="copy">
+    <h3>clone（clone_index 产出）</h3>
+    <div id="copyNodes"></div>
+  </div>
+</div>
+
+<div class="legend">浅拷贝（<b>new IndexIVFPQ(*orig)</b>）只会把 @A / @IA 两个指针值复制过去，两棵树共享同一份数组；<b>clone_index</b> 则为每个指针节点分配新对象。</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS = [
+  { title:"① 外壳：dynamic_cast 识别后用拷贝构造",
+    body:"Cloner::clone_Index 的 TRYCLONE 链认出 IndexIVFPQ，new IndexIVFPQ(*orig) 得到外壳。此刻 quantizer/invlists 仍是原指针——还不能算深拷贝。",
+    nm:"外壳 IndexIVFPQ（指针未重建）", dt:"quantizer → @A, invlists → @IA", hot:-1,
+    body2:"" },
+  { title:"② 倒排表：clone_InvertedLists 分配 IB",
+    body:"ArrayInvertedLists 走拷贝构造得到新对象 IB，ids/codes 数组被完整复制；res->invlists = IB 并置 own_invlists = true。",
+    nm:"invlists 重建", dt:"ArrayInvertedLists @IB（独立数组）", hot:1 },
+  { title:"③ 量化器：递归 clone_Index 分配 B",
+    body:"res->quantizer = clone_Index(ivf->quantizer) 递归拷出 IndexFlatL2 @B；置 own_fields = true，clone 从此负责释放它。",
+    nm:"quantizer 重建", dt:"IndexFlatL2 @B（独立）", hot:0 },
+  { title:"④ 所有权与别名收尾",
+    body:"own_fields / own_invlists 均为 true；若对象是加性量化器，reset_AdditiveQuantizerIndex 再把 aq 指向 clone 内部的量化器，修复对象内别名。",
+    nm:"完整独立结构", dt:"own_fields=true, own_invlists=true", hot:-1 }
+];
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  var rows = [
+    '<div class="node' + (s.hot === 0 ? ' hot' : '') + '"><span class="nm">quantizer</span> <span class="dt">' +
+      (cur >= 2 ? 'IndexFlatL2 @B（独立）' : 'IndexFlatL2 @A（共享）') + '</span></div>',
+    '<div class="node' + (s.hot === 1 ? ' hot' : '') + '"><span class="nm">invlists</span> <span class="dt">' +
+      (cur >= 1 ? 'ArrayInvertedLists @IB（独立）' : 'ArrayInvertedLists @IA（共享）') + '</span></div>',
+    '<div class="node child"><span class="dt">' +
+      (cur >= 1 ? 'ids[] / codes[] 副本' : 'ids[] / codes[] @IA') + '</span></div>'
+  ];
+  document.getElementById("copyNodes").innerHTML = rows.join("");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps:STEPS, set:function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get:function () { return cur; } };
+</script>
+</body>
+</html>
