@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Mix 归并推进步骤</title>
+<!-- viz: project=milvus feature=mix-segment-merge
+     source: internal/datanode/compactor/mix_compactor.go#mergeSplit
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}.panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:62px;height:46px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e}
+  .slot .id{font-size:10.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}.slot.empty{background:var(--empty);color:#c0ccc9}.slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}.slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Mix 逐段归并推进步骤</h2>
+<div class="sub">从压力触发到写出新段；每步推进一段归并状态，输出段写满即自动切段。</div>
+<div class="panel"><div class="hd"><b>处理流水线</b><span>mix_compactor.go · Compact</span></div><div class="slots" id="pipe"></div><div class="meter" id="pipeMeter"></div></div>
+<div class="panel"><div class="hd"><b>输入段 → 输出段</b><span>S1/S2/S3 → O1/O2</span></div><div class="slots" id="segs"></div><div class="meter" id="segMeter"></div></div>
+<div class="explain"><div class="title" id="ttl">第 0 步 · 待开始</div><div class="body" id="body">点击「下一步」观察归并如何推进。</div><div class="sym" id="sym">mixCompactionTask</div></div>
+<div class="controls"><button id="prev">上一步</button><button class="primary" id="next">下一步</button><button id="reset">重置</button><span class="stepno">步 <b id="no">0</b> / 8</span></div>
+<div class="note"><b>要点：</b>输出段数由目标大小与行数上限决定，不由输入段数决定；归并同时用 EntityFilter 把删除与过期行物理化。</div>
+<script>
+(function(){
+var steps=[
+ {t:"触发入队",d:"HasTooManyDeletions(S2)=true（删除占比越线），段大小视图变化生成 MixCompactionPlan，预分配段与 log ID。",s:"HasTooManyDeletions",pipe:[1,0,0,0,0,0,0,0],segs:[0,0,0,0,0],seg:"S1 S2 S3 待归并"},
+ {t:"任务构造",d:"NewMixCompactionTask 建 cancel ctx，currentTime=time.Now() 固定 TTL 判定基准。",s:"NewMixCompactionTask",pipe:[2,1,0,0,0,0,0,0],segs:[0,0,0,0,0],seg:"currentTime=t0"},
+ {t:"preCompact",d:"校验段非空与 MaxSize 非 0；累加 maxRows=125 万、currSize，估算输出段数=2。",s:"preCompact",pipe:[2,2,1,0,0,0,0,0],segs:[0,0,0,0,0],seg:"estimatedOutput=2"},
+ {t:"解压与选路",d:"DecompressCompactionBinlogs 解压输入 binlog；CanMergeSort=false（输入非全排序）→ 走 mergeSplit。",s:"CanMergeSort",pipe:[2,2,2,1,0,0,0,0],segs:[1,1,1,0,0],seg:"路径：mergeSplit"},
+ {t:"建 reader/filter",d:"每段一个 record reader + materializer；ComposeDeleteFromDeltalogs + NewEntityFilter 构造行级过滤器。",s:"NewEntityFilter",pipe:[2,2,2,2,1,0,0,0],segs:[1,1,1,0,0],seg:"S2 删除表 3 万"},
+ {t:"逐行过滤",d:"readSegment 逐行 Filtered(pk,ts,expireTs)：S2 跳 3 万删除、S1 跳 1 万过期，存活区间收进 RecordBuilder。",s:"Filtered",pipe:[2,2,2,2,2,1,0,0],segs:[2,2,2,0,0],seg:"存活 121 万行"},
+ {t:"覆盖时间戳写出",d:"overwriteRecordTimestamps 用段 commitTs 覆盖行时间戳，mWriter.Write 写出；输出段时间戳保持单调。",s:"overwriteRecordTimestamps",pipe:[2,2,2,2,2,2,1,0],segs:[2,2,2,1,0],seg:"O1 写入中"},
+ {t:"切段与回报",d:"O1 满 1MB → rotateWriter 切 O2；closeWriter 收集 binlog/stats/manifest，CompactionPlanResult 回报 DataCoord。",s:"rotateWriter / closeWriter",pipe:[2,2,2,2,2,2,2,1],segs:[3,3,3,3,3],seg:"O1+O2 · 旧段回收"}
+];
+var labels=["触发","构造","估算","选路","Reader","过滤","写出","切段"];
+var cur=0,pipe=document.getElementById('pipe'),segs=document.getElementById('segs');
+var cls=["empty","used","pick","hot"];
+function draw(){pipe.innerHTML='';labels.forEach(function(l,i){var d=document.createElement('div');d.className='slot '+cls[steps[cur].pipe[i]];d.innerHTML='<span class="id">'+l+'</span><span>'+steps[cur].pipe[i]+'</span>';pipe.appendChild(d);});
+["S1","S2","S3","O1","O2"].forEach(function(l,i){var d=document.createElement('div');d.className='slot '+cls[steps[cur].segs[i]];d.innerHTML='<span class="id">'+l+'</span>';segs.appendChild(d);});
+document.getElementById('pipeMeter').textContent='pipeline stage '+(cur+1)+'/8';document.getElementById('segMeter').textContent=steps[cur].seg;
+document.getElementById('ttl').textContent='第 '+cur+' 步 · '+steps[cur].t;document.getElementById('body').textContent=steps[cur].d;document.getElementById('sym').textContent=steps[cur].s;document.getElementById('no').textContent=cur;
+document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===steps.length-1;}
+document.getElementById('next').onclick=function(){if(cur<steps.length-1){cur++;draw();}};document.getElementById('prev').onclick=function(){if(cur>0){cur--;draw();}};document.getElementById('reset').onclick=function(){cur=0;draw();};
+window.__viz={kind:'step-machine',steps:steps.length,current:cur,go:function(n){cur=Math.max(0,Math.min(steps.length-1,n));draw();}};draw();})();
+</script>
+</body>
+</html>
