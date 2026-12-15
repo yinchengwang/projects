@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>工作点入账判定流程</title>
+<!-- viz: project=faiss feature=auto-tune
+     source: faiss/AutoTune.cpp#OperatingPoints::add
+     kind: flow-chart -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .box{fill:var(--paper);stroke:var(--line);stroke-width:1.4}.box.hot{fill:#fdf2ee;stroke:var(--hot);stroke-width:2}
+  .diamond{fill:#f7faf9;stroke:#8aa8a2;stroke-width:1.4}.diamond.hot{fill:#fdf2ee;stroke:var(--hot);stroke-width:2}
+  .lab{font-size:11px;fill:#173d37;font-weight:600;pointer-events:none}.lab.sm{font-size:9.5px;font-weight:400;fill:#5d716e}
+  .edge{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#ar)}.edge.hot{stroke:var(--hot);stroke-width:2}
+  .edgelab{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>OperatingPoints::add 的判定分叉</h2>
+<div class="sub">高亮的是当前讲解的分支。前沿按 perf 升序、t 严格升序；被支配的点进不了 optimal_pts。</div>
+<svg id="flow" viewBox="0 0 720 420">
+  <defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow");
+function el(t,a,txt){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(txt!=null)e.textContent=txt;return e}
+var NODES=[
+ {id:"start",x:292,y:14,w:136,h:34,label:"新点 (perf, t)"},
+ {id:"zero",x:292,y:78,w:136,h:34,label:"perf == 0 ?",diamond:true},
+ {id:"reject",x:560,y:78,w:130,h:34,label:"拒收：什么都不做更快"},
+ {id:"higher",x:292,y:150,w:136,h:34,label:"perf > 末点 ?",diamond:true},
+ {id:"append",x:560,y:150,w:130,h:34,label:"无条件追加"},
+ {id:"equal",x:292,y:222,w:136,h:34,label:"perf == 末点 ?",diamond:true},
+ {id:"replace",x:560,y:222,w:130,h:34,label:"t 更小 → 替换末点"},
+ {id:"scan",x:292,y:294,w:136,h:34,label:"找首个 perf≥本点"},
+ {id:"insert",x:560,y:294,w:130,h:34,label:"t 更小 → 插入 / 替换"}
+];
+var EDGES=[
+ {from:"start",to:"zero",label:""},{from:"zero",to:"reject",label:"是"},
+ {from:"zero",to:"higher",label:"否"},{from:"higher",to:"append",label:"是"},
+ {from:"higher",to:"equal",label:"否"},{from:"equal",to:"replace",label:"是 且 t 更小"},
+ {from:"equal",to:"scan",label:"否"},{from:"scan",to:"insert",label:"t 更小"}
+];
+var STEPS=[
+ {nodes:["start"],edges:[0],title:"入口：一个试跑点入账",body:"每次试跑结束得到一个 (perf, t, key, cno)，先送进 OperatingPoints::add 做 Pareto 判定。",sym:"ops->add(perf, t, key, cno)"},
+ {nodes:["zero","reject"],edges:[1],title:"第一刀：perf=0 直接拒收",body:"「什么都不做」已经是 0 分 0 耗时，没有比它更快又同分的点，所以 perf=0 的点一律不入前沿。",sym:"if (perf == 0) return false"},
+ {nodes:["higher","append"],edges:[2,3],title:"比当前最高分还高：无条件收",body:"perf 大于 optimal_pts 末点时，它天然不被任何点支配，直接 push_back。",sym:"if (perf > a.back().perf) a.push_back(op)"},
+ {nodes:["equal","replace"],edges:[4,5],title:"同分时只留更快的",body:"perf 等于末点且 t 更小则替换末点；同分但更慢则拒收。",sym:"if (t < a.back().t) a.back() = op"},
+ {nodes:["scan","insert"],edges:[6,7],title:"其余情况线性扫描前沿",body:"找第一个 perf≥本点的位置 i，只有 t 更小才插入（同 perf 替换）；插入后倒序清掉被支配点。",sym:"if (t < a[i].t) a.insert(begin()+i, op)"}
+];
+var cur=0;
+function render(){var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+ var s=STEPS[cur];
+ NODES.forEach(function(n){var hot=s.nodes.indexOf(n.id)>=0;var g=el("g",{});
+  if(n.diamond){g.appendChild(el("polygon",{points:(n.x+n.w/2)+","+n.y+" "+(n.x+n.w)+","+(n.y+n.h/2)+" "+(n.x+n.w/2)+","+(n.y+n.h)+" "+n.x+","+(n.y+n.h/2),"class":"diamond"+(hot?" hot":"")}))}
+  else{g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":"box"+(hot?" hot":"")}))}
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle","class":"lab sm"},n.label));svg.appendChild(g)});
+ EDGES.forEach(function(e,i){var a=NODES.filter(function(n){return n.id===e.from})[0],b=NODES.filter(function(n){return n.id===e.to})[0];
+  var x1=a.x+a.w/2,y1=a.y+a.h/2,x2=b.x+b.w/2,y2=b.y+b.h/2;
+  svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":"edge"+(s.edges.indexOf(i)>=0?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:(x1+x2)/2+4,y:(y1+y2)/2-3,"class":"edgelab"},e.label))});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

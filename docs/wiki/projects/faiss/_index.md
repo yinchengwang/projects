@@ -140,6 +140,10 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f47-index-shards.md`](f47-index-shards.md) —— IndexShards 多线程分片：一线程一片、本地 Top-k 与归并堆、ID 平移与异常聚合
 
+- **v2 新增**：[`f48-index-replicas.md`](f48-index-replicas.md) —— 副本广播：完整数据复制、查询切片分派与写入广播的写放大代价
+
+- **v2 新增**：[`f49-auto-tune.md`](f49-auto-tune.md) —— 参数空间自动调优：组合编号、Recall 准则、Pareto 工作点与 bounds 剪枝
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>explore 试跑推进</title>
+<!-- viz: project=faiss feature=auto-tune
+     source: faiss/AutoTune.cpp#explore
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .track{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+  .node{flex:1;min-width:120px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px;min-height:74px;cursor:pointer;transition:border-color .15s,background .15s}
+  .node .n{font-size:10px;color:#9aa8a5;font-family:Consolas,monospace}
+  .node .t{font-size:11.5px;font-weight:700;color:#173d37;margin-top:2px}
+  .node .d{font-size:10px;color:#5d716e;margin-top:3px}
+  .node.active{border-color:var(--hot);background:#fdf2ee}.node.done{border-color:#a9cfc2}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>explore 的一次试跑推进</h2>
+<div class="sub">点任意阶段查看细节；下一步按真实调用顺序推进。剪枝那一步可能直接跳过搜索。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {t:"设定参数空间",d:"initialize 列出每种参数的候选值",title:"先有组合空间",body:"ParameterSpace 持有若干 ParameterRange；每维候选值按从便宜到贵排序，这是后面 bounds 剪枝的前提。",sym:"pspace.initialize(index)"},
+ {t:"生成采样排列",d:"最便宜/最贵固定，其余 rand_perm 种子 1234",title:"生成可复现的采样顺序",body:"perm[0]=0、perm[1]=n_comb-1 必试；中间用固定种子打乱。n_experiments=0 时退化为全枚举。",sym:"rand_perm(&perm[2], n_comb - 2, 1234)"},
+ {t:"算上下界",d:"遍历已试点更新 perf 上界与 t 下界",title:"用偏序给当前组算界",body:"combination_ge 逐维比较预算：预算更高 → 耗时下界抬升；预算更低 → 召回上界压低。",sym:"update_bounds(cno, op, &upper, &lower)"},
+ {t:"决定跳过",d:"t_for_perf(上界) <= 下界则跳过",title:"剪枝：不划算就不跑",body:"若达到召回上界的最快时间都不超过当前组的耗时下界，这组不可能进前沿，直接 continue。",sym:"if (best_t <= lower_bound_t) continue"},
+ {t:"设参并搜索",d:"set_index_parameters 后 search 计时",title:"真正跑一次搜索",body:"按 batchsize 切查询，必要时 OpenMP 并行批次；min_test_duration>0 时重复跑到够时长再取平均。",sym:"index->search(nq, xq, nnn, D, I)"},
+ {t:"评估并入账",d:"crit.evaluate 打分，ops.add 筛 Pareto",title:"打分并加入工作点账本",body:"perf=t 二元组送进 OperatingPoints：perf=0 拒收、被支配淘汰，其余插入前沿并清理。",sym:"ops->add(perf, t, key, cno)"}
+];
+var cur=0,track=document.getElementById("track");
+STEPS.forEach(function(s,i){var d=document.createElement("div");d.className="node";d.dataset.i=i;d.innerHTML='<div class="n">step '+(i+1)+'</div><div class="t">'+s.t+'</div><div class="d">'+s.d+"</div>";
+ d.addEventListener("click",function(){cur=i;render()});track.appendChild(d)});
+function render(){Array.prototype.forEach.call(track.children,function(el,i){el.className="node"+(i===cur?" active":(i<cur?" done":""))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
