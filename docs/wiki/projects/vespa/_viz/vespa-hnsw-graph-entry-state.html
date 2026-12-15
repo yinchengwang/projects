@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HnswGraph 入口状态</title>
+<!-- viz: project=vespa feature=hnsw-graph-levels-links
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_graph.h#entry_nodeid_and_level
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_graph.cpp#set_entry_node
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#173033;--muted:#6d8284;--line:#dbe8e5;--bg:#fff;--paper:#f6faf8;
+    --slot:#eef4f2;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .bits{display:flex;gap:3px;flex-wrap:wrap}
+  .bit{width:58px;height:42px;border:1px solid #c9dcd6;border-radius:5px;background:var(--slot);
+       display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+       font-family:Consolas,monospace;color:#5d716e;position:relative;cursor:pointer}
+  .bit .v{font-size:11.5px;font-weight:700;color:#14513f}
+  .bit.hi{background:#d8ecdf} .bit.lo{background:#fdf3e7}
+  .bit.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .count{display:flex;gap:4px;align-items:center}
+  .num{font:700 22px/1 Consolas,monospace;color:var(--accent)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>入口原子量与活跃节点数</h2>
+<div class="sub">高 32 位是 level、低 32 位是 nodeid，一次 release store 写进 64 位原子量；活跃节点数是另一个 relaxed 计数。点格子看四步。</div>
+
+<div class="panel">
+  <div class="hd"><b>entry_nodeid_and_level</b><span>std::atomic&lt;uint64_t&gt; · 一次 acquire 读拿到配对值</span></div>
+  <div class="bits" id="bits">
+    <div class="bit hi" data-i="0"><span>高 32</span><span class="v" id="hi">level=-1</span></div>
+    <div class="bit lo" data-i="1"><span>低 32</span><span class="v" id="lo">nodeid=0</span></div>
+    <div class="bit" data-i="2"><span>refs</span><span class="v" id="rf">无效</span></div>
+  </div>
+  <div class="meter" id="meter">快照：0 / -1 / 无效 → get_entry_node() 返回空入口</div>
+</div>
+<div class="panel">
+  <div class="hd"><b>active_nodes</b><span>std::atomic&lt;uint32_t&gt; · relaxed · 两阶段门槛用</span></div>
+  <div class="count"><span class="num" id="cnt">0</span><span>nodes_size=1（占位节点 0 从不使用）</span></div>
+</div>
+
+<div class="explain" id="explain"><div class="title">第 1 步：空图</div><div class="body">构造期设入口为 nodeid 0 / level -1 / 无效引用，活跃数 0。遍历一进来就知道图上还没有起点。</div></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <span class="stepno">步 <b id="stepno">1</b>/4</span>
+</div>
+<div class="note">get_entry_node() 连续两次 get_entry_atomic() 值相同、且三层引用都有效才返回快照；否则循环重试。写端只做一次 release store，不需要锁。</div>
+
+<script>
+var STEPS = [
+  {hi:'level=-1', lo:'nodeid=0', rf:'无效', cnt:0, meter:'快照：0 / -1 / 无效 → get_entry_node() 返回空入口',
+   t:'第 1 步：空图的无效入口', b:'默认 EntryNode 是 nodeid=0、level=-1、无效 levels_ref。构造函数先 nodes.ensure_size(1) 占位节点 0，再 set_entry_node(空入口)。', sym:'EntryNode()'},
+  {hi:'level=2', lo:'nodeid=7', rf:'0x2a 有效', cnt:1, meter:'快照：7 / 2 / 有效 → 从 nodeid 7 第 2 层开始下降',
+   t:'第 2 步：第一个节点成为入口', b:'internal_complete_add_node 发现 num_levels-1 超过当前入口层，调 set_entry_node 把 level 左移 32 位按位或 nodeid，一次 release store 写入。', sym:'set_entry_node(EntryNode)'},
+  {hi:'level=2', lo:'nodeid=7', rf:'0x2a 有效', cnt:5, meter:'活跃数涨到 5，但入口没变 → 插入不改入口层数',
+   t:'第 3 步：普通插入只动活跃数', b:'make_node 在 levels_ref 有效时把 active_nodes 加一。入口只在更高层节点出现时才换；活跃数与入口是两个独立状态量。', sym:'set_active_nodes(get_active_nodes()+1)'},
+  {hi:'level=3', lo:'nodeid=19', rf:'0x51 有效', cnt:6, meter:'快照：19 / 3 / 有效 → 入口切换到更高层节点',
+   t:'第 4 步：更高层节点入场', b:'nodeid 19 有 4 层，num_levels-1=3 大于原入口层 2，原子量被整体替换。读线程若读到半更新快照，两次 get_entry_atomic() 不相等，循环重试。', sym:'entry_nodeid_and_level.store(value, release)'}
+];
+var step = 0;
+function render() {
+  var s = STEPS[step];
+  document.getElementById('hi').textContent = s.hi;
+  document.getElementById('lo').textContent = s.lo;
+  document.getElementById('rf').textContent = s.rf;
+  document.getElementById('cnt').textContent = s.cnt;
+  document.getElementById('meter').textContent = s.meter;
+  document.getElementById('explain').innerHTML =
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('stepno').textContent = (step+1);
+  document.querySelectorAll('.bit').forEach(function(e,i){ e.classList.toggle('hot', i===step%3); });
+}
+document.querySelectorAll('.bit').forEach(function(e){
+  e.addEventListener('click', function(){ step = parseInt(e.dataset.i,10); render(); });
+});
+document.getElementById('prev').addEventListener('click', function(){ step=(step+3)%4; render(); });
+document.getElementById('next').addEventListener('click', function(){ step=(step+1)%4; render(); });
+render();
+window.__viz = {kind:'collection-state', steps:STEPS, step:step};
+</script>
+</body>
+</html>

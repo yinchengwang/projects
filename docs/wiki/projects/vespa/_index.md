@@ -92,6 +92,10 @@ Vespa 是大规模实时搜索与向量检索平台：把文档建模、查询�
 
 - **v2 新增**：[`f25-hnsw-single-multi.md`](f25-hnsw-single-multi.md) —— HnswIndex 双型：SINGLE 恒等映射一文档一节点、MULTI 受管映射一文档多节点，共用同一套图算法
 
+- **v2 新增**：[`f26-hnsw-graph-levels-links.md`](f26-hnsw-graph-levels-links.md) —— HnswGraph 的层数组与邻接链表双存储、缓冲分段与入口原子量
+
+- **v2 新增**：[`f27-hnsw-index-config.md`](f27-hnsw-index-config.md) —— HnswIndexConfig 五字段的定义、工厂装配与两阶段门槛分叉
+
 ## 关键取舍
 
 **Vespa 最重要的取舍是「规划与执行分层」。** `Blueprint` 把代价决策放在昂贵迭代器创建之前；`RankProgram` 把依赖图编译成惰性程序；`TensorFunction` 把 AST 编译成指令——**三层都遵循「先规划、后执行」**。

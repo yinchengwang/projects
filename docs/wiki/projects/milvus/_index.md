@@ -103,6 +103,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f22-fielddata-column-encoding.md`](f22-fielddata-column-encoding.md) —— FieldData 列编码：类型决定 Arrow 布局、定长紧排、变长偏移与 nullable 向量紧凑字节
 
+- **v2 新增**：[`f27-l0-delete-merge.md`](f27-l0-delete-merge.md) —— L0 快速合并：Bloom Filter 把删除标记拆分回目标段并写回 deltalog
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

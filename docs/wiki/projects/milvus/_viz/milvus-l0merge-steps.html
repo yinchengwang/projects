@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>L0 删除合并推进步骤</title>
+<!-- viz: project=milvus feature=l0-delete-merge
+     source: internal/datanode/compactor/l0_compactor.go#Compact
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;--hot:#d0604f;--empty:#f8faf9}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:62px;height:46px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:10.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>L0 删除合并推进步骤</h2>
+<div class="sub">从读删除到写回目标段；每步只推进一段状态，全程不改写字段数据文件。</div>
+
+<div class="panel">
+  <div class="hd"><b>处理流水线</b><span>l0_compactor.go · Compact → process</span></div>
+  <div class="slots" id="pipe"></div>
+  <div class="meter" id="pipeMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>目标段侧 deltalog</b><span>segmentID → 删除条数</span></div>
+  <div class="slots" id="segs"></div>
+  <div class="meter" id="segMeter"></div>
+</div>
+
+<div class="explain">
+  <div class="title" id="ttl">第 0 步 · 待开始</div>
+  <div class="body" id="body">点击「下一步」推进任务，观察删除如何被拆分回各目标段。</div>
+  <div class="sym" id="sym">LevelZeroCompactionTask</div>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button>
+  <button class="primary" id="next">下一步</button>
+  <button id="reset">重置</button>
+  <span class="stepno">步 <b id="no">0</b> / 8</span>
+</div>
+<div class="note"><b>要点：</b>L0 只做删除侧瘦身。sealed 段的字段 binlog 始终不变，产出只有 deltalog 路径；无命中段追加空结果以推进回放游标。</div>
+
+<script>
+(function(){
+  var steps=[
+    {t:"任务构造",d:"NewLevelZeroCompactionTask 用预分配 log ID 建 LocalAllocator，context.WithCancel 绑定生命周期；done 通道与 Complete/Stop 配对。",s:"NewLevelZeroCompactionTask",pipe:[1,0,0,0,0,0,0,0],segs:[0,0,0],seg:"L0=3 · target=3"},
+    {t:"段分类",d:"Compact 用 lo.Filter 把 Plan 的 SegmentBinlogs 切成 l0Segments 与 targetSegments；目标段为空报内部协议错误。",s:"Compact / lo.Filter",pipe:[2,1,0,0,0,0,0,0],segs:[0,0,0],seg:"l0=3 · target=3"},
+    {t:"解压与内存估算",d:"DecompressCompactionBinlogsWithRootPath 解压 L0 binlog，累加每条 deltalog 的 MemorySize 得到 l0MemSize。",s:"DecompressCompactionBinlogsWithRootPath",pipe:[2,2,1,0,0,0,0,0],segs:[0,0,0],seg:"l0MemSize 累计中"},
+    {t:"内存门禁",d:"process 读空闲内存乘 L0BatchMemoryRatio 得 memLimit；l0MemSize 超限直接返回 ErrServiceMemoryLimitExceeded。",s:"process · GetFreeMemoryCount",pipe:[2,2,2,1,0,0,0,0],segs:[0,0,0],seg:"memLimit 通过"},
+    {t:"汇总删除对",d:"ComposeDeleteDataFromSegments 把 3 个 L0 段的删除聚合成一份 allDelete（3 万条）。",s:"ComposeDeleteDataFromSegments",pipe:[2,2,2,2,1,0,0,0],segs:[0,0,0],seg:"allDelta = 3 万条"},
+    {t:"分批加载 BF",d:"getMaxBatchSize 按内存算批宽；loadBF 并行解析目标段 manifest 主键 BloomFilterPaths，构造 BloomFilterSet。",s:"getMaxBatchSize / loadBF",pipe:[2,2,2,2,2,1,0,0],segs:[1,1,1],seg:"bfs: S1 S2 S3"},
+    {t:"并行筛选与拆分",d:"applyBFInParallel 按主键切片并行 BatchPkExist；splitAndWrite 按 startIdx+i 把命中删除还原成每段删除对。",s:"applyBFInParallel / splitAndWrite",pipe:[2,2,2,2,2,2,1,0],segs:[2,2,1],seg:"S1=2.8万 S2=200 S3=0"},
+    {t:"写回 deltalog",d:"NewDeltalogWriter + BuildDeleteRecord 为命中段各写一条 deltalog；S3 无命中追加空结果，推进其回放游标。",s:"NewDeltalogWriter",pipe:[2,2,2,2,2,2,2,1],segs:[3,3,2],seg:"S1/S2 新 deltalog · S3 空确认"}
+  ];
+  var labels=["构造","分类","解压","门禁","汇总","加载BF","筛选拆分","写回"];
+  var cur=0;
+  var pipe=document.getElementById("pipe"),segs=document.getElementById("segs");
+  var cls=["empty","used","pick","hot"];
+  function draw(){
+    pipe.innerHTML=""; labels.forEach(function(l,i){var d=document.createElement("div");d.className="slot "+cls[steps[cur].pipe[i]];d.innerHTML='<span class="id">'+l+'</span><span>'+steps[cur].pipe[i]+'</span>';pipe.appendChild(d);});
+    ["S1","S2","S3"].forEach(function(l,i){var d=document.createElement("div");d.className="slot "+cls[steps[cur].segs[i]];d.innerHTML='<span class="id">'+l+'</span><span>'+(steps[cur].segs[i]===3?"written":steps[cur].segs[i]===2?"hit":steps[cur].segs[i]===1?"bf":"")+'</span>';segs.appendChild(d);});
+    document.getElementById("pipeMeter").textContent="pipeline stage "+(cur+1)+"/8";
+    document.getElementById("segMeter").textContent=steps[cur].seg;
+    document.getElementById("ttl").textContent="第 "+cur+" 步 · "+steps[cur].t;
+    document.getElementById("body").textContent=steps[cur].d;
+    document.getElementById("sym").textContent=steps[cur].s;
+    document.getElementById("no").textContent=cur;
+    document.getElementById("prev").disabled=cur===0;
+    document.getElementById("next").disabled=cur===steps.length-1;
+  }
+  document.getElementById("next").onclick=function(){if(cur<steps.length-1){cur++;draw();}};
+  document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw();}};
+  document.getElementById("reset").onclick=function(){cur=0;draw();};
+  window.__viz={kind:"step-machine",steps:steps.length,current:cur,go:function(n){cur=Math.max(0,Math.min(steps.length-1,n));draw();}};
+  draw();
+})();
+</script>
+</body>
+</html>

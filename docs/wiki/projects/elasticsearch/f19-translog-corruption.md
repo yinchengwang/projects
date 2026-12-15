@@ -65,6 +65,8 @@ Translog 损坏处理是在恢复读取的每一层（文件头、检查点、�
 
 ## 数据结构长什么样
 
+损坏处理涉及的数据结构不是新类型，而是既有格式里那些"能被校验的字段"与"表达后果的状态字段"。理解它们，才能知道每一道校验在证明什么、失败后上层拿到什么。这一节把异常消息、文件头、检查点、记录与恢复兜底状态逐一摊开。
+
 ### 异常携带的上下文
 
 `TranslogCorruptedException` 的 `source` 通常是文件路径，`details` 是具体原因。各类损坏的 details 都不一样："translog header corrupted"、"UUID length can't be larger than the translog"、"UUID length must be positive"、"translog header truncated"、"expected shard UUID ... but got: ... this translog file belongs to a different translog"、"operation size is corrupted must be [0..maxSize]"、"records's term is newer than translog header term"、"translog truncated"、"translog file doesn't exist with generation ... translog ids must be consecutive"。这些细节直接写进异常消息，运维从日志就能定位是哪种损坏，不必源码级调试。

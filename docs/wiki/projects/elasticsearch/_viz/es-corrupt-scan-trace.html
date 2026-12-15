@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>校验器逐条扫描记录的轨迹</title>
+<!-- viz: project=elasticsearch feature=translog-corruption
+     source: server/src/main/java/org/elasticsearch/index/translog/TranslogSnapshot.java#nextOperation
+     kind: trace-path
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;
+    --skip:#eef1f0;--hot:#d0604f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.ok{background:var(--vis);color:#14513f}
+  .tag.check{background:var(--cand);color:#7a5a2a}
+  .tag.fail{background:var(--hot);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>校验器逐条扫描记录的轨迹</h2>
+<div class="sub">恢复时 TranslogSnapshot 逐条读记录：每一步做什么校验、读到哪条、哪一步判损坏——把一次真实扫描摊开。</div>
+<table>
+  <thead><tr><th>序号</th><th>位置 offset</th><th class="num">size</th><th>动作</th><th>说明</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>每行是一次真实读取判定</b>：长度越界、CRC 失败、term 越界、读到 EOF 都会抛损坏异常，扫描立即中断——没有"跳过这条继续"的默认路径。</div>
+<script>
+var ROWS=[
+  { hop:1, off:"header", size:"—", act:"check", tag:"check",
+    why:"TranslogHeader.read 先校验 magic/版本、UUID 长度、primary term，再 verifyChecksum；头坏在这里就中断。" },
+  { hop:2, off:"55", size:"48", act:"ok", tag:"ok",
+    why:"readSize 读出 48，maxSize 充足；checksummedStream 建 CRC 流，readRecord 解析第 1 条，term ≤ 文件头。" },
+  { hop:3, off:"107", size:"72", act:"ok", tag:"ok",
+    why:"第 2 条是 batch 记录，explode() 出多条操作放进 pendingExploded 队列，逐条 emit；每条都经过同样校验。" },
+  { hop:4, off:"183", size:"-12", act:"fail", tag:"fail",
+    why:"size 算出 -12（< 0），readSize 抛 'operation size is corrupted must be [0..maxSize]'，扫描中断。" },
+  { hop:5, off:"195", size:"40", act:"fail", tag:"fail",
+    why:"若长度合法但内容被截断，readBytes 遇 EOFException 抛 'translog truncated'；任何一条失败都冒泡为损坏异常。" }
+];
+var CUT=[1,2,3,4,5];
+var STEPS=[
+  { title:"① 先读文件头", body:"扫描前 TranslogHeader.read 已把文件头校验完：版本、UUID 长度、CRC、UUID 匹配。任何一步失败都不会进入逐条读取。", sym:"TranslogHeader.read(uuid, path, channel)", cut:1 },
+  { title:"② 第一条记录：长度与内容 CRC", body:"readSize 读 4 字节长度并加 4 得总长，校验在 [0..maxSize]；checksummedStream 建带 CRC 的流，readRecord 解析时验证 CRC 与 term。", sym:"readSize(buf, pos); checksummedStream(buf, pos, size, reuse)", cut:2 },
+  { title:"③ 批量记录：explode 后逐条校验", body:"IndexOperationBatch.TranslogRecord 会 explode() 成多条 Translog.Operation 放进 pendingExploded，后续 next() 逐条 emit——每条都独立经过校验。", sym:"batch.explode() → pendingExploded.addAll(...)", cut:3 },
+  { title:"④ 长度字段损坏：立即中断", body:"第 4 条读出 size=-12，readSize 抛 'operation size is corrupted'。扫描就此中断，不会尝试读下一条——猜不出这条记录到底多长。", sym:"if (size < 0 || size > maxSize) throw TranslogCorruptedException", cut:4 },
+  { title:"⑤ 内容截断：读到 EOF 也判损坏", body:"若长度合法但文件被截断，readBytes 遇 EOFException 抛 'translog truncated'。长度、CRC、term、EOF 四类校验任一失败都归到同一异常树。", sym:"catch (EOFException e) → TranslogCorruptedException(path, 'translog truncated')", cut:5 }
+];
+var cur=0;
+function render(){var s=STEPS[cur],cut=s.cut;
+  document.getElementById("rows").innerHTML=ROWS.slice(0,cut).map(function(r,i){
+    var cls=i===cut-1?"step-now":"step-done";
+    return '<tr class="'+cls+'">'+
+      "<td>"+r.hop+"</td><td class=\"num\">"+r.off+"</td><td class=\"num\">"+r.size+"</td>"+
+      '<td><span class="tag '+r.tag+'">'+r.act+"</span></td><td>"+r.why+"</td></tr>";
+  }).join("");
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

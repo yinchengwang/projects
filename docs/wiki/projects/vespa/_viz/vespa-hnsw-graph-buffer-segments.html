@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HnswGraph 缓冲分段</title>
+<!-- viz: project=vespa feature=hnsw-graph-levels-links
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_graph.h#LevelArrayEntryRefType
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_graph.h#LinkArrayEntryRefType
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#make_default_level_array_store_config
+     kind: array-segments
+     steps: 4 -->
+<style>
+  :root{--ink:#173033;--muted:#6d8284;--line:#dbe8e5;--bg:#fff;--paper:#f6faf8;
+    --lv0:#c3e3d6;--lv1:#a8d5c3;--lv2:#8cc7b0;--idx:#fdf3e7;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:34px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;
+        color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap;cursor:pointer}
+  .cell.lv0{background:var(--lv0)} .cell.lv1{background:var(--lv1)} .cell.lv2{background:var(--lv2)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:#f0f4f2;color:#b8c8c4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>两个 store 的分段布局</h2>
+<div class="sub">层数组短而多、邻居数组稍长：源码用不同的 EntryRef 位宽划分缓冲号与偏移位。点亮每一步看数组怎么落进缓冲。</div>
+
+<div class="row"><div class="lbl">LevelArrayStore · EntryRefT&lt;22&gt; · 10 位 buffer id → 1024 个缓冲</div>
+  <div class="strip" id="levels"></div></div>
+<div class="row"><div class="lbl">LinkArrayStore · EntryRefT&lt;20&gt; · 12 位 buffer id → 4096 个缓冲</div>
+  <div class="strip" id="links"></div></div>
+
+<div class="explain" id="explain"><div class="title">选一步开始</div><div class="body">两个 store 都由 optimizedConfigForHugePage 配置，都开 enable_free_lists(true)。</div></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <span class="stepno">步 <b id="stepno">1</b>/4</span>
+</div>
+<div class="note">位宽不是随手选的：层数组「very short arrays」，源码注释说用更少更大的缓冲减少碎片。数组长度与位宽必须成对维护。</div>
+
+<script>
+var LEVELS = [
+  {t:'buf0',c:'idx'},{t:'node7',c:'lv0'},{t:'node9',c:'lv0'},{t:'node12',c:'lv1'},
+  {t:'buf1',c:'idx'},{t:'node15',c:'lv0'},{t:'free',c:'empty'},{t:'free',c:'empty'}
+];
+var LINKS = [
+  {t:'0x81',c:'idx'},{t:'3',c:'lv0'},{t:'5',c:'lv0'},{t:'11',c:'lv0'},{t:'18',c:'lv0'},
+  {t:'0x95',c:'idx'},{t:'2',c:'lv1'},{t:'7',c:'lv1'},
+  {t:'free',c:'empty'},{t:'free',c:'empty'}
+];
+var STEPS = [
+  {which:'levels', idx:[0,1,2,3], title:'第 1 步：层数组落进大缓冲', body:'每个节点的层数组是一段短 AtomicEntryRef 数组，挤进 buf0。EntryRefT&lt;22&gt; 用 10 位标识缓冲，剩 22 位做缓冲内偏移，缓冲大而少，碎片少。', sym:'make_default_level_array_store_config()'},
+  {which:'links', idx:[0,1,2,3,4], title:'第 2 步：邻居数组单独分段', body:'第 0 层的邻居 [3,5,11,18] 存成一段 uint32_t 数组，引用 0x81 指向它。邻居数组比层数组长，用 EntryRefT&lt;20&gt; 划出 12 位缓冲号。', sym:'make_default_link_array_store_config()'},
+  {which:'levels', idx:[4,5], title:'第 3 步：新缓冲与空闲链表', body:'buf0 满了就开 buf1，新节点 node15 的层数组落进去。释放的短槽位进 free list（源码 enable_free_lists(true)），下次 add 直接复用。', sym:'.enable_free_lists(true)'},
+  {which:'links', idx:[5,6,7], title:'第 4 步：删除后回收一段', body:'remove_node 把每层 links_ref 交给 links_store.remove()，这段邻居数组回到 store 的回收流程，标记为空闲；在途读者靠代际守卫仍可安全读完旧引用。', sym:'links_store.remove(old_links_ref)'}
+];
+var step = 0;
+function paint(id, data) {
+  var el = document.getElementById(id); el.innerHTML = '';
+  data.forEach(function(c, i){
+    var d = document.createElement('div');
+    d.className = 'cell ' + c.c; d.textContent = c.t;
+    d.addEventListener('click', function(){ step = (id === 'levels') ? 0 : 1; render(); });
+    el.appendChild(d);
+  });
+}
+function render() {
+  paint('levels', LEVELS); paint('links', LINKS);
+  var s = STEPS[step];
+  var el = document.getElementById(s.which);
+  s.idx.forEach(function(i){ if (el.children[i]) el.children[i].classList.add('hot'); });
+  document.getElementById('explain').innerHTML =
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('stepno').textContent = (step+1);
+}
+document.getElementById('prev').addEventListener('click', function(){ step=(step+3)%4; render(); });
+document.getElementById('next').addEventListener('click', function(){ step=(step+1)%4; render(); });
+render();
+window.__viz = {kind:'array-segments', levels:LEVELS, links:LINKS, steps:STEPS, step:step};
+</script>
+</body>
+</html>

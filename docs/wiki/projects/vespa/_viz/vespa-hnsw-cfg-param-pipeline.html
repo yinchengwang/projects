@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HnswIndexConfig 参数传递</title>
+<!-- viz: project=vespa feature=hnsw-index-config
+     source: config-model/src/main/java/com/yahoo/schema/document/HnswIndexParams.java#HnswIndexParams
+     source: config-model/src/main/java/com/yahoo/schema/derived/AttributeFields.java#maxlinkspernode
+     source: searchlib/src/vespa/searchlib/tensor/default_nearest_neighbor_index_factory.cpp#DefaultNearestNeighborIndexFactory
+     kind: graph-relate
+     steps: 5 -->
+<style>
+  :root{--ink:#173033;--muted:#6d8284;--line:#dbe8e5;--bg:#fff;--paper:#f6faf8;
+    --node:#cfe8de;--node-alt:#f0dcae;--edge:#8aa8a2;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:15px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto}
+  svg{display:block;width:100%;height:auto}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.05)}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.6;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:var(--hot);stroke-width:2.6}
+  .node-rect.hot{stroke:var(--hot);stroke-width:2.4}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{font-size:10.5px;color:var(--muted);margin-top:2px;font-family:Consolas,monospace}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:11px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;
+         background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}
+  .stepno b{color:var(--accent);font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>Java 参数 → 核内配置 → 建图流程</h2>
+<div class="sub">边上的标签是真实的字段名或方法名。点节点/下一步看参数怎么被重新装配——路径只有一条，查询期没有旁路。</div>
+
+<div class="canvas"><svg id="svg" viewBox="0 0 760 330" xmlns="http://www.w3.org/2000/svg"></svg></div>
+<div class="detail" id="detail"><div class="k">点一个节点</div></div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <span class="stepno">步 <b id="stepno">1</b>/5</span>
+</div>
+<div class="note">schema → Java HnswIndexParams → 派生配置 → C++ HnswIndexParams → HnswIndexConfig → HnswIndex。距离度量与多线程标志在工厂处被剥离，没有进五字段配置。</div>
+
+<script>
+var NS = 'http://www.w3.org/2000/svg';
+var NODES = [
+  {id:'sd', x:20,  y:120, w:120, h:56, label:'schema hnsw 块', sub:'max-links-per-node / neighbors-to-explore'},
+  {id:'java',x:180, y:120, w:125, h:56, label:'Java HnswIndexParams', sub:'三个 Optional + 两个默认值'},
+  {id:'attr',x:345, y:120, w:125, h:56, label:'C++ HnswIndexParams', sub:'四字段：含距离、多线程'},
+  {id:'cfg', x:510, y:120, w:125, h:56, label:'HnswIndexConfig', sub:'五字段，工厂写死两项'},
+  {id:'idx', x:660, y:120, w:85,  h:56, label:'HnswIndex', sub:'建图期只读'},
+  {id:'query',x:510, y:250, w:125, h:52, label:'查询路径', sub:'find_top_k 等'}
+];
+var EDGES = [
+  {a:'sd',   b:'java', label:'setMaxLinksPerNode'},
+  {a:'java', b:'attr', label:'maxlinkspernode → params'},
+  {a:'attr', b:'cfg',  label:'make(): m*2, m, 10000, true'},
+  {a:'cfg',  b:'idx',  label:'构造函数传 cfg'},
+  {a:'idx',  b:'query',label:'不读 _cfg'}
+];
+var STEPS = [
+  {n:'sd', t:'schema 声明', m:'hnsw { max-links-per-node; neighbors-to-explore-at-insert; }', b:'用户只写两个数字，没写的项回落到 Java 默认值 16 与 200。没有两阶段门槛与启发式开关这两个旋钮。'},
+  {n:'java', t:'Java 参数对象', m:'HnswIndexParams(maxLinksPerNode, neighborsToExploreAtInsert, multiThreadedIndexing)', b:'三个 Optional 字段，getter 用 orElse(16) / orElse(200) / orElse(true) 取值。overrideFrom 用另一份参数逐项覆盖。'},
+  {n:'attr', t:'派生配置到属性参数', m:'ib.hnsw.maxlinkspernode(...) → configconverter.cpp → attribute::HnswIndexParams', b:'AttributeFields 把参数写进派生配置，C++ 侧 configconverter 读出，连同 DistanceMetric 与多线程标志凑成属性层四字段参数。'},
+  {n:'cfg', t:'工厂重新装配', m:'HnswIndexConfig cfg(m*2, m, params.neighbors_to_explore_at_insert(), 10000, true)', b:'m 拆成两个上界，探索数直接搬，门槛与开关写死。距离度量拿去另造距离函数工厂，多线程标志不进图核。'},
+  {n:'idx', t:'交给图并固定', m:'HnswIndex<type>(vectors, dist_ff, level_generator, cfg)', b:'cfg 作为值成员 _cfg 持有，建图期只读；查询路径 find_top_k 根本不接触它。没有运行时入口能改图参数。'}
+];
+var svg = document.getElementById('svg');
+function el(tag, attrs){
+  var e = document.createElementNS(NS, tag);
+  Object.keys(attrs).forEach(function(k){ e.setAttribute(k, attrs[k]); });
+  return e;
+}
+function render() {
+  svg.innerHTML = '';
+  EDGES.forEach(function(edge){
+    var a = NODES.filter(function(n){return n.id===edge.a;})[0];
+    var b = NODES.filter(function(n){return n.id===edge.b;})[0];
+    var x1 = a.x + a.w, y1 = a.y + a.h/2, x2 = b.x, y2 = b.y + b.h/2;
+    var path = el('path', {d:'M '+x1+' '+y1+' C '+((x1+x2)/2)+' '+y1+' '+((x1+x2)/2)+' '+y2+' '+x2+' '+y2,
+                           class:'edge-line'});
+    path.dataset.a = edge.a; path.dataset.b = edge.b;
+    svg.appendChild(path);
+    var tx = el('text', {x:(x1+x2)/2, y:(y1+y2)/2-7, class:'edge-label', 'text-anchor':'middle'});
+    tx.textContent = edge.label; svg.appendChild(tx);
+  });
+  NODES.forEach(function(n){
+    var g = el('g', {});
+    g.dataset.id = n.id;
+    var rect = el('rect', {x:n.x, y:n.y, width:n.w, height:n.h, rx:7, class:'node-rect',
+                           fill: n.id==='cfg' || n.id==='idx' ? '#f0dcae' : '#cfe8de', stroke:'#b8ccc6'});
+    var t1 = el('text', {x:n.x+8, y:n.y+22, class:'node-label'}); t1.textContent = n.label;
+    var t2 = el('text', {x:n.x+8, y:n.y+40, class:'node-sub'}); t2.textContent = n.sub;
+    [rect,t1,t2].forEach(function(e){ e.dataset.id = n.id; e.style.cursor='pointer';
+      e.addEventListener('click', function(){
+        for (var i=0;i<STEPS.length;i++){ if (STEPS[i].n===n.id){ step=i; render(); break; } }
+      });
+    });
+    g.appendChild(rect); g.appendChild(t1); g.appendChild(t2); svg.appendChild(g);
+  });
+  var s = STEPS[step];
+  svg.querySelectorAll('.node-rect').forEach(function(r){ if(r.dataset.id===s.n) r.classList.add('hot'); });
+  svg.querySelectorAll('.edge-line').forEach(function(p){
+    var i = STEPS.findIndex(function(x){return x.n===s.n;});
+    if (i>0 && p.dataset.b===s.n) p.classList.add('hot');
+  });
+  document.getElementById('detail').innerHTML =
+    '<div class="k">'+s.t+'</div><div class="meta">'+s.m+'</div><div>'+s.b+'</div>';
+  document.getElementById('stepno').textContent = (step+1);
+}
+var step = 0;
+document.getElementById('prev').addEventListener('click', function(){ step=(step+4)%5; render(); });
+document.getElementById('next').addEventListener('click', function(){ step=(step+1)%5; render(); });
+render();
+window.__viz = {kind:'graph-relate', nodes:NODES, edges:EDGES, steps:STEPS, step:step};
+</script>
+</body>
+</html>
