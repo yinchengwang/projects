@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HttpClient 分叉流程</title>
+<!-- viz: project=chroma feature=http-client-remote
+     source: chromadb/api/base_http_client.py#resolve_url
+     source: chromadb/api/base_http_client.py#_raise_chroma_error
+     source: chromadb/api/client.py#_require_http_conditional_transactions
+     kind: flow-chart
+     steps: 3 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dfe8e6;--bg:#fff;--paper:#f7faf9;--yes:#d8ecdf;--no:#f8dfd7;--accent:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.canvas{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px;overflow:auto}
+svg{display:block}
+.box{cursor:pointer}.box rect{stroke:#a9cfc2;fill:#eef4f2}.box text{font-size:10px;fill:#1b3f39;pointer-events:none}
+.box.yes rect{fill:var(--yes);stroke:#4f9d78}.box.no rect{fill:var(--no);stroke:var(--hot)}
+.box.done rect{stroke-width:2.4;stroke:var(--accent)}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--accent);stroke-width:2}
+.edge-lab{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px;font-size:11.5px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:4px}
+</style>
+</head>
+<body>
+<h2>HttpClient 的三个判定分叉</h2>
+<div class="sub">点下一步分别点亮 URL 解析、错误映射与能力守卫三条判定链；绿色是"是"分支，红色是"否/失败"分支。</div>
+<div class="canvas" id="canvas"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var W=720,H=300;
+var NODES=[
+ {id:"u0",label:"resolve_url(host)",sub:"入口",x:20,y:20,w:150,h:40,g:0,cls:""},
+ {id:"u1",label:"_validate_host",sub:"协议合法？",x:210,y:20,w:150,h:40,g:0,cls:"yes"},
+ {id:"u2",label:"跳过端口拼接",sub:"host 以 http 开头",x:410,y:14,w:160,h:36,g:0,cls:"yes"},
+ {id:"u3",label:"拼 port + path",sub:"否则",x:410,y:64,w:160,h:36,g:0,cls:"no"},
+ {id:"e0",label:"_raise_chroma_error",sub:"入口",x:20,y:120,w:150,h:40,g:1,cls:""},
+ {id:"e1",label:"raise_for_status",sub:"HTTP 2xx？",x:210,y:120,w:150,h:40,g:1,cls:"yes"},
+ {id:"e2",label:"解析 error/message",sub:"失败分支",x:210,y:182,w:150,h:40,g:1,cls:"no"},
+ {id:"e3",label:"error_types 映射",sub:"条件写冲突 → 专属异常",x:410,y:182,w:190,h:40,g:1,cls:"no"},
+ {id:"c0",label:"条件事务调用",sub:"入口",x:20,y:245,w:150,h:36,g:2,cls:""},
+ {id:"c1",label:"port is None？",sub:"守卫",x:210,y:245,w:150,h:36,g:2,cls:"yes"},
+ {id:"c2",label:"NotImplementedError",sub:"只支持 HttpClient",x:410,y:245,w:190,h:36,g:2,cls:"no"}
+];
+var EDGES=[["u0","u1"],["u1","u2","是"],["u1","u3","否"],["e0","e1"],["e1","e2","失败"],["e2","e3"],["c0","c1"],["c1","c2","是"]];
+var STEPS=[
+ {t:"① URL 解析：host 是否已是完整 URL",b:"_validate_host 先查协议；resolve_url 若发现 host 以 http 开头就跳过端口拼接，否则把 port 与 default_api_path 拼进基址。两处 quote 保证路径合法。"},
+ {t:"② 错误映射：状态码是否 2xx",b:"_raise_chroma_error 先试 raise_for_status；失败时解析响应体的 error/message，查 error_types 还原成 Python 异常，并挂上 chroma-trace-id。"},
+ {t:"③ 能力守卫：端口是否为空",b:"条件事务要求真正的 HTTP 前端。Client._require_http_conditional_transactions 发现 chroma_server_http_port 为空就抛 NotImplementedError，请求不会发出。"}
+];
+var cur=0;
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function render(){var s=STEPS[cur],svg=['<svg viewBox="0 0 '+W+" "+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+ EDGES.forEach(function(e){var a=byId(e[0]),b=byId(e[1]),on=b.g===cur;
+  var x1=a.x+a.w,y1=a.y+a.h/2,x2=b.x,y2=b.y+b.h/2;
+  svg.push('<path class="edge'+(on?" hot":"")+'" d="M'+x1+","+y1+" L"+x2+","+y2+'"></path>');
+  if(e[2])svg.push('<text class="edge-lab" x="'+((x1+x2)/2)+'" y="'+(y1-4)+'" text-anchor="middle">'+e[2]+"</text>");});
+ NODES.forEach(function(n){var done=n.g===cur?" done":"";
+  svg.push('<g class="box '+n.cls+done+'" data-node="'+n.id+'">');
+  svg.push('<rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="6"></rect>');
+  svg.push('<text x="'+(n.x+8)+'" y="'+(n.y+16)+'">'+n.label+"</text>");
+  svg.push('<text x="'+(n.x+8)+'" y="'+(n.y+30)+'" font-size="8.5" fill="#728182">'+n.sub+"</text></g>");});
+ svg.push("</svg>");document.getElementById("canvas").innerHTML=svg.join("");
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+"</div>"+s.b;
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===2;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<2){cur++;render();}});
+document.getElementById("total").textContent="3";
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(2,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
