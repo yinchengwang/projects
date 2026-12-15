@@ -25,7 +25,7 @@ refs:
 
 ## 先讲个场景
 
-你在读 HNSW 的建图代码时，看到 `hnsw_add_neighbor_node` 的函数签名里传进来一个 `DistanceComputer& dis`，循环里反复写 `dis.symmetric_dis(sink, hnsw.neighbors[k])` 和 `dis.symmetric_dis(k.second, cand.second)`。你本能地去找「距离矩阵在哪」——按教科书写法，图算法先把所有点对距离算好存成一张大表，然后查表。但整个 `faiss/impl/HNSW.cpp` 里没有这样一张表。
+你在读 HNSW 的建图代码时，看到 `search_neighbors_to_add_dispatch` 一路走到 `merge_reverse_links_impl`，函数签名里传进来一个 `DistanceComputer& dis`，循环里反复写 `dis.symmetric_dis(sink, hnsw.neighbors[k])` 和 `dis.symmetric_dis(k.second, cand.second)`。你本能地去找「距离矩阵在哪」——按教科书写法，图算法先把所有点对距离算好存成一张大表，然后查表。但整个 `faiss/impl/HNSW.cpp` 里没有这样一张表。
 
 同样奇怪的是搜索侧：`hnsw_search` 里查询向量用 `dis(v)` 这样带一个编号的调用，而节点之间用 `dis.symmetric_dis(i, j)` 带两个编号。同一个对象，两种语义。你再往上追一层，`dis` 来自 `storage_distance_computer(storage)`，实际是 `storage->get_distance_computer()` 返回的裸指针，每个线程自己持有一份 `std::unique_ptr<DistanceComputer>`。
 

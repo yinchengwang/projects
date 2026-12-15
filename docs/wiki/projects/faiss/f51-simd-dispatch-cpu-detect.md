@@ -39,7 +39,7 @@ refs:
 
 `faiss/utils/simd_levels.h` 里的 `SIMDLevel` 枚举定义了所有可选档位：`NONE`、`AVX2`、`AVX512`、`AVX512_SPR`、`ARM_NEON`、`ARM_SVE`、`RISCV_RVV`，以及追加在末尾以保持既有枚举数值不变的 `AVX512_VPOPCNT`，最后一项 `COUNT` 只用于计数。`AVX512_SPR` 的注释写明它是 Sapphire Rapids 的完整特性集（VPOPCNT + BF16 + FP16 + VNNI），而 `AVX512_VPOPCNT` 只要求 AVX-512 核心加上 VPOPCNTDQ 与 BITALG——两个档位不是包含关系，而是「轻量子集」与「完整超集」并列。
 
-把档位做成枚举而不是 `has_avx2`、`has_avx512` 这样的布尔，带来两个直接好处：一是「当前选了哪一档」只有一个值，不需要在多个布尔之间解歧；二是它能作为模板非类型参数传给内核，让编译器把档位当成编译期常量，从而把指令选择提前到编译期。副作用是枚举值一旦发布就不能重排，所以 `AVX512_VPOPCNT` 被特意追加在末尾，注释写得很清楚。
+把档位做成枚举而不是 `has_avx2`、`has_avx512f` 这样的布尔，带来两个直接好处：一是「当前选了哪一档」只有一个值，不需要在多个布尔之间解歧；二是它能作为模板非类型参数传给内核，让编译器把档位当成编译期常量，从而把指令选择提前到编译期。副作用是枚举值一旦发布就不能重排，所以 `AVX512_VPOPCNT` 被特意追加在末尾，注释写得很清楚。
 
 ### 位掩码把「函数有哪些实现」和「机器支持哪些档」分开
 
@@ -190,7 +190,7 @@ DD 模式下 `SIMDConfig::set_level(l)` 只检查 `is_simd_level_available(l)`�
 
 ### 强制档位失败时的实际走向
 
-若在第 0 步设 `FAISS_SIMD_LEVEL=avx512_spr` 但二进制没编 SPR：`compiled_simd_levels()` 的掩码里没有该位，`while` 循环沿回退链走到 `AVX512_VPOPCNT`，再看有没有编；没有就继续到 `AVX512`、`AVX2`，直到命中。stderr 会打印替代关系，`supported_simd_levels` 被收窄到命中档加 `NONE`。之后所有 `with_simd_level` 调用都只能走命中档，即便机器本身支持更高档——**强制是「上限锁死」而不是「能用就用」**。
+若在第 0 步设 `FAISS_SIMD_LEVEL=AVX512_SPR` 但二进制没编 SPR：`compiled_simd_levels()` 的掩码里没有该位，`while` 循环沿回退链走到 `AVX512_VPOPCNT`，再看有没有编；没有就继续到 `AVX512`、`AVX2`，直到命中。stderr 会打印替代关系，`supported_simd_levels` 被收窄到命中档加 `NONE`。之后所有 `with_simd_level` 调用都只能走命中档，即便机器本身支持更高档——**强制是「上限锁死」而不是「能用就用」**。
 
 ### 构造失败时的兜底
 
@@ -200,7 +200,7 @@ DD 模式下 `SIMDConfig::set_level(l)` 只检查 `is_simd_level_available(l)`�
 
 ### 取舍一：模板档位 + 运行时分派，而不是运行时分支
 
-另一种做法是在距离循环里写 `if (cpu_has_avx512) ... else if (cpu_has_avx2) ...`。faiss 选了模板实例化，好处是循环体内没有分支、编译器能把档位当常量展开、向量宽度在编译期确定；代价是同一份源码要编多份，`COMPILE_SIMD_*` 宏与 per-ISA 翻译单元都要维护，二进制体积变大。**用二进制体积和构建复杂度换运行期零分支开销**。
+另一种做法是在距离循环里写 `if (has_avx512f) ... else if (has_avx2) ...`。faiss 选了模板实例化，好处是循环体内没有分支、编译器能把档位当常量展开、向量宽度在编译期确定；代价是同一份源码要编多份，`COMPILE_SIMD_*` 宏与 per-ISA 翻译单元都要维护，二进制体积变大。**用二进制体积和构建复杂度换运行期零分支开销**。
 
 ### 取舍二：回退而不是报错
 
@@ -262,7 +262,7 @@ DD 模式下 `SIMDConfig::set_level(l)` 只检查 `is_simd_level_available(l)`�
 
 主核对向量距离的实现同样要做架构适配，但通常把「选哪条实现」交给编译期开关或运行时函数指针表。对照这一页，五条工程启示：
 
-1. **档位要显式，不要藏在布尔堆里。** faiss 用单一 `SIMDLevel` 枚举加一张 `get_simd_fallback` 表表达「档位之间有先后」，比多个 `has_*` 布尔更容易推理。给 agent 设计可替换实现时，优先给出排序明确的能力等级，而不是散落的开关。
+1. **档位要显式，不要藏在布尔堆里。** faiss 用单一 `SIMDLevel` 枚举加一张 `get_simd_fallback` 表表达「档位之间有先后」，比散落的布尔开关更容易推理。给 agent 设计可替换实现时，优先给出排序明确的能力等级，而不是散落的开关。
 
 2. **把「机器能力」与「本二进制能力」分开。** `supported_simd_levels` 与 `Available levels` 掩码是两个维度，选档要求两者同时成立。少一个维度就会在「CPU 支持但代码没编进去」时崩溃，或在「代码有但 CPU 不支持」时非法指令。
 

@@ -149,6 +149,10 @@ pub struct MaterializeLogsResult {
 
 `materialize_update_metadata`（types.rs 里的私有函数）把一次 `Update` 的 metadata 拆成两半：值为 `Some` 的 key 进「要合并的表」，值为 `None` 的 key 进「要删除的 key 集合」。多次操作逐次折叠后存进 `MaterializedLogRecord` 的 `metadata_to_be_merged` 与 `metadata_to_be_deleted`。源码注释特意强调两张表「guaranteed to be disjoint」——同一个 key 不会同时出现在两张表里，后一次操作会把它从前一张表移到后一张。这个不变量让 hydrate 时可以直接分别 apply，不必担心冲突顺序。
 
+### Chunk 是两处共用的容器
+
+原始日志与物化结果都用 `Chunk<T>` 承载——`FetchLogOutput` 是 `Chunk<LogRecord>`，`MaterializeLogsResult` 里的 `materialized` 是 `Chunk<MaterializedLogRecord>`。`MaterializeLogsResultIter` 同时拿着两个 Chunk 的游标，按下标把物化记录与产生它的原始日志配对。这个共用容器的设计让「回查日志索引取最终字段值」变得直接：索引就是 Chunk 的下标，不需要额外维护映射表。
+
 <figure class="wiki-viz" data-viz="chroma-flm-cache-hierarchy" data-kind="cache-hierarchy" data-title="日志从 gRPC/对象存储到内存、物化结果、段写回的层级搬运"></figure>
 
 ## 怎么实现的
@@ -212,6 +216,10 @@ pub struct MaterializeLogsResult {
 看逻辑大小变化：`id_1` 的旧大小是 `id.len + emb + meta({a:old}) + doc("old")`，新大小是 `id.len + emb + meta({a:new,b:v}) + doc("new1")`，delta 是 metadata 增加一个 key 与 document 长度变化。这一条记录的 delta 加进 `collection_logical_size_delta`。
 
 再看分片场景：假设 `num_shards=2`，上面五条日志按哈希分到两个 partition。每片带自己的 `next_offset_id` 原子计数器，比如分片 0 从 6 开始、分片 1 从 100 开始。这样两片并行物化时，新增记录的 offset id 不会撞车——这就是 `offset_ids: Vec<Arc<AtomicU32>>` 必须按分片传的原因。
+
+最后看一条 `Update` 的 metadata 折叠细节。假设位点是 `Update id_1, metadata={a:"new", b:None, c:"v"}`：值非 None 的 `a` 与 `c` 进 `metadata_to_be_merged`，值为 None 的 `b` 进 `metadata_to_be_deleted`。hydrate 时先从段基线拿到 `{a:old, b:old, d:old}`，应用合并表覆盖 a、c，应用删除表移除 b，最终得到 `{a:new, c:v, d:old}`——d 没被日志提到所以保留。如果后来又有一条 `Update id_1, metadata={a:None}`，a 会从合并表移到删除表（两表不重叠的不变量保证它不会同时出现在两边），最终 a 也被移除。这个「设置 / 删除」两路分流正是局部元数据更新的语义核心：把 key 设为 None 与完全不提这个 key 是两件不同的事。
+
+再补一个 embedding 缺失的边界：`from_log_record` 里如果一条日志记录的 `embedding` 是 None 且它是新增记录（`offset_id_exists_in_segment=false`），会直接返回 `LogMaterializerError::EmbeddingMaterialization` 错误——chroma 不允许一条新记录没有 embedding。但 `Update` 的 embedding 为 None 是合法的（表示「这次不改 embedding」），此时 `final_embedding_at_log_index` 保持指向更早的非空值。这个不对称说明物化对「新增必须有向量、更新可以省略向量」做了显式区分。
 
 ## 关键取舍
 
