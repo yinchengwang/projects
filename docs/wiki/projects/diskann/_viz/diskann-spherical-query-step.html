@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>查询侧：同一变换走到补偿距离</title>
+<!-- viz: project=diskann feature=spherical-quantization
+     source: diskann-quantization/src/spherical/iface.rs#QueryComputer
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.done{background:var(--slot)}.seg.cur{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>查询从原始向量到补偿距离的六步</h2>
+<div class="sub">每一步都走训练时那套 shift 与 transform；变换参数不一致，方向空间就对不上。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="dots" id="dots"></div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>兼容表：</b>1 位数据支持 SameAsData / FourBitTransposed / FullPrecision，不支持 ScalarQuantized；
+  2/3/4/8 位支持 SameAsData / ScalarQuantized / FullPrecision，不支持 FourBitTransposed。
+  <code>Impl::supports</code> 与 <code>check_compatibility</code> 都会拒绝非法组合。
+</div>
+
+<script>
+var STEPS=[
+ {n:"check_dims",l:"尺寸校验",b:"先核对输入长度等于 input_dim()，输出缓冲长度等于 output_dim()。两者可能不同，因为 TargetDim 允许补零或子采样。",s:"check_dims(input_dim, output_dim, from.len(), into.len())"},
+ {n:"preprocess",l:"中心化+缩放",b:"余弦度量把查询除以其范数，平方 L2 / 内积乘 pre_scale；再逐维减 shift 得到 shifted，并记下 shifted_norm 与 <X,C>。",s:"mul * from[i] - shift[i]"},
+ {n:"normalize",l:"投影到单位球",b:"shifted 除以自身范数变成单位方向。若范数为 0（查询正好等于质心），直接填默认元数据返回。",s:"shifted /= shifted_norm"},
+ {n:"transform_into",l:"同一保距变换",b:"调用训练时固化的 Transform：PaddingHadamard / DoubleHadamard / RandomRotation / Null。换种子或换类型，方向空间就旋转了。",s:"self.transform.transform_into(&mut transformed, &shifted, alloc)"},
+ {n:"compress_query",l:"按布局落码",b:"SameAsData / ScalarQuantized 走逐维 min-max 编码；FourBitTransposed 是 1 位数据专属；FullPrecision 只记录 sum 与 shifted_norm。",s:"QueryLayout::{SameAsData,ScalarQuantized,FourBitTransposed,FullPrecision}"},
+ {n:"distance",l:"补偿距离",b:"Reify 把 Opaque 还原成 DataRef / QueryRef / FullQueryRef，CompensatedSquaredL2 / CompensatedIP / CompensatedCosine 用补偿项把码上内积还原为浮点距离。",s:"QueryComputer::evaluate_similarity(Opaque)"}
+];
+var cur=0;
+var track=document.getElementById("track"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=STEPS.length;
+function render(){
+  track.innerHTML="";dots.innerHTML="";
+  STEPS.forEach(function(s,i){
+    var seg=document.createElement("div");
+    seg.className="seg "+(i<cur?"done":(i===cur?"cur":""));
+    seg.innerHTML='<span class="lbl">'+s.l+'</span><span class="num">'+s.n+'</span>';
+    seg.onclick=(function(k){return function(){cur=k;render();};})(i);
+    track.appendChild(seg);
+    var dot=document.createElement("div");dot.className="dot "+(i<cur?"done":(i===cur?"cur":""));
+    dot.onclick=(function(k){return function(){cur=k;render();};})(i);dots.appendChild(dot);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+(cur+1)+'. '+s.l+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"step-machine",steps:STEPS.length,current:function(){return cur;},
+              stage:function(){return STEPS[cur].n;},stages:STEPS.map(function(s){return s.n;})};
+</script>
+</body>
+</html>

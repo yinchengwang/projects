@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>球形量化：中心化 → 保距变换 → 单位球面</title>
+<!-- viz: project=diskann feature=spherical-quantization
+     source: diskann-quantization/src/spherical/quantizer.rs#preprocess
+     kind: layer-graph
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --raw:#f0d9a8;--center:#cfe8de;--trans:#8fc9b6;--sphere:#b8dcce;--hot:#f3b8ac;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .stage{position:relative;height:250px;border:1px solid #c9dcd6;border-radius:9px;background:var(--paper);overflow:hidden}
+  .stage svg{width:100%;height:100%}
+  .layer{transition:opacity .25s}
+  .layer.dim{opacity:.18}
+  .node{transition:transform .3s,opacity .25s}
+  .edge{stroke:#a9c5bd;stroke-width:1.2;fill:none;opacity:.55}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .legend{display:flex;gap:13px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:12px;height:12px;border-radius:50%;border:1px solid #c9dcd6;display:inline-block;vertical-align:middle;margin-right:4px}
+</style>
+</head>
+<body>
+<h2>同一条向量在四层空间里怎么走</h2>
+<div class="sub">点「下一步」逐层看：减均值 → 保距旋转 → 归一化到单位球 → 只编码方向。旋转改变坐标但不改变可分性。</div>
+
+<div class="stage">
+  <svg viewBox="0 0 900 250" preserveAspectRatio="xMidYMid meet">
+    <!-- raw layer -->
+    <g class="layer" id="l0">
+      <text x="16" y="24" font-size="12" font-weight="700" fill="#3c5250">① 原始向量 x</text>
+      <g id="raw"></g>
+    </g>
+    <!-- centered layer -->
+    <g class="layer" id="l1">
+      <text x="236" y="24" font-size="12" font-weight="700" fill="#3c5250">② 中心化 x−shift</text>
+      <g id="cent"></g>
+    </g>
+    <!-- transformed layer -->
+    <g class="layer" id="l2">
+      <text x="456" y="24" font-size="12" font-weight="700" fill="#3c5250">③ 保距变换 T(x)</text>
+      <g id="trans"></g>
+    </g>
+    <!-- sphere layer -->
+    <g class="layer" id="l3">
+      <text x="676" y="24" font-size="12" font-weight="700" fill="#3c5250">④ 单位球面 / 码</text>
+      <g id="sphere"></g>
+    </g>
+    <path class="edge" d="M196 130 C216 130 216 130 236 130"/>
+    <path class="edge" d="M416 130 C436 130 436 130 456 130"/>
+    <path class="edge" d="M636 130 C656 130 656 130 676 130"/>
+  </svg>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="legend">
+  <span><i class="sw" style="background:var(--raw)"></i>原始样本</span>
+  <span><i class="sw" style="background:var(--center)"></i>中心化后</span>
+  <span><i class="sw" style="background:var(--trans)"></i>旋转后（距离不变）</span>
+  <span><i class="sw" style="background:var(--sphere)"></i>投影到球面的方向</span>
+</div>
+
+<script>
+var STEPS=[
+ {t:"原始向量：长度各异",
+  b:"训练数据里每条向量长度不同（图中箭头长短不一）。球形量化不打算逐维保存这些浮点值，而是要把它们变成同一个球面上的方向点。",
+  s:"train(data, transform, metric, pre_scale, rng, alloc)"},
+ {t:"中心化：减去 shift",
+  b:"preprocess 把每个分量减去数据集均值 shift，得到 shifted；同时记下它的范数 shifted_norm。平移把点搬到以质心为原点的坐标系，长度信息暂时由 shifted_norm 保管。",
+  s:"shifted[i] = mul * from[i] - shift[i]"},
+ {t:"保距变换：旋转不破坏可分性",
+  b:"Transform 用 PaddingHadamard / DoubleHadamard / RandomRotation / Null 之一把点旋转。旋转是保距的：点与点之间的夹角和相对距离不变，所以最近邻结构没有丢；只是坐标换了，误差被均匀摊到各维。",
+  s:"transform.transform_into(&mut transformed, &shifted, alloc)"},
+ {t:"归一化：只剩方向，范数另存",
+  b:"把 transformed 除以范数得到单位向量，所有点落到同一层球面。编码时 1 位只写每个分量的正负号，多位在格点上找最接近的方向；原来的长度留在 shifted_norm 与 DataMeta 里。",
+  s:"shifted /= shifted_norm; DataMeta::new(correction, metric_specific, bit_sum)"}
+];
+var cur=0;
+var layers=[document.getElementById("l0"),document.getElementById("l1"),document.getElementById("l2"),document.getElementById("l3")];
+document.getElementById("total").textContent=STEPS.length;
+
+function genPoints(host,cx,cy,color,radius,rot){
+  host.innerHTML="";
+  // three sample vectors: two close, one far
+  var base=[[-0.75,-0.45],[0.62,-0.25],[0.25,0.78]];
+  base.forEach(function(p,i){
+    var x=p[0],y=p[1];
+    if(rot){var c=Math.cos(0.9),s=Math.sin(0.9);var nx=x*c-y*s;y=x*s+y*c;x=nx;}
+    var len=Math.sqrt(x*x+y*y)||1;
+    var scale=radius*(i===2?1:0.72)/1;
+    var ex=cx+x/len*scale, ey=cy+y/len*scale;
+    var ln=document.createElementNS("http://www.w3.org/2000/svg","line");
+    ln.setAttribute("x1",cx);ln.setAttribute("y1",cy);
+    ln.setAttribute("x2",ex);ln.setAttribute("y2",ey);
+    ln.setAttribute("stroke",color);ln.setAttribute("stroke-width","2");
+    ln.setAttribute("opacity",cur>=i?".9":".35");
+    host.appendChild(ln);
+    var dot=document.createElementNS("http://www.w3.org/2000/svg","circle");
+    dot.setAttribute("cx",ex);dot.setAttribute("cy",ey);dot.setAttribute("r","5");
+    dot.setAttribute("fill",color);host.appendChild(dot);
+    var lab=document.createElementNS("http://www.w3.org/2000/svg","text");
+    lab.setAttribute("x",ex+7);lab.setAttribute("y",ey-6);lab.setAttribute("font-size","10");
+    lab.setAttribute("fill","#5d716e");lab.textContent="x"+i;host.appendChild(lab);
+  });
+}
+function render(){
+  layers.forEach(function(l,i){l.className="layer"+(i>cur?" dim":"");});
+  genPoints(document.getElementById("raw"),110,140,"#c9a24a",52,false);
+  genPoints(document.getElementById("cent"),330,140,"#3ba17f",52,false);
+  genPoints(document.getElementById("trans"),550,140,"#176b55",52,true);
+  genPoints(document.getElementById("sphere"),770,140,"#2f8f76",52,true);
+  // sphere outline only on last step
+  var sph=document.getElementById("sphere");
+  var ring=document.createElementNS("http://www.w3.org/2000/svg","circle");
+  ring.setAttribute("cx",770);ring.setAttribute("cy",140);ring.setAttribute("r","52");
+  ring.setAttribute("fill","none");ring.setAttribute("stroke","#b8dcce");ring.setAttribute("stroke-width","2");
+  ring.setAttribute("stroke-dasharray","4 3");sph.insertBefore(ring,sph.firstChild);
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.s+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"layer-graph",steps:STEPS.length,current:function(){return cur;},
+              layers:["raw","centered","transformed","unit-sphere"],sampleCount:3};
+</script>
+</body>
+</html>

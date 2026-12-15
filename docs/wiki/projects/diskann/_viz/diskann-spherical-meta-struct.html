@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>球面码与 DataMeta 补偿字段布局</title>
+<!-- viz: project=diskann feature=spherical-quantization
+     source: diskann-quantization/src/spherical/vectors.rs#DataMeta
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field2:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;--hot:#f3b8ac;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:12px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 8px;
+        overflow:hidden;cursor:pointer;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.code{background:var(--field)}.cell.meta{background:var(--field2)}
+  .cell.pad{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px #d0604f}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6;display:inline-block;vertical-align:middle;margin-right:4px}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条压缩向量 = 方向码 + 6 字节补偿元数据</h2>
+<div class="sub">图示以 1 位、输出维 8 为例：码只占 1 字节，DataMeta 三个 f16/u16 字段固定 6 字节。点任一格看语义。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="rowCode"></div>
+<div class="row" id="rowMeta"></div>
+
+<div class="detail" id="detail">点击上方任一字段查看它如何参与距离补偿。</div>
+<div class="legend">
+  <span><i class="swatch" style="background:var(--field)"></i>方向码（每维 NBITS 位）</span>
+  <span><i class="swatch" style="background:var(--field2)"></i>补偿元数据（DataMeta）</span>
+</div>
+<div class="note">
+  <b>为什么码里没有范数：</b>压缩时把中心化向量除以 <code>shifted_norm</code> 得到单位方向，
+  编码只写方向；<code>|X|</code>、<code>&lt;X,C&gt;</code>、<code>bit_sum</code> 分别塞进
+  <code>metric_specific</code>、<code>inner_product_correction</code>、<code>bit_sum</code>。
+  距离函子用它们把码上的整数内积还原为浮点距离。
+</div>
+
+<script>
+var CODE=[
+ {n:"bit0",t:"u1 / 符号位",d:"第一个分量的符号：大于 0 写 1，否则写 0。",s:"if r > 0.0 { 1 } else { 0 }"},
+ {n:"bit1",t:"u1 / 符号位",d:"第二个分量的符号。1 位路径直接 set_unchecked 写进位片。",s:"self.vector_mut().set_unchecked(i, bit)"},
+ {n:"…",t:"×8 分量",d:"输出维 8 就有 8 个符号位，打包进 1 字节。输出维由 transform.output_dim() 决定，可能与输入维不同。",s:"output_dim() = transform.output_dim()"},
+ {n:"空闲",t:"字节对齐",d:"位片按字节分配，尾部位补零；距离核函数用掩码忽略它们。",s:"Dense::bytes(count) = ceil(NBITS*count/8)"}
+];
+var META=[
+ {n:"inner_product_correction",t:"f16 / 2B",d:"整体缩放修正项 |X|·a/⟨x',x⟩，1 位时化简为 2·transformed_norm·shifted_norm / quant_raw_inner_product。",s:"DataMeta::new(correction, metric_specific, bit_sum)"},
+ {n:"metric_specific",t:"f16 / 2B",d:"度量相关项：平方 L2 存 |X|²，内积与余弦存 <X,C>。",s:"Preprocessed::metric_specific()"},
+ {n:"bit_sum",t:"u16 / 2B",d:"编码中 1 的个数，参与距离公式里 a(bx+b) 展开后的 offset 项。",s:"bit_sum += bit as u32"}
+];
+function buildRow(host,cells,cls){
+  host.innerHTML="";
+  cells.forEach(function(c,i){
+    var d=document.createElement("div");d.className="cell "+(cls||"")+" cell-"+i;
+    d.innerHTML='<span class="name">'+c.n+'</span><span class="type">'+c.t+'</span>';
+    d.onclick=function(){
+      document.querySelectorAll(".cell").forEach(function(x){x.classList.remove("hot");});
+      d.classList.add("hot");
+      document.getElementById("detail").innerHTML='<div class="k">'+c.n+' · '+c.t+'</div><div>'+c.d+'</div><div class="meta">'+c.s+'</div>';
+    };
+    host.appendChild(d);
+  });
+}
+var ruler=document.getElementById("ruler");
+for(var b=0;b<=8;b+=2){var t=document.createElement("div");t.className="tick";
+  t.style.left=(b/8*100)+"%";t.textContent=b+"B";ruler.appendChild(t);}
+buildRow(document.getElementById("rowCode"),CODE,"code");
+buildRow(document.getElementById("rowMeta"),META,"meta");
+window.__viz={kind:"struct-layout",codeBits:8,metaBytes:6,fields:META.map(function(m){return m.n;}),
+              selected:function(){var h=document.querySelector(".cell.hot");return h?h.querySelector(".name").textContent:null;}};
+</script>
+</body>
+</html>
