@@ -108,6 +108,7 @@ refs:
 - **v2 新增**：[`f34-rotational-quantization-rq-rq4.md`](f34-rotational-quantization-rq-rq4.md) —— 旋转量化 RQ/RQ4：FWHT 随机旋转均摊能量、逐维自适应量化与半字节异常值旁路
 - **v2 新增**：[`f35-compression-rescore-overfetch.md`](f35-compression-rescore-overfetch.md) —— 压缩助手：粗搜过量候选、按 RescorePolicy 读回原始向量精确重排，以及重缩放量尺边界
 - **v2 新增**：[`f36-vector-cache-shard-prefetch.md`](f36-vector-cache-shard-prefetch.md) —— 向量缓存：分片锁驻留热向量、命中零 IO、滚动预取与启动并行预热
+- **v2 新增**：[`f37-bm25-term-frequency-saturation.md`](f37-bm25-term-frequency-saturation.md) —— BM25：词频饱和与长度归一的打分公式、k1/b 参数分工与 idf 钳制保护
 
 ## 关键取舍
 
