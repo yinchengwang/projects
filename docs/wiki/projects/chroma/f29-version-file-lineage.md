@@ -47,7 +47,7 @@ Chroma 的回答不在「扫一遍对象存储看谁还在」，而在每个版�
 
 ### 版本间的关系：有序数组加连续版本号，没有 parent 字段
 
-`versions` 是一个数组，GC 在 `compute_versions_to_delete` 里从后往前遍历它找「最老必须保留的版本」——也就是说「谁在谁之后」靠数组顺序，`version` 字段提供数值大小。代码里没有 `parent_version`、`previous_version` 这类字段；把「父版本」写进版本文件是不符合源码的。真正带方向、带来源版本的依赖边在 `CollectionLineageFile`：它的每条 `CollectionVersionDependency` 含 `source_collection_id`（被分叉的源集合）、`source_collection_version`（源集合的第几版）、`target_collection_id`（分叉出来的新集合）。
+`versions` 是一个数组，GC 在 `compute_versions_to_delete` 里从后往前遍历它找「最老必须保留的版本」——也就是说「谁在谁之后」靠数组顺序，`version` 字段提供数值大小。代码里找不到父版本字段（无论叫 parent_version 还是 previous_version）；把「父版本」写进版本文件是不符合源码的。真正带方向、带来源版本的依赖边在 `CollectionLineageFile`：它的每条 `CollectionVersionDependency` 含 `source_collection_id`（被分叉的源集合）、`source_collection_version`（源集合的第几版）、`target_collection_id`（分叉出来的新集合）。
 
 这两份文件被 GC 分开消费：`ConstructVersionGraphOrchestrator` 先从所有版本文件里给每个 `(collection_id, version)` 建一个 `VersionGraphNode`，再按集合内版本号排序连边；随后把 lineage 里的每条 dependency 变成一条跨集合边——源端是 `(source_collection_id, source_collection_version)`，目标端是 `(target_collection_id, 0)`。如果 lineage 提到某个源版本在版本文件里已经不存在，就补一个 `VersionStatus::Deleted` 节点。这一步让「一个已经被物理删掉的版本仍被下游引用」这件事在图上是可见的，而不是被悄悄忽略。
 
@@ -62,7 +62,7 @@ Chroma 的回答不在「扫一遍对象存储看谁还在」，而在每个版�
 GC v2 在 `GarbageCollectorOrchestrator` 里维护一个 `file_ref_counts: FilePathRefCountSet`。流程大致是：
 
 1. `ComputeVersionsToDeleteOperator` 两遍扫描版本历史。第一遍从后往前数出 `min_versions_to_keep` 个「唯一版本」，记下 `oldest_version_to_keep`；第二遍把版本号低于它、且 `created_at_secs` 早于 cutoff、且 version 不为 0 的版本标记为 `marked_for_deletion`。
-2. 对「要保留的版本」和「要删的版本」分别调用 `ListFilesAtVersionsOperator`，把每个版本的 `segment_compaction_info.file_paths` 展开成 `FilePathSet`。`list_files_at_version.rs` 对不同类型分开处理：`hnsw_index` 路径借 `ExtractPrefixAndId` 拿出前缀与 UUID，再对 `FILES` 里每个 HNSW 文件用 `HnswIndexProvider::format_key` 展开成多个 S3 key；量化 SPANN 质心用 `USearchIndex::format_storage_key`；`USER_ID_BLOOM_FILTER` 是单个扁平文件直接收下；其余当稀疏索引，借 `RootManager::get_all_block_ids` 展开成块列表。`buffer_unordered(100)` 限制了并发展开数。
+2. 对「要保留的版本」和「要删的版本」分别调用 `ListFilesAtVersionsOperator`，把每个版本的 `segment_compaction_info.file_paths` 展开成 `FilePathSet`。`list_files_at_version.rs` 对不同类型分开处理：`hnsw_index` 路径借 `Segment::extract_prefix_and_id` 拿出前缀与 UUID，再对 `FILES` 里每个 HNSW 文件用 `HnswIndexProvider::format_key` 展开成多个 S3 key；量化 SPANN 质心用 `USearchIndex::format_storage_key`；`USER_ID_BLOOM_FILTER` 是单个扁平文件直接收下；其余当稀疏索引，借 `RootManager::get_all_block_ids` 展开成块列表。`buffer_unordered(100)` 限制了并发展开数。
 3. 每个版本的 `FilePathSet` 用 `FilePathRefCountSet::from_set(..., 1)` 或 `(..., 0)` 累加——保留版本给计数 1，待删版本给计数 0，然后 `merge`。`as_set(0)` 只留下计数为 0 的路径，即「只被待删版本引用、没有任何保留版本引用」的文件。
 4. 对相邻两个版本，`ComputeUnusedFilesOperator::compute_unused_between_successive_versions` 还会按文件类型做差集：HNSW 与量化 SPANN 文件从旧版本一侧直接展开成待回收 key（新版本会换新的索引 UUID），布隆过滤器文件旧版直接算 unused，普通稀疏索引文件则真的做集合差。
 
