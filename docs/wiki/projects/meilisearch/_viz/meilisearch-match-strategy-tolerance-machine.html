@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>匹配策略的删除成本分组步骤</title>
+<!-- viz: project=meilisearch feature=match-strategy-tolerance
+     source: crates/milli/src/search/new/query_graph.rs#removal_order_for_terms_matching_strategy
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--warn:#b2523e}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .graph{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:10px 0}
+  .wnode{border:1px solid var(--line);border-radius:6px;padding:8px 10px;background:var(--paper);font:11px/1.5 Consolas,monospace;text-align:center}
+  .wnode.bound{border-color:var(--warn);background:#f8e3dd}
+  .wnode .cost{display:block;font-size:9.5px;color:#7b8f8b;margin-top:3px}
+  .arrow{color:#9aa8a5;font-size:13px}
+  .groups{display:flex;gap:8px;flex-wrap:wrap}
+  .grp{border:1px solid var(--line);border-radius:7px;padding:7px 10px;background:var(--paper);font:10.5px/1.5 Consolas,monospace}
+  .grp.hot{border-color:var(--accent);background:#e2f0ea}
+  .grp.popped{opacity:.35;text-decoration:line-through}
+  .stage{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;margin-top:10px;min-height:60px;font-size:11.5px;line-height:1.6}
+  .stage b{color:var(--accent)}
+  .controls{display:flex;gap:8px;margin-top:11px;align-items:center;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>从查询串到删除成本分组</h2>
+<div class="sub">查询 wireless bluetooth headphones，按「下一步」看 last 策略怎样给每个词标成本、再把最低成本组弹掉。</div>
+<div class="graph">
+  <div class="wnode" data-w="wireless">wireless<span class="cost">id 0</span></div><span class="arrow">→</span>
+  <div class="wnode" data-w="bluetooth">bluetooth<span class="cost">id 1</span></div><span class="arrow">→</span>
+  <div class="wnode" data-w="headphones">headphones<span class="cost">id 2</span></div>
+</div>
+<div class="groups" id="groups"></div>
+<div class="stage" id="stage"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">步骤 <b id="step">1</b>/6</span>
+</div>
+<script>
+var GROUPS=[
+ {k:"成本 1",v:"wireless",pop:false},
+ {k:"成本 2",v:"bluetooth",pop:false},
+ {k:"成本 3",v:"headphones",pop:false}
+];
+var STEPS=[
+ {t:"① 构造查询图节点",d:"每个词一个 Term 节点，边的连接由位置决定。这里没有引号短语，也没有强制节点。",cost:null,pop:null},
+ {t:"② last 的成本函数",d:"cost(id) = 1 + last_term_idx − id。last=2，所以 wireless(id0)=3、bluetooth(id1)=2、headphones(id2)=1。",cost:["wireless","bluetooth","headphones"],pop:null},
+ {t:"③ 按成本装进 BTreeMap",d:"每个词被放进对应成本的 SmallBitmap 分组，key 是 u16 成本，value 是节点集合。",cost:[],pop:null,show:true},
+ {t:"④ 检查强制节点",d:"若节点是引号短语（original_phrase 有值）或 mandatory，就跳过不参与删除，并置 at_least_one_mandatory_term=true。本查询三个都不是。",cost:[],pop:null,show:true},
+ {t:"⑤ 没有强制节点 → pop 最低成本组",d:"res.pop() 丢掉成本最小的那一组（headphones）。这保证至少有一个词必须匹配，查询不会退化成全匹配。",cost:[],pop:"headphones",show:true},
+ {t:"⑥ 结果交给切桶与最大化放宽",d:"剩下的删除成本进入 RankingRuleGraph，让 words 规则按命中词数切桶；同一份顺序也用于 maximally reduced graph 求初始候选。",cost:[],pop:"headphones",show:true}
+];
+var cur=0;
+function render(){var s=STEPS[cur];document.getElementById('step').textContent=cur+1;
+ document.getElementById('stage').innerHTML='<b>'+s.t+'</b><br>'+s.d;
+ [].slice.call(document.querySelectorAll('.wnode')).forEach(function(n){
+   var w=n.getAttribute('data-w');var on=s.cost&&s.cost.indexOf(w)>=0;
+   n.style.outline=on?'2px solid var(--accent)':'none';
+   n.classList.toggle('bound',s.pop===w);
+ });
+ document.getElementById('groups').innerHTML=(s.show?GROUPS:[]).map(function(g){return '<div class="grp '+(s.pop===g.v?'popped':'')+'">'+g.k+' → '+g.v+'</div>';}).join('');
+}
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;render()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;render()};
+window.__viz={kind:'step-machine',steps:STEPS.length,step:function(n){cur=n%STEPS.length;render();},count:function(){return STEPS.length}};
+render();
+</script>
+</body>
+</html>

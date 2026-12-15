@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>匹配策略与容错等级组合矩阵</title>
+<!-- viz: project=meilisearch feature=match-strategy-tolerance
+     source: crates/milli/src/index.rs#MatchingStrategy
+     kind: matrix-grid
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--c1:#cfe8de;--c2:#f0d9a8;--c3:#d9c7ef}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:separate;border-spacing:3px;width:100%;max-width:840px;font-size:11px}
+  th,td{border:1px solid var(--line);border-radius:5px;padding:7px 8px;text-align:left;vertical-align:top;background:var(--paper)}
+  th{font-weight:700;color:#3c5250;background:#eef4f2;font-size:11.5px}
+  td.sel{outline:2px solid var(--accent);outline-offset:-1px;background:#e2f0ea}
+  td.dim{opacity:.45}
+  .tag{font:10px Consolas,monospace;color:#7b8f8b}
+  .g1{background:var(--c1)}.g2{background:var(--c2)}.g3{background:var(--c3)}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;margin-top:10px;min-height:54px;font-size:11.5px;line-height:1.6}
+  .detail b{color:var(--accent)}
+  .controls{display:flex;gap:8px;margin-top:11px;align-items:center;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>两个开关，两个维度</h2>
+<div class="sub">列是匹配策略（控制词数），行是词长决定的容错等级（控制写法）。按「下一步」逐格看组合效果。</div>
+<table>
+  <thead><tr><th>容错 \ 策略</th><th>Last（默认）</th><th>All</th><th>Frequency</th></tr></thead>
+  <tbody>
+    <tr><th>0 容错<br><span class="tag">tv / exact_words</span></th>
+      <td data-c="0,0" class="g1">只按写法精确命中；词不够时从后放宽</td>
+      <td data-c="0,1" class="g1">全部词必须原样出现</td>
+      <td data-c="0,2" class="g1">先放宽常见词，罕见词仍须精确</td></tr>
+    <tr><th>1 容错<br><span class="tag">5 ≤ 长度 &lt; 9</span></th>
+      <td data-c="1,0" class="g2">错一字母仍进候选，按 typo 切桶</td>
+      <td data-c="1,1" class="g2">全部词必须命中（可各错一字母）</td>
+      <td data-c="1,2" class="g2">罕见词错一字母也保留锚点作用</td></tr>
+    <tr><th>2 容错<br><span class="tag">长度 ≥ 9</span></th>
+      <td data-c="2,0" class="g3">错两字母仍进候选；首字母错算两容错</td>
+      <td data-c="2,1" class="g3">全部词命中，容错最多两处</td>
+      <td data-c="2,2" class="g3">先放宽高频长词，保留低频区分词</td></tr>
+  </tbody>
+</table>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="all">全览</button>
+  <span class="stepno">步骤 <b id="step">1</b>/6</span>
+</div>
+<script>
+var STEPS=[
+ {t:"① 两个维度互不干扰",d:"匹配策略作用于查询图的节点删除，容错等级作用于词项的派生集合。一个管「几个词要中」，一个管「词怎么写都算中」。",c:null},
+ {t:"② Last（默认）：从后往前放宽",d:"查询词按位置排成本，越靠后越先被当作可跳过；若整图没有强制节点，最低成本组会被 pop 掉，保证至少留一个词。",c:["0,0","1,0","2,0"]},
+ {t:"③ All：全部词都是硬门槛",d:"removal_order 为空，删除成本全是 None（不是 0）。少命中一个词的文档不进候选，与容错等级无关。",c:["0,1","1,1","2,1"]},
+ {t:"④ Frequency：先放宽常见词",d:"按词的文档频率排序，最常见的词成本最低、最先被删；罕见词被保留为锚点。需要读每个词的位图来算频率。",c:["0,2","1,2","2,2"]},
+ {t:"⑤ 容错按词长分级",d:"短于 oneTypo 阈值的词只有精确形；达到阈值容一错；达到 twoTypos 阈值容两错。exact_words 里的词始终 0 容错。",c:["0,0","0,1","0,2"]},
+ {t:"⑥ 首字母错算两容错",d:"find_one_two_typo_derivations 把首字母不同的候选一律归进 two_typo 集合，即使只改了一个字母——因为它相当于先删首字母再插新字母。",c:["2,0","2,1","2,2"]}
+];
+var cur=0,cells=[].slice.call(document.querySelectorAll('td[data-c]'));
+function render(){var s=STEPS[cur];document.getElementById('step').textContent=cur+1;
+ document.getElementById('detail').innerHTML='<b>'+s.t+'</b><br>'+s.d;
+ cells.forEach(function(c){c.classList.toggle('sel',!!s.c&&s.c.indexOf(c.getAttribute('data-c'))>=0);c.classList.toggle('dim',!!s.c&&s.c.indexOf(c.getAttribute('data-c'))<0);});}
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;render()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;render()};
+document.getElementById('all').onclick=function(){cells.forEach(function(c){c.classList.remove('dim');c.classList.add('sel')});document.getElementById('detail').innerHTML='<b>全览</b><br>任何策略与任何容错等级都能组合：策略决定候选门槛，容错决定每个词的等价写法，最后一起喂给 words 与 typo 规则。';};
+window.__viz={kind:'matrix-grid',steps:STEPS.length,step:function(n){cur=n%STEPS.length;render();},count:function(){return STEPS.length}};
+render();
+</script>
+</body>
+</html>

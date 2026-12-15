@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>策略与容错走向候选集合的分支</title>
+<!-- viz: project=meilisearch feature=match-strategy-tolerance
+     source: crates/milli/src/search/new/mod.rs#resolve_maximally_reduced_query_graph
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--bad:#b2523e;--syn:#9a6a12}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto;max-width:900px}
+  .box rect{fill:var(--paper);stroke:var(--line);stroke-width:1.5;rx:7}
+  .box.cur rect{fill:#e2f0ea;stroke:var(--accent);stroke-width:2.8}
+  .box.bad rect{fill:#f8e3dd;stroke:var(--bad);stroke-width:2.3}
+  .box.syn rect{fill:#fff3cd;stroke:var(--syn);stroke-width:2}
+  .box text{font-size:10.5px;fill:#173d37}
+  .box .sub{font-size:9px;fill:#7b8f8b}
+  .edge{stroke:#a8c4be;stroke-width:1.5;fill:none}
+  .edge.hot{stroke:var(--accent);stroke-width:2.8}
+  .lbl{font-size:9px;fill:#7b8f8b}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px;margin-top:10px;min-height:54px;font-size:11.5px;line-height:1.6}
+  .detail b{color:var(--accent)}
+  .controls{display:flex;gap:8px;margin-top:11px;align-items:center;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .stepno{margin-left:auto;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<h2>两条开关怎样汇合</h2>
+<div class="sub">按「下一步」走五条路径，看匹配策略如何决定候选门槛、容错等级如何决定词项写法，最后一起进入 words / typo 切桶。</div>
+<svg viewBox="0 0 900 340" role="img" aria-label="策略与容错的分叉流程">
+  <g class="edge" data-e="e1"><line x1="450" y1="45" x2="450" y2="80"/></g>
+  <g class="edge" data-e="e2"><line x1="230" y1="115" x2="230" y2="155"/></g>
+  <g class="edge" data-e="e3"><line x1="670" y1="115" x2="670" y2="155"/></g>
+  <g class="edge" data-e="e4"><line x1="230" y1="190" x2="450" y2="235"/></g>
+  <g class="edge" data-e="e5"><line x1="670" y1="190" x2="450" y2="235"/></g>
+  <g class="edge" data-e="e6"><line x1="450" y1="270" x2="450" y2="300"/></g>
+  <g class="box" data-n="q" transform="translate(350,8)"><rect width="200" height="37"/><text x="100" y="16" text-anchor="middle">查询 q + 索引配置</text><text class="sub" x="100" y="30" text-anchor="middle">两个开关并列读入</text></g>
+  <g class="box syn" data-n="strategy" transform="translate(120,80)"><rect width="220" height="35"/><text x="110" y="15" text-anchor="middle">matchingStrategy</text><text class="sub" x="110" y="29" text-anchor="middle">词数：last / all / frequency</text></g>
+  <g class="box syn" data-n="typo" transform="translate(560,80)"><rect width="220" height="35"/><text x="110" y="15" text-anchor="middle">minWordSizeForTypos</text><text class="sub" x="110" y="29" text-anchor="middle">写法：0 / 1 / 2 容错</text></g>
+  <g class="box" data-n="graph" transform="translate(120,155)"><rect width="220" height="35"/><text x="110" y="15" text-anchor="middle">删除成本 → 图节点</text><text class="sub" x="110" y="29" text-anchor="middle">maximally reduced graph</text></g>
+  <g class="box" data-n="term" transform="translate(560,155)"><rect width="220" height="35"/><text x="110" y="15" text-anchor="middle">typo 派生 → QueryTerm</text><text class="sub" x="110" y="29" text-anchor="middle">DFA 扫字典 + 候选上限</text></g>
+  <g class="box" data-n="bucket" transform="translate(330,235)"><rect width="240" height="35"/><text x="120" y="15" text-anchor="middle">words / typo 规则切桶</text><text class="sub" x="120" y="29" text-anchor="middle">命中词数 × 容错数</text></g>
+  <g class="box" data-n="result" transform="translate(350,300)"><rect width="200" height="35"/><text x="100" y="22" text-anchor="middle">Top-K 结果</text></g>
+</svg>
+<div class="detail" id="detail"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">路径 <b id="step">1</b>/5</span>
+</div>
+<script>
+var PATHS=[
+ {t:"路径一：默认 last + 拼写正确",d:"策略给后面的词标低成本；容错预算按词长分配但用不上。图删掉最低成本组求初始候选，words 按命中词数切桶。",hot:["q","strategy","graph","bucket","result"],e:["e1","e2","e4","e6"]},
+ {t:"路径二：all 是硬门槛",d:"removal_order 为空，所有节点删除成本是 None。少命一个词的文档不进候选，容错再大也救不回来。",hot:["q","strategy","graph"],e:["e1","e2"]},
+ {t:"路径三：frequency 保留罕见词",d:"先查每个词的文档位图算频率，按降序设成本；最常见的词先被删，罕见词成为锚点。",hot:["q","strategy","graph","bucket"],e:["e1","e2","e4"]},
+ {t:"路径四：错拼触发 DFA 扫描",d:"词长达到阈值时 compute_fully_if_needed 初始化 typo 槽，find_one_two_typo_derivations 扫 FST，把错拼词收进派生集合。typo 规则按容错数切桶。",hot:["q","typo","term","bucket"],e:["e1","e3","e5"]},
+ {t:"路径五：exact_words 保护专有名词",d:"词在 exact_words FST 里时预算恒为 0，不做任何 DFA 扫描——即使词很长也不容错，品牌名因此不会被拼错变体污染。",hot:["q","typo","term"],e:["e1","e3"]}
+];
+var cur=0,boxes=[].slice.call(document.querySelectorAll('.box')),edges=[].slice.call(document.querySelectorAll('.edge'));
+function render(){var p=PATHS[cur];document.getElementById('step').textContent=cur+1;
+ document.getElementById('detail').innerHTML='<b>'+p.t+'</b><br>'+p.d;
+ boxes.forEach(function(b){var on=p.hot.indexOf(b.getAttribute('data-n'))>=0;b.classList.toggle('cur',on);b.style.opacity=on?'1':'.32';});
+ edges.forEach(function(e){e.classList.toggle('hot',p.e.indexOf(e.getAttribute('data-e'))>=0);});}
+document.getElementById('next').onclick=function(){cur=(cur+1)%PATHS.length;render()};
+document.getElementById('prev').onclick=function(){cur=(cur+PATHS.length-1)%PATHS.length;render()};
+window.__viz={kind:'flow-chart',steps:PATHS.length,step:function(n){cur=n%PATHS.length;render();},count:function(){return PATHS.length}};
+render();
+</script>
+</body>
+</html>

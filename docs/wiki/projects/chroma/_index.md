@@ -142,6 +142,7 @@ refs:
 - **v2 新增**：[`f55-fetch-log-materialize.md`](f55-fetch-log-materialize.md) —— FetchLog 走 gRPC 或 parquet fragment 两路按位点拉回连续日志，MaterializeLogs 按分片把同一 id 的多次操作折叠成带 MaterializedLogOperation 状态的记录，原始日志由此变成可查询形态
 - **v2 新增**：[`f56-apply-logs-orchestrator.md`](f56-apply-logs-orchestrator.md) —— ApplyLogsOrchestrator 按段 scope 并发派 apply 任务、用段 uuid 计数表推进 apply→commit→flush，只写新段文件、旧段留作失败回滚
 - **v2 新增**：[`f57-tenant-database-collection.md`](f57-tenant-database-collection.md) —— 租户/库/集合三级映射到 tenants/databases/collections 三张表，外键级联加显式删库保证层级一致，Spanner 版冗余层级路径换一次读
+- **v2 新增**：[`f58-collection-segment-uuid.md`](f58-collection-segment-uuid.md) —— CollectionUuid/SegmentUuid 是跨目录、日志前缀、段对象、版本文件的稳定身份，引用一律按 uuid，改名与分叉不碰已有引用
 
 ## 关键取舍
 
