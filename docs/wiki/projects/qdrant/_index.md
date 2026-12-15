@@ -122,6 +122,8 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f39-oversampling-rescore.md`](f39-oversampling-rescore.md) —— 重打分：量化粗筛过采样多捞候选，再用原始向量精确重排截取 TopK
 
+- **v2 新增**：[`f40-quantization-config-decl.md`](f40-quantization-config-decl.md) —— 量化配置面：四型 QuantizationConfig 声明、驻留开关与改配置触发后台重建段
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

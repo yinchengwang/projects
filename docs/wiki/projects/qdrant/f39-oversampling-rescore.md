@@ -119,7 +119,7 @@ refs:
 
 ### 第七步：graph-with-vectors 的双打分器路径
 
-HNSW 有一条 optimization：`search_with_vectors` 闭包先尝试"图里内联向量"路径。它要求图确实有 inline vectors 且量化启用，然后构造两个打分器：`FilteredScorer::new` 传 `Some(quantized_vectors)` 作为 `link_scorer`（量化码当"链接向量"用于图游走），`vector_storage.build_raw_scorer` 作为 `base_scorer`（原始向量当"基础向量"用于最终精排）。图搜索用 `SearchScorers::WithVectors` 把两者一起传进去。注意这里 `ef = max(ef, oversampled_top)` 但 `top` 传的是原始 `top`（不是 oversampled_top）——内联向量路径在图内就用原始向量精排了，不需要额外放大候选数。若这条路径不可用（如 ACORN 算法未实现、无内联向量），闭包返回 `None`，回退到普通图搜索。
+HNSW 有一条 optimization：`search_with_vectors` 闭包先尝试"图里内联向量"路径。它要求图确实有 inline vectors 且量化启用，然后构造两个打分器：`FilteredScorer::new` 传 `Some(quantized_vectors)` 作为 `link_scorer_filtered`（量化码当"链接向量"用于图游走），`vector_storage.build_raw_scorer` 作为 `base_scorer`（原始向量当"基础向量"用于最终精排）。图搜索用 `SearchScorers::WithVectors` 把两者一起传进去。注意这里 `ef = max(ef, oversampled_top)` 但 `top` 传的是原始 `top`（不是 oversampled_top）——内联向量路径在图内就用原始向量精排了，不需要额外放大候选数。若这条路径不可用（如 ACORN 算法未实现、无内联向量），闭包返回 `None`，回退到普通图搜索。
 
 ### 第八步：普通图搜索的打分器构造
 

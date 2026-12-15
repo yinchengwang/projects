@@ -156,7 +156,7 @@ refs:
 
 ### 一次写入在可变量化副本上怎么变
 
-对支持追加的 Binary/TQ 段，一次 Upsert 会同时更新原始向量与量化码两份数据。原始向量先写进 mmap 可追加文件；随后 `PlainVectorIndex::on_vector_add`（或只读视图里的对应路径）拿到 `quantized_vectors` 的可变借用，调 `upsert_vector(id, vector)`。该方法按稠密还是多向量分派到 `upsert_vector_dense` / `upsert_vector_multi`，再落到 `EncodedVectorsWrite::upsert_vector`——用同一个行号 `id` 把新码写进码文件的对应位置。两份存储因共享行号而天然同步：下次搜索按这个行号取原始向量或取码，拿到的都是这次写入的新值。对不可变的 Scalar/PQ 段，`upsert_vector` 直接报错，写入只能由优化器重建一个新段来完成——这正是"改配置慢一拍生效"在底层的原因。
+对支持追加的 Binary/TQ 段，一次 Upsert 会同时更新原始向量与量化码两份数据。原始向量先写进 mmap 可追加文件；随后 `PlainVectorIndex` 的 `update_vector` 拿到 `quantized_vectors` 的可变借用，调 `upsert_vector(id, vector)`。该方法按稠密还是多向量分派到 `upsert_vector_dense` / `upsert_vector_multi`，再落到 `EncodedVectorsWrite::upsert_vector`——用同一个行号 `id` 把新码写进码文件的对应位置。两份存储因共享行号而天然同步：下次搜索按这个行号取原始向量或取码，拿到的都是这次写入的新值。对不可变的 Scalar/PQ 段，`upsert_vector` 直接报错，写入只能由优化器重建一个新段来完成——这正是"改配置慢一拍生效"在底层的原因。
 
 ### 段目录里两套文件的并列
 

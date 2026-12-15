@@ -170,7 +170,7 @@ faiss 把这件事收进一个对象：`IndexPreTransform` 持有一个 `std::ve
 
 `index_factory.cpp` 在处理括号之前先扫变换前缀：循环 `re_match(description, "([^,]+),(.*)", sm)` 并用 `parse_VectorTransform(sm[1], d)` 试解析，成功就 `vts.emplace_back(vt)` 并把 `d` 更新为 `vts.back()->d_out`。循环停下的位置交给 `index_factory_sub(d, description, metric)` 造内层索引，再 `new IndexPreTransform(sub_index.get())`、`own_fields = true`、`sub_index.release()`。
 
-最后一步是倒序 `prepend_transform(vts.back().release())` 直到栈空。因为扫描时 `d` 一路被改写成变换出口维度，内层索引用的是最终维度；倒序前插又让链恢复成字符串书写的先后顺序。`PCA64,IVF100,PQ16` 这条字符串因此先造出维度 64 的 IVFPQ，再把 PCA(→64) 挂到链头，组合索引对外的 `d` 回到原始维度。
+最后一步是倒序 `prepend_transform(vts.back().release())` 直到栈空。因为扫描时 `d` 一路被改写成变换出口维度，内层索引用的是最终维度；倒序前插又让链恢复成字符串书写的先后顺序。形如「PCA64,IVF100,PQ16」这条字符串因此先造出维度 64 的 IVFPQ，再把 PCA(→64) 挂到链头，组合索引对外的 `d` 回到原始维度。
 
 ### 与 ITQTransform 内部的链要分清
 

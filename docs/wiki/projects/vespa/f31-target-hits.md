@@ -117,6 +117,22 @@ refs:
 
 从 `neighbors_to_find = max(k, k+ef)` 可以看出，`targetHits` 每加一，`explore_additional_hits` 不变的话，候选堆容量就加一，`limit_dist` 收紧更慢，`search_layer_helper` 的循环轮数近似线性增长；每一轮都要遍历邻接表、算距离、写堆。同时 `_distance_heap` 的容量也按 `targetHits` 增长，精确路径的扫描成本同比上升。因此「把 targetHits 从 10 调到 100」换来的召回稳定性提升，是用近似线性的耗时增长买的。这个线性关系在图探索与精确扫描两条路径上都成立，是调参时最该记住的成本模型：它不是一次性开销，而是按查询次数持续累积的 CPU 成本。
 
+### 第十三站：构造期就把旋钮固化进蓝图
+
+回看 `NearestNeighborBlueprint` 的构造函数，会发现命中数之外的旋钮也在这里一次性固化。`_hnsw_params` 的初始化列表逐项从 `hnsw_params` 拷贝：`explore_additional_hits`、`global_filter_lower_limit`、`global_filter_upper_limit`、`filter_first_upper_limit`、`filter_first_exploration`、`exploration_slack`、`prefetch_tensors`、`target_hits_max_adjustment_factor`；`distance_threshold` 要先经 `convert_distance_threshold(hnsw_params.distance_threshold, *_distance_calc)` 转换——因为距离阈值是用户空间的值，而不同距离度量（欧氏、内积、余弦）的换算口径不同，必须借距离计算器转成核内可比的值。构造函数还调 `_distance_heap.set_distance_threshold(_hnsw_params.distance_threshold)`，把同一阈值设进精确路径的堆。最后 `setEstimate(HitEstimate(est_hits, false))` 用总文档数作初始命中估计。这些动作都在构造期完成，执行期只读不再改——这保证了同一蓝图的搜索行为稳定，不会因查询执行中的状态变化而漂移。
+
+### 第十四站：perform_index_search 用 deadline 记账
+
+`perform_index_search` 是图搜索的实际调用点，它围绕 `perform_top_k` 做了一层计时与统计。进入时先把 `_ann_stats.time_allocated` 设为 `deadline.time_left()`——这是搜索「分到」的时间预算；然后开 `vespalib::Timer`，调 `perform_top_k`，结束后把 `timer.elapsed()` 记进 `_ann_stats.time_used`。更关键的是 `_ann_stats.terminated_early = deadline.was_missed()`：若搜索因截止时间提前中断，这个标志为真；`timeout_hit` 还要再看 `deadline.type() == vespalib::Deadline::TIMEOUT` 才算数。调用完 `_pending_index_search = false`，最后 `_ann_stats.flush(setup_stats)` 把统计冲刷到查询级的 `QuerySetupStats`。这些字段解释了为什么「调大 targetHits」的风险不只是慢——它可能直接撞上 deadline，让搜索提前中断，返回的候选比目标少，且统计里留下 `terminated_early`/`timeout_hit` 的痕迹。运维排查 ANN 查询质量问题时，正是看这些字段判断「是图没搜够，还是时间不够」。
+
+### 第十五站：算法标签决定走迭代器还是精确扫描
+
+`_algorithm` 字段贯穿整个蓝图生命周期。构造时是 `EXACT`；`set_global_filter` 里可能被设为 `EXACT_FALLBACK`；`perform_top_k` 三条路径分别设为 `INDEX_TOP_K_WITH_FILTER` 或 `INDEX_TOP_K`。`createLeafSearch` 据此分派：`INDEX_TOP_K_WITH_FILTER` 与 `INDEX_TOP_K` 走 `NnsIndexIterator::create(tfmd, _found_hits, _distance_calc->function())`，直接把图搜索已经找到的命中包装成迭代器；其余标签走 `ExactNearestNeighborIterator::create(...)`，传 `_distance_heap`、全局过滤器与 `matching_phase != FIRST_PHASE`，在文档上逐个精确算分。这条分派把「近似图路径」与「精确扫描路径」彻底分开：`targetHits` 只在前者里驱动 `explore_k` 与候选堆；后者用的是容量等于 targetHits 的 `_distance_heap`。`visitMembers` 把这些内部状态全部暴露出来——`target_hits`、`adjusted_target_hits`、`algorithm`、`top_k_hits` 以及一整组参数——供查询追踪与诊断使用。读这些字段就能还原一次查询「想要多少、实际放大到多少、走了哪条路、返回多少」的完整故事。
+
+### 第十六站：候选去重与向量预取
+
+`search_layer_helper` 的循环里还有两处影响成本但容易被忽略的细节。其一是 `VisitedTracker visited(nodeid_limit, estimated_visited_nodes)`：每个节点通过 `visited.try_mark(neighbor_nodeid)` 去重，已访问过的邻居直接跳过，避免同一个节点在图的多条路径上被反复计算距离。`estimated_visited_nodes` 作为初始容量提示，减少哈希表扩容开销。其二是 `prefetch_tensors` 开关：取邻接表时先把邻居的元数据收进 `neighbor_link_metas`，若开关打开，再对每个邻居调 `prefetch_vector(_vectors, link.neighbor_docid)` 批量预取向量，把随机内存访问变成可流水化的预取序列。这两处都不改变 `targetHits` 的语义，却直接决定「同样探索 N 个候选要花多少 CPU」——调大 targetHits 让循环更长，去重与预取的质量就更能放大或缓解成本差异。理解它们，才能明白为什么「线性增长」是近似而非精确：常数因子由这些实现细节决定。
+
 <figure class="wiki-viz" data-viz="vespa-targethits-explore-machine" data-kind="step-machine" data-title="核内探索不足目标数时继续放宽推进的过程"></figure>
 
 ## 一次操作里数据怎么变
