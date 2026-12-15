@@ -27,6 +27,8 @@ refs:
 
 Chroma 的处理方式是「按位点把日志拉齐」：`LogFetchOrchestrator` 在 compaction 与函数消费的数据获取阶段，先从 sysdb 拿到集合当前位点 `collection.log_position`，再从 `log_position + 1` 开始批量拉取尚未合拢的日志，切成分区、并发物化，最后以三态响应（`Success` / `RequireCompactionOffsetRepair` / `RequireFunctionBackfill`）交回调用方。查询侧能「看到最新写入」，靠的正是这条拉取进度——不是靠段更新。这一页沿 `log_fetch_orchestrator.rs`、`fetch_log.rs`、`fragment_fetch.rs` 讲清楚它怎么定位位点、怎么拉、怎么切、怎么收敛到三态。
 
+把这件事和查询侧连起来看：f47 的 `KnnFilterOrchestrator` 之所以能看到「日志域」的最新记录，f48 的日志近邻路之所以能搜到刚写入还没合拢的向量，前提都是这条拉取链已经把日志从对象存储搬到了内存、并按位点标记了进度。位点驱动的数据获取是「写入即可查」这一整条叙事的底座——没有它，前两页讲的过滤与两路搜索就拿不到新鲜数据。
+
 ## 一句话职责
 
 `LogFetchOrchestrator` 以集合位点为基础构造 `FetchLogOperator`（起点 = 位点+1、上限 = `max_compaction_size`），经 `GetCollectionAndSegments → FetchLog → FilterLogsForShard/Partition → MaterializeLog ×N` 的算子链把未合拢日志拉齐并物化，用 `pulled_log_offset` 记录拉到哪，最后按是否有空洞或回填需求返回三态响应。
@@ -99,6 +101,18 @@ Chroma 的处理方式是「按位点把日志拉齐」：`LogFetchOrchestrator`
 
 `AsyncFnBoundaryPlan` 只有 `historical_record_segment: Option<Segment>` 与 `target_log_position: i64`。`record_segment_for_reader` 在有历史段时返回它，否则返回 `live_record_segment.empty_segment()`。`resolve_boundary_plan_from_version_file` 从版本历史里筛选未标记删除的版本，倒序找到 completion offset 对应的历史版本与下一个合拢边界；若窗口超过 `max_compaction_size` 或边界不对齐，直接报错。
 
+### ExecutionState 的阶段标记
+
+orchestrator 用 `state: ExecutionState` 标记当前阶段：`Pending` 是初始状态，`Partition` 在 `partition` 里设置，`MaterializeApplyCommitFlush` 在 `materialize_log` 里设置。状态字段本身不驱动任务流转——真正决定收敛的是 `num_uncompleted_materialization_tasks` 计数与 result_channel——但它让 handler 在运行期能知道「日志拉取已经走到哪一步」，是调试与 tracing 的抓手。
+
+### 位点的三种来源
+
+`start_log_offset_id` 有三种取法：普通路径用 `collection.log_position + 1`（sysdb 记录的合拢位点之后）；`log_start_offset` 显式设置时用 `log_start_offset + 1`（函数消费从指定起点）；函数边界解析后用 `boundary_plan.target_log_position` 反推的 `log_upper_bound_offset = target + 1` 作为上界。三种来源对应「常规增量 / 指定起点 / 对齐版本边界」三类场景，handler 在同一个分支树里依次判断，不会混用。
+
+### 空结果与空洞的类型区分
+
+源码对「没有日志」有两种截然不同的表示：`FetchLogOutput` 是空 `Chunk`，触发 `RequireCompactionOffsetRepair`；`FragmentFetcher::fetch_records` 在 pointers 为空但 `[start, limit)` 非空时返回 `HoleInLog` 错误，直接让任务失败。前者是「状态不一致需要上游修」，后者是「对象存储里缺了应该存在的片段」——一个是可恢复的三态分支，一个是硬错误。把两者分开，避免了空洞数据被当成正常空结果悄悄跳过。
+
 <figure class="wiki-viz" data-viz="chroma-lfo-scale" data-kind="space-scale" data-title="不同日志增量规模下拉取条目与字节的对比"></figure>
 
 ## 怎么实现的
@@ -151,7 +165,7 @@ rebuild 下 `initial_tasks` 可能走 `SourceRecordSegmentV2Operator`，其 hand
 
 ## 一次操作里数据怎么变
 
-以「collection.log_position = 1000，日志已写到 1800，max_compaction_size = 500，batch_size = 100，concurrency = 10」为例：
+以「collection.log_position = 1000，日志已写到 1800，max_compaction_size = 500，batch_size = 100，concurrency = 10」为例。先看清规模关系：未合拢日志总量是 800 条（1001–1800），但单次 compaction 的窗口只有 500 条——这不是 bug，而是把单次工作量钉住的刻意设计。假如日志洪峰把增量堆到几十万条，同样的窗口机制保证每轮只处理 500 条，延迟与内存都有界，代价是要跑更多轮才能追平。
 
 1. `GetCollectionAndSegments` 从 sysdb 取回集合与三段，`pulled_log_offset` 初始化为 1000。
 2. 构造 `FetchLogOperator`：起点 1001，上限 500，scout 上界 1800，于是窗口是 `[1001, 1501)`——只拉 500 条，1501 之后的留给下一轮。
@@ -160,7 +174,11 @@ rebuild 下 `initial_tasks` 可能走 `SourceRecordSegmentV2Operator`，其 hand
 5. 每块发一个 `MaterializeLogOperator`，并发物化；全部完成后聚合 `materialized_outputs`。
 6. 若无 backfill、无空洞，返回 `Success`，compactor 把这些日志应用到段并把 `log_position` 推进到 1500。下一次 compaction 从 1501 开始，最终追平 1800。
 
+这个例子还说明了三个旋钮各自的作用：`batch_size=100` 决定 scout 之后把 500 条切成 5 个 range；`concurrency=10` 理论上可同时发 10 个 read，但这里只有 5 个 range，所以实际并发是 5；`max_compaction_size=500` 决定窗口终点 1501。若把 batch_size 调到 500，则只有一个 range、并发优势消失但请求数减少——批大小与并发是一对需要配合调的旋钮，不是越大越好。
+
 数据形态的演化：位点（一个整数）→ 半开区间 → 有序 `Chunk<LogRecord>` → 多个 partition → 物化结果列表 → 推进后的位点。位点始终是整个链条的锚：起点由它定，终点由它记，时效性也由它衡量。
+
+再看工作线的时间重叠：`GetCollectionAndSegments` 在查 sysdb 的同时，三个 segment 的 prefetch 任务已经发出（在 `GetCollectionAndSegments` handler 后半段，按 rebuild/fn-consumer/普通路径分别预热相应段）。`FetchLogOperator` 的多个 read 在 `Semaphore` 下并发，返回的日志立刻进入 `Partition`，分区一旦切好就发物化任务——不必等所有批次都拉完才切分（实际实现是拉完整批后统一 partition，但物化阶段内部各分区并发）。整条链的关键是让 IO 等待（sysdb 查询、对象存储 GET）与 CPU 工作（日志解码、记录物化）尽量错开，这也是为什么位点、批大小、并发度这三个参数需要一起调。
 
 ## 关键取舍
 
@@ -187,6 +205,10 @@ rebuild 下 `initial_tasks` 可能走 `SourceRecordSegmentV2Operator`，其 hand
 **误解五：以为函数消费的拉取范围可以任意截断。** 不是。`AsyncFnBoundaryPlan` 要求 completion offset 对齐版本文件里的合拢边界，窗口超过 `max_compaction_size` 或边界不存在都报错；无历史段时用空段作 reader，从 pre-compaction 状态读日志。
 
 **误解六：以为 pointer 路径与 gRPC 路径返回不同结果。** 不是。两者都返回 `Chunk<LogRecord>`，下游的 partition/materialize 完全不感知差异——差异只在获取手段与缓存层级。
+
+**误解七：以为 `log_start_offset` 与 `collection.log_position` 可以随意混用。** 不是。普通增量路径用 `collection.log_position + 1`，显式 `log_start_offset` 存在时优先用它 +1；函数边界路径则用 `AsyncFnBoundaryPlan.target_log_position` 派生的上界。三种来源各有场景，handler 里按条件分支依次判断，不能把位点当参数随便替换。
+
+**误解八：以为物化任务数等于分区数就一定能收敛。** 不完全。rebuild 的 `SourceRecordSegmentV2Operator` 路径直接给出已分区的结果，handler 把计数重设为分区长度；普通路径按分区数设计数。任一路径若分区为空，都会立即返回 `Success(materialized=[])` 而不是等待计数归零——空分区是显式短路，不是靠计数自然到零。
 
 ## 源码落点
 

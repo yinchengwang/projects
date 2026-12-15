@@ -138,6 +138,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f46-clone-index.md`](f46-clone-index.md) —— clone_index 深拷贝：TRYCLONE 动态类型分派、内层件递归重建、所有权标志与 aq 别名修复
 
+- **v2 新增**：[`f47-index-shards.md`](f47-index-shards.md) —— IndexShards 多线程分片：一线程一片、本地 Top-k 与归并堆、ID 平移与异常聚合
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
