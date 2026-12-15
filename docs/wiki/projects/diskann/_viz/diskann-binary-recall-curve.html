@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>位宽从 1 升到 4：召回与内存的权衡</title>
+<!-- viz: project=diskann feature=binary-quantization
+     source: diskann-quantization/src/bits/distances.rs#bitvector_op
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --recall:#176b55;--mem:#c98a2e;--grid:#e8efed;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .plot{border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:8px}
+  .plot svg{width:100%;height:280px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:74px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .legend{display:flex;gap:16px;margin-top:10px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .lg{width:18px;height:3px;display:inline-block;vertical-align:middle;margin-right:5px}
+</style>
+</head>
+<body>
+<h2>位宽 1→4：内存线性涨，召回非线性涨</h2>
+<div class="sub">示意曲线（趋势图，非实测数据）。位宽越高，每维能表达的幅度层级越多，召回改善；内存同步上升。</div>
+
+<div class="plot" id="plot"></div>
+<div class="controls">
+  <button type="button" id="prev">上一档</button>
+  <button type="button" id="next" class="primary">下一档</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">位宽 <b id="cur">1</b> / 4 位</span>
+</div>
+<div class="legend">
+  <span><i class="lg" style="background:var(--recall)"></i>召回（示意）</span>
+  <span><i class="lg" style="background:var(--mem)"></i>内存倍数（示意）</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var PTS=[
+ {bits:1,recall:0.42,mem:1,note:"1 位只存符号，内存最小（768 维仅 96 字节）；但高维下汉明距离集中在均值附近，区分度最差，召回塌得最快。适合粗筛。",sym:"BinaryQuantizer + Hamming"},
+ {bits:2,recall:0.61,mem:2,note:"2 位给出 4 个层级，能区分「强正/弱正/弱负/强负」；内存翻一倍，召回明显回升。bits::distances 有 2 位 SIMD 内核。",sym:"Unsigned<2> + SquaredL2/InnerProduct"},
+ {bits:4,recall:0.78,mem:4,note:"4 位 16 个层级，已能近似多数 embedding 的分布；内存 4 倍，召回接近全精度。V4 有专门的 4 位 nibble 内核。",sym:"Unsigned<4> + V3/V4 nibble kernels"},
+ {bits:8,recall:0.91,mem:8,note:"8 位每维一个字节，几乎无损；内存是 1 位的 8 倍，但仍是 f32 的 1/4。作为对照端点，说明 1 位处于极端压缩区。",sym:"Unsigned<8> + SIMD byte kernels"}
+];
+var cur=0;
+var svgns="http://www.w3.org/2000/svg";
+function render(){
+  var host=document.getElementById("plot");host.innerHTML="";
+  var svg=document.createElementNS(svgns,"svg");svg.setAttribute("viewBox","0 0 640 280");
+  var L=50,R=600,T=20,B=240;
+  // grid
+  for(var i=0;i<=4;i++){
+    var y=B-i*(B-T)/4;
+    var ln=document.createElementNS(svgns,"line");ln.setAttribute("x1",L);ln.setAttribute("y1",y);
+    ln.setAttribute("x2",R);ln.setAttribute("y2",y);ln.setAttribute("stroke","#e8efed");svg.appendChild(ln);
+    var t=document.createElementNS(svgns,"text");t.setAttribute("x",L-6);t.setAttribute("y",y+4);
+    t.setAttribute("font-size","10");t.setAttribute("text-anchor","end");t.setAttribute("fill","#8a9a98");
+    t.textContent=(i*25)+"%";svg.appendChild(t);
+  }
+  var pts=PTS.map(function(p,i){return {x:L+40+i*(R-L-80)/3,y:B-p.recall*(B-T)};});
+  // recall line
+  var d=pts.map(function(p,i){return (i?"L":"M")+p.x+" "+p.y;}).join(" ");
+  var pl=document.createElementNS(svgns,"path");pl.setAttribute("d",d);pl.setAttribute("fill","none");
+  pl.setAttribute("stroke","#176b55");pl.setAttribute("stroke-width","2.5");svg.appendChild(pl);
+  // mem line (scaled /8)
+  var mp=PTS.map(function(p,i){return {x:L+40+i*(R-L-80)/3,y:B-(p.mem/8)*(B-T)};});
+  var md=mp.map(function(p,i){return (i?"L":"M")+p.x+" "+p.y;}).join(" ");
+  var ml=document.createElementNS(svgns,"path");ml.setAttribute("d",md);ml.setAttribute("fill","none");
+  ml.setAttribute("stroke","#c98a2e");ml.setAttribute("stroke-width","2");ml.setAttribute("stroke-dasharray","6 4");svg.appendChild(ml);
+  PTS.forEach(function(p,i){
+    var x=pts[i].x,y=pts[i].y;
+    var c=document.createElementNS(svgns,"circle");c.setAttribute("cx",x);c.setAttribute("cy",y);
+    c.setAttribute("r",i===cur?"7":"4");c.setAttribute("fill",i===cur?"#d0604f":"#176b55");svg.appendChild(c);
+    var lab=document.createElementNS(svgns,"text");lab.setAttribute("x",x);lab.setAttribute("y",B+18);
+    lab.setAttribute("font-size","11");lab.setAttribute("text-anchor","middle");lab.setAttribute("fill","#3c5250");
+    lab.textContent=p.bits+" bit";svg.appendChild(lab);
+  });
+  host.appendChild(svg);
+  var p=PTS[cur];
+  document.getElementById("explain").innerHTML='<b>'+p.bits+' 位 · 内存 '+p.mem+'×</b><div>'+p.note+'</div><div class="sym">'+p.sym+'</div>';
+  document.getElementById("cur").textContent=p.bits;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===PTS.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<PTS.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"curve-plot",points:PTS.map(function(p){return p.bits;}),current:function(){return PTS[cur].bits;},
+              recall:[0.42,0.61,0.78,0.91],memRatio:[1,2,4,8]};
+</script>
+</body>
+</html>

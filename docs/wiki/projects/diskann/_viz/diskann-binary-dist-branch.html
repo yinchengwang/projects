@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>位距离：硬件 popcount 还是标量循环</title>
+<!-- viz: project=diskann feature=binary-quantization
+     source: diskann-quantization/src/bits/distances.rs#bitvector_op
+     kind: flow-chart
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --yes:#cfe8de;--no:#f0d9a8;--hot:#f3b8ac;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .flow{display:flex;flex-direction:column;align-items:center;gap:0}
+  .box{border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);padding:8px 12px;
+       font-size:11.5px;min-width:220px;text-align:center;cursor:pointer;transition:background .12s}
+  .box:hover{outline:2px solid #3ba17f;outline-offset:-2px}
+  .box.hot{background:var(--hot);box-shadow:inset 0 0 0 2px #d0604f}
+  .box.yes{background:var(--yes)}.box.no{background:var(--no)}
+  .arrow{width:2px;height:20px;background:#a9c5bd;position:relative}
+  .arrow:after{content:"";position:absolute;bottom:0;left:-4px;border:5px solid transparent;border-bottom-color:#a9c5bd}
+  .branch{display:flex;gap:40px;align-items:flex-start}
+  .branch .side{display:flex;flex-direction:column;align-items:center}
+  .label{font-size:10px;color:#8a9a98;margin:2px 0}
+  .detail{margin-top:14px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:86px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>同一份位距离代码，两种 popcount 路径</h2>
+<div class="sub">点任一节点看它做什么。分叉发生在 diskann-wide 的架构探测，bitvector_op 本身只管分块与掩码。</div>
+
+<div class="flow">
+  <div class="box hot" data-k="entry" data-t="bitvector_op 入口">bitvector_op(x, y, Op)</div>
+  <div class="arrow"></div>
+  <div class="box" data-k="check" data-t="check_lengths!">check_lengths! 校验两侧等长</div>
+  <div class="arrow"></div>
+  <div class="box" data-k="chunks" data-t="分块扫描">64 位块 → 字节块 → 尾位掩码</div>
+  <div class="arrow"></div>
+  <div class="box" data-k="op" data-t="BitVectorOp::on_u64/on_u8">Op::on_u64 / on_u8 做位运算</div>
+  <div class="arrow"></div>
+  <div class="box" data-k="count" data-t="count_ones()">count_ones() 数 1</div>
+  <div class="arrow"></div>
+  <div class="branch">
+    <div class="side">
+      <div class="label">CPU 支持 vpopcntdq / Neon vcnt</div>
+      <div class="box yes" data-k="hw" data-t="硬件 popcount">硬件 intrinsic：一条指令</div>
+    </div>
+    <div class="side">
+      <div class="label">Scalar / Emulated 回退</div>
+      <div class="box no" data-k="sw" data-t="标量回退">逐 lane 标量循环</div>
+    </div>
+  </div>
+  <div class="arrow"></div>
+  <div class="box" data-k="end" data-t="返回结果">MathematicalValue&lt;u32&gt;</div>
+</div>
+
+<div class="detail" id="detail">点击任一步查看细节。</div>
+<div class="note">
+  <b>架构探测：</b>x86-64 上必须同时具备 <code>avx512f/bw/cd/dq/vl/vnni/bitalg/vpopcntdq/vbmi</code> 才选 V4，
+  否则 V3；<code>Emulated::popcount_simd()</code> 用 <code>expected_popcount_()</code> 逐 lane 算。
+  <code>SIMDPopcount</code> trait 把这层差异藏在统一接口后面。
+</div>
+
+<script>
+var INFO={
+ entry:["入口","bitvector_op::<Op, Repr>(x, y) 是通用循环：Op 决定按位做什么（异或计数/与计数），Repr 决定表示（Binary/Unsigned）。","fn bitvector_op<Op, Repr>(x: BitSlice<1,Repr>, y: BitSlice<1,Repr>)"],
+ check:["等长校验","check_lengths!(x, y)? 在长度不等时返回 UnequalLengths，避免把不同长度的位片按同一偏移读。","let len = check_lengths!(x, y)?;"],
+ chunks:["三段扫描","先以 64 位为块用 read_unaligned 读 u64；再以字节为块读 u8；最后不足一字节用掩码 m=(1<<(len-8i))-1 掩掉填充位。","blocks = len/64; then len/8; then mask tail"],
+ op:["按位操作","BitVectorOp::on_u64/on_u8 定义元素级运算：Hamming/Binary 与 SquaredL2/Unsigned 是 (x^y).count_ones()，InnerProduct/Unsigned 是 (x&y).count_ones()。","(x ^ y).count_ones()"],
+ count:["计数","count_ones() 编译为 popcount 类指令；在 SIMD 路径上由 SIMDPopcount::popcount_simd() 统一声明，具体架构用 intrinsic 实现。","SIMDPopcount::popcount_simd()"],
+ hw:["硬件路径","x86 V4 用 _mm512_popcnt_epi8 / _mm_popcnt_epi64；aarch64 Neon 用 vcntq_u8 / vcnt_s8。一条指令处理整向量。","is_x86_feature_detected!(\"avx512vpopcntdq\")"],
+ sw:["标量回退","Emulated<T,N,A>::popcount_simd() 逐 lane 调 expected_popcount_()；老 CPU 无原生指令时走这条路，结果相同但慢。","Self::from_arch_fn(self.1, |i| self.0[i].expected_popcount_())"],
+ end:["返回","结果包成 MathematicalValue<u32> 返回，差异位数越小越相似。通过 AsFunctor 也可作为 DistanceFunction 接入搜索。","Ok(MV::new(s))"]
+};
+document.querySelectorAll(".box").forEach(function(b){
+  b.onclick=function(){
+    document.querySelectorAll(".box").forEach(function(x){x.classList.remove("hot");});
+    this.classList.add("hot");
+    var v=INFO[this.getAttribute("data-k")];
+    document.getElementById("detail").innerHTML='<div class="k">'+v[0]+'</div><div>'+v[1]+'</div><div class="meta">'+v[2]+'</div>';
+  };
+});
+window.__viz={kind:"flow-chart",branches:["hardware-popcount","scalar-fallback"],
+              nodes:Object.keys(INFO),selected:function(){var h=document.querySelector(".box.hot");return h?h.getAttribute("data-k"):null;}};
+</script>
+</body>
+</html>

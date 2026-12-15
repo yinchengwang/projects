@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全局缩放 vs 逐向量缩放</title>
+<!-- viz: project=diskann feature=minmax-quantization
+     source: diskann-quantization/src/minmax/quantizer.rs#get_range
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --a:#8fc9b6;--b:#f0d9a8;--hot:#f3b8ac;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .pair{display:flex;gap:14px;flex-wrap:wrap}
+  .panel{flex:1;min-width:300px;border:1px solid #c9dcd6;border-radius:9px;background:var(--paper);padding:10px 12px}
+  .panel h3{font-size:12.5px;margin:0 0 2px;color:#2c4a44}
+  .panel .cap{font-size:11px;color:var(--muted);margin-bottom:8px}
+  .plot{width:100%;height:150px}
+  .plot svg{width:100%;height:100%}
+  .legend{display:flex;gap:12px;margin-top:8px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .sw{width:12px;height:12px;border-radius:3px;display:inline-block;vertical-align:middle;margin-right:4px;border:1px solid #c9dcd6}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:76px;font-size:11.5px;line-height:1.7}
+  .explain b{color:#123f39}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>同一条向量：全局步长 vs 逐向量自己的 range</h2>
+<div class="sub">切换场景看分布漂移：全局步长不变，逐向量缩放随每条向量重新定标。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>全局缩放（ScalarQuantizer 风格）</h3>
+    <div class="cap">所有向量共用一套 scale/shift</div>
+    <div class="plot" id="plotGlobal"></div>
+  </div>
+  <div class="panel">
+    <h3>逐向量缩放（MinMax）</h3>
+    <div class="cap">每条向量自己算 min/max 吃满区间</div>
+    <div class="plot" id="plotLocal"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw" style="background:var(--a)"></i>原始值</span>
+  <span><i class="sw" style="background:var(--b)"></i>落入量化区间</span>
+  <span><i class="sw" style="background:var(--hot)"></i>被 clamp 截断</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一场景</button>
+  <button type="button" id="next" class="primary">下一场景</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">场景 <b id="cur">1</b> / <span id="total">3</span></span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var SCENES=[
+ {t:"稳态分布：两者都还行",b:"数据区间与训练时一致。全局步长与逐向量步长都覆盖得住，差别不大。",s:"inverse_scale = max(max-min,1e-8) / bit_scale::<NBITS>()"},
+ {t:"幅值整体放大 2 倍",b:"分布漂移：全局步长没变，越来越多的值冲出区间被 clamp（红）；MinMax 每条向量重新取 min/max，自动放大步长，仍吃满区间。",s:"get_range::<NBITS>() -> (mid - width*grid_scale, mid + width*grid_scale)"},
+ {t:"单条向量里混入离群点",b:"1 位路径不用真 min/max，而是用均值上下两组的平均值定区间，离群点被平均稀释；多位路径仍用 min/max，但 grid_scale 会收窄区间。",s:"NBITS==1: mean 上下两组各自求均值"}
+];
+var DATA=[
+ [0.15,0.35,0.55,0.72,0.88],
+ [0.30,0.62,0.95,1.30,1.75],
+ [0.20,0.28,0.34,0.42,0.98]
+];
+var cur=0;
+document.getElementById("total").textContent=SCENES.length;
+function draw(host,values,global,scene){
+  var svgns="http://www.w3.org/2000/svg";
+  host.innerHTML="";
+  var svg=document.createElementNS(svgns,"svg");svg.setAttribute("viewBox","0 0 300 150");
+  // axis
+  var axis=document.createElementNS(svgns,"line");axis.setAttribute("x1","16");axis.setAttribute("y1","130");
+  axis.setAttribute("x2","288");axis.setAttribute("y2","130");axis.setAttribute("stroke","#c9dcd6");svg.appendChild(axis);
+  var lo,hi;
+  if(global){lo=0;hi=1.1;}else{lo=Math.min.apply(null,values)-0.05;hi=Math.max.apply(null,values)+0.05;}
+  var scaleLo=global?0:lo,scaleHi=global?1.1:hi;
+  values.forEach(function(v,i){
+    var x=20+i*55;
+    var y=125-v/2*100;
+    if(y<12)y=12;
+    var clipped=global&&v>1.0;
+    var bar=document.createElementNS(svgns,"rect");
+    bar.setAttribute("x",x);bar.setAttribute("y",y);bar.setAttribute("width","34");
+    bar.setAttribute("height",125-y);bar.setAttribute("rx","3");
+    bar.setAttribute("fill",clipped?"#f3b8ac":(global?"#8fc9b6":"#f0d9a8"));
+    svg.appendChild(bar);
+    var t=document.createElementNS(svgns,"text");t.setAttribute("x",x+17);t.setAttribute("y",y-4);
+    t.setAttribute("font-size","9");t.setAttribute("text-anchor","middle");t.setAttribute("fill","#5d716e");
+    t.textContent=v.toFixed(2);svg.appendChild(t);
+  });
+  var lab=document.createElementNS(svgns,"text");lab.setAttribute("x","16");lab.setAttribute("y","145");
+  lab.setAttribute("font-size","10");lab.setAttribute("fill","#8a9a98");
+  lab.textContent=global?"区间固定 [0,1.1]":"本条向量区间 ["+scaleLo.toFixed(2)+","+scaleHi.toFixed(2)+"]";
+  svg.appendChild(lab);
+  host.appendChild(svg);
+}
+function render(){
+  var v=DATA[cur];
+  draw(document.getElementById("plotGlobal"),v,true,cur);
+  draw(document.getElementById("plotLocal"),v,false,cur);
+  var s=SCENES[cur];
+  document.getElementById("explain").innerHTML='<b>'+(cur+1)+'. '+s.t+'</b><div>'+s.b+'</div><div class="sym">'+s.s+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===SCENES.length-1;
+}
+document.getElementById("next").onclick=function(){if(cur<SCENES.length-1){cur++;render();}};
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+render();
+window.__viz={kind:"state-diff",scenes:SCENES.length,current:function(){return cur;},
+              mode:["global-scale","per-vector-minmax"],sampleCount:5};
+</script>
+</body>
+</html>

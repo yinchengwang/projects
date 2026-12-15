@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>MinMax 码与补偿元数据布局</title>
+<!-- viz: project=diskann feature=minmax-quantization
+     source: diskann-quantization/src/minmax/vectors.rs#MinMaxCompensation
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field2:#b8dcce;--hot:#f3b8ac;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex;margin-bottom:12px}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 8px;
+        overflow:hidden;cursor:pointer;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.code{background:var(--field)}.cell.meta{background:var(--field2)}
+  .cell.hot{background:var(--hot);box-shadow:inset 0 0 0 2px #d0604f}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:74px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6;display:inline-block;vertical-align:middle;margin-right:4px}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一条 MinMax 压缩向量 = NBITS 位码 + 20B 补偿</h2>
+<div class="sub">以 8 位、dim=8 为例：码占 8 字节，MinMaxCompensation 固定 20 字节。点字段看它如何参与距离补偿。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="rowCode"></div>
+<div class="row" id="rowMeta"></div>
+
+<div class="detail" id="detail">点击任一字段查看语义与补偿公式中的角色。</div>
+<div class="legend">
+  <span><i class="swatch" style="background:var(--field)"></i>码（每维 NBITS 位，Dense 排列）</span>
+  <span><i class="swatch" style="background:var(--field2)"></i>MinMaxCompensation（5×f32/u32 = 20B）</span>
+</div>
+<div class="note">
+  <b>重建：</b><code>x = code * a + b</code>；<code>n = inverse_scale * code_sum</code> 免去距离计算时重扫码；
+  <code>norm_squared</code> 直接给平方距离公式里的 |X|²；<code>dim</code> 给常数项维数。
+  <code>read_dimension()</code> 只读前 4 字节就能拿到维度。
+</div>
+
+<script>
+var CODE=[
+ {n:"c0..c7",t:"u8 × 8",d:"每个分量量化到 [0, 2^NBITS-1]，用 Unsigned + Dense 排列位片。",s:"code = ((v - min)/inverse_scale).clamp(domain).round()"},
+ {n:"…",t:"dim × NBITS 位",d:"码长随维度与位数变化；8 位 8 维占 8 字节。输出维由 transform.output_dim() 决定。",s:"Data<NBITS> = meta::Vector<NBITS, Unsigned, MinMaxCompensation, Dense>"}
+];
+var META=[
+ {n:"dim",t:"u32 / 4B",d:"逻辑维度。read_dimension(bytes) 只解析前 4 字节即可拿到它，用于反序列化时校验缓冲。",s:"dim = output_dim() as u32"},
+ {n:"b",t:"f32 / 4B",d:"平移量，等于逐向量算出的 min。重建公式 x = code*a + b 中的 b。",s:"b = min"},
+ {n:"n",t:"f32 / 4B",d:"缩放后的码和 n = inverse_scale * code_sum，在补偿公式里代替重扫全部码。",s:"n = inverse_scale * code_sum"},
+ {n:"a",t:"f32 / 4B",d:"步长 inverse_scale = max(max-min,1e-8)/bit_scale::<NBITS>()。",s:"a = inverse_scale"},
+ {n:"norm_squared",t:"f32 / 4B",d:"重建向量范数平方，直接用于 |X|² + |Y|² - 2<X,Y>。",s:"norm_squared += v_r * v_r"}
+];
+function buildRow(host,cells,cls){
+  host.innerHTML="";
+  cells.forEach(function(c){
+    var d=document.createElement("div");d.className="cell "+cls;
+    d.innerHTML='<span class="name">'+c.n+'</span><span class="type">'+c.t+'</span>';
+    d.onclick=function(){
+      document.querySelectorAll(".cell").forEach(function(x){x.classList.remove("hot");});
+      d.classList.add("hot");
+      document.getElementById("detail").innerHTML='<div class="k">'+c.n+' · '+c.t+'</div><div>'+c.d+'</div><div class="meta">'+c.s+'</div>';
+    };
+    host.appendChild(d);
+  });
+}
+var ruler=document.getElementById("ruler");
+for(var b=0;b<=20;b+=4){var t=document.createElement("div");t.className="tick";
+  t.style.left=(b/20*100)+"%";t.textContent=b+"B";ruler.appendChild(t);}
+buildRow(document.getElementById("rowCode"),CODE,"code");
+buildRow(document.getElementById("rowMeta"),META,"meta");
+window.__viz={kind:"struct-layout",codeBytes:8,metaBytes:20,
+              fields:META.map(function(m){return m.n;}),
+              selected:function(){var h=document.querySelector(".cell.hot");return h?h.querySelector(".name").textContent:null;}};
+</script>
+</body>
+</html>
