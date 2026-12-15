@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HnswIndexProvider 分叉流程</title>
+<!-- viz: project=chroma feature=hnsw-provider-build-load
+     source: rust/segment/src/distributed_hnsw.rs#from_segment
+     source: rust/index/src/hnsw_provider.rs#create
+     source: rust/index/src/hnsw_provider.rs#fork
+     source: rust/index/src/hnsw_provider.rs#open
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#cfe8de;--hot:#d0604f;--yes:#a8d5c3;--no:#f0d9a8}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.edge{stroke:#a9bfb9;stroke-width:1.5;fill:none}
+.edge.hot{stroke:var(--hot);stroke-width:2.8}
+.node rect{fill:var(--node);stroke:#7fb49e;stroke-width:1}
+.node.yes rect{fill:var(--yes)}
+.node.no rect{fill:var(--no)}
+.node.hot rect{fill:#f4c9bf;stroke:var(--hot);stroke-width:2}
+.node text{font-family:Consolas,monospace;font-size:10px;fill:#17463e}
+.node .t{font-weight:700;font-size:11px}
+.controls{display:flex;gap:8px;align-items:center;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+.explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>从段文件是否为空出发的分叉</h2>
+<div class="sub">writer 与 reader 共用同一判断条件，但分支不同；缓存命中是第二个独立分叉</div>
+<svg id="g" viewBox="0 0 960 460"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+ {id:"start",x:400,y:12,w:160,h:48,t:"from_segment",l:["segment.file_path?"]},
+ {id:"writer",x:120,y:100,w:160,h:48,t:"Writer 分支",l:["非空?"]},
+ {id:"reader",x:680,y:100,w:160,h:48,t:"Reader 分支",l:["非空?"]},
+ {id:"fork",x:20,y:200,w:180,h:60,t:"fork",l:["源图换新 id","writer 续写"],cls:"yes"},
+ {id:"create",x:230,y:200,w:180,h:60,t:"create",l:["建空图","writer 新段"],cls:"no"},
+ {id:"open",x:660,y:200,w:180,h:60,t:"open",l:["加载保留 id","reader 查询"],cls:"yes"},
+ {id:"uninit",x:860,y:200,w:90,h:60,t:"未初始化",l:["报错"],cls:"no"},
+ {id:"get",x:350,y:310,w:160,h:56,t:"get 命中?",l:["cache + id 比对"]},
+ {id:"load",x:150,y:400,w:190,h:48,t:"fetch + blocking",l:["拉四文件并恢复"]},
+ {id:"ret",x:560,y:400,w:190,h:48,t:"返回 HnswIndexRef",l:["插入缓存"]}
+];
+var EDGES=[
+ ["start","writer"],["start","reader"],
+ ["writer","fork"],["writer","create"],["reader","open"],["reader","uninit"],
+ ["fork","get"],["create","get"],["open","get"],
+ ["get","load"],["get","ret"],["load","ret"]
+];
+var STEPS=[
+ {t:"第 1 步 · 共同的判断条件",b:"writer 和 reader 都看 segment.file_path 是否为空；源码注释直说这是 hacky，理想情况应由 segment metadata 显式记录状态。",s:"segment.file_path.is_empty()",nodes:["start","writer","reader"],edges:[[0],[1]]},
+ {t:"第 2 步 · writer 有文件走 fork",b:"非空时解析 file_path[HNSW_INDEX] 得到 prefix_path 与 index_uuid，调 fork 加载源图并生成新 id。",s:"extract_prefix_and_id -> fork",nodes:["writer","fork"],edges:[[2]]},
+ {t:"第 3 步 · writer 无文件走 create",b:"为空时 construct_prefix_path 拼路径，调 create 建空图，参数取 InternalHnswConfiguration 的三个字段。",s:"create(max_neighbors, ef_construction, ef_search, ...)",nodes:["writer","create"],edges:[[3]]},
+ {t:"第 4 步 · reader 分流",b:"reader 非空走 open 加载原 id 的图；为空直接返回 Uninitialized——查询不能凭空建图。",s:"open(...) | Uninitialized",nodes:["reader","open","uninit"],edges:[[4],[5]]},
+ {t:"第 5 步 · 缓存判定第二个分叉",b:"三条入口拿到图后都要过 get：命中且 id 一致直接返回；否则经 fetch + spawn_blocking 加载，再插缓存返回。",s:"get -> fetch+load -> insert",nodes:["fork","create","open","get","load","ret"],edges:[[6],[7],[8],[9],[10],[11]]}
+];
+function node(id){return NODES.filter(function(n){return n.id===id})[0]}
+function draw(){
+ var svg=document.getElementById('g');svg.innerHTML='';
+ EDGES.forEach(function(e,i){var a=node(e[0]),b=node(e[1]);var l=document.createElementNS(NS,'line');l.setAttribute('x1',a.x+a.w/2);l.setAttribute('y1',a.y+a.h);l.setAttribute('x2',b.x+b.w/2);l.setAttribute('y2',b.y);l.setAttribute('class','edge');l.setAttribute('data-i',i);svg.appendChild(l)});
+ NODES.forEach(function(n){var g=document.createElementNS(NS,'g');g.setAttribute('class','node '+(n.cls||''));g.setAttribute('data-id',n.id);var r=document.createElementNS(NS,'rect');r.setAttribute('x',n.x);r.setAttribute('y',n.y);r.setAttribute('width',n.w);r.setAttribute('height',n.h);r.setAttribute('rx',6);g.appendChild(r);var t=document.createElementNS(NS,'text');t.setAttribute('x',n.x+7);t.setAttribute('y',n.y+17);t.setAttribute('class','t');t.textContent=n.t;g.appendChild(t);n.l.forEach(function(line,i){var tx=document.createElementNS(NS,'text');tx.setAttribute('x',n.x+7);tx.setAttribute('y',n.y+32+i*12);tx.textContent=line;g.appendChild(tx)});svg.appendChild(g)});
+}
+var cur=0;
+function paint(){
+ document.getElementById('cur').textContent=String(cur+1);var s=STEPS[cur];
+ document.getElementById('explain').innerHTML='<div class="t">'+s.t+'</div><div>'+s.b+'</div><div class="s">'+s.s+'</div>';
+ Array.prototype.forEach.call(document.querySelectorAll('.node'),function(g){g.classList.toggle('hot',s.nodes.indexOf(g.getAttribute('data-id'))>=0)});
+ Array.prototype.forEach.call(document.querySelectorAll('.edge'),function(l){l.classList.toggle('hot',s.edges.indexOf(parseInt(l.getAttribute('data-i')))>=0)});
+}
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;paint()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;paint()};
+document.getElementById('reset').onclick=function(){cur=0;paint()};
+draw();paint();
+window.__viz={project:"chroma",feature:"hnsw-provider-build-load",kind:"flow-chart",steps:STEPS.length,step:function(n){cur=n%STEPS.length;paint();return cur},data:{nodes:NODES,edges:EDGES,steps:STEPS}};
+</script>
+</body>
+</html>

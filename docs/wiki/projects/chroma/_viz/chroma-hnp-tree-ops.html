@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HnswIndexProvider 建图与加载遍历</title>
+<!-- viz: project=chroma feature=hnsw-provider-build-load
+     source: rust/index/src/hnsw_provider.rs#create
+     source: rust/index/src/hnsw_provider.rs#fork
+     source: rust/index/src/hnsw_provider.rs#open
+     kind: tree-ops
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--node:#cfe8de;--node2:#b8dcce;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.edge{stroke:#a9bfb9;stroke-width:1.5;fill:none}
+.edge.hot{stroke:var(--hot);stroke-width:2.8}
+.node rect{fill:var(--node);stroke:#7fb49e;stroke-width:1}
+.node.alt rect{fill:var(--node2)}
+.node.hot rect{fill:#f4c9bf;stroke:var(--hot);stroke-width:2}
+.node text{font-family:Consolas,monospace;font-size:10px;fill:#17463e}
+.node .t{font-weight:700;font-size:11px}
+.controls{display:flex;gap:8px;align-items:center;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px;font-size:12px;line-height:1.7}
+.explain .t{font-weight:700;color:#123f39;margin-bottom:3px}
+.explain .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>三条入口沿缓存与文件逐层推进</h2>
+<div class="sub">每一步点亮访问过的节点；create 不碰 S3，fork/open 走完整加载链，命中缓存则提前返回</div>
+<svg id="g" viewBox="0 0 900 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg";
+var NODES=[
+ {id:"entry",x:20,y:180,w:130,h:56,t:"调用方",l:["from_segment","file_path?"]},
+ {id:"create",x:190,y:40,w:150,h:56,t:"create",l:["write_mutex","init 空图"],alt:true},
+ {id:"fork",x:190,y:180,w:150,h:56,t:"fork",l:["new_id","writer 续写"]},
+ {id:"open",x:190,y:320,w:150,h:56,t:"open",l:["保留 id","reader 查询"]},
+ {id:"get",x:390,y:250,w:130,h:56,t:"get",l:["cache + id","命中?"]},
+ {id:"fetch",x:560,y:250,w:140,h:56,t:"fetch_hnsw_segment",l:["4 key","P0 并行"]},
+ {id:"load",x:740,y:250,w:140,h:56,t:"spawn_blocking",l:["load_from_hnsw_data","反序列化"]},
+ {id:"insert",x:560,y:380,w:140,h:44,t:"cache.insert",l:["集合键"]},
+ {id:"done",x:740,y:380,w:140,h:44,t:"HnswIndexRef",l:["返回引用"]}
+];
+var EDGES=[
+ ["entry","create"],["entry","fork"],["entry","open"],
+ ["create","insert"],["fork","get"],["open","get"],
+ ["get","fetch"],["fetch","load"],["load","insert"],["insert","done"],["get","done"]
+];
+var STEPS=[
+ {t:"第 1 步 · 入口分叉",b:"writer 见 file_path 非空走 fork，为空走 create；reader 见非空走 open，为空报 Uninitialized。",s:"from_segment -> create | fork | open",nodes:["entry","create","fork","open"],edges:[[0,1],[0,2],[0,3]]},
+ {t:"第 2 步 · create 建空图",b:"create 拿按 id 分区的写锁，new_ephemeral 造配置，HnswIndex::init 建空图，插缓存。storage 全程不参与。",s:"write_mutex.lock -> init -> cache.insert",nodes:["create","insert"],edges:[[3]]},
+ {t:"第 3 步 · fork/open 查缓存",b:"get(cache_key) 命中还要比对 hnsw_index.id；fork 用新 id，open 用原 id，所以两者互不命中。",s:"get(index_id, cache_key) -> id 比对",nodes:["fork","open","get"],edges:[[4],[5]]},
+ {t:"第 4 步 · 未命中拉四文件",b:"fetch_hnsw_segment 拼四个 key，fetch_batch 以 P0 优先级并行 GET，装配成 HnswData。",s:"FILES -> format_key -> fetch_batch",nodes:["get","fetch"],edges:[[6]]},
+ {t:"第 5 步 · blocking 线程反序列化",b:"spawn_blocking 里 load_from_hnsw_data 校验 header 维度并恢复图；fork 换新 id，open 保留原 id。",s:"spawn_blocking -> load_from_hnsw_data",nodes:["fetch","load"],edges:[[7]]},
+ {t:"第 6 步 · 插缓存并返回",b:"包装 HnswIndexRef 插入缓存槽位，返回给调用方。缓存键是集合，所以后完成的会覆盖先完成的。",s:"cache.insert(cache_key) -> HnswIndexRef",nodes:["load","insert","done"],edges:[[8],[9]]}
+];
+function node(id){return NODES.filter(function(n){return n.id===id})[0]}
+function draw(){
+ var svg=document.getElementById('g');svg.innerHTML='';
+ EDGES.forEach(function(e,i){var a=node(e[0]),b=node(e[1]);var line=document.createElementNS(NS,'line');line.setAttribute('x1',a.x+a.w);line.setAttribute('y1',a.y+a.h/2);line.setAttribute('x2',b.x);line.setAttribute('y2',b.y+b.h/2);line.setAttribute('class','edge');line.setAttribute('data-i',i);svg.appendChild(line)});
+ NODES.forEach(function(n){var g=document.createElementNS(NS,'g');g.setAttribute('class','node');g.setAttribute('data-id',n.id);var r=document.createElementNS(NS,'rect');r.setAttribute('x',n.x);r.setAttribute('y',n.y);r.setAttribute('width',n.w);r.setAttribute('height',n.h);r.setAttribute('rx',7);g.appendChild(r);var t=document.createElementNS(NS,'text');t.setAttribute('x',n.x+9);t.setAttribute('y',n.y+18);t.setAttribute('class','t');t.textContent=n.t;g.appendChild(t);n.l.forEach(function(line,i){var tx=document.createElementNS(NS,'text');tx.setAttribute('x',n.x+9);tx.setAttribute('y',n.y+34+i*12);tx.textContent=line;g.appendChild(tx)});svg.appendChild(g)});
+}
+var cur=0;
+function paint(){
+ document.getElementById('cur').textContent=String(cur+1);var s=STEPS[cur];
+ document.getElementById('explain').innerHTML='<div class="t">'+s.t+'</div><div>'+s.b+'</div><div class="s">'+s.s+'</div>';
+ var hotN=s.nodes,hotE=s.edges;
+ Array.prototype.forEach.call(document.querySelectorAll('.node'),function(g){g.classList.toggle('hot',hotN.indexOf(g.getAttribute('data-id'))>=0)});
+ Array.prototype.forEach.call(document.querySelectorAll('.edge'),function(l){l.classList.toggle('hot',hotE.indexOf(parseInt(l.getAttribute('data-i')))>=0)});
+}
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;paint()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;paint()};
+document.getElementById('reset').onclick=function(){cur=0;paint()};
+draw();paint();
+window.__viz={project:"chroma",feature:"hnsw-provider-build-load",kind:"tree-ops",steps:STEPS.length,step:function(n){cur=n%STEPS.length;paint();return cur},data:{nodes:NODES,edges:EDGES,steps:STEPS}};
+</script>
+</body>
+</html>

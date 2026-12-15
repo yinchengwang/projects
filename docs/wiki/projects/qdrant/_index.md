@@ -118,6 +118,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f37-turboquant-rotation.md`](f37-turboquant-rotation.md) —— TurboQuant：置换加WHT旋转摊匀能量后逐坐标量化，TQ+分位数预扫校正
 
+- **v2 新增**：[`f38-quantized-vectors-mount.md`](f38-quantized-vectors-mount.md) —— 量化挂载：原始存储与量化副本同段共存、按行号对齐与打分分派
+
+- **v2 新增**：[`f39-oversampling-rescore.md`](f39-oversampling-rescore.md) —— 重打分：量化粗筛过采样多捞候选，再用原始向量精确重排截取 TopK
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

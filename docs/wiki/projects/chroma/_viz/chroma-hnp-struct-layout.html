@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HnswIndexProvider 字段排布</title>
+<!-- viz: project=chroma feature=hnsw-provider-build-load
+     source: rust/index/src/hnsw_provider.rs#HnswIndexProvider
+     source: rust/index/src/hnsw_provider.rs#FILES
+     source: rust/index/src/hnsw_provider.rs#HnswIndexRef
+     kind: struct-layout
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 4px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.group{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;margin-bottom:10px}
+.group .label{font-size:11px;color:var(--muted);margin-bottom:6px;font-family:Consolas,monospace}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.cell{flex:1 1 150px;min-width:130px;border:1px solid #b8ccc6;border-radius:6px;background:var(--field);padding:8px 10px;cursor:pointer;transition:.12s}
+.cell:nth-child(even){background:var(--field-alt)}
+.cell:hover,.cell.on{outline:2px solid #3ba17f;outline-offset:-2px}
+.cell .name{font-family:Consolas,monospace;font-weight:700;font-size:11.5px}
+.cell .ty{font-size:10px;color:#5d716e}
+.cell .note{font-size:10.5px;color:#4b625f;margin-top:3px}
+.filecell{flex:1 1 120px;min-width:110px;border:1px solid #d5c18b;border-radius:6px;background:var(--pad);padding:7px 9px;cursor:pointer}
+.filecell.on{outline:2px solid #c8892b;outline-offset:-2px}
+.filecell .name{font-family:Consolas,monospace;font-weight:700;font-size:11px}
+.filecell .note{font-size:10px;color:#6d5a33}
+.controls{display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:78px;font-size:12px;line-height:1.7}
+.detail .k{font-weight:700;color:#14705a}
+.detail .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted)}
+.note{font-size:11px;color:#8a9a98;margin-top:9px}
+</style>
+</head>
+<body>
+<h2>HnswIndexProvider 的字段排布与四文件键</h2>
+<div class="sub">点字段查看职责；用「下一步」按 create → open → fetch → flush 的顺序看哪些字段被用到</div>
+<div class="group"><div class="label">HnswIndexProvider（Clone，三字段）</div><div class="row" id="fields"></div></div>
+<div class="group"><div class="label">HnswIndexRef.inner → DistributedHnswInner</div><div class="row" id="inner"></div></div>
+<div class="group"><div class="label">FILES: [&str; 4] —— 按下标装配，顺序固定</div><div class="row" id="files"></div></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">宽度按源码声明顺序与类型展示，不代表实际内存字节；weight() 只按向量字节算缓存权重，不含邻接表。</div>
+<script>
+var NS=null;
+var FIELDS=[
+ {n:"cache",t:"Arc<dyn Cache<CollectionUuid, HnswIndexRef>>",note:"集合级索引缓存，Clone 共享",s:"cache.get(cache_key)"},
+ {n:"storage",t:"Storage",note:"对象存储句柄，S3 或 LocalStorage",s:"storage.fetch_batch(...)"},
+ {n:"write_mutex",t:"AysncPartitionedMutex<IndexUuid>",note:"按索引 id 分区的建图写锁",s:"write_mutex.lock(&id)"}
+];
+var INNER=[
+ {n:"hnsw_index",t:"HnswIndex",note:"hnswlib 薄封装，含 id / 维度 / 距离函数",s:"hnsw_index.id"},
+ {n:"prefix_path",t:"String",note:"对象存储键前缀，flush 时拼路径",s:"prefix_path.to_string()"}
+];
+var FILES=[
+ {n:"[0] header.bin",note:"头部：维度校验取它",s:"header_buffer()"},
+ {n:"[1] data_level0.bin",note:"第零层向量数据",s:"data_level0_buffer()"},
+ {n:"[2] length.bin",note:"每层长度",s:"length_buffer()"},
+ {n:"[3] link_lists.bin",note:"邻接表",s:"link_list_buffer()"}
+];
+var STEPS=[
+ {t:"第 1 步 · create 建空图",b:"拿 write_mutex 的分区锁，new_ephemeral 造配置，HnswIndex::init 建空图，insert 进 cache。storage 不参与。",s:"create -> write_mutex.lock -> init -> cache.insert"},
+ {t:"第 2 步 · open/fork 命中缓存",b:"cache.get(cache_key) 拿条目，再比对 hnsw_index.id 与请求的 index_id；不一致视为未命中。",s:"get(index_id, cache_key) -> id 比对"},
+ {t:"第 3 步 · 未命中则拉四文件",b:"FILES 拼四个 key，storage.fetch_batch 并行 GET，build_hnsw_data_from_buffers 按下标装配 HnswData。",s:"fetch_hnsw_segment -> HnswData"},
+ {t:"第 4 步 · flush 上传",b:"serialize_to_hnsw_data 吐出四 buffer，FILES.zip(buffers) 并发 put_bytes；cmek 经 PutOptions 传入。",s:"flush_from_memory -> put_bytes x4"}
+];
+function renderBox(id,arr,cls){var box=document.getElementById(id);arr.forEach(function(f){var d=document.createElement("div");d.className=cls;d.innerHTML='<div class="name">'+f.n+'</div><div class="ty">'+(f.t||"")+'</div><div class="note">'+f.note+'</div>';d.onclick=function(){show(f.n+' —— '+(f.t||''),f.note,f.s)};box.appendChild(d)})}
+function show(title,body,src){document.getElementById('detail').innerHTML='<div class="k">'+title+'</div><div>'+body+'</div><div class="s">'+src+'</div>'}
+var cur=0;
+function paint(){document.getElementById('cur').textContent=String(cur+1);var s=STEPS[cur];show(s.t,s.b,s.s);var act=[[0],[0],[1,2],[1,2]];} 
+function render(){['fields','inner','files'].forEach(function(id){document.getElementById(id).innerHTML=''});renderBox('fields',FIELDS,'cell');renderBox('inner',INNER,'cell');renderBox('files',FILES,'filecell')}
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;paint()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;paint()};
+document.getElementById('reset').onclick=function(){cur=0;paint()};
+render();paint();
+window.__viz={project:"chroma",feature:"hnsw-provider-build-load",kind:"struct-layout",steps:STEPS.length,step:function(n){cur=n%STEPS.length;paint();return cur},data:{fields:FIELDS,inner:INNER,files:FILES}};
+</script>
+</body>
+</html>

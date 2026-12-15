@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DEFAULT_MAX_ELEMENTS 分段布局</title>
+<!-- viz: project=chroma feature=default-max-elements-direct
+     source: rust/index/src/hnsw.rs#DEFAULT_MAX_ELEMENTS
+     source: rust/index/src/hnsw.rs#new_ephemeral
+     source: rust/segment/src/distributed_hnsw.rs#apply_materialized_log_chunk
+     kind: array-segments
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--used:#cfe8de;--free:#f0f3f2;--grow:#f0d9a8;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 4px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+.bar{position:relative;height:72px;border:1px solid #b8ccc6;border-radius:6px;display:flex;overflow:hidden;margin-bottom:6px}
+.seg{height:100%;display:flex;align-items:center;justify-content:center;font-size:11px;border-right:1px solid #9fb8b1}
+.seg.used{background:var(--used)}
+.seg.free{background:repeating-linear-gradient(45deg,#f7f8f7,#f7f8f7 6px,#e9edeb 6px,#e9edeb 12px);color:#7f908d}
+.seg.grow{background:var(--grow);color:#6d5a33}
+.seg.hot{outline:3px solid var(--hot);outline-offset:-3px;z-index:2}
+.ruler{display:flex;justify-content:space-between;font-size:10px;color:#8a9a98;margin-bottom:16px}
+.controls{display:flex;gap:8px;align-items:center;margin:8px 0;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a}
+.detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:78px;font-size:12px;line-height:1.7}
+.detail .k{font-weight:700;color:#14705a}
+.detail .s{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:4px}
+.legend{display:flex;gap:14px;font-size:11px;color:#5d716e;margin-top:10px;flex-wrap:wrap}
+.sw{width:13px;height:13px;border-radius:3px;display:inline-block;margin-right:4px;vertical-align:-2px}
+</style>
+</head>
+<body>
+<h2>初始容量 100 的分段布局与翻倍</h2>
+<div class="sub">每一步展示 capacity 与 len_with_deleted 的关系；第 101 条插入触发 resize，容量翻倍</div>
+<div class="bar" id="bar"></div>
+<div class="ruler" id="ruler"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="legend"><span><i class="sw" style="background:var(--used)"></i>已占用槽位</span><span><i class="sw" style="background:#e9edeb"></i>空闲槽位</span><span><i class="sw" style="background:var(--grow)"></i>本次翻倍新增</span></div>
+<script>
+var STEPS=[
+ {cap:100,used:0,prev:0,t:"第 1 步 · create 建空图",b:"new_ephemeral 把 max_elements 设为 DEFAULT_MAX_ELEMENTS=100；hnswlib 据此预分配 100 个槽位，尚无向量。",s:"max_elements = DEFAULT_MAX_ELEMENTS = 100"},
+ {cap:100,used:30,prev:0,t:"第 2 步 · 前 30 条插入",b:"len_with_deleted=30，capacity=100，30+1 不超过 100，不触发扩容；图逐条建起。",s:"len_with_deleted + 1 > capacity ? 否"},
+ {cap:100,used:100,prev:30,t:"第 3 步 · 填满初始容量",b:"第 100 条插入后 len_with_deleted=100，恰好等于 capacity；下一次插入将越界。",s:"len_with_deleted = capacity = 100"},
+ {cap:200,used:101,prev:100,t:"第 4 步 · 第 101 条触发翻倍",b:"101 > 100 成立，写入路径拿写锁并 resize(100*2)=200；新增的 100 个槽位标黄。",s:"resize(capacity * 2) -> 200"},
+ {cap:400,used:201,prev:200,t:"第 5 步 · 再满再翻",b:"容量到 200 后再次填满，下一次插入 resize 到 400。翻倍只发生在 compaction 写入路径，不影响查询。",s:"resize(200 * 2) -> 400"}
+];
+function draw(){
+ var s=STEPS[cur],bar=document.getElementById('bar');bar.innerHTML='';
+ var used=s.used,cap=s.cap,prev=s.prev;
+ var u=document.createElement('div');u.className='seg used';u.style.width=(used/cap*100)+'%';u.textContent=used>0?'已用 '+used:'';bar.appendChild(u);
+ var g=document.createElement('div');g.className='seg grow';g.style.width=((cap-prev>0&&prev>0)?((cap-prev)/cap*100):0)+'%';g.textContent=(cap-prev>0&&prev>0)?'+'+(cap-prev):'';bar.appendChild(g);
+ var f=document.createElement('div');f.className='seg free';f.style.width=(100-used/cap*100-((cap-prev>0&&prev>0)?(cap-prev)/cap*100:0))+'%';f.textContent='';bar.appendChild(f);
+ document.getElementById('ruler').innerHTML='<span>offset 0</span><span>capacity '+cap+'</span>';
+ document.getElementById('detail').innerHTML='<div class="k">'+s.t+'</div><div>'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById('cur').textContent=String(cur+1);
+}
+var cur=0;
+document.getElementById('next').onclick=function(){cur=(cur+1)%STEPS.length;draw()};
+document.getElementById('prev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;draw()};
+document.getElementById('reset').onclick=function(){cur=0;draw()};
+draw();
+window.__viz={project:"chroma",feature:"default-max-elements-direct",kind:"array-segments",steps:STEPS.length,step:function(n){cur=n%STEPS.length;draw();return cur},data:STEPS};
+</script>
+</body>
+</html>
