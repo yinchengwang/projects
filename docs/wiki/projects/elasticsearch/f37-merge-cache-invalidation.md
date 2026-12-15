@@ -206,7 +206,7 @@ Lucene 的 `IndexReader.CacheHelper.getKey()` 返回 `IndexReader.CacheKey`。�
 
 **误解三：以为映射更新会触发关闭监听。** 不会。`MappingLookup` 没有引用计数，`IndicesRequestCache` 靠 mappingCacheKey 进入 Key 让旧条目自然 miss，并注明只能靠老化回收。
 
-**误解四：以为 `coreCacheHelper` 一定存在。** 不一定。`BitsetFilterCache.getAndLoadIfNotPresent` 与 `ShardCoreKeyMap.add` 都在它为 null 时抛 `IllegalArgumentException("Reader … does not support caching")`。
+**误解四：以为 `getCoreCacheHelper()` 一定返回非空。** 不一定。`BitsetFilterCache.getAndLoadIfNotPresent` 与 `ShardCoreKeyMap.add` 都在 `context.reader().getCoreCacheHelper()` 返回 null 时抛 `IllegalArgumentException("Reader … does not support caching")`。
 
 **误解五：以为 bitset 缓存按单个 Query 失效。** 不是。`onClose` 直接 `loadedFilters.invalidate(ownerCoreCacheKey)` 扔掉整个段桶，桶内所有 Query→BitSet 一起失效。
 

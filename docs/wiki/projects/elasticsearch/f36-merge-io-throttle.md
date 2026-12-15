@@ -137,6 +137,34 @@ Merge 的 IO 限流职责是：由节点级合并执行服务按当前合并任�
 
 `ElasticsearchConcurrentMergeScheduler` 继承 Lucene 的 `ConcurrentMergeScheduler`，`refreshConfig()` 用 `setMaxMergesAndThreads(config.getMaxMergeCount(), config.getMaxThreadCount())` 同步并发上限，并按 `config.isAutoThrottle()` 调 `enableAutoIOThrottle()` / `disableAutoIOThrottle()`，速率来源是 `getIORateLimitMBPerSec()`。`maybeStall` 恒 `return true`，注释指向 `InternalEngine.IndexThrottle`——这套实现把停写完全上移。对应的 `InternalEngine.EngineConcurrentMergeScheduler` 用 `numMergesInFlight` 计数，在 `beforeMerge` / `afterMerge` 里跨过 `maxNumMerges` 边界时调 `activateThrottling` / `deactivateThrottling`，配一个 `isThrottling` 的 `AtomicBoolean` 去抖。它不看磁盘速率、没有"速率封顶"这一判断——这正是被新实现取代的原因之一。
 
+### 第十四步：线程池执行与磁盘预算排队
+
+`ThreadPoolMergeExecutorService.submitMergeTask` 先调 `enqueueMergeTaskExecution()`：它向 `MERGE` 线程池提交一个 runnable，该 runnable 在一个循环里反复从 `PriorityBlockingQueueWithBudget<MergeTask>` 取"当前能跑的最小任务"。若线程池连这个 runnable 都容纳不下，`enqueueMergeTaskExecution()` 返回 false，任务被直接 abort——这是资源不足时的快速失败，而不是无限排队。队列本身带磁盘预算：`startDiskSpaceMonitoring` 周期监控数据路径的空闲空间，回调 `queuedMergeTasks.updateBudget(availableDiskSpaceByteSize.getBytes())`，`isMergingBlockedDueToInsufficientDiskSpace()` 在 `queueHeadIsOverTheAvailableBudget()` 时为真。这意味着即使 IO 速率允许，空闲磁盘不够时任务仍会被挡在队列头——IO 限流与磁盘容量保护是两道独立的闸门。
+
+### 第十五步：Schedule 三态的判定
+
+`schedule(MergeTask)` 是 `synchronized` 方法，返回 `Schedule.ABORT` / `RUN` / `BACKLOG` 三态之一。若调度器已关闭或设置了 `tragedy`，返回 ABORT；若 `shouldSkipMerge()` 为真，也返回 ABORT；若 `runningMergeTasks.size() < getMaxThreadCount()`，把任务登记进 `runningMergeTasks` 并返回 RUN；否则压入 `backloggedMergeTasks` 返回 BACKLOG。每次 `mergeTaskFinishedRunning` 都会调 `enqueueBackloggedTasks()`，把积压任务按空闲线程数放回执行队列。关闭时有个特意设计：`enqueueBackloggedTasks()` 的循环条件是 `closed || maxBackloggedTasksToEnqueue-- > 0`——即便正在关闭，也把所有积压任务放回队列，因为执行队列假定积压任务总会被重新入队，这样等待中的 `OneMerge` 才会被正常 abort 而不是挂在队列里。
+
+### 第十六步： tragic event 时的中止链
+
+`onTragicEvent(Throwable)` 用 `synchronized` 把 `tragedy` 记录设成一次性：`TragicEvent` 带一个 `CountDownLatch`，第一个发现悲剧的线程负责 `abortQueuedMergesAfterTragedy` 并 `countDown`，其他并发线程在 latch 上等待。`abortQueuedMergesAfterTragedy` 必须先中止两类任务——`backloggedMergeTasks` 里积压的，以及线程池执行队列里属于本调度器（`mergeTask.owner == this`）的——再动 `IndexWriter`。注释详细解释了原因：Lucene 把从 `getNextMerge` 取出的任务视为"运行中"，`IndexWriter#abortMerges` 会等它们完成；若这些任务永远不被线程执行（线程池只有 1 个核、或所有线程都在等自己的中止完成），就会死锁。因此用当前线程同步中止所有未执行的任务，确保 `IndexWriter#tragedy` 被设置前不会出现无人执行的运行中合并。
+
+### 第十七步：run 与 abort 必须恰好一次
+
+`MergeTask` 的契约是 `run()` 与 `abort()` 对每个任务恰好调用一次。`run()` 用 `mergeStartTimeNS.compareAndSet(0L, System.nanoTime())` 断言"还没启动"，成功后才 `mergeTracking.mergeStarted` 与 `mergeMetrics.moveQueuedMergeBytesToRunning`；`abort()` 则断言 `hasStartedRunning() == false` 且任务不在 `runningMergeTasks` 里，然后 `onGoingMerge.getMerge().setAborted()`，让 `IndexWriter` 在运行合并时检查中止标记自行退出。`abort()` 仍要调 `doMerge(mergeSource, ...)`——注释说明这是为了确保 `OneMerge#close` 被调用，因为 Lucene 认为任务一旦被拉取就是"运行中"的，不能只靠 `onMergeFinished` 收尾。两条路径最终都汇入 `mergeTaskDone`，让计数与节流判定对称收口。
+
+### 第十八步：verification 日志里的三类时长
+
+`MergeTask.run()` 的一段 trace 日志打印 `stopped=` 与 `paused=` 两个秒数，分别来自 `rateLimiter.getTotalStoppedNS()` 与 `getTotalPausedNS()`。两者含义不同：stopped 是 rate limiter 主动按速率节流而停的时间，paused 是因合并自身暂停（比如被 abort 流程或调度器暂停）而停的时间。配合 `getTotalBytesWritten()`、`getNewSegmentSize()` 与 `rateToString(getMBPerSec())`，一次合并的最终日志同时给出"写了多少、限时停了多久、暂停停了多久、最终速率多少"。`getNewSegmentSize` 只读 `SizeTrackingOneMerge.mergedSegmentSizeInBytes()`，注释强调不能在此时重新读段大小——新段已被 `IndexWriter` 可见、可能正被并发合并甚至文件已删除，因此必须用提交时捕获的值，缺失时回退到 `estimatedMergeBytes`。这些日志与指标让"限流有没有生效、生效多久"成为可诊断的事实。
+
+### 第十九步：关闭时的闩锁
+
+`ThreadPoolMergeScheduler.close()` 先在 `synchronized` 里把 `closed = true` 并 `enqueueBackloggedTasks()`，再 `maybeSignalAllMergesDoneAfterClose()`——若没有运行中的任务就 `closedWithNoRunningMerges.countDown()`。随后 `closedWithNoRunningMerges.await()` 阻塞，直到所有运行任务通过 `mergeTaskFinishedRunning` → `maybeSignalAllMergesDoneAfterClose` 把闩锁减到零。只有在 `finally` 里才 `super.close()`——注释明确："关闭一个可能被正在进行的合并使用的执行器，必须等所有运行合并结束之后"。这保证限流与调度状态在合并全部收尾前不会被拆掉。
+
+### 第二十步：配置热更新的生效时机
+
+`refreshConfig()` 是配置变更的汇合点：先 `checkMergeTaskThrottling()` 重算节流判定，再 `enqueueBackloggedTasks()` 让新增的线程额度立刻消化积压。`MergeSchedulerConfig` 的两个计数是动态、索引级设置，改 `max_thread_count` 后无需重启分片——调度器下次 `schedule()` 就用新的 `getMaxThreadCount()` 判定 RUN 还是 BACKLOG。`auto_throttle` 的变化则体现在新任务上：`newMergeTask` 重新读 `isAutoThrottle()` 决定 `supportsIOThrottling`，已存在的任务保持原状（注释明说"不能对已有任务切换"）。这种"新配置只对未来任务生效"的边界，避免了运行中任务的速率被中途改写导致的语义混乱。
+
 <figure class="wiki-viz" data-viz="es-mergeiothrottle-wait-flow" data-kind="flow-chart" data-title="达到限流阈值时的等待"></figure>
 
 ## 一次操作里数据怎么变

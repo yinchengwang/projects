@@ -129,7 +129,7 @@ Force Merge 的职责是：把运维指定的段数目标从请求校验一路�
 
 ### 第九步：强制合并的策略包装
 
-`InternalEngine.getIndexWriterConfig` 里有一行 `mergePolicy = new ShuffleForcedMergePolicy(mergePolicy)`——所有强制合并都经过这层包装。`findForcedMerges` / `findForcedDeletesMerges` 把底层策略选出的 `MergeSpecification` 交给 `wrap`：对每个 `OneMerge`，用 `interleaveList` 重排段顺序，构造新的 `OneMerge` 并转发 `wrapForMerge`（保留底层包装，如软删除保留策略），在 `setMergeInfo` 里写入 `SHUFFLE_MERGE_KEY` 诊断。普通后台合并走底层的 `findMerges`，不经过这个包装——交错只对强制合并生效。
+`InternalEngine.getIndexWriterConfig` 里有一行 `mergePolicy = new ShuffleForcedMergePolicy(mergePolicy)`——所有强制合并都经过这层包装。`findForcedMerges` / `findForcedDeletesMerges` 把底层策略选出的 `MergeSpecification` 交给 `wrap`：对每个 `OneMerge`，用 `interleaveList` 重排段顺序，构造新的 `OneMerge` 并转发 `wrapForMerge`（保留底层包装，如软删除保留策略），在 `setMergeInfo` 里写入 `SHUFFLE_MERGE_KEY` 诊断。普通后台合并由底层策略自行选段，不经过这层包装——交错只对强制合并生效。
 
 ### 第十步：只读引擎的特殊处理
 
@@ -169,7 +169,7 @@ force merge 写的 UUID 会进入提交数据，`InternalEngine` 构造时从 `c
 
 ### 交错只对强制合并生效
 
-`ShuffleForcedMergePolicy` 只覆写 `findForcedMerges` / `findForcedDeletesMerges`，不碰普通 `findMerges`。所以日常后台合并按策略原样选段，只有 force merge 把最老与最新段交错到一起。这是针对时间序列索引的优化：让"最近文档"分散到多个段，避免查询最近时间范围时全扫老段。
+`ShuffleForcedMergePolicy` 只覆写 `findForcedMerges` / `findForcedDeletesMerges`，对普通后台合并的选段逻辑不施加影响。所以日常后台合并按策略原样选段，只有 force merge 把最老与最新段交错到一起。这是针对时间序列索引的优化：让"最近文档"分散到多个段，避免查询最近时间范围时全扫老段。
 
 ### 只读引擎只能接受无需合并
 
