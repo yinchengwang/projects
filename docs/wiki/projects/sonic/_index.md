@@ -68,6 +68,8 @@ Sonic 是「只存 id 的轻量搜索索引」——用一条自定义 TCP 文�
 
 - **v2 新增**：[`f12-multilingual-stopwords-stemming.md`](f12-multilingual-stopwords-stemming.md) —— 71 张静态停用词表按 ISO 639-3 语言码懒加载，jieba/Lindera 按语言切词，snowball 词干为可选 feature
 
+- **v2 新增**：[`f13-unicode-normalization-byte-offset.md`](f13-unicode-normalization-byte-offset.md) —— 归一化改字节长度，双文本+四区间 span 分离定位与匹配，查询端补查 NFC/NFD
+
 ## 关键取舍
 
 **源码事实：** 键长恒 9 字节、id 恒 u32（`KvStoreKey::make` 与三个 `into_compact` 实现）；`WORD_LIMIT_LENGTH = 40` 与 `BUFFER_SIZE = 20000` 是编译期常量；`TASKER_TICK_INTERVAL = 10` 秒；`prefix_score` 里的 `20.` 被注释自称「魔法数字」；`prepend_u32_list` 用 `HashSet<&[u8]>` 去重且注释记录实测 `operands` 曾长到 13761；`lookup_typos` 承认「所有词返回同一 score」是近似并留了 TODO；`iid_incr_per_bucket` 缓存注释给出 `~23%` 吞吐提升。

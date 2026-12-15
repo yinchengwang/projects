@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>UnicodeNormalization 的 none/nfc/nfkc 三种模式与双文本 span 结构</title>
+<!-- viz: project=sonic feature=unicode-normalization-byte-offset
+     source: core/src/config.rs#UnicodeNormalization
+     source: core/src/lexer/token.rs#TokenSpan
+     kind: struct-layout
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --orig:#dcebe4;--norm:#c3e3d6;--span:#a8d8c4;--hot:#d0604f;--hotbg:#f8dfd7;
+ --accent:#176b55;--opt:#fdf3e7;--optline:#d9b98a;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;margin-bottom:9px}
+.panel h3{margin:0 0 7px;font-size:11.5px;color:#123f39}
+.row{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:5px}
+.f{height:34px;display:flex;flex-direction:column;justify-content:center;padding:0 8px;border:1px solid var(--line);border-radius:4px;background:#fff;font-size:9.5px;font-family:Consolas,monospace;color:#3d5a55;min-width:54px}
+.f b{font-size:11px;color:#14513f}
+.f.orig{background:var(--orig)}.f.norm{background:var(--norm)}.f.span{background:var(--span)}
+.f.hot{box-shadow:inset 0 0 0 2px var(--hot);background:var(--hotbg);color:#8a3a28}
+.f.hot b{color:#8a3a28}
+.f.opt{background:var(--opt);border-color:var(--optline);color:#6b4f28}
+.modes{display:flex;gap:5px;flex-wrap:wrap}
+.mode{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;font:10.5px Consolas,monospace;color:#3d5a55}
+.mode.active{background:var(--hotbg);border-color:var(--hot);color:#8a3a28;font-weight:700}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:78px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>三种归一化配置 × 双文本 span 结构</h2>
+<div class="sub">上面是三种配置值，下面是原文/归一化文本各一对区间。红色高亮当前讲解的字段。</div>
+<div class="panel"><h3>配置：unicode_normalization（Option）</h3><div class="modes" id="modes"></div></div>
+<div class="panel"><h3>原文（&amp;str，借用，字节下标）</h3><div class="row" id="orig"></div></div>
+<div class="panel"><h3>归一化文本（String，拥有，字节下标）</h3><div class="row" id="norm"></div></div>
+<div class="panel"><h3>TokenSpan 的四个区间字段</h3><div class="row" id="span"></div></div>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>NFD 不在枚举里：</b>只有 Nfc / Nfkc 两个变体，「不归一化」是 None；NFD 只在去重音与查询补齐里以 <code>nfd()</code> 方法出现。原文区间定位、归一化区间匹配，各指各的缓冲区。</div>
+<script>
+var MODES=[{t:"None（不归一化）",k:"None"},{t:"Nfc",k:"Nfc"},{t:"Nfkc",k:"Nfkc"}];
+var FIELDS={
+ orig:[{t:"start_original",s:"token.start"},{t:"end_original",s:"start+raw.len()"}],
+ norm:[{t:"start_normalized",s:"调用前 len()"},{t:"end_normalized",s:"调用后 len()"}],
+ span:[{t:"kind",s:"TokenKind"},{t:"index",s:"含停用词"},{t:"hash",s:"Rc<OnceCell>"}]
+};
+var STEPS=[
+ {mode:"None",hot:null,title:"配置值 None：不套 NFC/NFKC",body:"unicode_normalization = \"none\" 经 none_string_as_none 转成 None。此时不做标准化，但 diacritic_folding 仍可单独开启。查询端会补查 nfc()/nfd() 兜底。",sym:"Option<UnicodeNormalization> = None"},
+ {mode:"Nfc",hot:"start_normalized",title:"配置值 Nfc：标准化形式 C",body:"case-fold 后套 nfc()，把字符组合成预组合形式（é 保持一个码点）。归一化文本的字节下标由 normalize 前后 len() 之差确定。",sym:"UnicodeNormalization::Nfc → chars.nfc()"},
+ {mode:"Nfkc",hot:"end_normalized",title:"配置值 Nfkc：兼容性组合",body:"NFKC 在 NFC 基础上做兼容分解，全角字符会被压成半角——长度可能缩短。所以归一化文本用 with_capacity(text.len()+1) 预分配通常足够。",sym:"UnicodeNormalization::Nfkc → chars.nfkc()"},
+ {mode:"Nfc",hot:"start_original",title:"原文区间：永远锚在原文上",body:"start_original=token.start、end_original=start+raw.len()，都是 UTF-8 字节下标。jieba 中文偏移靠测试固定为字节值；切片必须落在字符边界。",sym:"&text_original[start_original..end_original]"},
+ {mode:"Nfc",hot:"start_normalized",title:"归一化区间：服务哈希与词干",body:"start_normalized=调用前 len()、end_normalized=调用后 len()。词干化改写 end_normalized，但原文侧完全不动。哈希基于归一化文本，位置基于原文。",sym:"StoreTermHash::from(&text_normalized[start_normalized..end_normalized])"}
+];
+var cur=0;
+function renderRow(id,hot){var el=document.getElementById(id),html="";
+ (FIELDS[id]||[]).forEach(function(f){var cls="f "+(id==="orig"?"orig":id==="norm"?"norm":"span")+(f.t===hot?" hot":"");
+  html+='<div class="'+cls+'"><b>'+f.t+"</b>"+f.s+"</div>";});el.innerHTML=html;}
+function render(){var s=STEPS[cur];
+ document.getElementById("modes").innerHTML=MODES.map(function(m){return '<div class="mode'+(m.k===s.mode?" active":"")+'">'+m.t+"</div>";}).join("");
+ ["orig","norm","span"].forEach(function(id){renderRow(id,s.hot);});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -117,6 +117,30 @@ refs:
 
 把两条路的计算量摆在一起就能看出成本差。慢路径 `whatlang::detect` 要对 `safe_text` 做完整的多语言 trigram 统计，对每个候选语言算概率分布；快路径 `detect_script` 只判字符区间（看到拉丁字母就归 Latin、看到汉字就归 Mandarin），成本近似线性扫描，随后 `guess_lang` 的代价是「候选语言数 × 词数」次 HashSet 查询。在长文本上，后者的绝对操作数可能不小，但每项都是常数时间的哈希查找，且代码用 `collect` 与静态表把常数压到极低——这正是注释敢说快 10 倍的经验依据。源码把这条经验写进 `detect_lang` 的注释，而不是抽象成配置项：这是一个**编译期固定的策略选择**，用户无法调阈值。
 
+### 第十一步：script_langs 的候选规模决定快路径成本
+
+快路径的投票成本并不固定，它取决于 `script_langs(script)` 返回的候选语言数。从源码看，`Script::Latin` 映射了三十多种语言（Afr、Aka、Aze、Cat、Ces、Cym、Dan、Deu、Eng、Epo、Est、Fin、Fra、Hrv、Hun、Ind、Ita、Jav、Lat、Lav、Lit、Nld、Nob、Pol、Por、Ron、Slk、Slv、Sna、Spa、Swe、Tgl、Tuk、Tur、Uzb、Vie、Zul），`Script::Cyrillic` 映射八种（Aze、Bel、Bul、Mkd、Rus、Srp、Tuk、Ukr），而 `Script::Mandarin` 只映射 `Lang::Cmn` 一种，`Script::Katakana | Script::Hiragana` 只映射 `Lang::Jpn` 一种。这意味着同样是快路径，一段拉丁文字要在三十多张停用词表里逐一数命中，一段中文只数一张表——中文快路径反而比拉丁快路径轻得多。注释里「there may be a lot of script_langs to iterate over」说的正是拉丁文字这种候选爆炸的情况，也是它强调必须把整个列表走完、只能用 `collect` 优化而不能提前 break 的原因。
+
+### 第十二步：nfkd 归一化在检测里的两处应用
+
+语言检测链路上有两次 `nfkd()`，都发生在停用词相关处。第一处在 `make`：`lang_stopwords` 取静态表时，把 `STOPWORDS_<LANG>` 里的每个词做 `nfkd().to_string()` 收进 HashSet——构造期归一化。第二处在 `guess_lang` 的内层循环：对文本切出的每个词做 `word.nfkd().to_string()` 再查表——查询期归一化。两次用同一种形式，带重音的词形才能与表对齐。值得注意的是 `guess_lang` 用的是 `split_whitespace()` 这种简单切分，注释明说「不考虑大小写和标点，以避免内存分配与其他重操作」，并把它定性为「best-effort last-resort check」。也就是说，即便带重音的词做了 nfkd，首字母大写的词（`The`）仍不会命中表——这是投票器为性能主动放弃的精度，与慢路径「贵但准」形成对比。
+
+### 第十三步：Instant 计时与可观测性
+
+两条路径都用 `Instant::now()` 开头，但计时用途不同。慢路径的变量叫 `ngram_start`，命中时 `ngram_start.elapsed()` 得到 `ngram_took`，日志里把它拆成秒与毫秒两字段打印，与语言、文字系统、置信度一起输出——这是「n-gram 慢 10 倍」这条经验能从运行日志里被直接观测到的原因。快路径的变量叫 `stopwords_start`，命中时同样拆秒与毫秒。这些计时只在 `tracing::info!` 里出现，不在热路径上做任何聚合统计，开销接近零。对一个纯 Rust 的轻量搜索后端来说，把性能差异写进日志而不是指标系统，是符合其「无外部依赖」定位的取舍——运维想验证注释里的 10 倍说法，打开 info 日志跑一段文本就能看到两组耗时。
+
+### 第十四步：两个门控的顺序为何不能颠倒
+
+`detect_lang` 里有两个基于 20 与 200 的判断，顺序是「先判 `<20` 放弃、再判 `>200` 截断」。这个顺序不能换。若先截断再判短，一段 199 字节的文本不受影响，但逻辑上会把「原始长度」与「检测长度」混为一谈；更重要的是，`<20` 的短路让绝大多数查询根本走不到 `floor_char_boundary`——省掉一次字符边界扫描。反过来说，200 字节上限只在文本确实很长时才触发，用 `floor_char_boundary` 向下取整保证不切断多字节字符。两道门一道管「要不要做」，一道管「做多少」，各司其职。源码把 `safe_text` 单独命名而不是复用 `text`，也强化了这层区分：检测输入与索引原文是两份概念上独立的数据，前者是后者的有界、字符安全的前缀。
+
+### 第十五步：从 Lang 到词干算法的传递
+
+`preprocess` 把探测出的 `lang` 同时送向两个下游，除了前面讲的停用词，还有词干化。在 `#[cfg(feature = "stemming")]` 分支里，`stemming_algorithm` 是一个 `OnceCell<Option<Stemmer>>`，首次求值时按 `lang` 调 `snowball_algorithm(lang)`：有对应算法的语言（英、法、德等）返回 `Some` 并 `map(Stemmer::new)`，没有的（如中文）返回 `None`。这个 `Option` 被缓存，整个文本只挑一次算法。于是语言检测的结论不仅决定「过滤哪些词」，还决定「留下来的词怎么归约」——探测错语言会让词干算法也跟着错。这也解释了为什么 `preprocess` 在未显式传语言、且没要求过滤停用词时，只要 `stemming_enabled` 为真仍会触发检测：词干化同样需要语言作为前置输入，检测不是停用词过滤的专属步骤。
+
+### 第十六步：一次检测结论被三处消费
+
+把 `detect_lang` 的产出放到整条预处理链里看，一个 `Option<Lang>` 会在 `preprocess` 里被三个下游同时消费，这也是为什么它值得用快慢两条路径去认真算。第一处是 `is_stopword(normalized, lang, &config)`，语言决定查哪张静态停用词表；第二处是 `snowball_algorithm(lang)`，语言决定是否以及用哪套词干算法（上一小节已述）；第三处则藏在 `Lexer::lex(text, lang)` 里——切词器按语言分派，中文走 jieba、日文走 Lindera，其余走 Unicode 词边界。三处消费共享同一个 `lang`，意味着一次检测的正确性会被放大到「过滤 + 归约 + 切分」三个维度：语言判错，停用词表选错、词干算法选错、切词方式也跟着错。这正是 Sonic 愿意为短文本付出 n-gram 十倍成本的原因——检测的产出不是一个可有可无的提示，而是三下游共同依赖的前置输入。反过来看，用户显式传语言码（`QueryGenericLang::Enabled`）之所以能绕过整条检测链，也是因为它一次性喂饱了这三处消费，省掉探测成本的同时锁定了全部三个维度。
+
 <figure class="wiki-viz" data-viz="sonic-lang-ngram-score" data-kind="step-machine" data-title="慢路径的每一步：从 detect 命中到置信度改判，可见 n-gram 与停用词回退的先后"></figure>
 
 ## 一次操作里数据怎么变

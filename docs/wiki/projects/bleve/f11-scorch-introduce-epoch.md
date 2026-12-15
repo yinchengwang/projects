@@ -129,6 +129,14 @@ Scorch 的一次写入分成三个物理上分离的阶段。`Scorch.Batch` 负�
 
 `prepareSegment` 刻意把 `obsoletes` 的计算放在 `rootLock` 外。原因是 `DocNumbers(ids)` 要在段的词项/字典结构里查找每个 id，对大批文档可能很慢。若放在锁内，整个写入期都会挡住读者取根（虽然读锁是共享的，但写锁换根会被拖住）。放在锁外后，写入线程用一份带 `AddRef` 的老根快照做计算，期间根即使换了也不影响——因为老快照被引用计数保活。引入器拿到结果后若发现某个段的 obsoletes 缺失（老根换成了含新段的根，预计算没覆盖），就在 `introduceSegment` 里兜底重算。这是典型的「乐观加速 + 悲观兜底」：快路径无锁，慢路径保证正确。
 
+### 第十三步：引入器 panic 不会拖垮进程
+
+`introducerLoop` 开头挂了一个 `defer recover()`：若处理某个 introduction 时发生 panic，它调 `s.fireAsyncError(NewScorchError(introducer, fmt.Sprintf("panic: %v, path: %s", r, s.path), ErrAsyncPanic))` 把故障转成异步错误事件，再由 `s.asyncTasks.Done()` 收尾。这条路径对「单引入器」设计很重要——所有换根都挤在一个 goroutine 里，如果一次 panic 直接终止进程，代价太大；转成异步错误后，应用可以用 `onAsyncError` 回调决定是告警、重建索引还是关停。代价是 panic 之后引入器不再处理后续事件，根停在上一个快照——服务进入「只读可用、写入卡住」的降级态，而不是「全部崩溃」。理解这一点，才能明白为什么 f13 里 `fireAsyncError` 与 `ErrPersist` 是同一套错误通道：三个后台协程（引入、持久化、合并）都把不可恢复故障往同一个回调上送。
+
+### 第十四步：换根路径上的统计计数器
+
+三条引入路径都在入口/出口成对更新统计。`introduceSegment` 用 `TotIntroduceSegmentBeg` / `TotIntroduceSegmentEnd` 记录进出，`TotIntroducedItems` 累加新段文档数、`TotIntroducedSegmentsBatch` 累加段数；`introducePersist` 用 `TotIntroducePersistBeg` / `TotIntroducePersistEnd` 与 `TotPersistedItems`、`TotPersistedSegments`；`introduceMerge` 用 `TotIntroduceMergeBeg` / `TotIntroduceMergeEnd`，并按文件合并还是内存合并分别累加 `TotFileMergeIntroductionsSkipped`、`TotMemMergeIntroductionsSkipped`、`TotFileMergeIntroductionsObsoleted`、`TotMemMergeIntroductionsObsoleted`。每次换根都把新 epoch 写进 `CurRootEpoch`，并更新 `TotItemsToPersist`、`TotMemorySegmentsAtRoot`、`TotFileSegmentsAtRoot` 这三个「当前根构成」指标。这些计数器不是装饰：`persisterLoop` 用磁盘文件数与 `PersisterNapUnderNumFiles` 决定要不要小憩，让内存段攒够再一次合并落盘——引入器统计与持久化调度通过 `Stats()` 暴露的 `StatsMap` 间接耦合。写入侧的 `TotBatchIntroTime` / `MaxBatchIntroTime` 则记录从投递到等完 applied（和 persisted）的延迟，是定位「写为什么慢」的第一手数据。
+
 ## 一次操作里数据怎么变
 
 设想一批写：新增文档 `d1`、删除文档 `d0`。`Batch` 把 `d1` 分析后交给 `segPlugin.NewUsing` 造出段 `S_new`（只含 d1），ids 列表是 `[d0, d1]`，internal 为空。`prepareSegment` 分配段号并对当前根里的每个老段 `S_old` 调 `DocNumbers([d0, d1])`，得到「d0 在 S_old 中是内部文档号 7」的位图，存进 `obsoletes[S_old.id]`。载荷投进 `introductions`，写入线程阻塞。

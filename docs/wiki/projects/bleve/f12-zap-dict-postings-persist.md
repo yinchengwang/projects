@@ -153,6 +153,14 @@ Scorch 的持久化产生两类文件，职责不同。一类是 `%012x.zap` 文
 
 加载出的 `IndexSnapshot` 被设为根后，查询侧通过 `newIndexSnapshotFieldDict` 并发调各段的 `Dictionary(field)`。`SegmentSnapshot` 的 `mmaped` 标志在 `snapshot_index.go` 里被检查：若刚 `Open()` 过（近期 mmap），`CompareAndSwapUint32(&s.mmaped, 1, 0)` 把加载成本计进 IO 统计，后续查询不再重复计。这一步把「mmap 一次、多次查询复用」的成本模型落地——段文件映射是加载时的一次性动作，不是每次查询都做。
 
+### 第十三步：写盘失败的异步错误通道
+
+持久化路径上的任何失败都不会静默。`persisterLoop` 里 `persistSnapshot` 返回错误后，先给每个 `rootPersisted` channel 送错并关闭，再 `fireAsyncError(NewScorchError(persister, fmt.Sprintf("got err persisting snapshot: %v", err), ErrPersist))`，把回调收进 `unpersistedCallbacks` 等下次重试，并累加 `TotPersistLoopErr`。`ErrPersist`、`ErrCleanup`、`ErrAsyncPanic` 是三个 ScorchErrorType 常量——引入器的 panic、持久化的失败、清理的失败都走同一个 `onAsyncError` 回调。调用方若注册了这个回调，就能在磁盘写满、文件损坏、段格式打不开等问题出现时收到通知；没注册就只能从 `Stats()` 里翻计数器。这条通道与 `persistedCallback` 是互补的：前者报坏消息，后者报好消息，覆盖「成功、失败、崩溃」三种结局。
+
+### 第十四步：持久化小憩与磁盘段数
+
+`persisterLoop` 不会一有新 epoch 就立刻写盘。每轮它调 `diskFileStats(nil)` 数磁盘上的段文件数，若少于 `po.PersisterNapUnderNumFiles` 且 `po.PersisterNapTimeMSec > 0` 且没有事件阻塞，就 `time.After` 小憩一会儿——`pausePersisterForMergerCatchUp` 同时检查 `notifyMergeWatchers`，把已经追上持久化水位的 watcher 先放行。这段逻辑让内存段攒到一定数量再一次合并落盘：段文件少时少写几次盘，写放大更低；段文件多时立刻持久化，避免内存无限涨。因此 f12 的「落盘」不是一个固定周期的动作，而是由段数、合并进度与 epoch 水位共同驱动的调度结果。
+
 <figure class="wiki-viz" data-viz="bleve-zap-plugin-struct" data-kind="struct-layout" data-title="SegmentPlugin 接口与 zapv11–v17 两级注册表：主仓只依赖这层窄接口"></figure>
 
 ## 一次操作里数据怎么变

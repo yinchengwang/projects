@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>原文与 NFC 归一化文本的字节长度差异：区间仍指向原文</title>
+<!-- viz: project=sonic feature=unicode-normalization-byte-offset
+     source: core/src/executor/search.rs#search
+     source: core/src/lexer/token.rs#PreprocessorOutput
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+ --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+ --add:#d8ecdf;--add-line:#4f9d78;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:720px){.pair{grid-template-columns:1fr}}
+.panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px}
+.panel h3{margin:0 0 7px;font-size:11.5px;color:#3c5250;font-weight:700}
+.panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+.bytes{display:flex;flex-wrap:wrap;gap:0;border:1px solid var(--cell-line);border-radius:5px;overflow:hidden;background:#fff;min-height:40px}
+.byte{width:40px;height:38px;display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;color:#3d5a55;border-right:1px solid var(--cell-line);position:relative;flex-direction:column}
+.byte:last-child{border-right:0}
+.byte .v{font-size:11px;color:#14513f;font-weight:700}
+.byte.chg{background:var(--chg);box-shadow:inset 0 -2px 0 var(--chg-line);color:#8a3a28}
+.byte.add{background:var(--add);box-shadow:inset 0 -2px 0 var(--add-line);color:#215c42}
+.byte .off{position:absolute;top:0;left:2px;font-size:7px;color:#a8b6b3}
+.legend{display:flex;gap:11px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:4px}
+.sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+.sw.chg{background:var(--chg);border-color:var(--chg-line)}
+.sw.add{background:var(--add);border-color:var(--add-line)}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>原文 vs NFC 归一化文本</h2>
+<div class="sub">左右逐格对齐的是字节偏移。归一化会改变字节长度，但 span 的原文区间始终指向左栏原文。</div>
+<div class="pair">
+ <div class="panel"><h3>原文（text_original，定位用）</h3><div class="when" id="beforeWhen"></div><div class="bytes" id="before"></div></div>
+ <div class="panel"><h3>归一化文本（text_normalized，匹配用）</h3><div class="when" id="afterWhen"></div><div class="bytes" id="after"></div></div>
+</div>
+<div class="legend"><span><i class="sw"></i>未变</span><span><i class="sw chg"></i>字节形式被改写</span><span><i class="sw add"></i>新增（组合标记 / 空格）</span></div>
+<div class="controls">
+ <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+ <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>双文本的意义：</b>匹配走归一化文本的词哈希，高亮走原文的字节区间。查询端在 <code>unicode_normalization=None</code> 时补查 <code>nfc()</code> 与 <code>nfd()</code> 两种形式；特殊词（<code>is_special</code>）被跳过，不被重音规则改写。</div>
+<script>
+var STEPS=[
+ {
+  title:"① 预组合形式：café（é 为一个码点）",
+  before:[{v:"c",off:0,cls:""},{v:"a",off:1,cls:""},{v:"f",off:2,cls:""},{v:"é",off:3,cls:""}],
+  after:[{v:"c",off:0,cls:""},{v:"a",off:1,cls:""},{v:"f",off:2,cls:""},{v:"é",off:3,cls:""}],
+  body:"原文 café 共 5 字节（é 占 2 字节）。配置 Nfc 时，case-fold + nfc() 后仍是预组合形式，归一化文本字节长度不变。span 的原文区间 0..5 与归一化区间 0..5 对齐。",
+  sym:"chars.nfc() → 保持预组合 · 原 0..5 / 归一 0..5"
+ },
+ {
+  title:"② 分解形式：cafe + 组合重音（é 拆成两个码点）",
+  before:[{v:"c",off:0,cls:""},{v:"a",off:1,cls:""},{v:"f",off:2,cls:""},{v:"e",off:3,cls:"chg"},{v:"◌́",off:4,cls:"add"}],
+  after:[{v:"c",off:0,cls:""},{v:"a",off:1,cls:""},{v:"f",off:2,cls:""},{v:"é",off:3,cls:"chg"}],
+  body:"用户输入的分解形式 cafe + 组合重音共 6 字节（e 1 字节 + 组合重音 2 字节）。nfc() 把它折叠回预组合 é，归一化文本缩到 5 字节；但 span 的原文区间仍指向原文的 0..6——高亮按原文切，不会错位。",
+  sym:"term.nfc() → café（5 字节） · 原文区间仍 0..6"
+ },
+ {
+  title:"③ 查询补齐：读时多试两种形式",
+  before:[{v:"e",off:3,cls:"chg"},{v:"◌́",off:4,cls:"add"}],
+  after:[{v:"nfc",off:0,cls:""},{v:"nfd",off:0,cls:"add"}],
+  body:"索引时若 unicode_normalization=None，写的是原始字节形式。查询端 search 对非特殊词额外查 term.nfc() 与 term.nfd() 对应 posting 并合并 IID——读时把两种变体都试一遍，弥补写时未归一化。",
+  sym:"if !token.is_special() && unicode_normalization.is_none() { get_term_to_iids(nfc); get_term_to_iids(nfd); }"
+ },
+ {
+  title:"④ 特殊词豁免：邮箱不被重音规则改写",
+  before:[{v:"@",off:3,cls:"chg"},{v:"x",off:4,cls:""}],
+  after:[{v:"@x",off:0,cls:"add"}],
+  body:"若词元是特殊模式（邮箱、URL），Normalizer 原样 push token.raw，查询端也跳过 NFC/NFD 补齐与模糊纠错——两个方向一致地保护特殊词语义，避免地址被归一化改写到再也匹配不上。",
+  sym:"TokenKind::Special(_) → push_str(token.raw); !token.is_special() 守卫"
+ }
+];
+var cur=0;
+function renderBytes(el,items,whenEl,when){var html="";
+ items.forEach(function(b){var cls="byte"+(b.cls?" "+b.cls:"");
+  html+='<div class="'+cls+'"><span class="off">'+b.off+"</span><span class=\"v\">"+b.v+"</span></div>";});
+ el.innerHTML=html;whenEl.textContent=when;}
+function render(){var s=STEPS[cur];
+ renderBytes(document.getElementById("before"),s.before,document.getElementById("beforeWhen"),"原文字节");
+ renderBytes(document.getElementById("after"),s.after,document.getElementById("afterWhen"),"归一化字节");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

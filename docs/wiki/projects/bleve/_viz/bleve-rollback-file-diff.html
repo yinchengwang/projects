@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>提交成功与失败后的文件清单</title>
+<!-- viz: project=bleve feature=persistence-rollback
+     source: index/scorch/rollback.go#Rollback
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#176b55;--hot:#d0604f;--cell:#eef4f2;--good:#d8ecdf;--bad:#f8e3dd}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .cols{display:flex;gap:10px}
+  .col{flex:1;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;min-width:0}
+  .col h3{font-size:11.5px;margin:0 0 7px;color:#123f39}
+  .row{display:flex;align-items:center;gap:6px;font-size:10.5px;font-family:Consolas,monospace;
+    padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff;margin-bottom:4px;color:#31514a}
+  .row .dot{width:8px;height:8px;border-radius:50%;background:#9cc4b4;flex:none}
+  .row .dot.g{background:var(--ok)}
+  .row .dot.b{background:var(--hot)}
+  .row.ok{background:var(--good)}
+  .row.bad{background:var(--bad)}
+  .legend{margin-top:8px;font-size:10.5px;color:#8a9a98}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>提交成功 vs 中途失败：磁盘上留下了什么</h2>
+<div class="sub">绿色=被 bolt 谱系引用（有效）；红色=残片/未被引用（崩溃后会被清理）。</div>
+<div class="cols">
+  <div class="col"><h3>bolt 快照谱系（root.bolt）</h3><div id="bolt"></div></div>
+  <div class="col"><h3>.zap 段文件（磁盘）</h3><div id="zap"></div></div>
+</div>
+<div class="legend">段文件可以先写到一半；但只要 bolt 里没有对应快照桶，这些文件就是孤儿，不会被加载。</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var STEPS=[
+ {title:"① 提交前：只有旧快照有效",bolt:[{t:"epoch 8",s:"ok"}],zap:[{t:"...08.zap",s:"ok"}],
+  body:"root.bolt 里只有 epoch 8 的谱系，磁盘上只有它引用的段文件。这是上一次稳固提交后的状态。",sym:"lastPersistedEpoch = 8"},
+ {title:"② 段写盘阶段崩溃",bolt:[{t:"epoch 8",s:"ok"}],zap:[{t:"...08.zap",s:"ok"},{t:"...09.zap 半写",s:"bad"}],
+  body:"批 9 的段文件写了一半就崩溃，bolt 事务还没提交——没有 epoch 9 的记录。重启后只加载 epoch 8，残片被清理。",sym:"tx.Rollback(); removeOldZapFiles()"},
+ {title:"③ 换根后崩溃、bolt 未提交",bolt:[{t:"epoch 8",s:"ok"}],zap:[{t:"...08.zap",s:"ok"},{t:"...09.zap 完整",s:"bad"}],
+  body:"文件写完了、内存根也换了，但 bolt 事务未提交就崩溃。内存状态消失，磁盘谱系仍是 epoch 8——完整文件也成了孤儿。",sym:"tx.Commit() 未执行 → 无谱系"},
+ {title:"④ 提交+Sync 后成功",bolt:[{t:"epoch 8",s:"ok"},{t:"epoch 9",s:"ok"}],zap:[{t:"...08.zap",s:"ok"},{t:"...09.zap",s:"ok"}],
+  body:"bolt 提交并 Sync，epoch 9 的谱系稳固落地。段文件被引用，批 9 的写入在重启后可见。提交点是 bolt 事务，不是文件写入。",sym:"tx.Commit(); rootBolt.Sync()"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+  function rows(a){return a.map(function(r){return '<div class="row '+r.s+'"><span class="dot '+r.s+'"></span>'+r.t+'</div>';}).join('');}
+  document.getElementById("bolt").innerHTML=rows(s.bolt);
+  document.getElementById("zap").innerHTML=rows(s.zap);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

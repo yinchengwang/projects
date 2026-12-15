@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>回滚的五个步骤</title>
+<!-- viz: project=bleve feature=persistence-rollback
+     source: index/scorch/rollback.go#RollbackPoints
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--cell:#f3f7f5;--hot:#d0604f;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .track{display:flex;gap:3px;height:64px}
+  .seg{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;border:1px solid #b8ccc6;border-radius:6px;background:var(--cell);font-size:10px;color:#31514a;padding:2px;text-align:center}
+  .seg .n{font-size:9.5px;color:#6b817c}
+  .seg.hot{background:#f8e3dd;box-shadow:inset 0 0 0 2px var(--hot)}
+  .seg.done{background:#d8ecdf}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>回滚：关索引 → 列点 → 删新桶 → Sync → 重开续写</h2>
+<div class="sub">橙色=当前步骤。回滚只删 bolt 谱系，不删段文件——清理是后续独立动作。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">Rollback 是离线 API：直接打开 root.bolt，不与运行中的 Scorch 实例通信。</div>
+
+<script>
+var STEPS=[
+ {title:"① 关闭索引",body:"回滚直接操作 root.bolt 文件，必须先关索引，避免两个写者同时开 bolt 冲突。",sym:"idx.Close()"},
+ {title:"② 列举回滚点",body:"RollbackPoints 只读打开 bolt，从最新 epoch 往回扫，返回 [epoch=10, 9, 8] 这样的列表（新在前）。",sym:"RollbackPoints(path) → []*RollbackPoint"},
+ {title:"③ 删除比目标新的快照桶",body:"Rollback 先收集从最新到目标 epoch 的列表，写事务里从新往旧删桶；碰到目标 epoch 就 return，保留它及更老的。",sym:"snapshots.DeleteBucket(encodeUvarintAscending(nil, epoch))"},
+ {title:"④ 提交并 Sync",body:"defer 里成功则 tx.Commit() + rootBolt.Sync()。此刻 bolt 里只剩目标及更老的谱系——回滚完成，段文件一个没删。",sym:"tx.Commit(); rootBolt.Sync()"},
+ {title:"⑤ 重开索引并续写",body:"Open 后 loadFromBolt 从剩下的最新 epoch（目标）加载。新写入从该 epoch 继续自增，段 id 从磁盘最大编号继续，不会重复。",sym:"loadFromBolt() → 目标 epoch 为根"}
+];
+var LABELS=["关索引","列回滚点","删新桶","提交 Sync","重开续写"];
+var cur=0;
+function render(){
+  document.getElementById("track").innerHTML=LABELS.map(function(l,i){
+    return '<div class="seg '+(i===cur?"hot":(i<cur?"done":""))+'"><span>'+l+'</span><span class="n">step '+(i+1)+'</span></div>';
+  }).join('');
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
