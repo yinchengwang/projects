@@ -79,6 +79,8 @@ refs:
 
 - **v2 新增**：[`f17-add-write-modes.md`](f17-add-write-modes.md) —— add 写入与模式：追加/覆盖/NaN 策略/并行度四组正交旋钮，覆盖会重置表，Keep 写入但不进索引
 
+- **v2 新增**：[`f19-update-delete-predicate.md`](f19-update-delete-predicate.md) —— update/delete 谓词驱动行变更：命中行进新版本、未命中沿用，返回行数与版本而非整表
+
 ## 关键取舍
 
 **LanceDB 最重要的取舍是「不可变分片 + 版本指针」**。每次写入产生新版本，时间旅行只需换 manifest 指针；代价是查询句柄必须处理「看到哪个版本」的一致性策略。

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>删除后的行集合与旧版本</title>
+<!-- viz: project=lancedb feature=update-delete-predicate
+     source: rust/lancedb/src/table/delete.rs#execute_delete
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--hot:#d0604f;
+    --empty:#f8faf9;--best:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:64px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:12px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.gone{background:#f8e3dd;box-shadow:inset 0 0 0 2px var(--hot);color:#8a3a28}
+  .slot.gone .id{color:#8a3a28;text-decoration:line-through}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>删除后的行集合与旧版本</h2>
+<div class="sub">删除产生一份新的行集合与新的分片布局；旧版本数据集对象仍在历史里，可随时签出。</div>
+
+<div class="panel">
+  <div class="hd"><b>当前版本 v2（删除提交后）</b><span>delete("id &gt; 3")</span></div>
+  <div class="slots" id="curRows"></div>
+  <div class="meter" id="curMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>历史版本 v1（删除前）</b><span>checkout 可回到这一份</span></div>
+  <div class="slots" id="old"></div>
+  <div class="meter" id="oldMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么删除能撤销</b>：删除不是原地抹掉数据，而是生成新数据集句柄。老句柄还在版本历史里，
+  <code>checkout</code> 回去就能看到删除前的全部行——这就是时间旅行撤销删除的由来。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 初始：v1 五行全在",
+    cur: [{id:1},{id:2},{id:3},{id:4},{id:5}],
+    old: [{id:1},{id:2},{id:3},{id:4},{id:5}],
+    body: "表 v1 有五行 id=1..5。此刻当前句柄与历史句柄指向同一份数据集。",
+    sym: "count_rows() = 5 · version = 1"
+  },
+  {
+    title: "② 删除 id>3：命中行标红",
+    cur: [{id:1},{id:2},{id:3},{id:4,gone:true},{id:5,gone:true}],
+    old: [{id:1},{id:2},{id:3},{id:4},{id:5}],
+    body: "谓词 id>3 命中 id=4、5 两行，它们不进入新数据集。注意旧版本 v1 完全没动。",
+    sym: "delete(\"id > 3\") → num_deleted_rows = 2"
+  },
+  {
+    title: "③ 提交 v2：新集合 3 行",
+    cur: [{id:1},{id:2},{id:3}],
+    old: [{id:1},{id:2},{id:3},{id:4},{id:5}],
+    body: "新数据集成为当前句柄，行数 3、版本 2。未命中的三行原样保留，命中的两行从新布局里消失。",
+    sym: "version = 2 · count_rows() = 3"
+  },
+  {
+    title: "④ 签出 v1：删除被撤销",
+    cur: [{id:1},{id:2},{id:3},{id:4},{id:5}],
+    old: [{id:1},{id:2},{id:3},{id:4},{id:5}],
+    body: "checkout 到旧版本，五行全部回来——删除只是换了一个版本指针，没有物理抹掉任何数据。",
+    sym: "checkout(version=1) → 5 rows"
+  }
+];
+var cur = 0;
+function renderSlots(el, items, meterEl, label) {
+  el.innerHTML = items.map(function(it){
+    var cls = "slot" + (it.gone ? " gone" : " used");
+    return '<div class="' + cls + '"><span class="id">' + it.id + '</span><span>' + (it.gone?"已删":"保留") + '</span></div>';
+  }).join("");
+  var live = items.filter(function(it){return !it.gone;}).length;
+  meterEl.textContent = label + "：" + live + " 行可见 / " + items.length + " 行总量";
+}
+function render() {
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("curRows"), s.cur, document.getElementById("curMeter"), "当前");
+  renderSlots(document.getElementById("old"), s.old, document.getElementById("oldMeter"), "历史");
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + '</div><div class="body">' + s.body + '</div>' +
+    (s.sym ? '<div class="sym">' + s.sym + '</div>' : '');
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
