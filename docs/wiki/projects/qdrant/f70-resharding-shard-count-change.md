@@ -256,6 +256,8 @@ Up 和 Down 的失效对象恰好相反，这是理解重分片的最后一个�
 
 这条路径里最容易被忽视的是"状态"与"环"始终保持一致：`set_resharding_state` 是唯一同时改这两者的入口，阶段决定环形态（阶段 < `WriteHashRingCommitted` 是双环，>= 是单环），环形态又决定 `get`/`is_in_shard`/`hash_ring_filter` 三套读取语义。只要守住"所有阶段与环的改动都走这一个入口"这条纪律，读写就不会在某个瞬间看到互相矛盾的世界视图。这也是为什么 `commit_*` 不直接改环，而是改阶段再让 `set_resharding_state` 重建——把一致性收敛到一个函数，比在五六个地方各改一半安全得多。
 
+再往细处看，abort 时环的回退也不是简单把双环丢掉。`revert_resharding_hashring` 拿到当前 shard key 对应的 router，调 `abort_resharding(shard_id, direction)`：它对双环做与 `start_resharding` 完全相反的差操作——Up 时把新片从 `new` 环移除、在 `old` 环加回，Down 时反过来——并在新旧环重新相等时把 router 塌回 `Single`。这个"加差与撤差严格对称"的设计，让 abort 后的环与从未发起过重分片时的环逐位一致，而不是"接近但差一点"。也正因为撤销的是同一组差，`abort_resharding` 才敢把回退环放在第八步清状态之前——即使回退后立刻崩溃，重放时从已注册分片重建的环也仍是那个单环，不会二次偏移。
+
 <figure class="wiki-viz" data-viz="qdrant-resharding-abort-fork" data-kind="flow-chart" data-title="任一迁移或确认失败就整场回退到旧环，全部成功才删旧片清状态的分叉"></figure>
 
 ## 一次操作里数据怎么变
