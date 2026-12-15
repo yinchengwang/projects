@@ -75,15 +75,31 @@ refs:
 
 ### 三类搜索参数
 
-`IndexRefineSearchParameters` 带 `k_factor` 与 `base_index_params`。`IndexRefineFlat` 不定义自己的参数类，复用父类的。`IndexRefinePanorama` 也复用。search 入口统一 `dynamic_cast<const IndexRefineSearchParameters*>`，类型不符就抛「params have incorrect type」。
+`IndexRefineSearchParameters` 带 `k_factor` 与 `base_index_params`。`IndexRefineFlat` 不定义自己的参数类，复用父类的。`IndexRefinePanorama` 也复用。search 入口统一 `dynamic_cast<const IndexRefineSearchParameters*>`，类型不符就抛「params have incorrect type」。`base_index_params` 的注释明确它是 non-owning——生命周期归调用方，组合索引只在本次搜索里透传它。
+
+### 候选缓冲的两种形态
+
+候选缓冲有两个去向，取决于是否真的过搜。当 `k == k_base`（k_factor=1 且没有搜索期覆盖）时，`base_labels` 与 `base_distances` 直接指向调用方的输出数组，零额外分配。当 `k != k_base` 时，代码 `new idx_t[n * k_base]` 与 `new float[n * k_base]` 各分配一块，用两个 `unique_ptr` 管理，搜索结束自动释放。也就是说，过搜倍数不只增加精排计算量，还增加两块 n×k_base 的临时内存——大批量查询时这笔开销不能忽略。
+
+### 精排索引的三种实现方式
+
+refine_index 不是一个固定类型，faiss 提供三种精排路径，各有各的数据结构要求：
+
+| 实现 | 精排手段 | 对 refine_index 的要求 |
+|---|---|---|
+| `IndexRefine` | 借 `DistanceComputer` 逐个算 `(*dc)(idx)` | 任何能提供距离计算器的索引 |
+| `IndexRefineFlat` | `compute_distance_subset` 批量算 | 必须能 `dynamic_cast` 到 `IndexFlat` |
+| `IndexRefinePanorama` | `search_subset` 在候选集上搜 | 必须实现 `search_subset` 接口 |
+
+第一种最通用，`IndexIVF` 的扫描器、`IndexScalarQuantizer` 的计算器都能充当精排器；第二种最快，省掉逐候选的虚函数分发；第三种支持在给定候选上做特殊重排。三者的 base 侧数据结构完全相同，区别只在第二段怎么算精确距离。
 
 ### 精排器为什么多占一份内存
 
 `IndexRefine` 要求 refine_index 持有与 base 相同的原始向量（典型是 IndexFlat 的 fp32 codes）。base 存的是压缩码（PQ 每向量几十字节），refine 存的是原始向量（每维 4 字节）。所以两段式比单用 base 多出一整份原始向量的内存——这是「精度换内存」的反面：用额外内存换精度。索引越大，这份开销越显著。
 
-### 候选缓冲的两个去向
+### 独立编码接口的两段码布局
 
-search 里 `base_labels` 与 `base_distances` 初始指向调用方的输出 `labels` / `distances`。只有当 `k != k_base`（即真的过搜了）才新分配 `n * k_base` 的缓冲，用 `unique_ptr` 管理。若 `k == k_factor * k` 恰好相等（k_factor=1），就直接用调用方缓冲，零额外分配。
+`sa_code_size()` 把两段码长相加，返回 `base_index->sa_code_size() + refine_index->sa_code_size()`。`sa_encode` 先分别把同一批向量编码进 `tmp1`（base 码）与 `tmp2`（refine 码），再按 `i * (cs1 + cs2)` 交错拷进输出缓冲：前 cs1 字节是 base 码，紧跟 cs2 字节是 refine 码。每条记录的布局固定，因此可以按偏移随机访问任意一条向量的两段码。这段结构是两段式索引能被序列化和跨索引搬运的基础——记录里同时带着粗码与精码，解码时任选其一。
 
 <figure class="wiki-viz" data-viz="faiss-refine-relation" data-kind="graph-relate" data-title="基础索引加精排器的组合指向：IndexRefine 持有 base_index 与 refine_index 两个索引，refine 另存一份原始向量"></figure>
 
@@ -170,6 +186,18 @@ search 里 `base_labels` 与 `base_distances` 初始指向调用方的输出 `la
 一次 `search(q, 10)`：base 在探查桶里扫出 50 个候选标签与 PQ 近似距离。若只找到 30 个（桶里没那么多向量），后 20 个标签填 -1。合法性校验通过（标签都在 [-1, ntotal)）。精排阶段对前 30 个候选各算一次 `(*dc)(idx)` 精确距离，遇到第 31 个标签 -1 就 break。最后 `reorder_2_heaps` 从这 30 个里按 L2 距离取最小的 10 个写回输出。精排实际只算了 30 个距离，而不是 50 个——缺失的候选不会浪费计算。
 
 一次 `range_search(q, radius)`：base_radius = radius × 5，base 在这个放大半径里返回一批候选，精排逐个重算精确距离，再按原 radius 过滤掉落入放大圈但不在精确圈里的假阳性，输出变长结果集。
+
+### 构造期的三项校验如何生效
+
+`IndexRefine(base, refine)` 构造时逐项比 `d`、`metric_type`、`ntotal`。若 refine 是 IndexFlat 且条目数与 base 不一致，直接抛异常——这挡住了「base 返回的候选标签在 refine 里越界」这类静默错误。`IndexRefineFlat(base, xb)` 这个特化构造走另一条路：先 `new IndexFlat(base->d, base->metric_type)`，再把传入的 `xb` 用 `refine_index->add(base->ntotal, xb)` 装进去，保证条目数天然对齐。工厂里的 `RFlat` 走的是 `IndexRefineFlat(base, nullptr)`——构造时 base 为空，add 阶段两边同步写入。
+
+### 搜索期参数覆盖的优先级
+
+若调用方传的是 `IndexRefineSearchParameters`，倍数取 `params->k_factor` 而不是成员 `k_factor`，同时 `params->base_index_params` 透传给 base（比如给 IVF 设 `nprobe`）。若传的是别的类型（例如直接传 `SearchParametersIVF`），`dynamic_cast` 返回空，代码走成员的 `k_factor` 且把整个指针原样透传给 base。这个优先级让「默认倍数写在索引里、单次查询临时覆盖」成为可能，也让误传参数类型时报错而不是静默忽略。
+
+### 并行精排的线程分工
+
+精排的 `#pragma omp parallel if (n > 1)` 块里，每个线程各自借一个 `DistanceComputer`——借的次数等于线程数而非查询数，因为计算器在并行块外分配、块内复用。`#pragma omp for` 按查询 i 分工，每个查询内层按 k_base 遍历候选。当 n=1 时不开并行，所有精排落在单线程；当 n 远大于线程数时，距离计算近似线性加速。这个分工决定了批量查询比单条查询更能摊薄精排的固定开销。
 
 ## 关键取舍
 

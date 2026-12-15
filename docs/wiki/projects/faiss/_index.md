@@ -114,6 +114,8 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f34-pretransform-chain.md`](f34-pretransform-chain.md) —— PreTransform 预变换链：chain 挂多个 VectorTransform，add 与 search 共用 apply_chain，train 只训未就绪段，reconstruct 反向还原
 
+- **v2 新增**：[`f35-index-refine.md`](f35-index-refine.md) —— 粗搜精排两段式：base 过搜 k×k_factor 候选，refine 只对候选重算精确距离再截断 Top-k
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
