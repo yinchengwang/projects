@@ -79,6 +79,10 @@ refs:
 
 - **v2 新增**：[`f23-mask-capability.md`](f23-mask-capability.md) —— highest_kit 与能力掩码的选核：只按显式掩码挑核、不探测机器，测试与基准可指定档位
 
+- **v2 新增**：[`f24-i8-i32-compensation.md`](f24-i8-i32-compensation.md) —— i8 整数量化与 i32 累加补偿：行存 i8、累加用 i32 状态，预存 sum/sumsq 经八参数 finalize 减掉 VNNI 偏差
+
+- **v2 新增**：[`f25-u1x8-bit-packing.md`](f25-u1x8-bit-packing.md) —— u1x8 位量化：每维一位、每字节八维，按位布尔运算与位计数替代浮点乘加，步长 128 与寄存器对齐
+
 ## 关键取舍
 
 **最重要的取舍是「模板矩阵替代单一实现」。** 模态 × 驻留层 × CPU/GPU 能力全部在编译期展开，热路径零虚调用；代价是代码量与编译时间巨大（`ram_index.hpp` 单文件 6849 行）。

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>按位与、按位异或与位计数三步的距离流程</title>
+<!-- viz: project=usearch feature=u1x8-bit-packing
+     source: include/usearch/dense/ram_metric.hpp#hamming_from_dot
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:10.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:10.5px;fill:#14513f;font-weight:600}
+  .n-hot rect{stroke:var(--hot);stroke-width:2.6}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>位距离：AND 算交集，XOR 算差异，位计数归约</h2>
+<div class="sub">一次按位累加算出共同置位数，汉明与 Jaccard 都在定型阶段从它与预存范数推出，没有一次浮点乘法。</div>
+<svg id="flow" viewBox="0 0 720 460"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"pack",kind:"box",x:270,y:8,w:180,h:40,text:"导入：压成位串"},
+ {id:"norms",kind:"box",x:270,y:66,w:180,h:40,text:"预存置位数 sum"},
+ {id:"load",kind:"box",x:270,y:124,w:180,h:40,text:"load_step：128 位向量"},
+ {id:"and",kind:"box",x:270,y:182,w:180,h:40,text:"按位与 + popcount"},
+ {id:"dot",kind:"term",x:270,y:240,w:180,h:40,text:"点积 = 共同置位数"},
+ {id:"metric",kind:"dec",x:270,y:298,w:180,h:48,text:"请求的度量？"},
+ {id:"ham",kind:"box",x:70,y:300,w:160,h:44,text:"汉明：|a|+|b|-2·dot"},
+ {id:"jac",kind:"box",x:490,y:300,w:160,h:44,text:"Jaccard：dot/并集"},
+ {id:"dotout",kind:"box",x:270,y:366,w:180,h:42,text:"dot：1 - dot"},
+ {id:"dist",kind:"term",x:270,y:418,w:180,h:36,text:"f32 距离 × 4 lanes"}
+];
+var EDGES=[
+ {from:"pack",to:"norms"},{from:"norms",to:"load"},{from:"load",to:"and"},{from:"and",to:"dot"},{from:"dot",to:"metric"},
+ {from:"metric",to:"ham",label:"hamming",kind:"yes"},{from:"metric",to:"jac",label:"jaccard",kind:"no",curve:30},
+ {from:"metric",to:"dotout",label:"dot",kind:"yes"},
+ {from:"ham",to:"dist",label:"",curve:45},{from:"jac",to:"dist",label:"",curve:-45},{from:"dotout",to:"dist"}
+];
+var STEPS=[
+ {node:"pack",title:"① 导入：浮点值压成 0/1 并打包",body:"import_row 调转换核把源标量压成位，每 8 维装一个字节。写进索引的只有位串，幅度信息在这一步全部丢失。",sym:"dtype_bits(u1x8_k) = 1"},
+ {node:"norms",title:"② 预存置位数",body:"compute_norms 数出每行的置位数写进 vector_norms。位向量 sum 与 sumsq 数值相等，但结构保持一致，让定型函数签名在所有标量上统一。",sym:"compute_norms = nk_reduce_moments_u1_serial"},
+ {node:"and",title:"③ 扫描阶段只有 AND 与位计数",body:"update_accumulator 把查询与候选位串按位与，累计共同置位的位数。没有浮点乘法——速度来自运算种类，不是并行度。",sym:"update_accumulator = nk_dot_u1x128_update_serial"},
+ {node:"dot",title:"④ 一轮覆盖 128 维",body:"step_dimensions=128，一轮 128 位加载对应 128 维距离贡献。Ice Lake 档用 512 位向量、步长 512。128 维索引正好一轮走完，没有尾巴。",sym:"step_dimensions = 128"},
+ {node:"metric",title:"⑤ 同一次点积，三种定型",body:"convert_to_distances 对 a_bits_kit 分支：dot 走 1-dot，hamming 与 jaccard 各走自己的 through，但都复用已算好的点积与预存置位数。角距与欧氏在构造期就被拒。",sym:"kernel_supported → dot / hamming / jaccard"},
+ {node:"dist",title:"⑥ 位运算的结果转成 f32 距离",body:"hamming_from_dot 算 |a|+|b|-2·dot，jaccard_from_dot 算交集除并集，dot 算 1-dot。三者最后都变成可排序的 f32 距离进入优先队列。",sym:"distances_of_<nk_u32_t> / <nk_f32_t>"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,cv){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;
+ if(Math.abs(dx)>=Math.abs(dy)){f=anchor(a,dx>=0?"r":"l");t=anchor(b,dx>=0?"l":"r");}
+ else{f=anchor(a,dy>=0?"b":"t");t=anchor(b,dy>=0?"t":"b");}
+ if(!cv)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};
+ var sg=dx>=0?1:-1,cx=(f.x+t.x)/2+cv*sg,cy=(f.y+t.y)/2;
+ return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var curNode=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===curNode)hot[i]=true;});
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;
+  var g=geom(a,b,e.curve||0);svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab","text-anchor":"middle"},e.label));});
+ NODES.forEach(function(n){var g=el("g",{"class":"n-box"+(n.kind==="dec"?" n-dec":(n.kind==="term"?" n-term":""))+(n.id===curNode?" n-hot":"")});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},n.text));svg.appendChild(g);});
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
