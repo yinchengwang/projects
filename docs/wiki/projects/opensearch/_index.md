@@ -111,6 +111,8 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 
 - **v2 新增**：[`f30-recovery-post-flush.md`](f30-recovery-post-flush.md) —— 恢复末段 translog 重放后由 onAfterTranslogRecovery 回调触发 flush，固化提交点并回收旧日志
 
+- **v2 新增**：[`f31-merge-policy-role.md`](f31-merge-policy-role.md) —— MergePolicy 挑合并伙伴控制段数与写放大：tiered 默认策略、包装链、forced 与 regular 的分叉
+
 ## 关键取舍
 
 **源码事实：** `MergePolicyProvider` 的 `INDEX_MERGE_ENABLED`；`OpenSearchConcurrentMergeScheduler.maybeStall` 直接 `return true` 并把限流责任交给 `InternalEngine`；`InternalEngine` 的注释「it is intentional that we never refresh both internal / external together」；`Publication.onPossibleCommitFailure` 的「non-failed nodes do not form a quorum」；`PersistedClusterStateService` 用裸 Lucene 索引存元数据（`TYPE_FIELD_NAME` / `DATA_FIELD_NAME` / `GLOBAL_TYPE_NAME` / `INDEX_TYPE_NAME`）；`ShardsBatchGatewayAllocator` 的 `DEFAULT_SHARD_BATCH_SIZE = 2000`；`TieredMergePolicyProvider.DEFAULT_FLOOR_SEGMENT` 是 16MB 并注明对齐 Lucene PR 14189。

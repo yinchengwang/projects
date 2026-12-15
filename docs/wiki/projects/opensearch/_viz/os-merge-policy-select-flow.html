@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并策略从选 provider 到挑伙伴的分支</title>
+<!-- viz: project=opensearch feature=merge-policy-role
+     source: server/src/main/java/org/opensearch/index/IndexSettings.java#getMergePolicy
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}.box.ok{fill:#e3f1ea;stroke:var(--acc);stroke-width:2}.box.dim{opacity:.4}
+.dec{fill:#fdf3e7;stroke:#d9b98a;stroke-width:1.3}
+.lab{font-size:10px;fill:#2c4a44}.lab.s{font-size:8px;fill:#5d716e}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>合并策略：选 provider → 挑伙伴 → 包装</h2>
+<div class="sub">从 IndexSettings 选策略，到包装链与 Lucene tiered 挑伙伴的完整分叉。</div>
+<svg id="s" viewBox="0 0 720 400"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">普通合并与 force merge 共用包装骨架，但在 findForcedMerges 处分叉到不同的委托目标。</div>
+<script>
+var NODES=[
+ {id:"setting",t:"INDEX_MERGE_POLICY",s:"索引/节点设置",x:20,y:14,w:190,h:40},
+ {id:"tiered",t:"TieredMergePolicyProvider",s:"默认",x:265,y:14,w:200,h:40},
+ {id:"lbs",t:"LogByteSizeProvider",s:"时序/可插拔",x:510,y:14,w:190,h:40},
+ {id:"disabled",t:"NoMergePolicy",s:"merge.enabled=false",x:510,y:78,w:190,h:40,hot:true},
+ {id:"wrap",t:"FilterMergePolicy 包装链",s:"prune/soft-deletes/shuffle…",x:265,y:142,w:200,h:44},
+ {id:"upgrade",t:"OpenSearchMergePolicy",s:"段版本升级",x:265,y:212,w:200,h:44},
+ {id:"normal",t:"findMerges → regular",s:"5gb 上限",x:20,y:290,w:200,h:44,ok:true},
+ {id:"force",t:"findForcedMerges → forced",s:"无上限 + 洗牌 + 升级",x:265,y:290,w:200,h:44,ok:true},
+ {id:"exec",t:"IndexWriter 执行",s:"Scheduler 限速",x:510,y:290,w:190,h:44,ok:true}
+];
+var EDGES=[
+ {a:"setting",b:"tiered",d:"default/tiered"},{a:"setting",b:"lbs",d:"log_byte_size"},
+ {a:"tiered",b:"disabled",d:"merge.enabled=false",hot:true},
+ {a:"tiered",b:"wrap",d:""},{a:"lbs",b:"wrap",d:""},
+ {a:"wrap",b:"upgrade",d:""},
+ {a:"upgrade",b:"normal",d:"普通"},{a:"upgrade",b:"force",d:"强制"},
+ {a:"normal",b:"exec",d:""},{a:"force",b:"exec",d:""}
+];
+var STEPS=[
+ {node:"setting",title:"按设置选 provider",body:"IndexSettings.getMergePolicy 读索引级 INDEX_MERGE_POLICY；时序索引还看节点级 TIME_SERIES_INDEX_MERGE_POLICY。DEFAULT_POLICY 最终随 isPluggableDataFormatEnabled 选择。",sym:"IndexMergePolicy.fromString(indexScopedPolicy)",edge:0},
+ {node:"disabled",title:"开关能整体关闭合并",body:"merge.enabled=false 时 getMergePolicy 返回 NoMergePolicy.INSTANCE，段永不合并。构造时打 warn：生产误配会导致严重问题。",sym:"mergesEnabled ? tieredMergePolicy : NoMergePolicy.INSTANCE",edge:2},
+ {node:"wrap",title:"包装链逐层叠加",body:"provider 给出的裸策略被 RecoverySourcePrune、SoftDeletesRetention、PrunePostings 逐层包起来，可选叠加 ShuffleForcedMergePolicy，每层只改自己关心的 findMerges 变体。",sym:"iwc.setMergePolicy(new OpenSearchMergePolicy(mergePolicy))",edge:4},
+ {node:"normal",title:"普通合并委托 regular",body:"findMerges 顺链落到 Lucene tiered：算预算、按大小排序、挑代价最低的一组段，产出受 max_merged_segment（5gb）约束的 MergeSpecification。",sym:"regularMergePolicy.findMerges(...)",edge:6},
+ {node:"force",title:"强制合并走另一条委托",body:"findForcedMerges 委托给 forcedMergePolicy（maxMergedSegment=∞），被 ShuffleForcedMergePolicy 交错老新段，并被 OpenSearchMergePolicy 先做段版本升级。产出可达数 gb 的单一大段。",sym:"forcedMergePolicy.findForcedMerges(...)",edge:7}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+ if(Math.abs(dx)>=Math.abs(dy)){var x1=dx>=0?a.x+a.w:a.x,x2=dx>=0?b.x:b.x+b.w;return"M"+x1+","+(a.y+a.h/2)+" L"+x2+","+(b.y+b.h/2)}
+ return"M"+(a.x+a.w/2)+","+(dy>=0?a.y+a.h:a.y)+" L"+(b.x+b.w/2)+","+(dy>=0?b.y:b.y+b.h)}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ EDGES.forEach(function(e,i){svg.appendChild(el("path",{d:geom(byId(e.a),byId(e.b)),"class":"edge"+(e.hot?" hot":"")+(i===STEPS[cur].edge?" hot":"")}))});
+ NODES.forEach(function(n){var active=n.id===STEPS[cur].node,cls="box"+(n.hot?" hot":"")+(n.ok?" ok":"")+(n.dec?" dec":"")+(active?" hot":"");
+  svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5,"class":cls}));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+16,"class":"lab","text-anchor":"middle"},n.t));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+31,"class":"lab s","text-anchor":"middle"},n.s))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

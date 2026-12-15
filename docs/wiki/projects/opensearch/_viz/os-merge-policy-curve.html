@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写放大与段数量的变化曲线</title>
+<!-- viz: project=opensearch feature=merge-policy-role
+     source: server/src/main/java/org/opensearch/index/TieredMergePolicyProvider.java#DEFAULT_SEGMENTS_PER_TIER
+     kind: curve-plot
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.grid{stroke:var(--line);stroke-width:1}.axis{stroke:#8a9a98;stroke-width:1}
+.path{fill:none;stroke-width:2.4}.path.seg{stroke:var(--acc)}.path.amp{stroke:var(--hot)}
+.dot{r:4}.dot.seg{fill:var(--acc)}.dot.amp{fill:var(--hot)}
+.lab{font-size:10px;fill:#5d716e}.tick{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>写放大与段数量随 segments_per_tier 变化</h2>
+<div class="sub">绿线 = 段数量（越小查询越快）；红线 = 写放大（越大写入越贵）。两者随 segments_per_tier 反向变化。</div>
+<svg id="g" viewBox="0 0 720 350"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">调参不是「越小越好」：收紧预算让段更少、查询更快，但同一批文档被反复重写，写放大上升。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+var X0=60,Y0=30,W=600,H=250,MAXV=40;
+var XS=[2,5,10,20,40];
+var SEGDATA=[{x:2,v:38},{x:5,v:24},{x:10,v:14},{x:20,v:8},{x:40,v:4}];
+var AMPDATA=[{x:2,v:4},{x:5,v:8},{x:10,v:14},{x:20,v:24},{x:40,v:36}];
+var STEPS=[
+ {hi:2,title:"预算很紧（=2）",body:"每层只容 2 段：段数被压到极低，查询打开很少 reader，延迟最低；但合并极其频繁，写放大很高——文档被反复重写。",sym:"segments_per_tier=2 → 段少、写放大高"},
+ {hi:10,title:"默认（=10）",body:"段数与写放大取得平衡：查询性能可接受，写入成本可控。这正是 OpenSearch 的 DEFAULT_SEGMENTS_PER_TIER 默认值。",sym:"DEFAULT_SEGMENTS_PER_TIER = 10.0"},
+ {hi:20,title:"预算宽松（=20）",body:"每层容 20 段：合并少、写放大低，写入吞吐好；但段数上升，查询要扫更多 reader，延迟开始变差。",sym:"segments_per_tier=20 → 段多、写放大低"},
+ {hi:40,title:"调参的连带效应",body:"把预算从 10 改到 5：段数下降、查询变快，写放大上升，合并请求积压又会被 auto_throttle 限速——三处旋钮通过一条链联动。",sym:"SettingUpdater → setSegmentsPerTier → merge backlog → auto_throttle"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function X(x){return X0+(Math.log(x)/Math.log(40))*W}
+function Y(v){return Y0+H-(v/MAXV)*H}
+function pathOf(data){return data.map(function(d,i){return (i?"L":"M")+X(d.x)+","+Y(d.v)}).join(" ")}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ [0,10,20,30,40].forEach(function(v){svg.appendChild(el("line",{x1:X0,y1:Y(v),x2:X0+W,y2:Y(v),"class":"grid"}));svg.appendChild(el("text",{x:X0-8,y:Y(v)+3,"class":"tick","text-anchor":"end"},v))});
+ XS.forEach(function(x){svg.appendChild(el("line",{x1:X(x),y1:Y0,x2:X(x),y2:Y0+H,"class":"grid"}));svg.appendChild(el("text",{x:X(x),y:Y0+H+16,"class":"tick","text-anchor":"middle"},x))});
+ svg.appendChild(el("text",{x:X0+W/2,y:Y0+H+34,"class":"lab","text-anchor":"middle"},"segments_per_tier"));
+ svg.appendChild(el("path",{d:pathOf(SEGDATA),"class":"path seg"}));
+ svg.appendChild(el("path",{d:pathOf(AMPDATA),"class":"path amp"}));
+ SEGDATA.forEach(function(d){svg.appendChild(el("circle",{cx:X(d.x),cy:Y(d.v),"class":"dot seg"}))});
+ AMPDATA.forEach(function(d){svg.appendChild(el("circle",{cx:X(d.x),cy:Y(d.v),"class":"dot amp"}))});
+ var sx=X(s.hi);svg.appendChild(el("line",{x1:sx,y1:Y0,x2:sx,y2:Y0+H,stroke:"#176b55","stroke-width":1.5,"stroke-dasharray":"4 3"}));
+ svg.appendChild(el("text",{x:14,y:20,"class":"lab","fill":"#176b55"},"■ 段数量"));
+ svg.appendChild(el("text",{x:90,y:20,"class":"lab","fill":"#d0604f"},"■ 写放大"));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={seg:SEGDATA,amp:AMPDATA,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

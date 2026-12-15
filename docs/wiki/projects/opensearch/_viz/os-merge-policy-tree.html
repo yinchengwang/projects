@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多个小段被选中合并的过程</title>
+<!-- viz: project=opensearch feature=merge-policy-role
+     source: server/src/main/java/org/opensearch/index/TieredMergePolicyProvider.java#getMergePolicy
+     kind: tree-ops
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.seg rect{fill:#eef4f2;stroke:#b8ccc6;stroke-width:1.2}.seg.sel rect{fill:#9fc7b8;stroke:var(--acc);stroke-width:2}
+.seg.merged rect{fill:#adc6ea;stroke:var(--blue);stroke-width:2}.seg.dim rect{opacity:.4}
+.seg text{font-size:9px;fill:#173d37;text-anchor:middle}.lab{font-size:10px;fill:#5d716e}
+.edge{stroke:#a8c4be;stroke-width:1.2;fill:none}.edge.hot{stroke:var(--acc);stroke-width:2}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>多个小段被 TieredMergePolicy 选中合并</h2>
+<div class="sub">绿框 = 本轮选中的同层小段；蓝框 = 合并产出的新段。floor_segment 把小段视作同层，超预算才触发。</div>
+<svg id="g" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">代价函数看三件事：偏斜度（最大段/最小段）、总合并大小、删除回收比例；偏斜越小越受青睐。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+var SEGS=[{n:"_0",s:"2mb",x:20},{n:"_1",s:"3mb",x:145},{n:"_2",s:"9mb",x:270},{n:"_a",s:"100mb",x:395},{n:"_b",s:"4gb",x:520}];
+var STEPS=[
+ {sel:[],merged:[],title:"refresh 产生小段",body:"持续 refresh 产生多个不可变小段。小于 floor_segment（16mb）的段被按 floor 大小看待，_0/_1/_2 落在同一层。",sym:"floor_segment = 16mb · segments_per_tier = 10"},
+ {sel:[0,1,2],merged:[],title:"段数越过每层预算",body:"同层段数超过 segments_per_tier，findMerges 被触发。策略按段大小降序排（按删除比例折算），准备找代价最低的合并。",sym:"findMerges(trigger, infos, ctx)"},
+ {sel:[0,1,2],merged:[],title:"挑代价最低的伙伴",body:"三个大小相近的小段偏斜度低，被选作一组：它们合并不会产出超过 max_merged_segment 的巨段，回收删除也集中。",sym:"代价 = skew × size × deletes-reclaimed"},
+ {sel:[0,1,2],merged:[5],title:"生成 MergeSpecification",body:"包装链逐层处理：软删除保留查询与 _id postings 裁剪应用到候选段，随后产出 OneMerge 交给 IndexWriter。",sym:"MergeSpecification → OneMerge([_0,_1,_2])"},
+ {sel:[],merged:[5],title:"执行合并并原子切换",body:"合并线程读三个旧段、写出一个新段 _3（约 14mb）。段集合原子切换，搜索要么看到合并前要么看到合并后，没有半合并态。",sym:"IndexWriter.merges → 新段集合"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ svg.appendChild(el("text",{x:20,y:28,"class":"lab"},"索引内段（按大小分层）"));
+ SEGS.forEach(function(g,i){var cls="seg"+(s.sel.indexOf(i)>=0?" sel":"");
+  svg.appendChild(el("g",{"class":cls}));var grp=svg.lastChild;
+  grp.appendChild(el("rect",{x:g.x,y:44,width:110,height:52,rx:6}));
+  grp.appendChild(el("text",{x:g.x+55,y:66},g.n));grp.appendChild(el("text",{x:g.x+55,y:84},g.s))});
+ if(s.merged.length){svg.appendChild(el("text",{x:20,y:142,"class":"lab"},"合并产出"));
+  svg.appendChild(el("g",{"class":"seg merged"}));var grp=svg.lastChild;
+  grp.appendChild(el("rect",{x:270,y:156,width:110,height:52,rx:6}));
+  grp.appendChild(el("text",{x:325,y:178},"_3"));grp.appendChild(el("text",{x:325,y:196},"~14mb"));
+  SEGS.forEach(function(g,i){if(s.sel.indexOf(i)>=0){svg.appendChild(el("path",{d:"M"+(g.x+55)+",96 L325,156","class":"edge hot"}))}})}
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={segments:SEGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
