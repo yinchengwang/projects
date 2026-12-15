@@ -12,7 +12,7 @@ refs:
   - path: internal/core/src/index/vector/VectorDiskBuilder.cpp
     symbols: [KnowhereEngine, engine_, EncodeEmptyEmbeddingOffsets, EnsureOpen, InputSpec, TryReserveBuild]
   - path: internal/core/src/index/vector/VectorMemBuilder.cpp
-    symbols: [PrepareInput, CountValidParents, PackValidityBitmap, element_level, embedding_offsets, empty_embedding_list, all_null]
+    symbols: [PrepareInput, CountValidParents, PackValidityBitmap, element_level, embedding_offsets, empty_embedding_list, all_null, BuildIdMapOnly, ValidatePhysicalValues, ValidatePhysicalChunks, vector_bytes_per_element, failed_, sealed_, KnowhereBuildStatusToErrorCode]
   - path: internal/core/src/index/vector/VectorIndexReader.cpp
     symbols: [KnowhereEngine, GetEmbListByIds, EffectiveSearchParams, CalcDistByIDs]
   - path: internal/core/src/index/vector/VectorReaderUtils.h
@@ -186,6 +186,26 @@ refs:
 ### 第二十步：维度定型的一次性
 
 构建侧 `SetDim` 只在维度尚未确定时写入：`input_dim == 0` 时把 `engine.Dim()` 设为输入维度，否则断言 `input_dim == engine.Dim()` 必须相等。查询侧 `EffectiveSearchParams` 强制用 `engine.Metric()`，两侧都体现同一原则——「创建时锁定、之后只读」。维度与度量这两类最容易被误改的属性，被分散在构建期的 `SetDim` 与查询期的 `Metric()` 覆盖两处守住，运行时不存在「配置和索引对不上」的中间态。
+
+### 第二十一步：可空索引的 IdMap 只发布一次
+
+`VectorMemBuilder.cpp` 的 `BuildIdMapOnly(engine, prepared, logical_rows, build_params, is_sparse)` 处理「可空但没有数据」的索引：它先断言 `prepared.nullable`，生成一个 0 行的 dataset，把 `prepared.IdMapDataFor(logical_rows, true)` 塞进去，再调 `engine.native_index.Build(dataset, config, engine.UseBuildPool(), prepared.options)`。注意这里也走 `engine.UseBuildPool()`——构建线程池的选择从引擎成员传入，不在调用点散落。建完再用 `ValidCount()` 读回有效父行数，断言它等于 `prepared.valid_parents`。这条路径证明「引擎门面」不仅服务正常建索引，也服务只发布有效性映射的特殊构建，且线程池与句柄都复用同一套。
+
+### 第二十二步：物理值的字节宽度校验
+
+`ValidatePhysicalValues<T>(input, type)` 用 `vector_bytes_per_element(type, input.dim)` 算单行字节数，再经 `CheckedBytes(physical_rows, row_bytes, ...)` 得到期望总字节，断言它能被 `sizeof(T)` 整除、再除以 `sizeof(T)` 得期望值个数，最后核对 `input.physical_values.size() == expected_values`。稀疏 `T` 走 `if constexpr` 单独分支，只断言行数相等。这段校验把「维度 × 每行字节 × 行数」三者的乘积关系卡死：任何一处溢出或不对齐都在交给内核前抛错，和 `CheckedVectorRowBytes` / `CheckedPayloadBytes` 在结果解码侧的校验是同一组不变量的正反两面。
+
+### 第二十三步：分批输入的块对齐
+
+`ValidatePhysicalChunks<T>(input, type)` 先算 `row_values = row_bytes / sizeof(T)`（断言整除且 >0），再逐块检查 `chunk.size() % row_values == 0`（每块必须是整行），把每块行数累加进 `total_rows` 并断言 `total_rows == input.physical_rows`。累加时用 `std::numeric_limits<int64_t>::max() - total_rows` 防溢出。这与 `VectorArrayChunk` 构造期的 `physical_count` 校验同源：分块输入不能出现「半行」，否则送进内核的数据会错位。引擎门面把这些校验收在构建器里，调用方只负责提供 `(physical_values / physical_chunks, dim, type)` 三件套。
+
+### 第二十四步：`DeriveInputSpec` 与预留的入口
+
+`InputSpec()` 与 `TryReserveBuild(shape)` 最终都委托 `vector_builder` 命名空间：`DeriveInputSpec(build_params_, engine_->native_index)` 从建索引参数与内核句柄推导输入规格，`TryReserveBuild(engine_->native_index, build_params_, shape)` 按规格预留资源。两者都把 `native_index` 作为入参，说明「能力查询」也需要门面持有的内核句柄——调用方不知道内核是什么类型，只把引擎交出去。这与 `KnowhereMmapSupported` 用 `FeatureCheck` 查询能力是同一种委托模式：门面负责「持有并暴露句柄」，具体推导/预留逻辑交给专门的工具函数。
+
+### 第二十五步：预留、失败与封存三种状态的分流
+
+`TryReserveBuild(shape)` 返回布尔值表示这次构建能否按给定形状预留资源，它先过 `EnsureOpen("reserve")`，再把 `native_index`、`build_params_` 与 `shape` 一起交给工具函数。真正的 `Build(input)` 则过 `EnsureOpen("build")`，并在开头就把 `sealed_ = true` 置上——构建一旦开始就不再接受后续输入。`failed_` 与 `sealed_` 两个标志把构建器切成「可继续、已失败、已封存」三种状态，失败与封存都不可再写。`BuildIdMapOnly` 里若内核 `Build` 返回非 success，就把 status 经 `KnowhereBuildStatusToErrorCode` 翻成本仓错误码抛出，而不是静默吞掉——这与 `CreateTypedIndex` 对工厂失败的分类是同一种「跨边界必分类」纪律，只是发生在构建期而不是创建期。
 
 ## 一次操作里数据怎么变
 
