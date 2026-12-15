@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>两类条件的 ID 集汇合</title>
+<!-- viz: project=typesense feature=filter-bitmap-id-intersection
+     source: src/index.cpp#do_filtering
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:300px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}.node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:80px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}.detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两类条件，一种货币：有序 ID 集</h2>
+<div class="sub">点任意节点看它产出什么、连到谁。三条来源各异的路径，最终都归一成同一段升序 uint32_t 数组。</div>
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+<div class="note"><b>关键：</b>边标签只能是真实方法名或数据流含义。<code>range_inclusive_search</code> 从有序键扫描出 ID，<code>get_exact_matches</code> 把 posting 交集收紧成整值相等，二者都流入 <code>and_scalar</code> 折叠。</div>
+<script>
+var W=660,H=330;
+var NODES=[
+ {id:"range",label:"num_tree 范围",sub:"有序 int64map",x:20,y:26,w:160,h:46,
+  detail:{title:"num_tree 范围路径",meta:"src/num_tree.cpp#range_inclusive_search",lines:["lower_bound(start) 定位起点，沿 key 顺序走到 end","uncompress 每个键的 ID 列表，timsort 后 or_scalar 并回","产出升序 uint32_t 数组"]}},
+ {id:"exact",label:"ART 精确值",sub:"叶子 posting",x:20,y:120,w:160,h:46,
+  detail:{title:"ART 字符串路径",meta:"src/index.cpp#do_filtering",lines:["每个词 art_search 找叶子，posting_t::intersect 求交","get_exact_matches 收紧为整值相等","产出升序 uint32_t 数组"]}},
+ {id:"geo",label:"地理两阶段",sub:"S2 词项 + Contains",x:20,y:214,w:160,h:46,
+  detail:{title:"地理过滤路径",meta:"src/index.cpp#do_filtering",lines:["GetQueryTerms 查 geopoint_index 得近似候选","query_region->Contains 逐点精判","精确集 or_scalar 并回 result_ids"]}},
+ {id:"and",label:"ArrayUtils::and_scalar",sub:"逐次求交折叠",x:260,y:120,w:175,h:46,
+  detail:{title:"统一求交",meta:"include/array_utils.h#and_scalar",lines:["双指针归并两个升序数组，线性 O(lenA+lenB)","i==0 直接赋值，i>0 求交覆盖旧缓冲","A∩B∩C 等价于逐次求交"]}},
+ {id:"buf",label:"filter_ids",sub:"有序 ID 缓冲",x:485,y:120,w:155,h:46,
+  detail:{title:"filter_ids 缓冲",meta:"src/index.cpp#do_filtering",lines:["三种状态：空 / 某条件全集 / 多次交集","长度为 0 时 delete 并置 nullptr","交给 process_curated_ids 与 run_search"]}}
+];
+var EDGES=[
+ {from:"range",to:"and",label:"升序 ID 数组",curve:0},
+ {from:"exact",to:"and",label:"升序 ID 数组",curve:0},
+ {from:"geo",to:"and",label:"升序 ID 数组",curve:0},
+ {from:"and",to:"buf",label:"交集覆盖",curve:0}
+];
+function byId(id){return NODES.filter(function(n){return n.id===id;})[0];}
+function center(n,s){if(s==="l")return{x:n.x,y:n.y+n.h/2};if(s==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(s==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function path(a,b,c){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),f,t;if(Math.abs(dx)>=Math.abs(dy)){f=center(a,dx>=0?"r":"l");t=center(b,dx>=0?"l":"r");}else{f=center(a,dy>=0?"b":"t");t=center(b,dy>=0?"t":"b");}if(!c)return{d:"M"+f.x+","+f.y+" L"+t.x+","+t.y,mid:{x:(f.x+t.x)/2,y:(f.y+t.y)/2}};var cx=(f.x+t.x)/2+c,cy=(f.y+t.y)/2-Math.abs(c)*.4;return{d:"M"+f.x+","+f.y+" Q"+cx+","+cy+" "+t.x+","+t.y,mid:{x:(f.x+2*cx+t.x)/4,y:(f.y+2*cy+t.y)/4}};}
+function render(){var s=['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+ EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var p=path(a,b,e.curve);s.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');s.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+'" text-anchor="middle">'+e.label+"</text>");});
+ NODES.forEach(function(n){s.push('<g data-node="'+n.id+'">');s.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');s.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+'" text-anchor="middle">'+n.label+"</text>");s.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+34)+'" text-anchor="middle">'+n.sub+"</text>");s.push("</g>");});
+ s.push("</svg>");document.getElementById("canvas").innerHTML=s.join("");bind();}
+function bind(){document.querySelectorAll("[data-node]").forEach(function(g){g.addEventListener("click",function(){var n=byId(g.dataset.node);hi(n.id);show(n);});});}
+function hi(id){document.querySelectorAll(".edge-line").forEach(function(l){var e=EDGES[Number(l.dataset.edge)];l.classList.toggle("hot",e.from===id||e.to===id);});document.querySelectorAll("[data-node]").forEach(function(g){var rel=g.dataset.node===id||EDGES.some(function(e){return(e.from===id&&e.to===g.dataset.node)||(e.to===id&&e.from===g.dataset.node);});g.querySelector(".node-rect").classList.toggle("hot",g.dataset.node===id);g.style.opacity=rel?"1":"0.55";});}
+function show(n){var o=['<span class="k">'+n.detail.title+"</span>",'<div class="meta">'+n.detail.meta+"</div>","<ul>"+n.detail.lines.map(function(l){return"<li>"+l+"</li>";}).join("")+"</ul>"];
+ var into=EDGES.filter(function(e){return e.to===n.id;}),outof=EDGES.filter(function(e){return e.from===n.id;});
+ if(into.length)o.push("<div style='margin-top:5px;font-size:11px;color:#5d716e'>流入："+into.map(function(e){return byId(e.from).label+" ("+e.label+")";}).join("、")+"</div>");
+ if(outof.length)o.push("<div style='font-size:11px;color:#5d716e'>流出："+outof.map(function(e){return byId(e.to).label+" ("+e.label+")";}).join("、")+"</div>");
+ document.getElementById("detail").innerHTML=o.join("");}
+render();window.__viz={nodes:NODES,edges:EDGES,show:function(id){hi(id);show(byId(id));}};
+</script>
+</body>
+</html>

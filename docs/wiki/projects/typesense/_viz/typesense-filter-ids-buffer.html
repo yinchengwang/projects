@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>filter_ids 缓冲逐次收窄</title>
+<!-- viz: project=typesense feature=filter-bitmap-id-intersection
+     source: src/index.cpp#do_filtering
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+        --hot:#d0604f;--empty:#f8faf9;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:38px;height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>filter_ids：每次求交后缓冲里还剩谁</h2>
+<div class="sub">查询 price:[100..500] &amp;&amp; brand:apple &amp;&amp; in_stock:true。橙色是本步新产出的条件集合，绿色是求交后留下的缓冲。</div>
+<div class="panel">
+  <div class="hd"><b>当前条件集合</b><span>result_ids（本步某条件算出）</span></div>
+  <div class="slots" id="cur"></div>
+  <div class="meter" id="curMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>filter_ids 缓冲</b><span>逐次 and_scalar 后的交集</span></div>
+  <div class="slots" id="buf"></div>
+  <div class="meter" id="bufMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>AND 语义就是折叠：</b>i==0 时缓冲直接填充，i&gt;0 时 <code>and_scalar</code> 双指针归并求交并覆盖旧缓冲。交集为空就把指针 delete 并置 nullptr。</div>
+<script>
+var STEPS=[
+ {title:"起点：缓冲为空，等第一个条件",cond:[],buf:[],body:"进入 do_filtering 时 filter_ids 是 nullptr、长度 0。三个条件已由 parse_filter_query 解析好，等待逐个折叠。",sym:"uint32_t* filter_ids = nullptr; uint32_t filter_ids_length = 0;"},
+ {title:"第 1 步：价格区间填充缓冲",cond:[100,150,220,310,400,480],buf:[100,150,220,310,400,480],body:"i==0，num_tree::range_inclusive_search(100, 500) 沿有序键扫描，timsort 后得到升序数组。因为第一个条件不需要求交，直接赋值给 filter_ids。",sym:"if(i == 0) { filter_ids = result_ids; filter_ids_length = result_ids_len; }"},
+ {title:"第 2 步：品牌条件求交",cond:[100,220,480,700],buf:[100,220,480],body:"i>0，字符串分支 art_search + posting_t::intersect + get_exact_matches 得到品牌集合。and_scalar 对两个升序数组归并求交，旧的 300 项与品牌项都被 delete，交集装回缓冲。",sym:"filter_ids_length = ArrayUtils::and_scalar(filter_ids, filter_ids_length, result_ids, result_ids_len, &filtered_results);"},
+ {title:"第 3 步：库存条件再求交",cond:[220,480,600,900],buf:[220,480],body:"布尔 true 编成 1，num_tree::search(EQUALS, 1) 取出有货集合。再次 and_scalar，缓冲进一步收缩。每步都只改缓冲一处。",sym:"delete [] result_ids; delete [] filter_ids; filter_ids = filtered_results;"},
+ {title:"收尾：非空则交给置顶与检索",cond:[],buf:[220,480],body:"filter_ids_length 非零，不做归零。run_search 接着调用 process_curated_ids 决定是否让置顶文档参与过滤，再由 curate_filtered_ids 排除置顶与排除词项。",sym:"curate_filtered_ids(filters, curated_ids, ..., filter_ids, filter_ids_length, ...);"}
+];
+var cur=0;
+function slots(el,items,mode){var max=8,html="";for(var i=0;i<max;i++){var v=items[i];var cls="slot "+(v!==undefined?"used "+(mode==="cond"?"hot":"") : "empty");html+='<div class="'+cls+'">'+(v!==undefined?'<span class="id">'+v+"</span>":"空")+"</div>";}el.innerHTML=html;}
+function render(){var s=STEPS[cur];slots(document.getElementById("cur"),s.cond,"cond");slots(document.getElementById("buf"),s.buf,"buf");
+ document.getElementById("curMeter").textContent="条件集合："+(s.cond.length?s.cond.join(" "):"—");
+ document.getElementById("bufMeter").textContent="filter_ids："+(s.buf.length?s.buf.join(" "):"nullptr（空）");
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>num_tree 有序范围扫描</title>
+<!-- viz: project=typesense feature=filter-bitmap-id-intersection
+     source: src/num_tree.cpp#range_inclusive_search
+     kind: tree-ops
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+        --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}.edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box.done rect{stroke:var(--done);stroke-dasharray:4 3}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>range_inclusive_search：沿有序键走到上界</h2>
+<div class="sub">查询 price:[100..500]。每个格子是 int64map 的一个键（价格），格子里是该键对应的 ID 列表。橙色表示正在访问的键。</div>
+<svg id="tree" viewBox="0 0 720 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>有序的回报：</b><code>lower_bound(100)</code> 直接跳到起点，不必从最小键扫起；走到键 &gt; 500 就停。沿途 uncompress 出的 ID 先 timsort 排序再 <code>or_scalar</code> 并回已有结果。</div>
+<script>
+var KEYS=[
+ {v:50,ids:"[7]"},{v:100,ids:"[2,9]"},{v:150,ids:"[4]"},{v:220,ids:"[1,11]"},
+ {v:310,ids:"[3,8]"},{v:400,ids:"[5]"},{v:480,ids:"[6,10]"},{v:600,ids:"[12]"}
+];
+var STEPS=[
+ {title:"① 调用：lower_bound(100)",hit:-1,body:"int64map 是有序映射。lower_bound(100) 返回第一个键不小于 100 的迭代器——这里直接落在价格 100，跳过更小的 50。",sym:"auto it_start = int64map.lower_bound(start);"},
+ {title:"② 访问键 100：在 [100,500] 内",hit:1,body:"it_start->first = 100 ≤ 500，进入循环。uncompress 该压缩 ID 列表 [2,9] 累加进 consolidated_ids，然后 it_start++。",sym:"uint32_t* values = ids_t::uncompress(it_start->second);"},
+ {title:"③ 继续走 150、220…直到 480",hit:4,body:"只要键不超过 500 就一直走。150→[4]、220→[1,11]、310→[3,8]、400→[5]、480→[6,10] 都被累加。此时已走到区间内部。",sym:"while(it_start != int64map.end() && it_start->first <= end)"},
+ {title:"④ 到 600：超过上界，停",hit:7,done:true,body:"it_start->first = 600 > 500，循环结束。价格 600 的 ID [12] 不会被加入——范围查找不碰上界之后的键。",sym:"it_start++;  // 下一次判断 600 <= 500 为假"},
+ {title:"⑤ timsort 排序后并回结果",hit:-1,done:true,body:"consolidated_ids 被 gfx::timsort 排成升序，再用 or_scalar 并回 *ids。排序是必要的，因为 or_scalar 要求两个输入都有序。",sym:"ids_len = ArrayUtils::or_scalar(&consolidated_ids[0], consolidated_ids.size(), *ids, ids_len, &out);"}
+];
+var svg=document.getElementById("tree"),NS="http://www.w3.org/2000/svg",cur=0,CW=80,CH=42,GAP=6,X0=12,Y0=70;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ KEYS.forEach(function(k,i){
+  var x=X0+i*(CW+GAP),cls="box"+(i===s.hit?" hit":"")+(s.done&&i>0&&i<7?" done":"");
+  var g=el("g",{"class":cls});
+  g.appendChild(el("rect",{x:x,y:Y0,width:CW,height:CH,rx:4}));
+  g.appendChild(el("text",{x:x+CW/2,y:Y0+15,"text-anchor":"middle"},String(k.v)));
+  g.appendChild(el("text",{x:x+CW/2,y:Y0+31,"text-anchor":"middle","class":"tag"},k.ids));
+  if(i>0)svg.appendChild(el("path",{d:"M"+(x-GAP)+","+(Y0+CH/2)+" L"+x+","+(Y0+CH/2),"class":"edge hot"}));
+  svg.appendChild(g);
+ });
+ svg.appendChild(el("text",{x:X0,y:Y0-16,"class":"tag"},"int64map 键（价格） · 升序"));
+ svg.appendChild(el("text",{x:X0,y:Y0+CH+22,"class":"tag"},"格内 = 压缩 ID 列表 uncompress 结果"));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,keys:KEYS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
