@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>模糊查询把编辑距离展开成自动机状态并枚举匹配 term</title>
+<!-- viz: project=tantivy feature=range-fuzzy-regex
+     source: src/query/fuzzy_query.rs#automaton
+     kind: tree-ops
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#d0604f;--sink:#b8c6c3}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .tree{display:flex;flex-direction:column;gap:5px}
+  .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .st{border:1.5px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;font:10.5px Consolas,monospace;min-width:84px;text-align:center}
+  .st .d{font-size:9px;color:var(--muted)}
+  .st.start{border-color:var(--cur);background:#eff8f4}
+  .st.hot{border-color:var(--hit);background:#f8e3dd;color:#8a3a28;font-weight:700}
+  .st.match{border-color:var(--cur);background:#d6efe4;color:#14513f;font-weight:700}
+  .st.sink{border-color:var(--sink);background:#eef1f0;color:#93a19e;text-decoration:line-through}
+  .arrow{color:#9bb0aa;font-size:11px}
+  .arrow.hot{color:var(--hit);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--cur);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .legend{margin-top:8px;font-size:10.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<h2>FuzzyTermQuery：编辑距离 → DFA → FST term 枚举</h2>
+<div class="sub">查询词 diary、距离 1；DFA 在 FST 上共享前缀、can_match 剪掉死分支，命中的 term 才读倒排。</div>
+<div class="tree" id="tree"></div>
+<div class="legend">灰色划线 = SINK_STATE（can_match 为假，整条前缀被剪枝）；绿色 = 接受态（Distance::Exact）</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var ROWS=[
+ [{id:"s0",name:"start",d:"初始态",cls:"start"},{id:"s1",name:"d(i)",d:"1 edit",cls:""},{id:"s2",name:"di",d:"exact",cls:""}],
+ [{id:"s3",name:"diar",d:"exact",cls:""},{id:"s4",name:"diary",d:"exact ✓",cls:"match"},{id:"s5",name:"diarx",d:"1 edit ✓",cls:"match"}],
+ [{id:"s6",name:"xyz",d:"SINK",cls:"sink"},{id:"s7",name:"dia",d:"exact",cls:""},{id:"s8",name:"diarys",d:"1 edit ✓",cls:"match"}]
+];
+var STEPS=[
+ {t:"取构造器：距离 1、transposition=true",b:"静态 AUTOMATON_BUILDER 是 [[OnceCell;2];3]，第一维只有距离 0/1/2。get_or_init 让 LevenshteinAutomatonBuilder 只构造一次，之后所有相同参数的查询共享。",s:"AUTOMATON_BUILDER[1][1].get_or_init(...)",hot:["s0"],match:[]},
+ {t:"build_dfa(\"diary\") 生成状态机",b:"DFA 的状态是 u32；accept(state, byte) 沿字符转移，distance(state) 返回 Exact(n) 或 AtLeast(n)。只匹配 Exact 的状态算命中，AtLeast 表示「至少这么多距离」不算精确匹配。",s:"build_dfa(term_text) → DFA",hot:["s0","s1","s2"],match:[]},
+ {t:"包成 DfaWrapper 接入 FST",b:"DfaWrapper 实现 tantivy_fst::Automaton：start=initial_state，is_match 看 distance，can_match 排除 SINK_STATE，accept 转 transition。FST 遍历时共享前缀路径，不必对每个 term 单独算编辑距离。",s:"impl Automaton for DfaWrapper",hot:["s2","s3","s4"],match:["s4"]},
+ {t:"在 FST 上枚举：前缀共享 + 剪枝",b:"term_dict.search(&dfa).without_keys() 沿字典树走；遇到 SINK_STATE 的分支整条剪掉（灰划线），只有能到达接受态的前缀继续展开。这是自动机比逐 term 算距离快的原因。",s:"term_dict.search(automaton).without_keys()",hot:["s3","s5","s6"],match:["s4","s5"]},
+ {t:"匹配 term 的 postings 汇进 BitSet",b:"每个接受态对应一个 term（diary、diarx、diarys…）。AutomatonWeight::scorer 读它们的 Basic postings，把 DocId 插进同一个 BitSet，去重后得到命中文档集。",s:"doc_bitset.insert(doc)",hot:["s4","s5","s8"],match:["s4","s5","s8"]},
+ {t:"ConstScorer 给常数分",b:"BitSetDocSet 包成 ConstScorer，每篇命中文档得 boost 分（默认 1.0）。模糊查询是过滤器不是排序器；与 BM25 子句做布尔组合时，只有 BM25 那侧贡献分数差异。",s:"ConstScorer::new(BitSetDocSet, boost)",hot:["s4","s5","s8"],match:["s4","s5","s8"]}
+];
+var tree=document.getElementById("tree");
+ROWS.forEach(function(row,ri){
+ var r=document.createElement("div");r.className="row";
+ if(ri>0){var a=document.createElement("span");a.className="arrow";a.textContent="  ↓  ";r.appendChild(a);}
+ row.forEach(function(st){
+  var d=document.createElement("div");d.className="st "+st.cls;d.id=st.id;
+  d.innerHTML=st.name+'<div class="d">'+st.d+'</div>';r.appendChild(d);
+ });
+ tree.appendChild(r);
+});
+function draw(){
+ var s=STEPS[cur];
+ Object.keys({s0:1,s1:1,s2:1,s3:1,s4:1,s5:1,s6:1,s7:1,s8:1}).forEach(function(id){
+  var el=document.getElementById(id);
+  var base=ROWS.flat().find(function(x){return x.id===id}).cls;
+  var cls="st "+base;
+  if(s.match.indexOf(id)>=0)cls="st match";
+  else if(s.hot.indexOf(id)>=0)cls="st hot";
+  el.className=cls;
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

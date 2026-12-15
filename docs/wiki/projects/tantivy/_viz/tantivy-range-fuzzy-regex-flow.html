@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RangeQuery 在 fast field 与 term dict 两条路径的分叉</title>
+<!-- viz: project=tantivy feature=range-fuzzy-regex
+     source: src/query/range_query/range_query.rs#weight
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--cur:#176b55;--hit:#c8705c;--gold:#b79a5a}
+  *{box-sizing:border-box}
+  body{margin:0;padding:15px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .chart{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
+  .node{border:1.5px solid var(--line);border-radius:8px;padding:7px 9px;background:var(--paper);font-size:11px;min-width:92px}
+  .node .k{font:9.5px Consolas,monospace;color:var(--muted);display:block}
+  .node.decide{border-radius:4px;border-color:var(--gold);background:#fdf6e8}
+  .node.hot{border-color:var(--cur);box-shadow:0 0 0 2px #d6efe4;background:#eff8f4}
+  .node.hit{border-color:var(--hit);box-shadow:0 0 0 2px #f6ded7;background:#f8e3dd;color:#8a3a28}
+  .arr{color:#8aa19b;font-size:12px}.arr.hot{color:var(--cur);font-weight:700}.arr.hit{color:var(--hit);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:13px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .b{font-size:11.5px;line-height:1.7}
+  .explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>RangeQuery::weight：按字段 schema 分两条路</h2>
+<div class="sub">绿色=fast field 路径，红色=倒排路径；分叉在 weight 构造期就定死，所有段走同一条。</div>
+<div class="chart" id="chart"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {k:"入口",v:"RangeQuery::weight"},
+ {k:"判定1",v:"is_fast() && 类型合法?",decide:1},
+ {k:"fast 路径",v:"FastFieldRangeWeight"},
+ {k:"倒排判定",v:"is_json()?",decide:1},
+ {k:"拒绝",v:"InvalidArgument"},
+ {k:"倒排路径",v:"InvertedIndexRangeWeight"},
+ {k:"扫列",v:"RangeDocSet + ConstScorer"},
+ {k:"枚举 term",v:"term_range + BitSet"}
+];
+var STEPS=[
+ {t:"weight 读字段类型做分叉",b:"weight 先取 field_type，判断 is_fast() 且值类型是否在 fast range 白名单。这个判断在所有段执行之前完成，一次查询的所有段走同一条路。",s:"let field_type = schema.get_field_entry(field).field_type()",path:[0,1],branch:"hot"},
+ {t:"fast 路径：构造 FastFieldRangeWeight",b:"字段声明了 FAST 且类型合法时返回 FastFieldRangeWeight。它持有 bounds，scorer 阶段直接扫列存，不碰词项字典。",s:"if is_fast() && is_type_valid... { FastFieldRangeWeight }",path:[0,1,2,6],branch:"hot"},
+ {t:"倒排路径：先拒 JSON 再构造",b:"不是 fast 时，若字段是 JSON 直接返回 InvalidArgument（JSON 范围查询只支持 fast field）；其余构造 InvertedIndexRangeWeight。",s:"if is_json() { Err(InvalidArgument) } else { InvertedIndexRangeWeight }",path:[0,1,3,5,7],branch:"hit"},
+ {t:"fast 路径执行：归一边界、短路、分批扫",b:"bound_to_value_range 把 Bound 归一成闭区间；空集返回 EmptyScorer，全含且 Cardinality::Full 返回 AllScorer；否则 RangeDocSet 按 fetch_horizon 分批扫列，ConstScorer 给常数分。",s:"RangeDocSet::new(range, column)",path:[0,1,2,6],branch:"hot"},
+ {t:"倒排路径执行：枚举 term 塞 bitset",b:"term_range 用 ge/gt/le/lt 在 FST 上划出区间，逐 term 读 Basic postings，把 DocId 插进同一个 BitSet，最后包成 BitSetDocSet + ConstScorer。term 多时成本很高。",s:"term_dict.range().without_keys(); doc_bitset.insert(doc)",path:[0,1,3,5,7],branch:"hit"}
+];
+var chart=document.getElementById("chart");
+NODES.forEach(function(n,i){
+ if(i>0){var a=document.createElement("span");a.className="arr";a.id="a"+i;a.textContent="→";chart.appendChild(a);}
+ var d=document.createElement("div");d.className="node"+(n.decide?" decide":"");d.id="n"+i;
+ d.innerHTML='<span class="k">'+n.k+'</span>'+n.v;chart.appendChild(d);
+});
+function draw(){
+ var s=STEPS[cur],p=s.path;
+ NODES.forEach(function(_,i){
+  var cls="node"+(NODES[i].decide?" decide":"");
+  if(p.indexOf(i)>=0)cls+=" "+(s.branch==="hit"&&(i===4||i===5||i===7)?"hit":"hot");
+  document.getElementById("n"+i).className=cls;
+  var a=document.getElementById("a"+i);
+  if(a)a.className="arr"+(p.indexOf(i-1)>=0&&p.indexOf(i)>=0?(s.branch==="hit"?"hit":"hot"):"");
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.t+'</div><div class="b">'+s.b+'</div><div class="s">'+s.s+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;draw()}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;draw()}};
+document.getElementById("reset").onclick=function(){cur=0;draw()};
+draw();
+window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));draw()},get:function(){return cur}};
+</script>
+</body>
+</html>

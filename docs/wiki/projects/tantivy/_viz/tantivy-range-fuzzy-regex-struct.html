@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三类查询的核心结构与共享的 AutomatonWeight 执行器</title>
+<!-- viz: project=tantivy feature=range-fuzzy-regex
+     source: src/query/automaton_weight.rs#AutomatonWeight
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--a:#cfe8de;--b:#f0d9a8;--c:#e3e8f5}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .grp{margin-bottom:14px}
+  .grp .g-h{font:10.5px Consolas,monospace;color:#5d716e;margin-bottom:5px}
+  .row{display:flex;gap:2px;flex-wrap:wrap}
+  .cell{border:1px solid #b8ccc6;border-radius:5px;padding:7px 9px;background:var(--paper);flex:1;min-width:120px;cursor:pointer;transition:background .12s}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .cell .n{font-weight:600;font-size:11px}.cell .t{font-size:9.5px;color:#5d716e;margin-top:2px}
+  .cell.a{background:var(--a)}.cell.b{background:var(--b)}.cell.c{background:var(--c)}
+  .shared{text-align:center;font:10px Consolas,monospace;color:var(--muted);margin:8px 0}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:11px 13px;min-height:64px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}.detail .m{color:var(--muted);font-size:11px;margin-top:3px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>三类查询 → 两个执行器</h2>
+<div class="sub">点任一结构看含义；Range 走自己的两个 weight，Fuzzy 与 Regex 汇入同一个 AutomatonWeight。</div>
+
+<div class="grp"><div class="g-h">查询对象（Query）</div><div class="row" id="queries"></div></div>
+<div class="shared">↓ weight 构造期分派</div>
+<div class="grp"><div class="g-h">权重对象（Weight）</div><div class="row" id="weights"></div></div>
+<div class="shared">↓ Fuzzy/Regex 汇入同一个泛型执行器</div>
+<div class="grp"><div class="g-h">执行器</div><div class="row" id="exec"></div></div>
+<div class="detail" id="detail"><span class="k">选一个结构</span></div>
+<div class="note">结构字段来自 src/query 下的真实定义；三类查询最终都产出 ConstScorer（常数分），所以它们在布尔组合里是过滤器而非排序器。</div>
+
+<script>
+var DATA={
+ queries:[
+  {n:"RangeQuery",t:"bounds: BoundsRange<Term>",cls:"a",note:"通用范围入口。weight 按字段 is_fast() 与值类型在 fast field 与倒排两条路间分叉。"},
+  {n:"FuzzyTermQuery",t:"term + distance + transposition + prefix",cls:"b",note:"编辑距离查询。distance 只能是 0/1/2；prefix 标志决定走 build_prefix_dfa 还是 build_dfa。"},
+  {n:"RegexQuery",t:"regex: Arc<Regex> + field",cls:"c",note:"正则查询。Regex 在构造期编译，Arc 让多个 Query 复用同一编译结果。"}
+ ],
+ weights:[
+  {n:"FastFieldRangeWeight",t:"bounds",cls:"a",note:"扫列存：归一边界、空集/全含短路、RangeDocSet 自适应批大小。"},
+  {n:"InvertedIndexRangeWeight",t:"field + bounds + limit",cls:"a",note:"枚举 term 区间读倒排，把 DocId 塞进 BitSet。limit 限制 term 数，只在 quickwit feature 生效。"},
+  {n:"AutomatonWeight<A>",t:"field + Arc<A> + json_path_bytes",cls:"b",note:"Fuzzy 传 DfaWrapper、Regex 传 Regex；在 FST 上用自动机枚举匹配 term，统一汇聚 BitSet。"}
+ ],
+ exec:[
+  {n:"RangeDocSet",t:"value_range + column + fetch_horizon",cls:"a",note:"fast field 路径的 DocSet：按批扫列，初始 horizon 128，顺序扫描指数放大到 100000，大跳跃 seek 收回。"},
+  {n:"DfaWrapper",t:"DFA → Automaton trait",cls:"b",note:"把 Levenshtein DFA 适配到 FST：State=u32，is_match 看 Distance::Exact，can_match 排除 SINK_STATE。"},
+  {n:"ConstScorer",t:"BitSetDocSet + boost",cls:"c",note:"常数分载体。每篇命中文档得 boost（默认 1.0），三类查询都不参与 BM25 相关性排序。"}
+ ]
+};
+function render(id,key){
+ var box=document.getElementById(id);box.innerHTML="";
+ DATA[key].forEach(function(d){
+  var c=document.createElement("div");c.className="cell "+d.cls;
+  c.innerHTML='<div class="n">'+d.n+'</div><div class="t">'+d.t+'</div>';
+  c.onclick=function(){show(d)};c.onmouseenter=function(){show(d)};box.appendChild(c);
+ });
+}
+function show(d){
+ document.getElementById("detail").innerHTML='<span class="k">'+d.n+'</span><div>'+d.note+'</div><div class="m">'+d.t+'</div>';
+}
+render("queries","queries");render("weights","weights");render("exec","exec");
+show(DATA.exec[2]);
+window.__viz={data:DATA};
+</script>
+</body>
+</html>

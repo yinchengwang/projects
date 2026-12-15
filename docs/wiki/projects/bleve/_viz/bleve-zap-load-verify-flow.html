@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>zap 加载校验流程</title>
+<!-- viz: project=bleve feature=zap-dict-postings-persist
+     source: index/scorch/persister.go#loadSnapshot
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#176b55;--hot:#d0604f;--node:#eef4f2;--node-line:#c9dcd6}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .node rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.3;rx:6}
+  .node text{font-size:10px;fill:#27423e}
+  .node.hot rect{fill:#f8e3dd;stroke:var(--hot);stroke-width:2}
+  .node.done rect{fill:#d8ecdf;stroke:var(--ok)}
+  .node.reject rect{fill:#f8e3dd;stroke:var(--hot)}
+  .edge{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .edge.hot{stroke:var(--hot);stroke-width:2}
+  .edge-lab{font-size:9px;fill:#6b817c}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>重启加载：从新往旧试，第一个成功的即用</h2>
+<div class="sub">绿色=已通过的步骤，橙色=当前步骤/拒绝分支。版本不匹配不猜、不转换，跳过该快照试更老的。</div>
+<svg id="flow" viewBox="0 0 760 430">
+  <defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">坏快照不会让整个索引打不开——但这台机器可能因此丢掉最后一次持久化的写入。可用性优先于持久性。</div>
+
+<script>
+var NODES=[
+ {id:"start",x:340,y:14,w:140,h:32,label:"c.Last() 取最新 epoch"},
+ {id:"meta",x:330,y:80,w:160,h:34,label:"读 meta: type + version"},
+ {id:"plugin",x:320,y:150,w:180,h:34,label:"chooseSegmentPlugin"},
+ {id:"reject",x:560,y:150,w:160,h:34,label:"跳过 + 试更老",reject:true},
+ {id:"open",x:320,y:220,w:180,h:34,label:"OpenUsing(.zap)"},
+ {id:"meta2",x:320,y:290,w:180,h:34,label:"还原删除位图/统计"},
+ {id:"root",x:330,y:370,w:160,h:32,label:"作为根，更老的标可清理"}
+];
+var EDGES=[
+ {from:"start",to:"meta",step:0},
+ {from:"meta",to:"plugin",step:1},
+ {from:"plugin",to:"reject",step:2,label:"版本不支持"},
+ {from:"plugin",to:"open",step:3,label:"找到插件"},
+ {from:"open",to:"meta2",step:4},
+ {from:"meta2",to:"root",step:5}
+];
+var STEPS=[
+ {title:"① 从最新 epoch 开始",body:"loadFromBolt 用 cursor 的 c.Last() 从 bolt 里最新的快照 epoch 往回走，先试最新的一个。",sym:"for k,_ := c.Last(); k != nil; k,_ = c.Prev()"},
+ {title:"② 读 meta 桶",body:"loadSnapshot 读 meta 桶里的段类型字符串与大端 4 字节版本号。meta 缺失或字段读取失败都返回错误。",sym:"BoltMetaDataSegmentTypeKey / BoltMetaDataSegmentVersionKey"},
+ {title:"③ 按类型+版本查插件",body:"s.loadSegmentPlugin(type, version) 走到 chooseSegmentPlugin 的两级 map 查找。版本不在表里就返回 unsupported version 错误。",sym:"chooseSegmentPlugin(type, version)"},
+ {title:"④ 失败分支：跳过试更老",body:"任何一步失败都 DecRef 半成品快照，loadFromBolt 打日志并 AddEligibleForRemoval(该 epoch)，继续试下一个更老的快照。",sym:"unable to load correct segment wrapper → continue"},
+ {title:"⑤ 打开段文件",body:"找到插件后，loadSegment 拼出文件路径，segPlugin.OpenUsing 把 .zap 映射成可查询的段对象；映射细节在 zapx 插件内。",sym:"s.segPlugin.OpenUsing(segmentPath, s.segmentConfig)"},
+ {title:"⑥ 还原元数据并成为根",body:"读回删除位图、字段统计与更新字段信息，累加 offsets。第一个成功加载的快照成为根，更老的全部标记可清理。",sym:"foundRoot = true; AddEligibleForRemoval(older epoch)"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function nodeCenter(n){return {x:n.x+n.w/2,y:n.y+n.h/2};}
+function render(){
+  var defs=svg.querySelector("defs");
+  while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+  EDGES.forEach(function(e,i){
+    var a=nodeCenter(NODES.filter(function(n){return n.id===e.from;})[0]),b=nodeCenter(NODES.filter(function(n){return n.id===e.to;})[0]);
+    var hot=e.step===cur,done=e.step<cur;
+    var g=el("g",{opacity:(e.step<=cur||e.from==="plugin")?1:.28});
+    g.appendChild(el("line",{x1:a.x,y1:a.y+a.h/2,x2:b.x,y2:b.y-b.h/2,class:"edge"+(hot?" hot":"")}));
+    if(e.label)g.appendChild(el("text",{x:(a.x+b.x)/2+6,y:(a.y+b.y)/2,class:"edge-lab"},e.label));
+    svg.appendChild(g);
+  });
+  NODES.forEach(function(n){
+    var isCur=STEPS[cur]&&((cur===0&&n.id==="start")||(cur===1&&n.id==="meta")||(cur===2&&n.id==="plugin")||(cur===3&&n.id==="reject")||(cur===4&&n.id==="open")||(cur===5&&(n.id==="meta2"||n.id==="root")));
+    var g=el("g",{class:"node"+(isCur?" hot":"")+(n.reject&&cur>=3&&cur<4?" reject":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6}));
+    g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3,"text-anchor":"middle"},n.label));
+    svg.appendChild(g);
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

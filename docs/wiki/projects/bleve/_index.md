@@ -106,6 +106,8 @@ Bleve 不是服务，是库——没有进程、没有网络协议、没有集�
 
 - **v2 新增**：[`f11-scorch-introduce-epoch.md`](f11-scorch-introduce-epoch.md) —— Scorch 段引入与 epoch：不可变段、单引入器串行换根，读者靠引用计数快照无锁读
 
+- **v2 新增**：[`f12-zap-dict-postings-persist.md`](f12-zap-dict-postings-persist.md) —— zap 段文件落盘与加载：SegmentPlugin 插件边界、root.bolt 快照谱系与按版本校验
+
 ## 关键取舍
 
 **源码事实：** 主接口 `Index` 只声明读写与生命周期方法，能力扩展全部走独立的单方法接口，由调用点用类型断言探测。**源码事实：** 两代索引共存，`index_meta.json` 的 `index_type` 决定开哪个；元数据里 `IndexType` 为空的老索引会静默回退成 `upside_down`。**源码事实：** scorch 的段文件名是 `%012x.zap` 格式的纪元号，删除从不改段文件、只改 roaring 位图。**源码事实：** BM25 与 tf-idf 的切换判据是 `avgDocLength > 0` 这个数值阈值，而 `BM25_k1`/`BM25_b` 是包级可变变量（1.2 / 0.75），全进程共享。**源码事实：** 最弱的 KV 后端（gtreap）没有持久化、没有批事务，而索引层把「批是否原子」的责任完全交给后端。

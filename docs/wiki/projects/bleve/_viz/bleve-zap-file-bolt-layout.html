@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>root.bolt 谱系与 .zap 段文件布局</title>
+<!-- viz: project=bleve feature=zap-dict-postings-persist
+     source: index/scorch/persister.go#prepareBoltSnapshot
+     kind: array-segments
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --bolt:#d9e7e0;--snap:#b9dbcb;--seg:#8fc9b6;--file:#f3d9c9;--hot:#d0604f;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .block{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:7px}
+  .hd{font-size:11.5px;font-weight:700;color:#123f39;margin-bottom:6px}
+  .hd span{font-family:Consolas,monospace;font-weight:400;font-size:10px;color:#8a9a98;margin-left:6px}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{min-width:84px;min-height:46px;border:1px solid #b8ccc6;border-radius:5px;background:var(--bolt);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9.5px;
+    font-family:Consolas,monospace;color:#31514a;padding:3px}
+  .slot .id{font-size:11px;font-weight:700;color:#123f39}
+  .slot .b{font-size:8.5px;color:#6b817c}
+  .slot.snap{background:var(--snap)}
+  .slot.seg{background:var(--seg)}
+  .slot.file{background:var(--file)}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>谱系与段内容：root.bolt 与 .zap 文件分开存放</h2>
+<div class="sub">橙色=当前写入/读取的区块。看一份内存段如何变成文件，被 bolt 里的快照桶引用。</div>
+
+<div class="block">
+  <div class="hd">root.bolt<span>snapshots bucket → 按 epoch (uvarint) 排序的快照桶</span></div>
+  <div class="slots" id="bolt"></div>
+</div>
+<div class="block">
+  <div class="hd">快照桶内记录<span>meta / internal / 段桶（path + deleted + stats）</span></div>
+  <div class="slots" id="rec"></div>
+</div>
+<div class="block">
+  <div class="hd">磁盘 .zap 文件<span>zapFileName(segID) = %012x.zap</span></div>
+  <div class="slots" id="file"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">段内容不可变、可被多个快照共享；谱系单独放进 bolt，用一个写事务原子记录「这个快照引用了哪些段、每个段的删除位图」。</div>
+
+<script>
+var STEPS=[
+ {title:"① 内存段等待落盘",bolt:[{id:"root",t:"bolt",b:"旧快照"}],rec:[],file:[],
+  hb:-1,hr:-1,hf:-1,
+  body:"内存里有一个 UnpersistedSegment（段 id=5）。bolt 里有旧快照的谱系，还没有任何记录引用这个新段。",sym:"prepareBoltSnapshot(snapshot, tx, ...)"},
+ {title:"② 建快照桶并写 meta",bolt:[{id:"root",t:"bolt",b:"旧快照"},{id:"e=11",t:"snapshots",b:"新桶"}],rec:[{id:"meta",t:"type=zap",b:"version=17"}],file:[],
+  hb:1,hr:0,hf:-1,
+  body:"按 snapshot.epoch 建桶，写段类型 zap、版本 17、writer id 与时间戳。类型+版本决定重启时用哪个插件打开段。",sym:"BoltMetaDataSegmentTypeKey / BoltMetaDataSegmentVersionKey"},
+ {title:"③ 写段文件并记 path",bolt:[{id:"root",t:"bolt",b:"旧快照"},{id:"e=11",t:"snapshots",b:"新桶"}],rec:[{id:"meta",t:"type=zap",b:"version=17"},{id:"seg5",t:"path",b:"000000000005.zap"}],file:[{id:"S5",t:".zap",b:"段 id=5"}],
+  hb:1,hr:1,hf:0,
+  body:"UnpersistedSegment 走 persistToDirectory 写成 000000000005.zap；段桶里记下文件名。实际字节编码由段插件完成，主仓只给路径。",sym:"persistToDirectory(seg, d, path); zapFileName(seg.id)"},
+ {title:"④ 写删除位图与统计",bolt:[{id:"root",t:"bolt",b:"旧快照"},{id:"e=11",t:"snapshots",b:"新桶"}],rec:[{id:"meta",t:"type=zap",b:"version=17"},{id:"seg5",t:"deleted",b:"{3,7}"}],file:[{id:"S5",t:".zap",b:"段 id=5"}],
+  hb:1,hr:1,hf:-1,
+  body:"删除位图写进段桶的 BoltDeletedKey，不写进 .zap 文件。删除一个文档不改段文件，只改 bolt 谱系——这是删除轻量的物理原因。",sym:"deleted.WriteTo(&roaringBuf); BoltDeletedKey"},
+ {title:"⑤ 换段后提交并提交 bolt",bolt:[{id:"root",t:"bolt",b:"旧快照"},{id:"e=11",t:"snapshots",b:"已提交"}],rec:[{id:"meta",t:"type=zap",b:"version=17"},{id:"seg5",t:"path+deleted",b:"完整"}],file:[{id:"S5",t:".zap",b:"mmap 段"}],
+  hb:1,hr:1,hf:0,
+  body:"先 OpenUsing 把新文件换成 mmap 段、引入器换根，等 applied 后才 tx.Commit() 与 rootBolt.Sync()。两份状态按这个顺序保持一致。",sym:"<-persist.applied; tx.Commit(); s.rootBolt.Sync()"}
+];
+var cur=0;
+function slots(items,hot){if(!items.length)return '<div class="slot" style="background:#f8faf9;color:#b8ccc6">空</div>';
+  return items.map(function(it,i){return '<div class="slot '+it.t.split('=')[0]+(i===hot?' hot':'')+'"><span class="id">'+it.id+'</span><span>'+it.t+'</span><span class="b">'+it.b+'</span></div>';}).join('');}
+function render(){var s=STEPS[cur];
+  document.getElementById("bolt").innerHTML=slots(s.bolt,s.hb);
+  document.getElementById("rec").innerHTML=slots(s.rec,s.hr);
+  document.getElementById("file").innerHTML=slots(s.file,s.hf);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
