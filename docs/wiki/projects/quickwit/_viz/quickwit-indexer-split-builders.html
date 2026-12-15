@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexingWorkbench 的按分区 builder 集合</title>
+<!-- viz: project=quickwit feature=indexer-tantivy-write
+     source: quickwit/quickwit-indexing/src/actors/indexer.rs#IndexingWorkbench
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--other:#f6dcc4;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:96px;height:48px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.other{background:var(--other);box-shadow:inset 0 0 0 2px #d0604f}
+  .slot.top::after{content:"new";position:absolute;top:-1px;right:2px;font-size:7.5px;color:var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>IndexingWorkbench 的按分区 builder 集合</h2>
+<div class="sub">点「下一步」看分区 builders 如何增长；它不是队列，而是一张按分区键索引的 writer 映射。</div>
+
+<div class="panel">
+  <div class="hd"><b>indexed_splits</b><span>FnvHashMap&lt;u64, IndexedSplitBuilder&gt;，每个格子一个 SingleSegmentIndexWriter</span></div>
+  <div class="slots" id="builders"></div>
+  <div class="meter" id="buildersMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>other_indexed_split_opt</b><span>超限分区兜底桶</span></div>
+  <div class="slots" id="other"></div>
+  <div class="meter" id="otherMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>容量上限</b>来自 doc mapper 的 max_num_partitions；超出的分区不新开 writer，统一塞进 OTHER_PARTITION_ID。每一步只高亮一处新增。</div>
+
+<script>
+var STEPS = [
+  { title:"① 第一批文档到达", builders:[{p:1,n:3}], add:0, other:null,
+    body:"workbench 原本为 None，第一批文档触发 create_workbench：取 last_delete_opstamp、排 60 秒 CommitTimeout，再按文档里的 partition 键建第一个 builder。",
+    sym:"get_or_create_workbench → create_workbench" },
+  { title:"② 同分区文档复用 builder", builders:[{p:1,n:7}], add:0, other:null,
+    body:"分区 1 的新文档命中 Occupied 分支，直接复用同一个 writer；num_docs 在 add_document 之前递增，并作为 split 内的 DocId。",
+    sym:"Entry::Occupied(indexed_split) => Ok((indexed_split.into_mut(), false))" },
+  { title:"③ 新分区开新 builder", builders:[{p:1,n:7},{p:2,n:2}], add:1, other:null,
+    body:"分区 2 是 Vacant：只要当前 builder 数未达 max_num_partitions，就新建一个 IndexedSplitBuilder，连同它的临时目录与 writer。",
+    sym:"Entry::Vacant(vacant_entry) => create_indexed_split_builder(partition_id)" },
+  { title:"④ 超限分区进兜底桶", builders:[{p:1,n:7},{p:2,n:2}], add:1, other:{p:"OTHER",n:1},
+    body:"第 3 个分区到来时 builder 数已达上限，新分区不再开 writer，而是被塞进 OTHER_PARTITION_ID 兜底桶；日志里打一条 Exceeding max_num_partition 警告。",
+    sym:"if num_splits >= max_num_partitions { *other_indexed_split_opt = Some(...) }" }
+];
+var cur=0;
+function slotHtml(it, cls){
+  return '<div class="slot '+cls+'"><span class="id">'+it.p+'</span><span>'+it.n+' docs</span></div>';
+}
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("builders").innerHTML=s.builders.map(function(it,i){
+    return slotHtml(it, (s.add===i?"used hot":"used"));}).join("");
+  document.getElementById("buildersMeter").textContent="indexed_splits："+s.builders.length+" 个 builder · 合计 "+
+    s.builders.reduce(function(a,b){return a+b.n;},0)+" 文档";
+  document.getElementById("other").innerHTML=s.other?slotHtml(s.other,"other"):'<div class="slot empty"><span>空</span></div>';
+  document.getElementById("otherMeter").textContent=s.other?"兜底桶已用 · OTHER_PARTITION_ID":"兜底桶未启用";
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

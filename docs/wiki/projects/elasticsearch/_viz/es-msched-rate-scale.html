@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>并发数与磁盘带宽的关系</title>
+<!-- viz: project=elasticsearch feature=merge-scheduler-concurrency
+     source: server/src/main/java/org/elasticsearch/index/engine/ThreadPoolMergeExecutorService.java#newTargetIORateBytesPerSec
+     kind: space-scale
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--bar:#8cc7b0;--bar2:#c3e3d6;--hot:#d0604f;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;font-size:11.5px}
+  .toolbar label{color:var(--muted)}
+  select,button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:5px 8px;background:#fff;color:#3c5250;cursor:pointer}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.ax{stroke:#b4c4c0;stroke-width:1}
+  .lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .bar{fill:var(--bar);stroke:#6fb69a;stroke-width:1}.bar2{fill:var(--bar2);stroke:#8fbfa8;stroke-width:1}
+  .dot{fill:#fff;stroke:var(--hot);stroke-width:2}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>并发任务数与自适应 IO 速率</h2>
+<div class="sub">横轴 = 当前 IO 节流任务数；纵轴 = 合并目标速率（MB/s）。低于下限减 10%，高于上限加 20%，区间内不变。</div>
+<div class="toolbar">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <label>第 <b id="cur">1</b> / 4 步</label>
+</div>
+<svg id="scale" viewBox="0 0 720 320"></svg>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>下限 = 2</b>，<b>上限 = maxConcurrentMerges × 2</b>。速率被所有在跑任务 best-effort 共享；
+  排障时不要假定每个线程瞬时速率完全相同。
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("scale"),cur=0;
+var L=56,R=700,T=28,B=266,W=R-L,H=B-T;
+var TASKS=[1,2,3,4,5,6,7,8,9,10,11,12];
+var FLOOR=2,CEIL=8;
+var RATE={1:180,2:170,3:170,4:170,5:170,6:170,7:170,8:170,9:204,10:245,11:294,12:353};
+var STEPS=[
+ {title:"① 任务稀少：速率下探",body:"提交的任务数低于下限 2 且当前速率高于最小值时，newTargetIORateBytesPerSec 把速率减 10%（current - current/10），用 MIN_IO_RATE 兜底。低写入率下不为合并浪费磁盘带宽。",sym:"taskCount < 2 → rate -= rate/10",mark:0},
+ {title:"② 适中区间：速率保持不变",body:"任务数在下限 2 与上限 maxConcurrentMerges×2（此处示例为 8）之间时返回当前速率。注意这是一条死区，不会因为任务轻微波动就抖动限速值。",sym:"2 ≤ taskCount ≤ 8 → rate 不变",mark:5},
+ {title:"③ 任务积压：速率抬升",body:"任务数超过上限且速率未达 MAX_IO_RATE 时加 20%（current + current/5），用 MAX_IO_RATE 封顶。高写入率下抬高限速，让后台合并跟得上写入。",sym:"taskCount > 8 → rate += rate/5",mark:9},
+ {title:"④ 同步到所有在跑任务",body:"targetIORateBytesPerSec.update 的回调遍历 runningMergeTasks，对支持节流的任务调 setIORateLimit。注释明确并发更新不必完全一致，属于 best-effort。",sym:"runningMergeTasks.forEach(setIORateLimit)",mark:11}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function px(i){return L+(i/(TASKS.length-1))*W}
+function py(r){return B-(r/400)*H}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ for(var r=0;r<=400;r+=100){var y=py(r);svg.appendChild(el("line",{x1:L,y1:y,x2:R,y2:y,"class":"grid"}));
+  svg.appendChild(el("text",{x:L-8,y:y+3,"class":"lab","text-anchor":"end"},String(r)))}
+ svg.appendChild(el("text",{x:L,y:T-8,"class":"lab"},"目标速率 MB/s"));svg.appendChild(el("text",{x:R,y:B+22,"class":"lab","text-anchor":"end"},"IO 节流任务数"));
+ TASKS.forEach(function(t,i){var x=px(i),h=B-py(RATE[t]);
+  svg.appendChild(el("rect",{x:x-12,y:py(RATE[t]),width:24,height:h,rx:3,"class":(i===s.mark?"bar":"bar2")}));
+  svg.appendChild(el("text",{x:x,y:B+16,"class":"lab","text-anchor":"middle"},String(t)));
+  svg.appendChild(el("circle",{cx:x,cy:py(RATE[t]),r:i===s.mark?5:3,"class":"dot"}));
+  if(i===s.mark)svg.appendChild(el("text",{x:x,y:py(RATE[t])-9,"class":"lab","text-anchor":"middle"},String(RATE[t])))});
+ [FLOOR,CEIL].forEach(function(t){var i=TASKS.indexOf(t),x=px(i);
+  svg.appendChild(el("line",{x1:x,y1:T,x2:x,y2:B,"class":"ax","stroke-dasharray":"4 3","stroke":"#d0604f"}));
+  svg.appendChild(el("text",{x:x,y:T-8,"class":"lab","text-anchor":"middle"},t===FLOOR?"下限 2":"上限 8")});
+ var so=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+so.title+'</div><div class="body">'+so.body+'</div><div class="sym">'+so.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,tasks:TASKS,rate:RATE,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

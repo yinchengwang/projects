@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>样本到最近中心的分配下切路径</title>
+<!-- viz: project=milvus feature=kmeans-clustering
+     source: internal/core/src/clustering/KmeansClustering.cpp#StreamingAssignandUpload
+     kind: tree-ops
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--done:#9aa8a5;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}
+  .edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.hit rect{stroke:var(--hit);stroke-width:2.6;fill:#f8e3dd}
+  .box text{font-size:11px;fill:#173d37}
+  .cell rect{fill:var(--key);stroke:var(--key-line);stroke-width:1}
+  .cell text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .cell.hot rect{fill:#f6cdbe;stroke:var(--hit);stroke-width:1.8}
+  .cell.hot text{fill:#8a3a28;font-weight:700}
+  .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;
+                display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>样本到最近中心的分配下切路径</h2>
+<div class="sub">每行样本只属于一个最近中心。图中格子是候选中心，红色表示这一步算出的最近者；距离在 Assign 时按同一度量算出。</div>
+<svg id="tree" viewBox="0 0 720 320"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>训练时 <code>Train</code> 定下 4 个中心；分配时未参与训练的段被重读，<code>Assign</code> 给每行算出最近中心 ID，写入 <code>offset_mapping</code>。同一度量既用于分桶也用于搜索。</div>
+<script>
+var BASE_NODES=[
+  {id:"sample", x:40, y:34, w:160, keys:["v=0.21","0.86","…"], tag:"样本行 (768 维)"},
+  {id:"c0", x:270, y:20, w:180, keys:["c0","[0.10,0.20,…]"], tag:"中心 0"},
+  {id:"c1", x:270, y:96, w:180, keys:["c1","[0.80,0.90,…]"], tag:"中心 1"},
+  {id:"c2", x:270, y:172, w:180, keys:["c2","[0.30,0.25,…]"], tag:"中心 2"},
+  {id:"c3", x:270, y:248, w:180, keys:["c3","[0.55,0.60,…]"], tag:"中心 3"},
+  {id:"map", x:520, y:120, w:160, keys:["row→1","(uint32)"], tag:"offset_mapping"}
+];
+var BASE_EDGES=[
+  {from:"sample",to:"c0"},{from:"sample",to:"c1"},{from:"sample",to:"c2"},{from:"sample",to:"c3"}
+];
+var STEPS=[
+  {cur:"sample",hit:null,target:"",title:"① 下载段数据，构造 dataset",
+   body:"StreamingAssignandUpload 对训练外的段重新下载整段到 T[]，GenDataset(num_row, dim, buf) 后准备分配。训练映射已被丢弃（trained_segments_num=0），所以每段都要重读。",
+   sym:"FetchDataFiles<T>(...) / GenDataset(num_row, dim, buf)"},
+  {cur:"c1",hit:"c1",target:"c1",title:"② Assign 算距离，选最近中心",
+   body:"cluster_node.Assign(*dataset) 用训练好的簇心对每行算距离，返回每行的 uint32 簇 ID。这里样本 v 距 c1 最近，被分到中心 1。分桶与搜索用的是同一度量，所以桶内精查与训练目标一致。",
+   sym:"cluster_node.Assign(*dataset) → uint32 centroid id"},
+  {cur:"map",hit:"c1",target:"c1",title:"③ 转成段级映射并上传",
+   body:"CentroidIdMappingToPB 把扁平簇 ID 数组按段切分，记下每行簇 ID 与各簇行数，序列化后上传 offset_mapping。簇心文件在此之前已单独上传，两者共同构成 analyze 产物。",
+   sym:"CentroidIdMappingToPB(...) → offset_mapping"}
+];
+var svg=document.getElementById("tree"),NS="http://www.w3.org/2000/svg",cur=0;
+var HEAD=18,KEY_H=25,KEY_W=44;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function nodeById(id){for(var i=0;i<BASE_NODES.length;i++)if(BASE_NODES[i].id===id)return BASE_NODES[i];return null;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=STEPS[cur];
+ BASE_EDGES.forEach(function(e){
+  var a=nodeById(e.from),b=nodeById(e.to);
+  var x1=a.x+a.w,y1=a.y+HEAD+KEY_H/2,x2=b.x,y2=b.y+HEAD+KEY_H/2;
+  var hot=(s.target===e.to);
+  svg.appendChild(el("path",{d:"M"+x1+","+y1+" C"+(x1+50)+","+y1+" "+(x2-50)+","+y2+" "+x2+","+y2,"class":"edge"+(hot?" hot":"")}));
+ });
+ var last=nodeById("map");
+ svg.appendChild(el("path",{d:"M"+(270+180)+","+(96+HEAD+KEY_H/2)+" C"+(last.x-30)+","+(96+HEAD+KEY_H/2)+" "+(last.x-30)+","+(last.y+HEAD+KEY_H/2)+" "+last.x+","+(last.y+HEAD+KEY_H/2),"class":"edge"+(cur===2?" hot":"")}));
+ BASE_NODES.forEach(function(n){
+  var cls="box"+(n.id===s.cur?" cur":"");
+  if(n.id===s.hit)cls+=" hit";
+  var g=el("g",{"class":cls});
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:HEAD+n.keys.length*KEY_H,rx:4}));
+  g.appendChild(el("text",{x:n.x+6,y:n.y+12,"class":"tag"},n.tag));
+  n.keys.forEach(function(k,i){
+   var cg=el("g",{"class":"cell"+(k===s.hit?" hot":"")});
+   cg.appendChild(el("rect",{x:n.x+6,y:n.y+HEAD+i*KEY_H,width:KEY_W*n.keys[0].length/4+30,height:KEY_H-3}));
+   cg.appendChild(el("text",{x:n.x+12,y:n.y+HEAD+i*KEY_H+14},String(k)));
+   g.appendChild(cg);
+  });
+  svg.appendChild(g);
+ });
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={nodes:BASE_NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

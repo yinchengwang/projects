@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>合并任务超过上限时的排队分叉</title>
+<!-- viz: project=elasticsearch feature=merge-scheduler-concurrency
+     source: server/src/main/java/org/elasticsearch/index/engine/ThreadPoolMergeScheduler.java#checkMergeTaskThrottling
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11.5px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:11px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11.5px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.32}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>合并任务超过上限时的分叉</h2>
+<div class="sub">每步高亮当前判定节点：RUN / BACKLOG / ABORT 三态，以及活跃数越限后的写入节流分支。</div>
+<svg id="flow" viewBox="0 0 720 430"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"start",kind:"term",x:270,y:12,w:180,h:38,text:"提交新合并任务"},
+ {id:"closed",kind:"dec",x:260,y:76,w:200,h:54,text:"closed 或 tragedy？"},
+ {id:"queue",kind:"box",x:265,y:156,w:190,h:42,text:"包成 MergeTask 入队",sub:"submitMergeTask"},
+ {id:"cap",kind:"dec",x:265,y:222,w:190,h:54,text:"running < maxThread？"},
+ {id:"run",kind:"term",x:60,y:310,w:110,h:38,text:"RUN"},
+ {id:"backlog",kind:"term",x:305,y:310,w:110,h:38,text:"BACKLOG"},
+ {id:"abort",kind:"term",x:550,y:310,w:110,h:38,text:"ABORT"},
+ {id:"throttle",kind:"box",x:540,y:156,w:160,h:42,text:"活跃数越限 → 节流",sub:"activateThrottling"}
+];
+var EDGES=[
+ {from:"start",to:"closed",label:"",kind:"normal"},
+ {from:"closed",to:"abort",label:"是",kind:"no",curve:40},
+ {from:"closed",to:"queue",label:"否",kind:"yes"},
+ {from:"queue",to:"cap",label:"",kind:"normal"},
+ {from:"cap",to:"run",label:"是",kind:"yes",curve:20},
+ {from:"cap",to:"backlog",label:"否",kind:"no"},
+ {from:"queue",to:"throttle",label:"active>maxMerge",kind:"normal",curve:30}
+];
+var STEPS=[
+ {node:"start",title:"合并请求到达",body:"Lucene 从 MergeSource 拉出 OneMerge，调度器包成 PendingMerge 并交给 submitNewMergeTask。此时合并尚未进入线程池。",sym:"merge(MergeSource, MergeTrigger)"},
+ {node:"closed",title:"先看是否已关闭或故障",body:"closed 或 tragedy 非空时直接放弃，避免拉新任务；tragedy 是在致命异常时由 onTragicEvent 置位的。",sym:"if (closed || tragedy != null) return"},
+ {node:"queue",title:"包任务、入队、计活跃数",body:"newMergeTask 估算内存、决定是否限速；submitMergeTask 登记排队字节；checkMergeTaskThrottling 用 submitted-done 算活跃任务数。",sym:"activeMerges = submitted - done"},
+ {node:"cap",title:"三态裁决",body:"running 数小于每分片线程上限则 RUN；否则进优先队列 BACKLOG；关闭或 shouldSkipMerge 为真则 ABORT。",sym:"schedule() → RUN | BACKLOG | ABORT"},
+ {node:"throttle",title:"积压过多时压低写入",body:"活跃数超过 maxMergeCount 且 IO 未被限速时，getAndSet 翻转 shouldThrottleIncomingMerges，调 activateThrottling 让写入慢下来。",sym:"enableIndexingThrottling(...)"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("flow"),cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function nodeById(id){return NODES.find(function(n){return n.id===id})}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h}}
+function edgeGeom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+ if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r")}else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b")}
+ if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+ var mx=(from.x+to.x)/2,my=(from.y+to.y)/2;return{d:"M"+from.x+","+from.y+" Q"+mx+","+(my-curve)+" "+to.x+","+to.y,mid:{x:mx,y:my-curve/2}}}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ EDGES.forEach(function(e){var a=nodeById(e.from),b=nodeById(e.to),g=edgeGeom(a,b,e.curve);
+  svg.appendChild(el("path",{d:g.d,"class":"edge"+(e.kind==="yes"?" hot":"")}));
+  if(e.label)svg.appendChild(el("text",{x:g.mid.x+4,y:g.mid.y-4,"class":"edge-lab "+e.kind},e.label))});
+ NODES.forEach(function(n){var cls="n-"+n.kind+(s.node===n.id?" n-cur":"")+(s.node!==n.id&&["run","backlog","abort","throttle"].indexOf(n.id)>=0?" n-dim":"");
+  var g=el("g",{"class":cls});g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+(n.sub?n.h/2-3:n.h/2+4),"text-anchor":"middle"},n.text));
+  if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+11,"text-anchor":"middle","class":"sub-lab"},n.sub));svg.appendChild(g)});
+ var so=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+so.title+'</div><div class="body">'+so.body+'</div><div class="sym">'+so.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

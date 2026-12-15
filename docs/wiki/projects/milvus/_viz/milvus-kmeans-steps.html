@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>k-means 训练从采样到上传的推进步骤</title>
+<!-- viz: project=milvus feature=kmeans-clustering
+     source: internal/core/src/clustering/KmeansClustering.cpp#Run
+     kind: step-machine
+     steps: 8 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ready:#eef4f2;--loaded:#c3e3d6;--artifact:#8fc9b6;--fail:#f6cdbe;--hot:#d0604f;--ok:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;
+       font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;overflow:hidden;padding:0 2px;text-align:center}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap}
+  .seg.ready{background:var(--ready)}.seg.loaded{background:var(--loaded)}
+  .seg.artifact{background:var(--artifact)}.seg.fail{background:var(--fail)}
+  .seg.hot{box-shadow:inset 0 0 0 3px var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>k-means 训练推进 —— 从采样到上传</h2>
+<div class="sub">条带表示 analyze 阶段状态：灰=入口、浅绿=采样、深绿=训练完成、橙=失败/跳过。橙框标出这步动的地方。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note"><b>读法：</b>sample→train→assign→upload 顺序推进；任一步参数非法或倾斜命中就抛 ClusterSkip/Failed，整次作废、不发布结果清单。迭代循环在 knowhere 内核里，这里看不到。</div>
+<script>
+var STEPS=[
+ {title:"入口：解析并校验",body:"Analyze 反序列化 AnalyzeInfo，校验字段必须是 VECTOR_FLOAT，建 FileManagerContext，构造 KmeansClustering 并调 Run<float>。",sym:"Analyze(...) → Run<float>(*analyze_info)",state:"ready"},
+ {title:"采样决策：算预算",body:"Run 遍历各段，data_num 累加行数，train_num = train_size / sizeof(T) / dim。train_num >= data_num 就全量、否则随机；train_num < num_clusters 直接 ClusterSkip。",sym:"train_num = train_size / sizeof(T) / dim",state:"ready"},
+ {title:"采样：填预分配缓冲",body:"SampleTrainData 洗牌段顺序（随机时），每段 expected = min(full, 剩余预算)。有 manifest 走 FetchSegmentViaManifest，否则排序 insert 文件后走 FetchDataFiles，CopyFieldDatasToBuf 拷入缓冲并释放临时数据。",sym:"SampleTrainData<T>(...) / CopyFieldDatasToBuf(...)",state:"loaded"},
+ {title:"训练：调一次内核 Train",body:"GenDataset(train_num, dim, buf.release())，train_conf[NUM_CLUSTERS] 写簇数，cluster_node.Train 训练。训完 dataset.reset() 释放几 GB 缓冲；GetCentroids 取簇心（SetIsOwner(false)）。",sym:"cluster_node.Train(*dataset, train_conf)",state:"loaded"},
+ {title:"转换：tensor → protobuf",body:"训练结果 tensor 当 uint32_t* 逐行簇 ID；CentroidsToPB 写簇心 stats，CentroidIdMappingToPB 按段切分映射并算每簇行数。",sym:"CentroidsToPB<T>(...) / CentroidIdMappingToPB(...)",state:"artifact"},
+ {title:"分配：上传簇心与逐段映射",body:"StreamingAssignandUpload 先上传 centroids；训练外的段重新下载整段、cluster_node.Assign 分配、转段级 stats 后上传 offset_mapping。",sym:"cluster_node.Assign(*dataset)",state:"artifact"},
+ {title:"门禁：IsDataSkew",body:"累计每簇行数后 IsDataSkew 排序取均值：最小簇过小、最大簇过大或最大簇超字节即抛 ClusterSkip，整次作废。通过才写入 cluster_result_ 并置 is_runned_=true。",sym:"IsDataSkew<T>(config, dim, num_vectors_each_centroid)",state:"fail"},
+ {title:"发布：Go 侧取结果",body:"GetAnalyzeResultMeta 把路径交给 CgoAnalyze.GetResult，Go 用 C.GoString 拷出；对象持有到 DeleteAnalyze 才销毁，丢弃 finalizer 会报泄漏。",sym:"GetResult(size) / DeleteAnalyze(...)",state:"artifact"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){
+ var s=STEPS[index];
+ var segs=[{k:"ready",cls:"ready",label:"入口",n:"12%"},{k:"loaded",cls:"loaded",label:"采样/训练",n:"26%"},
+  {k:"artifact",cls:"artifact",label:"产物就绪",n:"26%"},{k:"fail",cls:"fail",label:"失败/跳过",n:"14%"},
+  {k:"stable",cls:"ready",label:"已发布/销毁",n:"22%"}];
+ track.innerHTML=segs.map(function(x){return '<div class="seg '+x.cls+(s.state===x.k?" hot":"")+'" style="flex:0 0 '+x.n+'"><span class="lbl">'+x.label+'</span><span class="num">'+x.n+'</span></div>';}).join("");
+ explain.innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=index+1;
+ document.getElementById("prev").disabled=index===0;document.getElementById("next").disabled=index>=STEPS.length-1;
+ dots.innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":(i===index?"cur":""))+'" data-go="'+i+'"></div>';}).join("");
+}
+document.getElementById("prev").addEventListener("click",function(){if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){index=0;render();});
+dots.addEventListener("click",function(e){if(e.target.dataset.go!==undefined){index=parseInt(e.target.dataset.go,10);render();}});
+render();
+window.__viz={steps:STEPS,go:function(i){index=i;render();}};
+</script>
+</body>
+</html>
