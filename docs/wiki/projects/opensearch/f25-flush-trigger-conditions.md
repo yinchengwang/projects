@@ -109,17 +109,17 @@ refs:
 
 ### 触发条件的汇聚
 
-四条路径最后都走 `flush()`，但方式不同：大小阈值通过写入路径里的 `maybeFlush` 检查 `shouldPeriodicallyFlush()` 后调；空闲与周期通过线程池任务调；合并后置标志等下一次自然事件。汇聚点的 `flush()` 内部还有自己的四条件判断（未提交变更、强制、周期阈值、checkpoint 陈旧），所以外层触发不等于内层一定写。比如周期任务跑了，但索引没有未提交变更、checkpoint 也不陈旧，内层判断全假，flush 空转返回。两层过滤让自动 flush 既及时又不过度。
+四条路径最后都走 `flush()`，但方式不同：大小阈值通过写入后的 `afterWriteOperation()` 检查 `shouldPeriodicallyFlush()` 后触发；空闲与周期通过线程池任务调；合并后置标志等下一次自然事件。汇聚点的 `flush()` 内部还有自己的四条件判断（未提交变更、强制、周期阈值、checkpoint 陈旧），所以外层触发不等于内层一定写。比如周期任务跑了，但索引没有未提交变更、checkpoint 也不陈旧，内层判断全假，flush 空转返回。两层过滤让自动 flush 既及时又不过度。
 
 <figure class="wiki-viz" data-viz="os-flush-trigger-timeline" data-kind="timeline-gantt" data-title="自动 flush 与写入的交错"></figure>
 
 ## 一次操作里数据怎么变
 
-跟踪一个索引的自动 flush 生命周期。索引刚建，translog 在 translog-3，上次提交点是 `segments_5`，checkpoint=800。
+跟踪一个索引的自动 flush 生命周期。索引刚建，translog 在 translog-3，上次提交点是 `segments_5` 这样的提交点文件（名字里的数字是生成号，每次提交递增），checkpoint=800。
 
 写入持续进行，translog-3 从 100MB 涨到 400MB。每次写后引擎会检查 `shouldPeriodicallyFlush()`：读上次提交 checkpoint=800，算最小未引用 seqno 与最小引用代，`sizeInBytesByMinGen` 得到 400MB，小于 512MB 阈值，返回 false。不 flush。
 
-写入继续，translog 到 520MB。此时 `sizeInBytesByMinGen` 超过阈值，进入二次确认：`minReferencedTranslogGeneration` 是 3，`translogGenerationOfNewCommit` 用 `processedCheckpoint+1` 算出来是 4（因为写入已经轮转过一代），3 < 4 成立，返回 true。写入路径据此触发 flush：`force=false`，轮转当前代、写 `segments_6`（checkpoint 更新到 1100）、回收旧日志。flush 完再检查 `shouldPeriodicallyFlush()`：最小引用代现在是 4，从 4 起的文件只有 20MB，远低于阈值，返回 false——条件成功翻转，没有陷入死循环。
+写入继续，translog 到 520MB。此时 `sizeInBytesByMinGen` 超过阈值，进入二次确认：`minReferencedTranslogGeneration` 是 3，`translogGenerationOfNewCommit` 用 `processedCheckpoint+1` 算出来是 4（因为写入已经轮转过一代），3 < 4 成立，返回 true。写入后的 `afterWriteOperation()` 据此触发 flush：`force=false`，轮转当前代、写新提交点（生成号递增）、回收旧日志。flush 完再检查 `shouldPeriodicallyFlush()`：最小引用代现在是 4，从 4 起的文件只有 20MB，远低于阈值，返回 false——条件成功翻转，没有陷入死循环。
 
 后来写入停下来。假设索引配了空闲 flush，`IndexingMemoryController` 发现距上次写超过 inactiveTimeNS，调 `flushOnIdle`。分片的 active 从 true 翻到 false，扔一个 flush 任务到线程池。任务调 `flush(waitIfOngoing=false, force=false)`，内层判断：没有未提交变更、checkpoint 不陈旧、translog 只有 20MB——四条件全假，flush 空转返回。这是正常的：空闲触发只是"试着固化一次"，没必要就不写。
 

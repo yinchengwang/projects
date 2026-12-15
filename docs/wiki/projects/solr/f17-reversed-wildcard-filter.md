@@ -131,7 +131,19 @@ Lucene 索引器驱动流时调用 `ReversedWildcardFilter.incrementToken()`。�
 
 ### 第十二步：范围查询的下界防护
 
-反转过滤器还会波及范围查询。`isRangeShouldBeProtectedFromReverse(field, part1)` 先 `checkNullField(field)`、`SchemaField sf = schema.getField(field)`，然后 `return part1 == null && getReversedWildcardFilterFactory(sf.getType()) != null;`。`getRangeQuery` 据此决定：若需要保护，就把下界换成 `REVERSE_WILDCARD_LOWER_BOUND`（标记字符+1），并把 `startInclusive` 强制为 true（`startInclusive || reverse`）。因为所有反转词项都以标记字符（码点约 1）开头，都小于下界哨兵（码点约 2），于是被挡在范围之外。这一步容易被忽略，但少了它，像 `[* TO 100]` 这样的无下界范围查询就会把一堆反转词元当普通数值/文本卷进来。**反转通配不是一个孤立的过滤器，它要求在通配、范围两条查询路径上都做配套处理**，这就是本页把它列为深页的原因。
+反转过滤器还会波及范围查询。`isRangeShouldBeProtectedFromReverse(field, part1)` 先 `checkNullField(field)`、`SchemaField sf = schema.getField(field)`，然后 `return part1 == null && getReversedWildcardFilterFactory(sf.getType()) != null;`。`getRangeQuery` 据此决定：若需要保护，就把下界换成 `REVERSE_WILDCARD_LOWER_BOUND`（标记字符+1），并把 `startInclusive` 强制为 true（`startInclusive || reverse`）。因为所有反转词项都以标记字符（码点约 1）开头，都小于下界哨兵（码点约 2），于是被挡在范围之外。这一步容易被忽略，但少了它，像 `[* TO 100]` 这样的无下界范围查询就会把一堆反转词元当普通数值/文本卷进来。**反转通配不是一个孤立的过滤器，它要求在通配、范围两条查询路径上都做配套处理**。
+
+### 第十三步：前缀查询走常量评分的独立路径
+
+反转过滤器只解决通配符查询的后缀问题，纯前缀查询 `run*` 并不经过 `getWildcardQuery` 的反转分支，而是由 `getPrefixQuery(field, termStr)` 处理。它同样先 `analyzeIfMultitermTermText(field, termStr, schema.getFieldType(field))` 做多词项归一化，然后 `return newPrefixQuery(new Term(field, termStr));`。源码注释明确写"Solr has always used constant scoring for prefix queries"——前缀查询不参与评分计算，所有命中文档得分相同。这条路径与反转无关，因为反转词项都以标记字符开头，前缀 `run` 本来就该去原词项里做前缀扫描，无需反转。理解这条分流的价值在于排查：用户若抱怨"前缀查询命中了反转词元"，答案是不必要的担心——`run*` 走的是 `newPrefixQuery`，压根不碰标记字符那套自动机；真正需要 `minus(falsePositives)` 排除反转词项的，是 `getWildcardQuery` 在工厂激活但 `shouldReverse=false` 的那条分支。
+
+### 第十四步：字段没启用反转时的完整回退
+
+把整条判定链反向走一遍，能看清"没配反转过滤器"时的行为。`getReversedWildcardFilterFactory(fieldType)` 扫索引分析链找不到 `ReversedWildcardFilterFactory`，往 `leadingWildcards` 缓存里记入 null（用 `containsKey` 与"没查过"区分）。`getWildcardQuery` 拿到 factory 为 null，跳过整段自动机变换，直接走末尾的 `newWildcardQuery(new Term(field, termStr))`。这时 `*ing` 交给 Lucene 原生 `WildcardQuery`，它只能用标准的词项枚举逐个判断后缀——功能照样正确，只是慢。这个回退说明反转通配是纯优化：**配了它，后缀通配从全表扫描降为前缀段扫描；没配它，语义不变，代价回到 O(全词项)**。同理，`getRangeQuery` 里 `isRangeShouldBeProtectedFromReverse` 因 factory 为 null 返回 false，范围查询也不必换下界哨兵——因为索引里根本没有反转词元需要防。整套机制的开与关，都收敛到"索引分析链里有没有这个工厂"这一个事实上。
+
+### 第十五步：多词项分析器先归一化再判定
+
+反转判定之前还有一道前置工序 `analyzeIfMultitermTermText(field, part, fieldType)`。它的门槛写在源码里：字段类型必须是 `TextField` 且 `getMultiTermAnalyzer()` 非空，否则原样返回。满足条件时调 `TextField.analyzeMultiTerm(field, part, multiAnalyzer)` 拿到 `BytesRef`，结果为 null 就退回原串，否则 `out.utf8ToString()`。`getWildcardQuery` 正是先跑这一步，再把归一化后的 `termStr` 交给 `shouldReverse` 与自动机构造。这样做的原因在于多词项分析器（通常是 `KeywordTokenizer` 加 normalize 过滤器，见分析链那页）会把整段查询词按小写化等规则归一，却保留通配符字符本身——于是 `shouldReverse` 用 `indexOf('*')` 判断的位置是在归一化后的文本上算的，而自动机也基于同一份归一化文本生成，判定与匹配用的是同一形态。注意这道工序与反转是正交的：即使字段没配反转工厂，`getWildcardQuery` 也会先归一化再退回原生通配。它保证了"配了反转"与"没配反转"两条路径看到的是同一份查询词形态，不会因为多了一层分析而产生语义漂移。
 
 ## 一次操作里数据怎么变
 
