@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>访问标记扩展次数曲线</title>
+<!-- viz: project=qdrant feature=visited-pool
+     source: lib/segment/src/index/hnsw_index/graph_layers.rs#search_on_level
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--c3:#7b8f8b;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}
+  .line2{stroke:var(--c2);stroke-width:2.4;fill:none;stroke-dasharray:6 4}
+  .marker{fill:var(--c1)}
+  .marker2{fill:var(--c2)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--c1)}
+  .legend .l2 i{background:var(--c2)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>有标记与无标记：扩展次数随图规模增长</h2>
+<div class="sub">横轴是段内点数（图规模），纵轴是一次查询的扩展次数（对数刻度）。曲线为示意趋势，不是实测基准。</div>
+
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend">
+  <span class="l1"><i></i>有 VisitedPool 标记（每点最多扩展一次）</span>
+  <span class="l2"><i></i>无标记（环与 diamond 反复扩展）</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  关键不在"省了多少次算距"，而在<b>终止性</b>：无标记时环上的点互相把对方当候选，
+  候选队列永不为空，<code>lower_bound</code> 提前终止也救不了。
+</div>
+
+<script>
+var STEPS = [
+  { title:"小图：差距还不明显", body:"几百个点、边数有限时，重复扩展只是少量浪费。两条曲线还靠得近，无标记版本勉强能跑完。", sym:"visited.check(link) 过滤尚未显出价值" },
+  { title:"中图：环与 diamond 开始爆炸", body:"点数上千、每点若干条边后，同一个点被多个前驱反复收集。无标记扩展次数快速上扬，有标记版本仍近似线性。", sym:"check_and_update_visited → 每点至多落标一次" },
+  { title:"大图：无标记无法收敛", body:"高连通图上无标记的扩展次数近指数增长，查询甚至不终止；有标记版本扩展次数被点数钉死，批次戳让每次查询都从干净状态开始。", sym:"next_iteration() → 旧批次戳全部失效" }
+];
+var X0=56,Y0=26,W=620,H=236;
+var svg=document.getElementById("plot"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function px(i,n){return X0+i/(n-1)*W;}
+function py(logv){return Y0+H-(logv/6)*H;}
+var sizes=[100,500,1000,5000,10000,50000,100000];
+var marked=[2.0,2.3,2.6,3.0,3.3,3.7,4.0];
+var unmarked=[2.0,3.0,4.0,5.0,5.8,6.0,6.0];
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=1;g<=6;g++){
+    svg.appendChild(el("line",{x1:X0,y1:py(g),x2:X0+W,y2:py(g),"class":"grid"}));
+    svg.appendChild(el("text",{x:X0-8,y:py(g)+3,"class":"axis-lab","text-anchor":"end"},"10^"+g));
+  }
+  svg.appendChild(el("line",{x1:X0,y1:Y0,x2:X0,y2:Y0+H,"class":"axis"}));
+  svg.appendChild(el("line",{x1:X0,y1:Y0+H,x2:X0+W,y2:Y0+H,"class":"axis"}));
+  sizes.forEach(function(s,i){
+    svg.appendChild(el("text",{x:px(i,sizes.length),y:Y0+H+16,"class":"axis-lab","text-anchor":"middle"},s>=1000?(s/1000)+"k":String(s)));
+  });
+  var pts1=marked.map(function(v,i){return px(i,sizes.length)+","+py(v);}).join(" ");
+  var pts2=unmarked.map(function(v,i){return px(i,sizes.length)+","+py(v);}).join(" ");
+  svg.appendChild(el("polyline",{points:pts1,"class":"line1"}));
+  svg.appendChild(el("polyline",{points:pts2,"class":"line2"}));
+  var hi=Math.min(cur+2,sizes.length-1);
+  svg.appendChild(el("circle",{cx:px(hi,sizes.length),cy:py(marked[hi]),r:5,"class":"marker"}));
+  svg.appendChild(el("circle",{cx:px(hi,sizes.length),cy:py(unmarked[hi]),r:5,"class":"marker2"}));
+  svg.appendChild(el("text",{x:px(hi,sizes.length)+8,y:py(marked[hi])-4,"class":"marker-lab"},"有标记"));
+  svg.appendChild(el("text",{x:px(hi,sizes.length)+8,y:py(unmarked[hi])-4,"class":"marker-lab",fill:"#c8705c"},"无标记"));
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,sizes:sizes,marked:marked,unmarked:unmarked,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

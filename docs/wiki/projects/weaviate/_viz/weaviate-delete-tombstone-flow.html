@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 删除：逻辑删除与物理清理分叉</title>
+<!-- viz: project=weaviate feature=hnsw-delete-reconnect
+     source: adapters/repos/db/vector/hnsw/delete.go#cleanUpTombstonedNodes
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--dec:#fdf3e7;--yes:#3ba17f;--no:#c8705c;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:#b8ccc6;stroke-width:1.4}.n-dec rect{fill:var(--dec);stroke:#d9b98a;stroke-width:1.4}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-box text,.n-dec text,.n-term text{font-size:10.5px;fill:#173d37;text-anchor:middle}
+  .n-cur rect{stroke:var(--hot);stroke-width:2.4;filter:drop-shadow(0 0 3px rgba(23,107,85,.3))}.n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.4}.edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .elab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}.elab.yes{fill:var(--yes)}.elab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--hot)}.controls button.primary{background:var(--hot);border-color:var(--hot);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--hot);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>删除的两拍：即时标记 vs 后台修复</h2>
+<div class="sub">橙色=本步判定节点。墓碑保留到最后一步，所以任何中断都可从残留墓碑续跑。</div>
+<svg id="chart" viewBox="0 0 740 500"></svg>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {id:"del",k:"n-box",x:370,y:28,label:"Delete(ids)：加三把锁"},
+ {id:"tomb",k:"n-box",x:370,y:92,label:"addTombstone：标记 + AddTombstone 日志"},
+ {id:"ep",k:"n-dec",x:370,y:164,label:"删的是入口点？"},
+ {id:"reset",k:"n-term",x:150,y:226,label:"唯一节点 → resetIfOnlyNode 重置空图"},
+ {id:"fixep",k:"n-term",x:370,y:226,label:"deleteEntrypoint 换可用入口 + 日志"},
+ {id:"cycle",k:"n-box",x:590,y:164,label:"后台周期：cleanUpTombstonedNodes"},
+ {id:"gate",k:"n-dec",x:590,y:246,label:"墓碑够多 / 不中断 / 内存够？"},
+ {id:"snapshot",k:"n-box",x:590,y:318,label:"copyTombstonesToAllowList 快照"},
+ {id:"reassign",k:"n-box",x:370,y:318,label:"reassignNeighborsOf 并发重连邻居"},
+ {id:"replace",k:"n-box",x:150,y:318,label:"replaceDeletedEntrypoint 兜底"},
+ {id:"purge",k:"n-term",x:370,y:400,label:"removeTombstonesAndNodes：DeleteNode + RemoveTombstone"}
+];
+var EDGES=[
+ ["del","tomb",""],["tomb","ep",""],["ep","reset","是·唯一"],["ep","fixep","是·非唯一"],["ep","cycle","否"],
+ ["cycle","gate",""],["gate","snapshot","是"],["snapshot","reassign",""],["reassign","replace",""],["replace","purge",""],
+ ["gate","cycle","否 → 下轮重试"]
+];
+var STEPS=[
+ {f:"del",b:"Delete 拿 compressActionLock、deleteVsInsertLock、deleteLock 三把锁，确保删除与插入、其他删除互斥。这一步是同步的，耗时很短。"},
+ {f:"tomb",b:"addTombstone 在 h.tombstones 记 ID 并写 AddTombstone 日志。节点仍在图里、边还在，但查询已跳过它——删除即时生效。"},
+ {f:"ep",b:"检查被删 ID 是否是全局入口点。入口点被删若在同步路径里不处理，后续插入会挂到墓碑入口上、变成孤立点。"},
+ {f:"cycle",b:"后台周期任务 cleanUpTombstonedNodes 被触发；CAS tombstoneCleanupRunning 防并发运行，panic 转成错误，注册中断与内存闸门。"},
+ {f:"gate",b:"墓碑数为 0 或小于 minTombstonesPerCycle 就跳过；内存压力、重置、外部中止会中断本轮。墓碑保留，下轮继续——这是可重试的关键。"},
+ {f:"purge",b:"快照 → 并发重连 → 换入口 → 物理清除：置空节点、删向量、写 DeleteNode / RemoveTombstone。只有走到这里，墓碑才真正消失。"}
+];
+var idx=0,timer=null,c=document.getElementById("chart"),map={};
+NODES.forEach(function(n){map[n.id]=n});
+function draw(){
+ var f=STEPS[idx].focus||STEPS[idx].f,s="";
+ EDGES.forEach(function(e){var a=map[e[0]],b=map[e[1]],on=(e[0]===f||e[1]===f);
+   s+='<line class="edge'+(on?" hot":"")+'" x1="'+a.x+'" y1="'+(a.y+18)+'" x2="'+b.x+'" y2="'+(b.y-18)+'"/>';
+   if(e[2])s+='<text class="elab'+(e[2].indexOf("否")===0?" no":(e[2].indexOf("是")===0?" yes":""))+'" x="'+((a.x+b.x)/2+5)+'" y="'+((a.y+b.y)/2)+'">'+e[2]+'</text>';});
+ NODES.forEach(function(n){var w=210,h=36;
+   s+='<g class="'+n.k+(n.id===f?" n-cur":"")+'"><rect x="'+(n.x-w/2)+'" y="'+(n.y-18)+'" width="'+w+'" height="'+h+'" rx="7"/><text x="'+n.x+'" y="'+(n.y+3)+'">'+n.label+'</text></g>';});
+ c.innerHTML=s;
+ document.getElementById("explain").innerHTML='<div class="title">删除的两拍流程</div><div class="body">'+STEPS[idx].b+'</div><div class="sym">Delete → addTombstone → cleanUpTombstonedNodes → removeTombstonesAndNodes</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;draw()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;draw()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;draw()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;draw()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;draw()},1900)};
+draw();window.__viz={steps:STEPS,go:function(i){idx=i;draw()}};
+</script>
+</body>
+</html>

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>访问池布局</title>
+<!-- viz: project=qdrant feature=visited-pool
+     source: lib/segment/src/index/visited_pool.rs#VisitedList
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--stamp:#f0d9a8;--hole:#f2f4f3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px;letter-spacing:.01em}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 6px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:10px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.stamp{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 5px,#f3e2bd 5px,#f3e2bd 10px)}
+  .cell.hole{background:repeating-linear-gradient(45deg,#f4f6f5,#f4f6f5 5px,#eaeceb 5px,#eaeceb 10px)}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:78px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px;font-family:Consolas,monospace}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.stamp{background:repeating-linear-gradient(45deg,#f7ecd2,#f7ecd2 4px,#f3e2bd 4px,#f3e2bd 8px)}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>VisitedList —— 点号即槽位下标的标记表</h2>
+<div class="sub">点任一格看语义。槽位下标就是点号，槽值是批次戳；当前批次号另存一个 u8。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+<div class="detail" id="detail"><span class="k">选一个字段</span></div>
+<div class="legend">
+  <span><i class="swatch field"></i>结构体字段</span>
+  <span><i class="swatch stamp"></i>visit_counters 槽位（按点号索引）</span>
+</div>
+<div class="note">
+  骨架说明：字段类型与顺序来自 <code>visited_pool.rs</code>。<b>槽值是批次戳而不是布尔</b>：
+  借出表时 current_iter 加一，旧戳自然失效，不需要逐槽清零。
+</div>
+
+<script>
+var FIELDS = [
+  { name:"current_iter", type:"u8", offset:0, size:1,
+    note:"当前批次号，初值 1。每次 get 借出时 wrapping_add(1)；回绕到 0 时重置成 1 并 fill(0)。源码约定它从不为 0。" },
+  { name:"visit_counters[0]", type:"u8", offset:1, size:1,
+    note:"点 0 的标记槽。值等于 current_iter 表示本批次已访问；check 用它做相等比较。" },
+  { name:"visit_counters[1]", type:"u8", offset:2, size:1,
+    note:"点 1 的标记槽。check_and_update_visited 会先 resize 到 idx+1 再写 current_iter。" },
+  { name:"…", type:"按点号连续", offset:3, size:7,
+    note:"中间槽位按点号递增排列。长度是见过的最大点号+1，resize 只扩不缩。" },
+  { name:"visit_counters[999]", type:"u8", offset:1000, size:1,
+    note:"点 999 的标记槽。段内 1000 点时 get(1000) 保证该槽存在；更大的点号会就地扩容。" }
+];
+var ruler=document.getElementById("ruler"), row=document.getElementById("row"), detail=document.getElementById("detail");
+ruler.innerHTML=FIELDS.map(function(f){
+  return '<span class="tick" style="left:'+(f.offset/FIELDS[FIELDS.length-1].offset*98)+'%">'+f.offset+'</span>';
+}).join("");
+row.innerHTML=FIELDS.map(function(f,i){
+  var cls=i===0?"field":"stamp";
+  var pct=i===0?10:(i===FIELDS.length-2?18:(i===FIELDS.length-1?10:15));
+  return '<div class="cell '+cls+'" data-i="'+i+'" style="flex:0 0 '+pct+'%" title="偏移 '+f.offset+'">'+
+    '<span class="name">'+f.name+'</span><span class="type">'+f.type+'</span></div>';
+}).join("");
+row.querySelectorAll(".cell").forEach(function(c){
+  c.addEventListener("click",function(){
+    var f=FIELDS[Number(c.dataset.i)];
+    detail.innerHTML='<span class="k">'+f.name+'</span><div class="meta">'+f.type+' · offset '+f.offset+'</div><div>'+f.note+'</div>';
+  });
+});
+window.__viz={fields:FIELDS,show:function(i){FIELDS[i]&&row.querySelectorAll(".cell")[i].click();}};
+</script>
+</body>
+</html>

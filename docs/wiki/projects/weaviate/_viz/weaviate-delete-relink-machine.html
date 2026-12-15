@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 删除后重连推进</title>
+<!-- viz: project=weaviate feature=hnsw-delete-reconnect
+     source: adapters/repos/db/vector/hnsw/delete.go#reassignNeighbor
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;--node:#cfe8de;--dead:#e0e0e0}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .stage{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto;background:#fff;border:1px solid #eef3f1;border-radius:6px}
+  .nd{fill:var(--node);stroke:#8fbfa8;stroke-width:1.4}
+  .nd.dead{fill:var(--dead);stroke:#9aa8a5;stroke-width:1.4;stroke-dasharray:4 3}
+  .nd.hot{fill:var(--hot);stroke:var(--hot-line);stroke-width:2.4}
+  .nd.repaired{fill:#b8dcce;stroke:var(--accent);stroke-width:2.4}
+  .el{stroke:#a8c4be;stroke-width:1.5;fill:none}
+  .el.dead{stroke:#b0b0b0;stroke-dasharray:4 3}.el.new{stroke:var(--hot-line);stroke-width:2.6}
+  .tx{font-size:10px;fill:#5d716e}.tx.b{font-size:10.5px;fill:#14513f;font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}.controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>删除一个节点 X —— 邻居怎么退出与补边</h2>
+<div class="sub">灰虚线=指向墓碑的悬空边，橙线=本步新补的边，X 变灰表示被墓碑标记。</div>
+<div class="stage"><svg id="g" viewBox="0 0 520 260"></svg></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div><div class="dots" id="dots"></div>
+<script>
+var POS={A:[70,70],B:[70,190],C:[250,70],D:[250,190],E:[430,130],X:[160,130]};
+var BASE=[["A","X"],["B","X"],["C","X"]]; // A-B 经 X 连通
+var STEPS=[
+ {t:"起点：X 还活着",b:"A、B、C 都连着 X，X 是它们之间的枢纽。节点 A 与 B 没有直接边，只能经 X 互通。",s:"Delete(X)",dead:false,deadEdges:[],newEdges:[],hot:[],repaired:[]},
+ {t:"第 1 步：同步打墓碑",b:"Delete 在 tombstones 里标记 X、写 AddTombstone 日志。X 仍在图里、边也还在，但查询已会跳过它。",s:"addTombstone(X) / commitLog.AddTombstone",dead:true,deadEdges:[],newEdges:[],hot:["X"],repaired:[]},
+ {t:"第 2 步：后台快照删除集",b:"cleanUpTombstonedNodes 把墓碑拷成 deleteList={X}。并发 worker 扫描节点，找到 A/B/C 的邻接表仍指向 X。",s:"copyTombstonesToAllowList() / reassignNeighborsOf()",dead:true,deadEdges:["A-X","B-X","C-X"],newEdges:[],hot:["A"],repaired:[]},
+ {t:"第 3 步：递归找活邻居",b:"对 A 重连：X 进 pendingBuf，processRecursively 从 X 的邻居递归展开，找到 C、E 仍活着，作为补位候选。",s:"processRecursively(...) / selectNeighborsHeuristic()",dead:true,deadEdges:["A-X","B-X","C-X"],newEdges:[],hot:["A","C","E"],repaired:[]},
+ {t:"第 4 步：A 与 C 补边",b:"writeLayer 把 A 的邻居从 X 换成 C（多样性剪枝后的结果），B 同理换成 E。原 A—X—B 路径被 A—C…E—B 替代。",s:"writeLayer(level, neighbors)",dead:true,deadEdges:["B-X","C-X"],newEdges:[["A","C"],["B","E"]],hot:[],repaired:["A","B"]},
+ {t:"第 5 步：物理清除 X",b:"removeTombstonesAndNodes 把 X 置 nil、删向量、写 DeleteNode 与 RemoveTombstone。墓碑消失，图里不再有悬空边，子图仍连通。",s:"removeTombstonesAndNodes()",dead:false,deadEdges:[],newEdges:[["A","C"],["B","E"]],hot:[],repaired:["A","B"]}
+];
+var idx=0,g=document.getElementById("g"),timer=null;
+function key(a,b){return a<b?a+"-"+b:b+"-"+a}
+function render(){
+ var st=STEPS[idx],s="";
+ BASE.forEach(function(e){var k=key(e[0],e[1]),a=POS[e[0]],b=POS[e[1]];
+   var isDead=st.deadEdges.indexOf(k)>=0;
+   s+='<line class="el'+(isDead?" dead":"")+'" x1="'+a[0]+'" y1="'+a[1]+'" x2="'+b[0]+'" y2="'+b[1]+'"/>';});
+ st.newEdges.forEach(function(e){var a=POS[e[0]],b=POS[e[1]];
+   s+='<line class="el new" x1="'+a[0]+'" y1="'+a[1]+'" x2="'+b[0]+'" y2="'+b[1]+'"/>';});
+ Object.keys(POS).forEach(function(k){var p=POS[k],cls="nd";
+   if(k==="X"&&st.dead)cls+=" dead";
+   if(st.hot.indexOf(k)>=0)cls+=" hot";
+   if(st.repaired.indexOf(k)>=0)cls+=" repaired";
+   s+='<circle class="'+cls+'" cx="'+p[0]+'" cy="'+p[1]+'" r="16"/>';
+   s+='<text class="tx b" x="'+p[0]+'" y="'+(p[1]+4)+'" text-anchor="middle">'+k+'</text>';});
+ g.innerHTML=s;
+ document.getElementById("explain").innerHTML='<div class="title">'+st.t+'</div><div class="body">'+st.b+'</div><div class="sym">'+st.s+'</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;
+ document.getElementById("dots").innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<idx?"done":(i===idx?"cur":""))+'" data-go="'+i+'"></div>'}).join("");
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;render()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;render()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;render()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;render()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;render()},1800)};
+document.getElementById("dots").onclick=function(e){var v=e.target.getAttribute("data-go");if(v===null)return;stop();idx=parseInt(v,10);render()};
+render();window.__viz={steps:STEPS,go:function(i){idx=i;render()}};
+</script>
+</body>
+</html>
