@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各副本时钟与写入状态</title>
+<!-- viz: project=qdrant feature=replica-write-ordering-clocktag
+     source: lib/collection/src/shards/local_shard/clock_map.rs#ClockMap
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:88px;min-height:40px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e;padding:2px}
+  .slot .id{font-size:10.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.accept{box-shadow:inset 0 0 0 2px var(--best)}
+  .slot.reject{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot .st{font-size:8px;margin-top:1px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .queue{border:1px dashed #d9b98a;border-radius:6px;background:#fdf8ef;padding:5px 8px;font-size:10px;color:#8a6a35;margin-top:4px;min-height:24px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>各副本 ClockMap 与写入状态</h2>
+<div class="sub">每个副本按 (peer_id, clock_id) 记 tick。绿框=接受，红框=旧时钟被拒，被拒操作留在重试队列。</div>
+
+<div class="panel">
+  <div class="hd"><b>三个副本的 ClockMap</b><span>key = (peer, clock) → (tick, token)</span></div>
+  <div class="slots" id="map"></div>
+  <div class="meter" id="mapMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>peer 1 的重试队列</b><span>被拒操作不写 WAL，换时钟重发</span></div>
+  <div class="queue" id="queue"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键点</b>：不同 peer 的 tick 在不同命名空间，互不比较。<code>force=true</code> 无条件接受；<code>tick=0</code> 总被拒。</div>
+
+<script>
+var STEPS=[
+  {title:"① 初始：ClockMap 空",body:"三个副本都没见过任何时钟标记。key (peer,clock) 尚不存在，任何 tick>0 的操作第一次到达都会被接受。",
+   sym:"ClockMap::default() → clocks: {}",
+   map:[],queue:"（空）"},
+  {title:"② peer 3 发 tick=5，三副本接受",body:"peer 3 用 tick_once 取到 5，盖 tag(3,0,5,token) 发到三副本。各副本的 (3,0) 键不存在且 tick>0 被初始化并接受，记为 (5, token)。",
+   sym:"advance_clock_impl → Vacant → Clock::new(5, token)",
+   map:[{k:"p1 (3,0)",t:5,st:"accept"},{k:"p2 (3,0)",t:5,st:"accept"},{k:"p3 (3,0)",t:5,st:"accept"}],queue:"（空）"},
+  {title:"③ 慢请求带 tick=3 到达 peer 1",body:"一个迟到操作仍带 tick=3。peer 1 的 (3,0) 已是 5，advance_clock_impl 判旧，拒绝并把 tag 的 tick 改写成 5 回写给发送方。",
+   sym:"Clock::advance_to(3, token) → (false, 5)",
+   map:[{k:"p1 (3,0)",t:5,st:"reject"},{k:"p2 (3,0)",t:5,st:"accept"},{k:"p3 (3,0)",t:5,st:"accept"}],queue:"op(id=42, tick=3) → 待换时钟"},
+  {title:"④ 发送方推进时钟到 5",body:"peer 3 收到回写的 tick=5，clock.advance_to(5) 把本地时钟推到 5。下一轮 tick_once 会得到 6——比 5 新，才能被接受。",
+   sym:"ClockGuard::advance_to(5)",
+   map:[{k:"p1 (3,0)",t:5,st:"reject"},{k:"p2 (3,0)",t:5,st:"accept"},{k:"p3 (3,0)",t:6,st:"accept"}],queue:"op(id=42, tick=3) → 待换时钟"},
+  {title:"⑤ 换 tick=6 重发，三副本接受",body:"新 tag(3,0,6,new_token) 到达三副本，tick 6 > 5 全部接受，队列清空。旧操作从未写进 WAL，因此重发不产生重复副作用。",
+   sym:"update_impl 第 2 轮 → tick_once()=6",
+   map:[{k:"p1 (3,0)",t:6,st:"accept"},{k:"p2 (3,0)",t:6,st:"accept"},{k:"p3 (3,0)",t:6,st:"accept"}],queue:"（空）"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("map").innerHTML=s.map.length? s.map.map(function(m){
+    var cls="slot used "+(m.st==="reject"?"reject":"accept");
+    return '<div class="'+cls+'"><span class="id">'+m.k+'</span><span>tick='+m.t+'</span><span class="st">'+(m.st==="reject"?"拒绝":"接受")+'</span></div>';
+  }).join("") : '<div class="slot empty">（无记录）</div>';
+  document.getElementById("mapMeter").textContent="记录数：" + s.map.length + " · 三副本各自独立，按 (peer,clock) 分键";
+  document.getElementById("queue").textContent=s.queue;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

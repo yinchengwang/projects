@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>迁移前后双份并存状态对比</title>
+<!-- viz: project=qdrant feature=shard-transfer-migration
+     source: lib/collection/src/collection/shard_transfer.rs#finish_shard_transfer
+     kind: state-diff
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --left:#eef4f2;--right:#fdf3e7;--hot:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .cols{display:flex;gap:10px}
+  .col{flex:1;border:1px solid var(--line);border-radius:9px;padding:11px 13px;min-height:230px}
+  .col.before{background:var(--left)}
+  .col.after{background:var(--right)}
+  .col h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;justify-content:space-between;gap:8px;font-size:10.5px;padding:5px 0;border-bottom:1px dashed #d4e2dd}
+  .row:last-child{border-bottom:0}
+  .row .k{color:#5d716e}
+  .row .v{font-family:Consolas,monospace;font-weight:600;text-align:right}
+  .v.act{color:var(--ok)}.v.rec{color:#a8792c}.v.off{color:#a3483a}
+  .changed{background:#fbe9e2;border-radius:4px;padding:0 3px}
+  .legend{display:flex;gap:14px;font-size:10px;color:#5d716e;margin-top:8px;flex-wrap:wrap}
+  .legend span i{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:4px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>迁移前后：同片在源与目标双份并存</h2>
+<div class="sub">左=迁移前的源片，右=此刻的目标片。橙底是这一步改动的字段。读请求始终只认 Active 的那一份。</div>
+<div class="cols">
+  <div class="col before"><h3>源分片（节点 3）</h3><div id="src"></div></div>
+  <div class="col after"><h3>目标分片（节点 4）</h3><div id="dst"></div></div>
+</div>
+<div class="legend">
+  <span><i style="background:#3ba17f"></i>Active（可读可写，真相源）</span>
+  <span><i style="background:#a8792c"></i>Recovery/Partial（追赶中，不可读）</span>
+  <span><i style="background:#a3483a"></i>已删除/不存在</span>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：两份数据并存却不冲突，靠的是状态分层——源是 Active，目标是 Recovery/Partial。切主瞬间才交换角色。</div>
+
+<script>
+function row(k,v,cls,chg){return '<div class="row"><span class="k">'+k+'</span><span class="v '+cls+'">'+(chg?'<span class="changed">'+v+'</span>':v)+'</span></div>';}
+var STEPS=[
+  {title:"① 迁移前：只有源片在线",body:"分片 7 在节点 3 上是 Active，对外服务；节点 4 还没有这份数据。",
+   sym:"副本集 = {1(Active), 2(Active), 3(Active)}",
+   src:[["状态","Active","act",false],["数据版本","T","",false],["代理","无","",false],["读请求","服务","act",false]],
+   dst:[["状态","不存在","off",false],["数据版本","—","",false],["代理","—","",false],["读请求","—","",false]]},
+  {title:"② 登记传输，目标以 Recovery 建立",body:"start_shard_transfer 在节点 4 建空 LocalShard 并设 Recovery。源片 proxify，之后的新写进代理队列。",
+   sym:"set_local(shard, Recovery) / register_start_shard_transfer",
+   src:[["状态","Active（已代理）","act",true],["数据版本","T","",false],["代理","queue proxy","rec",true],["读请求","仍服务","act",false]],
+   dst:[["状态","Recovery","rec",true],["数据版本","空","",false],["代理","—","",false],["读请求","不路由","off",true]]},
+  {title:"③ 快照/记录流把 T 时点数据搬到目标",body:"目标下载快照并恢复到 T 时点数据，或逐批接收记录。此时目标落后于源——迁移期间的新写只在源代理队列里。",
+   sym:"transfer_snapshot / transfer_batches",
+   src:[["状态","Active（已代理）","act",false],["数据版本","T+n（队列积压）","",true],["代理","queue proxy","rec",false],["读请求","仍服务","act",false]],
+   dst:[["状态","Recovery","rec",false],["数据版本","T","",true],["代理","—","",false],["读请求","不路由","off",false]]},
+  {title:"④ FlushingQueue 让目标追到当前版本",body:"积压更新补发给目标，目标追到 T+n，仍不可读。共识把状态从 Recovery 切到 Partial。",
+   sym:"FlushingQueue / recovered_switch_to_partial",
+   src:[["状态","Active（已代理）","act",false],["数据版本","T+n","",true],["代理","queue proxy","rec",false],["读请求","仍服务","act",false]],
+   dst:[["状态","Partial","rec",true],["数据版本","T+n","",true],["代理","—","",false],["读请求","不路由","off",false]]},
+  {title:"⑤ 切主：目标 Active，源被删",body:"finish_shard_transfer 把目标设 Active，非 sync 传输删除源本地分片。两份并存结束，副本集变为 {1,2,4}。",
+   sym:"finish_shard_transfer → remove_local",
+   src:[["状态","已删除","off",true],["数据版本","—","",true],["代理","unproxify→remove","off",true],["读请求","不再路由","off",true]],
+   dst:[["状态","Active","act",true],["数据版本","T+n","",false],["代理","无","",true],["读请求","服务","act",true]]}
+];
+var cur=0;
+function renderTable(el,rows){el.innerHTML=rows.map(function(r){return row(r[0],r[1],r[2],r[3]);}).join('');}
+function render(){
+  var s=STEPS[cur];
+  renderTable(document.getElementById('src'),s.src);
+  renderTable(document.getElementById('dst'),s.dst);
+  document.getElementById('explain').innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById('cur').textContent=cur+1;document.getElementById('total').textContent=STEPS.length;
+  document.getElementById('prev').disabled=cur===0;document.getElementById('next').disabled=cur===STEPS.length-1;
+}
+document.getElementById('prev').addEventListener('click',function(){if(cur>0){cur--;render();}});
+document.getElementById('next').addEventListener('click',function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById('reset').addEventListener('click',function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

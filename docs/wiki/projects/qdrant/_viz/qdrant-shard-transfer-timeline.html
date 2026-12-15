@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全量传输与增量追赶时间轴</title>
+<!-- viz: project=qdrant feature=shard-transfer-migration
+     source: lib/collection/src/shards/transfer/stream_batches.rs#transfer_batches
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --full:#8fc9b6;--incr:#e8b3a6;--wait:#f0e2c8;--hot:#d0604f;--ok:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .chart{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px}
+  .axis{display:flex;margin-left:120px;font-size:9.5px;color:#8a9a98;font-family:Consolas,monospace}
+  .axis span{flex:1;text-align:center}
+  .lane{display:flex;align-items:center;margin:6px 0}
+  .lane .name{width:116px;font-size:10.5px;color:#456863;text-align:right;padding-right:8px;flex-shrink:0}
+  .lane .bar-wrap{flex:1;position:relative;height:32px;background:#f4f8f7;border-radius:5px;border:1px solid #dfe9e6}
+  .bar{position:absolute;top:4px;height:24px;border-radius:4px;font-size:9px;color:#173d37;display:flex;align-items:center;justify-content:center;white-space:nowrap;transition:left .2s,width .2s}
+  .bar.full{background:var(--full)}
+  .bar.incr{background:var(--incr)}
+  .bar.wait{background:var(--wait)}
+  .bar.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .legend{display:flex;gap:14px;font-size:10px;color:#5d716e;margin-top:8px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:10px;border-radius:2px;vertical-align:middle;margin-right:4px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>全量传输与增量追赶重叠的时间轴</h2>
+<div class="sub">绿色=全量快照/记录流，橙色=增量追赶（每步渐短），黄色=共识确认。两条流水线重叠跑。</div>
+<div class="chart">
+  <div class="axis"><span>0</span><span>1/4</span><span>1/2</span><span>3/4</span><span>完成</span></div>
+  <div id="lanes"></div>
+  <div class="legend">
+    <span><i style="background:#8fc9b6"></i>全量传输（快照 tar / 记录批次）</span>
+    <span><i style="background:#e8b3a6"></i>增量追赶（FlushingQueue，逐段缩短）</span>
+    <span><i style="background:#f0e2c8"></i>共识确认与切主</span>
+  </div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" class="primary" id="next">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>为什么快慢不一</b>：全量段随数据量线性增长；增量段取决于传输期间写了多少，越到后面 backlog 越小，最后一段渐短。</div>
+
+<script>
+// 每条 bar: [left%, width%, kind, label]；hot 由当前步决定
+var STEPS=[
+  {title:"① 起点：全量传输启动",body:"源片 proxify 后开始全量搬运。传输期的新写已经进代理队列，但增量追赶还没启动。",
+   sym:"TransferStage::Transferring",hot:0,
+   lanes:[["快照/记录流",[[0,60,"full","全量传输"]]],["增量追赶",[]],["共识确认",[]]]},
+  {title:"② 全量与增量重叠",body:"全量传到一半时，增量追赶并行启动，把已经积压的队列更新补发。两段流水线重叠，缩短整体时间。",
+   sym:"TRANSFER_READ_AHEAD_BATCHES / TRANSFER_PARALLEL_SENDS",hot:1,
+   lanes:[["快照/记录流",[[0,70,"full","全量传输"]]],["增量追赶",[[30,28,"incr","第一批积压"]]],["共识确认",[]]]},
+  {title:"③ 末段渐短",body:"随着全量接近尾声，代理队列里每轮积压越来越少——增量段逐次缩短。大分片迁移的尾部常被这一段主导。",
+   sym:"TransferStage::FlushingQueue",hot:1,
+   lanes:[["快照/记录流",[[0,82,"full","全量传输"]]],["增量追赶",[[40,14,"incr","第二批"],[70,8,"incr","末批"]]],["共识确认",[]]]},
+  {title:"④ 追平后切主",body:"全量结束、增量追平，进入共识确认与切主。目标 Active、源片删除。时间轴上三段依次收口。",
+   sym:"WaitingConsensus → Finalizing",hot:2,
+   lanes:[["快照/记录流",[[0,82,"full","全量传输"]]],["增量追赶",[[40,14,"incr","追赶"],[70,12,"incr","末批"]]],["共识确认",[[86,14,"wait","确认/切主"]]]]}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  document.getElementById("lanes").innerHTML=s.lanes.map(function(lane){
+    var bars=lane[1].map(function(b,i){
+      var hot=(s.hot===["快照/记录流","增量追赶","共识确认"].indexOf(lane[0]))?' hot':'';
+      return '<div class="bar '+b[2]+hot+'" style="left:'+b[0]+'%;width:'+b[1]+'%" title="'+b[3]+'">'+b[3]+'</div>';
+    }).join('');
+    return '<div class="lane"><div class="name">'+lane[0]+'</div><div class="bar-wrap">'+bars+'</div></div>';
+  }).join('');
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

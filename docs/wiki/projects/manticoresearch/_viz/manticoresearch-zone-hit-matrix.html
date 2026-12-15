@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词 × zone 的命中矩阵与三态判定</title>
+<!-- viz: project=manticoresearch feature=zone-field-limit
+     source: src/searchnode.cpp#IsAcceptableHit
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --found:#d8ecdf;--found-line:#4f9d78;--nospan:#f6e6c8;--nospan-line:#b58b3a;
+    --nodoc:#f0d4d0;--nodoc-line:#b06a5c;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .cell rect{stroke-width:1.4}.cell text{font-size:10px;font-family:Consolas,monospace;text-anchor:middle}
+  .head text{font-size:11px;fill:#3c5250;font-weight:700}
+  .hot{stroke:var(--hot)!important;stroke-width:2.8!important}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .ctrl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctrl button:hover{border-color:#bfe4d7;color:var(--hot)}.ctrl button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .ctrl button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .legend{margin-top:10px;font-size:10.5px;color:#8a9a98}.legend span{padding:2px 8px;border-radius:4px;margin-right:8px}
+</style>
+</head>
+<body>
+<h2>词 × zone 命中矩阵：每个格子是一次三态判定</h2>
+<div class="sub">同一词在标题与正文两 zone 的命中互不影响；TermAcceptor_T 逐格判定 FOUND / NO_SPAN / NO_DOCUMENT。</div>
+<svg id="grid" viewBox="0 0 720 330"></svg>
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="legend">
+  <span style="background:#d8ecdf;color:#2c6b4e">FOUND 接受</span>
+  <span style="background:#f6e6c8;color:#8a6a2c">NO_SPAN 跳命中</span>
+  <span style="background:#f0d4d0;color:#8a3a2c">NO_DOCUMENT 换出 zone</span>
+</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("grid"),cur=0;
+var COLS=["数据库","系统","书"],ROWS=["h1 (title)","body"];
+var WORDS=["数据库","系统","书"];
+// 每步聚焦 (row,col)；-1 表示整行/整列
+var STEPS=[
+  {row:-1,col:-1,all:true,title:"矩阵：行是 zone，列是查询词",body:"行是查询里的 zone 列表（下标存在 XQLimitSpec_t::m_dZones），列是查询词。每格表示「这个词在该 zone 有没有落在 span 内」。同一词在不同 zone 的格子彼此独立——一个词在正文命中，不影响它在标题的判定。",sym:"for ( int i=m_iCheckFrom; i<m_dZones.GetLength(); i++ )"},
+  {row:0,col:0,title:"命中位置在 title 的 span 内 → FOUND",body:"数据库一词的位置落在 h1 的 span [2,4] 内，IsInZone 返回 SPH_ZONE_FOUND，IsAcceptableHit 立即返回 true，命中进入打分。",sym:"case SPH_ZONE_FOUND: return true;"},
+  {row:1,col:0,title:"同一词在 body 的 span 外 → NO_SPAN",body:"数据库在正文也有命中，但位置落在 body 的 span 之外，返回 SPH_ZONE_NO_SPAN。它只让这一条命中被跳过，body 这个 zone 仍留在待检列表里。",sym:"case SPH_ZONE_NO_SPAN: break; // 继续下一个 zone"},
+  {row:1,col:2,title:"文档没有该 zone → NO_DOCUMENT，换出待检列表",body:"假设这篇文档没有 body zone（或该 zone 已被判定不存在），返回 SPH_ZONE_NO_DOCUMENT，TermAcceptor_T 把 body 与 m_iCheckFrom 位置交换并前移游标，后续词不再查它。这是三态里唯一会改变待检列表长度的一态。",sym:"Swap ( m_dZones[i], m_dZones[m_iCheckFrom] ); m_iCheckFrom++;"}
+];
+var CELL=[[0,0,1],[2,0,0]]; // 行0:h1, 行1:body；值 0=FOUND,1=NO_SPAN,2=NO_DOCUMENT
+var COLORS=["#d8ecdf","#f6e6c8","#f0d4d0"],STROKES=["#4f9d78","#b58b3a","#b06a5c"],LABELS=["FOUND","NO_SPAN","NO_DOC"];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+  var x0=120,y0=60,cw=120,ch=72,gap=8;
+  COLS.forEach(function(c,i){svg.appendChild(el("text",{x:x0+i*(cw+gap)+cw/2,y:y0-12,"text-anchor":"middle","class":"head"},c));});
+  ROWS.forEach(function(r,ri){
+    svg.appendChild(el("text",{x:x0-12,y:y0+ri*(ch+gap)+ch/2+4,"text-anchor":"end","class":"head"},r));
+    COLS.forEach(function(c,ci){
+      var v=CELL[ri][ci];
+      var isHot=s.all||(s.row===ri&&s.col===ci)||(s.row<0&&s.col===ci)||(s.col<0&&s.row===ri);
+      var g=el("g",{"class":"cell"+(isHot?" hot":"")});
+      g.appendChild(el("rect",{x:x0+ci*(cw+gap),y:y0+ri*(ch+gap),width:cw,height:ch,rx:6,fill:COLORS[v],stroke:STROKES[v]}));
+      g.appendChild(el("text",{x:x0+ci*(cw+gap)+cw/2,y:y0+ri*(ch+gap)+30},LABELS[v]));
+      g.appendChild(el("text",{x:x0+ci*(cw+gap)+cw/2,y:y0+ri*(ch+gap)+50,"class":"head","fill":"#6a7f7c"},"词"+ci+" × zone"+ri));
+      svg.appendChild(g);});
+  });
+  svg.appendChild(el("text",{x:120,y:300,"class":"head","fill":"#6a7f7c"},"同列跨行互不影响；NO_DOCUMENT 是唯一会缩短待检 zone 列表的一态"));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={rows:ROWS,cols:COLS,cell:CELL,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

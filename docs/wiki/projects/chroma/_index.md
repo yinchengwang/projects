@@ -160,6 +160,8 @@ refs:
 
 - **v2 新增**：[`f66-fork-lineage.md`](f66-fork-lineage.md) —— Fork 让新集合共享源集合的不可变段文件而非复制数据，谱系文件记录分叉边，目录与 GC 沿谱系判断引用后才允许硬删
 
+- **v2 新增**：[`f67-indexing-status-feedback.md`](f67-indexing-status-feedback.md) —— 索引状态用 log_position 与侦察上界之差量化已索引/未索引操作数，进度 0 只说明索引落后、查询靠扫描兜底仍可见
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

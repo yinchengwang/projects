@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IndexStatus 此刻的集合状态</title>
+<!-- viz: project=chroma feature=indexing-status-feedback
+     source: rust/frontend/src/impls/service_based_frontend.rs#indexing_status
+     kind: collection-state
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--unindexed:#f8dfd7;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:52px;height:42px;border:1px solid var(--slotline);border-radius:5px;background:var(--slot);
+        display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.unindexed{background:var(--unindexed)}
+  .slot.empty{background:#f8faf9;color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>IndexStatus 此刻的集合状态</h2>
+<div class="sub">日志位点被切成"已合拢"与"待索引"两段；状态接口只是把这两段的界限量给你看。</div>
+<div class="panel">
+  <div class="hd"><b>已合拢日志（num_indexed_ops）</b><span>collection.log_position</span></div>
+  <div class="slots" id="idx"></div>
+  <div class="meter" id="idxMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>待索引日志（num_unindexed_ops）</b><span>scout_logs 上界 − log_position</span></div>
+  <div class="slots" id="unidx"></div>
+  <div class="meter" id="unidxMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">每个槽位是一条日志位点；<b>绿=已合拢进索引，红=还在日志里等扫描</b>。灰槽是超出当前上界的空位。</div>
+<script>
+var STEPS=[
+  {title:"① 空集合：没有日志，进度定义为 1.0",idx:[],unidx:[],cap:8,
+   body:"collection.log_position = 0，scout_logs 侦察结果 0，saturating_sub(1) 后 total_ops = 0。没有待索引工作，进度取 1.0——测试对此有明确断言。",
+   sym:"total_ops == 0 → op_indexing_progress = 1.0",hot:[]},
+  {title:"② 写入 5 条、尚未 compaction：前 5 个位点红了",idx:[],unidx:[1,2,3,4,5],cap:8,
+   body:"总位点变成 5，但 log_position 还是 0，于是 5 个位点全在待索引段。此时 num_indexed_ops=0、num_unindexed_ops=5、进度 0.0。查询靠扫描这 5 条日志仍返回新数据。",
+   sym:"num_unindexed_ops = total_ops.saturating_sub(num_indexed_ops)",hot:[0,1,2,3,4]},
+  {title:"③ compaction 追平到 5：红段转绿",idx:[1,2,3,4,5],unidx:[],cap:8,
+   body:"log_position 推进到 5，位点从待索引段移到已合拢段，num_unindexed_ops=0、进度回到 1.0。状态是每次现算的快照，不做订阅。",
+   sym:"op_indexing_progress = num_indexed_ops as f32 / total_ops as f32",hot:[0,1,2,3,4]}
+];
+var cur=0;
+function strip(el,items,cap,cls,hot){var h="";for(var i=0;i<cap;i++){var id=items[i];h+='<div class="slot '+(id?cls:"empty")+(hot&&hot.indexOf(i)>=0?" hot":"")+'"><span class="id">'+(id?id:"·")+"</span><span>"+(id?"位点":"—")+"</span></div>";}el.innerHTML=h;}
+function render(){var s=STEPS[cur];strip(document.getElementById("idx"),s.idx,s.cap,"used",[]);strip(document.getElementById("unidx"),s.unidx,s.cap,"unindexed",s.hot);
+  document.getElementById("idxMeter").textContent="num_indexed_ops = "+s.idx.length;
+  document.getElementById("unidxMeter").textContent="num_unindexed_ops = "+s.unidx.length+" · total_ops = "+(s.idx.length+s.unidx.length);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+(s.sym?'<div class="sym">'+s.sym+"</div>":"");
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

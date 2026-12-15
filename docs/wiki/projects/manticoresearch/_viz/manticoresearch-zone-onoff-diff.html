@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>同一查询在 zone 开关前后的结果变化</title>
+<!-- viz: project=manticoresearch feature=zone-field-limit
+     source: src/sphinxquery/sphinxquery.cpp#SetZoneSpec
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --left:#eef4f2;--left-line:#a8c4be;--right:#e2f0ea;--right-line:#4f9d78;
+    --keep:#d8ecdf;--drop:#f0d4d0;--drop-line:#b06a5c;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .col rect{fill:var(--left);stroke:var(--left-line);stroke-width:1.4}
+  .col.after rect{fill:var(--right);stroke:var(--right-line);stroke-width:1.4}
+  .coltext{font-size:11px;fill:#173d37}
+  .tag{font-size:10.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .row rect{fill:#fff;stroke-width:1.4}.row.drop rect{fill:var(--drop);stroke:var(--drop-line)}
+  .row.keep rect{fill:var(--keep);stroke:#4f9d78}
+  .row text{font-size:10.5px;fill:#27423f}
+  .hot{stroke:var(--hot)!important;stroke-width:2.8!important}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .ctrl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctrl button:hover{border-color:#bfe4d7;color:var(--hot)}.ctrl button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .ctrl button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>zone 开关前后：不是重排，而是过滤</h2>
+<div class="sub">打开 ZONE:(h1) 后，正文命中的文档被 IsAcceptableHit 丢弃；留下来的文档顺序不变。想让标题「更靠前」请用字段权重。</div>
+<svg id="diff" viewBox="0 0 720 350"></svg>
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>绿色</b>=保留，<b>红色</b>=被过滤掉。示例查询词 <code>database</code>；标题命中与正文命中是同一批命中流里的两条记录。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("diff"),cur=0;
+var COLS=[
+  {x:24,title:"关闭 zone（只搜词）",after:false,rows:[
+    {t:"Doc A",d:"命中在 title span 内",state:"keep"},
+    {t:"Doc B",d:"命中在 body span 外",state:"keep"},
+    {t:"Doc C",d:"命中在 body span 内",state:"keep"}]},
+  {x:372,title:"打开 ZONE:(h1)",after:true,rows:[
+    {t:"Doc A",d:"title span → FOUND",state:"keep"},
+    {t:"Doc B",d:"body 外 → NO_SPAN",state:"drop"},
+    {t:"Doc C",d:"body 内 → NO_SPAN(h1)",state:"drop"}]}
+];
+var STEPS=[
+  {focus:-1,title:"左右两列：同一批命中，两套判定",body:"左列关闭 zone，所有命中原样进入打分；右列打开 ZONE:(h1)，每个命中先经过 IsAcceptableHit 的 zone 判定。两列共有三类文档：标题命中、正文 span 外命中、正文 span 内命中。",sym:"TermAcceptor_T<TERM_POS_ZONES>::IsAcceptableHit"},
+  {focus:0,title:"标题命中：FOUND，保留",body:"Doc A 的命中位置落在 h1 的 span 内，IsInZone 返回 SPH_ZONE_FOUND，命中被接受。它在左右两列都存在，排名位置不变——zone 没给它加权。",sym:"case SPH_ZONE_FOUND: return true;"},
+  {focus:1,title:"正文 span 外命中：NO_SPAN，被过滤",body:"Doc B 的命中在正文且位置不在任何 h1 span 内，返回 SPH_ZONE_NO_SPAN，IsAcceptableHit 返回 false。它从结果集里消失，而不是排到后面。",sym:"SphZoneHit_e::SPH_ZONE_NO_SPAN"},
+  {focus:2,title:"「标题更重要」要靠字段权重",body:"Doc C 命中在正文 span 内，但查询限定的是 h1，所以对 h1 而言仍是 NO_SPAN，同样被过滤。要让它保留并排到 Doc A 之后，应使用字段权重（m_dFieldWeights），而不是 zone。",sym:"CSphQuery::m_dFieldWeights // 与 XQLimitSpec_t::m_dZones 分离"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+  COLS.forEach(function(col,ci){
+    svg.appendChild(el("text",{x:col.x+8,y:24,"class":"tag","fill":"#2d5b52"},col.title));
+    var bx=col.x,by=40,bw=324,bh=280;
+    svg.appendChild(el("rect",{x:bx,y:by,width:bw,height:bh,rx:8,fill:col.after?"#e2f0ea":"#eef4f2",stroke:col.after?"#4f9d78":"#a8c4be","stroke-width":1.4}));
+    col.rows.forEach(function(r,ri){
+      var ry=by+16+ri*82,isHot=s.focus===ri;
+      var g=el("g",{"class":"row "+r.state+(isHot?" hot":"")});
+      g.appendChild(el("rect",{x:bx+14,y:ry,width:bw-28,height:68,rx:5,stroke:r.state==="drop"?"#b06a5c":"#4f9d78"}));
+      g.appendChild(el("text",{x:bx+24,y:ry+24,"class":"coltext","font-weight":"700"},r.t));
+      g.appendChild(el("text",{x:bx+24,y:ry+46,"class":"tag"},r.d));
+      g.appendChild(el("text",{x:bx+bw-24,y:ry+24,"text-anchor":"end","class":"tag","fill":r.state==="drop"?"#8a3a2c":"#2c6b4e"},r.state==="drop"?"过滤":"保留"));
+      svg.appendChild(g);});
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={cols:COLS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
