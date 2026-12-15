@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>恢复末段 flush 的步骤</title>
+<!-- viz: project=opensearch feature=recovery-post-flush
+     source: server/src/main/java/org/opensearch/index/translog/InternalTranslogManager.java#recoverFromTranslogInternal
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.node rect{fill:var(--paper);stroke:#b8ccc6;stroke-width:1.4}.node.hot rect{fill:#fbe9e4;stroke:var(--hot);stroke-width:2.2}
+.node.done rect{fill:#e3f1ea;stroke:var(--acc)}.node text{font-size:10.5px;fill:#173d37}.node.hot text{font-weight:700;fill:#8f3a28}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>恢复末段 flush 的步骤推进</h2>
+<div class="sub">从快照重放到清标志、触发回调、flush 固化、回收旧日志，逐步点亮。</div>
+<svg id="g" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">关键点：清标志必须在回调之前——flush 的 ensureCanFlush 见到标志为 true 会拒绝提交。</div>
+<script>
+var NODES=[
+ {id:"begin",t:"onBeginTranslogRecovery",s:"通知监听器",x:18,y:20,w:200,h:48},
+ {id:"snap",t:"newSnapshot + run",s:"重放区间操作",x:260,y:20,w:200,h:48},
+ {id:"clear",t:"pending=false",s:"放行提交",x:502,y:20,w:200,h:48},
+ {id:"cb",t:"onAfterTranslogRecovery",s:"回调触发",x:502,y:130,w:200,h:48},
+ {id:"flush",t:"flush(false,true)",s:"轮转+提交",x:260,y:130,w:200,h:48},
+ {id:"trim",t:"trimUnreferenced",s:"删旧 translog",x:18,y:130,w:200,h:48}
+];
+var EDGES=[
+ {a:"begin",b:"snap"},{a:"snap",b:"clear"},{a:"clear",b:"cb"},{a:"cb",b:"flush"},{a:"flush",b:"trim"}
+];
+var STEPS=[
+ {node:"begin",title:"通知恢复开始",body:"recoverFromTranslog 先调 onBeginTranslogRecovery，再拿读锁、确认引擎未关闭且 pendingTranslogRecovery 为 true——保证恢复只跑一次。",sym:"onBeginTranslogRecovery() → readLock.acquire()"},
+ {node:"snap",title:"按 checkpoint 区间重放",body:"localCheckpoint < recoverUpToSeqNo 时开快照 [local+1, upTo]，交给 TranslogRecoveryRunner 逐条重放；区间为空则 opsRecovered=0，但后续一步不少。",sym:"newSnapshot(localCheckpoint+1, recoverUpToSeqNo)"},
+ {node:"clear",title:"清标志：放行提交",body:"重放成功后 assert 标志仍为 true，随即 set(false)，注释写明 we are good - now we can commit。这是 flush 能通过 ensureCanFlush 的前提。",sym:"pendingTranslogRecovery.set(false)"},
+ {node:"cb",title:"触发恢复后回调",body:"调 onAfterTranslogRecovery。CompositeTranslogEventListener 逐个通知监听器，某个抛异常只记 warn 并收进列表，不短路后续监听器。",sym:"translogEventListener.onAfterTranslogRecovery()"},
+ {node:"flush",title:"回调里的 flush",body:"InternalEngine 的内部监听器实现为 flush(false,true)：drain 在途批次后走普通提交路径——ensureCanFlush、轮转 generation、commitIndexWriter 固化重放结果。",sym:"flush(false, true) → commitIndexWriter(...)"},
+ {node:"trim",title:"回收旧日志",body:"flush 内部 trimUnreferencedReaders 释放 reader，回调再 trimUnreferencedTranslogFiles 按删除策略删文件。提交点指向新世代，旧 translog 被收敛。",sym:"trimUnreferencedTranslogFiles()"}
+];
+var svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0,ORDER=["begin","snap","clear","cb","flush","trim"];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+ if(Math.abs(dx)>=Math.abs(dy)){var x1=dx>=0?a.x+a.w:a.x,x2=dx>=0?b.x:b.x+b.w;return"M"+x1+","+(a.y+a.h/2)+" L"+x2+","+(b.y+b.h/2)}
+ return"M"+(a.x+a.w/2)+","+(dy>=0?a.y+a.h:a.y)+" L"+(b.x+b.w/2)+","+(dy>=0?b.y:b.y+b.h)}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var ci=ORDER.indexOf(STEPS[cur].node);
+ EDGES.forEach(function(e,i){svg.appendChild(el("path",{d:geom(byId(e.a),byId(e.b)),"class":"edge"+(i<ci?" hot":"")}))});
+ NODES.forEach(function(n,i){var cls="node"+(i===ci?" hot":i<ci?" done":"");
+  svg.appendChild(el("g",{"class":cls}));var g=svg.lastChild;
+  g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:7}));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+19,"text-anchor":"middle"},n.t));
+  g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+36,"text-anchor":"middle","font-size":"9","fill":"#5d716e"},n.s))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入线程与 flush 线程的锁持有时间轴</title>
+<!-- viz: project=opensearch feature=flush-lock-concurrency
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#flush
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.bar{fill:#9fc7b8;stroke:var(--acc);stroke-width:1}.bar.hot{fill:#f0b6a8;stroke:var(--hot)}.bar.blue{fill:#adc6ea;stroke:var(--blue)}.bar.dim{opacity:.28}
+.rowlab{font-size:10.5px;fill:#2c4a44}.tick{stroke:var(--line);stroke-width:1}.axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>写入线程与 flush 线程的锁持有时间轴</h2>
+<div class="sub">绿条 = readLock（共享）；蓝条 = flushLock（互斥提交）；红条 = 在途批次窗口。拖动步骤看两把锁如何交错。</div>
+<svg id="g" viewBox="0 0 720 300"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">读锁与读锁共存、读锁与 flushLock 嵌套；真正独占的写锁只留给 close / flushAndClose，不在这条写入热路径上。</div>
+<script>
+var ROWS=[
+ {label:"读锁 index",bars:[{s:0.5,e:2.2,c:"g"},{s:2.6,e:6.8,c:"g"}]},
+ {label:"读锁 flush",bars:[{s:1.2,e:6.5,c:"g"}]},
+ {label:"flushLock",bars:[{s:2.0,e:5.8,c:"blue"}]},
+ {label:"在途批次",bars:[{s:2.7,e:3.6,c:"hot"}]}
+];
+var STEPS=[
+ {title:"写入拿读锁",body:"写入线程 A 调 index，先 readLock.acquire()。读锁是共享的，多个写入与 flush 可以同时持有，它只挡住 close 这类持写锁的生命周期操作。",sym:"try (ReleasableLock lock = readLock.acquire())",focus:0},
+ {title:"flush 拿读锁并抢 flushLock",body:"flush 也拿 readLock，随后 flushLock.tryLock()。flushLock 与 rwl 无关，只保证一个 flush 提交：抢不到时按 waitIfOngoing 决定返回还是阻塞。",sym:"flushLock.tryLock() == false → return / lock()",focus:2},
+ {title:"在途批次窗口",body:"A 已把文档加进 Lucene、translog 追加尚未落定，批次进 activeBatches。这是最危险的窗口：若此刻提交点落盘，文档既不在提交点也不在日志。",sym:"activeBatches.add(batch) · activeBatch ThreadLocal",focus:3},
+ {title:"提交前 drain 关窗",body:"flush 调 flushActiveTranslogBatches()，遍历在途批次逐个 batch.flush()。窗口关闭后，所有已进 Lucene 的操作都在日志里，提交点才安全。",sym:"flushActiveTranslogBatches() → batch.flush()",focus:3},
+ {title:"提交并 finally 解锁",body:"轮转 translog、写提交点、清版本表；结束时 finally 里 flushLock.unlock()，读锁随 try-with-resources 释放。锁交接给下一个等待者。",sym:"commitIndexWriter(...) → finally flushLock.unlock()",focus:2}
+];
+var X0=110,Y0=35,W=560,RH=56,MAXT=8,svg=document.getElementById("g"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function X(t){return X0+t/MAXT*W}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ for(var t=0;t<=MAXT;t++){svg.appendChild(el("line",{x1:X(t),y1:Y0-6,x2:X(t),y2:Y0+ROWS.length*RH,"class":"tick"}));svg.appendChild(el("text",{x:X(t),y:Y0-12,"class":"axis-lab","text-anchor":"middle"},"T"+t))}
+ ROWS.forEach(function(r,ri){var y=Y0+ri*RH;svg.appendChild(el("text",{x:10,y:y+21,"class":"rowlab"},r.label));
+  r.bars.forEach(function(b){var dim=(ri!==s.focus);svg.appendChild(el("rect",{x:X(b.s),y:y+5,width:Math.max(5,X(b.e)-X(b.s)),height:28,rx:4,"class":"bar "+(b.c==="hot"?"hot":b.c==="blue"?"blue":"")+(dim?" dim":"")}))})});
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>锁竞争时的等待分支</title>
+<!-- viz: project=opensearch feature=flush-lock-concurrency
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#flush
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}.box.ok{fill:#e3f1ea;stroke:var(--acc);stroke-width:2}.box.dim{opacity:.4}
+.dec{fill:#fdf3e7;stroke:#d9b98a;stroke-width:1.3}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.s{font-size:8.5px;fill:#5d716e}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}.edge.blue{stroke:var(--blue);stroke-width:2}
+.tag{font-size:9px;fill:#7b8f8b}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>锁竞争时的等待分支</h2>
+<div class="sub">flushLock.tryLock() 失败后，waitIfOngoing 决定「立刻放弃」还是「阻塞等到前一次提交完成」。</div>
+<svg id="s" viewBox="0 0 720 360"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">周期性 flush 走 <b>return</b> 分支（不排队，避免堆积），恢复后 flush 与强制 flush 走 <b>lock()</b> 分支（等到底）。</div>
+<script>
+var NODES=[
+ {id:"entry",t:"flush(force, waitIfOngoing)",s:"readLock.acquire() 之后",x:250,y:14,w:220,h:40},
+ {id:"trylock",t:"flushLock.tryLock()",s:"抢独占提交锁",x:250,y:82,w:220,h:42,dec:true},
+ {id:"waitdec",t:"waitIfOngoing ?",s:"调用方是否愿意等",x:250,y:152,w:220,h:42,dec:true},
+ {id:"ret",t:"return（放弃这次 flush）",s:"periodic: flush(false,false)",x:20,y:222,w:210,h:46,hot:true},
+ {id:"block",t:"flushLock.lock() 阻塞",s:"等待前次 flush 释放",x:265,y:222,w:190,h:46,blue:true},
+ {id:"failarg",t:"IllegalArgumentException",s:"force && !wait → 拒绝",x:500,y:222,w:200,h:46,hot:true},
+ {id:"drain",t:"drain + 提交",s:"判据成立才写提交点",x:265,y:294,w:190,h:44,ok:true}
+];
+var EDGES=[
+ {a:"entry",b:"trylock",d:""},
+ {a:"trylock",b:"waitdec",d:"失败",hot:true},
+ {a:"trylock",b:"drain",d:"成功"},
+ {a:"waitdec",b:"ret",d:"false",hot:true},
+ {a:"waitdec",b:"block",d:"true",blue:true},
+ {a:"block",b:"drain",d:"拿到锁"},
+ {a:"entry",b:"failarg",d:"force 且 !wait"}
+];
+var STEPS=[
+ {node:"trylock",title:"tryLock 抢锁",body:"先拿引擎读锁，再用 flushLock.tryLock() 抢提交互斥锁。成功记 acquired immediately；失败进入等待判定。",sym:"if (flushLock.tryLock() == false) { ... }",edge:1},
+ {node:"ret",title:"不等待：直接返回",body:"waitIfOngoing=false 时返回，这次 flush 作废。Engine.flush() 固定传 false，periodic flush 遇到在途提交就跳过，防止 flush 排队堆积拖高尾延迟。",sym:"if (waitIfOngoing == false) return;",edge:4},
+ {node:"block",title:"等待：阻塞拿锁",body:"waitIfOngoing=true 时记 waiting for in-flight flush to finish，调 flushLock.lock() 阻塞；前一次提交在 finally 解锁后，本线程被唤醒继续。",sym:"flushLock.lock(); // acquired after blocking",edge:5},
+ {node:"drain",title:"拿到锁后照常提交",body:"无论立即抢到还是阻塞等到，后续路径一致：drain 在途批次、跑四项提交判据、需要时提交并 finally 解锁。",sym:"flushActiveTranslogBatches() → commitIndexWriter(...)",edge:6}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+ if(Math.abs(dx)>=Math.abs(dy)){var x1=dx>=0?a.x+a.w:a.x,x2=dx>=0?b.x:b.x+b.w;return"M"+x1+","+(a.y+a.h/2)+" L"+x2+","+(b.y+b.h/2)}
+ return"M"+(a.x+a.w/2)+","+(dy>=0?a.y+a.h:a.y)+" L"+(b.x+b.w/2)+","+(dy>=0?b.y:b.y+b.h)}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ EDGES.forEach(function(e,i){var a=byId(e.a),b=byId(e.b);svg.appendChild(el("path",{d:geom(a,b),"class":"edge"+(e.hot?" hot":"")+(e.blue?" blue":"")+(i===STEPS[cur].edge?" hot":"")}))});
+ NODES.forEach(function(n){var active=n.id===STEPS[cur].node,cls="box"+(n.ok?" ok":"")+(n.hot?" hot":"")+(n.blue?" blue":"")+(n.dec?" dec":"")+(active?" hot":"");
+  svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5,"class":cls}));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+17,"class":"lab","text-anchor":"middle"},n.t));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+33,"class":"lab s","text-anchor":"middle"},n.s))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

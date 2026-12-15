@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 前后 translog 范围的变化</title>
+<!-- viz: project=opensearch feature=recovery-post-flush
+     source: server/src/main/java/org/opensearch/index/translog/InternalTranslogManager.java#trimUnreferencedTranslogFiles
+     kind: state-diff
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.seg{stroke-width:1}.seg.old{fill:#f0b6a8;stroke:var(--hot)}.seg.new{fill:#adc6ea;stroke:var(--blue)}.seg.keep{fill:#9fc7b8;stroke:var(--acc)}.seg.ghost{fill:#eef1f0;stroke:#c9d2d0;stroke-dasharray:3 3}
+.lab{font-size:10.5px;fill:#2c4a44}.cap{font-size:11px;fill:#173d37;font-weight:600}.tick{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>flush 前后 translog 范围的变化</h2>
+<div class="sub">红 = 旧世代 G7（恢复时读取）；蓝 = 新世代 G8；绿 = 提交点保留区间。切换步骤看提交点与删除策略如何收缩保留范围。</div>
+<svg id="g" viewBox="0 0 720 340"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">不变式：提交点指向哪个 generation，删除策略就保留从那个 generation 起的日志。flush 前移提交点，才让旧文件可回收。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+var STEPS=[
+ {row0:[{x:40,w:140,c:"old"},{x:180,w:140,c:"old"},{x:320,w:140,c:"new"}],cp:180,title:"恢复前：提交点在 G7",body:"提交点指向旧代 G7，translog 保留从 G7 起的全部文件；重放只读 [localCheckpoint+1, globalCheckpoint] 这段。此时任何提交都被 pendingTranslogRecovery 闸门挡住。",sym:"pendingTranslogRecovery=true · 提交点 gen G7"},
+ {row0:[{x:40,w:140,c:"old"},{x:180,w:140,c:"old"},{x:320,w:140,c:"new"}],cp:180,title:"重放完成，仍在 G7",body:"400 条操作已重放进内存与未提交段，但提交点没动、旧日志仍在。若此刻崩溃，下次恢复要从同一个 checkpoint 重放一遍——进度还没被显式固化。",sym:"opsRecovered=400 · 提交点仍 gen G7"},
+ {row0:[{x:40,w:140,c:"old"},{x:180,w:140,c:"old"},{x:320,w:140,c:"new"}],cp:460,title:"flush：提交点前移到 G8",body:"回调里的 flush(false,true) 轮转一代并写新提交点，userData 里的 translogUUID 与 generation 都更新到 G8。重放结果由此固化成可恢复的锚点。",sym:"rollTranslogGeneration() → commitIndexWriter(...)"},
+ {row0:[{x:40,w:140,c:"ghost"},{x:180,w:140,c:"ghost"},{x:320,w:140,c:"new"}],cp:460,title:"回收：只剩 G8 及之后",body:"trimUnreferencedReaders 释放旧 reader，trimUnreferencedTranslogFiles 按删除策略删掉不再被任何提交点引用的 G7 文件。下次恢复从 G8 的 checkpoint 起步，不再重放那 400 条。",sym:"trimUnreferencedTranslogFiles() 删除旧世代"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+ svg.appendChild(el("text",{x:20,y:30,"class":"cap"},"translog 文件（时间 →）"));
+ s.row0.forEach(function(b,i){svg.appendChild(el("rect",{x:b.x,y:48,width:b.w,height:46,rx:5,"class":"seg "+b.c}));
+  svg.appendChild(el("text",{x:b.x+b.w/2,y:76,"class":"tick","text-anchor":"middle"},i===2?"G8":"G7"))});
+ svg.appendChild(el("text",{x:20,y:140,"class":"cap"},"提交点 userData"));
+ svg.appendChild(el("rect",{x:s.cp-30,y:158,width:60,height:34,rx:17,"class":"seg keep"}));
+ svg.appendChild(el("text",{x:s.cp,y:179,"class":"tick","text-anchor":"middle"},"gen"));
+ svg.appendChild(el("line",{x1:s.cp,y1:94,x2:s.cp,y2:158,stroke:"#176b55","stroke-width":1.5,"stroke-dasharray":"4 3"}));
+ svg.appendChild(el("text",{x:20,y:236,"class":"cap"},"下次恢复起点"));
+ svg.appendChild(el("rect",{x:s.cp-30,y:254,width:150,height:34,rx:6,"class":"seg "+(cur>=2?"new":"old")}));
+ svg.appendChild(el("text",{x:s.cp+45,y:275,"class":"tick","text-anchor":"middle"},cur>=2?"从 G8 checkpoint 重放":"从 G7 checkpoint 重放"));
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

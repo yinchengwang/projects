@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>flush 失败的恢复路径</title>
+<!-- viz: project=opensearch feature=recovery-post-flush
+     source: server/src/main/java/org/opensearch/index/translog/listener/CompositeTranslogEventListener.java#onAfterTranslogRecovery
+     kind: flow-chart
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+svg{display:block;width:100%;height:auto}
+.box{fill:var(--paper);stroke:var(--line);stroke-width:1.3}.box.hot{fill:#fbe9e4;stroke:var(--hot);stroke-width:2}.box.ok{fill:#e3f1ea;stroke:var(--acc);stroke-width:2}.box.dim{opacity:.4}
+.dec{fill:#fdf3e7;stroke:#d9b98a;stroke-width:1.3}
+.lab{font-size:10.5px;fill:#2c4a44}.lab.s{font-size:8.5px;fill:#5d716e}
+.edge{stroke:#8aa8a2;stroke-width:1.3;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2}
+.controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:var(--acc);border-color:var(--acc);color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--acc);font-size:13px}
+.explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>flush 失败的恢复路径</h2>
+<div class="sub">恢复末段 flush 失败时，标志回滚、监听器链传播、引擎判失败三条路径如何收束。</div>
+<svg id="s" viewBox="0 0 720 380"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button>
+<button type="button" id="next" class="primary">下一步</button>
+<button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">失败不是「返回错误但分片照常服务」——而是 pending 标志重置 + failEngine，分片进入失败状态。</div>
+<script>
+var NODES=[
+ {id:"flush",t:"回调内 flush(false,true)",s:"提交重放结果",x:250,y:14,w:220,h:42},
+ {id:"fail",t:"FlushFailedEngineException",s:"提交 IO 失败",x:250,y:82,w:220,h:42,hot:true},
+ {id:"chain",t:"Composite 收集异常",s:"不短路，继续后续监听器",x:250,y:150,w:220,h:42,dec:true},
+ {id:"wrap",t:"TranslogException 抛出",s:"聚合原始异常",x:250,y:218,w:220,h:42,hot:true},
+ {id:"reset",t:"pending 重新置 true",s:"禁止后续提交",x:20,y:292,w:200,h:46,hot:true},
+ {id:"acc",t:"failOnTragicEvent",s:"AlreadyClosedException",x:260,y:292,w:200,h:46,hot:true},
+ {id:"engine",t:"failEngine → 分片失败",s:"其他异常",x:500,y:292,w:200,h:46,hot:true}
+];
+var EDGES=[
+ {a:"flush",b:"fail"},{a:"fail",b:"chain"},{a:"chain",b:"wrap"},
+ {a:"wrap",b:"reset"},{a:"wrap",b:"acc"},{a:"wrap",b:"engine"}
+];
+var STEPS=[
+ {node:"fail",title:"flush 提交失败",body:"回调里 flush(false,true) 的提交阶段抛出 IOException，被包成 FlushFailedEngineException；引擎的 maybeFailEngine(\"flush\") 先做一次判定。",sym:"catch (Exception e) → new FlushFailedEngineException(shardId,e)",edge:1},
+ {node:"chain",title:"监听器链不短路",body:"CompositeTranslogEventListener 逐个调用 listener，某个抛异常只记 warn 并收进 exceptionList，其余监听器仍收到 onAfterTranslogRecovery 通知。",sym:"for (listener : listeners) { try { ... } catch (ex) { add(ex) } }",edge:2},
+ {node:"wrap",title:"异常聚合后抛出",body:"maybeThrowTranslogExceptionAndSuppress 用 ExceptionsHelper.useOrSuppress 把所有异常链成一条 TranslogException(Error while executing translog event listener, main) 抛出。原始 FlushFailedEngineException 退到 cause 链。",sym:"new TranslogException(shardId, \"Error while executing translog event listener\", main)",edge:3},
+ {node:"reset",title:"回滚标志并判失败",body:"异常回到 recoverFromTranslog 外层 catch：pendingTranslogRecovery 重新置 true（禁止后续提交），onFailure 分派——AlreadyClosedException 走 failOnTragicEvent，其余走 failEngine。分片进入失败状态。",sym:"pendingTranslogRecovery.set(true); onFailure(...)",edge:4}
+];
+var svg=document.getElementById("s"),NS="http://www.w3.org/2000/svg";
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null}
+function geom(a,b){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2);
+ if(Math.abs(dx)>=Math.abs(dy)){var x1=dx>=0?a.x+a.w:a.x,x2=dx>=0?b.x:b.x+b.w;return"M"+x1+","+(a.y+a.h/2)+" L"+x2+","+(b.y+b.h/2)}
+ return"M"+(a.x+a.w/2)+","+(dy>=0?a.y+a.h:a.y)+" L"+(b.x+b.w/2)+","+(dy>=0?b.y:b.y+b.h)}
+var cur=0;
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ EDGES.forEach(function(e,i){svg.appendChild(el("path",{d:geom(byId(e.a),byId(e.b)),"class":"edge"+(i===STEPS[cur].edge?" hot":"")}))});
+ NODES.forEach(function(n){var active=n.id===STEPS[cur].node,cls="box"+(n.hot?" hot":"")+(n.ok?" ok":"")+(n.dec?" dec":"")+(active?" hot":"");
+  svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:5,"class":cls}));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+17,"class":"lab","text-anchor":"middle"},n.t));
+  svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+33,"class":"lab s","text-anchor":"middle"},n.s))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={nodes:NODES,edges:EDGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

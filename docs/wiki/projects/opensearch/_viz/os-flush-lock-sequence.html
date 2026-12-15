@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>获取 flush 锁的时序细节</title>
+<!-- viz: project=opensearch feature=flush-lock-concurrency
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#flush
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f;--blue:#3b6fb5}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.lab{font-size:10.5px;fill:#2c4a44}.life{stroke:#c7d4d2;stroke-width:1;stroke-dasharray:4 4}
+.msg{stroke:var(--acc);stroke-width:1.4;fill:none}.msg.hot{stroke:var(--hot)}.msg.blue{stroke:var(--blue)}
+.msg.dim{opacity:.22}.arrow{fill:var(--acc)}.arrow.hot{fill:var(--hot)}.arrow.blue{fill:var(--blue)}
+.tx{font-size:9.5px;fill:#3c5250}.tx.hot{fill:#a04634}.tx.blue{fill:#2d5a97}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:76px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>获取 flush 锁的时序细节</h2>
+<div class="sub">三个参与者：写入线程、flush-1（持锁者）、flush-2（等待者）。逐步查看 readLock 与 flushLock 的获取顺序。</div>
+<svg id="g" viewBox="0 0 720 330"></svg>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">要点：读锁先于 flushLock；flushLock 失败后的行为完全由 waitIfOngoing 决定；提交写在 flushLock 临界区内。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+var ACTORS=[{x:90,n:"写入线程"},{x:310,n:"flush-1"},{x:545,n:"flush-2"}];
+var MSGS=[
+ {from:0,to:0,y:52,c:"",t:"readLock.acquire()"},
+ {from:1,to:1,y:88,c:"blue",t:"readLock.acquire()"},
+ {from:1,to:1,y:124,c:"blue",t:"flushLock.tryLock() → 成功"},
+ {from:0,to:1,y:160,c:"hot",t:"activeBatches → batch.flush()"},
+ {from:2,to:2,y:196,c:"hot",t:"tryLock() 失败 → waitIfOngoing"},
+ {from:2,to:2,y:232,c:"blue",t:"flushLock.lock() 阻塞等待"},
+ {from:1,to:1,y:268,c:"",t:"commitIndexWriter → finally unlock"},
+ {from:2,to:2,y:304,c:"blue",t:"拿到锁 → drain → 空 flush 返回"}
+];
+var STEPS=[
+ {title:"写入线程拿读锁",body:"写入线程以 try-with-resources 拿 readLock，reader 与 flush 共享这一层保护；它挡的只是 close/flushAndClose 那类写锁操作。",sym:"readLock.acquire() → Releasable",focus:[0]},
+ {title:"flush-1 拿读锁并抢独占锁",body:"periodic flush 进来先拿 readLock，再 flushLock.tryLock()。flushLock 只保护提交互斥，与 rwl 是两把独立的锁。",sym:"flushLock.tryLock() == true → \"acquired immediately\"",focus:[1,2]},
+ {title:"提交前 drain 在途批次",body:"flush-1 遍历 activeBatches，对每个 TranslogBatchScope 调 batch.flush()，把「Lucene 已加、日志未记」的窗口关掉，然后才允许提交。",sym:"flushActiveTranslogBatches()",focus:[3]},
+ {title:"flush-2 抢锁失败分支",body:"第二个 flush 到来，flushLock.tryLock() 失败。若 waitIfOngoing=false 就 return（periodic 路径）；若为 true，则 flushLock.lock() 阻塞等到前者释放。",sym:"if (flushLock.tryLock() == false) { if (!wait) return; lock(); }",focus:[4,5]},
+ {title:"提交、解锁、交接",body:"flush-1 在 finally 里 flushLock.unlock()，读锁随作用域释放；flush-2 被唤醒拿到锁，drain 后四项判据全不成立，做一次空 flush 返回。",sym:"finally { flushLock.unlock(); }",focus:[6,7]}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+ ACTORS.forEach(function(a){svg.appendChild(el("line",{x1:a.x,y1:30,x2:a.x,y2:320,"class":"life"}));svg.appendChild(el("text",{x:a.x,y:18,"class":"lab","text-anchor":"middle"},a.n))});
+ MSGS.forEach(function(m,i){dim=STEPS[cur].focus.indexOf(i)<0;var x1=ACTORS[m.from].x,x2=ACTORS[m.to].x;
+  if(x1===x2){svg.appendChild(el("rect",{x:x1-3,y:m.y-13,width:6,height:26,rx:3,"class":"arrow "+m.c+(dim?" dim":"")}));}
+  else{svg.appendChild(el("line",{x1:x1,x2:x2,y1:m.y,y2:m.y,"class":"msg "+m.c+(dim?" dim":"")}));
+   var dir=x2>x1?1:-1;svg.appendChild(el("polygon",{points:(x2)+","+m.y+" "+(x2-8*dir)+","+(m.y-4)+" "+(x2-8*dir)+","+(m.y+4),"class":"arrow "+m.c+(dim?" dim":"")}));}
+  svg.appendChild(el("text",{x:(x1+x2)/2,y:m.y-6,"class":"tx "+m.c+(dim?" dim":""),"text-anchor":"middle"},m.t))});
+ var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={actors:ACTORS,msgs:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
