@@ -153,7 +153,7 @@ refs:
 
 ### 第七步：下发到内容节点
 
-`ProtobufSerialization.mergeToSearchRequestFromRanking` 把 profile 名与各属性写进请求：`builder.setRankProfile(ranking.getProfile())`，`ranking.getQueryCache()`  control 特征缓存，`ranking.getSorting() != null` 时 `mergeToSearchRequestFromSorting`，`ranking.getLocation()` 写地理位置，特征表经 `MapConverter` 写进 `featureMap`，`mergeRankProperties` 把属性表写进 `rankProperties` 与 `tensorRankProperties`。`StreamingVisitor` 则走另一条路：`params.setLibraryParameter("rankprofile", query.getRanking().getProfile())`。
+`ProtobufSerialization.mergeToSearchRequestFromRanking` 把 profile 名与各属性写进请求：`builder.setRankProfile(ranking.getProfile())`，`ranking.getQueryCache()`  control 特征缓存，`ranking.getSorting() != null` 时 `mergeToSearchRequestFromSorting`，`ranking.getLocation()` 写地理位置，特征表经 `MapConverter` 写进 `featureMap`，`mergeRankProperties` 把属性表写进 `rankProperties` 与张量属性字段（`addTensorRankProperties`）。`StreamingVisitor` 则走另一条路：`params.setLibraryParameter("rankprofile", query.getRanking().getProfile())`。
 
 下发之后，容器侧的工作就结束了。内容节点拿 profile 名找到自己的 `RankSetup`——这份 setup 是应用包部署时由 config-model 编译好、随配置分发下来的，查询期不再编译表达式。
 
@@ -165,7 +165,7 @@ refs:
 
 ### 五套程序的分工与 setup 顺序
 
-`MatchTools` 提供 `setup_first_phase`、`setup_first_phase_and_sort`、`setup_second_phase`、`setup_match_program`、`setup_summary` / `setup_dump` 等入口，各自调 `_rankSetup.create_xxx_program()` 建程序再 `setup()` 装配。`setup_first_phase_and_sort` 最复杂：先建 sort program 并记下 `_sort_seeds`（排序特征的种子索引），再由 `HandleRecorder` 记录这次 setup 注册了哪些 handle——这决定解包阶段要不要 unpack 额外字段。若 `match_with_ranking` 为真，才额外建首相位程序。这套"先记 handle、再建程序、最后 tag match data"的顺序，保证了只有真正被排序/打分引用的字段才被解包，没被引用的不浪费 IO。
+`MatchTools` 提供 `setup_first_phase`、`setup_first_phase_and_sort`、`setup_second_phase`、`setup_match_features`、`setup_summary` / `setup_dump` 等入口，各自调 `_rankSetup` 的建程序方法（如 `create_match_program()`）再 `setup()` 装配。`setup_first_phase_and_sort` 最复杂：先建 sort program 并记下 `_sort_seeds`（排序特征的种子索引），再由 `HandleRecorder` 记录这次 setup 注册了哪些 handle——这决定解包阶段要不要 unpack 额外字段。若 `match_with_ranking` 为真，才额外建首相位程序。这套"先记 handle、再建程序、最后 tag match data"的顺序，保证了只有真正被排序/打分引用的字段才被解包，没被引用的不浪费 IO。
 
 `TermwiseLimit::lookup(_queryEnv.getProperties(), _rankSetup.get_termwise_limit())` 在首相位 setup 时就把 termwise 限制写进 match data。这个限制控制"一个词项最多贡献多少候选"，是防止热点词淹没排序的闸门——它在程序装配阶段就固定下来，排序阶段只读不改。
 
@@ -197,7 +197,7 @@ refs:
 
 ### 参数表的严格类型约束
 
-第一步的"挂进属性链"不是无结构的键值塞入。`Ranking.argumentType` 是一张 `setStrict(true)` 的 `QueryProfileType`，字段按固定顺序注册：`profile`、`location`、`sorting`、`listFeatures`、`freshness`、`queryCache`、`rerankCount`、`keepRankCount`、……一直到 `features`、`properties`、`elementGap`。严格模式让未声明的参数被拒而不是静默丢弃——所以一个拼错的 `ranking.profle` 不会悄悄变成默认值，而是在属性链这一层就报错。顺序也有讲究：源码注释写明 rank feature 转换依赖其他字段已经设置，`profile` 排在 `features` 前面，这样后面做 `query(...)` 类型解析时已经知道选中了哪份配置。
+第一步的"挂进属性链"不是无结构的键值塞入。`Ranking.argumentType` 是一张 `setStrict(true)` 的 `QueryProfileType`，字段按固定顺序注册：`profile`、`location`、`sorting`、`listFeatures`、`freshness`、`queryCache`、`rerankCount`、`keepRankCount`、……一直到 `features`、`properties`、`elementGap`。严格模式让未声明的参数被拒而不是静默丢弃——所以一个拼错的参数名（如把 `ranking.profile` 写成 `ranking.profl`）不会悄悄变成默认值，而是在属性链这一层就报错。顺序也有讲究：源码注释写明 rank feature 转换依赖其他字段已经设置，`profile` 排在 `features` 前面，这样后面做 `query(...)` 类型解析时已经知道选中了哪份配置。
 
 `Ranking.getFrom(Query)` 按 `argumentTypeName`（即 `"ranking"`）从属性链一次性取回整个 `Ranking` 对象，所以后续所有 searcher 看到的是同一份实例。这也意味着 prepare 搬运 query feature 时 `features.remove(...)` 的副作用对全链可见——搬走之后任何 searcher 再从 `getFeatures()` 查 `query(boost)` 都拿不到值，只能从 `RankProperties` 取。
 

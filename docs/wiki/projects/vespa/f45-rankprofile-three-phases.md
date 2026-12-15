@@ -35,7 +35,7 @@ refs:
 
 Vespa 的答案是把一份排序配置（`rank-profile`）拆成**三段表达式**：`first-phase` 对每篇候选算一个便宜的分，`second-phase` 只对首相位排出的前若干名用更贵的特征重算，`global-phase` 在容器侧把各内容节点返回的候选再跨节点重排一次。三段各带自己的重排数：首相位对应堆大小，次相位对应 `rerank-count` / `total-rerank-count`，全局相位对应 `global-phase rerank-count`。查询用 `ranking.profile` 选一份配置，内容节点和容器按这份配置的分段定义逐阶段算分。
 
-这里有三个需要搞清的点。第一，三段表达式不是三段独立配置，而是**同一份 `RankProfile` 对象上的三个字段**，各自经 `setXxxPhaseRanking` 解析成 `RankingExpressionFunction`。第二，相位之间靠重排数衔接——次相位吃的是首位相位的堆，全局相位吃的是各节点的 Top-k，候选集逐段收窄。第三，`match-phase` 是另一回事：它不是打分相位，而是"命中太多时把候选截到可控规模"的降级机制，声明它必须给属性、且必须给 `max-hits` 或 `total-max-hits`，否则部署期校验直接拒绝。这一页就从声明期对象讲到部署期编译、再到查询期按相位执行。
+这里有三个需要搞清的点。第一，三段表达式不是三段独立配置，而是**同一份 `RankProfile` 对象上的三个字段**，各自经 `setFirstPhaseRanking` / `setSecondPhaseRanking` / `setGlobalPhaseRanking` 解析成 `RankingExpressionFunction`。第二，相位之间靠重排数衔接——次相位吃的是首位相位的堆，全局相位吃的是各节点的 Top-k，候选集逐段收窄。第三，`match-phase` 是另一回事：它不是打分相位，而是"命中太多时把候选截到可控规模"的降级机制，声明它必须给属性、且必须给 `max-hits` 或 `total-max-hits`，否则部署期校验直接拒绝。这一页就从声明期对象讲到部署期编译、再到查询期按相位执行。
 
 ## 一句话职责
 
@@ -102,7 +102,7 @@ Vespa 的答案是把一份排序配置（`rank-profile`）拆成**三段表达�
 
 ### 相位属性名怎么生成
 
-三个常量是小写无下划线的 `"firstphase"` / `"secondphase"` / `"globalphase"`。`RankingExpression.propertyName(phase)` 把它转成内部属性键（形如 `vespa.hitcollector.firstphase` 一带）。`RawRankProfile.Deriver.derive` 正是用 `propertyName(FIRST_PHASE).equals(property.getName())` 判断某条属性是不是首相位表达式——这说明编译产物里相位表达式也是以属性形式存在，只是被单独抽出来解析。
+三个常量是小写无下划线的 `"firstphase"` / `"secondphase"` / `"globalphase"`。`RankingExpression.propertyName(phase)` 把它转成内部属性键（形如 `rankingExpression(firstphase).rankingScript` 一带），`propertyName` 的定义是 `RANKEXPRESSION + expressionName + ".rankingScript"`。`RawRankProfile.Deriver.derive` 正是用 `propertyName(FIRST_PHASE).equals(property.getName())` 判断某条属性是不是首相位表达式——这说明编译产物里相位表达式也是以属性形式存在，只是被单独抽出来解析。
 
 `RankProfile` 里还有一个 `SCHEMA_IDENTIFIER` 正则 `[A-Za-z_][A-Za-z0-9_]*`，用来约束配置名、函数名与常量名的合法性。配置名若带连字符或数字开头，在这层就被拒——三段表达式里引用的函数名也必须遵守这套命名，否则 `parseRankingExpression` 解析不过。这份约束是"配置期就能发现拼写问题"的基础。
 
@@ -118,7 +118,7 @@ Vespa 的答案是把一份排序配置（`rank-profile`）拆成**三段表达�
 
 ### rankprofiles.cfg 的形态
 
-导出时 `getRankProfilesConfig` 把每张 `RawRankProfile` 的 `getConfig()` 收集成 `RankprofilesConfig.Rankprofile.Builder` 列表。每个 profile 带 name 与一组 fef property（name/value 对）、normalizer、constant、onnx model 等。内容节点启动时按 profile 名装载这份配置，装配成 `RankSetup`：首相位/次相位表达式来自 property，重排数/阈值也来自 property。
+导出时 `getRankProfilesConfig` 把每张 `RawRankProfile` 的 `getConfig()` 收集成配置构建器列表。每个 profile 带 name 与一组 fef property（name/value 对）、normalizer、constant、onnx model 等。内容节点启动时按 profile 名装载这份配置，装配成 `RankSetup`：首相位/次相位表达式来自 property，重排数/阈值也来自 property。
 
 | 配置键 | 来自字段 | 运行时读取者 |
 |---|---|---|
@@ -126,7 +126,7 @@ Vespa 的答案是把一份排序配置（`rank-profile`）拆成**三段表达�
 | `vespa.hitcollector.arraysize` | `keepRankCount` | `ArraySize::lookup` |
 | `vespa.globalphase.rerankcount` | `globalPhaseRerankCount` | `GlobalPhase` |
 | `vespa.matchphase.degradation.*` | `MatchPhaseSettings` | `MatchPhaseLimitCalculator` |
-| firstphase/secondphase/globalphase property | 三段表达式 | `RankSetup.create_xxx_program` |
+| firstphase/secondphase/globalphase property | 三段表达式 | `RankSetup.create_first_phase_program` / `create_second_phase_program` |
 
 <figure class="wiki-viz" data-viz="vespa-rankprofile-phase-machine" data-kind="step-machine" data-title="表达式按相位逐步求值：首相位给每篇候选打分、次相位只对前若干名重算、全局相位跨节点重排"></figure>
 
