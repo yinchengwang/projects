@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>各分片 token 占比的分布状态</title>
+<!-- viz: project=weaviate feature=shard-collection-routing
+     source: usecases/sharding/state.go#Physical
+     source: usecases/sharding/state.go#Virtual
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:76px;height:44px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"热";position:absolute;top:-1px;right:2px;
+                   font-size:8px;color:var(--hot);letter-spacing:.5px}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>各分片此刻的 token 占比与实际对象数</h2>
+<div class="sub">用于「分片键选不好会热点」：左边是初始化算出的理论占比，右边是实际对象数。两者可能不一致。</div>
+
+<div class="panel">
+  <div class="hd"><b>Physical.OwnsPercentage</b><span>来自 Virtual 的 token 区间宽度之和，初始化时定死</span></div>
+  <div class="slots" id="owns"></div>
+  <div class="meter" id="ownsMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>各分片实际对象数</b><span>示意：数据分布造成的倾斜，路由层不感知</span></div>
+  <div class="slots" id="loads"></div>
+  <div class="meter" id="loadsMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键区分</b>：<code>OwnsPercentage</code> 是 <code>initVirtual</code>/<code>distributeVirtualAmongPhysical</code> 算出的理论 token 段宽，
+  不是当前对象数。单租户下 UUID 哈希打散数据，倾斜主要来自数据量偏差；多租户下租户名直接当片名，热点取决于租户大小。
+</div>
+
+<script>
+var STEPS = [
+  { title: "① 均匀情形：占比与对象数都齐", owns: [25,25,25,25], loads: [2500,2500,2500,2500],
+    body: "虚拟分片打散后每片拿到接近的 token 段宽，UUID 哈希又把对象均匀撒开。这是理想状态，也是 DefaultVirtualPerPhysical=128 想逼近的目标。",
+    sym: "DefaultVirtualPerPhysical = 128; rand.Shuffle(ids, ...)", hot: [] },
+  { title: "② token 段宽本身就有随机偏差", owns: [18,32,21,29], loads: [2500,2500,2500,2500],
+    body: "虚拟分片名是随机生成的，哈希上界之间的间隔不可能完全相等。于是 OwnsPercentage 天然有偏差——这是概率均衡，不是严格等分。",
+    sym: "s.Virtual[i].OwnsPercentage = float64(tokenCount) / float64(math.MaxUint64)", hot: [1,3] },
+  { title: "③ 对象数倾斜：UUID 哈希也救不了", owns: [25,25,25,25], loads: [4100,1200,900,1800],
+    body: "某个业务分片写入了远多于其他片的对象。murmur3 只保证随机分散，不保证绝对均等；OwnsPercentage 仍是 25%，但实际负载已经失衡。",
+    sym: "PhysicalShard(uuidBytes) → 概率均衡 ≠ 计数均衡", hot: [0] },
+  { title: "④ 多租户：大租户直接成为热点", owns: [25,25,25,25], loads: [8000,900,700,600],
+    body: "多租户下 byTenantShardResolver 把租户名当分片名，完全不走哈希。一个大租户的数据全在自己的分片上，热点取决于租户大小分布，路由层不提供自动再平衡。",
+    sym: "byTenantShardResolver.ResolveShard → return tenant", hot: [0] }
+];
+var cur = 0;
+function renderSlots(el, vals, hotSet, label){
+  el.innerHTML = vals.map(function(v,i){
+    var cls = "slot" + (hotSet.indexOf(i)>=0 ? " hot" : "") + (hotSet.indexOf(i)>=0 ? " top" : "");
+    return '<div class="'+cls+'"><span class="id">片 '+i+'</span><span>'+label+" "+v+"</span></div>";
+  }).join("");
+}
+function render(){
+  var s = STEPS[cur];
+  renderSlots(document.getElementById("owns"), s.owns, s.hot, "%");
+  renderSlots(document.getElementById("loads"), s.loads, s.hot, "个");
+  document.getElementById("ownsMeter").textContent = "四片 token 占比合计 = " +
+    s.owns.reduce(function(a,b){return a+b;},0) + "%";
+  document.getElementById("loadsMeter").textContent = "四片对象数合计 = " +
+    s.loads.reduce(function(a,b){return a+b;},0) + "（示意）";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">'+s.title+"</div>"+
+    '<div class="body">'+s.body+"</div>"+
+    '<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent = cur+1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur===0;
+  document.getElementById("next").disabled = cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){ if(cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click",function(){ if(cur<STEPS.length-1){cur++;render();} });
+document.getElementById("reset").addEventListener("click",function(){ cur=0;render(); });
+render();
+window.__viz = { steps: STEPS, set: function(i){ cur=Math.max(0,Math.min(STEPS.length-1,i)); render(); } };
+</script>
+</body>
+</html>

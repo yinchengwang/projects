@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>写入算哈希选分片的推进过程</title>
+<!-- viz: project=weaviate feature=shard-collection-routing
+     source: usecases/sharding/state.go#PhysicalShard
+     source: adapters/repos/db/sharding/resolver.go#ResolveShard
+     kind: step-machine
+     steps: 7 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:background .18s;overflow:hidden;padding:0 3px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.data{background:var(--data)}
+  .seg.slot{background:var(--slot)}.seg.free{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次写入：对象 → UUID 字节 → token → 虚拟片 → 物理片 → 节点</h2>
+<div class="sub">逐步推进，橙色标出这一步刚得到的中间产物。每步只生成一个结果。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">7</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  骨架说明：<code>STEPS</code> 是唯一数据源。写入总有一个对象 ID，所以永远能定向到单片；
+  这与查询只能广播形成对照。<b>哈希是确定性的</b>——同一 UUID 在同一份 State 下永远得到同一片名。
+</div>
+
+<script>
+var STEPS = [
+  { title: "起点：写入一个对象", body: "业务写入一条带 UUID 的对象。单租户集合必须不带 tenant；多租户集合则由租户名决定分片，不走这条哈希链。", sym: "Index.PutObject(ctx, object)", hot: "obj" },
+  { title: "第 1 步：解析并转成 16 字节", body: "ResolveShard 先把 object.ID() 用 uuid.Parse 解析，再 MarshalBinary 得到 16 字节切片。哈希函数的输入就是这串字节，不是 UUID 的字符串形式。", sym: "uuid.Parse(id.String()); parsedUUID.MarshalBinary()", hot: "bytes" },
+  { title: "第 2 步：murmur3 得到 64 位 token", body: "PhysicalShard 里 h := murmur3.New64(); h.Write(in); token := h.Sum64()。这一步是纯算术，不访问任何文件或网络。", sym: "h := murmur3.New64(); h.Write(in); token := h.Sum64()", hot: "token" },
+  { title: "第 3 步：在有序环上找虚拟片", body: "virtualByToken(token) 从 Virtual[0] 起扫，遇到第一个 Upper >= token 的虚拟分片就返回。数组在建集合时按 Upper 升序排好，等价于找 token 落在哪段区间。", sym: "virtual := s.virtualByToken(token)", hot: "virtual" },
+  { title: "第 4 步：读出物理分片名", body: "虚拟分片卡上的 AssignedToPhysical 指向它归属的物理分片。这就是对象最终落进去的分片名，也是它在 index 目录下的名字。", sym: "return virtual.AssignedToPhysical", hot: "phys" },
+  { title: "第 5 步：查副本节点列表", body: "拿到片名后，ShardOwner / ShardReplicas 从 Physical.BelongsToNodes 取节点；多副本时属主由 rand.Intn 随机挑，副本返回完整列表克隆。", sym: "ShardOwner(shard); ShardReplicas(shard)", hot: "nodes" },
+  { title: "第 6 步：本机写或转发", body: "withShardOrRemote 判断分片是否在本机：本机 GetShard 后直接写，非本机则 remote.PutObject 转发给属主节点。若有多个副本，写前还要经过 replicator 协调。", sym: "i.withShardOrRemote(...); i.remote.PutObject(...)", hot: "write" }
+];
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+var SEGS = [
+  { key: "obj", lbl: "对象 UUID" },
+  { key: "bytes", lbl: "16 字节" },
+  { key: "token", lbl: "64 位 token" },
+  { key: "virtual", lbl: "Virtual" },
+  { key: "phys", lbl: "Physical" },
+  { key: "nodes", lbl: "节点" },
+  { key: "write", lbl: "落盘" }
+];
+function render(){
+  var hot = STEPS[index].hot;
+  track.innerHTML = SEGS.map(function(s){
+    var on = hot === s.key ? " hot" : "";
+    return '<div class="seg '+s.key+on+'" title="'+s.lbl+'"><span class="lbl">'+s.lbl+'</span>'+
+           '<span class="num">'+(on ? "← 这一步" : "·")+"</span></div>";
+  }).join("");
+  var step = STEPS[index];
+  explain.innerHTML = '<div class="title">'+step.title+"</div>"+
+    '<div class="body">'+step.body+"</div>"+
+    '<div class="sym">'+step.sym+"</div>";
+  document.getElementById("cur").textContent = String(index+1);
+  document.getElementById("prev").disabled = index===0;
+  document.getElementById("next").disabled = index>=STEPS.length-1;
+  dots.innerHTML = STEPS.map(function(_,i){
+    var cls = i<index ? "dot done" : (i===index ? "dot cur" : "dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+var timer=null;
+document.getElementById("prev").addEventListener("click",function(){ stopAuto(); if(index>0){index--;render();} });
+document.getElementById("next").addEventListener("click",function(){ stopAuto(); if(index<STEPS.length-1){index++;render();} });
+document.getElementById("reset").addEventListener("click",function(){ stopAuto(); index=0;render(); });
+document.getElementById("auto").addEventListener("click",function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){ if(index>=STEPS.length-1){stopAuto();return;} index++;render(); },1600);
+});
+dots.addEventListener("click",function(e){
+  var go=e.target.dataset.go; if(go===undefined) return;
+  stopAuto(); index=parseInt(go,10); render();
+});
+function stopAuto(){ if(timer){clearInterval(timer);timer=null;} document.getElementById("auto").textContent="自动播放"; }
+render();
+window.__viz = { steps: STEPS, go: function(i){ index=i; render(); } };
+</script>
+</body>
+</html>

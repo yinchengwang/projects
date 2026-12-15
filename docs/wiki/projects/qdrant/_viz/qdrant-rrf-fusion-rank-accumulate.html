@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>多路名次表转倒数秩累加</title>
+<!-- viz: project=qdrant feature=rrf-score-fusion
+     source: lib/segment/src/common/reciprocal_rank_fusion.rs#rrf_scoring
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --rank1:#cfe8de;--rank2:#b8dcce;--rank3:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+
+  .track{position:relative;height:70px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px;flex:1 1 0}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.r1{background:var(--rank1)}.seg.r2{background:var(--rank2)}
+  .seg.r3{background:var(--rank3)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.acc{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>两路名次表如何变成一份融合分</h2>
+<div class="sub">每步只推进一处：名次先取倒数秩，再按点 ID 累加，最后排序。橙色标出这一步动了的点。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  <b>为什么这张图必须画</b>：RRF 的分数不是算出来的相似度，而是<b>名次贡献的累加</b>。
+  读者一旦看到"第 0 名贡献 0.5、第 1 名 0.333"，就明白为什么两路尺度不同也能直接相加——因为根本没用原始分数。
+</div>
+
+<script>
+var K = 2;
+// 两路候选：每路按名次排好序的点 ID 与其原始分（原始分在 RRF 中被忽略）
+var ROUTES = [
+  [{id:"A", raw:0.94},{id:"B", raw:0.91},{id:"C", raw:0.88}],
+  [{id:"B", raw:37},{id:"A", raw:29},{id:"D", raw:21}]
+];
+
+// 每一步：显示到第几路第几个点；hot 标出当前处理的点
+var STEPS = [
+  { title:"起点：两路各自排好序", route:0, count:0, hot:null,
+    body:"稠密路与稀疏路各返回一组候选，组内已按各自分数排好序。RRF 不看那些原始分（0.94 或 37 都无所谓），只读顺序。",
+    sym:"responses: Vec&lt;Vec&lt;ScoredPoint&gt;&gt;" },
+  { title:"第 1 步：第一路第 0 名贡献 0.5", route:0, count:1, hot:"A",
+    body:"position_score(0, 2, 1.0) = 1/(0+1+2-1) = 0.5。点 A 第一次出现，AHashMap 里插入 A，score 设为 0.5。",
+    sym:"1.0 / ((position+1)/weight + k - 1.0)" },
+  { title:"第 2 步：第一路继续，B=0.333、C=0.25", route:0, count:3, hot:"B",
+    body:"第 1 名贡献 1/3≈0.333，第 2 名 1/4=0.25。三个点各自入表，此时分数只来自第一路。",
+    sym:"Entry::Vacant -&gt; point.score = rrf_score" },
+  { title:"第 3 步：第二路的 B 命中，分数累加", route:1, count:1, hot:"B",
+    body:"第二路第 0 名也是 0.5。点 B 已在表里（第一路给过 0.333），走 Occupied 分支：0.333 + 0.5 = 0.833。B 现在领先。",
+    sym:"Entry::Occupied -&gt; score += rrf_score" },
+  { title:"第 4 步：全部累加完，降序排序", route:1, count:3, hot:null,
+    body:"A=0.5+0.333=0.833，B=0.333+0.5=0.833，C=0.25，D=1/3≈0.333。按分数降序排，A 与 B 同分（源码不打破平局），C、D 垫底。",
+    sym:"sort_unstable_by(OrderedFloat(b.score).cmp(...))" }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+
+function scoreAt(pos){ return 1.0 / ((pos + 1) + K - 1); }
+
+function accum(upTo){
+  var m = {};
+  for (var r = 0; r < ROUTES.length; r++){
+    var lim = (r < upTo.route) ? ROUTES[r].length : (r === upTo.route ? upTo.count : 0);
+    for (var i = 0; i < lim; i++){
+      var id = ROUTES[r][i].id;
+      m[id] = (m[id] || 0) + scoreAt(i);
+    }
+  }
+  return m;
+}
+
+function render(){
+  var s = STEPS[index];
+  var m = accum(s);
+  var keys = Object.keys(m).sort(function(a,b){ return m[b] - m[a]; });
+  track.innerHTML = keys.map(function(id){
+    var hot = id === s.hot ? " hot" : "";
+    return '<div class="seg acc'+hot+'"><span class="lbl">'+id+'</span>'+
+           '<span class="num">'+m[id].toFixed(3)+'</span></div>';
+  }).join("") || '<div class="seg acc"><span class="num">等待第一批点…</span></div>';
+
+  explain.innerHTML =
+    '<div class="title">'+s.title+'</div>' +
+    '<div class="body">'+s.body+'</div>' +
+    '<div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("total").textContent = String(STEPS.length);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function(_, i){
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto(){ if(timer){clearInterval(timer);timer=null;} document.getElementById("auto").textContent="自动播放"; }
+document.getElementById("prev").addEventListener("click", function(){stopAuto(); if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click", function(){stopAuto(); if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click", function(){stopAuto(); index=0; render();});
+document.getElementById("auto").addEventListener("click", function(){
+  if(timer){stopAuto();return;}
+  if(index>=STEPS.length-1){index=0;render();}
+  this.textContent="暂停";
+  timer=setInterval(function(){ if(index>=STEPS.length-1){stopAuto();return;} index++;render(); },1700);
+});
+dots.addEventListener("click", function(e){
+  var go=e.target.dataset.go; if(go===undefined)return; stopAuto(); index=parseInt(go,10); render();
+});
+
+render();
+window.__viz = { steps:STEPS, scoreAt:scoreAt, go:function(i){index=i;render();} };
+</script>
+</body>
+</html>

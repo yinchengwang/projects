@@ -163,6 +163,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f61-bm25-sparse-interop.md`](f61-bm25-sparse-interop.md) —— BM25文本转稀疏向量与稠密稀疏混合查询融合
 
+- **v2 新增**：[`f62-rrf-score-fusion.md`](f62-rrf-score-fusion.md) —— 多路结果 RRF 倒数秩累加与 DBSF 分布归一化加权融合
+
+- **v2 新增**：[`f63-prefetch-two-stage.md`](f63-prefetch-two-stage.md) —— Prefetch 子查询粗查与上层精查两段式查询计划
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

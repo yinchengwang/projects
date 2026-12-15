@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Collection 到分片再到节点的三级关系</title>
+<!-- viz: project=weaviate feature=shard-collection-routing
+     source: usecases/sharding/state.go#State
+     source: usecases/sharding/state.go#Physical
+     source: usecases/sharding/state.go#Virtual
+     source: cluster/schema/meta_class.go#ShardOwner
+     kind: graph-relate
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#cfe8de;--node-alt:#b8dcce;--edge:#8aa8a2;--hot:#e8b3a6;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{position:relative;border:1px solid var(--line);border-radius:10px;background:var(--paper);
+          overflow:auto;min-height:360px}
+  svg{display:block}
+  .node-rect{cursor:pointer;transition:filter .12s}
+  .node-rect:hover{filter:brightness(1.06)}
+  .node-label{font-size:11.5px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9.5px;pointer-events:none;fill:#5d716e}
+  .edge-line{stroke:var(--edge);stroke-width:1.4;fill:none;transition:stroke .15s,stroke-width .15s}
+  .edge-label{font-size:9.5px;fill:#7b8f8b;pointer-events:none}
+  .edge-line.hot{stroke:#d0604f;stroke-width:2.4}
+  .node-rect.hot{stroke:#d0604f;stroke-width:2}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:70px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .detail ul{margin:5px 0 0;padding-left:18px}
+  .detail li{margin:2px 0}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>Collection → 分片 → 节点：一条查询要走几跳</h2>
+<div class="sub">点任一节点看它连到谁。边上的文字是真实字段名或方法名，不是「关联」这种空话。</div>
+
+<div class="canvas" id="canvas"></div>
+<div class="detail" id="detail"><span class="k">点一个节点</span></div>
+
+<div class="note">
+  <b>三级链</b>：Collection 对应一份 <code>State</code>；<code>State.Physical</code> 把集合切成若干 <code>Physical</code>，
+  每个 Physical 通过 <code>OwnsVirtual</code> 关联一组 <code>Virtual</code>；<code>virtualByToken</code> 命中 Virtual 后读
+  <code>AssignedToPhysical</code> 回到 Physical，再由 <code>BelongsToNodes</code> / <code>ShardOwner</code> 落到节点。
+</div>
+
+<script>
+var W = 700, H = 400;
+var NODES = [
+  { id: "col", label: "Collection", sub: "State", x: 24, y: 160, w: 130, h: 52,
+    detail: { title: "State（一份集合的路由快照）", meta: "usecases/sharding/state.go#State",
+      lines: ["字段：IndexID / Config / Physical / Virtual / PartitioningEnabled / ReplicationFactor", "localNodeName 不序列化，每节点各自一份", "全节点一致是路由正确性的前提"] } },
+  { id: "phys", label: "Physical 分片", sub: "State.Physical map", x: 220, y: 70, w: 150, h: 52,
+    detail: { title: "Physical（物理分片）", meta: "usecases/sharding/state.go#Physical",
+      lines: ["Name 是目录名，OwnsVirtual 持有虚拟片列表", "OwnsPercentage 是初始化算出的 token 占比", "BelongsToNodes 是副本所在节点"] } },
+  { id: "virt", label: "Virtual 环", sub: "State.Virtual []", x: 220, y: 250, w: 150, h: 52,
+    detail: { title: "Virtual（token 区间卡）", meta: "usecases/sharding/state.go#Virtual",
+      lines: ["Upper = murmur3(Name) 的 64 位上界", "按 Upper 升序排，相邻差是 token 段宽", "AssignedToPhysical 指回物理分片"] } },
+  { id: "nodeA", label: "节点 A", sub: "BelongsToNodes[0]", x: 470, y: 40, w: 120, h: 48,
+    detail: { title: "节点 A（属主候选）", meta: "cluster/schema/meta_class.go#ShardOwner",
+      lines: ["ShardOwner 多副本时 rand.Intn 随机挑属主", "目的是避热点、容忍宕机、分散负载"] } },
+  { id: "nodeB", label: "节点 B", sub: "BelongsToNodes[1]", x: 470, y: 150, w: 120, h: 48,
+    detail: { title: "节点 B（副本）", meta: "cluster/schema/meta_class.go#ShardReplicas",
+      lines: ["ShardReplicas 返回 slices.Clone(BelongsToNodes)", "写路径据副本集决定是否走复制协调"] } },
+  { id: "nodeC", label: "节点 C", sub: "BelongsToNodes[2]", x: 470, y: 260, w: 120, h: 48,
+    detail: { title: "节点 C（副本）", meta: "usecases/sharding/state.go#initPhysical",
+      lines: ["initPhysical 用 NodeIterator 循环分配首节点", "副本取其右邻居，nodeSet 去重"] } }
+];
+var EDGES = [
+  { from: "col", to: "phys", label: "Physical map", curve: 0 },
+  { from: "col", to: "virt", label: "Virtual []", curve: 0 },
+  { from: "virt", to: "phys", label: "AssignedToPhysical", curve: -30 },
+  { from: "phys", to: "virt", label: "OwnsVirtual", curve: 30 },
+  { from: "phys", to: "nodeA", label: "BelongsToNodes[0]", curve: 0 },
+  { from: "phys", to: "nodeB", label: "BelongsToNodes[1]", curve: 0 },
+  { from: "phys", to: "nodeC", label: "BelongsToNodes[2]", curve: 0 }
+];
+function nodeById(id) { return NODES.filter(function(n){return n.id===id;})[0]; }
+function center(n, side) {
+  if (side === "l") return { x: n.x, y: n.y + n.h/2 };
+  if (side === "r") return { x: n.x + n.w, y: n.y + n.h/2 };
+  if (side === "t") return { x: n.x + n.w/2, y: n.y };
+  return { x: n.x + n.w/2, y: n.y + n.h };
+}
+function edgePath(a, b, curve) {
+  var dx = (b.x + b.w/2) - (a.x + a.w/2);
+  var dy = (b.y + b.h/2) - (a.y + a.h/2);
+  var from, to;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    from = center(a, dx >= 0 ? "r" : "l");
+    to = center(b, dx >= 0 ? "l" : "r");
+  } else {
+    from = center(a, dy >= 0 ? "b" : "t");
+    to = center(b, dy >= 0 ? "t" : "b");
+  }
+  if (!curve) {
+    return { d: "M"+from.x+","+from.y+" L"+to.x+","+to.y,
+             mid: { x: (from.x+to.x)/2, y: (from.y+to.y)/2 } };
+  }
+  var cx = (from.x+to.x)/2 + curve;
+  var cy = (from.y+to.y)/2 - Math.abs(curve)*0.4;
+  return { d: "M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,
+           mid: { x: (from.x+2*cx+to.x)/4, y: (from.y+2*cy+to.y)/4 } };
+}
+function render() {
+  var svg = ['<svg viewBox="0 0 '+W+' '+H+'" width="100%" height="'+H+'" xmlns="http://www.w3.org/2000/svg">'];
+  EDGES.forEach(function(e,i){
+    var a=nodeById(e.from), b=nodeById(e.to);
+    if(!a||!b) return;
+    var p=edgePath(a,b,e.curve);
+    svg.push('<path class="edge-line" data-edge="'+i+'" d="'+p.d+'"></path>');
+    svg.push('<text class="edge-label" x="'+p.mid.x+'" y="'+(p.mid.y-5)+
+             '" text-anchor="middle">'+e.label+'</text>');
+  });
+  NODES.forEach(function(n){
+    svg.push('<g data-node="'+n.id+'">');
+    svg.push('<rect class="node-rect" x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+
+             '" rx="8" fill="#cfe8de" stroke="#a9cfc2"></rect>');
+    svg.push('<text class="node-label" x="'+(n.x+n.w/2)+'" y="'+(n.y+20)+
+             '" text-anchor="middle">'+n.label+'</text>');
+    svg.push('<text class="node-sub" x="'+(n.x+n.w/2)+'" y="'+(n.y+38)+
+             '" text-anchor="middle">'+n.sub+'</text>');
+    svg.push("</g>");
+  });
+  svg.push("</svg>");
+  document.getElementById("canvas").innerHTML = svg.join("");
+  bind();
+}
+function bind(){
+  document.querySelectorAll("[data-node]").forEach(function(g){
+    g.addEventListener("click", function(){
+      var n=nodeById(g.dataset.node);
+      highlight(n.id); showNode(n);
+    });
+  });
+}
+function highlight(id){
+  document.querySelectorAll(".edge-line").forEach(function(line){
+    var e=EDGES[Number(line.dataset.edge)];
+    line.classList.toggle("hot", e.from===id || e.to===id);
+  });
+  document.querySelectorAll("[data-node]").forEach(function(g){
+    var related = g.dataset.node===id || EDGES.some(function(e){
+      return (e.from===id && e.to===g.dataset.node) || (e.to===id && e.from===g.dataset.node);
+    });
+    g.querySelector(".node-rect").classList.toggle("hot", g.dataset.node===id);
+    g.style.opacity = related ? "1" : "0.55";
+  });
+}
+function showNode(n){
+  var out=[];
+  out.push('<span class="k">'+n.detail.title+"</span>");
+  out.push('<div class="meta">'+n.detail.meta+"</div>");
+  out.push("<ul>"+n.detail.lines.map(function(l){return "<li>"+l+"</li>";}).join("")+"</ul>");
+  var into=EDGES.filter(function(e){return e.to===n.id;});
+  var outof=EDGES.filter(function(e){return e.from===n.id;});
+  if(into.length) out.push("<div style='margin-top:6px;font-size:11px;color:#5d716e'>被指向："+
+    into.map(function(e){return nodeById(e.from).label+" ("+e.label+")";}).join("、")+"</div>");
+  if(outof.length) out.push("<div style='font-size:11px;color:#5d716e'>指向谁："+
+    outof.map(function(e){return nodeById(e.to).label+" ("+e.label+")";}).join("、")+"</div>");
+  document.getElementById("detail").innerHTML=out.join("");
+}
+render();
+window.__viz = { nodes: NODES, edges: EDGES, show: function(id){ highlight(id); showNode(nodeById(id)); } };
+</script>
+</body>
+</html>
