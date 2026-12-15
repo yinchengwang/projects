@@ -83,6 +83,8 @@ refs:
 
 - **v2 新增**：[`f24-encoder-family.md`](f24-encoder-family.md) —— 编码器家族：Model 基类的四个继承者与链外 CLIP、SBERT_ONNX，三套 L2 归一化实现与 CLIP 内容分叉
 
+- **v2 新增**：[`f25-sbert-onnx-export.md`](f25-sbert-onnx-export.md) —— SBERT_ONNX：构造期定 provider、load 三步导出建会话、动态轴与 enable_overwrite 静默跳过
+
 ## 关键取舍
 
 **marqo 最重要的取舍是「客户端包办调用链、存储与执行外包给 OpenSearch 和模型后端」。** 索引映射、查询体、响应翻译都在 Python 侧，换一个宿主搜索服务就要改 `neural_search.py`。
