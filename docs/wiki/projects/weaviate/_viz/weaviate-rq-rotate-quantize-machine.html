@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>旋转后逐维量化的推进过程：种子生成、带符号置换、FWHT、逐维落码</title>
+<!-- viz: project=weaviate feature=rotational-quantization-rq-rq4
+     source: entities/vectorindex/compression/fast_rotation.go#RotateInto
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一条向量从 float32 到 RQCode</h2>
+<div class="sub">每步只推进一个环节。橙色标出当前环节；种子常量决定三轮符号与交换，全程可逆。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  源码事实：<code>NewFastRotation(inputDim, 3, DefaultFastRotationSeed)</code> 生成三轮随机符号与交换；
+  <code>RotateInto</code> 每轮做 <code>dst[j] = signs[j]*a[perm[j]]</code> 再 <code>fwhtBlocks</code>；
+  8 位 <code>encode</code> 用每向量自己的 min/max 算 step 后逐维落码。
+</div>
+
+<script>
+var STEPS = [
+  { title:"起点：1536 个 float32", body:"原始向量 6144 字节。能量集中在少数维上，直接标量量化会把码点浪费在极端值。RQ 的第一步不是量化，而是换坐标系。", sym:"x := []float32{dim:1536}", hot:"free", tag:"原始" },
+  { title:"第 1 步：种子造三轮符号与交换", body:"DefaultFastRotationSeed 喂进 PCG，为每轮生成 randomSwaps（每下标恰好交换一次）与 randomSigns（±1）。derived 把交换展平成置换表 perm，顺序写随机读。", sym:"NewFastRotation(inputDim, 3, DefaultFastRotationSeed)", hot:"head", tag:"种子" },
+  { title:"第 2 步：带符号置换", body:"第一轮：dst[j] = signs[0][j] * a[perm[0][j]]。每一维都被换到另一个位置并可能翻符号——这一步把原始维度的身份打散。", sym:"dst[j] = signs[j] * a[p]", hot:"slot", tag:"置换" },
+  { title:"第 3 步：FWHT 拌匀能量", body:"每轮置换后紧接 fwhtBlocks：按剩余长度选 256 或 64 元素块做快速 Walsh–Hadamard 变换。FWHT 是正交变换，把各维线性混合；三轮之后能量摊到更多维。", sym:"fwhtBlocks(b)", hot:"data", tag:"FWHT" },
+  { title:"第 4 步：逐维落 8 位码", body:"rq4MinMaxSumImpl 一次扫描得 min/max，step=(max-min)/255。逐维 c := byte((v-lower)/step + 0.5)，累加 codeSum。旋转空间里每维独立量化，不需要码本。", sym:"c := byte((v-lower)/step + 0.5)", hot:"data", tag:"落码" },
+  { title:"收尾：写 16 字节头，可逆", body:"头里写 lower/step/codeSum/norm2，共 16 字节；加 1536 字节码得 1552 字节。UnRotateInPlace 逆序执行逆 FWHT 与逆交换即可还原——正交变换保距，距离可在旋转空间直接估算。", sym:"code.setLower(lower); code.setStep(step); ...", hot:"free", tag:"落盘" }
+];
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+function render() {
+  var s = STEPS[index];
+  var segs = [
+    { cls:"head", label:"种子/置换", num:"3 轮", key:"head" },
+    { cls:"slot", label:"FWHT", num:"256/64 块", key:"slot" },
+    { cls:"data", label:"逐维量化", num:"8 bit/维", key:"data" },
+    { cls:"free", label:"码+头", num:"1552 B", key:"free" }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var on = s.hot === seg.key ? " hot" : "";
+    return '<div class="seg ' + seg.cls + on + '" title="' + seg.label + '">' +
+      '<span class="lbl">' + seg.label + '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index -= 1; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length - 1) { stopAuto(); return; } index += 1; render(); }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+render();
+window.__viz = { steps: STEPS, rounds: 3, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

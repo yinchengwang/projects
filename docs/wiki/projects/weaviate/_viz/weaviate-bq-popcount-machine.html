@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>异或后数差异位的逐字推进：每字先异或再 popcount 累加</title>
+<!-- viz: project=weaviate feature=binary-quantization-bq
+     source: adapters/repos/db/vector/hnsw/distancer/hamming.go#HammingBitwise
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>汉明距离：逐字异或、逐字数 1、累加</h2>
+<div class="sub">每步只推进一个 uint64 字。橙色标出这一步正在处理的字。</div>
+
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  源码事实：<code>hammingBitwiseImpl</code> 的默认循环是
+  <code>total += float32(bits.OnesCount64(a[segment] ^ b[segment]))</code>。
+  x86 上 <code>init</code> 会把它升级为 AVX2/AVX512 汇编内核，语义相同、批量更大。
+</div>
+
+<script>
+// 每一步推进一个字；示例 128 维 = 2 个字，为演示拆成 5 步（校验、两个字、升级、返回）
+var WORDS = 2;
+var STEPS = [
+  { title:"起点：两个 2 字位图", body:"A、B 各 2 个 uint64，共 128 维。HammingBitwise 先检查 len(A)==len(B)，不符返回包了 ErrVectorLength 的错误。", sym:"if len(x) != len(y) { return 0, errors.Wrapf(ErrVectorLength, ...) }", hot:"free", x:"…", y:"…", total:0 },
+  { title:"第 1 字：先异或", body:"codeA[0] ^ codeB[0]：同一位符号不同则结果为 1。异或是逐字并行的，一个 uint64 指令处理 64 维。", sym:"a[0] ^ b[0]", hot:"head", x:"1011…", y:"0110…", total:0 },
+  { title:"第 1 字：再 popcount", body:"bits.OnesCount64 数出异或结果里 1 的个数，例如 27。这就是前 64 维里符号不同的维度数，累加进 total。", sym:"total += float32(bits.OnesCount64(a[0]^b[0]))", hot:"slot", x:"27 位不同", y:"total=27", total:27 },
+  { title:"第 2 字：同法处理", body:"codeA[1] ^ codeB[1] 再 popcount，例如 19。128 维最多两次异或加两次 popcount；维度越宽，循环次数按 64 维一步增长。", sym:"for segment := range a { ... }", hot:"data", x:"19 位不同", y:"total=46", total:46 },
+  { title:"收尾：平台内核可替换", body:"返回 float32(total)。在 x86 且检测到 AVX2 时，init 已把 hammingBitwiseImpl 换成 asm.HammingBitwiseAVX256；AVX512 路径在 asm 包里另有实现。语义不变，吞吐更高。", sym:"return hammingBitwiseImpl(x, y)", hot:"free", x:"距离=46", y:"返回 float32", total:46 }
+];
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+function render() {
+  var s = STEPS[index];
+  var segs = [
+    { cls:"head", label:"异或", num:"XOR", key:"head" },
+    { cls:"slot", label:"popcount", num:"OnesCount64", key:"slot" },
+    { cls:"data", label:"累加", num:"total=" + s.total, key:"data" },
+    { cls:"free", label:"返回", num:"float32", key:"free" }
+  ];
+  track.innerHTML = segs.map(function (seg) {
+    var on = s.hot === seg.key ? " hot" : "";
+    return '<div class="seg ' + seg.cls + on + '" title="' + seg.label + '">' +
+      '<span class="lbl">' + seg.label + '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index -= 1; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () { if (index >= STEPS.length - 1) { stopAuto(); return; } index += 1; render(); }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto(); index = parseInt(go, 10); render();
+});
+render();
+window.__viz = { steps: STEPS, words: WORDS, go: function (i) { index = i; render(); } };
+</script>
+</body>
+</html>

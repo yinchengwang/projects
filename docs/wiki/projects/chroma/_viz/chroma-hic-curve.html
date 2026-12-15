@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三件套参数取舍曲线</title>
+<!-- viz: project=chroma feature=hnsw-index-config-params
+     source: rust/index/src/hnsw.rs#HnswIndexConfig
+     source: rust/index/src/hnsw_provider.rs#create
+     source: rust/index/src/hnsw_provider.rs#open
+     kind: curve-plot
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+      --c1:#176b55;--c2:#d0604f;--c3:#8a7fc1;--grid:#eef3f1;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+     font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.grid{stroke:var(--grid);stroke-width:1}
+.axis{stroke:#9fb8b1;stroke-width:1.2}
+.curve{fill:none;stroke-width:2.4}
+.l1{stroke:var(--c1)}.l2{stroke:var(--c2)}.l3{stroke:var(--c3)}
+.leg{font-size:10.5px;color:#415856}
+.controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                 padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .b{font-size:11.5px;line-height:1.7}
+.explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+            background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>HNSW 三件套的取舍曲线</h2>
+<div class="sub">曲线是示意趋势而非实测数据：chroma 仓里没有参数→指标公式，只有 build/search 两侧的工程取舍</div>
+<svg id="chart" viewBox="0 0 720 300"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("chart");
+var CURVES=[
+ {key:"m",title:"① max_neighbors（m）2→128",body:"m 决定每层邻居上限。绿线（召回/图连通性）随 m 上升而增益递减；橙线（内存与建图耗时）近似线性上升。m 烘进邻接表，改值必须重建索引。",
+  sym:"#[validate(range(min = 2, max = 128))] pub max_neighbors",ys:[0.35,0.55,0.7,0.8,0.86,0.9],zs:[0.1,0.25,0.42,0.6,0.78,0.95]},
+ {key:"efc",title:"② ef_construction 1→4096",body:"建图时候选池越大，边质量越高（绿线），但插入耗时与分配量同步上升（橙线）。它是构建期参数，UpdateHnswConfiguration 里没有这个字段。",
+  sym:"new_ephemeral(m, ef_construction, ef_search)",ys:[0.3,0.52,0.7,0.82,0.89,0.93],zs:[0.05,0.2,0.4,0.62,0.82,0.98]},
+ {key:"efs",title:"③ ef_search 1→4096：唯一加载期可调",
+  body:"搜索宽度越大召回越高（绿线），延迟近似线性上升（橙线）。open/fork 都接 ef_search，改值不必重建图；但缓存命中时不会重新应用，要等缓存替换。",
+  sym:"hnsw_index_provider.open(..., ef_search, ...)",ys:[0.28,0.5,0.68,0.8,0.88,0.92],zs:[0.05,0.22,0.42,0.62,0.8,0.98]},
+ {key:"seed",title:"④ random_seed：恒为 0，不是旋钮",
+  body:"内部结构有 random_seed 字段，HnswIndexInitConfig 也接它，但两个构造函数都写死 0，对外配置无此字段。紫线是一条平线——不随任何用户配置变化。",
+  sym:"random_seed: 0,  // new_ephemeral / new_persistent",ys:[0.5,0.5,0.5,0.5,0.5,0.5],zs:[0.5,0.5,0.5,0.5,0.5,0.5]}
+];
+var LABELS=["低","","中","","高","上限"];
+var cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){
+ while(svg.firstChild)svg.removeChild(svg.firstChild);
+ var s=CURVES[cur],L=70,R=680,T=24,B=258,W=R-L;
+ for(var i=0;i<=5;i++){
+   var x=L+i*W/5;
+   svg.appendChild(el("line",{x1:x,y1:T,x2:x,y2:B,"class":"grid"}));
+   svg.appendChild(el("text",{x:x,y:B+16,"class":"leg","text-anchor":"middle"},LABELS[i]));
+ }
+ for(var j=0;j<=4;j++){
+   var y=B-j*(B-T)/4;
+   svg.appendChild(el("line",{x1:L,y1:y,x2:R,y2:y,"class":"grid"}));
+ }
+ svg.appendChild(el("line",{x1:L,y1:B,x2:R,y2:B,"class":"axis"}));
+ svg.appendChild(el("line",{x1:L,y1:T,x2:L,y2:B,"class":"axis"}));
+ function path(vals,cls){
+   var d=vals.map(function(v,i){return (L+i*W/5)+","+(B-v*(B-T));}).join(" L ");
+   svg.appendChild(el("path",{d:"M "+d,"class":"curve "+cls}));
+ }
+ path(s.ys,"l1");path(s.zs,"l2");path(cur===3?s.ys:s.ys.map(function(v,i){return 0.5;}),"l3");
+ svg.appendChild(el("text",{x:L+8,y:T+14,"class":"leg"},"绿=收益/召回  橙=内存/延迟  紫=随机种子"));
+ document.getElementById("explain").innerHTML='<div class="t">'+s.title+'</div><div class="b">'+s.body+'</div><div class="s">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=CURVES.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===CURVES.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<CURVES.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={curves:CURVES,set:function(i){cur=Math.max(0,Math.min(CURVES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

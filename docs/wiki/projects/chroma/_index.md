@@ -104,6 +104,10 @@ refs:
 
 - **v2 新增**：[`f32-distributed-hnsw-writer.md`](f32-distributed-hnsw-writer.md) —— DistributedHNSWSegmentWriter 用 fork/create 建图、add/delete 改图、flush 四文件落盘，多 worker 靠不可变文件并行读
 
+- **v2 新增**：[`f33-segment-uuid-shard-routing.md`](f33-segment-uuid-shard-routing.md) —— SegmentUuid 定段身份与文件路径，集合ID:shard下标 经 rendezvous hashing 定 worker，扩容只迁哈希落点变化的 key
+
+- **v2 新增**：[`f34-hnsw-index-config-params.md`](f34-hnsw-index-config-params.md) —— 两个同名 HnswIndexConfig 的分层、默认值与 legacy 回退；m/ef_construction 建图期烘死、ef_search 加载期可调
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

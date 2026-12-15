@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SegmentUuid 路由逐步推进</title>
+<!-- viz: project=chroma feature=segment-uuid-shard-routing
+     source: rust/frontend/src/executor/distributed.rs#resolve_clients
+     source: rust/memberlist/src/client_manager.rs#assigned_clients
+     source: rust/config/src/assignment/rendezvous_hash.rs#Hasher
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+      --slot:#eef4f2;--fill:#c3e3d6;--hot:#d0604f;--accent:#176b55;}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+     font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}
+.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.machine{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.slot{border:1px solid var(--line);border-radius:7px;padding:6px 9px;background:var(--slot);font-size:10.5px;min-width:120px;transition:all .15s}
+.slot.filled{background:var(--fill)}
+.slot.hot{border-color:var(--hot);box-shadow:0 0 0 2px rgba(208,96,79,.15)}
+.slot b{display:block;font:700 10px Consolas,monospace;color:var(--accent);margin-bottom:2px}
+.slot span{color:#415856}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                 padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.stepno b{color:#14705a;font-size:13px}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:74px}
+.explain .t{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .b{font-size:11.5px;line-height:1.7}
+.explain .s{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+            background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>从 Scan 到 gRPC 的逐步推进</h2>
+<div class="sub">每一步只改一个字段：assignment_key 何时生成、成员何时重设、副本何时选出</div>
+<div class="machine" id="machine"></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var SLOTS=[
+ {k:"plan.scan",v:"CollectionAndSegments + shard_index=0"},
+ {k:"assignment_key",v:"（未生成）"},
+ {k:"members",v:"（未读）"},
+ {k:"target_k",v:"（未算）"},
+ {k:"selected",v:"（未选）"},
+ {k:"chosen",v:"（未挑）"}
+];
+var STEPS=[
+ {title:"① plan 带 Scan 进入 DistributedExecutor",
+  body:"handler 把请求翻译成 Knn plan；plan.scan 装着 CollectionAndSegments 与 shard_index。三个 SegmentUuid 已就位，但此刻还没用于路由。",
+  sym:"let clients = self.resolve_clients(&plan.scan)?",filled:[0],hot:[0]},
+ {title:"② 拼出 assignment_key",
+  body:"取 collection.collection_id 与 scan.shard_index，拼成字符串 collection_id:0。注意只取集合 ID，三个段的 UUID 不参与。",
+  sym:"format!(\"{}:{}\", collection.collection_id, scan.shard_index)",filled:[0,1],hot:[1]},
+ {title:"③ 读成员表，按 tier 选成员",
+  body:"client_assigner 拿 node_name_to_client 读锁，members_for_tier 按名字排序切层；tiers 为空时所有成员属于默认层。",
+  sym:"members_for_tier(node_name_to_client_guard.keys(), tier)",filled:[0,1,2],hot:[2]},
+ {title:"④ 算目标副本数并 set_members",
+  body:"target_k = min(replication_factor=2, members.len()=3) = 2；assignment_policy.set_members(members) 刷新策略对象。缩容时 k 会静默降级。",
+  sym:"min(self.replication_factor, members.len())",filled:[0,1,2,3],hot:[3]},
+ {title:"⑤ assign 取 top-2 节点并转客户端",
+  body:"Murmur3Hasher 对每个成员算 hash(member, key)，merge_hashes 合成 u64，排序取 top-2；节点名经 node_name_to_client 转成两个 QueryClient。",
+  sym:"self.assignment_policy.assign(assignment_key, target_k)",filled:[0,1,2,3,4],hot:[4]},
+ {title:"⑥ 加权随机挑一个发 gRPC",
+  body:"choose_client_weighted 用 first_attempt_weights 采样出一个客户端发请求；失败重试时改均匀权重，并用 replan_closure 重建可能过期的 plan。",
+  sym:"WeightedIndex::new(&normalized_weights)?.sample(&mut rng)",filled:[0,1,2,3,4,5],hot:[5]}
+];
+var cur=0,machine=document.getElementById("machine");
+function render(){
+ while(machine.firstChild)machine.removeChild(machine.firstChild);
+ var s=STEPS[cur];
+ SLOTS.forEach(function(sl,i){
+   var d=document.createElement("div");d.className="slot"+(s.filled.indexOf(i)>=0?" filled":"")+(s.hot.indexOf(i)>=0?" hot":"");
+   d.innerHTML="<b>"+sl.k+"</b><span>"+sl.v+"</span>";machine.appendChild(d);
+ });
+ document.getElementById("explain").innerHTML='<div class="t">'+s.title+'</div><div class="b">'+s.body+'</div><div class="s">'+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;
+ document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;
+ document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={slots:SLOTS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

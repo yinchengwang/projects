@@ -103,9 +103,19 @@ for b := range blocks {
 
 1536 维恰好整除 64，得 24 个 `uint64`，无补零。1600 维则是 25 个 `uint64`，最后 32 位为零——`CompressionRatio` 的注释专门举了这两个例子，说明比值都近似 32。
 
+### 为什么用 `uint64` 而不是按字节平铺
+
+清单里写「维度除以八就是行长」，但源码选择按 64 位字长打包，这个差异有实际后果。`Encode` 的内层以 `bit := uint64(1)` 为起点逐位左移，一个循环自然走满 64 位；选择 `uint64` 而不是 `uint8`，是为了让后续距离计算能一次对 64 维做一次异或。若按字节平铺，`hammingBitwiseImpl` 就得逐字节 `OnesCount8`，循环次数会多八倍。
+
+`CompressionRatio` 的注释给出一整串算例：64 维是 `(64×4)/(1×8)=32`，128 维是 `(128×4)/(2×8)=32`，1536 维是 `(1536×4)/(24×8)=32`，1600 维是 `(1600×4)/(25×8)=32`。每一条都印证同一个事实：只要每个字装 64 维、每字占 8 字节，原始 `float32` 的 4 字节就对应压缩后的 1/8 字节，比值恒为 32。维度不是 64 的倍数时补零带来的偏差可以忽略，所以函数干脆忽略入参直接返回常数。
+
+### `quantizedVectorsCompressor[uint64]` 的键与缓存
+
+`compression.go` 里 BQ 压缩器用泛型参数 `uint64`，`storeId: binary.BigEndian.PutUint64` 与 `loadId: binary.BigEndian.Uint64` 决定码在 LSM 桶里的键序，缓存是分片 uint64 锁缓存。这意味着一条 BQ 码可以作为 `uint64` 序列整体读写，不必像 PQ 那样面对一字节码字数组。多目标向量版本只是把缓存换成多目标分片缓存，量化器本身完全复用——`NewBQCompressor` 与 `NewBQMultiCompressor` 的唯一实质差别在这一行。
+
 ### `BQConfig` 的三个旋钮
 
-`bq_config.go` 里 `BQConfig` 只有 `Enabled`、`RescoreLimit`、`RescoreFactor` 三个字段。默认值是 `DefaultBQEnabled = false`、`DefaultBQRescoreLimit = 512`、`DefaultBQRescoreFactor = 4.0`。注释点明 `RescoreFactor` 给到 4.0 的理由：**每维一比特的粗排很粗糙，需要多留余量**（"One bit per dimension ranks candidates coarsely, so BQ keeps more headroom"）。这与 PQ 默认的 `DefaultPQRescoreFactor = 2.0` 形成对照——BQ 的粗排更粗，所以要把候选池放大更多倍再精排。
+`bq_config.go` 里 `BQConfig` 只有 `Enabled`、`RescoreLimit`、`RescoreFactor` 三个字段。默认值是 `DefaultBQEnabled = false`、`DefaultBQRescoreLimit = 512`、`DefaultBQRescoreFactor = 4.0`。注释点明 `RescoreFactor` 给到 4.0 的理由：**每维一比特的粗排很粗糙，需要多留余量**（"One bit per dimension ranks candidates coarsely, so BQ keeps more headroom"）。这与 PQ 默认的 `DefaultPQRescoreFactor = 2.0` 形成对照——BQ 的粗排更粗，所以要把候选池放大更多倍再精排。`parseBQMap` 用 `OptionalBoolFromMap` 读 `enabled`、用 `parseRescoreLimit` 读倍数、用 `common.ParseRescoreFactor` 读因子；三者缺一都不改默认值。`DefaultBQEnabled`、`DefaultBQRescoreLimit`、`DefaultBQRescoreFactor` 三处定义都伴随「每维一比特很粗」的注释，这是理解 BQ 必须配重排的源码依据。
 
 <figure class="wiki-viz" data-viz="weaviate-bq-rescore-curve" data-kind="curve-plot" data-title="维度越宽位运算加速比越大的曲线：宽向量上逐字异或放大优势"></figure>
 
@@ -163,6 +173,12 @@ return total
 6. **返回**：`float32` 化的汉明距离直接交给上层做候选排序；上层按 `BQConfig.RescoreLimit` 取更多候选，用原始向量重排。
 
 整个过程里没有反量化，距离的整数语义贯穿到底。体积从 512 字节降到 16 字节（正好 32 倍），距离计算从 128 次浮点乘加降到 2 次异或与 2 次 popcount。
+
+### 字数与字节数为什么容易记混
+
+128 维里「2 个字」和「16 字节」是同一个东西的两种说法：源码按 `uint64` 分块，每字 8 字节。清单的「除以八」说的是字节数（128/8=16），源码的 `(len+63)>>6` 说的是字数（128/64=2）——两者只差一个「每字 8 字节」的常数。把这条换算写清楚，才不会在估算内存时把 BQ 码当成 128 位（实际是 128 字节浮点压成 16 字节）。同理，汉明距离循环 `for segment := range a` 遍历的是 `[]uint64`，循环次数是字数 2，不是维数 128，也不是字节数 16。
+
+回到压缩器这一侧，`quantizedVectorsCompressor[uint64]` 的缓存键按 `BigEndian` 的 `uint64` 读写，一条 128 维 BQ 码在缓存里是 2 个 `uint64`，正好一个字对一字对齐。查询造 distancer 时，压缩向量以 `[]uint64` 形式喂给 `NewCompressedQuantizerDistancer`，距离计算全程不复制、不解码——这也是为什么 BQ 的查询延迟在大候选集上依旧可控。
 
 ### 补零只在尾部发生
 

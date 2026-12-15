@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>开松弛与不开松弛的返回集差异</title>
+<!-- viz: project=vespa feature=approximate-slack
+     source: searchlib/src/vespa/searchlib/tensor/hnsw_index.cpp#search_layer_helper
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --core:#8fc9b6;--edge:#f3b8ac;--edge-line:#d0604f;--ok:#176b55;--gap:#eef4f2}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .col{border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px}
+  .col h3{margin:0 0 9px;font-size:12px;color:#5d716e}
+  .chip{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;
+        min-width:48px;height:44px;border-radius:6px;margin:0 5px 6px 0;padding:3px 6px;
+        font-family:Consolas,monospace;font-size:10px}
+  .chip .d{font-weight:700;font-size:12px}
+  .chip.core{background:var(--core);color:#1c4a3a}
+  .chip.edge{background:var(--edge);color:#7a3428;border:1px solid var(--edge-line)}
+  .chip.miss{background:var(--gap);color:#aab6b3;text-decoration:line-through;border:1px dashed #c9dcd6}
+  .sum{font-size:10.5px;color:#8a9a98;margin-top:6px}
+  .sum b{color:var(--ok)}
+  .controls{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:var(--ok);border-color:var(--ok);color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11px;color:var(--muted)}.stepno b{color:var(--ok);font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:82px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.72}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>松弛换回的是哪一段召回</h2>
+<div class="sub">同一查询 Top-5：绿是核心近邻，红是边界候选，灰虚线是被门槛挡掉的。看 slack 从 0 到 0.2 时返回集如何变化。</div>
+<div class="cols">
+  <div class="col"><h3>slack=0（关闭松弛）</h3><div id="off"></div></div>
+  <div class="col"><h3>slack=0.2（放宽门槛）</h3><div id="on"></div></div>
+</div>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button>
+  <button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note" style="margin-top:10px;font-size:10.5px;color:#8a9a98">核心近邻（绿）两边都返回；松弛只把距离在第 k 名 1.0～1.2 倍之间的边界候选（红）放进返回集——召回补上的正是这一段，精度略降，耗时多一线访问量。</div>
+<script>
+var CORE=[0.08,0.12,0.20,0.26,0.30];
+var EDGE=[0.34,0.36];
+var STEPS=[
+ {title:"对比 1：核心近邻两边一致",body:"前 5 个最近邻（0.08~0.30）在两种设置下都返回。slack 不改变 Top-k 的核心，它只影响门槛之外的边界——这是理解『松弛换哪段召回』的前提。",sym:"core hits = identical",mode:"core"},
+ {title:"对比 2：边界候选被放进返回",body:"slack=0.2 时门槛是 1.2×0.30=0.36，距离 0.34/0.36 的边界候选进入候选堆并挤进返回集（红）。slack=0 时门槛只有 0.30，它们在入堆前就被挡下（灰虚线）。",sym:"0.34 < 1.2×0.30 → 入堆",mode:"edge"},
+ {title:"对比 3：召回补上，精度略降",body:"返回集从 5 个核心扩到含边界候选，召回率上升；但边界项与查询的相关性弱于核心项，排序靠后、精度略降。多花的成本是扩展这些边界候选时访问的邻接节点——不是整体放大 k，而是定点补边界。",sym:"recall ↑, precision ↓, cost ↑",mode:"both"}
+];
+function chips(list,cls){return list.map(function(v){return '<div class="chip '+cls+'"><span class="d">'+v.toFixed(2)+'</span></div>';}).join("");}
+function render(){
+  var s=STEPS[cur];
+  var off=CORE.map(function(v){return '<div class="chip core"><span class="d">'+v.toFixed(2)+'</span></div>';}).join("");
+  var offEdge=s.mode==="core"?"":EDGE.map(function(v){return '<div class="chip miss"><span class="d">'+v.toFixed(2)+'</span></div>';}).join("");
+  var onCore=CORE.map(function(v){return '<div class="chip core"><span class="d">'+v.toFixed(2)+'</span></div>';}).join("");
+  var onEdge=s.mode==="core"?"":EDGE.map(function(v){return '<div class="chip edge"><span class="d">'+v.toFixed(2)+'</span></div>';}).join("");
+  document.getElementById("off").innerHTML=off+offEdge+'<div class="sum">返回 <b>5</b> 个 · 门槛 0.30</div>';
+  document.getElementById("on").innerHTML=onCore+onEdge+'<div class="sum">返回 <b>'+(s.mode==="core"?5:7)+'</b> 个 · 门槛 0.36</div>';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+var cur=0;
+function step(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();}
+document.getElementById("prev").addEventListener("click",function(){step(cur-1);});
+document.getElementById("next").addEventListener("click",function(){step(cur+1);});
+document.getElementById("reset").addEventListener("click",function(){step(0);});
+render();
+window.__viz={core:CORE,edge:EDGE,steps:STEPS,set:step,get:function(){return cur;}};
+</script>
+</body>
+</html>
