@@ -27,7 +27,7 @@ refs:
 
 ## 先讲个场景
 
-一个 Weaviate 集群同时服务两个客户：A 公司把数据放在自己的命名空间 `acme:Products`，B 公司放在 `globex:Products`。两边都有一张叫 Products 的 Collection、都用同一个属性模式、都跑在同样的分片上，但彼此看不见对方的数据，也用不了对方的配额。当 A 公司把自己名下的 Collection 数用满时，它新建集合的请求收到一个限额错误，而 B 公司继续建集合完全不受影响；当 A 公司的命名空间被置为 suspended，A 的查询被挡在准入层，B 的读写照常；A 里的对象想引用 B 里的对象也会被拒绝，因为引用不能跨命名空间。这一页讲清这层隔离是怎么落地的：名字怎么打上命名空间前缀、状态机怎么决定一个域是否服务、授权校验在哪一层拦下越权、以及配额为什么按域单独算而不互相牵连。
+一个 Weaviate 集群同时服务两个客户：A 公司把数据放在自己的命名空间 `acme:Products`，B 公司放在 `globex:Products`。两边都有一张叫 Products 的 Collection、都用同一个属性模式、都跑在同样的分片上，但彼此看不见对方的数据，也用不了对方的配额。当 A 公司把自己名下的 Collection 数用满时，它新建集合的请求收到一个限额错误，而 B 公司继续建集合完全不受影响；当 A 公司的命名空间被置为 suspended，A 的查询被挡在准入层，B 的读写照常；A 里的对象想引用 B 里的对象也会被拒绝，因为引用不能跨命名空间。运维还能单独把 A 域暂停、卸载它的分片，等维护完再 resuming 恢复，整个过程 B 域毫无感知。这一页讲清这层隔离是怎么落地的：名字怎么打上命名空间前缀、状态机怎么决定一个域是否服务、授权校验在哪一层拦下越权、以及配额为什么按域单独算而不互相牵连。
 
 ## 一句话职责
 
@@ -62,6 +62,10 @@ refs:
 
 ## 数据结构长什么样
 
+### 变更请求与四类命令
+
+`cluster/proto/api` 里的四类命令对应命名空间生命周期的四个操作：`AddNamespaceRequest` 带 `Namespace`（名字与 HomeNodes），`UpdateNamespaceRequest` 只改 HomeNodes，`ChangeNamespaceStateRequest` 带目标状态与 `ExpectedStateChangeIndex`，`RemoveNamespaceEntityRequest` 只带名字。`Manager` 对每个命令做 unmarshal 后转调 Controller，错误分类清楚：畸形载荷报 `ErrBadRequest`、未知状态报 `ErrInvalidStateTransition`、域不存在报 `ErrNotFound`。这种 typed 适配让 FSM 层不用理解字节细节，也让 REST 层能把 sentinel 错误映射成 409/404 等状态码——比如重名映射成 409 Conflict，删除中的域重名会带一条区分性的消息。
+
 ### Namespace 命令与状态枚举
 
 `cluster/proto/api` 里的 `Namespace` 带 `Name`、`State`、`StateChangeIndex`、`HomeNodes` 等字段；`NamespaceState` 有 active、suspended、resuming、deleting 四态。`AddNamespaceRequest` / `UpdateNamespaceRequest` / `ChangeNamespaceStateRequest` / `RemoveNamespaceEntityRequest` 分别对应创建、改 HomeNodes、翻转状态与删除。`ChangeNamespaceStateRequest.ExpectedStateChangeIndex` 携带条件值，非零时要求当前索引匹配才允许翻转——这是防止延迟重放的命令撤销更晚状态的关键字段。
@@ -80,7 +84,7 @@ refs:
 
 ### 配额字段与计数
 
-`SchemaManager` 的 `collectionLimit func() int` 返回每个命名空间的集合上限，负值表示不限；`CollectionLimitEnforced()` 判断它是否生效。`PreApplyFilter` 对 `TYPE_ADD_CLASS` 用 `s.schema.CollectionsCount(namespacing.NamespaceFromQualified(req.Class))` 取该域的计数，达到上限就返回 `usagelimits.NewLimitExceededError`；`TYPE_ADD_TENANT` 则按集合计租户。`RESTORE_CLASS` 不受限。`classCountByNamespace` 在 addClass 与删除时同步增减，是配额判断的数据来源。
+`SchemaManager` 的 `collectionLimit func() int` 返回每个命名空间的集合上限，负值表示不限；`CollectionLimitEnforced()` 判断它是否生效。`PreApplyFilter` 对 `TYPE_ADD_CLASS` 用 `s.schema.CollectionsCount(namespacing.NamespaceFromQualified(req.Class))` 取该域的计数，达到上限就返回 `usagelimits.NewLimitExceededError`；`TYPE_ADD_TENANT` 则按集合计租户。`RESTORE_CLASS` 不受限。`classCountByNamespace` 在 addClass 与删除时同步增减，是配额判断的数据来源。计数分档的设计很直接：每个域名一把计数、每把计数对一个上限，A 域的计数增减不会碰到 B 域的那把——这正是"一域超限不牵连另一域"在数据层的落点。配额模板 `collectionLimitErrTemplate` 还能定制超限消息，方便不同部署（如免费档与付费档）给出各自的提示。
 
 ## 怎么实现的
 
@@ -110,7 +114,7 @@ REST 层把请求编码成 `ApplyRequest`，经 Raft 提交后各节点 `Store.A
 
 ### 第 7 步：快照恢复处理跨节点差异
 
-`Manager.Snapshot` 序列化整张表，随 `fsm.Snapshot` 一起落盘；`Manager.Restore` 装回前后对比名字集合，对快照里已不存在的域清指标。这个细节解决的是日志压缩后的追赶问题：一个落后到需要装快照的 follower 不会重放那些 RemoveEntity 命令，若不主动清理，它的指标会永远留着已删域的序列。`Controller.Restore` 还把空 State 规范化为 active，把未知 State 当错误处理——future binary 写的快照不会被当前版本误读。
+`Manager.Snapshot` 序列化整张表，随 `fsm.Snapshot` 一起落盘；`Manager.Restore` 装回前后对比名字集合，对快照里已不存在的域清指标。这个细节解决的是日志压缩后的追赶问题：一个落后到需要装快照的 follower 不会重放那些 RemoveEntity 命令，若不主动清理，它的指标会永远留着已删域的序列。`Controller.Restore` 还把空 State 规范化为 active，把未知 State 当错误处理——future binary 写的快照不会被当前版本误读。装回过程在锁外完成解码与校验、在锁内只做一次 map 替换，注释解释这样是为了不阻塞等待读锁的读者；这与快照必须在 Apply 线程捕获并不矛盾——一个是"何时取样"，一个是"取样后如何装回"。
 
 <figure class="wiki-viz" data-viz="weaviate-namespaces-quota-matrix" data-kind="matrix-grid" data-title="各命名空间授权状态与集合配额的对照矩阵格"></figure>
 
@@ -137,7 +141,11 @@ REST 层把请求编码成 `ApplyRequest`，经 Raft 提交后各节点 `Store.A
 
 ### 配额与授权是两套独立机制
 
-授权决定"你能不能碰这个域"，配额决定"这个域还能装多少"。前者来自 principal 的 namespace 与 `RequireActive` 的状态判定，后者来自 `classCountByNamespace` 与 `collectionLimit`。一个全局 operator 可以不受域约束，但他在某域建集合仍受该域配额限制——两套机制叠加而非互相替代。
+授权决定"你能不能碰这个域"，配额决定"这个域还能装多少"。前者来自 principal 的 namespace 与 `RequireActive` 的状态判定，后者来自 `classCountByNamespace` 与 `collectionLimit`。一个全局 operator 可以不受域约束，但他在某域建集合仍受该域配额限制——两套机制叠加而非互相替代。反过来，一个普通用户受域约束，但若他所在域配额充足且状态 active，请求就会一路放行。把两者分开还带来一个排障上的好处：授权失败与配额失败返回的是不同 sentinel 与不同状态码，调用方不用猜是哪一层挡下的。
+
+### 暂停一个域时数据怎么变
+
+一次 `ChangeNamespaceState(acme, suspended)` 提交后，各节点 FSM 把 acme 的 `State` 改为 suspended、`StateChangeIndex` 写成该命令的日志索引。随后 acme 的所有新请求在 `RequireActive` 处收到 `ErrNamespaceSuspended`，`ShardsShouldBeOpen` 转为 false 让 `suspendsweep` 逐片卸载本地分片并释放文件句柄；但 acme 的集合定义、对象桶与向量索引都还在磁盘上，没有删除。恢复时把状态翻到 resuming，分片重新打开、准入放行，数据原样可见。globex 的计数、状态与分片自始至终没被触碰——这就是"一域操作不牵连另一域"在数据层的完整表现。
 
 <figure class="wiki-viz" data-viz="weaviate-namespaces-gate-diff" data-kind="state-diff" data-title="有命名空间闸与无闸时越权请求的差异图"></figure>
 
