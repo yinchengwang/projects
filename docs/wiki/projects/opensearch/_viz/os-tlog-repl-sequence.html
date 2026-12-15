@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>主副分片写 translog 的时序</title>
+<!-- viz: project=opensearch feature=translog-replication
+     source: server/src/main/java/org/opensearch/action/support/replication/ReplicationOperation.java#handlePrimaryResult
+     kind: sequence-diagram
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#dde7e4;--bg:#fff;--paper:#f6faf8;
+    --life:#c9dcd6;--act:#eef4f2;--act-line:#b8ccc6;--accent:#176b55;--hot:#c8705c}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:var(--life);stroke-width:1.2;stroke-dasharray:4 4;fill:none}
+  .actor rect{fill:var(--act);stroke:var(--act-line);stroke-width:1.3;rx:5}
+  .actor text{font-size:11px;fill:#173d37;font-weight:600}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none;marker-end:url(#arrow)}
+  .msg.hot{stroke:var(--hot);stroke-width:2.6}
+  .msg-lab{font-size:10px;fill:#456863}
+  .num{font-size:9px;fill:#fff}
+  .num-bg{fill:#7b8f8b}.num-bg.hot{fill:var(--hot)}
+  .focus-band{fill:rgba(200,112,92,.06)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>一条写：主分片落 translog → 广播 → 副本各自落 translog → 确认</h2>
+<div class="sub">六个来回；橙色高亮当前步。注意两侧日志的 generation 不同——它们是各自节点上的文件。</div>
+<svg id="seq" viewBox="0 0 760 440">
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#8aa8a2"/>
+    </marker>
+  </defs>
+</svg>
+<div class="controls">
+  <button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var X=[70,235,405,575,700],W=105;
+var ACTORS=["客户端","主分片","复制层","副本","响应"];
+var MSGS=[
+ {from:0,to:1,y:110,lab:"bulk index 请求",sym:"BulkPrimaryExecutionContext"},
+ {from:1,to:1,y:155,lab:"add → Location(12,4096)",sym:"seqno=200, term=4 写入主 translog"},
+ {from:1,to:2,y:200,lab:"WritePrimaryResult",sym:"replicaRequest + primaryResponses"},
+ {from:2,to:3,y:245,lab:"performOnReplica",sym:"ReplicationProxyRequest 下发"},
+ {from:3,to:3,y:290,lab:"add → Location(9,2048)",sym:"同 seqno=200 写入副本 translog"},
+ {from:3,to:4,y:335,lab:"确认 → 响应",sym:"updateCheckPoints + pendingActions 归零"}
+];
+var STEPS=[
+ {title:"请求进入主分片",body:"bulk 请求到主分片，BulkPrimaryExecutionContext 逐条执行。每条还没编号，走 applyIndexOperationOnPrimary，传 UNASSIGNED_SEQ_NO 与 Origin.PRIMARY。",hi:0},
+ {title:"主分片先落自己的 translog",body:"引擎分配 seqno=200、term=4，indexIntoLucene 写文档，translogManager.add 在当前第 12 代追加一帧，返回 Location(12,4096,96)。主分片日志此刻已持久化，还没广播。",hi:1},
+ {title:"主分片结果交给复制层",body:"WritePrimaryResult 带归并后的 location 与 primaryResponses 返回。handlePrimaryResult 先取 global checkpoint、maxSeqNoOfUpdates、复制组——顺序有讲究：复制组必须在主分片写后取样。",hi:2},
+ {title:"广播到副本",body:"performOnReplicas 对复制组每个目标构造 ReplicationProxyRequest，经 performOnReplicaProxy 下发。失联的 in-sync 副本先被标 stale，其余并行下发。",hi:3},
+ {title:"副本各自落日志",body:"副本从 item.primaryResponse 拿到 seqno=200/term=4，applyIndexOperationOnReplica 带着原身份写自己的 Lucene 与 translog。它当前在第 9 代，得到 Location(9,2048,96)——同一操作、两份独立日志。",hi:4},
+ {title:"确认汇总成响应",body:"每个副本响应回来都 updateCheckPoints 回报 local/global checkpoint，pendingActions 归零后填 ShardInfo。写后动作 AsyncAfterWriteAction 并行做 fsync 与 refresh listener，全部回调完成才 respond。",hi:5}
+];
+var i=0,svg=document.getElementById("seq");
+function render(){
+  var s='<rect class="focus-band" x="0" y="'+(MSGS[STEPS[i].hi].y-24)+'" width="760" height="42"/>';
+  X.forEach(function(x,k){s+='<line class="life" x1="'+(x+W/2)+'" y1="65" x2="'+(x+W/2)+'" y2="380"/>';
+    s+='<g class="actor"><rect x="'+x+'" y="35" width="'+W+'" height="30"/><text x="'+(x+W/2)+'" y="55" text-anchor="middle">'+ACTORS[k]+'</text></g>';});
+  MSGS.forEach(function(m,k){
+    var x1=X[m.from]+W/2,x2=X[m.to]+W/2,hot=(k===STEPS[i].hi);
+    if(x1===x2){
+      s+='<path class="msg'+(hot?' hot':'')+'" d="M'+x1+','+(m.y-10)+' q18,-14 0,-28" marker-end="url(#arrow)"/>';
+      s+='<text class="msg-lab" x="'+(x1+24)+'" y="'+(m.y-18)+'">'+m.lab+'</text>';
+    } else {
+      s+='<line class="msg'+(hot?' hot':'')+'" x1="'+x1+'" y1="'+m.y+'" x2="'+x2+'" y2="'+m.y+'"/>';
+      s+='<text class="msg-lab" x="'+((x1+x2)/2)+'" y="'+(m.y-6)+'" text-anchor="middle">'+m.lab+'</text>';
+    }
+    s+='<rect class="num-bg'+(hot?' hot':'')+'" x="'+((x1+x2)/2-8)+'" y="'+(m.y+9)+'" width="16" height="14" rx="3"/>';
+    s+='<text class="num" x="'+((x1+x2)/2)+'" y="'+(m.y+20)+'" text-anchor="middle">'+(k+1)+'</text>';
+  });
+  s+='<text class="msg-lab" x="370" y="405" text-anchor="middle" style="font-size:9px">sym: '+MSGS[STEPS[i].hi].sym+'</text>';
+  svg.innerHTML=s;
+  document.getElementById("explain").innerHTML='<div class="title">'+STEPS[i].title+'</div><div class="body">'+STEPS[i].body+'</div>';
+  document.getElementById("cur").textContent=i+1;
+  document.getElementById("prev").disabled=i===0;
+  document.getElementById("next").disabled=i===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(i>0){i--;render();}};
+document.getElementById("next").onclick=function(){if(i<STEPS.length-1){i++;render();}};
+document.getElementById("reset").onclick=function(){i=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){i=k;render();}};
+</script>
+</body>
+</html>

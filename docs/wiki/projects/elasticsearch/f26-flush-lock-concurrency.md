@@ -67,7 +67,7 @@ flushLock 是 `ReentrantLock`，支持 `tryLock()` 与 `isHeldByCurrentThread()`
 
 ### FlushResult 的三种形态
 
-`Engine.FlushResult` 持有 `requiresPruning` 与 `generation`。三个静态实例：`UNKNOWN_GENERATION = -1L`、`FLUSH_REQUEST_SKIPPED_DUE_TO_COLLISION = new FlushResult(true, UNKNOWN_GENERATION)`、`FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED = new FlushResult(false, UNKNOWN_GENERATION)`。前者表示"撞锁跳过"，后者表示"没撞锁但没实际提交"（四条件都不满足时），正常路径才带真实 generation。
+`Engine.FlushResult` 是一个 record，持有 `skippedDueToCollision` 与 `generation`。三个静态实例：`UNKNOWN_GENERATION = -1L`、`FLUSH_REQUEST_SKIPPED_DUE_TO_COLLISION = new FlushResult(true, UNKNOWN_GENERATION)`、`FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED = new FlushResult(false, UNKNOWN_GENERATION)`。前者表示"撞锁跳过"，后者表示"没撞锁但没实际提交"（四条件都不满足时），正常路径才带真实 generation。
 
 ### FlushResultListener 的双回调
 
@@ -83,7 +83,11 @@ flushLock 是 `ReentrantLock`，支持 `tryLock()` 与 `isHeldByCurrentThread()`
 
 ### 提交四条件
 
-真正提交只在四个条件之一成立时发生：Lucene 有未提交改动、`force=true`、`shouldPeriodicallyFlush()` 为真、上次提交里的本地检查点落后于当前 `getProcessedLocalCheckpoint()`。第四条是为了避免未来恢复变慢——提交点里的检查点越新，恢复时重放越少。`shouldPeriodicallyFlush()` 又按 translog 大小阈值、时间与代数变化判断，注释详述了避免"无限 flush 循环"的代数比较逻辑。
+真正提交只在四个条件之一成立时发生：Lucene 有未提交改动、`force=true`、`shouldPeriodicallyFlush()` 为真、上次提交里的本地检查点落后于当前 `getProcessedLocalCheckpoint()`。第四条是为了避免未来恢复变慢——提交点里的检查点越新，恢复时重放越少。`shouldPeriodicallyFlush()` 又按 translog 大小阈值、时间与代数变化判断，注释详述了避免"无限 flush 循环"的代数比较逻辑：比较上次提交的 translog 代与新提交将指向的代，或本地检查点已追上 maxSeqNo，才开启周期性 flush 条件。
+
+### 统计字段与恢复期守卫
+
+`totalFlushTimeExcludingWaitingOnLock` 是一个 `MeanMetric`，只在拿到锁之后开始计时，名字直译就是"不含等锁的 flush 时间"——它把撞锁等待与真正提交分开统计。`flushMetric` 在 `IndexShard.flush` 层记请求耗时，两者口径不同：前者看 engine 内部提交成本，后者看从请求到 durability 完成的全链路。`pendingTranslogRecovery` 是另一个 AtomicBoolean，恢复未完成时 `ensureCanFlush` 拒绝所有提交——注释明确若 flush 成功而 translog 恢复随后失败，就会丢文档。`preCommitSegmentGeneration` 是 `AtomicLong`，flush 在提交前把它设为 `lastCommittedSegmentInfos.getGeneration() + 1`，让 live version map 的 archive 知道"正在提交的这一段"对应的代，避免新写入在提交后立即被归档时错配。
 
 <figure class="wiki-viz" data-viz="es-flushlock-branches" data-kind="flow-chart" data-title="锁竞争时的等待分支"></figure>
 
@@ -154,6 +158,18 @@ flushLock 保护的是"提交点与 translog 代的对应关系"，不是内存�
 
 `shouldPeriodicallyFlush` 的第四条条件看的是上次提交的本地检查点是否落后。提交点里检查点越新，恢复时重放越少；这也是"flush 虽不写新文档，却影响恢复速度"的原因。
 
+### 两种跳过结果的区别
+
+`FLUSH_REQUEST_SKIPPED_DUE_TO_COLLISION` 与 `FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED` 的 generation 都是 -1，但语义不同：前者是"撞到进行中的 flush，这次没尝试提交"，后者是"拿到锁了，但四条件都不满足，没必要提交"。调用方若只关心"数据是否已被某次 flush 保护"，两者都能接受；若关心"是否真的新建了提交点"，则必须检查 generation 是否为真实值。
+
+### 恢复路径为何显式不等待
+
+`IndexShard` 的恢复段用 `new FlushRequest().waitIfOngoing(false).force(false)` 发 flush，注释说明恢复期间允许写入，所以要控制 translog 大小，但不希望被进行中的 flush 卡住。这是 `waitIfOngoing=false` 的典型用例：flush 是"尽力而为的清理"，不必成为恢复的关键路径。
+
+### 关闭路径为何显式等待
+
+分片关闭路径用 `flush(new FlushRequest().waitIfOngoing(true))`，与恢复路径相反。关闭时必须让所有进行中的 flush 完成并拿到真实提交点，否则关闭后可能留下未提交的内存缓冲与不完整的 translog 对应关系。`waitIfOngoing=true` 在这里不是性能让步，而是正确性要求。
+
 ## 关键取舍
 
 ### 排他提交 vs 写入吞吐
@@ -189,6 +205,12 @@ flushLock 只罩提交阶段，不罩写入，因此高频写入几乎不受影�
 **误解七：以为每次 flush 都会真正提交。** 不。四条件都不满足时走 `FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED` 分支，generation 仍是上次提交的。
 
 **误解八：以为 translog 恢复期间可以 flush。** 不行。`ensureCanFlush` 在 pendingTranslogRecovery 为真时抛异常，否则可能丢文档。
+
+**误解九：以为两种 -1 generation 的 FlushResult 含义相同。** 不同。SKIPPED_DUE_TO_COLLISION 是撞锁跳过，PROCESSED_AND_NOT_PERFORMED 是拿到锁但四条件都不满足。
+
+**误解十：以为 flush 期间写入必须停。** 不必。flushLock 只保护提交点与 translog 代的对应关系，写入继续走自己的锁；新写入落进轮转后的新 translog 代，由它保证不丢。
+
+**误解十一：以为锁内回调 afterFlushWithLock 可以并发调用。** 不行。它在 flushLock 持有时同步调用，多个 flush 被锁串行，因此快照 generation 与回调参数严格一致。
 
 ## 源码落点
 

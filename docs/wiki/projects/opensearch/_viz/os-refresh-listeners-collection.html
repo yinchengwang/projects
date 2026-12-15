@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>等待队列里挂起的 listener 状态</title>
+<!-- viz: project=opensearch feature=refresh-listeners
+     source: server/src/main/java/org/opensearch/index/shard/RefreshListeners.java#addOrNotify
+     kind: collection-state
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;--fire:#d8ecdf;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+    padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap}
+  .slot{width:74px;height:46px;border:1px solid var(--slotline);border-radius:5px;
+    background:var(--slot);display:flex;flex-direction:column;
+    align-items:center;justify-content:center;font-size:9px;
+    font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.fire{box-shadow:inset 0 0 0 2px var(--best);background:var(--fire)}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+    background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+    font-family:Consolas,monospace;background:#fff;
+    border:1px solid var(--line);border-radius:5px;
+    padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+    border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>RefreshListeners.refreshListeners 队列的实况</h2>
+<div class="sub">每格是一个 (Translog.Location, 回调) 二元组；橙色=当前关注的格，绿色=本轮将被唤醒。</div>
+<div class="panel">
+  <div class="hd"><b>refreshListeners</b><span id="meta"></span></div>
+  <div class="slots" id="slots"></div>
+  <div class="meter" id="meter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>lastRefreshedLocation / currentRefreshLocation</b><span>快路径与唤醒判据</span></div>
+  <div class="slots" id="locs"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var QUEUE=[
+ {id:"L1",cls:"used"},{id:"L2",cls:"used"},{id:"L3",cls:"used"},
+ {id:"—",cls:"empty"},{id:"—",cls:"empty"}
+];
+var STEPS=[
+ {title:"三条 WAIT_UNTIL 写挂起",body:"位置 L1~L3 都大于 lastRefreshedLocation，且队列有空位，addOrNotify 把 (location, listener) 登记进队列并返回 false——写请求挂起。",hi:0,last:"L0",curr:"—",meta:"size=3 / max=1000"},
+ {title:"期间又来一条更靠后的写",body:"L4 也在等待之列。队列默认按需构建，null 表示没等待者；这里已经有 4 个挂起的 listener。",hi:3,last:"L0",curr:"—",meta:"size=4 / max=1000"},
+ {title:"refresh 前快照位置",body:"beforeRefresh 把 currentRefreshLocation 快照为 L5。快照发生在刷新之前，refresh 期间新进的写不会算进本轮可见范围。",hi:4,last:"L0",curr:"L5",meta:"快照已取"},
+ {title:"afterRefresh 按位置唤醒",body:"L1~L4 ≤ L5，全部进 listenersToFire；lastRefreshedLocation 更新为 L5。队列被取出置 null，随后逐个以 false 唤醒。",hi:1,last:"L5",curr:"L5",meta:"4 个待唤醒",fire:[0,1,2,3]},
+ {title:"队列满时走强制刷新",body:"若队列已满，addOrNotify 跳出同步块直接 forceRefresh.run()，然后 accept(true) 当场返回。响应带回 forced_refresh=true，队列不会无限增长。",hi:4,last:"L0",curr:"强刷",meta:"size=1000 / max=1000"}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var cells=QUEUE.map(function(q,k){
+    var cls=q.cls;
+    if(k===s.hi && !(s.fire&&s.fire.indexOf(k)>=0)) cls+=" hot";
+    if(s.fire&&s.fire.indexOf(k)>=0) cls="used fire";
+    return '<div class="slot '+cls+'"><span class="id">'+q.id+'</span><span>'+(s.fire&&s.fire.indexOf(k)>=0?'唤醒':'挂起')+'</span></div>';
+  }).join('');
+  document.getElementById("slots").innerHTML=cells;
+  document.getElementById("locs").innerHTML='<div class="slot used"><span class="id">'+s.last+'</span><span>lastRefreshed</span></div>'+
+    '<div class="slot '+(s.curr==='—'?'empty':'used')+'"><span class="id">'+s.curr+'</span><span>currentRefresh</span></div>';
+  document.getElementById("meta").textContent=s.meta;
+  document.getElementById("meter").textContent='max_refresh_listeners=1000 · closed=false · refreshForcers=0';
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){cur=k;render();}};
+</script>
+</body>
+</html>

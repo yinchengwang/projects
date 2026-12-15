@@ -75,7 +75,7 @@ warmer 的职责是：在新 reader 交给搜索之前，按配置预热全局�
 
 ### 开关字段与内存记账
 
-`IndexSettings.INDEX_WARMER_ENABLED_SETTING` 是 `index.warmer.enabled`，默认 true、动态、索引级；`isWarmerEnabled()` 读它。`warmerEnabled` 字段可变，`setWarmerEnabled` 允许动态改。`shouldWarmGlobalOrdinals(settings)` 在无状态模式下要求节点有 SEARCH_ROLE 才预热，有状态模式恒 true——这是按节点角色裁剪预热范围。
+`IndexSettings.INDEX_WARMER_ENABLED_SETTING` 是 `index.warmer.enabled`，默认 true、动态、索引级；`isWarmerEnabled()` 读它。`warmerEnabled` 字段可变，`setEnableWarmer` 允许动态改。`shouldWarmGlobalOrdinals(settings)` 在无状态模式下要求节点有 SEARCH_ROLE 才预热，有状态模式恒 true——这是按节点角色裁剪预热范围。
 
 ### 全局序数字段的来源
 
@@ -183,7 +183,7 @@ warmer 用独立 WARMER 池，不抢查询线程；但预热与查询会争抢�
 
 ### reader 池依赖 vs 显式防守
 
-merged-segment warmer 依赖 `readerPooling`，ES 显式设 true 防守 Lucene 默认值变化。宁可多写一行配置，也不让底层默认改变悄悄关掉预热。
+merged-segment warmer 依赖 Lucene 的 `setReaderPooling`，ES 显式设 true 防守 Lucene 默认值变化。宁可多写一行配置，也不让底层默认改变悄悄关掉预热。
 
 ## 边界与常见误解
 

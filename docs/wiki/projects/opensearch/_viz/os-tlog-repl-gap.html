@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>主副分片两侧 translog 写入的时间差</title>
+<!-- viz: project=opensearch feature=translog-replication
+     source: server/src/main/java/org/opensearch/index/translog/Translog.java#add
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--t4:#6fb69a;--wait:#eef4f2;
+    --net:#f6cdbe;--hot:#c8705c;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+  .task.t3{fill:var(--t3)}.task.t4{fill:var(--t4)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.net{fill:var(--net);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.6}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+    background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+    font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+    border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+    border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>同一条写，两份日志：时间轴上的先后差</h2>
+<div class="sub">主分片第 12 代、副本第 9 代；中间隔一段网络下发。橙色块 = 当前步高亮，斜纹 = 等待。</div>
+<svg id="gantt" viewBox="0 0 760 320"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LANES=["主分片 translog","网络下发","副本 translog","fsync / refresh"];
+var TASKS=[
+ {lane:0,x:90,w:130,cls:"t2",lab:"分配 seqno=200"},
+ {lane:0,x:225,w:120,cls:"t3",lab:"add → (12,4096)"},
+ {lane:1,x:345,w:110,cls:"net",lab:"广播 replicaRequest"},
+ {lane:2,x:455,w:90,cls:"t1",lab:"applyOnReplica"},
+ {lane:2,x:550,w:120,cls:"t3",lab:"add → (9,2048)"},
+ {lane:3,x:670,w:80,cls:"wait",lab:"sync + listener"}
+];
+var STEPS=[
+ {title:"主分片先写：不等副本",body:"主分片执行 applyIndexOperationOnPrimary，引擎分配 seqno=200，translogManager.add 把帧追加到第 12 代，拿到 Location(12,4096)。这一步完全在广播之前完成。",hi:1,sym:"IndexShard.applyIndexOperationOnPrimary → Translog.add"},
+ {title:"网络下发造成时间差",body:"WritePrimaryResult 返回后，handlePrimaryResult 取 checkpoint 与复制组，performOnReplicas 才把 replicaRequest 发到副本。图中橙色网络段就是两侧日志写入之间的空档——主分片日志此刻已落，副本还没开始。",hi:2,sym:"ReplicationOperation.performOnReplicas"},
+ {title:"副本用原 seqno 写自己的日志",body:"副本 applyIndexOperationOnReplica 带着 seqno=200/term=4 执行，写自己的 Lucene buffer，再 add 到第 9 代，得到 Location(9,2048)。同一个操作、两份 generation 完全不同的文件。",hi:4,sym:"applyIndexOperationOnReplica → Translog.add"},
+ {title:"写后动作并行汇总",body:"两侧的 AsyncAfterWriteAction 各自挂 refresh listener、触发 sync。pendingOps 全部归零才 respond；updateCheckPoints 把副本回报的 checkpoint 推给主分片。时间差在逻辑层由 seqno/checkpoint 抹平，不需要物理同步。",hi:5,sym:"AsyncAfterWriteAction → updateCheckPoints"}
+];
+var cur=0,svg=document.getElementById("gantt");
+function render(){
+  var s='';
+  for(var t=0;t<=7;t++){
+    var x=90+t*90;
+    s+='<line class="grid" x1="'+x+'" y1="40" x2="'+x+'" y2="250"/>';
+    s+='<text class="axis-lab" x="'+x+'" y="30" text-anchor="middle">t'+t+'</text>';
+  }
+  LANES.forEach(function(l,k){
+    var y=55+k*48;
+    s+='<text class="lane-lab" x="8" y="'+(y+16)+'">'+l+'</text>';
+    s+='<line class="grid" x1="88" y1="'+(y+24)+'" x2="750" y2="'+(y+24)+'"/>';
+  });
+  TASKS.forEach(function(t,k){
+    var y=48+t.lane*48,hot=(k===STEPS[cur].hi);
+    s+='<rect class="task '+t.cls+(hot?' hot':'')+'" x="'+t.x+'" y="'+y+'" width="'+t.w+'" height="26" rx="3"/>';
+    s+='<text class="task-lab" x="'+(t.x+4)+'" y="'+(y+16)+'">'+t.lab+'</text>';
+  });
+  svg.innerHTML=s;
+  var st=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+st.title+'</div><div class="body">'+st.body+'</div><div class="sym">'+st.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){cur=k;render();}};
+</script>
+</body>
+</html>

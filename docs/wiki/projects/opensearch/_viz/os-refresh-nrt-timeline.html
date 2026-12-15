@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>refresh 周期与搜索可见性的时间轴</title>
+<!-- viz: project=opensearch feature=refresh-near-real-time
+     source: server/src/main/java/org/opensearch/index/IndexService.java#AsyncRefreshTask
+     kind: timeline-gantt
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --write:#c3e3d6;--buffer:#a8d5c3;--invis:#eef4f2;--seg:#8cc7b0;--vis:#6fb69a;
+    --hot:#c8705c;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.write{fill:var(--write)}.task.buffer{fill:var(--buffer)}
+  .task.invis{fill:var(--invis);stroke-dasharray:3 2}
+  .task.seg{fill:var(--seg)}.task.vis{fill:var(--vis)}
+  .task.hot{stroke:var(--hot);stroke-width:2.6}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+    background:var(--paper);padding:10px 12px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+    font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);
+    border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+    border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>写入 → 不可见窗口 → refresh → 可见</h2>
+<div class="sub">默认 1 秒节拍；斜纹段是"已写入但搜索不可见"的窗口，橙色块高亮当前步。</div>
+<svg id="gantt" viewBox="0 0 760 330"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var LANES=["写入 / translog","内存 buffer","refresh 节拍","搜索 reader"];
+var TASKS=[
+ {lane:0,x:80,w:90,cls:"write",lab:"index k1"},
+ {lane:0,x:175,w:70,cls:"write",lab:"add 帧"},
+ {lane:1,x:170,w:210,cls:"buffer",lab:"buffer 累积（不可搜）"},
+ {lane:2,x:385,w:95,cls:"seg",lab:"maybeRefresh"},
+ {lane:2,x:485,w:110,cls:"seg",lab:"建 S1 segment"},
+ {lane:3,x:170,w:210,cls:"invis",lab:"reader 仍是 S0（搜不到）"},
+ {lane:3,x:600,w:150,cls:"vis",lab:"换 S1 → k1 可见"}
+];
+var STEPS=[
+ {title:"写入先进 buffer 与 translog",body:"PUT k1：引擎把文档写进内存 buffer，translogManager.add 追加一条 Index(seqNo=200)。此刻搜索用的还是旧 reader S0。",hi:0,sym:"InternalEngine.index → translogManager.add"},
+ {title:"不可见窗口",body:"buffer 里的文档还没生成 segment，external reader 仍指向 S0。这段斜纹区就是近实时的时间差——默认最多约 1 秒。",hi:2,sym:"search → acquireSearcherSupplier(EXTERNAL) 拿到 S0"},
+ {title:"定时器发条",body:"AsyncRefreshTask 每 getRefreshInterval() 跑一次 maybeRefreshEngine(false)，遍历 shard 调 scheduledRefresh()。interval=-1 时这一步的判据为假。",hi:3,sym:"IndexService.AsyncRefreshTask.runInternal"},
+ {title:"refresh 生成新 segment",body:"InternalEngine.refresh 触发 ReferenceManager 换 reader；Lucene 把 buffer 写成新 segment S1。这一步不写提交点、不 fsync translog。",hi:4,sym:"InternalEngine.refresh → ExternalReaderManager.refreshIfNeeded"},
+ {title:"搜索看到新文档",body:"external reader 换成 S1，refreshListener 唤醒等待者。新的搜索 acquire 到 S1，k1 可见；已经持有 S0 的搜索看不到——point-in-time 快照。",hi:6,sym:"Engine.acquireSearcherSupplier → Searcher(S1)"}
+];
+var cur=0,svg=document.getElementById("gantt");
+function render(){
+  var s='';
+  for(var t=0;t<=8;t++){
+    var x=80+t*85;
+    s+='<line class="grid" x1="'+x+'" y1="40" x2="'+x+'" y2="255"/>';
+    s+='<text class="axis-lab" x="'+x+'" y="30" text-anchor="middle">t'+t+'</text>';
+  }
+  LANES.forEach(function(l,k){
+    var y=48+k*53;
+    s+='<text class="lane-lab" x="6" y="'+(y+16)+'">'+l+'</text>';
+    s+='<line class="grid" x1="78" y1="'+(y+26)+'" x2="755" y2="'+(y+26)+'"/>';
+  });
+  TASKS.forEach(function(t,k){
+    var y=41+t.lane*53,hot=(k===STEPS[cur].hi);
+    s+='<rect class="task '+t.cls+(hot?' hot':'')+'" x="'+t.x+'" y="'+y+'" width="'+t.w+'" height="26" rx="3"/>';
+    s+='<text class="task-lab" x="'+(t.x+4)+'" y="'+(y+16)+'">'+t.lab+'</text>';
+  });
+  svg.innerHTML=s;
+  var st=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+st.title+'</div><div class="body">'+st.body+'</div><div class="sym">'+st.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){cur=k;render();}};
+</script>
+</body>
+</html>

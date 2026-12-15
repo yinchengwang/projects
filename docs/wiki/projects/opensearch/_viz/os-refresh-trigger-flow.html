@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>refresh 触发条件的分支</title>
+<!-- viz: project=opensearch feature=refresh-near-real-time
+     source: server/src/main/java/org/opensearch/index/shard/IndexShard.java#scheduledRefresh
+     kind: flow-chart
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+    --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+    font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4;rx:6}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4;rx:14}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .n-dim{opacity:.3}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3;marker-end:url(#arrow)}
+  .edge.hot{stroke:var(--hot);stroke-width:2.4}
+  .edge-lab{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+    padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+    padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+    background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>一次 scheduledRefresh 走到哪一步？</h2>
+<div class="sub">走一遍分片级判定链；橙色框是当前步。有 listener 等的时候绝不因 idle 跳过。</div>
+<svg id="flow" viewBox="0 0 720 430">
+  <defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+    <path d="M0,0 L8,4 L0,8 z" fill="#a8c4be"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var NODES=[
+ {x:310,y:12,w:100,h:30,t:"scheduledRefresh",c:"box"},
+ {x:305,y:75,w:110,h:30,t:"verifyNotClosed",c:"box"},
+ {x:255,y:140,w:210,h:32,t:"listenerNeedsRefresh || refreshNeeded?",c:"dec"},
+ {x:35,y:205,w:150,h:32,t:"search idle 可跳过?",c:"dec"},
+ {x:270,y:205,w:180,h:32,t:"maybeRefresh(schedule)",c:"box"},
+ {x:35,y:275,w:160,h:32,t:"setRefreshPending",c:"box"},
+ {x:535,y:205,w:165,h:32,t:"acquire → 新 reader",c:"term"},
+ {x:270,y:370,w:180,h:30,t:"结束",c:"term"}
+];
+var EDGES=[
+ {from:0,to:1,lab:"进入"},
+ {from:1,to:2,lab:"open"},
+ {from:2,to:4,lab:"yes：有等待/新内容"},
+ {from:2,to:7,lab:"no：无需刷"},
+ {from:4,to:6,lab:"刷成 → 换 reader"},
+ {from:4,to:5,lab:"idle 短路（见左）"}
+];
+var STEPS=[
+ {title:"定时器进入分片",body:"AsyncRefreshTask 每 1s 调 maybeRefreshEngine(false)，遍历 shard 调 scheduledRefresh()。interval=-1 时 maybeRefreshEngine 的判据为假，连这步都不会发生。",node:0,edge:0,sym:"IndexService.maybeRefreshEngine → IndexShard.scheduledRefresh"},
+ {title:"分片未关闭",body:"verifyNotClosed() 先挡掉已关分片；关闭中的分片正在清资源，不该再触发 reader 更换。",node:1,edge:1,sym:"IndexShard.verifyNotClosed"},
+ {title:"判定有没有必要刷",body:"同时问 refreshListeners.refreshNeeded()（有 WAIT_UNTIL 写挂着吗）与 getIndexer().refreshNeeded()（引擎有新 buffer 吗）。两者都假就直接结束。",node:2,edge:2,sym:"RefreshListeners.refreshNeeded() / Indexer.refreshNeeded()"},
+ {title:"search idle 短路",body:"没有 listener、分片 search idle、未显式设 interval、仍 active 时跳过 refresh，只 maybePruneDeletes + setRefreshPending。注意：有 listener 时绝不走这条。",node:3,edge:5,sym:"isSearchIdleSupported / isSearchIdle / isExplicitRefresh"},
+ {title:"真正刷新",body:"getIndexer().maybeRefresh(\"schedule\") → InternalEngine.maybeRefresh → refresh(scope=EXTERNAL, block=false)。刷不刷得成取决于是否有别的线程正在刷。",node:4,edge:3,sym:"InternalEngine.maybeRefresh → refresh(..., false)"},
+ {title:"换 reader 后可见",body:"external reader 换成新 segment 集合，refreshListener 唤醒等待的 WAIT_UNTIL 写；新的搜索 acquire 到新 reader，文档可见。",node:6,edge:4,sym:"ExternalReaderManager.refreshIfNeeded → afterRefresh"}
+];
+var cur=0,svg=document.getElementById("flow");
+function cx(n){return NODES[n].x+NODES[n].w/2;}
+function render(){
+  var s='';
+  NODES.forEach(function(n,k){
+    var hot=k===STEPS[cur].node;
+    s+='<g class="n-'+n.c+(hot?' n-cur':'')+'"><rect x="'+n.x+'" y="'+n.y+'" width="'+n.w+'" height="'+n.h+'"/>';
+    s+='<text x="'+cx(k)+'" y="'+(n.y+n.h/2+4)+'" text-anchor="middle">'+n.t+'</text></g>';
+  });
+  EDGES.forEach(function(e,k){
+    var a=NODES[e.from],b=NODES[e.to];
+    var x1=cx(e.from),y1=a.y+a.h,x2=cx(e.to),y2=b.y;
+    s+='<line class="edge'+(k===STEPS[cur].edge?' hot':'')+'" x1="'+x1+'" y1="'+y1+'" x2="'+x2+'" y2="'+y2+'"/>';
+    s+='<text class="edge-lab" x="'+(x1+6)+'" y="'+((y1+y2)/2)+'">'+e.lab+'</text>';
+  });
+  svg.innerHTML=s;
+  var st=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+st.title+'</div><div class="body">'+st.body+'</div><div class="sym">'+st.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=STEPS.length;
+render();
+window.__viz={steps:STEPS,go:function(k){cur=k;render();}};
+</script>
+</body>
+</html>

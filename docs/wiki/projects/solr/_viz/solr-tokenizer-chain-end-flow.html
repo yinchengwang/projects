@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>词元过滤器终止分支</title>
+<!-- viz: project=solr feature=tokenizer-chain-three-stages
+     source: solr/core/src/java/org/apache/solr/analysis/ReversedWildcardFilter.java#incrementToken
+     kind: flow-chart -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .node{border:1px solid #a8c4be;border-radius:6px;background:var(--paper);padding:6px 10px;font-size:11px;color:#2c4a44;margin:4px auto;max-width:520px;min-height:34px;display:flex;align-items:center;justify-content:center;transition:all .15s}
+  .node.dim{opacity:.38}
+  .node.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line);font-weight:700}
+  .node.ok{background:var(--data)}
+  .node .sm{font-size:9.5px;color:#5d716e;display:block;font-family:Consolas,monospace}
+  .arrow{text-align:center;color:#8a9a98;font-size:11px;margin:-3px 0}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:80px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>词元过滤器的终止分支</h2>
+<div class="sub">点「下一步」看上游返回 false 时，终止信号如何沿过滤器链传到底；不拖慢后续处理。</div>
+<div id="chart">
+  <div class="node" data-id="in">上游 TokenStream.incrementToken()<span class="sm">输入：上一层过滤器的流</span></div>
+  <div class="arrow">↓ 判断</div>
+  <div class="node" data-id="check">ReversedWildcardFilter.incrementToken()<span class="sm">if (!input.incrementToken()) return false;</span></div>
+  <div class="arrow">↓ 有词元 / 无词元</div>
+  <div class="node" data-id="emit" style="margin-left:0">有词元：返回原词或反转词（positionIncrement=0）<span class="sm">return true</span></div>
+  <div class="arrow">↓ 下游继续拉取</div>
+  <div class="node" data-id="nextf">下一个 TokenFilter / 索引器消费<span class="sm">继续 incrementToken()</span></div>
+  <div class="node" data-id="stop">无词元：立即 return false，管线收尾<span class="sm">终止信号，不是异常</span></div>
+  <div class="arrow">↓</div>
+  <div class="node" data-id="end">Analyzer.tokenStream() 消费者停止<span class="sm">没有更多索引项</span></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键区别</b>：上游自然结束才返回 false（正常）；过滤器若在自己内部提前返回 false，会截断整条链，后续过滤器拿不到任何词元。</div>
+<script>
+var STEPS=[
+  {title:"正常有词元：逐层返回 true",body:"ReversedWildcardFilter 先调 input.incrementToken()；有词元时返回原词或再加一个反转词（positionIncrement=0，同位置），下游过滤器继续处理。",sym:"return true",nodes:["in","check","emit","nextf"]},
+  {title:"上游结束：转发 false",body:"一旦 input.incrementToken() 返回 false，过滤器第一行就 return false，不再产生任何词元。终止信号沿链向上游传播，这就是「不会拖慢后续处理」的机制。",sym:"if (!input.incrementToken()) return false;",nodes:["in","check","stop"]},
+  {title:"消费端停止：整条管线收尾",body:"索引器或查询器看到 false 就停止拉取，认为这份文本的索引项已经齐全。false 是布尔信号不是异常，所以不需要 try/catch，也不会留下半处理状态。",sym:"Analyzer.tokenStream() → incrementToken() == false",nodes:["in","check","stop","end"]}
+];
+var cur=0;
+function render(){
+  var hot=STEPS[cur].nodes;
+  Array.prototype.forEach.call(document.querySelectorAll(".node"),function(el){el.className="node"+(hot.indexOf(el.getAttribute("data-id"))<0?" dim":el.getAttribute("data-id")==="stop"&&cur>0?" hot":el.getAttribute("data-id")==="end"&&cur===2?" ok":hot.indexOf(el.getAttribute("data-id"))>=0&&cur===0?" ok":"");});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>TokenizerChain 三级管线分层</title>
+<!-- viz: project=solr feature=tokenizer-chain-three-stages
+     source: solr/core/src/java/org/apache/solr/analysis/TokenizerChain.java#createComponents
+     kind: arch-layers -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);transition:all .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}.layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;font-size:10.5px;color:#2c4a44;cursor:pointer}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>三段管线的分层与串联</h2>
+<div class="sub">点任一模块看它工作在字符层还是词元层：三段依次消费前一段的输出。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows"><span>↓ 数据流：字符流 → 词元流 → 索引项</span></div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note"><b>顺序即语义</b>：数组下标决定包裹顺序，交换两个过滤器就改变词项。字符过滤在分词前，词元过滤在分词后，不能互换层。</div>
+<script>
+var LAYERS=[
+  {tag:"L0",name:"输入",desc:"原始文本，尚未分词",boxes:[
+    {id:"reader",label:"Reader",sub:"原始字符流",title:"原始文本 Reader",meta:"L0 · 输入",
+     body:"字段文本以 Reader 进入分析链，此时只有连续字符，没有词的概念。",sym:"initReader(fieldName, reader)"}
+  ]},
+  {tag:"L1",name:"字符过滤",desc:"CharFilterFactory[]，分词前改文本",boxes:[
+    {id:"cf",label:"CharFilter",sub:"按顺序包裹 Reader",title:"字符过滤器层",meta:"L1 · 工作在 Reader 层",
+     body:"逐个调用 charFilter.create(cs) 包出新 Reader；第一个先接触原文，最后一个的输出交给分词器。字符层可改文本但不能产生词元。",sym:"for (CharFilterFactory cf : charFilters) cs = cf.create(cs)"}
+  ]},
+  {tag:"L2",name:"分词与词元过滤",desc:"单一 Tokenizer + TokenFilterFactory[]",boxes:[
+    {id:"tk",label:"Tokenizer",sub:"唯一，取第一个配置",title:"分词器",meta:"L2 · 唯一产生词元的一段",
+     body:"tokenizer.create(attributeFactory(fieldName)) 造出源头 TokenStream，决定词项边界。schema 配多个只取 tokenizers.get(0)。",sym:"Tokenizer tk = tokenizer.create(...)"},
+    {id:"tf",label:"TokenFilter",sub:"按顺序包裹 TokenStream",title:"词元过滤器层",meta:"L2 · 工作在 TokenStream 层",
+     body:"逐个 filter.create(ts) 包住上一层流，可改写词元文本、位置与 payload，也可增删词元；顺序直接决定位置计算。",sym:"for (TokenFilterFactory f : filters) ts = f.create(ts)"}
+  ]},
+  {tag:"L3",name:"输出与旁路",desc:"TokenStreamComponents 与多词项支路",boxes:[
+    {id:"out",label:"TokenStreamComponents",sub:"源 + 末端",title:"主链输出",meta:"L3 · 交给 Lucene 消费",
+     body:"返回 new TokenStreamComponents(tk, ts)：tk 是源便于重置，ts 是末端供 incrementToken 拉取直到返回 false。",sym:"return new TokenStreamComponents(tk, ts)"},
+    {id:"mt",label:"MultiTerm",sub:"KeywordTokenizer 支路",title:"多词项旁路",meta:"L3 · 独立支路",
+     body:"getMultiTermAnalyzer 用 KeywordTokenizer 整段当词元，只跑 filter.normalize；前缀/通配查询走这条路，不切词。",sym:"getMultiTermAnalyzer()"}
+  ]}
+];
+var cur=null;
+function render(){
+  var root=document.getElementById("layers");root.innerHTML="";
+  LAYERS.forEach(function(L){
+    var d=document.createElement("div");d.className="layer "+L.tag+(cur&&cur.layer!==L.tag?" dim":"");
+    var hd='<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span><span class="desc">'+L.desc+"</span></div>";
+    var boxes='<div class="boxes">'+L.boxes.map(function(b){
+      return '<div class="bx'+(cur&&cur.id===b.id?" hot":"")+'" data-id="'+b.id+'" data-layer="'+L.tag+'">'+b.label+'<span class="sm">'+b.sub+"</span></div>";
+    }).join("")+"</div>";
+    d.innerHTML=hd+boxes;root.appendChild(d);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".bx"),function(el){
+    el.addEventListener("click",function(){cur={id:el.getAttribute("data-id"),layer:el.getAttribute("data-layer")};
+      var box=null;LAYERS.forEach(function(L){L.boxes.forEach(function(b){if(b.id===cur.id)box=b;});});
+      document.getElementById("detail").innerHTML='<div class="title">'+box.title+"</div>"+'<div class="body">'+box.body+"</div>"+(box.sym?'<div class="sym">'+box.sym+"</div>":"");render();});
+  });
+}
+render();window.__viz={layers:LAYERS,set:function(id){LAYERS.forEach(function(L){L.boxes.forEach(function(b){if(b.id===id)cur={id:id,layer:L.tag};});});render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
