@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>查询向量数与并发上限的延迟取舍</title>
+<!-- viz: project=chroma feature=knn-orchestrator-parallel-branches
+     source: rust/worker/src/server.rs#buffered
+     kind: curve-plot
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--par:#3ba17f;--serial:#c08a4a}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+svg{display:block;width:100%;height:auto}
+.curve{fill:none;stroke-width:2.4}.legend{display:flex;gap:14px;font-size:10.5px;color:#5d716e;margin:6px 0;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:5px}.ln{width:20px;height:2px;display:inline-block}
+.explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>查询向量数 N 与总延迟：串行的斜率 vs buffered(32) 的台阶</h2><div class="sub">每条分支约 20ms；单 k 路归并开销与 N 无关。橙色竖线是并发上限 32 的位置。</div>
+<div class="legend"><span><i class="ln" style="background:var(--serial)"></i>理论串行 N×20ms</span><span><i class="ln" style="background:var(--par)"></i>buffered(32) 实际</span></div>
+<svg id="c" viewBox="0 0 720 320"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("c"),cur=0,W=720,H=320,L=54,R=16,T=14,B=34,MAXN=64,MAXMS=1300;
+var STEPS=[
+ {t:"① N≤32：所有分支同时启动，总延迟≈单条",b:"buffered(32) 保持最多 32 个 future in-flight。N=1 到 32 之间，所有分支一起跑，总延迟都约等于最慢的一条（~20ms），曲线几乎贴着横轴——这就是「批量延迟接近单条」的成立区间。",s:"buffered(32) // 前 32 个同时 in-flight",n:8},
+ {t:"② 并发上限：32 是系统保护阀",b:"橙色竖线标出 32。超过 32 个目标向量时，第 33 个 future 要等前面某个完成后才补位。上限防止一次恶意的千向量查询把 dispatcher 打满，是服务端常量而非功能限制。",s:"stream::iter(knn_futures).buffered(32)",n:32},
+ {t:"③ N>32：延迟按批台阶增长",b:"N=33 到 64 分成两批，总延迟约 40ms；若单条 20ms，串行 64 条要 1280ms。绿色曲线在 32 处出现拐点后按 ceil(N/32)×20ms 增长，斜率远小于串行棕线。",s:"ceil(N/32) × 单条耗时",n:48},
+ {t:"④ 归并开销与 N 无关：只取决于每分支两路结果",b:"每条分支内部 Merge 只对「日志 + 段」两批做 k 路归并，成本 O(k log 2)，与向量数 N 无关。真正随 N 增长的是分支数量本身与 clone 过滤结果的内存，不是单次归并。",s:"try_start_knn_merge_operator(): len()==2 触发",n:64}
+];
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function X(n){return L+n*(W-L-R)/MAXN;}
+function Y(ms){return H-B-ms*(H-T-B)/MAXMS;}
+function path(f){var d="";for(var n=1;n<=MAXN;n++){d+=(n===1?"M":"L")+X(n).toFixed(1)+","+Y(f(n)).toFixed(1)+" ";}return d;}
+function render(){var st=STEPS[cur];while(svg.firstChild)svg.removeChild(svg.firstChild);
+ for(var ms=0;ms<=MAXMS;ms+=250){svg.appendChild(el("line",{x1:L,y1:Y(ms),x2:W-R,y2:Y(ms),stroke:"#eef3f1","stroke-width":1}));svg.appendChild(el("text",{x:L-6,y:Y(ms)+3,"text-anchor":"end","class":"elab"},String(ms)));}
+ for(var n=0;n<=MAXN;n+=16){svg.appendChild(el("text",{x:X(n),y:H-12,"text-anchor":"middle","class":"elab"},String(n)));}
+ svg.appendChild(el("line",{x1:X(32),y1:T,x2:X(32),y2:H-B,stroke:"var(--hot)","stroke-width":1.6,"stroke-dasharray":"5 3"}));
+ svg.appendChild(el("text",{x:X(32)+4,y:T+12,"class":"elab"},"并发上限 32"));
+ svg.appendChild(el("path",{d:path(function(n){return n*20;}),stroke:"var(--serial)","class":"curve","stroke-dasharray":"6 4"}));
+ svg.appendChild(el("path",{d:path(function(n){return Math.ceil(n/32)*20;}),stroke:"var(--par)","class":"curve"}));
+ var nn=st.n;svg.appendChild(el("line",{x1:X(nn),y1:T,x2:X(nn),y2:H-B,stroke:"#9ab8b1","stroke-width":1,"stroke-dasharray":"3 3"}));
+ svg.appendChild(el("circle",{cx:X(nn),cy:Y(Math.ceil(nn/32)*20),r:4,fill:"var(--par)"}));
+ svg.appendChild(el("text",{x:X(nn)+6,y:Y(Math.ceil(nn/32)*20)-5,"class":"elab"},"N="+nn));
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+st.t+"</div><div class=\"body\">"+st.b+"</div><div class=\"sym\">"+st.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

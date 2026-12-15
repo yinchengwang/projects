@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>KnnOrchestrator 分叉流程</title>
+<!-- viz: project=chroma feature=knn-orchestrator-parallel-branches
+     source: rust/worker/src/execution/orchestration/knn.rs#try_start_knn_merge_operator
+     kind: flow-chart
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f;--ok:#e4f2ec}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+svg{display:block;width:100%;height:auto}
+.node{fill:#f7faf9;stroke:#8fbfa8;stroke-width:1.3}.node.hot{fill:#fde2d6;stroke:var(--hot);stroke-width:2.4}.node.taken{fill:var(--ok);stroke:#3ba17f}
+.nt{font-size:9.5px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+.edge{stroke:#9ab8b1;stroke-width:1.4;fill:none}.edge.hot{stroke:var(--hot);stroke-width:2.4}.edge.dim{stroke:#d9e4e0;stroke-width:1}
+.elab{font-size:8px;fill:#7a8f8b;font-family:Consolas,monospace}
+.explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>一次 query 从过滤到 N 条分支再到归并的分叉</h2><div class="sub">橙色 = 本步判定点，绿色 = 已走的分支。分叉发生在「每向量一条 orchestrator」这一层。</div>
+<svg id="f" viewBox="0 0 720 350"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var N=[
+ {id:"q",x:300,y:8,w:120,h:26,t:"query(knn_queries)"},
+ {id:"filter",x:290,y:56,w:140,h:26,t:"KnnFilterOrchestrator"},
+ {id:"fork",x:305,y:104,w:110,h:26,t:"for each query"},
+ {id:"b1",x:60,y:158,w:110,h:26,t:"KnnOrch 分支1"},
+ {id:"b2",x:305,y:158,w:110,h:26,t:"KnnOrch 分支2"},
+ {id:"bn",x:550,y:158,w:110,h:26,t:"... 分支N"},
+ {id:"merge",x:305,y:210,w:110,h:26,t:"buffered(32)"},
+ {id:"collect",x:290,y:262,w:140,h:26,t:"try_collect"},
+ {id:"rank",x:290,y:312,w:140,h:26,t:"RankOrchestrator"}
+];
+var E=[
+ {a:"q",b:"filter",l:""},{a:"filter",b:"fork",l:"共享结果"},
+ {a:"fork",b:"b1",l:"clone"},{a:"fork",b:"b2",l:"clone"},{a:"fork",b:"bn",l:"clone"},
+ {a:"b1",b:"merge",l:""},{a:"b2",b:"merge",l:""},{a:"bn",b:"merge",l:""},
+ {a:"merge",b:"collect",l:""},{a:"collect",b:"rank",l:""}
+];
+var STEPS=[
+ {t:"① 过滤先行：所有向量共享一份结果",b:"一次 <collection>.query(...) 的多个目标向量共用同一个 where 条件。KnnFilterOrchestrator 先跑一次，产出 KnnFilterOutput：合格日志、段内偏移、距离函数与 hnsw_reader。",s:"knn_filter_orchestrator.run(system.clone()).await",hot:["filter"],edges:[0,1]},
+ {t:"② 分叉点：knn_queries() 拆出 N 个向量",b:"search_payload.rank.knn_queries() 把 rank 里的多个 knn 查询拆成列表。for 循环为每个向量 clone 一份过滤结果与各 provider 句柄——这是「one branch per embedding」真正发生的地方。",s:"let knn_queries = search_payload.rank.knn_queries();",hot:["fork"],edges:[2,3,4]},
+ {t:"③ 每条分支：KnnLog + 可选 KnnHnsw 两路搜索",b:"分支内部 initial_tasks 发出 KnnLogOperator 与（hnsw_reader 存在时）KnnHnswOperator，两路覆盖最新日志与已成索引段。两路结果都 push 进 batch_distances，第二次 push 触发归并。",s:"initial_tasks() → KnnLogInput + KnnHnswInput",hot:["b1","b2","bn"],edges:[2,3,4]},
+ {t:"④ 并发闸门：buffered(32)",b:"所有分支的 future 经 stream::iter(futures).buffered(32) 并发执行：最多 32 路同时 in-flight，超过则等前面的完成后补位。N≤32 时总延迟约等于单条最慢分支。",s:"stream::iter(knn_futures).buffered(32).try_collect()",hot:["merge"],edges:[5,6,7,8]},
+ {t:"⑤ 汇合：try_collect 交给 Rank",b:"try_collect 收齐所有分支的 Vec<RecordMeasure>，与原始 rank 配置一起喂给 RankOrchestrator。分支只给自己的 top-k，跨分支融合、去重、按 limit 截断全在 Rank 阶段完成。",s:"RankOrchestrator::new(..., knn_results, search_payload.rank, ...)",hot:["collect","rank"],edges:[8,9]}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("f"),cur=0;
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function byId(id){return N.filter(function(n){return n.id===id;})[0];}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var st=STEPS[cur],hn={},he={};(st.hot||[]).forEach(function(k){hn[k]=true;});(st.edges||[]).forEach(function(i){he[i]=true;});
+ E.forEach(function(e,i){var a=byId(e.a),b=byId(e.b);var x1=a.x+a.w/2,y1=a.y+a.h,x2=b.x+b.w/2,y2=b.y;var cls="edge"+(he[i]?" hot":(i?" dim":""));svg.appendChild(el("line",{x1:x1,y1:y1,x2:x2,y2:y2,"class":cls}));if(e.l)svg.appendChild(el("text",{x:(x1+x2)/2+3,y:(y1+y2)/2,"class":"elab"},e.l));});
+ N.forEach(function(n){svg.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:6,"class":"node"+(hn[n.id]?" hot":"")}));svg.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+3,"class":"nt"},n.t));});
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+st.t+"</div><div class=\"body\">"+st.b+"</div><div class=\"sym\">"+st.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={nodes:N,edges:E,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>

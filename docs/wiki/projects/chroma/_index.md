@@ -130,6 +130,8 @@ refs:
 
 - **v2 新增**：[`f45-distance-function-simd-dispatch.md`](f45-distance-function-simd-dispatch.md) —— DistanceFunction 三变体把 L2/余弦/内积统一成一个入口，按编译期 cfg 加运行期检测分派到 AVX-512/AVX/SSE/NEON 内核；归一化前置让余弦与内积共用同一段累加，跨内核结果数学相同而末位可差
 
+- **v2 新增**：[`f46-knn-orchestrator-parallel-branches.md`](f46-knn-orchestrator-parallel-branches.md) —— 过滤先行产出共享的 KnnFilterOutput，每个目标向量 clone 一份起独立 KnnOrchestrator（日志+段两路搜索、第二次 push 才归并），外层 buffered(32) 并发执行，最终由 RankOrchestrator 融合
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

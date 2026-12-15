@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>KnnOrchestrator 跨组件时序</title>
+<!-- viz: project=chroma feature=knn-orchestrator-parallel-branches
+     source: rust/worker/src/execution/orchestration/knn.rs#initial_tasks
+     kind: sequence-diagram
+     steps: 5 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#dde6e4;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:8px}
+svg{display:block;width:100%;height:auto}
+.life{stroke:#9ab8b1;stroke-width:1;stroke-dasharray:4 3}
+.head{fill:#e4f2ec;stroke:#7fb9a6;stroke-width:1.2}
+.hd{font-size:9.5px;fill:#123f39;font-family:Consolas,monospace;text-anchor:middle}
+.msg{stroke:#5d8f82;stroke-width:1.4;fill:none}.msg.hot{stroke:var(--hot);stroke-width:2.4}
+.ml{font-size:8.5px;fill:#3c5250;font-family:Consolas,monospace}
+.act{fill:#fde2d6;stroke:var(--hot);stroke-width:1.2}
+.explain{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.sym{font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;margin-top:5px;display:inline-block;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px}
+.controls{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+</style></head><body>
+<h2>Filter → 分支 → 归并 → Rank 的往返顺序</h2><div class="sub">橙色 = 本步高亮的那次往返。同一时刻最多 32 条分支在跑，这里是其中一条的完整时序。</div>
+<svg id="s" viewBox="0 0 720 350"></svg>
+<div class="controls"><button id="prev">上一步</button><button id="next" class="primary">下一步</button><button id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span></div>
+<div class="explain" id="explain"></div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("s"),cur=0;
+var ACTORS=[
+ {x:70,t:"Server"},{x:210,t:"FilterOrch"},{x:350,t:"KnnOrch"},{x:490,t:"Dispatcher"},{x:630,t:"RankOrch"}
+];
+var MSGS=[
+ {f:0,t:1,y:48,l:"run(filter)",hot:0},
+ {f:1,t:0,y:78,l:"KnnFilterOutput",hot:1},
+ {f:0,t:2,y:108,l:"run × N (buffered 32)",hot:2},
+ {f:2,t:3,y:138,l:"KnnLog + KnnHnsw",hot:3},
+ {f:3,t:2,y:168,l:"TaskResult ×2",hot:4},
+ {f:2,t:2,y:198,l:"Merge(len==2)",hot:5},
+ {f:2,t:0,y:228,l:"result_channel",hot:6},
+ {f:0,t:4,y:258,l:"try_collect → Rank",hot:7}
+];
+var STEPS=[
+ {t:"① Server 跑一次过滤编排",b:"search 路径先起 KnnFilterOrchestrator，一次算完所有向量共享的 where 条件、read level、合格日志与段 reader。这是后续所有分支的公共前缀。",s:"knn_filter_orchestrator.run(system.clone()).await",hot:[0]},
+ {t:"② 过滤结果回流",b:"KnnFilterOutput 带回 logs、filter_output、distance_function 与可选的 hnsw_reader。它会被 clone 成 N 份只读快照，分发给各分支。",s:"KnnFilterOutput { logs, filter_output, distance_function, hnsw_reader }",hot:[1]},
+ {t:"③ Server 起 N 条分支（最多 32 路并发）",b:"knn_queries() 拆出 N 个向量，for 循环构造 N 个 future，buffered(32) 控制并发。每条分支拿到各自的 embedding 与 clone 的过滤结果。",s:"stream::iter(knn_futures).buffered(32)",hot:[2]},
+ {t:"④ 分支向 Dispatcher 发两路搜索",b:"initial_tasks 发 KnnLogInput 与（有段时）KnnHnswInput。Dispatcher 并发执行：一路扫最新日志，一路在 HNSW 图上搜历史段。",s:"initial_tasks() → wrap(KnnLogInput) + wrap(KnnHnswInput)",hot:[3]},
+ {t:"⑤ 结果回流、归并、送通道、交 Rank",b:"两路 TaskResult 依次回 handler，push 进 batch_distances；第二次 push 触发归并，Merge 去重取 top-k，经 result_channel 送回 Server；try_collect 收齐后交 RankOrchestrator 做最终融合。",s:"terminate_with_result(Ok(measures)) → try_collect → RankOrchestrator",hot:[4,5,6,7]}
+];
+function el(t,a,s){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(s!=null)e.textContent=s;return e;}
+function render(){var st=STEPS[cur];while(svg.firstChild)svg.removeChild(svg.firstChild);
+ ACTORS.forEach(function(a){svg.appendChild(el("line",{x1:a.x,y1:28,x2:a.x,y2:290,"class":"life"}));svg.appendChild(el("rect",{x:a.x-52,y:6,width:104,height:22,rx:5,"class":"head"}));svg.appendChild(el("text",{x:a.x,y:21,"class":"hd"},a.t));});
+ var hot={};(st.hot||[]).forEach(function(i){hot[i]=true;});
+ MSGS.forEach(function(m,i){var a=ACTORS[m.f].x,b=ACTORS[m.t].x,cls="msg"+(hot[i]?" hot":"");svg.appendChild(el("line",{x1:a,y1:m.y,x2:b,y2:m.y,"class":cls}));svg.appendChild(el("text",{x:(a+b)/2,y:m.y-3,"text-anchor":"middle","class":"ml"},m.l));});
+ var n=st.hot[st.hot.length-1],lm=MSGS[n],actx=ACTORS[lm.t].x;svg.appendChild(el("circle",{cx:actx,cy:lm.y,r:5,"class":"act"}));
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+st.t+"</div><div class=\"body\">"+st.b+"</div><div class=\"sym\">"+st.s+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};document.getElementById("reset").onclick=function(){cur=0;render();};
+render();window.__viz={actors:ACTORS,messages:MSGS,steps:STEPS,go:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script></body></html>
