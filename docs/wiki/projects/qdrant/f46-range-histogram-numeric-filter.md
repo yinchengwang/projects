@@ -162,7 +162,7 @@ mutable 索引的 `add_to_map` 在把 `Point<T>` 插进 `BTreeSet` 后调 `histo
 
 ### 多值点的范围判定
 
-一个点的 `tags_years` 同时有 `[2019, 2022, 2025]`，查询 `year>=2020 && year<=2023`：`values_range` 在有序键上只取到 `Point{2022, idx}` 这个键，同一个 `idx` 只贡献一次候选；随后的 `RangeConditionChecker::check` 用 `check_values_any` 遍历该点全部值，`check_range` 命中 2022 即返回 true。估计侧 `estimate_multi_value_selection_cardinality` 则把"命中值数"折算成"命中点数"，避免一个多点被多算。取候选、精确校验、估计折算三者分别处理多值的不同侧面。
+一个点在同一数值字段上有多个值，例如 `[2019, 2022, 2025]`，查询 `year>=2020 && year<=2023`：`values_range` 在有序键上只取到值为 2022 的那个 `Point` 键，同一个点 offset 只贡献一次候选；随后的 `RangeConditionChecker::check` 用 `check_values_any` 遍历该点全部值，`check_range` 命中 2022 即返回 true。估计侧 `estimate_multi_value_selection_cardinality` 则把"命中值数"折算成"命中点数"，避免一个多点被多算。取候选、精确校验、估计折算三者分别处理多值的不同侧面。
 
 ### 段从可写切到只读时的直方图
 

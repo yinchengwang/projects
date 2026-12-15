@@ -166,6 +166,34 @@ refs:
 
 同一字段在可追加段用 `Gridstore`（`*GridstoreIndex` builder），在只读段用 `Mmap`（`*MmapIndex` builder）；`FullPayloadIndexType.storage_type` 记录结果，`ImmutableLayout::Mmap` 意味着读直连 mmap 文件、`Heap` 意味着打开时加载进堆。`StorageType::immutable_memory` 把字段 schema 的 `Memory` 偏好折算成实际打开方式：`Cold` 在 mmap 布局下保持冷读，`Pinned` 在堆布局下加载。于是"给索引选内存还是磁盘"是 schema 参数与段类型共同决定的结果，而非单一开关。
 
+### 第十七步：运行时索引类型回写成落盘种类
+
+`FieldIndex::get_full_index_type` 是反向映射：`IntIndex` → `PayloadIndexType::IntIndex`、`KeywordIndex` → `KeywordIndex`、`GeoIndex` → `GeoIndex`、`FullTextIndex` → `FullTextIndex`、`BoolIndex` → `BoolIndex`、`UuidMapIndex` → `UuidMapIndex`，依此类推。`StructPayloadIndex::apply_index` 收集每个索引的 `get_full_index_type()` 组成 `Vec<FullPayloadIndexType>`，写进 `PayloadFieldSchemaWithIndexType.types`。这一步把"运行时用的是哪个枚举变体"翻译成"磁盘上记录哪种索引"，让下次加载能走 `new_index_with_type` 精确回放。没有这个回写，重启后只能重新按 schema 猜，可能与建索引时选的结构不一致。
+
+### 第十八步：可变性维度独立于驻留布局
+
+`FullPayloadIndexType` 同时带 `mutability: IndexMutability` 与 `storage_type: StorageType`——这是两个正交维度。`IndexMutability::Mutable` 表示支持增删改，`Immutable` 表示只支持删除。`bool_new` 在 `new_index_with_type` 里显式传 `index_type.mutability`（按磁盘记录），在 `new_index` 里传 `self.default_mutability()`（按段的存储意图）。布尔索引因此有 mutable/immutable/mmap 三套实现，但都包成 `BoolIndex` 暴露。理解这点就不会把"索引放在磁盘"误当成"索引不可写"——驻留与可变性是两件事，组合后才有具体实现类。
+
+### 第十九步：prefix_index 只给 keyword 打开
+
+`map_new` 的 `prefix_index: bool` 参数在 keyword 分支传 `params.prefix.unwrap_or_default()`，在其他所有分支（IntMap、Uuid、UuidMap）都传 `false`。源码注释明确："prefix_index enables the sorted key dictionary for prefix matching; only meaningful for the keyword (string-keyed) index"。immutable 分支通过前缀索引文件是否存在来探测支持，mutable 分支则在 `MapIndex::new_mutable` 时按参数建字典。这是"每种字段只配它需要的能力"的又一处体现：给整数索引开前缀字典毫无意义，selector 在分派时就把这个能力收窄到 keyword 一支。
+
+### 第二十步：字段索引与向量索引共享一条查询链
+
+`StructPayloadIndexReadView::query_field` 产出的候选点不是终点：它交给 `OptimizedFilter` 做剩余条件校验，最终的点集再交给向量 scorer 打分。字段索引（`FieldIndex`）与向量索引（`VectorIndexEnum::Plain` / `Hnsw`）是两条独立的索引链，只在"候选点集合"这一层汇合。payload 索引能收窄参与打分的点，但不能改变打分本身；反过来，向量索引的 HNSW 图遍历也通过 `ScorerFilters` 借用过滤结果跳过不合格点。两条链的分工是 qdrant 查询执行的核心结构：先由 payload 索引与过滤逻辑定"哪些点有资格"，再由向量索引与 scorer 定"这些点里谁最近"。
+
+### 第二十一步：字段索引的冷读与批量预取
+
+`ConditionCheckerEnum::reads_cold_index` 决定校验路径：对 `Geo*`、`Numeric*`、`Map*` 的 RoMmap（冷磁盘）变体返回 `index().is_cold()`，对 bool、null、full-text、plain 恒为 false。`OptimizedFilter::into_matches` 据此分叉——冷索引走 `collect_matches` 按 `CHECK_BATCH_SIZE=1024` 分批 `check_batched`，让每批的磁盘读能重叠预取；非冷索引走惰性 `ids.filter(check_infallible)` 逐点判。这意味着同一个 keyword 字段索引，在 `memory=cold` 时按批读、在 `memory=pinned` 时逐点读，走的是 `MapStrRoMmap` 与 `MapStrWritable` 两个不同变体，但 `FieldIndex::KeywordIndex` 这一层对外不变。分派、驻留与查询路径在这里收束：selector 决定生成哪种结构，schema 的 memory 参数决定冷/热，`reads_cold_index` 决定批量还是惰性。
+
+### 第二十二步：从配置回写看一致性闭环
+
+把整个生命周期连起来看：`set_indexed` 写 schema → `build_index` 用 `classify` 判断能否复用 → `build_field_indexes` 经 `index_builder` 产出 builder → `finalize()` 得到 `FieldIndex` → `apply_index` 收集 `get_full_index_type()` 写回 `types` 并 `save_config`。下次打开走 `load_all_fields` → `load_from_db` → `types` 非空就 `new_index_with_type` 回放、为空就 `new_index` 现场选。配置里的 `types` 是这条闭环的"记忆"：它让重启后打开的索引结构与建索引时一致，避免"这次建的是 Map、下次打开猜成 Numeric"的错配。所有围绕 `PayloadIndexSchema` 的分派逻辑，最终都是为了维护这份 schema 与落盘类型的一致性——这也解释了为什么类型对不上时宁可报 `service_error` 也不猜。
+
+### 第二十三步：从 plain 段切换时 schema 如何迁移
+
+小段用 `PlainPayloadIndex` 时不生成任何 `FieldIndex`，但它的 `set_indexed` 仍把字段 schema 写进 `PayloadConfig`。当段优化器把小段换成 struct 段，`StructPayloadIndex::open` 读到这份配置，`load_all_fields` 逐字段发现 `types` 为空，就走 `new_index` 按 schema 现场建索引。这就是 schema 在两种实现之间的迁移路径：plain 段记下"用户想要什么"，struct 段负责"把它变成真实结构"。反过来 `drop_index` 在两个实现里都从配置移除 schema，struct 段还额外对每个索引调 `wipe()` 清文件。理解这条迁移，就能回答"为什么在 plain 段上声明索引查询没立刻变快"——结构生成被推迟到段换型那一刻，而 schema 只是提前记好意图。
+
 <figure class="wiki-viz" data-viz="qdrant-payload-schema-filter-fork" data-kind="flow-chart" data-title="查询带条件时有索引走候选位图、无索引走全扫的分叉"></figure>
 
 ## 一次操作里数据怎么变
