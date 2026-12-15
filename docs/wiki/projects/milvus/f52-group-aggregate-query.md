@@ -79,6 +79,14 @@ Empty 的精心处理还体现在编码端：`EncodePartial` 遇到 Empty 会调
 
 `Finalize` 产出 `FinalAggregationResult`，注释强调它是展示数据、不能再喂给 `Merge`——只有最终消费者（Proxy）才能 finalize。Proxy 的 `MilvusAggReducer.Reduce` 拿到最终结果后用 `AggregationFieldMap` 重组输出列：普通聚合/分组列是单索引直接拷贝并改列名；avg 是双索引（sum、count），要调 `ComputeAvgFromSumAndCount` 相除成一个 Double 列。这个重组把内部的「可归并状态」翻译成用户期望的「聚合结果」。
 
+### 聚合算子的状态与收敛
+
+`AggregateBase` 的 `NewState` / `UpdateState` / `Terminate` 三段接口，把「分组时怎么累加」与「最终怎么收敛」分开。以 `operators.go` 里的实现为例：count 只维护一个 Int64 槽，每来一行加一；sum 按输入类型选 Int64 或 Double 槽累加；min/max 用初始为空的槽，第一次遇到值时初始化、之后按大小替换；avg 则实例化成 sum 与 count 两个子聚合，各自累加，收敛时才相除。`AccumulateFieldValue` 统一处理 NULL 跳过、类型校验与五种数值类型的加法，让各算子不必重复写空值逻辑。
+
+### 组上限的两道闸
+
+分组数被两处约束。一处是 reducer 自带的 `groupLimit`（来自请求的 group size 或 pipeline 参数），`-1` 表示不限；`GroupAggBuffer.Merge` 在新建组时检查 `limitReached`，一旦达到就不再接收新组（但同组继续累加）。另一处是全局配置 `CommonCfg.GroupByMaxGroups`，`totalGroupCount` 超过它就报 `GROUP BY produced too many groups`。前者是单次查询的逻辑上限，后者是防止单个查询把内存打爆的系统级硬闸——两道闸分别保护「语义正确」与「系统稳定」。
+
 <figure class="wiki-viz" data-viz="milvus-agg-group-state" data-kind="collection-state" data-title="聚合器当前各组计数状态：键值与累加值成对驻留，合并时按同键相加"></figure>
 
 ## 怎么实现的
@@ -133,6 +141,12 @@ Proxy 侧 `NewMilvusAggReducer` 接收分组字段 ID、聚合计划、输出映
 
 **输出重组**：`MilvusAggReducer.Reduce` 按 `outputMap` 重组用户请求的三列。`category` 单索引直接拷；`count(*)` 单索引直接拷；`avg(price)` 是双索引（sum, sum_count），`ComputeAvgFromSumAndCount` 算出电子 510/17=30、食品 150/15=10、图书 60/3=20。最终用户看到 `{电子: 17, 30.0}, {食品: 15, 10.0}, {图书: 3, 20.0}`——这正是「分段局部聚合再全局合并」的完整链路。
 
+再补两种边界情形帮助理解状态的边界。其一，假设节点 B 在 `{电子: 5 件/总价 150}` 之外还有一条价格字段为 NULL 的电子商品：`AccumulateFieldValue` 遇到 NULL 的 sum 值会跳过，但 count 仍加一（count 算的是行数，NULL 价格不影响计数）。于是电子的 sum 仍是 510、count 变成 18，最终 avg 变成 510/18≈28.3。NULL 不污染金额累加，但照样计入行数——这正是 SQL 语义里 count(*) 与 avg(price) 对 NULL 处理不同的地方。
+
+其二，假设节点 C 返回的食品局部结果是零行的 Empty（该节点没有食品商品）。`DecodePartial` 会把零行规范化成 Empty，`Merge` 直接跳过它，但 `allRetrieveCount` 仍累计节点 C 的扫描行数。食品组最终只来自节点 A 与 B 的局部和，不会多出一个「食品/0/0」的假组。这个例子再次说明 Empty 是合并单位元、扫描数是独立统计元数据——如果把计数错当空值判据，就会凭空多出空组。
+
+其三，若查询带 `GROUP BY` 但用户指定了组上限（如只要前 2 组），`GroupAggBuffer.Merge` 在累计到两个不同组后 `limitReached=true`，后续新键直接跳过；但已存在两组的行继续累加。结果是「前两组完整、其余被裁掉」而非「任意两组」——组出现的顺序由各节点返回顺序决定，这也是用户需要自己加 ORDER BY 才能保证确定性的原因。
+
 ## 关键取舍
 
 **传可归并状态而非原始行。** 节点只回传每组的 count/sum 状态，网络传输量与组数成正比而非与行数成正比。代价是 avg 必须拆成两列，输出时再相除。
@@ -160,6 +174,10 @@ Proxy 侧 `NewMilvusAggReducer` 接收分组字段 ID、聚合计划、输出映
 **误解五：组数超限会静默截断。** 不会。`totalGroupCount > maxGroupByGroups` 直接报 `GROUP BY produced too many groups`，让用户加过滤或调 `common.groupBy.maxGroups`。
 
 **误解六：归并时各列行数不一致也能容错。** 不能。`Merge` 逐列比对 rowCount，不一致报 `wrong state`；`DecodePartial` 也校验 validity 长度。这是防止错位合并的硬闸。
+
+**误解七：NULL 价格不影响 avg 的分母。** 影响。`AccumulateFieldValue` 跳过 NULL 的 sum 值，但 count 槽照常加一（count 算行数），所以 avg 的分母包含 NULL 行——这与 SQL 的 avg(price) 忽略 NULL 值的标准语义存在差异，使用该聚合时要留意数据里是否有 NULL。
+
+**误解八：组上限触发后所有新行都被丢弃。** 不是。`limitReached` 只拦新组；已存在组的后续行照样 `Accumulate`。这是「先到先得」的裁剪，不是「冻结状态」。
 
 ## 源码落点
 

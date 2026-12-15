@@ -138,6 +138,8 @@ refs:
 - **v2 新增**：[`f51-idf-weighting.md`](f51-idf-weighting.md) —— Idf 算子在查询侧按 ln((n−n_t+0.5)/(n_t+0.5)+1) 加权，两个 reader 并行取 n 与 n_t、日志增删改修正计数，clamp 防稀疏索引高估，scaled_query 把常见词压下去
 - **v2 新增**：[`f52-count-records.md`](f52-count-records.md) —— CountOrchestrator 按 ReadLevel 三档决定是否拉日志，CountRecordsOperator 用段基数加三张 HashSet 的对账净值算 count，段未初始化回退纯日志，全程不碰向量与排序
 - **v2 新增**：[`f53-get-orchestrator.md`](f53-get-orchestrator.md) —— GetOrchestrator 并行预取两段与拉日志，经分片过滤、Filter、Limit 后由 Projection 按三个布尔开关逐字段装配，日志命中走 hydrate、段命中走 reader，未请求字段留空而非丢记录
+- **v2 新增**：[`f54-prefetch-segment.md`](f54-prefetch-segment.md) —— PrefetchSegment 在 initial_tasks 阶段按段清单并发预热 blockfile，只支持四类 blockfile 段、按分片号收敛范围，用脱离主链的 span 把远程 I/O 挪出查询关键路径
+- **v2 新增**：[`f55-fetch-log-materialize.md`](f55-fetch-log-materialize.md) —— FetchLog 走 gRPC 或 parquet fragment 两路按位点拉回连续日志，MaterializeLogs 按分片把同一 id 的多次操作折叠成带 MaterializedLogOperation 状态的记录，原始日志由此变成可查询形态
 
 ## 关键取舍
 

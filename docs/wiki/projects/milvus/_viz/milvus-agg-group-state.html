@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>聚合分组状态</title>
+<!-- viz: project=milvus feature=group-aggregate-query
+     source: internal/agg/aggregate.go#Bucket
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:5px;flex-wrap:wrap}
+  .slot{width:118px;height:52px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11px;font-weight:700;color:#14513f}
+  .slot .val{font-size:9px;color:#3f6d63}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>聚合器当前各组状态</h2>
+<div class="sub">点「下一步」看不同节点的局部结果如何按同键相加。每个槽位是一个哈希桶里的 Row：键与累加值成对驻留。</div>
+
+<div class="panel">
+  <div class="hd"><b>GroupAggBuffer.hashValsMap</b><span>map[uint64]*Bucket，桶内 Row.FieldValue = [键, count, sum, sum_count]</span></div>
+  <div class="slots" id="buckets"></div>
+  <div class="meter" id="bucketMeter"></div>
+</div>
+
+<div class="panel">
+  <div class="hd"><b>allRetrieveCount</b><span>扫描计数，纯统计元数据，不参与空值判定</span></div>
+  <div class="meter" id="countMeter"></div>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>为什么合并只需按同键相加</b>：count/sum 是可结合的聚合状态，同键的两行可以逐列累加。
+  avg 不在桶里直接除，而是拆成 sum 与 count 两个槽分别相加，最后在 Proxy 由 <code>ComputeAvgFromSumAndCount</code> 相除。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "① 节点 A 的局部结果",
+    body: "节点 A 报回两桶：电子 count=12, sum=360, sum_count=12；食品 count=8, sum=80, sum_count=8。桶由哈希定位，键值与累加值成对放在 Row 里。",
+    sym: "DecodeInternalResults(resultsA) → GroupAggBuffer.Merge",
+    buckets: [{ key: "电子", cnt: 12, sum: 360 }, { key: "食品", cnt: 8, sum: 80 }],
+    count: 20, hot: [0, 1]
+  },
+  {
+    title: "② 节点 B：电子同键累加、图书新开一桶",
+    body: "电子哈希到已有桶，Bucket.Find 确认同键后 Accumulate：count 12→17、sum 360→510。图书是新桶，组数涨到 3。食品暂未在 B 出现。",
+    sym: "Bucket.Find(row, keyCount) → Accumulate(row, idx, keyCount, aggs)",
+    buckets: [{ key: "电子", cnt: 17, sum: 510 }, { key: "食品", cnt: 8, sum: 80 }, { key: "图书", cnt: 3, sum: 60 }],
+    count: 35, hot: [0, 2]
+  },
+  {
+    title: "③ 节点 C：食品同键累加",
+    body: "食品哈希到已有桶，count 8→15、sum 80→150。三桶都已有数据，组数稳定在 3。各行只更新自己桶内的累加列。",
+    sym: "accumulators[col-keyCount].ValAt(row) → AccumulateFieldValue",
+    buckets: [{ key: "电子", cnt: 17, sum: 510 }, { key: "食品", cnt: 15, sum: 150 }, { key: "图书", cnt: 3, sum: 60 }],
+    count: 42, hot: [1]
+  },
+  {
+    title: "④ Result 与 Proxy 输出重组",
+    body: "AssembleBucket 按 totalGroupCount=3 组装列。Proxy 的 MilvusAggReducer 把 avg 的双列相除：电子 510/17=30、食品 150/15=10、图书 60/3=20。最终用户看到的是 count 与 avg，而不是内部状态。",
+    sym: "ComputeAvgFromSumAndCount(sumFieldData, countFieldData)",
+    buckets: [{ key: "电子", cnt: 17, sum: 30 }, { key: "食品", cnt: 15, sum: 10 }, { key: "图书", cnt: 3, sum: 20 }],
+    count: 42, hot: [0, 1, 2]
+  }
+];
+
+var cur = 0;
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("buckets").innerHTML = s.buckets.map(function (b, i) {
+    var hot = s.hot.indexOf(i) >= 0 ? " hot" : "";
+    return '<div class="slot used' + hot + '"><span class="id">' + b.key + "</span>" +
+      '<span class="val">cnt=' + b.cnt + " sum=" + b.sum + "</span></div>";
+  }).join("");
+  document.getElementById("bucketMeter").textContent = "不同组数 = " + s.buckets.length + " · 哈希桶数 = " + s.buckets.length;
+  document.getElementById("countMeter").textContent = "allRetrieveCount = " + s.count + "（累计扫描行数，不决定空值）";
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = {
+  steps: STEPS,
+  set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); },
+  get: function () { return cur; }
+};
+</script>
+</body>
+</html>

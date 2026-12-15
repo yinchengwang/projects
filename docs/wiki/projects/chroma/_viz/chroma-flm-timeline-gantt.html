@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>拉日志、分片、物化与写段的时序重叠</title>
+<!-- viz: project=chroma feature=fetch-log-materialize
+     source: rust/worker/src/execution/orchestration/log_fetch_orchestrator.rs#LogFetchOrchestrator
+     source: rust/worker/src/execution/operators/fetch_log.rs#FetchLogOperator
+     source: rust/worker/src/execution/operators/materialize_logs.rs#MaterializeLogOperator
+     kind: timeline-gantt
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --t1:#c3e3d6;--t2:#a8d5c3;--t3:#8cc7b0;--t4:#6fb69a;--wait:#eef4f2;
+    --lock:#f6cdbe;--hot:#d0604f;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .lane-lab{font-size:10px;fill:#5d716e;font-family:Consolas,monospace}
+  .task{stroke:#8fbfa8;stroke-width:1}
+  .task.t1{fill:var(--t1)}.task.t2{fill:var(--t2)}
+  .task.t3{fill:var(--t3)}.task.t4{fill:var(--t4)}
+  .task.wait{fill:var(--wait);stroke-dasharray:3 2}
+  .task.lock{fill:var(--lock);stroke:#d0604f}
+  .task.hot{stroke:var(--hot);stroke-width:2.4}
+  .task-lab{font-size:8.5px;fill:#2c4a44;font-family:Consolas,monospace}
+  .axis-lab{font-size:9px;fill:#8a9a98;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+            background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>拉取、分片与物化的时间重叠</h2>
+<div class="sub">一次查询里拉日志、分片物化与后续算子如何重叠。按「下一步」看各条工作线的推进。</div>
+<svg id="g" viewBox="0 0 900 350"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>关键</b>：物化按分片并行，多个分片的工作线在时间轴上重叠；主链要等 <code>num_uncompleted_materialization_tasks</code> 归零才继续。</div>
+<script>
+var LANES=[
+ {id:"fetch",t:"FetchLog",y:70},
+ {id:"part",t:"Partition",y:130},
+ {id:"m0",t:"物化·片0",y:190},
+ {id:"m1",t:"物化·片1",y:250},
+ {id:"main",t:"主链算子",y:310}
+];
+var TASKS=[
+ {lane:"fetch",x:150,w:170,cls:"t1",lab:"scout + pull",step:0},
+ {lane:"part",x:330,w:90,cls:"t2",lab:"partition_logs",step:1},
+ {lane:"m0",x:430,w:170,cls:"t3",lab:"materialize_logs",step:2},
+ {lane:"m1",x:430,w:150,cls:"t4",lab:"materialize_logs",step:2},
+ {lane:"main",x:150,w:130,cls:"wait",lab:"等日志",step:0},
+ {lane:"main",x:600,w:140,cls:"t3",lab:"Filter/Limit/Projection",step:3}
+];
+var STEPS=[
+ {t:"① 主链等待，拉日志先跑",b:"查询起步后主链进入等待；FetchLogOperator 用 scout + 并发 pull（或 fragment 直读）把日志拉回来。这段时间主链不推进下游算子。",sym:"FetchLogOperator.run → Chunk<LogRecord>"},
+ {t:"② 日志回来后按段分片",b:"partition_logs 把日志按 offset id 哈希切成分片，每片带独立的 offset id 原子计数器。段未初始化时退化成单组。",sym:"record_reader.partition_logs(&logs, &plan)"},
+ {t:"③ 多个分片并行物化",b:"LogFetchOrchestrator 对每个 partition 起一个 MaterializeLogOperator 任务。两条物化工作线在时间轴上重叠；num_uncompleted_materialization_tasks 逐片递减。",sym:"wrap(MaterializeLogOperator::new(), input) × N"},
+ {t:"④ 全部物化完成后主链恢复",b:"所有分片物化完成，主链拿到 PartitionedMaterializeLogsResult 与 collection_logical_size_delta，继续推进 Filter/Limit/Projection 或写回段。",sym:"num_uncompleted_materialization_tasks → 0"}
+];
+var cur=0,SVGNS="http://www.w3.org/2000/svg";
+function el(n,a){var e=document.createElementNS(SVGNS,n);for(var k in a)e.setAttribute(k,a[k]);return e;}
+function render(){
+ var g=document.getElementById("g");g.innerHTML="";
+ for(var x=150;x<=820;x+=80)g.appendChild(el("line",{x1:x,y1:40,x2:x,y2:335,class:"grid"}));
+ [0,1,2,3,4].forEach(function(i){var t=el("text",{x:150+i*160,y:28,class:"axis-lab"});t.textContent="t"+i;g.appendChild(t);});
+ LANES.forEach(function(l){
+   var t=el("text",{x:20,y:l.y+14,class:"lane-lab"});t.textContent=l.t;g.appendChild(t);
+   g.appendChild(el("line",{x1:130,y1:l.y+18,x2:850,y2:l.y+18,class:"grid"}));
+ });
+ TASKS.forEach(function(t){
+   var hot=t.step===cur;
+   g.appendChild(el("rect",{x:t.x,y:LANES.filter(function(l){return l.id===t.lane;})[0].y,width:t.w,height:22,rx:4,class:"task "+t.cls+(hot?" hot":"")}));
+   var lab=el("text",{x:t.x+5,y:LANES.filter(function(l){return l.id===t.lane;})[0].y+15,class:"task-lab"});lab.textContent=t.lab;g.appendChild(lab);
+ });
+ var s=STEPS[cur];
+ document.getElementById("explain").innerHTML='<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={lanes:LANES,tasks:TASKS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

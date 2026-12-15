@@ -150,6 +150,10 @@ Qdrant 的价值在于**把一条向量查询从 API 入口到磁盘的全链路
 
 - **v2 新增**：[`f53-bm25-full-text-scoring.md`](f53-bm25-full-text-scoring.md) —— BM25 单项打分公式、k1/b/avg 三参数与 MaxScore 剪枝
 
+- **v2 新增**：[`f54-cardinality-estimation-strategy.md`](f54-cardinality-estimation-strategy.md) —— estimate_cardinality 的 min/exp/max 区间、向量校正与三段策略判定
+
+- **v2 新增**：[`f55-sparse-vector-representation.md`](f55-sparse-vector-representation.md) —— SparseVector 双列表示、唯一性校验、排序规范化与空间账
+
 ## 关键取舍
 
 **Qdrant 最重要的取舍是「分层可替换而非单体索引」。** 图结构、向量介质、量化编码、payload 索引各有独立 trait/枚举，HNSW 只是其中一种组装方式。

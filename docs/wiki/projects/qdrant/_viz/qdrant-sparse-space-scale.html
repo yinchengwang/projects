@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稠密与稀疏空间缩放</title>
+<!-- viz: project=qdrant feature=sparse-vector-representation
+     source: lib/segment/src/data_types/vectors.rs#similarity_cost
+     kind: space-scale
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --dense:#c8705c;--sparse:#176b55;--grid:#eef3f1}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .bar-dense{fill:var(--dense)}
+  .bar-sparse{fill:var(--sparse)}
+  .val{font-size:10px;font-family:Consolas,monospace;font-weight:700}
+  .val.d{fill:var(--dense)}.val.s{fill:var(--sparse)}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:10px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--dense)}.legend .l2 i{background:var(--sparse)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>稠密行 vs 稀疏双列：同一点的空间</h2>
+<div class="sub">横轴用对数刻度表示总维度；每点固定 200 个非零。点下一步看维度越高稀疏优势越大。</div>
+<svg id="plot" viewBox="0 0 700 300"></svg>
+<div class="legend"><span class="l1"><i></i>稠密行（每维 4B）</span><span class="l2"><i></i>稀疏双列（200×8B）</span></div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var DIMS=[1000,10000,100000,1000000],NNZ=200;
+var STEPS=[
+  {title:"① 总维度 1 千：稀疏仍是 25 倍优势",body:"稠密 1000×4=4000 B，稀疏 200×(4+4)=1600 B。即便维数不高，只要非零比例低，稀疏就省。",sym:"dense=4000 B  sparse=1600 B  ratio=2.5×",mark:0},
+  {title:"② 总维度 1 万：差距拉开到 25 倍",body:"稠密 10000×4=40 KB，稀疏仍是 1.6 KB。下标差分压缩后还会更小——有序下标差值小，位打包省得多。",sym:"dense=40 KB  sparse=1.6 KB  ratio=25×",mark:1},
+  {title:"③ 总维度 100 万：差了 2500 倍",body:"稠密 4 MB，稀疏 1.6 KB。词向量类数据就是这种长尾分布：稠密行里 99.98% 的字节都在存零。",sym:"dense=4 MB  sparse=1.6 KB  ratio=2500×",mark:3}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:62,r:20,t:20,b:44},W=700,H=300;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function x(i){return PAD.l+i*((W-PAD.l-PAD.r)/(DIMS.length-1));}
+function yLog(bytes){var lo=Math.log10(1600),hi=Math.log10(4*1024*1024);return H-PAD.b-(Math.log10(bytes)-lo)/(hi-lo)*(H-PAD.t-PAD.b);}
+function fmt(b){return b>=1048576?(b/1048576).toFixed(1)+" MB":b>=1024?(b/1024).toFixed(1)+" KB":b+" B";}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=0;g<=6;g++){var yy=PAD.t+g*(H-PAD.t-PAD.b)/6;svg.appendChild(el("line",{x1:PAD.l,y1:yy,x2:W-PAD.r,y2:yy,"class":"grid"}));}
+  DIMS.forEach(function(d,i){svg.appendChild(el("text",{x:x(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},d>=1000000?"1M":d>=1000?(d/1000)+"K":String(d)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-8,"class":"axis-lab","text-anchor":"middle"},"总维度（对数）"));
+  var dense=DIMS.map(function(d){return d*4;}),sparse=NNZ*8;
+  DIMS.forEach(function(d,i){
+    var bw=44,bx=x(i)-bw/2;
+    svg.appendChild(el("rect",{x:bx,y:yLog(dense[i]),width:bw,height:H-PAD.b-yLog(dense[i]),"class":"bar-dense",rx:3}));
+    svg.appendChild(el("rect",{x:bx,y:yLog(sparse),width:bw,height:H-PAD.b-yLog(sparse),"class":"bar-sparse",opacity:.85,rx:3}));
+    svg.appendChild(el("text",{x:x(i),y:yLog(dense[i])-5,"class":"val d","text-anchor":"middle"},fmt(dense[i])));
+    svg.appendChild(el("text",{x:x(i),y:yLog(sparse)-5,"class":"val s","text-anchor":"middle"},fmt(sparse)));
+  });
+  var s=STEPS[cur];
+  svg.appendChild(el("line",{x1:x(s.mark),y1:PAD.t,x2:x(s.mark),y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={dims:DIMS,nnz:NNZ,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

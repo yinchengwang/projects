@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稀疏双列布局</title>
+<!-- viz: project=qdrant feature=sparse-vector-representation
+     source: lib/sparse/src/common/sparse_vector.rs#SparseVector
+     kind: array-segments
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --lv0:#c3e3d6;--lv1:#a8d5c3;--idx:#fdf3e7;--idx-line:#d9b98a;--hot:#d0604f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .row{margin-bottom:9px}
+  .row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+  .strip{display:flex;gap:1px;height:36px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+  .cell{display:flex;align-items:center;justify-content:center;font:10px/1 Consolas,monospace;color:#2c4a44;position:relative;overflow:hidden;white-space:nowrap}
+  .cell.lv0{background:var(--lv0)}
+  .cell.idx{background:var(--idx);color:#7a5a2a;font-weight:700}
+  .cell.empty{background:var(--paper);color:#b8c8c4;border-right:1px dashed #dce8e4}
+  .cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:68px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>indices 与 values 双列并列</h2>
+<div class="sub">灰格是零维——根本不占位置。点下一步看稀疏表示省掉的正是这些格。</div>
+<div class="row"><div class="lbl">indices（非零维下标）</div><div class="strip" id="idxStrip"></div></div>
+<div class="row"><div class="lbl">values（对应权重）</div><div class="strip" id="valStrip"></div></div>
+<div class="note">稠密行会为每一维（含所有零维）留一格；稀疏双列只在非零处有格。本例总维度 12，非零 4 个。</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var TOTAL=12;
+var STEPS=[
+  {title:"① 双列：下标与值一一对应",idx:[1,4,7,10],val:[0.3,0.8,0.5,0.2],hot:[0,1,2,3],
+   body:"indices 装非零维的下标，values 装同位置的权重，两列严格等长。第 k 个下标对应第 k 个值——这是 SparseVector 的全部字段。",sym:"SparseVector { indices: Vec<DimId>, values: Vec<DimWeight> }"},
+  {title:"② 零维根本不占格",idx:[1,4,7,10],val:[0.3,0.8,0.5,0.2],hot:[],empty:true,
+   body:"灰色格代表总维度里的其他 8 个维度——它们的权重是零，稀疏表示里没有它们的任何存储。稠密行则要为这 8 个零维各留 4 字节。",sym:"只存非零维 → 空间 ∝ nnz，而非总维度"},
+  {title:"③ 下标必须严格升序",idx:[1,4,7,10],val:[0.3,0.8,0.5,0.2],hot:[2],
+   body:"下标有序是双指针打分的前提。写入路径 preprocess 与查询构造都会 sort_by_indices；落盘前 double_sort 还按同样的顺序做差分压缩。",sym:"double_sort(indices, values) / is_sorted()"}
+];
+var cur=0;
+function renderStrip(el,arr,hot,empty,isVal){
+  var html="";
+  for(var i=0;i<TOTAL;i++){
+    var pos=arr.indexOf(i);
+    if(pos<0){html+='<div class="cell empty" title="零维（不存）">·</div>';continue;}
+    var cls="cell "+(isVal?"lv0":"idx")+(hot.indexOf(pos)>=0?" hot":"");
+    html+='<div class="'+cls+'" title="下标 '+i+'">'+(isVal?arr[pos].toFixed(1):i)+"</div>";
+  }
+  el.innerHTML=html;
+}
+function render(){
+  var s=STEPS[cur];
+  renderStrip(document.getElementById("idxStrip"),s.idx,s.hot,s.empty,false);
+  renderStrip(document.getElementById("valStrip"),s.val,s.hot,s.empty,true);
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,total:TOTAL,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

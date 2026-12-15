@@ -64,7 +64,7 @@ qdrant 的办法是先做一个便宜的估算：`payload_index.estimate_cardina
 
 ### CardinalityEstimation：一个区间加一组主条件
 
-`CardinalityEstimation` 有四个字段：`primary_clauses: Vec<PrimaryCondition>`（可作为主选择的条件）、`min`、`exp`、`max`。`PrimaryCondition` 几型：`Condition(FieldCondition)`、`Ids(ResolvedHasId)`、`HasVector`、`Points(ResolvedPoints)`。主条件的用途是"先按这个索引取一批候选点，再对其余条件逐点校验"——比如 `has_id` 条件解析出 3 个内部偏移后，可以直接把这 3 个偏移作为主选择，`min=exp=max=3`。`bounded_by(population)` 把三个数都钳到总点数以内，防御 payload 索引仍计着已删点的情况。
+`CardinalityEstimation` 有四个字段：`primary_clauses: Vec<PrimaryCondition>`（可作为主选择的条件）、`min`、`exp`、`max`。`PrimaryCondition` 几型：`Condition(FieldCondition)`（某个字段条件对应的索引位图）、`Ids(ResolvedHasId)`（已解析成内部偏移的 id 集合）、`HasVector`（某命名向量存在的点）、`Points(ResolvedPoints)`（已物化的一组点）。主条件的用途是"先按这个索引取一批候选点，再对其余条件逐点校验"——比如 `has_id` 条件解析出 3 个内部偏移后，可以直接把这 3 个偏移作为主选择，`min=exp=max=3`。`bounded_by(population)` 把三个数都钳到总点数以内，防御 payload 索引仍计着已删点的情况。`with_primary_clause` 给估算追加一条主条件；`is_primary` 判断某条件是否已被主条件覆盖，供优化器决定是否还需要逐点校验它。`unknown(total)` 给 `{0, total/2, total}`，是没索引字段的兜底区间。
 
 ### 四种组合子的区间算术
 
@@ -78,9 +78,7 @@ qdrant 的办法是先做一个便宜的估算：`payload_index.estimate_cardina
 
 `confidence_agresti_coull_interval(trials, positive, total)` 用 z=2 的 Agresti–Coull 区间：先修正样本量 `n̂ = trials + z²` 与比例 `p̂ = (positive + z²/2)/n̂`，再算半宽 `z·√(p̂(1-p̂)/n̂)`，返回 `(p̂·total, interval·total)`。采样循环最多取 `MAX_ESTIMATED_POINTS=1000` 个 id，每检查一个就重算区间：若 `exp - interval > threshold` 就能确定命中数高于阈值，返回 true（走图）；若 `exp + interval < threshold` 则确定低于，返回 false（走扫描）。一千个都还没分出胜负就按 `exp > threshold` 兜底。
 
-### full_scan_threshold 的双重身份
-
-`HnswConfig` 的 `full_scan_threshold` 既是"小段不建图、直接精确扫描"的规模线，也是"带过滤时命中集合小到该走扫描"的策略线。无过滤路径比较的是 `available_vector_count < full_scan_threshold`；带过滤路径比较的是校正后的 `cardinality.max/min` 与同一阈值。同一个旋钮管两件事，改动时两边行为一起变。
+`full_scan_threshold` 的双重身份也写在数据侧：`HnswConfig` 里的这一个字段，既是无过滤路径"小段不建图"的规模线，也是带过滤路径"命中少就扫描"的策略线。`filter_checks.rs` 的 `filter_checks` 还拿它当判断基准：若 `cardinality.max` 低于阈值，`FilterChecks` 直接返回 `Full`（意味着图搜索的每条边都要查过滤）；若 min 也在阈值附近，还要为采样额外预留 `MAX_ESTIMATED_POINTS` 次检查。一个配置项贯穿估算、决策与执行三处，改动时三处行为一起变。
 
 <figure class="wiki-viz" data-viz="qdrant-cardinality-estimate-error-diff" data-kind="state-diff" data-title="估算偏高与偏低时策略选错的后果差异图"></figure>
 
@@ -116,7 +114,7 @@ qdrant 的办法是先做一个便宜的估算：`payload_index.estimate_cardina
 
 ### 第八步：采样为什么用置信区间而不是简单比例
 
-`set_check_cardinality` 每检查一个样本就重算 Agresti–Coull 区间。如果只看命中率，前几个样本碰巧全命中就会误判"命中很多"。置信区间把样本量的不确定性算进去：样本少时区间很宽，不会轻易跨过阈值；样本多时区间收窄，判断才果断。z=2 约对应 95% 置信度，是启发式选择而非严格统计检验。1000 个样本上限保证采样本身不会比它要避免的全扫还贵。
+`sample_check_cardinality` 每检查一个样本就重算 Agresti–Coull 区间。如果只看命中率，前几个样本碰巧全命中就会误判"命中很多"。置信区间把样本量的不确定性算进去：样本少时区间很宽，不会轻易跨过阈值；样本多时区间收窄，判断才果断。z=2 约对应 95% 置信度，是启发式选择而非严格统计检验。1000 个样本上限保证采样本身不会比它要避免的全扫还贵。
 
 ### 第九步：估算区间的构造细节
 

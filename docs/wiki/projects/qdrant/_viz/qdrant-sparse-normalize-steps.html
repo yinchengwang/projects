@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>稀疏规范化推进</title>
+<!-- viz: project=qdrant feature=sparse-vector-representation
+     source: lib/sparse/src/common/sparse_vector.rs#double_sort
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;--hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:76px;border:1px solid #c9dcd6;border-radius:8px;background:var(--paper);display:flex;align-items:stretch;overflow:hidden}
+  .seg{position:relative;display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:10px;color:#2c4a44;border-right:1px solid #b8ccc6;transition:background .18s;overflow:hidden;padding:0 2px;flex:1}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9px;color:#5d716e;white-space:nowrap;font-family:Consolas,monospace}
+  .seg.idle{background:var(--free)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.done{background:var(--data)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--ok)}
+</style>
+</head>
+<body>
+<h2>写入前规范化 —— 下标与值怎么就位</h2>
+<div class="sub">每步推进一处；橙色是本步动到的位置。示例输入 indices=[7,2,9,2]、values=[0.5,0.3,0.8,0.4]。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<script>
+var STEPS=[
+  {title:"起点：外部输入，乱序且重复",body:"调用方给出 indices=[7,2,9,2] 与 values=[0.5,0.3,0.8,0.4]。两列等长，但下标 2 出现两次且整体没排序。此刻还不能用双指针打分。",sym:"SparseVector::new(indices, values)",active:0},
+  {title:"第 1 步：构造期校验唯一性",body:"validate_sparse_vector_impl 检查 unique().count() 与 len：4 个元素只有 3 个不同下标 → 报 'must be unique'，写入被拒。qdrant 选择显式拒绝重复，而不是静默合并。",sym:"validate_sparse_vector_impl → Err(duplicate index)",active:1},
+  {title:"第 2 步：修正输入后允许乱序",body:"改成 indices=[7,2,9]、values=[0.5,0.3,0.8]。校验通过——注意 new 并不要求有序，测试明确允许 SparseVector::new(vec![1,3,2], ...) 成功。",sym:"SparseVector::new → Ok（未排序合法）",active:2},
+  {title:"第 3 步：写入路径补排序",body:"preprocess 发现 !is_sorted()，调 sort_by_indices → double_sort 把 (index,value) 配对按 index 升序重排：indices=[2,7,9]、values=[0.3,0.5,0.8]。下标与值同步移动，对应关系不变。",sym:"VectorInternal::preprocess → double_sort",active:3},
+  {title:"第 4 步：落盘差分压缩",body:"StoredSparseVector::from 把下标提升为 u64、double_sort 后 delta_pack：有序下标 [2,7,9] 变成差值 [2,5,2] 再位打包。查询侧 SparseCustomQueryScorer::new 也 sort_by_indices，两侧都保证有序，双指针才成立。",sym:"delta_pack(indices) + SparseCustomQueryScorer::new → sort_by_indices()",active:4}
+];
+var LABELS=["外部输入","唯一性校验","允许乱序","排序","落盘压缩"];
+var index=0,track=document.getElementById("track");
+function render(){
+  track.innerHTML=LABELS.map(function(l,i){var cls=i<index?"done":(i===index?"hot":"idle");
+    return '<div class="seg '+cls+'"><span class="lbl">'+l+"</span><span class=\"num\">"+String(i+1)+"</span></div>";}).join("");
+  var s=STEPS[index];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("total").textContent=String(STEPS.length);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  document.getElementById("dots").innerHTML=STEPS.map(function(_,i){return '<div class="dot '+(i<index?"done":i===index?"cur":"")+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>';}).join("");
+}
+var timer=null;function stopAuto(){if(timer){clearInterval(timer);timer=null;}var b=document.getElementById("auto");if(b)b.textContent="自动播放";}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render();}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render();}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render();});
+var ab=document.createElement("button");ab.type="button";ab.id="auto";ab.textContent="自动播放";
+document.querySelector(".controls").insertBefore(ab,document.getElementById("reset"));
+ab.addEventListener("click",function(){if(timer){stopAuto();return;}if(index>=STEPS.length-1){index=0;render();}this.textContent="暂停";timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return;}index++;render();},1600);});
+document.getElementById("dots").addEventListener("click",function(e){var g=e.target.dataset.go;if(g===undefined)return;stopAuto();index=parseInt(g,10);render();});
+render();
+window.__viz={steps:STEPS,go:function(i){stopAuto();index=Math.max(0,Math.min(STEPS.length-1,i));render();}};
+</script>
+</body>
+</html>

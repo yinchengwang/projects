@@ -91,6 +91,12 @@ pub struct PrefetchSegmentInput {
 
 `Segment` 是段的定义描述，携带 `r#type`（决定预取白名单）与 `file_path: HashMap<String, Vec<String>>`（决定预取哪些文件）。`BlockfileProvider` 是缓存与读取的统一入口，预取的最终落点就是它的缓存。
 
+### new 与 new_with_shard 的分工
+
+两个构造器虽然只差一个参数，语义却不同。`new()` 把分片号设为 `None`，注释明确写「Will only prefetch active (last) shard by default」——它面向「只有一个活动分片」的场景，默认预热最后一个分片。而所有查询编排器都走 `new_with_shard`，显式传入 `Some(self.shard_index)`，确保预取的热数据与本次查询落在同一分片上。
+
+这个分工说明预取不是一个「全局越热越好」的操作：如果预热了别的分片，不仅浪费 I/O，还会把有用块从缓存里挤出去。编排器传显式分片号，正是为了让「预热范围 = 查询范围」这条不变量成立。
+
 ### PrefetchSegmentOutput 只有一个计数
 
 ```rust
@@ -117,6 +123,10 @@ pub struct PrefetchSegmentOutput {
 ### 分片号如何决定范围
 
 `shard_index: Option<u32>` 是整个预取范围的控制旋钮。`filepaths_to_prefetch` 对每个段类型的每个路径键，都用 `paths.get(index as usize)`（Some 时）或 `paths.last()`（None 时）取单个路径。这意味着预取是「每个键取一个路径」，而不是「取所有分片的所有路径」。对记录段这种 `file_path` 里可能有多个键（如 id_to_user_id、user_id_to_id、data、metadata 等）的段，预取会把每个键在当前分片的路径都搬进缓存——数量等于键数，不随分片数增长。
+
+这里有个容易忽略的健壮性细节：`paths.get(index)` 返回的是 `Option<&String>`，如果分片号越界（请求的 shard_index 超过段实际拥有的路径数），`get` 返回 None，那个键就被静默跳过，不报错也不补位。这意味着预取对「段分片数少于查询分片号」这种情况是宽容的——它少搬一点数据，但不会让查询失败。这与「预取是加速器而非必需步骤」的整体定位一致。
+
+对量化 SPANN 段，三个键 `QUANTIZED_SPANN_CLUSTER`、`QUANTIZED_SPANN_EMBEDDING_METADATA`、`QUANTIZED_SPANN_SCALAR_METADATA` 是硬编码的数组，每个键同样按分片号取一条路径。对普通 SPANN 段则只读 `POSTING_LIST_PATH` 一个键——因为 SPANN 的中心图在运行时另外加载，posting list 才是按块存储的主体。
 
 <figure class="wiki-viz" data-viz="chroma-ps-arch-layers" data-kind="arch-layers" data-title="PrefetchSegment 在编排层、算子层、provider 层与对象存储之间的位置与依赖方向"></figure>
 
@@ -169,7 +179,11 @@ pub struct PrefetchSegmentOutput {
 
 再看段类型不支持的情况。若某个编排器误把 HNSW 段交给预取算子，`prefetch_supported()` 返回 false，`run` 立刻返回 `UnsupportedSegmentType(Hnsw)`，`FuturesUnordered` 一个任务都没起，`num_blocks_fetched` 无意义。主链的 handler 收到错误后什么都不做，查询继续走 HNSW provider 自己的加载路径——预取失败不会拖垮查询。
 
-最后看写穿缓存的边界：`test_loads_blocks_into_cache` 里，flush 段时写穿缓存，所以第一次预取返回 0（数据已在缓存）；`clear()` 之后第二次预取返回大于 0。这个对照说明预取的效果只在「缓存冷」时可见——如果缓存本来就是热的，预取是纯粹的noop。
+最后看写穿缓存的边界：`test_loads_blocks_into_cache` 里，flush 段时写穿缓存，所以第一次预取返回 0（数据已在缓存）；`clear()` 之后第二次预取返回大于 0。这个对照说明预取的效果只在「缓存冷」时可见——如果缓存本来就是热的，预取是纯粹的 noop。
+
+再补一个越界的例子：假设记录段实际只有两个分片（每个键 2 条路径），而查询传了 `shard_index = Some(5)`。`paths.get(5)` 对每个键都返回 None，于是 `filepaths_to_prefetch` 返回空清单，`run` 里的 `FuturesUnordered` 一个任务都没有，`while let Some(result)` 循环立即结束，返回 `num_blocks_fetched = 0`。整段代码不 panic、不报错——预取温和地把「没有可搬的块」当成正常结果。这对于分片路由出错或段正在重建（路径还没写全）的场景很重要：查询会继续走下去，只是没有预热加速。
+
+最后把这些数字串成一条时间线：t0 时 `initial_tasks` 投出两个预取与一个拉日志；t1 时两个预取的 blockfile 陆续进缓存，拉日志也陆续返回；t2 时 `FilterLogsForShard → Filter → Limit` 在主链推进，缓存已经热了；t3 时 `Projection` 读段全部命中缓存。整个过程里没有任何一步是「等预取做完才继续」——这就是时序图想表达的并行性。
 
 ## 关键取舍
 

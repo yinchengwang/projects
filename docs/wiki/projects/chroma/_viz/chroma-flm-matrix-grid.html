@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FetchLog 物化判定矩阵</title>
+<!-- viz: project=chroma feature=fetch-log-materialize
+     source: rust/worker/src/execution/operators/fetch_log.rs#FetchLogOperator
+     source: rust/worker/src/execution/operators/materialize_logs.rs#MaterializeLogOperator
+     source: rust/types/src/operation.rs#MaterializedLogOperation
+     kind: matrix-grid
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--skip:#f0f4f2;--del:#f8dfd7;--delline:#d0604f;
+    --hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .grid-wrap{overflow-x:auto}
+  table{border-collapse:collapse;font-size:10px}
+  th{background:var(--paper);border:1px solid var(--line);padding:5px 6px;
+     font-weight:600;color:#3c5250;white-space:nowrap}
+  th.rowh{text-align:right;padding-right:8px}
+  th.colh{writing-mode:vertical-rl;text-orientation:mixed;height:92px;
+          vertical-align:bottom;transform:rotate(180deg)}
+  td{border:1px solid var(--line);min-width:78px;height:30px;text-align:center;
+     font:9.5px/1.25 Consolas,monospace;color:#5d716e;padding:2px 4px}
+  td.ok{background:var(--ok);color:#14513f}
+  td.skip{background:var(--skip);color:#9aa8a5}
+  td.del{background:var(--del);color:#8a3a28;font-weight:700}
+  td.cell-hot{box-shadow:inset 0 0 0 2px var(--hot)}
+  tr.row-hot th.rowh{color:var(--hot);font-weight:700}
+  th.col-hot{color:var(--hot)}
+  .legend{display:flex;gap:14px;margin-top:9px;font-size:10px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok);border-color:var(--okline)}
+  .sw.skip{background:var(--skip)}.sw.del{background:var(--del);border-color:var(--delline)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:8px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>原始操作 × 段内存在性 → 物化状态</h2>
+<div class="sub">每个格是「日志操作」与「id 是否已在段里」组合后落到哪个 <code>MaterializedLogOperation</code>。点格看细节，按「下一步」切换判定阶段。</div>
+
+<div class="grid-wrap">
+<table>
+  <thead>
+    <tr>
+      <th class="rowh">段内状态 ＼ 日志操作</th>
+      <th class="colh">Add</th>
+      <th class="colh">Update</th>
+      <th class="colh">Upsert</th>
+      <th class="colh">Delete</th>
+      <th class="colh">BackfillFn</th>
+    </tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+</div>
+
+<div class="legend">
+  <span><i class="sw ok"></i>产生有效记录</span>
+  <span><i class="sw skip"></i>跳过 / 不改变</span>
+  <span><i class="sw del"></i>删除状态</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+
+<script>
+var ROWS=[
+ { row:"id 在段里（Initial）", cells:[
+   { cls:"skip", t:"跳过", d:"段里已有且没被删过 → Invalid add so skip" },
+   { cls:"ok", t:"UpdateExisting", d:"段里有 → 更新字段，状态 UpdateExisting" },
+   { cls:"ok", t:"UpdateExisting", d:"Upsert 转成 Update（段里有）" },
+   { cls:"del", t:"DeleteExisting", d:"段里有 → 标记删除" },
+   { cls:"skip", t:"回填标记", d:"BackfillFn 单独标记，不产生普通记录" }
+ ]},
+ { row:"id 不在段里", cells:[
+   { cls:"ok", t:"AddNew", d:"段里没有 → 首次新增，分配 offset id" },
+   { cls:"skip", t:"忽略/无基线", d:"段里没有且无新增记录可更新" },
+   { cls:"ok", t:"AddNew", d:"Upsert 且段里不存在 → 转成 Insert/AddNew" },
+   { cls:"skip", t:"无副作用", d:"删一个不存在的 id，无记录可标记" },
+   { cls:"skip", t:"回填标记", d:"BackfillFn 单独处理" }
+ ]},
+ { row:"段里有、日志先删后加", cells:[
+   { cls:"ok", t:"OverwriteExisting", d:"DeleteExisting → Add 转成 OverwriteExisting" },
+   { cls:"ok", t:"UpdateExisting", d:"已覆盖后再更新" },
+   { cls:"ok", t:"UpdateExisting", d:"Upsert 覆盖" },
+   { cls:"del", t:"DeleteExisting", d:"再次删除回到删除态" },
+   { cls:"skip", t:"回填标记", d:"BackfillFn 单独处理" }
+ ]}
+];
+var STEPS=[
+ { t:"① 先看段里有没有这个 id", b:"物化的第一遍按 user id 查段，存在的建 MaterializedLogRecord::from_segment_offset_id，初始状态 Initial。这张表决定后面每格走哪一行——段内存在性是所有判定的前提。", row:null, col:null },
+ { t:"② Add 只在「删过之后」才覆盖段记录", b:"段里有且没被删过时，Add 被跳过（源码注释 Invalid add so skip）；只有状态为 DeleteExisting 时，Add 才转成 OverwriteExisting。这是防止重复新增的关键规则。", row:0, col:0 },
+ { t:"③ Upsert 不是独立状态", b:"所有 Upsert 都折叠成已有的五种状态：段里有 → UpdateExisting，段里没有 → AddNew。MaterializedLogOperation 的五个变体里根本没有 Upsert。", row:1, col:2 },
+ { t:"④ Delete 与 BackfillFn 的边界", b:"Delete 只对段里存在的记录标记 DeleteExisting；删除不存在的 id 无副作用。BackfillFn 单独标记，不产生普通可查询记录——它走的是回填路径。", row:0, col:3 }
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur], body=document.getElementById("rows"); body.innerHTML="";
+  ROWS.forEach(function(r,ri){
+    var tr=document.createElement("tr"); if(s.row===ri) tr.className="row-hot";
+    var th=document.createElement("th"); th.className="rowh"; th.textContent=r.row; tr.appendChild(th);
+    r.cells.forEach(function(c,ci){
+      var td=document.createElement("td"); td.className=c.cls+((s.row===ri&&s.col===ci)?" cell-hot":"");
+      td.title=c.d; td.textContent=c.t; tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  });
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.t+'</div><div class="body">'+s.b+'</div>'+
+    '<div class="sym">MaterializedLogOperation: Initial / AddNew / OverwriteExisting / UpdateExisting / DeleteExisting</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={rows:ROWS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>局部聚合逐行推进</title>
+<!-- viz: project=milvus feature=group-aggregate-query
+     source: internal/agg/aggregate_reducer.go#GroupAggBuffer
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.slot.hot{background:#e8b3a6}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;
+                display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>局部聚合：每行进入对应组的累加器</h2>
+<div class="sub">点「下一步」看 5 行输入如何逐个落到哈希桶里。橙色标出这一步新增的组槽。</div>
+
+<div class="track" id="track"></div>
+
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+
+<div class="note">
+  骨架说明：<code>STEPS</code> 是唯一数据源。每步给出当前组数 <code>groups</code> 与已累加行数 <code>rows</code>。
+  <b>组数决定内存</b>——每个不同分组键占一个哈希桶与一组累加槽，所以高基数列会撞上 <code>GroupByMaxGroups</code> 上限。
+</div>
+
+<script>
+var MAXG = 8;
+var STEPS = [
+  {
+    title: "起点：空聚合器",
+    body: "GroupAggBuffer 刚建好，hashValsMap 是空 map。firstFieldData 还是 nil，totalGroupCount=0。此时还没有任何分组键被看到。",
+    sym: "NewBuffer() → GroupAggBuffer{hashValsMap: make(map[uint64]*Bucket)}",
+    groups: [], rows: 0, hot: null
+  },
+  {
+    title: "第 1 行：电子 / 30",
+    body: "hashers[0].Hash(row) 算出 category=电子 的哈希。桶不存在，建一个新 Bucket、把这一行放进去，组数变成 1。聚合列 count=1、sum=30。",
+    sym: "bucket = NewBucket(); bucket.AddRow(newRow); totalGroupCount++",
+    groups: [{ key: "电子", cnt: 1, sum: 30 }], rows: 1, hot: 0
+  },
+  {
+    title: "第 2 行：食品 / 10",
+    body: "新键食品哈希到另一个桶。这是第二个不同组，组数变成 2。两组的累加槽各自独立驻留，键与值成对放在 Row.FieldValue 里。",
+    sym: "hashVal = HashMix(...); bucket == nil → NewBucket()",
+    groups: [{ key: "电子", cnt: 1, sum: 30 }, { key: "食品", cnt: 1, sum: 10 }], rows: 2, hot: 1
+  },
+  {
+    title: "第 3 行：电子 / 40 —— 同键累加",
+    body: "电子哈希到已有桶，Bucket.Find 用 Row.Equal 逐列比对确认同键，于是走 Accumulate：count 从 1 加到 2，sum 从 30 加到 70。组数不变。",
+    sym: "bucket.Find(newRow, numGroupingKeys) → Accumulate(newRow, idx, keyCount, aggs)",
+    groups: [{ key: "电子", cnt: 2, sum: 70 }, { key: "食品", cnt: 1, sum: 10 }], rows: 3, hot: 0
+  },
+  {
+    title: "第 4 行：图书 / 20 —— 第三组",
+    body: "又一个新键，组数涨到 3。此时已看到 4 行、3 个组。每行只动一个桶的状态——这就是「每行进对应组累加器」的推进方式。",
+    sym: "totalGroupCount=3; hashValsMap[hashVal] = bucket",
+    groups: [{ key: "电子", cnt: 2, sum: 70 }, { key: "食品", cnt: 1, sum: 10 }, { key: "图书", cnt: 1, sum: 20 }], rows: 4, hot: 2
+  },
+  {
+    title: "第 5 行：NULL 键 / 5 —— NULL 自成一档",
+    body: "分组键为 NULL 时 Row.Equal 把 null==null 当相等，它单独成一组；而聚合值若是 NULL，AccumulateFieldValue 会跳过，不当零累加。组数涨到 4。",
+    sym: "Row.Equal: rIsNull && otherIsNull → continue",
+    groups: [{ key: "电子", cnt: 2, sum: 70 }, { key: "食品", cnt: 1, sum: 10 }, { key: "图书", cnt: 1, sum: 20 }, { key: "NULL", cnt: 1, sum: 5 }], rows: 5, hot: 3
+  }
+];
+
+var index = 0;
+var track = document.getElementById("track");
+var explain = document.getElementById("explain");
+var dots = document.getElementById("dots");
+document.getElementById("total").textContent = String(STEPS.length);
+
+function render() {
+  var s = STEPS[index];
+  var used = s.groups.length;
+  var segs = [
+    { cls: "head", label: "输入行", num: s.rows + " 行", bytes: 1, key: "head" },
+    { cls: "slot", label: "组槽×" + used, num: used + " 组", bytes: used, key: "slot" },
+    { cls: "free", label: "可用组位", num: (MAXG - used) + " 组", bytes: Math.max(MAXG - used, 0), key: "free" },
+    { cls: "data", label: "哈希桶", num: used + " 桶", bytes: used, key: "data" }
+  ];
+  var total = 1 + MAXG + 1;
+  track.innerHTML = segs.map(function (seg) {
+    var pct = (seg.bytes / total * 100).toFixed(4);
+    var on = s.hot !== null && (seg.cls === "slot" || seg.cls === "data") && used - 1 === s.hot ? " hot" : "";
+    return '<div class="seg ' + seg.cls + on + '" style="flex:0 0 ' + pct + '%" title="' +
+      seg.label + " " + seg.num + '"><span class="lbl">' + seg.label + '</span><span class="num">' + seg.num + "</span></div>";
+  }).join("");
+  var detail = s.groups.map(function (g) {
+    return g.key + ": cnt=" + g.cnt + " sum=" + g.sum;
+  }).join(" · ") || "（空）";
+  explain.innerHTML =
+    '<div class="title">' + s.title + "</div>" +
+    '<div class="body">' + s.body + "</div>" +
+    '<div class="sym">' + s.sym + "</div>" +
+    '<div class="sym">' + detail + "</div>";
+  document.getElementById("cur").textContent = String(index + 1);
+  document.getElementById("prev").disabled = index === 0;
+  document.getElementById("next").disabled = index >= STEPS.length - 1;
+  dots.innerHTML = STEPS.map(function (_, i) {
+    var cls = i < index ? "dot done" : (i === index ? "dot cur" : "dot");
+    return '<div class="' + cls + '" data-go="' + i + '" title="第 ' + (i + 1) + ' 步"></div>';
+  }).join("");
+}
+
+var timer = null;
+function stopAuto() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("auto").textContent = "自动播放";
+}
+document.getElementById("prev").addEventListener("click", function () { stopAuto(); if (index > 0) { index -= 1; render(); } });
+document.getElementById("next").addEventListener("click", function () { stopAuto(); if (index < STEPS.length - 1) { index += 1; render(); } });
+document.getElementById("reset").addEventListener("click", function () { stopAuto(); index = 0; render(); });
+document.getElementById("auto").addEventListener("click", function () {
+  if (timer) { stopAuto(); return; }
+  if (index >= STEPS.length - 1) { index = 0; render(); }
+  this.textContent = "暂停";
+  timer = setInterval(function () {
+    if (index >= STEPS.length - 1) { stopAuto(); return; }
+    index += 1; render();
+  }, 1600);
+});
+dots.addEventListener("click", function (e) {
+  var go = e.target.dataset.go;
+  if (go === undefined) return;
+  stopAuto();
+  index = parseInt(go, 10);
+  render();
+});
+
+render();
+window.__viz = { steps: STEPS, go: function (i) { index = i; render(); }, get: function () { return index; } };
+</script>
+</body>
+</html>
