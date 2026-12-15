@@ -116,6 +116,10 @@ refs:
 
 - **v2 新增**：[`f38-spann-posting-list.md`](f38-spann-posting-list.md) —— SPANN 只把分区中心放进 HNSW、向量留在以 head_id 为键的 PostingList；写入「先 posting 后图」、删时「先图后 posting」，读侧按 nprobe 开簇并按版本过滤去重
 
+- **v2 新增**：[`f39-quantized-spann-center-search.md`](f39-quantized-spann-center-search.md) —— QuantizedSpann 用随机旋转 + 4 比特码压缩簇内向量，写入/读取各走一个中心图，收尾查量化中心漂移；查询先旋转再搜簇，簇内用 RaBitQ 码粗排并精确匹配版本
+
+- **v2 新增**：[`f40-single-vs-multi-bit-quantization.md`](f40-single-vs-multi-bit-quantization.md) —— 单比特存残差符号位（16B 头含 signed_sum、Hamming 位运算打分），四比特存八档网格码（12B 头、射线搜索、解包点积），两者共用 rabitq_distance_* 距离还原；位数是空间与召回最直接的旋钮
+
 ## 关键取舍
 
 **源码事实：** `rust/wal3/src/writer.rs`（2085 行）第 32-35 行注释「An epoch goes unused→used→discarded」；第 13 行 `DEFAULT_MAX_ELEMENTS = 100`（rust/index/src/hnsw.rs），注释解释小容量是为了减少 S3 拉取字节数、把搬移代价留给后台 compaction；`rust/worker/src/server.rs`（1490 行）第 258 行 `fn is_ready(&self) -> bool { self.log.is_ready() }`；`rust/types/src/collection.rs` 第 101-139 行 `Collection` 有 9 个 `#[serde(skip)]` 运行期字段；`chromadb/api/shared_system_client.py` 第 114 行 `_release_system` 在最后一个引用时 `system.stop()`。

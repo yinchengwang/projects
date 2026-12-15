@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>请求进入容器的拆包时序</title>
+<!-- viz: project=vespa feature=query-request
+     source: container-search/src/main/java/com/yahoo/search/Query.java#init
+     kind: sequence-diagram -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .life{stroke:#b8ccc6;stroke-width:1.2;stroke-dasharray:4 4}
+  .hd-rect{fill:#e4f2ec;stroke:var(--accent);stroke-width:1.4}
+  .hd-text{font-size:11px;font-weight:700;fill:#123f39}
+  .msg{stroke:#8aa8a2;stroke-width:1.3;fill:none}
+  .msg.hot{stroke:var(--hot);stroke-width:2.2}
+  .msg-lab{font-size:9.5px;fill:#5d716e;font-family:Consolas,monospace}
+  .msg-lab.hot{fill:var(--hot);font-weight:700}
+  .dot{fill:var(--accent)}
+  .dot.hot{fill:var(--hot)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font:10.5px Consolas,monospace;color:var(--muted);background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>请求进容器后 init 逐层拆包的时序</h2>
+<div class="sub">点「下一步」：timeout 最早设，因为后续属性转换都受它决定的 deadline 约束。</div>
+<svg id="seq" viewBox="0 0 760 380"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">8</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">各层拿到的都是同一份请求：Searcher 改写的是 Query 上的四段，不是各自的请求副本。</div>
+<script>
+var ACTORS=[
+  {id:"req", label:"HttpRequest", x:40, w:120},
+  {id:"query", label:"Query.init", x:200, w:110},
+  {id:"chain", label:"属性链", x:350, w:100},
+  {id:"model", label:"Model", x:490, w:90},
+  {id:"rank", label:"Ranking", x:620, w:100}
+];
+var MSGS=[
+  {from:"req",to:"query",y:78,label:"requestMap + profile"},
+  {from:"query",to:"query",y:110,label:"timeoutOf → setTimeout(2s)"},
+  {from:"query",to:"chain",y:142,label:"chain(6 段)"},
+  {from:"req",to:"chain",y:174,label:"setPropertiesFromRequestMap"},
+  {from:"chain",to:"rank",y:206,label:"setFieldsFrom → hits/offset/profile"},
+  {from:"query",to:"model",y:238,label:"getQueryTree() 惰性 parse"},
+  {from:"query",to:"query",y:270,label:"select.resolveGrouping()"},
+  {from:"model",to:"rank",y:302,label:"yqlRepresentation 汇总四段"}
+];
+var STEPS=[
+  {m:0,title:"构造函数接住请求",body:"Query(HttpRequest, Map, profile) 建别名解析、固化 requestMap 为不可变视图，把 embedders/zoneInfo/schemaInfo 一起交给 init。",sym:"init(requestMap, queryProfile, embedders, zoneInfo, schemaInfo)"},
+  {m:1,title:"timeout 最早落地",body:"timeoutOf 在 profile 允许覆盖时从 requestMap 取 timeout（大小写不敏感），否则退回 profile 属性；先 setTimeout 让 deadline 生效，非法值延后报。",sym:"timeoutOf(requestMap, queryProfile, queryProfileProperties)"},
+  {m:2,title:"搭六段属性链",body:"有 profile 时 chain 出 RankProfileInputProperties → QueryProperties → ModelObjectMap → RequestContextProperties → queryProfileProperties → DefaultProperties。",sym:"properties().chain(...)"},
+  {m:3,title:"请求参数灌入属性链",body:"setPropertiesFromRequestMap 把 hits/offset/ranking.profile 等写进属性；select 因为有双语义被单独处理。",sym:"setPropertiesFromRequestMap(requestMap, properties(), true)"},
+  {m:4,title:"写回一等公民字段",body:"setFieldsFrom 按 argumentType 字段顺序把属性值转成正确类型写回 Query.hits/offset 与 Ranking.profile，保证 fields 与 properties 两条访问路径一致。",sym:"setFieldsFrom(queryProfileProperties, requestMap)"},
+  {m:5,title:"查询树惰性解析",body:"第一次 getQueryTree() 才用 ParserFactory 按 type 选解析器 parse 出 QueryTree；此前 queryTree 一直是 null。",sym:"queryTree = parse ? parse() : new QueryTree()"},
+  {m:6,title:"分组表达式构造期解析",body:"select 的分组可能引用后设的属性，所以等所有属性设完再 resolveGrouping，非法分组当场失败。",sym:"select.resolveGrouping()"},
+  {m:7,title:"四段汇成 YQL 下发",body:"yqlRepresentation 取 model.sources、presentation.summaryFields、ranking.sorting，serializeSortingAndLimits 拼 limit/offset/timeout，VespaSerializer 序列化查询树。",sym:"VespaSerializer.serialize(this, insert)"}
+];
+var svg=document.getElementById("seq"), NS="http://www.w3.org/2000/svg", cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function center(a){return a.x+a.w/2;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  ACTORS.forEach(function(a){svg.appendChild(el("line",{x1:center(a),y1:52,x2:center(a),y2:340,"class":"life"}));svg.appendChild(el("rect",{x:a.x,y:16,width:a.w,height:32,rx:6,"class":"hd-rect"}));svg.appendChild(el("text",{x:center(a),y:36,"text-anchor":"middle","class":"hd-text"},a.label));});
+  var hotM=STEPS[cur].m;
+  MSGS.forEach(function(m,i){
+    var a=ACTORS.filter(function(x){return x.id===m.from;})[0], b=ACTORS.filter(function(x){return x.id===m.to;})[0];
+    var x1=center(a), x2=center(b), hot=i===hotM;
+    var path=el("line",{x1:x1,y1:m.y,x2:x2,y2:m.y,"class":"msg"+(hot?" hot":"")});
+    if(x1===x2){path.setAttribute("x1",x1-3);path.setAttribute("x2",x1+3);}
+    svg.appendChild(path);
+    svg.appendChild(el("circle",{cx:x2,cy:m.y,r:3.5,"class":"dot"+(hot?" hot":"")}));
+    svg.appendChild(el("text",{x:(x1+x2)/2,y:m.y-6,"text-anchor":"middle","class":"msg-lab"+(hot?" hot":"")},m.label));
+  });
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={actors:ACTORS,messages:MSGS,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

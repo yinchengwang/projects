@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>近邻索引工厂的分层装配</title>
+<!-- viz: project=vespa feature=nn-index-factory
+     source: searchlib/src/vespa/searchlib/tensor/default_nearest_neighbor_index_factory.cpp#DefaultNearestNeighborIndexFactory
+     kind: arch-layers -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}
+  .layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}
+  .layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}
+  .arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:78px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;
+               padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>近邻索引工厂的分层装配</h2>
+<div class="sub">调用方在顶层只拿接口，工厂在中间按参数选型、换算，底层才出现具体图模板——点任一模块看它的边界。</div>
+<div class="layers" id="layers"></div>
+<div class="arrows">
+  <span class="up">↑ 依赖只向下：上层只认接口</span>
+  <span class="down">↓ unique_ptr 向下传递具体实例</span>
+</div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note"><b>关键：</b>顶层 <code>TensorAttribute</code> 从头到尾不写 <code>HnswIndex&lt;…&gt;</code>——换图实现不用改调用方。</div>
+<script>
+var LAYERS = [
+  { tag: "L3", name: "调用方", desc: "只认接口", boxes: [
+    { id: "tensorattr", label: "TensorAttribute", sub: "调用方",
+      title: "TensorAttribute", meta: "L3 · 持有 const NearestNeighborIndexFactory&",
+      body: "构造时若有 hnsw 参数，算未量化维度与稠密标志，调 index_factory.make，把返回值存成 unique_ptr<NearestNeighborIndex>。",
+      sym: "index_factory.make(*this, vector_size, ...)" },
+    { id: "iface", label: "NearestNeighborIndex", sub: "抽象接口",
+      title: "NearestNeighborIndex", meta: "L3 · 调用方只见这一层",
+      body: "add_document / remove_document / set_global_filter / top_k 等契约；具体模板参数对调用方不可见。",
+      sym: "unique_ptr<NearestNeighborIndex>" }
+  ]},
+  { tag: "L2", name: "工厂与参数", desc: "选型、换算、分派", boxes: [
+    { id: "factory", label: "DefaultFactory", sub: "默认工厂",
+      title: "DefaultNearestNeighborIndexFactory", meta: "L2 · 实现 NearestNeighborIndexFactory::make",
+      body: "取 m = max_links_per_node，构造 HnswIndexConfig(m*2, m, ...)，按 multi_vector_index 选 SINGLE 或 MULTI。",
+      sym: "make(...)" },
+    { id: "params", label: "HnswIndexParams", sub: "C++ 值参数包",
+      title: "HnswIndexParams", meta: "L2 · 四字段值类型",
+      body: "max_links_per_node / neighbors_to_explore_at_insert / distance_metric / multi_threaded_indexing，由 configconverter 从 cfg 翻译而来。",
+      sym: "params.max_links_per_node()" },
+    { id: "dist", label: "DistanceFactory", sub: "距离分派",
+      title: "make_distance_function_factory", meta: "L2 · 按度量与 cell_type 分派",
+      body: "按 DistanceMetric 与 CellType 造带模板参数的距离工厂；量化路径按维度/位数/seed，不支持的度量 abort。",
+      sym: "make_distance_function_factory(...)" }
+  ]},
+  { tag: "L1", name: "图配置与层数", desc: "工厂算出的拓扑参数", boxes: [
+    { id: "cfg", label: "HnswIndexConfig", sub: "图配置",
+      title: "HnswIndexConfig", meta: "L1 · 工厂构造 cfg(m*2, m, ...)",
+      body: "第 0 层 m*2 条边、上层 m 条、探索宽度来自 params；min_size_before_two_phase=10000、启发式选边=true。",
+      sym: "max_links_for_level(0) = 32" },
+    { id: "level", label: "InvLogLevelGenerator", sub: "层数分布",
+      title: "InvLogLevelGenerator", meta: "L1 · make_random_level_generator(m)",
+      body: "几何分布 Pr(k)=(1/M)^k(1-1/M)，_levelMultiplier=1/log(M)，返回值被 HnswIndex 的 max_max_level=29 钳住。",
+      sym: "max_level()" }
+  ]},
+  { tag: "L0", name: "具体图索引", desc: "模板实例化", boxes: [
+    { id: "single", label: "HnswIndex<SINGLE>", sub: "稠密单向量",
+      title: "HnswIndex<HnswIndexType::SINGLE>", meta: "L0 · multi_vector_index=false",
+      body: "一个文档一个向量，轻量映射；工厂把 vectors、dist_ff、level_generator、cfg 一并交给构造器。",
+      sym: "make_unique<HnswIndex<SINGLE>>(...)" },
+    { id: "multi", label: "HnswIndex<MULTI>", sub: "稀疏/多向量",
+      title: "HnswIndex<HnswIndexType::MULTI>", meta: "L0 · multi_vector_index=true",
+      body: "支持一个文档多个向量；分支代码与 SINGLE 一样，只有模板参数不同。",
+      sym: "make_unique<HnswIndex<MULTI>>(...)" }
+  ]}
+];
+var boxes = {};
+LAYERS.forEach(function (L) { L.boxes.forEach(function (b) { boxes[b.id] = b; }); });
+var curId = null;
+function render() {
+  var wrap = document.getElementById("layers");
+  wrap.innerHTML = LAYERS.map(function (L) {
+    var hot = L.boxes.some(function (b) { return b.id === curId; });
+    var dim = curId && !hot;
+    return '<div class="layer ' + L.tag + (hot ? " hot" : "") + (dim ? " dim" : "") + '">' +
+      '<div class="hd"><span class="tag">' + L.tag + "</span><span class='name'>" + L.name + "</span>" +
+      "<span class='desc'>" + L.desc + "</span></div><div class='boxes'>" +
+      L.boxes.map(function (b) {
+        return '<span class="bx' + (b.id === curId ? " hot" : "") + '" data-id="' + b.id + '">' +
+          b.label + '<span class="sm">' + b.sub + "</span></span>";
+      }).join("") + "</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function (el) {
+    el.addEventListener("click", function () { curId = el.dataset.id; render(); showDetail(); });
+  });
+}
+function showDetail() {
+  var d = document.getElementById("detail");
+  if (!curId) { d.innerHTML = '<div class="empty">点上方任一模块</div>'; return; }
+  var b = boxes[curId];
+  d.innerHTML = '<div class="title">' + b.title + "</div><div class='sym'>" + b.meta + "</div>" +
+    '<div class="body">' + b.body + "</div><div class='sym'>" + b.sym + "</div>";
+}
+render();
+showDetail();
+window.__viz = { layers: LAYERS, set: function (id) { curId = id; render(); showDetail(); }, get: function () { return curId; } };
+</script>
+</body>
+</html>

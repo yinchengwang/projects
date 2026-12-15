@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>QuantizedDelta 字段逐步改写状态机</title>
+<!-- viz: project=chroma feature=quantized-spann-center-search
+     source: rust/index/src/spann/quantized_spann.rs#add
+     source: rust/index/src/spann/quantized_spann.rs#append
+     source: rust/index/src/spann/quantized_spann.rs#scrub
+     source: rust/index/src/spann/quantized_spann.rs#register
+     kind: step-machine
+     steps: 6 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--slot:#b8dcce;--data:#8fc9b6;--free:#eef4f2;
+    --hot:#f3b8ac;--hot-line:#d0604f;--ok:#3ba17f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:13px}
+  .track{position:relative;height:64px;border:1px solid #c9dcd6;border-radius:8px;
+         background:var(--paper);display:flex;overflow:hidden}
+  .seg{position:relative;height:100%;display:flex;flex-direction:column;justify-content:center;
+       align-items:center;font-size:10.5px;color:#2c4a44;border-right:1px solid #b8ccc6;
+       transition:flex-basis .22s ease,background .18s;overflow:hidden;padding:0 3px}
+  .seg:last-child{border-right:0}
+  .seg .lbl{font-weight:600;white-space:nowrap}
+  .seg .num{font-size:9.5px;color:#5d716e;white-space:nowrap}
+  .seg.head{background:var(--head)}.seg.slot{background:var(--slot)}
+  .seg.data{background:var(--data)}
+  .seg.free{background:repeating-linear-gradient(45deg,#f4f8f7,#f4f8f7 6px,#e9f1ef 6px,#e9f1ef 12px)}
+  .seg.hot{background:var(--hot);box-shadow:inset 0 0 0 2px var(--hot-line)}
+  .seg.slot.hot{background:#e8b3a6}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:14px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--accent)}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button.primary:hover{background:#125944}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:13px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:12px 14px;min-height:96px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:5px}
+  .explain .body{font-size:12px;line-height:1.75}
+  .explain .sym{margin-top:8px;font-size:11px;color:var(--muted);font-family:Consolas,monospace;
+                background:#fff;border:1px solid var(--line);border-radius:6px;padding:5px 8px;display:inline-block}
+  .dots{display:flex;gap:4px;margin-top:12px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}
+  .dot.cur{background:var(--ok)}
+  .note{margin-top:13px;font-size:11px;color:#8a9a98;line-height:1.65}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>一次 add 中 QuantizedDelta 的五个字段怎么变</h2>
+<div class="sub">四段等长数组记同一个点的四个面：id、版本、码、中心。每步只改一处，橙色是这一步动的字段。</div>
+<div class="track" id="track"></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button>
+  <button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">
+  <b>对齐不变量</b>：<code>ids[i]</code>、<code>versions[i]</code>、<code>codes[i]</code> 必须永远同进同退。
+  <code>append</code> 四处各 push 一次，<code>scrub</code> 用 <code>swap_remove</code> 四处各删一次——
+  这是为落盘成四个平行 slice 而付出的维护责任。
+</div>
+<script>
+var CAP=6;
+var STEPS=[
+  {title:"起点：一个只有中心的空簇",body:"spawn 分配 cluster_id 后，cluster_deltas 里只有一个 QuantizedDelta：center 已定，其余四个向量为空。它同时被 add 进 raw_centroid 与 quantized_centroid 两个中心图。",
+   sym:"spawn() -> cluster_deltas.insert + raw/quantized centroid.add",ids:0,ver:0,code:0,ctr:1,hot:"ctr"},
+  {title:"第 1 步：rotate 写入向量",body:"add 先校验维度，再 rotate(embedding)：Cosine 时先 normalize，再左乘正交矩阵 rotation。旋转后的向量暂存在 embeddings[id] 缓存里，供 split 时重新量化。",
+   sym:"rotate() -> embeddings.insert(id, rotated)",ids:0,ver:0,code:0,ctr:1,hot:"code"},
+  {title:"第 2 步：navigate + rng_select 选簇",body:"navigate 走 raw_centroid 图，按 write_nprobe 搜最近中心；rng_select 用 epsilon 与 RNG 两道过滤挑出最多 nreplica_count 个目标簇。这一步不改 delta，只决定往哪写。",
+   sym:"navigate(&rotated, write_nprobe) -> rng_select",ids:0,ver:0,code:0,ctr:1,hot:"free"},
+  {title:"第 3 步：remove 增版本",body:"remove(id) 把 versions[id] 加一并返回新版本。QuantizedSpann 没有版本 0 即删除的约定，更新统一表现为递增；读侧要求全局版本精确等于记录版本。",
+   sym:"remove(id) -> versions.entry(id).or_default() += 1",ids:0,ver:1,code:0,ctr:1,hot:"ver"},
+  {title:"第 4 步：register 算码并 append",body:"对每个目标簇算 Code::<4>::quantize(rotated, center)，得到一个 12 字节头加 packed 的码，append 把 id、version、code 分别 push 进三个向量，length += 1。中心不变则码可复用。",
+   sym:"register() -> Code::<4>::quantize -> append",ids:1,ver:1,code:1,ctr:1,hot:"data"},
+  {title:"第 5 步：scrub 用 swap_remove 清无效项",body:"balance 里 scrub 先 load 缺失的持久化条目，再对版本不匹配的项 swap_remove 四个向量对应位置。它打乱顺序但保持四处对齐，最后把 length 重写成 ids.len()。",
+   sym:"scrub() -> swap_remove(codes/ids/versions)",ids:1,ver:1,code:1,ctr:1,hot:"slot"}
+];
+var index=0,track=document.getElementById("track"),explain=document.getElementById("explain"),dots=document.getElementById("dots");
+document.getElementById("total").textContent=String(STEPS.length);
+function render(){var s=STEPS[index],hot=s.hot;
+  var segs=[{cls:"head",label:"center",num:"1 个",bytes:1,key:"ctr"},
+            {cls:"slot",label:"ids",num:s.ids+" 条",bytes:Math.max(0.2,s.ids),key:"slot"},
+            {cls:"data",label:"versions",num:s.ver+" 条",bytes:Math.max(0.2,s.ver),key:"ver"},
+            {cls:"data",label:"codes",num:s.code+" 条",bytes:Math.max(0.2,s.code),key:"data"},
+            {cls:"free",label:"空闲",num:"—",bytes:Math.max(0.2,CAP-s.ids-s.ver-s.code),key:"free"}];
+  track.innerHTML=segs.map(function(seg){var pct=(seg.bytes/(CAP+2)*100).toFixed(4),on=hot===seg.key?" hot":"";
+    return'<div class="seg '+seg.cls+on+'" style="flex:0 0 '+pct+'%" title="'+seg.label+' '+seg.num+'"><span class="lbl">'+seg.label+'</span><span class="num">'+seg.num+'</span></div>'}).join("");
+  var step=STEPS[index];
+  explain.innerHTML='<div class="title">'+step.title+"</div><div class=\"body\">"+step.body+"</div><div class=\"sym\">"+step.sym+"</div>";
+  document.getElementById("cur").textContent=String(index+1);
+  document.getElementById("prev").disabled=index===0;
+  document.getElementById("next").disabled=index>=STEPS.length-1;
+  dots.innerHTML=STEPS.map(function(_,i){var cls=i<index?"dot done":(i===index?"dot cur":"dot");return'<div class="'+cls+'" data-go="'+i+'" title="第 '+(i+1)+' 步"></div>'}).join("")}
+var timer=null;
+function stopAuto(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").addEventListener("click",function(){stopAuto();if(index>0){index--;render()}});
+document.getElementById("next").addEventListener("click",function(){stopAuto();if(index<STEPS.length-1){index++;render()}});
+document.getElementById("reset").addEventListener("click",function(){stopAuto();index=0;render()});
+document.getElementById("auto").addEventListener("click",function(){if(timer){stopAuto();return}if(index>=STEPS.length-1){index=0;render()}this.textContent="暂停";
+  timer=setInterval(function(){if(index>=STEPS.length-1){stopAuto();return}index++;render()},1600)});
+dots.addEventListener("click",function(e){var go=e.target.dataset.go;if(go===undefined)return;stopAuto();index=parseInt(go,10);render()});
+render();
+window.__viz={project:"chroma",feature:"quantized-spann-center-search",kind:"step-machine",steps:STEPS,
+  go:function(i){index=i;render()}};
+</script>
+</body>
+</html>

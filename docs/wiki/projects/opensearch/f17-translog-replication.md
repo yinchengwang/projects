@@ -71,7 +71,7 @@ refs:
 
 ### 复制编排里的几个容器
 
-`ReplicationOperation` 持有 `pendingActions`、`successfulShards`、`totalShards` 三个 `AtomicInteger`。每次主分片协调 +1，每个副本下发 +1；每个成功回调 `successfulShards++` 并 `updateCheckPoints` 把该分片的 local/global checkpoint 回报给主分片，然后 `decPendingAndFinishIfNeeded`；归零时把 `ReplicationResponse.ShardInfo` 填进响应。`ReplicationGroup` 由 `getReplicationGroup()` 提供，其中的 `getReplicationTargets()` 是本次要下发的目标，`getUnavailableInSyncShards()` 是失联的 in-sync 副本——后者会被 `markUnavailableShardsAsStaleIfNeeded` 标成 stale。
+`ReplicationOperation` 持有 `pendingActions`、`successfulShards`、`totalShards` 三个 `AtomicInteger`。每次主分片协调 +1，每个副本下发 +1；每个成功回调 `successfulShards++` 并 `updateCheckPoints` 把该分片的 local/global checkpoint 回报给主分片，然后 `decPendingAndFinishIfNeeded`；归零时把 `ReplicationResponse.ShardInfo` 填进响应。`ReplicationGroup` 由 `getReplicationGroup()` 提供，其中的 `getReplicationTargets()` 是本次要下发的目标，`getUnavailableInSyncShards()` 是失联的 in-sync 副本——后者会被 `markUnavailableShardsAsStale` 经 `markShardCopyAsStaleIfNeeded` 标成 stale。
 
 ### 批量写的 location 归并
 

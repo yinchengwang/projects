@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>QuantizedSpann 此刻的集合状态</title>
+<!-- viz: project=chroma feature=quantized-spann-center-search
+     source: rust/index/src/spann/quantized_spann.rs#QuantizedSpannIndexWriter
+     source: rust/index/src/spann/quantized_spann.rs#QuantizedDelta
+     source: rust/index/src/spann/quantized_spann.rs#spawn
+     kind: collection-state -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slotline:#c9dcd6;--used:#c3e3d6;--best:#176b55;
+    --hot:#d0604f;--empty:#f8faf9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);
+         padding:9px 11px;margin-bottom:8px}
+  .panel .hd{display:flex;align-items:baseline;gap:8px;margin-bottom:6px}
+  .panel .hd b{font-size:11.5px;color:#123f39}
+  .panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:3px;flex-wrap:wrap}
+  .slot{width:58px;height:42px;border:1px solid var(--slotline);border-radius:5px;
+        background:var(--slot);display:flex;flex-direction:column;
+        align-items:center;justify-content:center;font-size:9px;
+        font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}
+  .slot.empty{background:var(--empty);color:#c0ccc9}
+  .slot.hot{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.pick{box-shadow:inset 0 0 0 2px var(--best);background:#d8ecdf}
+  .meter{margin-top:5px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);
+                font-family:Consolas,monospace;background:#fff;
+                border:1px solid var(--line);border-radius:5px;
+                padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);
+                   border-radius:7px;padding:6px 11px;background:#fff;
+                   color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>写入途中内存态此刻实际装着什么</h2>
+<div class="sub">四张并发表 + 两个中心图，容量按 6 格示意。按「下一步」看每个对象在哪一刻新增了条目。</div>
+<div class="panel">
+  <div class="hd"><b>cluster_deltas</b><span>按 cluster_id 分区的簇暂存</span></div>
+  <div class="slots" id="clusters"></div><div class="meter" id="clustersMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>embeddings</b><span>旋转后向量缓存，split 时重新量化</span></div>
+  <div class="slots" id="emb"></div><div class="meter" id="embMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>versions</b><span>每个点的当前版本（精确匹配）</span></div>
+  <div class="slots" id="ver"></div><div class="meter" id="verMeter"></div>
+</div>
+<div class="panel">
+  <div class="hd"><b>两个中心图</b><span>raw（导航） / quantized（读取）</span></div>
+  <div class="slots" id="cent"></div><div class="meter" id="centMeter"></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>关键差别</b>：普通 SPANN 的版本表是「0 即删除、不小于即有效」，这里 <code>is_valid</code> 要求
+  <code>versions[id] == version</code> 精确相等，因此 <code>remove</code> 必须先于 <code>register</code>。
+</div>
+<script>
+var STEPS=[
+  {title:"① 建索引：只有空表",clusters:[],emb:[],ver:[],cent:[],
+   body:"create 时 cluster_deltas、embeddings、versions、tombstones、balancing 全是空 DashMap/DashSet；raw_centroid 与 quantized_centroid 是两个空 USearch 索引，next_cluster_id 从 0 开始。",
+   sym:"create() -> DashMap::new() / OpenMode::Create",hot:{}},
+  {title:"② 第一条点：spawn 出簇 0",clusters:[0],emb:[],ver:[],cent:[0,0],
+   body:"初次 add 找不到簇，register 用向量自己做中心 spawn 出 cluster 0；同一 id 被 add 进两个中心图。旋转向量进 embeddings 缓存，remove 把 versions 增到 1。",
+   sym:"register() -> spawn() -> raw/quantized.add(cluster_id)",hot:{clusters:[0],cent:[0,1]}},
+  {title:"③ 第二条点：落在簇 0，版本变 2",clusters:[0],emb:[1],ver:[1],cent:[0,0],
+   body:"navigate 在 raw_centroid 找到簇 0，register 算出码并 append：codes/ids/versions 各 push 一条，length 变 2。remove 先把点 1 的版本登记为 2；embeddings 里现在有两条旋转向量供后续 split 用。",
+   sym:"append() -> codes.push / ids.push / versions.push / length+=1",hot:{emb:[0],ver:[0]}},
+  {title:"④ 达到 split_threshold：簇 0 分裂",clusters:[1,2],emb:[1],ver:[1],cent:[1,2],
+   body:"簇 0 长度超过阈值，balance 调 split：先从两个图 drop 掉簇 0 并记入 tombstones，用 utils::split 二聚类得到左右中心，再 spawn 出簇 1 与 2；旧簇 id 不再出现在两个中心图里。",
+   sym:"split() -> drop(0) -> utils::split -> spawn(1)/spawn(2)",hot:{clusters:[1,2],cent:[0,1]}}
+];
+var cur=0;
+function drawSlots(el,items,cap,hotSet,label,elMeter){
+  var html="";
+  for(var i=0;i<cap;i++){var v=items[i],cls="slot";
+    if(v===undefined)cls+=" empty";
+    else{cls+=" used";if(hotSet&&hotSet.indexOf(i)>=0)cls+=" hot"}
+    html+='<div class="'+cls+'"><span class="id">'+(v===undefined?"空":v)+"</span></div>"}
+  el.innerHTML=html;
+  var used=items.filter(function(x){return x!==undefined}).length;
+  elMeter.textContent=label+"："+used+" / "+cap}
+function render(){var s=STEPS[cur];
+  drawSlots(document.getElementById("clusters"),s.clusters,6,s.hot.clusters,"簇数",document.getElementById("clustersMeter"));
+  drawSlots(document.getElementById("emb"),s.emb,6,s.hot.emb,"缓存",document.getElementById("embMeter"));
+  drawSlots(document.getElementById("ver"),s.ver,6,s.hot.ver,"点数",document.getElementById("verMeter"));
+  drawSlots(document.getElementById("cent"),s.cent,6,s.hot.cent,"中心条目",document.getElementById("centMeter"));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();
+window.__viz={project:"chroma",feature:"quantized-spann-center-search",kind:"collection-state",
+  steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>

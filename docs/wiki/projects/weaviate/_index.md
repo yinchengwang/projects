@@ -106,6 +106,7 @@ refs:
 - **v2 新增**：[`f33-binary-quantization-bq.md`](f33-binary-quantization-bq.md) —— 二值量化 BQ：每维一比特打包进 uint64，异或加 popcount 算汉明距离
 
 - **v2 新增**：[`f34-rotational-quantization-rq-rq4.md`](f34-rotational-quantization-rq-rq4.md) —— 旋转量化 RQ/RQ4：FWHT 随机旋转均摊能量、逐维自适应量化与半字节异常值旁路
+- **v2 新增**：[`f35-compression-rescore-overfetch.md`](f35-compression-rescore-overfetch.md) —— 压缩助手：粗搜过量候选、按 RescorePolicy 读回原始向量精确重排，以及重缩放量尺边界
 
 ## 关键取舍
 

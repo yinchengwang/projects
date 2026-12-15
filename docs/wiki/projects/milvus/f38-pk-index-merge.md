@@ -134,6 +134,26 @@ sealed 段用 `OffsetOrderedArray<T>`，底层是 `std::vector<std::pair<T, int6
 
 把整条链连起来看：`EntityFilter` 决定哪些行留下，`MergeSort` 决定留下的行按什么顺序写，`SegmentWriter` 记录主键统计（BF/min/max），`PkIndexTranslator` 在加载时从主键列现场构造点查索引。压缩侧从不写 `pk2offset`，加载侧也从不读删除日志——两者通过"有序且干净的主键列"这个契约解耦。这个分工有一个直接好处：压缩输出格式与索引结构各自演进，只要主键列还在，索引就能重建；代价是每次加载新段都要重新扫描主键列建索引，这是用一次性的加载成本换查询期 O(log N) 定位。
 
+### 第十一步：双指针路径里的 chunk 级二分
+
+排序段的 `pk_lower_bound<PK>` 不是在全段一维数组上二分，而是在分块主键列上做两级定位：先对 chunk 集合二分找到键所在的 chunk，再在该 chunk 内部找行内偏移，返回 `(chunk_id, in_chunk_offset, exact_match)` 三元组。`find_last_pk_position<PK>` 从第一个匹配位置往后扫，找到同一主键的最后一个位置，返回 `(last_chunk_id, last_in_chunk_offset)`。调用方用 `GetNumRowsUntilChunk(chunk_id) + in_chunk_offset` 把"块号 + 块内偏移"换算成全局 SegOffset，再一次性 `bitset.set(start, end-start+1, true)`。这条路径的关键在于主键列有序：一旦定位到第一个匹配，所有相同主键必然紧邻，只需连续区间置位，不必逐个二分。`GreaterEqual` / `LessThan` 等范围操作也是同一套 `pk_lower_bound` 加边界修正——例如 `GreaterThan` 命中后要把起点推到 `last_pk_position + 1`，`LessEqual` 要把终点推到 `last + 1`。
+
+### 第十二步：删除记录如何借主键索引反查行位
+
+删除侧 `DeletedRecord` 自己不持有主键索引，它持有一个 `search_pk_func_` 回调，由段把"`search_pk` 按主键找偏移"的能力注入进来。push 删除批次时，`search_pk_func_(pks, timestamps, callback)` 把每个删除主键翻译成 SegOffset，再交给回调按 offset 置删除位图。注释强调两件事：其一，`search_pk_func_` 按输入顺序报告匹配，所以一行在本批次里的首个匹配就是本批次最早的删除；其二，一行的有效删除时间取最早值，而删除可能跨批次乱序到达（持久化的 deltalog 先于剩余 L0 段、删除缓冲被重转发），因此代码用 `max_ts_before_push` 与 `settled` 集合判断哪些行的"最早删除"已经确定，避免后到的更旧删除被漏掉。此外还有 `delete_ts <= insert_ts` 的跳过判断——正常段调用 `search_pk` 时用 `include_same_ts=false`，只有 `insert_ts < delete_ts` 的行会进回调，这层检查是给直接调用者兜底。这段文字说明：主键索引不仅服务点查，也服务删除向量的回放——所谓"删除向量合并"在运行时仍要靠主键索引把删除主键映射回行位。
+
+### 第十三步：反向压缩数组的构建与随机访问
+
+`CompressedInt64PkArray::build(pks, num_rows)` 是加载期构建反向数组的完整过程。它先扫一遍所有主键找出全局最小值当 `base_`，再按 `kBlockSize = 128` 把行切成块；每块内部再找块最小值，算块内所有主键与块最小的差分，取最大差分决定该块的统一位宽 `bits`，把每个差分用 `pack_value` 按这个位宽写进 `data_`，同时记下 `block_offsets_`（块在 data_ 里的起始字节）、`block_bases_`（块最小值相对全局 base 的偏移）与 `block_bit_widths_`。构建完对三个向量与 data_ 各做一次 `shrink_to_fit` 回收多余容量。读取时 `at(offset)` 用 `offset / 128` 定位块、`offset % 128` 定位块内下标，`unpack_value` 解出差分，最后 `base_ + block_bases_[block_id] + delta` 拼回原始主键。这里有个容易忽略的前提：`offset` 必须是构建时的行序下标——数组按下标随机访问，行序一变取到的主键就错位。因此加载期 `get_cells` 里 `all_pks.push_back(pk)` 的顺序必须与 `pk2offset->insert(pk, offset)` 的 `offset++` 严格同步，两处都在同一个 chunk 循环里，这正是它们被写在一起的原因。`bulk_at` 只是循环调用 `at`，`bulk_get_int64_pks_by_offsets` 再包一层，因此按偏移批量取主键是 O(count) 次 O(1) 访问，没有分配。
+
+### 第十四步：元素级迭代与窗口批量解析
+
+结构化字段的元素级检索走 `find_first_n_element_by_index`，它与文档级 `find_first_n` 共享"按主键序遍历、bitset 过滤"的骨架，但返回的不是单一 seg_offset，而是 `(doc_offsets, element_indices, has_more)` 三元组。遍历顺序仍是主键升序、同一主键内偏移从后往前取最新版本，避免返回被 upsert 覆盖的旧行。区别在元素范围的解析方式：源码用 `kRangeBatchSize = 64` 做窗口——先按遍历顺序收集至多 64 个候选 doc offset 到一个定长数组，再用一次 `CopyRowElementRanges` 调用批量解析整个窗口的元素范围，而不是对每个 doc 做一次虚调用。注释说明得很清楚：为窗口内最终被跳过的 doc（已命中主键的旧偏移、超出 limit 的行）预取的范围是纯读操作，不会造成副作用，省下的虚调用开销远大于这点浪费。cursor 续扫用 `is_cursor_pk(pk, cursor)` 与 `element_offset <= cursor->last_element_offset` 判断当前元素是否已越过上次位置，保证翻页不重不漏。limit 为 `Unlimited` / `NoLimit` 时取全部，`more_hit_than_limit` 在命中数超过 limit 且还有未遍历项时置 true。这条路径把主键索引的顺序性直接变成了有序迭代器的分页能力——查询侧不用额外排序就能按主键顺序取元素。
+
+### 第十五步：并发读取的锁与取消检查
+
+索引建好后是只读结构，但 growing 段会边写边查，因此读路径要处理并发。`OffsetOrderedMap::find` / `contain` / `-memory_size` 全部持 `std::shared_lock<std::shared_mutex>`，写路径 `insert` / `clear` 持 `std::unique_lock`——多个查询可以并发读同一个主键，插入则独占。`InsertRecordSealed::search_pk` 同样在入口加 `std::shared_lock`，因为 sealed 段的 `pk2offset_` 虽不再插入，但 `timestamps_` 等伴随结构可能与加载/释放流程并发。构建侧 `PkIndexTranslator::get_cells` 在开头调 `CheckCancellation(ctx, segment_id_, ...)`，让查询取消或段卸载能及时中断一次可能很长的全列扫描——大段的主键列可能有百万行，逐行 `insert` 不是瞬间完成的。构建结束时 `PkIndexCell` 的 `byte_size_` 由两部分实际内存相加得到（`pk2offset_->memory_size() + offset2pk_->memory_size()`），caching layer 据此决定是否驱逐；被驱逐后查询再触发 `get_cells` 重建，整个过程可以重复执行且结果一致——这正是"索引是派生数据"这一设计在并发与内存管理上的兑现。
+
 <figure class="wiki-viz" data-viz="milvus-pkindex-retrieve-trace" data-kind="trace-path" data-title="按主键取一行时从索引到数据段的轨迹"></figure>
 
 ## 一次操作里数据怎么变
