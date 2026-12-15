@@ -133,9 +133,9 @@ Milvus 这一代把索引加载拆成了清晰的两段：先"准备"（打开�
 
 第三帧，`OpenIndexSource` 看到 `storage_config` 是 `PackedIndexStorageConfig`，断言路径数等于 1，异步打开输入流，从流中解析出 `IndexEntryDirectory`（列了 age 索引的各个 entry 与大小）和索引元数据 JSON，构造 `AsyncIndexEntryReader`，返回 `PackedIndexSource`。此时只碰了元数据，**没有读任何 payload**——冷段到这一步的成本仅是文件头与目录。
 
-第四帧，`SetSourceContext` 把 LOW 优先级与令牌设进异步 reader；`request.options.op_ctx` 被清空；`loader_entry.create` 按 family（例如 `sort`）解析元数据、生成准备状态，返回 `SortIndexLoader`。`CreateIndexLoader` 退出时 guard 把源上下文复位。第五帧，`loader->Load(context, cache)` 被调用：`RunPackedIndexLoad` 走异步分支，在 `RunLocalFileIOAsync` 里规划目标（内存目标），`ReadEntriesAsync` 批量读取 entry 字节。
+第四帧，`SetSourceContext` 把 LOW 优先级与令牌设进异步 reader；`request.options.op_ctx` 被清空；`loader_entry.create` 按 family（例如 `sort`）解析元数据、生成准备状态，返回 `SortedIndexLoader`。`CreateIndexLoader` 退出时 guard 把源上下文复位。第五帧，`loader->Load(context, cache)` 被调用：`RunPackedIndexLoad` 走异步分支，在 `RunLocalFileIOAsync` 里规划目标（内存目标），`ReadEntriesAsync` 批量读取 entry 字节。
 
-第六帧，所有 entry 写完，`FinishPackedLoad` 调 family 的同步/异步 finish，把字节初始化成可查询的 `SortIndexReader`，断言非空。第七帧，成功路径 `plan.Commit()` 提交目标、返回 `IndexPtr`；若中途取消，`catch` 抓到异常，先 `reader.reset()` 再 `plan.reset()`，未提交目标全部丢弃，缓存里不留半截索引。
+第六帧，所有 entry 写完，`FinishPackedLoad` 调 family 的同步/异步 finish，把字节初始化成可查询的 `SortedIndexReader`（`SortedIndexStorage<T>` 由它构造），断言非空。第七帧，成功路径 `plan.Commit()` 提交目标、返回 `IndexPtr`；若中途取消，`catch` 抓到异常，先 `reader.reset()` 再 `plan.reset()`，未提交目标全部丢弃，缓存里不留半截索引。
 
 第八帧，段加载器把 `IndexPtr` 装进 age 字段，段的 age 索引就绪，后续带 age 谓词的查询可以下推到该索引。整个过程里，未被查询的其它段仍只有元数据，没有付过装载成本——这正是按需加载相对全量载入的差别。
 
