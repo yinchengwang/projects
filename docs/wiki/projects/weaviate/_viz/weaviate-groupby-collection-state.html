@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>GroupBy 时每组保留最优候选的集合状态图</title>
+<!-- viz: project=weaviate feature=autocut-groupby
+     source: usecases/traverser/hybrid_group_by.go#groupSearchResults
+     source: adapters/repos/db/group_merger.go#Do
+     kind: collection-state
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c8705c;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .panel{display:flex;gap:12px;flex-wrap:wrap}
+  .side{flex:1;min-width:280px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+  .side h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .row{display:flex;align-items:center;gap:8px;padding:5px 7px;margin-bottom:5px;border:1px solid var(--line);border-radius:6px;background:#fff;font:11px Consolas,monospace}
+  .row.best{border-color:var(--accent);box-shadow:inset 3px 0 0 var(--accent)}
+  .row.drop{opacity:.38;text-decoration:line-through;border-color:var(--hot)}
+  .row .tag{margin-left:auto;font:9.5px "Microsoft YaHei",sans-serif;color:var(--muted)}
+  .row.best .tag{color:var(--accent);font-weight:700}
+  .row.drop .tag{color:var(--hot)}
+  .grp{border:1px solid var(--line);border-radius:8px;background:#fff;margin-bottom:8px;padding:8px 10px}
+  .grp .lab{font-weight:700;font-size:11.5px;color:#123f39;margin-bottom:6px}
+  .grp .lab span{font-weight:400;color:var(--muted);font-size:10px;margin-left:6px}
+  .hit{font:10.5px Consolas,monospace;color:#3c5250;padding:2px 0}
+  .hit.best{color:var(--accent);font-weight:700}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>GroupBy：每组保留最优候选的集合状态</h2>
+<div class="sub">左：排序后的原始结果（按 brand 标色）；右：折叠后的组视图。每组代表是组内第一条（最优），其余命中收进 hits。</div>
+<div class="panel">
+  <div class="side"><h3>原始结果（按相关性排序）</h3><div id="raw"></div></div>
+  <div class="side"><h3>GroupBy 输出（每组一条代表）</h3><div id="grouped"></div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var RAW=[
+  {brand:"A",d:0.02},{brand:"B",d:0.05},{brand:"A",d:0.09},
+  {brand:"C",d:0.12},{brand:"B",d:0.18},{brand:"A",d:0.24},
+  {brand:"C",d:0.31},{brand:"B",d:0.40}
+];
+var STEPS=[
+  {title:"① 结果已按距离排序",body:"进入 groupSearchResults 前结果单调相关。每组第一条天然就是该组最优（距离最小）。",sym:"sr 已按相关性排序",mode:"raw",keep:8},
+  {title:"② 按 brand 分桶，每桶最多 ObjectsPerGroup 条",body:"遍历结果，用 extractGroupByValues 取 brand 作组键；每组收满 ObjectsPerGroup（这里=2）后，同组后续结果不再追加。",sym:"if len(current) >= ObjectsPerGroup: continue",mode:"raw",keep:6},
+  {title:"③ 每组取第一条作代表，其余进 hits",body:"输出阶段每组只把第一条放进结果列表，其余成员写进它的 _additional.group.hits（带 ID/Distance/Vector），Count 记录组内命中数。",sym:"first := groupMembers[0]",mode:"group",groupN:3},
+  {title:"④ Groups 上限：最多保留几组",body:"若组数超过 groupBy.Groups，只保留前 N 组（按首次出现顺序）。跨分片时 groupMerger.Do 再把同名组归并、全局重排。",sym:"if !groupExists && len(groups) >= Groups: break",mode:"group",groupN:2}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur];
+  var raw=RAW.map(function(r,i){
+    var cls="row";
+    if(s.mode==="raw"&&i>=s.keep)cls+=" drop";
+    if(s.mode==="group"&&(r.brand==="A"&&i===0||r.brand==="B"&&i===1||r.brand==="C"&&i===3))cls+=" best";
+    return '<div class="'+cls+'">'+r.brand+"  d="+r.d.toFixed(2)+'<span class="tag">'+(cls.indexOf("drop")>=0?"丢弃":(cls.indexOf("best")>=0?"组代表":"候选"))+"</span></div>";
+  }).join("");
+  document.getElementById("raw").innerHTML=raw;
+  var order=["A","B","C"].slice(0,s.mode==="group"?s.groupN:0);
+  var grouped=order.map(function(b,gi){
+    var members=RAW.filter(function(r){return r.brand===b;});
+    var best=members[0];
+    var hits=members.map(function(r,i){return '<div class="hit'+(i===0?" best":"")+'">hit '+i+"  d="+r.d.toFixed(2)+"</div>";}).join("");
+    return '<div class="grp"><div class="lab">组 '+gi+" · "+b+'<span>Count='+members.length+"  MinDistance="+best.d.toFixed(2)+"</span></div>"+hits+"</div>";
+  }).join("")||'<div style="color:#8a9a98;font-size:11px">（本步尚未折叠）</div>';
+  document.getElementById("grouped").innerHTML=grouped;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+"</div>"+'<div class="body">'+s.body+"</div>"+'<div class="sym">'+s.sym+"</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={raw:RAW,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

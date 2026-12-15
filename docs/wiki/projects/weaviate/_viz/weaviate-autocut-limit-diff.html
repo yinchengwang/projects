@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>固定 limit 与 Autocut 返回条数的差异对照图</title>
+<!-- viz: project=weaviate feature=autocut-groupby
+     source: entities/autocut/autocut.go#Autocut
+     source: adapters/repos/db/index.go#objectSearch
+     kind: state-diff
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--hot:#c8705c;--ok:#d8ecdf;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .panel{display:flex;gap:12px;flex-wrap:wrap}
+  .side{flex:1;min-width:300px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:10px 12px}
+  .side h3{font-size:12px;margin:0 0 8px;color:#123f39}
+  .bar{height:20px;display:flex;align-items:center;padding:0 8px;margin-bottom:4px;border-radius:4px;font:10px Consolas,monospace;color:#3c5250}
+  .bar.keep{background:var(--ok)}
+  .bar.cut{background:#f3f6f5;color:#9aa9a7;text-decoration:line-through}
+  .bar.edge{box-shadow:inset 0 0 0 2px var(--hot)}
+  .legend{font-size:10px;color:var(--muted);margin-top:6px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:66px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--muted);margin-top:5px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>固定 limit 与 Autocut 返回条数的差异</h2>
+<div class="sub">同一条分数序列：limit 永远切在固定位置，autocut 切在分数断崖处。绿色=保留，灰色划线=丢弃，红框=切口边界。</div>
+<div class="panel">
+  <div class="side"><h3>固定 limit: 3</h3><div id="lim"></div><div class="legend">不管分数分布如何，永远返回前 3 条。</div></div>
+  <div class="side"><h3>Autocut: 1</h3><div id="auto"></div><div class="legend">切在第 1 个分数断崖处，条数随分布变。</div></div>
+</div>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var SCENES=[
+  {name:"查询 A：断崖在第 3 条后",scores:[0.92,0.88,0.85,0.31,0.29],cut:3},
+  {name:"查询 B：断崖在第 6 条后",scores:[0.90,0.89,0.87,0.86,0.84,0.80,0.22,0.20],cut:6},
+  {name:"查询 C：平滑下降无断崖",scores:[0.90,0.84,0.78,0.72,0.66,0.60],cut:6}
+];
+var STEPS=[
+  {title:"① 查询 A：断崖靠前，autocut 切得更少",body:"前 3 条高分、第 4 条骤降。limit:3 恰好切对；autocut:1 也在第 3 条后切。两者一致纯属巧合——切口是各自算出来的。",scene:0},
+  {title:"② 查询 B：断崖靠后，固定 limit 截错",body:"前 6 条都在 0.8 以上、第 7 条掉到 0.22。limit:3 把两条高度相关的结果（第 4、5、6 条）误砍；autocut:1 顺着分布留住前 6 条。",scene:1},
+  {title:"③ 查询 C：平滑下降，autocut 不截",body:"分数匀速下降、没有局部极大，Autocut 找不到极值就返回全长 6 条；limit:3 仍只给 3 条。此时 autocut 更接近“不截”。",scene:2},
+  {title:"④ 组合使用：先 autocut 再 limit",body:"两者可同时生效。objectVectorSearch 里先按 autocut 裁掉断层尾部，再按 limit 兜底上限。autocut 负责'顺分布'，limit 负责'保底条数'。",scene:1}
+];
+var cur=0;
+function render(){
+  var s=STEPS[cur],sc=SCENES[s.scene];
+  var lim=sc.scores.map(function(v,i){return '<div class="bar '+(i<3?"keep":"cut")+(i===3?" edge":"")+'">#'+(i+1)+"  "+v.toFixed(2)+"</div>";}).join("");
+  var au=sc.scores.map(function(v,i){return '<div class="bar '+(i<sc.cut?"keep":"cut")+(i===sc.cut?" edge":"")+'">#'+(i+1)+"  "+v.toFixed(2)+"</div>";}).join("");
+  document.getElementById("lim").innerHTML=lim;
+  document.getElementById("auto").innerHTML=au;
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+sc.name+" · autocut 返回 "+sc.cut+" 条</div>";
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={scenes:SCENES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>
