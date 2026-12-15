@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>NSG 导航边与普通近邻边</title>
+<!-- viz: project=faiss feature=nsg-pipnn-graph
+     source: faiss/impl/NSG.cpp#sync_prune
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --near:#4f9d78;--nav:#c8705c;--cut:#b8c4c0;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:9px}
+  svg{display:block;width:100%;height:auto}
+  .ln-near{stroke:var(--near);stroke-width:2.4;fill:none}
+  .ln-nav{stroke:var(--nav);stroke-width:2.8;fill:none;stroke-dasharray:7 3}
+  .ln-cut{stroke:var(--cut);stroke-width:1.4;fill:none;stroke-dasharray:3 4}
+  .node circle{fill:#eef4f2;stroke:#7fa89b;stroke-width:1.6}
+  .node.entry circle{fill:#d8ecdf;stroke:var(--near);stroke-width:2.6}
+  .node text{font-size:10px;fill:#173d37;text-anchor:middle}
+  .elab{font-size:9px;fill:var(--nav)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .legend{display:flex;gap:14px;font-size:10px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .legend .l1 i{background:var(--near)}
+  .legend .l2 i{background:var(--nav)}
+  .legend .l3 i{background:var(--cut)}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:70px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--accent);margin-top:5px}
+</style>
+</head>
+<body>
+<h2>NSG：sync_prune 留下的近邻边与导航边</h2>
+<div class="sub">以节点 0 为例：从 KNN 候选里挑出一条近邻边与一条不被遮挡的远邻导航边。</div>
+
+<svg id="g" viewBox="0 0 720 330"></svg>
+<div class="legend">
+  <span class="l1"><i></i>近邻边（保精度）</span>
+  <span class="l2"><i></i>导航远邻边（缩路径）</span>
+  <span class="l3"><i></i>被遮挡剪掉的候选</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("g"),cur=0;
+var P={e:[110,165],one:[330,90],two:[330,240],three:[590,165]};
+var STEPS=[
+ {edges:[],title:"① KNN 图给出候选：0 连着 1(0.3)、2(0.5)、3(0.9)",
+  body:"enterpoint=0。KNN 图把 1、2、3 都当候选交给 sync_prune，按距离排序后先收最近的 1。",
+  sym:"std::sort(pool.begin(), pool.end()); result.push_back(pool[start]);"},
+ {edges:[["e","one","near","0→1  d=0.3"]],title:"② 最近邻 1 直接保留",
+  body:"1 是离 0 最近的点，没有更近的已选点遮挡它，成为 result[0]——近邻边保精度。",
+  sym:"occlude = false → result.push_back(p)"},
+ {edges:[["e","two","cut","0→2 被 1 遮挡"],["e","one","near","1→2  d=0.2"]],
+  title:"③ 候选 2 被 1 挡住，剪掉",
+  body:"d(1,2)=0.2 < d(0,2)=0.5，说明从入口去 2 走 1 更近，0→2 这条边对导航无用，判 occlude 跳过。",
+  sym:"if (djk < p.distance /* dik */) occlude = true;"},
+ {edges:[["e","one","near","0→1  d=0.3"],["e","three","nav","0→3  d=0.9"],["one","three","cut","1→3=1.1"]],
+  title:"④ 候选 3 虽远却不被挡，保留为导航边",
+  body:"d(1,3)=1.1 > d(0,3)=0.9，1 挡不住 3，于是把远邻 3 收进 result——它缩短从入口到那片区域的多跳路径。",
+  sym:"graph.at(q,i).id = result[i].id  // R 槽，不足补 -1"}
+];
+function el(t,a,x){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e;}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var s=STEPS[cur];
+  s.edges.forEach(function(e){
+    var a=P[e[0]],b=P[e[1]];
+    svg.appendChild(el("line",{x1:a[0],y1:a[1],x2:b[0],y2:b[1],"class":"ln-"+e[2]}));
+    svg.appendChild(el("text",{x:(a[0]+b[0])/2,y:(a[1]+b[1])/2-6,"class":(e[2]==="nav"?"elab":"axis-lab")},e[3]));
+  });
+  Object.keys(P).forEach(function(k){
+    var g=el("g",{"class":"node"+(k==="e"?" entry":"")});
+    g.appendChild(el("circle",{cx:P[k][0],cy:P[k][1],r:22}));
+    g.appendChild(el("text",{x:P[k][0],y:P[k][1]+4},k==="e"?"入口0":k==="one"?"1":k==="two"?"2":"3"));
+    svg.appendChild(g);
+  });
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

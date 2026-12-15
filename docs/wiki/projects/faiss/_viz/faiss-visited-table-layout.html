@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>VisitedTable 字节表布局</title>
+<!-- viz: project=faiss feature=visited-table
+     source: faiss/impl/VisitedTable.h#VisitedTableVector
+     kind: struct-layout
+     steps: 4 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --field:#cfe8de;--field-alt:#b8dcce;--pad:#f0d9a8;--hole:#f2f4f3;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .ruler{position:relative;height:20px;border-bottom:1px solid var(--line);margin-bottom:2px}
+  .tick{position:absolute;top:0;bottom:0;border-left:1px solid #cdd9d6;font-size:9.5px;
+        color:#8a9a98;padding-left:3px;line-height:18px;transform:translateX(-1px)}
+  .row{position:relative;height:56px;border:1px solid #c9dcd6;border-radius:6px;
+       background:var(--paper);overflow:hidden;display:flex}
+  .cell{position:relative;height:100%;border-right:1px solid #b8ccc6;
+        display:flex;flex-direction:column;justify-content:center;padding:0 5px;
+        overflow:hidden;cursor:default;transition:background .12s}
+  .cell:last-child{border-right:0}
+  .cell .name{font-weight:600;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell .type{font-size:9.5px;color:#5d716e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cell.field{background:var(--field)}
+  .cell.field-alt{background:var(--field-alt)}
+  .cell.visited{background:#f6d9c8;box-shadow:inset 0 -3px 0 #c8705c}
+  .cell:hover{outline:2px solid #3ba17f;outline-offset:-2px;z-index:2}
+  .detail{margin-top:12px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:11px 13px;min-height:66px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .detail .meta{color:var(--muted);font-size:11px;margin-top:3px}
+  .legend{display:flex;gap:14px;margin-top:12px;font-size:11px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .swatch{width:13px;height:13px;border-radius:3px;border:1px solid #c9dcd6}
+  .swatch.field{background:var(--field)}
+  .swatch.visited{background:#f6d9c8;border-color:#c8705c}
+  .note{margin-top:12px;font-size:11px;color:#8a9a98;line-height:1.6}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+</style>
+</head>
+<body>
+<h2>VisitedTableVector：每节点一个版本号字节</h2>
+<div class="sub">点任一格看这一槽存的是什么。数组下标就是节点编号；当前 visno 决定哪些槽算「已访问」。</div>
+
+<div class="ruler" id="ruler"></div>
+<div class="row" id="row"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+
+<div class="detail" id="detail"><span class="k">选一格看语义</span></div>
+
+<div class="legend">
+  <span><i class="swatch field"></i>未访问槽（存旧版本或 0）</span>
+  <span><i class="swatch visited"></i>visited[no] == visno，本轮已访问</span>
+</div>
+<div class="note">
+  关键点：advance() 在 visno &lt; 254 时只把版本号 +1，整表一个字节都不改——所有存旧版本号的槽自动变成「未访问」。
+  每节点存的是 <b>1 字节 uint8_t</b>，不是 1 bit。
+</div>
+
+<script>
+var NODES = [0,1,2,3,4,5,6,7,8,9,10,11];
+// 每步：visno、被标记的槽集合、说明
+var STEPS = [
+  { visno:1, marked:[2,5,8], title:"初始：visno=1，标记少量节点",
+    body:"构造时 visited(size,0)，visno=1。节点 2/5/8 被 set 过，存的值等于 visno，读作已访问；其余槽是 0，读作未访问。" },
+  { visno:2, marked:[2,5,8], title:"advance：只把 visno 加到 2",
+    body:"槽里的值仍是 1，但当前 visno 已变成 2，于是所有槽都不再等于 visno——整表逻辑清零，没有一次 memset。这正是版本号代替全表清除的核心。" },
+  { visno:2, marked:[3,4,9], title:"新一轮：写入版本号 2",
+    body:"新的搜索标记了 3/4/9，这些槽被写成 2；上一轮的 2/5/8 仍存 1，在新一轮里自然算未访问。同一张表被跨搜索复用。" },
+  { visno:254, marked:[1,6,10], title:"到 254：下一次 advance 才整表归零",
+    body:"visno 上限是 254（注释说有时会用 visno 与 visno+1）。再 advance 时走 memset(visited.data(),0,...) 并把 visno 设回 1——约每 250 次才付一次 O(size)。" }
+];
+var cur = 0;
+var row = document.getElementById("row");
+var ruler = document.getElementById("ruler");
+NODES.forEach(function(n){
+  var t = document.createElement("div");
+  t.className = "tick";
+  t.style.left = (n / (NODES.length) * 100) + "%";
+  t.textContent = "节点" + n;
+  ruler.appendChild(t);
+});
+function render() {
+  var s = STEPS[cur];
+  while (row.firstChild) row.removeChild(row.firstChild);
+  NODES.forEach(function(n){
+    var marked = s.marked.indexOf(n) >= 0;
+    var cell = document.createElement("div");
+    cell.className = "cell " + (marked ? "visited" : "field");
+    cell.style.width = (100 / NODES.length) + "%";
+    var val = marked ? s.visno : (s.visno === 254 ? 1 : s.visno - 1);
+    cell.innerHTML = '<span class="name">' + (marked ? "已访问" : "未访问") +
+      '</span><span class="type">槽=' + val + '</span>';
+    cell.addEventListener("mouseenter", function(){ show(n, val, marked, s); });
+    cell.addEventListener("click", function(){ show(n, val, marked, s); });
+    row.appendChild(cell);
+  });
+  document.getElementById("detail").innerHTML =
+    '<span class="k">' + s.title + '</span>' +
+    '<div>' + s.body + '</div>' +
+    '<div class="meta">visno=' + s.visno + ' · 本轮已标记 ' + s.marked.length + ' 个节点 · 表长 12 槽（示意）</div>';
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+function show(n, val, marked, s) {
+  document.getElementById("detail").innerHTML =
+    '<span class="k">节点 ' + n + '</span>' +
+    '<div>visited[' + n + '] = ' + val + '，当前 visno = ' + s.visno +
+    '，' + (marked ? '相等 → get() 返回 true，set() 返回 false（跳过）' : '不等 → 未访问，set() 会写入 visno 并返回 true') + '。</div>' +
+    '<div class="meta">set(no) 把「查」和「标」合成一次字节比较</div>';
+}
+document.getElementById("prev").addEventListener("click", function(){ if (cur>0){cur--;render();} });
+document.getElementById("next").addEventListener("click", function(){ if (cur<STEPS.length-1){cur++;render();} });
+render();
+window.__viz = { steps: STEPS, set: function(i){ cur=Math.max(0,Math.min(STEPS.length-1,i)); render(); }, get: function(){ return cur; } };
+</script>
+</body>
+</html>

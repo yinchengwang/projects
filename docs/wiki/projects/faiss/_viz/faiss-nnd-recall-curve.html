@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>NNDescent 迭代召回曲线</title>
+<!-- viz: project=faiss feature=nn-descent-graph
+     source: faiss/impl/NNDescent.cpp#eval_recall
+     kind: curve-plot
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --c1:#176b55;--c2:#c8705c;--grid:#eef3f1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}
+  .axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}
+  .marker{fill:var(--c1)}
+  .marker-lab{font-size:9.5px;fill:var(--c1);font-weight:700}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;
+           background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--c1);margin-top:6px}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>迭代轮数与图召回：前几轮提升最大，后面趋平</h2>
+<div class="sub">横轴 iter 轮数，纵轴 eval_recall 打印的 recall@K。数值为示意趋势，不是源码里的实测结果。</div>
+
+<svg id="plot" viewBox="0 0 700 280"></svg>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  源码里 recall 只在 <b>verbose=true</b> 时由 eval_recall 打印，真值来自建图前对抽样点的一次精确 partial_sort——测量不参与建图。
+</div>
+
+<script>
+var XS=[0,1,2,3,4,5,6,7,8,9,10,12,15,20];
+var R=[0.12,0.35,0.58,0.74,0.84,0.90,0.94,0.96,0.975,0.984,0.989,0.994,0.997,0.999];
+var STEPS=[
+ {mark:1,title:"① 前几轮：真近邻快速扩散",body:"初始随机图的质量很差。第一轮 join 就能发现一批明显更近的邻居，recall 陡升——这是「邻居的邻居」最有效的一段。",sym:"for (it = 0; it < iter; it++) { join(qdis); update(); }"},
+ {mark:4,title:"② 第 4–6 轮：边际收益开始下降",body:"图里大部分真近邻已经就位，剩下的多是排序靠后的边界近邻。每多一轮的提升明显变小，但建图时间照常线性累加。",sym:"nn.pool.resize(L); maxl = min(nn.M + S, (int)nn.pool.size())"},
+ {mark:10,title:"③ 第 10 轮之后：趋平，iter 的边际收益很低",body:"默认 iter=10 已经落在趋平区。确定性版本干脆用 delta=0.05 的「变化节点比例」早停，而不是硬跑固定轮数。",sym:"DeterministicNNDescent: delta = 0.05f"}
+];
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("plot"),cur=0;
+var PAD={l:52,r:20,t:20,b:40},W=700,H=280;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function cx(i){return PAD.l+i*((W-PAD.l-PAD.r)/(XS.length-1));}
+function cy(v){return H-PAD.b-v*(H-PAD.t-PAD.b);}
+function render(){
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  for(var g=0;g<=5;g++)svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t+g*(H-PAD.t-PAD.b)/5,x2:W-PAD.r,y2:PAD.t+g*(H-PAD.t-PAD.b)/5,"class":"grid"}));
+  XS.forEach(function(x,i){svg.appendChild(el("text",{x:cx(i),y:H-PAD.b+15,"class":"axis-lab","text-anchor":"middle"},String(x)));});
+  svg.appendChild(el("line",{x1:PAD.l,y1:H-PAD.b,x2:W-PAD.r,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("line",{x1:PAD.l,y1:PAD.t,x2:PAD.l,y2:H-PAD.b,"class":"axis"}));
+  svg.appendChild(el("text",{x:W/2,y:H-7,"class":"axis-lab","text-anchor":"middle"},"迭代轮数 iter"));
+  var d=R.map(function(v,i){return (i?"L":"M")+cx(i)+","+cy(v);}).join(" ");
+  svg.appendChild(el("path",{d:d,"class":"line1"}));
+  var s=STEPS[cur],mi=s.mark,mx=cx(mi),my=cy(R[mi]);
+  svg.appendChild(el("line",{x1:mx,y1:PAD.t,x2:mx,y2:H-PAD.b,stroke:"#d0604f","stroke-width":1,"stroke-dasharray":"3 3"}));
+  svg.appendChild(el("circle",{cx:mx,cy:my,r:5,"class":"marker"}));
+  svg.appendChild(el("text",{x:mx+8,y:my-8,"class":"marker-lab"},"iter="+XS[mi]+"  recall "+(R[mi]*100).toFixed(1)+"%"));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={xs:XS,recall:R,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

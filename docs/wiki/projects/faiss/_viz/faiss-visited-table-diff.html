@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>有标记表 vs 无标记表</title>
+<!-- viz: project=faiss feature=visited-table
+     source: faiss/impl/NNDescent.cpp#search
+     kind: state-diff
+     steps: 3 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --cell:#eef4f2;--cell-line:#c9dcd6;--chg:#f8dfd7;--chg-line:#d0604f;
+    --add:#d8ecdf;--add-line:#4f9d78;--del:#e8e5e2;--del-line:#9aaba7;
+    --accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .pair{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:720px){.pair{grid-template-columns:1fr}}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px}
+  .panel h3{margin:0 0 6px;font-size:11.5px;color:#3c5250}
+  .panel .when{font-size:9.5px;color:#9aa8a5;font-family:Consolas,monospace;margin-bottom:6px}
+  .visits{display:flex;flex-wrap:wrap;gap:3px;min-height:64px}
+  .v{width:38px;height:26px;display:flex;align-items:center;justify-content:center;
+     border:1px solid var(--cell-line);border-radius:4px;background:#fff;
+     font:10px/1 Consolas,monospace;color:#3d5a55;position:relative}
+  .v.repeat{background:var(--chg);border-color:var(--chg-line);color:#8a3a28;font-weight:700}
+  .v.once{background:var(--add);border-color:var(--add-line);color:#215c42}
+  .legend{display:flex;gap:12px;margin-top:9px;font-size:9.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--cell-line)}
+  .sw.repeat{background:var(--chg);border-color:var(--chg-line)}
+  .sw.once{background:var(--add);border-color:var(--add-line)}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .stat{margin-top:6px;font-size:10.5px;color:#5d716e;font-family:Consolas,monospace}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>同一张有环图：有标记表 vs 无标记表</h2>
+<div class="sub">五节点小图，搜索从 A 出发沿两条路径到达 D。绿=首次访问，红=重复访问（无意义的计算）。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>无标记表</h3>
+    <div class="when" id="whenNo"></div>
+    <div class="visits" id="no"></div>
+  </div>
+  <div class="panel">
+    <h3>有 VisitedTable</h3>
+    <div class="when" id="whenYes"></div>
+    <div class="visits" id="yes"></div>
+  </div>
+</div>
+
+<div class="legend">
+  <span><i class="sw once"></i>首次到达，算距并扩展</span>
+  <span><i class="sw repeat"></i>重复到达，白算一次距离</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  该图只演示「重复扩展」这一现象，计数为示意值，不是源码里的实测数字。真实搜索里重复次数随图度数与路径数放大。
+</div>
+
+<script>
+// A→B→D 与 A→C→D 两条路径；无表时 D、A 被重复走到
+var STEPS=[
+ {title:"① 从 A 出发，沿两条路径展开",
+  no:[["A",0],["B",0],["C",0],["D",0]],
+  yes:[["A",0],["B",0],["C",0],["D",0]],
+  body:"入口 A 分别连到 B 和 C，而 B、C 又都连到 D。两条路径都要走到 D；没有去重时 D 会被算两次距离。",
+  stat:"此刻两者还看不出差别：各访问 4 个节点"},
+ {title:"② B 与 C 的邻居都指向 D",
+  no:[["A",0],["B",0],["C",0],["D",0],["D",1],["A",1]],
+  yes:[["A",0],["B",0],["C",0],["D",0]],
+  body:"无表的一侧：从 C 再到 D 时重复算距，若 D 又连回 A，A 也会被第二次访问。有表的一侧：vt.set(D) 返回 false，重复到达直接 continue。",
+  stat:"无表 6 次算距 · 有表 4 次 · 省下 2 次"},
+ {title:"③ 环越大，重复次数越接近路径数×度数",
+  no:[["A",0],["B",0],["C",0],["D",0],["D",1],["A",1],["B",1],["C",1],["D",2]],
+  yes:[["A",0],["B",0],["C",0],["D",0]],
+  body:"回路再绕一圈，无表一侧又多出三次重复访问；有表一侧始终是 4 次——标记表把算距次数的上界压到「节点数」。",
+  stat:"无表 9 次算距 · 有表 4 次 · 差距随环放大"}
+];
+var cur=0;
+function renderList(el,items){
+  el.innerHTML=items.map(function(it){
+    return '<div class="v '+(it[1]?'repeat':'once')+'" title="'+(it[1]?'重复到达':'首次到达')+'">'+it[0]+'</div>';
+  }).join("");
+}
+function render(){
+  var s=STEPS[cur];
+  renderList(document.getElementById("no"),s.no);
+  renderList(document.getElementById("yes"),s.yes);
+  document.getElementById("whenNo").textContent="step "+(cur+1)+" · 状态：每个到达都算距";
+  document.getElementById("whenYes").textContent="step "+(cur+1)+" · 状态：vt.set 去重";
+  document.getElementById("explain").innerHTML=
+    '<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="stat">'+s.stat+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

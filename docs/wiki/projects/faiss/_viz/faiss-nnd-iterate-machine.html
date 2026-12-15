@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>NNDescent 迭代推进</title>
+<!-- viz: project=faiss feature=nn-descent-graph
+     source: faiss/impl/NNDescent.cpp#nndescent
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --slot:#eef4f2;--slot-line:#c9dcd6;--new:#f8dfd7;--new-line:#d0604f;
+    --keep:#d8ecdf;--keep-line:#4f9d78;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .machine{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+  @media(max-width:800px){.machine{grid-template-columns:1fr 1fr}}
+  .stage{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 10px;min-height:118px}
+  .stage.cur{border-color:var(--accent);box-shadow:0 0 0 2px rgba(23,107,85,.25)}
+  .stage h3{margin:0 0 4px;font-size:11px;color:#3c5250}
+  .stage .code{font:9.5px/1.4 Consolas,monospace;color:var(--muted);margin-bottom:5px}
+  .pool{display:flex;flex-direction:column;gap:3px}
+  .row{display:flex;align-items:center;gap:5px;border:1px solid var(--slot-line);border-radius:4px;
+       background:#fff;padding:3px 5px;font:10px/1.2 Consolas,monospace}
+  .row.new{background:var(--new);border-color:var(--new-line)}
+  .row.keep{background:var(--keep);border-color:var(--keep-line)}
+  .row .id{font-weight:700;color:#173d37;min-width:18px}
+  .row .dis{color:#728182;flex:1}
+  .row .flag{font-size:8.5px;color:#c8705c}
+  .controls{display:flex;gap:9px;align-items:center;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);
+           padding:11px 13px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{font-family:Consolas,monospace;font-size:10.5px;color:var(--accent);margin-top:5px}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>NNDescent：一轮 join + update 怎样推进图</h2>
+<div class="sub">看节点 0 的候选池（容量 L=3）在五步里的变化。红色=本轮新邻居（flag=true），绿色=保留的近邻。</div>
+
+<div class="machine" id="machine"></div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">池中条目为示意数据，用来演示「邻居的邻居当候选、只保留更近的」这一机制；容量 L=K+50，真实默认 K=64 时 L=114。</div>
+
+<script>
+var STAGES=[
+ {h:"① 随机初始化",code:"init_graph()",rows:[["9","0.90","new"],["7","0.80","new"],["3","0.70","new"]]},
+ {h:"② join：邻居的邻居配对",code:"graph[n].join(cb)",rows:[["9","0.90","new"],["7","0.80","new"],["3","0.70","new"],["1","0.10","new"],["4","0.20","new"]]},
+ {h:"③ insert：候选入池",code:"Nhood::insert()",rows:[["1","0.10","new"],["4","0.20","new"],["9","0.90","new"],["7","0.80","keep"]]},
+ {h:"④ update：采样并换成员",code:"update() Step2-4",rows:[["1","0.10","new"],["4","0.20","new"],["3","0.70","keep"]]},
+ {h:"⑤ 下一轮起点",code:"make_heap()",rows:[["1","0.10","keep"],["2","0.15","new"],["4","0.20","keep"]]}
+];
+var STEPS=[
+ {title:"① 随机初始图：先随便连几个邻居",body:"init_graph 给每个点抽 S 个随机编号算距、建最大堆、reserve(L)。此时候选池与真近邻几乎无关，但已经有可 join 的邻居。",sym:"graph.push_back(Nhood(L, S, rng, ntotal))"},
+ {title:"② join：把邻居的邻居请过来",body:"Nhood::join 只配对至少一端是新邻居的组合，symmetric_dis 算距后同时写进两端。节点 1(0.1) 与 4(0.2) 就是这样被发现的。",sym:"graph[n].join([&](int i,int j){ ... });"},
+ {title:"③ insert：近的留下，远的淘汰",body:"Nhood::insert 先看新距离是否大于堆顶最差值；池满时 pop_heap 换掉最差的 9(0.9)。池容量始终卡在 L，不会变长。",sym:"std::pop_heap(pool.begin(), pool.end())"},
+ {title:"④ update：只换成员、不扩集合",body:"update 清 nn_new/nn_old、按 M+S 采样新邻居、算反向链接、再并回正向列表。结果池仍是 3 个槽，但两个最差成员已被更近点替换。",sym:"maxl = min(nn.M + S, (int)nn.pool.size())"},
+ {title:"⑤ 下一轮：真实近邻带来自己的邻居",body:"节点 1 已是近邻，它的邻居 2(0.15) 会在下一轮 join 被采样到。每轮都这样把真近邻向外扩散，图逐渐收敛。",sym:"for (it = 0; it < iter; it++) { join(); update(); }"}
+];
+var cur=0;
+function render(){
+  var m=document.getElementById("machine");
+  m.innerHTML=STAGES.map(function(s,i){
+    return '<div class="stage '+(i===cur?'cur':'')+'"><h3>'+s.h+'</h3><div class="code">'+s.code+'</div><div class="pool">'+
+      s.rows.map(function(r){return '<div class="row '+r[2]+'"><span class="id">'+r[0]+'</span><span class="dis">d='+r[1]+'</span><span class="flag">'+(r[2]==='new'?'new':(r[2]==='keep'?'kept':''))+'</span></div>';}).join('')+
+      '</div></div>';
+  }).join('');
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur===STEPS.length-1;
+}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();
+window.__viz={stages:STAGES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

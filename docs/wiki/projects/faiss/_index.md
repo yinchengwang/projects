@@ -102,6 +102,12 @@ Meta 开源的向量相似性检索库：把「高维向量 → 近似最近邻�
 
 - **v2 新增**：[`f28-ef-search-width.md`](f28-ef-search-width.md) —— efConstruction 与 efSearch 两道预算旋钮：建图候选宽度固化图质量、查询候选宽度可每次覆盖，召回换延迟的拐点诊断
 
+- **v2 新增**：[`f29-visited-table.md`](f29-visited-table.md) —— VisitedTable 已访问标记表：版本号字节实现与哈希集合实现、`set` 返回值去重、图搜索防重复扩展与防绕圈
+
+- **v2 新增**：[`f30-nn-descent-graph.md`](f30-nn-descent-graph.md) —— NNDescent 近邻图构建：随机初始化、邻居的邻居局部 join、update 四步换成员与迭代收敛
+
+- **v2 新增**：[`f31-nsg-pipnn-graph.md`](f31-nsg-pipnn-graph.md) —— NSG 导航图与 PiPNN 路径图：遮挡剪枝留远邻、tree_grow 保连通、medoid 入口与重复向量链
+
 ## 关键取舍
 
 **faiss 最重要的取舍是「精度/速度旋钮全部显式暴露」。** `nprobe`、`k_factor`、`efSearch`、`nbits`、`M` 都是调用方可调参数，库不替你决定——**把权衡交给使用者，是 faiss 的灵魂**。
