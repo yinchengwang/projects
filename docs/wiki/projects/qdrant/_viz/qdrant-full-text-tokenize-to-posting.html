@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>文本经分词去停用词进倒排</title>
+<!-- viz: project=qdrant feature=full-text-tokenizer-stopwords
+     source: lib/segment/src/index/field_index/full_text_index/tokenizers/tokens_processor.rs#process_token_cow
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --word:#cfe8de;--drop:#f3d9c6;--keep:#b8dcce;--accent:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .source{font-size:12px;color:#3c5250;margin-bottom:8px}
+  .track{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px}
+  .tok{padding:5px 9px;border:1px solid var(--line);border-radius:6px;background:var(--word);
+       font-size:11.5px;transition:all .2s}
+  .tok.drop{background:var(--drop);color:#a06a40;text-decoration:line-through;opacity:.75}
+  .tok.keep{background:var(--keep);color:#14513f;font-weight:700}
+  .post{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 12px}
+  .post .hd{font-size:11.5px;color:#5d716e;margin-bottom:6px}
+  .bucket{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;margin:0 5px 5px 0;
+          border:1px solid #b8ccc6;border-radius:6px;background:var(--word);font:11px Consolas,monospace}
+  .bucket b{color:#14513f}
+  .controls{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:74px;font-size:12px;line-height:1.7}
+  .explain .title{font-weight:700;color:#123f39;margin-bottom:4px}
+  .dots{display:flex;gap:4px;margin-top:11px}
+  .dot{width:100%;height:3px;border-radius:2px;background:#e2eae8;cursor:pointer}
+  .dot.done{background:#b8dcce}.dot.cur{background:var(--accent)}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>文本 → 切词 → 去停用词 → 入倒排</h2>
+<div class="sub">点"下一步"看一段文本如何一步步变成倒排桶里的词项。删掉的词不进词表，也不占桶。</div>
+<div class="source">输入："The quick brown fox jumps"　停用词：英文表（含 the）　tokenizer：Word，lowercase=true</div>
+<div class="track" id="track"></div>
+<div class="post"><div class="hd">倒排词表 / 桶（活下来的词项）</div><div id="buckets"></div></div>
+<div class="controls">
+  <button class="primary" id="btnNext">下一步</button><button id="btnReset">复位</button>
+  <span class="stepno">步骤 <b id="stepno">1</b> / 5</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="dots" id="dots"></div>
+<div class="note">红色划线词被丢弃；绿色词项经 register_token 分配 TokenId 后进入倒排桶。</div>
+<script>
+var WORDS = [
+  {t:'The', state:'word', out:'the'},
+  {t:'quick', state:'word', out:'quick'},
+  {t:'brown', state:'word', out:'brown'},
+  {t:'fox', state:'word', out:'fox'},
+  {t:'jumps', state:'word', out:'jump'}
+];
+var STEPS = [
+  {shown:0, title:'第一步：Word 切词', body:'WordTokenizer 按非字母数字字符切分，得到 The/quick/brown/fox/jumps 五个词。此时还没做任何归一化。'},
+  {shown:1, title:'第二步：截断与 ASCII 折叠', body:'每个词先截断到 MAX_TOKEN_CHARS=1024 字符，若开了 ascii_folding 则把重音字母折成 ASCII。这段纯 ASCII 文本没有变化。'},
+  {shown:2, title:'第三步：小写化', body:'lowercase=true 把 The 变成 the。停用词表也按同样的 lowercase 构建，两边才能对齐——这是 shared(stopwords, lowercase) 的意义。'},
+  {shown:3, title:'第四步：停用词过滤', body:'process_token_cow 查 StopwordsFilter：the 在英文停用词表里，直接返回 None 丢弃。它不进词表、不占倒排桶——这就是停用词省空间的发生点。'},
+  {shown:4, title:'第五步：词干化与入倒排', body:'剩下的词经可选词干化（jumps→jump）与长度检查后，register_token 分配 TokenId 写入倒排。查询用同一套规则，词项必然对齐。'}
+];
+var step = 0;
+var track = document.getElementById('track'), buckets = document.getElementById('buckets');
+WORDS.forEach(function(w,i){ var d=document.createElement('div'); d.className='tok'; d.id='w'+i; d.textContent=w.t; track.appendChild(d); });
+function render(){
+  var s = STEPS[step];
+  WORDS.forEach(function(w,i){
+    var d = document.getElementById('w'+i);
+    d.className = 'tok' + (s.shown >= 3 && w.out === 'the' ? ' drop' : s.shown >= 4 ? ' keep' : '');
+    d.textContent = (s.shown >= 4 && w.out === 'the') ? 'the (停用)' : (s.shown >= 2 ? w.out : w.t);
+  });
+  buckets.innerHTML = '';
+  if (s.shown >= 4) {
+    ['quick','brown','fox','jump'].forEach(function(t){
+      var b = document.createElement('div'); b.className='bucket'; b.innerHTML='TokenId('<b>'+t+'</b>')'; buckets.appendChild(b);
+    });
+  } else { buckets.textContent = '（尚未入桶）'; }
+  document.getElementById('stepno').textContent = String(step+1);
+  document.getElementById('explain').innerHTML =
+    '<span class="title">' + s.title + '</span><div>' + s.body + '</div>';
+  var dots = document.getElementById('dots'); dots.innerHTML='';
+  STEPS.forEach(function(_,i){ var d=document.createElement('div'); d.className='dot'+(i<step?' done':i===step?' cur':''); d.addEventListener('click',function(){step=i;render();}); dots.appendChild(d); });
+}
+document.getElementById('btnNext').addEventListener('click',function(){step=(step+1)%STEPS.length;render();});
+document.getElementById('btnReset').addEventListener('click',function(){step=0;render();});
+render();
+window.__viz = {words:WORDS, steps:STEPS};
+</script>
+</body>
+</html>

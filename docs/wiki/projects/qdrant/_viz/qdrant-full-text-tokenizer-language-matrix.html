@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>分词器类型与语言配置矩阵</title>
+<!-- viz: project=qdrant feature=full-text-tokenizer-stopwords
+     source: lib/segment/src/data_types/index.rs#TokenizerType
+     kind: matrix-grid
+     steps: 3 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --head:#cfe8de;--cell:#eef4f2;--yes:#b8dcce;--no:#f4f6f5;--warn:#f3d9c6;--accent:#176b55}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:7px 8px;text-align:center;background:var(--cell)}
+  th{background:var(--head);font-weight:700;color:#123f39}
+  td.name{text-align:left;font-weight:600;color:#2c4a44}
+  td.yes{background:var(--yes)}td.no{background:var(--no);color:#9aaaa5}
+  td.warn{background:var(--warn);color:#8a4a1f}
+  td.sel{cursor:pointer}
+  td.sel:hover{outline:2px solid var(--accent);outline-offset:-2px}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:68px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:#14705a}
+  .controls{display:flex;gap:8px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .note{margin-top:9px;font-size:10.5px;color:#8a9a98}
+</style>
+</head>
+<body>
+<h2>Tokenizer 类型 × 语言/停用词配置</h2>
+<div class="sub">点格子看某分词器在某场景下的表现。选错分词器会把词干切碎或让词项对不上。</div>
+<table>
+<thead><tr><th>分词器</th><th>英文文本</th><th>中文文本</th><th>日文文本</th><th>代码标识符</th><th>前缀搜索</th></tr></thead>
+<tbody id="body"></tbody>
+</table>
+<div class="detail" id="detail"><span class="k">点一个格子</span>：看该组合为什么合适或不合适。</div>
+<div class="controls"><button class="primary" id="btnNext">下一步</button><button id="btnReset">复位</button></div>
+<div class="note">✓=适用，△=可用但有代价，✗=不合适。停用词表按 Language 选（英/中/日各有预定义表），与 tokenizer 类型独立配置。</div>
+<script>
+var ROWS = [
+  {name:'Word（默认）', cells:[['yes','按字母数字切，英文合适'],['warn','中文无空格会整句成词'],['warn','需 Multilingual 的日语切词'],['warn','下划线/驼峰会被切开'],['no','不生成前缀']]},
+  {name:'Whitespace', cells:[['yes','按空白切，英文可用'],['warn','长串中文不切'],['warn','同样不切日文'],['yes','保留完整标识符'],['no','不生成前缀']]},
+  {name:'Multilingual', cells:[['yes','charabia lemma 归一'],['yes','支持中日等多语检测'],['yes','日语另走 vaporetto 切词'],['warn','非代码场景无特殊处理'],['no','不生成前缀']]},
+  {name:'Prefix', cells:[['yes','生成 min..max 前缀'],['warn','按字符前缀，语义有限'],['warn','同上'],['warn','前缀多倒排膨胀'],['yes','边打字边搜，查询不过停用词']]},
+  {name:'Code', cells:[['warn','标识符切分非文本场景'],['no','不适合自然语言'],['no','不适合自然语言'],['yes','子词+拼接标识符，排序精确'],['no','不生成前缀']]}
+];
+var STEPS = [
+  {title:'第一步：按文本类型选 tokenizer', body:'英文用默认 Word；中日多语用 Multilingual（日语走 vaporetto）；代码标识符用 Code；前缀补全用 Prefix。选错的后果是词项空间与需求不匹配。'},
+  {title:'第二步：停用词表按语言独立配', body:'stopwords 可以是单一 Language 或 StopwordsSet（多语言+自定义）。英文配 ENGLISH_STOPWORDS、中文配 CHINESE_STOPWORDS。注意停用词表与 tokenizer 类型是两类参数，互不替代。'},
+  {title:'第三步：切换配置要重建索引', body:'已有倒排是按旧 tokenizer 的词项建的。改 tokenizer、改 lowercase、改停用词表都会改变词项空间，必须重建索引，否则查询词项对不上旧桶。'}
+];
+var step = 0;
+var body = document.getElementById('body');
+ROWS.forEach(function(r,ri){
+  var tr = document.createElement('tr');
+  var nm = document.createElement('td'); nm.className='name'; nm.textContent=r.name; tr.appendChild(nm);
+  r.cells.forEach(function(c,ci){
+    var td = document.createElement('td'); td.className='sel '+c[0]; td.id='c'+ri+'-'+ci;
+    td.textContent = c[0]==='yes'?'✓':c[0]==='warn'?'△':'✗';
+    td.addEventListener('mouseenter',function(){show(r.name,ci,c[1]);});
+    td.addEventListener('click',function(){show(r.name,ci,c[1]);});
+    tr.appendChild(td);
+  });
+  body.appendChild(tr);
+});
+function show(name,ci,why){
+  var cols=['英文文本','中文文本','日文文本','代码标识符','前缀搜索'];
+  document.getElementById('detail').innerHTML =
+    '<span class="k">'+name+' × '+cols[ci]+'</span><div>'+why+'</div>'+
+    '<div class="meta">停用词表按 Language 单独选；tokenizer 决定怎么切，stopwords 决定切完丢哪些。</div>';
+}
+function render(){
+  document.getElementById('detail').innerHTML =
+    '<span class="k">'+STEPS[step].title+'</span><div>'+STEPS[step].body+'</div>';
+}
+document.getElementById('btnNext').addEventListener('click',function(){step=(step+1)%STEPS.length;render();});
+document.getElementById('btnReset').addEventListener('click',function(){step=0;render();});
+render();
+window.__viz = {rows:ROWS, steps:STEPS};
+</script>
+</body>
+</html>
