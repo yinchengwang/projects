@@ -91,6 +91,8 @@ refs:
 
 - **v2 新增**：[`f26-hnsw-greedy-insert.md`](f26-hnsw-greedy-insert.md) —— HNSW 逐条插入的贪心找起点、多样性剪枝与双向连边
 
+- **v2 新增**：[`f27-hnsw-ef-search.md`](f27-hnsw-ef-search.md) —— HNSW 查询的 ef 解析、高层贪心下降与底层双堆搜索
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

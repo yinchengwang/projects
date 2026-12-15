@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 搜索：动态候选列表状态</title>
+<!-- viz: project=weaviate feature=hnsw-ef-search
+     source: adapters/repos/db/vector/hnsw/search.go#searchLayerByVectorWithDistancerWithStrategy
+     kind: collection-state
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --slot:#eef4f2;--used:#c3e3d6;--best:#176b55;--worst:#e8b3a6;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  .panel{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:9px 11px;margin-bottom:8px}
+  .panel .hd b{font-size:11.5px;color:#123f39}.panel .hd span{font-size:10px;color:#8a9a98;font-family:Consolas,monospace}
+  .slots{display:flex;gap:4px;flex-wrap:wrap;margin-top:6px}
+  .slot{width:56px;height:42px;border:1px solid #c9dcd6;border-radius:5px;background:var(--slot);display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:9px;font-family:Consolas,monospace;color:#5d716e;position:relative}
+  .slot .id{font-size:11.5px;font-weight:700;color:#14513f}
+  .slot.used{background:var(--used)}.slot.worst{background:var(--worst);border-color:#d0604f}.slot.best{box-shadow:inset 0 0 0 2px var(--best)}
+  .slot.new{box-shadow:inset 0 0 0 2px var(--hot);background:#f8e3dd}
+  .slot.top::after{content:"top";position:absolute;top:-1px;right:2px;font-size:7.5px;color:var(--hot)}
+  .meter{margin-top:6px;font-size:10px;color:#5d716e;font-family:Consolas,monospace}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--best)}.controls button.primary{background:var(--best);border-color:var(--best);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--best);font-size:13px}
+</style>
+</head>
+<body>
+<h2>ef=5 的搜索：results 堆此刻装了谁</h2>
+<div class="sub">绿色边框=本步新入堆，红框=堆顶（当前最差结果）。results 越宽，搜索越慢越准。</div>
+<div class="panel"><div class="hd"><b>候选堆 candidates（最小堆，待扩展）</b><span>GetMin(ef)</span></div><div class="slots" id="cands"></div></div>
+<div class="panel"><div class="hd"><b>结果堆 results（最大堆，当前最好 ef 个）</b><span>GetMax(ef)</span></div><div class="slots" id="res"></div><div class="meter" id="meter"></div></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+// 距离示意值：越小越近。results 容量 ef=5。
+var STEPS=[
+ {c:[["E",0.9]],r:[["E",0.9]],new:"E",b:"入口 E 同时入两堆并标记 visited。results 堆顶就是 E 自己，worstResultDistance=d(E)。"},
+ {c:[["A",0.2],["B",0.4],["C",0.6]],r:[["E",0.9],["A",0.2],["B",0.4],["C",0.6]],new:"A,B,C",b:"展开 E 的三个邻居 A/B/C，都入两堆。results 还没装满 5 个，所以较远的邻居也先收下。"},
+ {c:[["B",0.4],["C",0.6],["A2",0.3]],r:[["E",0.9],["A",0.2],["B",0.4],["C",0.6],["A2",0.3]],new:"A2",b:"展开 A，邻居 A2 入堆。results 现在装满 ef=5，堆顶 E(0.9) 是当前最差结果。"},
+ {c:[["C",0.6],["A2",0.3],["B2",0.25]],r:[["A",0.2],["B",0.4],["C",0.6],["A2",0.3],["B2",0.25]],new:"B2",b:"展开 B，邻居 B2(0.25) 比堆顶 E(0.9) 更近，替换 E 进入 results；worstResultDistance 降到 0.6。"},
+ {c:[["A2",0.3],["B2",0.25],["C2",0.5]],r:[["B",0.4],["C",0.6],["A2",0.3],["B2",0.25],["C2",0.5]],new:"C2",b:"展开 C，C2(0.5) 比当前堆顶 C(0.6) 更近，替换之；worstResultDistance 降到 0.5。"},
+ {c:[],r:[["B",0.4],["A2",0.3],["B2",0.25],["C2",0.5],["A",0.2]],new:"",b:"候选堆顶距离已超过 worstResultDistance 且 results 满 ef，循环停止。翻转堆顺序后取 Top-3：A/B2/A2。"}
+];
+var idx=0,timer=null;
+function slot(items,isRes,newNames){
+ var cap=5,s="";
+ var topDist=items.length?items[0][1]:0;
+ for(var i=0;i<cap;i++){
+   var it=items[i],cls="slot";
+   if(it){cls+=" used";if(isRes&&i===0)cls+=" worst top";if(newNames.indexOf(it[0])>=0)cls+=" new";
+     if(isRes&&it[0]==="A")cls+=" best";}
+   s+='<div class="'+cls+'"><span class="id">'+(it?it[0]:"—")+'</span><span>'+(it?it[1].toFixed(2):"")+'</span></div>';
+ }
+ return s;
+}
+function draw(){
+ var st=STEPS[idx],newNames=st.new.split(",");
+ document.getElementById("cands").innerHTML=slot(st.c,false,newNames);
+ document.getElementById("res").innerHTML=slot(st.r,true,newNames);
+ document.getElementById("meter").textContent="results="+st.r.length+" / ef=5 · worstResultDistance="+(st.r.length?st.r[0][1].toFixed(2):"—")+" · k=3";
+ document.getElementById("explain").innerHTML='<div class="title">候选与结果堆推进</div><div class="body">'+st.b+'</div><div class="sym">results.Insert(id, dist) / worstResultDistance = results.Top().Dist</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;draw()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;draw()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;draw()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;draw()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;draw()},1800)};
+draw();window.__viz={steps:STEPS,go:function(i){idx=i;draw()}};
+</script>
+</body>
+</html>

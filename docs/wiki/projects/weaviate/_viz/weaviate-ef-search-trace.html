@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>HNSW 第零层搜索轨迹</title>
+<!-- viz: project=weaviate feature=hnsw-ef-search
+     source: adapters/repos/db/vector/hnsw/search.go#searchLayerByVectorWithDistancerWithStrategy
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --vis:#c3e3d6;--cand:#fdf3e7;--best:#176b55;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{width:100%;border-collapse:collapse;font-size:11px}
+  th,td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+  th{background:var(--paper);font-size:10.5px;color:#3c5250}
+  td.num{text-align:right;font-family:Consolas,monospace}
+  tr.now{background:#fdf8f2}.now td{font-weight:700}.done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.vis{background:var(--vis);color:#14513f}.tag.push{background:var(--cand);color:#7a5a2a}
+  .tag.best{background:var(--best);color:#fff}.tag.hot{background:var(--hot);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--best)}.controls button.primary{background:var(--best);border-color:var(--best);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--best);font-size:13px}
+</style>
+</head>
+<body>
+<h2>一次查询在第零层的实际推进</h2>
+<div class="sub">候选从入口逐个展开；更近的邻居替换 results 队尾，队尾距离逐轮下降。</div>
+<table><thead><tr><th>步</th><th>弹出候选</th><th>本轮动作</th><th>results 队尾</th><th>本轮新增</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var STEPS=[
+ {pop:"E",d:"0.90",act:"入口 E 同时入两堆，visited={E}",tail:"E · 0.90",add:"—",b:"第一件事是把下降得到的入口点塞进 candidates 与 results，并标记已访问。此时 results 只有 E，堆顶就是它自己。"},
+ {pop:"E",d:"0.90",act:"展开 E 的邻居 A/B/C，批量算距离",tail:"E · 0.90",add:"A 0.20 / B 0.40 / C 0.60",b:"从候选堆弹出 E，读它的第 0 层邻居，批量算距离后入两堆。results 未满 ef，较远的邻居也先收下。"},
+ {pop:"A",d:"0.20",act:"展开 A，邻居 A2(0.30) 入堆",tail:"E · 0.90",add:"A2 0.30",b:"弹出距离最小的 A。它的邻居 A2 入堆，但 results 已满 ef=5，堆顶仍是 E(0.90)。
+停止条件还没触发，因为刚刚这一轮还没重新检查堆顶。"},
+ {pop:"B",d:"0.40",act:"B2(0.25) 替换堆顶 E(0.90)",tail:"C · 0.60",add:"B2 0.25",b:"弹出 B，邻居 B2 距离 0.25 优于当前最差 0.90，替换 E 进入 results；新的堆顶变成 C(0.60)，搜索变得更挑剔。"},
+ {pop:"C",d:"0.60",act:"C2(0.50) 替换堆顶 C(0.60)",tail:"B · 0.40",add:"C2 0.50",b:"弹出 C，C2(0.50) 优于当前最差 0.60，替换 C；堆顶降到 B(0.40)。这是「更近的替换队尾」的直观效果。"},
+ {pop:"B2",d:"0.25",act:"候选距 0.25 < 最差 0.40，继续；随后堆顶距超出即停",tail:"B · 0.40",add:"—",b:"继续弹出更近的候选，直到下一个候选距离已大于 worstResultDistance 且 results 满 ef，循环停止。翻转结果堆顺序后返回 Top-k。"}
+];
+var idx=0,timer=null,tb=document.getElementById("rows");
+function draw(){
+ tb.innerHTML=STEPS.map(function(s,i){
+  var cls=i<idx?"done":(i===idx?"now":"");
+  return '<tr class="'+cls+'"><td>'+(i+1)+'</td><td>'+s.pop+'</td><td class="num">'+s.d+'</td><td>'+s.act+'</td><td>'+s.tail+'</td><td>'+s.add+'</td></tr>';
+ }).join("");
+ document.getElementById("explain").innerHTML='<div class="title">候选展开与队尾替换</div><div class="body">'+STEPS[idx].b.replace(/\n/g,"<br>")+'</div><div class="sym">dist &lt; worstResultDistance || results.Len() &lt; ef → Insert</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;draw()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;draw()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;draw()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;draw()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;draw()},1800)};
+document.getElementById("total").textContent=String(STEPS.length);
+draw();window.__viz={steps:STEPS,go:function(i){idx=i;draw()}};
+</script>
+</body>
+</html>

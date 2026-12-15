@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>RawScorer 分派分层</title>
+<!-- viz: project=qdrant feature=raw-scorer-dispatch
+     source: lib/segment/src/vector_storage/raw_scorer.rs#new_raw_scorer
+     kind: arch-layers
+     steps: 1 -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --l0:#c3e3d6;--l1:#d8ecdf;--l2:#e6f2ea;--l3:#f2f7f4;
+    --up:#3ba17f;--down:#c8705c;--accent:#176b55;--hot:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .layers{display:flex;flex-direction:column;gap:5px}
+  .layer{border:1px solid var(--line);border-radius:7px;padding:7px 9px;background:var(--paper);
+         transition:background .15s,box-shadow .15s}
+  .layer.L0{background:var(--l0)}.layer.L1{background:var(--l1)}
+  .layer.L2{background:var(--l2)}.layer.L3{background:var(--l3)}
+  .layer.hot{box-shadow:0 0 0 2px var(--hot) inset}
+  .layer.dim{opacity:.42}
+  .layer .hd{display:flex;align-items:baseline;gap:7px;margin-bottom:4px}
+  .layer .tag{font:9.5px/1 Consolas,monospace;color:#5d716e;background:#fff;
+              border:1px solid var(--line);border-radius:3px;padding:2px 5px}
+  .layer .name{font-size:11.5px;font-weight:700;color:#123f39}
+  .layer .desc{font-size:9.5px;color:#7b8f8b}
+  .boxes{display:flex;gap:5px;flex-wrap:wrap}
+  .bx{border:1px solid #a8c4be;border-radius:5px;background:#fff;padding:4px 8px;
+      font-size:10.5px;color:#2c4a44;cursor:pointer;transition:all .12s}
+  .bx:hover{border-color:var(--accent);color:var(--accent)}
+  .bx.hot{background:#176b55;border-color:#176b55;color:#fff;font-weight:700}
+  .bx .sm{font-size:8.5px;color:#8a9a98;display:block}
+  .bx.hot .sm{color:#c9e6db}
+  .arrows{display:flex;justify-content:center;gap:26px;margin:4px 0;font-size:10px;color:#8a9a98}
+  .arrows .up{color:var(--up)}.arrows .down{color:var(--down)}
+  .detail{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+          padding:10px 12px;min-height:88px}
+  .detail .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .detail .body{font-size:11.5px;line-height:1.7}
+  .detail .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;
+               background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .detail .empty{color:#9aa8a5;font-size:11px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+  .note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>RawScorer 分派层到各类打分器</h2>
+<div class="sub">点任一模块看职责边界。分派层只选打分器不算距；换量化存储时调用方拿到的仍是同一个 trait 对象。</div>
+
+<div class="layers" id="layers"></div>
+<div class="arrows">
+  <span class="up">↑ 调用方向：上层只依赖 RawScorer 接口</span>
+  <span class="down">↓ 数据流：存储 → 打分器 → 分数</span>
+</div>
+<div class="detail" id="detail"><div class="empty">点上方任一模块</div></div>
+<div class="note">
+  <b>关键在"哪些边不存在"</b>：图搜索、全扫、重打分都不直接依赖任何具体 query scorer，
+  只依赖 <code>dyn RawScorer</code>。具体算术由分派层在构造期选定。
+</div>
+
+<script>
+var LAYERS = [
+  { tag:"L3", name:"调用方", desc:"只认 RawScorer 接口", boxes:[
+    {id:"graph",label:"图搜索 FilteredScorer",sub:"每轮打分",title:"图搜索 FilteredScorer",
+     meta:"L3 · 只依赖 dyn RawScorer",
+     body:"先 check_batched 过滤邻居，再 score_points_unfiltered 把筛过的点号交给底层打分器。每轮一次，ef 轮共几十次。",
+     sym:"FilteredScorer::score_points(point_ids, limit)"},
+    {id:"plain",label:"全扫 BatchFilteredSearcher",sub:"位图批量",title:"全扫批量搜索",
+     meta:"L3 · 与图搜索共享打分器",
+     body:"按位图收集候选后走同一套打分与后处理，差异只在候选怎么收集。" ,
+     sym:"BatchFilteredSearcher"},
+    {id:"rescore",label:"postprocess_search_result",sub:"重打分",title:"重打分收尾",
+     meta:"L3 · 构造新 FilteredScorer",
+     body:"rescore 为真时不传量化存储，重新构造原始打分器算浮点距，再排序截断。",
+     sym:"postprocess_search_result(...)"}
+  ]},
+  { tag:"L2", name:"统一接口与包装", desc:"trait 对象 + 薄包装", boxes:[
+    {id:"raw",label:"RawScorer",sub:"四方法 trait",title:"RawScorer",
+     meta:"L2 · 调用方唯一可见的类型",
+     body:"score_points / score_point / score_internal / scorer_bytes 四种调用形态；score_point 默认转调批量。",
+     sym:"pub trait RawScorer"},
+    {id:"impl",label:"RawScorerImpl<T>",sub:"转发 + HwScale",title:"RawScorerImpl",
+     meta:"L2 · 把 QueryScorer 适配成 RawScorer",
+     body:"把 query_scorer 的批量打分转发上来，同时累加 cpu / vector_io_read 硬件预算。",
+     sym:"raw_scorer_from_query_scorer(query_scorer)"}
+  ]},
+  { tag:"L1", name:"分派层", desc:"存储 → 距离 → 查询形态", boxes:[
+    {id:"newraw",label:"new_raw_scorer",sub:"存储枚举分派",title:"new_raw_scorer",
+     meta:"L1 · 第一层：VectorStorageEnum",
+     body:"稠密进 raw_scorer_impl、稀疏进 raw_sparse_*、多向量进 raw_multi_*、Turbo 进 raw_turbo_*。本身不含算术。",
+     sym:"match vector_storage { ... }"},
+    {id:"metric",label:"raw_scorer_impl",sub:"距离分派",title:"raw_scorer_impl",
+     meta:"L1 · 第二层：Distance",
+     body:"Cosine / Euclid / Dot / Manhattan 四个度量各选一个 TMetric 泛型参数，后续单态化。",
+     sym:"match vector_storage.distance() { ... }"},
+    {id:"shape",label:"new_scorer_with_metric",sub:"查询形态分派",title:"new_scorer_with_metric",
+     meta:"L1 · 第三层：QueryVector",
+     body:"Nearest 用 MetricQueryScorer，推荐/探索/上下文/反馈用 CustomQueryScorer。",
+     sym:"match query { QueryVector::Nearest(...) => ... }"},
+    {id:"quant",label:"QuantizedScorerBuilder",sub:"datatype × distance",title:"量化分派",
+     meta:"L1 · 量化存储独立分派树",
+     body:"按 VectorStorageDatatype 与 Distance 两层分派到 QuantizedQueryScorer 或量化 custom 打分器。",
+     sym:"build_quantized_raw_scorer(...)"}
+  ]},
+  { tag:"L0", name:"具体打分器", desc:"真正算算术的地方", boxes:[
+    {id:"mqs",label:"MetricQueryScorer",sub:"浮点原始距",title:"MetricQueryScorer",
+     meta:"L0 · 原始稠密 Nearest",
+     body:"构造期 preprocess 查询并算 HwScale 预算；批量打分走 for_each_in_dense_batch，逐点 TMetric::similarity。",
+     sym:"TMetric::similarity(&self.query, vector)"},
+    {id:"cqs",label:"CustomQueryScorer",sub:"复杂查询",title:"CustomQueryScorer",
+     meta:"L0 · 推荐/探索/上下文",
+     body:"按查询组合多个向量算距，度量相同但查询形态不同。" ,
+     sym:"RecoBestScoreQuery / DiscoverQuery"},
+    {id:"qscorer",label:"QuantizedQueryScorer",sub:"查码表",title:"QuantizedQueryScorer",
+     meta:"L0 · 量化存储",
+     body:"用编码后的查询对码表算近似距，datatype 决定元素宽度。" ,
+     sym:"QuantizedQueryScorer::new"},
+    {id:"sparse",label:"SparseMetricQueryScorer",sub:"交集打分",title:"SparseMetricQueryScorer",
+     meta:"L0 · volatile 稀疏",
+     body:"只比非零下标交集，SupportsBytes=False，交集为空给默认分。",
+     sym:"SparseVector::score"}
+  ]}
+];
+var boxes={};
+LAYERS.forEach(function(L){L.boxes.forEach(function(b){boxes[b.id]=b;});});
+var curId=null;
+function render(){
+  var wrap=document.getElementById("layers");
+  wrap.innerHTML=LAYERS.map(function(L){
+    var hot=L.boxes.some(function(b){return b.id===curId;});
+    var dim=curId&&!hot;
+    return '<div class="layer '+L.tag+(hot?" hot":"")+(dim?" dim":"")+'">'+
+      '<div class="hd"><span class="tag">'+L.tag+'</span><span class="name">'+L.name+'</span>'+
+      '<span class="desc">'+L.desc+'</span></div><div class="boxes">'+
+      L.boxes.map(function(b){
+        return '<span class="bx'+(b.id===curId?" hot":"")+'" data-id="'+b.id+'">'+b.label+
+          '<span class="sm">'+b.sub+'</span></span>';
+      }).join("")+"</div></div>";
+  }).join("");
+  wrap.querySelectorAll(".bx").forEach(function(el){
+    el.addEventListener("click",function(){curId=el.dataset.id;render();showDetail();});
+  });
+}
+function showDetail(){
+  var d=document.getElementById("detail");
+  if(!curId){d.innerHTML='<div class="empty">点上方任一模块</div>';return;}
+  var b=boxes[curId];
+  d.innerHTML='<div class="title">'+b.title+'</div><div class="sym">'+b.meta+'</div>'+
+    '<div class="body">'+b.body+'</div><div class="sym">'+b.sym+'</div>';
+}
+render();showDetail();
+window.__viz={layers:LAYERS,set:function(id){curId=id;render();showDetail();},get:function(){return curId;}};
+</script>
+</body>
+</html>

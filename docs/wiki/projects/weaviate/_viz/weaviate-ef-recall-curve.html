@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ef 与召回、耗时的权衡曲线</title>
+<!-- viz: project=weaviate feature=hnsw-ef-search
+     source: adapters/repos/db/vector/hnsw/search.go#searchTimeEF
+     kind: curve-plot
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --c1:#176b55;--c2:#c8705c;--grid:#eef3f1;--hot:#d0604f}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  svg{display:block;width:100%;height:auto}
+  .grid{stroke:var(--grid);stroke-width:1}.axis{stroke:#b8ccc6;stroke-width:1.2}
+  .axis-lab{font-size:9.5px;fill:#8a9a98;font-family:Consolas,monospace}
+  .line1{stroke:var(--c1);stroke-width:2.4;fill:none}.line2{stroke:var(--c2);stroke-width:2.4;fill:none;stroke-dasharray:5 3}
+  .marker{fill:var(--hot)}.marker-line{stroke:var(--hot);stroke-width:1;stroke-dasharray:3 3}
+  .marker-lab{font-size:10px;fill:var(--hot);font-weight:700}
+  .legend{display:flex;gap:16px;font-size:10.5px;color:#5d716e;margin-top:6px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:18px;height:2px;vertical-align:middle;margin-right:4px}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button:hover{border-color:#bfe4d7;color:var(--c1)}.controls button.primary{background:var(--c1);border-color:var(--c1);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--c1);font-size:13px}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+</style>
+</head>
+<body>
+<h2>ef 增大：召回趋平，耗时继续涨</h2>
+<div class="sub">红色竖线=当前 ef。两条曲线是示意趋势，真实数值随数据与量化方式而变。</div>
+<svg id="plot" viewBox="0 0 700 380"></svg>
+<div class="legend"><span><i style="background:#176b55"></i>召回率（左轴）</span><span><i style="background:#c8705c"></i>查询耗时（右轴）</span></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="auto">自动播放</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<script>
+var X0=70,X1=660,Y0=40,Y1=320;
+var EFS=[4,8,16,32,64,128,256];
+var REC=[0.86,0.93,0.97,0.99,0.995,0.997,0.9975];
+var LAT=[1,1.4,2.1,3.2,5.4,9.8,16];
+var STEPS=[
+ {i:0,b:"ef 接近 k 时，候选堆很窄，搜索早停，耗时最低，但召回也低——容易漏掉真正的最近邻。"},
+ {i:2,b:"ef 增大到 16 左右，候选堆覆盖更多区域，召回快速爬升；耗时同时上涨，但此刻还在可接受区间。"},
+ {i:4,b:"ef=64 附近进入拐点：召回已接近 0.995，再加大 ef 带来的收益急剧变小，而耗时仍在稳步上升。"},
+ {i:6,b:"ef=256 时召回只比拐点高 0.2%，耗时却是最小 ef 的十几倍。efMax 正是给这个拐点设的上界——不是越大越划算。"}
+];
+var idx=0,timer=null,c=document.getElementById("plot");
+function x(i){return X0+(X1-X0)*i/(EFS.length-1)}
+function yr(v){return Y1-(Y1-Y0)*(v-0.8)/0.21}
+function yl(v){return Y1-(Y1-Y0)*v/18}
+function line(vals,fn,cls){return vals.map(function(v,i){return (i?"L":"M")+x(i).toFixed(1)+" "+fn(v).toFixed(1)}).join(" ")}
+function draw(){
+ var s="";
+ for(var gy=0;gy<=4;gy++){var y=Y0+(Y1-Y0)*gy/4;s+='<line class="grid" x1="'+X0+'" y1="'+y+'" x2="'+X1+'" y2="'+y+'"/>'}
+ s+='<line class="axis" x1="'+X0+'" y1="'+Y1+'" x2="'+X1+'" y2="'+Y1+'"/>';
+ s+='<line class="axis" x1="'+X0+'" y1="'+Y0+'" x2="'+X0+'" y2="'+Y1+'"/>';
+ EFS.forEach(function(e,i){s+='<text class="axis-lab" x="'+x(i)+'" y="'+(Y1+16)+'" text-anchor="middle">'+e+'</text>'});
+ s+='<text class="axis-lab" x="'+(X0-6)+'" y="'+(Y0+8)+'" text-anchor="end">1.0</text>';
+ s+='<text class="axis-lab" x="'+(X0-6)+'" y="'+(Y1+4)+'" text-anchor="end">0.8</text>';
+ s+='<text class="axis-lab" x="'+(X1+4)+'" y="'+(Y0+8)+'">18×</text>';
+ s+='<path class="line1" d="'+line(REC,yr)+'"/>';
+ s+='<path class="line2" d="'+line(LAT,yl)+'"/>';
+ var i=STEPS[idx].i,mx=x(i);
+ s+='<line class="marker-line" x1="'+mx+'" y1="'+Y0+'" x2="'+mx+'" y2="'+Y1+'"/>';
+ s+='<circle class="marker" cx="'+mx+'" cy="'+yr(REC[i])+'" r="4.5"/>';
+ s+='<circle class="marker" cx="'+mx+'" cy="'+yl(LAT[i])+'" r="4.5"/>';
+ s+='<text class="marker-lab" x="'+(mx+6)+'" y="'+(yr(REC[i])-8)+'">ef='+EFS[i]+' · 召回'+REC[i]+'</text>';
+ s+='<text class="marker-lab" x="'+(mx+6)+'" y="'+(yl(LAT[i])+16)+'">耗时'+LAT[i]+'×</text>';
+ c.innerHTML=s;
+ document.getElementById("explain").innerHTML='<div class="title">ef 设置的收益与代价</div><div class="body">'+STEPS[idx].b+'</div><div class="sym">searchTimeEF(k, params) → results 堆容量 ef → 展开节点数 ↑ → 召回 ↑ / 耗时 ↑</div>';
+ document.getElementById("cur").textContent=String(idx+1);
+ document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;
+}
+function stop(){if(timer){clearInterval(timer);timer=null}document.getElementById("auto").textContent="自动播放"}
+document.getElementById("prev").onclick=function(){stop();if(idx>0){idx--;draw()}};
+document.getElementById("next").onclick=function(){stop();if(idx<STEPS.length-1){idx++;draw()}};
+document.getElementById("reset").onclick=function(){stop();idx=0;draw()};
+document.getElementById("auto").onclick=function(){if(timer){stop();return}if(idx>=STEPS.length-1){idx=0;draw()}this.textContent="暂停";timer=setInterval(function(){if(idx>=STEPS.length-1){stop();return}idx++;draw()},2000)};
+draw();window.__viz={steps:STEPS,go:function(i){idx=i;draw()}};
+</script>
+</body>
+</html>
