@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一条对象经哈希落片的实际轨迹图</title>
+<!-- viz: project=weaviate feature=sharding-state-hash
+     source: usecases/sharding/state.go#PhysicalShard
+     source: usecases/sharding/state.go#virtualByToken
+     source: cluster/schema/meta_class.go#ShardFromUUID
+     kind: trace-path
+     steps: 6 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --vis:#c3e3d6;--cand:#fdf3e7;--candline:#d9b98a;--best:#176b55;--skip:#eef1f0;--hot:#d0604f;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:10px}
+  table{border-collapse:collapse;width:100%;font-size:11px}
+  th,td{border:1px solid var(--line);padding:5px 7px;text-align:left}
+  th{background:var(--paper);font-weight:600;font-size:10.5px;color:#3c5250}
+  td.num{font-family:Consolas,monospace;text-align:right}
+  tr.step-now{background:#fdf8f2}
+  tr.step-now td{font-weight:700}
+  tr.step-done td{color:#9aa8a5}
+  .tag{display:inline-block;padding:1px 6px;border-radius:3px;font-size:9.5px;font-family:Consolas,monospace}
+  .tag.calc{background:var(--vis);color:#14513f}
+  .tag.lookup{background:var(--cand);color:#7a5a2a}
+  .tag.best{background:var(--best);color:#fff}
+  .explain{margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:9px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一条对象从 UUID 到落片：实际走过的每一步</h2>
+<div class="sub">每一步是纯计算或查 State；没有一步读数据文件。点下一步看 token 怎样穿过虚拟环落到物理片。</div>
+<table>
+  <thead><tr><th>阶段</th><th>操作</th><th>产出</th><th>类型</th><th>关键点</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">同一个 UUID 在同一份 State 下永远得到同一片名——前提是 <b>State 不变</b>。改 DesiredCount 重建虚拟环后，同样的 token 会落到不同的 AssignedToPhysical。</div>
+<script>
+var STEPS=[
+  {phase:"起点",op:"对象带 UUID 写入",out:"object.ID()",tag:"calc",body:"单租户写入总握着对象 ID，这是它能定向到唯一分片的前提；查询没有 ID，只能广播。",sym:"Index.PutObject / ResolveShard"},
+  {phase:"1",op:"uuid.Parse + MarshalBinary",out:"16 字节 []byte",tag:"calc",body:"哈希输入是 UUID 的 16 字节二进制形式，不是字符串形式。byUUIDShardResolver 在调用 schema 层前完成这一步。",sym:"uuid.Parse(id.String()); parsedUUID.MarshalBinary()"},
+  {phase:"2",op:"murmur3.New64().Sum64()",out:"64 位 token",tag:"calc",body:"PhysicalShard 里三行：建哈希、写字节、取 Sum64。纯算术，零 I/O、零锁、零网络。",sym:"h := murmur3.New64(); h.Write(in); token := h.Sum64()"},
+  {phase:"3",op:"virtualByToken(token)",out:"Virtual.Upper 区间",tag:"lookup",body:"从 Virtual[0] 起扫，遇到第一个 Upper >= token 就返回。数组按 Upper 升序排好，等价于找 token 落在哪段区间。",sym:"virtual := s.virtualByToken(token)"},
+  {phase:"4",op:"读 AssignedToPhysical",out:"物理片名",tag:"lookup",body:"虚拟片卡上的 AssignedToPhysical 指向归属的物理片，这就是对象最终落进去的片名，也是它在 index 目录下的名字。",sym:"return virtual.AssignedToPhysical"},
+  {phase:"5",op:"ShardFromUUID → ShardOwner",out:"属主节点",tag:"best",body:"metaClass.ShardFromUUID 加读锁后调 PhysicalShard 拿片名；带版本读先 WaitForUpdate 把状态推到足够新，再从 BelongsToNodes 选节点。",sym:"metaClass.ShardFromUUID(uuid) / VersionedSchemaReader.ShardFromUUID"}
+];
+var cur=0,rows=document.getElementById("rows");
+function render(){
+  rows.innerHTML=STEPS.map(function(s,i){
+    var cls=i<cur?"step-done":(i===cur?"step-now":"");
+    return '<tr class="'+cls+'"><td>'+s.phase+'</td><td>'+s.op+'</td><td>'+s.out+'</td><td><span class="tag '+s.tag+'">'+s.tag+'</span></td><td>'+s.body+'</td></tr>';
+  }).join("");
+  var s=STEPS[cur];
+  document.getElementById("explain").innerHTML='<div class="title">'+s.op+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;
+  document.getElementById("next").disabled=cur>=STEPS.length-1;
+}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=String(STEPS.length);
+render();window.__viz={steps:STEPS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

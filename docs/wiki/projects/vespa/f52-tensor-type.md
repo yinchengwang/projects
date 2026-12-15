@@ -179,7 +179,7 @@ TensorType 不存任何格子数据，只描述"格子长什么样"。真正的�
 ## 边界与常见误解
 
 - **以为维度顺序会被保留，其实构造器 `Collections.sort` 按名字重排**：需要写法顺序时用 `TensorTypeParser.fromSpec(spec, dimensionOrder)` 的可选参数。
-- **以为 `x[3]` 与 `x[4]` 只差一点，其实 `IndexBoundDimension.equals` 把 size 算进去**：两个同名不同长度的维度不相等，`isAssignableTo` 也会因 size 不等而拒绝。
+- **以为 `x[3]` 与 `x[4]` 只差一点，其实 `IndexedBoundDimension.equals` 把 size 算进去**：两个同名不同长度的维度不相等，`isAssignableTo` 也会因 size 不等而拒绝。
 - **以为 `tensor(x[])` 与 `tensor(x{})` 可互换，其实一个 `isIndexed()` 一个 `isMapped()`**：`isConvertibleOrAssignableTo` 在这一位直接返回 false，连名字都不用比。
 - **以为 `builder.dimension(name, Type.indexedBound)` 能建定长维度，其实 `dimension(name, type)` 只接受 mapped 与 indexedUnbound**：定长必须走 `indexed(name, size)`。
 - **以为同名维度在 `Builder(TensorType...)` 里会抛重复异常，其实 `addDimensionsOf` 用 `set` 覆盖**：只有单个 `add`/`indexed`/`mapped` 才在重复时抛错。

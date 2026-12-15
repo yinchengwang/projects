@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>一次索引加载的推进</title>
+<!-- viz: project=milvus feature=index-loader-on-demand
+     source: internal/core/src/index/LoaderEntry.cpp#CreateIndexLoader
+     kind: step-machine
+     steps: 6 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--accent:#176b55;--done:#d8ecdf;--cur:#f8e6c8;--todo:#eef4f2;--fail:#f8dfd7}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.machine{display:flex;flex-wrap:wrap;gap:6px;align-items:stretch}
+.st{border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:120px;flex:1;background:var(--todo);position:relative}
+.st .n{font:10px Consolas,monospace;color:#8a9a98}.st .t{font-size:11px;font-weight:700;color:#123f39;margin:2px 0}
+.st .d{font-size:9.5px;color:#5d716e;line-height:1.5}
+.st.done{background:var(--done)}.st.cur{background:var(--cur);outline:2px solid var(--accent)}.st.fail{background:var(--fail)}
+.arrow{align-self:center;color:#9aaba7;font-size:14px}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:88px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font:10.5px Consolas,monospace;color:var(--muted);margin-top:5px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>一次索引加载的状态机推进</h2>
+<div class="sub">绿色=已完成，橙色=当前步，红色=失败回滚分支。版本不符在"创建 loader"步就失败，不读 payload。</div>
+<div class="machine" id="machine"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">6</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>准备阶段（定传输→开源→建 loader）与装载阶段（规划→读 entry→初始化提交）分离；<code>op_ctx</code> 只借用，建 loader 后清空，防止悬空。</div>
+<script>
+var ST=[
+ {n:"1",t:"定传输模式",d:"use_async 写回 context，解析执行器与优先级"},
+ {n:"2",t:"打开索引源",d:"OpenIndexSource 按 storage_config 分新旧格式；只读头与目录"},
+ {n:"3",t:"创建 IndexLoader",d:"family 校验与元数据解析；版本不符在此抛错"},
+ {n:"4",t:"规划 IndexLoadPlan",d:"分配内存/文件目标；不读 payload"},
+ {n:"5",t:"读 entry 字节",d:"ReadEntriesAsync 写目标；每 entry 校验大小"},
+ {n:"6",t:"初始化并提交",d:"finish 生成 reader；plan.Commit() 发布索引"}
+];
+var STEPS=[
+ {s:0,title:"① 定传输模式与优先级",body:"LoaderEntry::Load 先看 source：IndexFiles 时用 context 的 use_async_load 或全局开关，并把选择写回同一个 context 快照；优先级由 runtime_load_priority 映射成 HIGH/LOW。传输模式一旦定下，后面所有阶段都遵守。",sym:"Priority() / LoadAsyncReadEnabled()"},
+ {s:1,title:"② 打开源：新旧格式在此分叉",body:"OpenIndexSource 看到 PackedIndexStorageConfig 就断言单路径、开输入流、解析出 entry 目录与元数据；看到 LegacyIndexStorageConfig 就走 V1RemoteSource::OpenAsync。此刻没读任何 payload。",sym:"OpenIndexSource(request)"},
+ {s:2,title:"③ 创建 loader：版本不符早失败",body:"SetSourceContext 绑定令牌与优先级；op_ctx 被清空不让 loader 持有；loader_entry.create 解析 family 元数据。若文件头或版本不符合预期，就在这里抛错——还没分配目标、没读内容。guard 负责退出时复位源上下文。",sym:"CreateIndexLoader() / loader_entry.create"},
+ {s:3,title:"④ 规划目标，不读内容",body:"RunPackedIndexLoad 用目录、元数据与选项调用 make_plan 得到 IndexLoadPlan，CollectIndexFileTargets 收集文件目标并 Prepare。计划只说'写到哪里'，不触碰 payload。",sym:"make_plan(directory, index_meta, options)"},
+ {s:4,title:"⑤ 读 entry 并校验边界",body:"遍历 plan.entries：先断言目录声明的 plaintext_size 不超过目标容量，再按 entry 把字节写进内存目标或带对齐 padding 的文件目标。偏移与大小每片都校验，防止损坏文件越界写。",sym:"ReadEntriesAsync / plaintext_size"},
+ {s:5,title:"⑥ 初始化提交与失败回滚",body:"所有 entry 写完，FinishPackedLoad 调 family finish 生成 reader，断言非空后 plan.Commit() 发布。若中途取消，catch 抓异常：先 reader.reset() 销毁可能持有映射的结果，再 plan.reset() 删未提交目标。",sym:"FinishPackedLoad → plan.Commit()"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById("machine").innerHTML=ST.map(function(x,i){return (i?"<span class=\"arrow\">→</span>":"")+"<div class=\"st "+(i<s.s?"done":i===s.s?"cur":"")+"\"><div class=\"n\">"+x.n+"</div><div class=\"t\">"+x.t+"</div><div class=\"d\">"+x.d+"</div></div>";}).join("");
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={states:ST,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

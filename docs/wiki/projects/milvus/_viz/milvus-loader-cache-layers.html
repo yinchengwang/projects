@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>索引在盘、页缓存与内存之间的层级</title>
+<!-- viz: project=milvus feature=index-loader-on-demand
+     source: internal/core/src/index/IndexCacheConfig.h#IndexCacheConfig
+     kind: cache-hierarchy
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--mem:#bfe0d1;--cache:#dcefe6;--meta:#f0e9d6;--disk:#eef4f2;--hot:#d0604f;--accent:#176b55}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.levels{display:flex;flex-direction:column;gap:5px}
+.lv{border:1px solid var(--line);border-radius:7px;padding:9px 11px;display:flex;align-items:center;gap:12px;transition:all .18s}
+.lv.mem{background:var(--mem)}.lv.cache{background:var(--cache)}.lv.meta{background:var(--meta)}.lv.disk{background:var(--disk)}
+.lv.hot{outline:2px solid var(--accent);box-shadow:0 2px 8px #176b5530}
+.lv.cold{opacity:.55}
+.lv .nm{font-size:11px;font-weight:700;color:#123f39;min-width:120px}
+.lv .sz{font-size:9.5px;color:#5d716e;min-width:130px}
+.lv .ds{font-size:10.5px;color:#3c5250;flex:1}
+.lv .badge{font-size:9px;border-radius:9px;padding:2px 7px;background:#fff;border:1px solid var(--line);color:var(--muted)}
+.lv.hot .badge{background:var(--accent);color:#fff;border-color:var(--accent)}
+.controls{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{font:10.5px Consolas,monospace;color:var(--muted);margin-top:5px;display:inline-block}
+.note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>索引驻留层级：热索常驻，冷索按需换入</h2>
+<div class="sub">全量索引的元数据都登记着，但只有被查询命中的段才付装载成本进内存/页缓存。</div>
+<div class="levels" id="levels"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>读法：</b>高亮=本次被访问。冷段只有元数据（路径/entry 目录/缓存 key），<code>IndexCacheConfig</code> 的 <code>loaded_usage</code>/<code>storage_bytes</code> 把"换进来占多少"量化给上层做准入。</div>
+<script>
+var LV=[
+ {id:"mem",cl:"mem",nm:"索引内存（已装载）",sz:"loaded_usage",ds:"可查询的就绪索引：SortIndexReader 等，由 IndexPtr 自持缓存与重载源",badge:"热索常驻"},
+ {id:"cache",cl:"cache",nm:"页缓存 / 本地文件",sz:"loading_overhead",ds:"ReadEntriesAsync 读入的 entry 字节；文件目标带对齐 padding，提交前是未提交目标",badge:"按需换入"},
+ {id:"meta",cl:"meta",nm:"段索引元数据",sz:"storage_bytes",ds:"entry 目录 + 索引元数据 JSON + 缓存 key，冷段只到这一层",badge:"全量登记"},
+ {id:"disk",cl:"disk",nm:"对象存储上的索引文件",sz:"storage_bytes",ds:"packed 单文件或旧格式多文件；OpenIndexSource 只打开头与目录，不读 payload",badge:"盘上"}
+];
+var STEPS=[
+ {hot:["disk","meta"],title:"① 冷段：只登记元数据",body:"段索引建好后，路径、entry 目录与缓存 key 就已经登记；但索引 payload 仍在盘上。此时段处于'不可查该索引'状态，内存占用只是元数据。",sym:"IndexFiles / storage::IndexEntryDirectory"},
+ {hot:["meta","cache"],title:"② 命中：打开源并读 entry",body:"查询命中该段字段，LoaderEntry::Load 打开源、解析目录，再由 RunPackedIndexLoad 按 IndexLoadPlan 把 entry 字节读进内存或本地文件目标。",sym:"ReadEntriesAsync / ReadEntryStreamAsync"},
+ {hot:["cache","mem"],title:"③ 换入：初始化并提交",body:"所有 entry 写完后 family finish 把字节初始化成可查询 reader，plan.Commit() 提交目标，IndexPtr 持有缓存与重载源——索引正式进入内存层。",sym:"FinishPackedLoad → plan.Commit()"},
+ {hot:["mem"],title:"④ 热索常驻与失败回滚",body:"后续查询按缓存 key 命中已装载索引，不再付装载成本。若中途取消，先 reader.reset() 再 plan.reset()，未提交目标全部丢弃，缓存里不留半截索引。",sym:"IndexCacheConfig.key / reader.reset()"}
+];
+var cur=0;
+function render(){var s=STEPS[cur];
+ document.getElementById("levels").innerHTML=LV.map(function(l){return "<div class=\"lv "+l.cl+(s.hot.indexOf(l.id)>=0?" hot":"")+"\"><span class=\"nm\">"+l.nm+"</span><span class=\"sz\">"+l.sz+"</span><span class=\"ds\">"+l.ds+"</span><span class=\"badge\">"+l.badge+"</span></div>";}).join("");
+ document.getElementById("explain").innerHTML="<div class=\"title\">"+s.title+"</div><div class=\"body\">"+s.body+"</div><div class=\"sym\">"+s.sym+"</div>";
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={levels:LV,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

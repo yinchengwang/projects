@@ -177,6 +177,8 @@ Milvus 是分布式向量数据库：协调层管 DDL、段元数据与加载调
 
 - **v2 新增**：[`f63-skip-index-block-prune.md`](f63-skip-index-block-prune.md) —— SkipIndex 的块级 min/max 与布隆/ngram 粗筛、Precheck 全空短路与 fail open、逐块剪枝与 Sealed 整段跳过
 
+- **v2 新增**：[`f64-index-loader-on-demand.md`](f64-index-loader-on-demand.md) —— IndexLoader 的准备/装载两段式、family 注册表与新旧源分叉、按需换入的缓存预算与失败干净回滚
+
 ## 关键取舍
 
 **源码事实：** `internal/storage/binlog_writer.go`（313 行）定义 `BinlogType` 与 `MagicNumber int32 = 0xfffabc`，`Finish` 按事件循环 `SetOffset`/`Finish`/`Write`；`internal/querynodev2/segments/search_reduce.go`（522 行）的 `getSearchResultDedupKey` 在元素级结果中返回 `elementSearchResultKey{pk, elementIndex}`；`internal/datanode/compactor/l0_compactor.go`（567 行）注释写“batchSize controls the expansion ratio of deltadata in memory”；`internal/rootcoord/broker.go`（243 行）的 `UnwatchChannels` 只有 `TODO: release flowgraph on datanodes.` 与 `return nil`。

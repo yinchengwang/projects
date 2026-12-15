@@ -132,6 +132,8 @@ refs:
 
 - **v2 新增**：[`f51-shard-state-machine.md`](f51-shard-state-machine.md) —— 分片状态机：LOADING/READY/INDEXING/READONLY 语义、读写两道门与按节点状态汇总
 
+- **v2 新增**：[`f52-sharding-state-hash.md`](f52-sharding-state-hash.md) —— ShardingState 哈希：State 字段布局、murmur3 落片轨迹与改分片数全量重哈希的因果链
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

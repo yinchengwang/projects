@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全地址与部分地址差异</title>
+<!-- viz: project=vespa feature=tensor-address
+     source: vespajlib/src/main/java/com/yahoo/tensor/TensorAddress.java#PartialBuilder
+     kind: state-diff -->
+<style>
+  :root{
+    --ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --ok:#d8ecdf;--okline:#8fbfa8;--warn:#f0d9a8;--warnline:#c8a458;
+    --bad:#f8dfd7;--badline:#d0604f;--accent:#176b55;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  .pair{display:flex;gap:12px;flex-wrap:wrap}
+  .panel{flex:1 1 280px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px}
+  .panel h3{font-size:12.5px;margin:0 0 8px;color:#123f39}
+  .rowline{display:flex;gap:8px;font-size:11px;margin-bottom:6px;line-height:1.6}
+  .rowline .k{width:82px;flex:none;color:var(--muted);font-family:Consolas,monospace;font-size:10.5px}
+  .rowline .v{flex:1;word-break:break-all}
+  .tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600}
+  .tag.ok{background:var(--ok);color:#14513f}
+  .tag.warn{background:var(--warn);color:#6b4f28}
+  .tag.bad{background:var(--bad);color:#8a3a28}
+  .cells{display:flex;gap:4px;margin-top:6px;flex-wrap:wrap}
+  .cell{width:34px;height:30px;border:1px solid var(--line);border-radius:4px;display:flex;
+        align-items:center;justify-content:center;font-size:10px;font-family:Consolas,monospace;background:#fff}
+  .cell.on{background:var(--ok);color:#14513f;font-weight:700}
+  .cell.off{background:var(--bad);color:#8a3a28}
+  .cell.warn{background:var(--warn);color:#6b4f28}
+  .legend{display:flex;gap:14px;margin-top:10px;font-size:10.5px;color:#5d716e;flex-wrap:wrap}
+  .legend span{display:flex;align-items:center;gap:4px}
+  .sw{width:11px;height:11px;border-radius:2px;border:1px solid var(--line)}
+  .sw.ok{background:var(--ok)}
+  .sw.warn{background:var(--warn)}
+  .sw.off{background:var(--bad)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;
+                   padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}
+  .stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);
+           padding:10px 12px;min-height:62px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>全地址取单格 vs 部分地址取整块</h2>
+<div class="sub">左右并排看：取的粒度不同，返回的格子数差一个数量级。点「下一步」换场景。</div>
+
+<div class="pair">
+  <div class="panel">
+    <h3>全地址：<span id="fullTitle" class="tag ok">{category:news, x:2}</span></h3>
+    <div id="fullPanel"></div>
+  </div>
+  <div class="panel">
+    <h3>部分地址：<span id="partTitle" class="tag warn">{category:news}</span></h3>
+    <div id="partPanel"></div>
+  </div>
+</div>
+<div class="legend">
+  <span><i class="sw ok"></i>命中单格</span>
+  <span><i class="sw warn"></i>整块子空间</span>
+  <span><i class="sw off"></i>不在范围内</span>
+</div>
+
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">3</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">
+  <b>要点</b>：少给一维，就从"一个格子"变成"n 个格子"——n 是被省略维度的长度。
+  选错粒度不会立刻报错，最隐蔽的情况是少给标签被静默解释成另一格。
+</div>
+
+<script>
+var STEPS = [
+  {
+    title: "场景一：读 news 下 x=2 那一格",
+    body: "全地址两维都填，toValueIndex 折成单一下标，get 只返回 1 个值。部分地址只填 category，x 留空，圈出整条向量。",
+    full: [
+      { k: "Builder", v: '<span class="tag ok">Builder（全）</span>' },
+      { k: "validate", v: "检查每维都填，无 INVALID_INDEX_LABEL" },
+      { k: "折下标", v: "步长累加得单一下标" },
+      { k: "返回", v: "1 格：1.5" },
+      { k: "cells", v: [0,0,1] }
+    ],
+    part: [
+      { k: "Builder", v: '<span class="tag warn">PartialBuilder</span>' },
+      { k: "validate", v: "空实现，x 维度留 INVALID_INDEX_LABEL" },
+      { k: "范围", v: "category=news 固定，x ∈ {0,1,2}" },
+      { k: "返回", v: "3 格：0.0 / 1.5 / 2.1" },
+      { k: "cells", v: [2,2,2] }
+    ]
+  },
+  {
+    title: "场景二：归约整条向量",
+    body: "排序式 sum(category=news) 用部分地址锁定 news，再遍历 x 全维；每格用 fullAddressOf 拼回完整地址逐个 get。若误用全地址，只会取到一格。",
+    full: [
+      { k: "Builder", v: '<span class="tag ok">Builder（全）</span>' },
+      { k: "用途", v: "逐格读取，配合 fullAddressOf" },
+      { k: "返回", v: "每次只读 1 格" },
+      { k: "cells", v: [0,0,1] }
+    ],
+    part: [
+      { k: "Builder", v: '<span class="tag warn">PartialBuilder</span>' },
+      { k: "用途", v: "圈块，供 Reduce/Join 遍历子空间" },
+      { k: "返回", v: "子空间 3 格，送进归约得 3.6" },
+      { k: "cells", v: [2,2,2] }
+    ]
+  },
+  {
+    title: "场景三：给错粒度的代价",
+    body: "少给标签（只写 of(2)）两维类型下被静默解释：numericLabel(0)=2 乘 category 步长 3 得下标 6，读到错的格子而不报错。多给标签才会在越界时抛异常。",
+    full: [
+      { k: "输入", v: '<span class="tag bad">TensorAddress.of(2)</span>' },
+      { k: "实际", v: "把 2 当作第 0 维标签，得下标 6" },
+      { k: "后果", v: "静默读到错格，无异常" },
+      { k: "cells", v: [0,0,1] }
+    ],
+    part: [
+      { k: "正确做法", v: '<span class="tag warn">PartialBuilder 只填 category</span>' },
+      { k: "显式", v: "未指定维度留哨兵，语义清晰" },
+      { k: "后果", v: "圈出 3 格，符合预期" },
+      { k: "cells", v: [2,2,2] }
+    ]
+  }
+];
+var cur = 0;
+function rowsHtml(rows) {
+  var html = rows.map(function (r) {
+    return '<div class="rowline"><span class="k">' + r.k + '</span><span class="v">' + r.v + "</span></div>";
+  }).join("");
+  var cells = rows.filter(function (r) { return r.k === "cells"; })[0].v;
+  html += '<div class="cells">' + cells.map(function (c) {
+    var cls = c === 1 ? "on" : c === 2 ? "warn" : "off";
+    return '<div class="cell ' + cls + '">' + (c === 1 ? "1.5" : c === 2 ? "·" : "—") + "</div>";
+  }).join("") + "</div>";
+  return html;
+}
+function render() {
+  var s = STEPS[cur];
+  document.getElementById("fullPanel").innerHTML = rowsHtml(s.full);
+  document.getElementById("partPanel").innerHTML = rowsHtml(s.part);
+  document.getElementById("explain").innerHTML =
+    '<div class="title">' + s.title + "</div><div class=\"body\">" + s.body + "</div>";
+  document.getElementById("cur").textContent = cur + 1;
+  document.getElementById("total").textContent = STEPS.length;
+  document.getElementById("prev").disabled = cur === 0;
+  document.getElementById("next").disabled = cur === STEPS.length - 1;
+}
+document.getElementById("prev").addEventListener("click", function () { if (cur > 0) { cur--; render(); } });
+document.getElementById("next").addEventListener("click", function () { if (cur < STEPS.length - 1) { cur++; render(); } });
+document.getElementById("reset").addEventListener("click", function () { cur = 0; render(); });
+render();
+window.__viz = { steps: STEPS, set: function (i) { cur = Math.max(0, Math.min(STEPS.length - 1, i)); render(); }, get: function () { return cur; } };
+</script>
+</body>
+</html>

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ShardingState 字段含分片数的存储布局图</title>
+<!-- viz: project=weaviate feature=sharding-state-hash
+     source: usecases/sharding/state.go#State
+     source: usecases/sharding/state.go#Physical
+     source: usecases/sharding/state.go#Virtual
+     source: usecases/sharding/config/config.go#Config
+     kind: struct-layout
+     steps: 1 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --field:#cfe8de;--field-alt:#b8dcce;--cfg:#f6e2bd;--cfg-alt:#efd49b;--pad:#f2f4f3;--hi:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:14px}
+  .row{margin-bottom:12px;border:1px solid #c9dcd6;border-radius:7px;background:var(--paper);overflow:hidden}
+  .rowtitle{font-size:11px;font-weight:700;color:#123f39;padding:6px 9px;background:#eaf3f0;border-bottom:1px solid #c9dcd6}
+  .cells{display:flex;flex-wrap:wrap}
+  .cell{border-right:1px solid #b8ccc6;border-bottom:1px solid #e0e9e7;padding:7px 9px;min-width:120px;flex:1;cursor:pointer;transition:filter .12s}
+  .cell:hover{filter:brightness(1.04)}
+  .cell.hi{background:#f9d9cf;box-shadow:inset 0 0 0 2px #d0604f}
+  .cell .name{font:600 10.5px Consolas,monospace;color:#1b5c4c}
+  .cell .ty{font-size:9.5px;color:#7b8f8b;margin-top:2px}
+  .cell.cfg{background:var(--cfg)}.cell.cfg:nth-child(even){background:var(--cfg-alt)}
+  .cell.virt{background:#dbe8f5}.cell.phys{background:#e2ecdf}
+  .detail{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:64px;font-size:11.5px;line-height:1.7}
+  .detail b{color:#123f39}
+  .detail .sym{font-family:Consolas,monospace;color:var(--muted);font-size:10.5px}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>ShardingState 的存储布局：拓扑与算法参数同处一份 State</h2>
+<div class="sub">点任一字段看它起什么作用。橙色高亮的是决定落点的分片数相关字段。</div>
+
+<div class="row">
+  <div class="rowtitle">State（usecases/sharding/state.go#State）</div>
+  <div class="cells" id="state"></div>
+</div>
+<div class="row">
+  <div class="rowtitle">Config（usecases/sharding/config/config.go#Config）</div>
+  <div class="cells" id="config"></div>
+</div>
+<div class="row">
+  <div class="rowtitle">Virtual（虚拟片卡） 与 Physical（物理片）</div>
+  <div class="cells" id="vp"></div>
+</div>
+
+<div class="detail" id="detail"><b>点一个字段</b></div>
+<div class="note">同一份 State 里同时装着"哪些片在哪些节点"（Physical.BelongsToNodes）与"怎么算片号"（Config 的哈希参数），任意节点才能独立路由。</div>
+<script>
+var FIELDS=[
+  {g:"state",name:"IndexID",ty:"string",sym:"State.IndexID",d:"仅用于监控上报，注释明说 Does not influence the shard-calculations，不参与哈希。"},
+  {g:"state",name:"Config",ty:"config.Config",sym:"State.Config",d:"内嵌的哈希配置：分片数、虚拟片倍率、分片键、策略与函数。"},
+  {g:"state",name:"Physical",ty:"map[string]Physical",sym:"State.Physical",d:"分片名到物理片的映射，BelongsToNodes 决定分片落在哪些节点。"},
+  {g:"state",name:"Virtual",ty:"[]Virtual",sym:"State.Virtual",d:"虚拟片数组，按 Upper 升序排；token 落进哪段区间就由 AssignedToPhysical 指到物理片。"},
+  {g:"state",name:"PartitioningEnabled",ty:"bool",sym:"State.PartitioningEnabled",d:"为真时按分区（租户名）直接定位分片，不走哈希。"},
+  {g:"state",name:"ReplicationFactor",ty:"int64",sym:"State.ReplicationFactor",d:"副本因子，决定每个分片选几个节点。"},
+  {g:"config",name:"VirtualPerPhysical",ty:"int",cls:"cfg",sym:"config.DefaultVirtualPerPhysical = 128",d:"每个物理片铺的虚拟片倍数。DesiredVirtualCount = DesiredCount × 这个数。"},
+  {g:"config",name:"DesiredCount",ty:"int",cls:"cfg hi",sym:"config.Config.DesiredCount",d:"期望分片数，默认等于节点数。改它就会重建虚拟环，导致全量重哈希。"},
+  {g:"config",name:"DesiredVirtualCount",ty:"int",cls:"cfg hi",sym:"config.Config.DesiredVirtualCount",d:"虚拟片总数 = DesiredCount × VirtualPerPhysical，决定哈希环被切成几段。"},
+  {g:"config",name:"Key / Strategy / Function",ty:"string ×3",cls:"cfg",sym:"config.validate",d:"被硬性锁死在 _id / hash / murmur3，用户不可自定义分片键。"},
+  {g:"vp",name:"Virtual.Upper",ty:"uint64",cls:"virt",sym:"Virtual.Upper",d:"虚拟片名经 murmur3 后的 64 位上界；数组按它升序排。"},
+  {g:"vp",name:"Virtual.AssignedToPhysical",ty:"string",cls:"virt hi",sym:"Virtual.AssignedToPhysical",d:"指向归属的物理片名。改分片数重排的就是这个字段。"},
+  {g:"vp",name:"Virtual.OwnsPercentage",ty:"float64",cls:"virt",sym:"Virtual.OwnsPercentage",d:"token 区间宽度占比，初始化算出的理论值，不是实时负载。"},
+  {g:"vp",name:"Physical.BelongsToNodes",ty:"[]string",cls:"phys",sym:"Physical.BelongsToNodes",d:"副本所在节点列表；ShardOwner 从中选属主，ShardReplicas 返回完整列表。"},
+  {g:"vp",name:"Physical.OwnsVirtual",ty:"[]string",cls:"phys",sym:"Physical.OwnsVirtual",d:"这个物理片持有的虚拟片名列表，与 Virtual.AssignedToPhysical 互为反向。"}
+];
+var detail=document.getElementById("detail");
+FIELDS.forEach(function(f){
+  var el=document.createElement("div");
+  el.className="cell "+(f.cls||"");
+  el.innerHTML='<div class="name">'+f.name+'</div><div class="ty">'+f.ty+'</div>';
+  el.onclick=function(){
+    Array.prototype.forEach.call(document.querySelectorAll(".cell"),function(c){c.classList.remove("hi")});
+    el.classList.add("hi");
+    detail.innerHTML='<b>'+f.name+'</b> · <span class="sym">'+f.sym+'</span><br>'+f.d;
+  };
+  document.getElementById(f.g).appendChild(el);
+});
+window.__viz={fields:FIELDS,go:function(i){if(FIELDS[i])FIELDS[i]&&document.getElementById(FIELDS[i].g).children[i].click();}};
+</script>
+</body>
+</html>
