@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>三相位逐步求值</title>
+<!-- viz: project=vespa feature=rankprofile-three-phases
+     source: searchcore/src/vespa/searchcore/proton/matching/match_tools.cpp#setup_first_phase
+     kind: step-machine
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--cur:#176b55;--cut:#c8705c;--done:#9aa8a5}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .cand rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.2}
+  .cand text{font-size:10px;fill:#173d37;font-family:Consolas,monospace}
+  .cand.cut rect{fill:#f8e3dd;stroke:var(--cut);stroke-width:1.8}
+  .cand.keep rect{fill:#d8ecdf;stroke:#4f9d78;stroke-width:1.6}
+  .cand.cur rect{stroke:var(--cur);stroke-width:2.4}
+  .stage rect{fill:#eef4f2;stroke:var(--node-line);stroke-width:1.4}
+  .stage.cur rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .stage text{font-size:11px;fill:#173d37}.stage .tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .arrow{stroke:#a8c4be;stroke-width:1.5;fill:none;marker-end:url(#ar)}
+  .arrow.hot{stroke:var(--cur);stroke-width:2.4}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>表达式按相位逐步求值</h2>
+<div class="sub">首相位给每篇候选打分、次相位只对前若干名重算、全局相位再跨节点重排——每相位吃的候选集递减。</div>
+<svg id="machine" viewBox="0 0 720 300">
+  <defs><marker id="ar" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#a8c4be"/></marker></defs>
+</svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>红色</b>是被当前阶段截掉的候选，<b>绿色</b>是留下的。漏斗口依次是 match-phase、heapsize、rerank-count、global rerank-count。</div>
+<script>
+var STAGES=[
+  {id:"match",label:"match-phase",sub:"降级截候选",keep:8,cutFrom:8,
+   title:"① 命中降级：候选截到可控规模",body:"命中超过 max-hits/total-max-hits 时按降级属性排序截断。这一步不打分，只决定首相位要处理多少候选。声明 match-phase 必须给属性且给一个上限。",sym:"MatchPhaseLimitCalculator"},
+  {id:"first",label:"first-phase",sub:"全候选算分 → 堆",keep:5,cutFrom:5,
+   title:"② 首相位：每篇候选算便宜分",body:"setup_first_phase 建程序，对降级后的每个候选算 bm25(title)。按分进大小为 heapsize 的堆，堆外候选被截掉——这里的漏斗口就是 rerankCount。",sym:"create_first_phase_program()"},
+  {id:"second",label:"second-phase",sub:"堆内前 N 名重算",keep:3,cutFrom:3,
+   title:"③ 次相位：只对堆内前若干名重算",body:"has_second_phase_rank() 为真时建次相位程序，对堆里前 rerankCount 名算 bm25+2*click。click 从属性列读，因为只对少数候选算，成本可接受。",sym:"create_second_phase_program()"},
+  {id:"global",label:"global-phase",sub:"容器跨节点终排",keep:2,cutFrom:2,
+   title:"④ 全局相位：容器侧跨节点重排",body:"各节点回本地 Top-k 后，GlobalPhaseRanker 按同一 profile 名取配置，对前 global-phase rerank-count 名算 nativeRank 重排，得到最终结果。",sym:"GlobalPhaseRanker.getGlobalPhaseSetup"}
+];
+var svg=document.getElementById("machine"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function render(){var defs=svg.querySelector("defs");while(svg.lastChild&&svg.lastChild!==defs)svg.removeChild(svg.lastChild);
+  var s=STAGES[cur];
+  // 阶段框
+  STAGES.forEach(function(st,i){var x=16+i*176,y=30;
+    var g=el("g",{"class":"stage"+(i===cur?" cur":"")});
+    g.appendChild(el("rect",{x:x,y:y,width:166,height:62,rx:7}));
+    g.appendChild(el("text",{x:x+8,y:y+20,"class":"tag"},st.sub));
+    g.appendChild(el("text",{x:x+8,y:y+42},st.label));
+    svg.appendChild(g);
+    if(i<STAGES.length-1)svg.appendChild(el("path",{d:"M"+(x+166)+","+(y+31)+" L"+(x+176)+","+(y+31),"class":"arrow"+(i===cur?" hot":"")}));});
+  // 候选漏斗：12 个小方块，按阶段保留数着色
+  var total=12;
+  for(var i=0;i<total;i++){var x=30+i*55,y=140;
+    var kept=i<s.keep;
+    var cls="cand"+(kept?" keep":(i<s.cutFrom?" cut":""));
+    var g=el("g",{"class":cls});
+    g.appendChild(el("rect",{x:x,y:y,width:44,height:30,rx:4}));
+    g.appendChild(el("text",{x:x+22,y:y+19,"text-anchor":"middle"},"d"+i));
+    svg.appendChild(g);}
+  svg.appendChild(el("text",{x:16,y:200,"class":"tag"},"进入本阶段的 12 篇候选 → 留下 "+s.keep+" 篇"));
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STAGES.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STAGES.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STAGES.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={stages:STAGES,set:function(i){cur=Math.max(0,Math.min(STAGES.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

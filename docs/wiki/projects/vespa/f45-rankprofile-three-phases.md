@@ -6,11 +6,7 @@ page_type: feature
 schema_version: 2
 refs:
   - path: config-model/src/main/java/com/yahoo/schema/RankProfile.java
-    symbols: [RankProfile, FIRST_PHASE, SECOND_PHASE, GLOBAL_PHASE, getFirstPhase, getSecondPhase, getGlobalPhase, setFirstPhaseRanking, setSecondPhaseRanking, setGlobalPhaseRanking]
-  - path: config-model/src/main/java/com/yahoo/schema/RankProfile.java
-    symbols: [getRerankCount, getTotalRerankCount, setGlobalPhaseRerankCount, getGlobalPhaseRerankCount, getMatchPhase]
-  - path: config-model/src/main/java/com/yahoo/schema/RankProfile.java
-    symbols: [MatchPhaseSettings, checkValid, setAttribute, setMaxHits, setTotalMaxHits, getMaxHits, getTotalMaxHits]
+    symbols: [RankProfile, FIRST_PHASE, SECOND_PHASE, GLOBAL_PHASE, getFirstPhase, getSecondPhase, getGlobalPhase, setFirstPhaseRanking, setSecondPhaseRanking, setGlobalPhaseRanking, getRerankCount, getTotalRerankCount, setGlobalPhaseRerankCount, getGlobalPhaseRerankCount, getMatchPhase, MatchPhaseSettings, checkValid, setAttribute, setMaxHits, setTotalMaxHits, getMaxHits, getTotalMaxHits]
   - path: config-model/src/main/java/com/yahoo/schema/derived/RawRankProfile.java
     symbols: [RawRankProfile, derive, deriveRankingPhaseRankProperties, propertyName]
   - path: config-model/src/main/java/com/yahoo/schema/derived/RankProfileList.java
@@ -108,6 +104,14 @@ Vespa 的答案是把一份排序配置（`rank-profile`）拆成**三段表达�
 
 三个常量是小写无下划线的 `"firstphase"` / `"secondphase"` / `"globalphase"`。`RankingExpression.propertyName(phase)` 把它转成内部属性键（形如 `vespa.hitcollector.firstphase` 一带）。`RawRankProfile.Deriver.derive` 正是用 `propertyName(FIRST_PHASE).equals(property.getName())` 判断某条属性是不是首相位表达式——这说明编译产物里相位表达式也是以属性形式存在，只是被单独抽出来解析。
 
+`RankProfile` 里还有一个 `SCHEMA_IDENTIFIER` 正则 `[A-Za-z_][A-Za-z0-9_]*`，用来约束配置名、函数名与常量名的合法性。配置名若带连字符或数字开头，在这层就被拒——三段表达式里引用的函数名也必须遵守这套命名，否则 `parseRankingExpression` 解析不过。这份约束是"配置期就能发现拼写问题"的基础。
+
+### 输入声明与属性类型表
+
+除三段表达式外，`RankProfile` 还持有 `Input`（名字到 `InputType` 与缺省张量的映射）和 `attributeTypes`（一张类型表）。`Input` 是静态内部类，字段是 `Reference name`、`InputType type`、`Optional<Tensor> defaultValue`——查询期 `RankProfileInputProperties` 正是按 `query(name)` 在这张表里找类型，把请求值转成正确维度的张量。`addAttributeType` / `getAttributeTypes` 维护的类型表则让配置里的属性引用有明确类型。
+
+这两张表与三段表达式的关系是"输入契约"与"计算逻辑"：`Input` 声明表达式可以引用哪些外部值、类型是什么，三段表达式在这些名字上做运算。`RawRankProfile` 编译时把 `Input` 信息导出成配置，容器侧才能对请求做类型化转换。声明了 `input query(q) tensor<float>(d[768])` 的配置，若请求给的向量维度不是 768，在容器侧类型转换时就报错，不会把错维张量送进排序程序。
+
 ### derive 的属性产出顺序
 
 `derive` 先处理已有 rank properties（把三条相位属性抽出来解析），再依次 `deriveRankingPhaseRankProperties` 三段、字段级 rank 设置、boost/weight 属性、summary features、match features……最后才是重排数与阈值。顺序决定了同名属性的覆盖关系：后写的覆盖先写的。这意味着"用户显式写的 rank property"若与派生出的同名键冲突，以派生值为准。
@@ -185,6 +189,18 @@ Vespa 的答案是把一份排序配置（`rank-profile`）拆成**三段表达�
 9. **跨节点归并**：各节点回本地 Top-k，容器 `GlobalPhaseRanker` 按 myrank 的全局相位配置对前 50 名算 `nativeRank` 重排，返回最终结果。
 
 整条链最值得记住的是**候选集三段递减**：match-phase 截到万级 → 首相位堆留 100 → 次相位对 100 名重算 → 全局相位对 50 名终排。每段的重排数就是一个漏斗口，越贵的特征放在越靠后的漏斗。
+
+### 配置没写某段时会怎样
+
+若 myrank 只写了 first-phase、没写 second-phase，`getSecondPhase()` 走 `uniquelyInherited` 从继承链找；若继承链里也没有，返回 null。内容节点侧 `has_second_phase_rank()` 检查 `getSecondPhaseRank().empty()` 为真，于是不建次相位程序——查询直接跳过这一步，首相位堆里的分就是最终分。这不是错误，而是"配置决定流水线长度"的正常行为：三段是可选的能力，不是 mandatory 的三步。
+
+同理，只写 first-phase 不写 global-phase 时，容器侧 `getGlobalPhaseSetup(profile)` 找不到配置，直接返回各节点归并后的 Top-k。三段各自独立存在与否，让一份配置可以只用最便宜的首相位，也可以三层全开。这也解释了为什么选题把三段叫"阶段定义"而不是"必须三个都写"——它们是同一对象上三个可选的表达式字段。
+
+### 重排数与请求覆盖的叠加
+
+schema 里的 `rerank-count: 100` 经 `RawRankProfile.derive` 变成 `vespa.hitcollector.heapsize=100` 写进配置。查询若带 `ranking.rerankCount=200`，`ClusterSearcher` 用请求值覆盖 schema 默认，`HeapSize::lookup(rankProperties, setupDefault)` 优先读请求属性，取到 200。所以同一份 myrank 配置能被不同请求用不同堆大小运行——这正是 A/B 不必重发应用包的原因：表达式编译固定，堆大小是旋钮。
+
+要注意 `totalRerankCount` 与 `rerankCount` 是两个独立旋钮：前者管跨所有节点的总数，后者管单节点。`ClusterSearcher` 的回落条件是"两者都空才用 schema 值"，所以只设其中一个，另一个仍走配置默认。想同时收紧两边，得显式都给。
 
 ## 关键取舍
 
