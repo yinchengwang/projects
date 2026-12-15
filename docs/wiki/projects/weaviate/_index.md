@@ -134,6 +134,8 @@ refs:
 
 - **v2 新增**：[`f52-sharding-state-hash.md`](f52-sharding-state-hash.md) —— ShardingState 哈希：State 字段布局、murmur3 落片轨迹与改分片数全量重哈希的因果链
 
+- **v2 新增**：[`f53-raft-meta-consensus.md`](f53-raft-meta-consensus.md) —— 集群元数据 Raft：ApplyRequest 提交链、FSM 确定性重放、版本屏障与 leader 宕机收敛
+
 ## 关键取舍
 
 **源码事实：** `adapters/repos/db/lsmkv/bucket.go`（3148 行）注释明确锁序「lifetimeLock OUTER, flushLock INNER」「flushAndSwitchMu MUST be acquired BEFORE flushLock」，并解释两个并发 `FlushAndSwitch` 会让 `CursorOnDisk` 漏掉 `b.flushing` 里的数据（GH issue 212）。`adapters/repos/db/vector/dynamic/index.go`（1442 行）用 `verdictFlat=0`/`verdictUpgraded=1` 与独立的 `upgradingMarkerKey` 防止中断升级污染共享压缩桶。

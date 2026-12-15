@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>领导节点宕机触发选主与追赶的分叉流程图</title>
+<!-- viz: project=weaviate feature=raft-meta-consensus
+     source: cluster/raft_apply_endpoints.go#Execute
+     source: cluster/store.go#raftConfig
+     source: cluster/store.go#assertFuture
+     source: cluster/store.go#WaitForAppliedIndex
+     kind: flow-chart
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --box:#eef4f2;--box-line:#b8ccc6;--dec:#fdf3e7;--dec-line:#d9b98a;
+        --yes:#3ba17f;--no:#c8705c;--accent:#176b55;--hot:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);
+       font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  svg{display:block;width:100%;height:auto}
+  .n-box rect{fill:var(--box);stroke:var(--box-line);stroke-width:1.4}
+  .n-box text{font-size:11px;fill:#173d37}
+  .n-dec rect{fill:var(--dec);stroke:var(--dec-line);stroke-width:1.4}
+  .n-dec text{font-size:10.5px;fill:#6b4f28}
+  .n-term rect{fill:#dcebe4;stroke:#8fbfa8;stroke-width:1.4}
+  .n-term text{font-size:11px;fill:#14513f;font-weight:600}
+  .n-cur rect{filter:drop-shadow(0 0 0 2px var(--hot));stroke:var(--hot);stroke-width:2.2}
+  .n-cur text{font-weight:700}
+  .edge{fill:none;stroke:#a8c4be;stroke-width:1.3}
+  .edge.hot{stroke:var(--hot);stroke-width:2.2}
+  .edge-lab{font-size:9.5px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .edge-lab.yes{fill:var(--yes)}.edge-lab.no{fill:var(--no)}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:12px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:74px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+  .explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:11px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>leader 宕机：重试、选主、旧主追赶新日志</h2>
+<div class="sub">点下一步看每次写请求在 leadership 变化时的分叉。容错的前提是多数派存活——少于多数则无法选出 leader。</div>
+<svg id="flow" viewBox="0 0 760 470"></svg>
+<div class="controls">
+  <button type="button" id="prev">上一步</button>
+  <button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">选主算法在 hashicorp/raft 库里；Weaviate 只配超时乘子、识别 leadership 错误并 backoff 重试。</div>
+<script>
+var NODES=[
+  {id:"req",kind:"term",x:295,y:10,w:170,h:38,text:"写请求 Raft.Execute"},
+  {id:"lead",kind:"dec",x:290,y:72,w:180,h:54,text:"本机是 leader？"},
+  {id:"local",kind:"box",x:70,y:150,w:190,h:46,text:"store.Execute 本地提交",sub:"raft.Apply"},
+  {id:"fwd",kind:"box",x:480,y:150,w:200,h:46,text:"取 Leader() 转发",sub:"cl.Apply(leader, req)"},
+  {id:"err",kind:"dec",x:290,y:222,w:180,h:58,text:"ErrNotLeader /\nLeadershipLost？"},
+  {id:"retry",kind:"box",x:70,y:308,w:190,h:46,text:"backoff 重试",sub:"退避上限 = ElectionTimeout"},
+  {id:"elect",kind:"box",x:290,y:308,w:180,h:46,text:"raft 库发起选主",sub:"心跳超时 × 乘子"},
+  {id:"newlead",kind:"term",x:290,y:388,w:180,h:42,text:"新 leader 上任"},
+  {id:"catchup",kind:"term",x:490,y:388,w:220,h:42,text:"旧主作为 follower 追日志"}
+];
+var EDGES=[
+  {from:"req",to:"lead",label:"",kind:"normal"},
+  {from:"lead",to:"local",label:"是",kind:"yes",curve:24},
+  {from:"lead",to:"fwd",label:"否",kind:"no",curve:-24},
+  {from:"local",to:"err",label:"提交时",kind:"normal",curve:30},
+  {from:"fwd",to:"err",label:"转发失败",kind:"normal",curve:-30},
+  {from:"err",to:"retry",label:"是",kind:"yes",curve:28},
+  {from:"err",to:"newlead",label:"否/成功",kind:"no",curve:-20},
+  {from:"retry",to:"elect",label:"等待",kind:"normal"},
+  {from:"elect",to:"newlead",label:"多数派选出",kind:"yes"},
+  {from:"newlead",to:"catchup",label:"旧主追赶",kind:"normal"}
+];
+var STEPS=[
+  {node:"req",title:"写请求进入",body:"元数据变更封成 ApplyRequest 交给 Raft.Execute。Execute 校验类型后，根据本机是否 leader 分两条路。",sym:"Raft.Execute(ctx, req)"},
+  {node:"lead",title:"leader 判定",body:"IsLeader() 为真走本地 store.Execute；否则取 Leader() 地址用 gRPC 转发给 leader——所有写都收敛到 leader 一条线上。",sym:"s.store.IsLeader() / s.store.Leader()"},
+  {node:"err",title:"leadership 变化被识别",body:"提交或转发若遇到 raft.ErrNotLeader / raft.ErrLeadershipLost，assertFuture 把它映射成 types.ErrNotLeader；Execute 的重试闭包识别这两类错误继续重试，ErrFSMNotCaughtUp 也重试。",sym:"errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost)"},
+  {node:"elect",title:"库内部选主",body:"剩余节点在 ElectionTimeout（乘 TimeoutsMultiplier）后由 raft 库发起选举，多数派选出新 leader。Weaviate 不自己计数，只把退避上限设为选举超时。",sym:"st.raftConfig() / TimeoutsMultiplier"},
+  {node:"catchup",title:"新主生效，旧主追赶",body:"新 leader 上任后先 waitLeaderFSMCaughtUp 才处理写；旧主恢复成 follower，从新 leader 拉取缺失日志，WaitForAppliedIndex 让它追到最新才对外读。RPC 层用 NotLeaderRPCCode 让客户端跟随新 leader。",sym:"waitLeaderFSMCaughtUp / WaitForAppliedIndex"}
+];
+var svg=document.getElementById("flow"),NS="http://www.w3.org/2000/svg",cur=0;
+function el(t,a,tx){var e=document.createElementNS(NS,t);for(var k in a)e.setAttribute(k,a[k]);if(tx!=null)e.textContent=tx;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function anchor(n,side){if(side==="l")return{x:n.x,y:n.y+n.h/2};if(side==="r")return{x:n.x+n.w,y:n.y+n.h/2};if(side==="t")return{x:n.x+n.w/2,y:n.y};return{x:n.x+n.w/2,y:n.y+n.h};}
+function geom(a,b,curve){var dx=(b.x+b.w/2)-(a.x+a.w/2),dy=(b.y+b.h/2)-(a.y+a.h/2),from,to;
+  if(Math.abs(dx)>=Math.abs(dy)){from=anchor(a,dx>=0?"r":"l");to=anchor(b,dx>=0?"l":"r");}
+  else{from=anchor(a,dy>=0?"b":"t");to=anchor(b,dy>=0?"t":"b");}
+  if(!curve)return{d:"M"+from.x+","+from.y+" L"+to.x+","+to.y,mid:{x:(from.x+to.x)/2,y:(from.y+to.y)/2}};
+  var sign=dx>=0?1:-1,cx=(from.x+to.x)/2+curve*sign,cy=(from.y+to.y)/2;
+  return{d:"M"+from.x+","+from.y+" Q"+cx+","+cy+" "+to.x+","+to.y,mid:{x:(from.x+2*cx+to.x)/4,y:(from.y+2*cy+to.y)/4}};}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);
+  var cn=STEPS[cur].node,hot={};EDGES.forEach(function(e,i){if(e.from===cn)hot[i]=true;});
+  EDGES.forEach(function(e,i){var a=byId(e.from),b=byId(e.to);if(!a||!b)return;var g=geom(a,b,e.curve||0);
+    svg.appendChild(el("path",{d:g.d,"class":"edge"+(hot[i]?" hot":"")}));
+    if(e.label)svg.appendChild(el("text",{x:g.mid.x,y:g.mid.y-4,"class":"edge-lab"+(e.kind==="yes"?" yes":e.kind==="no"?" no":""),"text-anchor":"middle"},e.label));});
+  NODES.forEach(function(n){var g=el("g",{"class":"n-"+n.kind+(n.id===cn?" n-cur":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:n.h,rx:n.kind==="term"?14:6}));
+    var lines=n.text.split("\n");
+    if(lines.length===1)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2+4,"text-anchor":"middle"},lines[0]));
+    else lines.forEach(function(ln,i){g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h/2-5+i*13,"text-anchor":"middle"},ln));});
+    if(n.sub)g.appendChild(el("text",{x:n.x+n.w/2,y:n.y+n.h+13,"text-anchor":"middle","class":"edge-lab"},n.sub));
+    svg.appendChild(g);});
+  var s=STEPS[cur];document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=String(cur+1);
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur>=STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(cur>0){cur--;render();}};
+document.getElementById("next").onclick=function(){if(cur<STEPS.length-1){cur++;render();}};
+document.getElementById("reset").onclick=function(){cur=0;render();};
+document.getElementById("total").textContent=String(STEPS.length);
+render();window.__viz={steps:STEPS,go:function(i){cur=i;render();}};
+</script>
+</body>
+</html>

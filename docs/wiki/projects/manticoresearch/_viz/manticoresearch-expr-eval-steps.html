@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ISphExpr::Eval 在每条命中上的调用</title>
+<!-- viz: project=manticoresearch feature=expr-parse-eval-two-stage
+     source: src/sphinxexpr.cpp#FillArgs
+     kind: step-machine
+     steps: 5 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+    --node:#eef4f2;--node-line:#a8c4be;--key:#d8ecdf;--key-line:#4f9d78;
+    --cur:#176b55;--hit:#c8705c;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  svg{display:block;width:100%;height:auto}
+  .edge{stroke:#a8c4be;stroke-width:1.4;fill:none}.edge.hot{stroke:var(--cur);stroke-width:2.4}
+  .box rect{fill:var(--node);stroke:var(--node-line);stroke-width:1.4}
+  .box.hot rect{stroke:var(--cur);stroke-width:2.6;fill:#e2f0ea}
+  .box.done rect{stroke:#9aa8a5;stroke-dasharray:4 3}
+  .box text{font-size:10.5px;fill:#173d37}.tag{font-size:9px;fill:#7b8f8b;font-family:Consolas,monospace}
+  .val{fill:var(--key);stroke:var(--key-line)}.val text{font-size:10px;fill:#14513f;font-family:Consolas,monospace}
+  .ctrl{display:flex;align-items:center;gap:9px;margin-top:12px;flex-wrap:wrap}
+  .ctrl button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .ctrl button:hover{border-color:#bfe4d7;color:var(--accent)}.ctrl button.primary{background:#176b55;border-color:#176b55;color:#fff}
+  .ctrl button:disabled{opacity:.4;cursor:default}.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+  .explain{margin-top:11px;border:1px solid var(--line);border-radius:9px;background:var(--paper);padding:11px 13px;min-height:76px}
+  .explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}.explain .body{font-size:11.5px;line-height:1.7}
+  .explain .sym{margin-top:7px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98}.note b{color:#5d716e}
+</style>
+</head>
+<body>
+<h2>逐命中求值：一条 CSphMatch 穿过不可变树</h2>
+<div class="sub">示例 price*100：根节点 Eval → 孩子 IntEval → 常量叶子 → 组合。每一步只沿树走，不解析、不检查类型。</div>
+<svg id="eval" viewBox="0 0 720 350"></svg>
+<div class="ctrl">
+  <button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button>
+  <button type="button" id="reset">重来</button><span class="stepno">第 <b id="cur">1</b> / <span id="total">5</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note"><b>绿色高亮</b>=本步正在求值的节点，<b>灰色虚线</b>=已算完的子树。<code>CSphMatch</code> 在整条链上只读。</div>
+<script>
+var NS="http://www.w3.org/2000/svg",svg=document.getElementById("eval"),cur=0;
+var NODES=[
+  {id:"root",x:285,y:20,w:150,t:"Expr_Mul_c",tag:"根：Eval / IntEval"},
+  {id:"left",x:80,y:130,w:180,t:"属性读取 price",tag:"IntEval ( tMatch )"},
+  {id:"right",x:460,y:130,w:180,t:"Expr_GetIntConst_c",tag:"常量 100（叶子）"}
+];
+var EDGES=[{f:"root",t:"left"},{f:"root",t:"right"}];
+var STEPS=[
+  {hot:"root",done:[],val:"",title:"入口：根节点 Eval ( CSphMatch )",body:"每条命中把 CSphMatch 传给求值树根。根节点是编译期造好的 ISphExpr 对象， Eval 里只有虚调用与孩子遍历——没有词法、语法、节点数组或类型检查。",sym:"float ISphExpr::Eval ( const CSphMatch & tMatch ) const"},
+  {hot:"left",done:[],val:"",title:"左孩子：取属性列",body:"属性读取节点的 IntEval 从 tMatch 的静态/动态行里取 price 列。列号在 CreateTree 时由 locator 定好，求值时不再查 schema。UDF 节点同理按 arg_types 分派 IntEval / Int64Eval / Eval / StringEval。",sym:"m_dArgs[i]->IntEval ( tMatch )  // FillArgs 按 arg_types 分派"},
+  {hot:"right",done:["left"],val:"price=42",title:"右孩子：常量叶子直接返回值",body:"常量 100 在 ConstantFoldPass 后是叶子，CreateTree 造出 Expr_GetIntConst_c，Eval 直接返回存下来的 100，根本不访问 tMatch。这就是常量折叠在热路径上省掉的重复计算。",sym:"case TOK_CONST_INT: return new Expr_GetIntConst_c ( ... )"},
+  {hot:"root",done:["left","right"],val:"42 × 100 = 4200",title:"组合：父节点合并孩子结果",body:"Expr_Mul_c 拿到左孩子 42 与右孩子 100，算出 4200 返回。整条链上每个节点只做「取孩子值 + 运算」，求值开销随命中数线性增长——解析与优化的成本已经摊薄到零。",sym:"return pLeft->IntEval(tMatch) * pRight->IntEval(tMatch)"},
+  {hot:"",done:["root","left","right"],val:"4200",title:"下一条命中：同一棵树，重新走一遍",body:"下一个 CSphMatch 进来，同一棵不可变树再次从根走到叶子。树结构、常量节点、locator 全不变——这正是表达式能跨查询、跨命中复用的原因；深表达式若包了 Expr_ProxyFat_c，只是在根外面多一层栈扩展代理。",sym:"pExpr->Eval ( tMatchNext )  // 同一棵树"}
+];
+function el(tag,attrs,text){var e=document.createElementNS(NS,tag);for(var k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;return e;}
+function byId(id){for(var i=0;i<NODES.length;i++)if(NODES[i].id===id)return NODES[i];return null;}
+function render(){while(svg.firstChild)svg.removeChild(svg.firstChild);var s=STEPS[cur];
+  EDGES.forEach(function(e){var a=byId(e.f),b=byId(e.t);var hot=s.hot===e.t||s.hot===e.f;var done=s.done.indexOf(e.t)>=0;
+    svg.appendChild(el("path",{d:"M"+(a.x+a.w/2)+","+(a.y+46)+" L"+(b.x+b.w/2)+","+b.y,"class":"edge"+(hot?" hot":""),"stroke-dasharray":done?"4 3":""}));});
+  NODES.forEach(function(n){
+    var hot=s.hot===n.id,done=s.done.indexOf(n.id)>=0;
+    var g=el("g",{"class":"box"+(hot?" hot":"")+(done?" done":"")});
+    g.appendChild(el("rect",{x:n.x,y:n.y,width:n.w,height:46,rx:5}));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+19},n.t));
+    g.appendChild(el("text",{x:n.x+8,y:n.y+35,"class":"tag"},n.tag));
+    svg.appendChild(g);});
+  if(s.val){var vg=el("g",{"class":"val"});
+    vg.appendChild(el("rect",{x:250,y:280,width:220,height:40,rx:6}));
+    vg.appendChild(el("text",{x:360,y:305,"text-anchor":"middle"},s.val));svg.appendChild(vg);}
+  document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+  document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+  document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1;}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render();}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render();}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render();});
+render();window.__viz={nodes:NODES,steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render();},get:function(){return cur;}};
+</script>
+</body>
+</html>

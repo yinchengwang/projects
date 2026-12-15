@@ -190,6 +190,10 @@ pub struct ShardTransfer {
 
 `ShardTransferConsensus` 的 `start_shard_transfer_confirm_and_retry`、`restart_shard_transfer_confirm_and_retry`、`commit_read_hashring_confirm_and_retry`、`commit_write_hashring_confirm_and_retry` 都是同一个模式：循环 `CONSENSUS_CONFIRM_RETRIES` 次，每次提议后等确认，成功就 break，失败就 sleep `CONSENSUS_CONFIRM_RETRY_DELAY` 再来。这些接口反复强调一个警告——"只提交提议，不保证共识真的跨集群应用"——所以调用方必须用 confirm-and-retry 变体来把"提议成功"变成"确认生效"。传输的启动、重启、中止、读写环提交全部走这套带确认的包装，重试次数与间隔是全局常量。这解释了为什么切主不是一个瞬间动作：`WaitingConsensus` 阶段等的就是这些确认在所有节点上落稳。
 
+### 第十七步：WalDelta 恢复点解析的五段流水线
+
+`transfer_wal_delta` 把差值传输拆得比其他手法更细，逐段推进 `TransferStage`：第一段向远端 `shard_recovery_point` 请求它已有的时钟恢复点——这是差值的起点，拿不到就报 service error。第二段 `replica_set.wal_version()` 取本地下一个 WAL 版本号 `next_wal_version`，再调 `resolve_wal_delta` 用恢复点解析出 `ResolvedWalDelta { version, orphan_point_ids }`，前者是差值该从哪个版本开始，后者是被孤儿操作改动、需要事后覆盖的点集。这里有个精巧的兜底：若解析出的 `version` 为空（远端其实已是最新、差值为空），代码用 `version.or_else(...)` 回退到 `next_wal_version`，目的是让之后进来的新更新仍走队列转发而不丢失——源码注释直接链接到 issue #5271。第三段 `queue_proxify_local` 把本地片设成队列代理并从 `wal_delta_version` 开始转发，`queue_proxy_flush` 把差值刷过去。第四段 `recovered_switch_to_partial_confirm_remote` 经共识把远端切到 Partial，再把队列代理转成 forwarding proxy 补发这期间新到的记录。第五段才是有无孤儿点的分支：若 `orphan_point_ids` 非空，进入 `OverwritingPoints` 阶段调 `overwrite_points` 覆盖，最后 `wait_for_state` 等目标落到 Partial 才算这一程走完。这段流水线说明 WalDelta 的"快"是建立在精细的多阶段状态推进上的——任何一个状态没等到，差值是不会算作传输完成的。
+
 ### 中止与回退
 
 `abort_shard_transfer` 走 `abort_shard_transfer_scoped`：先停任务，再按状态处理目标副本。resharding 传输失败时故意不改目标状态——整场 resharding 会回滚，所有副本变更一起丢弃；sync 传输把目标设成 `Dead`；普通非 sync 传输直接 `remove_peer(transfer.to)` 摘掉目标。`register_abort_transfer` 清理 holder 登记。回退的要点是：源片始终保留到确认成功才删，所以中止不会丢数据。resharding 还有 `abort_shard_transfer_and_resharding_scoped`，先中止 resharding 再中止传输，顺序被明确写成"resharding 先、transfer 后"，避免互相干扰。

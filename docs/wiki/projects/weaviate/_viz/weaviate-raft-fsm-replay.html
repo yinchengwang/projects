@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Raft 日志条目到各节点状态机的复制关系图</title>
+<!-- viz: project=weaviate feature=raft-meta-consensus
+     source: cluster/store_apply.go#Apply
+     source: cluster/schema/schema.go#addClass
+     source: cluster/schema/manager.go#AddClass
+     kind: graph-relate
+     steps: 4 -->
+<style>
+  :root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;
+        --node:#cfe8de;--log:#f6e2bd;--edge:#8aa8a2;--hot:#e8b3a6;--hot-line:#d0604f;--accent:#176b55;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+  h2{font-size:14px;margin:0 0 3px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .canvas{border:1px solid var(--line);border-radius:10px;background:var(--paper);overflow:auto;min-height:320px}
+  svg{display:block;width:100%;height:auto}
+  .node-rect{fill:var(--node);stroke:#8fbfa8;stroke-width:1.4}
+  .node-rect.log{fill:var(--log);stroke:#d9b98a}
+  .node-rect.hot{stroke:var(--hot-line);stroke-width:2.6}
+  .node-label{font-size:11px;font-weight:600;pointer-events:none;fill:#1b3f39}
+  .node-sub{font-size:9px;pointer-events:none;fill:#6b7f7b}
+  .edge-line{stroke:var(--edge);stroke-width:1.5;fill:none}
+  .edge-line.hot{stroke:var(--hot-line);stroke-width:2.8}
+  .edge-label{font-size:9px;fill:#7b8f8b;pointer-events:none;font-family:Consolas,monospace}
+  .detail{margin-top:11px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:72px;font-size:12px;line-height:1.7}
+  .detail .k{font-weight:700;color:var(--accent)}
+  .detail .meta{color:var(--muted);font-size:10.5px;margin-top:2px;font-family:Consolas,monospace}
+  .controls{display:flex;align-items:center;gap:9px;margin-top:11px;flex-wrap:wrap}
+  .controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+  .controls button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .controls button:disabled{opacity:.4;cursor:default}
+  .stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:var(--accent);font-size:13px}
+  .note{margin-top:10px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>同一条日志，三个节点各重放一次</h2>
+<div class="sub">点下一步看日志如何经 Store.Apply 复制到每个 FSM，再落进本地 metaClass。所有节点从相同初态出发、按相同顺序重放，终态必然一致。</div>
+<div class="canvas"><svg id="g" viewBox="0 0 720 340"></svg></div>
+<div class="controls">
+  <button type="button" id="prev">← 上一步</button><button type="button" class="primary" id="next">下一步 →</button>
+  <button type="button" id="reset">重来</button>
+  <span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="detail" id="detail"></div>
+<div class="note">边上的文字是真实符号名。<b>确定性</b>：校验函数是纯函数、版本取自 l.Index，任何节点重放同一日志得到同一结果。</div>
+<script>
+var P={L:[360,45],A:[130,190],B:[360,190],C:[590,190],SA:[130,300],SB:[360,300],SC:[590,300]};
+var STEPS=[
+  {title:"起点：一条日志被多数派提交",b:"Store.Execute 调 raft.Apply 后，日志索引 i 被多数派接受。此刻各节点拿到的是同一条 (Type, SubCommand, Index) 记录。",meta:"cmd.Version = l.Index = i",hot:["L"],edges:[["L","A"],["L","B"],["L","C"]],labels:{"L-A":"复制到 A","L-B":"复制到 B","L-C":"复制到 C"}},
+  {title:"每个节点调 Store.Apply(l)",b:"hashicorp/raft 在每个节点调用 FSM 的 Apply 回调：proto.Unmarshal 还原命令，cmd.Version = l.Index，算 catchingUp / schemaOnly 标志，再按类型分派。",meta:"Store.Apply(l *raft.Log) any",hot:["A","B","C"],edges:[["L","A"],["L","B"],["L","C"],["A","SA"],["B","SB"],["C","SC"]],labels:{"A-SA":"Apply→FSM A","B-SB":"Apply→FSM B","C-SC":"Apply→FSM C"}},
+  {title:"SchemaManager.AddClass 落地",b:"FSM 按 TYPE_ADD_CLASS 分派到 AddClass：解析 Class、SetLocalName、DeepCopy ShardingState，返回 applyOp。schema 先更新、store 后更新。",meta:"SchemaManager.AddClass / apply(op)",hot:["SA","SB","SC"],edges:[["A","SA"],["B","SB"],["C","SC"]],labels:{"A-SA":"AddClass","B-SB":"AddClass","C-SC":"AddClass"}},
+  {title:"终态：三个 metaClass 版本一致",b:"schema.addClass 把 Class 与 ShardingState 以同一版本 v 装进 metaClass。三个节点初态相同、日志相同、逻辑确定，终态必然一致——这就是共识状态机确定性的意义。",meta:"metaClass{Class, Sharding, ClassVersion:v, ShardVersion:v}",hot:["SA","SB","SC"],edges:[["A","SA"],["B","SB"],["C","SC"]],labels:{"A-SA":"v=i","B-SB":"v=i","C-SC":"v=i"}}
+];
+var idx=0,g=document.getElementById("g"),detail=document.getElementById("detail");
+function k(a,b){return a<b?a+"-"+b:b+"-"+a;}
+function draw(){var s=STEPS[idx],svg="";
+  s.edges.forEach(function(e){var a=P[e[0]],b=P[e[1]],key=k(e[0],e[1]);
+    var hot=(s.hot.indexOf(e[0])>=0||s.hot.indexOf(e[1])>=0);
+    svg+='<line class="edge-line'+(hot?" hot":"")+'" x1="'+a[0]+'" y1="'+a[1]+'" x2="'+b[0]+'" y2="'+b[1]+'"/>';
+    var mx=(a[0]+b[0])/2,my=(a[1]+b[1])/2;
+    if(s.labels[key])svg+='<text class="edge-label" x="'+(mx+4)+'" y="'+(my-4)+'">'+s.labels[key]+'</text>';});
+  Object.keys(P).forEach(function(n){var p=P[n],hot=s.hot.indexOf(n)>=0,isLog=n==="L";
+    svg+='<rect class="node-rect'+(isLog?" log":"")+(hot?" hot":"")+'" x="'+(p[0]-46)+'" y="'+(p[1]-17)+'" width="92" height="34" rx="7"/>';
+    var names={L:"raft.Log #i",A:"node-1 FSM",B:"node-2 FSM",C:"node-3 FSM",SA:"metaClass v=i",SB:"metaClass v=i",SC:"metaClass v=i"};
+    svg+='<text class="node-label" x="'+p[0]+'" y="'+(p[1]+4)+'" text-anchor="middle">'+names[n]+'</text>';});
+  g.innerHTML=svg;
+  detail.innerHTML='<div class="k">'+s.title+'</div><div>'+s.b+'</div><div class="meta">'+s.meta+'</div>';
+  document.getElementById("cur").textContent=String(idx+1);
+  document.getElementById("prev").disabled=idx===0;document.getElementById("next").disabled=idx>=STEPS.length-1;}
+document.getElementById("prev").onclick=function(){if(idx>0){idx--;draw();}};
+document.getElementById("next").onclick=function(){if(idx<STEPS.length-1){idx++;draw();}};
+document.getElementById("reset").onclick=function(){idx=0;draw();};
+document.getElementById("total").textContent=String(STEPS.length);
+draw();window.__viz={steps:STEPS,go:function(i){idx=i;draw();}};
+</script>
+</body>
+</html>
