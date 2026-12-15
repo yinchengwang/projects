@@ -86,7 +86,7 @@ qdrant 的稀疏向量类型是 `SparseVector`，只有 `indices: Vec<DimId>` �
 
 ### similarity_cost：稀疏的代价按非零数计
 
-`VectorInternal::similarity_cost()` 对稠密返回 1，对稀疏返回 `sparse.indices.len().div_ceil(SPARSE_DIMS_COST_UNIT)`——打分代价按非零维的规模折算，而不是按总维度。这解释了为什么高维长尾数据用稀疏表示不仅省空间，也省计算。
+`VectorInternal::similarity_cost()` 对稠密返回 1，对稀疏返回 `sparse.indices.len().div_ceil(SPARSE_DIMS_COST_UNIT)`——打分代价按非零维的规模折算，而不是按总维度。这解释了为什么高维长尾数据用稀疏表示不仅省空间，也省计算。`Blob` 实现用 bincode 把整结构序列化成字节，供 blobstore 按 blob 读写；`Hash` 把下标直接 hash、把值包成 `OrderedFloat` 再 hash，因为 f32 本身不能 hash——包一层后稀疏向量才能当哈希表的键。`TryFrom<Vec<(u32,f32)>>` 提供从下标权重对构造向量的入口，内部仍走 `new` 的校验。这些配套实现都不改变"双列只存非零"的核心，但让结构能接入段的文件与查询体系。
 
 <figure class="wiki-viz" data-viz="qdrant-sparse-space-scale" data-kind="space-scale" data-title="稠密行与稀疏双列同点占用比例缩放图"></figure>
 
@@ -144,11 +144,15 @@ qdrant 的稀疏向量类型是 `SparseVector`，只有 `indices: Vec<DimId>` �
 
 ### 两向量无重叠
 
-查询 `[1,2,3]`，文档 `[4,5,6]`：双指针一路比较，i/j 各自走到末尾，一次相等都没有，`overlap=false`，`score_vectors` 返回 `None`。`SparseCustomQueryScorer` 的 `unwrap_or(0.0)` 把它变成 0 分——这个点被召回候选但分为 0，不会进 Top-k。
+查询 `[1,2,3]`，文档 `[4,5,6]`：双指针一路比较，i/j 各自走到末尾，一次相等都没有，`overlap=false`，`score_vectors` 返回 `None`。`SparseCustomQueryScorer` 的 `unwrap_or(0.0)` 把它变成 0 分——这个点被召回候选但分为 0，不会进 Top-k。反过来查询 `[1,2,3]` 与文档 `[2,3,9]`：下标 2、3 各命中一次，只累加这两维的乘积，文档独有的 9 与查询独有的 1 都不参与打分。这正是稀疏点积"只算共同非零维"的含义，也是双指针相比逐维稠密相乘省下的工作。
 
 ### 一次维度裁剪
 
-查询有 500 个非零维，`max_sparse_dims=50`：`cut(50)` 按权重绝对值排序取前 50，再按下标升序重排。后续打分只扫 50 维而非 500 维，且下标依旧有序，双指针前提不变。
+查询有 500 个非零维，`max_sparse_dims=50`：`cut(50)` 按权重绝对值排序取前 50，再按下标升序重排。后续打分只扫 50 维而非 500 维，且下标依旧有序，双指针前提不变。反过来若不裁剪，长查询的 500 个游标要与每个候选点的非零表归并，`similarity_cost` 折算出的代价会成倍上升——这就是 `max_sparse_dims` 作为"留几个最值钱的词"旋钮的意义。
+
+### 一次融合里的零维补齐
+
+假设要把查询向量与另一个向量逐下标相加（`combine_aggregate` 的 `op` 为加法）：查询 `[1:0.2, 3:0.5]`，另一向量 `[2:0.4, 3:0.1]`。两边都已排序 → 双指针归并 → 下标 1 只在左边，写入 `op(0.2, 0.0)=0.2`；下标 2 只在右边，写入 `op(0.0, 0.4)=0.4`；下标 3 两边都有，写入 `op(0.5, 0.1)=0.6`。结果是 `[1:0.2, 2:0.4, 3:0.6]`，仍有序且通过 `validate`。注意"缺维按零补齐"只发生在运算瞬间——零从不被写回数组，这正是稀疏语义的核心：零维不占位。
 
 ## 关键取舍
 

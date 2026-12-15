@@ -198,7 +198,7 @@ pub struct GetResult {
 
 换成轻量路径：`get(ids=[...], include=[])` 三个开关全 false，`needs_data = false`。上面的 offset 1/2/4 全部只返回 `ProjectionRecord { id, document: None, embedding: None, metadata: None }`——只拿用户 id，不做 hydrate、不读 document/embedding/metadata。这正是 delete-where 这类只需要 id 的场景走的路径。
 
-再看「缺失字段」与「整条不存在」的分野。假设调用方请求三个字段，但段里的 offset 2 的 metadata 是空 map，日志里也没有覆盖它的 metadata：`hydrate` 合并后 `merged_metadata_ref()` 指向空 map，装配时 `.filter(|m| !m.is_empty())` 把它变成 `None`。调用方拿到的是一条完整的记录：id 与 document、embedding 都有值，只有 metadata 是空。反过来，如果请求里给了一个从未存在的 id（比如 offset 7），日志的 `offset_id_to_log_record` 里没有它，段 reader 的 `get_data_for_offset_id(7)` 也返回 `None`，这才触发 `RecordSegmentPhantomRecord` 错误——整条查询失败，而不是返回一条字段全空的记录。两种情况的区分对调用方解释查询结果很重要：前者是「这条记录的这个维度没有数据」，后者是「数据不一致，这条 id 不该出现在这里」。
+再看「缺失字段」与「整条不存在」的分野。假设调用方请求三个字段，但段里的 offset 2 的 metadata 是空 map，日志里也没有覆盖它的 metadata：`hydrate` 合并后 `merged_metadata()` 返回空 map，装配时 `.filter(|m| !m.is_empty())` 把它变成 `None`。调用方拿到的是一条完整的记录：id 与 document、embedding 都有值，只有 metadata 是空。反过来，如果请求里给了一个从未存在的 id（比如 offset 7），日志的 `offset_id_to_log_record` 里没有它，段 reader 的 `get_data_for_offset_id(7)` 也返回 `None`，这才触发 `RecordSegmentPhantomRecord` 错误——整条查询失败，而不是返回一条字段全空的记录。两种情况的区分对调用方解释查询结果很重要：前者是「这条记录的这个维度没有数据」，后者是「数据不一致，这条 id 不该出现在这里」。
 
 最后看并发装配的顺序稳定性。`try_join_all(futures).await?` 并发执行所有 offset id 的装配，但返回的 `Vec<ProjectionRecord>` 顺序与输入的 `offset_ids` 严格一致——因为 futures 是按 `input.offset_ids.iter().map(...)` 的顺序收集的，`try_join_all` 按输入顺序返回结果。这意味着即使 offset 4 的日志 hydrate 比 offset 1 的段读取先完成，最终记录顺序仍是 `[1, 2, 4]`，与调用方传入的 id 顺序对齐。并发只加速了 I/O，没有打乱语义顺序。
 
