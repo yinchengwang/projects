@@ -101,6 +101,8 @@ Java 写的分布式搜索与分析引擎：以 Lucene 段为存储单位，靠�
 
 - **v2 新增**：[`f25-flush-trigger-conditions.md`](f25-flush-trigger-conditions.md) —— Flush 触发条件：大小阈值、空闲、周期间隔与合并后标志四条自动路径
 
+- **v2 新增**：[`f26-memory-buffer-baseline.md`](f26-memory-buffer-baseline.md) —— Memory buffer 与基准：节点共享内存预算、refresh 翻段清空、超预算 refresh 与 1.5 倍限流（深页）
+
 ## 关键取舍
 
 **源码事实：** `MergePolicyProvider` 的 `INDEX_MERGE_ENABLED`；`OpenSearchConcurrentMergeScheduler.maybeStall` 直接 `return true` 并把限流责任交给 `InternalEngine`；`InternalEngine` 的注释「it is intentional that we never refresh both internal / external together」；`Publication.onPossibleCommitFailure` 的「non-failed nodes do not form a quorum」；`PersistedClusterStateService` 用裸 Lucene 索引存元数据（`TYPE_FIELD_NAME` / `DATA_FIELD_NAME` / `GLOBAL_TYPE_NAME` / `INDEX_TYPE_NAME`）；`ShardsBatchGatewayAllocator` 的 `DEFAULT_SHARD_BATCH_SIZE = 2000`；`TieredMergePolicyProvider.DEFAULT_FLOOR_SEGMENT` 是 16MB 并注明对齐 Lucene PR 14189。

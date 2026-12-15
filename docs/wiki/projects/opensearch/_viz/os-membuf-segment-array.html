@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>内存 buffer 里待索引文档的分段</title>
+<!-- viz: project=opensearch feature=memory-buffer-baseline
+     source: server/src/main/java/org/opensearch/index/engine/InternalEngine.java#documentIndexWriter
+     kind: array-segments
+     steps: 4 -->
+<style>
+:root{--ink:#1b2f31;--muted:#728182;--line:#e0e9e7;--bg:#fff;--paper:#f7faf9;--acc:#176b55;--hot:#d0604f}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:13px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+h2{font-size:14px;margin:0 0 3px}.sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+.row{margin-bottom:10px}
+.row .lbl{font-size:10.5px;color:#5d716e;margin-bottom:3px;font-family:Consolas,monospace}
+.strip{display:flex;gap:1px;height:38px;border:1px solid var(--line);border-radius:5px;overflow:hidden;background:#fff}
+.cell{display:flex;align-items:center;justify-content:center;font:9.5px/1 Consolas,monospace;color:#24423d;position:relative;overflow:hidden;white-space:nowrap;flex:1}
+.cell.mem{background:#a8d5c3}.cell.mem2{background:#8cc7b0}.cell.mem3{background:#c3e3d6}
+.cell.seg{background:#adc6ea;color:#27456f}.cell.seg2{background:#7fa5dc;color:#fff}
+.cell.empty{background:#f0f4f2;color:#b8c8c4}.cell.hot{box-shadow:inset 0 0 0 2px var(--hot);font-weight:700;color:#8a3a28;z-index:2}
+.cell .tick{position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--acc)}
+.bar{margin-top:8px;font-size:10px;color:#7b8f8b;display:flex;gap:10px;flex-wrap:wrap}
+.explain{margin-top:10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:10px 12px;min-height:70px}
+.explain .title{font-weight:700;color:#123f39;font-size:12.5px;margin-bottom:4px}
+.explain .body{font-size:11.5px;line-height:1.7}
+.explain .sym{margin-top:6px;font-size:10.5px;color:var(--muted);font-family:Consolas,monospace;background:#fff;border:1px solid var(--line);border-radius:5px;padding:4px 7px;display:inline-block}
+.controls{display:flex;align-items:center;gap:9px;margin-top:10px;flex-wrap:wrap}
+.controls button{font:inherit;font-size:11.5px;border:1px solid var(--line);border-radius:7px;padding:6px 11px;background:#fff;color:#3c5250;cursor:pointer}
+.controls button.primary{background:#176b55;border-color:#176b55;color:#fff}.controls button:disabled{opacity:.4;cursor:default}
+.stepno{margin-left:auto;font-size:11.5px;color:var(--muted)}.stepno b{color:#14705a;font-size:13px}
+.note{margin-top:8px;font-size:10.5px;color:#8a9a98;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>内存 buffer 里待索引文档的分段</h2>
+<div class="sub">文档先进累加索引的内存缓冲（绿色），refresh 时整批刷成一个 segment（蓝色）并清空缓冲。</div>
+<div class="row"><div class="lbl">documentIndexWriter 累加器 —— 待索引文档槽位</div><div class="strip" id="buf"></div></div>
+<div class="row"><div class="lbl">segments —— 已刷成的不可变段</div><div class="strip" id="seg"></div></div>
+<div class="row"><div class="lbl">版本表 versionMap —— 按 id 记录待刷文档位置</div><div class="strip" id="ver"></div></div>
+<div class="bar" id="bar"></div>
+<div class="controls">
+<button type="button" id="prev">上一步</button><button type="button" id="next" class="primary">下一步</button><button type="button" id="reset">重来</button>
+<span class="stepno">第 <b id="cur">1</b> / <span id="total">4</span> 步</span>
+</div>
+<div class="explain" id="explain"></div>
+<div class="note">绿色 = 内存 buffer 里的待索引文档；蓝色 = refresh 后刷成的 segment；白底 = 空槽。<b>同一批文档在“缓冲”与“段”之间只出现一次</b>——refresh 就是这条分界线。</div>
+<script>
+var STEPS=[
+ {title:"写入开始：文档进累加器",body:"一批订单文档到达，addDocument 把它们追加进 documentIndexWriter 的累加索引。此刻它们在内存缓冲里，倒排与 DocValues 已在内存搭起，但没有任何 segment 文件对搜索可见。",sym:"documentIndexWriter.addDocument(doc) → 累加器",buf:[1,2,3,0,0,0,0,0],seg:[0,0,0,0,0,0,0,0],hot:[0,1,2]},
+ {title:"持续写入：缓冲累积",body:"更多文档写进来，缓冲槽位逐渐填满；同时写进 translog 兜持久。postIndex 把估算字节记进 bytesWrittenSinceCheck，作为内存记账与检查触发的近似值。",sym:"postIndex → bytesWritten(estimatedSizeInBytes)",buf:[1,1,1,1,1,1,2,2],seg:[0,0,0,0,0,0,0,0],hot:[4,5,6,7]},
+ {title:"refresh：整批刷成 segment",body:"控制器或定时 refresh 触发 writeIndexingBuffer → refresh(INTERNAL)。累加器里的文档被刷成一个新 segment 文件，reader 换来后对内部搜索可见；版本表做 current→old 交接。",sym:"writeIndexingBuffer() → refresh(\"write indexing buffer\", INTERNAL, false)",buf:[0,0,0,0,0,0,0,0],seg:[3,3,3,3,3,3,3,3],hot:[0,1,2,3,4,5,6,7]},
+ {title:"清空后再写：进入下一批",body:"缓冲清空后新的文档继续追加，形成下一批待刷文档。段一旦刷成就不可变；后续更新走软删除而非原地改，相交的段留给合并链重写。",sym:"getIndexBufferRAMBytesUsed() 回落到低位",buf:[1,2,0,0,0,0,0,0],seg:[3,3,3,3,3,3,3,3],hot:[0,1]}
+];
+function strip(id,arr,hotArr){
+ var el=document.getElementById(id),h=hotArr||[],out="";
+ for(var i=0;i<arr.length;i++){
+  var v=arr[i],cls=(v===0?"empty":(id==="seg"?(i%2?"seg2":"seg"):(i%3===0?"mem3":i%3===1?"mem2":"mem")));
+  if(h.indexOf(i)>=0)cls+=" hot";
+  out+='<div class="cell '+cls+'">'+(v===0?"·":(id==="seg"?"S":(id==="ver"?"v":"d")))+(v>1?"<span class=tick></span>":"")+"</div>";
+ }
+ el.innerHTML=out;
+}
+var cur=0;
+function render(){var s=STEPS[cur];
+ strip("buf",s.buf,s.hot);strip("seg",s.seg,[]);strip("ver",s.buf.map(function(v){return v>0?1:0}),[]);
+ document.getElementById("bar").innerHTML="<span>待索引文档 <b>"+s.buf.filter(function(v){return v>0}).length+"</b> 个</span><span>·</span><span>已刷 segment <b>"+(s.seg[0]?8:0)+"</b> 个</span><span>·</span><span>可见性：refresh 后</span>";
+ document.getElementById("explain").innerHTML='<div class="title">'+s.title+'</div><div class="body">'+s.body+'</div><div class="sym">'+s.sym+'</div>';
+ document.getElementById("cur").textContent=cur+1;document.getElementById("total").textContent=STEPS.length;
+ document.getElementById("prev").disabled=cur===0;document.getElementById("next").disabled=cur===STEPS.length-1}
+document.getElementById("prev").addEventListener("click",function(){if(cur>0){cur--;render()}});
+document.getElementById("next").addEventListener("click",function(){if(cur<STEPS.length-1){cur++;render()}});
+document.getElementById("reset").addEventListener("click",function(){cur=0;render()});
+render();window.__viz={steps:STEPS,set:function(i){cur=Math.max(0,Math.min(STEPS.length-1,i));render()},get:function(){return cur}};
+</script>
+</body>
+</html>
